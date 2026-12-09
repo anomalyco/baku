@@ -45,11 +45,12 @@ return out;
 The loop
   open   session.open {path} | session.reset {width, height, fps}
          read C.scene and D.* after session.open: references from before it are stale (RNA_REMOVED)
-  read   scene.inspect (counts, collections, cameras, lights, markers/shots, actions and ranges,
-         armatures and controls, anchors, libraries; type_filter, name_prefix, limit or
-         include_bounds: true narrow to rows without detail: true);
-         scene.object_inspect for one object (matrix, bounds, properties, drivers, F-curves; no
-         detail param);
+  read   scene.inspect (counts, collections, cameras with optics and matrix_world when parented,
+         lights, world, view_settings, markers/shots, actions and ranges, armatures and
+         controls, anchors, libraries; type_filter, name_prefix, limit or include_bounds: true
+         narrow to rows without detail: true);
+         scene.object_inspect for one object (matrix, bounds, shape keys, properties, drivers,
+         F-curves; no detail param);
          camera.project {objects, occlusion: true}: CPU depth buffer — frame/pixel bounds,
          coverage, behind-camera and what occludes, no render
   append D.libraries.load | edit script.run (one per turn) | save session.save {path}

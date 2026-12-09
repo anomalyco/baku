@@ -76,7 +76,14 @@ fn object_summary() -> Value {
             "world_bbox": {
                 "anyOf": [world_bbox(), {"type": "null"}],
                 "description": "Present only when include_bounds=true; null otherwise."
-            }
+            },
+            "data": {
+                "type": "object",
+                "description": "CAMERA and LIGHT rows: the object data's properties.",
+                "properties": object_data_properties()
+            },
+            "matrix_world": matrix_world(),
+            "key_blocks_count": {"type": "integer", "description": "Shape keys of an object that has them; scene.object_inspect lists them."}
         },
         "required": ["name", "type"]
     })
@@ -330,39 +337,76 @@ fn action_summary() -> Value {
     })
 }
 
-/// One camera of scene.inspect's overview.
-fn camera_summary() -> Value {
+/// An object's matrix_world when a parent or constraint moves it off its own transform.
+fn matrix_world() -> Value {
     json!({
-        "type": "object",
-        "properties": {
-            "name": {"type": "string"},
-            "type": {"type": "string", "description": "PERSP, ORTHO or PANO."},
-            "lens": {"type": "number", "description": "Focal length in mm (PERSP and PANO)."},
-            "ortho_scale": {"type": "number"},
-            "dof": {
-                "type": "object",
-                "description": "Present when depth of field is enabled.",
-                "properties": {
-                    "focus_object": {"type": "string"},
-                    "focus_distance": {"type": "number"},
-                    "aperture_fstop": {"type": "number"}
-                }
-            }
-        },
-        "required": ["name", "type"]
+        "type": "array",
+        "description": "Present when the object is not where its own location, rotation and scale put it (a parent or constraint moves it): its matrix_world, row-major; the last column is the world location.",
+        "items": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}
     })
 }
 
-/// One light of scene.inspect's overview.
-fn light_summary() -> Value {
+/// A camera's or light's data properties, by their bpy names (Camera / Light).
+fn object_data_properties() -> Value {
     json!({
+        "type": {"type": "string", "description": "Camera: PERSP, ORTHO or PANO. Light: POINT, SUN, SPOT or AREA."},
+        "lens": {"type": "number", "description": "Camera focal length in mm (not ORTHO)."},
+        "ortho_scale": {"type": "number", "description": "ORTHO cameras."},
+        "sensor_fit": {"type": "string"},
+        "sensor_width": {"type": "number", "description": "Unless sensor_fit is VERTICAL."},
+        "sensor_height": {"type": "number", "description": "When sensor_fit is VERTICAL."},
+        "shift_x": {"type": "number"},
+        "shift_y": {"type": "number"},
+        "clip_start": {"type": "number"},
+        "clip_end": {"type": "number"},
+        "dof": {
+            "type": "object",
+            "description": "Present when depth of field is enabled.",
+            "properties": {
+                "focus_object": {"type": "string"},
+                "focus_distance": {"type": "number"},
+                "aperture_fstop": {"type": "number"}
+            }
+        },
+        "color": vec3(),
+        "energy": {"type": "number"},
+        "shadow_soft_size": {"type": "number", "description": "POINT and SPOT lights."},
+        "spot_size": {"type": "number", "description": "SPOT lights."},
+        "spot_blend": {"type": "number", "description": "SPOT lights."},
+        "angle": {"type": "number", "description": "SUN lights."},
+        "shape": {"type": "string", "description": "AREA lights."},
+        "size": {"type": "number", "description": "AREA lights."},
+        "size_y": {"type": "number", "description": "RECTANGLE and ELLIPSE area lights."}
+    })
+}
+
+/// One camera or light of scene.inspect's overview: the object's name, its data's properties
+/// and, for a camera, matrix_world when it is moved.
+fn object_data_summary() -> Value {
+    let mut properties = object_data_properties();
+    properties["name"] = json!({"type": "string", "description": "The object's name."});
+    properties["matrix_world"] = matrix_world();
+    json!({"type": "object", "properties": properties, "required": ["name", "type"]})
+}
+
+/// The scene's world as scene.inspect reports it.
+fn world_summary() -> Value {
+    let from_node = json!({
         "type": "object",
+        "description": "The node linked into this input instead of a value.",
+        "properties": {"from_node": {"type": "string"}, "bl_idname": {"type": "string"}},
+        "required": ["from_node", "bl_idname"]
+    });
+    json!({
+        "type": ["object", "null"],
+        "description": "The active world and what its active output renders: a Background node's color and strength, or surface naming the node feeding the output when it is something else. Null without a world.",
         "properties": {
             "name": {"type": "string"},
-            "type": {"type": "string", "description": "POINT, SUN, SPOT or AREA."},
-            "energy": {"type": "number"}
+            "color": {"anyOf": [{"type": "array", "items": {"type": "number"}}, from_node.clone()]},
+            "strength": {"anyOf": [{"type": "number"}, from_node.clone()]},
+            "surface": from_node
         },
-        "required": ["name", "type", "energy"]
+        "required": ["name"]
     })
 }
 
@@ -437,7 +481,7 @@ fn inspect_result_schema() -> Value {
             "resolution": {"type": "array", "description": "[width, height, percentage].", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3},
             "samples": {"type": "integer", "description": "Render samples of the engine in 'engine' (Cycles samples for CYCLES, EEVEE taa_render_samples otherwise)."},
             "camera": {"type": ["string", "null"], "description": "Active camera object name."},
-            "world": {"type": ["string", "null"], "description": "Active world datablock name."},
+            "world": world_summary(),
             "materials": {
                 "type": "array",
                 "description": "Every material in the file: in the overview with the number of object material slots using it (0 for an unused one), in a row result as plain names.",
@@ -507,8 +551,18 @@ fn overview_contents() -> Value {
             "items": action_summary()
         },
         "actions_omitted": {"type": "integer", "description": "Overview only: actions past the first 48; detail: true lists them all."},
-        "cameras": {"type": "array", "items": camera_summary()},
-        "lights": {"type": "array", "items": light_summary()},
+        "cameras": {"type": "array", "items": object_data_summary()},
+        "lights": {"type": "array", "items": object_data_summary()},
+        "view_settings": {
+            "type": "object",
+            "description": "The scene's color management view (scene.view_settings).",
+            "properties": {
+                "view_transform": {"type": "string"},
+                "look": {"type": "string"},
+                "exposure": {"type": "number"},
+                "gamma": {"type": "number"}
+            }
+        },
         "custom_props": {
             "type": "array",
             "description": "The scene's control surface: every object carrying custom properties, with each property's value and UI range (what a script writes on D and C). An empty whose only property is its anchor is listed under anchors only. The overview keeps the first 48 (custom_props_omitted counts the rest).",
@@ -575,7 +629,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "scene.inspect".into(),
             category: "scene".into(),
             summary: "Return what the scene holds: its collection tree, object counts, rigs and their controls, actions and their ranges, cameras, markers and shots, materials, render and output settings. Use scene.object_inspect for one object in depth.".into(),
-            description: "A whole-scene call groups the scene instead of listing a row per object: counts per type and modifier use, the collection tree with each collection's own object names by type, the parent forest (bone-parented children under their bone), armatures with their bones and their control bones' custom properties and ranges, every action with its frame range and users, cameras, lights, the objects carrying custom properties, the empties marked as anchors, materials with the slots using them, markers and the shots they bind, output settings and linked libraries. A class the scene has nothing of is left out.\nSelecting objects (type_filter, name_prefix, limit, include_bounds) returns one summary row per object instead; detail returns the groups and every field of every row.\nscene.validate for health problems; snapshot.diff for changes against a baseline; session.info's file to tell whether the saved .blend changed under you.".into(),
+            description: "A whole-scene call groups the scene instead of listing a row per object: counts per type and modifier use, the collection tree with each collection's own object names by type, the parent forest (bone-parented children under their bone), armatures with their bones and their control bones' custom properties and ranges, every action with its frame range and users, cameras with their optics, lights with their colour and size, the world and the view transform, the objects carrying custom properties, the empties marked as anchors, materials with the slots using them, markers and the shots they bind, output settings and linked libraries. A class the scene has nothing of is left out.\nSelecting objects (type_filter, name_prefix, limit, include_bounds) returns one summary row per object instead; detail returns the groups and every field of every row.\nscene.validate for health problems; snapshot.diff for changes against a baseline; session.info's file to tell whether the saved .blend changed under you.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap; include_bounds adds a depsgraph evaluation.".into(),
             params_schema: inspect_schema,
@@ -592,7 +646,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "scene.object_inspect".into(),
             category: "scene".into(),
-            summary: "Returns one object's full detail at a frame (world matrix, evaluated bounds, mesh stats, custom properties, drivers, F-curves), or evaluated transforms of many objects at many frames.".into(),
+            summary: "Returns one object's full detail at a frame (world matrix, evaluated bounds, mesh stats, shape keys, custom properties, drivers, F-curves), or evaluated transforms of many objects at many frames.".into(),
             description: "Modes: name alone (optionally with frame) -> full detail; objects, frames or bones, or no name -> evaluated rows.\nFull detail reports the raw local transform in radians and degrees; world matrix and bounds come from the depsgraph.\nUse scene.inspect for a whole-scene overview and script.run (D and C) for RNA properties not covered here.".into(),
             side_effects: "Temporarily sets the scene frame and restores it; evaluates the depsgraph.".into(),
             cost_hint: "Cheap.".into(),
@@ -685,6 +739,20 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                     },
                     "materials": material_slots(),
+                    "key_blocks": {
+                        "type": "array",
+                        "description": "Present when the object has shape keys: each key block in order.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "value": {"type": "number"},
+                                "slider_min": {"type": "number"},
+                                "slider_max": {"type": "number"}
+                            },
+                            "required": ["name", "value", "slider_min", "slider_max"]
+                        }
+                    },
                     "drivers": {"type": "array", "items": driver_summary()},
                     "fcurves": {"type": "array", "items": fcurve_summary()}
                 },

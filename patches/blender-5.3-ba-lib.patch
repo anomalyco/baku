@@ -4388,10 +4388,10 @@ index 00000000..c5600886
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..25439b8f
+index 00000000..8dacf5ca
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,1579 @@
+@@ -0,0 +1,1714 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -4426,6 +4426,7 @@ index 00000000..25439b8f
 +#include "DNA_collection_types.h"
 +#include "DNA_constraint_types.h"
 +#include "DNA_image_types.h"
++#include "DNA_key_types.h"
 +#include "DNA_light_types.h"
 +#include "DNA_material_types.h"
 +#include "DNA_mesh_types.h"
@@ -4457,6 +4458,7 @@ index 00000000..25439b8f
 +#include "BKE_scene.hh"
 +#include "BLI_linklist.hh"
 +#include "BLO_readfile.hh"
++#include "NOD_shader.h"
 +
 +#include "DEG_depsgraph.hh"
 +#include "DEG_depsgraph_query.hh"
@@ -4512,6 +4514,135 @@ index 00000000..25439b8f
 +    maxa->append_double(wmax[i]);
 +    ctr->append_double((wmin[i] + wmax[i]) * 0.5);
 +    dim->append_double(wmax[i] - wmin[i]);
++  }
++  return d;
++}
++
++/* The named RNA properties of a struct, by their bpy names. */
++static void append_rna_props(bContext *C,
++                             DictionaryValue &d,
++                             PointerRNA ptr,
++                             std::initializer_list<const char *> names)
++{
++  for (const char *name : names) {
++    if (PropertyRNA *prop = RNA_struct_find_property(&ptr, name)) {
++      d.append(name, rna_prop_to_json(C, &ptr, prop, -1));
++    }
++  }
++}
++
++/* A camera's optics or a light's colour, power and size, by their RNA names: the overview's cameras
++ * and lights and the data of scene.inspect's rows. */
++static void append_object_data(bContext *C, DictionaryValue &d, const Object &ob)
++{
++  if (!ob.data) return;
++  PointerRNA ptr = RNA_id_pointer_create(ob.data);
++  if (ob.type == OB_CAMERA) {
++    const Camera *cam = reinterpret_cast<const Camera *>(ob.data);
++    append_rna_props(C, d, ptr, {"type", cam->type == CAM_ORTHO ? "ortho_scale" : "lens"});
++    append_rna_props(C, d, ptr, {"sensor_fit"});
++    append_rna_props(C, d, ptr, {cam->sensor_fit == CAMERA_SENSOR_FIT_VERT ? "sensor_height" : "sensor_width"});
++    append_rna_props(C, d, ptr, {"shift_x", "shift_y", "clip_start", "clip_end"});
++    if (cam->dof.flag & CAM_DOF_ENABLED) {
++      auto dof = d.append_dict("dof");
++      if (cam->dof.focus_object) {
++        dof->append_str("focus_object", cam->dof.focus_object->id.name + 2);
++      }
++      else {
++        dof->append_double("focus_distance", cam->dof.focus_distance);
++      }
++      dof->append_double("aperture_fstop", cam->dof.aperture_fstop);
++    }
++  }
++  else if (ob.type == OB_LAMP) {
++    const Light *la = reinterpret_cast<const Light *>(ob.data);
++    append_rna_props(C, d, ptr, {"type", "color", "energy"});
++    switch (la->type) {
++      case LA_LOCAL:
++        append_rna_props(C, d, ptr, {"shadow_soft_size"});
++        break;
++      case LA_SPOT:
++        append_rna_props(C, d, ptr, {"shadow_soft_size", "spot_size", "spot_blend"});
++        break;
++      case LA_SUN:
++        append_rna_props(C, d, ptr, {"angle"});
++        break;
++      case LA_AREA:
++        append_rna_props(C, d, ptr, {"shape", "size"});
++        if (ELEM(la->area_shape, LA_AREA_RECT, LA_AREA_ELLIPSE)) {
++          append_rna_props(C, d, ptr, {"size_y"});
++        }
++        break;
++    }
++  }
++}
++
++/* An object's matrix_world (row-major) when it is not its own location, rotation and scale: a
++ * parent or constraint moves it, so the local transform alone does not say where it is. */
++static void append_matrix_world_if_moved(DictionaryValue &d, Object &ob)
++{
++  float local[4][4];
++  BKE_object_to_mat4(&ob, local);
++  const float4x4 &wm = ob.object_to_world();
++  if (compare_m4m4(local, wm.ptr(), 1e-5f)) return;
++  auto rows = d.append_array("matrix_world");
++  for (int r = 0; r < 4; ++r) {
++    auto row = rows->append_array();
++    for (int c = 0; c < 4; ++c) row->append_double(wm[c][r]);
++  }
++}
++
++/* An input of the node a world renders with, as key: its value, or the node linked into it. */
++static void append_socket_input(
++    bContext *C, DictionaryValue &d, bNodeTree &nt, bNode &node, const char *name, const char *key)
++{
++  for (bNodeSocket &sock : node.inputs) {
++    if (!STREQ(sock.name, name)) continue;
++    for (const bNodeLink &lk : nt.links) {
++      if (lk.tosock == &sock && lk.fromnode) {
++        auto from = d.append_dict(key);
++        from->append_str("from_node", lk.fromnode->name);
++        from->append_str("bl_idname", lk.fromnode->idname);
++        return;
++      }
++    }
++    PointerRNA sptr = RNA_pointer_create_discrete(&nt.id, RNA_NodeSocket, &sock);
++    if (PropertyRNA *dv = RNA_struct_find_property(&sptr, "default_value")) {
++      d.append(key, rna_prop_to_json(C, &sptr, dv, -1));
++    }
++    return;
++  }
++}
++
++/* The scene's world: its name and what its active output renders, a Background node's color and
++ * strength, or the node feeding the output when it is something else. */
++static std::shared_ptr<Value> world_value(bContext *C, const Scene *scene)
++{
++  World *world = scene->world;
++  if (!world) return std::make_shared<NullValue>();
++  auto d = std::make_shared<DictionaryValue>();
++  d->append_str("name", world->id.name + 2);
++  bNodeTree *nt = world->nodetree;
++  bNode *output = nt ? ntreeShaderOutputNode(nt, STREQ(scene->r.engine, "CYCLES") ?
++                                                     SHD_OUTPUT_CYCLES :
++                                                     SHD_OUTPUT_EEVEE) :
++                       nullptr;
++  if (!output) return d;
++  for (bNodeSocket &surface : output->inputs) {
++    if (!STREQ(surface.name, "Surface")) continue;
++    for (const bNodeLink &lk : nt->links) {
++      if (lk.tosock != &surface || !lk.fromnode) continue;
++      if (STREQ(lk.fromnode->idname, "ShaderNodeBackground")) {
++        append_socket_input(C, *d, *nt, *lk.fromnode, "Color", "color");
++        append_socket_input(C, *d, *nt, *lk.fromnode, "Strength", "strength");
++      }
++      else {
++        auto from = d->append_dict("surface");
++        from->append_str("from_node", lk.fromnode->name);
++        from->append_str("bl_idname", lk.fromnode->idname);
++      }
++      return d;
++    }
 +  }
 +  return d;
 +}
@@ -4640,8 +4771,7 @@ index 00000000..25439b8f
 +    res->append_int(scene->r.size);
 +    if (scene->camera) out->append_str("camera", scene->camera->id.name + 2);
 +    else out->append("camera", std::make_shared<NullValue>());
-+    if (scene->world) out->append_str("world", scene->world->id.name + 2);
-+    else out->append("world", std::make_shared<NullValue>());
++    out->append("world", world_value(C, scene));
 +
 +    auto cols = out->append_array("collections");
 +    /* First collection (scene master first, then bmain order) that links col_ptr
@@ -4733,6 +4863,13 @@ index 00000000..25439b8f
 +          if (std::strcmp(p.name, "_RNA_UI") == 0) continue;
 +          if (auto v = idprop_to_value(&p)) cpd->append(p.name, v);
 +        }
++      }
++      if (ELEM(ob.type, OB_CAMERA, OB_LAMP) && ob.data) {
++        append_object_data(C, *od->append_dict("data"), ob);
++      }
++      if (ob.type == OB_CAMERA) append_matrix_world_if_moved(*od, ob);
++      if (const Key *key = BKE_key_from_object(&ob)) {
++        od->append_int("key_blocks_count", BLI_listbase_count(&key->block));
 +      }
 +      if (include_bounds && dg) {
 +        const Object *ev = DEG_get_evaluated(dg, &ob);
@@ -4930,36 +5067,25 @@ index 00000000..25439b8f
 +    auto lights = std::make_shared<ArrayValue>();
 +    for (Object &ob : bmain->objects) {
 +      if (ob.type == OB_CAMERA && ob.data) {
-+        const Camera *cam = reinterpret_cast<const Camera *>(ob.data);
 +        auto cd = cams->append_dict();
 +        cd->append_str("name", ob.id.name + 2);
-+        cd->append_str("type",
-+                       cam->type == CAM_ORTHO ? "ORTHO" : (cam->type == CAM_PANO ? "PANO" : "PERSP"));
-+        if (cam->type == CAM_ORTHO) cd->append_double("ortho_scale", cam->ortho_scale);
-+        else cd->append_double("lens", cam->lens);
-+        if (cam->dof.flag & CAM_DOF_ENABLED) {
-+          auto dof = cd->append_dict("dof");
-+          if (cam->dof.focus_object) {
-+            dof->append_str("focus_object", cam->dof.focus_object->id.name + 2);
-+          }
-+          else {
-+            dof->append_double("focus_distance", cam->dof.focus_distance);
-+          }
-+          dof->append_double("aperture_fstop", cam->dof.aperture_fstop);
-+        }
++        append_object_data(C, *cd, ob);
++        append_matrix_world_if_moved(*cd, ob);
 +      }
 +      else if (ob.type == OB_LAMP && ob.data) {
-+        const Light *la = reinterpret_cast<const Light *>(ob.data);
-+        const char *ident = "";
-+        RNA_enum_identifier(rna_enum_light_type_items, la->type, &ident);
 +        auto ld = lights->append_dict();
 +        ld->append_str("name", ob.id.name + 2);
-+        ld->append_str("type", ident);
-+        ld->append_double("energy", la->energy);
++        append_object_data(C, *ld, ob);
 +      }
 +    }
 +    if (!cams->elements().is_empty()) out->append("cameras", cams);
 +    if (!lights->elements().is_empty()) out->append("lights", lights);
++    out->append("world", world_value(C, scene));
++    append_rna_props(C,
++                     *out->append_dict("view_settings"),
++                     RNA_pointer_create_discrete(
++                         &scene->id, RNA_ColorManagedViewSettings, &scene->view_settings),
++                     {"view_transform", "look", "exposure", "gamma"});
 +
 +    /* Materials with the number of object slots using them (0 for an unused one). */
 +    std::map<const Material *, int> material_slots;
@@ -5177,6 +5303,15 @@ index 00000000..25439b8f
 +      for (const IDProperty &p : grp->data.group) {
 +        if (std::strcmp(p.name, "_RNA_UI") == 0) continue;
 +        if (auto v = idprop_to_value(&p)) cpd->append(p.name, v);
++      }
++    }
++    if (Key *key = BKE_key_from_object(ob)) {
++      auto kbs = out->append_array("key_blocks");
++      for (KeyBlock &kb : key->block) {
++        append_rna_props(C,
++                         *kbs->append_dict(),
++                         RNA_pointer_create_discrete(&key->id, RNA_ShapeKey, &kb),
++                         {"name", "value", "slider_min", "slider_max"});
 +      }
 +    }
 +    auto drvs = out->append_array("drivers");

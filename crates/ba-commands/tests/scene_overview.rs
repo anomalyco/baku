@@ -418,3 +418,135 @@ fn a_thousand_objects_stay_grouped() {
         );
     });
 }
+
+/// What a shot is made of, read without a script: each camera's optics (lens or ortho_scale,
+/// sensor, shift, clip) and, when a parent moves it, its matrix_world; each light's colour, power
+/// and size; the world's Background colour and strength (or the node driving them); the view
+/// transform and exposure; and shape keys, counted on rows and listed by scene.object_inspect.
+/// Every number is rounded alike, bounds included.
+#[test]
+fn cameras_lights_world_view_and_shape_keys_are_reported() {
+    shared_engine(false, |eng| {
+        let handlers = HandlerRegistry::new();
+        let specs = SpecRegistry::load_all();
+        let mut state = SessionState::new("teartest-scene-overview-shot");
+        let mut cfg = BaConfig::default();
+        let mut ok = |cmd: &str, params: Value| -> Value {
+            handlers
+                .dispatch(cmd, &params, eng, &mut state, &mut cfg, &specs)
+                .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
+        };
+        ok("session.reset", json!({}));
+        ok(
+            "script.run",
+            json!({"code": r#"const scene = C.scene;
+const rig = D.objects.new("Rig", null);
+scene.collection.objects.link(rig);
+rig.location = [10, 0, 0];
+const cam = D.objects.new("Cam", D.cameras.new("Cam"));
+scene.collection.objects.link(cam);
+cam.parent = rig;
+cam.location = [1, 0, 0];
+Object.assign(cam.data, {lens: 35, sensor_width: 36, shift_x: 0.1, clip_start: 0.5});
+scene.camera = cam;
+const ortho = D.objects.new("Ortho", D.cameras.new("Ortho"));
+scene.collection.objects.link(ortho);
+Object.assign(ortho.data, {type: "ORTHO", ortho_scale: 4});
+
+const area = D.lights.new("Area", "AREA");
+Object.assign(area, {shape: "RECTANGLE", size: 2, size_y: 1, color: [1, 0.5, 0.25], energy: 100});
+scene.collection.objects.link(D.objects.new("Area", area));
+const spot = D.lights.new("Spot", "SPOT");
+spot.spot_size = 0.5;
+scene.collection.objects.link(D.objects.new("Spot", spot));
+
+const world = D.worlds.new("Sky");
+scene.world = world;
+const bg = world.node_tree.nodes.get("Background");
+bg.inputs.get("Color").default_value = [0.2, 0.3, 0.4, 1];
+bg.inputs.get("Strength").default_value = 2;
+scene.view_settings.view_transform = "Standard";
+scene.view_settings.exposure = 1.5;
+
+const me = D.meshes.new("Blob");
+me.from_pydata([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [], [[0, 1, 2]]);
+const blob = D.objects.new("Blob", me);
+scene.collection.objects.link(blob);
+blob.location = [0.123456789, 0, 0];
+blob.shape_key_add({name: "Basis"});
+const smile = blob.shape_key_add({name: "Smile"});
+smile.slider_max = 2;
+smile.value = 0.3;
+return "built";"#}),
+        );
+
+        let overview = ok("scene.inspect", json!({}));
+        let cam = by_name(&overview["cameras"], "name", "Cam");
+        assert_eq!(cam["type"], "PERSP", "{cam}");
+        assert_eq!(cam["lens"], 35.0, "{cam}");
+        assert_eq!(cam["sensor_width"], 36.0, "{cam}");
+        assert_eq!(cam["shift_x"], 0.1, "{cam}");
+        assert_eq!(cam["clip_start"], 0.5, "{cam}");
+        // Parented: where it really is, which its local location does not say.
+        assert_eq!(cam["matrix_world"][0][3], 11.0, "{cam}");
+        let ortho = by_name(&overview["cameras"], "name", "Ortho");
+        assert_eq!(ortho["ortho_scale"], 4.0, "{ortho}");
+        assert!(ortho.get("lens").is_none(), "{ortho}");
+        assert!(ortho.get("matrix_world").is_none(), "unparented: {ortho}");
+
+        let area = by_name(&overview["lights"], "name", "Area");
+        assert_eq!(area["color"], json!([1.0, 0.5, 0.25]), "{area}");
+        assert_eq!(area["energy"], 100.0, "{area}");
+        assert_eq!(area["shape"], "RECTANGLE", "{area}");
+        assert_eq!(area["size"], 2.0, "{area}");
+        assert_eq!(area["size_y"], 1.0, "{area}");
+        let spot = by_name(&overview["lights"], "name", "Spot");
+        assert_eq!(spot["spot_size"], 0.5, "{spot}");
+
+        assert_eq!(
+            overview["world"],
+            json!({"name": "Sky", "color": [0.2, 0.3, 0.4, 1.0], "strength": 2.0}),
+            "{overview}"
+        );
+        assert_eq!(overview["view_settings"]["view_transform"], "Standard");
+        assert_eq!(overview["view_settings"]["exposure"], 1.5);
+
+        // Rows carry the same camera and light data, and a shape-key count.
+        let rows = ok("scene.inspect", json!({"type_filter": ["CAMERA", "MESH"]}));
+        let cam_row = by_name(&rows["objects"], "name", "Cam");
+        assert_eq!(cam_row["data"]["lens"], 35.0, "{cam_row}");
+        assert_eq!(cam_row["matrix_world"][0][3], 11.0, "{cam_row}");
+        assert_eq!(
+            by_name(&rows["objects"], "name", "Blob")["key_blocks_count"],
+            2
+        );
+        assert_eq!(rows["world"]["strength"], 2.0, "{rows}");
+
+        let blob = ok("scene.object_inspect", json!({"name": "Blob"}));
+        assert_eq!(
+            blob["key_blocks"][1],
+            json!({"name": "Smile", "value": 0.3, "slider_min": 0.0, "slider_max": 2.0}),
+            "{blob}"
+        );
+
+        // Bounds round like every other number.
+        let bounds = ok(
+            "scene.inspect",
+            json!({"name_prefix": "Blob", "include_bounds": true}),
+        );
+        let bbox = &by_name(&bounds["objects"], "name", "Blob")["world_bbox"];
+        assert_eq!(bbox["min"][0], 0.12346, "{bbox}");
+
+        // A world whose colour comes from a texture names the node instead of a value.
+        ok(
+            "script.run",
+            json!({"code": r#"const nt = C.scene.world.node_tree;
+const sky = nt.nodes.new("ShaderNodeTexSky");
+nt.links.new(sky.outputs.get("Color"), nt.nodes.get("Background").inputs.get("Color"));
+return sky.name;"#}),
+        );
+        let world = &ok("scene.inspect", json!({}))["world"];
+        assert_eq!(world["color"]["bl_idname"], "ShaderNodeTexSky", "{world}");
+        assert_eq!(world["strength"], 2.0, "{world}");
+    });
+}
