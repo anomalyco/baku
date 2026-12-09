@@ -725,6 +725,8 @@ export default Object.freeze({ data, context });
         files: Vec<String>,
         /// The last session.save's problems (what the saved file loses on reopen).
         save_issues: Vec<Value>,
+        /// The .blend files session.save wrote: they keep the run's state when it is rolled back.
+        saved: Vec<String>,
     }
 
     thread_local! {
@@ -918,6 +920,15 @@ export default Object.freeze({ data, context });
                             }
                             None => "The scene was rolled back to before the run.".into(),
                         });
+                        // Rolling back reverts the live scene, not what the run saved.
+                        if !run.saved.is_empty() {
+                            details["saved"] = json!(run.saved);
+                            let hint = error.fix_hint.get_or_insert_default();
+                            hint.push_str(&format!(
+                                " {} saved during the run still hold its state.",
+                                run.saved.join(", ")
+                            ));
+                        }
                     }
                 }
                 // Kept changes (atomic: false, or a rollback that failed): say what they were.
@@ -1319,6 +1330,11 @@ export default Object.freeze({ data, context });
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
+            if let Some(path) = value["path"].as_str()
+                && !run.saved.iter().any(|f| f == path)
+            {
+                run.saved.push(path.to_string());
+            }
         }
         if let Some(warnings) = value.get("warnings").and_then(Value::as_array) {
             for w in warnings.iter().filter_map(Value::as_str) {

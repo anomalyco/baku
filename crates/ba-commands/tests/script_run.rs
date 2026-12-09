@@ -490,3 +490,44 @@ fn python_operators_cannot_bypass_via_whitespace_or_case() {
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
+
+/// A run that saved the scene (session.save) and then failed is rolled back: the saved file
+/// keeps the run's state while the live scene does not, and the error says which files.
+#[test]
+fn a_rolled_back_run_names_the_files_it_saved() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let dir = std::env::temp_dir().join(format!("ba-script-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = dir.join("iteration01.blend");
+        let err = s
+            .call(
+                "script.run",
+                json!({"code": "C.scene.collection.objects.link(D.objects.new('Saved', null));\nawait ba.session.save({path: params.path});\nthrow new Error('after the save');", "params": {"path": saved}}),
+            )
+            .expect_err("the program throws");
+        let details = err.details.clone().unwrap_or_default();
+        assert_eq!(details["rolled_back"], json!(true), "{err:?}");
+        assert_eq!(details["saved"], json!([saved]), "{err:?}");
+
+        // The live scene was rolled back; the saved file holds the run's state.
+        let has = "return D.objects.get('Saved') !== null";
+        assert_eq!(
+            s.ok("script.run", json!({"code": has}))["result"],
+            json!(false)
+        );
+        s.ok("session.open", json!({"path": saved}));
+        assert_eq!(
+            s.ok("script.run", json!({"code": has}))["result"],
+            json!(true)
+        );
+
+        // A run that saved nothing names no files.
+        let err = s
+            .script("C.scene.collection.objects.link(D.objects.new('Unsaved', null)); throw new Error('x');")
+            .expect_err("the program throws");
+        assert_eq!(err.details.unwrap_or_default()["saved"], Value::Null);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}

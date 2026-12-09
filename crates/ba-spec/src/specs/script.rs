@@ -66,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "atomic": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Roll the scene back to before the run when the run fails; false keeps the changes made up to the failure."
+                    "description": "Roll the scene back to before the run when the run fails; false keeps the changes made up to the failure. Files the run saved with session.save keep its state; the error's details.saved lists them."
                 },
                 "detail": {
                     "type": "boolean",
