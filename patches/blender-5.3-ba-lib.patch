@@ -3516,10 +3516,10 @@ index 00000000..0eb6842f
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..1efb8612
+index 00000000..681d65ee
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,319 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -3824,6 +3824,9 @@ index 00000000..1efb8612
 +/* bpy_struct.property_overridable_library_set: 1 when the flag was set (custom properties only). */
 +BA_API int32_t ba_rna_property_overridable_library_set(
 +    uint64_t handle, const char *prop_name, int32_t overridable, int32_t *out_set);
++/* struct.path_from_id(prop_name or NULL), collection.path_from_id(): the data path from the ID
++ * (an error for an ID itself, as in bpy); *out_path is freed with ba_free_string. */
++BA_API int32_t ba_rna_path_from_id(uint64_t handle, const char *prop_name, char **out_path);
 +/* struct.path_resolve(path): the value when coerce, else a handle to the struct it ends at. */
 +BA_API int32_t ba_rna_path_resolve(
 +    uint64_t handle, const char *path, int32_t coerce, BaRnaValue *out);
@@ -4388,10 +4391,10 @@ index 00000000..c5600886
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..de57ec2a
+index 00000000..0d10071d
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,1707 @@
+@@ -0,0 +1,1775 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -4683,6 +4686,74 @@ index 00000000..de57ec2a
 +  if (arr_len > 1) d->append_int("array_length", arr_len);
 +  d->append_bool("readonly", (RNA_property_flag(prop) & PROP_EDITABLE) == 0);
 +  d->append_bool("animatable", (RNA_property_flag(prop) & PROP_ANIMATABLE) != 0);
++  const char *subtype = "NONE";
++  RNA_enum_identifier(rna_enum_property_subtype_items, RNA_property_subtype(prop), &subtype);
++  d->append_str("subtype", subtype);
++  /* Ranges and defaults as bpy's Property.hard_min / soft_min / default / default_array read
++   * them (rna_rna.cc): the definition's own values, a dynamic default array with a null
++   * pointer. */
++  if (pt == PROP_FLOAT) {
++    const FloatPropertyRNA *fprop = reinterpret_cast<const FloatPropertyRNA *>(prop);
++    d->append_double("hard_min", fprop->hardmin);
++    d->append_double("hard_max", fprop->hardmax);
++    d->append_double("soft_min", fprop->softmin);
++    d->append_double("soft_max", fprop->softmax);
++    if (prop->totarraylength > 0) {
++      std::vector<float> values(size_t(prop->totarraylength));
++      RNA_property_float_get_default_array(&null_ptr, prop, values.data());
++      auto da = d->append_array("default");
++      for (const float v : values) da->append_double(v);
++    }
++    else {
++      d->append_double("default", fprop->defaultvalue);
++    }
++  }
++  else if (pt == PROP_INT) {
++    const IntPropertyRNA *iprop = reinterpret_cast<const IntPropertyRNA *>(prop);
++    d->append_int("hard_min", iprop->hardmin);
++    d->append_int("hard_max", iprop->hardmax);
++    d->append_int("soft_min", iprop->softmin);
++    d->append_int("soft_max", iprop->softmax);
++    if (prop->totarraylength > 0) {
++      std::vector<int> values(size_t(prop->totarraylength));
++      RNA_property_int_get_default_array(&null_ptr, prop, values.data());
++      auto da = d->append_array("default");
++      for (const int v : values) da->append_int(v);
++    }
++    else {
++      d->append_int("default", iprop->defaultvalue);
++    }
++  }
++  else if (pt == PROP_BOOLEAN) {
++    if (prop->totarraylength > 0) {
++      std::unique_ptr<bool[]> values(new bool[size_t(prop->totarraylength)]);
++      RNA_property_boolean_get_default_array(&null_ptr, prop, values.get());
++      auto da = d->append_array("default");
++      for (int i = 0; i < prop->totarraylength; i++) da->append_bool(values[i]);
++    }
++    else {
++      d->append_bool("default", reinterpret_cast<const BoolPropertyRNA *>(prop)->defaultvalue);
++    }
++  }
++  else if (pt == PROP_STRING) {
++    const char *def = reinterpret_cast<const StringPropertyRNA *>(prop)->defaultvalue;
++    d->append_str("default", def ? def : "");
++  }
++  else if (pt == PROP_ENUM) {
++    const EnumPropertyRNA *eprop = reinterpret_cast<const EnumPropertyRNA *>(prop);
++    const char *ident = nullptr;
++    if (!(RNA_property_flag(prop) & PROP_ENUM_FLAG) && eprop->item &&
++        RNA_enum_identifier(eprop->item, eprop->defaultvalue, &ident))
++    {
++      d->append_str("default", ident);
++    }
++  }
++  else if (pt == PROP_POINTER || pt == PROP_COLLECTION) {
++    StructRNA *fixed = pt == PROP_POINTER ?
++                           reinterpret_cast<const PointerPropertyRNA *>(prop)->pointer_type :
++                           reinterpret_cast<const CollectionPropertyRNA *>(prop)->item_type;
++    if (fixed) d->append_str("fixed_type", RNA_struct_identifier(fixed));
++  }
 +  if (pt == PROP_ENUM) {
 +    const EnumPropertyItem *items = nullptr;
 +    bool free_it = false;
@@ -8339,10 +8410,10 @@ index 00000000..46cc2adf
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..9e67e64e
+index 00000000..b0bf00ef
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,4493 @@
+@@ -0,0 +1,4538 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -12665,6 +12736,51 @@ index 00000000..9e67e64e
 +  if (out_set) {
 +    *out_set = set ? 1 : 0;
 +  }
++  return BA_OK;
++}
++
++/* As bpy's pyrna_struct_path_from_id (and pyrna_prop_path_from_id for a collection): the path
++ * from the struct's ID to it, or to its property prop_name; an ID has none (an error, as in bpy). */
++BA_API int32_t ba_rna_path_from_id(uint64_t handle, const char *prop_name, char **out_path)
++{
++  *out_path = nullptr;
++  Handle *h = resolve(handle);
++  if (!h) {
++    return BA_ERR_INVALID_STATE;
++  }
++  std::optional<std::string> path;
++  if (h->coll) {
++    path = RNA_path_from_ID_to_property(&h->ptr, h->coll);
++    if (!path) {
++      fail_code("RNA_ERROR",
++                type_name(*h) + "." + RNA_property_identifier(h->coll) +
++                    ".path_from_id() does not support path creation for this type");
++      return BA_ERR_INVALID_ARG;
++    }
++  }
++  else if (prop_name) {
++    PropertyRNA *prop = RNA_struct_find_property(&h->ptr, prop_name);
++    if (!prop) {
++      fail_code("RNA_TYPE", type_name(*h) + ".path_from_id(\"" + prop_name + "\") not found");
++      return BA_ERR_INVALID_ARG;
++    }
++    path = RNA_path_from_ID_to_property(&h->ptr, prop);
++    if (!path) {
++      fail_code("RNA_ERROR",
++                type_name(*h) + ".path_from_id(\"" + prop_name +
++                    "\") found, but does not support path creation");
++      return BA_ERR_INVALID_ARG;
++    }
++  }
++  else {
++    path = RNA_path_from_ID_to_struct(&h->ptr);
++    if (!path) {
++      fail_code("RNA_ERROR",
++                type_name(*h) + ".path_from_id() does not support path creation for this type");
++      return BA_ERR_INVALID_ARG;
++    }
++  }
++  *out_path = dup_cstr(*path);
 +  return BA_OK;
 +}
 +

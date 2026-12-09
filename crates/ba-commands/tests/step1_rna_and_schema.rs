@@ -1220,3 +1220,96 @@ fn plain_arrays_foreach_and_bound_box_and_mix_sockets_match_bpy() {
         assert_eq!(out["corner"], json!([9, 19, 29]), "{out}");
     });
 }
+
+/// schema.describe reports a property's RNA metadata as bpy's Property does: its subtype, its
+/// default (a list for an array), its hard and soft ranges, and a pointer's fixed type.
+#[test]
+fn schema_describe_reports_subtype_default_and_ranges() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng, "teartest-step1-rna-schema-meta");
+        let object = s.describe("Object");
+        let location = property(&object, "location");
+        assert_eq!(location["subtype"], json!("TRANSLATION"), "{location}");
+        assert_eq!(location["default"], json!([0.0, 0.0, 0.0]), "{location}");
+        assert_eq!(
+            property(&object, "scale")["default"],
+            json!([1.0, 1.0, 1.0])
+        );
+        assert_eq!(property(&object, "parent")["fixed_type"], json!("Object"));
+        assert_eq!(
+            property(&object, "modifiers")["fixed_type"],
+            json!("Modifier")
+        );
+
+        let camera = s.describe("Camera");
+        let lens = property(&camera, "lens");
+        assert_eq!(lens["subtype"], json!("DISTANCE_CAMERA"), "{lens}");
+        assert_eq!(lens["default"], json!(50.0), "{lens}");
+        assert_eq!(lens["hard_min"], json!(1.0), "{lens}");
+        assert_eq!(lens["soft_min"], json!(1.0), "{lens}");
+        assert_eq!(lens["soft_max"], json!(5000.0), "{lens}");
+        assert_eq!(property(&camera, "sensor_fit")["default"], json!("AUTO"));
+        assert_eq!(property(&camera, "type")["default"], json!("PERSP"));
+
+        let render = s.describe("RenderSettings");
+        let percentage = property(&render, "resolution_percentage");
+        assert_eq!(percentage["subtype"], json!("PERCENTAGE"), "{percentage}");
+        assert_eq!(percentage["hard_min"], json!(1), "{percentage}");
+    });
+}
+
+/// bpy_struct.path_from_id(property) and bpy_prop_collection.path_from_id(): the data path from
+/// the ID, with bpy's errors for an ID itself (it has no path from itself) and for an unknown
+/// property. Expected values are Blender 5.2.1's bpy for the same calls.
+#[test]
+fn path_from_id_matches_bpy() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng, "teartest-step1-rna-path-from-id");
+        let out = s.run(
+            r#"
+            const ob = D.objects.new("Cube", D.meshes.new("Cube"));
+            C.scene.collection.objects.link(ob);
+            const mod = ob.modifiers.new("Bevel", "BEVEL");
+            const fail = (f) => { try { f(); return "no error"; } catch (e) { return [e.code, e.message]; } };
+            return {
+              id: fail(() => ob.path_from_id()),
+              modifier: D.objects["Cube"].modifiers[0].path_from_id(),
+              prop: mod.path_from_id("show_viewport"),
+              id_prop: ob.path_from_id("location"),
+              collection: ob.modifiers.path_from_id(),
+              scene_sub: C.scene.render.path_from_id("resolution_x"),
+              unknown: fail(() => mod.path_from_id("nope")),
+            };
+            "#,
+        );
+        assert_eq!(
+            out["id"],
+            json!([
+                "RNA_ERROR",
+                "Object.path_from_id() does not support path creation for this type"
+            ]),
+            "{out}"
+        );
+        assert_eq!(out["modifier"], json!("modifiers[\"Bevel\"]"), "{out}");
+        assert_eq!(
+            out["prop"],
+            json!("modifiers[\"Bevel\"].show_viewport"),
+            "{out}"
+        );
+        assert_eq!(out["id_prop"], json!("location"), "{out}");
+        assert_eq!(out["collection"], json!("modifiers"), "{out}");
+        assert_eq!(out["scene_sub"], json!("render.resolution_x"), "{out}");
+        assert_eq!(out["unknown"][0], json!("RNA_TYPE"), "{out}");
+        assert_eq!(
+            out["unknown"][1],
+            json!("BevelModifier.path_from_id(\"nope\") not found"),
+            "{out}"
+        );
+    });
+}

@@ -52,7 +52,7 @@ The loop
          scene.object_inspect for one object (matrix, bounds, shape keys, properties, drivers,
          F-curves; no detail param);
          camera.project {objects, occlusion: true}: CPU depth buffer — frame/pixel bounds,
-         coverage, behind-camera and what occludes, no render
+         coverage, behind-camera and what occludes, the camera's optics, no render
   append D.libraries.load | edit script.run (one per turn) | save session.save {path}
   look   render.contact_sheet {path}: labelled grid (default: the scene's shots, cameras or
          sampled frames; cells.json says which; tile_width / tile_height, not width / height;

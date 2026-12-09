@@ -110,6 +110,14 @@ return true;"#,
     );
     assert_eq!(p["camera"], "Cam");
     assert_eq!(p["resolution"], json!([960, 540]));
+    // The camera the projection used, once: its optics and where it is.
+    let info = &p["camera_info"];
+    assert_eq!(info["type"], "PERSP", "{info}");
+    assert_eq!(info["lens"], 50.0, "{info}");
+    assert_eq!(info["sensor_fit"], "AUTO", "{info}");
+    assert_eq!(info["sensor_width"], 36.0, "{info}");
+    assert_eq!(info["clip_start"], 0.1, "{info}");
+    close(&info["matrix_world"][1][3], -10.0, 1e-9, "camera y");
     let rows = p["objects"].as_array().unwrap();
     let (u, v) = ((1.0 / 9.0) / 0.72, (1.0 / 9.0) / 0.405);
     let b = &rows[0];

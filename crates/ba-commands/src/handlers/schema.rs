@@ -665,10 +665,10 @@ fn assemble_property(raw: &Value) -> Value {
         "inherited_from": nullable(raw, "inherited_from"),
     });
     for key in [
-        "min",
-        "max",
         "hard_min",
         "hard_max",
+        "soft_min",
+        "soft_max",
         "enum",
         "default",
         "fixed_type",

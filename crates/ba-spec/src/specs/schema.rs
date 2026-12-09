@@ -25,20 +25,20 @@ fn property_schema() -> Value {
         "properties": {
             "name": {"type": "string"},
             "type": {"type": "string", "description": "RNA property type (FLOAT, INT, ENUM, POINTER, ...)."},
-            "subtype": {"type": "string"},
+            "subtype": {"type": "string", "description": "RNA subtype (TRANSLATION, COLOR, DISTANCE_CAMERA, ..., NONE)."},
             "description": {"type": "string"},
             "readonly": {"type": "boolean"},
             "animatable": {"type": "boolean"},
             "required": {"type": "boolean"},
             "array_length": {"type": "integer"},
             "inherited_from": {"type": ["string", "null"]},
-            "min": {"type": ["number", "null"]},
-            "max": {"type": ["number", "null"]},
-            "hard_min": {"type": ["number", "null"]},
+            "hard_min": {"type": ["number", "null"], "description": "INT and FLOAT: the range a value is clamped to."},
             "hard_max": {"type": ["number", "null"]},
-            "default": {},
+            "soft_min": {"type": ["number", "null"], "description": "INT and FLOAT: the UI slider range."},
+            "soft_max": {"type": ["number", "null"]},
+            "default": {"description": "The RNA default: a number, boolean, string, enum identifier, or a list for an array property."},
             "enum": {"type": "array", "items": {"type": "string"}},
-            "fixed_type": {"type": ["string", "null"]}
+            "fixed_type": {"type": ["string", "null"], "description": "POINTER and COLLECTION: the struct it holds."}
         },
         "required": ["name", "type"],
         "additionalProperties": false

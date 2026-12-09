@@ -71,7 +71,7 @@ for an existing file or ESM module.
             scene.object_inspect for one object (matrix, bounds, shape keys, properties, drivers,
             F-curves; no detail param);
             camera.project {objects, occlusion: true}: CPU depth buffer — frame/pixel bounds,
-            coverage, behind-camera and what occludes, no render
+            coverage, behind-camera and what occludes, the camera's optics, no render
   3 append  D.libraries.load (below) — never bpy.ops.wm.append
   4 edit    one script.run per turn, D and C for bpy.data and bpy.context
   5 save    session.save {path}

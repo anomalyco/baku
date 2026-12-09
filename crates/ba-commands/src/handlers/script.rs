@@ -163,6 +163,7 @@ const __SB = {
   is_property_overridable_library(property) { return __rna.ipovr(this.__h, property); },
   property_overridable_library_set(property, overridable) { return __rna.povrset(this.__h, property, !!overridable); },
   path_resolve(path, coerce) { const c = coerce === undefined ? true : !!coerce; const r = __rna.pr(this.__h, path, c); return r[0] ? __wrap(r[1]) : r[1]; },
+  path_from_id(property) { return __rna.pfid(this.__h, property === undefined ? null : property); },
   toString() { return "<" + this.__type + ">"; },
 };
 function __ro(o) { for (const k of Object.keys(o)) { const d = Object.getOwnPropertyDescriptor(o, k); if (d && "value" in d) { const val = d.value; Object.defineProperty(o, k, { get() { return val; }, set() { throw new TypeError("cannot overwrite member '" + k + "'"); } }); } } return o; }
@@ -273,6 +274,7 @@ function __dyn_set(k, v) { const n = __dyn_index(k); if (n >= 0) { __rna.seti(th
 function __dvec(o, i) { const v = __rna.hi(__DB, __dyn_get, __dyn_set); Object.defineProperty(v, "__o", { value: o }); Object.defineProperty(v, "__i", { value: i }); return v; }
 const __CB = {
   get length() { return __rna.len(this.__h); },
+  path_from_id() { return __rna.pfid(this.__h, null); },
   get(k, d) { const e = typeof k === "number" ? __rna.at(this.__h, k) : __rna.key(this.__h, String(k)); return e < 0 ? (d === undefined ? null : d) : __wrap(e); },
   at(i) { return this.get(i); },
   values() { return __rna.items(this.__h).map(__wrap); },
@@ -2282,7 +2284,7 @@ export default Object.freeze({ data, context });
     type Direct = for<'a> fn(&mut HostCtx<'a>, Args<'a>) -> Result<Val<'a>, Val<'a>>;
 
     fn rna_functions() -> HostValue {
-        let functions: [(&str, Direct); 41] = [
+        let functions: [(&str, Direct); 42] = [
             ("pg", rna_idprop_get),
             ("ps", rna_idprop_set),
             ("pk", rna_idprop_keys),
@@ -2321,6 +2323,7 @@ export default Object.freeze({ data, context });
             ("ipset", rna_is_property_set),
             ("ipovr", rna_is_property_overridable_library),
             ("povrset", rna_property_overridable_library_set),
+            ("pfid", rna_path_from_id),
             ("pr", rna_path_resolve),
             ("cwd", rna_cwd),
             ("ncase", rna_ncase),
@@ -3091,6 +3094,14 @@ export default Object.freeze({ data, context });
         let h = number(cx, &args, 0)?;
         let name = text_arg(cx, &args, 1)?;
         Ok(Val::bool(shim(cx, rna::is_property_set(h, &name))?))
+    }
+
+    /// bpy_struct.path_from_id(property) and bpy_prop_collection.path_from_id(): a string.
+    fn rna_path_from_id<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let name = cx.text(args.get(1)).map(|name| name.into_owned());
+        let path = shim(cx, rna::path_from_id(h, name.as_deref()))?;
+        Ok(cx.string(&path))
     }
 
     /// bpy.path's working directory (os.getcwd), which a relative path resolves against.

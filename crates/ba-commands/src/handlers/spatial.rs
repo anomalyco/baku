@@ -16,7 +16,8 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
 use super::scene::{
-    gather_scene_full, identity4, invert4, matrix_to_rna, r5, rna_key, round_vec3, shim_err,
+    gather_scene_full, identity4, invert4, matrix_to_rna, r5, rna_key, round_json_value,
+    round_vec3, shim_err,
 };
 
 type V3 = [f64; 3];
@@ -350,6 +351,8 @@ struct Frame {
     /// Name of the camera object the frame was projected through.
     camera_name: Option<String>,
     camera: Option<Camera>,
+    /// The camera's optics and matrix_world as the result echoes them (camera_info).
+    camera_info: Value,
     objects: Vec<Obj>,
 }
 
@@ -473,6 +476,38 @@ fn parse_camera(c: &Value, aspect_x: f64, aspect_y: f64) -> Camera {
     }
 }
 
+/// What the projection used of the camera, by bpy's names: its type, lens or ortho_scale, the
+/// fitted sensor side, shift and clip range, and matrix_world (row-major).
+fn camera_info(c: &Value) -> Value {
+    let ortho = c.get("type").and_then(Value::as_str) == Some("ORTHO");
+    let vertical = c.get("sensor_fit").and_then(Value::as_str) == Some("VERTICAL");
+    let mut info = Map::new();
+    for key in [
+        "type",
+        if ortho { "ortho_scale" } else { "lens" },
+        "sensor_fit",
+        if vertical {
+            "sensor_height"
+        } else {
+            "sensor_width"
+        },
+        "shift_x",
+        "shift_y",
+        "clip_start",
+        "clip_end",
+    ] {
+        if let Some(value) = c.get(key) {
+            info.insert(key.into(), value.clone());
+        }
+    }
+    if let Some(m) = m4_of(c.get("matrix_world")) {
+        info.insert("matrix_world".into(), json!(m));
+    }
+    let mut info = Value::Object(info);
+    round_json_value(&mut info);
+    info
+}
+
 fn parse_object(o: &Value) -> Obj {
     let text = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     Obj {
@@ -514,6 +549,11 @@ fn gather(engine: &BlenderEngine, payload: Value) -> Result<Gathered, CommandErr
                 .get("camera")
                 .filter(|c| c.is_object())
                 .map(|c| parse_camera(c, aspect_x, aspect_y)),
+            camera_info: fr
+                .get("camera")
+                .filter(|c| c.is_object())
+                .map(camera_info)
+                .unwrap_or(Value::Null),
             objects: fr
                 .get("objects")
                 .and_then(Value::as_array)
@@ -1607,6 +1647,14 @@ pub fn handle_project(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         "frame_count": g.frames.len(),
         "objects": objects,
     });
+    if let Some(info) = g
+        .frames
+        .first()
+        .map(|f| &f.camera_info)
+        .filter(|i| !i.is_null())
+    {
+        out["camera_info"] = info.clone();
+    }
     if let Some((candidates, visible)) = shot {
         out["candidates"] = json!(candidates);
         out["visible_count"] = json!(visible);
@@ -2550,6 +2598,7 @@ mod tests {
             frame,
             camera_name: Some("Camera".into()),
             camera: Some(cam.clone()),
+            camera_info: Value::Null,
             objects: vec![Obj {
                 name: "Ball".into(),
                 kind: "MESH".into(),

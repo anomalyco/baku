@@ -206,6 +206,23 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "camera": {"type": "string", "description": "The first frame's camera when markers switch cameras inside the range."},
+                    "camera_info": {
+                        "type": "object",
+                        "description": "What the projection used of that camera at the first frame, by bpy's names: type, lens (or ortho_scale), sensor_fit, sensor_width (sensor_height when the fit is VERTICAL), shift_x, shift_y, clip_start, clip_end and matrix_world (evaluated, row-major).",
+                        "properties": {
+                            "type": {"type": "string"},
+                            "lens": {"type": "number"},
+                            "ortho_scale": {"type": "number"},
+                            "sensor_fit": {"type": "string"},
+                            "sensor_width": {"type": "number"},
+                            "sensor_height": {"type": "number"},
+                            "shift_x": {"type": "number"},
+                            "shift_y": {"type": "number"},
+                            "clip_start": {"type": "number"},
+                            "clip_end": {"type": "number"},
+                            "matrix_world": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}, "minItems": 4, "maxItems": 4}
+                        }
+                    },
                     "candidates": {"type": "integer", "description": "Without objects: renderable geometry objects tested."},
                     "visible_count": {"type": "integer", "description": "Without objects: objects in frame, before limit."},
                     "resolution": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2, "description": "Render size [width, height] in pixels, resolution times percentage."},

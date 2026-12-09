@@ -1154,6 +1154,7 @@ pub mod rna {
             unsafe extern "C" fn(u64, *const c_char, *mut i32) -> c_int,
         property_overridable_library_set:
             unsafe extern "C" fn(u64, *const c_char, i32, *mut i32) -> c_int,
+        path_from_id: unsafe extern "C" fn(u64, *const c_char, *mut *mut c_char) -> c_int,
         path_resolve: unsafe extern "C" fn(u64, *const c_char, i32, *mut Value) -> c_int,
         check_animated_writes: unsafe extern "C" fn(*mut *mut c_char) -> c_int,
     }
@@ -1201,6 +1202,7 @@ pub mod rna {
                 is_property_set: sym(c"ba_rna_is_property_set")?,
                 is_property_overridable_library: sym(c"ba_rna_is_property_overridable_library")?,
                 property_overridable_library_set: sym(c"ba_rna_property_overridable_library_set")?,
+                path_from_id: sym(c"ba_rna_path_from_id")?,
                 path_resolve: sym(c"ba_rna_path_resolve")?,
                 check_animated_writes: sym(c"ba_rna_check_animated_writes")?,
             })
@@ -1643,6 +1645,20 @@ pub mod rna {
             )
         })?;
         Ok(set != 0)
+    }
+
+    /// struct.path_from_id(property) / collection.path_from_id(): the data path from the ID.
+    pub fn path_from_id(h: f64, prop_name: Option<&str>) -> Result<String> {
+        let name = prop_name.map(cstring).transpose()?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe {
+            (lib()?.path_from_id)(
+                handle(h),
+                name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
+                &mut out,
+            )
+        })?;
+        Ok(unsafe { take_owned_string(out) })
     }
 
     /// struct.path_resolve(path): the value when coerce, else a handle to the struct it ends
