@@ -1,9 +1,9 @@
 blender-agent (ba): reference
 
-No builder scripts that build or replay a scene from scratch; put reusable helper functions in an ESM .js module loaded through module_paths (--module_paths DIR; import { spin } from './helpers.js' and const { spin } = await import('./helpers.js') both resolve through it) and apply them to the open saved scene.
-  helpers/spin.js: export function spin(ob, deg) { ob.rotation_euler.z = deg * Math.PI / 180; }
+No builder scripts that build or replay a scene from scratch; put reusable helper functions in an ESM .js module loaded through module_paths (--module_paths DIR; import { spin } from './spin.js' and const { spin } = await import('./spin.js') both resolve through it) and apply them to the open saved scene. A module imports what it uses, as in Blender's Python: import bpy from 'bpy', import { Vector } from 'mathutils'; the program has D, C, bpy and the mathutils names as globals too.
+  helpers/spin.js: import bpy from 'bpy'; export function spin(name, deg) { bpy.data.objects.get(name).rotation_euler.z = deg * Math.PI / 180; }
   ba --session s1 script - --module_paths ./helpers <<'EOF'
-  import { spin } from './helpers.js'; spin(D.objects.get('Hero'), 90);
+  import { spin } from './spin.js'; spin('Hero', 90);
 Never reopen a source .blend twice: pipe inline and edit the live session or saved .blend.
 
 Model
@@ -139,9 +139,11 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
                            Matrix or flat 16 back, no Matrix(...) needed
   f(k=v)                   f({k: v}): {index: 0, frame: 10}
   multiple outputs         JS array: const [hit, loc, norm, idx, ob, mat] = C.scene.ray_cast()
-  ob.typo = v              an ID property, refused near a property name
+  ob.typo = v              an ID property, refused near a property name for dot access only
+                           (ob['typo'] = v sets it, as bpy)
   ob.keys()                custom-property names (Object.keys(ob) is empty)
-  del ob['k']              ob.pop('k'); ob['k'] = null stores None (an empty ID pointer), as bpy
+  del ob['k']              delete ob['k'] or ob.pop('k'), both as in bpy; ob['k'] = null stores
+                           None (an empty ID pointer), as bpy
   ob['k'] = 2.0            new property INT; an existing FLOAT stays FLOAT
   ctrl['k'] = v            auto-tags the owner for drivers
   foreach_get/_set         typed arrays (fast path) or plain JS arrays, on vertices, UVs, shape

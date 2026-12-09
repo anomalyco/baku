@@ -238,7 +238,7 @@ fn the_entry_file_imports_next_to_it_and_names_itself_in_errors() {
 }
 
 #[test]
-fn direct_ba_import_cannot_escape_module_paths() {
+fn direct_module_runtime_calls_cannot_escape_module_paths() {
     shared_engine(false, |eng| {
         let mut s = Session::new(eng);
         let root = temp_dir("ba-import-escape");
@@ -246,9 +246,13 @@ fn direct_ba_import_cannot_escape_module_paths() {
         let outside = root.join("outside.js");
         fs::create_dir_all(&allowed).unwrap();
         fs::write(&outside, "export const secret = 'leaked';\n").unwrap();
-        let code = format!("return __ba_import({:?});", outside.to_string_lossy());
+        // The module runtime's own import, called by the program instead of an import.
+        let code = format!(
+            "return __ps_mod.sync('', {:?}).secret;",
+            outside.to_string_lossy()
+        );
 
-        // Without module_paths configured, direct __ba_import is refused.
+        // Without module_paths configured, a direct import is refused.
         let err = s.call("script.run", json!({"code": code})).unwrap_err();
         assert!(err.message.contains("no module paths"), "{err:?}");
 
@@ -268,7 +272,7 @@ fn direct_ba_import_cannot_escape_module_paths() {
             .call(
                 "script.run",
                 json!({
-                    "code": format!("return __ba_import({:?});", missing.to_string_lossy()),
+                    "code": format!("return __ps_mod.sync('', {:?});", missing.to_string_lossy()),
                     "module_paths": [allowed],
                 }),
             )
@@ -276,6 +280,20 @@ fn direct_ba_import_cannot_escape_module_paths() {
         assert!(
             err_missing.message.contains("outside the module paths"),
             "{err_missing:?}"
+        );
+        // A forged referrer resolves no further than the module paths either.
+        let err_referrer = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "return __ps_mod.sync('../x.js', './outside.js').secret;",
+                    "module_paths": [allowed],
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            err_referrer.message.contains("outside the module paths"),
+            "{err_referrer:?}"
         );
         let _ = fs::remove_dir_all(&root);
     });
@@ -581,7 +599,7 @@ fn dynamic_import_uses_module_paths_like_a_static_one() {
             out["result"].as_str().unwrap_or("").contains("nope.js"),
             "{out}"
         );
-        // An unknown bare name rejects too, naming module_paths.
+        // An unknown bare name rejects too, naming it.
         let out = s
             .run(
                 &root,
@@ -592,7 +610,7 @@ fn dynamic_import_uses_module_paths_like_a_static_one() {
             out["result"]
                 .as_str()
                 .unwrap_or("")
-                .contains("not found under module_paths"),
+                .contains("not_a_module_anywhere"),
             "{out}"
         );
 
@@ -671,5 +689,167 @@ fn dynamic_import_uses_module_paths_like_a_static_one() {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    });
+}
+
+/// An installed library older than the binding runs scripts without bpy's RNA; skip then.
+fn rna_available() -> bool {
+    let available = blender_sys::rna::available();
+    if !available {
+        eprintln!("skipped: {}", blender_sys::rna::UNAVAILABLE);
+    }
+    available
+}
+
+#[test]
+fn bpy_and_mathutils_import_statically_and_dynamically_as_the_programs_own() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let root = temp_dir("builtins");
+        let out = s
+            .run(
+                &root,
+                "import bpy, { data, context, ops, path } from 'bpy';\nimport mathutils, { Vector, Matrix } from 'mathutils';\nconst b = await import('bpy');\nconst m = await import('mathutils');\nreturn [bpy === globalThis.bpy, data === D, context === C, ops === bpy.ops, path === bpy.path, b.default === bpy, b.data === D, m.Vector === Vector, mathutils.Matrix === Matrix, m.default === mathutils, Vector([1, 2, 3]).add([1, 1, 1]).toArray()];",
+            )
+            .unwrap();
+        assert_eq!(
+            out["result"],
+            json!([
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                [2, 3, 4]
+            ]),
+            "{out}"
+        );
+        // A module path's own bpy.js is not bpy.
+        fs::write(root.join("bpy.js"), "export const data = 'file';\n").unwrap();
+        let out = s
+            .run(&root, "import { data } from 'bpy';\nreturn data === D;")
+            .unwrap();
+        assert_eq!(out["result"], json!(true), "{out}");
+        let _ = fs::remove_dir_all(&root);
+    });
+}
+
+#[test]
+fn a_modules_top_level_uses_bpy_and_mathutils_and_shares_their_wrappers() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let root = temp_dir("top-level");
+        fs::write(
+            root.join("make.js"),
+            "import bpy from 'bpy';\nimport { Vector } from 'mathutils';\nconst ob = bpy.data.objects.new('made_at_top', null);\nbpy.context.scene.collection.objects.link(ob);\nbpy.context.view_layer.objects.active = ob;\nexport const made = ob;\nexport const lifted = Vector([0, 0, 1]).add(ob.location).toArray();\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("look.js"),
+            "import { context } from 'bpy';\nimport { made } from './make.js';\nexport const active = () => context.active_object;\nexport const same = made === context.view_layer.objects.active;\n",
+        )
+        .unwrap();
+        let out = s
+            .run(
+                &root,
+                "import { made, lifted } from 'make.js';\nimport { active, same } from 'look.js';\nconst again = await import('./make.js');\nreturn [made === D.objects.get('made_at_top'), active() === C.active_object, active() === made, same, again.made === made, lifted];",
+            )
+            .unwrap();
+        assert_eq!(
+            out["result"],
+            json!([true, true, true, true, true, [0, 0, 1]]),
+            "{out}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    });
+}
+
+#[test]
+fn errors_on_a_modules_first_line_name_its_file_line_and_column() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let root = temp_dir("line1");
+        fs::write(
+            root.join("line1.js"),
+            "export function f() { return null.x; }\n",
+        )
+        .unwrap();
+        fs::write(root.join("bad1.js"), "export const = 1;\n").unwrap();
+        for code in [
+            "import { f } from 'line1.js';\nf();",
+            "const { f } = await import('./line1.js');\nf();",
+        ] {
+            let err = s.run(&root, code).unwrap_err();
+            let details = err.details.clone().unwrap();
+            assert_eq!(details["file"], json!("line1.js"), "{code}: {err:?}");
+            assert_eq!(details["line"], json!(1), "{code}: {err:?}");
+            assert_eq!(details["column"], json!(30), "{code}: {err:?}");
+            assert!(
+                err.message.starts_with("line1.js:1:30: "),
+                "{code}: {err:?}"
+            );
+        }
+        // A syntax error on a module's first line, and on the program's.
+        let err = s
+            .run(&root, "import { x } from 'bad1.js';\nreturn x;")
+            .unwrap_err();
+        let details = err.details.clone().unwrap();
+        assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{err:?}");
+        assert_eq!(details["file"], json!("bad1.js"), "{err:?}");
+        assert_eq!(details["param"], json!("module_paths"), "{err:?}");
+        assert_eq!(details["line"], json!(1), "{err:?}");
+        assert_eq!(details["column"], json!(14), "{err:?}");
+        let err = s.run(&root, "const = 1;").unwrap_err();
+        let details = err.details.clone().unwrap();
+        assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{err:?}");
+        assert_eq!(details["file"], json!("<program>"), "{err:?}");
+        assert_eq!(details["param"], json!("code"), "{err:?}");
+        assert_eq!(details["line"], json!(1), "{err:?}");
+        assert_eq!(details["column"], json!(7), "{err:?}");
+        let _ = fs::remove_dir_all(&root);
+    });
+}
+
+#[test]
+fn a_module_over_the_source_limit_is_refused_statically_and_dynamically() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let root = temp_dir("limit");
+        s.cfg.script_max_source_bytes = 2000;
+        fs::write(
+            root.join("big.js"),
+            format!("export const x = '{}';\n", "y".repeat(20_000)),
+        )
+        .unwrap();
+        fs::write(root.join("small.js"), "export const x = 'small';\n").unwrap();
+        let err = s
+            .run(&root, "import { x } from 'big.js';\nreturn x.length;")
+            .unwrap_err();
+        assert_eq!(err.code.as_str(), "VALIDATION_ERROR", "{err:?}");
+        assert!(err.message.contains("big.js"), "{err:?}");
+        let out = s
+            .run(
+                &root,
+                "try { await import('./big.js'); return 'loaded'; } catch (e) { return String(e); }",
+            )
+            .unwrap();
+        let text = out["result"].as_str().unwrap_or("");
+        assert!(text.contains("big.js") && text != "loaded", "{out}");
+        let out = s
+            .run(&root, "import { x } from 'small.js';\nreturn x;")
+            .unwrap();
+        assert_eq!(out["result"], json!("small"), "{out}");
+        let _ = fs::remove_dir_all(&root);
     });
 }

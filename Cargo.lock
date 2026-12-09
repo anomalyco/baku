@@ -54,12 +54,8 @@ dependencies = [
  "blender-sys",
  "image",
  "libc",
- "oxc_allocator",
- "oxc_ast",
- "oxc_ast_visit",
- "oxc_parser",
- "oxc_span",
  "psychoscript",
+ "psychoscript-std",
  "serde",
  "serde_json",
 ]
@@ -867,8 +863,9 @@ dependencies = [
 
 [[package]]
 name = "psychoscript"
-version = "0.2.1"
-source = "git+https://github.com/anomalyco/psychoscript?rev=a93b715fb7f5cf0deb072fe5642027a8ee9b4983#a93b715fb7f5cf0deb072fe5642027a8ee9b4983"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "322d36ce6ed5a03f47a79031d919f9851f933830d0b3ed855f8aebf0fd230d61"
 dependencies = [
  "icu_locale_core",
  "idna_adapter",
@@ -892,6 +889,24 @@ dependencies = [
  "unicode-normalization",
  "url",
  "web-time",
+]
+
+[[package]]
+name = "psychoscript-std"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05b6805af5407c5822c8d7d3c567d60d0c24d571921042f99be60d5c550eed32"
+dependencies = [
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_semantic",
+ "oxc_span",
+ "psychoscript",
+ "serde_json",
+ "thiserror",
+ "zeroize",
 ]
 
 [[package]]
@@ -1298,6 +1313,12 @@ dependencies = [
  "syn 3.0.10",
  "synstructure",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zerotrie"

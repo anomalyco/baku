@@ -8,11 +8,13 @@ description: Drive Blender 5.3 through blender-agent (ba) — open a .blend once
 No builder scripts that build or replay a scene from scratch; put reusable helper functions in an ESM `.js` module loaded through `module_paths` (`--module_paths DIR`) and apply them to the open saved scene.
 
 ```
-helpers/spin.js: export function spin(ob, deg) { ob.rotation_euler.z = deg * Math.PI / 180; }
+helpers/spin.js: import bpy from 'bpy'; export function spin(name, deg) { bpy.data.objects.get(name).rotation_euler.z = deg * Math.PI / 180; }
 ba --session s1 script - --module_paths ./helpers <<'EOF'
-import { spin } from './spin.js'; spin(D.objects.get('Hero'), 90);
+import { spin } from './spin.js'; spin('Hero', 90);
 EOF
 ```
+
+A module imports what it uses, as in Blender's Python: `import bpy from 'bpy'`, `import { Vector } from 'mathutils'`. The program has `D`, `C`, `bpy` and the mathutils names as globals too.
 
 The heredoc's `EOF` must be alone on its own line, with no `; cmd` or `&& cmd` after it.
 

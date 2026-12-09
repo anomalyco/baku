@@ -78,11 +78,13 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
 mod vm {
     use super::*;
     use crate::eval::Pending;
+    use crate::handlers::script_modules::{self, Roots};
     use blender_sys::rna;
     use psychoscript::{
-        Args, DiagnosticKind, HostCtx, HostError, HostFunction, HostValue, Limits, Outcome,
-        ProgramOptions, RunOutcome, Runtime, Suspender, TypedArray, TypedKind, Val,
+        Args, CompiledModule, DiagnosticKind, HostCtx, HostError, HostFunction, HostValue, Limits,
+        Outcome, RunOutcome, Runtime, Suspender, TypedArray, TypedKind, Val,
     };
+    use psychoscript_std::modules::{ModuleError, Modules, PreparedEntry};
     use serde_json::{Map, json};
     use std::cell::Cell;
     use std::collections::BTreeMap;
@@ -108,29 +110,32 @@ mod vm {
         "extensions.package_install_files",
     ];
 
-    /// The JavaScript side of the RNA binding (D, C): one accessor prototype per RNA type,
-    /// built from the type's description on first use, over the __rna host functions. Kept
-    /// on its own first line (Runtime::program_lines), so the program's lines keep their
-    /// numbers less one, and errors raised in it are located in the program. D and C are
-    /// globals, so imported modules see them too. `mathutils` (Vector, Matrix, Euler,
-    /// Quaternion, Color) follows it as pure JavaScript, on the same line.
-    const PRELUDE: &str = r#"
+    /// The builtin module "bpy", the JavaScript side of the RNA binding: one accessor prototype
+    /// per RNA type, built from the type's description on first use, over the __rna host
+    /// functions. Evaluated once per run by its first importer (the program's first line imports
+    /// it), so its state (the wrapper cache, the D and C roots) is the run's.
+    const BPY: &str = r#"
+import { Vector as __Vector, Matrix as __Matrix, Euler as __Euler, Quaternion as __Quaternion, Color as __Color } from "mathutils";
 const __T = [];
 const __VP = new Map();
 const __CK = [];
 const __CG = function (k) { const n = +k; const e = Number.isInteger(n) && n >= -2147483648 && n <= 2147483647 && String(n) === k ? __rna.at(this.__h, n) : __rna.key(this.__h, k); return e < 0 ? undefined : __wrap(e); };
 const __CS = function (k, v) { if (/^[-]?\d+$/.test(String(k))) { __rna.cset(this.__h, Number(k), __unwrap(v)); return; } const e = new TypeError(this.__type + "['" + k + "'] = ...: collections are changed through their functions (new, link, remove, ...)"); e.code = "RNA_TYPE"; throw e; };
+const __CD = function (k) { const e = new TypeError(this.__type + "['" + k + "']: del bpy_prop_collection[key]: not supported; collections are changed through their functions (remove, unlink, ...)"); e.code = "RNA_TYPE"; throw e; };
 const __SG = function (k) { return __rna.pg(this.__h, k); };
 function __near(a, b) { if (Math.abs(a.length - b.length) > 2) return false; let p = Array.from({ length: b.length + 1 }, (_, j) => j); for (let i = 1; i <= a.length; i++) { const q = [i]; for (let j = 1; j <= b.length; j++) q[j] = Math.min(p[j] + 1, q[j - 1] + 1, p[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); p = q; } return p[b.length] <= 2; }
-const __SS = function (k, v) {
-  if (k.length > 3 && __rna.pg(this.__h, k) === undefined) { const m = this.__names.find((n) => __near(k, n)); if (m !== undefined) { const e = new TypeError("'" + this.__type + "' object has no attribute '" + k + "' (did you mean '" + m + "'? A new name this close to a property name is refused: it would silently become an ID property)"); e.code = "RNA_TYPE"; throw e; } }
+/* A near-name is refused for ob.name = v only: ob['name'] = v always sets the ID property, as in bpy. */
+const __SS = function (k, v, computed) {
+  if (!computed && k.length > 3 && __rna.pg(this.__h, k) === undefined) { const m = this.__names.find((n) => __near(k, n)); if (m !== undefined) { const e = new TypeError("'" + this.__type + "' object has no attribute '" + k + "' (did you mean '" + m + "'? A new name this close to a property name is refused: it would silently become an ID property)"); e.code = "RNA_TYPE"; throw e; } }
   __rna.ps(this.__h, k, __unwrap(v));
 };
+/* delete ob['k'] is bpy's del ob['k']: a missing key raises pop's KeyError. */
+const __SD = function (k) { if (__rna.pg(this.__h, k) === undefined) { const e = new Error("KeyError: '" + k + "'"); e.code = "RNA_TYPE"; throw e; } __rna.pdel(this.__h, k); return true; };
 const __WC = new Map();
-function __wrap(e) { if (e === null || e === undefined || e < 0) return null; const w = __WC.get(e); if (w !== undefined) return w; const t = e % 65536; const p = __proto(t); const c = __CK[t]; const o = __rna.hi(p, c ? __CG : __SG, c ? __CS : __SS); Object.defineProperty(o, "__h", { value: e }); __WC.set(e, o); return o; }
+function __wrap(e) { if (e === null || e === undefined || e < 0) return null; const w = __WC.get(e); if (w !== undefined) return w; const t = e % 65536; const p = __proto(t); const c = __CK[t]; const o = __rna.hi(p, c ? __CG : __SG, c ? __CS : __SS, c ? __CD : __SD); Object.defineProperty(o, "__h", { value: e }); __WC.set(e, o); return o; }
 /* One encoded handle is one JS object for the run: ob === D.objects.get(ob.name). A stale handle is a
    new epoch's new handle, so the cache never resurrects one. */
-function __out(k, x) { return k === "p" ? __wrap(x) : k === "m" ? new __Matrix(x) : k === "V" ? new __Vector(x) : k === "u" ? new __Euler(x) : k === "q" ? new __Quaternion(x) : k === "k" ? new __Color(x) : x; }
+function __out(k, x) { return k === "p" ? __wrap(x) : k === "m" ? __Matrix(x) : k === "V" ? __Vector(x) : k === "u" ? __Euler(x) : k === "q" ? __Quaternion(x) : k === "k" ? __Color(x) : x; }
 function __unwrap(v) { if (v !== null && typeof v === "object") { if (v.__h !== undefined && v.__o === undefined) return v; if (typeof v.toFlat === "function") return v.toFlat(); if (typeof v.toArray === "function") return v.toArray(); } return v; }
 const __RAW = { Int32Array: 0, Int16Array: 1, Float64Array: 4, Float32Array: 5, Uint8Array: 6, Uint16Array: 7, BigInt64Array: 8, BigUint64Array: 9, Int8Array: 10 };
 const __CTOR = { 0: Int32Array, 1: Int16Array, 4: Float64Array, 5: Float32Array, 6: Uint8Array, 7: Uint16Array, 8: BigInt64Array, 9: BigUint64Array, 10: Int8Array };
@@ -179,7 +184,7 @@ function __vmath(p, len, sub, rmode) {
   def("join", function (s) { return this.toArray().join(s); });
   def("indexOf", function (v) { return this.toArray().indexOf(v); });
   if (sub === "v") {
-    const V = function (self) { return new __Vector(self.toArray()); };
+    const V = function (self) { return __Vector(self.toArray()); };
     def("copy", function () { return V(this); });
     def("add", function (o) { return V(this).add(o); });
     def("sub", function (o) { return V(this).sub(o); });
@@ -201,15 +206,15 @@ function __vmath(p, len, sub, rmode) {
     Object.defineProperty(p, "length_squared", { configurable: true, get() { const a = this.toArray(); let s = 0; for (let i = 0; i < a.length; i++) { s += a[i] * a[i]; } return Math.fround(s); } });
   }
   if (sub === "u") {
-    def("copy", function () { return new __Euler(this.toArray(), this.order); });
+    def("copy", function () { return __Euler(this.toArray(), this.order); });
     Object.defineProperty(p, "order", { configurable: true, get() { const m = rmode < 0 ? undefined : __rna.get(this.__o, rmode); return __EORDERS.indexOf(m) >= 0 ? m : "XYZ"; } });
-    def("to_matrix", function () { return new __Euler(this.toArray(), this.order).to_matrix(); });
-    def("to_quaternion", function () { return new __Euler(this.toArray(), this.order).to_quaternion(); });
-    def("rotate", function (o) { const e = new __Euler(this.toArray(), this.order); e.rotate(o); write(this, e, 3); return this; });
-    def("rotate_axis", function (a, g) { const e = new __Euler(this.toArray(), this.order); e.rotate_axis(a, g); write(this, e, 3); return this; });
+    def("to_matrix", function () { return __Euler(this.toArray(), this.order).to_matrix(); });
+    def("to_quaternion", function () { return __Euler(this.toArray(), this.order).to_quaternion(); });
+    def("rotate", function (o) { const e = __Euler(this.toArray(), this.order); e.rotate(o); write(this, e, 3); return this; });
+    def("rotate_axis", function (a, g) { const e = __Euler(this.toArray(), this.order); e.rotate_axis(a, g); write(this, e, 3); return this; });
   }
   if (sub === "q") {
-    const Q = function (self) { return new __Quaternion(self.toArray()); };
+    const Q = function (self) { return __Quaternion(self.toArray()); };
     [["w", 0], ["x", 1], ["y", 2], ["z", 3]].forEach(([k, n]) => Object.defineProperty(p, k, { configurable: true, get() { return __rna.geti(this.__o, this.__i, n); }, set(v) { __rna.seti(this.__o, this.__i, n, v); } }));
     def("copy", function () { return Q(this); });
     def("normalized", function () { return Q(this).normalized(); });
@@ -226,10 +231,10 @@ function __vmath(p, len, sub, rmode) {
     Object.defineProperty(p, "magnitude", { configurable: true, get() { const a = this.toArray(); return Math.fround(Math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3])); } });
   }
   if (sub === "k") {
-    def("copy", function () { return new __Color(this.toArray()); });
-    Object.defineProperty(p, "h", { configurable: true, get() { return new __Color(this.toArray()).h; }, set(x) { const c = new __Color(this.toArray()); c.h = x; write(this, c, 3); } });
-    Object.defineProperty(p, "s", { configurable: true, get() { return new __Color(this.toArray()).s; }, set(x) { const c = new __Color(this.toArray()); c.s = x; write(this, c, 3); } });
-    Object.defineProperty(p, "v", { configurable: true, get() { return new __Color(this.toArray()).v; }, set(x) { const c = new __Color(this.toArray()); c.v = x; write(this, c, 3); } });
+    def("copy", function () { return __Color(this.toArray()); });
+    Object.defineProperty(p, "h", { configurable: true, get() { return __Color(this.toArray()).h; }, set(x) { const c = __Color(this.toArray()); c.h = x; write(this, c, 3); } });
+    Object.defineProperty(p, "s", { configurable: true, get() { return __Color(this.toArray()).s; }, set(x) { const c = __Color(this.toArray()); c.s = x; write(this, c, 3); } });
+    Object.defineProperty(p, "v", { configurable: true, get() { return __Color(this.toArray()).v; }, set(x) { const c = __Color(this.toArray()); c.v = x; write(this, c, 3); } });
   }
 }
 function __vec(o, i, len, key, sub, rmode) { let p = __VP.get(key); if (p === undefined) { p = Object.create(__VB); for (let n = 0; n < len; n++) { Object.defineProperty(p, n, { get() { return __rna.geti(this.__o, this.__i, n); }, set(v) { __rna.seti(this.__o, this.__i, n, v); } }); } Object.defineProperty(p, "length", { value: len }); if (sub !== undefined) { __vmath(p, len, sub, rmode); } __VP.set(key, p); } const v = Object.create(p); v.__o = o; v.__i = i; return Object.preventExtensions(v); }
@@ -297,7 +302,7 @@ function __proto(t) {
   info.props.forEach((d, i) => {
     const kind = d[1]; const len = d[2]; const sub = d[4]; let get;
     if (kind === "p" || kind === "c") { get = function () { return __wrap(__rna.get(this.__h, i)); }; }
-    else if (sub === "m") { get = function () { return new __Matrix(__rna.get(this.__h, i)); }; }
+    else if (sub === "m") { get = function () { return __Matrix(__rna.get(this.__h, i)); }; }
     else if (len > 0) { const key = t * 65536 + i; get = function () { return __vec(this.__h, i, len, key, sub, rmode); }; }
     else if (len < 0) { get = function () { return __dvec(this.__h, i); }; }
     else { get = function () { return __rna.get(this.__h, i); }; }
@@ -376,8 +381,8 @@ function __bone_list(b) { const owner = b.id_data; if (owner === null) { return 
 function __bone_parent_index(b, test) { const name = test.name; let parent = b.parent; let i = 1; while (parent !== null && parent !== undefined) { if (parent.name === name) { return i; } parent = parent.parent; i += 1; } return 0; }
 function __bone_children(b) { const self = b; return __bone_list(b).filter((bone) => { const parent = bone.parent; return parent !== null && parent !== undefined && parent.name === self.name; }); }
 function __bone_children_recursive(b) { const rows = []; for (const bone of __bone_list(b)) { const depth = __bone_parent_index(bone, b); if (depth > 0) { rows.push([depth, bone]); } } rows.sort((x, y) => x[0] - y[0]); return rows.map((row) => row[1]); }
-function __bone_center(b) { const h = b.head; const t = b.tail; return new __Vector([(h[0] + t[0]) * 0.5, (h[1] + t[1]) * 0.5, (h[2] + t[2]) * 0.5]); }
-function __bone_vector(b) { const h = b.head; const t = b.tail; return new __Vector([t[0] - h[0], t[1] - h[1], t[2] - h[2]]); }
+function __bone_center(b) { const h = b.head; const t = b.tail; return __Vector([(h[0] + t[0]) * 0.5, (h[1] + t[1]) * 0.5, (h[2] + t[2]) * 0.5]); }
+function __bone_vector(b) { const h = b.head; const t = b.tail; return __Vector([t[0] - h[0], t[1] - h[1], t[2] - h[2]]); }
 function __bone_members(p, name) {
   __member(p, "parent_recursive", function () { const out = []; let parent = this.parent; while (parent !== null && parent !== undefined) { out.push(parent); parent = parent.parent; } return out; });
   __member(p, "children_recursive", function () { return __bone_children_recursive(this); });
@@ -388,11 +393,11 @@ function __bone_members(p, name) {
   __member(p, "y_axis", function () { return this.matrix.to_3x3().col(1); });
   __member(p, "z_axis", function () { return this.matrix.to_3x3().col(2); });
   __method(p, "parent_index", function (test) { return __bone_parent_index(this, test); });
-  __method(p, "translate", function (vec) { const d = new __Vector(vec); this.head = new __Vector(this.head).add(d).toArray(); this.tail = new __Vector(this.tail).add(d).toArray(); });
+  __method(p, "translate", function (vec) { const d = __Vector(vec); this.head = __Vector(this.head).add(d).toArray(); this.tail = __Vector(this.tail).add(d).toArray(); });
   if (name === "PoseBone" || name === "EditBone") { __member(p, "children", function () { return __bone_children(this); }); }
   if (name === "EditBone") {
-    __method(p, "align_orientation", function (other) { const d = new __Vector(other.vector).normalized().mul(this.length); this.tail = new __Vector(this.head).add(d).toArray(); this.roll = other.roll; });
-    __method(p, "transform", function (matrix, opts) { const o = opts === undefined || opts === null ? {} : opts; const m = matrix instanceof __Matrix ? matrix : new __Matrix(matrix); const z = this.matrix.to_3x3().col(2); const head = m.mulv(new __Vector(this.head)); const tail = m.mulv(new __Vector(this.tail)); this.tail = tail.toArray(); this.head = head.toArray(); if (o.scale !== false) { const scale = m.median_scale; this.head_radius *= scale; this.tail_radius *= scale; } if (o.roll !== false) { this.align_roll(m.mulv(z)); } });
+    __method(p, "align_orientation", function (other) { const d = __Vector(other.vector).normalized().mul(this.length); this.tail = __Vector(this.head).add(d).toArray(); this.roll = other.roll; });
+    __method(p, "transform", function (matrix, opts) { const o = opts === undefined || opts === null ? {} : opts; const m = matrix instanceof __Matrix ? matrix : __Matrix(matrix); const z = this.matrix.to_3x3().col(2); const head = m.mulv(__Vector(this.head)); const tail = m.mulv(__Vector(this.tail)); this.tail = tail.toArray(); this.head = head.toArray(); if (o.scale !== false) { const scale = m.median_scale; this.head_radius *= scale; this.tail_radius *= scale; } if (o.roll !== false) { this.align_roll(m.mulv(z)); } });
   }
 }
 function __bonecollection_members(p) {
@@ -426,7 +431,7 @@ function __extra_members(p, name) {
     __member(p, "loop_indices", function () { const start = this.loop_start; const out = []; for (let i = 0; i < this.loop_total; i++) { out.push(start + i); } return out; });
   }
   else if (name === "MeshLoopTriangle") {
-    __member(p, "center", function () { const corners = this.vertices.toArray(); const verts = this.id_data.vertices; const a = verts.get(corners[0]).co; const b = verts.get(corners[1]).co; const c = verts.get(corners[2]).co; return new __Vector([(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3, (a[2] + b[2] + c[2]) / 3]); });
+    __member(p, "center", function () { const corners = this.vertices.toArray(); const verts = this.id_data.vertices; const a = verts.get(corners[0]).co; const b = verts.get(corners[1]).co; const c = verts.get(corners[2]).co; return __Vector([(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3, (a[2] + b[2] + c[2]) / 3]); });
     __member(p, "edge_keys", function () { const v = this.vertices.toArray(); return [__ord_pair(v[0], v[1]), __ord_pair(v[1], v[2]), __ord_pair(v[2], v[0])]; });
   }
   else if (name === "Library") {
@@ -440,11 +445,8 @@ function __extra_members(p, name) {
 __rna.global("__wrap", __wrap);
 const __D = __wrap(__rna.root(0));
 const __C = __wrap(__rna.root(1));
-__rna.global("D", __D);
-__rna.global("C", __C);
 function __orphans_purge(opts) { const o = opts || {}; return __rna.purge(o.do_local_ids === undefined ? true : !!o.do_local_ids, o.do_linked_ids === undefined ? true : !!o.do_linked_ids, o.do_recursive === undefined ? false : !!o.do_recursive); }
 Object.defineProperty(__D, "orphans_purge", { configurable: true, get() { return __orphans_purge; }, set() { throw new TypeError("cannot overwrite member 'orphans_purge'"); } });
-__rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));
 const __OM = new Map();
 function __nm(v) { return v !== null && typeof v === "object" && v.__h !== undefined ? v.name : Array.isArray(v) ? v.map(__nm) : v; }
 function __names(o) { if (o === undefined || o === null) return null; const r = {}; for (const k of Object.keys(o)) { r[k] = __nm(o[k]); } return JSON.stringify(r); }
@@ -592,47 +594,62 @@ const __path = {
   extensions_movie: new Set([".avi", ".avs", ".divx", ".dv", ".flc", ".flv", ".gif", ".m2t", ".m2ts", ".m2v", ".m4v", ".mkv", ".mov", ".movie", ".mp4", ".mpeg", ".mpg", ".mpg2", ".mts", ".mv", ".mxf", ".ogg", ".ogv", ".r3d", ".ts", ".vob", ".webm", ".wmv", ".xvid"]),
   extensions_audio: new Set([".aac", ".ac3", ".aif", ".aiff", ".eac3", ".flac", ".m4a", ".mka", ".mp2", ".mp3", ".oga", ".ogg", ".opus", ".wav", ".wma"]),
 };
-__rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Object.prototype, __opmod, undefined), path: __path }));
+const __ops = __rna.hi(Object.prototype, __opmod, undefined);
+export { __D as data, __C as context, __ops as ops, __path as path };
+export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path });
 "#;
 
-    /// Pure-JS `mathutils` (Vector, Matrix, Euler, Quaternion, Color), appended to the
-    /// prelude. No `//` comments and no blank line matter here: everything is collapsed.
+    /// The builtin module "mathutils": pure-JS Vector, Matrix, Euler, Quaternion and Color.
     const MATHUTILS: &str = include_str!("mathutils.js");
 
-    /// JavaScript on one line: one statement per line becomes one statement per space, so
-    /// the prelude keeps line 1 and the program's line numbers stay its own.
-    fn collapsed(js: &str) -> String {
-        js.lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
+    /// "bpy" in a build without the RNA binding: data and context say they are missing.
+    const BPY_WITHOUT_RNA: &str = "export const data = __rna.D;
+export const context = __rna.C;
+export default Object.freeze({ data, context });
+";
+
+    /// The program's first line: it imports the builtins, so their one instance in the run is
+    /// the program's, and makes the program's conveniences globals (D, C, bpy, mathutils and
+    /// its types, globalThis), which the program may shadow. A module's top level runs before
+    /// it, so a module imports what it uses.
+    const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __ba_mathutils from "mathutils"; for (const [__ba_name, __ba_value] of [["D", __ba_bpy.data], ["C", __ba_bpy.context], ["bpy", __ba_bpy.default], ["mathutils", __ba_mathutils.default], ["Vector", __ba_mathutils.Vector], ["Matrix", __ba_mathutils.Matrix], ["Euler", __ba_mathutils.Euler], ["Quaternion", __ba_mathutils.Quaternion], ["Color", __ba_mathutils.Color]]) { __rna.global(__ba_name, __ba_value); }"#;
+
+    /// [`STUB`] and, with the RNA binding, globalThis, whose keys are the globals.
+    fn stub(with_rna: bool) -> String {
+        if with_rna {
+            format!(
+                r#"{STUB} __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#
+            )
+        } else {
+            STUB.to_string()
+        }
     }
 
-    /// A script's prelude on one line: the RNA binding and mathutils.
-    fn prelude() -> &'static str {
-        static LINE: OnceLock<String> = OnceLock::new();
-        LINE.get_or_init(|| format!("{} {}", collapsed(PRELUDE), mathutils()))
-    }
+    type Builtins = Vec<(&'static str, CompiledModule)>;
 
-    /// mathutils on its own line, collapsed: it needs no RNA, so a build without the binding
-    /// still has Vector, Matrix, Euler, Quaternion and Color.
-    fn mathutils() -> &'static str {
-        static LINE: OnceLock<String> = OnceLock::new();
-        LINE.get_or_init(|| collapsed(MATHUTILS))
+    /// The builtin modules, compiled once per process.
+    fn builtins(with_rna: bool) -> Result<&'static [(&'static str, CompiledModule)], CommandError> {
+        fn compile(bpy: &str) -> Result<Builtins, String> {
+            [("bpy", bpy), ("mathutils", MATHUTILS)]
+                .into_iter()
+                .map(|(id, code)| {
+                    Modules::precompile(code, id, false)
+                        .map(|compiled| (id, compiled.module))
+                        .map_err(|error| error.to_string())
+                })
+                .collect()
+        }
+        static WITH_RNA: OnceLock<Result<Builtins, String>> = OnceLock::new();
+        static WITHOUT_RNA: OnceLock<Result<Builtins, String>> = OnceLock::new();
+        let compiled = if with_rna {
+            WITH_RNA.get_or_init(|| compile(BPY))
+        } else {
+            WITHOUT_RNA.get_or_init(|| compile(BPY_WITHOUT_RNA))
+        };
+        compiled
+            .as_deref()
+            .map_err(|message| CommandError::new(ErrorCode::InternalError, message.clone()))
     }
-
-    /// A build without the RNA binding: D and C say they are missing, mathutils still works.
-    fn prelude_without_rna() -> &'static str {
-        static LINE: OnceLock<String> = OnceLock::new();
-        LINE.get_or_init(|| format!("const D = __rna.D; const C = __rna.C; {}", mathutils()))
-    }
-
-    /// A program location without the prelude's line.
-    fn program_location(location: Option<(u32, u32)>) -> Option<(u32, u32)> {
-        location.map(|(line, column)| (line.saturating_sub(1).max(1), column))
-    }
-
     type HostWork = Box<dyn FnOnce(&mut CommandContext<'_>) -> Result<Reply, CommandError>>;
 
     /// What a bulk.* call gives back to the program.
@@ -669,7 +686,8 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         ctx: *mut CommandContext<'static>,
         stats: Stats,
         run: RunState,
-        modules: Arc<std::sync::Mutex<crate::handlers::script_modules::Stats>>,
+        /// The line of the run's source the program's first line is.
+        program_line: u32,
     }
 
     /// What a run does with the scene besides its calls: the pre-run snapshot that a failure
@@ -705,6 +723,18 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         }
     }
 
+    /// A place in the run's source as the program's own line and column.
+    fn program_location(location: Option<(u32, u32)>) -> Option<(u32, u32)> {
+        let active = ACTIVE.with(Cell::get);
+        // SAFETY: as in with_session; only a field is read.
+        let first = if active.is_null() {
+            1
+        } else {
+            unsafe { (*active).program_line }
+        };
+        location.map(|(line, column)| (line.saturating_sub(first - 1).max(1), column))
+    }
+
     /// Whether this thread is running a script: Blender (and the RNA binding) is reachable.
     fn on_session_thread() -> bool {
         !ACTIVE.with(Cell::get).is_null()
@@ -724,8 +754,8 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         Some(f(ctx, &mut active.stats))
     }
 
-    /// f with the session, the run's state and the imported modules' fingerprint.
-    fn with_run<R>(f: impl FnOnce(&mut CommandContext<'_>, &mut RunState, u64) -> R) -> Option<R> {
+    /// f with the session and the run's state.
+    fn with_run<R>(f: impl FnOnce(&mut CommandContext<'_>, &mut RunState) -> R) -> Option<R> {
         let active = ACTIVE.with(Cell::get);
         if active.is_null() {
             return None;
@@ -733,12 +763,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         // SAFETY: as in with_session.
         let active = unsafe { &mut *active };
         let ctx = unsafe { &mut *active.ctx };
-        let modules = active
-            .modules
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .fingerprint;
-        Some(f(ctx, &mut active.run, modules))
+        Some(f(ctx, &mut active.run))
     }
 
     /// Before the run's first change to the scene: every datablock's hash (for what the run
@@ -805,7 +830,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
 
     /// Before the program changes the scene, the pre-run state is kept.
     fn prepare(write: bool) -> Result<(), CommandError> {
-        with_run(|ctx, run, _| {
+        with_run(|ctx, run| {
             if write {
                 save_prerun(ctx, run)?;
             }
@@ -1023,41 +1048,17 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         {
             roots.0.push(dir.to_path_buf());
         }
-        let code = crate::handlers::script_modules::rewrite(&code, entry.as_deref(), &roots, false)
-            .map_err(|message| {
-                CommandError::new(ErrorCode::ValidationError, format!("script.run: {message}"))
-                    .with_hint("Imports load files under module_paths (or config.script_module_paths): import './x.js' or 'dir/x.js', never an absolute path or one leaving them.")
-            })?;
-        let loader = Arc::new(crate::handlers::script_modules::Loader {
-            roots,
-            max_source_bytes: max_source,
-            stats: Default::default(),
-        });
-        let module_stats = Arc::clone(&loader.stats);
-        let fs = Arc::new(crate::handlers::script_fs::Roots {
-            root,
-            modules: loader.roots.0.clone(),
-            max_bytes: max_source as u64,
-        });
-        let written: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-        let limits = Limits {
-            timeout_ms: Some(super::timeout_ms(params, ctx.config)),
-            max_heap_bytes: Some(super::max_heap_mb(params) << 20),
-            max_output_bytes: Some(super::max_output_bytes(params) as usize),
-            max_value_depth: Some(MAX_VALUE_DEPTH),
-            max_source_bytes: Some(max_source.max(code.len()) + prelude().len() + 1),
-            ..Limits::default()
-        };
-        // Every command with a handler, except those that need the socket or would recurse.
-        let commands: Vec<String> = ctx
-            .registry
-            .names()
-            .into_iter()
-            .filter(|name| ctx.registered_commands.contains(name))
-            .filter(|name| name != "script.run" && !name.starts_with("job."))
-            .collect();
-
-        let shape = Shape {
+        // An older library has no RNA binding: the program runs without D and C.
+        let with_rna = rna::available();
+        let source = format!("{}\n{code}", stub(with_rna));
+        // The program was measured above; its source has the stub's line too.
+        let (modules, loader) = script_modules::modules(
+            &roots,
+            entry.as_deref(),
+            max_source + source.len() - code.len(),
+            builtins(with_rna)?,
+        );
+        let mut shape = Shape {
             detail: params
                 .get("detail")
                 .and_then(Value::as_bool)
@@ -1071,10 +1072,41 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "<program>".into()),
+            program_line: 1,
+            roots: roots.clone(),
         };
+        loader.begin();
+        // The program's imports are found and compiled before it runs; their errors are the
+        // program's, as a syntax error is.
+        let prepared = modules
+            .prepare_entry(&source, "<program>", false)
+            .map_err(|error| prepare_error(error, &shape))?;
+        // The lowered program: its prologue, the stub, then the program's own lines.
+        shape.program_line = prepared.line_offset() + 2;
+        let fs = Arc::new(crate::handlers::script_fs::Roots {
+            root,
+            modules: roots.0,
+            max_bytes: max_source as u64,
+        });
+        let written: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let limits = Limits {
+            timeout_ms: Some(super::timeout_ms(params, ctx.config)),
+            max_heap_bytes: Some(super::max_heap_mb(params) << 20),
+            max_output_bytes: Some(super::max_output_bytes(params) as usize),
+            max_value_depth: Some(MAX_VALUE_DEPTH),
+            max_source_bytes: Some(max_source.max(prepared.code().len())),
+            ..Limits::default()
+        };
+        // Every command with a handler, except those that need the socket or would recurse.
+        let commands: Vec<String> = ctx
+            .registry
+            .names()
+            .into_iter()
+            .filter(|name| ctx.registered_commands.contains(name))
+            .filter(|name| name != "script.run" && !name.starts_with("job."))
+            .collect();
+
         let started = Instant::now();
-        // An older library has no RNA binding: the program runs without D and C.
-        let with_rna = rna::available();
         if with_rna {
             rna::begin().map_err(crate::handlers::scene::shim_err)?;
         }
@@ -1090,27 +1122,25 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                     .unwrap_or(true),
                 ..RunState::default()
             },
-            modules: Arc::clone(&module_stats),
+            program_line: shape.program_line,
         };
         let outcome = {
             let _guard = ActiveGuard;
             ACTIVE.with(|slot| slot.set(&mut active));
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 execute(
-                    &code,
+                    &prepared,
+                    &modules,
+                    shape.program_line,
                     data,
                     limits,
                     &commands,
-                    loader,
                     (Arc::clone(&fs), Arc::clone(&written)),
                     with_rna,
                 )
             }))
         };
-        let modules = module_stats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let imports = loader.stats();
         let mut run = std::mem::take(&mut active.run);
         run.files.extend(
             written
@@ -1124,7 +1154,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         let mut seen = std::collections::BTreeSet::new();
         run.files.retain(|file| seen.insert(file.clone()));
         let result = match outcome {
-            Ok(Some(outcome)) => finish(outcome, active.stats, modules, &run, &shape, started),
+            Ok(Some(outcome)) => finish(outcome, active.stats, imports, &run, &shape, started),
             Ok(None) => Err(cancelled()),
             Err(_) => Err(CommandError::new(
                 ErrorCode::InternalError,
@@ -1228,6 +1258,10 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         max_result_bytes: usize,
         /// The program's name in errors: its file, else <program>.
         program: String,
+        /// The line of the run's source the program's first line is.
+        program_line: u32,
+        /// The module paths, which module names in errors are relative to.
+        roots: Roots,
     }
 
     fn save_scene(
@@ -1467,16 +1501,17 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         Ok(json!({"object": mesh.object, "vertices": vertices, "polygons": mesh.face_sizes.len()}))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute(
-        code: &str,
+        prepared: &PreparedEntry,
+        modules: &Modules,
+        program_line: u32,
         data: Value,
         limits: Limits,
         commands: &[String],
-        loader: Arc<crate::handlers::script_modules::Loader>,
         fs: (Arc<crate::handlers::script_fs::Roots>, Written),
         with_rna: bool,
     ) -> Option<Outcome> {
-        let import = HostValue::Function(import_fn(loader));
         let fs = fs_object(fs.0, fs.1);
         let bulk = bulk();
         let mut ba = namespace("", commands);
@@ -1487,20 +1522,20 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
             entries.push(("search".into(), HostValue::Function(search_fn())));
         }
         let data = HostValue::from_json(&data);
-        let (rna, prelude) = if with_rna {
-            (rna_functions(), prelude())
+        let rna = if with_rna {
+            rna_functions()
         } else {
             let unavailable =
                 HostValue::Object(vec![("unavailable".into(), rna::UNAVAILABLE.into())]);
-            (
-                HostValue::Object(vec![
-                    ("D".into(), unavailable.clone()),
-                    ("C".into(), unavailable),
-                ]),
-                prelude_without_rna(),
-            )
+            HostValue::Object(vec![
+                ("D".into(), unavailable.clone()),
+                ("C".into(), unavailable),
+                (
+                    "global".into(),
+                    HostValue::Function(HostFunction::direct(rna_global)),
+                ),
+            ])
         };
-        let source = format!("{prelude}\n{code}");
         let program = Runtime::make()
             .globals(move |_| {
                 [
@@ -1509,17 +1544,13 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                     ("params", data.clone()),
                     ("__rna", rna.clone()),
                     ("fs", fs.clone()),
-                    (crate::handlers::script_modules::IMPORT_FN, import.clone()),
-                    (
-                        crate::handlers::script_modules::MODULES_GLOBAL,
-                        HostValue::Object(Vec::new()),
-                    ),
                 ]
             })
+            .extension(modules.clone())
             .limits(limits)
             .offload(false)
-            .program_lines(2, u32::MAX)
-            .program(source.as_str(), &ProgramOptions::default());
+            .program_lines(program_line, u32::MAX)
+            .program(prepared.code(), &prepared.program_options());
         // job.cancel of a background script: the program computes on this thread, so a watcher
         // stops it at its next step; host calls check the flag themselves.
         let _watch = crate::handlers::jobs::current_scope()
@@ -1607,14 +1638,8 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         })
     }
 
-    /// Marks a module whose top level is running, to report an import cycle instead of looping.
-    const LOADING: &str = "\u{0}loading";
-
     /// The module paths: module_paths, else config.script_module_paths.
-    fn module_roots(
-        params: &Value,
-        config: &ba_protocol::BaConfig,
-    ) -> Result<crate::handlers::script_modules::Roots, CommandError> {
+    fn module_roots(params: &Value, config: &ba_protocol::BaConfig) -> Result<Roots, CommandError> {
         let paths: Vec<std::path::PathBuf> =
             match params.get("module_paths").and_then(Value::as_array) {
                 // Already home-expanded by HandlerRegistry::dispatch.
@@ -1625,60 +1650,11 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                     .collect(),
                 None => config.script_module_paths.clone(),
             };
-        crate::handlers::script_modules::Roots::new(&paths).map_err(|message| {
+        Roots::new(&paths).map_err(|message| {
             CommandError::new(ErrorCode::ValidationError, format!("script.run: {message}"))
                 .with_hint(
                     "module_paths (or config.script_module_paths) must name existing directories.",
                 )
-        })
-    }
-
-    /// `__ba_import`: run a module file once per run and give its exports. One argument is a
-    /// module path already resolved by a static import; `(spec, from)` is a dynamic
-    /// `import(spec)`, `from` being the module file it runs in (`null`: the program).
-    fn import_fn(loader: Arc<crate::handlers::script_modules::Loader>) -> HostFunction {
-        use crate::handlers::script_modules::{MODULES_GLOBAL, load, resolve_dynamic};
-        HostFunction::direct(move |ctx, args| {
-            let raw = ctx
-                .text(args.get(0))
-                .map(|t| t.into_owned())
-                .unwrap_or_default();
-            let resolved = if args.len() > 1 {
-                let from = ctx
-                    .text(args.get(1))
-                    .map(|t| std::path::PathBuf::from(t.into_owned()));
-                resolve_dynamic(&raw, from.as_deref(), &loader.roots)
-            } else {
-                loader.roots.confine(std::path::Path::new(&raw))
-            };
-            let canonical = match resolved {
-                Ok(path) => path,
-                Err(message) => return Err(ctx.error(&format!("import failed: {message}"))),
-            };
-            let key = canonical.to_string_lossy().into_owned();
-            let memo = ctx.get_global(MODULES_GLOBAL)?;
-            let have = ctx.get(memo, &key)?;
-            if !have.is_undefined() {
-                if ctx.text(have).as_deref() == Some(LOADING) {
-                    let name = loader.roots.display(&canonical);
-                    return Err(ctx.error(&format!("import cycle through {name}")));
-                }
-                return Ok(have);
-            }
-            let module = match load(
-                &canonical,
-                &loader.roots,
-                loader.max_source_bytes,
-                &loader.stats,
-            ) {
-                Ok(module) => module,
-                Err(message) => return Err(ctx.error(&format!("import failed: {message}"))),
-            };
-            let loading = ctx.string(LOADING);
-            ctx.set(memo, &key, loading)?;
-            let exports = ctx.eval_compiled(&module)?;
-            ctx.set(memo, &key, exports)?;
-            Ok(exports)
         })
     }
 
@@ -1811,7 +1787,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                 })
             });
             if let Some(Ok(value)) = &result {
-                with_run(|_, run, _| collect(run, &cmd, value));
+                with_run(|_, run| collect(run, &cmd, value));
             }
             let value = match result {
                 Some(Ok(value)) => Ok(HostValue::from_json(&value)),
@@ -2384,7 +2360,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         }
     }
 
-    /// The program's value of an RNA value; handles stay encoded numbers (the prelude wraps them).
+    /// The program's value of an RNA value; handles stay encoded numbers (bpy wraps them).
     fn out_value<'a>(cx: &mut HostCtx<'a>, value: &rna::Value) -> Val<'a> {
         match value.tag {
             rna::BOOL => Val::bool(value.num != 0.0),
@@ -2522,7 +2498,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         match value.tag {
             rna::UNSET => Ok(Val::undefined()),
             rna::NONE => Ok(Val::null()),
-            // An ID reference: the struct object, made as the prelude makes every one.
+            // An ID reference: the struct object, made as bpy makes every one.
             rna::HANDLE => {
                 let wrap = cx.get_global("__wrap")?;
                 cx.call(wrap, Val::undefined(), &[Val::num(value.num)])
@@ -2565,7 +2541,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
     }
 
     fn rna_host_items<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
-        cx.host_items(args.get(0), args.get(1), args.get(2))
+        cx.host_items_with_delete(args.get(0), args.get(1), args.get(2), args.get(3))
     }
 
     /// globalThis: its keys are the globals.
@@ -2783,7 +2759,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
 
     /// D.libraries.load / .catalog / .catalogs: the asset.load, asset.library and asset.catalog
     /// commands under bpy's spelling, since bpy's own loader is a Python context manager and
-    /// catalogs have no API at all. The result comes back as JSON for the prelude to shape.
+    /// catalogs have no API at all. The result comes back as JSON for bpy to shape.
     fn rna_library<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
         let cmd = text_arg(cx, &args, 0)?;
         let params: Value = cx
@@ -3019,7 +2995,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         Ok(out_value(cx, &value))
     }
 
-    /// NodeSocket.links: a TUPLE of NodeLink handles, as the prelude's links getter wraps them.
+    /// NodeSocket.links: a TUPLE of NodeLink handles, as bpy's links getter wraps them.
     fn rna_socket_links<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
         let h = number(cx, &args, 0)?;
         let value = shim(cx, rna::socket_links(h))?;
@@ -3185,7 +3161,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         )?))
     }
 
-    /// struct.path_resolve(path, coerce): [is a handle, the value], so the prelude can wrap a
+    /// struct.path_resolve(path, coerce): [is a handle, the value], so bpy can wrap a
     /// struct result and leave a number, string or array alone.
     fn rna_path_resolve<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
         let h = number(cx, &args, 0)?;
@@ -3199,7 +3175,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
     fn finish(
         outcome: Outcome,
         stats: Stats,
-        modules: crate::handlers::script_modules::Stats,
+        modules: script_modules::Stats,
         run: &RunState,
         shape: &Shape,
         started: Instant,
@@ -3279,23 +3255,16 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                     _ => (ErrorCode::ScriptError, None),
                 };
                 let hint = hint.or_else(|| name_hint(&message));
-                // file:line:col of the innermost frame (a module's file when it is one).
-                let location = program_location(diagnostic.location);
-                let file_at = module_location(&message);
-                let at = match (&file_at, location) {
-                    (Some((file, line, column)), _) => format!("{file}:{line}:{column}"),
-                    (None, Some((line, column))) => format!("{}:{line}:{column}", shape.program),
-                    (None, None) => shape.program.clone(),
+                let site = error_site(&message, diagnostic.location, shape);
+                let at = match &site {
+                    Some((file, line, column)) => format!("{file}:{line}:{column}"),
+                    None => shape.program.clone(),
                 };
                 // One line: the message without its stack (the stack goes in details).
                 let first_line = message.lines().next().unwrap_or("").trim().to_string();
                 let mut details = json!({"kind": diagnostic.kind.name(), "summary": summary});
-                if let Some((file, line, column)) = &file_at {
+                if let Some((file, line, column)) = &site {
                     details["file"] = json!(file);
-                    details["line"] = json!(line);
-                    details["column"] = json!(column);
-                } else if let Some((line, column)) = location {
-                    details["file"] = json!(shape.program);
                     details["line"] = json!(line);
                     details["column"] = json!(column);
                 }
@@ -3307,7 +3276,7 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                     .skip(1)
                     .map(str::trim)
                     .filter(|l| !l.is_empty())
-                    .map(|l| program_frame(l, &shape.program))
+                    .filter_map(|l| program_frame(l, shape))
                     .collect();
                 if !stack.is_empty() {
                     details["stack"] = json!(stack);
@@ -3345,25 +3314,143 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
         text.len()
     }
 
-    /// A stack line with the program's frames named and numbered as the program's own lines
-    /// (the RNA prelude is line 1 of the source).
-    fn program_frame(line: &str, program: &str) -> String {
-        let Some(at) = line.find("<program>:") else {
-            return line.to_string();
+    /// The modules that are ba's, not the program's: the builtins and psychoscript's module
+    /// runtime. Their frames are left out of what an error reports, as Blender's C code is.
+    fn builtin_frame(file: &str) -> bool {
+        matches!(file, "bpy" | "mathutils") || file.starts_with("std:")
+    }
+
+    /// (file, line, column) of a stack line: `at f (file:1:2)` or `at file:1:2`.
+    fn frame_location(line: &str) -> Option<(String, u32, u32)> {
+        let rest = line.trim().strip_prefix("at ")?;
+        let inner = match (rest.rfind('('), rest.strip_suffix(')')) {
+            (Some(open), Some(body)) => &body[open + 1..],
+            _ => rest.rsplit(' ').next()?,
         };
-        let rest = &line[at + "<program>:".len()..];
-        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        match digits.parse::<u32>() {
-            Ok(n) => format!(
-                "{}{program}:{}{}",
-                &line[..at],
-                n.saturating_sub(1).max(1),
-                &rest[digits.len()..]
-            ),
-            Err(_) => line.replace("<program>", program),
+        let mut parts = inner.rsplitn(3, ':');
+        let column = parts.next()?.parse().ok()?;
+        let line = parts.next()?.parse().ok()?;
+        let file = parts.next()?.to_string();
+        (!file.is_empty()).then_some((file, line, column))
+    }
+
+    /// A frame's place as the program knows it: the program's by its name and its own line
+    /// numbers, a module's by its name under the module paths.
+    fn program_site(file: &str, line: u32, column: u32, shape: &Shape) -> (String, u32, u32) {
+        if file == "<program>" {
+            let line = line.saturating_sub(shape.program_line - 1).max(1);
+            (shape.program.clone(), line, column)
+        } else {
+            (shape.roots.display(file), line, column)
         }
     }
 
+    /// A stack line with its frame as the program knows it; None for a builtin's frame.
+    fn program_frame(line: &str, shape: &Shape) -> Option<String> {
+        let Some((file, at, column)) = frame_location(line) else {
+            return Some(line.to_string());
+        };
+        if builtin_frame(&file) {
+            return None;
+        }
+        let raw = format!("{file}:{at}:{column}");
+        let (file, at, column) = program_site(&file, at, column, shape);
+        Some(line.replacen(&raw, &format!("{file}:{at}:{column}"), 1))
+    }
+
+    /// Where an error happened, as the program knows it: the innermost frame that is not a
+    /// builtin's, or, for an error without frames (a syntax error), its place in the program.
+    fn error_site(
+        message: &str,
+        location: Option<(u32, u32)>,
+        shape: &Shape,
+    ) -> Option<(String, u32, u32)> {
+        let frames: Vec<_> = message.lines().filter_map(frame_location).collect();
+        if frames.is_empty() {
+            return location.map(|(line, column)| program_site("<program>", line, column, shape));
+        }
+        frames
+            .into_iter()
+            .find(|(file, ..)| !builtin_frame(file))
+            .map(|(file, line, column)| program_site(&file, line, column, shape))
+    }
+
+    /// A program whose imports could not be prepared: a module (or the program) that does not
+    /// parse or compile is a syntax error at its place in its file, an import that does not
+    /// resolve names its specifier. `details.param` is the input to fix: the program's (code or
+    /// path), or module_paths for a module file's.
+    fn prepare_error(error: ModuleError, shape: &Shape) -> CommandError {
+        let program_param = if shape.program == "<program>" {
+            "code"
+        } else {
+            "path"
+        };
+        match error {
+            ModuleError::Parse { name, diagnostic } | ModuleError::Compile { name, diagnostic } => {
+                // The program's source starts with the stub's line.
+                let (file, location, param) = if name == "<program>" {
+                    let location = diagnostic
+                        .location
+                        .map(|(line, column)| (line.saturating_sub(1).max(1), column));
+                    (shape.program.clone(), location, program_param)
+                } else {
+                    (
+                        shape.roots.display(&name),
+                        diagnostic.location,
+                        "module_paths",
+                    )
+                };
+                let message = diagnostic.message_lossy();
+                let first = message.lines().next().unwrap_or("").trim();
+                let mut details =
+                    json!({"kind": diagnostic.kind.name(), "file": file, "param": param});
+                let at = match location {
+                    Some((line, column)) => {
+                        details["line"] = json!(line);
+                        details["column"] = json!(column);
+                        format!("{file}:{line}:{column}")
+                    }
+                    None => file,
+                };
+                // Without a place, the source was refused for its size.
+                let hint = match location {
+                    Some(_) => diagnostic.suggestions_lossy().into_iter().next(),
+                    None => Some("config.script_max_source_bytes caps the program and each module; raise it or split the module.".to_string()),
+                };
+                let error = CommandError::new(ErrorCode::ValidationError, format!("{at}: {first}"))
+                    .with_details(details);
+                match hint {
+                    Some(hint) => error.with_hint(hint),
+                    None => error,
+                }
+            }
+            ModuleError::Load {
+                referrer,
+                specifier,
+                message,
+            } => {
+                let message = if message.contains(&format!("'{specifier}'")) {
+                    message
+                } else {
+                    format!("import '{specifier}': {message}")
+                };
+                let (by, param) = match referrer {
+                    Some(referrer) => (
+                        format!(" (imported by {})", shape.roots.display(&referrer)),
+                        "module_paths",
+                    ),
+                    None => (String::new(), program_param),
+                };
+                CommandError::new(
+                    ErrorCode::ValidationError,
+                    format!("script.run: {message}{by}"),
+                )
+                .with_details(json!({"import": specifier, "param": param}))
+                .with_hint("Imports load \"bpy\", \"mathutils\" and files under module_paths (or config.script_module_paths): import './x.js' or 'dir/x.js', never an absolute path or one leaving them.")
+            }
+            other => CommandError::new(ErrorCode::InternalError, format!("script.run: {other}")),
+        }
+    }
     /// For "ba.x.y is not a function": the closest ba command name.
     fn name_hint(message: &str) -> Option<String> {
         let first = message.lines().next()?;
@@ -3388,45 +3475,6 @@ __rna.global("bpy", Object.freeze({ data: __D, context: __C, ops: __rna.hi(Objec
                 best.1, best.1
             )
         })
-    }
-
-    /// (file, line, column) of an error raised in a module file: the innermost stack frame that
-    /// is not the program, or the location a failed import reported.
-    fn module_location(message: &str) -> Option<(String, u32, u32)> {
-        let parse = |text: &str| -> Option<(String, u32, u32)> {
-            let trimmed = text.trim();
-            let inner = trimmed
-                .strip_prefix('(')
-                .and_then(|s| s.strip_suffix(')'))
-                .unwrap_or(trimmed);
-            let mut parts = inner.rsplitn(3, ':');
-            let column = parts.next()?.parse().ok()?;
-            let line = parts.next()?.parse().ok()?;
-            let file = parts.next()?.to_string();
-            (!file.is_empty() && file != "<program>").then_some((file, line, column))
-        };
-        if let Some(rest) = message.split("import failed: ").nth(1) {
-            let head: String = rest.splitn(4, ':').take(3).collect::<Vec<_>>().join(":");
-            if let Some(found) = parse(&head) {
-                return Some(found);
-            }
-        }
-        for line in message.lines().map(str::trim) {
-            let Some(rest) = line.strip_prefix("at ") else {
-                continue;
-            };
-            let location = match rest.find('(') {
-                Some(start) => &rest[start..],
-                None => rest,
-            };
-            if let Some(found) = parse(location) {
-                return Some(found);
-            }
-            if location.contains("<program>:") {
-                return None;
-            }
-        }
-        None
     }
 
     fn round3(value: f64) -> f64 {

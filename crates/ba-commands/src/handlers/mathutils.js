@@ -340,13 +340,9 @@ class __MatrixRow {
 for (let c = 0; c < 4; c++) Object.defineProperty(__MatrixRow.prototype, c, { configurable: true, get() { return this.m.m[this.m.n * c + this.r]; }, set(v) { this.m.m[this.m.n * c + this.r] = v; } });
 [["x", 0], ["y", 1], ["z", 2], ["w", 3]].forEach(([k, c]) => Object.defineProperty(__MatrixRow.prototype, k, { configurable: true, get() { return this.m.m[this.m.n * c + this.r]; }, set(v) { this.m.m[this.m.n * c + this.r] = v; } }));
 for (let i = 0; i < 4; i++) Object.defineProperty(__Matrix.prototype, i, { configurable: true, get() { return i < this.n ? new __MatrixRow(this, i) : undefined; }, set(v) { const n = this.n; for (let c = 0; c < n; c++) this.m[n * c + i] = v[c]; } });
-/* Inside script.run the VM's globals are host globals: program identifiers resolve through
- * them, not through the JavaScript global object. Standalone (node) keeps globalThis. */
-if (typeof __rna === "object" && __rna !== null && typeof __rna.global === "function") {
-  __rna.global("mathutils", __MU);
-  for (const key of ["Vector", "Matrix", "Euler", "Quaternion", "Color"]) __rna.global(key, __MU[key]);
-} else if (typeof globalThis === "object" && globalThis !== null) {
-  globalThis.mathutils = __MU;
-  globalThis.Vector = __MU.Vector; globalThis.Matrix = __MU.Matrix; globalThis.Euler = __MU.Euler; globalThis.Quaternion = __MU.Quaternion; globalThis.Color = __MU.Color;
-}
-if (typeof module === "object" && module && module.exports) module.exports = __MU;
+export const Vector = __MU.Vector;
+export const Matrix = __MU.Matrix;
+export const Euler = __MU.Euler;
+export const Quaternion = __MU.Quaternion;
+export const Color = __MU.Color;
+export default __MU;

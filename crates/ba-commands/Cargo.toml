@@ -13,18 +13,15 @@ ba-supervisor = { path = "../ba-supervisor" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 libc = { workspace = true }
-# dev with anomalyco/psychoscript#258 (serde_json's preserve_order behind a default feature) until a release has it.
-psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "a93b715fb7f5cf0deb072fe5642027a8ee9b4983", default-features = false, optional = true }
-# script.run's module imports: the same oxc release psychoscript parses with.
-oxc_allocator = { version = "0.159", optional = true }
-oxc_ast = { version = "0.159", optional = true }
-oxc_ast_visit = { version = "0.159", default-features = false, optional = true }
-oxc_parser = { version = "0.159", default-features = false, optional = true }
-oxc_span = { version = "0.159", optional = true }
+# Without default features: their serde_json preserve_order would change every crate's JSON maps,
+# and the ICU locale data stays out.
+psychoscript = { version = "=0.5.1", default-features = false, optional = true }
+# script.run's ES modules (static and dynamic import, live bindings).
+psychoscript-std = { version = "=0.3.1", default-features = false, features = ["modules"], optional = true }
 
 [features]
 # script.run's JavaScript VM; ba-daemon's "script" feature turns it on.
-script = ["dep:psychoscript", "dep:oxc_allocator", "dep:oxc_ast", "dep:oxc_ast_visit", "dep:oxc_parser", "dep:oxc_span"]
+script = ["dep:psychoscript", "dep:psychoscript-std"]
 
 [dev-dependencies]
 ba-mcp = { path = "../ba-mcp" }

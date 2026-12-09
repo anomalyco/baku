@@ -978,7 +978,7 @@ fn id_properties_refuse_evaluated_and_temporary_ids() {
 /// Pointer properties whose struct is registered at runtime (an add-on's PropertyGroup: every Cycles
 /// settings group) resolve like any other struct. Blender gives such a struct its own editable `name`
 /// over the read-only one it inherits from PropertyGroup, so the type's property table listed `name`
-/// twice and the prelude defined that accessor twice: "TypeError: Cannot redefine property: name"
+/// twice and the binding defined that accessor twice: "TypeError: Cannot redefine property: name"
 /// at the access, for Scene/Object/Mesh/Material/Light/Camera/World/ViewLayer alike.
 #[test]
 fn runtime_registered_structs_resolve_like_any_other() {
@@ -1226,5 +1226,101 @@ fn collection_find_with_a_function_names_the_array_form() {
         assert_eq!(out["hit"], json!(["location", 0]), "{out}");
         assert_eq!(out["array"], json!("location"), "{out}");
         assert_eq!(out["nodes"], json!("Math"), "{out}");
+    });
+}
+
+/// bpy's del ob['k']: delete removes an ID property by subscript or by name; a missing key raises pop's
+/// KeyError and changes nothing; del of a collection item is a TypeError, as in bpy; a failed run rolls a
+/// delete back.
+#[test]
+fn delete_removes_id_properties_as_bpy_del_does() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        s.run(
+            r#"
+            const ob = D.objects.new("Del", null); C.scene.collection.objects.link(ob);
+            ob["k"] = 1; ob["j"] = 2; ob["kept"] = 3;
+            "#,
+        );
+        let out = s.run(
+            r#"
+            const ob = D.objects.get("Del");
+            const fail = (f) => { try { f(); return "no error"; } catch (e) { return [e.name, e.code, e.message]; } };
+            const deleted = [delete ob["k"], delete ob.j];
+            const after = ob.keys();
+            const missing = fail(() => { delete ob["gone"]; });
+            const missing_dot = fail(() => { delete ob.gone; });
+            const unchanged = ob.keys();
+            const coll = fail(() => { delete D.objects["Del"]; });
+            return {deleted, after, missing, missing_dot, unchanged, coll: [coll[0], coll[1]], still: D.objects.get("Del") !== null};
+            "#,
+        );
+        assert_eq!(
+            out,
+            json!({"deleted": [true, true], "after": ["kept"],
+                   "missing": ["Error", "RNA_TYPE", "KeyError: 'gone'"],
+                   "missing_dot": ["Error", "RNA_TYPE", "KeyError: 'gone'"],
+                   "unchanged": ["kept"], "coll": ["TypeError", "RNA_TYPE"], "still": true})
+        );
+        let err = s
+            .call(
+                "script.run",
+                json!({"code": "delete D.objects.get('Del')['kept'];\nthrow new Error('after the delete');"}),
+            )
+            .expect_err("the run throws");
+        assert_eq!(
+            err.details.as_ref().unwrap()["rolled_back"],
+            json!(true),
+            "{err:?}"
+        );
+        let out = s.run("return D.objects.get('Del').keys();");
+        assert_eq!(out, json!(["kept"]));
+    });
+}
+
+/// The near-name guard is for ob.name = v: ob['name'] = v sets the ID property, as in bpy. A refused write
+/// fails at the program's line, with no frame of the binding in its stack.
+#[test]
+fn near_names_are_refused_for_dot_access_only() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            const ob = D.objects.new("Guard", null);
+            const fail = (f) => { try { f(); return "no error"; } catch (e) { return [e.name, e.code]; } };
+            const dot = fail(() => { ob.nmae = 1; });
+            ob["nmae"] = 1;
+            const key = "locaton";
+            ob[key] = 2;
+            return {dot, keys: ob.keys(), stored: [ob["nmae"], ob.locaton], name: ob.name};
+            "#,
+        );
+        assert_eq!(
+            out,
+            json!({"dot": ["TypeError", "RNA_TYPE"], "keys": ["nmae", "locaton"], "stored": [1, 2], "name": "Guard"})
+        );
+        let err = s
+            .call(
+                "script.run",
+                json!({"code": "const x = 1;\n\nD.objects.new('Guard2', null).nmae = x;"}),
+            )
+            .expect_err("refused");
+        let details = err.details.as_ref().unwrap();
+        assert_eq!(details["line"], json!(3), "{err:?}");
+        assert_eq!(details["file"], json!("<program>"), "{err:?}");
+        assert!(err.message.starts_with("<program>:3:"), "{err:?}");
+        let stack = details["stack"].as_array().cloned().unwrap_or_default();
+        assert!(
+            stack
+                .iter()
+                .all(|line| !line.as_str().unwrap_or("").contains("bpy:")),
+            "{err:?}"
+        );
     });
 }

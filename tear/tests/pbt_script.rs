@@ -1,20 +1,21 @@
 //! P-SCR: script layer confinement, module resolution and safety invariants.
 //!
-//! - **P-SCR-1**: `script_modules::Roots::confine` accepts every regular file inside any
-//!   configured root and refuses every path outside all roots (including symlinks pointing out,
-//!   `..` escapes, prefix-colliding sibling dirs and missing files) as well as any path when no
-//!   roots are configured.
+//! - **P-SCR-1**: `script_modules::Loader` loads every regular file inside any configured root
+//!   and refuses every specifier reaching outside all roots (symlinks pointing out, `..` escapes,
+//!   prefix-colliding sibling dirs, absolute paths) as well as any file when no roots are
+//!   configured.
 //! - **P-SCR-2**: `script::is_python_operator` catches all Python-running operators regardless of
 //!   surrounding whitespace, ASCII case or `CATEGORY_OT_name` notation.
 //! - **P-SCR-3**: `script_fs::Roots` confines `read`, `write`, `list` and `exists` to `root`
 //!   (rw) and `modules` (ro): escapes (`..`, absolute paths, NUL bytes, prefix-colliding siblings,
 //!   symlinks pointing outside, symlinks into read-only module dirs, dangling symlinks) never
 //!   read or touch files outside `root`.
-//! - **P-SCR-4**: `script_modules::rewrite` preserves dotted module stems (`./a.v2` -> `a.v2.js`,
-//!   never `a.js`) and refuses lexical escapes before touching the filesystem.
+//! - **P-SCR-4**: `script_modules::Loader` preserves dotted module stems (`./a.v2` -> `a.v2.js`,
+//!   never `a.js`) and refuses lexical escapes even when the target does not exist.
 
 use ba_commands::handlers::script_fs::Roots as FsRoots;
-use ba_commands::handlers::script_modules::{Roots, rewrite};
+use ba_commands::handlers::script_modules::{Loader, Roots};
+use psychoscript_std::modules::{LoadedModule, ModuleLoader};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -66,7 +67,12 @@ fn p_scr_1_import_confine_enforces_roots() {
     std::os::unix::fs::symlink(&outside_file, &escape_link).unwrap();
 
     let roots = Roots::new(std::slice::from_ref(&root)).unwrap();
-    let empty_roots = Roots::default();
+    let loader = Loader::new(&roots, None, Vec::new());
+    let unrooted = Loader::new(&Roots::default(), None, Vec::new());
+    let id_of = |loaded: Result<Option<LoadedModule>, String>| match loaded {
+        Ok(Some(LoadedModule::Source { id, .. } | LoadedModule::Compiled { id, .. })) => Ok(id),
+        other => Err(format!("{other:?}")),
+    };
 
     property(r#gen::tuple((seg_gen(), seg_gen())), |_cx, (sub, stem)| {
         let inside_dir = root.join(sub);
@@ -74,42 +80,39 @@ fn p_scr_1_import_confine_enforces_roots() {
         let inside_file = inside_dir.join(format!("{stem}.js"));
         fs::write(&inside_file, "export const ok = true;\n").unwrap();
 
-        let got = roots.confine(&inside_file);
-        prop_assert!(got.is_ok(), "P-SCR-1: inside file refused: {got:?}");
-        prop_assert_eq!(got.unwrap(), fs::canonicalize(&inside_file).unwrap());
-
-        prop_assert!(
-            empty_roots.confine(&inside_file).is_err(),
-            "P-SCR-1: empty roots accepted {:?}",
-            inside_file
-        );
+        for spec in [format!("./{sub}/{stem}.js"), format!("{sub}/{stem}.js")] {
+            let got = id_of(loader.load(None, &spec));
+            prop_assert!(
+                got == Ok(format!("{sub}/{stem}.js")),
+                "P-SCR-1: inside file {spec:?} refused: {got:?}"
+            );
+            prop_assert!(
+                unrooted.load(None, &spec).ok().flatten().is_none(),
+                "P-SCR-1: no roots loaded {spec:?}"
+            );
+        }
 
         let sibling_file = sibling.join(format!("{stem}.js"));
         fs::write(&sibling_file, "export const no = 1;\n").unwrap();
-        prop_assert!(
-            roots.confine(&sibling_file).is_err(),
-            "P-SCR-1: prefix-colliding sibling accepted {:?}",
-            sibling_file
-        );
-
-        let traversal = root
-            .join(sub)
-            .join("..")
-            .join("..")
-            .join("mods-evil")
-            .join(format!("{stem}.js"));
-        prop_assert!(
-            roots.confine(&traversal).is_err(),
-            "P-SCR-1: '..' escape accepted {:?}",
-            traversal
-        );
-
-        #[cfg(unix)]
-        prop_assert!(
-            roots.confine(&escape_link).is_err(),
-            "P-SCR-1: escape symlink accepted {:?}",
-            escape_link
-        );
+        let mut escapes = vec![
+            format!("../mods-evil/{stem}.js"),
+            format!("./{sub}/../../mods-evil/{stem}.js"),
+            sibling_file.to_string_lossy().into_owned(),
+            inside_file.to_string_lossy().into_owned(),
+        ];
+        if cfg!(unix) {
+            escapes.push("./link_out.js".to_string());
+        }
+        for spec in &escapes {
+            prop_assert!(
+                loader.load(None, spec).is_err(),
+                "P-SCR-1: escape accepted {spec:?}"
+            );
+            prop_assert!(
+                unrooted.load(None, spec).is_err(),
+                "P-SCR-1: no roots accepted {spec:?}"
+            );
+        }
     })
     .check();
 }
@@ -257,6 +260,7 @@ fn p_scr_4_dotted_module_resolution_and_lexical_escape() {
     let root = dir.path().join("mods");
     fs::create_dir_all(&root).unwrap();
     let roots = Roots::new(std::slice::from_ref(&root)).unwrap();
+    let loader = Loader::new(&roots, None, Vec::new());
 
     property(
         r#gen::tuple((
@@ -269,24 +273,23 @@ fn p_scr_4_dotted_module_resolution_and_lexical_escape() {
             fs::write(&plain, "export const v = 'plain';\n").unwrap();
             fs::write(&dotted, "export const v = 'dotted';\n").unwrap();
 
-            let src = format!("import {{ v }} from './{base}.{suffix}';\nreturn v;");
-            let rewritten = rewrite(&src, None, &roots, false).unwrap();
-            let dotted_canon = fs::canonicalize(&dotted).unwrap();
+            let loaded = loader.load(None, &format!("./{base}.{suffix}"));
+            let id = match &loaded {
+                Ok(Some(LoadedModule::Source { id, .. } | LoadedModule::Compiled { id, .. })) => {
+                    id.clone()
+                }
+                other => format!("{other:?}"),
+            };
             prop_assert!(
-                rewritten.contains(&*dotted_canon.to_string_lossy()),
-                "P-SCR-4: ./{base}.{suffix} resolved wrongly: {rewritten}"
+                id == format!("{base}.{suffix}.js"),
+                "P-SCR-4: ./{base}.{suffix} resolved wrongly: {id}"
             );
 
             // Lexical escape out of root must be refused even when target doesn't exist.
-            let esc = rewrite(
-                &format!("import x from '../../outside_{base}_{suffix}';"),
-                None,
-                &roots,
-                false,
-            );
+            let esc = loader.load(None, &format!("../../outside_{base}_{suffix}"));
             prop_assert!(esc.is_err(), "P-SCR-4: escape import accepted");
             prop_assert!(
-                esc.unwrap_err().contains("outside the module paths"),
+                esc.err().unwrap_or_default().contains("outside the module paths"),
                 "P-SCR-4: escape error did not report refusal"
             );
         },

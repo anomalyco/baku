@@ -1,8 +1,8 @@
-//! mathutils (Vector, Matrix, Euler, Quaternion, Color) is pure JavaScript on script.run's
-//! own first line, next to D and C, so a program calls it without `new` and a flat
-//! matrix_world goes straight into Matrix(): m[r][c], .translation, .to_euler(),
-//! .decompose(), .inverted() and .toFlat(). The prelude stays one line, so an error in the
-//! program is still located on the program's own line.
+//! mathutils (Vector, Matrix, Euler, Quaternion, Color) is the pure-JavaScript builtin module
+//! "mathutils", whose names are the program's globals next to D and C, so a program calls it
+//! without `new` and a flat matrix_world goes straight into Matrix(): m[r][c], .translation,
+//! .to_euler(), .decompose(), .inverted() and .toFlat(). An error in the program is still
+//! located on the program's own line.
 #![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
@@ -75,7 +75,7 @@ fn assert_floats(out: &Value, key: &str, want: &[f64], tol: f64) {
     }
 }
 
-/// Every constructor the prelude puts in scope, called without `new`, plus the `mathutils`
+/// Every constructor the program has as a global, called without `new`, plus the `mathutils`
 /// namespace itself.
 #[test]
 fn mathutils_is_a_prelude_global() {
@@ -308,7 +308,7 @@ return {
     });
 }
 
-/// The prelude is one line above the program, so a failure inside the program is reported at
+/// The program's source starts with ba's line, yet a failure inside the program is reported at
 /// the program's own line — the first line included.
 #[test]
 fn a_program_failure_keeps_the_programs_own_line() {

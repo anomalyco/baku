@@ -4,8 +4,8 @@
 //! Covers the risky invariants of the RNA binding, script layer and result compaction:
 //! - **M-SCR-1**: RNA handle validity across creation, removal and address reuse (`session_uid`);
 //!   live handles keep working and removed handles raise `RNA_REMOVED`, never crashing.
-//! - **M-SCR-2**: `fs.*` confinement under `root`/`module_paths`, `__ba_import` confinement,
-//!   and Python operator refusal across case/whitespace.
+//! - **M-SCR-2**: `fs.*` confinement under `root`/`module_paths`, static and dynamic `import`
+//!   confinement, and Python operator refusal across case/whitespace.
 //! - **M-SCR-3**: `atomic: true` rollback restores the exact pre-run scene (`snapshot.diff`
 //!   empty) and `SessionState` (`filepath`, `dirty`) across `ba.*` (asset.load), RNA writes,
 //!   ID properties, `bpy.ops.*` and `ba.session.open`.
@@ -33,7 +33,8 @@ enum ConfineKind {
     FsOutsideRead,
     FsOutsideWrite,
     FsModuleWrite,
-    BaImportOutside,
+    ImportOutside,
+    DynamicImportOutside,
     PythonOpWhitespace,
     PythonOpUppercase,
 }
@@ -170,9 +171,13 @@ impl ScriptTest {
                 "return fs.write('../outside/secret.txt', 'PWN');".to_string()
             }
             ConfineKind::FsModuleWrite => "return fs.write('../mods/ro.txt', 'PWN');".to_string(),
-            ConfineKind::BaImportOutside => {
-                format!("return __ba_import({:?});", outside_js.to_string_lossy())
+            ConfineKind::ImportOutside => {
+                "import { x } from '../outside/outside.js';\nreturn x;".to_string()
             }
+            ConfineKind::DynamicImportOutside => format!(
+                "return (await import({:?})).x;",
+                outside_js.to_string_lossy()
+            ),
             ConfineKind::PythonOpWhitespace => format!(
                 "return bpy.ops.script[' python_file_run ']({{filepath: {:?}}});",
                 pwn_py.to_string_lossy()
@@ -652,7 +657,8 @@ impl AppTest for ScriptTest {
                             "FsOutsideRead",
                             "FsOutsideWrite",
                             "FsModuleWrite",
-                            "BaImportOutside",
+                            "ImportOutside",
+                            "DynamicImportOutside",
                             "PythonOpWhitespace",
                             "PythonOpUppercase",
                         ]),
