@@ -1099,13 +1099,22 @@ mod tests {
         };
         let _other = gpu_slot::try_acquire(&s.prefix, 1).unwrap().unwrap();
         let flag = std::sync::Arc::new(AtomicBool::new(false));
+        // The job is cancelled 250 ms into its wait (from its gpu_wait stage), so the reported
+        // wait covers those 250 ms however the threads are scheduled.
+        let (waiting, wait_began) = std::sync::mpsc::channel();
+        let waiting = std::sync::Mutex::new(waiting);
         let scope = std::sync::Arc::new(cmd_jobs::JobScope::new(
             "job-1",
             std::sync::Arc::clone(&flag),
-            |_| {},
+            move |event| {
+                if event.stage == "gpu_wait" {
+                    let _ = waiting.lock().unwrap().send(());
+                }
+            },
         ));
         let f = std::sync::Arc::clone(&flag);
         let canceller = std::thread::spawn(move || {
+            wait_began.recv().unwrap();
             std::thread::sleep(Duration::from_millis(250));
             f.store(true, Ordering::SeqCst);
         });
