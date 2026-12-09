@@ -215,7 +215,7 @@ fn two_daemons_share_one_gpu_slot() {
     call(
         &b,
         "config.set",
-        json!({"values": {"default_timeout_ms": 400}, "persist": false}),
+        json!({"default_timeout_ms": 400, "persist": false}),
     );
     let started = Instant::now();
     let error = remote_error(b.call("render.frame", json!({"path": out("timeout.png")})));
@@ -229,7 +229,7 @@ fn two_daemons_share_one_gpu_slot() {
     call(
         &b,
         "config.set",
-        json!({"values": {"default_timeout_ms": 600000}, "persist": false}),
+        json!({"default_timeout_ms": 600000, "persist": false}),
     );
 
     // config.gpu_wait_timeout_ms bounds the wait well below default_timeout_ms; the session
@@ -237,7 +237,7 @@ fn two_daemons_share_one_gpu_slot() {
     call(
         &b,
         "config.set",
-        json!({"values": {"gpu_wait_timeout_ms": 1500}, "persist": false}),
+        json!({"gpu_wait_timeout_ms": 1500, "persist": false}),
     );
     let pinger = {
         let b = b.clone();
@@ -358,7 +358,7 @@ fn gpu_daemons_queue_for_one_slot() {
     call(
         &b,
         "config.set",
-        json!({"values": {"gpu_min_free_mib": 0}, "persist": false}),
+        json!({"gpu_min_free_mib": 0, "persist": false}),
     );
     let unchecked = preview("unchecked.png");
     assert_eq!(unchecked["gpu_slot"]["vram_check"], "off", "{unchecked}");
@@ -487,7 +487,7 @@ fn external_admission_is_per_call() {
     call(
         &a,
         "config.set",
-        json!({"values": {"default_timeout_ms": 300}, "persist": false}),
+        json!({"default_timeout_ms": 300, "persist": false}),
     );
     let error = remote_error(a.call("render.frame", json!({"path": out("plain.png")})));
     assert_eq!(
@@ -571,7 +571,7 @@ fn external_admission_is_per_call() {
         &[
             "config.set",
             "--json",
-            r#"{"values": {"default_timeout_ms": 300}, "persist": false}"#,
+            r#"{"default_timeout_ms": 300, "persist": false}"#,
         ],
     );
     assert!(ok);
@@ -968,7 +968,7 @@ fn queued_background_render_gives_up_and_leaves_the_daemon_idle() {
     call(
         &a,
         "config.set",
-        json!({"values": {"gpu_wait_timeout_ms": 1200}, "persist": false}),
+        json!({"gpu_wait_timeout_ms": 1200, "persist": false}),
     );
     let job = call(
         &a,

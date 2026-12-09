@@ -22,11 +22,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "type": "object",
             "properties": {
                 "code": {
+                    "title": "JavaScript body of an async function: await, return",
                     "type": "string",
                     "minLength": 1,
                     "description": "JavaScript source, run as the body of an async function: use await and return. Exactly one of code or path."
                 },
                 "params": {
+                    "title": "JSON the program reads as the global params",
                     "type": "object",
                     "additionalProperties": true,
                     "description": "Data exposed to the program as the global params."
@@ -56,10 +58,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     "description": "Read-only directories module files are imported from, statically (import { f } from './mod.js') and dynamically (const { f } = await import('./mod.js')). Defaults to config.script_module_paths. \"bpy\" and \"mathutils\" are builtin modules, imported from anywhere."
                 },
                 "path": {
+                    "title": "Program file, run instead of code",
                     "type": "string",
                     "description": "The program's file, run instead of code (exactly one of the two): the daemon reads it, errors name it instead of <program>, and its directory is a module path, so its relative imports ('./lib/x.js') resolve next to it. With root it resolves under it as fs.read does, relative or absolute, and a path outside the root is refused; without one it must be an absolute path to a readable file. ba script FILE sends it."
                 },
                 "root": {
+                    "title": "Directory fs reads and writes text files in",
                     "type": "string",
                     "description": "Absolute path of an existing directory fs reads and writes text files under; module paths are readable too."
                 },

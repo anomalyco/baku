@@ -151,7 +151,7 @@ pub fn signature(spec: &CommandSpec, budget: usize) -> String {
 /// One parameter: `name:type` when required, `name?:type` when optional without a default,
 /// `name=default`, an enum as `name=a|b|c` (default first), and the unit in brackets when the
 /// description states one the name doesn't.
-fn param(name: &str, property: &Value, required: bool) -> String {
+pub(crate) fn param(name: &str, property: &Value, required: bool) -> String {
     let unit = unit(name, property)
         .map(|unit| format!("[{unit}]"))
         .unwrap_or_default();

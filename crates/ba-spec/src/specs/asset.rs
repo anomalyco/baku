@@ -67,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "asset.library".into(),
             category: "asset".into(),
-            summary: "Lists a library .blend's data-blocks, its assets and its catalogs, without opening the file. Use asset.load to bring data-blocks in.".into(),
+            summary: "Lists a library .blend's data-blocks, assets and catalogs without opening it. → asset.load: bring them in.".into(),
             description: "Reads the file's index only; the session's data is untouched.\ndatablocks holds the names per bpy.data collection ('objects', 'collections', 'materials', 'actions', ...); types limits it to the collections named.\nassets lists the data-blocks marked as assets with description, author, license, tags and catalog; assets_only drops everything else.\ncatalogs lists what the library's blender_assets.cats.txt defines.\nIn a script: D.libraries.load(path) returns the same listing, and D.libraries.load(path, {assets_only: true}) the same one filtered to assets.".into(),
             side_effects: "None.".into(),
             cost_hint: "One file-index read, independent of scene size.".into(),
@@ -129,7 +129,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "asset.load".into(),
             category: "asset".into(),
-            summary: "Appends or links named data-blocks from a library .blend, optionally as an editable library override. Use asset.library to see what a library offers.".into(),
+            summary: "Appends or links named data-blocks from a library .blend, optionally as an editable override. → asset.library: what it offers.".into(),
             description: "datablocks names what to load per bpy.data collection: {\"collections\": [\"Hero\"], \"materials\": [\"Skin\"]}.\nDependencies come along once, so a rigged character keeps its armature, meshes, actions, drivers, constraints, modifiers, materials and custom properties.\nNothing is instantiated: loaded data is file-level, so link it into a scene collection to see or render it (C.scene.collection.children.link / .objects.link), as bpy.data.libraries.load does, and what no scene references comes back in not_in_scene.\nA name the library has not got raises NotFound and loads nothing.\nLinked data is read-only; override: true (link only) creates a fully editable library override of each named data-block's hierarchy, puts it in the scene collection and returns the overrides instead.\nIn a script: D.libraries.load(path, {collections: ['Hero'], link: true, override: true}).".into(),
             side_effects: "Adds the data-blocks and their dependencies; link adds a Library entry; override adds local override data-blocks to the scene collection. Marks the scene dirty. An override Blender refuses for a data-block type leaves the linked data loaded and names it in the error.".into(),
             cost_hint: "Grows with the data-blocks loaded and their dependencies; one file read.".into(),
@@ -142,6 +142,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "description": "Absolute or session-relative path of the library .blend."
                     },
                     "datablocks": {
+                        "title": "{collection: [names]}, as asset.library lists them",
                         "type": "object",
                         "minProperties": 1,
                         "additionalProperties": {
@@ -229,7 +230,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "asset.catalog".into(),
             category: "asset".into(),
-            summary: "Reads and creates the asset catalogs of a library (blender_assets.cats.txt), which an asset's catalog_id names. Use asset.library to list a library's catalogs with its assets.".into(),
+            summary: "Reads and creates a library's asset catalogs (blender_assets.cats.txt). → asset.library: list them.".into(),
             description: "Catalogs are the folder tree an asset browser shows. They live in a blender_assets.cats.txt file beside the library, not in the .blend, and Blender's own operator (asset.catalog_new) needs an asset browser, so ba owns that file.\ncreate adds a catalog for each path it has not got yet ('character/hero', nested paths included) with a fresh UUID; a path already in the file keeps its UUID, so the same path twice is one catalog.\nLines already in the file are never rewritten, only appended to; the VERSION header is written when the file is created.\npath is the library .blend (saved or not) or the directory holding the file.\nIn a script, use D.libraries.catalog(datablock, 'character/hero') instead: it does this and sets the data-block's catalog_id in one call.".into(),
             side_effects: "With create, appends to blender_assets.cats.txt beside the library. Scene data is untouched.".into(),
             cost_hint: "One small text file read, and one write with create.".into(),
@@ -278,7 +279,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "asset.export".into(),
             category: "asset".into(),
-            summary: "Exports objects to glTF/GLB, USD, Alembic, OBJ, STL or FBX for another tool. Use session.save for a .blend.".into(),
+            summary: "Exports objects to glTF/GLB, USD, Alembic, OBJ, STL or FBX for another tool. → session.save: a .blend.".into(),
             description: "Exporter animation default when export_animations is omitted: on for GLTF, FBX, ALEMBIC; off for USD, OBJ. OBJ writes one file per frame.\nExporter warnings (unsupported nodes, missing images) are surfaced, not dropped.\nNothing reads these formats back: asset.load brings in .blend data-blocks.".into(),
             side_effects: "Writes or overwrites the destination file plus sidecars (.bin, textures directory, .mtl).".into(),
             cost_hint: "Grows with geometry, animation length and format.".into(),

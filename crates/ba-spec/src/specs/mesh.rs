@@ -58,10 +58,7 @@ fn selection() -> Value {
 /// Build one operation variant of the bmesh pipeline schema.
 fn op(name: &str, description: &str, props: Value) -> Value {
     let mut properties = Map::new();
-    properties.insert(
-        "op".into(),
-        json!({"type": "string", "enum": [name], "description": "Operation discriminator."}),
-    );
+    properties.insert("op".into(), json!({"const": name}));
     if let Value::Object(extra) = props {
         for (key, value) in extra {
             properties.insert(key, value);
@@ -71,6 +68,7 @@ fn op(name: &str, description: &str, props: Value) -> Value {
         "type": "object",
         "description": description,
         "properties": Value::Object(properties),
+        "required": ["op"],
         "additionalProperties": false
     })
 }
@@ -88,145 +86,203 @@ fn bbox_schema() -> Value {
     })
 }
 
+/// Every bmesh operation's closed schema: `op` plus its own parameters. The command schema lists
+/// only the op names; each op's parameters are documented once, in the ops description
+/// ([`ops_schema`]), and the handler checks an entry against its op's schema ([`op_schema`]).
+fn op_table() -> Vec<Value> {
+    vec![
+        op(
+            "subdivide",
+            "Subdivide selected edges with optional smoothing and fractal displacement. Increases edge and face counts; use before noise_displace for a denser displacement mesh.",
+            json!({
+                "cuts": {"type": "integer", "minimum": 1, "maximum": 64, "default": 1, "description": "Cuts per selected edge."},
+                "smoothness": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0, "description": "Subdivision surface smoothing, linear to fully smoothed."},
+                "fractal": {"type": "number", "minimum": 0.0, "default": 0, "description": "Random fractal displacement added to new vertices."},
+                "seed": {"type": "integer", "description": "Deterministic fractal random seed."},
+                "use_grid_fill": {"type": "boolean", "description": "Fill subdivided regions with a grid instead of fans where possible."},
+                "selection": selection()
+            }),
+        ),
+        op(
+            "extrude",
+            "Extrude selected faces (or edges) and move/scale the new geometry. Adds side walls along the old boundary.",
+            json!({
+                "offset": vec3_default("Translation applied to the extruded region, in metres.", json!([0, 0, 0])),
+                "scale": {"type": "number", "minimum": 0.0, "default": 1, "description": "Scale of the extruded region about its centre."},
+                "selection": selection()
+            }),
+        ),
+        op(
+            "bevel",
+            "Bevel selected edges or vertices, replacing sharp corners with rounded strips.",
+            json!({
+                "offset": {"type": "number", "minimum": 0.0, "default": 0.05, "description": "Bevel width in metres."},
+                "segments": {"type": "integer", "minimum": 1, "maximum": 32, "default": 2, "description": "Bevel segments; more segments give a rounder result."},
+                "affect": {"type": "string", "enum": ["EDGES", "VERTICES"], "default": "EDGES", "description": "Bevel edges or vertices."},
+                "profile": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5, "description": "Bevel profile, concave to convex."},
+                "clamp_overlap": {"type": "boolean", "default": true, "description": "Clamp the offset so bevels do not overlap neighbouring geometry."},
+                "selection": selection()
+            }),
+        ),
+        op(
+            "smooth",
+            "Relax vertex positions with iterative Laplacian-style smoothing. Shrinks fine detail; use small factors to preserve shape.",
+            json!({
+                "factor": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5, "description": "Smoothing amount per iteration."},
+                "iterations": {"type": "integer", "minimum": 1, "maximum": 64, "default": 1, "description": "Smoothing passes."},
+                "selection": selection()
+            }),
+        ),
+        op(
+            "triangulate",
+            "Triangulate selected (or all) polygons, useful before export or collision work.",
+            json!({
+                "quad_method": {"type": "string", "enum": ["BEAUTY", "FIXED", "ALTERNATE", "SHORT_EDGE", "LONG_EDGE"], "default": "BEAUTY", "description": "Algorithm used to split quads."},
+                "ngon_method": {"type": "string", "enum": ["BEAUTY", "EAR_CLIP"], "default": "BEAUTY", "description": "Algorithm used to split ngons."},
+                "selection": selection()
+            }),
+        ),
+        op(
+            "recalc_normals",
+            "Recalculate face normals so they point consistently outward. Run after extrude/join if shading looks inverted.",
+            json!({
+                "selection": selection()
+            }),
+        ),
+        op(
+            "scale_verts",
+            "Scale vertices about a centre, optionally restricted to axes. Positions, not the object transform, are changed.",
+            json!({
+                "scale": scalar_or_vec3_default("Uniform scale factor, or per-axis factors [x, y, z].", json!(1)),
+                "center": vec3_default("Scale centre in object-local metres.", json!([0, 0, 0])),
+                "axis_mask": {"type": "string", "enum": ["x", "y", "z", "xy", "xz", "yz", "xyz"], "default": "xyz", "description": "Axes that receive the scale; other axes stay unchanged."},
+                "selection": selection()
+            }),
+        ),
+        op(
+            "transform",
+            "Translate, rotate (XYZ Euler degrees) and uniformly scale vertices about the object origin, baking the transform into geometry.",
+            json!({
+                "translate": vec3_default("Translation in metres.", json!([0, 0, 0])),
+                "rotate_degrees": vec3_default("XYZ Euler rotation in degrees.", json!([0, 0, 0])),
+                "scale": scalar_or_vec3_default("Uniform scale factor, or per-axis factors.", json!(1)),
+                "selection": selection()
+            }),
+        ),
+        op(
+            "noise_displace",
+            "Displace vertices along their normals with deterministic multi-fractal procedural noise. Useful for terrain, bark or any organic surface variation.",
+            json!({
+                "strength": {"type": "number", "default": 0.1, "description": "Peak displacement in metres."},
+                "scale": {"type": "number", "exclusiveMinimum": 0.0, "default": 1, "description": "Noise frequency in cycles per metre; larger values give finer detail."},
+                "seed": {"type": "integer", "description": "Deterministic noise seed."},
+                "octaves": {"type": "integer", "minimum": 1, "maximum": 12, "default": 4, "description": "Fractal octaves."},
+                "along_normal": {"type": "boolean", "default": true, "description": "Displace along vertex normals instead of along direction."},
+                "direction": vec3_default("Fixed displacement direction, used when along_normal is false.", json!([0, 0, 1])),
+                "selection": selection()
+            }),
+        ),
+        op(
+            "gaussian_deform",
+            "Apply a smooth Gaussian-weighted bump or dent, for cheeks, brows, jowls and other soft sculpt-like shaping.",
+            json!({
+                "center": vec3("Bump/dent centre in object-local metres."),
+                "radius": {"type": "number", "exclusiveMinimum": 0.0, "description": "Gaussian falloff radius in metres; vertices beyond roughly 3x this distance barely move."},
+                "offset": vec3_default("Directional offset in metres, scaled by the Gaussian weight.", json!([0, 0, 0])),
+                "delta": {"type": "number", "default": 0, "description": "Scalar offset along the normal, in metres."},
+                "along_normal": {"type": "boolean", "default": true, "description": "Apply delta along each vertex normal instead of using offset."},
+                "selection": selection()
+            }),
+        ),
+        op(
+            "merge_by_distance",
+            "Merge vertices closer together than a distance threshold, welding duplicate seams after joins.",
+            json!({
+                "distance": {"type": "number", "exclusiveMinimum": 0.0, "description": "Merge radius in metres."},
+                "selection": selection()
+            }),
+        ),
+        op(
+            "inset",
+            "Inset selected faces (individually or as one region) with optional depth, creating a border ring.",
+            json!({
+                "thickness": {"type": "number", "minimum": 0.0, "default": 0.05, "description": "Inset width in metres."},
+                "depth": {"type": "number", "default": 0, "description": "Inset depth along the face normal, in metres."},
+                "individual": {"type": "boolean", "default": false, "description": "Inset each face separately instead of the region as a whole."},
+                "use_even_offset": {"type": "boolean", "default": true, "description": "Keep the inset width even on non-flat corners."},
+                "selection": selection()
+            }),
+        ),
+        op(
+            "set_smooth_shading",
+            "Toggle smooth or flat face shading for selected (or all) faces. Changes shading flags only, never geometry.",
+            json!({
+                "smooth": {"type": "boolean", "default": true, "description": "Smooth shading when true, flat shading when false."},
+                "selection": selection()
+            }),
+        ),
+    ]
+}
+
+/// The op names, in documentation order.
+pub fn op_names() -> Vec<String> {
+    op_table()
+        .iter()
+        .filter_map(|op| op["properties"]["op"]["const"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// The closed schema one `ops` entry of op `name` must match; None for an unknown op.
+pub fn op_schema(name: &str) -> Option<Value> {
+    op_table()
+        .into_iter()
+        .find(|op| op["properties"]["op"]["const"] == name)
+}
+
+/// The ops list: each entry names its op; its parameters are listed per op in the description.
 fn ops_schema() -> Value {
+    let mut doc = String::from(
+        "Operations applied in order, each {op, ...that op's parameters} on the geometry the earlier ones made. Every op takes selection: 'all' (default) or {verts | edges | faces | indices: [int]}, indexed in the bmesh order at that step; a list of another kind is adapted (faces -> their vertices). Parameters per op:",
+    );
+    for op in op_table() {
+        let name = op["properties"]["op"]["const"].as_str().unwrap_or_default();
+        doc.push_str(&format!(
+            "\n{name}: {}",
+            op["description"].as_str().unwrap_or_default()
+        ));
+        for (param, schema) in op["properties"].as_object().into_iter().flatten() {
+            if param == "op" || param == "selection" {
+                continue;
+            }
+            let text = schema["description"].as_str().unwrap_or_default();
+            let low = match (schema.get("minimum"), schema.get("exclusiveMinimum")) {
+                (Some(min), _) => min.to_string(),
+                (None, Some(min)) => format!(">{min}"),
+                (None, None) => String::new(),
+            };
+            let high = schema
+                .get("maximum")
+                .map(Value::to_string)
+                .unwrap_or_default();
+            let bounds = if low.is_empty() && high.is_empty() {
+                String::new()
+            } else {
+                format!(" ({low}..{high})")
+            };
+            let signature = crate::describe::param(param, schema, false);
+            doc.push_str(&format!("\n  {signature}{bounds} {text}"));
+        }
+    }
     json!({
         "type": "array",
         "minItems": 1,
         "maxItems": 128,
-        "description": "Operations applied sequentially; each entry names one operation via 'op' or 'type' plus that operation's parameters, and sees the geometry produced by earlier entries.",
+        "title": "Each {op, ...that op's params}; the full describe lists them",
+        "description": doc,
         "items": {
-            "oneOf": [
-                op(
-                    "subdivide",
-                    "Subdivide selected edges with optional smoothing and fractal displacement. Increases edge and face counts; use before noise_displace for a denser displacement mesh.",
-                    json!({
-                        "cuts": {"type": "integer", "minimum": 1, "maximum": 64, "default": 1, "description": "Cuts per selected edge."},
-                        "smoothness": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0, "description": "Subdivision surface smoothing, linear to fully smoothed."},
-                        "fractal": {"type": "number", "minimum": 0.0, "default": 0, "description": "Random fractal displacement added to new vertices."},
-                        "seed": {"type": "integer", "description": "Deterministic fractal random seed."},
-                        "use_grid_fill": {"type": "boolean", "description": "Fill subdivided regions with a grid instead of fans where possible."},
-                        "selection": selection()
-                    })
-                ),
-                op(
-                    "extrude",
-                    "Extrude selected faces (or edges) and move/scale the new geometry. Adds side walls along the old boundary.",
-                    json!({
-                        "offset": vec3_default("Translation applied to the extruded region, in metres.", json!([0, 0, 0])),
-                        "scale": {"type": "number", "minimum": 0.0, "default": 1, "description": "Scale of the extruded region about its centre."},
-                        "selection": selection()
-                    })
-                ),
-                op(
-                    "bevel",
-                    "Bevel selected edges or vertices, replacing sharp corners with rounded strips.",
-                    json!({
-                        "offset": {"type": "number", "minimum": 0.0, "default": 0.05, "description": "Bevel width in metres."},
-                        "segments": {"type": "integer", "minimum": 1, "maximum": 32, "default": 2, "description": "Bevel segments; more segments give a rounder result."},
-                        "affect": {"type": "string", "enum": ["EDGES", "VERTICES"], "default": "EDGES", "description": "Bevel edges or vertices."},
-                        "profile": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5, "description": "Bevel profile, concave to convex."},
-                        "clamp_overlap": {"type": "boolean", "default": true, "description": "Clamp the offset so bevels do not overlap neighbouring geometry."},
-                        "selection": selection()
-                    })
-                ),
-                op(
-                    "smooth",
-                    "Relax vertex positions with iterative Laplacian-style smoothing. Shrinks fine detail; use small factors to preserve shape.",
-                    json!({
-                        "factor": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.5, "description": "Smoothing amount per iteration."},
-                        "iterations": {"type": "integer", "minimum": 1, "maximum": 64, "default": 1, "description": "Smoothing passes."},
-                        "selection": selection()
-                    })
-                ),
-                op(
-                    "triangulate",
-                    "Triangulate selected (or all) polygons, useful before export or collision work.",
-                    json!({
-                        "quad_method": {"type": "string", "enum": ["BEAUTY", "FIXED", "ALTERNATE", "SHORT_EDGE", "LONG_EDGE"], "default": "BEAUTY", "description": "Algorithm used to split quads."},
-                        "ngon_method": {"type": "string", "enum": ["BEAUTY", "EAR_CLIP"], "default": "BEAUTY", "description": "Algorithm used to split ngons."},
-                        "selection": selection()
-                    })
-                ),
-                op(
-                    "recalc_normals",
-                    "Recalculate face normals so they point consistently outward. Run after extrude/join if shading looks inverted.",
-                    json!({
-                        "selection": selection()
-                    })
-                ),
-                op(
-                    "scale_verts",
-                    "Scale vertices about a centre, optionally restricted to axes. Positions, not the object transform, are changed.",
-                    json!({
-                        "scale": scalar_or_vec3_default("Uniform scale factor, or per-axis factors [x, y, z].", json!(1)),
-                        "center": vec3_default("Scale centre in object-local metres.", json!([0, 0, 0])),
-                        "axis_mask": {"type": "string", "enum": ["x", "y", "z", "xy", "xz", "yz", "xyz"], "default": "xyz", "description": "Axes that receive the scale; other axes stay unchanged."},
-                        "selection": selection()
-                    })
-                ),
-                op(
-                    "transform",
-                    "Translate, rotate (XYZ Euler degrees) and uniformly scale vertices about the object origin, baking the transform into geometry.",
-                    json!({
-                        "translate": vec3_default("Translation in metres.", json!([0, 0, 0])),
-                        "rotate_degrees": vec3_default("XYZ Euler rotation in degrees.", json!([0, 0, 0])),
-                        "scale": scalar_or_vec3_default("Uniform scale factor, or per-axis factors.", json!(1)),
-                        "selection": selection()
-                    })
-                ),
-                op(
-                    "noise_displace",
-                    "Displace vertices along their normals with deterministic multi-fractal procedural noise. Useful for terrain, bark or any organic surface variation.",
-                    json!({
-                        "strength": {"type": "number", "default": 0.1, "description": "Peak displacement in metres."},
-                        "scale": {"type": "number", "exclusiveMinimum": 0.0, "default": 1, "description": "Noise frequency in cycles per metre; larger values give finer detail."},
-                        "seed": {"type": "integer", "description": "Deterministic noise seed."},
-                        "octaves": {"type": "integer", "minimum": 1, "maximum": 12, "default": 4, "description": "Fractal octaves."},
-                        "along_normal": {"type": "boolean", "default": true, "description": "Displace along vertex normals instead of along direction."},
-                        "direction": vec3_default("Fixed displacement direction, used when along_normal is false.", json!([0, 0, 1])),
-                        "selection": selection()
-                    })
-                ),
-                op(
-                    "gaussian_deform",
-                    "Apply a smooth Gaussian-weighted bump or dent, for cheeks, brows, jowls and other soft sculpt-like shaping.",
-                    json!({
-                        "center": vec3("Bump/dent centre in object-local metres."),
-                        "radius": {"type": "number", "exclusiveMinimum": 0.0, "description": "Gaussian falloff radius in metres; vertices beyond roughly 3x this distance barely move."},
-                        "offset": vec3_default("Directional offset in metres, scaled by the Gaussian weight.", json!([0, 0, 0])),
-                        "delta": {"type": "number", "default": 0, "description": "Scalar offset along the normal, in metres."},
-                        "along_normal": {"type": "boolean", "default": true, "description": "Apply delta along each vertex normal instead of using offset."},
-                        "selection": selection()
-                    })
-                ),
-                op(
-                    "merge_by_distance",
-                    "Merge vertices closer together than a distance threshold, welding duplicate seams after joins.",
-                    json!({
-                        "distance": {"type": "number", "exclusiveMinimum": 0.0, "description": "Merge radius in metres."},
-                        "selection": selection()
-                    })
-                ),
-                op(
-                    "inset",
-                    "Inset selected faces (individually or as one region) with optional depth, creating a border ring.",
-                    json!({
-                        "thickness": {"type": "number", "minimum": 0.0, "default": 0.05, "description": "Inset width in metres."},
-                        "depth": {"type": "number", "default": 0, "description": "Inset depth along the face normal, in metres."},
-                        "individual": {"type": "boolean", "default": false, "description": "Inset each face separately instead of the region as a whole."},
-                        "use_even_offset": {"type": "boolean", "default": true, "description": "Keep the inset width even on non-flat corners."},
-                        "selection": selection()
-                    })
-                ),
-                op(
-                    "set_smooth_shading",
-                    "Toggle smooth or flat face shading for selected (or all) faces. Changes shading flags only, never geometry.",
-                    json!({
-                        "smooth": {"type": "boolean", "default": true, "description": "Smooth shading when true, flat shading when false."},
-                        "selection": selection()
-                    })
-                )
-            ]
+            "type": "object",
+            "properties": {"op": {"type": "string", "enum": op_names()}},
+            "required": ["op"]
         }
     })
 }
@@ -236,7 +292,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "mesh.bmesh_ops".into(),
             category: "mesh".into(),
-            summary: "Runs ordered destructive bmesh operations (subdivide, extrude, bevel, inset, smooth, noise_displace, merge_by_distance, ...) on an existing mesh. Use script.run for non-destructive edits.".into(),
+            summary: "Runs ordered destructive bmesh operations (subdivide, extrude, bevel, ...) on a mesh. → script.run: other edits.".into(),
             description: "Transactional: if any operation fails, the mesh is left unchanged.\nBuild exact topology from scratch from script.run.".into(),
             side_effects: "Rewrites the object's mesh vertices/edges/faces and shading flags; modifiers, materials and the object transform are untouched.".into(),
             cost_hint: "Grows with vertex count times number of operations.".into(),

@@ -119,7 +119,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "schema.search".into(),
             category: "schema".into(),
-            summary: "Searches the live Blender API — bpy.types structs, operators, node types, modifiers, constraints — by keyword. Use schema.describe to expand one result.".into(),
+            summary: "Searches the live Blender API (structs, operators, nodes, modifiers, constraints) by keyword. → schema.describe: expand a result.".into(),
             description: "Index covers every bpy.types RNA struct, every bpy.ops operator, every instantiable Shader/Geometry/Compositor/Function node type with live socket names, all modifiers and constraints.\nBuilt lazily on first call, then cached per session.\nRanking: exact id > id prefix > name prefix > substring > description.\nUse script.run with D and C for direct property access on a known path.".into(),
             side_effects: "".into(),
             cost_hint: "First call builds the index; later calls are cheap.".into(),
@@ -192,7 +192,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "schema.describe".into(),
             category: "schema".into(),
-            summary: "Describes one RNA struct, operator, node type, modifier or constraint: properties, parameters or sockets with types, enum values and ranges. Use schema.search to find the id.".into(),
+            summary: "Describes one RNA struct, operator, node, modifier or constraint: its properties or sockets with types, enums and ranges. → schema.search: find it.".into(),
             description: "struct/modifier/constraint -> properties and functions; operator -> parameters, headless_safe, poll_error; node -> inputs/outputs.\nNode sockets are read from a temporarily instantiated node.\nUnknown id -> NOT_FOUND with close matches.\nRead before writing a property from script.run.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap once the oracle index is built.".into(),

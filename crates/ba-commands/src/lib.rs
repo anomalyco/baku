@@ -162,9 +162,6 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("config.set", "cache_dir"),
     ("config.set", "gpu_slot_prefix"),
     ("config.set", "script_module_paths"),
-    ("config.set", "values.cache_dir"),
-    ("config.set", "values.gpu_slot_prefix"),
-    ("config.set", "values.script_module_paths"),
     ("render.contact_sheet", "images"),
     ("render.contact_sheet", "path"),
     ("render.frame", "path"),
@@ -177,9 +174,6 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("session.open", "path"),
     ("session.save", "path"),
 ];
-
-/// `config.set` keys whose value is a filesystem path (its `key`/`value` form).
-const CONFIG_PATH_KEYS: &[&str] = &["cache_dir", "gpu_slot_prefix", "script_module_paths"];
 
 /// Expand one path the way Blender reads it: a leading `~` or `~/` against the home directory,
 /// then a leading `//` against the open (or saved) .blend file's directory, lexically normalized.
@@ -287,33 +281,11 @@ pub fn expand_path_params(
     // config holds machine-wide paths, not paths inside the open .blend: "//" stays as written.
     let blend = (cmd != "config.set").then_some(blend_file);
     for (name, key) in PATH_PARAMS {
-        if *name != cmd {
-            continue;
+        if *name == cmd
+            && let Some(value) = map.get_mut(*key)
+        {
+            expand_value_in_place(value, blend)?;
         }
-        match key.split_once('.') {
-            Some(("values", key)) => {
-                if let Some(Value::Object(values)) = map.get_mut("values")
-                    && let Some(value) = values.get_mut(key)
-                {
-                    expand_value_in_place(value, blend)?;
-                }
-            }
-            _ => {
-                if let Some(value) = map.get_mut(*key) {
-                    expand_value_in_place(value, blend)?;
-                }
-            }
-        }
-    }
-    // config.set's key/value form names its key in a parameter of its own.
-    if cmd == "config.set"
-        && map
-            .get("key")
-            .and_then(Value::as_str)
-            .is_some_and(|key| CONFIG_PATH_KEYS.contains(&key))
-        && let Some(value) = map.get_mut("value")
-    {
-        expand_value_in_place(value, blend)?;
     }
     Ok(())
 }

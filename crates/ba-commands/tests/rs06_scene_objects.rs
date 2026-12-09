@@ -239,6 +239,84 @@ fn scene_object_and_mesh(h: &mut Harness<'_>) {
     assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
 }
 
+/// Each bmesh op entry is checked against its own op's parameters (the command schema lists
+/// only the op names): the inputs accepted and refused are the same as when the schema held
+/// every op, and a refusal names the parameters the op takes.
+#[test]
+fn rs06_bmesh_ops_checks_each_op_against_its_params() {
+    shared_engine(false, |eng| {
+        let mut h = Harness::new(eng);
+        h.ok("session.reset", json!({}));
+        h.run("bpy.ops.mesh.primitive_cube_add(); C.active_object.name = 'B';");
+        for good in [
+            json!([{"op": "subdivide", "cuts": 2, "smoothness": 0.5, "selection": "all"}]),
+            json!([{"op": "extrude", "offset": [0, 0, 1], "selection": {"faces": [0, 1]}}]),
+            json!([{"op": "bevel", "offset": 0.02, "segments": 3, "affect": "VERTICES"}]),
+            json!([{"op": "scale_verts", "scale": 2}, {"op": "scale_verts", "scale": [1, 2, 3]}]),
+            json!([{"op": "transform", "scale": [1, 1, 2], "rotate_degrees": [0, 0, 90]}]),
+            json!([{"op": "gaussian_deform", "center": [0, 0, 1], "radius": 0.5}]),
+            json!([{"op": "merge_by_distance", "distance": 0.001}, {"op": "recalc_normals"}]),
+            json!([{"op": "set_smooth_shading", "smooth": false, "selection": {"indices": [3]}}]),
+        ] {
+            h.ok("mesh.bmesh_ops", json!({"object": "B", "ops": good}));
+        }
+        for bad in [
+            json!([{"op": "bevel", "cuts": 2}]),
+            json!([{"op": "subdivide", "cuts": 0}]),
+            json!([{"op": "scale_verts", "scale": [1, 2]}]),
+            json!([{"op": "extrude", "selection": "some"}]),
+            json!([{"op": "extrude", "selection": {"loops": [0]}}]),
+            json!([{"op": "recalc_normals"}, {"op": "smooth", "factor": "x"}]),
+            json!([{"op": "spin"}]),
+            json!([{"op": 3}]),
+            json!([{"cuts": 2}]),
+            json!([]),
+        ] {
+            let err = h
+                .call("mesh.bmesh_ops", json!({"object": "B", "ops": bad.clone()}))
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::ValidationError, "{bad}: {err:?}");
+        }
+        let err = h
+            .call(
+                "mesh.bmesh_ops",
+                json!({"object": "B", "ops": [{"op": "subdivide"}, {"op": "bevel", "cuts": 2}]}),
+            )
+            .unwrap_err();
+        let details = err.details.clone().unwrap_or_default();
+        assert_eq!(details["index"], 1, "{err:?}");
+        assert_eq!(details["op"], "bevel", "{err:?}");
+        let accepted: Vec<&str> = details["accepted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for name in [
+            "offset",
+            "segments",
+            "affect",
+            "profile",
+            "clamp_overlap",
+            "selection",
+        ] {
+            assert!(accepted.contains(&name), "{name} missing from {accepted:?}");
+            assert!(
+                err.fix_hint.as_deref().unwrap_or_default().contains(name),
+                "{err:?}"
+            );
+        }
+        assert!(!accepted.contains(&"cuts"), "{accepted:?}");
+        assert!(
+            details["errors"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("params.ops[1].cuts"),
+            "{err:?}"
+        );
+    });
+}
+
 #[test]
 fn rs06_scene_overlaps_reports_box_pairs() {
     shared_engine(false, |eng| {

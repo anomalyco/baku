@@ -92,7 +92,7 @@ fn scenario(socket: &Path, config_path: &Path) {
     let set = call(
         &mut client,
         "config.set",
-        json!({"values": {"default_timeout_ms": 1800000}, "persist": true}),
+        json!({"default_timeout_ms": 1800000, "persist": true}),
     );
     assert_eq!(set["persisted"], true, "{set}");
     let on_disk = file(config_path);
@@ -119,7 +119,7 @@ fn scenario(socket: &Path, config_path: &Path) {
             call(
                 &mut client,
                 "config.set",
-                json!({"key": key, "value": value, "persist": true}),
+                json!({key: value, "persist": true}),
             )
         })
     })

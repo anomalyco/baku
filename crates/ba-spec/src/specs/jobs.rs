@@ -122,7 +122,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "job.list".into(),
             category: "job".into(),
-            summary: "Lists background jobs with state, progress and timing, newest-submitted first. Use job.status for one job's result and job.wait to block until a job finishes.".into(),
+            summary: "Lists background jobs, newest first, with state, progress and timing. → job.status: one job; job.wait: block.".into(),
             description: "Queued jobs run in submission order.\nAnswered at once even while a job runs or others are queued; a synchronous scene-plane command instead runs only after every job queued before it.\nTerminal jobs stay listed until the daemon restarts or its job history is trimmed.\njob.cancel stops a job; session.info reports the session.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap; answered while jobs run.".into(),
@@ -160,7 +160,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "job.status".into(),
             category: "job".into(),
-            summary: "Return one job's record — state, progress, timing, and its result or error — without waiting. Use job.wait to block until completion.".into(),
+            summary: "Return one job's record (state, progress, timing, result or error) without waiting. → job.wait: block.".into(),
             description: "Raises NOT_FOUND for an unknown job id, including after a daemon restart.\nUse job.list to find ids; job.cancel to stop a running job.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap; answered while jobs run.".into(),
@@ -183,7 +183,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "job.wait".into(),
             category: "job".into(),
-            summary: "Blocks until a job reaches a terminal state or timeout_ms passes, returning the job.status record plus timed_out. Use job.status for a non-blocking check.".into(),
+            summary: "Blocks until a job ends or timeout_ms passes, returning its job.status record plus timed_out. → job.status: no blocking.".into(),
             description: "A timeout does not cancel the job; call again to keep waiting, or job.cancel to stop it.\nUnknown job_id raises NOT_FOUND.\nOther clients keep being served while this connection blocks.".into(),
             side_effects: "Blocks this client connection and its thread until the job ends or the deadline passes.".into(),
             cost_hint: "No CPU while waiting; returns as soon as the job ends or the deadline passes.".into(),
@@ -221,7 +221,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "job.cancel".into(),
             category: "job".into(),
-            summary: "Requests cancellation of a queued or running background job. Use job.wait to get a job's result, job.list to find job ids.".into(),
+            summary: "Cancels a queued or running background job. → job.list: job ids.".into(),
             description: "Queued jobs are marked cancelled immediately; running jobs stop at their next checkpoint (in-flight frame, finish callback, or Blender's render cancel).\nCooperative: renders, sequences and frame/step loops have checkpoints; a running command without checkpoints runs to completion and reports succeeded.\nTerminal jobs are left untouched.\nScene edits already applied by the job are not rolled back. For a hung daemon, use session.shutdown.".into(),
             side_effects: "Changes job state; a running job may write partial output files before stopping. Does not kill worker daemons.".into(),
             cost_hint: "Cheap.".into(),

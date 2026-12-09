@@ -179,7 +179,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "camera.project".into(),
             category: "camera".into(),
-            summary: "Reports where objects land in a camera's frame without rendering: frame and pixel bounds, coverage, cropping, behind-camera, and with occlusion what hides them. Use camera.fit to compute a framing.".into(),
+            summary: "Reports where objects land in a camera's frame without rendering: frame and pixel bounds, coverage, cropping, occluders. → camera.fit: frame them.".into(),
             description: "View plane used: resolution, pixel aspect, sensor fit, lens shift, perspective or orthographic; geometry evaluated with viewport settings.\nFrame coordinates follow bpy_extras.object_utils.world_to_camera_view, bottom-left origin; pixels use top-left origin.\nParts behind the camera are clipped at the near plane.\nA range returns one min/max summary row per object; without 'camera' the camera is resolved per frame, so ranges follow marker camera switches.".into(),
             side_effects: "Temporarily sets the scene frame while evaluating, then restores it.".into(),
             cost_hint: "Cheap per frame; grows with frames, with vertex count under exact, and with scene triangles under occlusion.".into(),
@@ -267,7 +267,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "camera.fit".into(),
             category: "camera".into(),
-            summary: "Computes the camera distance or focal length that frames objects at a target fill, at one frame or over a frame range. Use camera.project to check a framing without changing it.".into(),
+            summary: "Computes the camera distance or focal length that frames objects at a target fill, at a frame or over a range. → camera.project: check a framing.".into(),
             description: "Keeps the camera's direction.\nWidth share = group width / frame width; height share = group height / frame height.\nlens mode zooms around the principal point and requires the whole group in front of the camera; on an orthographic camera with center it also shifts the camera sideways to centre the group, keeping its angle.\nAn omitted mode is distance, or lens for an orthographic camera.\nOver a range each frame is measured through that frame's camera; a range spanning several marker cameras is refused.".into(),
             side_effects: "With apply=true, the camera object's world transform (distance, and an orthographic lens fit that centres) or its camera data lens/ortho_scale (lens).".into(),
             cost_hint: "Cheap; grows with the number of frames, and with exact (re-measured per candidate position).".into(),
@@ -277,17 +277,17 @@ pub fn specs() -> Vec<CommandSpec> {
                     "camera": camera_param(),
                     "objects": names("Objects framed together by their combined world bounds."),
                     "include_children": include_children_param("the group is every member's bounds"),
-                    "fill": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 10.0, "default": 0.8, "description": "Target share of the frame along fill_axis."},
+                    "fill": {"title": "Target share of the frame along fill_axis", "type": "number", "exclusiveMinimum": 0.0, "maximum": 10.0, "default": 0.8},
                     "fill_axis": {"type": "string", "enum": ["max", "width", "height"], "default": "max", "description": "Whether fill measures the width share, the height share, or the larger of the two."},
                     "fill_mode": {"type": "string", "enum": ["union", "min_frame"], "default": "union", "description": "Over a frame range: union fits the union of all frames to fill; min_frame makes every frame reach at least fill while the union stays in frame."},
-                    "mode": {"type": "string", "enum": ["distance", "lens"], "description": "distance moves the camera, perspective cameras only; lens changes the focal length, or ortho_scale for orthographic cameras. Omitted: distance, or lens for an orthographic camera."},
+                    "mode": {"title": "distance moves the camera, lens zooms", "type": "string", "enum": ["distance", "lens"], "description": "distance moves the camera, perspective cameras only; lens changes the focal length, or ortho_scale for orthographic cameras. Omitted: distance, or lens for an orthographic camera."},
                     "center": {"type": "boolean", "default": true, "description": "Also move sideways to centre the group in the frame (distance mode, and lens mode on an orthographic camera); false keeps the camera stationary and only changes the fitted value."},
                     "frame": {"type": "integer", "description": "Frame at which objects and camera are evaluated. Defaults to the current frame."},
                     "frame_start": {"type": "integer", "description": "First frame of a range to fit one camera across. Defaults to the scene start when only frame_end is given."},
                     "frame_end": {"type": "integer", "description": "Last frame of the range. Defaults to the scene end when only frame_start is given."},
                     "frame_step": {"type": "integer", "minimum": 1, "default": 1, "description": "Stride in frames through the range."},
                     "exact": {"type": "boolean", "default": false, "description": "Measure evaluated mesh vertices instead of bounding boxes; objects without a mesh use their bounds, and distance mode re-measures from each candidate position."},
-                    "apply": {"type": "boolean", "default": false, "description": "Write the fitted value to the camera instead of reporting only."}
+                    "apply": {"title": "Write the fit to the camera; otherwise only report it", "type": "boolean", "default": false, "description": "Write the fitted value to the camera instead of reporting only."}
                 },
                 "required": ["objects"],
                 "additionalProperties": false
@@ -338,7 +338,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "scene.overlaps".into(),
             category: "scene".into(),
-            summary: "Find pairs of objects that overlap, by world bounding boxes or, with exact, by mesh intersection. Use scene.inspect for object positions and camera.project for framing.".into(),
+            summary: "Finds overlapping object pairs by world bounding boxes or, with exact, mesh intersection. → camera.project: framing.".into(),
             description: "exact only tests pairs whose bounding boxes already overlap (BVH overlap plus triangle-triangle).\nSurfaces that only touch, and overlaps confined to coplanar faces, are not counted.\nContainment is decided by ray parity; meshes should be closed.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap with bounding boxes; grows with triangle counts when exact.".into(),

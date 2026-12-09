@@ -60,12 +60,31 @@ fn synthetic(params_schema: Value) -> CommandSpec {
 
 #[test]
 fn one_of_needs_exactly_one_branch() {
+    let spec = synthetic(json!({
+        "type": "object",
+        "properties": {
+            "shape": {"oneOf": [
+                {"type": "object", "properties": {"r": {"type": "number"}}, "required": ["r"], "additionalProperties": false},
+                {"type": "object", "properties": {"w": {"type": "number"}}, "required": ["w"], "additionalProperties": false}
+            ]}
+        },
+        "additionalProperties": false
+    }));
+    run_spec(&spec, &["--json", r#"{"shape":{"r":1}}"#]).expect("one branch");
+    rejected(
+        run_spec(&spec, &["--json", r#"{"shape":{}}"#]),
+        Some("--shape"),
+    );
+}
+
+#[test]
+fn bmesh_ops_entries_without_op_are_refused() {
     rejected(
         run(
             "mesh.bmesh_ops",
-            &["--object", "Hero", "--json", r#"{"ops":[{}]}"#],
+            &["--object", "Hero", "--json", r#"{"ops":[{"cuts":2}]}"#],
         ),
-        Some("--ops.0"),
+        Some("--ops.0.op"),
     );
 }
 
@@ -145,9 +164,15 @@ fn numeric_exclusive_bounds_are_checked() {
 #[test]
 fn object_and_array_keywords_are_checked() {
     rejected(
-        run(
-            "config.set",
-            &["--json", r#"{"gpu":false}"#, "--values", "{}"],
+        run_spec(
+            &synthetic(json!({
+                "type": "object",
+                "properties": {
+                    "values": {"type": "object", "properties": {"gpu": {"type": "boolean"}}, "minProperties": 1}
+                },
+                "additionalProperties": false
+            })),
+            &["--json", r#"{"values":{"gpu":false}}"#, "--values", "{}"],
         ),
         Some("--values"),
     );
@@ -209,14 +234,23 @@ fn object_and_array_keywords_are_checked() {
 #[test]
 fn untyped_parameters_accept_null() {
     assert_eq!(
-        run("config.set", &["--key", "log_level", "--value", "null"]).unwrap(),
+        run_spec(&key_value(), &["--key", "log_level", "--value", "null"]).unwrap(),
         json!({"key": "log_level", "value": null})
     );
-    run(
-        "config.set",
+    run_spec(
+        &key_value(),
         &["--json", r#"{"key":"log_level","value":null}"#],
     )
     .expect("null via --json");
+}
+
+/// A spec with an untyped parameter (`value`, any JSON) next to a typed one.
+fn key_value() -> CommandSpec {
+    synthetic(json!({
+        "type": "object",
+        "properties": {"key": {"type": "string"}, "value": {"description": "Any JSON."}},
+        "additionalProperties": false
+    }))
 }
 
 #[test]
@@ -365,8 +399,14 @@ fn usage_errors_carry_a_hint_naming_the_flag() {
     rejected(run("render.frame", &["--samples=0"]), Some("--samples"));
     rejected(run("config.set", &["--cache_dir="]), Some("--cache_dir"));
     rejected(
-        run(
-            "config.set",
+        run_spec(
+            &synthetic(json!({
+                "type": "object",
+                "properties": {
+                    "values": {"type": "object", "properties": {"log_level": {"type": "string"}}, "additionalProperties": false}
+                },
+                "additionalProperties": false
+            })),
             &["--values.log_level", "debug", "--values.nope", "1"],
         ),
         Some("--values.nope"),
@@ -432,11 +472,10 @@ fn a_nested_key_passed_at_the_top_level_points_at_its_dotted_flag() {
 }
 
 #[test]
-fn config_set_value_flag_reads_json_then_raw_text() {
-    // config.set value is untyped: JSON first (so '["lift"]' is an array, which the daemon
-    // rejects for a STRING key with the JSON-quoted form to send), else the raw text.
+fn an_untyped_flag_reads_json_then_raw_text() {
+    // An untyped value reads JSON first (so '["lift"]' is an array), else the raw text.
     let value = |text: &str| {
-        run("config.set", &["--key", "log_level", "--value", text]).unwrap()["value"].clone()
+        run_spec(&key_value(), &["--key", "log_level", "--value", text]).unwrap()["value"].clone()
     };
     assert_eq!(value(r#"["lift"]"#), json!(["lift"]));
     assert_eq!(value(r#""[\"lift\"]""#), json!("[\"lift\"]"));

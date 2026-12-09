@@ -143,6 +143,13 @@ fn client_scenario(socket: &Path, config_path: &Path) {
         json!({"log_level": "debug", "apply_engine": 1}),
         &["params.apply_engine: expected type boolean"],
     );
+    // A bmesh op entry names its op (the MCP and CLI front doors both land here).
+    assert_invalid(
+        &mut stream,
+        "mesh.bmesh_ops",
+        json!({"object": "Cube", "ops": [{"cuts": 2}]}),
+        &["params.ops[0].op"],
+    );
     // The worker pool is gone, so its key is not a config key any more.
     assert_invalid(
         &mut stream,

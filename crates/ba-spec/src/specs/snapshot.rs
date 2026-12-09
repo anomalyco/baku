@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "snapshot.save".into(),
             category: "snapshot".into(),
-            summary: "Saves an in-memory .blend snapshot of the live scene and hashes every datablock in it, for restore and diff. Use session.save for a durable .blend.".into(),
+            summary: "Saves an in-memory snapshot of the live scene for restore and diff. → session.save: a durable .blend.".into(),
             description: "Writes to the session's RAM-backed snapshot directory (/dev/shm on Linux, temp dir elsewhere); active filepath unchanged.\nBecomes the current snapshot; the previous current snapshot becomes its parent, which snapshot.restore steps back through.\nThe saved file is hashed once (every datablock: objects, materials, lights, cameras, meshes, actions, worlds, collections, armatures, node trees, scenes), and snapshot.diff re-hashes only the live scene.\nRe-using an existing name overwrites that snapshot in place and keeps its parent.".into(),
             side_effects: "Creates or overwrites a .blend in the snapshot directory, updates the current snapshot, and consumes RAM.".into(),
             cost_hint: "Grows with scene size.".into(),
@@ -75,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "snapshot.restore".into(),
             category: "snapshot".into(),
-            summary: "Restores the scene from a named snapshot or N steps back. Use session.open to load an unrelated file.".into(),
+            summary: "Restores the scene from a named snapshot or N steps back. → session.open: an unrelated file.".into(),
             description: "Opens the snapshot's .blend in the daemon.\nWith neither name nor steps, reloads the current snapshot; INVALID_STATE when there is none.\nNOT_FOUND when the target or a further undo step does not exist.".into(),
             side_effects: "Replaces all in-memory scene data, clears the dirty flag; unsaved changes since the snapshot are lost and snapshot files are untouched.".into(),
             cost_hint: "Reloads an in-memory .blend; grows with scene size.".into(),
@@ -107,7 +107,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "snapshot.diff".into(),
             category: "snapshot".into(),
-            summary: "Lists datablocks added, removed or changed in the live scene since a snapshot. Use snapshot.restore to revert.".into(),
+            summary: "Lists data-blocks added, removed or changed since a snapshot. → snapshot.restore: revert.".into(),
             description: "Saves one temporary uncompressed .blend of the live scene, hashes every datablock exactly as snapshot.save did, and removes the temporary file.\nObjects and materials are reported by name; every other kind (scenes, lights, cameras, meshes, actions, worlds, collections, armatures, node trees, other) by counts with their name lists.\nunchanged counts the datablocks whose hash is identical; summary totals all kinds.".into(),
             side_effects: "Writes and removes one temporary .blend in the session's RAM-backed directory.".into(),
             cost_hint: "Grows with scene size (one save and one hash pass).".into(),

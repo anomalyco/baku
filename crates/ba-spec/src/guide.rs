@@ -1,6 +1,7 @@
-//! `ba guide`: one page on what to use when. The hand-written core is `guide.md` next to this
-//! file; the key commands' signatures, the command groups and the config keys are filled in
-//! from the registry, so they can't drift from the code.
+//! `ba guide`: one page on what to use when. The hand-written page is `guide.md` next to this
+//! file; its CLI section's key-command signatures, command groups, config keys and exit statuses
+//! are filled in from the registry, so they can't drift from the code. MCP sends the page
+//! without its CLI section ([`core`]): there tools/list carries the commands and their params.
 
 use crate::registry::SpecRegistry;
 use serde_json::Value;
@@ -20,6 +21,14 @@ pub const KEY_COMMANDS: &[&str] = &[
     "render.sequence",
     "session.save",
 ];
+
+/// Heading of the guide's last section, the CLI's own.
+const CLI_SECTION: &str = "\nCLI\n";
+
+/// The guide without its CLI section: every route's part, the MCP server's instructions.
+pub fn core() -> &'static str {
+    CORE.split_once(CLI_SECTION).map_or(CORE, |(core, _)| core)
+}
 
 /// The guide with the registry's command groups and config keys filled in.
 pub fn guide() -> String {

@@ -49,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "bake.physics".into(),
             category: "bake".into(),
-            summary: "Bakes rigid-body, cloth, fluid, particle, point-cache and geometry-nodes simulations over a frame range into Blender's point cache. Use bake.clear to free the caches.".into(),
+            summary: "Bakes rigid-body, cloth, fluid, particle, point-cache and geometry-nodes simulations over a frame range. → bake.clear: free them.".into(),
             description: "The rigid-body world is one scene-level cache shared by every body in it: baked once, with its owners listed in the row's objects.\nInspect baked results with scene.object_inspect (objects/frames).".into(),
             side_effects: "Writes point-cache files next to the .blend or under the Blender cache directory, may clear prior caches, evaluates the dependency graph and marks the scene dirty.".into(),
             cost_hint: "Expensive; grows with frame count, substeps and simulation complexity, and blocks the session until the bake finishes.".into(),
@@ -151,7 +151,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "bake.clear".into(),
             category: "bake".into(),
-            summary: "Frees baked simulation point caches (rigid-body world, cloth, fluid, particle, generic point cache, geometry-nodes simulation zones) for given objects or the whole scene. Use bake.physics to bake.".into(),
+            summary: "Frees baked simulation caches of objects or the whole scene. → bake.physics: bake.".into(),
             description: "Idempotent: objects without a cache are reported as skipped, not an error.\nAffected simulations re-evaluate live until baked again.\nsnapshot.save preserves the baked state before clearing.".into(),
             side_effects: "Deletes point-cache files/state, sets affected simulations to unbaked, marks the scene dirty.".into(),
             cost_hint: "Cheap, plus deleting cache files.".into(),

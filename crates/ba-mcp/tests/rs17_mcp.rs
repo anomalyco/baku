@@ -1073,6 +1073,23 @@ fn images_that_cannot_be_attached_are_reported() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A client checking calls against tools/list refuses a bmesh op entry without op, as the daemon does.
+#[test]
+fn bmesh_ops_entries_need_op_in_the_input_schema() {
+    let spec = SpecRegistry::find_command("mesh.bmesh_ops").expect("mesh.bmesh_ops");
+    let schema = input_schema(&spec);
+    let call =
+        |ops: Value| ba_spec::validate_params(&json!({"object": "Cube", "ops": ops}), &schema);
+    assert!(call(json!([{"op": "bevel", "segments": 3}])).is_empty());
+    let errors = call(json!([{"cuts": 2}]));
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("params.ops[0].op")),
+        "{errors:?}"
+    );
+}
+
 #[test]
 fn tool_errors_are_iserror_with_hint_and_server_survives() {
     let error = ClientError::new("VALIDATION_ERROR", "width must be an integer")
@@ -1493,12 +1510,14 @@ fn duplicate_or_invalid_tool_names_are_rejected() {
 }
 
 #[test]
-fn config_set_value_takes_any_json_and_reaches_the_daemon_unchanged() {
-    // The calls below go to a fake client; persist: false keeps a real handler from writing
-    // the user's config.
-    let command = "config.set";
-    let base = json!({"key": "log_level", "persist": false});
-    let spec = SpecRegistry::find_command(command).expect(command);
+fn an_untyped_param_takes_any_json_and_reaches_the_daemon_unchanged() {
+    let mut spec = test_spec("test.cmd", false, true);
+    spec.params_schema = json!({
+        "type": "object",
+        "properties": {"key": {"type": "string"}, "value": {"description": "Any JSON."}},
+        "additionalProperties": false
+    });
+    let base = json!({"key": "log_level"});
     let value = &input_schema(&spec)["properties"]["value"];
     assert!(value.get("type").is_none(), "{value}");
 
@@ -1519,7 +1538,7 @@ fn config_set_value_takes_any_json_and_reaches_the_daemon_unchanged() {
                 "jsonrpc": "2.0",
                 "id": id,
                 "method": "tools/call",
-                "params": {"name": "config_set", "arguments": {"key": base["key"], "persist": base["persist"], "value": value}}
+                "params": {"name": "test_cmd", "arguments": {"key": base["key"], "value": value}}
             })
         })
         .collect();
@@ -1538,7 +1557,7 @@ fn config_set_value_takes_any_json_and_reaches_the_daemon_unchanged() {
 #[test]
 fn mcp_drops_cli_lines_and_names_its_own_tools() {
     let error = ClientError::new("VALIDATION_ERROR", "'x' is a STRING property")
-        .with_hint("Send config.set params {\"key\":\"log_level\",\"value\":\"debug\"}. Run `ba describe test.cmd` for more.")
+        .with_hint("Send config.set params {\"log_level\":\"debug\"}. Run `ba describe test.cmd` for more.")
         .with_details(json!({"path": "x", "cli": "ba config.set --json '{}'"}));
     let mut mcp = server(
         FakeClient::err(error),
@@ -1566,14 +1585,14 @@ fn mcp_drops_cli_lines_and_names_its_own_tools() {
 
     let fake = FakeClient::ok(json!({
         "ok": false,
-        "issues": [{"code": "invalid_driver", "fix": {"command": "config.set", "params": {"key": "log_level", "value": "debug", "persist": false}, "cli": "ba config.set --json '{}'"}}]
+        "issues": [{"code": "invalid_driver", "fix": {"command": "config.set", "params": {"log_level": "debug", "persist": false}, "cli": "ba config.set --json '{}'"}}]
     }));
     let mut mcp = server(fake.clone(), vec![test_spec("test.cmd", false, false)]);
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "test_cmd", "arguments": {}}});
     let result = text_payload(&roundtrip(&mut mcp, std::slice::from_ref(&call))[0]);
     assert_eq!(
         result["issues"][0]["fix"],
-        json!({"command": "config.set", "params": {"key": "log_level", "value": "debug", "persist": false}})
+        json!({"command": "config.set", "params": {"log_level": "debug", "persist": false}})
     );
 
     fake.set_result(json!({

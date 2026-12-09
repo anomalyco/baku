@@ -22,9 +22,6 @@ pub const DESCRIBE_TOOL: &str = "ba_describe";
 /// Server-answered tool that shows or switches the blender-agent session a connection drives.
 pub const SESSION_TOOL: &str = "ba_session_use";
 
-/// A parameter keeps its description in the MCP schema only when the first
-/// sentence fits in this many bytes; longer text stays in [`DESCRIBE_TOOL`].
-const MAX_PARAM_PHRASE: usize = 45;
 /// Defaults longer than this (compact JSON) are left to [`DESCRIBE_TOOL`].
 const MAX_DEFAULT_BYTES: usize = 24;
 /// A nested subschema at least this long (compact JSON) that repeats one already
@@ -183,7 +180,7 @@ pub fn validate_tool_name(name: &str) -> Result<(), String> {
 ///   (MCP clients reject combinators at the root); only keys every shape requires
 ///   stay required.
 /// - Kept: type, enum, const, required, numeric and item-count bounds, short
-///   defaults, and a top-level parameter's first sentence when it is short.
+///   defaults but `false`, and a top-level parameter's `title` as its description.
 ///   Nested descriptions, string length and pattern limits and closed objects are
 ///   left to the daemon; `oneOf` becomes `anyOf`.
 /// - A long nested subschema repeated within the tool collapses to its type after
@@ -210,10 +207,7 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
     }
     if accepts_job_options(&spec.name) && LONG_RUNNING_COMMANDS.contains(&spec.name.as_str()) {
         let props = schema["properties"].as_object_mut().expect("object");
-        props.insert(
-            "background".into(),
-            json!({"type": "boolean", "description": "Run as a job: returns job_id; then job_wait"}),
-        );
+        props.insert("background".into(), json!({"type": "boolean"}));
         props.insert("job_name".into(), json!({"type": "string"}));
     }
     schema
@@ -321,7 +315,18 @@ fn slim(node: &Value, depth: usize, seen: &mut BTreeSet<String>, proj: Projectio
         return collapsed(node);
     }
     if depth >= proj.dedup_depth {
-        let key = node.to_string();
+        // Compared as projected: two subschemas that differ only in what the projection drops
+        // (nested descriptions) are the same repeat.
+        let key = slim(
+            node,
+            depth.max(proj.dedup_depth),
+            &mut BTreeSet::new(),
+            Projection {
+                dedup_depth: usize::MAX,
+                ..proj
+            },
+        )
+        .to_string();
         if key.len() >= MIN_DEDUP_BYTES && !seen.insert(key) {
             return collapsed(node);
         }
@@ -329,11 +334,13 @@ fn slim(node: &Value, depth: usize, seen: &mut BTreeSet<String>, proj: Projectio
     let mut out = Map::new();
     for (key, value) in object {
         match key.as_str() {
-            "description" if depth == 1 && proj.checks => {
-                if let Some(phrase) = value.as_str().and_then(short_phrase) {
-                    out.insert(key.clone(), json!(phrase));
-                }
+            // A parameter's phrase is its `title`, set where the name, type, enum and the tool's
+            // description don't say it; descriptions stay in [`DESCRIBE_TOOL`].
+            "title" if depth == 1 && proj.checks => {
+                out.insert("description".into(), value.clone());
             }
+            // An optional flag is off unless set: `default: false` says nothing more.
+            "default" if *value == json!(false) => {}
             "default" if value.to_string().len() <= MAX_DEFAULT_BYTES => {
                 out.insert(key.clone(), value.clone());
             }
@@ -353,6 +360,8 @@ fn slim(node: &Value, depth: usize, seen: &mut BTreeSet<String>, proj: Projectio
                 let tuple = Value::Array(value.as_array().cloned().unwrap_or_default());
                 out.insert(key.clone(), collapsed(&json!({"anyOf": tuple})));
             }
+            // An empty schema allows anything, as an absent keyword does.
+            "additionalProperties" if value.as_object().is_some_and(Map::is_empty) => {}
             "items" | "additionalProperties" if value.is_object() => {
                 out.insert(key.clone(), slim(value, depth, seen, proj));
             }
@@ -375,18 +384,6 @@ fn slim(node: &Value, depth: usize, seen: &mut BTreeSet<String>, proj: Projectio
         }
     }
     Value::Object(out)
-}
-
-/// The first sentence of a description when it is short enough, without its
-/// final stop.
-fn short_phrase(text: &str) -> Option<&str> {
-    let end = text
-        .match_indices(['.', ';'])
-        .map(|(at, _)| at)
-        .find(|&at| text[at + 1..].starts_with(char::is_whitespace))
-        .unwrap_or(text.len());
-    let phrase = text[..end].trim_end_matches(['.', ';']).trim();
-    (!phrase.is_empty() && phrase.len() <= MAX_PARAM_PHRASE).then_some(phrase)
 }
 
 /// A repeated subschema reduced to its JSON type(s).
@@ -461,13 +458,13 @@ fn describe_tool_definition() -> Value {
     json!({
         "name": DESCRIBE_TOOL,
         "title": "ba describe",
-        "description": "Describe a blender-agent command or tool: its signature (every parameter with type, unit and default, the result's keys) and an example; full: true adds the full parameter texts, result schema and all examples. Call it with {\"command\": \"camera.fit\"} before guessing parameters or after a validation error; {\"errors\": true} lists every error code with its meaning, fix and retryability.",
+        "description": "A command's signature (parameter types, units, defaults; result keys) and an example; full: true adds the full texts, result schema and examples; {\"errors\": true} lists the error codes. Call it before guessing parameters.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "command": {"type": "string", "description": "Command or tool name, e.g. render.frame"},
-                "full": {"type": "boolean", "description": "true: the full spec instead of the short form"},
-                "errors": {"type": "boolean", "description": "true: list the error codes instead"}
+                "command": {"type": "string"},
+                "full": {"type": "boolean"},
+                "errors": {"type": "boolean"}
             }
         },
         "outputSchema": describe_output_schema(),
@@ -479,10 +476,10 @@ pub fn session_tool_definition() -> Value {
     json!({
         "name": SESSION_TOOL,
         "title": "ba session use",
-        "description": "Show or switch the blender-agent session (the Blender scene and daemon) this MCP connection drives. Without name it returns the current session; with name every later tool call of this connection goes to that session, started on first use. Use it to keep working while a background job holds the current session (job_wait for that job needs its session). Connections that use the same name share its scene. A session switched away from keeps running and idles out like any daemon.",
+        "description": "Show the session (scene and daemon) this connection drives, or with name switch every later call to it (started on first use; one name, one scene). Work on while a job holds the current one; job_wait needs the job's session.",
         "inputSchema": {
             "type": "object",
-            "properties": {"name": {"type": "string", "description": "Session name: 1-64 of [A-Za-z0-9._-], starting alphanumeric"}}
+            "properties": {"name": {"type": "string"}}
         },
         "outputSchema": {
             "type": "object",

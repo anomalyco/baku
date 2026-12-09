@@ -139,7 +139,7 @@ fn all_34_specs_match_handlers_and_dispatch_gpu_free() {
         ("session.info", json!({})),
         ("session.reset", json!({})),
         ("config.get", json!({})),
-        ("config.set", json!({"values": {"log_level": "debug"}})),
+        ("config.set", json!({"log_level": "debug"})),
         ("schema.search", json!({"query": "Principled", "limit": 5})),
         (
             "schema.describe",

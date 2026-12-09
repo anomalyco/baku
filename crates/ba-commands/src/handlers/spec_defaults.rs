@@ -56,27 +56,17 @@ fn documented_defaults_are_the_applied_defaults() {
         };
         for (param, schema) in properties {
             if spec.name == "config.set" {
-                // config.set takes the keys under values and flat (next to its own persist
-                // and apply_engine); both document the built-in defaults.
-                let keys = match param.as_str() {
-                    "values" => schema["properties"]
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default(),
-                    _ if defaults.get(param).is_some() => {
-                        [(param.clone(), schema.clone())].into_iter().collect()
-                    }
-                    _ => continue,
-                };
-                for (key, schema) in keys {
-                    if let Some(default) = schema.get("default") {
-                        checked += 1;
-                        if defaults.get(&key) != Some(default) {
-                            problems.push(format!(
-                                "config.set {key}: documents {default}, BaConfig::default() has {:?}",
-                                defaults.get(&key)
-                            ));
-                        }
+                // config.set takes each config key as a parameter (next to its own persist and
+                // apply_engine), documenting the built-in default.
+                if defaults.get(param).is_some()
+                    && let Some(default) = schema.get("default")
+                {
+                    checked += 1;
+                    if defaults.get(param) != Some(default) {
+                        problems.push(format!(
+                            "config.set {param}: documents {default}, BaConfig::default() has {:?}",
+                            defaults.get(param)
+                        ));
                     }
                 }
                 continue;

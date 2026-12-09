@@ -441,21 +441,30 @@ fn core_command_parameter_contracts() {
 
     // config.*
     assert_ok("config.get", json!({}));
-    assert_err("config.set", json!({"values": {}}), "< minProperties 1");
+    assert_err("config.set", json!({}), "< minProperties 1");
     assert_err(
         "config.set",
-        json!({"values": {"log_level": "loud"}}),
-        "params.values.log_level: value \"loud\" must be one of",
+        json!({"log_level": "loud"}),
+        "params.log_level: value \"loud\" must be one of",
     );
     assert_err(
         "config.set",
-        json!({"values": {"bogus": 1}}),
-        "params.values.bogus: unexpected parameter",
+        json!({"bogus": 1}),
+        "params.bogus: unexpected parameter",
     );
-    assert_err("config.set", json!({"values": []}), "expected type object");
+    assert_err(
+        "config.set",
+        json!({"values": {"log_level": "debug"}}),
+        "params.values: unexpected parameter",
+    );
+    assert_err(
+        "config.set",
+        json!({"key": "log_level", "value": "debug"}),
+        "params.key: unexpected parameter",
+    );
     assert_ok(
         "config.set",
-        json!({"values": {"default_timeout_ms": 4, "log_level": "debug"}}),
+        json!({"default_timeout_ms": 4, "log_level": "debug"}),
     );
 
     // job.*
@@ -570,6 +579,39 @@ fn result_schemas_expose_documented_fields() {
     let scene_inspect = registry().get("scene.inspect").unwrap();
     let row = &scene_inspect.result_schema["properties"]["objects"]["items"];
     assert!(row["properties"]["world_bbox"].is_object(), "{row}");
+}
+
+/// mesh.bmesh_ops's schema names the op of every entry (each op's own parameters are checked by
+/// the handler against its op's schema, see ba-commands' rs06 test).
+#[test]
+fn bmesh_ops_entries_must_name_a_known_op() {
+    let ops = |ops: Value| json!({"object": "Cube", "ops": ops});
+    assert_ok(
+        "mesh.bmesh_ops",
+        ops(json!([{"op": "bevel", "segments": 3}])),
+    );
+    assert_err(
+        "mesh.bmesh_ops",
+        ops(json!([{"cuts": 2}])),
+        "params.ops[0].op",
+    );
+    assert_err(
+        "mesh.bmesh_ops",
+        ops(json!([{"op": "spin"}])),
+        "params.ops[0].op",
+    );
+    assert_err("mesh.bmesh_ops", ops(json!([])), "params.ops");
+    for name in ba_spec::specs::mesh::op_names() {
+        let schema = ba_spec::specs::mesh::op_schema(&name).expect("op schema");
+        assert!(
+            validate_params(&json!({"op": name}), &schema).is_empty(),
+            "{name}"
+        );
+        assert!(
+            !validate_params(&json!({"op": name, "nope": 1}), &schema).is_empty(),
+            "{name}"
+        );
+    }
 }
 
 #[test]

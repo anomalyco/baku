@@ -226,10 +226,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     assert_eq!(config["exists"], false);
 
     let set = ok(
-        keeper.call(
-            "config.set",
-            json!({ "key": "gpu_slots", "value": 3, "persist": true }),
-        ),
+        keeper.call("config.set", json!({ "gpu_slots": 3, "persist": true })),
         "config.set gpu_slots",
     );
     assert_eq!(set["config"]["gpu_slots"], 3);
@@ -265,12 +262,17 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     assert_eq!(err_code(invalid), ErrorCode::ValidationError);
     let unknown_key = keeper.call("config.set", json!({ "nope": 1 }));
     assert_eq!(err_code(unknown_key), ErrorCode::ValidationError);
-    let unknown_config = keeper.call("config.set", json!({ "key": "nope", "value": 1 }));
-    assert_eq!(err_code(unknown_config), ErrorCode::ValidationError);
+    // Config keys are parameters of their own: no nested map, no key/value pair.
+    for removed in [
+        json!({ "values": { "gpu_slots": 1 } }),
+        json!({ "key": "gpu_slots", "value": 1 }),
+    ] {
+        let refused = keeper.call("config.set", removed);
+        assert_eq!(err_code(refused), ErrorCode::ValidationError);
+    }
 
     // Every documented config.set example must work through the real daemon front
-    // door. Regression: config.set documents a "values" object of several keys at
-    // once, which used to be rejected as Unknown config key.
+    // door, and 'updated' lists the keys it set.
     let specs = ba_spec::SpecRegistry::load_all();
     let spec = specs.get("config.set").expect("config.set spec");
     for (index, example) in spec.examples.iter().enumerate() {
@@ -279,18 +281,18 @@ fn client_scenario(socket: &Path, config_path: &Path) {
         let updated = result["updated"]
             .as_array()
             .unwrap_or_else(|| panic!("{what}: 'updated' must be an array: {result}"));
-        let documented = example
+        let mut expected: Vec<&str> = example
             .params
-            .get("values")
-            .and_then(Value::as_object)
-            .or_else(|| example.params.get("config").and_then(Value::as_object));
-        if let Some(values) = documented {
-            let mut expected: Vec<&str> = values.keys().map(String::as_str).collect();
-            let mut got: Vec<&str> = updated.iter().filter_map(Value::as_str).collect();
-            expected.sort_unstable();
-            got.sort_unstable();
-            assert_eq!(got, expected, "{what}: 'updated' must list the keys set");
-        }
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !matches!(*key, "persist" | "apply_engine"))
+            .collect();
+        let mut got: Vec<&str> = updated.iter().filter_map(Value::as_str).collect();
+        expected.sort_unstable();
+        got.sort_unstable();
+        assert_eq!(got, expected, "{what}: 'updated' must list the keys set");
     }
 
     // --- jobs: empty queue ------------------------------------------------

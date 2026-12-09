@@ -2,9 +2,8 @@
 //! is GPU-free and side-effect-free through the real handler registry and assert
 //! that none is rejected as invalid params (VALIDATION_ERROR).
 //!
-//! This is the cheap net behind the config.set "values" regression: a documented
-//! example must always be accepted by the product, not just validate against its
-//! own schema.
+//! A documented example must always be accepted by the product, not just validate
+//! against its own schema.
 
 use ba_commands::handlers::config::set_config_path_override;
 use ba_commands::{HandlerRegistry, SessionState};

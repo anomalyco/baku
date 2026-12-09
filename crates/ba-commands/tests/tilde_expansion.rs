@@ -437,22 +437,15 @@ fn dispatch_expands_home_for_every_path_parameter() {
         );
         assert_eq!(library["result"], json!(probe.home("saved.blend")));
 
-        // config.set: the flat key/value form, the values map, and "~" alone.
-        let set = ok!(
-            "config.set",
-            json!({"key": "cache_dir", "value": probe.tilde("cache"), "persist": false})
-        );
-        assert_eq!(set["config"]["cache_dir"], json!(probe.home("cache")));
+        // config.set: every path key, and "~" alone.
         // The live config keeps these module paths for later script.run calls.
         fs::create_dir_all(probe.abs("mods")).unwrap();
         let set = ok!(
             "config.set",
             json!({
-                "values": {
-                    "cache_dir": probe.tilde("cache2"),
-                    "gpu_slot_prefix": probe.tilde("slots/gpu"),
-                    "script_module_paths": [probe.tilde("mods"), "/tmp"]
-                },
+                "cache_dir": probe.tilde("cache2"),
+                "gpu_slot_prefix": probe.tilde("slots/gpu"),
+                "script_module_paths": [probe.tilde("mods"), "/tmp"],
                 "persist": false
             })
         );
@@ -465,10 +458,7 @@ fn dispatch_expands_home_for_every_path_parameter() {
             set["config"]["script_module_paths"],
             json!([probe.home("mods"), "/tmp"])
         );
-        let set = ok!(
-            "config.set",
-            json!({"key": "cache_dir", "value": "~", "persist": false})
-        );
+        let set = ok!("config.set", json!({"cache_dir": "~", "persist": false}));
         assert_eq!(
             set["config"]["cache_dir"],
             json!(home().to_string_lossy().to_string())
@@ -484,9 +474,7 @@ fn dispatch_expands_home_for_every_path_parameter() {
                 registry: &specs,
                 registered_commands: &names,
             };
-            let params = json!({
-                "key": "cache_dir", "value": probe.tilde("cache-control"), "persist": false
-            });
+            let params = json!({"cache_dir": probe.tilde("cache-control"), "persist": false});
             let result = control("config.set", &mut ctx, &params)
                 .expect("config.set is a control command")
                 .unwrap_or_else(|error| {
@@ -501,7 +489,7 @@ fn dispatch_expands_home_for_every_path_parameter() {
         // ~user/... and a ~ anywhere else stay as written.
         let set = ok!(
             "config.set",
-            json!({"key": "cache_dir", "value": "~another-user/cache", "persist": false})
+            json!({"cache_dir": "~another-user/cache", "persist": false})
         );
         assert_eq!(
             set["config"]["cache_dir"],
@@ -510,7 +498,7 @@ fn dispatch_expands_home_for_every_path_parameter() {
         );
         let set = ok!(
             "config.set",
-            json!({"key": "cache_dir", "value": "/tmp/~/cache", "persist": false})
+            json!({"cache_dir": "/tmp/~/cache", "persist": false})
         );
         assert_eq!(set["config"]["cache_dir"], json!("/tmp/~/cache"));
         let text = failed!("script.run", json!({"path": "~another-user/prog.js"}));

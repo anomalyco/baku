@@ -610,7 +610,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "scene.inspect".into(),
             category: "scene".into(),
-            summary: "Return what the scene holds: its collection tree, object counts, rigs and their controls, actions and their ranges, cameras, markers and shots, materials, render and output settings. Use scene.object_inspect for one object in depth.".into(),
+            summary: "Returns what the scene holds: collections, object counts, rigs, actions, cameras, lights, world, markers and shots, materials, render settings. → scene.object_inspect: one object.".into(),
             description: "A whole-scene call groups the scene instead of listing a row per object: counts per type and modifier use, the collection tree with each collection's own object names by type, the parent forest (bone-parented children under their bone), armatures with their bones and their control bones' custom properties and ranges, every action with its frame range and users, cameras with their optics, lights with their colour and size, the world and the view transform, the objects carrying custom properties, the empties marked as anchors, materials with the slots using them, markers and the shots they bind, output settings and linked libraries. A class the scene has nothing of is left out.\nSelecting objects (type_filter, name_prefix, limit, include_bounds) returns one summary row per object instead; detail returns the groups and every field of every row.\nscene.validate for health problems; snapshot.diff for changes against a baseline; session.info's file to tell whether the saved .blend changed under you.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap; include_bounds adds a depsgraph evaluation.".into(),
@@ -628,7 +628,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "scene.object_inspect".into(),
             category: "scene".into(),
-            summary: "Returns one object's full detail at a frame (world matrix, evaluated bounds, mesh stats, shape keys, custom properties, drivers, F-curves), or evaluated transforms of many objects at many frames.".into(),
+            summary: "Returns one object's detail at a frame (matrix, bounds, mesh stats, shape keys, properties, drivers, F-curves), or evaluated transforms of many objects at many frames.".into(),
             description: "Modes: name alone (optionally with frame) -> full detail; objects, frames or bones, or no name -> evaluated rows.\nFull detail reports the raw local transform in radians and degrees; world matrix and bounds come from the depsgraph.\nUse scene.inspect for a whole-scene overview and script.run (D and C) for RNA properties not covered here.".into(),
             side_effects: "Temporarily sets the scene frame and restores it; evaluates the depsgraph.".into(),
             cost_hint: "Cheap.".into(),
@@ -771,7 +771,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "scene.validate".into(),
             category: "scene".into(),
-            summary: "Run read-only scene health checks (drivers, dependency cycles, missing images, missing materials, zero scale, render settings) and return errors, warnings and info notes.".into(),
+            summary: "Runs read-only scene health checks (drivers, dependency cycles, missing images or materials, zero scale, render settings).".into(),
             description: "Every issue carries severity, code, the offending object/datablock and a message.\nDependency cycles are severity warning.\nHealth facts cover drivers, dependency cycles, missing images, missing materials and zero scale.\nUse scene.inspect for settings and objects, scene.object_inspect for one reported object.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap; grows with drivers, F-curves and objects.".into(),

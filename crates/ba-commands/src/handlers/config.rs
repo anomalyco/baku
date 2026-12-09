@@ -362,51 +362,13 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
     Ok(())
 }
 
-/// Collect the requested updates from `config.set` params.
-///
-/// Every documented form is accepted:
-///
-/// ```json
-/// {"values": {"gpu_slots": 4}}
-/// {"key": "gpu_slots", "value": 4}
-/// {"gpu_slots": 4}
-/// ```
-///
-/// `{"config": {"gpu_slots": 4}}` is an undocumented alias of `values` kept
-/// for backwards compatibility.
+/// Collect the requested updates from `config.set` params: every config key is a parameter of
+/// its own (`{"gpu_slots": 4, "log_level": "debug"}`), next to `persist` and `apply_engine`.
 pub fn parse_updates(params: &Value) -> Result<BTreeMap<String, Value>, CommandError> {
     let mut updates = BTreeMap::new();
-    for field in ["config", "values"] {
-        let Some(nested) = params.get(field) else {
-            continue;
-        };
-        let obj = nested
-            .as_object()
-            .ok_or_else(|| invalid(field, "expected an object of config keys"))?;
-        for (key, value) in obj {
-            updates.insert(key.clone(), value.clone());
-        }
-    }
-    if let Some(key) = params.get("key").and_then(|v| v.as_str()) {
-        let key = key.trim();
-        if key.is_empty() {
-            return Err(invalid("key", "config.key must not be empty"));
-        }
-        let value = params.get("value").cloned().ok_or_else(|| {
-            CommandError::new(
-                ErrorCode::ValidationError,
-                "config.value is required when config.key is set",
-            )
-            .with_hint("Example: {\"key\": \"gpu_slots\", \"value\": 4}")
-        })?;
-        updates.insert(key.to_string(), value);
-    }
     for (key, value) in params.as_object().into_iter().flatten() {
-        match key.as_str() {
-            "key" | "value" | "values" | "config" | "persist" | "apply_engine" | "delete_file" => {}
-            _ => {
-                updates.entry(key.clone()).or_insert_with(|| value.clone());
-            }
+        if !matches!(key.as_str(), "persist" | "apply_engine") {
+            updates.insert(key.clone(), value.clone());
         }
     }
     for key in updates.keys() {
@@ -621,11 +583,12 @@ fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Com
     let updates = parse_updates(params)?;
     if updates.is_empty() {
         return Err(
-            CommandError::new(ErrorCode::ValidationError, "config.set received no keys")
-                .with_hint(format!(
-                    "Pass {{\"key\": \"gpu_slots\", \"value\": 4}}, a \"config\" object, or flat keys among: {}",
+            CommandError::new(ErrorCode::ValidationError, "config.set received no keys").with_hint(
+                format!(
+                    "Pass each key as a parameter, e.g. {{\"gpu_slots\": 4}}; keys: {}",
                     KEYS.join(", ")
-                )),
+                ),
+            ),
         );
     }
     let persist = params.get("persist").and_then(Value::as_bool) == Some(true);
@@ -934,36 +897,20 @@ mod tests {
     }
 
     #[test]
-    fn updates_parse_all_documented_forms() {
-        // The documented multi-key form ("values") is the one the daemon used to reject.
-        let values = parse_updates(&json!({
-            "values": {"log_level": "debug", "inline_thumbnail_max_dim": 512}
+    fn updates_are_the_config_keys_passed_as_parameters() {
+        let updates = parse_updates(&json!({
+            "log_level": "debug", "inline_thumbnail_max_dim": 512, "persist": false, "apply_engine": true
         }))
         .unwrap();
-        assert_eq!(values["log_level"], json!("debug"));
-        assert_eq!(values["inline_thumbnail_max_dim"], json!(512));
-        assert_eq!(values.len(), 2);
+        assert_eq!(updates["log_level"], json!("debug"));
+        assert_eq!(updates["inline_thumbnail_max_dim"], json!(512));
+        assert_eq!(updates.len(), 2);
 
-        let nested = parse_updates(&json!({"config": {"gpu_slots": 3}})).unwrap();
-        assert_eq!(nested["gpu_slots"], json!(3));
-        let pair = parse_updates(&json!({"key": "gpu_slots", "value": 3})).unwrap();
-        assert_eq!(pair["gpu_slots"], json!(3));
-        let flat = parse_updates(&json!({"gpu_slots": 3, "persist": false})).unwrap();
-        assert_eq!(flat["gpu_slots"], json!(3));
-        assert_eq!(flat.len(), 1);
-
-        // "values" is control metadata, never a config key name.
-        let with_flags = parse_updates(&json!({
-            "values": {"gpu_slots": 2}, "persist": false
-        }))
-        .unwrap();
-        assert_eq!(with_flags.len(), 1);
-        assert_eq!(with_flags["gpu_slots"], json!(2));
-
-        assert!(parse_updates(&json!({"values": []})).is_err());
-        assert!(parse_updates(&json!({"values": {"nonsense": 1}})).is_err());
+        // One way per thing: no nested map, no key/value pair.
+        assert!(parse_updates(&json!({"values": {"gpu_slots": 3}})).is_err());
+        assert!(parse_updates(&json!({"config": {"gpu_slots": 3}})).is_err());
+        assert!(parse_updates(&json!({"key": "gpu_slots", "value": 3})).is_err());
         assert!(parse_updates(&json!({"nonsense": 1})).is_err());
-        assert!(parse_updates(&json!({"key": "gpu_slots"})).is_err());
     }
 
     #[test]
@@ -1019,7 +966,7 @@ mod tests {
     #[test]
     fn persist_reset_empty_file_parent_perms_and_mixed_updates() {
         let mixed = parse_updates(&json!({
-            "values": {"gpu_slots": 3},
+            "gpu_slots": 3,
             "log_level": "debug",
         }))
         .unwrap();

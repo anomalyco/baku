@@ -2340,9 +2340,9 @@ fn every_deleted_command_replacement_proven() {
             const defaults = (await ba.config.get({})).defaults;
             const key = "inline_thumbnail_max_dim";
             const target = defaults[key] === 513 ? 512 : 513;
-            const changed = await ba.config.set({key, value: target});
+            const changed = await ba.config.set({[key]: target});
             const after = (await ba.config.get({})).config[key];
-            const restored = await ba.config.set({key, value: defaults[key]});
+            const restored = await ba.config.set({[key]: defaults[key]});
             const back = (await ba.config.get({})).config[key];
             return {updated: changed.updated.includes(key), target, after,
                     default: defaults[key], back};

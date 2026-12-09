@@ -483,10 +483,13 @@ fn schema_table(schema: &Value, expand_nested: bool) -> String {
                 facts.push(format!("{label}={value}"));
             }
         }
-        let description = property
-            .get("description")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
+        // The title is the short phrase tools/list shows; the description adds the rest.
+        let description = [property.get("title"), property.get("description")]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(". ");
         text.push_str(&format!(
             "  {:<width$}  {}{}\n",
             name,

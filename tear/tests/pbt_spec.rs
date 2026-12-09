@@ -509,19 +509,9 @@ fn safe_params(name: &str, mut params: Value) -> Value {
     if name != "config.set" {
         return params;
     }
-    let unsafe_key = |v: &Value| v.as_str().is_some_and(|k| UNSAFE_CONFIG_KEYS.contains(&k));
     if let Some(obj) = params.as_object_mut() {
-        if obj.get("key").is_some_and(unsafe_key) {
-            obj.remove("key");
-            obj.remove("value");
-        }
         for key in UNSAFE_CONFIG_KEYS {
             obj.remove(*key);
-        }
-        if let Some(values) = obj.get_mut("values").and_then(Value::as_object_mut) {
-            for key in UNSAFE_CONFIG_KEYS {
-                values.remove(*key);
-            }
         }
     }
     params

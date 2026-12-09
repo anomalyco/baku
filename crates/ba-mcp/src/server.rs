@@ -29,21 +29,23 @@ pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-11-25";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
-/// What is MCP-specific; [`instructions`] adds the guide (`ba guide`), which is the same for
-/// every interface.
-pub const MCP_INSTRUCTIONS: &str = "blender-agent: one tool per command (title = command name; \
-dots become _, so camera.project is camera_project). In code mode call them inside execute as \
-await tools.ba.<tool>(args). ba_describe {\"command\": \"<name>\"} gives a command's signature \
-and an example (full: true for its full text), {\"errors\": true} every error code. Every tool \
-returns structuredContent (typed by the tool's outputSchema unless the server runs with \
---no-output-schema) and the same JSON as text; renders add an inline PNG. A failed call has \
-isError true and text starting with the code (\"NOT_FOUND: ...\"), then the error object as \
-JSON (code mode throws it as the Error message). Values are typed JSON: a text that looks like \
-JSON stays a string. Job-capable tools also take job_name with background: true.";
+/// What is MCP-specific; [`instructions`] adds the guide's every-route part (`ba guide` without
+/// its CLI section).
+pub const MCP_INSTRUCTIONS: &str = "blender-agent: one tool per command (title = command name). \
+In code mode call them inside execute as await tools.ba.<tool>(args). ba_describe \
+{\"command\": \"<name>\"} gives a command's signature and an example (full: true for its full \
+text), {\"errors\": true} every error code. A result is structuredContent and the same JSON as \
+text; renders add the picture as an image block. A failed call has isError true and text \
+starting with the code (\"NOT_FOUND: ...\"), then the error object as JSON (code mode throws it \
+as the Error message). Values are typed JSON: a text that looks like JSON stays a string. \
+Job-capable tools also take job_name with background: true.";
 
-/// The server's `instructions`: [`MCP_INSTRUCTIONS`], then the guide.
+/// The server's `instructions`: [`MCP_INSTRUCTIONS`], then the guide's every-route part.
 pub fn instructions() -> String {
-    format!("{MCP_INSTRUCTIONS}\n\n{}", ba_spec::guide::guide())
+    format!(
+        "{MCP_INSTRUCTIONS}\n\n{}",
+        ba_spec::guide::core().trim_end()
+    )
 }
 
 const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;

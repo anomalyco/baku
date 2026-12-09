@@ -143,7 +143,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "config.get".into(),
             category: "config".into(),
-            summary: "Return the effective daemon configuration and the built-in defaults. Use session.info for live session state.".into(),
+            summary: "Returns the effective daemon configuration and the defaults. → session.info: session state.".into(),
             description: "Use config.set to change a value.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap.".into(),
@@ -166,7 +166,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "config.set".into(),
             category: "config".into(),
-            summary: "Sets this session daemon's configuration (timeouts, GPU slots, script limits, ...); persist also saves them for future daemons. Use script.run for the scene's own render settings.".into(),
+            summary: "Sets this session daemon's configuration; persist also saves it for new daemons. → script.run: the scene's render settings.".into(),
             description: "Values are validated against documented types and ranges.\nRuntime effect by key: timeouts, log_level and inline_thumbnail_max_dim and the GPU admission keys apply now; cache_dir, idle_shutdown_secs, default_engine and cycles_device reach only new daemons through the file.\ndefault_engine does not retarget the open scene's render engine.".into(),
             side_effects: "Live config of this session daemon and the set keys in the user config file (e.g. ~/.config/blender-agent/config.json) when persist; never scene data.".into(),
             cost_hint: "Cheap.".into(),
@@ -175,24 +175,6 @@ pub fn specs() -> Vec<CommandSpec> {
                     Value::Object(map) => map,
                     _ => unreachable!(),
                 };
-                props.insert(
-                    "values".into(),
-                    json!({
-                        "type": "object",
-                        "description": "Partial map of configuration key to new value; unlisted keys stay unchanged.",
-                        "properties": config_properties(),
-                        "minProperties": 1,
-                        "additionalProperties": false
-                    }),
-                );
-                props.insert(
-                    "key".into(),
-                    json!({"type": "string", "enum": key_enum.clone(), "description": "Single configuration key to update, paired with value; alternative to values."}),
-                );
-                props.insert(
-                    "value".into(),
-                    json!({"description": "New value for key."}),
-                );
                 props.insert(
                     "persist".into(),
                     json!({"type": "boolean", "default": false, "description": "Also merge the keys set here into the user config file, keeping its other keys, so every new daemon on this machine inherits them."}),
@@ -217,8 +199,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 "required": ["updated", "config"]
             }),
             examples: vec![
-                CommandExample { params: json!({"values": {"log_level": "debug", "inline_thumbnail_max_dim": 512}}), note: "Verbose logs and larger inline thumbnails.".into() },
-                CommandExample { params: json!({"values": {"default_timeout_ms": 1800000, "idle_shutdown_secs": 0}}), note: "Allow 30-minute commands and keep the daemon alive.".into() },
+                CommandExample { params: json!({"log_level": "debug", "inline_thumbnail_max_dim": 512}), note: "Verbose logs and larger inline thumbnails.".into() },
+                CommandExample { params: json!({"default_timeout_ms": 1800000, "idle_shutdown_secs": 0}), note: "Allow 30-minute commands and keep the daemon alive.".into() },
             ],
             mutating: true,
             returns_image: false,

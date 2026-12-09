@@ -21,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "session.ping".into(),
             category: "session".into(),
-            summary: "Check the daemon is alive and report Blender version, uptime and GPU status. Use session.info for file, dirty and snapshot details.".into(),
+            summary: "Checks the daemon is alive: Blender version, uptime, GPU status. → session.info: file and snapshots.".into(),
             description: "Never reads scene data.\nWith init_gpu=false, answered immediately even while a job runs or others are queued; init_gpu=true runs after the jobs queued before it.\nUse scene.inspect or scene.validate for questions about scene content.".into(),
             side_effects: "init_gpu=true initializes the daemon's GPU/offscreen render context; VRAM stays allocated until shutdown.".into(),
             cost_hint: "Cheap; init_gpu pays GPU setup on the first call.".into(),
@@ -59,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "session.info".into(),
             category: "session".into(),
-            summary: "Returns this session's metadata: pid, uptime, open file and its size and modification time, dirty flag, snapshot list, build, GPU state and command list. Use session.ping for a minimal health check.".into(),
+            summary: "Returns this session's metadata: pid, uptime, open file (size, mtime), dirty flag, snapshots, build, GPU state, commands. → session.ping: a minimal check.".into(),
             description: "file reports the saved .blend's size and modification time: compare them with an earlier call's to tell whether another session or tool saved over it, without reading the scene.\nCompare two digests to detect whether anything that reaches a render changed.\nThe digest is the contact sheet's tile cache key.\nsnapshots lists the checkpoints in creation order; use scene.inspect for scene contents.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap; digest=true costs a scene save.".into(),
@@ -151,7 +151,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "session.reset".into(),
             category: "session".into(),
-            summary: "Loads Blender factory settings as an empty scene, then applies render resolution, EEVEE samples and FPS. Use snapshot.restore to return to a checkpoint.".into(),
+            summary: "Resets to an empty factory scene with the given resolution, EEVEE samples and FPS. → snapshot.restore: back to a checkpoint.".into(),
             description: "Discards every object and datablock in memory, including unsaved edits, scene settings, compositor, markers and view layers.\nClears the active filepath.\nOn-disk snapshots survive unless clear_snapshots=true.\nsession.open loads an existing .blend; script.run sets the scene's render settings without discarding it.".into(),
             side_effects: "Destroys all in-memory objects/datablocks and undo history, and resets the active filepath and dirty flag.".into(),
             cost_hint: "Independent of scene size: a factory-settings reload.".into(),
@@ -160,7 +160,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "width": {"type": "integer", "minimum": 4, "maximum": 65536, "default": 1920, "description": "Render width in pixels."},
                     "height": {"type": "integer", "minimum": 4, "maximum": 65536, "default": 1080, "description": "Render height in pixels."},
-                    "samples": {"type": "integer", "minimum": 1, "maximum": 16777216, "default": 16, "description": "EEVEE taa_render_samples."},
+                    "samples": {"title": "EEVEE taa_render_samples", "type": "integer", "minimum": 1, "maximum": 16777216, "default": 16},
                     "fps": {"type": "integer", "minimum": 1, "maximum": 32767, "default": 24, "description": "Scene frame rate in frames per second."},
                     "clear_snapshots": {"type": "boolean", "default": false, "description": "Also delete this session's RAM-backed snapshots."}
                 },
@@ -187,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "session.open".into(),
             category: "session".into(),
-            summary: "Opens a .blend file in-process, replacing all current scene data. Use asset.load to add another .blend's data-blocks to the current scene.".into(),
+            summary: "Opens a .blend file, replacing the current scene data. → asset.load: add another .blend's data-blocks.".into(),
             description: "In-memory changes that were not saved or snapshotted are lost.\nUpdates the active filepath and dirty flag.\nUse snapshot.restore for RAM-backed undo within this session; session.reset for an empty scene.".into(),
             side_effects: "Replaces all scene data and the active filepath.".into(),
             cost_hint: "Grows with file size and datablock count.".into(),
@@ -219,7 +219,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "session.save".into(),
             category: "session".into(),
-            summary: "Write the current scene to a .blend file. Use snapshot.save for in-session RAM checkpoints.".into(),
+            summary: "Write the current scene to a .blend file. → snapshot.save: RAM checkpoints.".into(),
             description: "Datablocks with zero users are written too, and reload with zero users via session.open.\nUse asset.export for glTF/USD/FBX exchange formats.".into(),
             side_effects: "Writes or overwrites the target file; with copy=false also changes the session filepath and clears dirty.".into(),
             cost_hint: "Grows with scene size and compression.".into(),
@@ -227,7 +227,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "minLength": 1, "description": "Destination .blend file path; parent directories are created when missing."},
-                    "copy": {"type": "boolean", "default": false, "description": "Write a copy, leaving the active filepath and dirty flag untouched."},
+                    "copy": {"title": "Write a copy, leaving the active filepath and dirty flag untouched", "type": "boolean", "default": false},
                     "compress": {"type": "boolean", "default": false, "description": "Compress the .blend with zstd."}
                 },
                 "required": ["path"],
@@ -263,7 +263,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "session.shutdown".into(),
             category: "session".into(),
-            summary: "Stops this session's daemon and workers and deletes its RAM-backed snapshots. Use session.reset to clear the scene without stopping the process.".into(),
+            summary: "Stops this session's daemon and deletes its snapshots. → session.reset: clear and keep running.".into(),
             description: "Answers before stopping the socket server, removing its snapshot files and socket, and shutting Blender down; the connection closes immediately after.\nDoes not wait for jobs: a running job is asked to stop at its next safe point, queued jobs are cancelled.\nUnsaved changes are lost; call session.save or snapshot.save first.".into(),
             side_effects: "Terminates the daemon process and deletes its RAM-backed snapshots; irreversible for unsaved scene changes.".into(),
             cost_hint: "Cheap; through ba or MCP, blocks until the process exits.".into(),

@@ -14,22 +14,6 @@ use super::scene::{as_vec3, round_vec3, shim_err};
 
 const MAX_BMESH_OPS: usize = 128;
 
-const BMESH_OPS: &[&str] = &[
-    "subdivide",
-    "extrude",
-    "bevel",
-    "smooth",
-    "triangulate",
-    "recalc_normals",
-    "scale_verts",
-    "transform",
-    "noise_displace",
-    "gaussian_deform",
-    "merge_by_distance",
-    "inset",
-    "set_smooth_shading",
-];
-
 fn validation(message: impl Into<String>) -> CommandError {
     CommandError::new(ErrorCode::ValidationError, message)
         .with_hint("Run `ba describe <command>` to inspect the expected mesh fields.")
@@ -142,10 +126,10 @@ fn validate_ops(params: &Value) -> Result<Vec<Value>, CommandError> {
             .as_object()
             .ok_or_else(|| validation(format!("ops[{index}] must be an object")))?;
         let name = map.get("op").and_then(Value::as_str);
-        match name {
-            Some(name) if BMESH_OPS.contains(&name) => {}
-            Some(name) => {
-                let mut available = BMESH_OPS.to_vec();
+        match name.map(|name| (name, ba_spec::specs::mesh::op_schema(name))) {
+            Some((name, Some(schema))) => check_op(index, name, op, &schema)?,
+            Some((name, None)) => {
+                let mut available = ba_spec::specs::mesh::op_names();
                 available.sort_unstable();
                 return Err(validation(format!("Unknown bmesh op '{name}'"))
                     .with_hint("Use one of the documented bmesh operations.")
@@ -164,6 +148,37 @@ fn validate_ops(params: &Value) -> Result<Vec<Value>, CommandError> {
         }
     }
     Ok(ops.clone())
+}
+
+/// Check one `ops` entry against its op's own schema (the command schema lists only op names),
+/// naming the entry and the parameters its op takes.
+fn check_op(index: usize, name: &str, op: &Value, schema: &Value) -> Result<(), CommandError> {
+    let errors: Vec<String> = ba_spec::validate_params(op, schema)
+        .into_iter()
+        .map(|error| match error.strip_prefix("params") {
+            Some(rest) => format!("params.ops[{index}]{rest}"),
+            None => error,
+        })
+        .collect();
+    if errors.is_empty() {
+        return Ok(());
+    }
+    let accepted: Vec<&String> = schema["properties"]
+        .as_object()
+        .into_iter()
+        .flat_map(|props| props.keys())
+        .filter(|key| *key != "op")
+        .collect();
+    let names: Vec<&str> = accepted.iter().map(|key| key.as_str()).collect();
+    Err(CommandError::new(
+        ErrorCode::ValidationError,
+        format!("Invalid ops[{index}] ({name}): {}", errors.join("; ")),
+    )
+    .with_hint(format!(
+        "{name} takes {}; every op's parameters are in the full form of `ba describe mesh.bmesh_ops`.",
+        names.join(", ")
+    ))
+    .with_details(json!({"index": index, "op": name, "errors": errors, "accepted": names})))
 }
 
 /// Execute the bmesh pipeline and write geometry back atomically.
