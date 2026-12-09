@@ -951,43 +951,6 @@ fn image_commands_attach_inline_base64_png() {
         png_bytes()
     );
 
-    let fake = FakeClient::ok(json!({"thumbnail_base64": PNG_B64}));
-    let mut mcp = server(fake, vec![test_spec("render.frame", true, true)]);
-    let response = roundtrip(
-        &mut mcp,
-        &[json!({
-            "jsonrpc": "2.0",
-            "id": 31,
-            "method": "tools/call",
-            "params": {"name": "render_frame", "arguments": {}}
-        })],
-    );
-    assert_eq!(response[0]["result"]["content"][1]["mimeType"], "image/png");
-    assert_eq!(
-        STANDARD
-            .decode(
-                response[0]["result"]["content"][1]["data"]
-                    .as_str()
-                    .unwrap()
-            )
-            .unwrap(),
-        png_bytes()
-    );
-
-    let data_url = format!("data:image/png;base64,{PNG_B64}");
-    let fake = FakeClient::ok(json!({"thumbnail": data_url}));
-    let mut mcp = server(fake, vec![test_spec("render.frame", true, true)]);
-    let response = roundtrip(
-        &mut mcp,
-        &[json!({
-            "jsonrpc": "2.0",
-            "id": 33,
-            "method": "tools/call",
-            "params": {"name": "render_frame", "arguments": {}}
-        })],
-    );
-    assert_eq!(response[0]["result"]["content"][1]["mimeType"], "image/png");
-
     let text_path = dir.join("not-image.png");
     std::fs::write(&text_path, b"not a png").unwrap();
 
@@ -1015,6 +978,98 @@ fn image_commands_attach_inline_base64_png() {
         assert_eq!(content[0]["type"], "text");
     }
 
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn call_render_frame(result: Value) -> Value {
+    let mut mcp = server(
+        FakeClient::ok(result),
+        vec![test_spec("render.frame", true, true)],
+    );
+    let response = roundtrip(
+        &mut mcp,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 34,
+            "method": "tools/call",
+            "params": {"name": "render_frame", "arguments": {}}
+        })],
+    );
+    response[0]["result"].clone()
+}
+
+#[test]
+fn inline_thumbnail_is_the_image_block_and_never_text() {
+    let dir = temp_dir("thumbnail");
+    let file = dir.join("frame.jpg");
+    std::fs::write(&file, [0xff, 0xd8, 0xff, 0xe0, 0, 0]).unwrap();
+    let result = call_render_frame(json!({
+        "path": file.to_string_lossy(),
+        "inline_thumbnail": {"mime": "image/png", "encoding": "base64", "max_dim": 320,
+                             "width": 1, "height": 1, "bytes": png_bytes().len(), "base64": PNG_B64},
+        "warnings": []
+    }));
+    let content = result["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["mimeType"], "image/png");
+    assert_eq!(
+        STANDARD
+            .decode(content[1]["data"].as_str().unwrap())
+            .unwrap(),
+        png_bytes(),
+        "the thumbnail, not the written file, is the picture"
+    );
+    let text = content[0]["text"].as_str().unwrap();
+    assert!(!text.contains(PNG_B64), "base64 in the text block: {text}");
+    let structured = &result["structuredContent"];
+    assert!(structured["inline_thumbnail"].get("base64").is_none());
+    assert_eq!(structured["inline_thumbnail"]["width"], 1);
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *structured);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn images_that_cannot_be_attached_are_reported() {
+    let dir = temp_dir("unattached");
+    let exr = dir.join("frame.exr");
+    std::fs::write(&exr, [0x76, 0x2f, 0x31, 0x01, 2, 0, 0, 0]).unwrap();
+    let big = dir.join("big.png");
+    let mut bytes = png_bytes();
+    bytes.resize(ba_mcp::image::MAX_IMAGE_BYTES + 1, 0);
+    std::fs::write(&big, bytes).unwrap();
+    let missing = dir.join("missing.png");
+
+    for (file, warnings) in [
+        (
+            &exr,
+            json!(["Luminance stats are only decoded for PNG/JPEG"]),
+        ),
+        (&big, json!([])),
+        (&missing, Value::Null),
+    ] {
+        let path = file.to_string_lossy().to_string();
+        let mut daemon = json!({"path": path, "frame": 1});
+        if !warnings.is_null() {
+            daemon["warnings"] = warnings.clone();
+        }
+        let result = call_render_frame(daemon);
+        let content = result["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1, "no image block for {path}");
+        let reported = result["structuredContent"]["warnings"].as_array().unwrap();
+        let before = warnings.as_array().map_or(0, Vec::len);
+        assert_eq!(reported.len(), before + 1, "{reported:?}");
+        assert_eq!(
+            reported[..before],
+            warnings.as_array().map_or(&[][..], Vec::as_slice)[..]
+        );
+        assert!(
+            reported[before].as_str().unwrap().contains(&path),
+            "the warning names the file: {reported:?}"
+        );
+        let text: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text["warnings"], result["structuredContent"]["warnings"]);
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -74,7 +74,6 @@ dependencies = [
 name = "ba-mcp"
 version = "0.2.0"
 dependencies = [
- "ba-imaging",
  "ba-protocol",
  "ba-spec",
  "ba-supervisor",

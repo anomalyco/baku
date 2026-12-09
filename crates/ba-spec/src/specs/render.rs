@@ -162,7 +162,7 @@ fn inline_thumbnail_schema() -> Value {
     json!({
         "type": "boolean",
         "default": false,
-        "description": "Embeds a base64 PNG thumbnail in the result's inline_thumbnail; longest side config.inline_thumbnail_max_dim."
+        "description": "Adds a PNG thumbnail of the image (longest side config.inline_thumbnail_max_dim) as the result's inline_thumbnail, base64 on the CLI; over MCP it is the image block instead of the file."
     })
 }
 
@@ -178,9 +178,9 @@ fn inline_thumbnail_result() -> Value {
             "width": {"type": "integer"},
             "height": {"type": "integer"},
             "bytes": {"type": "integer", "description": "Size of the PNG before base64 encoding."},
-            "base64": {"type": "string"}
+            "base64": {"type": "string", "description": "CLI only; over MCP the image block carries the thumbnail."}
         },
-        "required": ["mime", "encoding", "max_dim", "width", "height", "bytes", "base64"],
+        "required": ["mime", "encoding", "max_dim", "width", "height", "bytes"],
         "additionalProperties": false
     })
 }
@@ -223,7 +223,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "preset": {"type": "string", "enum": ["scene", "workbench", "eevee_fast", "eevee_full"]},
                     "engine": {"type": "string"},
                     "device": {"type": "string", "description": "Processor the frame rendered on: CPU, or the Cycles GPU backend (OPTIX, CUDA, HIP, METAL, ONEAPI); GPU for the GPU engines."},
-                    "samples": {"type": "integer", "description": "Preview presets: samples rendered with."},
+                    "samples": {"type": "integer", "description": "Samples rendered with (override, preset's, else the scene's); absent for Workbench in preset scene."},
                     "simplify_subdiv": {"type": ["integer", "null"], "description": "Preview presets: Simplify subdivision level forced for this call; null when the preset turned Simplify off."},
                     "file_format": {"type": "string", "description": "Format written: the file_format param, else the scene's."},
                     "camera": {"type": ["string", "null"], "description": "Camera rendered through; null only when the scene has none."},

@@ -8,7 +8,6 @@ license.workspace = true
 ba-protocol = { path = "../ba-protocol" }
 ba-spec = { path = "../ba-spec" }
 ba-supervisor = { path = "../ba-supervisor" }
-ba-imaging = { path = "../ba-imaging" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 base64 = { workspace = true }

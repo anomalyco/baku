@@ -2,7 +2,8 @@
 //!
 //! A successful call returns the daemon's result as `structuredContent` (it
 //! validates against the tool's outputSchema, see [`crate::tools::output_schema`])
-//! and the same JSON as text, plus an image block for commands that render. A
+//! and the same JSON as text, plus an image block for commands that render: the picture is
+//! only ever the image block, never base64 in the text ([`take_image`]). A
 //! failed call returns `isError: true` with the error as `structuredContent`
 //! ([`error_value`]) and as text: a line that leads with the stable code, then the
 //! error JSON on a second line. A daemon built from another commit adds one
@@ -16,7 +17,7 @@
 use crate::client::{
     CODE_CONNECTION_ERROR, CODE_DAEMON_ERROR, CODE_PROTOCOL_ERROR, CODE_TIMEOUT, ClientError,
 };
-use crate::image::image_content;
+use crate::image::take_image;
 use crate::tools::{DESCRIBE_TOOL, SESSION_TOOL};
 use ba_protocol::ErrorCode;
 use ba_spec::CommandSpec;
@@ -37,14 +38,32 @@ pub fn tool_result(spec: &CommandSpec, result: &Value) -> Value {
         mcp_job_accepted(&mut structured);
     }
     drop_cli_lines(&mut structured);
+    let image = if spec.returns_image {
+        take_image(&mut structured).unwrap_or_else(|warning| {
+            add_warning(&mut structured, warning);
+            None
+        })
+    } else {
+        None
+    };
     let text = serde_json::to_string(&structured).unwrap_or_else(|_| "null".to_string());
     let mut content = vec![json!({"type": "text", "text": text})];
-    if spec.returns_image
-        && let Some(image) = image_content(result)
-    {
-        content.push(image);
-    }
+    content.extend(image);
     json!({"content": content, "structuredContent": structured, "isError": false})
+}
+
+/// Appends a note to the result's `warnings` list, which every image command's result has.
+fn add_warning(result: &mut Value, warning: String) {
+    let Some(object) = result.as_object_mut() else {
+        return;
+    };
+    match object
+        .entry("warnings")
+        .or_insert_with(|| Value::Array(Vec::new()))
+    {
+        Value::Array(warnings) => warnings.push(Value::String(warning)),
+        other => *other = json!([warning]),
+    }
 }
 
 /// The `daemon_stale` object when the daemon that answered is not this CLI's build.

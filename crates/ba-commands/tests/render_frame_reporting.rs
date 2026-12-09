@@ -1,0 +1,75 @@
+//! What render.frame reports about the frame it wrote: a JPEG's inline thumbnail is the written
+//! file downscaled (not a second render), and preset scene echoes the samples it rendered with.
+//! Cycles CPU, so it runs without a GPU.
+
+#![cfg(feature = "script")]
+
+use ba_commands::{HandlerRegistry, SessionState};
+use ba_protocol::BaConfig;
+use ba_spec::SpecRegistry;
+use blender_sys::BlenderEngine;
+use serde_json::{Value, json};
+
+const SCENE: &str = r#"
+const sc = C.scene;
+bpy.ops.mesh.primitive_cube_add();
+const cam = D.objects.new("Cam", D.cameras.new("Cam"));
+sc.collection.objects.link(cam);
+cam.location = [4, -4, 3];
+cam.rotation_euler = [1.1, 0, 0.785];
+sc.camera = cam;
+const sun = D.objects.new("Sun", D.lights.new("Sun", "SUN"));
+sc.collection.objects.link(sun);
+sun.data.energy = 3;
+sun.rotation_euler = [0.6, 0.2, 0.4];
+sc.render.engine = 'CYCLES';
+sc.cycles.samples = 1;
+"#;
+
+#[test]
+fn render_frame_reports_the_frame_it_wrote() {
+    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    let handlers = HandlerRegistry::new();
+    let specs = SpecRegistry::load_all();
+    let mut state = SessionState::new("teartest-render-frame-reporting");
+    let mut cfg = BaConfig {
+        gpu: ba_protocol::GpuMode::Off,
+        cycles_device: "CPU".into(),
+        ..BaConfig::default()
+    };
+    let mut ok = |cmd: &str, params: Value| -> Value {
+        handlers
+            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
+    };
+    let dir =
+        std::env::temp_dir().join(format!("ba_render_frame_reporting_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    ok("session.reset", json!({"width": 64, "height": 36}));
+    ok("script.run", json!({"code": SCENE}));
+
+    let out = dir.join("frame.jpg");
+    let result = ok(
+        "render.frame",
+        json!({"file_format": "JPEG", "inline_thumbnail": true, "path": out}),
+    );
+    let thumbnail = &result["inline_thumbnail"];
+    let max_dim = thumbnail["max_dim"].as_u64().unwrap() as u32;
+    let want = ba_imaging::make_thumbnail_base64(&out, max_dim).unwrap();
+    assert!(
+        thumbnail["base64"] == want,
+        "the thumbnail is not the written JPEG downscaled: {result}"
+    );
+    assert_eq!(result["stats"]["is_blank"], false, "{result}");
+    assert_eq!(result["samples"], 1, "the scene's samples: {result}");
+
+    let result = ok(
+        "render.frame",
+        json!({"samples": 2, "path": dir.join("two.png")}),
+    );
+    assert_eq!(result["samples"], 2, "the override: {result}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

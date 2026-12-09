@@ -2,7 +2,7 @@
 //!
 //! Exposes every ba-spec command as an MCP tool with a generated inputSchema,
 //! forwards calls to the in-process Blender daemon over its Unix socket, and
-//! attaches inline base64 image content for commands that render previews.
+//! attaches an image block to the results of commands that render.
 
 pub mod client;
 pub mod image;
@@ -16,7 +16,6 @@ pub use client::{
     BlenderClient, ClientError, RpcClient, SessionClient, SessionClientOptions, SessionTarget,
     launch_config, resolve_session_target,
 };
-pub use image::{image_content, sniff_mime};
 pub use server::{
     DEFAULT_PROTOCOL_VERSION, MCP_INSTRUCTIONS, McpServer, SERVER_NAME, SERVER_VERSION,
     SUPPORTED_PROTOCOL_VERSIONS,

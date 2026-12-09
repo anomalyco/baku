@@ -2027,7 +2027,8 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
                 )
             })?
             .len();
-        let stats = if matches!(format.as_str(), "PNG" | "JPEG") {
+        let decodable = matches!(format.as_str(), "PNG" | "JPEG");
+        let stats = if decodable {
             image_stats_json(&out)?
         } else {
             warnings.push(format!(
@@ -2036,7 +2037,20 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             ));
             Value::Null
         };
-        let thumb = if inline_thumbnail {
+        let thumb = if inline_thumbnail && decodable {
+            let thumb_err = |e: String| {
+                CommandError::new(
+                    ErrorCode::InternalError,
+                    format!("Could not make the thumbnail of {}: {e}", out.display()),
+                )
+            };
+            let t = ba_imaging::make_thumbnail_rgb8(&out, max_dim).map_err(thumb_err)?;
+            let tp = ba_imaging::encode_png_rgb8(&t).map_err(thumb_err)?;
+            thumbnail_object(&tp, t.width(), t.height(), max_dim)
+        } else if inline_thumbnail {
+            // ba-imaging decodes only PNG and JPEG, so the thumbnail of any other format is a
+            // small render of the same frame instead of a downscale of the written file.
+            let thumb_samples = if samples > 0 { samples } else { 4 };
             let (tp, tw, th) = render_thumb_png(
                 eng,
                 engine,
@@ -2044,15 +2058,18 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
                 res.width.max(1) as u32,
                 res.height.max(1) as u32,
                 max_dim,
-                if samples > 0 { samples } else { 4 },
+                thumb_samples,
                 simplify,
                 &ctx.state.shm_dir,
             )?;
+            warnings.push(format!(
+                "'{format}' is not decoded, so inline_thumbnail is a separate {thumb_samples}-sample render of the frame, not the written file."
+            ));
             thumbnail_object(&tp, tw, th, max_dim)
         } else {
             Value::Null
         };
-        // Rendered (the thumbnail of a non-PNG still renders too): the rest needs no GPU.
+        // Rendered (an undecodable format's thumbnail renders too): the rest needs no GPU.
         super::gpu::release_slot();
         (res.width, res.height, res.render_ms, bytes, stats, thumb)
     };
@@ -2086,8 +2103,17 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "inline_thumbnail": thumbnail,
         "warnings": warnings,
     });
-    if preview.is_some() {
+    // Samples rendered with: the override (or the preset's 4), else the scene's own.
+    let samples_used = match engine_name.as_str() {
+        _ if samples != 0 => Some(samples),
+        "CYCLES" => rna_i32(eng, "scene.cycles.samples"),
+        "BLENDER_EEVEE" => rna_i32(eng, "scene.eevee.taa_render_samples"),
+        _ => None,
+    };
+    if let Some(samples) = samples_used {
         result["samples"] = json!(samples);
+    }
+    if preview.is_some() {
         result["simplify_subdiv"] = if simplify >= 0 {
             json!(simplify)
         } else {
