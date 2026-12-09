@@ -1,11 +1,12 @@
 //! What render.frame reports about the frame it wrote: a JPEG's inline thumbnail is the written
-//! file downscaled (not a second render), and preset scene echoes the samples it rendered with.
+//! file downscaled (not a second render), preset scene echoes the samples it rendered with, and
+//! only PNG, JPEG and OPEN_EXR are written.
 //! Cycles CPU, so it runs without a GPU.
 
 #![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
-use ba_protocol::BaConfig;
+use ba_protocol::{BaConfig, ErrorCode};
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
@@ -37,21 +38,25 @@ fn render_frame_reports_the_frame_it_wrote() {
         cycles_device: "CPU".into(),
         ..BaConfig::default()
     };
-    let mut ok = |cmd: &str, params: Value| -> Value {
-        handlers
-            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
-            .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
+    let mut call = |cmd: &str, params: Value| {
+        handlers.dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
     };
+    macro_rules! ok {
+        ($cmd:expr, $params:expr $(,)?) => {{
+            let params: Value = $params;
+            call($cmd, params.clone()).unwrap_or_else(|e| panic!("{} {params} failed: {e:?}", $cmd))
+        }};
+    }
     let dir =
         std::env::temp_dir().join(format!("ba_render_frame_reporting_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    ok("session.reset", json!({"width": 64, "height": 36}));
-    ok("script.run", json!({"code": SCENE}));
+    ok!("session.reset", json!({"width": 64, "height": 36}));
+    ok!("script.run", json!({"code": SCENE}));
 
     let out = dir.join("frame.jpg");
-    let result = ok(
+    let result = ok!(
         "render.frame",
         json!({"file_format": "JPEG", "inline_thumbnail": true, "path": out}),
     );
@@ -65,11 +70,40 @@ fn render_frame_reports_the_frame_it_wrote() {
     assert_eq!(result["stats"]["is_blank"], false, "{result}");
     assert_eq!(result["samples"], 1, "the scene's samples: {result}");
 
-    let result = ok(
+    let result = ok!(
         "render.frame",
         json!({"samples": 2, "path": dir.join("two.png")}),
     );
     assert_eq!(result["samples"], 2, "the override: {result}");
+
+    // OPEN_EXR keeps linear data: written, not decoded.
+    let exr = dir.join("linear.exr");
+    let result = ok!(
+        "render.frame",
+        json!({"file_format": "OPEN_EXR", "path": exr}),
+    );
+    assert!(exr.is_file(), "{result}");
+    assert!(result["stats"].is_null(), "{result}");
+
+    // The scene's own format is the default, and any other format is refused before rendering.
+    ok!(
+        "script.run",
+        json!({"code": "C.scene.render.image_settings.file_format = 'TIFF'"}),
+    );
+    let tiff = dir.join("scene_format");
+    let err = call("render.frame", json!({"path": tiff})).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationError, "{err:?}");
+    assert!(std::fs::read_dir(&dir).unwrap().all(|e| {
+        !e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("scene_format")
+    }));
+    let result = ok!(
+        "render.frame",
+        json!({"file_format": "PNG", "path": dir.join("png.png")}),
+    );
+    assert_eq!(result["file_format"], "PNG");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

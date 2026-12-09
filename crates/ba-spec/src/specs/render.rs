@@ -210,7 +210,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "samples": {"type": "integer", "minimum": 1, "maximum": 16777216, "description": "Render-samples override."},
                     "engine": {"type": "string", "enum": ["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES"], "description": "Engine override; preset scene only."},
                     "camera": {"type": "string", "minLength": 1, "description": "Camera object to render through; scene.camera and camera-bound markers are restored afterwards."},
-                    "file_format": {"type": "string", "enum": ["PNG", "JPEG", "OPEN_EXR"], "description": "Output format override; preset scene only, as the preview presets always write PNG."},
+                    "file_format": {"type": "string", "enum": ["PNG", "JPEG", "OPEN_EXR"], "description": "Output format override (default: the scene's, which must be one of these); preset scene only, as the preview presets always write PNG."},
                     "film_transparent": {"type": "boolean", "description": "Transparent-film override."},
                     "device": device_schema(),
                     "inline_thumbnail": inline_thumbnail_schema()

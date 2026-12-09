@@ -67,18 +67,9 @@ const MAX_FRAME: i32 = 1_048_574;
 const SAMPLES_MAX: i32 = 16_777_216;
 
 const ALLOWED_ENGINES: &[&str] = &["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES"];
-const ALLOWED_FORMATS: &[&str] = &[
-    "PNG",
-    "JPEG",
-    "OPEN_EXR",
-    "TIFF",
-    "BMP",
-    "TARGA",
-    "TARGA_RAW",
-    "WEBP",
-    "HDR",
-    "AVIF",
-];
+/// render.frame's formats: PNG and JPEG are decoded for stats and thumbnails and attached
+/// by MCP; OPEN_EXR keeps linear float data.
+const ALLOWED_FORMATS: &[&str] = &["PNG", "JPEG", "OPEN_EXR"];
 const PREVIEW_MODES: &[&str] = &["workbench", "eevee_fast", "eevee_full"];
 /// Render-call simplify_subdiv that turns Simplify off for the call (eevee_full); -1 keeps the
 /// scene's own Simplify settings and >= 0 turns it on at that subdivision level.
@@ -1182,12 +1173,6 @@ fn extension_for(format: &str) -> &'static str {
     match format {
         "JPEG" => ".jpg",
         "OPEN_EXR" => ".exr",
-        "TIFF" => ".tif",
-        "BMP" => ".bmp",
-        "TARGA" | "TARGA_RAW" => ".tga",
-        "WEBP" => ".webp",
-        "HDR" => ".hdr",
-        "AVIF" => ".avif",
         _ => ".png",
     }
 }
@@ -1943,7 +1928,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     if !ALLOWED_FORMATS.contains(&format.as_str()) {
         return Err(invalid(
             format!("Unsupported file_format '{}'", format),
-            format!("Use one of: {}.", ALLOWED_FORMATS.join(", ")),
+            format!("Pass file_format, one of: {}.", ALLOWED_FORMATS.join(", ")),
         ));
     }
 

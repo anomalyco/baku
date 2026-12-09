@@ -421,6 +421,20 @@ fn describe_search_and_unknown_command() {
     assert_eq!(missing.status.code(), Some(2));
     assert_eq!(error_code(&missing), "UNKNOWN_COMMAND");
 
+    // config has one form, config.get/config.set; "ba config get" is not a command.
+    let shorthand = ba(runtime.path(), &["--no-start", "config", "get"]);
+    assert_eq!(shorthand.status.code(), Some(2));
+    assert_eq!(error_code(&shorthand), "UNKNOWN_COMMAND");
+    let suggestions = &stderr_json(&shorthand)["error"]["details"]["suggestions"];
+    assert!(
+        suggestions
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "config.get"),
+        "{suggestions}"
+    );
+
     let search = ba(runtime.path(), &["search", "ping", "--json"]);
     assert_eq!(search.status.code(), Some(0));
     let found = stdout_json(&search);
@@ -1501,7 +1515,6 @@ fn subcommand_help_prints_usage_and_exits_zero() {
         (&["daemon", "-h"], "Usage: ba daemon "),
         (&["daemon", "start", "--help"], "Usage: ba daemon "),
         (&["job", "--help"], "Usage: ba job "),
-        (&["config", "--help"], "Usage: ba config "),
         (&["commands", "--help"], "Usage: ba commands"),
         (&["describe", "--help"], "Usage: ba describe "),
         (&["search", "-h"], "Usage: ba search "),

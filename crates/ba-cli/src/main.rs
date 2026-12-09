@@ -4,7 +4,7 @@
 //!   * typed flag coercion from the ba-spec registry
 //!   * commands / describe / search from the local registry
 //!   * daemon start/stop/status/restart/list (named sessions)
-//!   * job / config passthrough aliases
+//!   * job passthrough aliases
 //!   * mcp stdio handoff
 
 mod client;

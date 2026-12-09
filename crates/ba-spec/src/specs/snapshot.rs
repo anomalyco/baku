@@ -82,7 +82,7 @@ pub fn specs() -> Vec<CommandSpec> {
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "minLength": 1, "description": "Snapshot name; '-1', 'undo', 'previous' and 'prev' mean one step back, same as steps=-1."},
+                    "name": {"type": "string", "minLength": 1, "description": "Snapshot name."},
                     "steps": {"type": "integer", "minimum": -100, "maximum": -1, "description": "Walk back this many snapshots from the current one, along parents then creation order."}
                 },
                 "additionalProperties": false
@@ -99,7 +99,6 @@ pub fn specs() -> Vec<CommandSpec> {
             examples: vec![
                 CommandExample { params: json!({"name": "base"}), note: "Return to the named 'base' checkpoint.".into() },
                 CommandExample { params: json!({"steps": -1}), note: "Undo one snapshot.".into() },
-                CommandExample { params: json!({"name": "-1"}), note: "Undo shorthand equivalent to steps=-1.".into() },
             ],
             mutating: true,
             returns_image: false,

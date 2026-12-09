@@ -108,12 +108,12 @@ fn snapshot_parent_chain_and_no_current_is_state_error() {
     );
 
     // Undo walks parents: s2 -> snap-0001 -> s1, then NOT_FOUND.
-    let undone = h.ok("snapshot.restore", json!({"name": "-1"}));
+    let undone = h.ok("snapshot.restore", json!({"steps": -1}));
     assert_eq!(undone["name"], "snap-0001");
     let undone = h.ok("snapshot.restore", json!({"steps": -1}));
     assert_eq!(undone["name"], "s1");
     let err = h
-        .call("snapshot.restore", json!({"name": "-1"}))
+        .call("snapshot.restore", json!({"steps": -1}))
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::NotFound);
     h.ok("snapshot.restore", json!({"name": "s2"}));
@@ -132,6 +132,37 @@ fn snapshot_parent_chain_and_no_current_is_state_error() {
             cur = h.state.snapshots.get(&c).and_then(|m| m.parent.clone());
         }
     }
+
+    h.state.clear_snapshots();
+    restore_name_is_only_a_snapshot_name(&mut h);
+}
+
+/// One Blender per process, so this runs inside the test above.
+fn restore_name_is_only_a_snapshot_name(h: &mut Harness) {
+    h.ok("snapshot.save", json!({"name": "base"}));
+    h.ok("snapshot.save", json!({"name": "edit"}));
+
+    // Undo has one form, steps; names are looked up as names.
+    for name in ["-1", "undo", "previous", "prev"] {
+        let err = h
+            .call("snapshot.restore", json!({"name": name}))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound, "{name}: {}", err.message);
+    }
+    assert_eq!(h.state.current_snapshot.as_deref(), Some("edit"));
+
+    // A snapshot may be called "undo": restoring it by name loads it, not its parent.
+    h.ok("snapshot.save", json!({"name": "undo"}));
+    h.ok("snapshot.save", json!({"name": "later"}));
+    let restored = h.ok("snapshot.restore", json!({"name": "undo"}));
+    assert_eq!(restored["name"], "undo");
+
+    // name and steps together are ambiguous.
+    let err = h
+        .call("snapshot.restore", json!({"name": "base", "steps": -1}))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationError);
+    assert_eq!(h.state.current_snapshot.as_deref(), Some("undo"));
 
     h.state.clear_snapshots();
 }

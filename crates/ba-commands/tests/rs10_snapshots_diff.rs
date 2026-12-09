@@ -227,13 +227,13 @@ fn rs10_snapshots_and_datablock_diff() {
     );
     assert_clean(&h.ok("snapshot.diff", json!({})));
 
-    // base has no parent: another undo is NOT_FOUND both ways.
-    for params in [json!({"name": "-1"}), json!({"steps": -1})] {
-        assert_eq!(
-            h.call("snapshot.restore", params).unwrap_err().code,
-            ErrorCode::NotFound
-        );
-    }
+    // base has no parent: another undo is NOT_FOUND.
+    assert_eq!(
+        h.call("snapshot.restore", json!({"steps": -1}))
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
 
     // Unknown snapshot names are NOT_FOUND.
     assert_eq!(

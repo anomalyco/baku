@@ -315,12 +315,10 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "script" => script_invocation(rest)?,
         "mcp" => Invocation::Mcp(parse_mcp_args(&rest)?),
         "version" => Invocation::Version,
-        "job" | "config" => {
+        "job" => {
             let (sub, tail) = rest.split_first().ok_or_else(|| {
-                CliError::parse(format!("'ba {command}' needs a subcommand")).with_hint(format!(
-                    "Example: ba {command} {}.",
-                    default_subcommand(&command)
-                ))
+                CliError::parse(format!("'ba {command}' needs a subcommand"))
+                    .with_hint(format!("Example: ba {command} list."))
             })?;
             eprintln!(
                 "[ba] warning: ba {command} {sub} is deprecated; use ba {command}.{sub} instead"
@@ -383,11 +381,6 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
         "job" if bare => concat!(
             "Usage: ba job <list|status|wait|cancel> [--param value ...]\n\n",
             "Deprecated shorthand (use ba job.<sub>) for job.list, job.status, job.wait and job.cancel; ba describe job.wait\n",
-            "shows a subcommand's parameters.\n"
-        ),
-        "config" if bare => concat!(
-            "Usage: ba config <get|set|reset> [--param value ...]\n\n",
-            "Deprecated shorthand (use ba config.<sub>) for config.get and config.set; ba describe config.set\n",
             "shows a subcommand's parameters.\n"
         ),
         _ => return None,
@@ -488,13 +481,6 @@ fn absolute(path: &str) -> std::path::PathBuf {
         std::env::current_dir()
             .map(|dir| dir.join(&path))
             .unwrap_or(path)
-    }
-}
-
-fn default_subcommand(command: &str) -> &'static str {
-    match command {
-        "job" => "list",
-        _ => "get",
     }
 }
 
@@ -734,7 +720,7 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
 
-        // job / config / mcp with trailing globals
+        // job / mcp with trailing globals
         let pj = parsed_for(&["job", "list", "--session", "s1"]);
         assert_eq!(pj.globals.session.as_deref(), Some("s1"));
         assert!(matches!(pj.invocation, Invocation::Run { ref cmd, .. } if cmd == "job.list"));
@@ -790,7 +776,7 @@ mod tests {
     }
 
     #[test]
-    fn translates_job_pool_config_aliases() {
+    fn translates_job_aliases() {
         match parsed_for(&["job", "wait", "--job-id", "j1"]).invocation {
             Invocation::Run { cmd, args } => {
                 assert_eq!(cmd, "job.wait");

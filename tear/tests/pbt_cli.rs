@@ -1264,7 +1264,7 @@ fn globals_case() -> Gen<GlobalsCase> {
                 (units, tail, RefInv::Run { cmd, args })
             }
             1 => {
-                let base = pick(src, &["job", "config"])?.to_string();
+                let base = "job".to_string();
                 let sub = word(src)?;
                 let rest = command_units(src)?;
                 let tail = gen_tail(src)?;
@@ -2276,10 +2276,7 @@ fn bad_case() -> Gen<BadCase> {
                     parse_error("bad boolean global", [vec![flag], core].concat()),
                 )
             }
-            7 => parse_error(
-                "alias without a subcommand",
-                s(&[pick(src, &["job", "config"])?]),
-            ),
+            7 => parse_error("alias without a subcommand", s(&["job"])),
             8 => parse_error("mcp with an argument", vec!["mcp".into(), word(src)?]),
             9 => {
                 let closed_specs: Vec<&CommandSpec> =

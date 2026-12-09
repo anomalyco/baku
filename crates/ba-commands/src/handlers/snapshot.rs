@@ -16,8 +16,6 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const UNDO_NAMES: [&str; 4] = ["-1", "undo", "previous", "prev"];
-
 /// Datablock kinds other than objects and materials that snapshot.diff reports, in order.
 const OTHER_KINDS: [&str; 10] = [
     "scenes",
@@ -117,7 +115,7 @@ fn snapshot_not_found(state: &SessionState, name: &str) -> CommandError {
         ErrorCode::NotFound,
         format!("Snapshot '{}' not found", name),
     )
-    .with_hint("Run session.info to see available snapshots, or snapshot.save to create one.")
+    .with_hint("Run session.info to see available snapshots, or snapshot.save to create one; snapshot.restore steps=-1 steps back one snapshot.")
     .with_details(json!({"name": name, "available": available}))
 }
 
@@ -369,16 +367,19 @@ pub fn restore(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let steps = params.get("steps").and_then(Value::as_i64);
+    if name_param.is_some() && steps.is_some() {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "Pass either 'name' or 'steps', not both",
+        )
+        .with_hint("name restores that snapshot; steps=-1 steps back one snapshot."));
+    }
 
     let target = if let Some(raw) = name_param {
-        if UNDO_NAMES.contains(&raw.to_ascii_lowercase().as_str()) {
-            walk_back(state, steps.map(|s| -s).unwrap_or(1))?
-        } else {
-            if !state.snapshots.contains_key(raw) {
-                return Err(snapshot_not_found(state, raw));
-            }
-            raw.to_string()
+        if !state.snapshots.contains_key(raw) {
+            return Err(snapshot_not_found(state, raw));
         }
+        raw.to_string()
     } else if let Some(steps) = steps {
         walk_back(state, -steps)?
     } else {

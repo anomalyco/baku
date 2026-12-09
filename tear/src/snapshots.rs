@@ -5,8 +5,8 @@
 //! transform it, custom props, hide flags, render-visibility flags, a zero-user material, a
 //! Principled Roughness value, delete, two rotation keys written the bulk way, a driver, and a
 //! mesh rebuilt with `from_pydata`) with the snapshot commands (`snapshot.save` named,
-//! auto-named and re-saved, `snapshot.restore` by name, undo alias `-1`/`undo`/`previous`/`prev`,
-//! by `steps` and the current snapshot, `snapshot.diff`) and `session.save` -> `session.open`.
+//! auto-named and re-saved, `snapshot.restore` by name (former undo words such as `-1` are
+//! plain names), by `steps` and the current snapshot, `snapshot.diff`) and `session.save` -> `session.open`.
 //!
 //! The model keeps each snapshot's saved scene, its parent and creation order. `snapshot.save`
 //! hashes every datablock in the saved file, so `snapshot.diff` compares datablocks by content:
@@ -21,7 +21,7 @@
 //!   changes and a consistent summary (**M-SNAP-2**; right after a restore or save it must be
 //!   empty, **M-SNAP-1**);
 //! - the session's shm dir holds exactly one .blend per snapshot the model has;
-//! - undo by alias or steps lands where the model's history says, or fails NOT_FOUND at the root
+//! - undo by steps lands where the model's history says, or fails NOT_FOUND at the root
 //!   (**M-SNAP-3**);
 //! - an edit of a missing object fails with SCRIPT_ERROR and changes nothing.
 //!
@@ -43,7 +43,8 @@ const MATS: [&str; 3] = ["M0", "M1", "M2"];
 /// "x y" and "x_y" map to the same file (a VALIDATION_ERROR); "snap-0002" collides with an
 /// auto name, which then skips it.
 const SNAP_NAMES: [&str; 6] = ["s1", "s2", "base", "snap-0002", "x y", "x_y"];
-const ALIASES: [&str; 4] = ["-1", "undo", "previous", "prev"];
+/// Undo words agents reach for; snapshot.restore looks them up as names like any other.
+const UNDO_WORDS: [&str; 4] = ["-1", "undo", "previous", "prev"];
 const PROP_KEYS: [&str; 2] = ["p", "q"];
 /// A fresh material's Principled BSDF Roughness, in tenths.
 const ROUGH_DEFAULT: i64 = 5;
@@ -97,7 +98,6 @@ impl PropVal {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum Restore {
     Name(String),
-    Alias(String),
     Steps(i64),
     /// Neither name nor steps: reload the current snapshot.
     Current,
@@ -428,7 +428,6 @@ impl Model {
     /// snapshot.restore: the restored name.
     fn restore(&mut self, by: &Restore) -> Result<String, ErrorCode> {
         let target = match by {
-            Restore::Alias(_) => self.walk_back(1)?,
             Restore::Name(n) if self.snaps.contains_key(n) => n.clone(),
             Restore::Name(_) => return Err(ErrorCode::NotFound),
             Restore::Steps(s) => self.walk_back(-s)?,
@@ -1273,14 +1272,14 @@ impl SnapshotsTest {
             }
             Op::Restore { by } => {
                 let p = match by {
-                    Restore::Alias(_) | Restore::Steps(_) => "M-SNAP-3",
+                    Restore::Steps(_) => "M-SNAP-3",
                     _ => "M-SNAP-1",
                 };
                 let mut next = m.clone();
                 let res = next.restore(by);
                 let exp = codes(&res);
                 let params = match by {
-                    Restore::Name(n) | Restore::Alias(n) => json!({"name": n}),
+                    Restore::Name(n) => json!({"name": n}),
                     Restore::Steps(s) => json!({"steps": s}),
                     Restore::Current => json!({}),
                 };
@@ -1414,7 +1413,7 @@ impl AppTest for SnapshotsTest {
                         "by",
                         g::frequency([
                             (9, g::object([("Name", g::element(pool.clone()))])),
-                            (9, g::object([("Alias", g::element(ALIASES))])),
+                            (2, g::object([("Name", g::element(UNDO_WORDS))])),
                             (9, g::object([("Steps", g::int(-4, -1))])),
                             (1, g::constant("Current")),
                         ]),

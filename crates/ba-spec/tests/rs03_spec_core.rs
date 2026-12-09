@@ -410,7 +410,7 @@ fn core_command_parameter_contracts() {
     assert_ok("snapshot.save", json!({}));
     assert_err("snapshot.restore", json!({"steps": 0}), "> maximum -1");
     assert_ok("snapshot.restore", json!({"steps": -1}));
-    assert_ok("snapshot.restore", json!({"name": "-1"}));
+    assert_ok("snapshot.restore", json!({"name": "base"}));
     assert_ok("snapshot.diff", json!({"name": "base"}));
 
     // scene.*
