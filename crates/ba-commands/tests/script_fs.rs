@@ -321,6 +321,73 @@ return o;",
 }
 
 #[test]
+fn a_member_fs_does_not_have_throws_at_the_access_naming_fs_methods() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let root = temp_dir("members");
+        let run = |s: &mut Session<'_>, code: &str| {
+            s.call("script.run", json!({"code": code, "root": root}))
+        };
+
+        // The read itself throws a TypeError, before any call: fs, require('fs') and the
+        // default import are one object.
+        let out = run(
+            &mut s,
+            "import fsd from 'fs';
+const seen = [];
+for (const get of [() => fs.appendFileSync, () => require('fs').appendFile, () => fsd.promises]) {
+  try { get(); seen.push('read'); } catch (e) { seen.push([e instanceof TypeError, e.message]); }
+}
+return seen;",
+        )
+        .unwrap();
+        let seen = out["result"].as_array().unwrap();
+        for (entry, member) in seen
+            .iter()
+            .zip(["appendFileSync", "appendFile", "promises"])
+        {
+            assert_eq!(entry[0], json!(true), "{out}");
+            let message = entry[1].as_str().unwrap_or_default();
+            assert!(message.contains(member), "{message}");
+            for method in ["read", "write", "list", "exists", "stat"] {
+                assert!(message.contains(method), "{message}");
+            }
+        }
+
+        // Uncaught, it fails the run at the access.
+        let err = run(&mut s, "fs.appendFileSync('log.txt', 'x');").unwrap_err();
+        assert!(err.message.contains("appendFileSync"), "{err:?}");
+        assert!(!err.message.contains("is not a function"), "{err:?}");
+
+        // fs's own methods work through every way to reach them, and fs stays a plain value.
+        let out = run(
+            &mut s,
+            "import fsd, { write } from 'fs';
+import * as ns from 'fs';
+write('a.txt', 'A');
+return [fs.read('a.txt'), fsd.read('a.txt'), require('fs').exists('a.txt'), ns.read('a.txt'),
+  (await import('fs')).list(), Object.keys(fs), 'read' in fs, JSON.stringify(fs), (await Promise.resolve(fs)) === fs];",
+        )
+        .unwrap();
+        assert_eq!(
+            out["result"],
+            json!([
+                "A",
+                "A",
+                true,
+                "A",
+                ["a.txt"],
+                ["read", "write", "list", "exists", "stat"],
+                true,
+                "{}",
+                true
+            ]),
+            "{out}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    });
+}
+#[test]
 fn a_run_returns_what_changed_and_the_problems_with_fixes() {
     shared_engine(false, |eng| {
         let mut s = Session::new(eng);

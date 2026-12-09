@@ -30,7 +30,7 @@ program sees:
 - `bulk.mesh_upload({object, positions: Float32Array, face_vertices: Int32Array,
   face_sizes: Int32Array, smooth?})`: typed arrays into `ba_mesh_upload` without JSON.
 - `params` (the caller's object) and `console` (lines returned in `logs`).
-- `fs.read/write/list/exists`: UTF-8 text files under the `root` param (read and write) and
+- `fs` (its methods: script.run's summary): UTF-8 text files under the `root` param (read and write) and
   the module paths (read only), by relative path, refused outside them like imports; writes are
   atomic (temporary file + rename) and listed in `files`.
 - `ba.step(name, fn, inputs?)`: runs `fn(inputs)` and checkpoints the scene in RAM (a .blend in
@@ -148,8 +148,8 @@ libc + libgcc_s; size and `--version` below.
   process, timers, `eval`), only the globals above. Limits: `timeout_ms` (wall clock,
   default `config.default_timeout_ms`), `max_heap_mb` (default 1024), `max_output_bytes`
   (default 4 MiB), value depth 128, source 256 KiB. Verified by tests: `while(true){}`
-  ends with `TIMEOUT`, an unbounded array with `MemoryLimitExceeded`, `require('fs')`
-  throws, `fetch`/`setTimeout`/`process` are undefined.
+  ends with `TIMEOUT`, an unbounded array with `MemoryLimitExceeded`, `require('fs')` is
+  ba's fs (`readFileSync` throws), `fetch`/`setTimeout`/`process` are undefined.
 - It is not a boundary for what commands can do: the program has every command's
   power, including `python.exec`, `ops.call`, `session.save`, `asset.export` and
   `addon.install`. script.run is an orchestration layer, not a sandbox for untrusted

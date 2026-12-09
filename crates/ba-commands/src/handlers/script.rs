@@ -627,10 +627,18 @@ export default Object.freeze({ data, context });
 
     type Builtins = Vec<(&'static str, CompiledModule)>;
 
+    /// fs, made by "bpy" (the first module a run evaluates, before any import binds fs): reading a
+    /// member fs does not have throws a TypeError naming its methods, at the read. then and
+    /// toJSON, which await and JSON.stringify look for, stay undefined.
+    const FS: &str = r#"
+{ const __ba_fs = __rna.hi(Object.prototype, function (k) { if (k === "then" || k === "toJSON") return undefined; throw new TypeError("fs has no member '" + k + "': its methods are " + Object.keys(this).map((m) => "fs." + m).join(", ")); }); for (const k of Object.keys(fs)) Object.defineProperty(__ba_fs, k, { value: fs[k], enumerable: true }); __rna.global("fs", __ba_fs); }
+"#;
+
     /// The builtin modules, compiled once per process.
     fn builtins(with_rna: bool) -> Result<&'static [(&'static str, CompiledModule)], CommandError> {
         fn compile(bpy: &str) -> Result<Builtins, String> {
-            [("bpy", bpy), ("mathutils", MATHUTILS)]
+            let bpy = format!("{bpy}{FS}");
+            [("bpy", bpy.as_str()), ("mathutils", MATHUTILS)]
                 .into_iter()
                 .map(|(id, code)| {
                     Modules::precompile(code, id, false)
@@ -1533,6 +1541,10 @@ export default Object.freeze({ data, context });
                 (
                     "global".into(),
                     HostValue::Function(HostFunction::direct(rna_global)),
+                ),
+                (
+                    "hi".into(),
+                    HostValue::Function(HostFunction::direct(rna_host_items)),
                 ),
             ])
         };
