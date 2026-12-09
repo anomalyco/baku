@@ -140,8 +140,7 @@ Hide over time with hide_render (what renders obey) or hide_viewport, never scal
   Color, Emission Strength (default 0). A polymorphic node repeats a name: set
   mix.data_type = 'RGBA', then mix.inputs.get('A') / .get('B') / outputs.get('Result') give the
   enabled socket (A_Color, B_Color, Result_Color); .get('A_Color') is null.
-  matrix_world: stale after location, rotation or scale writes until C.view_layer.update();
-  re-call C.evaluated_depsgraph_get() after it (or use C.view_layer.depsgraph).
+  matrix_world: stale after location, rotation or scale writes until C.view_layer.update().
   EEVEE refraction (glass, water): material.use_raytrace_refraction and
   C.scene.eevee.use_raytracing both on; either off renders the surface black.
   drivers: expression ≤ 255 bytes, simple only (Python auto-exec off); drivers.new makes an

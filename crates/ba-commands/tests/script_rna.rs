@@ -975,6 +975,42 @@ fn id_properties_refuse_evaluated_and_temporary_ids() {
         assert_eq!(out["dangling"], json!(true), "{out}");
     });
 }
+/// C.evaluated_depsgraph_get() is the view layer's depsgraph, which bpy keeps using across calls: the
+/// handle it returned died at the next RNA function call ("StructRNA of type Depsgraph may have moved
+/// since the last RNA function call"), so the second scene.ray_cast(dg, ...) threw.
+#[test]
+fn function_returned_depsgraph_outlives_later_calls() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            const me = D.meshes.new("dg_me");
+            me.from_pydata([[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]], [], [[0, 1, 2, 3]]);
+            C.scene.collection.objects.link(D.objects.new("dg_plane", me));
+            const dg = C.evaluated_depsgraph_get();
+            const first = C.scene.ray_cast(dg, [0, 0, 5], [0, 0, -1]);
+            const second = C.scene.ray_cast(dg, [0.5, 0.5, 5], [0, 0, -1]);
+            const vl = dg.view_layer;
+            C.view_layer.update();
+            const ev = D.objects.get("dg_plane").evaluated_get(dg);
+            return {
+              hits: [first[0], second[0], second[4].name],
+              view_layer: vl.name === C.view_layer.name,
+              after_update: dg.scene.name === C.scene.name,
+              evaluated: ev.name,
+            };
+            "#,
+        );
+        assert_eq!(out["hits"], json!([true, true, "dg_plane"]), "{out}");
+        assert_eq!(out["view_layer"], json!(true), "{out}");
+        assert_eq!(out["after_update"], json!(true), "{out}");
+        assert_eq!(out["evaluated"], json!("dg_plane"), "{out}");
+    });
+}
+
 /// Pointer properties whose struct is registered at runtime (an add-on's PropertyGroup: every Cycles
 /// settings group) resolve like any other struct. Blender gives such a struct its own editable `name`
 /// over the read-only one it inherits from PropertyGroup, so the type's property table listed `name`

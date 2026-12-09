@@ -8211,10 +8211,10 @@ index 00000000..46cc2adf
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..ff46dc87
+index 00000000..9e67e64e
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,4466 @@
+@@ -0,0 +1,4493 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -8248,6 +8248,7 @@ index 00000000..ff46dc87
 +
 +#include "DNA_anim_types.h"
 +#include "DNA_collection_types.h"
++#include "DNA_layer_types.h"
 +#include "DNA_light_types.h"
 +#include "DNA_material_types.h"
 +#include "BKE_node_runtime.hh"
@@ -8267,6 +8268,7 @@ index 00000000..ff46dc87
 +#include "BKE_nla.hh"
 +#include "BKE_object_types.hh"
 +#include "BKE_report.hh"
++#include "BKE_scene.hh"
 +#include "DEG_depsgraph.hh"
 +#include "DEG_depsgraph_build.hh"
 +#include "DEG_depsgraph_query.hh"
@@ -9002,9 +9004,34 @@ index 00000000..ff46dc87
 +  return ti.props[pi];
 +}
 +
++/** The view layer whose depsgraph this is, as a struct pointer; empty when no view layer holds it. */
++PointerRNA depsgraph_view_layer(const Depsgraph *depsgraph)
++{
++  Main *bmain = CTX_data_main(ba_creator_context());
++  for (Scene &scene : bmain->scenes) {
++    for (ViewLayer &view_layer : scene.view_layers) {
++      if (BKE_scene_get_depsgraph(&scene, &view_layer) == depsgraph) {
++        return RNA_pointer_create_discrete(&scene.id, RNA_ViewLayer, &view_layer);
++      }
++    }
++  }
++  return {};
++}
++
 +/** A sub-data or ID pointer without a known parent (function return values). */
 +uint64_t loose_handle(const PointerRNA &np)
 +{
++  if (np.type == RNA_Depsgraph) {
++    /* C.evaluated_depsgraph_get() is its view layer's depsgraph, which bpy keeps using across
++     * calls: derived from ViewLayer.depsgraph, as C.view_layer.depsgraph is. */
++    PointerRNA vl = depsgraph_view_layer(static_cast<const Depsgraph *>(np.data));
++    if (vl.data) {
++      PropertyRNA *via = RNA_struct_find_property(&vl, "depsgraph");
++      Handle h = make_handle(RNA_property_pointer_get(&vl, via), int64_t(loose_handle(vl)));
++      h.via = via;
++      return add_handle(std::move(h));
++    }
++  }
 +  Handle h = make_handle(np, -1);
 +  if (h.owner && h.ptr.data == h.owner) {
 +    g_live[h.owner_uid] = h.owner;
