@@ -23,6 +23,14 @@ function __own(o, k, read, write) { Object.defineProperty(o, k, { get: read }); 
 function __set(o, k, i, n) { const a = o[k]; a[i] = n; if (o.__wb !== undefined) o.__wb(a); }
 /* A Vector operand's components (a live RNA vector is one), else null; the type name bpy's errors give. */
 function __vecv(o) { return o instanceof __Vector ? o.v : o !== null && typeof o === "object" && o.__mu === "Vector" ? o.toArray() : null; }
+/* m @ v (column_vector_multiplication) for v's components d: the column count, or a 3D point for a 4x4. */
+function __mulv(m, d) {
+  const n = m.n, a = m.m, k = d.length;
+  if (n === 4 && k === 3) { const x = d[0], y = d[1], z = d[2]; return new __Vector([a[0] * x + a[4] * y + a[8] * z + a[12], a[1] * x + a[5] * y + a[9] * z + a[13], a[2] * x + a[6] * y + a[10] * z + a[14]]); }
+  if (k !== n) throw new Error("matrix * vector: len(matrix.col) and len(vector) must be the same, except for 4x4 matrix * 3D vector.");
+  const out = __arr(n); for (let row = 0; row < n; row++) { let s = 0; for (let c = 0; c < n; c++) s += a[n * c + row] * d[c]; out[row] = s; }
+  return new __Vector(out);
+}
 function __quatv(o) { return o instanceof __Quaternion ? o.q : o !== null && typeof o === "object" && o.__mu === "Quaternion" ? o.toArray() : null; }
 function __vecop(a, o, op, sign) {
   const b = __vecv(o); if (b === null) throw new TypeError("Vector " + op + ": (Vector " + sign + " " + __tname(o) + ") invalid type for this operation");
@@ -157,23 +165,15 @@ class __Matrix {
     }
     return det;
   }
+  /* bpy's m @ (Matrix_matmul): a Matrix, or a Vector of the column count (a 3D one for a 4x4, as a point). */
   matmul(o) {
     if (!(o instanceof __Matrix)) {
-      if (o !== null && o !== undefined && typeof o === "object" && (o instanceof __Vector || typeof o.length === "number" || o.v !== undefined)) return this.mulv(o);
-      throw new TypeError("mathutils: Matrix.matmul(): expected a Matrix or a vector, got " + (o === null ? "null" : typeof o));
+      const d = __vecv(o); if (d === null) throw new TypeError("Matrix multiplication: not supported between 'Matrix' and '" + __tname(o) + "' types");
+      return __mulv(this, d);
     }
     const n = this.n, a = this.m, b = o.m, r = __arr(n * n);
     for (let c = 0; c < n; c++) for (let row = 0; row < n; row++) { let s = 0; for (let k = 0; k < n; k++) s += a[n * k + row] * b[n * c + k]; r[n * c + row] = s; }
     return __Matrix.of(r, n);
-  }
-  mulv(v) {
-    const n = this.n, d = __seq(v), a = this.m, k = d.length;
-    if (n === 4 && k === 3) { const x = d[0], y = d[1], z = d[2]; return new __Vector([a[0] * x + a[4] * y + a[8] * z + a[12], a[1] * x + a[5] * y + a[9] * z + a[13], a[2] * x + a[6] * y + a[10] * z + a[14]]); }
-    if (n === 4 && k === 4) { const x = d[0], y = d[1], z = d[2], w = d[3]; return new __Vector([a[0] * x + a[4] * y + a[8] * z + a[12] * w, a[1] * x + a[5] * y + a[9] * z + a[13] * w, a[2] * x + a[6] * y + a[10] * z + a[14] * w, a[3] * x + a[7] * y + a[11] * z + a[15] * w]); }
-    if (n === 3 && k === 3) { const x = d[0], y = d[1], z = d[2]; return new __Vector([a[0] * x + a[3] * y + a[6] * z, a[1] * x + a[4] * y + a[7] * z, a[2] * x + a[5] * y + a[8] * z]); }
-    const vec = [0, 0, 0, 0], out = __arr(k); for (let i = 0; i < k; i++) vec[i] = d[i]; for (let i = k; i < n; i++) vec[i] = 1;
-    for (let row = 0; row < k; row++) { let s = 0; for (let c = 0; c < n; c++) s += a[n * c + row] * vec[c]; out[row] = s; }
-    return new __Vector(out);
   }
   inverted() {
     const n = this.n, a = this.m, w = 2 * n, d = new Float64Array(n * n * 2);

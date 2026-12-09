@@ -138,8 +138,8 @@ C.view_layer.update();
 const m = Matrix(ob.matrix_world);
 const e = m.to_euler();
 const [loc, rot, size] = m.decompose();
-const back = m.to_3x3().mulv([1, 0, 0]);
-const placed = m.mulv([1, 0, 0]);
+const back = m.to_3x3().matmul(Vector([1, 0, 0]));
+const placed = m.matmul(Vector([1, 0, 0]));
 const identity = m.inverted().matmul(m);
 return {
   flat: m.toFlat(),
@@ -191,7 +191,7 @@ return {
         assert_floats(&out, "decomposed_loc", &[1.0, 2.0, 3.0], 1e-5);
         assert_floats(&out, "decomposed_size", &[2.0, 2.0, 2.0], 1e-5);
         assert_floats(&out, "x_axis_world", &[0.0, 2.0, 0.0], 1e-5);
-        // A 4x4 mulv of a 3-vector is an affine transform: the translation comes along.
+        // A 4x4 matmul of a 3-vector is an affine transform: the translation comes along.
         assert_floats(&out, "x_axis_placed", &[1.0, 4.0, 3.0], 1e-5);
         assert!(
             (out["determinant"].as_f64().expect("number") - 8.0).abs() < 1e-4,
@@ -244,7 +244,7 @@ return {
   lrs_scale: [lrs.col(0).length, lrs.col(1).length, lrs.col(2).length],
   lrs_q_flat: lrs_q.toFlat(),
   lrs_flat: lrs.toFlat(),
-  basis: basis.mulv([0, 0, 0]).toArray(),
+  basis: basis.matmul(Vector([0, 0, 0])).toArray(),
   euler: e.toArray(),
   euler_turned: turned.toArray(),
   quat_of_euler: Euler([0, 0, Math.PI / 2]).to_quaternion().toArray(),
@@ -342,9 +342,10 @@ fn a_program_failure_keeps_the_programs_own_line() {
     });
 }
 
-/// bpy's `Matrix.to_translation()` and `.to_scale()`, `m.matmul(v)` with a Vector, an array
-/// or a live location proxy (all mulv), and `Vector(number)`: refused with a clear message
-/// rather than a one-element vector that only fails later.
+/// bpy's `Matrix.to_translation()` and `.to_scale()`, `m.matmul(v)` as bpy's `@` (a Vector,
+/// a live location, a matrix row or translation; a plain array or a number is a TypeError, a
+/// Vector of another size an Error), no `mulv`, and `Vector(number)`: refused with a clear
+/// message rather than a one-element vector that only fails later.
 #[test]
 fn matrix_translation_scale_and_vector_products() {
     shared_engine(false, |eng| {
@@ -355,39 +356,42 @@ const ob = D.objects.new('affine_probe', null);
 C.scene.collection.objects.link(ob);
 ob.location = [1, 0, 0];
 const by_vector = m.matmul(Vector([1, 0, 0]));
-const by_array = m.matmul([1, 0, 0]);
 const by_proxy = m.matmul(ob.location);
+const by_translation = m.matmul(Matrix.Translation([1, 0, 0]).translation);
+const by_row = m.to_3x3().matmul(Matrix([[1, 0, 0], [0, 1, 0], [0, 0, 1]])[0]);
+const thrown = (f) => { try { f(); return 'none'; } catch (e) { return e instanceof TypeError ? 'TypeError' : 'Error'; } };
 let scalar = null;
 try { Vector(3); } catch (e) { scalar = e.message; }
-let bad = null;
-try { m.matmul(2); } catch (e) { bad = e.message; }
+const refused = [thrown(() => m.matmul([1, 0, 0])), thrown(() => m.matmul(2)), thrown(() => m.matmul(Vector([1, 0]))), typeof m.mulv];
 return {
   translation: m.to_translation().toArray(),
   scale: m.to_scale().toArray(),
   by_vector: by_vector.toArray(),
-  by_array: by_array.toArray(),
   by_proxy: by_proxy.toArray(),
+  by_translation: by_translation.toArray(),
+  by_row: by_row.toArray(),
   numbers: Vector(1, 2, 3).toArray(),
   scalar,
-  bad,
+  refused,
 };"#,
         );
         assert_floats(&out, "translation", &[1.0, 2.0, 3.0], 1e-6);
         assert_floats(&out, "scale", &[2.0, 3.0, 4.0], 1e-6);
         // 2 * X plus the translation.
         assert_floats(&out, "by_vector", &[3.0, 2.0, 3.0], 1e-6);
-        assert_floats(&out, "by_array", &[3.0, 2.0, 3.0], 1e-6);
         assert_floats(&out, "by_proxy", &[3.0, 2.0, 3.0], 1e-6);
+        assert_floats(&out, "by_translation", &[3.0, 2.0, 3.0], 1e-6);
+        assert_floats(&out, "by_row", &[2.0, 0.0, 0.0], 1e-6);
         assert_floats(&out, "numbers", &[1.0, 2.0, 3.0], 0.0);
         let scalar = out["scalar"].as_str().unwrap_or_else(|| panic!("{out}"));
         assert!(
             scalar.contains("Vector expects an array or numbers") && scalar.contains("got 3"),
             "Vector(3): {out}"
         );
-        let bad = out["bad"].as_str().unwrap_or_else(|| panic!("{out}"));
-        assert!(
-            bad.contains("expected a Matrix or a vector"),
-            "matmul(2): {out}"
+        assert_eq!(
+            out["refused"],
+            json!(["TypeError", "TypeError", "Error", "undefined"]),
+            "{out}"
         );
     });
 }

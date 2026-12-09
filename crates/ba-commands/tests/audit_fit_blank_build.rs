@@ -186,8 +186,9 @@ return true;"#,
     );
 
     // Direction is kept through the fit: compare the camera's forward vector before and after.
-    let forward_before =
-        t.script("return D.objects.get('OrthoCam').matrix_world.to_3x3().mulv([0, 0, -1])");
+    let forward_before = t.script(
+        "return D.objects.get('OrthoCam').matrix_world.to_3x3().matmul(Vector([0, 0, -1]))",
+    );
     let loc_before = t.script("return D.objects.get('OrthoCam').location");
 
     // mode lens on an orthographic camera: centring shifts the camera sideways (default
@@ -210,8 +211,9 @@ return true;"#,
     close(&json!((f(&b[0]) + f(&b[2])) * 0.5), 0.5, 1e-3, "centred u");
     close(&json!((f(&b[1]) + f(&b[3])) * 0.5), 0.5, 1e-3, "centred v");
 
-    let forward_after =
-        t.script("return D.objects.get('OrthoCam').matrix_world.to_3x3().mulv([0, 0, -1])");
+    let forward_after = t.script(
+        "return D.objects.get('OrthoCam').matrix_world.to_3x3().matmul(Vector([0, 0, -1]))",
+    );
     for axis in 0..3 {
         close(
             &json!(f(&forward_before[axis]) - f(&forward_after[axis])),

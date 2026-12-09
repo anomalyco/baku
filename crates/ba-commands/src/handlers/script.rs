@@ -403,7 +403,7 @@ function __bone_members(p, name) {
   if (name === "PoseBone" || name === "EditBone") { __member(p, "children", function () { return __bone_children(this); }); }
   if (name === "EditBone") {
     __method(p, "align_orientation", function (other) { const d = __Vector(other.vector).normalized().mul(this.length); this.tail = __Vector(this.head).add(d).toArray(); this.roll = other.roll; });
-    __method(p, "transform", function (matrix, opts) { const o = opts === undefined || opts === null ? {} : opts; const m = matrix instanceof __Matrix ? matrix : __Matrix(matrix); const z = this.matrix.to_3x3().col(2); const head = m.mulv(__Vector(this.head)); const tail = m.mulv(__Vector(this.tail)); this.tail = tail.toArray(); this.head = head.toArray(); if (o.scale !== false) { const scale = m.median_scale; this.head_radius *= scale; this.tail_radius *= scale; } if (o.roll !== false) { this.align_roll(m.mulv(z)); } });
+    __method(p, "transform", function (matrix, opts) { const o = opts === undefined || opts === null ? {} : opts; const m = matrix instanceof __Matrix ? matrix : __Matrix(matrix); const z = this.matrix.to_3x3().col(2); const head = m.matmul(__Vector(this.head)); const tail = m.matmul(__Vector(this.tail)); this.tail = tail.toArray(); this.head = head.toArray(); if (o.scale !== false) { const scale = m.median_scale; this.head_radius *= scale; this.tail_radius *= scale; } if (o.roll !== false) { this.align_roll(m.matmul(z)); } });
   }
 }
 function __bonecollection_members(p) {
