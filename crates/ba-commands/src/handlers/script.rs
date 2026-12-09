@@ -231,7 +231,7 @@ function __vmath(p, len, sub, rmode) {
     def("conjugated", function () { return Q(this).conjugated(); });
     def("inverted", function () { return Q(this).inverted(); });
     def("mul", function (o) { return Q(this).mul(o); });
-    def("mulv", function (o) { return Q(this).mulv(o); });
+    def("matmul", function (o) { return Q(this).matmul(o); });
     def("slerp", function (o, t) { return Q(this).slerp(o, t); });
     def("dot", function (o) { return Q(this).dot(o); });
     def("to_matrix", function () { return Q(this).to_matrix(); });
@@ -265,9 +265,6 @@ const __DB = {
   reduce(f, init) { return init === undefined ? this.toArray().reduce(f) : this.toArray().reduce(f, init); },
   some(f) { return this.toArray().some(f); },
   every(f) { return this.toArray().every(f); },
-  keys() { return this.toArray().keys(); },
-  values() { return this.toArray().values(); },
-  entries() { return this.toArray().entries(); },
 };
 Object.defineProperty(__DB, "length", { get() { return __rna.plen(this.__o, this.__i); } });
 function __dyn_index(k) { const n = +k; return String(n) === k && n >= 0 ? n : -1; }
@@ -279,13 +276,13 @@ const __CB = {
   get(k, d) { const e = typeof k === "number" ? __rna.at(this.__h, k) : __rna.key(this.__h, String(k)); return e < 0 ? (d === undefined ? null : d) : __wrap(e); },
   at(i) { return this.get(i); },
   values() { return __rna.items(this.__h).map(__wrap); },
-  keys() { return this.values().map((o) => o.name); },
+  keys() { const out = []; for (const o of this.values()) { const k = o.name; if (k !== undefined && k !== null) { out.push(k); } } return out; },
   items() { return this.values().map((o, i) => { const k = o.name; return [k === undefined || k === null ? i : k, o]; }); },
   [Symbol.iterator]() { return this.values()[Symbol.iterator](); },
   forEach(f) { this.values().forEach(f); },
   map(f) { return this.values().map(f); },
   filter(f) { return this.values().filter(f); },
-  find(f) { if (typeof f === "function") { return this.values().find(f); } return this.keys().indexOf(f); },
+  find(f) { if (typeof f === "function") { return this.values().find(f); } return this.values().findIndex((o) => o.name === f); },
   foreach_get(attr, arr) { if (ArrayBuffer.isView(arr)) { __rna.foreach(this.__h, attr, arr, false, __kind(arr)); return; } if (!Array.isArray(arr)) { __kind(arr); } if (this.length === 0) { if (arr.length !== 0) { throw new TypeError("foreach_get('" + attr + "'): expected 0 items, got " + arr.length); } return; } const k = __ckind(this.__h, attr); const t = new __CTOR[k](arr.length); __rna.foreach(this.__h, attr, t, false, k); for (let i = 0; i < arr.length; i++) { arr[i] = (k === 6 || k === 10) ? t[i] !== 0 : t[i]; } },
   foreach_set(attr, arr) { if (ArrayBuffer.isView(arr)) { __rna.foreach(this.__h, attr, arr, true, __kind(arr)); return; } if (!Array.isArray(arr)) { __kind(arr); } if (this.length === 0) { if (arr.length !== 0) { throw new TypeError("foreach_set('" + attr + "'): expected 0 items, got " + arr.length); } return; } const k = __ckind(this.__h, attr); __rna.foreach(this.__h, attr, __ta(arr, k), true, k); },
   toString() { return "<" + this.__type + ">"; },

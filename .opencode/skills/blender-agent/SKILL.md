@@ -169,8 +169,9 @@ Hide over time with hide_render (what renders obey) or hide_viewport, never scal
                            .translation, .to_euler(), .decompose(), .inverted(); m[r][c] = x
                            and .translation = v write through to ob, as bpy
   f(k=v)                   f({k: v}): {index: 0, frame: 10}
-  no overloading           v.add(u), v.sub(u), v.mul(s | u per component), v.div(s), v.dot(u),
-                           v.cross(u), m.matmul(n); v * 2 throws; v.length is the magnitude
+  no overloading           @ is matmul: m.matmul(n | v), q.matmul(r | v); * is mul, per component
+                           or by a number: v.mul(u | s), q.mul(r | s); v.add(u), v.sub(u) take
+                           Vectors; v * 2 throws; v.length is the magnitude
   foreach_get/_set         typed arrays (fast path) or plain JS arrays, on vertices, UVs, shape
                            keys, Image.pixels, fcurve.keyframe_points
   bulk.*                   bulk.mesh_upload, bulk.vertex_groups

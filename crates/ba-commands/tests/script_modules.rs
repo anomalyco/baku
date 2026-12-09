@@ -727,7 +727,7 @@ fn bpy_and_mathutils_import_statically_and_dynamically_as_the_programs_own() {
         let out = s
             .run(
                 &root,
-                "import bpy, { data, context, ops, path } from 'bpy';\nimport mathutils, { Vector, Matrix } from 'mathutils';\nconst b = await import('bpy');\nconst m = await import('mathutils');\nreturn [bpy === globalThis.bpy, data === D, context === C, ops === bpy.ops, path === bpy.path, b.default === bpy, b.data === D, m.Vector === Vector, mathutils.Matrix === Matrix, m.default === mathutils, Vector([1, 2, 3]).add([1, 1, 1]).toArray()];",
+                "import bpy, { data, context, ops, path } from 'bpy';\nimport mathutils, { Vector, Matrix } from 'mathutils';\nconst b = await import('bpy');\nconst m = await import('mathutils');\nreturn [bpy === globalThis.bpy, data === D, context === C, ops === bpy.ops, path === bpy.path, b.default === bpy, b.data === D, m.Vector === Vector, mathutils.Matrix === Matrix, m.default === mathutils, Vector([1, 2, 3]).add(Vector([1, 1, 1])).toArray()];",
             )
             .unwrap();
         assert_eq!(

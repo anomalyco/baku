@@ -127,8 +127,10 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
                            compare .name across reloads
   temp_override(...)       2nd arg {active_object | object, selected_objects}; mode rejected,
                            use bpy.ops.object.mode_set
-  no overloading           v.add(u), v.sub(u), v.mul(s | u per component), v.div(s), v.dot(u),
-                           v.cross(u), m.matmul(n), m.mulv(v); v * 2 throws, 'at ' + v is the repr
+  no overloading           @ is matmul: m.matmul(n | v), q.matmul(r | v); * is mul, per component
+                           or by a number: v.mul(u | s), q.mul(r | s); v.add(u), v.sub(u) take
+                           Vectors; v.div(s), v.dot(u), v.cross(u), m.mulv(v); v * 2 throws,
+                           'at ' + v is the repr
   len(v)                   v.toArray().length (v.length is the magnitude, as bpy)
   mathutils                Vector([1,2,3]), Matrix(ob.matrix_world), Euler([0,0,1]),
                            Quaternion([1,0,0,0]), Color([1,0,0]), and mathutils.Vector:

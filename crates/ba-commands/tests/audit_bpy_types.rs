@@ -849,7 +849,7 @@ fn nodes_modifier_inputs_and_wrapper_identity() {
             r#"const ob = D.objects.get('GeoSource');
             const [hit, loc, norm, idx] = ob.closest_point_on_mesh([0, 0, 5]);
             const [chit, cloc, cnorm, cidx, cob, cmat] = C.scene.ray_cast(C.evaluated_depsgraph_get(), [-0.5, -0.5, 5], [0, 0, -1]);
-            return {hit: hit, loc: [loc.x, loc.y, loc.z], sub: loc.sub([0, 0, 1]).toArray(),
+            return {hit: hit, loc: [loc.x, loc.y, loc.z], sub: loc.sub(Vector([0, 0, 1])).toArray(),
                     norm: [norm.x, norm.y, norm.z], idx: typeof norm.normalized,
                     normZ: norm.z,
                     scene: [chit, cloc.x, cloc.y, cloc.z, cidx, cob && cob.name, typeof cmat.inverted]};"#,

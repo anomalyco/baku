@@ -442,7 +442,7 @@ const liveVector = {
   magnitude: ob.location.magnitude,
   squared: ob.location.length_squared,
   copy: ob.location.copy().toArray(),
-  added: ob.location.add([1, 1, 1]).toArray(),
+  added: ob.location.add(Vector([1, 1, 1])).toArray(),
   crossed: ob.location.cross([0, 0, 1]).toArray(),
   iterated: [...ob.location],
 };
@@ -729,5 +729,90 @@ return { length, mul, primitive, byTranslation, byTranslationX, byElement, rerea
         assert_eq!(out["items"], json!([["traps", true]]), "{out}");
         assert_eq!(out["entries"], json!("undefined"), "{out}");
         assert_eq!(out["missing"], Value::Null, "{out}");
+    });
+}
+
+/// The rest of bpy's operand rules: Quaternion.mul is component-wise (or by a number) and
+/// matmul the product (or a 3D Vector rotated), Vector.add/sub take Vectors only (a live
+/// vector or a matrix row is one), Euler.rotate and rotate_axis compose in bpy's order,
+/// collection keys() skips unnamed items, and a dynamic RNA array is a sequence without the
+/// JS iterators keys/values/entries.
+#[test]
+fn quaternions_vectors_and_sequences_follow_bpy() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng, "teartest-script-math-bpy-traps-2");
+        let out = s.script(
+            r#"const ob = D.objects.new('traps2', null);
+C.scene.collection.objects.link(ob);
+ob.location = [1, 2, 3];
+ob.rotation_mode = 'QUATERNION';
+ob.rotation_quaternion = Quaternion([0, 0, 1], Math.PI / 2);
+C.view_layer.update();
+const thrown = (f) => { try { f(); return 'none'; } catch (e) { return e instanceof TypeError ? 'TypeError' : 'Error'; } };
+const q = Quaternion([1, 2, 3, 4]);
+const quarter = Quaternion([0, 0, 1], Math.PI / 2);
+const quat = {
+  mul: q.mul(Quaternion([2, 2, 2, 2])).toArray(), scalar: q.mul(2).toArray(), mulArray: thrown(() => q.mul([1, 1, 1, 1])),
+  half: quarter.matmul(quarter).to_axis_angle()[1], rotated: quarter.matmul(Vector([1, 0, 0])).toArray(),
+  live: ob.rotation_quaternion.matmul(Vector([1, 0, 0])).toArray(), liveMul: ob.rotation_quaternion.mul(Quaternion([2, 2, 2, 2])).toArray(),
+  flat: thrown(() => q.matmul(Vector([1, 0]))), matmulArray: thrown(() => q.matmul([1, 0, 0])), mulv: typeof q.mulv,
+};
+const e = Euler([Math.PI / 2, 0, 0]);
+e.rotate(Euler([0, 0, Math.PI / 2]));
+const f = Euler([Math.PI / 2, 0, 0]);
+f.rotate_axis('Z', Math.PI / 2);
+const X = Euler([Math.PI / 2, 0, 0]).to_matrix(), Z = Euler([0, 0, Math.PI / 2]).to_matrix();
+const euler = { rotate: e.to_matrix().toFlat(), rotateWant: Z.matmul(X).toFlat(), axis: f.to_matrix().toFlat(), axisWant: X.matmul(Z).toFlat() };
+const v = Vector([1, 1, 1]);
+const vec = {
+  array: thrown(() => v.add([1, 1, 1])), subArray: thrown(() => v.sub([1, 1, 1])), live: thrown(() => ob.location.add([1, 1, 1])),
+  size: thrown(() => v.add(Vector([1, 2]))), euler: thrown(() => v.add(Euler([0, 0, 0]))),
+  byLive: v.add(ob.location).toArray(), byRow: v.add(Matrix([[1, 0, 0], [0, 1, 0], [0, 0, 1]])[0]).toArray(),
+  byTranslation: Vector([1, 2, 3]).sub(ob.matrix_world.translation).toArray(),
+};
+const me = D.meshes.new('traps2_me');
+me.vertices.add(3);
+const keys = { unnamed: me.vertices.keys(), indexed: me.vertices.items().map(([k]) => k), named: D.objects.keys().includes('traps2') };
+const px = D.images.new('traps2_px', 2, 2).pixels;
+let n = 0;
+for (const _ of px) n++;
+const seq = { iterators: [typeof px.keys, typeof px.values, typeof px.entries], spread: [...px].length, from: Array.from(px).length, length: px.length, forOf: n, first: typeof px[0] };
+return { quat, euler, vec, keys, seq };"#,
+        );
+        assert_floats(&out["quat"], "mul", &[2.0, 4.0, 6.0, 8.0], 0.0);
+        assert_floats(&out["quat"], "scalar", &[2.0, 4.0, 6.0, 8.0], 0.0);
+        assert_eq!(out["quat"]["mulArray"], json!("TypeError"), "{out}");
+        assert!(
+            (out["quat"]["half"].as_f64().unwrap() - std::f64::consts::PI).abs() < 1e-5,
+            "{out}"
+        );
+        assert_floats(&out["quat"], "rotated", &[0.0, 1.0, 0.0], 1e-6);
+        assert_floats(&out["quat"], "live", &[0.0, 1.0, 0.0], 1e-6);
+        let half = std::f64::consts::FRAC_1_SQRT_2 * 2.0;
+        assert_floats(&out["quat"], "liveMul", &[half, 0.0, 0.0, half], 1e-6);
+        assert_eq!(out["quat"]["flat"], json!("Error"), "{out}");
+        assert_eq!(out["quat"]["matmulArray"], json!("TypeError"), "{out}");
+        assert_eq!(out["quat"]["mulv"], json!("undefined"), "{out}");
+        let want = floats(&out["euler"]["rotateWant"]);
+        assert_floats(&out["euler"], "rotate", &want, 1e-5);
+        let want = floats(&out["euler"]["axisWant"]);
+        assert_floats(&out["euler"], "axis", &want, 1e-5);
+        for key in ["array", "subArray", "live", "size", "euler"] {
+            assert_eq!(out["vec"][key], json!("TypeError"), "{key}: {out}");
+        }
+        assert_floats(&out["vec"], "byLive", &[2.0, 3.0, 4.0], 0.0);
+        assert_floats(&out["vec"], "byRow", &[2.0, 1.0, 1.0], 0.0);
+        assert_floats(&out["vec"], "byTranslation", &[0.0, 0.0, 0.0], 1e-5);
+        assert_eq!(out["keys"]["unnamed"], json!([]), "{out}");
+        assert_eq!(out["keys"]["indexed"], json!([0, 1, 2]), "{out}");
+        assert_eq!(out["keys"]["named"], json!(true), "{out}");
+        assert_eq!(
+            out["seq"],
+            json!({"iterators": ["undefined", "undefined", "undefined"], "spread": 16, "from": 16, "length": 16, "forOf": 16, "first": "number"}),
+            "{out}"
+        );
     });
 }

@@ -1590,7 +1590,7 @@ impl AppTest for AuthoringTest {
                     "const ob = D.objects.get({})\n\
                      C.view_layer.update()\n\
                      const aim = Vector({}).sub(ob.matrix_world.translation).to_track_quat({}, {})\n\
-                     const r = ob.parent ? ob.parent.matrix_world.matmul(ob.matrix_parent_inverse).to_quaternion().inverted().mul(aim) : aim\n\
+                     const r = ob.parent ? ob.parent.matrix_world.matmul(ob.matrix_parent_inverse).to_quaternion().inverted().matmul(aim) : aim\n\
                      ob.rotation_euler = r.to_euler()",
                     q(&n),
                     js_v3(v3(*target)),
