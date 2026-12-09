@@ -17,28 +17,48 @@ function __callable(C) {
   for (const k of Object.getOwnPropertyNames(C)) if (k !== "length" && k !== "name" && k !== "prototype") Object.defineProperty(F, k, Object.getOwnPropertyDescriptor(C, k));
   return F;
 }
+/* bpy's owned values (a Matrix property, a matrix's rows and translation) read their owner on every
+   use and write each change back, as bpy's callbacks: read() gives the storage k, write(a) stores it. */
+function __own(o, k, read, write) { Object.defineProperty(o, k, { get: read }); Object.defineProperty(o, "__wb", { value: write }); return o; }
+function __set(o, k, i, n) { const a = o[k]; a[i] = n; if (o.__wb !== undefined) o.__wb(a); }
+/* A Vector operand's components (a live RNA vector is one), else null; the type name bpy's errors give. */
+function __vecv(o) { return o instanceof __Vector ? o.v : o !== null && typeof o === "object" && o.__mu === "Vector" ? o.toArray() : null; }
+function __tname(o) { return o === null ? "null" : Array.isArray(o) ? "Array" : typeof o === "object" ? o.__mu || "Object" : typeof o; }
+/* No operator overloading: a mathutils value is its repr as a string ("pos " + v) and never a number. */
+function __prim(hint) { if (hint === "number") throw new TypeError(this.__mu + " is not a number: use .add(), .sub(), .mul() or .matmul()"); return this.toString(); }
 function __rgb_to_hsv(r, g, b) { const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn; let h = 0; if (d !== 0) { if (mx === r) h = ((g - b) / d) % 6; else if (mx === g) h = (b - r) / d + 2; else h = (r - g) / d + 4; h /= 6; if (h < 0) h += 1; } return [h, mx === 0 ? 0 : d / mx, mx]; }
 function __hsv_to_rgb(h, s, v) { const i = Math.floor(h * 6), f = h * 6 - i, p = v * (1 - s), q = v * (1 - f * s), t = v * (1 - (1 - f) * s); switch (i % 6) { case 0: return [v, t, p]; case 1: return [q, v, p]; case 2: return [p, v, t]; case 3: return [p, q, v]; case 4: return [t, p, v]; default: return [v, p, q]; } }
 
 class __Vector {
   constructor(a, b, c, d) {
     if (typeof a === "number" && arguments.length === 1) throw new TypeError("Vector expects an array or numbers, got " + a + "; pass a sequence, e.g. Vector([1, 2, 3])");
-    let s = a, n = a === undefined || a === null ? 3 : typeof a === "number" ? (s = [a, b, c, d], arguments.length) : a.v !== undefined && typeof a.v.length === "number" ? a.v.length : typeof a.toArray === "function" && !ArrayBuffer.isView(a) && typeof a.length !== "number" ? a.toArray().length : typeof a.length === "number" ? a.length : 0;
+    let s = a, n = a === undefined || a === null ? 3 : typeof a === "number" ? (s = [a, b, c, d], arguments.length) : a.v !== undefined && typeof a.v.length === "number" ? a.v.length : typeof a.toArray === "function" && !ArrayBuffer.isView(a) ? a.toArray().length : typeof a.length === "number" ? a.length : 0;
     if (n === 0 && s !== undefined && s !== null) while (n < 4 && typeof s[n] === "number") n++;
     this.v = __arr(n);
     if (s !== undefined && s !== null) { if (typeof s === "number") this.v[0] = s; else if (s.v !== undefined && typeof s.v.length === "number") this.v.set(s.v); else if (typeof s.toArray === "function" && s.c === undefined && s.q === undefined && !ArrayBuffer.isView(s)) this.v.set(s.toArray()); else if (typeof s.set === "function") this.v.set(s); else for (let i = 0; i < n; i++) this.v[i] = s[i]; }
   }
   get length() { const v = this.v; let s = 0; for (let i = 0; i < v.length; i++) s += v[i] * v[i]; return __f32(Math.sqrt(s)); }
   get length_squared() { const v = this.v; let s = 0; for (let i = 0; i < v.length; i++) s += v[i] * v[i]; return __f32(s); }
-  get magnitude() { return this.length; } get dim() { return this.v.length; } get size() { return this.v.length; }
-  get x() { return this.v[0]; } set x(n) { this.v[0] = n; } get y() { return this.v[1]; } set y(n) { this.v[1] = n; }
-  get z() { return this.v[2]; } set z(n) { this.v[2] = n; } get w() { return this.v[3]; } set w(n) { this.v[3] = n; }
+  get magnitude() { return this.length; }
+  get x() { return this.v[0]; } set x(n) { __set(this, "v", 0, n); } get y() { return this.v[1]; } set y(n) { __set(this, "v", 1, n); }
+  get z() { return this.v[2]; } set z(n) { __set(this, "v", 2, n); } get w() { return this.v[3]; } set w(n) { __set(this, "v", 3, n); }
   toArray() { return __toArray(this.v); } to_tuple() { return this.toArray(); } toJSON() { return this.toArray(); } slice(a, b) { return this.toArray().slice(a, b); } map(f) { return this.toArray().map(f); } forEach(f) { this.toArray().forEach(f); }
   toString() { return "Vector((" + this.toArray().join(", ") + "))"; } copy() { return new __Vector(this.v); }
   add(o) { const a = this.v, b = __seq(o), r = __arr(a.length); for (let i = 0; i < a.length; i++) r[i] = a[i] + b[i]; return new __Vector(r); }
   sub(o) { const a = this.v, b = __seq(o), r = __arr(a.length); for (let i = 0; i < a.length; i++) r[i] = a[i] - b[i]; return new __Vector(r); }
-  mul(s) { const a = this.v, r = __arr(a.length); for (let i = 0; i < a.length; i++) r[i] = a[i] * s; return new __Vector(r); }
-  div(s) { const a = this.v, r = __arr(a.length); for (let i = 0; i < a.length; i++) r[i] = a[i] / s; return new __Vector(r); }
+  /* bpy's Vector * (mathutils_Vector.cc Vector_mul): a number scales, a Vector multiplies component-wise. */
+  mul(s) {
+    const a = this.v, r = __arr(a.length);
+    if (typeof s === "number") { for (let i = 0; i < a.length; i++) r[i] = a[i] * s; return new __Vector(r); }
+    const b = __vecv(s); if (b === null) throw new TypeError("Element-wise multiplication: not supported between 'Vector' and '" + __tname(s) + "' types");
+    if (b.length !== a.length) throw new Error("Vector multiplication: vectors must have the same dimensions for this operation");
+    for (let i = 0; i < a.length; i++) r[i] = a[i] * b[i]; return new __Vector(r);
+  }
+  div(s) {
+    if (typeof s !== "number") throw new TypeError("Vector division: Vector must be divided by a float");
+    if (Math.fround(s) === 0) throw new Error("Vector division: divide by zero error");
+    const a = this.v, r = __arr(a.length), f = 1 / Math.fround(s); for (let i = 0; i < a.length; i++) r[i] = a[i] * f; return new __Vector(r);
+  }
   neg() { const a = this.v, r = __arr(a.length); for (let i = 0; i < a.length; i++) r[i] = -a[i]; return new __Vector(r); }
   dot(o) { const a = this.v, b = __seq(o); let d = 0; for (let i = 0; i < a.length; i++) d += a[i] * b[i]; return __f32(d); }
   cross(o) { const a = this.v, b = __seq(o); return new __Vector([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]); }
@@ -47,7 +67,7 @@ class __Vector {
     if (a.length === 3) l = Math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]); else { let d = 0; for (let i = 0; i < a.length; i++) d += a[i] * a[i]; l = Math.sqrt(d); }
     for (let i = 0; i < a.length; i++) r[i] = l === 0 ? a[i] : a[i] / l; return new __Vector(r);
   }
-  normalize() { const n = this.normalized(); this.v.set(n.v); return this; }
+  normalize() { const n = this.normalized(), a = this.v; a.set(n.v); if (this.__wb !== undefined) this.__wb(a); return this; }
   lerp(o, t) { const a = this.v, b = __seq(o), r = __arr(a.length); for (let i = 0; i < a.length; i++) r[i] = a[i] + t * (b[i] - a[i]); return new __Vector(r); }
   slerp(o, t) {
     const a = this.v, b = __seq(o), la = this.length, lb = Math.sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
@@ -99,20 +119,23 @@ class __Matrix {
     throw new TypeError("mathutils: Matrix(): expected rows or a flat column-major array");
   }
   static of(m, n) { const o = Object.create(__Matrix.prototype); o.m = m; o.n = n; return o; }
+  /* A Matrix property's value (bpy's owned Matrix): read() is its column-major floats, write(a) stores them. */
+  static __owned(read, write) { const o = Object.create(__Matrix.prototype); o.n = Math.round(Math.sqrt(read().length)); return __own(o, "m", read, write); }
   static identity(n) { n = n === undefined ? 4 : n | 0; const m = __arr(n * n); for (let i = 0; i < n; i++) m[n * i + i] = 1; return __Matrix.of(m, n); }
   static Identity(n) { return __Matrix.identity(n); }
   get length() { return this.n; }
-  [Symbol.iterator]() { const rows = []; for (let r = 0; r < this.n; r++) rows.push(this.row(r)); return rows[Symbol.iterator](); }
-  row(r) { const n = this.n, out = __arr(n); for (let c = 0; c < n; c++) out[c] = this.m[n * c + r]; return new __Vector(out); }
-  col(c) { const n = this.n, out = __arr(n); for (let r = 0; r < n; r++) out[r] = this.m[n * c + r]; return new __Vector(out); }
+  [Symbol.iterator]() { const rows = []; for (let r = 0; r < this.n; r++) rows.push(this[r]); return rows[Symbol.iterator](); }
+  row(r) { const n = this.n, m = this.m, out = __arr(n); for (let c = 0; c < n; c++) out[c] = m[n * c + r]; return new __Vector(out); }
+  col(c) { const n = this.n, m = this.m, out = __arr(n); for (let r = 0; r < n; r++) out[r] = m[n * c + r]; return new __Vector(out); }
   toArray() { const rows = []; for (let r = 0; r < this.n; r++) rows.push(this.row(r).toArray()); return rows; }
   to_tuple() { return this.toArray(); } toJSON() { return this.toArray(); }
   toString() { return "Matrix(" + JSON.stringify(this.toArray()) + ")"; } copy() { return __Matrix.of(__copyOf(this.m), this.n); }
-  get translation() { const n = this.n, m = this.m; return n < 4 ? new __Vector([0, 0, 0]) : new __Vector([m[12], m[13], m[14]]); }
-  to_translation() { return this.translation; }
+  /* The matrix's own translation, as bpy's: m.translation.x = 1 writes the matrix (and its owner). */
+  get translation() { if (this.n < 4) return new __Vector([0, 0, 0]); const self = this; return __own(Object.create(__Vector.prototype), "v", () => { const m = self.m; return Float32Array.of(m[12], m[13], m[14]); }, (a) => { self.translation = a; }); }
+  to_translation() { return this.translation.copy(); }
   get median_scale() { return Math.pow(Math.abs((this.n === 4 ? this.to_3x3() : this).determinant()), 1 / 3); }
   to_scale() { return this.decompose()[2]; }
-  set translation(v) { if (this.n < 4) throw new Error("mathutils: Matrix.translation needs a 4x4 matrix"); const t = __seq(v), m = this.m; m[12] = t[0]; m[13] = t[1]; m[14] = t[2]; }
+  set translation(v) { if (this.n < 4) throw new Error("mathutils: Matrix.translation needs a 4x4 matrix"); const t = __seq(v), m = this.m; m[12] = t[0]; m[13] = t[1]; m[14] = t[2]; if (this.__wb !== undefined) this.__wb(m); }
   transposed() { const n = this.n, a = this.m, r = __arr(n * n); for (let c = 0; c < n; c++) for (let row = 0; row < n; row++) r[n * row + c] = a[n * c + row]; return __Matrix.of(r, n); }
   determinant() {
     const n = this.n, m = this.m, a = new Float64Array(n * n);
@@ -323,23 +346,14 @@ function __normalize_m3(m) {
 
 const __MU = { Vector: __callable(__Vector), Matrix: __callable(__Matrix), Euler: __callable(__Euler), Quaternion: __callable(__Quaternion), Color: __callable(__Color) };
 for (let i = 0; i < 4; i++) {
-  Object.defineProperty(__Vector.prototype, i, { configurable: true, get() { return this.v[i]; }, set(n) { this.v[i] = n; } });
+  Object.defineProperty(__Vector.prototype, i, { configurable: true, get() { return this.v[i]; }, set(n) { __set(this, "v", i, n); } });
   Object.defineProperty(__Quaternion.prototype, i, { configurable: true, get() { return this.q[i]; }, set(n) { this.q[i] = n; } });
   Object.defineProperty(__Euler.prototype, i, { configurable: true, get() { return this.v[i]; }, set(n) { this.v[i] = n; } });
   Object.defineProperty(__Color.prototype, i, { configurable: true, get() { return this.c[i]; }, set(n) { this.c[i] = n; } });
 }
-class __MatrixRow {
-  constructor(m, r) { this.m = m; this.r = r; }
-  get length() { return this.m.n; }
-  toArray() { const n = this.m.n, out = []; for (let c = 0; c < n; c++) out.push(this.m.m[n * c + this.r]); return out; }
-  to_tuple() { return this.toArray(); } toJSON() { return this.toArray(); } slice(a, b) { return this.toArray().slice(a, b); } map(f) { return this.toArray().map(f); } forEach(f) { this.toArray().forEach(f); } join(s) { return this.toArray().join(s); }
-  toString() { return "Vector((" + this.toArray().join(", ") + "))"; }
-  [Symbol.iterator]() { return this.toArray()[Symbol.iterator](); }
-  copy() { return new __Vector(this); } add(o) { return new __Vector(this).add(o); } sub(o) { return new __Vector(this).sub(o); } mul(s) { return new __Vector(this).mul(s); } dot(o) { return new __Vector(this).dot(o); } cross(o) { return new __Vector(this).cross(o); } normalized() { return new __Vector(this).normalized(); }
-}
-for (let c = 0; c < 4; c++) Object.defineProperty(__MatrixRow.prototype, c, { configurable: true, get() { return this.m.m[this.m.n * c + this.r]; }, set(v) { this.m.m[this.m.n * c + this.r] = v; } });
-[["x", 0], ["y", 1], ["z", 2], ["w", 3]].forEach(([k, c]) => Object.defineProperty(__MatrixRow.prototype, k, { configurable: true, get() { return this.m.m[this.m.n * c + this.r]; }, set(v) { this.m.m[this.m.n * c + this.r] = v; } }));
-for (let i = 0; i < 4; i++) Object.defineProperty(__Matrix.prototype, i, { configurable: true, get() { return i < this.n ? new __MatrixRow(this, i) : undefined; }, set(v) { const n = this.n; for (let c = 0; c < n; c++) this.m[n * c + i] = v[c]; } });
+/* m[r] is the matrix's row r as a Vector that writes through to the matrix, as bpy's. */
+for (let i = 0; i < 4; i++) Object.defineProperty(__Matrix.prototype, i, { configurable: true, get() { if (i >= this.n) return undefined; const self = this; return __own(Object.create(__Vector.prototype), "v", () => self.row(i).v, (a) => { self[i] = a; }); }, set(v) { const n = this.n, m = this.m, s = __seq(v); for (let c = 0; c < n; c++) m[n * c + i] = s[c]; if (this.__wb !== undefined) this.__wb(m); } });
+[[__Vector, "Vector"], [__Matrix, "Matrix"], [__Euler, "Euler"], [__Quaternion, "Quaternion"], [__Color, "Color"]].forEach(([C, name]) => { Object.defineProperty(C.prototype, "__mu", { value: name }); Object.defineProperty(C.prototype, Symbol.toPrimitive, { value: __prim }); });
 export const Vector = __MU.Vector;
 export const Matrix = __MU.Matrix;
 export const Euler = __MU.Euler;

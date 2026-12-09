@@ -183,6 +183,11 @@ function __vmath(p, len, sub, rmode) {
   def("forEach", function (f) { this.toArray().forEach(f); });
   def("join", function (s) { return this.toArray().join(s); });
   def("indexOf", function (v) { return this.toArray().indexOf(v); });
+  /* A live value is its mathutils type: the same repr, never a number, and a Vector's length is its magnitude. */
+  const M = { v: __Vector, u: __Euler, q: __Quaternion, k: __Color }[sub];
+  Object.defineProperty(p, "__mu", { value: M.prototype.__mu });
+  def(Symbol.toPrimitive, M.prototype[Symbol.toPrimitive]);
+  def("toString", function () { return (sub === "u" ? M(this.toArray(), this.order) : M(this.toArray())).toString(); });
   if (sub === "v") {
     const V = function (self) { return __Vector(self.toArray()); };
     def("copy", function () { return V(this); });
@@ -202,12 +207,16 @@ function __vmath(p, len, sub, rmode) {
     def("reflect", function (o) { return V(this).reflect(o); });
     def("rotation_difference", function (o) { return V(this).rotation_difference(o); });
     def("to_track_quat", function (t, u) { return V(this).to_track_quat(t, u); });
-    Object.defineProperty(p, "magnitude", { configurable: true, get() { const a = this.toArray(); let s = 0; for (let i = 0; i < a.length; i++) { s += a[i] * a[i]; } return Math.fround(Math.sqrt(s)); } });
+    const magnitude = { configurable: true, get() { const a = this.toArray(); let s = 0; for (let i = 0; i < a.length; i++) { s += a[i] * a[i]; } return Math.fround(Math.sqrt(s)); } };
+    Object.defineProperty(p, "magnitude", magnitude);
+    Object.defineProperty(p, "length", magnitude);
     Object.defineProperty(p, "length_squared", { configurable: true, get() { const a = this.toArray(); let s = 0; for (let i = 0; i < a.length; i++) { s += a[i] * a[i]; } return Math.fround(s); } });
   }
   if (sub === "u") {
     def("copy", function () { return __Euler(this.toArray(), this.order); });
-    Object.defineProperty(p, "order", { configurable: true, get() { const m = rmode < 0 ? undefined : __rna.get(this.__o, rmode); return __EORDERS.indexOf(m) >= 0 ? m : "XYZ"; } });
+    /* bpy's Euler.order: the owner's rotation_mode while that is an Euler order (setting it sets the mode), else the Euler's own. */
+    const mode = function (self) { const m = rmode < 0 ? undefined : __rna.get(self.__o, rmode); return __EORDERS.indexOf(m) >= 0 ? m : undefined; };
+    Object.defineProperty(p, "order", { configurable: true, get() { return mode(this) || this.__u || "XYZ"; }, set(o) { if (typeof o !== "string") { throw new TypeError("euler.order: expected a string, got " + typeof o); } if (__EORDERS.indexOf(o) < 0) { throw new Error("euler.order: invalid euler order '" + o + "'"); } this.__u = o; const m = mode(this); if (m !== undefined && m !== o) { __rna.set(this.__o, rmode, o); } } });
     def("to_matrix", function () { return __Euler(this.toArray(), this.order).to_matrix(); });
     def("to_quaternion", function () { return __Euler(this.toArray(), this.order).to_quaternion(); });
     def("rotate", function (o) { const e = __Euler(this.toArray(), this.order); e.rotate(o); write(this, e, 3); return this; });
@@ -237,7 +246,7 @@ function __vmath(p, len, sub, rmode) {
     Object.defineProperty(p, "v", { configurable: true, get() { return __Color(this.toArray()).v; }, set(x) { const c = __Color(this.toArray()); c.v = x; write(this, c, 3); } });
   }
 }
-function __vec(o, i, len, key, sub, rmode) { let p = __VP.get(key); if (p === undefined) { p = Object.create(__VB); for (let n = 0; n < len; n++) { Object.defineProperty(p, n, { get() { return __rna.geti(this.__o, this.__i, n); }, set(v) { __rna.seti(this.__o, this.__i, n, v); } }); } Object.defineProperty(p, "length", { value: len }); if (sub !== undefined) { __vmath(p, len, sub, rmode); } __VP.set(key, p); } const v = Object.create(p); v.__o = o; v.__i = i; return Object.preventExtensions(v); }
+function __vec(o, i, len, key, sub, rmode) { let p = __VP.get(key); if (p === undefined) { p = Object.create(__VB); for (let n = 0; n < len; n++) { Object.defineProperty(p, n, { get() { return __rna.geti(this.__o, this.__i, n); }, set(v) { __rna.seti(this.__o, this.__i, n, v); } }); } if (sub !== "v") { Object.defineProperty(p, "length", { value: len }); } if (sub !== undefined) { __vmath(p, len, sub, rmode); } __VP.set(key, p); } const v = Object.create(p); v.__o = o; v.__i = i; if (sub === "u") { v.__u = undefined; } return Object.preventExtensions(v); }
 const __DB = {
   toArray() { return __rna.get(this.__o, this.__i); },
   [Symbol.iterator]() { return this.toArray()[Symbol.iterator](); },
@@ -271,7 +280,7 @@ const __CB = {
   at(i) { return this.get(i); },
   values() { return __rna.items(this.__h).map(__wrap); },
   keys() { return this.values().map((o) => o.name); },
-  entries() { return this.values().map((o) => [o.name, o]); },
+  items() { return this.values().map((o, i) => { const k = o.name; return [k === undefined || k === null ? i : k, o]; }); },
   [Symbol.iterator]() { return this.values()[Symbol.iterator](); },
   forEach(f) { this.values().forEach(f); },
   map(f) { return this.values().map(f); },
@@ -302,7 +311,7 @@ function __proto(t) {
   info.props.forEach((d, i) => {
     const kind = d[1]; const len = d[2]; const sub = d[4]; let get;
     if (kind === "p" || kind === "c") { get = function () { return __wrap(__rna.get(this.__h, i)); }; }
-    else if (sub === "m") { get = function () { return __Matrix(__rna.get(this.__h, i)); }; }
+    else if (sub === "m") { get = function () { const h = this.__h; return __Matrix.__owned(() => __Matrix(__rna.get(h, i)).m, (a) => __rna.set(h, i, Array.from(a))); }; }
     else if (len > 0) { const key = t * 65536 + i; get = function () { return __vec(this.__h, i, len, key, sub, rmode); }; }
     else if (len < 0) { get = function () { return __dvec(this.__h, i); }; }
     else { get = function () { return __rna.get(this.__h, i); }; }

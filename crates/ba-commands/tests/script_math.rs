@@ -88,7 +88,7 @@ const q = Quaternion([1, 0, 0, 0]);
 const c = Color([1, 0, 0]);
 const m = Matrix([[1, 0, 0], [0, 1, 0], [0, 0, 1]]);
 return {
-  v: v.toArray(), v_length: v.length, v_dim: v.dim,
+  v: v.toArray(), v_length: v.length, v_count: v.toArray().length,
   e: e.toArray(), e_order: e.order,
   q: q.toArray(), q_w: q.w,
   c: c.toArray(), c_rgb: [c.r, c.g, c.b],
@@ -100,7 +100,7 @@ return {
 };"#,
         );
         assert_floats(&out, "v", &[1.0, 2.0, 3.0], 0.0);
-        assert_eq!(out["v_dim"], json!(3), "{out}");
+        assert_eq!(out["v_count"], json!(3), "{out}");
         assert_floats(&out, "e", &[0.0, 0.0, 1.0], 0.0);
         assert_eq!(out["e_order"], json!("XYZ"), "{out}");
         assert_floats(&out, "q", &[1.0, 0.0, 0.0, 0.0], 0.0);
@@ -438,7 +438,7 @@ ob.location.x = 5;
 ob.location[1] = 6;
 const liveVector = {
   after: ob.location.toArray(),
-  count: ob.location.length,
+  length: ob.location.length,
   magnitude: ob.location.magnitude,
   squared: ob.location.length_squared,
   copy: ob.location.copy().toArray(),
@@ -521,7 +521,10 @@ return { matrix, liveVector, normalized, euler, quat, color, byMatrix, byFlat, b
         // Row 0 ends with the translation's x; row 1 with y; row 2 with z.
         assert_floats(&out["matrix"], "rowEnds", &[1.0, 2.0, 3.0, 1.0], 1e-5);
         assert_floats(&out["liveVector"], "after", &[5.0, 6.0, 3.0], 0.0);
-        assert_eq!(out["liveVector"]["count"], json!(3), "{out}");
+        assert_eq!(
+            out["liveVector"]["length"], out["liveVector"]["magnitude"],
+            "a live Vector's length is its magnitude: {out}"
+        );
         assert!(
             (out["liveVector"]["magnitude"].as_f64().unwrap() - 70.0f64.sqrt()).abs() < 1e-5,
             "magnitude: {out}"
@@ -617,5 +620,114 @@ return 1;"#,
             Some(4.0),
             "{json_matrix}"
         );
+    });
+}
+
+/// bpy's semantics where JS would quietly differ: a Vector's length is its magnitude (live or
+/// not), mul is component-wise and div takes a number (bpy's errors otherwise), a mathutils
+/// value is a string, never a number, an owned Matrix (and its rows and translation) and Euler
+/// write through to their owner, and collections have items().
+#[test]
+fn mathutils_values_behave_as_in_bpy() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng, "teartest-script-math-bpy-traps");
+        let out = s.script(
+            r#"const ob = D.objects.new('traps', null);
+C.scene.collection.objects.link(ob);
+ob.location = [3, 4, 0];
+ob.rotation_mode = 'XYZ';
+C.view_layer.update();
+const thrown = (f) => { try { f(); return 'none'; } catch (e) { return e instanceof TypeError ? 'TypeError' : 'Error'; } };
+const length = {
+  live: ob.location.length, standalone: Vector([3, 4, 0]).length,
+  row: ob.matrix_world[2].length, count: ob.location.toArray().length,
+};
+const v = Vector([1, 2, 3]);
+const mul = {
+  vv: v.mul(Vector([2, 2, 2])).toArray(), live: ob.location.mul(Vector([1, 2, 3])).toArray(),
+  byLive: v.mul(ob.location).toArray(), scalar: v.mul(2).toArray(), div: v.div(2).toArray(),
+  array: thrown(() => v.mul([2, 2, 2])), size: thrown(() => v.mul(Vector([1, 2]))),
+  divVector: thrown(() => v.div(Vector([1, 1, 1]))), divZero: thrown(() => v.div(0)),
+};
+const values = [v, Matrix(), Euler([0, 0, 1]), Quaternion(), Color([1, 0, 0]), ob.location, ob.rotation_euler, ob.matrix_world[0]];
+const primitive = {
+  number: values.map((x) => thrown(() => x * 2)),
+  minus: thrown(() => v - v),
+  logged: 'pos ' + v, template: `${v}`, live: 'pos ' + ob.location,
+  concatenated: thrown(() => { ob.location = v + v; }),
+};
+ob.matrix_world.translation = Vector([1, 2, 3]);
+const byTranslation = ob.location.toArray();
+ob.matrix_world.translation.x = 7;
+const byTranslationX = ob.location.toArray();
+ob.matrix_world[1][3] = 5;
+const byElement = ob.location.toArray();
+const held = ob.matrix_world;
+ob.location = [9, 9, 9];
+C.view_layer.update();
+const reread = held.translation.toArray();
+held[2][3] = 1;
+const byHeldRow = ob.location.toArray();
+ob.rotation_euler.order = 'ZYX';
+const mode = ob.rotation_mode;
+const badOrder = thrown(() => { ob.rotation_euler.order = 'XXX'; });
+ob.rotation_mode = 'QUATERNION';
+const e = ob.rotation_euler;
+e.order = 'YXZ';
+const quaternionMode = [e.order, ob.rotation_mode];
+const items = D.objects.items().filter(([k]) => k === 'traps').map(([k, o]) => [k, o === ob]);
+return { length, mul, primitive, byTranslation, byTranslationX, byElement, reread, byHeldRow, mode, badOrder, quaternionMode,
+  items, entries: typeof D.objects.entries, missing: D.objects.get('no such object') };"#,
+        );
+        assert_eq!(out["length"]["live"], json!(5), "{out}");
+        assert_eq!(out["length"]["standalone"], json!(5), "{out}");
+        assert_eq!(out["length"]["row"], json!(1), "{out}");
+        assert_eq!(out["length"]["count"], json!(3), "{out}");
+        assert_floats(&out["mul"], "vv", &[2.0, 4.0, 6.0], 0.0);
+        assert_floats(&out["mul"], "live", &[3.0, 8.0, 0.0], 0.0);
+        assert_floats(&out["mul"], "byLive", &[3.0, 8.0, 0.0], 0.0);
+        assert_floats(&out["mul"], "scalar", &[2.0, 4.0, 6.0], 0.0);
+        assert_floats(&out["mul"], "div", &[0.5, 1.0, 1.5], 0.0);
+        assert_eq!(out["mul"]["array"], json!("TypeError"), "{out}");
+        assert_eq!(out["mul"]["size"], json!("Error"), "{out}");
+        assert_eq!(out["mul"]["divVector"], json!("TypeError"), "{out}");
+        assert_eq!(out["mul"]["divZero"], json!("Error"), "{out}");
+        assert_eq!(
+            out["primitive"]["number"],
+            json!(vec!["TypeError"; 8]),
+            "{out}"
+        );
+        assert_eq!(out["primitive"]["minus"], json!("TypeError"), "{out}");
+        let logged = out["primitive"]["logged"].as_str().unwrap_or_default();
+        assert!(logged.starts_with("pos Vector(("), "{out}");
+        assert_eq!(
+            out["primitive"]["template"]
+                .as_str()
+                .map(|t| format!("pos {t}")),
+            Some(logged.to_string()),
+            "{out}"
+        );
+        assert!(
+            out["primitive"]["live"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("pos Vector(("),
+            "{out}"
+        );
+        assert_ne!(out["primitive"]["concatenated"], json!("none"), "{out}");
+        assert_floats(&out, "byTranslation", &[1.0, 2.0, 3.0], 1e-5);
+        assert_floats(&out, "byTranslationX", &[7.0, 2.0, 3.0], 1e-5);
+        assert_floats(&out, "byElement", &[7.0, 5.0, 3.0], 1e-5);
+        assert_floats(&out, "reread", &[9.0, 9.0, 9.0], 1e-5);
+        assert_floats(&out, "byHeldRow", &[9.0, 9.0, 1.0], 1e-5);
+        assert_eq!(out["mode"], json!("ZYX"), "{out}");
+        assert_eq!(out["badOrder"], json!("Error"), "{out}");
+        assert_eq!(out["quaternionMode"], json!(["YXZ", "QUATERNION"]), "{out}");
+        assert_eq!(out["items"], json!([["traps", true]]), "{out}");
+        assert_eq!(out["entries"], json!("undefined"), "{out}");
+        assert_eq!(out["missing"], Value::Null, "{out}");
     });
 }

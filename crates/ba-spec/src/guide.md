@@ -122,20 +122,22 @@ Blender 5.3 itself
 bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x.y(...))
   bpy.data / bpy.context   D / C
   coll.get(name)           for keys that may clash with collection methods (keys, get, find,
-                           new, length), which win; a missing key is undefined
+                           new, length), which win; a missing key is null
   identity                 same handle, same JS object: ob === D.objects.get(ob.name);
                            compare .name across reloads
   temp_override(...)       2nd arg {active_object | object, selected_objects}; mode rejected,
                            use bpy.ops.object.mode_set
-  no overloading           v.add(u), v.sub(u), v.mul(s), v.dot(u), v.cross(u), m.matmul(n),
-                           m.mulv(v)
+  no overloading           v.add(u), v.sub(u), v.mul(s | u per component), v.div(s), v.dot(u),
+                           v.cross(u), m.matmul(n), m.mulv(v); v * 2 throws, 'at ' + v is the repr
+  len(v)                   v.toArray().length (v.length is the magnitude, as bpy)
   mathutils                Vector([1,2,3]), Matrix(ob.matrix_world), Euler([0,0,1]),
                            Quaternion([1,0,0,0]), Color([1,0,0]), and mathutils.Vector:
                            call them without new (a wrapper is a plain function, and the VM
                            rejects new on those)
   ob.matrix_world          Matrix, as pbone.matrix and bone.matrix_local: m[r][c],
-                           .translation, .to_euler(), .decompose(), .inverted(); write a
-                           Matrix or flat 16 back, no Matrix(...) needed
+                           .translation, .to_euler(), .decompose(), .inverted(); m[r][c] = x
+                           and .translation = v write through to ob, as bpy; assign a Matrix
+                           or flat 16, no Matrix(...) needed
   f(k=v)                   f({k: v}): {index: 0, frame: 10}
   multiple outputs         JS array: const [hit, loc, norm, idx, ob, mat] = C.scene.ray_cast()
   ob.typo = v              an ID property, refused near a property name for dot access only

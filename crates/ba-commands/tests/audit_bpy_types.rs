@@ -481,7 +481,7 @@ fn matrix_row_writes_through() {
             ob.matrix_world = m;
             C.view_layer.update();
             const row = m[0];
-            const shape = [row.length, row.toArray(), [...m[1]], row.slice(0, 2), row.map((v) => v)];
+            const shape = [row.toArray().length, row.toArray(), [...m[1]], row.slice(0, 2), row.map((v) => v)];
             m[0] = [1, 0, 0, 7];
             return {
               shape,
@@ -496,8 +496,9 @@ fn matrix_row_writes_through() {
         assert_eq!(out["shape"][2], json!([0, 1, 0, 0]), "{out}");
         assert_eq!(out["shape"][3], json!([1, 0]), "{out}");
         assert_eq!(out["shape"][4], json!([1, 0, 0, 5]), "{out}");
-        assert_eq!(floats(&out["location"]), vec![5.0, 0.0, 0.0], "{out}");
-        assert!((out["moved"].as_f64().unwrap() - 5.0).abs() < 1e-4, "{out}");
+        // The Matrix is ob's, as bpy's: writing its row moves ob.
+        assert_eq!(floats(&out["location"]), vec![7.0, 0.0, 0.0], "{out}");
+        assert!((out["moved"].as_f64().unwrap() - 7.0).abs() < 1e-4, "{out}");
         assert_eq!(
             out["row3"],
             json!(7),

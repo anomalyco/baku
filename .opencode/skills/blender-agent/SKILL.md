@@ -166,9 +166,11 @@ Hide over time with hide_render (what renders obey) or hide_viewport, never scal
                            .name across reloads
   temp_override(...)       2nd arg {active_object | object, selected_objects}; mode rejected
   ob.matrix_world          Matrix, as pbone.matrix and bone.matrix_local: m[r][c],
-                           .translation, .to_euler(), .decompose(), .inverted()
+                           .translation, .to_euler(), .decompose(), .inverted(); m[r][c] = x
+                           and .translation = v write through to ob, as bpy
   f(k=v)                   f({k: v}): {index: 0, frame: 10}
-  no overloading           v.add(u), v.sub(u), v.mul(s), v.dot(u), v.cross(u), m.matmul(n)
+  no overloading           v.add(u), v.sub(u), v.mul(s | u per component), v.div(s), v.dot(u),
+                           v.cross(u), m.matmul(n); v * 2 throws; v.length is the magnitude
   foreach_get/_set         typed arrays (fast path) or plain JS arrays, on vertices, UVs, shape
                            keys, Image.pixels, fcurve.keyframe_points
   bulk.*                   bulk.mesh_upload, bulk.vertex_groups

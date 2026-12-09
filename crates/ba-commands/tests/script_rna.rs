@@ -80,7 +80,7 @@ fn properties_vectors_enums_and_pointers() {
             ob.pass_index = 4;
             ob.hide_render = true;
             return {
-              loc: ob.location.toArray(), y: ob.location[1], len: ob.location.length,
+              loc: ob.location.toArray(), y: ob.location[1], len: ob.location.toArray().length,
               spread: [...ob.scale], mode: ob.rotation_mode, type: ob.type, pass: ob.pass_index,
               hide: ob.hide_render, data: ob.data.name, data_type: String(ob.data), parent: ob.parent,
               scene: C.scene.name, json: JSON.parse(JSON.stringify({l: ob.location})),
