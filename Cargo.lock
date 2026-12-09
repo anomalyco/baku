@@ -893,9 +893,9 @@ dependencies = [
 
 [[package]]
 name = "psychoscript-std"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05b6805af5407c5822c8d7d3c567d60d0c24d571921042f99be60d5c550eed32"
+checksum = "f4169058db8bfc2e8ba34c7dd399ac159f0abff976fc50b5165c92f37ee3a3a6"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",

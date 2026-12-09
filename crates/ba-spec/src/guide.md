@@ -1,6 +1,6 @@
 blender-agent (ba): reference
 
-No builder scripts that build or replay a scene from scratch; put reusable helper functions in an ESM .js module loaded through module_paths (--module_paths DIR; import { spin } from './spin.js' and const { spin } = await import('./spin.js') both resolve through it) and apply them to the open saved scene. A module imports what it uses, as in Blender's Python: import bpy from 'bpy', import { Vector } from 'mathutils'; the program has D, C, bpy and the mathutils names as globals too.
+No builder scripts that build or replay a scene from scratch; put reusable helper functions in an ESM .js module loaded through module_paths (--module_paths DIR; import { spin } from './spin.js' and const { spin } = await import('./spin.js') both resolve through it) and apply them to the open saved scene. A module imports what it uses, as in Blender's Python: import bpy from 'bpy', import { Vector } from 'mathutils'; the program has D, C, bpy and the mathutils names as globals too. JSON files load the same way: import data from './look.json' with { type: 'json' }.
   helpers/spin.js: import bpy from 'bpy'; export function spin(name, deg) { bpy.data.objects.get(name).rotation_euler.z = deg * Math.PI / 180; }
   ba --session s1 script - --module_paths ./helpers <<'EOF'
   import { spin } from './spin.js'; spin('Hero', 90);

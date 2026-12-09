@@ -677,15 +677,30 @@ fn dynamic_import_uses_module_paths_like_a_static_one() {
         assert!(err.message.contains("no module paths"), "{err:?}");
         assert!(!err.message.contains("local files"), "{err:?}");
 
-        // import(x, options) is refused with a clear message.
+        // Import attributes are psychoscript's: JSON modules load through the module paths,
+        // static and dynamic; an unsupported type or key is refused, naming the import.
         s.cfg.script_module_paths = vec![root.clone()];
-        let err = s
+        fs::write(root.join("data.json"), "{\"n\": 3, \"name\": \"rig\"}\n").unwrap();
+        let out = s
             .call(
                 "script.run",
-                json!({"code": "await import('./mod.js', {with: {type: 'json'}});"}),
+                json!({"code": "import data from 'data.json' with { type: 'json' };\nconst dyn = await import('./data.json', { with: { type: 'json' } });\nreturn [data.n, dyn.default.name];"}),
             )
-            .unwrap_err();
-        assert!(err.message.contains("import attributes"), "{err:?}");
+            .unwrap();
+        assert_eq!(out["result"], json!([3, "rig"]), "{out}");
+        for code in [
+            "import d from './mod.js' with { type: 'css' };",
+            "import d from './mod.js' with { foo: 'bar' };",
+            "await import('./mod.js', { with: { type: 'css' } });",
+            "await import('./mod.js', { with: { foo: 'bar' } });",
+        ] {
+            let err = s.call("script.run", json!({"code": code})).expect_err(code);
+            assert!(
+                err.message.contains("Unsupported import attribute")
+                    && err.message.contains("./mod.js"),
+                "{code}: {err:?}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
