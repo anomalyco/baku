@@ -12,7 +12,8 @@
 //!   ba-daemon --socket PATH --session NAME [--token T] [--gpu] [--idle-shutdown SECS]
 //!             [--config PATH] [--max-jobs N]
 //!   ```
-//!   Prints `READY <socket>` once the socket is bound (before serving). The socket
+//!   Prints `READY <socket>` once Blender is initialised, Cycles' compute device is resolved
+//!   and the socket is bound (before serving). The socket
 //!   directory is created 0700 and the socket is 0600.
 //! * **Wire format** (ba-protocol): 4-byte big-endian length + JSON `Request` /
 //!   `Response` / `ProgressEvent` frames over one Unix stream connection.
@@ -185,6 +186,7 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
     // MAIN THREAD: single-init rule. Every later Blender call happens on this thread.
     let engine =
         BlenderEngine::init_default(opts.gpu).map_err(|e| format!("ba_init failed: {}", e))?;
+    let started = actor::start(&engine, &opts);
 
     let listener = transport::bind(&socket_path)
         .map_err(|e| format!("cannot bind {}: {}", socket_path.display(), e))?;
@@ -209,7 +211,7 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
     let accept_handle =
         thread::spawn(move || server::accept_loop(listener, accept_shared, accept_tx, accept_opts));
 
-    let result = actor::run(engine, opts, Arc::clone(&shared), rx);
+    let result = actor::run(engine, opts, started, Arc::clone(&shared), rx);
 
     shared.shutdown.store(true, Ordering::SeqCst);
     // Wake the blocking accept() loop immediately without polling.

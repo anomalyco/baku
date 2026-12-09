@@ -251,13 +251,14 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
     }
 }
 
-/// Run the actor loop until shutdown, idle timeout or channel close.
-pub(crate) fn run(
-    engine: BlenderEngine,
-    opts: ServerOptions,
-    shared: Arc<Shared>,
-    rx: Receiver<ActorMsg>,
-) -> Result<(), String> {
+/// The session's config, read once at start (with the --log-level override), and Cycles'
+/// compute device resolved from it, so scene.cycles.device decides every Cycles render from the
+/// first call. It takes no GPU slot. Runs before the socket is bound: every answer, the control
+/// plane's session.ping included, then reports the resolved device.
+pub(crate) fn start(
+    engine: &BlenderEngine,
+    opts: &ServerOptions,
+) -> (BaConfig, handlers::config::ConfigStatus) {
     let (mut config, status) = handlers::config::load_config();
     if let Some(level) = &opts.log_level
         && let Ok(value) = serde_json::to_value(level)
@@ -272,9 +273,18 @@ pub(crate) fn run(
             error
         ));
     }
-    // Session start: resolve Cycles' compute device type, so scene.cycles.device decides every
-    // Cycles render from the first call. It takes no GPU slot.
-    handlers::render::init_cycles_device(&engine, &config);
+    handlers::render::init_cycles_device(engine, &config);
+    (config, status)
+}
+
+/// Run the actor loop until shutdown, idle timeout or channel close.
+pub(crate) fn run(
+    engine: BlenderEngine,
+    opts: ServerOptions,
+    (config, status): (BaConfig, handlers::config::ConfigStatus),
+    shared: Arc<Shared>,
+    rx: Receiver<ActorMsg>,
+) -> Result<(), String> {
     cmd_jobs::set_engine_ready(true);
 
     let mut actor = Actor {
