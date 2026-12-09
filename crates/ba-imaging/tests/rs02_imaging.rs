@@ -1,14 +1,14 @@
-//! RS-02 imaging acceptance tests: stats, thumbnails, contact sheets, and the
+//! RS-02 imaging acceptance tests: stats, model images, contact sheets, and the
 //! 6-tile compositor benchmark. Pure Rust; no Blender initialization needed.
 
 use ba_imaging::{
-    ContactSheetOptions, ContactSheetTile, LabelPosition, RgbTile, auto_cols, auto_label_scale,
-    compose_contact_sheet, compose_contact_sheet_rgb8, compose_contact_sheet_with,
-    compute_image_stats, fit_image_rgb8, frame_label, label_band_height, make_thumbnail_base64,
-    make_thumbnail_png, make_thumbnail_rgb8, thumbnail_dimensions, title_strip_height,
+    ContactSheetOptions, ContactSheetTile, LabelPosition, MODEL_IMAGE_MAX_BYTES,
+    MODEL_IMAGE_MAX_EDGE, RgbTile, auto_cols, auto_label_scale, compose_contact_sheet,
+    compose_contact_sheet_rgb8, compose_contact_sheet_with, compute_image_stats, fit_image_rgb8,
+    frame_label, is_model_sized, label_band_height, model_image_extension, model_image_file,
+    model_image_rgba8, title_strip_height,
 };
-use base64::Engine as _;
-use image::{GrayImage, Luma, Rgb, RgbImage};
+use image::{GenericImageView, GrayImage, Luma, Rgb, RgbImage};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -133,35 +133,94 @@ fn stats_error_for_missing_file() {
 }
 
 #[test]
-fn thumbnail_dimensions_preserve_aspect_and_never_upscale() {
-    assert_eq!(thumbnail_dimensions(320, 180, 64).unwrap(), (64, 36));
-    assert_eq!(thumbnail_dimensions(180, 320, 64).unwrap(), (36, 64));
-    assert_eq!(thumbnail_dimensions(32, 18, 100).unwrap(), (32, 18));
-    assert_eq!(thumbnail_dimensions(1000, 3, 10).unwrap(), (10, 1));
-    assert!(thumbnail_dimensions(10, 10, 0).is_err());
+fn model_images_fit_the_long_edge_and_never_upscale() {
+    for ((w, h), want) in [
+        ((3840, 2160), (MODEL_IMAGE_MAX_EDGE, 882)),
+        ((1000, 3000), (523, MODEL_IMAGE_MAX_EDGE)),
+        ((1568, 400), (1568, 400)),
+        ((320, 180), (320, 180)),
+    ] {
+        let pixels = vec![90u8; w as usize * h as usize * 4];
+        let image = model_image_rgba8(w, h, &pixels, false).unwrap();
+        assert_eq!((image.width, image.height), want, "{w}x{h}");
+        let decoded = image::load_from_memory(&image.bytes).unwrap();
+        assert_eq!(decoded.dimensions(), want, "{w}x{h}");
+    }
 }
 
 #[test]
-fn thumbnail_is_lanczos_png_base64_with_expected_size() {
-    let dir = TempDir::new("thumb");
-    let path = dir.path().join("frame.png");
-    save(&gradient(320, 180, 40), &path);
+fn model_images_are_jpeg_unless_the_image_has_alpha() {
+    let dir = TempDir::new("model-image");
+    let (w, h) = (64, 32);
+    let mut rgba = Vec::new();
+    for i in 0..w * h {
+        rgba.extend_from_slice(&[200, 100, 50, if i % 2 == 0 { 0 } else { 255 }]);
+    }
 
-    let png = make_thumbnail_png(&path, 64).expect("thumbnail png");
-    let decoded = image::load_from_memory(&png).expect("decode png").to_rgb8();
-    assert_eq!(decoded.dimensions(), (64, 36));
+    let opaque = model_image_rgba8(w, h, &rgba, false).unwrap();
+    assert_eq!(opaque.mime, "image/jpeg");
+    assert_eq!(model_image_extension(opaque.mime), "jpg");
+    assert_eq!(
+        image::guess_format(&opaque.bytes).unwrap(),
+        image::ImageFormat::Jpeg
+    );
 
-    let b64 = make_thumbnail_base64(&path, 64).expect("base64");
-    assert!(!b64.starts_with("data:"));
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(b64)
-        .expect("decode base64");
-    assert_eq!(bytes, png, "base64 must be the raw PNG bytes");
+    let transparent = model_image_rgba8(w, h, &rgba, true).unwrap();
+    assert_eq!(transparent.mime, "image/png");
+    assert_eq!(model_image_extension(transparent.mime), "png");
+    let decoded = image::load_from_memory(&transparent.bytes)
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(decoded.as_raw(), &rgba, "a same-size PNG keeps every pixel");
 
-    let original = make_thumbnail_rgb8(&path, 1000).expect("no upscale");
-    assert_eq!(original.dimensions(), (320, 180));
+    // Files follow the same rule: a PNG with an alpha channel stays PNG, an RGB one becomes JPEG.
+    let with_alpha = dir.path().join("alpha.png");
+    image::RgbaImage::from_raw(w, h, rgba.clone())
+        .unwrap()
+        .save(&with_alpha)
+        .unwrap();
+    assert_eq!(model_image_file(&with_alpha).unwrap().mime, "image/png");
+    let rgb = dir.path().join("rgb.png");
+    save(&gradient(w, h, 0), &rgb);
+    let from_rgb = model_image_file(&rgb).unwrap();
+    assert_eq!(from_rgb.mime, "image/jpeg");
+    assert_eq!((from_rgb.width, from_rgb.height), (w, h));
+    assert!(model_image_file(&dir.path().join("missing.png")).is_err());
 }
 
+#[test]
+fn model_images_stay_under_the_byte_cap() {
+    // Noise with alpha does not compress: a full-size PNG of it is over the cap.
+    let (w, h) = (MODEL_IMAGE_MAX_EDGE, MODEL_IMAGE_MAX_EDGE);
+    let mut state = 0x2545_f491_u32;
+    let noise: Vec<u8> = (0..w as usize * h as usize * 4)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    let image = model_image_rgba8(w, h, &noise, true).unwrap();
+    assert!(image.bytes.len() as u64 <= MODEL_IMAGE_MAX_BYTES);
+    assert!(image.width < w && image.width == image.height);
+    assert_eq!(image.mime, "image/png");
+    let decoded = image::load_from_memory(&image.bytes).unwrap();
+    assert_eq!(decoded.dimensions(), (image.width, image.height));
+}
+
+#[test]
+fn files_already_model_sized_are_recognised() {
+    assert!(is_model_sized(
+        MODEL_IMAGE_MAX_EDGE,
+        882,
+        MODEL_IMAGE_MAX_BYTES
+    ));
+    assert!(is_model_sized(512, 512, 1));
+    assert!(!is_model_sized(MODEL_IMAGE_MAX_EDGE + 1, 10, 1));
+    assert!(!is_model_sized(10, MODEL_IMAGE_MAX_EDGE + 1, 1));
+    assert!(!is_model_sized(512, 512, MODEL_IMAGE_MAX_BYTES + 1));
+}
 #[test]
 fn contact_sheet_layout_colors_and_labels() {
     let dir = TempDir::new("sheet");

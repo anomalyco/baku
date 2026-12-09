@@ -8,7 +8,7 @@
 //!   ~283 ms) and `eevee_full` (scene settings, 100% fidelity). Preview modes never touch
 //!   `use_shadows` / `use_raytracing`; toggling those on a warm EEVEE scene forces a ~3.3 s
 //!   shader recompile.
-//! - Raw pixels for stats, thumbnails and contact-sheet tiling are obtained by rendering an
+//! - Raw pixels for stats, previews and contact-sheet tiling are obtained by rendering an
 //!   uncompressed `TARGA_RAW` still/sequence (the shim can write any Blender image format via
 //!   RNA when `png_compression < 0`) and decoding it in pure Rust. The final PNG is written by
 //!   the small pure-Rust encoder below, so no Python and no extra crates are involved.
@@ -17,7 +17,7 @@
 // Possible future C entry points (not needed today; the current paths are pure Rust):
 // - `ba_render_result_pixels(filepath, out_rgba, out_width, out_height, out_bytes)` would
 //   return the in-memory RenderResult RGBA and remove the TARGA_RAW file round-trip used for
-//   stats, thumbnails and contact-sheet tiles. Today that path is pure Rust and uses only
+//   stats, previews and contact-sheet tiles. Today that path is pure Rust and uses only
 //   ba_render_frame/ba_render_anim + a Rust TGA decoder.
 // - `ba_render_frames(opts, frames, frame_count, cb, user_data, out_res)` would take an
 //   arbitrary frame list, where `ba_render_anim` only accepts a contiguous stepped range.
@@ -67,8 +67,8 @@ const MAX_FRAME: i32 = 1_048_574;
 const SAMPLES_MAX: i32 = 16_777_216;
 
 const ALLOWED_ENGINES: &[&str] = &["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES"];
-/// render.frame's formats: PNG and JPEG are decoded for stats and thumbnails and attached
-/// by MCP; OPEN_EXR keeps linear float data.
+/// render.frame's formats: PNG and JPEG are read back for stats and the preview; OPEN_EXR keeps
+/// linear float data, its stats and preview come from the render result it was written from.
 const ALLOWED_FORMATS: &[&str] = &["PNG", "JPEG", "OPEN_EXR"];
 const PREVIEW_MODES: &[&str] = &["workbench", "eevee_fast", "eevee_full"];
 /// Render-call simplify_subdiv that turns Simplify off for the call (eevee_full); -1 keeps the
@@ -1311,15 +1311,26 @@ impl RgbaImage {
         })
     }
 
-    /// Box-filter downscale so the longest side is at most max_dim.
-    fn downscaled(&self, max_dim: u32) -> Self {
-        let (width, height, data) =
-            ba_imaging::downscale_rgba8(self.width, self.height, &self.data, max_dim);
-        Self {
-            width,
-            height,
-            data,
-        }
+    /// Luminance statistics, as image_stats_json reads them from the PNG `png(with_alpha)` writes.
+    fn stats_json(&self, with_alpha: bool) -> Result<Value, CommandError> {
+        let stats = ba_imaging::compute_image_stats_from_pixels(
+            self.width,
+            self.height,
+            &self.data,
+            with_alpha,
+        )
+        .map_err(|e| {
+            CommandError::new(
+                ErrorCode::InternalError,
+                format!("Could not measure the render result: {e}"),
+            )
+        })?;
+        serde_json::to_value(stats).map_err(|e| {
+            CommandError::new(
+                ErrorCode::InternalError,
+                format!("Could not serialise image statistics: {}", e),
+            )
+        })
     }
 }
 
@@ -1800,52 +1811,65 @@ fn image_stats_json(path: &Path) -> Result<Value, CommandError> {
     })
 }
 
-fn thumbnail_object(png: &[u8], width: u32, height: u32, max_dim: u32) -> Value {
+/// A result's `preview`: the image a model is handed (MCP attaches it).
+fn preview_object(path: &Path, mime: &str, width: u32, height: u32, bytes: u64) -> Value {
     json!({
-        "mime": "image/png",
-        "encoding": "base64",
-        "max_dim": max_dim,
+        "path": path.to_string_lossy(),
+        "mime": mime,
         "width": width,
         "height": height,
-        "bytes": png.len(),
-        "base64": ba_imaging::encode_base64(png),
+        "bytes": bytes,
     })
 }
 
-/// Render a thumbnail-sized PNG of `frame` (used for non-PNG still outputs).
-#[allow(clippy::too_many_arguments)]
-fn render_thumb_png(
-    eng: &BlenderEngine,
-    engine: Option<&str>,
-    frame: i32,
-    src_w: u32,
-    src_h: u32,
-    max_dim: u32,
-    samples: i32,
-    simplify_subdiv: i32,
-    temp_dir: &Path,
-) -> Result<(Vec<u8>, u32, u32), CommandError> {
-    let (tw, th) = ba_imaging::thumbnail_dimensions(src_w, src_h, max_dim).map_err(|e| {
+/// Writes the model image of the image written at `out` into the session's RAM directory as
+/// the result's `preview`, named after `out`: rendering to the same path again replaces it.
+fn write_preview(
+    ctx: &CommandContext<'_>,
+    out: &Path,
+    image: Result<ba_imaging::ModelImage, String>,
+) -> Result<Value, CommandError> {
+    let image = image.map_err(|e| {
         CommandError::new(
             ErrorCode::InternalError,
-            format!("Could not size the thumbnail: {e}"),
+            format!("Could not make the preview: {e}"),
         )
     })?;
-    let alpha = film_transparent(eng);
-    let (img, _) = render_frame_rgba(
-        eng,
-        engine,
-        frame,
-        tw as i32,
-        th as i32,
-        100,
-        samples,
-        simplify_subdiv,
-        temp_dir,
-        alpha,
-    )?;
-    let png = img.png(alpha)?;
-    Ok((png, img.width, img.height))
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(out, &mut hasher);
+    let path = ctx.state.shm_dir.join(format!(
+        "preview-{:016x}.{}",
+        std::hash::Hasher::finish(&hasher),
+        ba_imaging::model_image_extension(image.mime)
+    ));
+    write_bytes(&path, &image.bytes)?;
+    Ok(preview_object(
+        &path,
+        image.mime,
+        image.width,
+        image.height,
+        image.bytes.len() as u64,
+    ))
+}
+
+/// The `preview` of a written PNG or JPEG (`mime`) of `bytes` bytes: the file itself when a
+/// model can take it as it is, else a model-sized copy.
+fn preview_of_file(
+    ctx: &CommandContext<'_>,
+    path: &Path,
+    mime: &str,
+    bytes: u64,
+) -> Result<Value, CommandError> {
+    let (width, height) = ba_imaging::image_dimensions(path).map_err(|e| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Could not read the written image: {e}"),
+        )
+    })?;
+    if ba_imaging::is_model_sized(width, height, bytes) {
+        return Ok(preview_object(path, mime, width, height, bytes));
+    }
+    write_preview(ctx, path, ba_imaging::model_image_file(path))
 }
 
 // --------------------------------------------------------------------------- //
@@ -1853,7 +1877,7 @@ fn render_thumb_png(
 // --------------------------------------------------------------------------- //
 
 /// Render one frame at scene or per-call settings, or as a small fast preview (preset). PNG
-/// outputs are re-encoded from raw pixels so thumbnails and stats need no extra render; other
+/// outputs are re-encoded from raw pixels so the preview and stats need no extra render; other
 /// formats are written by Blender directly.
 pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let started = Instant::now();
@@ -1940,13 +1964,6 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         &ctx.state.shm_dir,
     );
     ensure_parent(&out)?;
-    let inline_thumbnail = get_bool(params, "inline_thumbnail")?.unwrap_or(false);
-    let max_dim = check_range(
-        "thumbnail_max_dim",
-        get_i32(params, "thumbnail_max_dim")?.unwrap_or(ctx.config.inline_thumbnail_max_dim as i32),
-        16,
-        4096,
-    )? as u32;
 
     ensure_cycles_default_device(ctx, engine)?;
     let engine_source = if preview.is_some() {
@@ -1961,9 +1978,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     let camera = CameraOverride::apply(eng, params)?;
     let film = FilmOverride::apply(eng, params)?;
     let alpha = film_transparent(eng);
-    let mut warnings: Vec<String> = Vec::new();
-
-    let (width_px, height_px, render_ms, bytes, stats, thumbnail) = if format == "PNG" {
+    let (width_px, height_px, render_ms, bytes, stats, picture) = if format == "PNG" {
         let (image, res) = render_frame_rgba(
             eng,
             engine,
@@ -1976,17 +1991,25 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             &ctx.state.shm_dir,
             alpha,
         )?;
-        // Rendered: the PNG encode, the statistics and the thumbnail need no GPU.
+        // Rendered: the PNG encode, the statistics and the preview need no GPU.
         super::gpu::release_slot();
         let png = image.png(alpha)?;
         write_bytes(&out, &png)?;
         let stats = image_stats_json(&out)?;
-        let thumb = if inline_thumbnail {
-            let t = image.downscaled(max_dim);
-            let tp = t.png(alpha)?;
-            thumbnail_object(&tp, t.width, t.height, max_dim)
+        let picture = if ba_imaging::is_model_sized(image.width, image.height, png.len() as u64) {
+            preview_object(
+                &out,
+                "image/png",
+                image.width,
+                image.height,
+                png.len() as u64,
+            )
         } else {
-            Value::Null
+            write_preview(
+                ctx,
+                &out,
+                ba_imaging::model_image_rgba8(image.width, image.height, &image.data, alpha),
+            )?
         };
         (
             image.width as i32,
@@ -1994,7 +2017,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             res.render_ms,
             png.len() as u64,
             stats,
-            thumb,
+            picture,
         )
     } else {
         let guard = SceneFormatGuard::capture(eng);
@@ -2003,7 +2026,22 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         let res = render_frame_raw(
             eng, engine, frame, width, height, percentage, samples, simplify, -1, &out,
         )?;
+        // OPEN_EXR holds scene-linear floats no model can read: its picture is the render result
+        // the file was written from, colour-managed as Blender saves a PNG of it (the scene's
+        // view transform, look, exposure, gamma and display), with no second render.
+        let display = if format == "JPEG" {
+            None
+        } else {
+            set_color_mode(eng, if alpha { "RGBA" } else { "RGB" })?;
+            let (rgba, w, h) = eng.render_result_rgba().map_err(map_err)?;
+            Some(RgbaImage {
+                width: w.max(0) as u32,
+                height: h.max(0) as u32,
+                data: rgba,
+            })
+        };
         drop(guard);
+        super::gpu::release_slot();
         let bytes = std::fs::metadata(&out)
             .map_err(|e| {
                 io_err(
@@ -2012,51 +2050,21 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
                 )
             })?
             .len();
-        let decodable = matches!(format.as_str(), "PNG" | "JPEG");
-        let stats = if decodable {
-            image_stats_json(&out)?
-        } else {
-            warnings.push(format!(
-                "Luminance stats are only decoded for PNG/JPEG; '{}' was written but not measured.",
-                format
-            ));
-            Value::Null
+        let (stats, picture) = match &display {
+            None => (
+                image_stats_json(&out)?,
+                preview_of_file(ctx, &out, "image/jpeg", bytes)?,
+            ),
+            Some(image) => (
+                image.stats_json(alpha)?,
+                write_preview(
+                    ctx,
+                    &out,
+                    ba_imaging::model_image_rgba8(image.width, image.height, &image.data, alpha),
+                )?,
+            ),
         };
-        let thumb = if inline_thumbnail && decodable {
-            let thumb_err = |e: String| {
-                CommandError::new(
-                    ErrorCode::InternalError,
-                    format!("Could not make the thumbnail of {}: {e}", out.display()),
-                )
-            };
-            let t = ba_imaging::make_thumbnail_rgb8(&out, max_dim).map_err(thumb_err)?;
-            let tp = ba_imaging::encode_png_rgb8(&t).map_err(thumb_err)?;
-            thumbnail_object(&tp, t.width(), t.height(), max_dim)
-        } else if inline_thumbnail {
-            // ba-imaging decodes only PNG and JPEG, so the thumbnail of any other format is a
-            // small render of the same frame instead of a downscale of the written file.
-            let thumb_samples = if samples > 0 { samples } else { 4 };
-            let (tp, tw, th) = render_thumb_png(
-                eng,
-                engine,
-                frame,
-                res.width.max(1) as u32,
-                res.height.max(1) as u32,
-                max_dim,
-                thumb_samples,
-                simplify,
-                &ctx.state.shm_dir,
-            )?;
-            warnings.push(format!(
-                "'{format}' is not decoded, so inline_thumbnail is a separate {thumb_samples}-sample render of the frame, not the written file."
-            ));
-            thumbnail_object(&tp, tw, th, max_dim)
-        } else {
-            Value::Null
-        };
-        // Rendered (an undecodable format's thumbnail renders too): the rest needs no GPU.
-        super::gpu::release_slot();
-        (res.width, res.height, res.render_ms, bytes, stats, thumb)
+        (res.width, res.height, res.render_ms, bytes, stats, picture)
     };
     let engine_name = engine
         .map(str::to_string)
@@ -2085,8 +2093,8 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "camera": camera_name,
         "camera_source": camera_source,
         "stats": stats,
-        "inline_thumbnail": thumbnail,
-        "warnings": warnings,
+        "preview": picture,
+        "warnings": [],
     });
     // Samples rendered with: the override (or the preset's 4), else the scene's own.
     let samples_used = match engine_name.as_str() {
@@ -2141,7 +2149,6 @@ pub fn handle_contact_sheet(
         _ => resolve_labels(params, &frames, || timeline_markers(eng))?,
     };
     let warmup = get_bool(params, "warmup")?.unwrap_or(false);
-    let inline_thumbnail = get_bool(params, "inline_thumbnail")?.unwrap_or(false);
     let title = sheet_title(params)?;
 
     // preset "scene" (the default) renders with the scene's own engine, samples and
@@ -2456,7 +2463,7 @@ pub fn handle_contact_sheet(
     };
     let compose_ms = ms_since(compose_start);
     let stats = image_stats_json(&out)?;
-    let thumbnail = sheet_thumbnail(ctx, &out, inline_thumbnail)?;
+    let preview = preview_of_file(ctx, &out, "image/png", png_len)?;
     let cells: Vec<Cell> = frames
         .iter()
         .zip(&labels)
@@ -2545,7 +2552,7 @@ pub fn handle_contact_sheet(
         "preset": mode,
         "stats": stats,
         "requested_frames": requested,
-        "inline_thumbnail": thumbnail,
+        "preview": preview,
     });
     if let (Some(plan), Some(sr)) = (&shot_plan, &shot_render) {
         result["shots"] = shot_report(plan, sr);
@@ -2824,31 +2831,6 @@ fn sheet_out_path(ctx: &CommandContext<'_>, params: &Value) -> Result<PathBuf, C
     };
     ensure_parent(&out)?;
     Ok(out)
-}
-
-fn sheet_thumbnail(
-    ctx: &CommandContext<'_>,
-    out: &Path,
-    inline_thumbnail: bool,
-) -> Result<Value, CommandError> {
-    if !inline_thumbnail {
-        return Ok(Value::Null);
-    }
-    let thumb_err = |e: String| {
-        CommandError::new(
-            ErrorCode::InternalError,
-            format!("Could not make the contact-sheet thumbnail: {e}"),
-        )
-    };
-    let thumb = ba_imaging::make_thumbnail_rgb8(out, ctx.config.inline_thumbnail_max_dim)
-        .map_err(thumb_err)?;
-    let png = ba_imaging::encode_png_rgb8(&thumb).map_err(thumb_err)?;
-    Ok(thumbnail_object(
-        &png,
-        thumb.width(),
-        thumb.height(),
-        ctx.config.inline_thumbnail_max_dim,
-    ))
 }
 
 // --------------------------------------------------------------------------- //
@@ -3205,7 +3187,6 @@ fn contact_sheet_from_images(
         Some(labels) if params.get("labels").is_none_or(Value::is_null) => labels,
         _ => resolve_labels(params, &frames, || timeline_markers(eng))?,
     };
-    let inline_thumbnail = get_bool(params, "inline_thumbnail")?.unwrap_or(false);
     let title = sheet_title(params)?;
     let (tile_width, tile_height) = sheet_image_tile_size(params, &images[0].path)?;
     let gutter = check_range("gutter", get_i32(params, "gutter")?.unwrap_or(2), 0, 32)? as u32;
@@ -3300,7 +3281,7 @@ fn contact_sheet_from_images(
     })?;
     let compose_ms = ms_since(compose_start);
     let stats = image_stats_json(&out)?;
-    let thumbnail = sheet_thumbnail(ctx, &out, inline_thumbnail)?;
+    let preview = preview_of_file(ctx, &out, "image/png", info.bytes)?;
     let cells: Vec<Cell> = labels
         .iter()
         .zip(&frames)
@@ -3346,7 +3327,7 @@ fn contact_sheet_from_images(
         "title": title,
         "requested_frames": frames.len() as f64,
         "stats": stats,
-        "inline_thumbnail": thumbnail,
+        "preview": preview,
     });
     if !warnings.is_empty() {
         result["warnings"] = json!(warnings);
@@ -4453,19 +4434,6 @@ mod tests {
     }
 
     #[test]
-    fn downscale_preserves_aspect_and_never_upscales() {
-        let img = RgbaImage::filled(320, 180, [1, 2, 3, 255]);
-        let small = img.downscaled(64);
-        assert_eq!((small.width, small.height), (64, 36));
-        let same = img.downscaled(400);
-        assert_eq!((same.width, same.height), (320, 180));
-        assert_eq!(
-            ba_imaging::thumbnail_dimensions(1920, 1080, 320).unwrap(),
-            (320, 180)
-        );
-    }
-
-    #[test]
     fn output_path_resolution_handles_dirs_and_extensions() {
         let dir = Path::new("/tmp/opencode/ba-rs11-out");
         assert_eq!(
@@ -4678,32 +4646,6 @@ mod tests {
             "RS11_BENCH contact_sheet_6x320x180 compose+encode_ms={:.2} png_bytes={}",
             elapsed_ms, png_len
         );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Thumbnail downscale + PNG encode + base64 (used by inline_thumbnail), no render needed.
-    #[test]
-    fn thumbnail_encoding_is_decodable_and_base64_wrapped() {
-        let img = gradient_tile(640, 360, 90);
-        let thumb = img.downscaled(320);
-        assert_eq!((thumb.width, thumb.height), (320, 180));
-        let png = thumb.png(false).unwrap();
-        let obj = thumbnail_object(&png, thumb.width, thumb.height, 320);
-        assert_eq!(obj["mime"], "image/png");
-        assert_eq!(obj["encoding"], "base64");
-        assert_eq!(obj["width"], 320);
-        let b64 = obj["base64"].as_str().unwrap();
-        assert!(
-            b64.starts_with("iVBORw0KGgo"),
-            "thumbnail is not a base64 PNG"
-        );
-
-        let dir = temp_dir("thumb");
-        let path = dir.join("thumb.png");
-        std::fs::write(&path, &png).unwrap();
-        let stats = ba_imaging::compute_image_stats(&path).unwrap();
-        assert_eq!((stats.width, stats.height), (320, 180));
-        assert!(!stats.is_blank);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

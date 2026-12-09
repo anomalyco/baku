@@ -131,8 +131,9 @@ fn transform_defaults(obj: &mut Map<String, Value>) {
 }
 
 fn contact_sheet(obj: &mut Map<String, Value>, params: &Value) {
-    const KEEP: [&str; 11] = [
+    const KEEP: [&str; 12] = [
         "path",
+        "preview",
         "cells",
         "source",
         "width",
@@ -149,9 +150,7 @@ fn contact_sheet(obj: &mut Map<String, Value>, params: &Value) {
     let cache = obj
         .get("cache")
         .map(|c| json!({"tiles_rendered": c["tiles_rendered"], "tiles_reused": c["tiles_reused"]}));
-    obj.retain(|key, value| {
-        KEEP.contains(&key.as_str()) || key == "inline_thumbnail" && !value.is_null()
-    });
+    obj.retain(|key, _| KEEP.contains(&key.as_str()));
     if let Some(cache) = cache {
         obj.insert("cache".into(), cache);
     }

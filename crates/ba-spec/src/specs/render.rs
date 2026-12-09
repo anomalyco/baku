@@ -57,7 +57,7 @@ fn stats_schema() -> Value {
 
 /// Result schema of render.frame, plus the command's own `extra`
 /// properties.
-fn still_result_schema(thumbnail: bool, extra: Value) -> Value {
+fn still_result_schema(extra: Value) -> Value {
     let mut props = serde_json::Map::new();
     props.insert(
         "path".into(),
@@ -78,16 +78,14 @@ fn still_result_schema(thumbnail: bool, extra: Value) -> Value {
     );
     props.insert("stats".into(), stats_schema());
     props.insert("warnings".into(), render_warnings_schema());
-    if thumbnail {
-        props.insert("inline_thumbnail".into(), inline_thumbnail_result());
-    }
+    props.insert("preview".into(), preview_result());
     if let Value::Object(extra) = extra {
         props.extend(extra);
     }
     json!({
         "type": "object",
         "properties": Value::Object(props),
-        "required": ["path", "frame", "width", "height", "bytes", "render_ms", "stats"],
+        "required": ["path", "frame", "width", "height", "bytes", "render_ms", "stats", "preview"],
         "additionalProperties": false
     })
 }
@@ -131,7 +129,7 @@ fn shot_cache_schema() -> Value {
 }
 
 fn render_warnings_schema() -> Value {
-    json!({"type": "array", "items": {"type": "string"}, "description": "Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. stats not decoded for a file format). No judgement of image content: read stats for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result."})
+    json!({"type": "array", "items": {"type": "string"}, "description": "Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. an image MCP could not attach). No judgement of image content: read stats for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result."})
 }
 
 fn first_render_schema() -> Value {
@@ -160,30 +158,19 @@ fn device_schema() -> Value {
     })
 }
 
-fn inline_thumbnail_schema() -> Value {
+/// The result's preview (render.frame, render.contact_sheet).
+fn preview_result() -> Value {
     json!({
-        "title": "Add a small PNG thumbnail; over MCP it is the image",
-        "type": "boolean",
-        "default": false,
-        "description": "Adds a PNG thumbnail of the image (longest side config.inline_thumbnail_max_dim) as the result's inline_thumbnail, base64 on the CLI; over MCP it is the image block instead of the file."
-    })
-}
-
-/// The result's inline_thumbnail (render.frame, render.contact_sheet).
-fn inline_thumbnail_result() -> Value {
-    json!({
-        "type": ["object", "null"],
-        "description": "The thumbnail when inline_thumbnail=true, else null.",
+        "type": "object",
+        "description": "The image for a model to look at, which MCP attaches: the written file itself when it is a PNG or JPEG of at most 1568 px on the long side and 3.75 MB, else a copy in the session's RAM directory downscaled to that size (never up), JPEG, or PNG when the image has alpha; an OPEN_EXR's preview is its render colour-managed with the scene's view transform, look, exposure, gamma and display, as Blender saves a PNG.",
         "properties": {
-            "mime": {"type": "string", "enum": ["image/png"]},
-            "encoding": {"type": "string", "enum": ["base64"]},
-            "max_dim": {"type": "integer", "description": "Longest-side cap applied."},
+            "path": {"type": "string"},
+            "mime": {"type": "string", "enum": ["image/png", "image/jpeg"]},
             "width": {"type": "integer"},
             "height": {"type": "integer"},
-            "bytes": {"type": "integer", "description": "Size of the PNG before base64 encoding."},
-            "base64": {"type": "string", "description": "CLI only; over MCP the image block carries the thumbnail."}
+            "bytes": {"type": "integer"}
         },
-        "required": ["mime", "encoding", "max_dim", "width", "height", "bytes"],
+        "required": ["path", "mime", "width", "height", "bytes"],
         "additionalProperties": false
     })
 }
@@ -215,13 +202,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     "camera": {"type": "string", "minLength": 1, "description": "Camera object to render through; scene.camera and camera-bound markers are restored afterwards."},
                     "file_format": {"type": "string", "enum": ["PNG", "JPEG", "OPEN_EXR"], "description": "Output format override (default: the scene's, which must be one of these); preset scene only, as the preview presets always write PNG."},
                     "film_transparent": {"type": "boolean", "description": "Transparent-film override."},
-                    "device": device_schema(),
-                    "inline_thumbnail": inline_thumbnail_schema()
+                    "device": device_schema()
                 },
                 "additionalProperties": false
             }),
             result_schema: still_result_schema(
-                true,
                 json!({
                     "preset": {"type": "string", "enum": ["scene", "workbench", "eevee_fast", "eevee_full"]},
                     "engine": {"type": "string"},
@@ -239,8 +224,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     note: "Small workbench check of framing and layout at frame 1".into()
                 },
                 CommandExample {
-                    params: json!({"preset": "eevee_fast", "width": 160, "height": 90, "inline_thumbnail": true}),
-                    note: "Tiny EEVEE look check of the current frame with an inline thumbnail".into()
+                    params: json!({"preset": "eevee_fast", "width": 160, "height": 90}),
+                    note: "Tiny EEVEE look check of the current frame".into()
                 },
                 CommandExample {
                     params: json!({"frame": 1}),
@@ -271,7 +256,7 @@ pub fn specs() -> Vec<CommandSpec> {
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "detail": crate::detail_param("render timings, the tile layout, sheet statistics, the shot report and the rest of the cache report; the path, the cells.json sidecar, source, size, grid, frames, cache counts and warnings stay."),
+                    "detail": crate::detail_param("render timings, the tile layout, sheet statistics, the shot report and the rest of the cache report; the path, preview, the cells.json sidecar, source, size, grid, frames, cache counts and warnings stay."),
                     "images": {
                         "title": "Existing PNG/JPEG files to tile instead of rendering",
                         "anyOf": [
@@ -334,8 +319,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "string",
                         "minLength": 1,
                         "description": "Output PNG path. Defaults to a temp path in the session shm dir."
-                    },
-                    "inline_thumbnail": inline_thumbnail_schema()
+                    }
                 },
                 "additionalProperties": false
             }),
@@ -373,7 +357,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "first_render_in_session": {"type": "boolean", "description": "True when this was the first render with this engine in the daemon process and warmup was off."},
                     "elapsed_ms": {"type": "number", "description": "Wall time of the whole call."},
                     "bytes": {"type": "integer"},
-                    "inline_thumbnail": inline_thumbnail_result(),
+                    "preview": preview_result(),
                     "shots": {
                         "type": "array",
                         "description": "With shots: each timeline-marker shot, plus the tile frames reused and rendered.",
@@ -384,7 +368,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "cells": {"type": "string", "description": "Path of the cells.json sidecar next to the sheet: per cell its index, row, col, pixel rect [x, y, w, h], frame, time in seconds from the scene start, label, shot and camera when it has them, mean_luma (0..1), clipped (share of pixels with luma >= 250/255), near_black (share <= 5/255) and blank."},
                     "more": crate::more_schema()
                 },
-                "required": ["path", "cells", "width", "height", "cols", "rows", "frames", "elapsed_ms"],
+                "required": ["path", "cells", "width", "height", "cols", "rows", "frames", "elapsed_ms", "preview"],
                 "additionalProperties": false
             }),
             examples: vec![

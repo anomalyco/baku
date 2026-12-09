@@ -46,15 +46,14 @@ const run = await tools.shell({
 });
 if (run.exitCode !== 0) throw new Error(run.output);
 const out = JSON.parse(run.output);
-if (!out.files?.length) return out;
-for (const p of out.files.filter(f => /\.(png|jpe?g)$/i.test(f))) {
+for (const p of out.previews ?? []) {
   await tools.read({path: "linux:" + p});
 }
 return out;
 ```
 
-`script -` reads the run from stdin; `out.files` holds the images — read them and judge the
-picture, never to confirm an edit landed. Trim a result to `{result, problems}`, never
+`script -` reads the run from stdin; `out.previews` holds the renders, model-sized — read them
+and judge the picture, never to confirm an edit landed. Trim a result to `{result, problems}`, never
 `result` alone: `problems` carries what the run or save put at risk.
 MCP: `tools.ba.script_run({code: inputs.js})` — inline code is the one taught way; `path` only
 for an existing file or ESM module.

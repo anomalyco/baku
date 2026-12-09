@@ -110,6 +110,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "truncated": {"type": "boolean", "description": "Whether max_output_bytes cut the logs or result."},
                 "warnings": {"type": "array", "items": {"type": "string"}, "description": "Distinct command warnings, prefixed with the command; at most 20."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Image, video and .blend paths the commands wrote or returned plus files fs.write wrote; at most 20 from commands."},
+                "previews": {"type": "array", "items": {"type": "string"}, "description": "The preview.path of each image the commands rendered (render.frame, render.contact_sheet): sized and encoded for a model; at most 20. Read these to look at the renders."},
                 "changed": {
                     "type": "object",
                     "description": "Present when the run changed the scene: objects and materials with added/removed/changed counts and up to 10 names; every other datablock kind under datablocks.",

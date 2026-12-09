@@ -5,10 +5,9 @@
 //! - BaConfig is JSON with every field defaulted: save_to then load_file round-trips any config,
 //!   the file is pretty JSON with a trailing newline, a missing/blank file is the default, a
 //!   missing field takes its default and an unknown field is ignored.
-//! - ENV_OVERRIDES lists, in order, the 16 canonical BLENDER_AGENT_* variables mapped by name to
+//! - ENV_OVERRIDES lists, in order, the 15 canonical BLENDER_AGENT_* variables mapped by name to
 //!   gpu, default_engine, cycles_device, cache_dir, default_timeout_ms, idle_shutdown_secs,
-//!   log_level, inline_thumbnail_max_dim, gl_shader_cache_size, gpu_slots, gpu_min_free_mib,
-//!   gpu_slot_prefix, gpu_slots_for_cpu_renders, gpu_wait_timeout_ms, script_max_source_bytes
+//!   log_level, gl_shader_cache_size, gpu_slots, gpu_min_free_mib, gpu_slot_prefix, gpu_slots_for_cpu_renders, gpu_wait_timeout_ms, script_max_source_bytes
 //!   and script_module_paths (the platform's path list, empty entries dropped).
 //! - Precedence is environment over file over default. Values are trimmed first. Booleans accept
 //!   1/true/yes/on and 0/false/no/off case-insensitively; integer fields parse as integers of
@@ -66,7 +65,6 @@ enum Kind {
     Gpu,
     Usize,
     U64,
-    U32,
     Text,
     /// An optional path (cache_dir, gpu_slot_prefix): empty is None.
     CacheDir,
@@ -101,11 +99,6 @@ const KEYS: &[KeySpec] = &[
         Kind::U64,
     ),
     key("BLENDER_AGENT_LOG_LEVEL", "log_level", Kind::Text),
-    key(
-        "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM",
-        "inline_thumbnail_max_dim",
-        Kind::U32,
-    ),
     key(
         "BLENDER_AGENT_GL_SHADER_CACHE_SIZE",
         "gl_shader_cache_size",
@@ -185,7 +178,6 @@ fn reference_default(env: &str) -> RefValue {
         "BLENDER_AGENT_DEFAULT_TIMEOUT_MS" => RefValue::UInt(600_000),
         "BLENDER_AGENT_IDLE_SHUTDOWN_SECS" => RefValue::UInt(600),
         "BLENDER_AGENT_LOG_LEVEL" => RefValue::Text("info".to_string()),
-        "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM" => RefValue::UInt(320),
         "BLENDER_AGENT_GL_SHADER_CACHE_SIZE" => RefValue::UInt(4 * 1024 * 1024 * 1024),
         "BLENDER_AGENT_GPU_SLOTS" => RefValue::UInt(2),
         "BLENDER_AGENT_GPU_MIN_FREE_MIB" => RefValue::UInt(0),
@@ -207,9 +199,6 @@ fn field(config: &BaConfig, env: &str) -> RefValue {
         "BLENDER_AGENT_DEFAULT_TIMEOUT_MS" => RefValue::UInt(config.default_timeout_ms),
         "BLENDER_AGENT_IDLE_SHUTDOWN_SECS" => RefValue::UInt(config.idle_shutdown_secs),
         "BLENDER_AGENT_LOG_LEVEL" => RefValue::Text(config.log_level.clone()),
-        "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM" => {
-            RefValue::UInt(u64::from(config.inline_thumbnail_max_dim))
-        }
         "BLENDER_AGENT_GL_SHADER_CACHE_SIZE" => RefValue::UInt(config.gl_shader_cache_size),
         "BLENDER_AGENT_GPU_SLOTS" => RefValue::UInt(config.gpu_slots as u64),
         "BLENDER_AGENT_GPU_MIN_FREE_MIB" => RefValue::UInt(config.gpu_min_free_mib),
@@ -246,10 +235,6 @@ fn parse_ref(kind: Kind, raw: &str) -> Result<RefValue, ()> {
             .map(|n| RefValue::UInt(n as u64))
             .map_err(|_| ()),
         Kind::U64 => trimmed.parse::<u64>().map(RefValue::UInt).map_err(|_| ()),
-        Kind::U32 => trimmed
-            .parse::<u32>()
-            .map(|n| RefValue::UInt(u64::from(n)))
-            .map_err(|_| ()),
         Kind::Text => {
             if trimmed.is_empty() {
                 Err(())
@@ -306,7 +291,6 @@ fn file_value(kind: Kind) -> Gen<RefValue> {
         Kind::Bool => r#gen::bool().map(RefValue::Bool),
         Kind::Gpu => gpu_mode().map(RefValue::Gpu),
         Kind::Usize | Kind::U64 => r#gen::u64_range(0..=u64::MAX).map(RefValue::UInt),
-        Kind::U32 => r#gen::u32_range(0..=u32::MAX).map(|n| RefValue::UInt(u64::from(n))),
         Kind::Text => text().map(RefValue::Text),
         Kind::CacheDir => r#gen::option(text().map(PathBuf::from)).map(RefValue::CacheDir),
         Kind::PathList => path_list().map(RefValue::Paths),
@@ -348,7 +332,6 @@ fn env_raw(kind: Kind, valid_only: bool) -> Gen<String> {
             ),
         ]),
         Kind::Usize | Kind::U64 => r#gen::u64_range(0..=u64::MAX).map(|n| n.to_string()),
-        Kind::U32 => r#gen::u32_range(0..=u32::MAX).map(|n| n.to_string()),
         Kind::Text | Kind::CacheDir => text(),
         Kind::PathList => r#gen::u8_range(0..=3)
             .flat_map(|n| r#gen::vec(r#gen::alphanumeric().min_len(1).max_len(8), n as usize))
@@ -427,7 +410,6 @@ fn config_gen() -> Gen<BaConfig> {
             text(),
         )),
         r#gen::tuple((
-            r#gen::u32_range(0..=u32::MAX),
             r#gen::u64_range(0..=u64::MAX),
             r#gen::u64_range(0..=u64::MAX).map(|n| n as usize),
             r#gen::u64_range(0..=u64::MAX),
@@ -444,13 +426,7 @@ fn config_gen() -> Gen<BaConfig> {
         |(
             (gpu, default_engine, cycles_device),
             (cache_dir, default_timeout_ms, idle_shutdown_secs, log_level),
-            (
-                inline_thumbnail_max_dim,
-                gl_shader_cache_size,
-                gpu_slots,
-                gpu_min_free_mib,
-                gpu_slot_prefix,
-            ),
+            (gl_shader_cache_size, gpu_slots, gpu_min_free_mib, gpu_slot_prefix),
             (
                 gpu_slots_for_cpu_renders,
                 gpu_wait_timeout_ms,
@@ -466,7 +442,6 @@ fn config_gen() -> Gen<BaConfig> {
             default_timeout_ms,
             idle_shutdown_secs,
             log_level,
-            inline_thumbnail_max_dim,
             gl_shader_cache_size,
             gpu_slots,
             gpu_min_free_mib,
@@ -655,7 +630,7 @@ fn invalid_raw(kind: Kind) -> &'static [&'static str] {
     match kind {
         Kind::Bool => &["", "maybe", "2", "true false", "yesno"],
         Kind::Gpu => &["", "maybe", "2", "true false", "automatic"],
-        Kind::Usize | Kind::U64 | Kind::U32 => &[
+        Kind::Usize | Kind::U64 => &[
             "",
             "   ",
             "abc",
@@ -677,12 +652,6 @@ fn p_cfg_2_invalid_env_names_the_variable() {
             cases.push((index, (*raw).to_string()));
         }
     }
-    // u32::MAX + 1 overflows only the u32 field.
-    let u32_key = KEYS
-        .iter()
-        .position(|spec| spec.env == "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM")
-        .expect("inline_thumbnail_max_dim");
-    cases.push((u32_key, "4294967296".to_string()));
 
     property(r#gen::constant_from(cases), |cx, (index, raw)| {
         let spec = KEYS[index];

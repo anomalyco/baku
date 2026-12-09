@@ -221,11 +221,11 @@ unsafe extern "C" {
         user_data: *mut c_void,
         out_res: *mut BaAnimResult,
     ) -> c_int;
-    pub fn ba_render_result_pixels(
-        opts: *const BaRenderOpts,
+    pub fn ba_render_result_rgba(
         out_rgba: *mut *mut u8,
         out_len: *mut u32,
-        out_res: *mut BaRenderResult,
+        out_width: *mut i32,
+        out_height: *mut i32,
     ) -> c_int;
     pub fn ba_op_call_json(
         op_idname: *const c_char,
@@ -848,10 +848,21 @@ impl BlenderEngine {
             png_compression: 0,
             write_still: 0,
         };
+        let mut res = BaRenderResult::default();
+        check(unsafe { ba_render_frame(&opts, &mut res) })?;
+        let (data, width, height) = self.render_result_rgba()?;
+        res.width = width;
+        res.height = height;
+        Ok((data, res))
+    }
+
+    /// The last render's result as top-down 8-bit RGBA with its width and height, colour-managed
+    /// as Blender saves a still (the scene's view settings and color_mode); renders nothing.
+    pub fn render_result_rgba(&self) -> Result<(Vec<u8>, i32, i32)> {
         let mut ptr: *mut u8 = std::ptr::null_mut();
         let mut len: u32 = 0;
-        let mut res = BaRenderResult::default();
-        check(unsafe { ba_render_result_pixels(&opts, &mut ptr, &mut len, &mut res) })?;
+        let (mut width, mut height) = (0, 0);
+        check(unsafe { ba_render_result_rgba(&mut ptr, &mut len, &mut width, &mut height) })?;
         let data = if ptr.is_null() || len == 0 {
             Vec::new()
         } else {
@@ -860,7 +871,7 @@ impl BlenderEngine {
             unsafe { ba_free_bytes(ptr) };
             vec
         };
-        Ok((data, res))
+        Ok((data, width, height))
     }
 
     pub fn op_call_json(

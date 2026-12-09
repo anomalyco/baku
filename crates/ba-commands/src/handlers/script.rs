@@ -722,6 +722,8 @@ export default Object.freeze({ data, context });
         ids_unverified: bool,
         warnings: Vec<String>,
         files: Vec<String>,
+        /// The `preview` of each image a call rendered, for the model to look at.
+        previews: Vec<String>,
         /// The last session.save's problems (what the saved file loses on reopen).
         save_issues: Vec<Value>,
         /// The .blend files session.save wrote: they keep the run's state when it is rolled back.
@@ -1322,7 +1324,7 @@ export default Object.freeze({ data, context });
         Ok(())
     }
 
-    /// Warnings and written files of a call's result, for the run's compact summary.
+    /// Warnings, written files and previews of a call's result, for the run's compact summary.
     fn collect(run: &mut RunState, cmd: &str, value: &Value) {
         if cmd == "session.save" {
             run.save_issues = value["problems"]["top"]
@@ -1342,6 +1344,12 @@ export default Object.freeze({ data, context });
                     run.warnings.push(line);
                 }
             }
+        }
+        if let Some(path) = value["preview"]["path"].as_str()
+            && run.previews.len() < 20
+            && !run.previews.iter().any(|f| f == path)
+        {
+            run.previews.push(path.to_string());
         }
         // A call whose path is an input or internal scratch, not a file it wrote for the
         // caller: session.open reads a .blend, snapshot.save writes one in the RAM dir.
@@ -3271,6 +3279,9 @@ export default Object.freeze({ data, context });
                 }
                 if !run.files.is_empty() {
                     value["files"] = json!(run.files);
+                }
+                if !run.previews.is_empty() {
+                    value["previews"] = json!(run.previews);
                 }
                 if let Some(first) = stats.first_error {
                     value["first_error"] = first;

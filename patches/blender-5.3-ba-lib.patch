@@ -709,10 +709,10 @@ index 75b66379..ed21b2d2 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..0eb6842f
+index 00000000..fd01ffce
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2801 @@
+@@ -0,0 +1,2798 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -3015,20 +3015,17 @@ index 00000000..0eb6842f
 +  return BA_OK;
 +}
 +
-+BA_API int32_t ba_render_result_pixels(const BaRenderOpts *opts,
-+                                       uint8_t **out_rgba,
-+                                       uint32_t *out_len,
-+                                       BaRenderResult *out_res)
++BA_API int32_t ba_render_result_rgba(uint8_t **out_rgba,
++                                     uint32_t *out_len,
++                                     int32_t *out_width,
++                                     int32_t *out_height)
 +{
-+  if (!opts || !out_rgba || !out_len || !out_res) {
-+    set_error("Null argument to ba_render_result_pixels");
++  if (!out_rgba || !out_len || !out_width || !out_height) {
++    set_error("Null argument to ba_render_result_rgba");
 +    return BA_ERR_INVALID_ARG;
 +  }
-+  int32_t rc = ba_render_frame(opts, out_res);
-+  if (rc != BA_OK) {
-+    return rc;
-+  }
 +  bContext *C = require_ctx();
++  if (!C) return BA_ERR_NOT_INIT;
 +  Scene *scene = CTX_data_scene(C);
 +  Render *re = RE_GetSceneRender(scene);
 +  if (!re) {
@@ -3081,8 +3078,8 @@ index 00000000..0eb6842f
 +                static_cast<size_t>(w) * 4);
 +  }
 +  release();
-+  out_res->width = static_cast<int32_t>(w);
-+  out_res->height = static_cast<int32_t>(h);
++  *out_width = static_cast<int32_t>(w);
++  *out_height = static_cast<int32_t>(h);
 +  *out_rgba = buf;
 +  *out_len = total;
 +  return BA_OK;
@@ -3516,10 +3513,10 @@ index 00000000..0eb6842f
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..681d65ee
+index 00000000..42b9e3e8
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,319 @@
+@@ -0,0 +1,322 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -3673,7 +3670,7 @@ index 00000000..681d65ee
 +BA_API int32_t ba_inspect_op_json(const char *op, const char *payload_json, char **out_json);
 +BA_API int32_t ba_oracle_introspect_json(const char *request_json, char **out_json);
 +
-+/* --- Rendering (single frame, anim range, arbitrary frame list, raw RGBA pixels, cancel) --- */
++/* --- Rendering (single frame, anim range, arbitrary frame list, display pixels, cancel) --- */
 +BA_API int32_t ba_render_frame(const BaRenderOpts *opts, BaRenderResult *out_res);
 +BA_API int32_t ba_render_anim(const BaAnimOpts *opts,
 +                              ba_progress_cb cb,
@@ -3685,10 +3682,13 @@ index 00000000..681d65ee
 +                                ba_progress_cb cb,
 +                                void *user_data,
 +                                BaAnimResult *out_res);
-+BA_API int32_t ba_render_result_pixels(const BaRenderOpts *opts,
-+                                       uint8_t **out_rgba,
-+                                       uint32_t *out_len,
-+                                       BaRenderResult *out_res);
++/* The last render's result as top-down 8-bit RGBA, colour-managed as Blender saves a still: the
++ * scene's view transform, look, exposure, gamma and display, RGB or RGBA per the scene's
++ * color_mode. Renders nothing; free with ba_free_bytes. */
++BA_API int32_t ba_render_result_rgba(uint8_t **out_rgba,
++                                     uint32_t *out_len,
++                                     int32_t *out_width,
++                                     int32_t *out_height);
 +BA_API void ba_render_cancel(void);
 +BA_API int32_t ba_cycles_set_device(const char *device_type, char **out_json);
 +/* The Cycles device of this process: {"compute_device_type": the Cycles add-on preference

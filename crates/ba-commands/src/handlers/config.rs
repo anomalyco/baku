@@ -36,7 +36,6 @@ pub const KEYS: &[&str] = &[
     "default_timeout_ms",
     "idle_shutdown_secs",
     "log_level",
-    "inline_thumbnail_max_dim",
     "gl_shader_cache_size",
     "gpu_slots",
     "gpu_min_free_mib",
@@ -56,10 +55,6 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
     ("BLENDER_AGENT_DEFAULT_TIMEOUT_MS", "default_timeout_ms"),
     ("BLENDER_AGENT_IDLE_SHUTDOWN_SECS", "idle_shutdown_secs"),
     ("BLENDER_AGENT_LOG_LEVEL", "log_level"),
-    (
-        "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM",
-        "inline_thumbnail_max_dim",
-    ),
     ("BLENDER_AGENT_GL_SHADER_CACHE_SIZE", "gl_shader_cache_size"),
     ("BLENDER_AGENT_GPU_SLOTS", "gpu_slots"),
     ("BLENDER_AGENT_GPU_MIN_FREE_MIB", "gpu_min_free_mib"),
@@ -219,7 +214,6 @@ fn parse_env_value(key: &str, raw: &str) -> Option<Value> {
         )),
         "default_timeout_ms"
         | "idle_shutdown_secs"
-        | "inline_thumbnail_max_dim"
         | "gl_shader_cache_size"
         | "gpu_slots"
         | "gpu_min_free_mib"
@@ -324,9 +318,6 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
         "idle_shutdown_secs" => cfg.idle_shutdown_secs = as_number(key, value, 0, 604_800)?,
         "log_level" => {
             cfg.log_level = as_choice(key, value, &["trace", "debug", "info", "warn", "error"])?
-        }
-        "inline_thumbnail_max_dim" => {
-            cfg.inline_thumbnail_max_dim = as_number(key, value, 16, 2048)? as u32
         }
         "gl_shader_cache_size" => {
             cfg.gl_shader_cache_size = as_number(key, value, 0, MAX_GL_SHADER_CACHE_SIZE)?
@@ -770,7 +761,7 @@ mod tests {
         let cfg = BaConfig {
             gpu_min_free_mib: 0,
             gpu_slots: 2,
-            inline_thumbnail_max_dim: 3,
+            idle_shutdown_secs: 3,
             ..BaConfig::default()
         };
         persist_keys_to(&path, &cfg, &["gpu_slots"], &[]).unwrap();
@@ -782,7 +773,7 @@ mod tests {
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
-        let writers: Vec<_> = ["inline_thumbnail_max_dim", "gpu_slots", "log_level"]
+        let writers: Vec<_> = ["idle_shutdown_secs", "gpu_slots", "log_level"]
             .into_iter()
             .map(|key| {
                 let (path, cfg) = (path.clone(), cfg.clone());
@@ -801,19 +792,17 @@ mod tests {
             "gpu_min_free_mib",
             "future_key",
             "gpu_slots",
-            "inline_thumbnail_max_dim",
+            "idle_shutdown_secs",
         ] {
             assert!(on_disk.get(key).is_some(), "{key} lost: {on_disk}");
         }
         assert_eq!(on_disk["gpu_slots"], 2);
-        assert_eq!(on_disk["inline_thumbnail_max_dim"], 3);
+        assert_eq!(on_disk["idle_shutdown_secs"], 3);
         assert_eq!(on_disk["log_level"], json!(cfg.log_level));
 
-        persist_keys_to(&path, &cfg, &[], &["gpu_slots", "inline_thumbnail_max_dim"]).unwrap();
+        persist_keys_to(&path, &cfg, &[], &["gpu_slots", "idle_shutdown_secs"]).unwrap();
         let on_disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(
-            on_disk.get("gpu_slots").is_none() && on_disk.get("inline_thumbnail_max_dim").is_none()
-        );
+        assert!(on_disk.get("gpu_slots").is_none() && on_disk.get("idle_shutdown_secs").is_none());
         assert_eq!(on_disk["gpu_min_free_mib"], 4000);
 
         // A file that is not a JSON object is reported, never replaced.
@@ -899,11 +888,11 @@ mod tests {
     #[test]
     fn updates_are_the_config_keys_passed_as_parameters() {
         let updates = parse_updates(&json!({
-            "log_level": "debug", "inline_thumbnail_max_dim": 512, "persist": false, "apply_engine": true
+            "log_level": "debug", "idle_shutdown_secs": 512, "persist": false, "apply_engine": true
         }))
         .unwrap();
         assert_eq!(updates["log_level"], json!("debug"));
-        assert_eq!(updates["inline_thumbnail_max_dim"], json!(512));
+        assert_eq!(updates["idle_shutdown_secs"], json!(512));
         assert_eq!(updates.len(), 2);
 
         // One way per thing: no nested map, no key/value pair.

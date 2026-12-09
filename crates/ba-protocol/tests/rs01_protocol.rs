@@ -196,7 +196,6 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         default_timeout_ms: 1234,
         idle_shutdown_secs: 42,
         log_level: "debug".into(),
-        inline_thumbnail_max_dim: 640,
         gl_shader_cache_size: 0,
         gpu_slots: 1,
         gpu_min_free_mib: 4000,
@@ -250,7 +249,6 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         ("BLENDER_AGENT_DEFAULT_TIMEOUT_MS", "9000"),
         ("BLENDER_AGENT_IDLE_SHUTDOWN_SECS", "0"),
         ("BLENDER_AGENT_LOG_LEVEL", "trace"),
-        ("BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM", "512"),
     ];
     let mut config = BaConfig::default();
     config
@@ -287,7 +285,6 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     assert_eq!(config.default_timeout_ms, 9000);
     assert_eq!(config.idle_shutdown_secs, 0);
     assert_eq!(config.log_level, "trace");
-    assert_eq!(config.inline_thumbnail_max_dim, 512);
 
     // An empty cache dir disables the cache; whitespace is trimmed.
     let mut config = BaConfig::default();
@@ -353,7 +350,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     assert!(config.gpu_slots_for_cpu_renders);
     assert_eq!(config.gpu_wait_timeout_ms, 5000);
 
-    assert_eq!(ENV_OVERRIDES.len(), 16);
+    assert_eq!(ENV_OVERRIDES.len(), 15);
     assert!(BaConfig::config_path().ends_with("config.json"));
 
     let _ = fs::remove_dir_all(&dir);

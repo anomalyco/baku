@@ -77,8 +77,8 @@ Two layers (tear's PRINCIPLES.md):
 - **P-IMG-1** Contact sheet: `auto_cols` and sheet dimensions follow the documented formula, every
   tile lands in its cell (solid tiles probed by pixel), labels stay inside their tile, the pixel
   guard rejects oversized sheets with an error.
-- **P-IMG-2** `thumbnail_dimensions`: longest side `min(max_dim, longest)`, sides ≥ 1, aspect kept
-  to one pixel; invalid input is an error, not a panic.
+- **P-IMG-2** `model_image_size`: longest side `min(MODEL_IMAGE_MAX_EDGE, longest)`, sides ≥ 1,
+  aspect kept to one pixel, never upscaled.
 - **P-IMG-3** Stats: values in their documented ranges, exact for solid images, `is_blank` agrees
   with its documented rule.
 

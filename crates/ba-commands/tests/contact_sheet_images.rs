@@ -261,7 +261,7 @@ sc.timeline_markers.new("close", {frame: 7}).camera = D.objects.get("CamB");
     let dot_sheet = dir.join("shot.v1");
     let dot_out = ok!(
         "render.contact_sheet",
-        json!({"images": [frames_dir.join("frame_0002.png")], "path": dot_sheet, "inline_thumbnail": true})
+        json!({"images": [frames_dir.join("frame_0002.png")], "path": dot_sheet})
     );
     assert_eq!(dot_out["path"], json!(dot_sheet));
     assert!(dot_sheet.is_file());

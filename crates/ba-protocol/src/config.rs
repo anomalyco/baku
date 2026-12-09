@@ -23,7 +23,6 @@ pub const ENV_OVERRIDES: &[&str] = &[
     "BLENDER_AGENT_DEFAULT_TIMEOUT_MS",
     "BLENDER_AGENT_IDLE_SHUTDOWN_SECS",
     "BLENDER_AGENT_LOG_LEVEL",
-    "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM",
     "BLENDER_AGENT_GL_SHADER_CACHE_SIZE",
     "BLENDER_AGENT_GPU_SLOTS",
     "BLENDER_AGENT_GPU_MIN_FREE_MIB",
@@ -152,8 +151,6 @@ pub struct BaConfig {
     pub idle_shutdown_secs: u64,
     /// Daemon log filter (error, warn, info, debug, trace).
     pub log_level: String,
-    /// Maximum edge length for inline base64 PNG thumbnails.
-    pub inline_thumbnail_max_dim: u32,
     /// Bytes daemons export as __GL_SHADER_DISK_CACHE_SIZE when it is unset and an NVIDIA driver is
     /// present (0 = driver default; ignored on other GPUs).
     pub gl_shader_cache_size: u64,
@@ -189,7 +186,6 @@ impl Default for BaConfig {
             default_timeout_ms: 600_000,
             idle_shutdown_secs: 600,
             log_level: "info".to_string(),
-            inline_thumbnail_max_dim: 320,
             gl_shader_cache_size: DEFAULT_GL_SHADER_CACHE_SIZE,
             gpu_slots: DEFAULT_GPU_SLOTS,
             gpu_min_free_mib: 0,
@@ -410,10 +406,6 @@ impl BaConfig {
         }
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_LOG_LEVEL") {
             self.log_level = require_non_empty("BLENDER_AGENT_LOG_LEVEL", value)?;
-        }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM") {
-            self.inline_thumbnail_max_dim =
-                parse_env("BLENDER_AGENT_INLINE_THUMBNAIL_MAX_DIM", &value)?;
         }
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_GL_SHADER_CACHE_SIZE") {
             self.gl_shader_cache_size = parse_env("BLENDER_AGENT_GL_SHADER_CACHE_SIZE", &value)?;

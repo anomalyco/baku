@@ -39,7 +39,7 @@ pub fn tool_result(spec: &CommandSpec, result: &Value) -> Value {
     }
     drop_cli_lines(&mut structured);
     let image = if spec.returns_image {
-        take_image(&mut structured).unwrap_or_else(|warning| {
+        take_image(&structured).unwrap_or_else(|warning| {
             add_warning(&mut structured, warning);
             None
         })

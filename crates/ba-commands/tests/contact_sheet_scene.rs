@@ -105,7 +105,7 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
     let sheet = ok(
         "render.contact_sheet",
         json!({"frames": [1, 2], "cols": 2, "tile_width": W, "tile_height": H, "gutter": BORDER,
-               "label_position": "none", "inline_thumbnail": true, "path": sheet_path}),
+               "label_position": "none", "path": sheet_path}),
     );
     // Every field it returns is documented.
     let errors = ba_spec::validate_params(
@@ -116,12 +116,9 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
         errors.is_empty(),
         "result does not match its schema: {errors:?}\n{sheet}"
     );
-    assert!(
-        sheet["inline_thumbnail"]["base64"]
-            .as_str()
-            .is_some_and(|b| !b.is_empty()),
-        "{sheet}"
-    );
+    // A sheet a model can take as it is is its own preview.
+    assert_eq!(sheet["preview"]["path"], sheet["path"], "{sheet}");
+    assert_eq!(sheet["preview"]["mime"], "image/png", "{sheet}");
     assert_eq!(sheet["preset"], "scene", "{sheet}");
     assert_eq!(sheet["engine"], "CYCLES", "{sheet}");
     let sheet_img = rgb(&sheet_path);

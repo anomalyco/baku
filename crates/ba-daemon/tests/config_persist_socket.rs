@@ -109,7 +109,7 @@ fn scenario(socket: &Path, config_path: &Path) {
     // Two clients persisting different keys at once: neither write is lost.
     let threads: Vec<_> = [
         ("idle_shutdown_secs", json!(0)),
-        ("inline_thumbnail_max_dim", json!(512)),
+        ("gpu_wait_timeout_ms", json!(512)),
     ]
     .into_iter()
     .map(|(key, value)| {
@@ -129,7 +129,7 @@ fn scenario(socket: &Path, config_path: &Path) {
     }
     let on_disk = file(config_path);
     assert_eq!(on_disk["idle_shutdown_secs"], 0);
-    assert_eq!(on_disk["inline_thumbnail_max_dim"], 512);
+    assert_eq!(on_disk["gpu_wait_timeout_ms"], 512);
     assert_eq!(on_disk["default_timeout_ms"], 1800000);
     assert_eq!(on_disk["gpu_min_free_mib"], 4000);
     assert_eq!(on_disk["gpu_slot_prefix"], "/tmp/file-prefix");

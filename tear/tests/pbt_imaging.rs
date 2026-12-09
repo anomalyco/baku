@@ -3,8 +3,8 @@
 //!   P-IMG-1  contact sheet: auto_cols and sheet dimensions follow the documented formula, every
 //!            solid tile keeps its colour inside its cell, labels stay inside their tile, and the
 //!            pixel guard rejects oversized sheets.
-//!   P-IMG-2  thumbnail_dimensions: longest side min(max_dim, longest), sides >= 1, aspect kept
-//!            to one pixel, no upscaling, invalid input is an error.
+//!   P-IMG-2  model_image_size: longest side min(MODEL_IMAGE_MAX_EDGE, longest), sides >= 1,
+//!            aspect kept to one pixel, no upscaling.
 //!   P-IMG-3  image statistics: exact values for solid and two-colour images, ranges, and
 //!            is_blank matching the documented rule.
 //!
@@ -12,8 +12,8 @@
 
 use ba_imaging::{
     ContactSheetOptions, ContactSheetTile, DEFAULT_BACKGROUND, DEFAULT_LABEL_COLOR,
-    DEFAULT_LABEL_PLATE, ImageStats, auto_cols, compose_contact_sheet_with, compute_image_stats,
-    compute_image_stats_from_rgb8, encode_png_rgb8, thumbnail_dimensions,
+    DEFAULT_LABEL_PLATE, ImageStats, MODEL_IMAGE_MAX_EDGE, auto_cols, compose_contact_sheet_with,
+    compute_image_stats, compute_image_stats_from_rgb8, encode_png_rgb8, model_image_size,
 };
 use image::{Rgb, RgbImage};
 use std::path::{Path, PathBuf};
@@ -503,93 +503,60 @@ fn p_img_1_pixel_guard() {
 }
 
 #[tear_pbt::test(profile = "pr")]
-fn p_img_2_thumbnail_rules() {
+fn p_img_2_model_image_size_rules() {
     property(
-        r#gen::tuple((
-            r#gen::u32_range(0..=4096),
-            r#gen::u32_range(0..=4096),
-            r#gen::u32_range(0..=2048),
-        )),
-        |cx, (width, height, max_dim)| {
+        r#gen::tuple((r#gen::u32_range(1..=20_000), r#gen::u32_range(1..=20_000))),
+        |cx, (width, height)| {
             let longest = width.max(height);
-            cx.collect(if max_dim == 0 {
-                "no-cap"
-            } else if width == 0 || height == 0 {
-                "empty-image"
-            } else if longest <= max_dim {
-                "fits"
-            } else {
-                "downscale"
-            });
-            match thumbnail_dimensions(width, height, max_dim) {
-                Err(_) => {
+            let cap = MODEL_IMAGE_MAX_EDGE;
+            cx.collect(if longest <= cap { "fits" } else { "downscale" });
+            let (tw, th) = model_image_size(width, height);
+            assert!(
+                tw >= 1 && th >= 1,
+                "P-IMG-2: zero side {tw}x{th} for {width}x{height}"
+            );
+            assert_eq!(
+                tw.max(th),
+                cap.min(longest),
+                "P-IMG-2: longest side for {width}x{height}"
+            );
+            if longest <= cap {
+                assert_eq!(
+                    (tw, th),
+                    (width, height),
+                    "P-IMG-2: resized {width}x{height}, which fits"
+                );
+                return;
+            }
+            let scale = cap as f64 / longest as f64;
+            for (got, exact, axis) in [
+                (tw, width as f64 * scale, "width"),
+                (th, height as f64 * scale, "height"),
+            ] {
+                let got = got as f64;
+                assert!(
+                    (got - exact).abs() < 1.0,
+                    "P-IMG-2: {axis} more than one pixel from its aspect for {width}x{height}: {got} vs {exact}"
+                );
+                if exact >= 0.5 {
                     assert!(
-                        max_dim == 0 || width == 0 || height == 0,
-                        "P-IMG-2: rejected valid input {width}x{height} max {max_dim}"
+                        (got - exact).abs() <= 0.5 + 1e-9,
+                        "P-IMG-2: {axis} not rounded to the nearest pixel for {width}x{height}: {got} vs {exact}"
                     );
-                }
-                Ok((tw, th)) => {
-                    assert!(
-                        max_dim > 0 && width > 0 && height > 0,
-                        "P-IMG-2: accepted invalid input {width}x{height} max {max_dim}"
-                    );
-                    assert!(
-                        tw >= 1 && th >= 1,
-                        "P-IMG-2: zero side {tw}x{th} for {width}x{height} max {max_dim}"
-                    );
-                    assert!(
-                        tw <= max_dim && th <= max_dim,
-                        "P-IMG-2: side above cap {tw}x{th} for {width}x{height} max {max_dim}"
-                    );
-                    assert_eq!(
-                        tw.max(th),
-                        max_dim.min(longest),
-                        "P-IMG-2: longest side for {width}x{height} max {max_dim}"
-                    );
-                    if longest <= max_dim {
-                        assert_eq!(
-                            (tw, th),
-                            (width, height),
-                            "P-IMG-2: upscaled {width}x{height} max {max_dim}"
-                        );
-                    } else {
-                        let scale = max_dim as f64 / longest as f64;
-                        let exact_w = width as f64 * scale;
-                        let exact_h = height as f64 * scale;
-                        for (got, exact, axis) in [(tw, exact_w, "width"), (th, exact_h, "height")] {
-                            let got = got as f64;
-                            assert!(
-                                (got - exact).abs() < 1.0,
-                                "P-IMG-2: {axis} more than one pixel from its aspect for {width}x{height} max {max_dim}: {got} vs {exact}"
-                            );
-                            if exact >= 0.5 {
-                                assert!(
-                                    (got - exact).abs() <= 0.5 + 1e-9,
-                                    "P-IMG-2: {axis} not rounded to the nearest pixel for {width}x{height} max {max_dim}: {got} vs {exact}"
-                                );
-                            }
-                        }
-                    }
                 }
             }
         },
     )
     .property_id("P-IMG-2")
-    .title("thumbnail_dimensions caps the longest side and keeps the aspect")
-    .example((320, 180, 64))
-    .example((180, 320, 64))
-    .example((32, 18, 100))
-    .example((1000, 3, 10))
-    .example((100, 99, 10))
-    .example((5, 4, 2))
-    .example((u32::MAX, 1, 1))
-    .example((1, u32::MAX, u32::MAX))
-    .example((10, 10, 0))
-    .example((0, 10, 5))
-    .example((10, 0, 5))
+    .title("model_image_size caps the longest side, keeps the aspect and never upscales")
+    .example((3840, 2160))
+    .example((1920, 1080))
+    .example((512, 512))
+    .example((1568, 1568))
+    .example((1569, 1))
+    .example((1, 20_000))
     .check();
 }
-
 #[derive(Debug)]
 struct RefStats {
     width: u32,

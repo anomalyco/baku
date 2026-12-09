@@ -56,6 +56,33 @@ pub fn compute_image_stats(path: &Path) -> Result<ImageStats, String> {
     Ok(compute_image_stats_from_rgb8(&img.to_rgb8()))
 }
 
+/// Statistics of top-down RGBA8 pixels as they read back from the PNG
+/// `encode_png_rgba8(.., with_alpha)` writes of them: without alpha, the alpha channel is dropped.
+pub fn compute_image_stats_from_pixels(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    with_alpha: bool,
+) -> Result<ImageStats, String> {
+    if rgba.len() != width as usize * height as usize * 4 {
+        return Err(format!(
+            "RGBA buffer has {} bytes for a {width}x{height} image",
+            rgba.len()
+        ));
+    }
+    if with_alpha {
+        return Ok(compute_image_stats_from_rgba8(width, height, rgba));
+    }
+    let rgb = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|px| [px[0], px[1], px[2]])
+        .collect();
+    let rgb = RgbImage::from_raw(width, height, rgb).ok_or("RGB buffer size mismatch")?;
+    Ok(compute_image_stats_from_rgb8(&rgb))
+}
+
 /// Luma of one contact-sheet tile, on its 8-bit pixels (luma = 0.2126 R + 0.7152 G + 0.0722 B).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TileLuma {

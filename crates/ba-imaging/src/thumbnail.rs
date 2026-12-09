@@ -1,12 +1,8 @@
-//! Fast thumbnails encoded as base64 PNG for MCP inline content (RS-02).
+//! PNG encoding and the decoders of the rasters Blender writes (RS-02).
 
-use base64::Engine as _;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder, RgbImage};
 use std::path::Path;
-
-/// Default resize filter used for thumbnails.
-pub const THUMBNAIL_FILTER: image::imageops::FilterType = image::imageops::FilterType::Lanczos3;
 
 /// PNG bytes for an RGB image, encoded with the fast profile used across
 /// ba-imaging.
@@ -52,48 +48,6 @@ pub fn encode_png_rgba8(
             .map_err(|e| format!("failed to encode PNG: {e}"))?;
     }
     Ok(out)
-}
-
-/// Box-filter downscale of top-down RGBA8 pixels so the longest side is at most
-/// `max_dim`, preserving the aspect ratio; upscaling and `max_dim == 0` are
-/// no-ops. Returns the new width, height and pixels.
-pub fn downscale_rgba8(width: u32, height: u32, rgba: &[u8], max_dim: u32) -> (u32, u32, Vec<u8>) {
-    if width == 0 || height == 0 || max_dim == 0 || width.max(height) <= max_dim {
-        return (width, height, rgba.to_vec());
-    }
-    let scale = max_dim as f64 / width.max(height) as f64;
-    let nw = ((width as f64 * scale).round() as u32).max(1);
-    let nh = ((height as f64 * scale).round() as u32).max(1);
-    let mut out = vec![0u8; nw as usize * nh as usize * 4];
-    for dy in 0..nh {
-        let sy0 = (dy as u64 * height as u64 / nh as u64) as u32;
-        let sy1 = (((dy as u64 + 1) * height as u64 / nh as u64) as u32)
-            .max(sy0 + 1)
-            .min(height);
-        for dx in 0..nw {
-            let sx0 = (dx as u64 * width as u64 / nw as u64) as u32;
-            let sx1 = (((dx as u64 + 1) * width as u64 / nw as u64) as u32)
-                .max(sx0 + 1)
-                .min(width);
-            let mut acc = [0u64; 4];
-            let mut count = 0u64;
-            for sy in sy0..sy1 {
-                for sx in sx0..sx1 {
-                    let si = (sy as usize * width as usize + sx as usize) * 4;
-                    for (channel, sum) in acc.iter_mut().enumerate() {
-                        *sum += rgba[si + channel] as u64;
-                    }
-                    count += 1;
-                }
-            }
-            let count = count.max(1);
-            let di = (dy as usize * nw as usize + dx as usize) * 4;
-            for (channel, value) in out[di..di + 4].iter_mut().enumerate() {
-                *value = (acc[channel] / count) as u8;
-            }
-        }
-    }
-    (nw, nh, out)
 }
 
 /// Decode a Blender TARGA/TARGA_RAW file (24/32-bit uncompressed or RLE) into
@@ -199,51 +153,13 @@ pub fn decode_tga(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((width, height, out))
 }
 
-/// Base64-encode arbitrary bytes with the standard alphabet and padding.
-pub fn encode_base64(bytes: &[u8]) -> String {
-    base64::engine::general_purpose::STANDARD.encode(bytes)
-}
-
-/// Resolve the target dimensions for a thumbnail: the longest side is capped at
-/// max_dim while preserving aspect ratio. Images already within the cap are
-/// never upscaled.
-pub fn thumbnail_dimensions(width: u32, height: u32, max_dim: u32) -> Result<(u32, u32), String> {
-    if max_dim == 0 {
-        return Err("max_dim must be greater than 0".to_string());
-    }
-    if width == 0 || height == 0 {
-        return Err(format!("image has an empty size ({width}x{height})"));
-    }
-    let longest = width.max(height);
-    if longest <= max_dim {
-        return Ok((width, height));
-    }
-    let scale = max_dim as f64 / longest as f64;
-    let w = ((width as f64 * scale).round() as u32).max(1);
-    let h = ((height as f64 * scale).round() as u32).max(1);
-    Ok((w, h))
-}
-
-/// Load, downscale and return a thumbnail as an in-memory RGB image.
-pub fn make_thumbnail_rgb8(path: &Path, max_dim: u32) -> Result<RgbImage, String> {
-    let img = image::ImageReader::open(path)
-        .map_err(|e| format!("failed to open image {}: {e}", path.display()))?
-        .with_guessed_format()
-        .map_err(|e| format!("failed to open image {}: {e}", path.display()))?
-        .decode()
-        .map_err(|e| format!("failed to open image {}: {e}", path.display()))?
-        .to_rgb8();
-    let (w, h) = img.dimensions();
-    let (tw, th) = thumbnail_dimensions(w, h, max_dim)?;
-    if (tw, th) == (w, h) {
-        return Ok(img);
-    }
-    Ok(image::imageops::resize(&img, tw, th, THUMBNAIL_FILTER))
-}
-
-/// Width and height of an image file, read from its header.
+/// Width and height of an image file, read from its header (the format from its content, so
+/// any file name works).
 pub fn image_dimensions(path: &Path) -> Result<(u32, u32), String> {
-    image::image_dimensions(path)
+    image::ImageReader::open(path)
+        .and_then(|reader| reader.with_guessed_format())
+        .map_err(|e| format!("failed to read image {}: {e}", path.display()))?
+        .into_dimensions()
         .map_err(|e| format!("failed to read image {}: {e}", path.display()))
 }
 
@@ -283,30 +199,9 @@ pub fn decode_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((w, h, img.into_raw()))
 }
 
-/// Load an image, downscale it so its longest side is at most max_dim, and
-/// return PNG bytes.
-pub fn make_thumbnail_png(path: &Path, max_dim: u32) -> Result<Vec<u8>, String> {
-    let thumb = make_thumbnail_rgb8(path, max_dim)?;
-    encode_png_rgb8(&thumb)
-}
-
-/// Load an image and return a base64-encoded PNG thumbnail. The returned string
-/// is raw base64 (no data: prefix), ready for MCP ImageContent data.
-pub fn make_thumbnail_base64(path: &Path, max_dim: u32) -> Result<String, String> {
-    Ok(encode_base64(&make_thumbnail_png(path, max_dim)?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn base64_matches_known_vectors() {
-        assert_eq!(encode_base64(b"Man"), "TWFu");
-        assert_eq!(encode_base64(b"Ma"), "TWE=");
-        assert_eq!(encode_base64(b"M"), "TQ==");
-        assert_eq!(encode_base64(b""), "");
-    }
 
     #[test]
     fn png_rgba8_roundtrips_with_and_without_alpha() {
@@ -325,17 +220,6 @@ mod tests {
             assert_eq!(decoded[11], if with_alpha { 0 } else { 255 });
         }
         assert!(encode_png_rgba8(2, 2, &rgba[..15], true).is_err());
-    }
-
-    #[test]
-    fn downscale_shrinks_by_box_filter_and_never_upscales() {
-        let pixels = vec![9u8; 320 * 180 * 4];
-        let (w, h, out) = downscale_rgba8(320, 180, &pixels, 64);
-        assert_eq!((w, h), (64, 36));
-        assert!(out.iter().all(|v| *v == 9));
-        let (w, h, same) = downscale_rgba8(320, 180, &pixels, 400);
-        assert_eq!((w, h), (320, 180));
-        assert_eq!(same, pixels);
     }
 
     #[test]

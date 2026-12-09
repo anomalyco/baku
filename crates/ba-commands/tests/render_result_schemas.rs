@@ -1,6 +1,5 @@
 //! render.frame's real results match its published result_schema: PNG (pixels re-encoded
-//! here) and another format (written by Blender, thumbnail rendered separately), each with and
-//! without inline_thumbnail. Cycles CPU, so it runs without a GPU. The preview presets
+//! here), JPEG and OPEN_EXR (written by Blender). Cycles CPU, so it runs without a GPU. The preview presets
 //! need a GPU; their results are checked in spec_result_schema_gpu.rs.
 
 #![cfg(feature = "script")]
@@ -48,31 +47,17 @@ fn render_frame_results_match_their_result_schema() {
         "script.run",
         json!({"code": "C.scene.render.engine = 'CYCLES'\nC.scene.cycles.samples = 1"}),
     );
-    for format in ["PNG", "JPEG"] {
-        for thumbnail in [false, true] {
-            let out = dir.join(format!("f_{thumbnail}.{}", format.to_lowercase()));
-            let result = ok(
-                "render.frame",
-                json!({"file_format": format, "inline_thumbnail": thumbnail, "path": out}),
-            );
-            let errors = ba_spec::validate_params(&result, &schema);
-            assert!(
-                errors.is_empty(),
-                "render.frame {format} thumbnail={thumbnail} does not match its schema: {errors:?}\n{result}"
-            );
-            assert_eq!(result["file_format"], format);
-            assert!(result["elapsed_ms"].as_f64().is_some(), "{result}");
-            assert_eq!(
-                result["inline_thumbnail"].is_object(),
-                thumbnail,
-                "{result}"
-            );
-            assert_eq!(
-                result["inline_thumbnail"]["width"].is_u64(),
-                thumbnail,
-                "{result}"
-            );
-        }
+    for format in ["PNG", "JPEG", "OPEN_EXR"] {
+        let out = dir.join(format!("f.{}", format.to_lowercase()));
+        let result = ok("render.frame", json!({"file_format": format, "path": out}));
+        let errors = ba_spec::validate_params(&result, &schema);
+        assert!(
+            errors.is_empty(),
+            "render.frame {format} does not match its schema: {errors:?}\n{result}"
+        );
+        assert_eq!(result["file_format"], format);
+        assert!(result["elapsed_ms"].as_f64().is_some(), "{result}");
+        assert!(result["preview"]["width"].is_u64(), "{result}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

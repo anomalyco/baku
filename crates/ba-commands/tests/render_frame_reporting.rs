@@ -1,6 +1,6 @@
-//! What render.frame reports about the frame it wrote: a JPEG's inline thumbnail is the written
-//! file downscaled (not a second render), preset scene echoes the samples it rendered with, and
-//! only PNG, JPEG and OPEN_EXR are written.
+//! What render.frame reports about the frame it wrote: the statistics of the written frame (an
+//! OPEN_EXR's as its PNG would read), preset scene echoes the samples it rendered with, and only
+//! PNG, JPEG and OPEN_EXR are written.
 //! Cycles CPU, so it runs without a GPU.
 
 #![cfg(feature = "script")]
@@ -56,17 +56,7 @@ fn render_frame_reports_the_frame_it_wrote() {
     ok!("script.run", json!({"code": SCENE}));
 
     let out = dir.join("frame.jpg");
-    let result = ok!(
-        "render.frame",
-        json!({"file_format": "JPEG", "inline_thumbnail": true, "path": out}),
-    );
-    let thumbnail = &result["inline_thumbnail"];
-    let max_dim = thumbnail["max_dim"].as_u64().unwrap() as u32;
-    let want = ba_imaging::make_thumbnail_base64(&out, max_dim).unwrap();
-    assert!(
-        thumbnail["base64"] == want,
-        "the thumbnail is not the written JPEG downscaled: {result}"
-    );
+    let result = ok!("render.frame", json!({"file_format": "JPEG", "path": out}),);
     assert_eq!(result["stats"]["is_blank"], false, "{result}");
     assert_eq!(result["samples"], 1, "the scene's samples: {result}");
 
@@ -76,14 +66,15 @@ fn render_frame_reports_the_frame_it_wrote() {
     );
     assert_eq!(result["samples"], 2, "the override: {result}");
 
-    // OPEN_EXR keeps linear data: written, not decoded.
+    // OPEN_EXR keeps linear data; its statistics are those of the frame colour-managed.
     let exr = dir.join("linear.exr");
     let result = ok!(
         "render.frame",
         json!({"file_format": "OPEN_EXR", "path": exr}),
     );
     assert!(exr.is_file(), "{result}");
-    assert!(result["stats"].is_null(), "{result}");
+    assert_eq!(result["stats"]["is_blank"], false, "{result}");
+    assert_eq!(result["warnings"], json!([]), "{result}");
 
     // The scene's own format is the default, and any other format is refused before rendering.
     ok!(

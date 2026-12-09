@@ -134,7 +134,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
     assert_invalid(
         &mut stream,
         "config.set",
-        json!({"inline_thumbnail_max_dim": 16, "persist": null}),
+        json!({"idle_shutdown_secs": 16, "persist": null}),
         &["params.persist"],
     );
     assert_invalid(

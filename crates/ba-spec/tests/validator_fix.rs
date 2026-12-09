@@ -11,22 +11,22 @@ fn schema(command: &str) -> serde_json::Value {
 fn unambiguous_strings_are_read_as_their_types() {
     let schema = schema("render.frame");
     let mut params =
-        json!({"width": "320", "height": " 180 ", "inline_thumbnail": "true", "samples": "1"});
+        json!({"width": "320", "height": " 180 ", "film_transparent": "true", "samples": "1"});
     coerce_params(&mut params, &schema);
     assert_eq!(
         params,
-        json!({"width": 320, "height": 180, "inline_thumbnail": true, "samples": 1})
+        json!({"width": 320, "height": 180, "film_transparent": true, "samples": 1})
     );
     assert!(validate_params(&params, &schema).is_empty());
-    let mut params = json!({"inline_thumbnail": "0"});
+    let mut params = json!({"film_transparent": "0"});
     coerce_params(&mut params, &schema);
-    assert_eq!(params["inline_thumbnail"], false);
+    assert_eq!(params["film_transparent"], false);
 }
 
 #[test]
 fn other_strings_are_refused_with_an_example() {
     let schema = schema("render.frame");
-    let mut params = json!({"width": "wide", "inline_thumbnail": "yes please"});
+    let mut params = json!({"width": "wide", "film_transparent": "yes please"});
     coerce_params(&mut params, &schema);
     assert_eq!(params["width"], "wide");
     let errors = validate_params(&params, &schema);

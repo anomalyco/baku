@@ -921,49 +921,48 @@ fn tools_call_routes_underscored_and_dotted_names() {
 }
 
 #[test]
-fn image_commands_attach_inline_base64_png() {
+fn image_commands_attach_the_preview_not_the_written_file() {
     let dir = temp_dir("image");
-    let png_path = dir.join("preview.png");
-    std::fs::write(&png_path, png_bytes()).unwrap();
-
-    let path_result = json!({"path": png_path.to_string_lossy(), "frame": 1});
-    let fake = FakeClient::ok(path_result.clone());
-    let mut mcp = server(fake, vec![test_spec("render.frame", true, true)]);
-    let response = roundtrip(
-        &mut mcp,
-        &[json!({
-            "jsonrpc": "2.0",
-            "id": 30,
-            "method": "tools/call",
-            "params": {"name": "render_frame", "arguments": {"frame": 1}}
-        })],
-    );
-    let result = &response[0]["result"];
+    // The written file is a full-resolution EXR no model reads; the preview is what is attached.
+    let exr = dir.join("frame.exr");
+    std::fs::write(&exr, [0x76, 0x2f, 0x31, 0x01, 2, 0, 0, 0]).unwrap();
+    let preview = dir.join("preview.png");
+    std::fs::write(&preview, png_bytes()).unwrap();
+    let daemon = json!({
+        "path": exr.to_string_lossy(),
+        "frame": 1,
+        "preview": {"path": preview.to_string_lossy(), "mime": "image/png", "width": 1,
+                    "height": 1, "bytes": png_bytes().len()},
+        "warnings": []
+    });
+    let result = call_render_frame(daemon.clone());
     assert_eq!(result["isError"], false);
-    assert_eq!(result["content"].as_array().unwrap().len(), 2);
-    assert_eq!(result["content"][0]["type"], "text");
-    assert_eq!(text_payload(&response[0]), path_result);
-    let image = &result["content"][1];
-    assert_eq!(image["type"], "image");
-    assert_eq!(image["mimeType"], "image/png");
+    let content = result["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0]["type"], "text");
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["mimeType"], "image/png");
     assert_eq!(
-        STANDARD.decode(image["data"].as_str().unwrap()).unwrap(),
+        STANDARD
+            .decode(content[1]["data"].as_str().unwrap())
+            .unwrap(),
         png_bytes()
     );
+    // The text and structuredContent are the daemon's result, without base64 and without warnings.
+    let text = content[0]["text"].as_str().unwrap();
+    assert!(!text.contains(PNG_B64), "base64 in the text block: {text}");
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), daemon);
+    assert_eq!(result["structuredContent"], daemon);
 
-    let text_path = dir.join("not-image.png");
-    std::fs::write(&text_path, b"not a png").unwrap();
-
+    // No preview, or a command that returns no image: no image block and nothing to warn about.
     for (result, returns_image) in [
-        (
-            json!({"path": dir.join("missing.png").to_string_lossy()}),
-            true,
-        ),
-        (json!({"path": text_path.to_string_lossy()}), true),
-        (json!({"path": png_path.to_string_lossy()}), false),
+        (json!({"path": preview.to_string_lossy()}), true),
+        (daemon.clone(), false),
     ] {
-        let fake = FakeClient::ok(result);
-        let mut mcp = server(fake, vec![test_spec("render.frame", returns_image, true)]);
+        let mut mcp = server(
+            FakeClient::ok(result.clone()),
+            vec![test_spec("render.frame", returns_image, true)],
+        );
         let response = roundtrip(
             &mut mcp,
             &[json!({
@@ -976,8 +975,8 @@ fn image_commands_attach_inline_base64_png() {
         let content = response[0]["result"]["content"].as_array().unwrap();
         assert_eq!(content.len(), 1, "no image block should be attached");
         assert_eq!(content[0]["type"], "text");
+        assert_eq!(text_payload(&response[0]), result);
     }
-
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -998,58 +997,34 @@ fn call_render_frame(result: Value) -> Value {
     response[0]["result"].clone()
 }
 
+/// The "No image attached" warning is for a preview that cannot be read as an image; how large
+/// or in what format the written file is no longer matters.
 #[test]
-fn inline_thumbnail_is_the_image_block_and_never_text() {
-    let dir = temp_dir("thumbnail");
-    let file = dir.join("frame.jpg");
-    std::fs::write(&file, [0xff, 0xd8, 0xff, 0xe0, 0, 0]).unwrap();
-    let result = call_render_frame(json!({
-        "path": file.to_string_lossy(),
-        "inline_thumbnail": {"mime": "image/png", "encoding": "base64", "max_dim": 320,
-                             "width": 1, "height": 1, "bytes": png_bytes().len(), "base64": PNG_B64},
-        "warnings": []
-    }));
-    let content = result["content"].as_array().unwrap();
-    assert_eq!(content.len(), 2);
-    assert_eq!(content[1]["type"], "image");
-    assert_eq!(content[1]["mimeType"], "image/png");
-    assert_eq!(
-        STANDARD
-            .decode(content[1]["data"].as_str().unwrap())
-            .unwrap(),
-        png_bytes(),
-        "the thumbnail, not the written file, is the picture"
-    );
-    let text = content[0]["text"].as_str().unwrap();
-    assert!(!text.contains(PNG_B64), "base64 in the text block: {text}");
-    let structured = &result["structuredContent"];
-    assert!(structured["inline_thumbnail"].get("base64").is_none());
-    assert_eq!(structured["inline_thumbnail"]["width"], 1);
-    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *structured);
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn images_that_cannot_be_attached_are_reported() {
+fn only_previews_that_cannot_be_read_are_reported() {
     let dir = temp_dir("unattached");
-    let exr = dir.join("frame.exr");
-    std::fs::write(&exr, [0x76, 0x2f, 0x31, 0x01, 2, 0, 0, 0]).unwrap();
-    let big = dir.join("big.png");
-    let mut bytes = png_bytes();
-    bytes.resize(ba_mcp::image::MAX_IMAGE_BYTES + 1, 0);
-    std::fs::write(&big, bytes).unwrap();
+    let big = dir.join("big.exr");
+    std::fs::write(&big, vec![0u8; 20 * 1024 * 1024]).unwrap();
+    let good = dir.join("preview.jpg");
+    std::fs::write(&good, [0xff, 0xd8, 0xff, 0xe0, 0, 0]).unwrap();
+    let corrupt = dir.join("corrupt.png");
+    std::fs::write(&corrupt, b"not an image").unwrap();
     let missing = dir.join("missing.png");
 
-    for (file, warnings) in [
-        (
-            &exr,
-            json!(["Luminance stats are only decoded for PNG/JPEG"]),
-        ),
-        (&big, json!([])),
+    let result = call_render_frame(json!({
+        "path": big.to_string_lossy(),
+        "preview": {"path": good.to_string_lossy()},
+        "warnings": []
+    }));
+    assert_eq!(result["content"].as_array().unwrap().len(), 2);
+    assert_eq!(result["content"][1]["mimeType"], "image/jpeg");
+    assert_eq!(result["structuredContent"]["warnings"], json!([]));
+
+    for (preview, warnings) in [
+        (&corrupt, json!(["Blender: a render note"])),
         (&missing, Value::Null),
     ] {
-        let path = file.to_string_lossy().to_string();
-        let mut daemon = json!({"path": path, "frame": 1});
+        let path = preview.to_string_lossy().to_string();
+        let mut daemon = json!({"path": big.to_string_lossy(), "preview": {"path": path}});
         if !warnings.is_null() {
             daemon["warnings"] = warnings.clone();
         }
@@ -1072,7 +1047,6 @@ fn images_that_cannot_be_attached_are_reported() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
-
 /// A client checking calls against tools/list refuses a bmesh op entry without op, as the daemon does.
 #[test]
 fn bmesh_ops_entries_need_op_in_the_input_schema() {

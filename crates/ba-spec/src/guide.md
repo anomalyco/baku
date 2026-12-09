@@ -129,13 +129,13 @@ const run = await tools.shell({
 });
 if (run.exitCode !== 0) throw new Error(run.output);
 const out = JSON.parse(run.output);
-for (const p of (out.files ?? []).filter(f => /\.(png|jpe?g)$/i.test(f))) {
+for (const p of out.previews ?? []) {
   await tools.read({path: "linux:" + p});
 }
 return out;
 ```
-  `script -` reads the program from stdin; out.files holds the images. The heredoc's EOF stands
-  alone on its line. Modules: ba --session s1 script - --module_paths ./helpers.
+  `script -` reads the program from stdin; out.previews holds the renders, model-sized. The
+  heredoc's EOF stands alone on its line. Modules: ba --session s1 script - --module_paths ./helpers.
   Flags are snake_case as in the schema (--module_paths, --tile_width). After a ba update:
   ba daemon restart --session <name>. Exit statuses: {exit_codes}
   Key signatures:

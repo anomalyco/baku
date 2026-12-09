@@ -1,7 +1,7 @@
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
-const CONFIG_KEYS: [&str; 16] = [
+const CONFIG_KEYS: [&str; 15] = [
     "gpu",
     "default_engine",
     "cycles_device",
@@ -9,7 +9,6 @@ const CONFIG_KEYS: [&str; 16] = [
     "default_timeout_ms",
     "idle_shutdown_secs",
     "log_level",
-    "inline_thumbnail_max_dim",
     "gl_shader_cache_size",
     "gpu_slots",
     "gpu_min_free_mib",
@@ -58,12 +57,6 @@ fn config_properties() -> Value {
             "type": "string",
             "enum": ["error", "warn", "info", "debug", "trace"],
             "description": "Daemon log verbosity."
-        },
-        "inline_thumbnail_max_dim": {
-            "type": "integer",
-            "minimum": 16,
-            "maximum": 2048,
-            "description": "Maximum dimension in pixels of inline base64 thumbnails returned by render commands."
         },
         "gl_shader_cache_size": {
             "type": "integer",
@@ -167,7 +160,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "config.set".into(),
             category: "config".into(),
             summary: "Sets this session daemon's configuration; persist also saves it for new daemons. → script.run: the scene's render settings.".into(),
-            description: "Values are validated against documented types and ranges.\nRuntime effect by key: timeouts, log_level and inline_thumbnail_max_dim and the GPU admission keys apply now; cache_dir, idle_shutdown_secs, default_engine and cycles_device reach only new daemons through the file.\ndefault_engine does not retarget the open scene's render engine.".into(),
+            description: "Values are validated against documented types and ranges.\nRuntime effect by key: timeouts, log_level and the GPU admission keys apply now; cache_dir, idle_shutdown_secs, default_engine and cycles_device reach only new daemons through the file.\ndefault_engine does not retarget the open scene's render engine.".into(),
             side_effects: "Live config of this session daemon and the set keys in the user config file (e.g. ~/.config/blender-agent/config.json) when persist; never scene data.".into(),
             cost_hint: "Cheap.".into(),
             params_schema: {
@@ -199,7 +192,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "required": ["updated", "config"]
             }),
             examples: vec![
-                CommandExample { params: json!({"log_level": "debug", "inline_thumbnail_max_dim": 512}), note: "Verbose logs and larger inline thumbnails.".into() },
+                CommandExample { params: json!({"log_level": "debug"}), note: "Verbose logs.".into() },
                 CommandExample { params: json!({"default_timeout_ms": 1800000, "idle_shutdown_secs": 0}), note: "Allow 30-minute commands and keep the daemon alive.".into() },
             ],
             mutating: true,

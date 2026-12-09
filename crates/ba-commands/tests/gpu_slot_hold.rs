@@ -185,7 +185,7 @@ fn a_render_holds_its_slot_only_while_it_renders() {
     let watch = Watch::start(&prefix, 2);
     let frame = ok!(
         "render.frame",
-        json!({"path": dir.join("one.png").to_string_lossy(), "inline_thumbnail": true})
+        json!({"path": dir.join("one.png").to_string_lossy()})
     );
     let (windows, ended) = watch.finish();
     let (held, last) = measure("render.frame", &frame, &windows, ended);

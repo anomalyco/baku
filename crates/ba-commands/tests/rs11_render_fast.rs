@@ -5,7 +5,7 @@
 //!
 //! cargo test -p ba-commands --test rs11_render_fast -- --ignored --test-threads=1
 //!
-//! Non-render verification (PNG/TGA codecs, contact-sheet tiling, thumbnail encoding,
+//! Non-render verification (PNG/TGA codecs, contact-sheet tiling,
 //! parameter validation and the CPU-only scene-format guard) lives in the render handler's
 //! unit tests and never touches the GPU.
 
@@ -50,7 +50,7 @@ fn rs11_gpu_render_suite() {
         "render.frame",
         json!({
             "preset": "workbench", "frame": 15, "width": 320, "height": 180,
-            "samples": 1, "path": p("preview_workbench.png"), "inline_thumbnail": true
+            "samples": 1, "path": p("preview_workbench.png")
         }),
     );
     assert_eq!(workbench["width"], 320);
@@ -59,13 +59,7 @@ fn rs11_gpu_render_suite() {
         workbench["stats"]["is_blank"], false,
         "workbench preview is blank"
     );
-    assert!(
-        workbench["inline_thumbnail"]["base64"]
-            .as_str()
-            .unwrap()
-            .starts_with("iVBORw0KGgo"),
-        "inline thumbnail is not a base64 PNG"
-    );
+    assert_eq!(workbench["preview"]["path"], workbench["path"]);
 
     let eevee_fast = ok(
         "render.frame",
@@ -100,7 +94,7 @@ fn rs11_gpu_render_suite() {
         "workbench preview unexpectedly slow"
     );
 
-    // render.frame: tiny PNG (160x90) plus a JPEG variant with an inline thumbnail.
+    // render.frame: tiny PNG (160x90) plus a JPEG variant.
     let frame = ok(
         "render.frame",
         json!({
@@ -117,17 +111,12 @@ fn rs11_gpu_render_suite() {
         json!({
             "frame": 15, "width": 160, "height": 90, "samples": 2,
             "engine": "BLENDER_EEVEE",
-            "file_format": "JPEG", "path": p("frame_jpeg"), "inline_thumbnail": true
+            "file_format": "JPEG", "path": p("frame_jpeg")
         }),
     );
     assert_eq!(jpeg["file_format"], "JPEG");
     assert!(std::path::Path::new(jpeg["path"].as_str().unwrap()).is_file());
-    assert!(
-        jpeg["inline_thumbnail"]["base64"]
-            .as_str()
-            .unwrap()
-            .starts_with("iVBOR")
-    );
+    assert_eq!(jpeg["preview"]["mime"], "image/jpeg");
 
     // Contact sheet: six uniform stepped frames -> ONE ba_render_anim call.
     let sheet = ok(

@@ -65,7 +65,6 @@ dependencies = [
 name = "ba-imaging"
 version = "0.2.0"
 dependencies = [
- "base64",
  "image",
  "serde",
 ]

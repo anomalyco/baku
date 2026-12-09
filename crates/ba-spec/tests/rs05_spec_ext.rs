@@ -241,28 +241,22 @@ fn rs05_render_preview_semantics() {
         ])),
     );
     assert_eq!(mode.get("default"), Some(&serde_json::json!("scene")));
-    let thumb = param_property(frame, "inline_thumbnail");
-    assert_eq!(thumb.get("type"), Some(&serde_json::json!("boolean")));
     let result_props = frame.result_schema.get("properties").unwrap();
-    for required in ["inline_thumbnail", "preset"] {
+    for required in ["preview", "preset"] {
         assert!(
             result_props.get(required).is_some(),
             "preview result missing '{required}'"
         );
     }
     // Contact sheet offers the same strategies ("scene", its default: the scene's own engine
-    // and settings), and the inline thumbnail contract.
+    // and settings), and the preview contract.
     let sheet = registry
         .get("render.contact_sheet")
         .expect("render.contact_sheet");
     let sheet_mode = param_property(sheet, "preset");
     assert_eq!(sheet_mode["default"], "scene");
     assert_eq!(Some(&sheet_mode["enum"]), mode.get("enum"));
-    assert!(
-        sheet.result_schema["properties"]
-            .get("inline_thumbnail")
-            .is_some()
-    );
+    assert!(sheet.result_schema["properties"].get("preview").is_some());
     // Variant grids: per-tile labels, marker-named labels and a title header.
     assert_eq!(param_property(sheet, "labels")["type"], "array");
     assert_eq!(param_property(sheet, "labels")["items"]["type"], "string");
