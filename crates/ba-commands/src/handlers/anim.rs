@@ -102,16 +102,9 @@ fn shape_world_bbox(entry: &mut Value) {
                         max[axis] = max[axis].max(point[axis]);
                     }
                 }
-                let center = [0, 1, 2].map(|axis| round5((min[axis] + max[axis]) / 2.0));
                 json!({
                     "min": [round5(min[0]), round5(min[1]), round5(min[2])],
                     "max": [round5(max[0]), round5(max[1]), round5(max[2])],
-                    "center": center,
-                    "dimensions": [
-                        round5(max[0] - min[0]),
-                        round5(max[1] - min[1]),
-                        round5(max[2] - min[2])
-                    ],
                 })
             }
         }

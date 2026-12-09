@@ -529,13 +529,15 @@ return "built";"#}),
             "{blob}"
         );
 
-        // Bounds round like every other number.
+        // Bounds round like every other number and carry only what min and max say.
         let bounds = ok(
             "scene.inspect",
             json!({"name_prefix": "Blob", "include_bounds": true}),
         );
         let bbox = &by_name(&bounds["objects"], "name", "Blob")["world_bbox"];
         assert_eq!(bbox["min"][0], 0.12346, "{bbox}");
+        let keys: Vec<&String> = bbox.as_object().expect("world_bbox").keys().collect();
+        assert_eq!(keys, vec!["max", "min"], "{bbox}");
 
         // A world whose colour comes from a texture names the node instead of a value.
         ok(

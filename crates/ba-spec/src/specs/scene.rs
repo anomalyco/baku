@@ -16,21 +16,13 @@ fn material_slots() -> Value {
 fn world_bbox() -> Value {
     json!({
         "type": "object",
-        "description": "Evaluated world-space axis-aligned bounding box.",
+        "description": "Evaluated world-space axis-aligned bounding box, its corners only (centre and size are their mean and difference; script.run's ob.bound_box with ob.matrix_world gives the oriented box).",
         "properties": {
             "min": vec3(),
-            "max": vec3(),
-            "center": vec3(),
-            "dimensions": vec3(),
-            "corners": {
-                "type": "array",
-                "description": "The eight world-space bounding-box corners.",
-                "items": vec3(),
-                "minItems": 8,
-                "maxItems": 8
-            }
+            "max": vec3()
         },
-        "required": ["min", "max", "center", "dimensions", "corners"]
+        "required": ["min", "max"],
+        "additionalProperties": false
     })
 }
 
@@ -245,17 +237,7 @@ fn evaluated_row() -> Value {
             "local_rotation_euler": {"type": "array", "items": {"type": "number"}},
             "local_scale": {"type": "array", "items": {"type": "number"}},
             "matrix_world": {"type": "array", "items": {"type": "array"}},
-            "world_bbox": {
-                "type": ["object", "null"],
-                "properties": {
-                    "min": {"type": "array", "items": {"type": "number"}},
-                    "max": {"type": "array", "items": {"type": "number"}},
-                    "center": {"type": "array", "items": {"type": "number"}},
-                    "dimensions": {"type": "array", "items": {"type": "number"}}
-                },
-                "required": ["min", "max", "center", "dimensions"],
-                "additionalProperties": false
-            },
+            "world_bbox": {"anyOf": [world_bbox(), {"type": "null"}]},
             "custom_props": {"type": "object"},
             "bones": {
                 "type": "array",

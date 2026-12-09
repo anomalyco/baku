@@ -4388,10 +4388,10 @@ index 00000000..c5600886
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..8dacf5ca
+index 00000000..de57ec2a
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,1714 @@
+@@ -0,0 +1,1707 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -4490,30 +4490,23 @@ index 00000000..8dacf5ca
 +  const float4x4 &m = eval_ob->object_to_world();
 +  float wmin[3] = {1e30f, 1e30f, 1e30f};
 +  float wmax[3] = {-1e30f, -1e30f, -1e30f};
-+  auto corners_arr = d->append_array("corners");
 +  for (int ix = 0; ix < 2; ++ix) {
 +    for (int iy = 0; iy < 2; ++iy) {
 +      for (int iz = 0; iz < 2; ++iz) {
 +        float3 corner(ix ? bmax.x : bmin.x, iy ? bmax.y : bmin.y, iz ? bmax.z : bmin.z);
 +        float3 wc = math::transform_point(m, corner);
-+        auto ca = corners_arr->append_array();
-+        ca->append_double(wc.x);
-+        ca->append_double(wc.y);
-+        ca->append_double(wc.z);
 +        wmin[0] = std::min(wmin[0], wc.x); wmin[1] = std::min(wmin[1], wc.y); wmin[2] = std::min(wmin[2], wc.z);
 +        wmax[0] = std::max(wmax[0], wc.x); wmax[1] = std::max(wmax[1], wc.y); wmax[2] = std::max(wmax[2], wc.z);
 +      }
 +    }
 +  }
++  /* Only what min and max do not already say: no center, dimensions or corners (a script reads
++   * the oriented box as ob.bound_box with ob.matrix_world). */
 +  auto mina = d->append_array("min");
 +  auto maxa = d->append_array("max");
-+  auto ctr = d->append_array("center");
-+  auto dim = d->append_array("dimensions");
 +  for (int i = 0; i < 3; ++i) {
 +    mina->append_double(wmin[i]);
 +    maxa->append_double(wmax[i]);
-+    ctr->append_double((wmin[i] + wmax[i]) * 0.5);
-+    dim->append_double(wmax[i] - wmin[i]);
 +  }
 +  return d;
 +}

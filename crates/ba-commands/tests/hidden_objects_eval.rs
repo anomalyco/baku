@@ -97,21 +97,17 @@ fn hidden_objects_report_current_world_state() {
             .unwrap_or_else(|| panic!("{n} missing from scene.inspect"))
             .clone()
     };
-    close(
-        &row("H")["world_bbox"]["center"][0],
-        3.0,
-        "inspect H bbox center x",
-    );
-    close(
-        &row("K")["world_bbox"]["center"][2],
-        5.0,
-        "inspect K bbox center z",
-    );
-    close(
-        &row("K2")["world_bbox"]["center"][0],
-        -4.0,
-        "inspect K2 bbox center x",
-    );
+    // The box's centre: the mean of its min and max corners.
+    let center = |name: &str, axis: usize| -> Value {
+        let bbox = &row(name)["world_bbox"];
+        let (lo, hi) = (bbox["min"][axis].as_f64(), bbox["max"][axis].as_f64());
+        lo.zip(hi)
+            .map(|(lo, hi)| json!((lo + hi) / 2.0))
+            .unwrap_or(Value::Null)
+    };
+    close(&center("H", 0), 3.0, "inspect H bbox center x");
+    close(&center("K", 2), 5.0, "inspect K bbox center z");
+    close(&center("K2", 0), -4.0, "inspect K2 bbox center x");
 
     // scene.object_inspect evaluated rows.
     let pose = ok(
