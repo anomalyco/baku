@@ -1,94 +1,68 @@
-# Platforms: building and running blender-agent beyond Linux
+# Platforms
 
-Status: **plan**. Linux x86_64 with an NVIDIA GPU is the only platform built and measured
-today. This page lists what it takes to build and run blender-agent with the in-process
-Blender library on macOS (Apple silicon) and Windows, step by step, with an effort
-estimate per step. Effort assumes one engineer who knows the code base: S = under a day,
-M = 1-3 days, L = about a week, XL = more than a week or open-ended.
+Status: Linux x86_64 (NVIDIA: EEVEE on Vulkan, Cycles on CUDA/OptiX) and macOS on Apple
+silicon (EEVEE, Workbench and Cycles on Metal) are built and pass the same gates. Windows is
+planned; its section below lists the steps, with an effort estimate per step for one engineer
+who knows the code base: S = under a day, M = 1-3 days, L = about a week, XL = more than a week.
 
-Target machines: `mac-mini`, `macbook-m4`, `macbook-m5` (Apple silicon, Metal) and
-`windows` (x86_64).
+Machines: `linux`; `mac-mini`, `macbook-m4`, `macbook-m5` (Apple silicon); `windows` (x86_64).
 
-## What is already portable
+## Where the platforms differ
 
-The Rust side keeps platform differences in two modules, so most code is shared:
+The Rust side keeps platform differences in a few modules; everything else is shared.
 
 | Concern | Where | Linux | macOS | Windows |
 | --- | --- | --- | --- | --- |
 | Client/daemon transport | `ba_protocol::transport` | Unix socket | Unix socket | loopback TCP + endpoint file (named pipes planned) |
+| Socket path limit | `ba_supervisor::paths` | 100 bytes (`MAX_SOCKET_PATH_BYTES`) | the same; `sun_path` is 104 | no Unix sockets |
 | Runtime folder (records, life locks, sockets, logs) | `ba_protocol::platform::runtime_dir` | `~/.blender-agent` | `~/.blender-agent` | `%USERPROFILE%\.blender-agent` |
 | Scratch (snapshots, mesh buffers, renders) | `ba_protocol::platform::scratch_dir` | `<runtime folder>/scratch` | `<runtime folder>/scratch` | `<runtime folder>\scratch` |
 | Config file | `ba_protocol::platform::config_dir` | `$XDG_CONFIG_HOME` or `~/.config` | `~/.config/blender-agent` | `%APPDATA%\blender-agent` |
 | Owner-only files | `platform::OwnerOnly` | mode 0600 | mode 0600 | profile ACL (default) |
+| Session and GPU-slot locks | `ba_supervisor::{process, liveness, gpu_slot}` | `flock`; `pthread_atfork` closes them in forked children | the same | `File::try_lock` (`LockFileEx`) |
+| Signalling a lock holder | `ba_supervisor::liveness::send` | `pidfd_open` + `pidfd_send_signal` | `kill` right after the lock check | `OpenProcess`/`TerminateProcess` |
+| Network filesystem report | `ba_supervisor::paths` | `statfs` `f_type` | `statfs` `f_fstypename` | none |
+| Which GPU devices a process holds open | `ba_supervisor::gpu_devices_open` | `/dev/nvidia*`, `/dev/dri/*` in `/proc/<pid>/fd` | `IOGPUDeviceUserClient`s the pid created (`ioreg`) | none |
 | NVIDIA driver detection | `platform::nvidia_driver_present` | `/proc/driver/nvidia/version` | never | `nvapi64.dll` in System32 |
-| NVIDIA-only env (`__GL_SHADER_DISK_CACHE_SIZE`) | `ba-daemon` | only with NVIDIA driver | never | only with NVIDIA driver |
-| GPU memory probe (pool VRAM guard) | `ba_supervisor::vram::GpuMemoryBackend` | nvidia-smi or none | none (`VRAM_UNKNOWN`) | nvidia-smi or none |
+| GPU memory probe (pool VRAM guard) | `ba_supervisor::vram::GpuMemoryBackend` | nvidia-smi or none | none (`VRAM_UNKNOWN`; `max_workers` is the only limit) | nvidia-smi or none |
 | Cycles device | `cycles_device: AUTO` (default) | OPTIX > CUDA > HIP > ONEAPI > CPU | METAL > CPU | OPTIX > CUDA > HIP > ONEAPI > CPU |
-| Library name / search path | `blender-sys` | `libblender_agent.so`, rpath | `libblender_agent.dylib`, rpath | `blender_agent.dll`, no rpath (PATH / next to exe) |
+| Cycles kernels | Blender | CUDA cubins and OptiX PTX installed with the lib | compiled from source on first use; a GPU session compiles them in the background from its start (`gpu.cycles_kernels`) | as Linux |
+| Library name / search path | `blender-sys` | `libblender_agent.so`, rpath `$ORIGIN` | `libblender_agent.dylib`, rpath `@loader_path` | `blender_agent.dll`, no rpath (PATH / next to exe) |
+| Headless GPU context | patch, GHOST headless system | Vulkan | Metal offscreen context, no `NSApplication` | Vulkan |
+| Console capture | `ba-commands/src/handlers/render_console.rs` | `dup2` on fds 1/2 onto an unlinked scratch file | the same | CRT `_dup`/`_dup2` on a temp file |
+| GPU cache folders | shim `ba_init` | `$XDG_CACHE_HOME` or `~/.cache/blender-agent`, with `optix/` and `cuda/` | the same folder holds Cycles' Metal kernels; macOS keeps its own Metal cache | `%LOCALAPPDATA%` |
 
-Every location can be overridden: `BLENDER_AGENT_RUNTIME_DIR`,
-`BLENDER_AGENT_CONFIG`, `BLENDER_AGENT_LIB_DIR`, `BLENDER_AGENT_GPU_MEMORY_PROBE`.
+Every location can be overridden: `BLENDER_AGENT_RUNTIME_DIR`, `BLENDER_AGENT_CONFIG`,
+`BLENDER_AGENT_LIB_DIR`, `BLENDER_AGENT_GPU_MEMORY_PROBE`.
 
-`ba-protocol` already builds and passes clippy for `x86_64-pc-windows-gnu`
+`ba-protocol` builds and passes clippy for `x86_64-pc-windows-gnu`
 (`cargo clippy -p ba-protocol --target x86_64-pc-windows-gnu`).
-
-## Known Linux-only code (to port)
-
-| Code | Linux-only part | macOS | Windows |
-| --- | --- | --- | --- |
-| `ba-supervisor/src/liveness.rs`, `process.rs` | `flock`, `pthread_atfork`; signal by `pidfd_open`/`pidfd_send_signal` | works; signals with `kill` right after the lock check | `LockFileEx`; `OpenProcess`/`TerminateProcess` |
-| `ba-supervisor/src/gpu_slot.rs` (GPU slots) | `flock` on `<prefix>-<n>.lock`, default prefix `~/.blender-agent/gpu-slot` | works (POSIX) | `File::try_lock` (`LockFileEx`) path is compiled in; default prefix needs a Windows location |
-| `ba-supervisor/src/session.rs` | `pre_exec` + `setsid`, socket chmod | works | `CREATE_NEW_PROCESS_GROUP`/`DETACHED_PROCESS`; Job Object so workers die with the owner |
-| `ba-supervisor/src/paths.rs` | `statfs` `f_type` (network filesystem report) | `statfs` `f_fstypename`; `sun_path` is 104 bytes, `MAX_SOCKET_PATH_BYTES` is 100 | no Unix sockets |
-| `ba-daemon` socket chmod | `PermissionsExt` | works | ACLs |
-| `ba-mcp/src/client.rs` | `OsStrExt` on paths | works | `OsStr::to_string_lossy` or `encode_wide` |
-| `ba-commands/src/handlers/render_console.rs` | `dup2` on fds 1/2 onto an unlinked file in the scratch folder to capture Blender's console | works | CRT `_dup`/`_dup2` on a temp file (Blender's CLOG writes through the CRT) |
-| Shim `ba_init` (`source/creator/ba_shim.cc`) | sets `XDG_CACHE_HOME`, `OPTIX_CACHE_PATH`, `CUDA_CACHE_PATH` from `HOME`; resource discovery for the Linux install layout | Metal caches are OS-managed; resources live in the bundle-like layout | `%LOCALAPPDATA%`; DLL-relative resources |
-| `patches/blender-5.3-ba-lib.patch` CMake | install rules only under `if(UNIX AND NOT APPLE)`; `INSTALL_RPATH "$ORIGIN:$ORIGIN/lib"` | `@loader_path` rpath, APPLE install branch | `.dll` + import `.lib`, `BA_API` must be `__declspec(dllexport)` |
-| `tools/build-blender.sh` | Linux libs, lld, CUDA/OptiX flags | macOS variant | `build-blender.ps1` / `make.bat` variant |
-| Test harnesses (`tear`, stub daemons, `~/work/gpu-slot.sh`) | `flock`, `nvidia-smi`; `rs16_cli`'s stub uses Linux syscall numbers | partial | rewrite needed |
 
 ## macOS (Apple silicon, Metal)
 
-1. **Blender library build** (L). Blender builds natively on macOS arm64 with its
-   precompiled `lib/macos_arm64` (`make update`). The lib target in our patch mirrors
-   `WITH_PYTHON_MODULE`, which Blender already supports on macOS (it builds `bpy.so` there),
-   so the CMake changes are: `OUTPUT_NAME blender_agent` as a `.dylib`,
-   `INSTALL_RPATH "@loader_path;@loader_path/lib"`, an APPLE install branch that copies the
-   Python runtime, datafiles and `ba_shim.h` next to the dylib, and the shim's
-   resource discovery for that layout. Flags: `WITH_METAL_BACKEND=ON` (default on macOS),
-   `WITH_VULKAN_BACKEND=OFF`, `WITH_CYCLES_DEVICE_METAL=ON`, CUDA/OptiX/HIP/oneAPI off.
-   Code signing: an ad-hoc signature is enough for local use; the dylib and the
-   `ba-daemon` binary must be signed with matching team IDs if hardened runtime is on.
-2. **Headless GPU context** (M, highest risk; spike first). `WITH_HEADLESS` builds
-   `GHOST_SystemHeadless`, which on Linux gets its context from Vulkan/EGL. On macOS a Metal
-   context must come from `GHOST_SystemCocoa`/`GHOST_ContextMTL` without a window, as
-   `blender -b` does in a normal macOS build. Plan: build without `WITH_HEADLESS` (keep
-   Cocoa), run `ba_init` in background mode, and verify that EEVEE and Workbench render
-   offscreen from the daemon's main thread, also from a launchd/ssh session without a
-   logged-in GUI session. The daemon's single-main-thread actor already matches AppKit's
-   main-thread rule.
-3. **Cycles** (S). `METAL` is accepted by `render.configure` / `config.set`, and `AUTO`
-   picks it. Check MetalRT on M3+ (`use_metalrt` preference) and kernel compile times
-   (first render compiles Metal kernels; the shared cache dir matters less because the
-   OS caches Metal pipelines). Cycles' `kernel_optimization_level` preference is read
-   only by the Metal device; ba leaves it at Blender's default (`FULL`), as stock does.
-4. **Rust portability** (M). The transport (Unix sockets) and process code are POSIX and
-   should compile. Verify that `ba` links only `libSystem` (`otool -L`) and keeps
-   sub-millisecond `ba --version`.
-5. **GPU memory probe** (S-M, optional). Apple silicon has unified memory; a Metal
-   backend for `GpuMemoryBackend` can read `MTLDevice.recommendedMaxWorkingSetSize` and
-   `currentAllocatedSize` (per process) through a tiny Objective-C or `objc2` helper in
-   the daemon (not the CLI). Until then pools report `VRAM_UNKNOWN` and `max_workers`
-   is the only limit.
-6. **Tests and benchmarks** (M). Workspace tests are platform-neutral except the
-   stub daemon in `rs16_cli` (Linux syscall numbers) and Linux-only GPU checks (`/dev/nvidia*`,
-   `nvidia-smi`) in `gpu_free_render`; gate those with `cfg(target_os = "linux")`. Port
-   `tear/run.sh` (uses `flock` and `nvidia-smi` through `gpu-slot.sh`).
+1. Install Xcode (or the Command Line Tools), Homebrew's `cmake`, `ninja` and `git-lfs`, and
+   Rust (`rustup`). `ffmpeg` (Homebrew) is needed only for `render.sequence` to video.
+2. Build and install the lib: `tools/build-blender.sh`. It clones Blender 5.3.0 and
+   `lib/macos_arm64`, applies `patches/blender-5.3-ba-lib.patch` and installs
+   `libblender_agent.dylib` with its resources into `~/opt/blender-agent-lib`
+   (`BLENDER_AGENT_LIB_DIR`). It builds `WITH_HEADLESS`, so the daemon needs no GUI login and
+   works over ssh. It pins `SDKROOT` to `xcrun`'s SDK: the compiler and Blender's CMake would
+   otherwise pick different SDKs when both Xcode and the Command Line Tools are installed.
+   About 15 minutes cold on an M4 Max (`JOBS=16`). An ad-hoc signature (the linker's) is
+   enough.
+3. Build ba: `cargo build --release`. `ba` links only `libSystem` and `libiconv`.
+4. Tests and gates, the same commands as on Linux: `cargo test --workspace`, `tear/check.sh`,
+   and `tools/gpu-check.sh` with `BA_STOCK_BLENDER` set to stock Blender 5.3.0
+   (`Blender.app/Contents/MacOS/Blender`).
 
-Rough total for a working macOS build with Metal EEVEE and Cycles: 2-3 weeks, dominated
-by steps 1-2.
-
+On macOS, keep in mind:
+- `$TMPDIR` is 53 bytes long, so a session socket under it rarely fits in 100 bytes. Tests and
+  tear put daemons under `/tmp`.
+- The first Cycles render on a machine compiles the Metal kernels: about 150 s when macOS's
+  Metal cache is empty too (a new machine, macOS update or Blender version), and under a
+  second after that.
+- Workbench on Metal renders an opaque pixel with alpha 511/512, not 1.0. Cycles and EEVEE
+  write 1.0. Stock Blender does the same.
 ## Windows (x86_64)
 
 1. **Blender library build** (L-XL). MSVC 2022 with Blender's precompiled
@@ -118,8 +92,9 @@ by steps 1-2.
    with a DACL limited to the current user, implemented in `ba_protocol::transport`'s
    `imp` module with `windows-sys` (bindings only, keeps the CLI small). Callers do not
    change.
-5. **Supervisor and daemon process model** (L). Port `process.rs` (liveness, terminate,
-   wait, file lock), auto-start without `setsid` (`CREATE_NEW_PROCESS_GROUP`,
+5. **Supervisor and daemon process model** (L). Port the locks and lock-holder
+   signalling (`process.rs`, `liveness.rs`; `pthread_atfork` has no Windows
+   equivalent, handles are not inherited unless asked), auto-start without `setsid` (`CREATE_NEW_PROCESS_GROUP`,
    `DETACHED_PROCESS`, redirect output to the log), put pool workers in a Job Object with
    `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so they die with the session, runtime dir under
    `%LOCALAPPDATA%`, and replace chmod with ACLs (or rely on the profile directory).
@@ -134,11 +109,9 @@ by steps 1-2.
 
 Rough total for a working Windows build: 4-6 weeks, dominated by steps 1, 4 and 5.
 
-## Suggested order
+## Suggested order (Windows)
 
-1. macOS spike: build the lib on `mac-mini`, confirm an offscreen Metal EEVEE render from
-   `ba_init` in background mode (step 2 above). This decides whether macOS needs Cocoa
-   instead of `WITH_HEADLESS`.
-2. Rust portability sweep for macOS (small) and CI `cargo check` for
-   `aarch64-apple-darwin` and `x86_64-pc-windows-msvc` on the GPU-free crates.
-3. Windows lib build on `windows`, then the named-pipe transport and process model.
+1. Windows lib build on `windows` (step 1), then a headless Vulkan render from a service or
+   ssh session (step 2).
+2. CI `cargo check` for `x86_64-pc-windows-msvc` on the GPU-free crates.
+3. The named-pipe transport (step 4) and the process model (step 5).
