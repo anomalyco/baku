@@ -102,34 +102,6 @@ fn cycles_device(stream: &mut UnixStream) -> String {
     value["result"].as_str().unwrap_or_default().to_string()
 }
 
-/// GPU devices this process has open: device nodes on Linux (/dev/nvidia*, /dev/dri/*).
-#[cfg(target_os = "linux")]
-fn open_gpu_devices() -> Vec<String> {
-    fs::read_dir("/proc/self/fd")
-        .expect("read /proc/self/fd")
-        .filter_map(|e| fs::read_link(e.ok()?.path()).ok())
-        .map(|p| p.to_string_lossy().into_owned())
-        .filter(|p| p.starts_with("/dev/nvidia") || p.starts_with("/dev/dri/"))
-        .collect()
-}
-
-/// GPU devices this process has open: on macOS the GPU user clients it created
-/// (IOGPUDeviceUserClient, what opening an MTLDevice creates).
-#[cfg(target_os = "macos")]
-fn open_gpu_devices() -> Vec<String> {
-    let out = std::process::Command::new("ioreg")
-        .args(["-r", "-c", "IOGPUDeviceUserClient", "-l", "-w0"])
-        .output()
-        .expect("run ioreg");
-    assert!(out.status.success(), "ioreg failed");
-    let creator = format!("\"IOUserClientCreator\" = \"pid {},", std::process::id());
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|line| line.contains(&creator))
-        .map(|line| line.trim().to_string())
-        .collect()
-}
-
 /// Whether nvidia-smi lists this process as a GPU compute/graphics user (None: no nvidia-smi).
 fn listed_by_nvidia_smi() -> Option<bool> {
     let out = std::process::Command::new("nvidia-smi")
@@ -298,7 +270,8 @@ fn client_scenario(socket: &Path, root: &Path) {
         json!({"path": out, "width": 32, "height": 18, "samples": 1, "device": "CPU"}),
     );
 
-    let devices = open_gpu_devices();
+    let devices = ba_supervisor::gpu_devices_open(std::process::id())
+        .expect("observe this process's GPU devices");
     assert!(
         devices.is_empty(),
         "GPU-free daemon opened GPU devices: {devices:?}"
