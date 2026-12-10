@@ -48,6 +48,16 @@ export BA_TEAR_GPU=$gpu
 if [ -z "${BA_TEAR_STOCK_BLENDER:-}" ] && [ -n "${BA_STOCK_BLENDER:-}" ]; then
   export BA_TEAR_STOCK_BLENDER=$BA_STOCK_BLENDER
 fi
+# A cold Cycles GPU kernel cache compiles the kernels on the first render: 145 s for one tiny
+# Metal frame on an M4 (measured; 38 ms warm), which the default 10 s per-call timeout can't
+# hold. Only the run that must compile gets a longer one; a warm cache keeps the default.
+if [ "$gpu" = 1 ]; then
+  cache=${BLENDER_AGENT_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/blender-agent}
+  if ! ls "$cache"/cycles/kernels/* >/dev/null 2>&1; then
+    export TEAR_CALL_TIMEOUT_MS=${TEAR_CALL_TIMEOUT_MS:-200000}
+    echo "tear/run.sh: cold Cycles kernel cache in $cache; per-call timeout $TEAR_CALL_TIMEOUT_MS ms for this run" >&2
+  fi
+fi
 if [ "$("$CARGO_TARGET_DIR/release/ba-tear" --count)" = 0 ]; then
   echo "tear/run.sh: the host serves no model-based tests (BA_TEAR_GPU=$gpu); nothing to run" >&2
   exit 0
