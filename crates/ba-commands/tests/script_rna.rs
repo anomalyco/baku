@@ -1450,3 +1450,49 @@ fn refused_file_functions_name_what_exists() {
         let _ = std::fs::remove_file(&lib);
     });
 }
+
+/// One ID is one JS object for the run, whatever reached it: a function's result (images.load
+/// with check_existing returns the image it already loaded), a collection lookup and a pointer
+/// property, before and after RNA function calls (each of which ends the handles' epoch).
+#[test]
+fn an_id_is_one_object_across_function_calls() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let png = std::env::temp_dir().join(format!("ba-identity-{}.png", std::process::id()));
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]))
+            .save(&png)
+            .unwrap();
+        let out = s.ok(
+            "script.run",
+            json!({"code": r#"
+            const a = D.images.load(params.png);
+            const b = D.images.load(params.png, {check_existing: true});
+            const me = D.meshes.new("id_me");
+            const ob = D.objects.new("id_ob", me);
+            C.scene.collection.objects.link(ob);
+            const mat = D.materials.new("id_mat");
+            me.materials.append(mat);
+            const tex = D.textures.new("id_tex", "IMAGE");
+            tex.image = a;
+            return {
+              load: a === b,
+              get: a === D.images.get(a.name),
+              object: ob === D.objects.get("id_ob") && ob === C.scene.objects.get("id_ob"),
+              data: me === ob.data && me === D.meshes.get("id_me"),
+              slot: mat === me.materials[0] && mat === ob.material_slots[0].material,
+              pointer: tex.image === a && tex.image === b,
+            };
+            "#, "params": {"png": png}}),
+        )["result"]
+            .clone();
+        assert_eq!(
+            out,
+            json!({"load": true, "get": true, "object": true, "data": true, "slot": true, "pointer": true}),
+            "{out}"
+        );
+        let _ = std::fs::remove_file(&png);
+    });
+}

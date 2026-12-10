@@ -8460,10 +8460,10 @@ index 00000000..46cc2adf
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..69ccec0c
+index 00000000..cbcf13ed
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,4547 @@
+@@ -0,0 +1,4555 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -8968,7 +8968,9 @@ index 00000000..69ccec0c
 +}
 +
 +/** The handle last made for a (data, type or collection property) pair: a script reading the same data again in a
-+ * loop reuses it while it is current, so the table grows with what the script reaches, not with its accesses. */
++ * loop reuses it while it is current, so the table grows with what the script reaches, not with its accesses.
++ * A handle to an ID in Main stays that ID's handle across epochs while the ID lives, so one ID is one script
++ * object however it is reached (a function's result, a collection, a pointer). */
 +struct ReuseKey {
 +  const void *data;
 +  const void *kind;
@@ -8985,6 +8987,8 @@ index 00000000..69ccec0c
 +};
 +std::unordered_map<ReuseKey, uint64_t, ReuseHash> g_reuse;
 +
++bool is_main_id(const PointerRNA &ptr);
++
 +uint64_t add_handle(Handle h)
 +{
 +  if (denied_write(h.ptr.type) ||
@@ -8995,10 +8999,14 @@ index 00000000..69ccec0c
 +  const ReuseKey key{h.ptr.data, h.coll ? static_cast<const void *>(h.coll) : h.ptr.type};
 +  auto it = g_reuse.find(key);
 +  if (it != g_reuse.end()) {
-+    const Handle &e = g_handles[it->second];
-+    if (!e.dead && e.epoch == g_epoch && e.coll == h.coll && e.ptr.data == h.ptr.data &&
-+        e.ptr.type == h.ptr.type && e.owner_uid == h.owner_uid && e.readonly == h.readonly)
++    Handle &e = g_handles[it->second];
++    if (!e.dead && e.coll == h.coll && e.ptr.data == h.ptr.data && e.ptr.type == h.ptr.type &&
++        e.owner_uid == h.owner_uid && e.readonly == h.readonly &&
++        (e.epoch == g_epoch ||
++         (!e.coll && is_main_id(h.ptr) && e.owner == h.owner && e.file_epoch == g_file_epoch &&
++          id_live(e.owner, e.owner_uid))))
 +    {
++      e.epoch = g_epoch;
 +      return it->second;
 +    }
 +  }
