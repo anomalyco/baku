@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 99491051..a766dfa6 100644
+index 99491051..bc329bd7 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -220,6 +220,7 @@ Enable internal API error checking to track invalid data to prevent a crash on a
@@ -10,6 +10,18 @@ index 99491051..a766dfa6 100644
  option(WITH_PYTHON_MODULE "\
  Enable building as a Python module which runs without a user interface, \
  like running regular Blender in background mode. \
+@@ -2451,6 +2452,11 @@ if(WITH_ASSERT_ABORT)
+   add_definitions(-DWITH_ASSERT_ABORT)
+ endif()
+ 
++# Build-wide: code outside source/creator tells library mode apart too (BLI_subprocess.hh).
++if(WITH_BLENDER_AGENT_LIB)
++  add_definitions(-DWITH_BLENDER_AGENT_LIB)
++endif()
++
+ # NDEBUG is the standard C define to disable asserts.
+ if(WITH_ASSERT_RELEASE)
+   # CMake seemingly be setting the NDEBUG flag on its own already on some configurations
 diff --git a/intern/cycles/blender/CCL_api.h b/intern/cycles/blender/CCL_api.h
 index 8f7b3c44..0dfec054 100644
 --- a/intern/cycles/blender/CCL_api.h
@@ -99,6 +111,21 @@ index 5f5a06ad..9fe067bb 100644
  
      update_attribute_realloc_flags(device_update_flags, geom->attributes);
  
+diff --git a/source/blender/blenlib/BLI_subprocess.hh b/source/blender/blenlib/BLI_subprocess.hh
+index a322defa..3896d809 100644
+--- a/source/blender/blenlib/BLI_subprocess.hh
++++ b/source/blender/blenlib/BLI_subprocess.hh
+@@ -15,7 +15,9 @@
+  * Its use should always be inside `#if BLI_SUBPROCESS_SUPPORT` preprocessor directives.
+  */
+ 
+-#if defined(_WIN32) || defined(__linux__)
++/* Not in the blender-agent library: a subprocess runs the current executable, which there is the
++ * host program (ba-daemon), not Blender, so every worker would start another host. */
++#if (defined(_WIN32) || defined(__linux__)) && !defined(WITH_BLENDER_AGENT_LIB)
+ #  define BLI_SUBPROCESS_SUPPORT 1
+ #else
+ #  define BLI_SUBPROCESS_SUPPORT 0
 diff --git a/source/blender/draw/engines/eevee/eevee_instance.cc b/source/blender/draw/engines/eevee/eevee_instance.cc
 index bb009b7e..2d2b7993 100644
 --- a/source/blender/draw/engines/eevee/eevee_instance.cc
@@ -642,7 +669,7 @@ index 293f1cd3..63f229f2 100644
  {
    /* Ensure within GPU render boundary. */
 diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
-index 75b66379..ed21b2d2 100644
+index 75b66379..95f44514 100644
 --- a/source/creator/CMakeLists.txt
 +++ b/source/creator/CMakeLists.txt
 @@ -11,10 +11,17 @@ set(INC
@@ -663,13 +690,12 @@ index 75b66379..ed21b2d2 100644
    PRIVATE bf::blenlib
    PRIVATE bf::bmesh
    bf_compositor
-@@ -298,7 +305,31 @@ endif()
+@@ -298,7 +305,30 @@ endif()
  add_c_and_cxx_flags_custom_test(blender)
  
  # message(STATUS "Configuring blender")
 -if(WITH_PYTHON_MODULE)
 +if(WITH_BLENDER_AGENT_LIB)
-+  add_definitions(-DWITH_BLENDER_AGENT_LIB)
 +  list(APPEND SRC
 +    ba_shim.cc
 +    ba_shim_scene.cc
@@ -696,7 +722,7 @@ index 75b66379..ed21b2d2 100644
    add_definitions(-DWITH_PYTHON_MODULE)
  
    # Creates `./bpy/__init__.so` which can be imported as a Python module.
-@@ -854,6 +885,10 @@ if(UNIX AND NOT APPLE)
+@@ -854,6 +884,10 @@ if(UNIX AND NOT APPLE)
        DESTINATION "."
      )
  
@@ -709,10 +735,10 @@ index 75b66379..ed21b2d2 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..3237db38
+index 00000000..b1e6dccb
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2813 @@
+@@ -0,0 +1,2818 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -738,6 +764,7 @@ index 00000000..3237db38
 +#include "BLI_serialize.hh"
 +#include "BLI_set.hh"
 +#include "BLI_string.hh"
++#include "BLI_subprocess.hh"
 +
 +#include "DNA_action_types.h"
 +#include "DNA_anim_types.h"
@@ -825,6 +852,10 @@ index 00000000..3237db38
 +
 +using namespace blender;
 +using namespace blender::io::serialize;
++
++/* A subprocess runs the current executable, which for the library is the host: BLI_subprocess.hh
++ * compiles subprocess workers out of library builds. */
++static_assert(!BLI_SUBPROCESS_SUPPORT, "the library must not start copies of its host executable");
 +
 +namespace {
 +
