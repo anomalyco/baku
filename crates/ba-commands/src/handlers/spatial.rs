@@ -16,9 +16,11 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
 use super::scene::{
-    gather_scene_full, identity4, invert4, matrix_to_rna, r5, rna_key, round_json_value,
+    as_vec3, gather_scene_full, identity4, invert4, matrix_to_rna, r5, rna_key, round_json_value,
     round_vec3, shim_err,
 };
+
+mod pose;
 
 type V3 = [f64; 3];
 type M4 = [[f64; 4]; 4];
@@ -1870,6 +1872,12 @@ fn fit_measure(frames: &[Frame], offset: V3, k: f64, exact: bool) -> (Projection
 }
 
 pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    if params.get("points").is_some() {
+        return handle_fit_points(ctx, params);
+    }
+    if params.get("solve").is_some() {
+        return Err(validation("solve applies to a points solve; pass points"));
+    }
     let mut objects = str_list(params, "objects").unwrap_or_default();
     if objects.is_empty() {
         return Err(validation(
@@ -2165,6 +2173,267 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// camera.fit points: the camera from 2D-3D correspondences
+// ---------------------------------------------------------------------------
+
+/// Parameters that frame objects, which a correspondence solve does not take.
+const FRAMING_PARAMS: [&str; 11] = [
+    "objects",
+    "include_children",
+    "fill",
+    "fill_axis",
+    "fill_mode",
+    "mode",
+    "center",
+    "exact",
+    "frame_start",
+    "frame_end",
+    "frame_step",
+];
+
+/// A correspondence as given: a world point or an object's origin or mesh vertex, and a pixel.
+enum PointRef {
+    World(V3),
+    Object(String, Option<usize>),
+}
+
+fn parse_points(params: &Value) -> Result<Vec<(PointRef, [f64; 2])>, CommandError> {
+    let list = params
+        .get("points")
+        .and_then(Value::as_array)
+        .ok_or_else(|| validation("points must be a list of {world | object, vertex, pixel}"))?;
+    list.iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let pixel = p
+                .get("pixel")
+                .and_then(Value::as_array)
+                .filter(|a| a.len() == 2)
+                .and_then(|a| Some([a[0].as_f64()?, a[1].as_f64()?]))
+                .ok_or_else(|| validation(format!("points[{i}].pixel must be [x, y] in pixels")))?;
+            let point =
+                match (p.get("world"), p.get("object").and_then(Value::as_str)) {
+                    (Some(w), None) => PointRef::World(as_vec3(w).ok_or_else(|| {
+                        validation(format!("points[{i}].world must be [x, y, z]"))
+                    })?),
+                    (None, Some(object)) => {
+                        let vertex = match p.get("vertex") {
+                            None => None,
+                            Some(v) => Some(v.as_u64().ok_or_else(|| {
+                                validation(format!("points[{i}].vertex must be a vertex index"))
+                            })? as usize),
+                        };
+                        PointRef::Object(object.to_string(), vertex)
+                    }
+                    _ => {
+                        return Err(validation(format!(
+                            "points[{i}] needs either world or object (with an optional vertex)"
+                        )));
+                    }
+                };
+            Ok((point, pixel))
+        })
+        .collect()
+}
+
+/// camera.fit with points: the least-squares camera (pose, pose and lens, or lens) for 2D-3D
+/// correspondences, starting from the current camera.
+fn handle_fit_points(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    if let Some(key) = FRAMING_PARAMS.iter().find(|k| params.get(**k).is_some()) {
+        return Err(validation(format!(
+            "'{key}' frames objects; a points solve takes points, solve, camera, frame and apply"
+        )));
+    }
+    let solve = match params.get("solve").and_then(Value::as_str) {
+        None => pose::Solve::Pose,
+        Some(name) => pose::Solve::parse(name).ok_or_else(|| {
+            validation(format!(
+                "solve must be pose, pose_lens or lens (got '{name}')"
+            ))
+        })?,
+    };
+    let points = parse_points(params)?;
+    let apply = bool_param(params, "apply");
+    let mut names: Vec<String> = Vec::new();
+    for (p, _) in &points {
+        if let PointRef::Object(name, _) = p
+            && !names.contains(name)
+        {
+            names.push(name.clone());
+        }
+    }
+    let mut payload = camera_payload(params);
+    payload.insert("objects".into(), json!(names));
+    if let Some(frames) = frames_param(ctx.engine, params)? {
+        payload.insert("frames".into(), json!(frames));
+    }
+    let g = gather(ctx.engine, Value::Object(payload))?;
+    let camera = g.camera.clone().unwrap_or_default();
+    let frame = g
+        .frames
+        .first()
+        .ok_or_else(|| validation("no frame to evaluate"))?;
+    let cam = frame_camera(frame, &camera)?;
+    if !cam.perspective() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!("Camera '{camera}' is orthographic; a points solve fits perspective cameras"),
+        )
+        .with_hint("Use a perspective camera, or frame with objects and mode \"lens\"."));
+    }
+    let mut pairs = Vec::with_capacity(points.len());
+    for (i, (point, pixel)) in points.iter().enumerate() {
+        let world = match point {
+            PointRef::World(w) => *w,
+            PointRef::Object(name, vertex) => {
+                let obj = frame
+                    .objects
+                    .iter()
+                    .find(|o| &o.name == name)
+                    .ok_or_else(|| {
+                        CommandError::new(ErrorCode::NotFound, format!("Object '{name}' not found"))
+                    })?;
+                match vertex {
+                    None => translation(&obj.matrix),
+                    Some(v) => {
+                        let path = format!("{}.data.vertices[{v}].co", rna_key(name));
+                        let co = super::scene::rna_opt(ctx.engine, &path)
+                            .as_ref()
+                            .and_then(as_vec3)
+                            .ok_or_else(|| {
+                                validation(format!("points[{i}]: '{name}' has no mesh vertex {v}"))
+                            })?;
+                        transform_point(&obj.matrix, co)
+                    }
+                }
+            }
+        };
+        pairs.push(pose::Pair {
+            world,
+            pixel: *pixel,
+        });
+    }
+    let image = pose::Image {
+        width: g.width as f64,
+        height: g.height as f64,
+    };
+    let before = pose::residuals_px(cam, image, &pairs);
+    let solution = pose::solve(cam, image, &pairs, solve).map_err(|pose::Refusal(reason)| {
+        CommandError::new(
+            ErrorCode::InvalidState,
+            format!("camera.fit points: {reason}"),
+        )
+        .with_hint("Check each pixel against its point (camera.project reports where points land now), or change the points.")
+    })?;
+    let key = rna_key(&camera);
+    let read = |prop: &str| super::scene::rna_opt(ctx.engine, &format!("{key}.{prop}"));
+    let basis = read("matrix_basis")
+        .as_ref()
+        .and_then(super::scene::matrix_from_flat)
+        .unwrap_or_else(identity4);
+    let mode = read("rotation_mode")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "XYZ".into());
+    let deltas = pose::Deltas {
+        location: read("delta_location")
+            .as_ref()
+            .and_then(as_vec3)
+            .unwrap_or([0.0; 3]),
+        rotation_euler: read("delta_rotation_euler")
+            .as_ref()
+            .and_then(as_vec3)
+            .unwrap_or([0.0; 3]),
+        rotation_quaternion: read("delta_rotation_quaternion")
+            .and_then(|v| {
+                let a: Vec<f64> = v.as_array()?.iter().filter_map(Value::as_f64).collect();
+                (a.len() == 4).then(|| [a[0], a[1], a[2], a[3]])
+            })
+            .unwrap_or([1.0, 0.0, 0.0, 0.0]),
+    };
+    let local = pose::local_transform(&basis, &cam.matrix, &solution.camera.matrix, &mode, &deltas)
+        .ok_or_else(|| {
+            CommandError::new(
+                ErrorCode::InvalidState,
+                format!("Camera '{camera}' has a singular world matrix (zero scale)"),
+            )
+        })?;
+    let solves_lens = solve != pose::Solve::Pose;
+    let solves_pose = solve != pose::Solve::Lens;
+
+    let mut warnings = Vec::new();
+    let mut channels: Vec<&str> = Vec::new();
+    if solves_pose {
+        channels.extend(["location", local.rotation.0]);
+    }
+    let mut animated = animated_channels(ctx.engine, &key, &channels);
+    if solves_lens {
+        animated.extend(animated_channels(
+            ctx.engine,
+            &format!("{key}.data"),
+            &["lens"],
+        ));
+    }
+    if !animated.is_empty() {
+        warnings.push(format!(
+            "Camera '{camera}' is animated ({}): the next frame change re-evaluates it and loses the fit. Key the solved values at the frames you need, or remove the animation.",
+            animated.join(", ")
+        ));
+    }
+    if solves_pose
+        && let Some(constraints) = read("constraints")
+            .and_then(|v| v.as_array().cloned())
+            .filter(|c| !c.is_empty())
+    {
+        let names: Vec<&str> = constraints.iter().filter_map(Value::as_str).collect();
+        warnings.push(format!(
+            "Camera '{camera}' has constraints ({}) that recompute its transform: the solved pose holds only without them.",
+            names.join(", ")
+        ));
+    }
+    if apply {
+        if solves_pose {
+            ctx.engine
+                .rna_set_f32_array(
+                    &format!("{key}.matrix_world"),
+                    &matrix_to_rna(solution.camera.matrix),
+                )
+                .map_err(shim_err)?;
+        }
+        if solves_lens {
+            ctx.engine
+                .rna_set_f64(&format!("{key}.data.lens"), solution.camera.lens)
+                .map_err(shim_err)?;
+        }
+        ctx.engine.depsgraph_update().map_err(shim_err)?;
+    }
+    let matrix: Vec<Value> = solution
+        .camera
+        .matrix
+        .iter()
+        .map(|row| round_vec3(row.iter().copied()))
+        .collect();
+    let mut out = json!({
+        "camera": camera,
+        "solve": solve.name(),
+        "frame": frame.frame,
+        "applied": apply,
+        "converged": solution.converged,
+        "points": pairs.len(),
+        "rms_px_before": before.as_deref().map(|r| r5(pose::rms(r))),
+        "rms_px": r5(solution.rms_px),
+        "residual_px": solution.residual_px.iter().map(|r| r5(*r)).collect::<Vec<_>>(),
+        "location": round_vec3(local.location),
+        "rotation_mode": mode,
+        "lens": r5(solution.camera.lens),
+        "matrix_world": matrix,
+    });
+    out[local.rotation.0] = json!(local.rotation.1.iter().map(|v| r5(*v)).collect::<Vec<_>>());
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    Ok(out)
+}
 /// Channels of the datablock at `id_path` among `props` that animation sets on every frame
 /// change: F-curves in its action slot (layered actions) and drivers, as "path[index] F-curve"
 /// or "path[index] driver".

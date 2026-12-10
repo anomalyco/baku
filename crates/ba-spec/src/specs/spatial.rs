@@ -267,9 +267,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "camera.fit".into(),
             category: "camera".into(),
-            summary: "Computes the camera distance or focal length that frames objects at a target fill, at a frame or over a range. → camera.project: check a framing.".into(),
-            description: "Keeps the camera's direction.\nWidth share = group width / frame width; height share = group height / frame height.\nlens mode zooms around the principal point and requires the whole group in front of the camera; on an orthographic camera with center it also shifts the camera sideways to centre the group, keeping its angle.\nAn omitted mode is distance, or lens for an orthographic camera.\nOver a range each frame is measured through that frame's camera; a range spanning several marker cameras is refused.".into(),
-            side_effects: "With apply=true, the camera object's world transform (distance, and an orthographic lens fit that centres) or its camera data lens/ortho_scale (lens).".into(),
+            summary: "Computes the camera distance or focal length that frames objects at a target fill, at a frame or over a range; or, with points, the camera pose (and focal length) that puts world points at given pixels. → camera.project: check a framing.".into(),
+            description: "With objects: keeps the camera's direction.\nWidth share = group width / frame width; height share = group height / frame height.\nlens mode zooms around the principal point and requires the whole group in front of the camera; on an orthographic camera with center it also shifts the camera sideways to centre the group, keeping its angle.\nAn omitted mode is distance, or lens for an orthographic camera.\nOver a range each frame is measured through that frame's camera; a range spanning several marker cameras is refused.\nWith points (instead of objects): the least-squares fit of the reprojection error, starting from the current camera and from a DLT (6+ points off one plane) or plane-homography start, refined by Levenberg-Marquardt; perspective cameras, at one frame. Pixels are x right and y down from the image's top-left corner in the render's size (resolution times percentage), as camera.project's pixels; a residual is the pixel distance between where the solved camera puts the point and its pixel. solve pose needs 4+ points, pose_lens 6+ not all on one plane, lens 2+; points on one line, a singular fit, or no pose with every point in front of the camera are refused with the reason, not answered with a pose. The result is the camera object's own properties as setting matrix_world writes them (location, the rotation in its rotation_mode) and data.lens in mm.".into(),
+            side_effects: "With apply=true, the camera object's world transform (distance, an orthographic lens fit that centres, and points solves of the pose) or its camera data lens/ortho_scale (lens, and points solves of the lens).".into(),
             cost_hint: "Cheap; grows with the number of frames, and with exact (re-measured per candidate position).".into(),
             params_schema: json!({
                 "type": "object",
@@ -287,12 +287,27 @@ pub fn specs() -> Vec<CommandSpec> {
                     "frame_end": {"type": "integer", "description": "Last frame of the range. Defaults to the scene end when only frame_start is given."},
                     "frame_step": {"type": "integer", "minimum": 1, "default": 1, "description": "Stride in frames through the range."},
                     "exact": {"type": "boolean", "default": false, "description": "Measure evaluated mesh vertices instead of bounding boxes; objects without a mesh use their bounds, and distance mode re-measures from each candidate position."},
-                    "apply": {"title": "Write the fit to the camera; otherwise only report it", "type": "boolean", "default": false, "description": "Write the fitted value to the camera instead of reporting only."}
+                    "apply": {"title": "Write the fit to the camera; otherwise only report it", "type": "boolean", "default": false, "description": "Write the fitted value to the camera instead of reporting only."},
+                    "points": {
+                        "type": "array",
+                        "description": "Instead of objects: 2D-3D correspondences to solve the camera from. Each is a world point ({world: [x, y, z]}, or {object} for its origin, {object, vertex} for a vertex of its mesh data before modifiers) and the pixel it shows at.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "world": vec3("World point."),
+                                "object": {"type": "string"},
+                                "vertex": {"type": "integer", "minimum": 0},
+                                "pixel": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "[x, y] in pixels from the top-left corner."}
+                            },
+                            "required": ["pixel"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "solve": {"type": "string", "enum": ["pose", "pose_lens", "lens"], "default": "pose", "description": "With points: what is solved; the rest keeps its current value."}
                 },
-                "required": ["objects"],
                 "additionalProperties": false
             }),
-            result_schema: json!({
+            result_schema: json!({"type": "object", "oneOf": [{
                 "type": "object",
                 "properties": {
                     "camera": {"type": "string"},
@@ -325,11 +340,35 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                 },
                 "required": ["camera", "mode", "frame", "frame_count", "source", "fill_target", "fill_axis", "applied", "converged", "before", "after"]
-            }),
+            }, {
+                "type": "object",
+                "description": "With points: the solved camera.",
+                "properties": {
+                    "camera": {"type": "string"},
+                    "solve": {"type": "string", "enum": ["pose", "pose_lens", "lens"]},
+                    "frame": {"type": "integer"},
+                    "applied": {"type": "boolean"},
+                    "converged": {"type": "boolean", "description": "The refinement reached a minimum within its iteration budget."},
+                    "points": {"type": "integer"},
+                    "rms_px_before": {"type": ["number", "null"], "description": "RMS reprojection error of the current camera in pixels; null when a point is behind it."},
+                    "rms_px": {"type": "number", "description": "RMS reprojection error of the solved camera in pixels."},
+                    "residual_px": {"type": "array", "items": {"type": "number"}, "description": "Per point, in order: pixel distance between the solved projection and the given pixel."},
+                    "location": vec3("The camera object's location property (parent space), scene units."),
+                    "rotation_mode": {"type": "string"},
+                    "rotation_euler": vec3("Radians; for Euler rotation modes."),
+                    "rotation_quaternion": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "[w, x, y, z]; rotation_mode QUATERNION."},
+                    "rotation_axis_angle": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "[angle in radians, x, y, z]; rotation_mode AXIS_ANGLE."},
+                    "lens": {"type": "number", "description": "Focal length in mm (data.lens)."},
+                    "matrix_world": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}, "minItems": 4, "maxItems": 4, "description": "The solved world matrix, row-major."},
+                    "warnings": {"type": "array", "items": {"type": "string"}, "description": "Animation or constraints that would replace the solved values."}
+                },
+                "required": ["camera", "solve", "frame", "applied", "converged", "points", "rms_px_before", "rms_px", "residual_px", "location", "rotation_mode", "lens", "matrix_world"]
+            }]}),
             examples: vec![
                 CommandExample { params: json!({"objects": ["Cube"]}), note: "Dry run: where the active camera would move to frame the cube at 80%.".into() },
                 CommandExample { params: json!({"camera": "Camera", "objects": ["Cube", "Statue"], "fill": 0.6, "mode": "lens", "apply": true}), note: "Zoom the camera so both objects fill 60% of the frame.".into() },
                 CommandExample { params: json!({"camera": "CamA", "objects": ["Ball"], "frame_start": 1, "frame_end": 48, "frame_step": 47, "fill": 0.4, "fill_axis": "height", "exact": true}), note: "One position from which the ball's mesh spans 40% of the frame height over its first and last frame together.".into() },
+                CommandExample { params: json!({"points": [{"world": [0, 0, 0], "pixel": [256, 300]}, {"object": "Lamp", "pixel": [80, 120]}, {"object": "Table", "vertex": 3, "pixel": [400, 410]}, {"world": [2, 1, 0], "pixel": [450, 260]}], "solve": "pose"}), note: "Where the camera must be for these points to land on these pixels (dry run).".into() },
             ],
             mutating: true,
             returns_image: false,
