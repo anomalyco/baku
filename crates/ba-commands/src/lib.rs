@@ -213,6 +213,8 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("asset.export", "path"),
     ("asset.library", "path"),
     ("asset.load", "path"),
+    ("camera.fit", "reference"),
+    ("camera.fit", "render"),
     ("config.set", "cache_dir"),
     ("config.set", "gpu_slot_prefix"),
     ("config.set", "script_module_paths"),
