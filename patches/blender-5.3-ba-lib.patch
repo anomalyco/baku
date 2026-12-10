@@ -240,6 +240,53 @@ index 5f5a06ad..9fe067bb 100644
  
      update_attribute_realloc_flags(device_update_flags, geom->attributes);
  
+diff --git a/intern/ghost/intern/GHOST_ContextMTL.mm b/intern/ghost/intern/GHOST_ContextMTL.mm
+index 3a30c90a..9de5e8af 100644
+--- a/intern/ghost/intern/GHOST_ContextMTL.mm
++++ b/intern/ghost/intern/GHOST_ContextMTL.mm
+@@ -435,3 +435,8 @@ fragment float4 fragment_shader(Vertex v [[stage_in]],
+                               drawable);
+   }
+ }
++
++GHOST_Context *GHOST_ContextMTL_create_offscreen(const GHOST_ContextParams &context_params)
++{
++  return new GHOST_ContextMTL(context_params, nullptr, nullptr);
++}
+diff --git a/intern/ghost/intern/GHOST_SystemHeadless.hh b/intern/ghost/intern/GHOST_SystemHeadless.hh
+index 3ea67dc9..d4b75cc6 100644
+--- a/intern/ghost/intern/GHOST_SystemHeadless.hh
++++ b/intern/ghost/intern/GHOST_SystemHeadless.hh
+@@ -21,6 +21,11 @@
+ #endif
+ #include "GHOST_ContextNone.hh"
+ 
++#ifdef WITH_METAL_BACKEND
++/* Defined in GHOST_ContextMTL.mm (its header is Objective-C++). */
++GHOST_Context *GHOST_ContextMTL_create_offscreen(const GHOST_ContextParams &context_params);
++#endif
++
+ class GHOST_WindowNULL;
+ 
+ class GHOST_SystemHeadless : public GHOST_System {
+@@ -179,6 +184,17 @@ class GHOST_SystemHeadless : public GHOST_System {
+       }
+ #endif
+ 
++#ifdef WITH_METAL_BACKEND
++      case GHOST_kDrawingContextTypeMetal: {
++        GHOST_Context *context = GHOST_ContextMTL_create_offscreen(context_params_offscreen);
++        if (context->initializeDrawingContext()) {
++          return context;
++        }
++        delete context;
++        return nullptr;
++      }
++#endif
++
+       default:
+         /* Unsupported backend. */
+         return nullptr;
 diff --git a/source/blender/blenlib/BLI_subprocess.hh b/source/blender/blenlib/BLI_subprocess.hh
 index a322defa..3896d809 100644
 --- a/source/blender/blenlib/BLI_subprocess.hh
@@ -798,7 +845,7 @@ index 293f1cd3..63f229f2 100644
  {
    /* Ensure within GPU render boundary. */
 diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
-index 75b66379..95f44514 100644
+index 75b66379..a12a2ef0 100644
 --- a/source/creator/CMakeLists.txt
 +++ b/source/creator/CMakeLists.txt
 @@ -11,10 +11,17 @@ set(INC
@@ -819,7 +866,7 @@ index 75b66379..95f44514 100644
    PRIVATE bf::blenlib
    PRIVATE bf::bmesh
    bf_compositor
-@@ -298,7 +305,30 @@ endif()
+@@ -298,7 +305,35 @@ endif()
  add_c_and_cxx_flags_custom_test(blender)
  
  # message(STATUS "Configuring blender")
@@ -840,18 +887,34 @@ index 75b66379..95f44514 100644
 +    ba_shim_internal.hh
 +  )
 +  add_library(blender SHARED ${SRC})
++  if(APPLE)
++    set(_ba_origin "@loader_path")
++  else()
++    set(_ba_origin "$ORIGIN")
++  endif()
 +  set_target_properties(
 +    blender
 +    PROPERTIES
 +      OUTPUT_NAME blender_agent
-+      INSTALL_RPATH "$ORIGIN:$ORIGIN/lib"
++      INSTALL_RPATH "${_ba_origin};${_ba_origin}/lib"
 +      BUILD_WITH_INSTALL_RPATH FALSE
 +  )
 +elseif(WITH_PYTHON_MODULE)
    add_definitions(-DWITH_PYTHON_MODULE)
  
    # Creates `./bpy/__init__.so` which can be imported as a Python module.
-@@ -854,6 +884,10 @@ if(UNIX AND NOT APPLE)
+@@ -439,6 +474,10 @@ elseif(APPLE)
+       set(TARGETDIR_VER ${PYTHON_SITE_PACKAGES}/bpy/${BLENDER_VERSION})
+       set(TARGETDIR_LIB ${PYTHON_SITE_PACKAGES}/bpy/lib)
+     endif()
++  elseif(WITH_BLENDER_AGENT_LIB)
++    set(TARGETDIR_VER "${BLENDER_VERSION}")
++    set(TARGETDIR_TEXT ".")
++    set(TARGETDIR_LIB "lib")
+   else()
+     set(TARGETDIR_VER "Blender.app/Contents/Resources/${BLENDER_VERSION}")
+     set(TARGETDIR_LIB "Blender.app/Contents/Resources/lib")
+@@ -854,6 +893,10 @@ if(UNIX AND NOT APPLE)
        DESTINATION "."
      )
  
@@ -862,6 +925,166 @@ index 75b66379..95f44514 100644
      if(WITH_CPU_CHECK)
        install(
          TARGETS blender_cpu_check
+@@ -1830,80 +1873,90 @@ elseif(WIN32)
+     windows_process_platform_bundled_libraries("${PLATFORM_BUNDLED_LIBRARIES}")
+   endif()
+ elseif(APPLE)
+-  if(NOT WITH_PYTHON_MODULE)
+-    # Uppercase name for app bundle.
+-    set_target_properties(blender PROPERTIES OUTPUT_NAME Blender)
+-  endif()
+-
+-  set(OSX_APP_SOURCEDIR ${CMAKE_SOURCE_DIR}/release/darwin/Blender.app)
+-
+-  # Setup `Info.plist`.
+-  execute_process(
+-    COMMAND date "+%Y-%m-%d"
+-    OUTPUT_VARIABLE BLENDER_DATE
+-    OUTPUT_STRIP_TRAILING_WHITESPACE
+-  )
++  if(WITH_BLENDER_AGENT_LIB)
++    # Same flat layout as the Linux portable install:
++    # the library, `lib/`, `${BLENDER_VERSION}/` and `include/ba_shim.h`.
++    install(
++      TARGETS blender
++      LIBRARY DESTINATION "."
++    )
++    install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/ba_shim.h DESTINATION "include")
++  else()
++    if(NOT WITH_PYTHON_MODULE)
++      # Uppercase name for app bundle.
++      set_target_properties(blender PROPERTIES OUTPUT_NAME Blender)
++    endif()
+ 
+-  set_target_properties(blender PROPERTIES
+-    MACOSX_BUNDLE_INFO_PLIST ${OSX_APP_SOURCEDIR}/Contents/Info.plist
+-    MACOSX_BUNDLE_SHORT_VERSION_STRING "${BLENDER_VERSION}.${BLENDER_VERSION_PATCH}"
+-    MACOSX_BUNDLE_LONG_VERSION_STRING "${BLENDER_VERSION}.${BLENDER_VERSION_PATCH} ${BLENDER_DATE}"
+-  )
++    set(OSX_APP_SOURCEDIR ${CMAKE_SOURCE_DIR}/release/darwin/Blender.app)
+ 
+-  # Xcode Archiving support for distributing the application (Testflight, App Store Connect, etc...)
+-  set_target_properties(blender PROPERTIES
+-    XCODE_ATTRIBUTE_SKIP_INSTALL "NO"
+-    XCODE_ATTRIBUTE_INSTALL_PATH "$(LOCAL_APPS_DIR)"
+-  )
++    # Setup `Info.plist`.
++    execute_process(
++      COMMAND date "+%Y-%m-%d"
++      OUTPUT_VARIABLE BLENDER_DATE
++      OUTPUT_STRIP_TRAILING_WHITESPACE
++    )
+ 
+-  if(WITH_BLENDER_THUMBNAILER)
+-    set(OSX_THUMBNAILER_SOURCEDIR ${OSX_APP_SOURCEDIR}/Contents/PlugIns/blender-thumbnailer.appex)
+-    set_target_properties(blender-thumbnailer PROPERTIES
+-      BUNDLE_EXTENSION appex
+-      MACOSX_BUNDLE_INFO_PLIST ${OSX_THUMBNAILER_SOURCEDIR}/Contents/Info.plist
++    set_target_properties(blender PROPERTIES
++      MACOSX_BUNDLE_INFO_PLIST ${OSX_APP_SOURCEDIR}/Contents/Info.plist
+       MACOSX_BUNDLE_SHORT_VERSION_STRING "${BLENDER_VERSION}.${BLENDER_VERSION_PATCH}"
+       MACOSX_BUNDLE_LONG_VERSION_STRING "${BLENDER_VERSION}.${BLENDER_VERSION_PATCH} ${BLENDER_DATE}"
+     )
+-  endif()
+ 
+-  # Gather the date in finder-style.
+-  execute_process(
+-    COMMAND date "+%m/%d/%Y/%H:%M"
+-    OUTPUT_VARIABLE SETFILE_DATE
+-    OUTPUT_STRIP_TRAILING_WHITESPACE
+-  )
++    # Xcode Archiving support for distributing the application (Testflight, App Store Connect, etc...)
++    set_target_properties(blender PROPERTIES
++      XCODE_ATTRIBUTE_SKIP_INSTALL "NO"
++      XCODE_ATTRIBUTE_INSTALL_PATH "$(LOCAL_APPS_DIR)"
++    )
+ 
+-  # Give the bundle actual creation/modification date.
+-  #
+-  # Note that the directory might not yet exist, which happens when CMAKE is first run.
+-  if(NOT EXISTS ${EXECUTABLE_OUTPUT_PATH}/Blender.app)
+-    file(MAKE_DIRECTORY ${EXECUTABLE_OUTPUT_PATH}/Blender.app)
+-  endif()
+-  execute_process(
+-    COMMAND SetFile -d ${SETFILE_DATE} -m ${SETFILE_DATE} ${EXECUTABLE_OUTPUT_PATH}/Blender.app
+-  )
++    if(WITH_BLENDER_THUMBNAILER)
++      set(OSX_THUMBNAILER_SOURCEDIR ${OSX_APP_SOURCEDIR}/Contents/PlugIns/blender-thumbnailer.appex)
++      set_target_properties(blender-thumbnailer PROPERTIES
++        BUNDLE_EXTENSION appex
++        MACOSX_BUNDLE_INFO_PLIST ${OSX_THUMBNAILER_SOURCEDIR}/Contents/Info.plist
++        MACOSX_BUNDLE_SHORT_VERSION_STRING "${BLENDER_VERSION}.${BLENDER_VERSION_PATCH}"
++        MACOSX_BUNDLE_LONG_VERSION_STRING "${BLENDER_VERSION}.${BLENDER_VERSION_PATCH} ${BLENDER_DATE}"
++      )
++    endif()
+ 
+-  set(BLENDER_BIN "bin/blender")
+-  install(
+-    TARGETS blender
+-    DESTINATION "."
+-  )
++    # Gather the date in finder-style.
++    execute_process(
++      COMMAND date "+%m/%d/%Y/%H:%M"
++      OUTPUT_VARIABLE SETFILE_DATE
++      OUTPUT_STRIP_TRAILING_WHITESPACE
++    )
+ 
+-  install(
+-    FILES ${OSX_APP_SOURCEDIR}/Contents/PkgInfo
+-    DESTINATION "Blender.app/Contents"
+-  )
++    # Give the bundle actual creation/modification date.
++    #
++    # Note that the directory might not yet exist, which happens when CMAKE is first run.
++    if(NOT EXISTS ${EXECUTABLE_OUTPUT_PATH}/Blender.app)
++      file(MAKE_DIRECTORY ${EXECUTABLE_OUTPUT_PATH}/Blender.app)
++    endif()
++    execute_process(
++      COMMAND SetFile -d ${SETFILE_DATE} -m ${SETFILE_DATE} ${EXECUTABLE_OUTPUT_PATH}/Blender.app
++    )
+ 
+-  install_dir(
+-    ${OSX_APP_SOURCEDIR}/Contents/Resources
+-    "Blender.app/Contents"
+-  )
++    set(BLENDER_BIN "bin/blender")
++    install(
++      TARGETS blender
++      DESTINATION "."
++    )
+ 
+-  if(WITH_BLENDER_THUMBNAILER)
+     install(
+-      TARGETS blender-thumbnailer
+-      DESTINATION "./Blender.app/Contents/PlugIns"
++      FILES ${OSX_APP_SOURCEDIR}/Contents/PkgInfo
++      DESTINATION "Blender.app/Contents"
+     )
++
++    install_dir(
++      ${OSX_APP_SOURCEDIR}/Contents/Resources
++      "Blender.app/Contents"
++    )
++
++    if(WITH_BLENDER_THUMBNAILER)
++      install(
++        TARGETS blender-thumbnailer
++        DESTINATION "./Blender.app/Contents/PlugIns"
++      )
++    endif()
+   endif()
+ 
+   if(PLATFORM_BUNDLED_LIBRARIES AND TARGETDIR_LIB)
+@@ -1951,7 +2004,7 @@ elseif(APPLE)
+     )
+   endif()
+ 
+-  if(NOT WITH_PYTHON_MODULE AND WITH_PYTHON AND WITH_PYTHON_INSTALL)
++  if(NOT WITH_PYTHON_MODULE AND NOT WITH_BLENDER_AGENT_LIB AND WITH_PYTHON AND WITH_PYTHON_INSTALL)
+     cmake_path(GET PYTHON_EXECUTABLE FILENAME PYTHON_EXECUTABLE_NAME_ONLY)
+     configure_file(
+       ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
 index 00000000..7d7963bc
@@ -14566,7 +14789,7 @@ index 00000000..255cb9f3
 +
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/creator.cc b/source/creator/creator.cc
-index 4257fd0a..cf1c8bf0 100644
+index 4257fd0a..ca68b50a 100644
 --- a/source/creator/creator.cc
 +++ b/source/creator/creator.cc
 @@ -58,7 +58,7 @@
@@ -14578,15 +14801,6 @@ index 4257fd0a..cf1c8bf0 100644
  #  include "BLI_args.hh"
  #endif
  
-@@ -109,7 +109,7 @@
- #  include "CCL_api.h"
- #endif
- 
--#if defined(WITH_PYTHON_MODULE) && defined(__APPLE__)
-+#if (defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && defined(__APPLE__)
- /* Environment is not available in macOS shared libraries. */
- #  include <crt_externs.h>
- char **environ = nullptr;
 @@ -165,7 +165,7 @@ void gmp_blender_init_allocator()
  
  /* When building as a Python module, don't use special argument handling

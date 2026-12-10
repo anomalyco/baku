@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Reproducible build recipe for libblender_agent.so (Blender 5.3.0 headless library + C ABI shim).
+# Reproducible build recipe for the blender-agent library (Blender 5.3.0 library + C ABI shim):
+# libblender_agent.so on Linux, libblender_agent.dylib on macOS.
 #
 # Builds stock Blender v5.3.0 (commit 02f0899d78e3) as a shared library with:
-# - WITH_BLENDER_AGENT_LIB=ON (exports ba_* C ABI symbols in libblender_agent.so)
-# - WITH_HEADLESS=ON (no X11/Wayland/SDL/audio)
-# - WITH_VULKAN_BACKEND=ON (EEVEE on Vulkan headless)
-# - WITH_CYCLES=ON + WITH_CYCLES_DEVICE_CUDA=ON + WITH_CYCLES_DEVICE_OPTIX=ON (RTX 5090)
+# - WITH_BLENDER_AGENT_LIB=ON (exports ba_* C ABI symbols)
 # - WITH_PYTHON=ON (embedded Python enabled as an agent capability for python.* & addon.*)
 # - USD, Alembic, OpenVDB, OpenSubdiv, OIDN, MaterialX, Fluid/Bullet/Jolt all ON.
+# - WITH_HEADLESS=ON (no windowing system, no audio; GHOST's headless system gives the offscreen
+#   GPU context, so Blender initialises on any thread and outside a GUI session)
+# Linux: EEVEE on Vulkan, Cycles CUDA + OptiX. macOS: EEVEE and Cycles on Metal.
 #
 # Measured clean build time on 32-core Linux (28 Ninja jobs + ld.lld): ~6m 27s.
 #
@@ -21,13 +22,48 @@ SRC_ROOT="${BLENDER_SRC_ROOT:-$HOME/src}"
 BLENDER_DIR="${BLENDER_DIR:-${SRC_ROOT}/blender}"
 OPTIX_DIR="${SRC_ROOT}/optix-dev"
 BUILD_DIR="${BLENDER_BUILD_DIR:-${SRC_ROOT}/build-blender-agent}"
-LIBDIR="${BLENDER_LIBDIR:-${BLENDER_DIR}/lib/linux_x64}"
 INSTALL_DIR="${BLENDER_AGENT_LIB_DIR:-$HOME/opt/blender-agent-lib}"
 PORTABLE_BLENDER="${PORTABLE_BLENDER_DIR:-$HOME/opt/blender}"
 JOBS="${JOBS:-28}"
 BLENDER_TAG="v5.3.0"
 BLENDER_COMMIT="02f0899d78e374b63e7181d9061e1f7ab03419cc"
 OPTIX_TAG="v8.1.0"
+
+case "$(uname -s)" in
+  Darwin)
+    # One SDK for the compiler's default sysroot (which xcrun matches to the running OS, possibly
+    # the Command Line Tools') and Blender's CMAKE_OSX_SYSROOT (the active developer dir's).
+    export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+    PLATFORM_LIBS="macos_arm64"
+    LIB_FILE="libblender_agent.dylib"
+    PLATFORM_ARGS=(
+      -DWITH_METAL_BACKEND=ON
+      -DWITH_VULKAN_BACKEND=OFF
+      -DWITH_CYCLES_DEVICE_METAL=ON
+      -DWITH_CYCLES_DEVICE_CUDA=OFF
+      -DWITH_CYCLES_DEVICE_OPTIX=OFF
+    )
+    ;;
+  *)
+    PLATFORM_LIBS="linux_x64"
+    LIB_FILE="libblender_agent.so"
+    PLATFORM_ARGS=(
+      -DWITH_VULKAN_BACKEND=ON
+      -DWITH_OPENGL_BACKEND=OFF
+      -DWITH_CYCLES_DEVICE_CUDA=ON
+      -DWITH_CYCLES_DEVICE_OPTIX=ON
+      -DWITH_CYCLES_CUDA_BINARIES=OFF
+      -DWITH_CUDA_DYNLOAD=ON
+      -DOPTIX_ROOT_DIR="${OPTIX_DIR}"
+      -DWITH_CYCLES_DEVICE_METAL=OFF
+      -DWITH_GHOST_WAYLAND=OFF
+      -DWITH_GHOST_X11=OFF
+      -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
+      -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld"
+    )
+    ;;
+esac
+LIBDIR="${BLENDER_LIBDIR:-${BLENDER_DIR}/lib/${PLATFORM_LIBS}}"
 
 export PATH="$HOME/.local/bin:$PATH"
 mkdir -p "${SRC_ROOT}"
@@ -41,7 +77,7 @@ if [ "${ACTUAL_COMMIT}" != "${BLENDER_COMMIT}" ]; then
 fi
 
 if [ ! -e "${LIBDIR}/.git" ]; then
-  git clone --depth 1 --branch blender-v5.3-release https://projects.blender.org/blender/lib-linux_x64.git "${LIBDIR}"
+  git clone --depth 1 --branch blender-v5.3-release "https://projects.blender.org/blender/lib-${PLATFORM_LIBS}.git" "${LIBDIR}"
 fi
 
 EXTRA_ARGS=()
@@ -52,7 +88,7 @@ if [ -n "${CCACHE:-}" ]; then
   EXTRA_ARGS+=("-DCMAKE_C_COMPILER_LAUNCHER=${CCACHE}" "-DCMAKE_CXX_COMPILER_LAUNCHER=${CCACHE}")
 fi
 
-if [ ! -d "${OPTIX_DIR}/.git" ]; then
+if [ "${PLATFORM_LIBS}" = "linux_x64" ] && [ ! -d "${OPTIX_DIR}/.git" ]; then
   git clone --depth 1 --branch "${OPTIX_TAG}" https://github.com/NVIDIA/optix-dev.git "${OPTIX_DIR}"
 fi
 
@@ -70,25 +106,14 @@ cmake -S "${BLENDER_DIR}" -B "${BUILD_DIR}" -G Ninja \
   -DWITH_HEADLESS=ON \
   -DWITH_PYTHON=ON \
   -DWITH_PYTHON_INSTALL=ON \
-  -DWITH_VULKAN_BACKEND=ON \
-  -DWITH_OPENGL_BACKEND=OFF \
   -DWITH_CYCLES=ON \
-  -DWITH_CYCLES_DEVICE_CUDA=ON \
-  -DWITH_CYCLES_DEVICE_OPTIX=ON \
-  -DWITH_CYCLES_CUDA_BINARIES=OFF \
-  -DWITH_CUDA_DYNLOAD=ON \
-  -DOPTIX_ROOT_DIR="${OPTIX_DIR}" \
   -DWITH_CYCLES_DEVICE_HIP=OFF \
   -DWITH_CYCLES_DEVICE_ONEAPI=OFF \
-  -DWITH_CYCLES_DEVICE_METAL=OFF \
   -DWITH_XR_OPENXR=OFF \
   -DWITH_SDL=OFF \
-  -DWITH_GHOST_WAYLAND=OFF \
-  -DWITH_GHOST_X11=OFF \
   -DWITH_BLENDER_THUMBNAILER=OFF \
   -DWITH_DOC_MANPAGE=OFF \
-  -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld" \
-  -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
+  "${PLATFORM_ARGS[@]}" \
   "${EXTRA_ARGS[@]}"
 
 if [ -n "${BLENDER_CONFIGURE_ONLY:-}" ]; then
@@ -106,5 +131,5 @@ if [ -d "${PORTABLE_BLENDER}/5.3/scripts/addons_core/cycles/lib" ]; then
         "${INSTALL_DIR}/5.3/scripts/addons_core/cycles/lib/" 2>/dev/null || true
 fi
 
-echo "Installed libblender_agent.so -> ${INSTALL_DIR}/libblender_agent.so"
-ls -lh "${INSTALL_DIR}/libblender_agent.so" "${INSTALL_DIR}/include/ba_shim.h"
+echo "Installed ${LIB_FILE} -> ${INSTALL_DIR}/${LIB_FILE}"
+ls -lh "${INSTALL_DIR}/${LIB_FILE}" "${INSTALL_DIR}/include/ba_shim.h"
