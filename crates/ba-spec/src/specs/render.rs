@@ -264,9 +264,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     "film_transparent": {"type": "boolean", "description": "Transparent-film override."},
                     "device": device_schema(),
                     "reference": {
+                        "title": "Image to match: result.reference gives shift, scale, rotation and edge distance, overall and per region, and the attached image becomes render | reference | difference. The written render is unchanged",
                         "type": "string",
                         "minLength": 1,
-                        "description": "PNG or JPEG image to compare the render with (a target to match). The reference is fitted to the render: its largest centred crop with the render's aspect ratio, scaled to the render's size (result reference.crop, reference.scale, reference.aspect_differs). The preview becomes one composite: render | reference | difference (render minus reference luma: red brighter, blue darker, black equal; the reference's edges white, the render's green), labelled. The result gets reference: the numbers."
+                        "description": "A PNG or JPEG, fitted to the render: its largest centred crop with the render's aspect ratio, scaled to the render's size (result reference.crop, reference.scale, reference.aspect_differs). The difference panel is render minus reference luma: red brighter, blue darker, black equal; the reference's edges white, the render's green."
                     }
                 },
                 "additionalProperties": false

@@ -8,10 +8,10 @@ Model
   bpy-identical JavaScript in script.run (D = bpy.data, C = bpy.context; no Python), save,
   render, look at the images. Never reopen a source .blend twice.
   A round is one script.run: edit, then `await ba.session.save({path})` and
-  `await ba.render.frame({path, preset: 'scene'})` in the same program; MCP attaches each render
-  (the result's previews), so no separate render_frame call. Matching a target image: add
-  reference: target to that render.frame and judge by result.reference (shift_px,
-  edge_distance_px per cell) and its render | reference | difference composite, not by eye.
+  `await ba.render.frame({path, preset: 'scene', reference})` in the same program; MCP attaches
+  each render (the result's previews), so no separate render_frame call. reference is the image
+  to match, if any: judge the round by result.reference (shift_px, edge_distance_px per cell),
+  not by eye, and return it from a round helper.
   Reusable helpers live in ESM .js modules under module_paths, applied to the open scene; no
   builder scripts that rebuild a scene. A helper the next programs need again (a projection, image
   loading): pass root and module_paths both as the work directory (fs writes only under
@@ -32,7 +32,8 @@ The loop
   frame  camera.project {objects, occlusion: true}: pixel bboxes, coverage, cropping, what
          occludes and the camera's optics, no render (mirrors are not traced); camera.fit computes a framing.
          Matching a target's camera: camera.fit {points} places it from picked 2D-3D pairs, then
-         camera.fit {reference: target, render} sharpens one already close; read rms_px.
+         camera.fit {reference: target, render} sharpens one already close; its rms_px says whether
+         the solve converged, not whether the view matches.
          A point: world_to_camera_view(scene, cam, co) from 'bpy_extras.object_utils', as bpy.
          Aim: cam.rotation_euler = Vector(point).sub(cam.location).to_track_quat('-Z', 'Y').to_euler()
   edit   script.run; snapshot.save before a risky edit, snapshot.diff, snapshot.restore {name}
@@ -41,8 +42,8 @@ The loop
   look   render.contact_sheet {path}: labelled grid of the shots, cameras or sampled frames
          (cells.json says which; tile_width / tile_height; gutter = gap px);
          {images: ['target.png', 'round3.png']} tiles plain files side by side, labelled by name
-  still  render.frame {path, preset: scene}, never downscaled; stats.mean_luma and
-         stats.clipped_pct are the numeric lighting check
+  still  render.frame {path, preset: scene, reference?}, never downscaled; stats.mean_luma,
+         stats.clipped_pct and reference's luma_mean are the numeric lighting check
   clip   render.sequence {out_dir, frame_start, frame_end, encode_mp4: "clip.mp4"} (a path)
 
 Trusting edits
