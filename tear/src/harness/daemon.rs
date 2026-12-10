@@ -125,6 +125,80 @@ pub fn gpu_allowed() -> bool {
     std::env::var("BA_TEAR_GPU").as_deref() == Ok("1")
 }
 
+/// `ba-tear --wait-cycles-kernels`, tear/run.sh's step before GPU trials. A GPU session compiles
+/// Cycles' kernels in the background from its start (`gpu.cycles_kernels`: minutes on a cold
+/// Metal cache, nothing to compile on other devices). One GPU daemon, started as the trials start
+/// theirs and so on their shader cache, is polled until that compile ends, outside tear's per-act
+/// budget; then it is stopped, checked gone (M-ALL-3) and its folder removed. It fails when a
+/// ping fails or has no `gpu`, when the daemon dies (its life lock released or held by another
+/// PID) and when the compile fails. A long compile is the caller's timeout to bound; progress
+/// goes to stderr every 10 s.
+pub fn wait_for_cycles_kernels() -> Result<String, Failure> {
+    // The run this folder belongs to: it exists while the wait runs, so no host's sweep takes the
+    // folder, and goes after it.
+    let owner = std::env::temp_dir().join(format!("ba-tear-kernels-{}", std::process::id()));
+    std::fs::create_dir_all(&owner).map_err(|e| fail(format!("{}: {e}", owner.display())))?;
+    let ctx = HostCtx {
+        data_dir: owner.display().to_string(),
+        ..Default::default()
+    };
+    let waited = (|| {
+        let mut d = Daemon::start(&ctx, DaemonOpts::direct("cycles-kernels").gpu(true))?;
+        let start = Instant::now();
+        let state = wait_kernels(&mut d)?;
+        d.finish()?;
+        Ok(format!("{state} after {} s", start.elapsed().as_secs()))
+    })();
+    let _ = std::fs::remove_dir_all(&owner);
+    waited
+}
+
+/// Pings `d` until its Cycles kernel compile ends; fails at once when the daemon has died (its
+/// life lock released or held by another PID: the next ping would reach no daemon, or another).
+fn wait_kernels(d: &mut Daemon) -> Result<&'static str, Failure> {
+    let (pid, start) = (d.pid(), Instant::now());
+    let mut reported = Duration::ZERO;
+    loop {
+        if d.holder() != Some(pid) {
+            return Err(fail(format!(
+                "the daemon (pid {pid}) died while Cycles' kernels compiled (lock holder now {:?})",
+                d.holder()
+            )));
+        }
+        let pong = d
+            .client()?
+            .call("session.ping", json!({}))?
+            .expect_ok("kernels")?;
+        if let Some(state) = kernels_state(&pong)? {
+            return Ok(state);
+        }
+        if start.elapsed() >= reported + Duration::from_secs(10) {
+            reported = start.elapsed();
+            eprintln!(
+                "ba-tear: Cycles kernels compiling ({} s)",
+                reported.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// One `session.ping` reply's verdict on the kernel compile: None while it runs.
+fn kernels_state(pong: &serde_json::Value) -> Result<Option<&'static str>, Failure> {
+    let gpu = &pong["gpu"];
+    if !gpu.is_object() {
+        return Err(fail(format!("session.ping has no gpu: {pong}")));
+    }
+    match gpu
+        .get("cycles_kernels")
+        .and_then(serde_json::Value::as_str)
+    {
+        None => Ok(Some("none to compile")),
+        Some("ready") => Ok(Some("ready")),
+        Some("compiling") => Ok(None),
+        Some(other) => Err(fail(format!("Cycles' kernels {other}: {gpu}"))),
+    }
+}
 /// Where trial folders live: short and fixed (test scaffolding, never ba runtime state).
 fn trials_base() -> PathBuf {
     // SAFETY: geteuid has no preconditions.
@@ -825,6 +899,40 @@ mod tests {
         }
     }
 
+    /// The kernel wait's verdict on one ping: wait while compiling, done when ready or when there
+    /// is nothing to compile, and a failure for a failed compile or a reply without `gpu`.
+    #[test]
+    fn a_ping_gives_the_kernel_waits_verdict() {
+        let ping = |gpu: serde_json::Value| json!({"pong": true, "gpu": gpu});
+        let metal = |state: &str| ping(json!({"cycles_device": "METAL", "cycles_kernels": state}));
+        assert_eq!(kernels_state(&metal("compiling")).unwrap(), None);
+        assert_eq!(kernels_state(&metal("ready")).unwrap(), Some("ready"));
+        assert_eq!(
+            kernels_state(&ping(json!({"cycles_device": "OPTIX"}))).unwrap(),
+            Some("none to compile")
+        );
+        assert!(kernels_state(&metal("failed")).is_err());
+        assert!(kernels_state(&json!({"pong": true})).is_err());
+        assert!(kernels_state(&ping(json!(null))).is_err());
+    }
+
+    /// A daemon that died while the kernels compiled fails the wait at once: no ping reaches it,
+    /// and none starts another.
+    #[test]
+    fn a_dead_daemon_fails_the_kernel_wait() {
+        if !have_bins() {
+            return;
+        }
+        let ctx = ctx_in("kernels-dead", 7);
+        let mut d = Daemon::start(&ctx, DaemonOpts::direct("harness-kernels-dead")).unwrap();
+        assert!(d.signal(libc::SIGKILL));
+        wait_gone(d.life_lock(), Instant::now() + Duration::from_secs(10));
+        let started = Instant::now();
+        let error = wait_kernels(&mut d).unwrap_err();
+        assert!(error.message.contains("died"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!d.alive(), "the wait started a daemon");
+    }
     fn have_bins() -> bool {
         if std::env::var_os("BA_TEAR_BIN_DIR").is_none() {
             let release = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/release");

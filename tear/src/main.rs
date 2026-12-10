@@ -6,7 +6,9 @@
 //!   tear/run.sh --test authoring --replay tpbt1_…
 //!
 //! `ba-tear --count` prints how many tests this host serves; tear/run.sh uses it to skip the
-//! model-based stage cleanly when none are registered.
+//! model-based stage cleanly when none are registered. `ba-tear --wait-cycles-kernels` waits for
+//! a GPU session's Cycles kernels before GPU trials (see
+//! [`harness::daemon::wait_for_cycles_kernels`]).
 
 // The harness's API is wider than the tests in this binary use yet.
 #![allow(dead_code, unused_imports)]
@@ -43,6 +45,18 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--trial-watchdog") {
         harness::daemon::run_trial_watchdog();
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--wait-cycles-kernels") {
+        harness::sanitize_env();
+        harness::daemon::start_trial_watchdog();
+        match harness::daemon::wait_for_cycles_kernels() {
+            Ok(done) => eprintln!("ba-tear: Cycles kernels {done}"),
+            Err(e) => {
+                eprintln!("ba-tear: Cycles kernels: {e}");
+                std::process::exit(1);
+            }
+        }
         return;
     }
     harness::sanitize_env();

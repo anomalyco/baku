@@ -53,24 +53,17 @@ fi
 # request, 50 runs per model): a valid jobs request queued behind the round's generated jobs,
 # 9.6 s on an M4 Max (4.3 s on Linux); lifecycle's Finish is next, 7.6 s (5.1 s). A value the
 # caller sets wins.
-timeout_ms=${TEAR_CALL_TIMEOUT_MS:-20000}
-explicit=${TEAR_CALL_TIMEOUT_MS:+1}
-# A cold Cycles GPU kernel cache compiles the kernels on the first render: 145 s for one tiny
-# Metal frame on an M4 (measured; 38 ms warm), which no normal per-act budget holds. Only the
-# run that must compile gets one that fits; a warm cache keeps the usual budget.
-if [ "$gpu" = 1 ]; then
-  cache=${BLENDER_AGENT_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/blender-agent}
-  if ! ls "$cache"/cycles/kernels/* >/dev/null 2>&1 && [ -z "$explicit" ]; then
-    timeout_ms=200000
-    echo "tear/run.sh: cold Cycles kernel cache in $cache; per-call timeout $timeout_ms ms for this run" >&2
-  fi
-fi
-export TEAR_CALL_TIMEOUT_MS=$timeout_ms
+export TEAR_CALL_TIMEOUT_MS=${TEAR_CALL_TIMEOUT_MS:-20000}
 if [ "$("$CARGO_TARGET_DIR/release/ba-tear" --count)" = 0 ]; then
   echo "tear/run.sh: the host serves no model-based tests (BA_TEAR_GPU=$gpu); nothing to run" >&2
   exit 0
 fi
 if [ "$gpu" = 1 ]; then
+  # A GPU session compiles Cycles' kernels in the background from its start (minutes on a cold
+  # Metal cache, nothing to compile on other devices). Wait for that once, outside the per-act
+  # budget, in a GPU daemon the harness starts as it starts the trials' (see ba-tear's
+  # wait_for_cycles_kernels); a long compile is bounded only by the caller's own timeout.
+  "$CARGO_TARGET_DIR/release/ba-tear" --wait-cycles-kernels
   wrap=${BA_TEAR_GPU_WRAP-$HOME/work/gpu-slot.sh}
   if [ -n "$wrap" ] && [ -x "$wrap" ]; then
     # No GPU_SLOT_PREFIX default: the wrapper then locks the slot files ba's own daemons use, so the run
