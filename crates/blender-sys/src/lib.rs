@@ -155,6 +155,8 @@ unsafe extern "C" {
     pub fn ba_render_cancel();
 
     pub fn ba_cycles_set_device(device_type: *const c_char, out_json: *mut *mut c_char) -> c_int;
+    pub fn ba_cycles_warm_kernels() -> c_int;
+    pub fn ba_cycles_kernels_state() -> *const c_char;
     pub fn ba_cycles_get_device(out_json: *mut *mut c_char) -> c_int;
     pub fn ba_op_poll(op_idname: *const c_char, out_can_run: *mut i32) -> c_int;
 
@@ -652,6 +654,13 @@ impl BlenderEngine {
         unsafe { ba_render_cancel() };
     }
 
+    /// Compile, on a background thread, the Cycles kernels a GPU render of the current scene
+    /// will load, into Cycles' own caches; returns at once. Only Metal compiles kernels on first
+    /// use; for other devices nothing happens. [`cycles_kernels_state`] reports progress.
+    pub fn cycles_warm_kernels(&self) -> Result<()> {
+        check(unsafe { ba_cycles_warm_kernels() })
+    }
+
     pub fn cycles_set_device(&self, device_type: &str) -> Result<String> {
         let c_dev = cstr(device_type)?;
         let mut out: *mut c_char = std::ptr::null_mut();
@@ -953,6 +962,17 @@ impl Drop for BlenderEngine {
         unsafe { ba_shutdown() };
         *life = EngineLife::ShutDown;
     }
+}
+
+/// The background Cycles kernel warm-up ([`BlenderEngine::cycles_warm_kernels`]): "none" (no
+/// warm-up: a GPU-free session, or a device with no kernels to compile), "compiling", "ready" or
+/// "failed". Readable from any thread.
+pub fn cycles_kernels_state() -> &'static str {
+    let state = unsafe { ba_cycles_kernels_state() };
+    if state.is_null() {
+        return "none";
+    }
+    unsafe { CStr::from_ptr(state) }.to_str().unwrap_or("none")
 }
 
 /// Run `f` with this process's shared engine, for test binaries whose tests run in parallel:

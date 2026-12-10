@@ -23,7 +23,7 @@ index 99491051..bc329bd7 100644
  if(WITH_ASSERT_RELEASE)
    # CMake seemingly be setting the NDEBUG flag on its own already on some configurations
 diff --git a/intern/cycles/blender/CCL_api.h b/intern/cycles/blender/CCL_api.h
-index 8f7b3c44..0dfec054 100644
+index 8f7b3c44..2a57a6b4 100644
 --- a/intern/cycles/blender/CCL_api.h
 +++ b/intern/cycles/blender/CCL_api.h
 @@ -5,6 +5,7 @@
@@ -34,7 +34,7 @@ index 8f7b3c44..0dfec054 100644
  
  namespace blender {
  
-@@ -16,6 +17,15 @@ void *CCL_python_module_init();
+@@ -16,6 +17,25 @@ void *CCL_python_module_init();
  void CCL_log_init();
  void CCL_implicit_sharing_init();
  
@@ -47,14 +47,35 @@ index 8f7b3c44..0dfec054 100644
 +};
 +std::vector<CCL_DeviceEntry> CCL_available_devices(const char *device_type);
 +
++struct Scene;
++
++/* Compile, on a background thread, the generic kernels a GPU render loads on the Cycles
++ * preferences' Metal device, into Cycles' own caches. Nothing happens for other devices. */
++void CCL_warm_kernels(Scene *scene);
++/* "none", "compiling", "ready" or "failed". */
++const char *CCL_warm_kernels_state();
++/* Stop waiting for the warm-up and join its thread (before Blender's teardown). */
++void CCL_warm_kernels_stop();
++
  /* Texture cache generation. */
  
  bool CCL_resolve_texture_cache(const Image *image,
 diff --git a/intern/cycles/blender/python.cpp b/intern/cycles/blender/python.cpp
-index 5f9f3a04..2e51d5c7 100644
+index 5f9f3a04..fa53592a 100644
 --- a/intern/cycles/blender/python.cpp
 +++ b/intern/cycles/blender/python.cpp
-@@ -955,6 +955,41 @@ static struct PyModuleDef module = {
+@@ -4,6 +4,10 @@
+ 
+ #include <Python.h>
+ 
++#include <atomic>
++#include <chrono>
++#include <thread>
++
+ #include "blender/CCL_api.h"
+ 
+ #include "blender/device.h"
+@@ -955,6 +959,41 @@ static struct PyModuleDef module = {
  
  CCL_NAMESPACE_END
  
@@ -96,6 +117,73 @@ index 5f9f3a04..2e51d5c7 100644
  void *blender::CCL_python_module_init()
  {
    PyObject *mod = PyModule_Create(&ccl::module);
+@@ -1022,3 +1061,66 @@ void *blender::CCL_python_module_init()
+ 
+   return (void *)mod;
+ }
++
++/* One background warm-up per process: the Metal kernels of the device a GPU render will use. */
++static std::atomic<int> g_warm_state{0}; /* 0 none, 1 compiling, 2 ready, 3 failed. */
++static std::atomic<bool> g_warm_stop{false};
++/* Never destroyed: a process may exit without CCL_warm_kernels_stop (a test's shared engine is
++ * never torn down), and destroying a joinable std::thread aborts. */
++static std::thread *g_warm_thread = nullptr;
++
++void blender::CCL_warm_kernels(Scene *scene)
++{
++  if (g_warm_thread != nullptr || scene == nullptr) {
++    return;
++  }
++  /* The preferences' devices, which a GPU render uses whatever scene.cycles.device says now. */
++  ccl::DeviceInfo preferences_device;
++  blender_device_info(U, *scene, true, false, preferences_device);
++  /* Only Metal compiles its kernels from source on first use: minutes on a cold cache, once per
++   * machine, macOS update and Blender version. CUDA loads the cubins the build installs. */
++  ccl::DeviceInfo info;
++  if (preferences_device.type == ccl::DEVICE_METAL) {
++    info = preferences_device;
++  }
++  for (const ccl::DeviceInfo &sub : preferences_device.multi_devices) {
++    if (sub.type == ccl::DEVICE_METAL) {
++      info = sub;
++    }
++  }
++  if (info.type != ccl::DEVICE_METAL) {
++    return;
++  }
++  g_warm_state = 1;
++  g_warm_thread = new std::thread([info] {
++    ccl::Stats stats;
++    ccl::Profiler profiler;
++    std::unique_ptr<ccl::Device> device = ccl::Device::create(info, stats, profiler, true);
++    /* The generic kernels every render loads first; the device stays alive until they are in
++     * Cycles' caches (it cancels its requests when destroyed). A render that starts meanwhile
++     * waits for the same pipelines. */
++    if (device->have_error() || !device->load_kernels(0)) {
++      g_warm_state = 3;
++      return;
++    }
++    ccl::string status;
++    while (!g_warm_stop && !device->is_ready(status)) {
++      std::this_thread::sleep_for(std::chrono::milliseconds(100));
++    }
++    g_warm_state = g_warm_stop ? 0 : device->have_error() ? 3 : 2;
++  });
++}
++
++const char *blender::CCL_warm_kernels_state()
++{
++  static const char *names[] = {"none", "compiling", "ready", "failed"};
++  return names[g_warm_state.load()];
++}
++
++void blender::CCL_warm_kernels_stop()
++{
++  if (g_warm_thread != nullptr && g_warm_thread->joinable()) {
++    g_warm_stop = true;
++    g_warm_thread->join();
++  }
++}
 diff --git a/intern/cycles/device/metal/bvh.mm b/intern/cycles/device/metal/bvh.mm
 index 262e84dc..46b1d202 100644
 --- a/intern/cycles/device/metal/bvh.mm
@@ -776,10 +864,10 @@ index 75b66379..95f44514 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..6afbfe17
+index 00000000..7d7963bc
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2854 @@
+@@ -0,0 +1,2877 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -2289,6 +2377,10 @@ index 00000000..6afbfe17
 +  if (!g_initialized) {
 +    return;
 +  }
++#ifdef WITH_CYCLES
++  /* Its device must not outlive Cycles' own teardown. */
++  CCL_warm_kernels_stop();
++#endif
 +  RE_FreePersistentData(nullptr);
 +  g_last_render_scene = nullptr;
 +  if (g_last_cycles_settings) {
@@ -3400,6 +3492,25 @@ index 00000000..6afbfe17
 +  G.is_break = true;
 +}
 +
++BA_API int32_t ba_cycles_warm_kernels(void)
++{
++  bContext *C = require_ctx();
++  if (!C) return BA_ERR_NOT_INIT;
++#ifdef WITH_CYCLES
++  CCL_warm_kernels(CTX_data_scene(C));
++#endif
++  return BA_OK;
++}
++
++BA_API const char *ba_cycles_kernels_state(void)
++{
++#ifdef WITH_CYCLES
++  return CCL_warm_kernels_state();
++#else
++  return "none";
++#endif
++}
++
 +BA_API int32_t ba_cycles_set_device(const char *device_type, char **out_json)
 +{
 +  bContext *C = require_ctx();
@@ -3636,10 +3747,10 @@ index 00000000..6afbfe17
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..9e04ffaf
+index 00000000..5d98c3ae
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,329 @@
+@@ -0,0 +1,335 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -3821,6 +3932,12 @@ index 00000000..9e04ffaf
 +                                     int32_t *out_height);
 +BA_API void ba_render_cancel(void);
 +BA_API int32_t ba_cycles_set_device(const char *device_type, char **out_json);
++/* Compile, on a background thread, the Cycles kernels a GPU render of the current scene will load,
++ * into Cycles' own caches; returns at once. Only Metal compiles kernels on first use (minutes on a
++ * cold cache); for other devices nothing happens. */
++BA_API int32_t ba_cycles_warm_kernels(void);
++/* The warm-up's state: "none", "compiling", "ready" or "failed" (static storage). */
++BA_API const char *ba_cycles_kernels_state(void);
 +/* The Cycles device of this process: {"compute_device_type": the Cycles add-on preference
 + * ("NONE" = CPU only), "scene_device": scene.cycles.device ("CPU" or "GPU")}. A Cycles render
 + * uses the compute device type's devices when the scene asks for "GPU", as stock Blender does

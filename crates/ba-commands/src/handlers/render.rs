@@ -405,6 +405,9 @@ pub fn init_cycles_device(eng: &BlenderEngine, config: &ba_protocol::BaConfig) {
             )),
         );
     }
+    // Metal compiles Cycles' kernels on first use (minutes on a cold cache): start now, in the
+    // background, so the first GPU render finds them ready or waits for the same compile.
+    let _ = eng.cycles_warm_kernels();
 }
 
 /// What decides where a Cycles render runs in this process, as the shim reports it: the

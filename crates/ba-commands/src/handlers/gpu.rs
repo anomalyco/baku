@@ -120,6 +120,10 @@ pub fn state(enabled: bool, compact: bool) -> Value {
     let mut out = Map::new();
     out.insert("enabled".into(), json!(true));
     out.insert("cycles_device".into(), json!(cycles_device));
+    let kernels = blender_sys::cycles_kernels_state();
+    if kernels != "none" {
+        out.insert("cycles_kernels".into(), json!(kernels));
+    }
     if !compact && let Some(reason) = reason {
         out.insert("reason".into(), json!(reason));
     }
