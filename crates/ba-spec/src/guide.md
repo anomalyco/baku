@@ -28,7 +28,8 @@ The loop
          view_settings; type_filter, name_prefix, limit, include_bounds narrow it);
          scene.object_inspect {name} for one object
   frame  camera.project {objects, occlusion: true}: pixel bboxes, coverage, cropping, what
-         occludes and the camera's optics, no render (mirrors are not traced); camera.fit computes a framing.
+         occludes and the camera's optics, no render (mirrors are not traced); camera.fit computes a framing,
+         or the camera from points (2D-3D pairs) or a reference image and a render.
          A point: world_to_camera_view(scene, cam, co) from 'bpy_extras.object_utils', as bpy.
          Aim: cam.rotation_euler = Vector(target).sub(cam.location).to_track_quat('-Z', 'Y').to_euler()
   edit   script.run; snapshot.save before a risky edit, snapshot.diff, snapshot.restore {name}
