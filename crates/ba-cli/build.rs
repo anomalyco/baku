@@ -42,7 +42,8 @@ fn civil_date(days: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn main() {
+// pub(crate): ba-daemon's build script calls it from a module.
+pub(crate) fn main() {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     let root = Path::new(&manifest).join("../..");
     let commit = match git(&root, &["rev-parse", "--short=7", "HEAD"]) {
