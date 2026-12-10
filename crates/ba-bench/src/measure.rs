@@ -599,28 +599,48 @@ pub fn measure_cli_e2e(repeat: usize, report: &mut Report) {
     let _ = std::fs::remove_dir_all(&rt_base);
 }
 
+/// Round trips over a connected socket pair, the daemon side answering from its own thread as
+/// ba-daemon does: a frame larger than the socket buffer (8 KiB on macOS) is only written while
+/// the other end reads it.
 fn ipc_samples(
     request: &Request,
     response: &Response,
     iterations: usize,
 ) -> Result<Vec<f64>, String> {
-    let (mut cli, mut daemon) = transport::pair().map_err(|e| e.to_string())?;
-    let mut samples = Vec::with_capacity(iterations);
-    for _ in 0..iterations {
-        let t = Instant::now();
-        write_frame(&mut cli, request).map_err(|e| e.to_string())?;
-        let got: Option<Request> = read_frame(&mut daemon).map_err(|e| e.to_string())?;
-        if got.is_none() {
-            return Err("daemon read EOF mid-round-trip".into());
-        }
-        write_frame(&mut daemon, response).map_err(|e| e.to_string())?;
-        let got: Option<Response> = read_frame(&mut cli).map_err(|e| e.to_string())?;
-        if got.is_none() {
-            return Err("cli read EOF mid-round-trip".into());
-        }
-        samples.push(t.elapsed().as_secs_f64() * 1_000_000.0);
-    }
-    Ok(samples)
+    let (cli, mut daemon) = transport::pair().map_err(|e| e.to_string())?;
+    std::thread::scope(|s| {
+        let peer = s.spawn(move || -> Result<(), String> {
+            for _ in 0..iterations {
+                let got: Option<Request> = read_frame(&mut daemon).map_err(|e| e.to_string())?;
+                if got.is_none() {
+                    return Err("daemon read EOF mid-round-trip".into());
+                }
+                write_frame(&mut daemon, response).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        });
+        // Owns the client end, so a failure closes it and the daemon side sees EOF.
+        let asked = (move || -> Result<Vec<f64>, String> {
+            let mut cli = cli;
+            let mut samples = Vec::with_capacity(iterations);
+            for _ in 0..iterations {
+                let t = Instant::now();
+                write_frame(&mut cli, request).map_err(|e| e.to_string())?;
+                let got: Option<Response> = read_frame(&mut cli).map_err(|e| e.to_string())?;
+                if got.is_none() {
+                    return Err("cli read EOF mid-round-trip".into());
+                }
+                samples.push(t.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+            Ok(samples)
+        })();
+        let answered = peer
+            .join()
+            .map_err(|_| "daemon side panicked".to_string())?;
+        let samples = asked?;
+        answered?;
+        Ok(samples)
+    })
 }
 
 fn summarize_device(raw: &str) -> String {
