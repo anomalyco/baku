@@ -1443,11 +1443,12 @@ fn marker_label(markers: &[(i32, String)], frame: i32) -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
-/// Resolve per-tile labels: explicit 'labels' (validated against the frame count), else
-/// marker names when 'labels_from_markers' is set, else none (frame-number labels).
+/// Resolve per-tile labels: explicit 'labels' (validated against the tile count), else
+/// marker names when 'labels_from_markers' is set, else none (the tile's default label). A tile
+/// without a frame (a plain image) has no marker label.
 fn resolve_labels(
     params: &Value,
-    frames: &[i32],
+    frames: &[Option<i32>],
     markers: impl FnOnce() -> Vec<(i32, String)>,
 ) -> Result<Vec<Option<String>>, CommandError> {
     let from_markers = get_bool(params, "labels_from_markers")?.unwrap_or(false);
@@ -1463,10 +1464,9 @@ fn resolve_labels(
             if array.len() != frames.len() {
                 return Err(invalid(
                     format!(
-                        "'labels' has {} entries but the contact sheet renders {} frames ({:?})",
+                        "'labels' has {} entries but the contact sheet has {} tiles",
                         array.len(),
                         frames.len(),
-                        frames
                     ),
                     format!(
                         "Pass exactly {} labels, in the same order as 'frames' (or the frames sampled by 'count').",
@@ -1498,7 +1498,10 @@ fn resolve_labels(
     }
     if from_markers {
         let markers = markers();
-        return Ok(frames.iter().map(|f| marker_label(&markers, *f)).collect());
+        return Ok(frames
+            .iter()
+            .map(|f| f.and_then(|f| marker_label(&markers, f)))
+            .collect());
     }
     Ok(vec![None; frames.len()])
 }
@@ -2164,7 +2167,7 @@ pub fn handle_contact_sheet(
     };
     let labels = match &shot_plan {
         Some(plan) if params.get("labels").is_none_or(Value::is_null) => plan.labels(),
-        _ => resolve_labels(params, &frames, || timeline_markers(eng))?,
+        _ => resolve_labels(params, &tile_frames(&frames), || timeline_markers(eng))?,
     };
     let warmup = get_bool(params, "warmup")?.unwrap_or(false);
     let title = sheet_title(params)?;
@@ -2490,7 +2493,7 @@ pub fn handle_contact_sheet(
                 .as_ref()
                 .and_then(|plan| plan.tiles.get(index).map(|t| &plan.shots[t.shot]));
             Cell {
-                frame: *frame,
+                frame: Some(*frame),
                 label: label
                     .clone()
                     .unwrap_or_else(|| ba_imaging::frame_label(*frame as i64)),
@@ -2580,7 +2583,8 @@ pub fn handle_contact_sheet(
 
 /// What a sheet's cell shows, for its cells.json sidecar.
 struct Cell {
-    frame: i32,
+    /// None for a plain image (no frame number).
+    frame: Option<i32>,
     label: String,
     shot: Option<String>,
     camera: Option<String>,
@@ -2621,8 +2625,8 @@ fn write_cells(
                 "near_black": luma.near_black,
                 "blank": luma.blank,
             });
-            if let (Some(fps), Some(start)) = (fps, start) {
-                row["time"] = json!(round2((cell.frame - start) as f64 / fps));
+            if let (Some(fps), Some(start), Some(frame)) = (fps, start, cell.frame) {
+                row["time"] = json!(round2((frame - start) as f64 / fps));
             }
             if let Some(shot) = &cell.shot {
                 row["shot"] = json!(shot);
@@ -2860,11 +2864,50 @@ const SHEET_IMAGE_EXTENSIONS: [&str; 3] = ["png", "jpg", "jpeg"];
 /// Params that only steer rendering, so they have no meaning with 'images'.
 const RENDER_ONLY_SHEET_PARAMS: [&str; 4] = ["preset", "samples", "warmup", "cache"];
 
-/// One existing image to tile.
+/// One existing image to tile: its frame from a {path, frame} row or the digits in its file
+/// name, None for a plain image (target.png).
 #[derive(Debug, Clone)]
 struct SheetImage {
     path: PathBuf,
-    frame: i32,
+    frame: Option<i32>,
+}
+
+impl SheetImage {
+    /// The tile's label when 'labels' gives none: the frame label, else the file name.
+    fn default_label(&self) -> String {
+        match self.frame {
+            Some(frame) => ba_imaging::frame_label(frame as i64),
+            None => self
+                .path
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+        }
+    }
+}
+
+/// The frames of `images` for a parameter that picks or labels them by frame (`by`); an image
+/// without one is refused, by its place in 'images' and its name.
+fn sheet_image_frames(images: &[SheetImage], by: &str) -> Result<Vec<i32>, CommandError> {
+    images
+        .iter()
+        .enumerate()
+        .map(|(i, im)| {
+            im.frame.ok_or_else(|| {
+                invalid(
+                    format!(
+                        "'{by}' works by frame number and images[{i}] ({}) has none",
+                        im.path.display()
+                    ),
+                    format!("Pass {{\"path\", \"frame\"}} for it, or drop '{by}'."),
+                )
+            })
+        })
+        .collect()
+}
+
+/// A rendered sheet's frames as tile frames.
+fn tile_frames(frames: &[i32]) -> Vec<Option<i32>> {
+    frames.iter().copied().map(Some).collect()
 }
 
 /// Frame number in a file name: the last run of digits in its stem (frame_0012.png -> 12).
@@ -2914,7 +2957,7 @@ fn resolve_sheet_images(value: &Value) -> Result<Vec<SheetImage>, CommandError> 
                     Some(name.to_string()),
                 )
             } else if path.is_file() {
-                let frame = frame_from_file_name(&path).unwrap_or(1);
+                let frame = frame_from_file_name(&path);
                 return Ok(vec![SheetImage { path, frame }]);
             } else {
                 (path.clone(), None)
@@ -2939,7 +2982,10 @@ fn resolve_sheet_images(value: &Value) -> Result<Vec<SheetImage>, CommandError> 
                     }),
                 })
                 .filter_map(|path| {
-                    frame_from_file_name(&path).map(|frame| SheetImage { path, frame })
+                    frame_from_file_name(&path).map(|frame| SheetImage {
+                        path,
+                        frame: Some(frame),
+                    })
                 })
                 .collect();
             images.sort_by(|a, b| a.frame.cmp(&b.frame).then_with(|| a.path.cmp(&b.path)));
@@ -3020,15 +3066,7 @@ fn resolve_sheet_images(value: &Value) -> Result<Vec<SheetImage>, CommandError> 
                         "Check the path; render.sequence frames rows name the files it wrote.",
                     ));
                 }
-                let Some(frame) = frame.or_else(|| frame_from_file_name(&path)) else {
-                    return Err(invalid(
-                        format!(
-                            "images[{i}]: no frame number in the file name {}",
-                            path.display()
-                        ),
-                        "Pass {\"path\", \"frame\"} for files whose names carry no frame number.",
-                    ));
-                };
+                let frame = frame.or_else(|| frame_from_file_name(&path));
                 images.push(SheetImage { path, frame });
             }
             Ok(images)
@@ -3045,9 +3083,22 @@ fn select_sheet_images(
 ) -> Result<Vec<SheetImage>, CommandError> {
     let start = get_i32(params, "frame_start")?;
     let end = get_i32(params, "frame_end")?;
+    if start.is_some() || end.is_some() {
+        sheet_image_frames(
+            &images,
+            if start.is_some() {
+                "frame_start"
+            } else {
+                "frame_end"
+            },
+        )?;
+    }
     let images: Vec<SheetImage> = images
         .into_iter()
-        .filter(|im| start.is_none_or(|s| im.frame >= s) && end.is_none_or(|e| im.frame <= e))
+        .filter(|im| {
+            im.frame
+                .is_none_or(|f| start.is_none_or(|s| f >= s) && end.is_none_or(|e| f <= e))
+        })
         .collect();
     if images.is_empty() {
         return Err(invalid(
@@ -3056,25 +3107,26 @@ fn select_sheet_images(
         ));
     }
     if params.get("frames").is_some_and(|v| !v.is_null()) {
+        let have = sheet_image_frames(&images, "frames")?;
         let frames = resolve_frames(params, 0, 0)?;
         let missing: Vec<i32> = frames
             .iter()
             .copied()
-            .filter(|f| !images.iter().any(|im| im.frame == *f))
+            .filter(|f| !have.contains(f))
             .collect();
         if !missing.is_empty() {
             return Err(invalid(
                 format!(
                     "No image for frames {missing:?} (images cover frames {}..{})",
-                    images[0].frame,
-                    images[images.len() - 1].frame
+                    have[0],
+                    have[have.len() - 1]
                 ),
                 "Pick frames the images have, or use count to sample them evenly.",
             ));
         }
         return Ok(frames
             .iter()
-            .filter_map(|f| images.iter().find(|im| im.frame == *f).cloned())
+            .filter_map(|f| images.iter().find(|im| im.frame == Some(*f)).cloned())
             .collect());
     }
     if let Some(count) = get_i32(params, "count")? {
@@ -3162,6 +3214,7 @@ fn contact_sheet_from_images(
     let (images, shot_labels, shot_meta) =
         match plan_shot_tiles(eng, params, scene_start, scene_end)? {
             Some(plan) => {
+                let frames = sheet_image_frames(&all, "shots")?;
                 let mut picked = Vec::new();
                 let mut labels = Vec::new();
                 let mut meta: Vec<(Option<String>, Option<String>)> = Vec::new();
@@ -3169,8 +3222,10 @@ fn contact_sheet_from_images(
                     let shot = &plan.shots[tile.shot];
                     let nearest = all
                         .iter()
-                        .filter(|im| im.frame >= shot.start && im.frame <= shot.end)
-                        .min_by_key(|im| (im.frame - tile.frame).abs());
+                        .zip(&frames)
+                        .filter(|(_, f)| **f >= shot.start && **f <= shot.end)
+                        .min_by_key(|(_, f)| (**f - tile.frame).abs())
+                        .map(|(im, _)| im);
                     match nearest {
                         Some(im)
                             if picked.last().is_none_or(|p: &SheetImage| p.path != im.path) =>
@@ -3199,11 +3254,23 @@ fn contact_sheet_from_images(
             }
             None => (select_sheet_images(params, all)?, None, None),
         };
-    let frames: Vec<i32> = images.iter().map(|im| im.frame).collect();
+    let frames: Vec<Option<i32>> = images.iter().map(|im| im.frame).collect();
     let labels = match shot_labels {
         Some(labels) if params.get("labels").is_none_or(Value::is_null) => labels,
-        _ => resolve_labels(params, &frames, || timeline_markers(eng))?,
+        _ => {
+            if params.get("labels").is_none_or(Value::is_null)
+                && get_bool(params, "labels_from_markers")?.unwrap_or(false)
+            {
+                sheet_image_frames(&images, "labels_from_markers")?;
+            }
+            resolve_labels(params, &frames, || timeline_markers(eng))?
+        }
     };
+    let labels: Vec<String> = labels
+        .into_iter()
+        .zip(&images)
+        .map(|(label, image)| label.unwrap_or_else(|| image.default_label()))
+        .collect();
     let title = sheet_title(params)?;
     let (tile_width, tile_height) = sheet_image_tile_size(params, &images[0].path)?;
     let gutter = check_range("gutter", get_i32(params, "gutter")?.unwrap_or(2), 0, 32)? as u32;
@@ -3276,8 +3343,8 @@ fn contact_sheet_from_images(
             width: image.width(),
             height: image.height(),
             rgb: image.into_raw(),
-            frame: *frame as i64,
-            label: label.clone(),
+            frame: frame.unwrap_or_default() as i64,
+            label: Some(label.clone()),
         });
     }
     let options = ba_imaging::ContactSheetOptions {
@@ -3311,9 +3378,7 @@ fn contact_sheet_from_images(
                 .unwrap_or((None, None));
             Cell {
                 frame: *frame,
-                label: label
-                    .clone()
-                    .unwrap_or_else(|| ba_imaging::frame_label(*frame as i64)),
+                label: label.clone(),
                 shot,
                 camera,
             }
@@ -3336,11 +3401,7 @@ fn contact_sheet_from_images(
         "tile_height": tile_height,
         "label_scale": label_scale,
         "label_position": label_position.as_str(),
-        "labels": labels
-            .iter()
-            .zip(&frames)
-            .map(|(l, f)| l.clone().unwrap_or_else(|| ba_imaging::frame_label(*f as i64)))
-            .collect::<Vec<_>>(),
+        "labels": labels,
         "title": title,
         "requested_frames": frames.len() as f64,
         "stats": stats,
@@ -4407,7 +4468,7 @@ mod tests {
 
     #[test]
     fn contact_sheet_label_resolution_and_validation() {
-        let frames = [1, 2, 3];
+        let frames = tile_frames(&[1, 2, 3]);
         let none = || -> Vec<(i32, String)> { panic!("markers must not be read") };
         assert_eq!(
             resolve_labels(&json!({}), &frames, none).unwrap(),
@@ -4439,7 +4500,7 @@ mod tests {
         );
         let from = json!({"labels_from_markers": true});
         assert_eq!(
-            resolve_labels(&from, &[1, 2, 4, 6, 12], markers).unwrap(),
+            resolve_labels(&from, &tile_frames(&[1, 2, 4, 6, 12]), markers).unwrap(),
             vec![
                 None,
                 Some("35mm".into()),

@@ -271,7 +271,7 @@ pub fn specs() -> Vec<CommandSpec> {
                                 ]}
                             }
                         ],
-                        "description": "Tile existing PNG/JPEG files instead of rendering (no GPU): a directory or pattern (dir/frame_*.png) ordered by the frame number in each file name, or a list of paths or {path, frame} rows (render.sequence frames rows as-is). Not combinable with preset, samples, warmup or cache."
+                        "description": "Tile existing PNG/JPEG files instead of rendering (no GPU): a directory or pattern (dir/frame_*.png) ordered by the frame number in each file name, or a list of paths or {path, frame} rows (render.sequence frames rows as-is) kept in order, where a file whose name has no frame number (target.png) is a plain image: no frame, labelled with its file name. frames, frame_start, frame_end, shots and labels_from_markers pick or label images by frame, so every image they see needs one. Not combinable with preset, samples, warmup or cache."
                     },
                     "frames": {
                         "type": "array",
@@ -331,7 +331,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "height": {"type": "integer"},
                     "cols": {"type": "integer"},
                     "rows": {"type": "integer"},
-                    "frames": {"type": "array", "items": {"type": "integer"}},
+                    "frames": {"type": "array", "items": {"type": ["integer", "null"]}, "description": "Frame of each tile; null for a plain image."},
                     "images": {"type": "array", "items": {"type": "string"}, "description": "With images: the file of each tile, in grid order."},
                     "labels": {"type": "array", "items": {"type": "string"}, "description": "Label drawn on each tile, in grid order: custom text or the F001-style frame label."},
                     "title": {"type": ["string", "null"]},
@@ -365,7 +365,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     },
                     "cache": shot_cache_schema(),
                     "warnings": render_warnings_schema(),
-                    "cells": {"type": "string", "description": "Path of the cells.json sidecar next to the sheet: per cell its index, row, col, pixel rect [x, y, w, h], frame, time in seconds from the scene start, label, shot and camera when it has them, mean_luma (0..1), clipped (share of pixels with luma >= 250/255), near_black (share <= 5/255) and blank."},
+                    "cells": {"type": "string", "description": "Path of the cells.json sidecar next to the sheet: per cell its index, row, col, pixel rect [x, y, w, h], frame (null for a plain image), time in seconds from the scene start (with a frame), label, shot and camera when it has them, mean_luma (0..1), clipped (share of pixels with luma >= 250/255), near_black (share <= 5/255) and blank."},
                     "more": crate::more_schema()
                 },
                 "required": ["path", "cells", "width", "height", "cols", "rows", "frames", "elapsed_ms", "preview"],

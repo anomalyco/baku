@@ -338,6 +338,49 @@ sc.timeline_markers.new("close", {frame: 7}).camera = D.objects.get("CamB");
                "label_position": "none"})
     );
     assert_eq!(small["tile_width"], 320, "{small}");
+    // Plain images, whose names carry no frame number (target.png beside a render), tile side
+    // by side in the order given, labelled with their file names; they get no frame.
+    let target = dir.join("target.png");
+    RgbImage::from_pixel(64, 36, Rgb(colour(3)))
+        .save(&target)
+        .unwrap();
+    let render = dir.join("render.png");
+    RgbImage::from_pixel(64, 36, Rgb(colour(9)))
+        .save(&render)
+        .unwrap();
+    let out = ok!(
+        "render.contact_sheet",
+        json!({"images": [target, render], "path": sheet, "tile_width": 32, "tile_height": 18,
+               "cols": 2, "label_position": "none"})
+    );
+    assert_eq!(out["frames"], json!([null, null]), "{out}");
+    assert_eq!(out["labels"], json!(["target.png", "render.png"]), "{out}");
+    assert_eq!(tile_channel(&sheet, 0, 2, 32, 18), channel(3));
+    assert_eq!(tile_channel(&sheet, 1, 2, 32, 18), channel(9));
+    let cells: Value =
+        serde_json::from_slice(&std::fs::read(out["cells"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(cells["cells"][0]["frame"], Value::Null, "{cells}");
+    assert!(cells["cells"][0].get("time").is_none(), "{cells}");
+    // One plain file, and plain and numbered images mixed; count samples in the order given.
+    let out = ok!(
+        "render.contact_sheet",
+        json!({"images": target, "path": sheet})
+    );
+    assert_eq!(out["frames"], json!([null]), "{out}");
+    let out = ok!(
+        "render.contact_sheet",
+        json!({"images": [target, frames_dir.join("frame_0002.png"), render], "count": 2,
+               "path": sheet})
+    );
+    assert_eq!(out["frames"], json!([null, null]), "{out}");
+    assert_eq!(out["labels"], json!(["target.png", "render.png"]), "{out}");
+    let out = ok!(
+        "render.contact_sheet",
+        json!({"images": [target, frames_dir.join("frame_0002.png")], "labels": ["", "mine"],
+               "path": sheet})
+    );
+    assert_eq!(out["frames"], json!([null, 2]), "{out}");
+    assert_eq!(out["labels"], json!(["target.png", "mine"]), "{out}");
     // Errors.
     let mut err = |params: Value| call("render.contact_sheet", params).unwrap_err();
     let e = err(json!({"images": frames_dir, "preset": "workbench"}));
@@ -345,8 +388,26 @@ sc.timeline_markers.new("close", {frame: 7}).camera = D.objects.get("CamB");
     assert!(e.message.contains("preset"), "{e:?}");
     let e = err(json!({"images": [dir.join("missing_0001.png")]}));
     assert_eq!(e.code, ErrorCode::NotFound, "{e:?}");
-    let e = err(json!({"images": [frames_dir.join("notes.png")]}));
-    assert_eq!(e.code, ErrorCode::ValidationError, "{e:?}");
+    // Picking or labelling by frame needs a frame on every image it looks at.
+    for by in [
+        json!({"frame_start": 1}),
+        json!({"frames": [1]}),
+        json!({"labels_from_markers": true}),
+        json!({"shots": true}),
+    ] {
+        let mut params =
+            json!({"images": [frames_dir.join("frame_0001.png"), frames_dir.join("notes.png")]});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(by.as_object().unwrap().clone());
+        let e = err(params);
+        assert_eq!(e.code, ErrorCode::ValidationError, "{e:?}");
+        assert!(
+            e.message.contains("images[1]") && e.message.contains("notes.png"),
+            "{e:?}"
+        );
+    }
     let e = err(json!({"images": frames_dir, "frames": [1, 40]}));
     assert!(e.message.contains("[40]"), "{e:?}");
     let e = err(json!({"images": dir.join("frames/*.exr")}));
