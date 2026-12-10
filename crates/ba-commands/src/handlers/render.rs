@@ -3809,7 +3809,7 @@ fn encode_mp4(
                 ErrorCode::InvalidState,
                 "encode_mp4 requested but ffmpeg is not installed on PATH",
             )
-            .with_hint("Install ffmpeg (e.g. 'sudo apt install ffmpeg') or omit encode_mp4.")
+            .with_hint("Install ffmpeg (e.g. 'brew install ffmpeg' or 'sudo apt install ffmpeg') or omit encode_mp4.")
         } else {
             io_err(
                 format!("Could not run ffmpeg: {}", e),
