@@ -25,8 +25,9 @@
 //! - **M-REN-5** `Stock`: A sets the scene's engine, renders it with the scene's settings and
 //!   saves a copy; stock Blender 5.3.0 (`$BA_TEAR_STOCK_BLENDER`, default ~/opt/blender/blender)
 //!   renders the same file with `-b --factory-startup --python-expr` (only the output path and an
-//!   8-bit PNG are set, plus the OptiX device for GPU Cycles, a preference that isn't in the
-//!   file). `Feature` builds the generated material features: inverted-hull outlines (duplicate,
+//!   8-bit PNG are set, plus the Cycles GPU backend the session itself resolved — OptiX on the
+//!   Linux box, Metal on macOS — a preference that isn't in the file). `Feature` builds the
+//!   generated material features: inverted-hull outlines (duplicate,
 //!   flipped normals, backface culling, black emission), alpha blending (`surface_render_method`
 //!   dithered vs blended, alpha < 1), Transparent BSDF / transmission, material displacement,
 //!   subsurface scattering, emission and mixed node trees with textures on fixed coordinates.
@@ -56,7 +57,9 @@
 //! - **M-REN-6** (`render` only) `GpuFree`: a GPU-only request (Workbench/EEVEE preview, frame or
 //!   contact sheet, `session.ping init_gpu`, render.frame's `device: "GPU"`) fails with INVALID_STATE
 //!   and the opt-in hint naming BLENDER_AGENT_GPU=1, the scene (bpy probe) and render settings are
-//!   unchanged, and neither daemon has a /dev/nvidia* or /dev/dri device open.
+//!   unchanged, and neither daemon has a GPU device open (Linux: a /dev/nvidia* or /dev/dri/*
+//!   node; macOS: an IOGPUDeviceUserClient for its pid). A daemon whose GPU use can't be
+//!   observed fails the property rather than passing it.
 //!
 //! GPU-free (`render`): Cycles CPU only; everything else is M-REN-6. A render that runs out of GPU
 //! memory answers BLENDER_ERROR with `details.gpu_out_of_memory` (the shared card): that step
@@ -147,13 +150,17 @@ const GPU_ONLY: [(&str, &str); 8] = [
     ),
 ];
 
-/// The first /dev/nvidia* or /dev/dri/* device `pid` has open, if any.
-fn gpu_device_open(pid: u32) -> Option<String> {
-    let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
-    fds.flatten()
-        .filter_map(|e| std::fs::read_link(e.path()).ok())
-        .map(|p| p.display().to_string())
-        .find(|p| p.starts_with("/dev/nvidia") || p.starts_with("/dev/dri/"))
+/// The first GPU device `pid` has open, if any (`ba_supervisor::gpu_devices_open`: Linux
+/// device nodes, macOS GPU user clients). A process whose GPU use cannot be observed is a
+/// failure, not "no device": M-REN-6 never passes vacuously.
+fn gpu_device_open(pid: u32) -> Result<Option<String>, Failure> {
+    let open = ba_supervisor::gpu_devices_open(pid).map_err(|e| {
+        Failure::assert(
+            "M-REN-6@vram",
+            format!("cannot observe pid {pid}'s GPU devices: {e}"),
+        )
+    })?;
+    Ok(open.into_iter().next())
 }
 
 /// The contact sheet's plate colour (ba-imaging DEFAULT_BACKGROUND: the documented "dark
@@ -760,9 +767,11 @@ fn key_location(
     c.call("script.run", json!({ "code": code }))?.ok()
 }
 
-/// The stock script: only the output (path, 8-bit PNG in the scene's colour mode) and,
-/// for GPU Cycles, the OptiX device preference (not stored in the file) are set. The second
-/// argument adds samples (the stock-samples plant).
+/// The stock script: only the output (path, 8-bit PNG in the scene's colour mode) and, for GPU
+/// Cycles, the compute device type this session itself renders with (a preference, not stored
+/// in the file: OPTIX on the Linux box, METAL on macOS, read from `session.ping`'s
+/// `gpu.cycles_device` rather than named here) are set. The second argument adds samples (the
+/// stock-samples plant).
 const STOCK: &str = r#"
 import bpy, sys
 a = sys.argv[sys.argv.index('--') + 1:]
@@ -773,12 +782,12 @@ im.file_format = 'PNG'
 im.color_depth = '8'
 if a[1] != '0':
     s.cycles.samples += int(a[1]); s.eevee.taa_render_samples += int(a[1])
-if r.engine == 'CYCLES' and s.cycles.device == 'GPU':
+if r.engine == 'CYCLES' and s.cycles.device == 'GPU' and a[2] != '':
     p = bpy.context.preferences.addons['cycles'].preferences
-    p.compute_device_type = 'OPTIX'
+    p.compute_device_type = a[2]
     p.get_devices()
     for d in p.devices:
-        d.use = d.type == 'OPTIX'
+        d.use = d.type == a[2]
 bpy.ops.render.render(write_still=True)
 "#;
 
@@ -791,7 +800,14 @@ fn stock_bin() -> PathBuf {
 }
 
 /// Ok(false) when stock Blender ran out of GPU memory (the card is shared): no verdict.
-fn stock_render(blend: &Path, out: &Path, extra_samples: i64) -> Result<bool, Failure> {
+/// `device` is the session's Cycles compute device type (`gpu.cycles_device`), empty when it
+/// has none.
+fn stock_render(
+    blend: &Path,
+    out: &Path,
+    extra_samples: i64,
+    device: &str,
+) -> Result<bool, Failure> {
     let o = std::process::Command::new(stock_bin())
         .arg("-b")
         .arg("--factory-startup")
@@ -801,6 +817,7 @@ fn stock_render(blend: &Path, out: &Path, extra_samples: i64) -> Result<bool, Fa
         .arg("--")
         .arg(out)
         .arg(extra_samples.to_string())
+        .arg(device)
         .output()
         .map_err(|e| Failure::assert("stock", format!("{}: {e}", stock_bin().display())))?;
     if !o.status.success() || !out.exists() {
@@ -1203,6 +1220,12 @@ impl Render {
         if dither {
             set(&mut app.ca, "C.scene.render.dither_intensity", json!(1.0))?;
         }
+        // Stock Blender needs the same Cycles compute device ba's session resolved: it lives in
+        // the process's preferences, not in the .blend, so it must be applied again here.
+        let device = app.ca.call("session.ping", json!({}))?.ok()?["gpu"]["cycles_device"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
         m.renders += 1;
         let ours_path = app.a.dir().join(format!("ours-{}.png", m.renders));
         let Some((_, ours)) = frame(&mut app.ca, json!({}), &ours_path, plant_blank)? else {
@@ -1220,7 +1243,7 @@ impl Render {
             set(&mut app.ca, "C.scene.render.dither_intensity", json!(0.0))?;
         }
         let stock_path = app.a.dir().join(format!("stock-{}.png", m.stocks));
-        if !stock_render(&blend, &stock_path, extra)? {
+        if !stock_render(&blend, &stock_path, extra, &device)? {
             return Ok(json!("stock out of GPU memory: no verdict"));
         }
         let stock = Img::read(&stock_path)?;
@@ -1425,7 +1448,7 @@ impl Render {
             ));
         }
         for d in [&app.a, &app.b] {
-            if let Some(dev) = gpu_device_open(d.pid()) {
+            if let Some(dev) = gpu_device_open(d.pid())? {
                 return Err(Failure::assert(
                     "M-REN-6@vram",
                     format!("GPU-free daemon pid {} has {dev} open after {cmd}", d.pid()),
