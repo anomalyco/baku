@@ -106,6 +106,7 @@ unsafe extern "C" {
     pub fn ba_free_string(s: *mut c_char);
     pub fn ba_free_bytes(buf: *mut u8);
     pub fn ba_gpu_info_json(out_json: *mut *mut c_char) -> c_int;
+    pub fn ba_tempdir_session(out_path: *mut *mut c_char) -> c_int;
 
     pub fn ba_file_reset(width: i32, height: i32, samples: i32, fps: i32) -> c_int;
     pub fn ba_file_open(
@@ -417,6 +418,13 @@ impl BlenderEngine {
         let mut out: *mut c_char = std::ptr::null_mut();
         check(unsafe { ba_gpu_info_json(&mut out) })?;
         Ok(unsafe { take_owned_string(out) })
+    }
+
+    /// Blender's session temp directory (bpy.app.tempdir), which dropping the engine removes.
+    pub fn tempdir_session(&self) -> Result<PathBuf> {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_tempdir_session(&mut out) })?;
+        Ok(PathBuf::from(unsafe { take_owned_string(out) }))
     }
 
     pub fn file_reset(&self, width: i32, height: i32, samples: i32, fps: i32) -> Result<()> {
@@ -950,8 +958,12 @@ impl Drop for BlenderEngine {
 /// Run `f` with this process's shared engine, for test binaries whose tests run in parallel:
 /// one engine, created by the first call and kept by one thread for the rest of the process,
 /// so Blender keeps the thread it was initialised on and calls run one at a time. A panic in
-/// `f` resumes on the caller. Every call must ask for the same `init_gpu`. The engine shuts
-/// down on its thread when the process exits.
+/// `f` resumes on the caller. Every call must ask for the same `init_gpu`.
+///
+/// The engine is never shut down: Blender's teardown cannot run from an exit handler, because
+/// it frees static data that exit() may already have destroyed (statics Blender creates lazily
+/// register their destructors after any handler registered before them). At exit only the
+/// session temp directory, which the teardown would remove, is removed.
 pub fn shared_engine<R, F>(init_gpu: bool, f: F) -> R
 where
     R: Send + 'static,
@@ -959,48 +971,34 @@ where
 {
     use std::sync::OnceLock;
     use std::sync::mpsc::{self, Sender};
-    use std::time::Duration;
-    enum Msg {
-        Run(Box<dyn FnOnce(&BlenderEngine) + Send>),
-        Exit(Sender<()>),
-    }
-    type Shared = std::result::Result<(Sender<Msg>, bool), String>;
+    type Task = Box<dyn FnOnce(&BlenderEngine) + Send>;
+    type Shared = std::result::Result<(Sender<Task>, bool, PathBuf), String>;
     static SHARED: OnceLock<Shared> = OnceLock::new();
 
-    extern "C" fn shut_down_at_exit() {
-        if let Some(Ok((tasks, _))) = SHARED.get() {
-            let (done, exited) = mpsc::channel();
-            if tasks.send(Msg::Exit(done)).is_ok() {
-                let _ = exited.recv_timeout(Duration::from_secs(30));
-            }
+    extern "C" fn remove_tempdir_at_exit() {
+        if let Some(Ok((_, _, tempdir))) = SHARED.get() {
+            let _ = std::fs::remove_dir_all(tempdir);
         }
     }
 
     let shared = SHARED.get_or_init(|| {
-        let (tasks, queue) = mpsc::channel::<Msg>();
+        let (tasks, queue) = mpsc::channel::<Task>();
         let (ready, started) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("blender".into())
-            .spawn(move || match BlenderEngine::init_default(init_gpu) {
-                Ok(engine) => {
-                    let _ = ready.send(Ok(()));
-                    for msg in queue {
-                        match msg {
-                            Msg::Run(task) => task(&engine),
-                            Msg::Exit(done) => {
-                                drop(engine);
-                                let _ = done.send(());
-                                // Never end this thread: its thread-local destructors would
-                                // race the exiting process's static ones.
-                                loop {
-                                    std::thread::park();
-                                }
-                            }
+            .spawn(move || {
+                match BlenderEngine::init_default(init_gpu)
+                    .and_then(|engine| Ok((engine.tempdir_session()?, engine)))
+                {
+                    Ok((tempdir, engine)) => {
+                        let _ = ready.send(Ok(tempdir));
+                        for task in queue {
+                            task(&engine);
                         }
                     }
-                }
-                Err(error) => {
-                    let _ = ready.send(Err(error.to_string()));
+                    Err(error) => {
+                        let _ = ready.send(Err(error.to_string()));
+                    }
                 }
             });
         match spawned.map_err(|e| e.to_string()).and_then(|_| {
@@ -1008,15 +1006,14 @@ where
                 .recv()
                 .unwrap_or_else(|_| Err("the engine thread ended".into()))
         }) {
-            Ok(()) => {
-                // Registered after ba_init, so it runs before Blender's own exit handlers.
-                unsafe { libc::atexit(shut_down_at_exit) };
-                Ok((tasks, init_gpu))
+            Ok(tempdir) => {
+                unsafe { libc::atexit(remove_tempdir_at_exit) };
+                Ok((tasks, init_gpu, tempdir))
             }
             Err(error) => Err(format!("shared engine: ba_init failed: {error}")),
         }
     });
-    let (tasks, shared_gpu) = match shared {
+    let (tasks, shared_gpu, _) = match shared {
         Ok(shared) => shared,
         Err(error) => panic!("{error}"),
     };
@@ -1026,10 +1023,10 @@ where
     );
     let (reply, answer) = mpsc::channel();
     tasks
-        .send(Msg::Run(Box::new(move |engine: &BlenderEngine| {
+        .send(Box::new(move |engine: &BlenderEngine| {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(engine)));
             let _ = reply.send(outcome);
-        })))
+        }))
         .expect("the shared engine thread is gone");
     match answer.recv().expect("the shared engine thread is gone") {
         Ok(value) => value,

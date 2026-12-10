@@ -776,10 +776,10 @@ index 75b66379..95f44514 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..7a4f0fe0
+index 00000000..1261999d
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2819 @@
+@@ -0,0 +1,2833 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -831,6 +831,7 @@ index 00000000..7a4f0fe0
 +
 +#include "ANIM_action.hh"
 +
++#include "BKE_appdir.hh"
 +#include "BKE_attribute.hh"
 +#include "BKE_constraint.h"
 +#include "BKE_blender_version.h"
@@ -2298,6 +2299,19 @@ index 00000000..7a4f0fe0
 +  std::free(buf);
 +}
 +
++BA_API int32_t ba_tempdir_session(char **out_path)
++{
++  if (!out_path) {
++    set_error("out_path is null");
++    return BA_ERR_INVALID_ARG;
++  }
++  if (!require_ctx()) {
++    return BA_ERR_NOT_INIT;
++  }
++  *out_path = dup_cstr(BKE_tempdir_session());
++  return BA_OK;
++}
++
 +BA_API int32_t ba_gpu_info_json(char **out_json)
 +{
 +  if (!out_json) {
@@ -3601,10 +3615,10 @@ index 00000000..7a4f0fe0
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..f049a34b
+index 00000000..9e04ffaf
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,326 @@
+@@ -0,0 +1,329 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -3693,6 +3707,9 @@ index 00000000..f049a34b
 +BA_API void ba_free_string(char *s);
 +BA_API void ba_free_bytes(uint8_t *buf);
 +BA_API int32_t ba_gpu_info_json(char **out_json);
++/* Blender's session temp directory (bpy.app.tempdir), which ba_shutdown removes; *out_path is
++ * freed with ba_free_string. */
++BA_API int32_t ba_tempdir_session(char **out_path);
 +
 +/* --- Blend file I/O --- */
 +BA_API int32_t ba_file_reset(int32_t width, int32_t height, int32_t samples, int32_t fps);
