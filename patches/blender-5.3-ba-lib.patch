@@ -776,10 +776,10 @@ index 75b66379..95f44514 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..1261999d
+index 00000000..6afbfe17
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2833 @@
+@@ -0,0 +1,2854 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -1172,6 +1172,24 @@ index 00000000..1261999d
 +      }
 +      return;
 +    }
++    /* Restoring writes DNA, which tags nothing, so a persistent render depsgraph would keep the
++     * render's values (an EEVEE render after a samples override kept rendering the override's
++     * samples). Tag the scene when anything is put back, as an RNA set does. */
++    const IDProperty *cycles_now = scene_cycles_settings(scene);
++    const bool changed =
++        !STREQ(scene->r.engine, engine) || scene->r.xsch != x || scene->r.ysch != y ||
++        scene->r.size != pct || scene->r.cfra != cfra || scene->r.sfra != sfra ||
++        scene->r.efra != efra || scene->r.frame_step != frame_step ||
++        scene->eevee.taa_render_samples != eevee_samples ||
++        !((cycles_settings == nullptr && cycles_now == nullptr) ||
++          (cycles_settings && cycles_now && IDP_EqualsProperties(cycles_settings, cycles_now))) ||
++        !STREQ(scene->r.im_format.linear_colorspace_settings.name, linear_cs_name) ||
++        !STREQ(scene->r.im_format.linear_colorspace_settings.interop_id, linear_cs_interop) ||
++        ((scene->r.mode & R_SIMPLIFY) != 0) != bool(use_simplify) ||
++        ((scene->r.mode & R_PERSISTENT_DATA) != 0) != bool(use_persistent) ||
++        scene->r.simplify_subsurf_render != simplify_subdiv_render ||
++        scene->r.im_format.imtype != imtype || scene->r.im_format.compress != compress ||
++        !STREQ(scene->r.pic, filepath);
 +    STRNCPY(scene->r.engine, engine);
 +    scene->r.xsch = x;
 +    scene->r.ysch = y;
@@ -1224,6 +1242,9 @@ index 00000000..1261999d
 +    scene->r.im_format.imtype = imtype;
 +    scene->r.im_format.compress = compress;
 +    STRNCPY(scene->r.pic, filepath);
++    if (changed) {
++      DEG_id_tag_update(&scene->id, ID_RECALC_SYNC_TO_EVAL | ID_RECALC_PARAMETERS);
++    }
 +  }
 +};
 +
