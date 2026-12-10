@@ -164,7 +164,8 @@ return {path, back: JSON.parse(fs.read('out/report.json')), list: fs.list(), out
             fs::read_to_string(root.join("out/abs.json")).unwrap(),
             "absolute"
         );
-        // Writes stay under the root: a module path's file is read-only by any form of path.
+        // Writes stay under the root: a module path's file is read-only by any form of path, and
+        // the refusal names the root fs writes under.
         let refused = run(
             &mut s,
             &format!(
@@ -177,7 +178,7 @@ return {path, back: JSON.parse(fs.read('out/report.json')), list: fs.list(), out
             refused["result"]
                 .as_str()
                 .unwrap()
-                .contains("pass a path under it"),
+                .contains(&*root.to_string_lossy()),
             "{refused}"
         );
         assert_eq!(
@@ -185,12 +186,14 @@ return {path, back: JSON.parse(fs.read('out/report.json')), list: fs.list(), out
             "# card\n"
         );
 
-        // Refused: a path outside the bases, '..' above the root, symlinks leading out, non-text.
+        // Refused: a path outside the bases (the refusal names the root), '..' above the root,
+        // symlinks leading out, non-text.
+        let root_text = root.to_string_lossy().into_owned();
         for (code, needle) in [
-            ("fs.read('/etc/hostname')", "pass a path under it"),
+            ("fs.read('/etc/hostname')", &*root_text),
             (
                 &*format!("fs.read('{}')", outside.join("secret.txt").display()),
-                "pass a path under it",
+                &*root_text,
             ),
             ("fs.read('../outside/secret.txt')", "leaves the root"),
             ("fs.write('a/../../outside/x.txt', 'x')", "leaves the root"),
@@ -431,5 +434,67 @@ fn a_run_returns_what_changed_and_the_problems_with_fixes() {
             "{out}"
         );
         println!("digest: {}", out);
+    });
+}
+
+/// A write fs refuses says where fs writes: the root it was given (a relative path resolves under
+/// it), or that none was given.
+#[test]
+fn a_refused_write_names_the_root() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let root = temp_dir("refused-root");
+        let elsewhere = temp_dir("refused-elsewhere");
+        let code = format!("fs.write({:?}, 'x');", elsewhere.join("h.js"));
+        let err = s
+            .call("script.run", json!({"code": code, "root": root}))
+            .unwrap_err();
+        assert!(
+            err.message.contains(&root.to_string_lossy().into_owned()),
+            "{err:?}"
+        );
+        assert!(!elsewhere.join("h.js").exists());
+        let err = s.call("script.run", json!({"code": code})).unwrap_err();
+        assert!(err.message.contains("no root"), "{err:?}");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&elsewhere);
+    });
+}
+
+/// Reaching for an append (fs.append, fs.appendFileSync) gets the read-modify-write that does
+/// it, and that line works as written, on a new file and an existing one.
+#[test]
+fn an_append_member_names_the_working_idiom() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let root = temp_dir("append");
+        let mut idioms = Vec::new();
+        for member in ["append", "appendFileSync"] {
+            let code =
+                format!("try {{ fs.{member}; return null; }} catch (e) {{ return e.message; }}");
+            let out = s
+                .call("script.run", json!({"code": code, "root": root}))
+                .unwrap();
+            let message = out["result"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{out}"))
+                .to_string();
+            let idiom = message
+                .split("append: ")
+                .nth(1)
+                .unwrap_or_else(|| panic!("no append idiom: {message}"))
+                .to_string();
+            idioms.push(idiom);
+        }
+        assert_eq!(idioms[0], idioms[1]);
+        let code = format!(
+            "const p = 'rounds.jsonl';\nlet text = 'a\\n';\n{0};\ntext = 'b\\n';\n{0};\nreturn fs.read(p);",
+            idioms[0]
+        );
+        let out = s
+            .call("script.run", json!({"code": code, "root": root}))
+            .unwrap();
+        assert_eq!(out["result"], json!("a\nb\n"), "{out}");
+        let _ = fs::remove_dir_all(&root);
     });
 }

@@ -639,10 +639,11 @@ export default Object.freeze({ data, context });
     type Builtins = Vec<(&'static str, CompiledModule)>;
 
     /// fs, made by "bpy" (the first module a run evaluates, before any import binds fs): reading a
-    /// member fs does not have throws a TypeError naming its methods, at the read. then and
-    /// toJSON, which await and JSON.stringify look for, stay undefined.
+    /// member fs does not have throws a TypeError naming its methods, at the read, and for an append
+    /// (appendFileSync, append, ...) the read-modify-write that does it. then and toJSON, which
+    /// await and JSON.stringify look for, stay undefined.
     const FS: &str = r#"
-{ const __ba_fs = __rna.hi(Object.prototype, function (k) { if (k === "then" || k === "toJSON") return undefined; throw new TypeError("fs has no member '" + k + "': its methods are " + Object.keys(this).map((m) => "fs." + m).join(", ")); }); for (const k of Object.keys(fs)) Object.defineProperty(__ba_fs, k, { value: fs[k], enumerable: true }); __rna.global("fs", __ba_fs); }
+{ const __ba_fs = __rna.hi(Object.prototype, function (k) { if (k === "then" || k === "toJSON") return undefined; throw new TypeError("fs has no member '" + k + "': its methods are " + Object.keys(this).map((m) => "fs." + m).join(", ") + (/append/i.test(String(k)) ? "; append: fs.write(p, (fs.exists(p) ? fs.read(p) : '') + text)" : "")); }); for (const k of Object.keys(fs)) Object.defineProperty(__ba_fs, k, { value: fs[k], enumerable: true }); __rna.global("fs", __ba_fs); }
 "#;
 
     /// The builtin modules, compiled once per process.
@@ -933,7 +934,7 @@ export default Object.freeze({ data, context });
                             details["saved"] = json!(run.saved);
                             let hint = error.fix_hint.get_or_insert_default();
                             hint.push_str(&format!(
-                                " {} saved during the run still hold its state.",
+                                " Saved during the run, still holding its state: {}.",
                                 run.saved.join(", ")
                             ));
                         }

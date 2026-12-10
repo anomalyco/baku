@@ -63,7 +63,9 @@ impl Roots {
         let bases = self.bases(write);
         if bases.is_empty() {
             return Err(if write {
-                format!("fs.{op} '{path}': no root to write under; pass script.run root")
+                format!(
+                    "fs.{op} '{path}': no root was given, so fs writes nowhere; pass script.run root (the directory fs writes under; a relative path resolves under it)"
+                )
             } else {
                 format!(
                     "fs.{op} '{path}': no root or module paths; pass script.run root or module_paths"
@@ -83,7 +85,9 @@ impl Roots {
                 Some((base, rel)) => (vec![base], rel),
                 None => {
                     return Err(format!(
-                        "fs.{op} '{path}': outside {} and refused; pass a path under it (relative or absolute)",
+                        "fs.{op} '{path}': outside {} and refused; fs {} only under {}: a relative path resolves under it, an absolute one must be inside it (to write elsewhere, pass that directory as script.run root)",
+                        self.bases_text(write),
+                        if write { "writes" } else { "reads" },
                         self.bases_text(write)
                     ));
                 }
@@ -97,13 +101,18 @@ impl Roots {
                 Component::Normal(part) => parts.push(part),
                 Component::CurDir => {}
                 Component::ParentDir if parts.pop() => {}
-                _ => return Err(format!("fs.{op} '{path}' leaves the root and is refused")),
+                _ => {
+                    return Err(format!(
+                        "fs.{op} '{path}' leaves {} and is refused",
+                        self.bases_text(write)
+                    ));
+                }
             }
         }
         let mut first = None;
         for base in bases {
             let full = base.join(&parts);
-            confined(op, path, base, &full)?;
+            confined(op, path, base, &full, self.root.as_ref() == Some(base))?;
             if full.exists() {
                 return Ok(full);
             }
@@ -153,7 +162,7 @@ impl Roots {
         std::fs::create_dir_all(dir).map_err(|e| format!("fs.write '{path}': {e}"))?;
         // A directory created through a symlink would have escaped: check again.
         let root = self.root.as_ref().expect("resolve checked the root");
-        confined("write", path, root, &full)?;
+        confined("write", path, root, &full, true)?;
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let name = full.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         let tmp = dir.join(format!(
@@ -234,7 +243,7 @@ fn resolved_prefix(path: &Path) -> PathBuf {
 
 /// full (lexically under base) must also be under base once its existing part is resolved,
 /// so a symlink inside base cannot lead out.
-fn confined(op: &str, path: &str, base: &Path, full: &Path) -> Result<(), String> {
+fn confined(op: &str, path: &str, base: &Path, full: &Path, root: bool) -> Result<(), String> {
     let mut existing = full;
     while !existing.exists() {
         match existing.parent() {
@@ -247,7 +256,9 @@ fn confined(op: &str, path: &str, base: &Path, full: &Path) -> Result<(), String
         Ok(())
     } else {
         Err(format!(
-            "fs.{op} '{path}' resolves outside the root and is refused"
+            "fs.{op} '{path}' resolves through a symlink outside the {} {} and is refused",
+            if root { "root" } else { "module path" },
+            base.display()
         ))
     }
 }
