@@ -107,6 +107,10 @@ unsafe extern "C" {
     pub fn ba_free_bytes(buf: *mut u8);
     pub fn ba_gpu_info_json(out_json: *mut *mut c_char) -> c_int;
     pub fn ba_tempdir_session(out_path: *mut *mut c_char) -> c_int;
+    pub fn ba_app_json(out_json: *mut *mut c_char) -> c_int;
+    pub fn ba_app_set(name: *const c_char, value_json: *const c_char) -> c_int;
+    pub fn ba_app_is_job_running(job_type: *const c_char, out_running: *mut c_int) -> c_int;
+    pub fn ba_app_memory_usage_undo(out_bytes: *mut u64) -> c_int;
 
     pub fn ba_file_reset(width: i32, height: i32, samples: i32, fps: i32) -> c_int;
     pub fn ba_file_open(
@@ -1059,6 +1063,44 @@ where
 /// borrow the engine; like every shim call they must run on the engine's thread, between
 /// [rna::begin] and [rna::end]. The symbols are looked up when first used, so binaries still link
 /// and run against a library without them ([rna::available] is then false).
+/// bpy.app: the shim computes its values as bpy_app*.cc does, without Python. A refused write
+/// or call fails with the message "<Python exception type>: <message>".
+pub mod app {
+    use super::{
+        Result, ba_app_is_job_running, ba_app_json, ba_app_memory_usage_undo, ba_app_set, check,
+        cstr, take_owned_string,
+    };
+    use libc::{c_char, c_int};
+
+    /// Every member that is a value, read now, as a JSON object.
+    pub fn values_json() -> Result<String> {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_app_json(&mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    /// Sets a writable member (debug flags, debug_value, use_*) to a JSON value.
+    pub fn set(name: &str, value_json: &str) -> Result<()> {
+        let (name, value) = (cstr(name)?, cstr(value_json)?);
+        check(unsafe { ba_app_set(name.as_ptr(), value.as_ptr()) })
+    }
+
+    /// bpy.app.is_job_running(job_type).
+    pub fn is_job_running(job_type: &str) -> Result<bool> {
+        let job_type = cstr(job_type)?;
+        let mut running: c_int = 0;
+        check(unsafe { ba_app_is_job_running(job_type.as_ptr(), &mut running) })?;
+        Ok(running != 0)
+    }
+
+    /// bpy.app.memory_usage_undo().
+    pub fn memory_usage_undo() -> Result<u64> {
+        let mut bytes = 0;
+        check(unsafe { ba_app_memory_usage_undo(&mut bytes) })?;
+        Ok(bytes)
+    }
+}
+
 pub mod rna {
     use super::{
         BA_ERR_INVALID_ARG, BA_ERR_INVALID_STATE, Result, ShimError, check, last_error_msg,

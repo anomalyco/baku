@@ -79,7 +79,7 @@ mod vm {
     use super::*;
     use crate::eval::Pending;
     use crate::handlers::script_modules::{self, Roots};
-    use blender_sys::rna;
+    use blender_sys::{app, rna};
     use psychoscript::{
         Args, CompiledModule, DiagnosticKind, HostCtx, HostError, HostFunction, HostValue, Limits,
         Outcome, RunOutcome, Runtime, Suspender, TypedArray, TypedKind, Val,
@@ -604,7 +604,26 @@ const __path = {
 };
 const __ops = __rna.hi(Object.prototype, __opmod, undefined);
 export { __D as data, __C as context, __ops as ops, __path as path };
-export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path });
+/* bpy.app (bpy_app*.cc), read from the library each time a member is read. Members holding Python
+ * objects (handlers, timers, translations, icons, driver_namespace, python_args, help_text) have no
+ * counterpart: script.run runs no Python. Tuples are arrays, bytes are strings. */
+const __APP_PYTHON = ["handlers", "timers", "translations", "icons", "driver_namespace", "python_args", "help_text"];
+function __app_error(e) { const m = /^(\w+Error): ([\s\S]*)$/.exec(e && e.message); return m === null ? e : m[1] === "TypeError" ? new TypeError(m[2]) : new Error(e.message); }
+function __app_do(f) { try { return f(); } catch (e) { throw __app_error(e); } }
+function __app_freeze(v) { if (v !== null && typeof v === "object") { for (const k of Object.keys(v)) __app_freeze(v[k]); Object.freeze(v); } return v; }
+let __APP = null;
+function __app() {
+  if (__APP !== null) return __APP;
+  const o = __rna.hi(Object.prototype, function (k) { if (typeof k !== "string" || k === "then" || k === "toJSON") return undefined; throw new Error("AttributeError: 'bpy.app' has no attribute '" + k + "'" + (__APP_PYTHON.includes(k) ? " (it holds Python objects; script.run runs no Python)" : "")); });
+  for (const name of Object.keys(JSON.parse(__app_do(() => __rna.app())))) {
+    Object.defineProperty(o, name, { enumerable: true, get() { return __app_freeze(JSON.parse(__app_do(() => __rna.app()))[name]); }, set(v) { __app_do(() => __rna.appset(name, JSON.stringify(v === undefined ? null : v))); } });
+  }
+  Object.defineProperty(o, "is_job_running", { enumerable: true, value: function is_job_running(job_type) { const t = job_type !== null && typeof job_type === "object" ? job_type.job_type : job_type; if (typeof t !== "string") { throw new TypeError("bpy.app.is_job_running(): job_type must be a string, e.g. 'RENDER'"); } return __app_do(() => __rna.appjob(t)); } });
+  Object.defineProperty(o, "memory_usage_undo", { enumerable: true, value: function memory_usage_undo() { return __app_do(() => __rna.appundo()); } });
+  __APP = Object.freeze(o);
+  return __APP;
+}
+export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path, get app() { return __app(); } });
 "#;
 
     /// The builtin module "mathutils": pure-JS Vector, Matrix, Euler, Quaternion and Color.
@@ -2288,7 +2307,7 @@ export default Object.freeze({ data, context });
     type Direct = for<'a> fn(&mut HostCtx<'a>, Args<'a>) -> Result<Val<'a>, Val<'a>>;
 
     fn rna_functions() -> HostValue {
-        let functions: [(&str, Direct); 42] = [
+        let functions: [(&str, Direct); 46] = [
             ("pg", rna_idprop_get),
             ("ps", rna_idprop_set),
             ("pk", rna_idprop_keys),
@@ -2331,6 +2350,10 @@ export default Object.freeze({ data, context });
             ("pr", rna_path_resolve),
             ("cwd", rna_cwd),
             ("ncase", rna_ncase),
+            ("app", rna_app),
+            ("appset", rna_app_set),
+            ("appjob", rna_app_job),
+            ("appundo", rna_app_undo),
         ];
         HostValue::Object(
             functions
@@ -2344,7 +2367,7 @@ export default Object.freeze({ data, context });
                             }
                             // The pre-run state is kept before a write, for rollback and the changed block.
                             let write = match name {
-                                "global" | "type" => None,
+                                "global" | "type" | "app" | "appset" | "appjob" | "appundo" => None,
                                 "set" | "seti" | "cset" | "call" | "kf" | "ps" | "pdel"
                                 | "drvadd" | "drvrem" | "kfd" | "uiu" | "uic" | "povrset" => {
                                     Some(true)
@@ -3009,6 +3032,32 @@ export default Object.freeze({ data, context });
         Ok(Val::undefined())
     }
 
+    /// bpy.app's values now, as JSON (blender_sys::app). A refusal is thrown with the shim's
+    /// message, "<Python exception type>: <message>", for the prelude to raise as bpy does.
+    fn rna_app<'a>(cx: &mut HostCtx<'a>, _args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let json = app::values_json().map_err(|e| cx.error(&e.message))?;
+        Ok(cx.string(&json))
+    }
+
+    /// bpy.app.<name> = value (value as JSON).
+    fn rna_app_set<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let (name, value) = (text_arg(cx, &args, 0)?, text_arg(cx, &args, 1)?);
+        app::set(&name, &value).map_err(|e| cx.error(&e.message))?;
+        Ok(Val::undefined())
+    }
+
+    /// bpy.app.is_job_running(job_type).
+    fn rna_app_job<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let job_type = text_arg(cx, &args, 0)?;
+        let running = app::is_job_running(&job_type).map_err(|e| cx.error(&e.message))?;
+        Ok(Val::bool(running))
+    }
+
+    /// bpy.app.memory_usage_undo().
+    fn rna_app_undo<'a>(cx: &mut HostCtx<'a>, _args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let bytes = app::memory_usage_undo().map_err(|e| cx.error(&e.message))?;
+        Ok(Val::num(bytes as f64))
+    }
     /// bpy.data.orphans_purge: the number of unused data-blocks removed.
     fn rna_orphans_purge<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
         let local = args.get(0).as_bool().unwrap_or(true);

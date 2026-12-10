@@ -161,6 +161,9 @@ Hide over time with hide_render (what renders obey) or hide_viewport, never scal
                            rejects new on those)
   bpy.path                 abspath("//tex.png") (the open file's directory), relpath(p),
                            basename, ensure_ext, clean_name, display_name, is_subdir
+  bpy.app                  version_string, ffmpeg, build_options, tempdir, debug_value, ... as
+                           bpy (tuples are arrays); handlers, timers, translations, icons,
+                           driver_namespace hold Python objects: absent
   coll.get(name)           collection methods win (keys, get, find, new, length)
   identity                 same handle, same JS object (ob === C.active_object); compare
                            .name across reloads

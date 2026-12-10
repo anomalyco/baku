@@ -630,6 +630,916 @@ index 24488c3a..50373b65 100644
      mat->ubo = GPU_uniformbuf_create_ex(256, nullptr, "Dummy UBO");
    }
    else {
+diff --git a/source/blender/python/intern/CMakeLists.txt b/source/blender/python/intern/CMakeLists.txt
+index 30ed919d..822d0c5c 100644
+--- a/source/blender/python/intern/CMakeLists.txt
++++ b/source/blender/python/intern/CMakeLists.txt
+@@ -363,6 +363,14 @@ if(WITH_EXPERIMENTAL_FEATURES)
+   add_definitions(-DWITH_EXPERIMENTAL_FEATURES)
+ endif()
+ 
++if(WITH_BLENDER_AGENT_LIB)
++  # bpy.app without Python, for the agent library's binding.
++  list(APPEND SRC
++    bpy_app_agent.cc
++    bpy_app_agent.hh
++  )
++endif()
++
+ blender_add_lib(bf_python "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")
+ 
+ # RNA_prototypes.hh
+diff --git a/source/blender/python/intern/bpy_app_agent.cc b/source/blender/python/intern/bpy_app_agent.cc
+new file mode 100644
+index 00000000..83dc4319
+--- /dev/null
++++ b/source/blender/python/intern/bpy_app_agent.cc
+@@ -0,0 +1,403 @@
++/* SPDX-FileCopyrightText: 2026 Blender Authors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++
++/** \file
++ * \ingroup pythonintern
++ *
++ * `bpy.app` without Python, for the agent library's binding: the values `bpy_app*.cc` give,
++ * from the same sources, as JSON (tuples are arrays, bytes are strings). The members that hold
++ * Python objects (`handlers`, `timers`, `translations`, `icons`, `driver_namespace`,
++ * `python_args`, `help_text`) have no counterpart.
++ */
++
++#include <cstdio>
++
++#include "BKE_appdir.hh"
++#include "BKE_blender_version.h"
++#include "BKE_global.hh"
++#include "BKE_main.hh"
++
++#include "BLI_string.hh"
++#include "BLI_utildefines.hh"
++
++#include "ED_undo.hh"
++
++#include "GPU_init_exit.hh"
++#include "GPU_shader.hh"
++
++#include "OCIO_version.hh"
++#include "openimageio_api.h"
++
++#include "RNA_access.hh"
++#include "RNA_enum_types.hh"
++
++#include "UI_interface_icons.hh"
++
++#include "WM_api.hh"
++#include "WM_types.hh"
++
++#ifdef WITH_ALEMBIC
++#  include "ABC_alembic.h"
++#endif
++#ifdef WITH_USD
++#  include "usd.hh"
++#endif
++#ifdef WITH_FFMPEG
++extern "C" {
++#  include <libavcodec/avcodec.h>
++#  include <libavdevice/avdevice.h>
++#  include <libavformat/avformat.h>
++#  include <libavutil/avutil.h>
++#  include <libswscale/swscale.h>
++}
++#endif
++#ifdef WITH_OPENVDB
++#  include "openvdb_capi.h"
++#endif
++#ifdef WITH_OPENSUBDIV
++#  include "opensubdiv_capi.hh"
++#endif
++#ifdef WITH_SDL
++#  include <SDL3/SDL.h>
++#endif
++
++#include "bpy_app_agent.hh"
++#include "bpy_app_build_options.hh"
++
++namespace blender {
++
++#ifdef BUILD_DATE
++extern "C" char build_date[];
++extern "C" char build_time[];
++extern "C" ulong build_commit_timestamp;
++extern "C" char build_commit_date[];
++extern "C" char build_commit_time[];
++extern "C" char build_hash[];
++extern "C" char build_branch[];
++extern "C" char build_platform[];
++extern "C" char build_type[];
++extern "C" char build_cflags[];
++extern "C" char build_cxxflags[];
++extern "C" char build_linkflags[];
++extern "C" char build_system[];
++#endif
++
++using io::serialize::DictionaryValue;
++
++/** The `bpy.app.debug*` members and their #G.debug flags, as `bpy_app_getsets` lists them. */
++static const std::pair<const char *, int> app_debug_flags[] = {
++    {"debug", G_DEBUG},
++    {"debug_freestyle", G_DEBUG_FREESTYLE},
++    {"debug_python", G_DEBUG_PYTHON},
++    {"debug_events", G_DEBUG_EVENTS},
++    {"debug_handlers", G_DEBUG_HANDLERS},
++    {"debug_wm", G_DEBUG_WM},
++    {"debug_depsgraph", G_DEBUG_DEPSGRAPH},
++    {"debug_depsgraph_build", G_DEBUG_DEPSGRAPH_BUILD},
++    {"debug_depsgraph_eval", G_DEBUG_DEPSGRAPH_EVAL},
++    {"debug_depsgraph_tag", G_DEBUG_DEPSGRAPH_TAG},
++    {"debug_depsgraph_time", G_DEBUG_DEPSGRAPH_TIME},
++    {"debug_depsgraph_pretty", G_DEBUG_DEPSGRAPH_PRETTY},
++    {"debug_simdata", G_DEBUG_SIMDATA},
++    {"debug_io", G_DEBUG_IO},
++};
++
++/** The `bpy.app` members that read #G.f flags. */
++static const std::pair<const char *, int> app_global_flags[] = {
++    {"use_event_simulate", G_FLAG_EVENT_SIMULATE},
++    {"use_userpref_skip_save_on_exit", G_FLAG_USERPREF_NO_SAVE_ON_EXIT},
++    {"online_access", G_FLAG_INTERNET_ALLOW},
++    {"online_access_override", G_FLAG_INTERNET_OVERRIDE_PREF_ANY},
++    {"autoexec", G_FLAG_SCRIPT_AUTOEXEC},
++    {"autoexec_fail", G_FLAG_SCRIPT_AUTOEXEC_FAIL},
++    {"autoexec_fail_quiet", G_FLAG_SCRIPT_AUTOEXEC_FAIL_QUIET},
++};
++
++static std::string version_text(const int major, const int minor, const int patch)
++{
++  char text[64];
++  SNPRINTF(text, "%2d, %2d, %2d", major, minor, patch);
++  return text;
++}
++
++static void append_triple(DictionaryValue &dict, const char *key, int a, int b, int c)
++{
++  auto array = dict.append_array(key);
++  array->append_int(a);
++  array->append_int(b);
++  array->append_int(c);
++}
++
++/** A library's `supported`, `version` and `version_string`, as its `bpy_app_<lib>.cc` gives. */
++static void append_library(
++    DictionaryValue &app, const char *name, const bool supported, int a, int b, int c)
++{
++  auto lib = app.append_dict(name);
++  lib->append_bool("supported", supported);
++  append_triple(*lib, "version", a, b, c);
++  lib->append_str("version_string", supported ? version_text(a, b, c) : "Unknown");
++}
++
++std::shared_ptr<DictionaryValue> BPY_app_agent_values()
++{
++  auto app = std::make_shared<DictionaryValue>();
++  append_triple(*app, "version", BLENDER_VERSION / 100, BLENDER_VERSION % 100, BLENDER_VERSION_PATCH);
++  append_triple(*app,
++                "version_file",
++                BLENDER_FILE_VERSION / 100,
++                BLENDER_FILE_VERSION % 100,
++                BLENDER_FILE_SUBVERSION);
++  app->append_str("version_string", BKE_blender_version_string());
++  app->append_str("version_cycle", STRINGIFY(BLENDER_VERSION_CYCLE));
++  app->append_bool("background", G.background);
++#ifdef WITH_PYTHON_MODULE
++  app->append_bool("module", true);
++#else
++  app->append_bool("module", false);
++#endif
++  app->append_bool("factory_startup", G.factory_startup);
++#ifdef WITH_INSTALL_PORTABLE
++  app->append_bool("portable", true);
++#else
++  app->append_bool("portable", false);
++#endif
++
++#ifdef BUILD_DATE
++  app->append_str("build_date", build_date);
++  app->append_str("build_time", build_time);
++  app->append_int("build_commit_timestamp", int64_t(build_commit_timestamp));
++  app->append_str("build_commit_date", build_commit_date);
++  app->append_str("build_commit_time", build_commit_time);
++  app->append_str("build_hash", build_hash);
++  app->append_str("build_branch", build_branch);
++  app->append_str("build_platform", build_platform);
++  app->append_str("build_type", build_type);
++  app->append_str("build_cflags", build_cflags);
++  app->append_str("build_cxxflags", build_cxxflags);
++  app->append_str("build_linkflags", build_linkflags);
++  app->append_str("build_system", build_system);
++#else
++  for (const char *key : {"build_date", "build_time"}) {
++    app->append_str(key, "Unknown");
++  }
++  app->append_int("build_commit_timestamp", 0);
++  for (const char *key : {"build_commit_date",
++                          "build_commit_time",
++                          "build_hash",
++                          "build_branch",
++                          "build_platform",
++                          "build_type",
++                          "build_cflags",
++                          "build_cxxflags",
++                          "build_linkflags",
++                          "build_system"})
++  {
++    app->append_str(key, "Unknown");
++  }
++#endif
++
++#ifdef WITH_ALEMBIC
++  {
++    const int v = ABC_get_version();
++    const int major = v / 10000;
++    append_library(*app, "alembic", true, major, (v / 100) - (major * 100), v - ((v / 100) * 100));
++  }
++#else
++  append_library(*app, "alembic", false, 0, 0, 0);
++#endif
++#ifdef WITH_USD
++  {
++    const int v = io::usd::USD_get_version();
++    append_library(*app, "usd", true, v / 10000, (v / 100) % 100, v % 100);
++  }
++#else
++  append_library(*app, "usd", false, 0, 0, 0);
++#endif
++
++  {
++    auto ffmpeg = app->append_dict("ffmpeg");
++#ifdef WITH_FFMPEG
++    ffmpeg->append_bool("supported", true);
++    const std::pair<const char *, uint> libs[] = {{"avcodec", avcodec_version()},
++                                                  {"avdevice", avdevice_version()},
++                                                  {"avformat", avformat_version()},
++                                                  {"avutil", avutil_version()},
++                                                  {"swscale", swscale_version()}};
++    for (const auto &[lib, v] : libs) {
++      const int major = int(v >> 16), minor = int((v >> 8) % 256), micro = int(v % 256);
++      append_triple(*ffmpeg, (std::string(lib) + "_version").c_str(), major, minor, micro);
++      ffmpeg->append_str(std::string(lib) + "_version_string", version_text(major, minor, micro));
++    }
++#else
++    /* As bpy_app_ffmpeg.cc: "Unknown" for both the version and its string. */
++    ffmpeg->append_bool("supported", false);
++    for (const char *lib : {"avcodec", "avdevice", "avformat", "avutil", "swscale"}) {
++      ffmpeg->append_str(std::string(lib) + "_version", "Unknown");
++      ffmpeg->append_str(std::string(lib) + "_version_string", "Unknown");
++    }
++#endif
++  }
++
++  {
++    const ocio::Version v = ocio::get_version();
++    append_library(*app, "ocio", true, v.major, v.minor, v.patch);
++  }
++  {
++    const int v = OIIO_getVersionHex();
++    append_library(*app, "oiio", true, v / 10000, (v / 100) % 100, v % 100);
++  }
++#ifdef WITH_OPENSUBDIV
++  {
++    const int v = openSubdiv_getVersionHex();
++    append_library(*app, "opensubdiv", true, v / 10000, (v / 100) % 100, v % 100);
++  }
++#else
++  append_library(*app, "opensubdiv", false, 0, 0, 0);
++#endif
++#ifdef WITH_OPENVDB
++  {
++    const int v = OpenVDB_getVersionHex();
++    append_library(*app, "openvdb", true, v >> 24, (v >> 16) % 256, (v >> 8) % 256);
++  }
++#else
++  append_library(*app, "openvdb", false, 0, 0, 0);
++#endif
++#ifdef WITH_SDL
++  {
++    /* As bpy_app_sdl.cc: "major.minor.micro". */
++    const int v = SDL_GetVersion();
++    auto sdl = app->append_dict("sdl");
++    sdl->append_bool("supported", true);
++    append_triple(*sdl,
++                  "version",
++                  SDL_VERSIONNUM_MAJOR(v),
++                  SDL_VERSIONNUM_MINOR(v),
++                  SDL_VERSIONNUM_MICRO(v));
++    char text[64];
++    SNPRINTF(
++        text, "%d.%d.%d", SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v), SDL_VERSIONNUM_MICRO(v));
++    sdl->append_str("version_string", text);
++  }
++#else
++  append_library(*app, "sdl", false, 0, 0, 0);
++#endif
++
++  {
++    auto options = app->append_dict("build_options");
++    for (const auto &[name, value] : BPY_app_build_options_items()) {
++      options->append_bool(name, value);
++    }
++  }
++
++  for (const auto &[name, flag] : app_debug_flags) {
++    app->append_bool(name, (G.debug & flag) != 0);
++  }
++  app->append_int("debug_value", G.debug_value);
++  for (const auto &[name, flag] : app_global_flags) {
++    app->append_bool(name, (G.f & flag) != 0);
++  }
++  if (G.autoexec_override.has_value()) {
++    app->append_bool("autoexec_override", *G.autoexec_override);
++  }
++  else {
++    app->append("autoexec_override", std::make_shared<io::serialize::NullValue>());
++  }
++  app->append_str("autoexec_fail_message", G.autoexec_fail);
++  app->append_str("tempdir", BKE_tempdir_session());
++  {
++    char cache_path[FILE_MAX];
++    BKE_appdir_folder_caches(cache_path, sizeof(cache_path));
++    app->append_str("cachedir", cache_path);
++  }
++  app->append_int("render_icon_size", int(ui::icon_preview_to_render_size(ICON_SIZE_ICON)));
++  app->append_int("render_preview_size",
++                  int(ui::icon_preview_to_render_size(ICON_SIZE_PREVIEW)));
++  app->append_str("binary_path", BKE_appdir_program_path());
++  return app;
++}
++
++std::string BPY_app_agent_set(const StringRefNull name, const io::serialize::Value &value)
++{
++  for (const auto &[member, flag] : app_debug_flags) {
++    if (name == member) {
++      const io::serialize::BooleanValue *flag_value = value.as_boolean_value();
++      if (flag_value == nullptr) {
++        return "TypeError: bpy.app.debug can only be set to True/False";
++      }
++      if (flag_value->value()) {
++        G.debug |= flag;
++      }
++      else {
++        G.debug &= ~flag;
++      }
++      return "";
++    }
++  }
++  if (name == "debug_value") {
++    const io::serialize::IntValue *number = value.as_int_value();
++    if (number == nullptr || number->value() < INT16_MIN || number->value() > INT16_MAX) {
++      return "TypeError: bpy.app.debug_value can only be set to a whole number";
++    }
++    G.debug_value = short(number->value());
++    WM_main_add_notifier(NC_WINDOW, nullptr);
++    return "";
++  }
++  for (const auto &[member, flag] : app_global_flags) {
++    if (name != member) {
++      continue;
++    }
++    if (!STR_ELEM(member, "use_event_simulate", "use_userpref_skip_save_on_exit")) {
++      break;
++    }
++    const io::serialize::BooleanValue *flag_value = value.as_boolean_value();
++    if (flag_value == nullptr) {
++      return "TypeError: bpy.app.use_* can only be True/False";
++    }
++    if (flag_value->value() && name == "use_event_simulate") {
++      return "ValueError: This bpy.app.use_* option can only be disabled";
++    }
++    if (flag_value->value()) {
++      G.f |= flag;
++    }
++    else {
++      G.f &= ~flag;
++    }
++    return "";
++  }
++  if (name == "binary_path") {
++    return "AttributeError: bpy.app.binary_path is only writable when built as a Python module";
++  }
++  return "AttributeError: bpy.app." + name + " is read-only";
++}
++
++std::string BPY_app_agent_is_job_running(const StringRefNull job_type, bool &r_running)
++{
++  int value = 0;
++  if (!RNA_enum_value_from_id(rna_enum_wm_job_type_items, job_type.c_str(), &value)) {
++    std::string ids;
++    for (const EnumPropertyItem *item = rna_enum_wm_job_type_items; item->identifier; item++) {
++      if (item->identifier[0]) {
++        ids += std::string(ids.empty() ? "" : ", ") + "'" + item->identifier + "'";
++      }
++    }
++    return "TypeError: bpy.app.is_job_running(): job_type '" + std::string(job_type) +
++           "' not found in (" + ids + ")";
++  }
++  if (value == WM_JOB_TYPE_SHADER_COMPILATION) {
++    /* As bpy_app.cc: shader compilation does not use the WM_job API. */
++    r_running = GPU_is_init() && GPU_shader_compiler_has_pending_work();
++    return "";
++  }
++  wmWindowManager *wm = G_MAIN->wm.first();
++  r_running = WM_jobs_has_running(wm, nullptr, eWM_JobType(value));
++  return "";
++}
++
++size_t BPY_app_agent_memory_usage_undo()
++{
++  UndoStack *ustack = ED_undo_stack_get();
++  return ustack ? ED_undosys_total_memory_calc(ustack) : 0;
++}
++
++}  // namespace blender
+\ No newline at end of file
+diff --git a/source/blender/python/intern/bpy_app_agent.hh b/source/blender/python/intern/bpy_app_agent.hh
+new file mode 100644
+index 00000000..2c6eabdb
+--- /dev/null
++++ b/source/blender/python/intern/bpy_app_agent.hh
+@@ -0,0 +1,33 @@
++/* SPDX-FileCopyrightText: 2026 Blender Authors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++
++/** \file
++ * \ingroup pythonintern
++ *
++ * `bpy.app` without Python, for the agent library (`WITH_BLENDER_AGENT_LIB`).
++ */
++
++#pragma once
++
++#include <memory>
++#include <string>
++
++#include "BLI_serialize.hh"
++#include "BLI_string_ref.hh"
++
++namespace blender {
++
++/** Every `bpy.app` member that is a value, by name, read now. */
++std::shared_ptr<io::serialize::DictionaryValue> BPY_app_agent_values();
++/**
++ * Sets a writable `bpy.app` member as its setter does: empty, or the error as
++ * "<Python exception type>: <message>".
++ */
++std::string BPY_app_agent_set(StringRefNull name, const io::serialize::Value &value);
++/** `bpy.app.is_job_running(job_type)`: empty and #r_running set, or the error as above. */
++std::string BPY_app_agent_is_job_running(StringRefNull job_type, bool &r_running);
++/** `bpy.app.memory_usage_undo()`. */
++size_t BPY_app_agent_memory_usage_undo();
++
++}  // namespace blender
+\ No newline at end of file
+diff --git a/source/blender/python/intern/bpy_app_build_options.cc b/source/blender/python/intern/bpy_app_build_options.cc
+index 9ce8c924..9adb857e 100644
+--- a/source/blender/python/intern/bpy_app_build_options.cc
++++ b/source/blender/python/intern/bpy_app_build_options.cc
+@@ -10,6 +10,8 @@
+ 
+ #include "../generic/python_compat.hh" /* IWYU pragma: keep. */
+ 
++#include <array>
++
+ #include "BLI_utildefines.hh"
+ 
+ #include "bpy_app_build_options.hh"
+@@ -77,273 +79,283 @@ static PyStructSequence_Desc app_builtopts_info_desc = {
+     /*n_in_sequence*/ ARRAY_SIZE(app_builtopts_info_fields) - 1,
+ };
+ 
+-static PyObject *make_builtopts_info()
++/** The values of #app_builtopts_info_fields, in their order. */
++static std::array<bool, ARRAY_SIZE(app_builtopts_info_fields) - 1> builtopts_values()
+ {
+-  PyObject *builtopts_info;
+-  int pos = 0;
+-
+-  builtopts_info = PyStructSequence_New(&BlenderAppBuildOptionsType);
+-  if (builtopts_info == nullptr) {
+-    return nullptr;
+-  }
+-
+-#define SetObjIncref(item) \
+-  PyStructSequence_SET_ITEM(builtopts_info, pos++, (Py_IncRef(item), item))
+-
++  return {
+ #ifdef WITH_BULLET
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+-  /* AVI */
+-  SetObjIncref(Py_False);
++    /* AVI */
++    false,
+ 
+ #ifdef WITH_FFMPEG
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_SNDFILE
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+-  /* Compositor. */
+-  SetObjIncref(Py_True);
++    /* Compositor. */
++    true,
+ 
+ #ifdef WITH_CYCLES
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_CYCLES_OSL
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_FREESTYLE
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_IMAGE_CINEON
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+-  /* DDS */
+-  SetObjIncref(Py_True);
++    /* DDS */
++    true,
+ 
+-  /* HDR */
+-  SetObjIncref(Py_True);
++    /* HDR */
++    true,
+ 
+-  /* OpenEXR */
+-  SetObjIncref(Py_True);
++    /* OpenEXR */
++    true,
+ 
+ #ifdef WITH_IMAGE_OPENJPEG
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+-  /* TIFF */
+-  SetObjIncref(Py_True);
++    /* TIFF */
++    true,
+ 
+ #ifdef WITH_IMAGE_WEBP
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_INPUT_NDOF
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_AUDASPACE
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_INTERNATIONAL
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_OPENAL
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_OPENSUBDIV
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_SDL
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_COREAUDIO
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_JACK
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_PULSEAUDIO
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_WASAPI
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_LIBMV
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_OCEANSIM
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_MOD_REMESH
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_IO_WAVEFRONT_OBJ
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_IO_PLY
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_IO_SPZ
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_IO_STL
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_IO_FBX
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_IO_GREASE_PENCIL
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+-  /* OpenColorIO */
+-  SetObjIncref(Py_True);
++    /* OpenColorIO */
++    true,
+ 
+ #ifdef _OPENMP
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_OPENVDB
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_ALEMBIC
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_USD
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_FLUID
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_XR_OPENXR
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_OPENTIMELINEIO
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_POTRACE
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_PUGIXML
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_HARU
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
+ 
+ #ifdef WITH_EXPERIMENTAL_FEATURES
+-  SetObjIncref(Py_True);
++    true,
+ #else
+-  SetObjIncref(Py_False);
++    false,
+ #endif
++  };
++}
++
++static PyObject *make_builtopts_info()
++{
++  PyObject *builtopts_info;
++  int pos = 0;
++
++  builtopts_info = PyStructSequence_New(&BlenderAppBuildOptionsType);
++  if (builtopts_info == nullptr) {
++    return nullptr;
++  }
++
++#define SetObjIncref(item) \
++  PyStructSequence_SET_ITEM(builtopts_info, pos++, (Py_IncRef(item), item))
++
++  for (const bool value : builtopts_values()) {
++    SetObjIncref(value ? Py_True : Py_False);
++  }
+ 
+ #undef SetObjIncref
+ 
+@@ -367,4 +379,16 @@ PyObject *BPY_app_build_options_struct()
+   return ret;
+ }
+ 
++#ifdef WITH_BLENDER_AGENT_LIB
++Vector<std::pair<StringRefNull, bool>> BPY_app_build_options_items()
++{
++  const auto values = builtopts_values();
++  Vector<std::pair<StringRefNull, bool>> items;
++  for (const int i : IndexRange(values.size())) {
++    items.append({app_builtopts_info_fields[i].name, values[i]});
++  }
++  return items;
++}
++#endif
++
+ }  // namespace blender
+diff --git a/source/blender/python/intern/bpy_app_build_options.hh b/source/blender/python/intern/bpy_app_build_options.hh
+index 2f7ef005..59704969 100644
+--- a/source/blender/python/intern/bpy_app_build_options.hh
++++ b/source/blender/python/intern/bpy_app_build_options.hh
+@@ -10,8 +10,18 @@
+ 
+ #include <Python.h>
+ 
++#ifdef WITH_BLENDER_AGENT_LIB
++#  include "BLI_string_ref.hh"
++#  include "BLI_vector.hh"
++#endif
++
+ namespace blender {
+ 
+ [[nodiscard]] PyObject *BPY_app_build_options_struct();
+ 
++#ifdef WITH_BLENDER_AGENT_LIB
++/** bpy.app.build_options without Python: each option's name and value, in their order. */
++Vector<std::pair<StringRefNull, bool>> BPY_app_build_options_items();
++#endif
++
+ }  // namespace blender
 diff --git a/source/blender/render/RE_pipeline.h b/source/blender/render/RE_pipeline.h
 index 07a58cb3..8940c94b 100644
 --- a/source/blender/render/RE_pipeline.h
@@ -1087,10 +1997,10 @@ index 75b66379..a12a2ef0 100644
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..7d7963bc
+index 00000000..2a9cf78a
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2877 @@
+@@ -0,0 +1,2945 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -1174,6 +2084,7 @@ index 00000000..7d7963bc
 +#include "DEG_depsgraph_query.hh"
 +
 +#include "../asset/ED_asset_mark_clear.hh"
++#include "intern/bpy_app_agent.hh"
 +#include "ED_render.hh"
 +#include "ED_screen.hh"
 +#include "ED_util.hh"
@@ -2648,6 +3559,73 @@ index 00000000..7d7963bc
 +  return BA_OK;
 +}
 +
++BA_API int32_t ba_app_json(char **out_json)
++{
++  if (!out_json) {
++    set_error("out_json is null");
++    return BA_ERR_INVALID_ARG;
++  }
++  if (!require_ctx()) {
++    return BA_ERR_NOT_INIT;
++  }
++  *out_json = dup_cstr(serialize_json_val(*BPY_app_agent_values()).c_str());
++  return BA_OK;
++}
++
++/* A bpy.app setter's error, "<Python exception type>: <message>", as BA_ERR_INVALID_ARG. */
++static int32_t app_error(const std::string &error)
++{
++  if (error.empty()) {
++    return BA_OK;
++  }
++  set_error(error.c_str());
++  return BA_ERR_INVALID_ARG;
++}
++
++BA_API int32_t ba_app_set(const char *name, const char *value_json)
++{
++  if (!name || !value_json) {
++    set_error("name and value_json are required");
++    return BA_ERR_INVALID_ARG;
++  }
++  if (!require_ctx()) {
++    return BA_ERR_NOT_INIT;
++  }
++  const std::shared_ptr<Value> value = parse_json_str(value_json);
++  if (!value) {
++    set_error("value_json is not JSON");
++    return BA_ERR_INVALID_ARG;
++  }
++  return app_error(BPY_app_agent_set(name, *value));
++}
++
++BA_API int32_t ba_app_is_job_running(const char *job_type, int32_t *out_running)
++{
++  if (!job_type || !out_running) {
++    set_error("job_type and out_running are required");
++    return BA_ERR_INVALID_ARG;
++  }
++  if (!require_ctx()) {
++    return BA_ERR_NOT_INIT;
++  }
++  bool running = false;
++  const int32_t status = app_error(BPY_app_agent_is_job_running(job_type, running));
++  *out_running = running;
++  return status;
++}
++
++BA_API int32_t ba_app_memory_usage_undo(uint64_t *out_bytes)
++{
++  if (!out_bytes) {
++    set_error("out_bytes is null");
++    return BA_ERR_INVALID_ARG;
++  }
++  if (!require_ctx()) {
++    return BA_ERR_NOT_INIT;
++  }
++  *out_bytes = BPY_app_agent_memory_usage_undo();
++  return BA_OK;
++}
 +BA_API int32_t ba_gpu_info_json(char **out_json)
 +{
 +  if (!out_json) {
@@ -3970,10 +4948,10 @@ index 00000000..7d7963bc
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..5d98c3ae
+index 00000000..21799f59
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,344 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -4065,7 +5043,16 @@ index 00000000..5d98c3ae
 +/* Blender's session temp directory (bpy.app.tempdir), which ba_shutdown removes; *out_path is
 + * freed with ba_free_string. */
 +BA_API int32_t ba_tempdir_session(char **out_path);
-+
++/* bpy.app's values (see bpy_app_agent.hh) as a JSON object; *out_json is freed with
++ * ba_free_string. */
++BA_API int32_t ba_app_json(char **out_json);
++/* Sets a writable bpy.app member to the JSON value; BA_ERR_INVALID_ARG with the error as
++ * "<Python exception type>: <message>" when its setter refuses. */
++BA_API int32_t ba_app_set(const char *name, const char *value_json);
++/* bpy.app.is_job_running(job_type); an unknown job type is BA_ERR_INVALID_ARG as above. */
++BA_API int32_t ba_app_is_job_running(const char *job_type, int32_t *out_running);
++/* bpy.app.memory_usage_undo(). */
++BA_API int32_t ba_app_memory_usage_undo(uint64_t *out_bytes);
 +/* --- Blend file I/O --- */
 +BA_API int32_t ba_file_reset(int32_t width, int32_t height, int32_t samples, int32_t fps);
 +BA_API int32_t ba_file_open(const char *filepath, int32_t allow_scripts, int32_t *out_object_count);
