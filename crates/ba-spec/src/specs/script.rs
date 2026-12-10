@@ -55,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "module_paths": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Read-only directories module files are imported from, statically (import { f } from './mod.js') and dynamically (const { f } = await import('./mod.js')). Defaults to config.script_module_paths. \"bpy\" and \"mathutils\" are builtin modules, imported from anywhere."
+                    "description": "Read-only directories module files are imported from, statically (import { f } from './mod.js') and dynamically (const { f } = await import('./mod.js')). Defaults to config.script_module_paths. \"bpy\", \"mathutils\" and \"bpy_extras.object_utils\" are builtin modules, imported from anywhere."
                 },
                 "path": {
                     "title": "Program file, run instead of code",

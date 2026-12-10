@@ -151,6 +151,17 @@ class __Matrix {
   get median_scale() { return Math.pow(Math.abs((this.n === 4 ? this.to_3x3() : this).determinant()), 1 / 3); }
   to_scale() { return this.decompose()[2]; }
   set translation(v) { if (this.n < 4) throw new Error("mathutils: Matrix.translation needs a 4x4 matrix"); const t = __seq(v), m = this.m; m[12] = t[0]; m[13] = t[1]; m[14] = t[2]; if (this.__wb !== undefined) this.__wb(m); }
+  /* bpy's Matrix.normalized (normalize_m3, normalize_m4): unit axes in float32; a 4x4's translation stays. */
+  normalized() {
+    const n = this.n; if (n !== 3 && n !== 4) throw new Error("Matrix.normalize(): can only use a 3x3 or 4x4 matrix");
+    const r = __copyOf(this.m);
+    for (let c = 0; c < 3; c++) {
+      const o = n * c; let d = __f32(__f32(__f32(r[o] * r[o]) + __f32(r[o + 1] * r[o + 1])) + __f32(r[o + 2] * r[o + 2]));
+      if (d > 1.0e-35) { d = __f32(Math.sqrt(d)); const f = __f32(1 / d); for (let i = 0; i < 3; i++) r[o + i] = r[o + i] * f; } else { d = 0; for (let i = 0; i < 3; i++) r[o + i] = 0; }
+      if (n === 4 && d !== 0) r[o + 3] = r[o + 3] / d;
+    }
+    return __Matrix.of(r, n);
+  }
   transposed() { const n = this.n, a = this.m, r = __arr(n * n); for (let c = 0; c < n; c++) for (let row = 0; row < n; row++) r[n * row + c] = a[n * c + row]; return __Matrix.of(r, n); }
   determinant() {
     const n = this.n, m = this.m, a = new Float64Array(n * n);

@@ -820,3 +820,47 @@ return { quat, euler, vec, keys, seq };"#,
         );
     });
 }
+
+/// bpy_extras.object_utils.world_to_camera_view, as Blender's Python gives it: reference values
+/// from stock Blender 5.3 (bpy_extras/object_utils.py) for a perspective camera with shift,
+/// sensor_fit VERTICAL and a scaled object, an ortho camera, and a point behind both.
+#[test]
+fn world_to_camera_view_matches_blender() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng, "teartest-script-math-w2cv");
+        let out = s.script(
+            r#"import { world_to_camera_view } from 'bpy_extras.object_utils';
+const s = C.scene;
+s.render.resolution_x = 1920; s.render.resolution_y = 1080; s.render.pixel_aspect_x = 1.0; s.render.pixel_aspect_y = 1.0;
+const cd = D.cameras.new('P'); cd.lens = 42.0; cd.sensor_fit = 'VERTICAL'; cd.sensor_height = 20.0; cd.shift_x = 0.13; cd.shift_y = -0.07;
+const p = D.objects.new('P', cd); s.collection.objects.link(p);
+p.location = [3.0, -4.0, 2.5]; p.rotation_euler = [1.1, 0.2, 0.7]; p.scale = [1.5, 0.8, 2.0];
+const od = D.cameras.new('O'); od.type = 'ORTHO'; od.ortho_scale = 7.5; od.shift_x = -0.1;
+const o = D.objects.new('O', od); s.collection.objects.link(o);
+o.location = [-2.0, 1.0, 6.0]; o.rotation_euler = [0.3, -0.4, 2.0];
+C.view_layer.update();
+const pts = [Vector([0.5, 1.0, 0.25]), Vector([-1.2, 2.0, 1.0]), Vector([6.0, -8.0, 4.0])];
+return { persp: pts.flatMap((v) => world_to_camera_view(s, p, v).toArray()), ortho: pts.flatMap((v) => world_to_camera_view(s, o, v).toArray()),
+  global: typeof globalThis.world_to_camera_view };"#,
+        );
+        // Blender 5.3: world_to_camera_view(scene, obj, coord) for each point.
+        #[rustfmt::skip]
+        let persp = [
+            0.7837589979171753, 0.8383601307868958, 5.725781440734863,
+            0.5827252864837646, 1.1945600509643555, 7.109139442443848,
+            0.560243546962738, 0.9842762351036072, -5.0903143882751465,
+        ];
+        #[rustfmt::skip]
+        let ortho = [
+            0.1736803948879242, -0.3573845326900482, 4.000725269317627,
+            0.41117194294929504, -0.09728579968214035, 4.276091575622559,
+            -0.9177167415618896, -0.11414207518100739, -3.566136360168457,
+        ];
+        assert_floats(&out, "persp", &persp, 1e-6);
+        assert_floats(&out, "ortho", &ortho, 1e-6);
+        assert_eq!(out["global"], json!("undefined"), "{out}");
+    });
+}

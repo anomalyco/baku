@@ -610,6 +610,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// The builtin module "mathutils": pure-JS Vector, Matrix, Euler, Quaternion and Color.
     const MATHUTILS: &str = include_str!("mathutils.js");
 
+    /// The builtin module "bpy_extras.object_utils": world_to_camera_view, as Blender's.
+    const BPY_EXTRAS_OBJECT_UTILS: &str = include_str!("bpy_extras_object_utils.js");
+
     /// "bpy" in a build without the RNA binding: data and context say they are missing.
     const BPY_WITHOUT_RNA: &str = "export const data = __rna.D;
 export const context = __rna.C;
@@ -646,14 +649,18 @@ export default Object.freeze({ data, context });
     fn builtins(with_rna: bool) -> Result<&'static [(&'static str, CompiledModule)], CommandError> {
         fn compile(bpy: &str) -> Result<Builtins, String> {
             let bpy = format!("{bpy}{FS}");
-            [("bpy", bpy.as_str()), ("mathutils", MATHUTILS)]
-                .into_iter()
-                .map(|(id, code)| {
-                    Modules::precompile(code, id, false)
-                        .map(|compiled| (id, compiled.module))
-                        .map_err(|error| error.to_string())
-                })
-                .collect()
+            [
+                ("bpy", bpy.as_str()),
+                ("mathutils", MATHUTILS),
+                ("bpy_extras.object_utils", BPY_EXTRAS_OBJECT_UTILS),
+            ]
+            .into_iter()
+            .map(|(id, code)| {
+                Modules::precompile(code, id, false)
+                    .map(|compiled| (id, compiled.module))
+                    .map_err(|error| error.to_string())
+            })
+            .collect()
         }
         static WITH_RNA: OnceLock<Result<Builtins, String>> = OnceLock::new();
         static WITHOUT_RNA: OnceLock<Result<Builtins, String>> = OnceLock::new();
@@ -3502,7 +3509,7 @@ export default Object.freeze({ data, context });
                     format!("script.run: {message}{by}"),
                 )
                 .with_details(json!({"import": specifier, "param": param}))
-                .with_hint("Imports load \"bpy\", \"mathutils\" and files under module_paths (or config.script_module_paths): import './x.js' or 'dir/x.js', never an absolute path or one leaving them.")
+                .with_hint("Imports load \"bpy\", \"mathutils\", \"bpy_extras.object_utils\" and files under module_paths (or config.script_module_paths): import './x.js' or 'dir/x.js', never an absolute path or one leaving them.")
             }
             other => CommandError::new(ErrorCode::InternalError, format!("script.run: {other}")),
         }

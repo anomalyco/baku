@@ -1,6 +1,6 @@
 //! script.run's modules: psychoscript-std's module system (static and dynamic imports, live
-//! bindings, one instance of each module per run) over ba's [`Loader`]. The builtins "bpy" and
-//! "mathutils" are answered first, compiled once per process; every other specifier names a file
+//! bindings, one instance of each module per run) over ba's [`Loader`]. The builtins "bpy",
+//! "mathutils" and "bpy_extras.object_utils" are answered first, compiled once per process; every other specifier names a file
 //! under the module paths, read through an [`FsLoader`] (read-only, confined to the paths, cached
 //! by path, size and modification time) with ba's resolution: a relative import from a module
 //! resolves next to it, one from the program against its file's directory or else each module
