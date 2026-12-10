@@ -42,8 +42,9 @@ fn png_bytes() -> Vec<u8> {
 
 fn temp_dir(tag: &str) -> PathBuf {
     let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("ba-mcp-rs17-{tag}-{}-{unique}", std::process::id()));
+    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
+    let dir = std::path::Path::new("/tmp")
+        .join(format!("ba-mcp-rs17-{tag}-{}-{unique}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

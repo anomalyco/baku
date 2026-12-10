@@ -30,8 +30,12 @@ fn temp_root() -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir =
-        std::env::temp_dir().join(format!("ba-jobs-contract-{}-{}", std::process::id(), nanos));
+    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
+    let dir = std::path::Path::new("/tmp").join(format!(
+        "ba-jobs-contract-{}-{}",
+        std::process::id(),
+        nanos
+    ));
     fs::create_dir_all(&dir).expect("create temp root");
     dir
 }

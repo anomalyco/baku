@@ -321,7 +321,8 @@ struct TempDir {
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
+        // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
+        let path = std::path::Path::new("/tmp").join(format!(
             "ba-rs14-{tag}-{}-{}",
             std::process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)

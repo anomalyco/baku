@@ -23,8 +23,9 @@ struct Tmp(PathBuf);
 
 impl Tmp {
     fn new(tag: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("ba-idle-shutdown-{tag}-{}", std::process::id()));
+        // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
+        let dir = std::path::Path::new("/tmp")
+            .join(format!("ba-idle-shutdown-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)

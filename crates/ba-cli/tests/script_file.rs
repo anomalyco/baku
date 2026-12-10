@@ -19,7 +19,8 @@ fn ba(dir: &Path, runtime: &Path, session: &str, args: &[&str]) -> Output {
 
 #[test]
 fn script_file_imports_next_to_it_takes_module_paths_and_names_itself_in_errors() {
-    let base = std::env::temp_dir().join(format!("ba-script-file-{}", std::process::id()));
+    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
+    let base = std::path::Path::new("/tmp").join(format!("ba-script-file-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let (prod, kit, runtime) = (base.join("prod"), base.join("kit"), base.join("rt"));
     for dir in [&prod.join("lib"), &kit, &runtime] {

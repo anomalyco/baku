@@ -39,8 +39,9 @@ struct DaemonGuard {
 impl DaemonGuard {
     fn start(tag: &str) -> Self {
         let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"));
-        let root =
-            std::env::temp_dir().join(format!("ba-cli-latency-{tag}-{}", std::process::id()));
+        // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
+        let root = std::path::Path::new("/tmp")
+            .join(format!("ba-cli-latency-{tag}-{}", std::process::id()));
         let rt_dir = root.join("blender-agent");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&rt_dir).expect("mkdir runtime dir");
@@ -268,7 +269,7 @@ fn a_panicking_test_stops_its_daemon() {
     let pid = observed.load(Ordering::SeqCst);
     assert!(pid > 0, "the daemon pid was never recorded");
     let lock = ba_supervisor::life_lock_path(
-        &std::env::temp_dir()
+        &std::path::Path::new("/tmp")
             .join(format!("ba-cli-latency-panic-{}", std::process::id()))
             .join("blender-agent"),
         "lat-test",
