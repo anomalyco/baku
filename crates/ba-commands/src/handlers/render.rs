@@ -1852,8 +1852,8 @@ fn write_preview(
     ))
 }
 
-/// The `preview` of a written PNG or JPEG (`mime`) of `bytes` bytes: the file itself when a
-/// model can take it as it is, else a model-sized copy.
+/// The `preview` of a written JPEG or RGB PNG (`mime`) of `bytes` bytes: the file itself when it
+/// reaches a model as it is, else a model image of it.
 fn preview_of_file(
     ctx: &CommandContext<'_>,
     path: &Path,
@@ -1866,7 +1866,7 @@ fn preview_of_file(
             format!("Could not read the written image: {e}"),
         )
     })?;
-    if ba_imaging::is_model_sized(width, height, bytes) {
+    if ba_imaging::reaches_model_unchanged(mime, width, height, bytes, false) {
         return Ok(preview_object(path, mime, width, height, bytes));
     }
     write_preview(ctx, path, ba_imaging::model_image_file(path))
@@ -1996,7 +1996,15 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         let png = image.png(alpha)?;
         write_bytes(&out, &png)?;
         let stats = image_stats_json(&out)?;
-        let picture = if ba_imaging::is_model_sized(image.width, image.height, png.len() as u64) {
+        let transparent =
+            alpha && ba_imaging::is_transparent(image.width, image.height, &image.data);
+        let picture = if ba_imaging::reaches_model_unchanged(
+            "image/png",
+            image.width,
+            image.height,
+            png.len() as u64,
+            transparent,
+        ) {
             preview_object(
                 &out,
                 "image/png",

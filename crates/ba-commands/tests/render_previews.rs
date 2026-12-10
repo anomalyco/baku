@@ -240,6 +240,46 @@ fn previews_are_model_sized(eng: &BlenderEngine) {
     .unwrap_err();
     assert_eq!(err.code, ErrorCode::ValidationError, "{err:?}");
 
+    // A PNG within the edge cap that OpenCode would re-encode (over 384 KiB of base64, over
+    // 256x256 px, opaque) is not handed over as it is: its preview is a JPEG of the same size,
+    // which OpenCode passes on unchanged.
+    ok!("session.reset", json!({"width": 64, "height": 36}));
+    ok!(
+        "script.run",
+        json!({"code": "bpy.ops.mesh.primitive_plane_add({size: 20});\n\
+                        const sc = C.scene;\n\
+                        const cam = D.objects.new('Cam', D.cameras.new('Cam'));\n\
+                        sc.collection.objects.link(cam);\n\
+                        cam.location = [0, 0, 5];\n\
+                        sc.camera = cam;\n\
+                        const mat = D.materials.new('Noise');\n\
+                        mat.use_nodes = true;\n\
+                        const nt = mat.node_tree;\n\
+                        const tex = nt.nodes.new('ShaderNodeTexNoise');\n\
+                        tex.inputs.get('Scale').default_value = 200;\n\
+                        nt.links.new(tex.outputs.get('Color'), nt.nodes.get('Principled BSDF').inputs.get('Base Color'));\n\
+                        D.objects.get('Plane').data.materials.append(mat);\n\
+                        const sun = D.objects.new('Sun', D.lights.new('Sun', 'SUN'));\n\
+                        sc.collection.objects.link(sun);\n\
+                        sc.render.engine = 'CYCLES';\n\
+                        sc.cycles.samples = 1;"}),
+    );
+    let out = dir.join("detailed.png");
+    let result = ok!(
+        "render.frame",
+        json!({"path": out, "width": 1024, "height": 1024}),
+    );
+    assert!(
+        result["bytes"].as_u64().unwrap().div_ceil(3) * 4 > 384 * 1024,
+        "the PNG is one OpenCode re-encodes: {result}"
+    );
+    assert_ne!(preview_path(&result), out, "{result}");
+    assert_eq!(result["preview"]["mime"], "image/jpeg", "{result}");
+    assert_eq!(
+        check_preview(&result).dimensions(),
+        (1024, 1024),
+        "{result}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

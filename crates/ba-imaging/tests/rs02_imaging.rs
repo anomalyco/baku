@@ -2,13 +2,13 @@
 //! 6-tile compositor benchmark. Pure Rust; no Blender initialization needed.
 
 use ba_imaging::{
-    ContactSheetOptions, ContactSheetTile, LabelPosition, MODEL_IMAGE_MAX_BYTES,
-    MODEL_IMAGE_MAX_EDGE, RgbTile, auto_cols, auto_label_scale, compose_contact_sheet,
+    ContactSheetOptions, ContactSheetTile, LabelPosition, MODEL_IMAGE_MAX_BASE64_BYTES,
+    MODEL_IMAGE_MAX_EDGE, RgbTile, auto_cols, auto_label_scale, base64_len, compose_contact_sheet,
     compose_contact_sheet_rgb8, compose_contact_sheet_with, compute_image_stats, fit_image_rgb8,
-    frame_label, is_model_sized, label_band_height, model_image_extension, model_image_file,
-    model_image_rgba8, title_strip_height,
+    frame_label, is_transparent, label_band_height, model_image_extension, model_image_file,
+    model_image_rgba8, reaches_model_unchanged, title_strip_height,
 };
-use image::{GenericImageView, GrayImage, Luma, Rgb, RgbImage};
+use image::{GenericImageView, GrayImage, Luma, Rgb, RgbImage, RgbaImage};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -148,34 +148,104 @@ fn model_images_fit_the_long_edge_and_never_upscale() {
     }
 }
 
+/// Pseudo-random RGBA bytes (xorshift), which no codec compresses.
+fn noise(len: usize, seed: u32) -> Vec<u8> {
+    let mut state = seed;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect()
+}
+
+fn jpeg_len(rgb: &RgbImage, quality: u8) -> u64 {
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
+        .encode_image(rgb)
+        .unwrap();
+    bytes.len() as u64
+}
+
 #[test]
-fn model_images_are_jpeg_unless_the_image_has_alpha() {
+fn model_jpegs_take_the_highest_quality_that_fits_the_budget() {
+    // A smooth image fits at quality 100.
+    let smooth = gradient(MODEL_IMAGE_MAX_EDGE, 882, 7);
+    let rgba = image::DynamicImage::ImageRgb8(smooth).to_rgba8();
+    let image = model_image_rgba8(rgba.width(), rgba.height(), rgba.as_raw(), false).unwrap();
+    assert_eq!((image.mime, image.quality), ("image/jpeg", Some(100)));
+
+    // Noise at full size does not: the quality is the highest whose base64 fits, and the
+    // choice is the same every time.
+    let (w, h) = (MODEL_IMAGE_MAX_EDGE, MODEL_IMAGE_MAX_EDGE);
+    let mut pixels = noise(w as usize * h as usize * 4, 0x2545_f491);
+    for px in pixels.chunks_mut(4) {
+        px[3] = 255;
+    }
+    let image = model_image_rgba8(w, h, &pixels, false).unwrap();
+    let again = model_image_rgba8(w, h, &pixels, false).unwrap();
+    assert_eq!(image.bytes, again.bytes, "deterministic");
+    assert_eq!(
+        (image.width, image.height),
+        (w, h),
+        "fits without shrinking"
+    );
+    let quality = image.quality.unwrap();
+    assert!(quality < 100, "{quality}");
+    assert!(base64_len(image.bytes.len() as u64) <= MODEL_IMAGE_MAX_BASE64_BYTES);
+    let rgb = image::DynamicImage::ImageRgba8(RgbaImage::from_raw(w, h, pixels).unwrap()).to_rgb8();
+    assert_eq!(jpeg_len(&rgb, quality), image.bytes.len() as u64);
+    assert!(
+        base64_len(jpeg_len(&rgb, quality + 1)) > MODEL_IMAGE_MAX_BASE64_BYTES,
+        "quality {} would also fit",
+        quality + 1
+    );
+    // OpenCode passes such a JPEG on unchanged.
+    assert!(reaches_model_unchanged(
+        image.mime,
+        image.width,
+        image.height,
+        image.bytes.len() as u64,
+        false
+    ));
+}
+
+#[test]
+fn model_images_are_png_only_when_transparent() {
     let dir = TempDir::new("model-image");
     let (w, h) = (64, 32);
+    // Half the pixels transparent: a transparent image, kept as PNG with every pixel.
     let mut rgba = Vec::new();
     for i in 0..w * h {
         rgba.extend_from_slice(&[200, 100, 50, if i % 2 == 0 { 0 } else { 255 }]);
     }
-
-    let opaque = model_image_rgba8(w, h, &rgba, false).unwrap();
-    assert_eq!(opaque.mime, "image/jpeg");
-    assert_eq!(model_image_extension(opaque.mime), "jpg");
-    assert_eq!(
-        image::guess_format(&opaque.bytes).unwrap(),
-        image::ImageFormat::Jpeg
-    );
-
+    assert!(is_transparent(w, h, &rgba));
     let transparent = model_image_rgba8(w, h, &rgba, true).unwrap();
-    assert_eq!(transparent.mime, "image/png");
+    assert_eq!((transparent.mime, transparent.quality), ("image/png", None));
     assert_eq!(model_image_extension(transparent.mime), "png");
     let decoded = image::load_from_memory(&transparent.bytes)
         .unwrap()
         .to_rgba8();
     assert_eq!(decoded.as_raw(), &rgba, "a same-size PNG keeps every pixel");
 
-    // Files follow the same rule: a PNG with an alpha channel stays PNG, an RGB one becomes JPEG.
+    // Without alpha the same pixels are a JPEG.
+    let opaque = model_image_rgba8(w, h, &rgba, false).unwrap();
+    assert_eq!(opaque.mime, "image/jpeg");
+    assert_eq!(model_image_extension(opaque.mime), "jpg");
+
+    // Alpha that is almost all opaque (OpenCode would make it a JPEG anyway) is a JPEG of the
+    // pixels over black.
+    let mut nearly = vec![255u8; (w * h * 4) as usize];
+    nearly[3] = 0;
+    assert!(!is_transparent(w, h, &nearly));
+    let image = model_image_rgba8(w, h, &nearly, true).unwrap();
+    assert_eq!(image.mime, "image/jpeg");
+
+    // Files follow the same rule: a transparent PNG stays PNG, an RGB one becomes JPEG.
     let with_alpha = dir.path().join("alpha.png");
-    image::RgbaImage::from_raw(w, h, rgba.clone())
+    RgbaImage::from_raw(w, h, rgba.clone())
         .unwrap()
         .save(&with_alpha)
         .unwrap();
@@ -189,37 +259,58 @@ fn model_images_are_jpeg_unless_the_image_has_alpha() {
 }
 
 #[test]
-fn model_images_stay_under_the_byte_cap() {
-    // Noise with alpha does not compress: a full-size PNG of it is over the cap.
+fn transparent_pngs_over_the_budget_shrink_until_they_fit() {
+    // Noise with alpha does not compress: a full-size PNG of it is over the budget; it keeps its
+    // alpha and shrinks instead.
     let (w, h) = (MODEL_IMAGE_MAX_EDGE, MODEL_IMAGE_MAX_EDGE);
-    let mut state = 0x2545_f491_u32;
-    let noise: Vec<u8> = (0..w as usize * h as usize * 4)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
+    let noise = noise(w as usize * h as usize * 4, 0x2545_f491);
+    assert!(is_transparent(w, h, &noise));
     let image = model_image_rgba8(w, h, &noise, true).unwrap();
-    assert!(image.bytes.len() as u64 <= MODEL_IMAGE_MAX_BYTES);
+    assert!(base64_len(image.bytes.len() as u64) <= MODEL_IMAGE_MAX_BASE64_BYTES);
     assert!(image.width < w && image.width == image.height);
     assert_eq!(image.mime, "image/png");
     let decoded = image::load_from_memory(&image.bytes).unwrap();
     assert_eq!(decoded.dimensions(), (image.width, image.height));
+    assert!(reaches_model_unchanged(
+        image.mime,
+        image.width,
+        image.height,
+        image.bytes.len() as u64,
+        true
+    ));
 }
 
+/// What OpenCode v2.4.2 passes on unchanged (photon-normalize.ts normalize): any JPEG, and a PNG
+/// of at most 384 KiB of base64 or 256x256 pixels, or a transparent one; nothing over the edge
+/// cap or 5 MiB of base64.
 #[test]
-fn files_already_model_sized_are_recognised() {
-    assert!(is_model_sized(
-        MODEL_IMAGE_MAX_EDGE,
-        882,
-        MODEL_IMAGE_MAX_BYTES
-    ));
-    assert!(is_model_sized(512, 512, 1));
-    assert!(!is_model_sized(MODEL_IMAGE_MAX_EDGE + 1, 10, 1));
-    assert!(!is_model_sized(10, MODEL_IMAGE_MAX_EDGE + 1, 1));
-    assert!(!is_model_sized(512, 512, MODEL_IMAGE_MAX_BYTES + 1));
+fn images_that_reach_the_model_unchanged_are_recognised() {
+    let budget = MODEL_IMAGE_MAX_BASE64_BYTES / 4 * 3;
+    let small_png = 384 * 1024 / 4 * 3;
+    for (mime, w, h, bytes, transparent, want) in [
+        ("image/jpeg", MODEL_IMAGE_MAX_EDGE, 882, budget, false, true),
+        (
+            "image/jpeg",
+            MODEL_IMAGE_MAX_EDGE,
+            882,
+            budget + 1,
+            false,
+            false,
+        ),
+        ("image/jpeg", MODEL_IMAGE_MAX_EDGE + 1, 10, 1, false, false),
+        ("image/png", 1024, 1024, small_png, false, true),
+        ("image/png", 1024, 1024, small_png + 1, false, false),
+        ("image/png", 1024, 1024, small_png + 1, true, true),
+        ("image/png", 256, 256, budget, false, true),
+        ("image/png", 256, 257, small_png + 1, false, false),
+        ("image/png", 10, MODEL_IMAGE_MAX_EDGE + 1, 1, true, false),
+    ] {
+        assert_eq!(
+            reaches_model_unchanged(mime, w, h, bytes, transparent),
+            want,
+            "{mime} {w}x{h} {bytes} B transparent={transparent}"
+        );
+    }
 }
 #[test]
 fn contact_sheet_layout_colors_and_labels() {

@@ -162,7 +162,7 @@ fn device_schema() -> Value {
 fn preview_result() -> Value {
     json!({
         "type": "object",
-        "description": "The image for a model to look at, which MCP attaches: the written file itself when it is a PNG or JPEG of at most 1568 px on the long side and 3.75 MB, else a copy in the session's RAM directory downscaled to that size (never up), JPEG, or PNG when the image has alpha; an OPEN_EXR's preview is its render colour-managed with the scene's view transform, look, exposure, gamma and display, as Blender saves a PNG.",
+        "description": "The image for a model to look at, which MCP attaches, encoded so OpenCode passes it on unchanged: the written file itself when it is at most 1568 px on the long side and 5 MiB as base64 and is a JPEG, or a PNG of at most 384 KiB as base64 or 256x256 px, or a transparent PNG; else a copy in the session's RAM directory downscaled to 1568 px (never up), JPEG at the highest quality that fits 5 MiB as base64, or PNG when it is transparent (over 5% of pixels with alpha below 250); an OPEN_EXR's preview is its render colour-managed with the scene's view transform, look, exposure, gamma and display, as Blender saves a PNG.",
         "properties": {
             "path": {"type": "string"},
             "mime": {"type": "string", "enum": ["image/png", "image/jpeg"]},
