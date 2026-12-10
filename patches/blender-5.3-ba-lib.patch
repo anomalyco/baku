@@ -735,10 +735,10 @@ index 75b66379..95f44514 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..b1e6dccb
+index 00000000..7a4f0fe0
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2818 @@
+@@ -0,0 +1,2819 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -756,6 +756,8 @@ index 00000000..b1e6dccb
 +#include <sstream>
 +#include <string>
 +#include <sys/stat.h>
++
++#include <fmt/format.h>
 +
 +#include "MEM_guardedalloc.h"
 +
@@ -1301,9 +1303,8 @@ index 00000000..b1e6dccb
 +  if (!std::isfinite(v)) {
 +    return "null";
 +  }
-+  char buf[32];
-+  const std::to_chars_result res = std::to_chars(buf, buf + sizeof(buf), v);
-+  return std::string(buf, res.ptr);
++  /* Shortest round-trip form. */
++  return fmt::format("{}", v);
 +}
 +
 +std::string json_num(double v)
@@ -6840,10 +6841,10 @@ index 00000000..04079b86
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_internal.hh b/source/creator/ba_shim_internal.hh
 new file mode 100644
-index 00000000..b1f71293
+index 00000000..737c0ee0
 --- /dev/null
 +++ b/source/creator/ba_shim_internal.hh
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,109 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -6852,7 +6853,6 @@ index 00000000..b1f71293
 +
 +#include "ba_shim.h"
 +
-+#include <charconv>
 +#include <cmath>
 +#include <cstdio>
 +#include <cstdlib>
