@@ -374,7 +374,9 @@ mod tests {
         // A second open in the same process conflicts like any other process's would.
         assert_eq!(probe(&path).pid(), Some(std::process::id()));
         lock.release();
-        assert_eq!(probe(&path), Liveness::Gone);
+        // Released once no other reference remains (a process another test thread is
+        // spawning shares it until its exec).
+        assert!(wait_gone(&path, Instant::now() + Duration::from_secs(5)));
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -397,7 +399,7 @@ mod tests {
         drop(lock);
         assert!(probe(&path).is_alive());
         second.release();
-        assert_eq!(probe(&path), Liveness::Gone);
+        assert!(wait_gone(&path, Instant::now() + Duration::from_secs(5)));
         let _ = std::fs::remove_dir_all(dir);
     }
 

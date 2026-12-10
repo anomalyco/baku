@@ -10,6 +10,9 @@
 //! The files are compatible with wrappers that run `flock` on `<prefix>-<n>.lock` (such as a
 //! `gpu-slot.sh` script): with the same prefix and slot count, both count against one budget.
 //!
+//! A lock taken on a file that was replaced between open and lock is dropped and taken again
+//! (fstat == stat by device and inode).
+//!
 //! A holder writes who it is into its lock file ([`Holder`]) and clears it on release, so a
 //! process that cannot get in can name the holders ([`slot_states`]) instead of sending anyone
 //! looking for lock files. A wrapper's slot has no record, and neither has one whose holder was
@@ -281,6 +284,21 @@ fn unlock(file: &File) {
     let _ = file.unlock();
 }
 
+/// Lock slot file `path` if it is free, on the file at the path: a lock taken on a file that
+/// was replaced between open and lock (device and inode differ) is dropped and taken again.
+fn lock_slot(path: &Path) -> io::Result<Option<File>> {
+    loop {
+        let file = open_lock_file(path)?;
+        if !try_lock(&file)? {
+            return Ok(None);
+        }
+        if crate::liveness::locked_at(&file, path) {
+            return Ok(Some(file));
+        }
+        unlock(&file);
+    }
+}
+
 /// Write who holds the slot into its lock file; a read-only lock file (another user's) keeps
 /// no record.
 fn write_holder(file: &File, session: Option<&str>, lock: Option<&Path>) {
@@ -370,8 +388,7 @@ pub fn try_acquire_as(
     }
     for index in 1..=slots {
         let path = lock_path(prefix, index);
-        let file = open_lock_file(&path)?;
-        if try_lock(&file)? {
+        if let Some(file) = lock_slot(&path)? {
             write_holder(&file, session, lock);
             crate::liveness::close_in_forked_children(file.as_raw_fd());
             return Ok(Some(GpuSlot { file, index, path }));
@@ -609,6 +626,12 @@ mod tests {
         let named = slot_states(&prefix, 1)[0].holder.clone().expect("holder");
         assert_eq!(named.session.as_deref(), Some("gone"));
         drop(life);
+        // Released once no other reference remains (a process another test thread is spawning
+        // shares it until its exec).
+        assert!(crate::liveness::wait_gone(
+            &life_path,
+            Instant::now() + Duration::from_secs(5)
+        ));
         let states = slot_states(&prefix, 1);
         assert!(states[0].taken && states[0].holder.is_none(), "{states:?}");
         drop(held);

@@ -37,7 +37,7 @@ Every location can be overridden: `BLENDER_AGENT_RUNTIME_DIR`,
 | Code | Linux-only part | macOS | Windows |
 | --- | --- | --- | --- |
 | `ba-supervisor/src/liveness.rs`, `process.rs` | `flock`, `pthread_atfork`; signal by `pidfd_open`/`pidfd_send_signal` | works; signals with `kill` right after the lock check | `LockFileEx`; `OpenProcess`/`TerminateProcess` |
-| `ba-supervisor/src/gpu_slot.rs` (GPU slots) | `flock` on `<prefix>-<n>.lock`, default prefix `/tmp/ba-<uid>/gpu-slot` | works (POSIX) | `File::try_lock` (`LockFileEx`) path is compiled in; default prefix needs a Windows location |
+| `ba-supervisor/src/gpu_slot.rs` (GPU slots) | `flock` on `<prefix>-<n>.lock`, default prefix `~/.blender-agent/gpu-slot` | works (POSIX) | `File::try_lock` (`LockFileEx`) path is compiled in; default prefix needs a Windows location |
 | `ba-supervisor/src/session.rs` | `pre_exec` + `setsid`, socket chmod | works | `CREATE_NEW_PROCESS_GROUP`/`DETACHED_PROCESS`; Job Object so workers die with the owner |
 | `ba-supervisor/src/paths.rs` | `statfs` `f_type` (network filesystem report) | `statfs` `f_fstypename`; `sun_path` is 104 bytes, `MAX_SOCKET_PATH_BYTES` is 100 | no Unix sockets |
 | `ba-daemon` socket chmod | `PermissionsExt` | works | ACLs |

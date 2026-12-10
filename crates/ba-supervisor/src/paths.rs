@@ -99,11 +99,16 @@ pub fn validate_session_id(session_id: &str) -> Result<()> {
     }
 }
 
-/// Default GPU slot lock prefix (`/tmp/ba-<uid>/gpu-slot`, files `gpu-slot-<n>.lock`): one
-/// fixed per-user location, so every daemon of the user shares the slots whatever its runtime
-/// dir or TMPDIR. Set config.gpu_slot_prefix to share slots across users or with a wrapper.
+/// Default GPU slot lock prefix (`~/.blender-agent/gpu-slot`, files `gpu-slot-<n>.lock`): one
+/// fixed per-user location in the home runtime folder, whatever BLENDER_AGENT_RUNTIME_DIR says,
+/// because the GPU belongs to the machine: every daemon of the user, and every script that takes
+/// a slot by path, shares these. Nothing age-cleans it (unlike /tmp). Set config.gpu_slot_prefix
+/// to share slots with other users.
 pub fn default_gpu_slot_prefix() -> PathBuf {
-    PathBuf::from(format!("/tmp/ba-{}", effective_uid())).join("gpu-slot")
+    ba_protocol::platform::home_dir()
+        .unwrap_or_else(|| PathBuf::from("/"))
+        .join(".blender-agent")
+        .join("gpu-slot")
 }
 
 /// The session's socket: `<root>/sockets/<id>.sock`, or `<root>/s/<hash>.sock` when that exceeds

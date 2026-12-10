@@ -82,7 +82,7 @@ fn config_properties() -> Value {
         "gpu_slot_prefix": {
             "type": ["string", "null"],
             "minLength": 1,
-            "description": "Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default /tmp/ba-<uid>/gpu-slot. A shared path shares slots across users; a flock wrapper script's prefix with the same slot count counts both against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX."
+            "description": "Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default ~/.blender-agent/gpu-slot (whatever BLENDER_AGENT_RUNTIME_DIR says). A shared path shares slots across users; a flock wrapper script's prefix with the same slot count counts both against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX."
         },
         "gpu_slots_for_cpu_renders": {
             "type": "boolean",

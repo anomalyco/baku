@@ -89,7 +89,10 @@ pub struct ServerOptions {
 impl Default for ServerOptions {
     fn default() -> Self {
         Self {
-            socket_path: PathBuf::from("/tmp/ba-default.sock"),
+            socket_path: ba_supervisor::socket_path_for(
+                &ba_supervisor::resolve_runtime_root(None),
+                "default",
+            ),
             session_id: "default".to_string(),
             token: None,
             gpu: false,

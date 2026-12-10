@@ -31,7 +31,7 @@ pub fn runtime_dir() -> PathBuf {
         return std::path::absolute(&dir).unwrap_or(dir);
     }
     home_dir()
-        .unwrap_or_else(std::env::temp_dir)
+        .unwrap_or_else(|| PathBuf::from("/"))
         .join(".blender-agent")
 }
 
@@ -92,7 +92,8 @@ pub fn state_dir() -> PathBuf {
     std::env::temp_dir().join("blender-agent")
 }
 
-/// The user's home directory: `HOME`, or `USERPROFILE` on Windows.
+/// The user's home directory: `HOME`, or `USERPROFILE` on Windows, else the user database's
+/// (a process started without `HOME`, such as some services).
 pub fn home_dir() -> Option<PathBuf> {
     if let Some(home) = non_empty(std::env::var_os("HOME")) {
         return Some(PathBuf::from(home));
@@ -100,7 +101,7 @@ pub fn home_dir() -> Option<PathBuf> {
     if cfg!(windows) {
         return non_empty(std::env::var_os("USERPROFILE")).map(PathBuf::from);
     }
-    None
+    std::env::home_dir()
 }
 
 /// Expand a leading `~` or `~/` against [`home_dir`]. Other paths are returned unchanged.

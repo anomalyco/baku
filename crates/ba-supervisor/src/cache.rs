@@ -55,13 +55,11 @@ impl ShaderCache {
                 root: PathBuf::from(dir).join("blender-agent"),
             };
         }
-        if let Some(home) = std::env::var_os("HOME") {
-            return Self {
-                root: PathBuf::from(home).join(".cache").join("blender-agent"),
-            };
-        }
         Self {
-            root: PathBuf::from("/tmp/blender-agent-cache"),
+            root: ba_protocol::platform::home_dir()
+                .unwrap_or_else(|| PathBuf::from("/"))
+                .join(".cache")
+                .join("blender-agent"),
         }
     }
 
