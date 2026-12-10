@@ -42,7 +42,7 @@ fn main() {
     }
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--trial-watchdog") {
-        harness::daemon::run_trial_watchdog(args.get(2).map_or("", String::as_str));
+        harness::daemon::run_trial_watchdog();
         return;
     }
     harness::sanitize_env();
