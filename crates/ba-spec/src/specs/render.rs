@@ -179,9 +179,26 @@ fn reference_result() -> Value {
                     "scale": {"type": "number", "description": "Size of the reference's content over the render's (above 1: the render shows it smaller), about the image centre."},
                     "rotation_deg": {"type": "number", "description": "Rotation of the reference's content against the render's, degrees, positive clockwise on screen."},
                     "edge_distance_px": edge,
-                    "luma_mean": {"type": "object", "description": "Mean Rec. 709 luma, 0..1, of {render, reference}."},
-                    "rgb_mean": {"type": "object", "description": "Mean [R, G, B], 0..1, of {render, reference}."}
+                    "luma_mean": {
+                        "type": "object",
+                        "description": "Mean Rec. 709 luma, 0..1.",
+                        "properties": {"render": {"type": "number"}, "reference": {"type": "number"}},
+                        "required": ["render", "reference"],
+                        "additionalProperties": false
+                    },
+                    "rgb_mean": {
+                        "type": "object",
+                        "description": "Mean [R, G, B], 0..1.",
+                        "properties": {
+                            "render": {"type": "array", "items": {"type": "number"}},
+                            "reference": {"type": "array", "items": {"type": "number"}}
+                        },
+                        "required": ["render", "reference"],
+                        "additionalProperties": false
+                    }
                 },
+                "required": ["shift_px", "scale", "rotation_deg", "edge_distance_px", "luma_mean", "rgb_mean"],
+                "additionalProperties": false,
                 "description": "The similarity transform (shift_px of the image centre, scale, rotation_deg) fitted robustly to the 4 x 4 block matches, the edge distance and the means."
             },
             "regions": {
@@ -191,10 +208,13 @@ fn reference_result() -> Value {
                     "shift_px": {"type": "array", "items": shift},
                     "luma_diff": {"type": "array", "items": {"type": "number"}},
                     "edge_distance_px": {"type": "array", "items": edge}
-                }
+                },
+                "required": ["shift_px", "luma_diff", "edge_distance_px"],
+                "additionalProperties": false
             }
         },
-        "required": ["width", "height", "crop", "scale", "aspect_differs", "global", "regions"]
+        "required": ["width", "height", "crop", "scale", "aspect_differs", "global", "regions"],
+        "additionalProperties": false
     })
 }
 
