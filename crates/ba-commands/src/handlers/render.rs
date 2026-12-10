@@ -323,17 +323,18 @@ fn record_cycles_device(device: &str, why_cpu: Option<String>) {
     }
 }
 
-/// The devices a request tries, in order: `AUTO` walks [`ba_protocol::CYCLES_AUTO_ORDER`] in a
-/// GPU session and resolves to CPU without probing in a GPU-free one; any other name is the
-/// only candidate.
+/// The devices a request tries, in order. In a GPU session `AUTO` walks
+/// [`ba_protocol::CYCLES_AUTO_ORDER`] and any other name is the only candidate; a GPU-free
+/// session resolves every request to CPU without probing (enumerating a GPU backend opens the
+/// GPU, and the Cycles add-on's preference is METAL on Apple silicon).
 fn device_candidates(device: &str, gpu: bool) -> Vec<String> {
     match (device, gpu) {
         ("AUTO", true) => ba_protocol::CYCLES_AUTO_ORDER
             .iter()
             .map(|d| d.to_string())
             .collect(),
-        ("AUTO", false) => vec!["CPU".to_string()],
-        (other, _) => vec![other.to_string()],
+        (other, true) => vec![other.to_string()],
+        (_, false) => vec!["CPU".to_string()],
     }
 }
 
@@ -385,6 +386,14 @@ pub(crate) fn activate_cycles_device(
 /// opened later brings its own value, and that value then decides, as it does in Blender.
 pub fn init_cycles_device(eng: &BlenderEngine, config: &ba_protocol::BaConfig) {
     if !eng.gpu_enabled() {
+        // No compute device: the Cycles add-on preference becomes NONE (Linux's default; Apple
+        // silicon's is METAL, which has Cycles enumerate, and so open, the GPU even for a CPU
+        // render). The scene keeps its own scene.cycles.device.
+        let scene_device = rna_str(eng, "scene.cycles.device");
+        let _ = activate_cycles_device(eng, "CPU");
+        if let Some(device) = scene_device {
+            let _ = eng.rna_set_str("scene.cycles.device", &device);
+        }
         return;
     }
     if let Err(e) = activate_cycles_device(eng, &config.cycles_device) {
@@ -4487,6 +4496,8 @@ mod tests {
         );
         // A GPU-free session never probes GPU backends, and a named device is the only try.
         assert_eq!(device_candidates("AUTO", false), ["CPU"]);
+        assert_eq!(device_candidates("METAL", false), ["CPU"]);
+        assert_eq!(device_candidates("OPTIX", false), ["CPU"]);
         assert_eq!(device_candidates("CUDA", true), ["CUDA"]);
         assert_eq!(device_candidates("CPU", true), ["CPU"]);
     }

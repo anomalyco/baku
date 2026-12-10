@@ -1,6 +1,6 @@
 //! A GPU-free daemon (gpu = false, the default) never opens the GPU: Workbench/EEVEE
 //! renders, `session.ping {"init_gpu": true}` and CUDA/OptiX Cycles devices fail fast with
-//! INVALID_STATE, Cycles renders run on the CPU, and the process holds no NVIDIA device.
+//! INVALID_STATE, Cycles renders run on the CPU, and the process holds no GPU device.
 //! Also covers scene.cycles.device surviving incremental engine and samples changes.
 
 use ba_daemon::ServerOptions;
@@ -102,15 +102,31 @@ fn cycles_device(stream: &mut UnixStream) -> String {
     value["result"].as_str().unwrap_or_default().to_string()
 }
 
-/// Device nodes of the GPU this process has open (/dev/nvidia*, /dev/dri/*).
+/// GPU devices this process has open: device nodes on Linux (/dev/nvidia*, /dev/dri/*).
+#[cfg(target_os = "linux")]
 fn open_gpu_devices() -> Vec<String> {
-    let Ok(entries) = fs::read_dir("/proc/self/fd") else {
-        return Vec::new();
-    };
-    entries
+    fs::read_dir("/proc/self/fd")
+        .expect("read /proc/self/fd")
         .filter_map(|e| fs::read_link(e.ok()?.path()).ok())
         .map(|p| p.to_string_lossy().into_owned())
         .filter(|p| p.starts_with("/dev/nvidia") || p.starts_with("/dev/dri/"))
+        .collect()
+}
+
+/// GPU devices this process has open: on macOS the GPU user clients it created
+/// (IOGPUDeviceUserClient, what opening an MTLDevice creates).
+#[cfg(target_os = "macos")]
+fn open_gpu_devices() -> Vec<String> {
+    let out = std::process::Command::new("ioreg")
+        .args(["-r", "-c", "IOGPUDeviceUserClient", "-l", "-w0"])
+        .output()
+        .expect("run ioreg");
+    assert!(out.status.success(), "ioreg failed");
+    let creator = format!("\"IOUserClientCreator\" = \"pid {},", std::process::id());
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.contains(&creator))
+        .map(|line| line.trim().to_string())
         .collect()
 }
 
