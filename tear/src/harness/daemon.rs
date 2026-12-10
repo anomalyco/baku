@@ -13,11 +13,11 @@
 //! removing it: at Drop, and when a trial reuses the folder. A host tear kills (a host timeout
 //! kills its process group) runs no Drop, and supervised daemons run in sessions of their own, so
 //! each host process has a watchdog outside its group ([`start_trial_watchdog`]) that sweeps once
-//! the host is gone: every folder whose lock is free. A host's first trial sweeps too.
+//! the host is gone: every folder whose lock is free. That is how a daemon of either kind dies
+//! with its host, on every OS. A host's first trial sweeps too.
 //!
 //! Two ways to start ([`Launch`]): `Direct` spawns ba-daemon with explicit flags (`--no-idle` or
-//! `--idle-shutdown N`, `--gpu` only when asked and BA_TEAR_GPU=1) from a dedicated long-lived
-//! thread with PR_SET_PDEATHSIG=SIGKILL, so the daemon dies with the host; `Supervisor` starts it
+//! `--idle-shutdown N`, `--gpu` only when asked and BA_TEAR_GPU=1); `Supervisor` starts it
 //! through `ba_supervisor::SessionManager` (runtime dir = the trial's, daemon program =
 //! $BA_TEAR_BIN_DIR/ba-daemon) for lifecycle and recovery tests; the supervisor setsid()s its
 //! daemons, so every PID it reports is recorded and killed on Drop.
@@ -355,34 +355,6 @@ fn stop_then_remove(dir: &Path, stop_first: bool) -> bool {
     true
 }
 
-type Job = Box<dyn FnOnce() + Send>;
-
-/// Runs `f` on one thread that lives as long as the host: PR_SET_PDEATHSIG fires when the
-/// spawning *thread* exits, so spawning from a scoped round thread would kill the daemon early.
-fn on_spawner<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
-    static TX: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
-    let tx = TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Job>();
-        std::thread::Builder::new()
-            .name("ba-tear-spawner".into())
-            .spawn(move || {
-                for job in rx {
-                    job();
-                }
-            })
-            .expect("spawn the spawner thread");
-        Mutex::new(tx)
-    });
-    let (rtx, rrx) = mpsc::channel();
-    tx.lock()
-        .expect("spawner lock")
-        .send(Box::new(move || {
-            let _ = rtx.send(f());
-        }))
-        .expect("spawner alive");
-    rrx.recv().expect("spawner answered")
-}
-
 pub struct Daemon {
     session: String,
     launch: Launch,
@@ -495,27 +467,8 @@ impl Daemon {
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::from(log))
                     .stderr(Stdio::from(log2));
-                let parent = std::process::id();
-                // SAFETY: only async-signal-safe libc calls between fork and exec.
-                unsafe {
-                    cmd.pre_exec(move || {
-                        if libc::prctl(
-                            libc::PR_SET_PDEATHSIG,
-                            libc::SIGKILL as libc::c_ulong,
-                            0,
-                            0,
-                            0,
-                        ) != 0
-                        {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        if libc::getppid() as u32 != parent {
-                            return Err(std::io::Error::other("the host died before exec"));
-                        }
-                        Ok(())
-                    });
-                }
-                let child = on_spawner(move || cmd.spawn())
+                let child = cmd
+                    .spawn()
                     .map_err(|e| fail(format!("spawn {}: {e}", bin.display())))?;
                 d.child = Some(child);
                 d.token = opts.token.clone();

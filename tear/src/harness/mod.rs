@@ -13,8 +13,8 @@
 //!   either directly ([`DaemonOpts::direct`]) or through the real supervisor
 //!   ([`DaemonOpts::supervised`], `ba_supervisor::SessionManager`). Session ids are
 //!   `teartest-<name>`. GPU stays off unless the caller asks and BA_TEAR_GPU=1. Daemons die with
-//!   the host (PR_SET_PDEATHSIG for direct spawns, PID-guarded SIGKILL on Drop for supervised
-//!   ones) and are only ever signalled by their exact PID.
+//!   the host (Drop, else the host's watchdog: see [`daemon`]) and are only ever signalled by
+//!   their exact PID.
 //! - [`client`]: [`Client`], a raw socket client over ba-protocol framing with request ids.
 //!   Every error reply is checked for **M-ALL-2** before the caller sees it.
 //! - [`probe`]: the independent `bpy.data` oracle through `script.run` (see [`crate::model`]
