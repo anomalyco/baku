@@ -273,11 +273,38 @@ fn windowed_patch(img: &Luma, x0: i64, y0: i64, pw: usize, ph: usize) -> Vec<f64
 /// phase-only correlation: whitening the spectrum amplifies the 8-bit quantisation noise of
 /// real images and flattens the peak.
 fn correlate(a: &[f64], b: &[f64], w: usize, h: usize) -> ([f64; 2], f64) {
-    let energy = |p: &[f64]| p.iter().map(|v| v * v).sum::<f64>();
-    let norm = (energy(a) * energy(b)).sqrt();
-    let (mut ar, mut ai) = (a.to_vec(), vec![0.0; w * h]);
+    correlate_with(&Spectrum::of(a, w, h), b)
+}
+
+/// A windowed patch's FFT and energy, kept to correlate it with several patches.
+struct Spectrum {
+    re: Vec<f64>,
+    im: Vec<f64>,
+    energy: f64,
+    w: usize,
+    h: usize,
+}
+
+impl Spectrum {
+    fn of(patch: &[f64], w: usize, h: usize) -> Self {
+        let (mut re, mut im) = (patch.to_vec(), vec![0.0; w * h]);
+        fft2(&mut re, &mut im, w, h, false);
+        Self {
+            re,
+            im,
+            energy: patch.iter().map(|v| v * v).sum(),
+            w,
+            h,
+        }
+    }
+}
+
+/// [`correlate`] with the first patch's spectrum already taken.
+fn correlate_with(a: &Spectrum, b: &[f64]) -> ([f64; 2], f64) {
+    let (w, h) = (a.w, a.h);
+    let norm = (a.energy * b.iter().map(|v| v * v).sum::<f64>()).sqrt();
+    let (ar, ai) = (&a.re, &a.im);
     let (mut br, mut bi) = (b.to_vec(), vec![0.0; w * h]);
-    fft2(&mut ar, &mut ai, w, h, false);
     fft2(&mut br, &mut bi, w, h, false);
     let (mut cr, mut ci) = (vec![0.0; w * h], vec![0.0; w * h]);
     for k in 0..w * h {
@@ -366,6 +393,76 @@ pub fn block_match(render: &Luma, reference: &Luma, cols: u32, rows: u32) -> Vec
         (reference.width, reference.height),
         "block_match needs images of the same size"
     );
+    let (cols, rows) = (cols.max(1), rows.max(1));
+    let cell = render
+        .width
+        .div_ceil(cols)
+        .max(render.height.div_ceil(rows));
+    let factor = cell.div_ceil(MATCH_CELL_MAX).max(1);
+    if factor == 1 {
+        return match_level(render, reference, cols, rows);
+    }
+    // Large cells: match box-filtered images whose cells are at most MATCH_CELL_MAX px, then
+    // refine each match at full resolution on a MATCH_CELL_MAX patch around the cell centre.
+    let k = f64::from(factor);
+    let coarse = match_level(
+        &render.box_down(factor),
+        &reference.box_down(factor),
+        cols,
+        rows,
+    );
+    let fit = |extent: u32| {
+        let p = MATCH_CELL_MAX as usize;
+        if p as u32 <= extent {
+            p
+        } else {
+            pow2_at_least(extent) / 2
+        }
+    };
+    let (pw, ph) = (fit(render.width), fit(render.height));
+    coarse
+        .into_iter()
+        .map(|m| {
+            let [col, row] = m.cell;
+            let cx = f64::from(col * render.width / cols + (col + 1) * render.width / cols) / 2.0;
+            let cy = f64::from(row * render.height / rows + (row + 1) * render.height / rows) / 2.0;
+            let (ax, ay) = patch_origin(render, cx, cy, pw, ph);
+            let a = Spectrum::of(&windowed_patch(render, ax, ay, pw, ph), pw, ph);
+            let mut shift = [m.shift[0] * k, m.shift[1] * k];
+            let mut response = m.response;
+            for limit in [k, 1.0] {
+                let b = windowed_patch_at(
+                    reference,
+                    ax as f64 + shift[0],
+                    ay as f64 + shift[1],
+                    pw,
+                    ph,
+                );
+                let (residual, r) = correlate_with(&a, &b);
+                // A residual within the coarse level's pixel (then a fraction of one) refines;
+                // a larger one is another peak.
+                if residual[0].abs() <= limit && residual[1].abs() <= limit {
+                    shift = [shift[0] + residual[0], shift[1] + residual[1]];
+                    response = r;
+                }
+            }
+            BlockMatch {
+                cell: m.cell,
+                center: [ax as f64 + pw as f64 / 2.0, ay as f64 + ph as f64 / 2.0],
+                shift,
+                response,
+            }
+        })
+        .collect()
+}
+
+/// Cells and patches of the block matching are at most this many pixels on a side: larger
+/// cells are matched on box-filtered images first, then refined at full resolution on a patch
+/// of this size (a power of two, for the FFT).
+const MATCH_CELL_MAX: u32 = 128;
+
+/// Block matching at one resolution, as [`block_match`] describes it.
+fn match_level(render: &Luma, reference: &Luma, cols: u32, rows: u32) -> Vec<BlockMatch> {
     let coarse = coarse_shift(render, reference);
     let offset = [coarse[0].round(), coarse[1].round()];
     let (cols, rows) = (cols.max(1), rows.max(1));
@@ -396,9 +493,9 @@ pub fn block_match(render: &Luma, reference: &Luma, cols: u32, rows: u32) -> Vec
                 pw,
                 ph,
             );
-            let a = windowed_patch(render, ax, ay, pw, ph);
+            let a = Spectrum::of(&windowed_patch(render, ax, ay, pw, ph), pw, ph);
             let b = windowed_patch(reference, bx, by, pw, ph);
-            let (first, mut response) = correlate(&a, &b, pw, ph);
+            let (first, mut response) = correlate_with(&a, &b);
             let mut shift = [(bx - ax) as f64 + first[0], (by - ay) as f64 + first[1]];
             for _ in 0..2 {
                 let b = windowed_patch_at(
@@ -408,7 +505,7 @@ pub fn block_match(render: &Luma, reference: &Luma, cols: u32, rows: u32) -> Vec
                     pw,
                     ph,
                 );
-                let (residual, r) = correlate(&a, &b, pw, ph);
+                let (residual, r) = correlate_with(&a, &b);
                 // Only a sub-pixel residual refines; a larger one is another peak.
                 if residual[0].abs() <= 1.0 && residual[1].abs() <= 1.0 {
                     shift = [shift[0] + residual[0], shift[1] + residual[1]];
@@ -543,8 +640,25 @@ fn warp(reference: &Luma, t: &Similarity) -> Luma {
 /// reference warped by the estimate so far (the residual is small, where the correlation peak is
 /// most accurate) and fitting the composed correspondences again.
 pub fn estimate_similarity(render: &Luma, reference: &Luma, cols: u32, rows: u32) -> Similarity {
+    refine_similarity(
+        &block_match(render, reference, cols, rows),
+        render,
+        reference,
+        cols,
+        rows,
+    )
+}
+
+/// [`estimate_similarity`] from block matches already made.
+fn refine_similarity(
+    matches: &[BlockMatch],
+    render: &Luma,
+    reference: &Luma,
+    cols: u32,
+    rows: u32,
+) -> Similarity {
     let (w, h) = (render.width, render.height);
-    let mut estimate = fit_similarity(&block_match(render, reference, cols, rows), w, h);
+    let mut estimate = fit_similarity(matches, w, h);
     for _ in 0..2 {
         let warped = warp(reference, &estimate);
         let matches: Vec<BlockMatch> = block_match(render, &warped, cols, rows)
@@ -630,14 +744,16 @@ pub fn edges(img: &Luma) -> Vec<bool> {
             if mag[i] <= 0.0 {
                 continue;
             }
-            // Quantise the gradient direction to 0, 45, 90 or 135 degrees.
-            let angle = gy[i].atan2(gx[i]).to_degrees().rem_euclid(180.0);
-            let (dx, dy) = if !(22.5..157.5).contains(&angle) {
+            // Quantise the gradient direction to 0, 45, 90 or 135 degrees (tan 22.5 deg =
+            // sqrt(2) - 1).
+            let (ax, ay) = (gx[i].abs(), gy[i].abs());
+            let tan = std::f64::consts::SQRT_2 - 1.0;
+            let (dx, dy) = if ay <= ax * tan {
                 (1, 0)
-            } else if angle < 67.5 {
-                (1, 1)
-            } else if angle < 112.5 {
+            } else if ax <= ay * tan {
                 (0, 1)
+            } else if (gx[i] > 0.0) == (gy[i] > 0.0) {
+                (1, 1)
             } else {
                 (-1, 1)
             };
@@ -836,7 +952,7 @@ pub fn compare(render: &RgbImage, reference: &RgbImage, grid: u32) -> Comparison
     );
     let (lr, lf) = (Luma::from_rgb8(render), Luma::from_rgb8(reference));
     let matches = block_match(&lr, &lf, grid, grid);
-    let transform = estimate_similarity(&lr, &lf, grid, grid);
+    let transform = refine_similarity(&matches, &lr, &lf, grid, grid);
     let (er, ef) = (edges(&lr), edges(&lf));
     let maps = EdgeMaps {
         render_distance: distance_to(&er, w, h),
@@ -963,4 +1079,70 @@ pub fn comparison_composite(render: &RgbImage, reference: &RgbImage) -> Result<R
         ..crate::ContactSheetOptions::default()
     };
     crate::contact_sheet::compose_contact_sheet_image(tiles, &options)
+}
+
+// --------------------------------------------------------------------------- //
+// A render against a reference file
+// --------------------------------------------------------------------------- //
+
+/// A render compared with a reference image file: how the reference was fitted to the render,
+/// the comparison on a 4 x 4 grid, and the composite.
+#[derive(Debug, Clone)]
+pub struct ReferenceComparison {
+    pub fit: ReferenceFit,
+    pub comparison: Comparison,
+    pub composite: RgbImage,
+}
+
+/// The grid of a reference comparison: 4 x 4 cells.
+pub const REFERENCE_GRID: u32 = 4;
+
+/// Reads a PNG or JPEG reference (any file name), over black where it has alpha.
+pub fn read_reference(path: &std::path::Path) -> Result<RgbImage, String> {
+    let img = image::ImageReader::open(path)
+        .and_then(|reader| reader.with_guessed_format())
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?
+        .decode()
+        .map_err(|e| format!("cannot decode {}: {e}", path.display()))?;
+    Ok(over_black(&img.to_rgba8()))
+}
+
+/// RGB of RGBA pixels composited over black.
+fn over_black(rgba: &image::RgbaImage) -> RgbImage {
+    RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let [r, g, b, a] = rgba.get_pixel(x, y).0;
+        let over = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+        image::Rgb([over(r), over(g), over(b)])
+    })
+}
+
+/// A render's top-down RGBA8 pixels (over black when `alpha`, else their RGB) compared with the
+/// reference file at `reference`, fitted to the render's size ([`fit_reference`]).
+pub fn compare_with_reference(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    alpha: bool,
+    reference: &std::path::Path,
+) -> Result<ReferenceComparison, String> {
+    let pixels = image::RgbaImage::from_raw(width, height, rgba.to_vec()).ok_or_else(|| {
+        format!(
+            "RGBA buffer has {} bytes for a {width}x{height} image",
+            rgba.len()
+        )
+    })?;
+    let render = if alpha {
+        over_black(&pixels)
+    } else {
+        RgbImage::from_fn(width, height, |x, y| {
+            let [r, g, b, _] = pixels.get_pixel(x, y).0;
+            image::Rgb([r, g, b])
+        })
+    };
+    let (fitted, fit) = fit_reference(&read_reference(reference)?, width, height);
+    Ok(ReferenceComparison {
+        fit,
+        comparison: compare(&render, &fitted, REFERENCE_GRID),
+        composite: comparison_composite(&render, &fitted)?,
+    })
 }

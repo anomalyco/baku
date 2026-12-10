@@ -158,6 +158,46 @@ fn device_schema() -> Value {
     })
 }
 
+/// render.frame's reference result. Pixels are the render's, x right, y down; a shift says
+/// where the reference shows what the render shows.
+fn reference_result() -> Value {
+    let shift = json!({"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "[dx, dy] px: the reference shows the render's content dx right and dy down of where the render has it; move the render's content by it to match."});
+    let edge = json!({"type": ["number", "null"], "description": "Edge distance in px: the mean distance from each image's edges (Sobel, thinned, Otsu threshold) to the other's nearest edge, averaged both ways; null where neither has an edge."});
+    json!({
+        "type": "object",
+        "description": "With the reference param: the render compared with the reference, fitted to the render's size.",
+        "properties": {
+            "width": {"type": "integer", "description": "The reference file's width."},
+            "height": {"type": "integer"},
+            "crop": {"type": "array", "items": {"type": "integer"}, "description": "[x, y, width, height] of the reference used, in reference pixels: all of it unless the aspects differ."},
+            "scale": {"type": "number", "description": "Render pixels per reference pixel."},
+            "aspect_differs": {"type": "boolean", "description": "The aspect ratios differ, so the reference was cropped to the render's."},
+            "global": {
+                "type": "object",
+                "properties": {
+                    "shift_px": shift,
+                    "scale": {"type": "number", "description": "Size of the reference's content over the render's (above 1: the render shows it smaller), about the image centre."},
+                    "rotation_deg": {"type": "number", "description": "Rotation of the reference's content against the render's, degrees, positive clockwise on screen."},
+                    "edge_distance_px": edge,
+                    "luma_mean": {"type": "object", "description": "Mean Rec. 709 luma, 0..1, of {render, reference}."},
+                    "rgb_mean": {"type": "object", "description": "Mean [R, G, B], 0..1, of {render, reference}."}
+                },
+                "description": "The similarity transform (shift_px of the image centre, scale, rotation_deg) fitted robustly to the 4 x 4 block matches, the edge distance and the means."
+            },
+            "regions": {
+                "type": "object",
+                "description": "The 4 x 4 grid of cells, each list row-major from the top-left (index = 4 * row + column): the cell's shift_px by block matching and edge_distance_px, both in whole px, and luma_diff (render minus reference mean luma, -1..1).",
+                "properties": {
+                    "shift_px": {"type": "array", "items": shift},
+                    "luma_diff": {"type": "array", "items": {"type": "number"}},
+                    "edge_distance_px": {"type": "array", "items": edge}
+                }
+            }
+        },
+        "required": ["width", "height", "crop", "scale", "aspect_differs", "global", "regions"]
+    })
+}
+
 /// The result's preview (render.frame, render.contact_sheet).
 fn preview_result() -> Value {
     json!({
@@ -202,7 +242,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     "camera": {"type": "string", "minLength": 1, "description": "Camera object to render through; scene.camera and camera-bound markers are restored afterwards."},
                     "file_format": {"type": "string", "enum": ["PNG", "JPEG", "OPEN_EXR"], "description": "Output format override (default: the scene's, which must be one of these); preset scene only, as the preview presets always write PNG."},
                     "film_transparent": {"type": "boolean", "description": "Transparent-film override."},
-                    "device": device_schema()
+                    "device": device_schema(),
+                    "reference": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "PNG or JPEG image to compare the render with (a target to match). The reference is fitted to the render: its largest centred crop with the render's aspect ratio, scaled to the render's size (result reference.crop, reference.scale, reference.aspect_differs). The preview becomes one composite: render | reference | difference (render minus reference luma: red brighter, blue darker, black equal; the reference's edges white, the render's green), labelled. The result gets reference: the numbers."
+                    }
                 },
                 "additionalProperties": false
             }),
@@ -216,6 +261,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "file_format": {"type": "string", "description": "Format written: the file_format param, else the scene's."},
                     "camera": {"type": ["string", "null"], "description": "Camera rendered through; null only when the scene has none."},
                     "camera_source": {"type": ["string", "null"], "enum": ["override", "marker", "scene", null], "description": "Where camera came from: the camera param, the camera-bound timeline marker active at the frame, or scene.camera."},
+                    "reference": reference_result(),
                 }),
             ),
             examples: vec![

@@ -131,6 +131,11 @@ pub fn model_image_rgba8(
     jpeg_fitted(rgb)
 }
 
+/// The model image of an RGB8 image: a JPEG, downscaled (never up) to MODEL_IMAGE_MAX_EDGE.
+pub fn model_image_rgb8(img: &RgbImage) -> Result<ModelImage, String> {
+    jpeg_fitted(capped(img.clone()))
+}
+
 /// The model image of a PNG or JPEG file (any file name), as [`model_image_rgba8`] makes it of
 /// its pixels: alpha when the file has an alpha channel.
 pub fn model_image_file(path: &Path) -> Result<ModelImage, String> {

@@ -1819,6 +1819,43 @@ fn image_stats_json(path: &Path) -> Result<Value, CommandError> {
     })
 }
 
+/// Rounded to `digits` decimals, -0 made 0.
+fn rounded(v: f64, digits: i32) -> f64 {
+    let f = 10f64.powi(digits);
+    (v * f).round() / f + 0.0
+}
+
+/// render.frame's `reference` result: how the reference was fitted, the global numbers (px to
+/// 0.1, scale to 1e-4, degrees to 0.01, luma and RGB to 0.001) and the 4 x 4 grid as row-major
+/// columns (shift and edge distance to whole px, a cell's match being accurate to about a
+/// quarter pixel; luma difference to 0.01).
+fn reference_json(r: &ba_imaging::align::ReferenceComparison) -> Value {
+    let px = |p: [f64; 2]| json!([rounded(p[0], 1), rounded(p[1], 1)]);
+    let dist = |d: Option<f64>| d.map(|d| rounded(d, 1));
+    let rgb = |c: [f64; 3]| json!(c.map(|v| rounded(v, 3)));
+    let c = &r.comparison;
+    json!({
+        "width": r.fit.source[0],
+        "height": r.fit.source[1],
+        "crop": r.fit.crop,
+        "scale": rounded(r.fit.scale, 4),
+        "aspect_differs": r.fit.aspect_differs,
+        "global": {
+            "shift_px": px(c.transform.shift),
+            "scale": rounded(c.transform.scale, 4),
+            "rotation_deg": rounded(c.transform.rotation_deg, 2),
+            "edge_distance_px": dist(c.edge_distance),
+            "luma_mean": {"render": rounded(c.luma_mean[0], 3), "reference": rounded(c.luma_mean[1], 3)},
+            "rgb_mean": {"render": rgb(c.rgb_mean[0]), "reference": rgb(c.rgb_mean[1])},
+        },
+        "regions": {
+            "shift_px": c.regions.iter().map(|g| json!([rounded(g.shift[0], 0), rounded(g.shift[1], 0)])).collect::<Vec<_>>(),
+            "luma_diff": c.regions.iter().map(|g| rounded(g.luma_diff, 2)).collect::<Vec<_>>(),
+            "edge_distance_px": c.regions.iter().map(|g| g.edge_distance.map(|d| rounded(d, 0))).collect::<Vec<_>>(),
+        },
+    })
+}
+
 /// A result's `preview`: the image a model is handed (MCP attaches it).
 fn preview_object(path: &Path, mime: &str, width: u32, height: u32, bytes: u64) -> Value {
     json!({
@@ -1972,6 +2009,19 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         &ctx.state.shm_dir,
     );
     ensure_parent(&out)?;
+    // Read before rendering, so a bad reference costs no render.
+    let reference = get_str(params, "reference")?
+        .map(|raw| {
+            let path = abs_path(raw);
+            ba_imaging::image_dimensions(&path)
+                .map(|_| path)
+                .map_err(|e| {
+                    CommandError::new(ErrorCode::NotFound, format!("reference: {e}")).with_hint(
+                        "Pass the path of a PNG or JPEG image to compare the render with.",
+                    )
+                })
+        })
+        .transpose()?;
 
     ensure_cycles_default_device(ctx, engine)?;
     let engine_source = if preview.is_some() {
@@ -1993,7 +2043,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         _ => ba_imaging::PngChannels::Rgb,
     };
     let alpha = channels == ba_imaging::PngChannels::Rgba;
-    let (width_px, height_px, render_ms, bytes, stats, picture) = if format == "PNG" {
+    let (width_px, height_px, render_ms, bytes, stats, mut picture, display) = if format == "PNG" {
         let (image, res) = render_frame_rgba(
             eng,
             engine,
@@ -2040,6 +2090,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             png.len() as u64,
             stats,
             picture,
+            Some(image),
         )
     } else {
         let guard = SceneFormatGuard::capture(eng);
@@ -2085,7 +2136,53 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
                 )?,
             ),
         };
-        (res.width, res.height, res.render_ms, bytes, stats, picture)
+        (
+            res.width,
+            res.height,
+            res.render_ms,
+            bytes,
+            stats,
+            picture,
+            display,
+        )
+    };
+    // With a reference, the picture is the comparison composite and the numbers come along.
+    let reference_report = match &reference {
+        None => None,
+        Some(path) => {
+            let pixels = match display {
+                Some(image) => image,
+                None => {
+                    let encoded = std::fs::read(&out).map_err(|e| {
+                        io_err(format!("Could not read {}: {e}", out.display()), "")
+                    })?;
+                    let (width, height, data) = ba_imaging::decode_rgba8(&encoded)
+                        .map_err(|e| io_err(format!("Could not read the render: {e}"), ""))?;
+                    RgbaImage {
+                        width,
+                        height,
+                        data,
+                    }
+                }
+            };
+            let compared = ba_imaging::align::compare_with_reference(
+                pixels.width,
+                pixels.height,
+                &pixels.data,
+                alpha,
+                path,
+            )
+            .map_err(|e| {
+                CommandError::new(ErrorCode::ValidationError, format!("reference: {e}"))
+                    .with_hint("Pass a PNG or JPEG image.")
+            })?;
+            picture = write_preview(
+                ctx,
+                &out.with_extension("reference"),
+                ba_imaging::model_image_rgb8(&compared.composite),
+            )?;
+            Some(reference_json(&compared))
+        }
     };
     let engine_name = engine
         .map(str::to_string)
@@ -2117,6 +2214,9 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "preview": picture,
         "warnings": [],
     });
+    if let Some(report) = reference_report {
+        result["reference"] = report;
+    }
     // Samples rendered with: the override (or the preset's 4), else the scene's own.
     let samples_used = match engine_name.as_str() {
         _ if samples != 0 => Some(samples),
