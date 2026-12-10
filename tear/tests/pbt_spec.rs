@@ -393,7 +393,7 @@ struct Daemon {
 }
 
 /// Stops the test's daemon when the test ends, also when the property panics: session.shutdown
-/// makes it release its snapshots dir in /dev/shm, then the temp dir is removed.
+/// makes it release its snapshots dir, then the temp dir is removed.
 struct DaemonStop;
 
 impl Drop for DaemonStop {
@@ -412,6 +412,8 @@ impl Daemon {
             let socket = dir.join("daemon.sock");
             let opts = ba_daemon::ServerOptions {
                 socket_path: socket.clone(),
+
+                runtime_root: socket.parent().unwrap().to_path_buf(),
                 session_id: "teartest-pbtspec".into(),
                 gpu: false,
                 idle_shutdown: Some(Duration::from_secs(600)),

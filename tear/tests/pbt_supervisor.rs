@@ -3,15 +3,15 @@
 //!   P-SUP-1  validate_session_id accepts exactly the documented grammar:
 //!            1..=SESSION_ID_MAX_LEN bytes, first ASCII alphanumeric, then
 //!            [A-Za-z0-9._-].
-//!   P-SUP-2  socket_path_for is deterministic, at most MAX_SOCKET_PATH_BYTES, distinct for
-//!            distinct (root, session), uses <root>/sockets/<id>.sock while it fits, and the
-//!            short /tmp root otherwise.
+//!   P-SUP-2  socket_path_for is deterministic, distinct for distinct (root, session), uses
+//!            <root>/sockets/<id>.sock while it fits and <root>/s/<hash>.sock otherwise, at most
+//!            MAX_SOCKET_PATH_BYTES whenever that short name fits (SessionManager refuses a
+//!            runtime root too long for it).
 //!   P-SUP-3  record/log/lock paths live inside the runtime root and differ per session.
 //!
 //! Nothing here starts a daemon: SessionManager::new only creates private directories.
 
 use ba_protocol::BaConfig;
-use ba_supervisor::paths::short_socket_root;
 use ba_supervisor::{
     MAX_SOCKET_PATH_BYTES, SESSION_ID_MAX_LEN, SessionManager, socket_path_for, validate_session_id,
 };
@@ -189,9 +189,10 @@ fn p_sup_2_socket_paths() {
     assert_eq!(path_bytes(&at_limit), MAX_SOCKET_PATH_BYTES);
     let longer_root = PathBuf::from(format!("/{}", "r".repeat(root_at_limit)));
     let fallback = socket_path_for(&longer_root, &id);
-    assert!(
-        fallback.starts_with(short_socket_root()),
-        "P-SUP-2: one byte over the limit must use the short root"
+    assert_eq!(
+        fallback.parent(),
+        Some(longer_root.join("s").as_path()),
+        "P-SUP-2: one byte over the limit must use the short name in the runtime root"
     );
     assert!(
         path_bytes(&fallback) <= MAX_SOCKET_PATH_BYTES,
@@ -211,8 +212,11 @@ fn p_sup_2_socket_paths() {
             a, a_again,
             "P-SUP-2: socket_path_for is not deterministic for ({root_a:?}, {id_a:?})"
         );
+        // <root>/s/<16 hex>.sock
+        let short_fits = path_bytes(&root_a) + "/s/0123456789abcdef.sock".len()
+            <= MAX_SOCKET_PATH_BYTES;
         assert!(
-            path_bytes(&a) <= MAX_SOCKET_PATH_BYTES,
+            !short_fits || path_bytes(&a) <= MAX_SOCKET_PATH_BYTES,
             "P-SUP-2: {a:?} is {} bytes for ({root_a:?}, {id_a:?})",
             path_bytes(&a)
         );
@@ -235,21 +239,17 @@ fn p_sup_2_socket_paths() {
             );
             cx.collect("direct");
         } else {
-            assert!(
-                a.starts_with(short_socket_root()),
-                "P-SUP-2: long root {root_a:?} did not use the short root"
-            );
             assert_eq!(
                 a.parent(),
-                Some(short_socket_root().as_path()),
-                "P-SUP-2: fallback must sit directly in the short root"
+                Some(root_a.join("s").as_path()),
+                "P-SUP-2: the short name must sit in <root>/s"
             );
             assert_eq!(
                 a.extension().and_then(|e| e.to_str()),
                 Some("sock"),
                 "P-SUP-2: fallback must end in .sock"
             );
-            cx.collect("short-root");
+            cx.collect("short-name");
         }
     })
     .property_id("P-SUP-2")

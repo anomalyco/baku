@@ -918,7 +918,7 @@ fn measure_snapshots(
             let save_ms = elapsed_ms(t);
             report.add(
                 Metric::ms(scene_name, "snapshot_save", round3(save_ms)).with_note(format!(
-                    "{name}.blend via BLO_write_file (RAM-backed scratch dir), {} bytes",
+                    "{name}.blend via BLO_write_file (scratch dir), {} bytes",
                     bytes
                 )),
             );
@@ -947,7 +947,7 @@ fn measure_snapshots(
 }
 
 fn snapshot_dir(_out_dir: &Path) -> PathBuf {
-    ba_protocol::shm_base_dir().join(format!("ba-bench-{}", std::process::id()))
+    ba_protocol::scratch_dir().join(format!("ba-bench-{}", std::process::id()))
 }
 
 fn warm_up(

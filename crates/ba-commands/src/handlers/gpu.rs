@@ -59,9 +59,14 @@ pub fn info_known() -> bool {
 /// it (ba-daemon sets it at start; in-process library use leaves it unset).
 static SESSION: OnceLock<String> = OnceLock::new();
 
-/// Record the session id GPU slots are held under; the first call wins.
-pub fn remember_session(session_id: impl Into<String>) {
+/// This daemon's life lock, named beside the session in the slot it holds.
+static LIFE_LOCK: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// Record the session id GPU slots are held under and its daemon's life lock; the first call
+/// wins.
+pub fn remember_session(session_id: impl Into<String>, life_lock: std::path::PathBuf) {
     let _ = SESSION.set(session_id.into());
+    let _ = LIFE_LOCK.set(life_lock);
 }
 
 /// Why this daemon has the GPU or not (config, environment, device probe), set once at start.
@@ -365,6 +370,7 @@ pub fn acquire() -> Result<(), CommandError> {
     }
     let mut request = SlotRequest::new(settings.slots, settings.min_free_mib, &settings.prefix);
     request.holder = SESSION.get().cloned();
+    request.holder_lock = LIFE_LOCK.get().cloned();
     // A background job gets its own bound, so a job that cannot be admitted fails instead of
     // pinning its daemon; a synchronous request gives up at its (possibly shorter) timeout.
     let in_job = cmd_jobs::current_scope().is_some();
@@ -953,7 +959,7 @@ mod tests {
     #[test]
     fn the_busy_error_names_the_holding_session() {
         let (s, _dir) = test_settings("holders", 2, 150);
-        let _one = gpu_slot::try_acquire_as(&s.prefix, 2, Some("shots-a"))
+        let _one = gpu_slot::try_acquire_as(&s.prefix, 2, Some("shots-a"), None)
             .unwrap()
             .unwrap();
         let _two = gpu_slot::try_acquire(&s.prefix, 2).unwrap().unwrap();

@@ -10,8 +10,8 @@ use ba_supervisor::ba_protocol::{
 };
 use ba_supervisor::serde_json::{self, Value, json};
 use ba_supervisor::{
-    DaemonLauncher, SessionManager, SessionRecord, SessionState, SupervisorError, pid_alive,
-    process_is_our_daemon, resolve_runtime_root, terminate_pid, validate_session_id, wait_pid_exit,
+    DaemonLauncher, LifeLock, Liveness, SessionManager, SessionRecord, SessionState, Signalled,
+    SupervisorError, life_lock_path, resolve_runtime_root, signal, validate_session_id, wait_gone,
 };
 use std::ffi::OsString;
 use std::fs;
@@ -52,6 +52,10 @@ fn fake_daemon_entry() {
     let session_id = arg_value(&args, "--session").unwrap_or_else(|| "fake".to_string());
     let token = arg_value(&args, "--token");
     let idle = arg_value(&args, "--idle-timeout");
+    if std::env::var_os("BA_FAKE_STUBBORN").is_some() {
+        // A daemon stuck in a long command: SIGTERM does nothing, only SIGKILL ends it.
+        unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+    }
 
     if let Some(path) = std::env::var_os("BA_FAKE_ARGV_FILE") {
         let payload = json!({
@@ -69,6 +73,30 @@ fn fake_daemon_entry() {
         let _ = fs::write(path, serde_json::to_vec_pretty(&payload).unwrap());
     }
 
+    // Like ba-daemon: the session's life lock first, held for the daemon's life. The planted
+    // variant takes a bare flock, without LifeLock's close-in-forked-children.
+    let runtime_root = resolve_runtime_root(None);
+    let lock_path = life_lock_path(&runtime_root, &session_id);
+    let bare = std::env::var_os("BA_FAKE_BARE_FLOCK").is_some().then(|| {
+        use std::os::fd::AsRawFd;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("bare lock file");
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+        fs::write(
+            &lock_path,
+            json!({"pid": std::process::id(), "started_at": 0.0}).to_string(),
+        )
+        .unwrap();
+        file
+    });
+    let life = bare
+        .is_none()
+        .then(|| LifeLock::acquire(&lock_path).expect("fake daemon life lock"));
     let _ = fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).expect("bind fake daemon socket");
     let _ = fs::set_permissions(&socket, fs::Permissions::from_mode(0o600));
@@ -99,7 +127,32 @@ fn fake_daemon_entry() {
             Err(_) => break,
         }
     }
+    // A clean exit, like ba-daemon's: socket, record, the session's snapshot dirs (the daemon
+    // holds the lock, so every one is its own or a gone predecessor's), then the lock.
     let _ = fs::remove_file(&socket);
+    let _ = fs::remove_file(
+        runtime_root
+            .join("sessions")
+            .join(format!("{session_id}.json")),
+    );
+    let prefix = format!("{session_id}-");
+    for entry in fs::read_dir(ba_protocol::platform::scratch_dir_in(&runtime_root))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name
+            .strip_prefix(&prefix)
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    if let Some(life) = life {
+        life.release();
+    }
+    drop(bare);
 }
 
 fn fake_handle(
@@ -182,12 +235,28 @@ fn fake_handle(
                 0.0,
             ),
             "session.shutdown" => {
-                shut = true;
+                shut = std::env::var_os("BA_FAKE_STUBBORN").is_none();
                 Response::ok(
                     request.id.clone(),
                     json!({"bye": true, "session_id": session_id}),
                     0.0,
                 )
+            }
+            // A child forked without exec (it shares the daemon's open files), then the
+            // daemon dies; the child sleeps on and reports its pid first.
+            "test.fork_then_die" => {
+                let child = unsafe { libc::fork() };
+                if child == 0 {
+                    unsafe {
+                        libc::sleep(5);
+                        libc::_exit(0);
+                    }
+                }
+                let _ = write_frame(
+                    &mut stream,
+                    &Response::ok(request.id.clone(), json!({"child": child}), 0.0),
+                );
+                unsafe { libc::_exit(0) };
             }
             "test.crash_once" => {
                 let marker = std::env::var_os("BA_FAKE_CRASH_MARKER");
@@ -280,11 +349,10 @@ impl Drop for SessionCleanup {
     fn drop(&mut self) {
         for status in self.manager.list_sessions() {
             let _ = self.manager.stop(&status.session_id);
-            if let Some(pid) = status.pid
-                && pid_alive(pid)
-                && process_is_our_daemon(pid, &status.socket_path)
+            if let Ok(lock) = self.manager.life_lock_path(&status.session_id)
+                && let Ok(Signalled::Sent(_)) = signal(&lock, libc::SIGKILL)
             {
-                terminate_pid(pid, Duration::from_secs(1));
+                wait_gone(&lock, Instant::now() + Duration::from_secs(5));
             }
         }
     }
@@ -326,11 +394,28 @@ fn test_manager(root: &Path) -> SessionManager {
     manager
 }
 
-fn wait_dead(pid: u32) {
+/// The pid holding the session's life lock: its running daemon.
+fn holder(manager: &SessionManager, session_id: &str) -> Option<u32> {
+    manager.liveness(session_id).unwrap().pid()
+}
+
+/// Wait until no daemon of the session runs (its life lock is released).
+fn wait_dead(manager: &SessionManager, session_id: &str) {
+    let lock = manager.life_lock_path(session_id).unwrap();
     assert!(
-        wait_pid_exit(pid, Duration::from_secs(10)),
-        "pid {pid} did not exit"
+        wait_gone(&lock, Instant::now() + Duration::from_secs(10)),
+        "the daemon of {session_id} did not exit"
     );
+}
+
+/// SIGKILL the session's daemon and wait until the kernel released its lock; returns its pid.
+fn sigkill(manager: &SessionManager, session_id: &str) -> u32 {
+    let pid = holder(manager, session_id).expect("a running daemon");
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+    wait_dead(manager, session_id);
+    pid
 }
 
 fn mode(path: &Path) -> u32 {
@@ -378,7 +463,7 @@ fn session_lifecycle_and_registry() {
         serde_json::from_slice(&fs::read(&record_path).unwrap()).expect("record json");
     assert_eq!(record.session_id, "alpha");
     assert!(!record.token.is_empty());
-    assert!(pid_alive(record.pid));
+    let pid = holder(&manager, "alpha").expect("alpha holds its lock");
     assert!(record.started_at > 0.0);
     assert!(record.socket_path.exists());
     assert!(record.log_file.exists());
@@ -388,13 +473,13 @@ fn session_lifecycle_and_registry() {
     let manager2 = test_manager(tmp.path());
     let second = manager2.ensure_running("alpha").expect("reuse alpha");
     let info = second.call_simple("session.info").expect("info");
-    assert_eq!(info["pid"].as_u64(), Some(u64::from(record.pid)));
+    assert_eq!(info["pid"].as_u64(), Some(u64::from(pid)));
     assert_eq!(info["session_id"], "alpha");
 
     let status = manager2.status("alpha").expect("status");
     assert!(status.running && status.healthy);
     assert_eq!(status.status, SessionState::Running);
-    assert_eq!(status.pid, Some(record.pid));
+    assert_eq!(status.pid, Some(pid));
     assert!(status.socket_exists);
     assert!(
         fs::metadata(&status.socket_path)
@@ -405,7 +490,12 @@ fn session_lifecycle_and_registry() {
     assert_eq!(mode(&status.socket_path), 0o600);
 
     assert!(manager2.stop("alpha").expect("stop"));
-    wait_dead(record.pid);
+    assert_eq!(
+        holder(&manager2, "alpha"),
+        None,
+        "stop returns once the daemon is gone"
+    );
+    assert!(!manager2.life_lock_path("alpha").unwrap().exists());
     assert!(!record_path.exists());
     assert!(!record.socket_path.exists());
     let stopped = manager2.status("alpha").expect("status after stop");
@@ -424,29 +514,17 @@ fn stale_state_is_cleaned_and_reused_pid_is_never_killed() {
     };
     manager.ensure_dirs().unwrap();
 
-    // 1) Dead PID + stale socket placeholder.
+    // 1) A record with no lock held (a crash, or a reboot) + a stale socket placeholder.
     let stale_socket = manager.socket_path("stale").unwrap();
     fs::create_dir_all(stale_socket.parent().unwrap()).unwrap();
     fs::write(&stale_socket, b"stale socket placeholder").unwrap();
-    write_stale_record(
-        &manager,
-        &SessionRecord {
-            session_id: "stale".to_string(),
-            pid: 999_999_999,
-            socket_path: stale_socket.clone(),
-            token: "stale-token".to_string(),
-            started_at: 1.0,
-            log_file: manager.log_path("stale").unwrap(),
-            last_snapshot_path: None,
-            owner: None,
-        },
-    );
+    write_stale_record(&manager, &stale_record(&manager, "stale"));
+    assert_eq!(manager.liveness("stale").unwrap(), Liveness::Gone);
 
     let client = manager.ensure_running("stale").expect("recover stale");
     assert_eq!(client.ping().unwrap()["session_id"], "stale");
+    assert!(holder(&manager, "stale").is_some());
     let fresh = manager.read_record("stale").expect("fresh record");
-    assert_ne!(fresh.pid, 999_999_999);
-    assert!(pid_alive(fresh.pid));
     assert!(
         fs::metadata(&fresh.socket_path)
             .unwrap()
@@ -455,33 +533,33 @@ fn stale_state_is_cleaned_and_reused_pid_is_never_killed() {
     );
     assert!(manager.stop("stale").unwrap());
 
-    // 2) A live but foreign PID (ourselves) must not be killed.
+    // 2) A lock file naming a live foreign process (ourselves) that holds no lock: gone, and
+    // never signalled.
     let me = std::process::id();
-    let reused_socket = manager.socket_path("reused").unwrap();
-    write_stale_record(
-        &manager,
-        &SessionRecord {
-            session_id: "reused".to_string(),
-            pid: me,
-            socket_path: reused_socket,
-            token: "not-ours".to_string(),
-            started_at: 1.0,
-            log_file: manager.log_path("reused").unwrap(),
-            last_snapshot_path: None,
-            owner: None,
-        },
-    );
+    write_stale_record(&manager, &stale_record(&manager, "reused"));
+    fs::write(
+        manager.life_lock_path("reused").unwrap(),
+        json!({"pid": me, "started_at": 1.0}).to_string(),
+    )
+    .unwrap();
     let client = manager
         .ensure_running("reused")
-        .expect("replace foreign pid");
+        .expect("replace the stale record");
     assert_eq!(client.ping().unwrap()["pong"], true);
-    assert!(
-        pid_alive(me),
-        "supervisor must never kill a reused foreign pid"
-    );
-    let fresh = manager.read_record("reused").expect("fresh reused record");
-    assert_ne!(fresh.pid, me);
+    assert_ne!(holder(&manager, "reused"), Some(me));
     assert!(manager.stop("reused").unwrap());
+}
+
+/// A record left by a daemon that is gone (nobody holds the session's lock).
+fn stale_record(manager: &SessionManager, session_id: &str) -> SessionRecord {
+    SessionRecord {
+        session_id: session_id.to_string(),
+        socket_path: manager.socket_path(session_id).unwrap(),
+        token: format!("{session_id}-token"),
+        started_at: 1.0,
+        log_file: manager.log_path(session_id).unwrap(),
+        last_snapshot_path: None,
+    }
 }
 
 #[test]
@@ -495,22 +573,10 @@ fn listing_reports_a_dead_session_once_and_prunes_its_record() {
     let live_record = manager.read_record("live").expect("live record");
     manager.ensure_dirs().unwrap();
 
-    // A crashed daemon: a dead pid, its record, and the socket it left behind.
+    // A crashed daemon: its record and the socket it left behind, its lock released.
     let dead_socket = manager.socket_path("dead").unwrap();
     fs::write(&dead_socket, b"crashed socket placeholder").unwrap();
-    write_stale_record(
-        &manager,
-        &SessionRecord {
-            session_id: "dead".to_string(),
-            pid: 999_999_999,
-            socket_path: dead_socket.clone(),
-            token: "dead-token".to_string(),
-            started_at: 1.0,
-            log_file: manager.log_path("dead").unwrap(),
-            last_snapshot_path: None,
-            owner: None,
-        },
-    );
+    write_stale_record(&manager, &stale_record(&manager, "dead"));
 
     // The listing that finds it reports it once, then removes the record and socket.
     let first = manager.list_sessions();
@@ -549,8 +615,8 @@ fn a_pruned_record_keeps_crash_recovery_working() {
     let session_id = format!("teartest-pruned-recovery{}", std::process::id());
     manager.start(&session_id).expect("start");
     let old_pid = manager.status(&session_id).unwrap().pid.unwrap();
-    let snapshot = plant_shm_snapshot(&session_id, old_pid);
-    sigkill(old_pid);
+    let snapshot = plant_shm_snapshot(&manager, &session_id, old_pid);
+    sigkill(&manager, &session_id);
 
     // A listing prunes the crashed daemon's record and socket, and keeps its snapshots.
     let listed = manager.list_sessions();
@@ -606,13 +672,12 @@ fn restart_replaces_the_daemon() {
 
     let first = manager.start("restartable").expect("start");
     let old_pid = first.pid.expect("pid");
-    assert!(pid_alive(old_pid));
+    assert_eq!(holder(&manager, "restartable"), Some(old_pid));
 
     let second = manager.restart("restartable").expect("restart");
     assert!(second.running);
     assert_ne!(second.pid, Some(old_pid));
-    wait_dead(old_pid);
-    assert!(pid_alive(second.pid.unwrap()));
+    assert_eq!(holder(&manager, "restartable"), second.pid);
     assert!(manager.stop("restartable").unwrap());
 }
 
@@ -653,11 +718,7 @@ fn sigkill_crash_recovery_respawns_and_reports_metadata() {
     };
 
     manager.start("crash").expect("start");
-    let old_pid = manager.status("crash").unwrap().pid.expect("pid");
-    unsafe {
-        libc::kill(old_pid as libc::pid_t, libc::SIGKILL);
-    }
-    wait_dead(old_pid);
+    let old_pid = sigkill(&manager, "crash");
 
     let result = manager
         .call("crash", "session.ping", json!({}))
@@ -727,11 +788,7 @@ fn crash_recovery_restores_last_snapshot() {
     let record = manager.read_record("restore").expect("record");
     assert_eq!(record.last_snapshot_path.as_deref(), Some(marker.as_path()));
 
-    let old_pid = manager.status("restore").unwrap().pid.unwrap();
-    unsafe {
-        libc::kill(old_pid as libc::pid_t, libc::SIGKILL);
-    }
-    wait_dead(old_pid);
+    sigkill(&manager, "restore");
 
     let result = manager
         .call("restore", "session.info", json!({}))
@@ -760,7 +817,7 @@ fn crash_recovery_preserves_shm_snapshot() {
     let session_id = format!("shmtest{}", std::process::id());
     manager.start(&session_id).expect("start");
     let old_pid = manager.status(&session_id).unwrap().pid.unwrap();
-    let shm_dir = ba_protocol::shm_base_dir().join(format!("{session_id}-{old_pid}"));
+    let shm_dir = manager.scratch().join(format!("{session_id}-{old_pid}"));
     fs::create_dir_all(&shm_dir).expect("create shm dir");
     let shm_snapshot = shm_dir.join("snap-0001.blend");
     fs::copy(&marker, &shm_snapshot).expect("copy snapshot into shm");
@@ -768,10 +825,7 @@ fn crash_recovery_preserves_shm_snapshot() {
         .remember_snapshot(&session_id, &shm_snapshot)
         .expect("remember");
 
-    unsafe {
-        libc::kill(old_pid as libc::pid_t, libc::SIGKILL);
-    }
-    wait_dead(old_pid);
+    sigkill(&manager, &session_id);
 
     let result = manager
         .call(&session_id, "session.info", json!({}))
@@ -787,19 +841,12 @@ fn crash_recovery_preserves_shm_snapshot() {
 }
 
 /// Plant a snapshot in the daemon's snapshot dir, as its snapshot.save would.
-fn plant_shm_snapshot(session_id: &str, pid: u32) -> PathBuf {
-    let dir = ba_protocol::shm_base_dir().join(format!("{session_id}-{pid}"));
+fn plant_shm_snapshot(manager: &SessionManager, session_id: &str, pid: u32) -> PathBuf {
+    let dir = manager.scratch().join(format!("{session_id}-{pid}"));
     fs::create_dir_all(&dir).expect("create shm dir");
     let snapshot = dir.join("snap-0001.blend");
     fs::write(&snapshot, b"BLENDER-fake").expect("write shm snapshot");
     snapshot
-}
-
-fn sigkill(pid: u32) {
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGKILL);
-    }
-    wait_dead(pid);
 }
 
 #[test]
@@ -812,11 +859,11 @@ fn stop_removes_crashed_snapshot_dirs_and_forgets_tracked_snapshot() {
     let session_id = format!("teartest-fix-lifecycle-stop{}", std::process::id());
     manager.start(&session_id).expect("start");
     let old_pid = manager.status(&session_id).unwrap().pid.unwrap();
-    let snapshot = plant_shm_snapshot(&session_id, old_pid);
+    let snapshot = plant_shm_snapshot(&manager, &session_id, old_pid);
     manager
         .remember_snapshot(&session_id, &snapshot)
         .expect("remember");
-    sigkill(old_pid);
+    sigkill(&manager, &session_id);
     let result = manager
         .call(&session_id, "session.info", json!({}))
         .expect("recover");
@@ -832,8 +879,7 @@ fn stop_removes_crashed_snapshot_dirs_and_forgets_tracked_snapshot() {
 
     // A session started after the stop must not resurrect pre-stop state.
     manager.start(&session_id).expect("restart");
-    let pid = manager.status(&session_id).unwrap().pid.unwrap();
-    sigkill(pid);
+    sigkill(&manager, &session_id);
     let result = manager
         .call(&session_id, "session.info", json!({}))
         .expect("recover again");
@@ -855,10 +901,10 @@ fn crash_recovery_restores_untracked_shm_snapshot() {
     let session_id = format!("teartest-fix-lifecycle-adopt{}", std::process::id());
     let client = manager.ensure_running(&session_id).expect("start");
     let old_pid = manager.status(&session_id).unwrap().pid.unwrap();
-    let snapshot = plant_shm_snapshot(&session_id, old_pid);
+    let snapshot = plant_shm_snapshot(&manager, &session_id, old_pid);
     client.call("snapshot.save", json!({})).expect("save");
     assert!(manager.last_snapshot_path(&session_id).is_none());
-    sigkill(old_pid);
+    sigkill(&manager, &session_id);
 
     let (_client, recovery) = manager
         .ensure_running_ex(&session_id)
@@ -896,7 +942,7 @@ fn crash_recovery_prefers_the_snapshot_another_process_tracked() {
     second
         .remember_snapshot(&session_id, &newer)
         .expect("second");
-    sigkill(first.status(&session_id).unwrap().pid.unwrap());
+    sigkill(&first, &session_id);
 
     let result = first
         .call(&session_id, "session.info", json!({}))
@@ -916,20 +962,19 @@ fn clean_shutdown_discards_crashed_snapshot_dirs() {
     let session_id = format!("teartest-fix-lifecycle-shut{}", std::process::id());
     manager.start(&session_id).expect("start");
     let old_pid = manager.status(&session_id).unwrap().pid.unwrap();
-    let snapshot = plant_shm_snapshot(&session_id, old_pid);
-    sigkill(old_pid);
+    let snapshot = plant_shm_snapshot(&manager, &session_id, old_pid);
+    sigkill(&manager, &session_id);
     let result = manager
         .call(&session_id, "session.info", json!({}))
         .expect("recover");
     assert_eq!(result["_recovery"]["restored_snapshot"], json!(snapshot));
 
     // session.shutdown over the socket ends the session: the next start is fresh.
-    let pid = manager.status(&session_id).unwrap().pid.unwrap();
     let client = manager.ensure_running(&session_id).expect("client");
     client
         .call("session.shutdown", json!({}))
         .expect("shutdown");
-    wait_dead(pid);
+    wait_dead(&manager, &session_id);
     let result = manager
         .call(&session_id, "session.info", json!({}))
         .expect("fresh start");
@@ -985,24 +1030,24 @@ fn session_id_validation() {
 }
 
 #[test]
-fn runtime_root_resolution_matches_m1_contract() {
+fn runtime_root_is_the_override_as_given_else_one_home_folder() {
     assert_eq!(
         resolve_runtime_root(Some(Path::new("/tmp/example"))),
-        PathBuf::from("/tmp/example/blender-agent")
+        PathBuf::from("/tmp/example")
     );
-    assert_eq!(
-        resolve_runtime_root(Some(Path::new("/tmp/example/blender-agent"))),
-        PathBuf::from("/tmp/example/blender-agent")
-    );
-
-    let tmp = TempDir::new("envroot");
-    let old_xdg = std::env::var_os("XDG_RUNTIME_DIR");
     let old_agent = std::env::var_os("BLENDER_AGENT_RUNTIME_DIR");
+    let old_xdg = std::env::var_os("XDG_RUNTIME_DIR");
+    let home = std::env::var_os("HOME").map(PathBuf::from).expect("HOME");
+    unsafe {
+        std::env::set_var("BLENDER_AGENT_RUNTIME_DIR", "/tmp/example-rt");
+    }
+    let from_env = resolve_runtime_root(None);
     unsafe {
         std::env::remove_var("BLENDER_AGENT_RUNTIME_DIR");
-        std::env::set_var("XDG_RUNTIME_DIR", tmp.path());
+        // XDG_RUNTIME_DIR is per-process environment: it never decides the root.
+        std::env::set_var("XDG_RUNTIME_DIR", "/tmp/elsewhere");
     }
-    let from_xdg = resolve_runtime_root(None);
+    let from_home = resolve_runtime_root(None);
     unsafe {
         match old_xdg {
             Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
@@ -1013,25 +1058,28 @@ fn runtime_root_resolution_matches_m1_contract() {
             None => std::env::remove_var("BLENDER_AGENT_RUNTIME_DIR"),
         }
     }
-    assert_eq!(from_xdg, tmp.path().join("blender-agent"));
+    assert_eq!(from_env, PathBuf::from("/tmp/example-rt"));
+    assert_eq!(from_home, home.join(".blender-agent"));
 }
 
 #[test]
-fn long_runtime_dir_uses_short_socket_path() {
+fn long_socket_paths_use_a_short_name_in_the_runtime_folder() {
     let tmp = TempDir::new("longpath");
-    let long_root = tmp.path().join(format!("long-{}", "x".repeat(80)));
-    let manager = test_manager(&long_root);
+    // <root>/sockets/<id>.sock is over the limit, <root>/s/<hash>.sock is not.
+    let root = tmp.path().join("r");
+    let session = "x".repeat(64);
+    let manager = test_manager(&root);
     let _guard = SessionCleanup {
         manager: manager.clone(),
     };
-    let status = manager.start("longpath").expect("start long path session");
+    let status = manager.start(&session).expect("start long path session");
     assert!(status.running);
     let socket_len = std::os::unix::ffi::OsStrExt::as_bytes(status.socket_path.as_os_str()).len();
     assert!(
         socket_len <= 100,
-        "socket path too long: {} bytes",
-        socket_len
+        "socket path too long: {socket_len} bytes"
     );
+    assert_eq!(status.socket_path.parent(), Some(root.join("s").as_path()));
     assert!(
         fs::metadata(&status.socket_path)
             .unwrap()
@@ -1039,11 +1087,19 @@ fn long_runtime_dir_uses_short_socket_path() {
             .is_socket()
     );
     assert_eq!(
-        manager.call("longpath", "session.ping", json!({})).unwrap()["pong"],
+        manager.call(&session, "session.ping", json!({})).unwrap()["pong"],
         true
     );
-    assert!(manager.stop("longpath").unwrap());
+    assert!(manager.stop(&session).unwrap());
     assert!(!status.socket_path.exists());
+
+    // A runtime folder too long for even the short name is refused, naming the override.
+    let too_long = test_manager(&tmp.path().join("y".repeat(90)));
+    let error = too_long.start("a").expect_err("too long");
+    assert!(
+        error.to_string().contains("BLENDER_AGENT_RUNTIME_DIR"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1237,107 +1293,152 @@ fn real_daemon_cold_vs_warm_boot() {
 }
 
 #[test]
-fn stop_with_kill_never_signals_unrelated_reused_pid_and_no_kill_spares_workers() {
-    let dir = TempDir::new("pid-reuse-and-no-kill");
+fn stop_with_kill_never_signals_a_process_that_holds_no_lock() {
+    let dir = TempDir::new("pid-reuse");
     let manager = SessionManager::new(
         Some(dir.path().to_path_buf()),
         ba_supervisor::ba_protocol::BaConfig::default(),
     );
 
-    // Spawn an unrelated process whose start time is right now (within record_running's window)
-    // and write a stale session record pointing at its PID.
+    // A crashed daemon's record and lock file, its PID since reused by an unrelated process.
     let mut foreign = std::process::Command::new("sleep")
         .arg("60")
         .spawn()
         .expect("spawn sleep");
-    let foreign_pid = foreign.id();
-    // spawn returns once exec started, but /proc/<pid>/cmdline can still read empty for a
-    // moment while the new image is installed; record_running's start-time fallback would then
-    // take the live child for the daemon. Wait until the child's own argv is observable.
-    let argv = format!("/proc/{foreign_pid}/cmdline");
-    let exec_deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let exec_done = std::fs::read_to_string(&argv).is_ok_and(|line| line.starts_with("sleep"));
-        if exec_done {
-            break;
-        }
-        assert!(
-            Instant::now() < exec_deadline,
-            "the foreign process never finished exec'ing"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    std::fs::create_dir_all(&manager.sessions_dir).unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64();
-    let fake_record = serde_json::json!({
-        "session_id": "reused",
-        "pid": foreign_pid,
-        "socket_path": manager.socket_path("reused").unwrap(),
-        "token": "tok",
-        "started_at": now,
-        "log_file": manager.log_path("reused").unwrap(),
-    });
-    std::fs::write(
-        manager.sessions_dir.join("reused.json"),
-        serde_json::to_string(&fake_record).unwrap(),
+    write_stale_record(&manager, &stale_record(&manager, "reused"));
+    fs::write(
+        manager.life_lock_path("reused").unwrap(),
+        json!({"pid": foreign.id(), "started_at": 1.0}).to_string(),
     )
     .unwrap();
-    assert!(manager.read_record("reused").is_some());
 
     let out = manager
         .stop_with("reused", Duration::from_millis(200), true)
         .unwrap();
     assert!(
         !out.was_running,
-        "reused foreign PID must not count as running: {out:?}"
+        "a record whose lock nobody holds is gone: {out:?}"
     );
     assert!(
-        ba_supervisor::pid_alive(foreign_pid),
-        "unrelated process was killed on PID reuse!"
+        foreign.try_wait().unwrap().is_none(),
+        "an unrelated process was signalled on PID reuse"
+    );
+    assert!(
+        manager.read_record("reused").is_none(),
+        "the stale record is removed"
     );
     let _ = foreign.kill();
     let _ = foreign.wait();
+}
 
-    // A pool worker whose process ignores SIGTERM must NOT be SIGKILLed when kill=false.
-    let worker_sock = manager.socket_path("boss.pool-0").unwrap();
-    let mut stubborn = std::process::Command::new("bash")
-        .args([
-            "-c",
-            "trap '' TERM; while true; do sleep 1; done",
-            "stub-worker",
-            &worker_sock.to_string_lossy(),
-        ])
-        .spawn()
-        .expect("spawn stubborn worker");
-    std::thread::sleep(Duration::from_millis(50));
-    let worker_pid = stubborn.id();
-    let worker_record = serde_json::json!({
-        "session_id": "boss.pool-0",
-        "pid": worker_pid,
-        "socket_path": worker_sock,
-        "token": "tok",
-        "started_at": now,
-        "log_file": manager.log_path("boss.pool-0").unwrap(),
-        "owner": "boss",
-    });
-    std::fs::write(
-        manager.sessions_dir.join("boss.pool-0.json"),
-        serde_json::to_string(&worker_record).unwrap(),
-    )
-    .unwrap();
-    assert!(manager.read_record("boss.pool-0").is_some());
+#[test]
+fn stop_waits_out_a_busy_daemon_and_signals_only_its_lock_holder() {
+    let tmp = TempDir::new("busystop");
+    let mut manager = test_manager(tmp.path());
+    // A daemon that ignores session.shutdown (busy in a long command) and SIGTERM.
+    manager
+        .daemon
+        .env
+        .push(("BA_FAKE_STUBBORN".into(), "1".into()));
+    let _guard = SessionCleanup {
+        manager: manager.clone(),
+    };
+    manager.start("busy").expect("start");
+    let pid = holder(&manager, "busy").expect("running");
 
-    let no_kill = manager
-        .stop_with("boss", Duration::from_millis(150), false)
+    let waited = manager
+        .stop_with("busy", Duration::from_millis(300), false)
         .unwrap();
-    assert_eq!(no_kill.workers_running, 1, "{no_kill:?}");
-    assert!(
-        ba_supervisor::pid_alive(worker_pid),
-        "stop_with(..., kill=false) killed an owned worker!"
+    assert!(waited.was_running && !waited.stopped, "{waited:?}");
+    assert_eq!(waited.pid, Some(pid));
+    assert_eq!(
+        holder(&manager, "busy"),
+        Some(pid),
+        "without kill it keeps running"
     );
-    let _ = stubborn.kill();
-    let _ = stubborn.wait();
+    assert!(
+        manager.read_record("busy").is_some(),
+        "a stopping daemon keeps its record"
+    );
+
+    let killed = manager
+        .stop_with("busy", Duration::from_millis(300), true)
+        .unwrap();
+    assert!(killed.stopped, "{killed:?}");
+    assert_eq!(manager.liveness("busy").unwrap(), Liveness::Gone);
+    assert!(manager.read_record("busy").is_none());
+}
+
+/// A child the daemon forked without exec shares its open files, flocks included: the daemon's
+/// life lock must still be released when the daemon dies (LifeLock closes it in forked children).
+/// The planted bare flock shows what it guards against: the child keeps the session "alive".
+#[test]
+fn a_child_forked_without_exec_never_keeps_a_dead_daemons_lock() {
+    for (bare, held_after) in [(false, false), (true, true)] {
+        let tmp = TempDir::new("forkhold");
+        let mut manager = test_manager(tmp.path());
+        if bare {
+            manager
+                .daemon
+                .env
+                .push(("BA_FAKE_BARE_FLOCK".into(), "1".into()));
+        }
+        let _guard = SessionCleanup {
+            manager: manager.clone(),
+        };
+        let client = manager.ensure_running("forked").expect("start");
+        let daemon = holder(&manager, "forked").expect("running") as libc::pid_t;
+        let reply = client.call("test.fork_then_die", json!({}));
+        let child = reply.ok().and_then(|reply| reply["child"].as_i64());
+        // The daemon is this test's child (the supervisor reaps it): wait until it is gone.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while unsafe { libc::kill(daemon, 0) } == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let held = manager.liveness("forked").unwrap().is_alive();
+        if let Some(child) = child {
+            assert_eq!(
+                unsafe { libc::kill(child as libc::pid_t, 0) },
+                0,
+                "the forked child must still run while the lock is checked"
+            );
+            unsafe { libc::kill(child as libc::pid_t, libc::SIGKILL) };
+        }
+        assert_eq!(held, held_after, "bare flock: {bare}");
+        let lock = manager.life_lock_path("forked").unwrap();
+        assert!(wait_gone(&lock, Instant::now() + Duration::from_secs(5)));
+    }
+}
+
+/// A live session's snapshots are never deleted by anything another session or a supervisor
+/// does: a crash and recovery of another session, listings, stops.
+#[test]
+fn a_live_sessions_snapshots_survive_other_sessions_lifecycles() {
+    let tmp = TempDir::new("livesnaps");
+    let manager = test_manager(tmp.path());
+    let _guard = SessionCleanup {
+        manager: manager.clone(),
+    };
+    let live = format!("teartest-live-a{}", std::process::id());
+    let other = format!("teartest-live-b{}", std::process::id());
+    manager.start(&live).expect("start live");
+    manager.start(&other).expect("start other");
+    let live_pid = holder(&manager, &live).unwrap();
+    let snapshot = plant_shm_snapshot(&manager, &live, live_pid);
+
+    let other_pid = holder(&manager, &other).unwrap();
+    plant_shm_snapshot(&manager, &other, other_pid);
+    sigkill(&manager, &other);
+    manager.list_sessions();
+    manager
+        .call(&other, "session.info", json!({}))
+        .expect("recover other");
+    manager.stop(&other).unwrap();
+    manager.list_sessions();
+    // Starting the live session again finds it running and leaves it alone.
+    manager.start(&live).expect("start live again");
+
+    assert_eq!(holder(&manager, &live), Some(live_pid));
+    assert!(snapshot.is_file(), "a live session's snapshot was deleted");
+    assert!(manager.stop(&live).unwrap());
 }

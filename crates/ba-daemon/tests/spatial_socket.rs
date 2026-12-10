@@ -129,6 +129,8 @@ fn spatial_queries_answer_on_the_socket() {
 
     let served = ba_daemon::serve_session_with(ServerOptions {
         socket_path: socket.clone(),
+
+        runtime_root: socket.parent().unwrap().to_path_buf(),
         session_id: "teartest-r2-spatial-socket".to_string(),
         token: None,
         gpu: false,

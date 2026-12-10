@@ -57,6 +57,7 @@ dependencies = [
  "ba-spec",
  "ba-supervisor",
  "blender-sys",
+ "libc",
  "serde",
  "serde_json",
 ]

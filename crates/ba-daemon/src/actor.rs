@@ -291,7 +291,10 @@ pub(crate) fn run(
         engine,
         handlers: HandlerRegistry::new(),
         specs: SpecRegistry::load_all(),
-        state: SessionState::new(&opts.session_id),
+        state: SessionState::in_scratch(
+            &opts.session_id,
+            &ba_protocol::platform::scratch_dir_in(&opts.runtime_root),
+        ),
         config,
         queue: Arc::clone(&shared.queue),
         opts: opts.clone(),

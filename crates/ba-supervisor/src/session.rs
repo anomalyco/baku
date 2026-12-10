@@ -6,23 +6,22 @@
 //!   ensure_running(id) -> reuse healthy daemon, else start a detached one
 //!   call(id, cmd)      -> ensure + run; on a broken socket respawn, restore the
 //!                         last tracked snapshot and retry exactly once
-//!   stop(id)           -> graceful session.shutdown, then verified SIGTERM/KILL
+//!   stop(id)           -> graceful session.shutdown, then SIGTERM/KILL to the lock holder
 //!
-//! State lives in <runtime>/sessions/<id>.json (mode 0600), sockets in
-//! <runtime>/sockets/<id>.sock (or a short /tmp fallback), logs in
-//! <runtime>/logs/<id>.log and per-session flock files in <runtime>/locks.
+//! State lives in <runtime>/sessions/<id>.json (mode 0600), the daemon's life lock in
+//! <runtime>/sessions/<id>.lock (see `liveness`: a daemon runs exactly while that lock is held),
+//! sockets in <runtime>/sockets/<id>.sock (or <runtime>/s/<hash>.sock for long paths), logs in
+//! <runtime>/logs/<id>.log and the supervisors' serialization flocks in <runtime>/locks.
 
 use crate::cache::ShaderCache;
 use crate::error::{Result, SupervisorError};
+use crate::liveness::{self, Liveness, Signalled};
 use crate::paths::{
-    ensure_private_dir, resolve_runtime_root, short_socket_root, socket_path_for, tail_file,
-    validate_session_id,
+    MAX_SOCKET_PATH_BYTES, ensure_private_dir, resolve_runtime_root, runtime_fs_network,
+    socket_path_for, tail_file, validate_session_id,
 };
-use crate::process::{
-    FileLock, pid_alive, process_has_cmdline, process_is_our_daemon, process_running,
-    process_started_unix, terminate_pid, terminate_process,
-};
-use ba_protocol::shm::shm_base_dir;
+use crate::process::FileLock;
+use ba_protocol::platform::scratch_dir_in;
 use ba_protocol::transport::{self, Stream};
 use ba_protocol::{
     BaConfig, CommandError, ErrorCode, GpuDecision, GpuMode, Request, Response, write_frame,
@@ -32,6 +31,7 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -50,39 +50,30 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 
 static UNIQUE: AtomicU64 = AtomicU64::new(1);
 
-/// On-disk registry entry returned by the daemon supervisor.
-///
-/// The field set matches the M1 contract: exactly session_id, pid, socket_path,
-/// token, started_at and log_file, plus last_snapshot_path only when known and
-/// owner only for pool workers (the session whose daemon spawned them).
+/// On-disk registry entry written by the supervisor that started the daemon: how to reach it.
+/// Whether it runs is never read from here but from its lock ([`liveness`]); the pid is in the
+/// lock file, meaningful only while the lock is held.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionRecord {
     pub session_id: String,
-    pub pid: u32,
     pub socket_path: PathBuf,
     pub token: String,
     pub started_at: f64,
     pub log_file: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_snapshot_path: Option<PathBuf>,
-    /// Session that owns this worker: stopping the owner stops it too.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<String>,
 }
 
 /// What SessionManager::stop_with did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StopOutcome {
-    /// A daemon for the session was running (or still exiting) when the stop began.
+    /// A daemon for the session held its lock (running or still exiting) when the stop began.
     pub was_running: bool,
-    /// The daemon and every pool worker it had have exited.
+    /// The daemon has exited: its lock is released.
     pub stopped: bool,
     /// The daemon's pid, when one was running.
     pub pid: Option<u32>,
-    /// Pool workers of the session that were running and have exited.
-    pub workers_stopped: usize,
-    /// Pool workers still running when the wait ended.
-    pub workers_running: usize,
     pub elapsed: Duration,
 }
 
@@ -118,8 +109,8 @@ pub struct SessionStatus {
     pub log_file: PathBuf,
     pub running: bool,
     pub healthy: bool,
+    /// A record whose daemon holds no lock: it is gone.
     pub stale: bool,
-    pub pid_alive: bool,
     pub socket_exists: bool,
     pub status: SessionState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,6 +131,10 @@ pub struct SessionStatus {
     /// older line of its append-only log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu: Option<Value>,
+    /// The network filesystem the runtime folder is on, when it is one (session liveness is a
+    /// flock there, which a network filesystem only emulates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_fs: Option<String>,
 }
 
 fn env_boot_timeout() -> Option<Duration> {
@@ -275,8 +270,6 @@ pub struct SessionManager {
     /// daemon starts ([`Self::gpu_decision`]).
     pub init_gpu: Option<bool>,
     pub init_error: Option<String>,
-    /// Recorded as the owner of every session this manager starts (pool workers).
-    pub owner: Option<String>,
     shader_cache: ShaderCache,
     snapshots: Arc<Mutex<HashMap<String, PathBuf>>>,
 }
@@ -320,7 +313,6 @@ impl SessionManager {
             daemon: DaemonLauncher::default(),
             init_gpu: None,
             init_error: None,
-            owner: None,
             shader_cache,
             snapshots: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -411,7 +403,31 @@ impl SessionManager {
 
     pub fn socket_path(&self, session_id: &str) -> Result<PathBuf> {
         validate_session_id(session_id)?;
-        Ok(socket_path_for(&self.runtime_root, session_id))
+        let path = socket_path_for(&self.runtime_root, session_id);
+        if path.as_os_str().as_bytes().len() > MAX_SOCKET_PATH_BYTES {
+            return Err(SupervisorError::InvalidArgument(format!(
+                "the socket path {} is longer than {MAX_SOCKET_PATH_BYTES} bytes (the Unix socket limit): the runtime folder {} is too long; set BLENDER_AGENT_RUNTIME_DIR to a shorter folder",
+                path.display(),
+                self.runtime_root.display()
+            )));
+        }
+        Ok(path)
+    }
+
+    /// The scratch folder of this runtime root, where the daemons keep their snapshot dirs.
+    pub fn scratch(&self) -> PathBuf {
+        scratch_dir_in(&self.runtime_root)
+    }
+
+    /// The session's life lock: held by its daemon for as long as it runs.
+    pub fn life_lock_path(&self, session_id: &str) -> Result<PathBuf> {
+        validate_session_id(session_id)?;
+        Ok(liveness::life_lock_path(&self.runtime_root, session_id))
+    }
+
+    /// Whether the session's daemon runs (its lock is held), and its pid.
+    pub fn liveness(&self, session_id: &str) -> Result<Liveness> {
+        Ok(liveness::probe(&self.life_lock_path(session_id)?))
     }
 
     pub fn record_path(&self, session_id: &str) -> Result<PathBuf> {
@@ -489,6 +505,9 @@ impl SessionManager {
 
     pub fn remember_snapshot(&self, session_id: &str, path: impl AsRef<Path>) -> Result<()> {
         validate_session_id(session_id)?;
+        // The record is rewritten whole: without the session lock, a concurrent restart's new
+        // record (token, socket) could be overwritten with this stale copy.
+        let _lock = self.lock(session_id)?;
         let resolved =
             std::path::absolute(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
         if let Ok(mut snapshots) = self.snapshots.lock() {
@@ -574,8 +593,7 @@ impl SessionManager {
         };
         let allowed = [
             std::path::absolute(&self.sockets_dir),
-            std::path::absolute(&self.runtime_root),
-            std::path::absolute(short_socket_root()),
+            std::path::absolute(self.runtime_root.join("s")),
         ];
         allowed
             .into_iter()
@@ -583,48 +601,46 @@ impl SessionManager {
             .any(|candidate| candidate == parent)
     }
 
+    /// Remove a gone daemon's socket, record and snapshot dirs. Only called while the session's
+    /// lock is released (every snapshot dir of the session is then a gone daemon's). With
+    /// preserve_snapshots, the dirs holding a tracked snapshot stay for recovery to restore.
     fn cleanup_files(&self, record: &SessionRecord, preserve_snapshots: bool) {
         if record.socket_path.exists() && self.socket_dir_allowed(&record.socket_path) {
             let _ = std::fs::remove_file(&record.socket_path);
         }
         self.remove_record(&record.session_id);
-        self.cleanup_shm(record, preserve_snapshots);
-    }
-
-    fn cleanup_shm(&self, record: &SessionRecord, preserve_snapshots: bool) {
-        let dir = session_shm_dir(&record.session_id, record.pid);
-        if !dir.is_dir() || pid_alive(record.pid) {
-            return;
-        }
+        let mut keep: Vec<PathBuf> = Vec::new();
         if preserve_snapshots {
-            let tracked: Vec<PathBuf> = self
+            keep = self
                 .snapshots
                 .lock()
                 .map(|map| map.values().cloned().collect())
                 .unwrap_or_default();
-            let mut all = tracked;
-            if let Some(path) = &record.last_snapshot_path {
-                all.push(path.clone());
-            }
-            if all.iter().any(|snapshot| {
+            keep.extend(record.last_snapshot_path.clone());
+        }
+        let keep: Vec<PathBuf> = keep
+            .iter()
+            .filter_map(|snapshot| {
                 std::path::absolute(snapshot)
-                    .ok()
-                    .and_then(|p| p.parent().map(Path::to_path_buf))
-                    == std::path::absolute(&dir).ok()
-            }) {
-                return;
+                    .ok()?
+                    .parent()
+                    .map(Path::to_path_buf)
+            })
+            .collect();
+        for dir in session_shm_dirs(&self.scratch(), &record.session_id) {
+            if std::path::absolute(&dir).is_ok_and(|dir| !keep.contains(&dir)) {
+                let _ = std::fs::remove_dir_all(dir);
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Before a crashed daemon's files are cleaned up, track the newest snapshot it
-    /// saved in /dev/shm (unless the tracked one is newer), so recovery restores it
-    /// whichever front door (socket, ba, MCP) saved it. The dirs are found by session
-    /// prefix, because a listing may already have pruned the record naming that daemon's
-    /// pid. Returns whether a snapshot was adopted.
-    fn adopt_crash_snapshot(&self, session_id: &str, pid: Option<u32>) -> bool {
-        let Some((newest, saved_at)) = newest_crash_snapshot(session_id, pid) else {
+    /// saved in its scratch dir (unless the tracked one is newer), so recovery restores it
+    /// whichever front door (socket, ba, MCP) saved it. Only called while the session's lock is
+    /// released, so every snapshot dir of the session is a gone daemon's. Returns whether a
+    /// snapshot was adopted.
+    fn adopt_crash_snapshot(&self, session_id: &str) -> bool {
+        let Some((newest, saved_at)) = newest_crash_snapshot(&self.scratch(), session_id) else {
             return false;
         };
         let tracked_at = self
@@ -639,11 +655,20 @@ impl SessionManager {
         false
     }
 
-    /// Remove the snapshot dirs of every dead daemon of this session (the one just
-    /// stopped and crashed ones kept for recovery).
-    fn remove_dead_shm_dirs(&self, session_id: &str) {
-        for dir in dead_shm_dirs(session_id) {
+    /// Remove every snapshot dir of the session; only while its lock is released.
+    fn remove_shm_dirs(&self, session_id: &str) {
+        for dir in session_shm_dirs(&self.scratch(), session_id) {
             let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// An error for a session whose daemon holds its lock but cannot be reached: it is never
+    /// replaced (a second daemon would wait for the lock) nor signalled on that account.
+    fn unreachable(&self, session_id: &str, liveness: Liveness, why: &str) -> SupervisorError {
+        SupervisorError::Unreachable {
+            session_id: session_id.to_string(),
+            pid: liveness.pid(),
+            reason: why.to_string(),
         }
     }
 
@@ -717,7 +742,7 @@ impl SessionManager {
         token: &str,
         socket_path: &Path,
         log_file: &Path,
-    ) -> Result<u32> {
+    ) -> Result<()> {
         let program = self.resolve_daemon_program()?;
         self.shader_cache.ensure()?;
         if let Some(parent) = socket_path.parent() {
@@ -814,10 +839,14 @@ impl SessionManager {
                 )
                 .is_ok()
             {
-                return Ok(pid);
+                // Reap the daemon when it exits, so a long-lived supervisor (ba mcp) keeps no
+                // zombie. Its liveness is its lock, not this handle.
+                std::thread::spawn(move || child.wait());
+                return Ok(());
             }
             if Instant::now() >= deadline {
-                terminate_pid(pid, Duration::from_secs(1));
+                let _ = child.kill();
+                let _ = child.wait();
                 return Err(SupervisorError::BootTimeout {
                     seconds: self.boot_timeout.as_secs_f64(),
                     log_tail: tail_file(log_file, LOG_TAIL_BYTES),
@@ -845,28 +874,34 @@ impl SessionManager {
         self.ensure_dirs()?;
         if force_restart {
             self.stop_unlocked(session_id)?;
-        } else if let Some(record) = self.read_record(session_id) {
-            if pid_alive(record.pid) {
-                if self
-                    .probe(&record, Duration::from_secs(2), Some(session_id))
-                    .is_some()
+        } else {
+            let liveness = self.liveness(session_id)?;
+            let record = self.read_record(session_id);
+            if liveness.is_alive() {
+                if let Some(record) = &record
+                    && self
+                        .probe(record, Duration::from_secs(2), Some(session_id))
+                        .is_some()
                 {
                     return self.status_with_timeout(session_id, Duration::from_secs(2));
                 }
-                if process_is_our_daemon(record.pid, &record.socket_path) {
-                    terminate_pid(record.pid, Duration::from_secs(3));
-                }
+                return Err(self.unreachable(
+                    session_id,
+                    liveness,
+                    "its daemon holds the session but does not answer on its socket",
+                ));
             }
-            self.cleanup_files(&record, true);
+            if let Some(record) = record {
+                self.cleanup_files(&record, true);
+            }
         }
 
         let token = random_token();
         let socket_path = self.socket_path(session_id)?;
         let log_file = self.log_path(session_id)?;
-        let pid = self.spawn_daemon(session_id, &token, &socket_path, &log_file)?;
+        self.spawn_daemon(session_id, &token, &socket_path, &log_file)?;
         let record = SessionRecord {
             session_id: session_id.to_string(),
-            pid,
             socket_path,
             token,
             started_at: now_unix(),
@@ -876,10 +911,9 @@ impl SessionManager {
                 .lock()
                 .ok()
                 .and_then(|map| map.get(session_id).cloned()),
-            owner: self.owner.clone(),
         };
         if let Err(e) = self.write_record(&record) {
-            terminate_pid(pid, Duration::from_secs(2));
+            self.end_daemon(session_id, None, Duration::ZERO, true)?;
             self.cleanup_files(&record, false);
             return Err(e);
         }
@@ -906,8 +940,9 @@ impl SessionManager {
     fn ensure_running_unlocked(&self, session_id: &str) -> Result<EnsureOutcome> {
         let started_at = Instant::now();
         let mut replaced = false;
-        let mut old_pid = None;
         let mut original_error = None;
+        let liveness = self.liveness(session_id)?;
+        let old_pid = liveness.pid();
 
         if let Some(record) = self.read_record(session_id) {
             // The record is shared by every process supervising the session (ba, MCP,
@@ -918,12 +953,7 @@ impl SessionManager {
                     None => snapshots.remove(session_id),
                 };
             }
-            old_pid = Some(record.pid);
-            let alive = pid_alive(record.pid);
-            // A daemon that exited cleanly (session.shutdown, idle timeout) removes its
-            // socket and snapshots; a crashed one leaves both behind.
-            let clean_exit = !alive && !record.socket_path.exists();
-            if alive {
+            let clean_exit = if liveness.is_alive() {
                 if self
                     .probe(&record, Duration::from_secs(2), Some(session_id))
                     .is_some()
@@ -936,31 +966,56 @@ impl SessionManager {
                         started: false,
                     });
                 }
-                if process_is_our_daemon(record.pid, &record.socket_path) {
-                    terminate_pid(record.pid, Duration::from_secs(3));
+                // Without its socket file the daemon is unreachable until it re-binds it, but
+                // not broken: it is never replaced or signalled for that.
+                if !record.socket_path.exists() {
+                    return Err(self.unreachable(
+                        session_id,
+                        liveness,
+                        "its socket file is missing (the daemon re-binds it)",
+                    ));
+                }
+                // It holds the session but does not answer (hung, or still exiting).
+                if !self.end_daemon(session_id, Some(&record), STOP_GRACE, true)? {
+                    return Err(self.unreachable(
+                        session_id,
+                        liveness,
+                        "its daemon does not answer and did not exit when signalled",
+                    ));
                 }
                 original_error = Some("previous daemon was alive but unresponsive".to_string());
+                false
             } else {
                 original_error =
                     Some("previous daemon was not running (stale registry/socket)".to_string());
-            }
+                // A daemon that exited cleanly (session.shutdown, idle timeout) removes its
+                // socket and snapshots; a crashed one leaves both behind.
+                !record.socket_path.exists()
+            };
             if clean_exit {
                 self.cleanup_files(&record, false);
-                self.remove_dead_shm_dirs(session_id);
             } else {
-                self.adopt_crash_snapshot(session_id, Some(record.pid));
+                self.adopt_crash_snapshot(session_id);
                 self.cleanup_files(&record, true);
             }
             replaced = true;
         } else {
+            if liveness.is_alive() {
+                return Err(self.unreachable(
+                    session_id,
+                    liveness,
+                    "a daemon holds the session but no supervisor registered it",
+                ));
+            }
+            // Nobody holds the session, so nothing owns a socket file left at its path.
             let socket_path = self.socket_path(session_id)?;
-            if socket_path.exists() && !socket_has_listener(&socket_path) {
+            if socket_path.exists() {
                 let _ = std::fs::remove_file(&socket_path);
             }
             // A listing prunes a crashed daemon's record; its snapshots are still in
-            // /dev/shm under <session>-<pid>, so adopt them and recover as if the record
+            // the scratch folder under <session>-<pid>, so adopt them and recover as if the record
             // were still there.
-            if self.adopt_crash_snapshot(session_id, None) {
+            if self.adopt_crash_snapshot(session_id) {
                 replaced = true;
                 original_error = Some(
                     "previous daemon's record was pruned; its snapshot was adopted".to_string(),
@@ -1033,7 +1088,6 @@ impl SessionManager {
             running: false,
             healthy: false,
             stale: false,
-            pid_alive: false,
             socket_exists: false,
             status: SessionState::NotFound,
             blender_version: None,
@@ -1042,6 +1096,7 @@ impl SessionManager {
             idle_timeout_secs: Some(self.config.idle_shutdown_secs),
             idle_seconds: None,
             gpu: None,
+            runtime_fs: runtime_fs_network(&self.runtime_root),
         }
     }
 
@@ -1050,18 +1105,22 @@ impl SessionManager {
         session_id: &str,
         probe_timeout: Duration,
     ) -> Result<SessionStatus> {
-        let socket_path = self.socket_path(session_id)?;
-        let log_file = self.log_path(session_id)?;
+        let liveness = self.liveness(session_id)?;
+        let alive = liveness.is_alive();
         let Some(record) = self.read_record(session_id) else {
-            let _ = (socket_path, log_file);
-            return Ok(self.not_found_status(session_id));
+            let mut status = self.not_found_status(session_id);
+            if alive {
+                // A daemon holds the session without a record (one started by hand).
+                status.pid = liveness.pid();
+                status.status = SessionState::Unresponsive;
+            }
+            return Ok(status);
         };
 
-        let alive = pid_alive(record.pid);
         let socket_exists = record.socket_path.exists();
         let mut status = SessionStatus {
             session_id: session_id.to_string(),
-            pid: Some(record.pid),
+            pid: liveness.pid(),
             socket_path: record.socket_path.clone(),
             token: Some(record.token.clone()),
             started_at: Some(record.started_at),
@@ -1069,7 +1128,6 @@ impl SessionManager {
             running: false,
             healthy: false,
             stale: !alive,
-            pid_alive: alive,
             socket_exists,
             status: if alive {
                 SessionState::Unresponsive
@@ -1082,6 +1140,7 @@ impl SessionManager {
             idle_timeout_secs: Some(self.config.idle_shutdown_secs),
             idle_seconds: None,
             gpu: None,
+            runtime_fs: runtime_fs_network(&self.runtime_root),
         };
         if alive && let Some(info) = self.probe(&record, probe_timeout, Some(session_id)) {
             status.running = true;
@@ -1105,11 +1164,10 @@ impl SessionManager {
             .map(|outcome| outcome.was_running)
     }
 
-    /// Stop a session and wait up to `wait` until its daemon and its pool workers have
-    /// all exited. The daemon is asked to shut down (it cancels its running job and stops
-    /// its workers); with `kill`, whatever still runs when `wait` expires gets SIGTERM,
-    /// then SIGKILL. A daemon that is still exiting keeps its record, so the next stop
-    /// finds and waits for it again.
+    /// Stop a session and wait up to `wait` until its daemon has exited (its lock is released).
+    /// The daemon is asked to shut down (it cancels its running job); with `kill`, a daemon that
+    /// still holds the lock when `wait` expires gets SIGTERM, then SIGKILL. A daemon that is still
+    /// exiting keeps its record, so the next stop finds and waits for it again.
     pub fn stop_with(&self, session_id: &str, wait: Duration, kill: bool) -> Result<StopOutcome> {
         validate_session_id(session_id)?;
         let _lock = self.lock(session_id)?;
@@ -1131,124 +1189,69 @@ impl SessionManager {
         if let Ok(mut snapshots) = self.snapshots.lock() {
             snapshots.remove(session_id);
         }
-        let deadline = started + wait;
-        let Some(record) = self.read_record(session_id) else {
-            self.remove_dead_shm_dirs(session_id);
-            let (workers_stopped, workers_running) =
-                self.stop_owned_by_with(session_id, deadline, kill);
-            return Ok(StopOutcome {
-                workers_stopped,
-                workers_running,
-                elapsed: started.elapsed(),
-                ..StopOutcome::default()
-            });
-        };
-        // An exiting daemon (socket gone, leader thread a zombie) no longer answers a
-        // ping but still runs until its last thread has torn down.
-        let running = self.record_running(&record);
-        let healthy = running
-            && self
-                .probe(&record, Duration::from_secs(1), Some(session_id))
-                .is_some();
-        let workers: Vec<SessionRecord> = self
-            .owned_records(session_id)
-            .into_iter()
-            .filter(|worker| self.record_running(worker))
-            .collect();
-        if healthy {
-            let _ = exchange_value(
-                &record.socket_path,
-                &record.token,
-                "session.shutdown",
-                json!({}),
-                Duration::from_secs(3),
-            );
-        }
-        let mut exited = !running || wait_until(deadline, || !self.record_running(&record));
-        if !exited && kill && self.record_running(&record) {
-            exited = terminate_process(record.pid, Duration::from_secs(3));
-        }
+        let liveness = self.liveness(session_id)?;
+        let record = self.read_record(session_id);
+        let exited = self.end_daemon(session_id, record.as_ref(), wait, kill)?;
         if exited {
-            self.cleanup_files(&record, false);
-            self.remove_dead_shm_dirs(session_id);
-            // The daemon stops its workers as it exits; this covers one that could not.
-            self.stop_owned_by_with(session_id, deadline, kill);
-            wait_until(deadline, || {
-                !workers.iter().any(|worker| self.record_running(worker))
-            });
-            if kill {
-                for worker in &workers {
-                    if self.record_running(worker) {
-                        terminate_process(worker.pid, Duration::from_secs(3));
-                    }
-                }
+            match &record {
+                Some(record) => self.cleanup_files(record, false),
+                None => self.remove_shm_dirs(session_id),
             }
         }
-        let workers_left = workers
-            .iter()
-            .filter(|worker| self.record_running(worker))
-            .count();
         Ok(StopOutcome {
-            was_running: running || healthy,
-            stopped: (running || healthy) && exited && workers_left == 0,
-            pid: running.then_some(record.pid),
-            workers_stopped: workers.len() - workers_left,
-            workers_running: workers_left,
+            was_running: liveness.is_alive(),
+            stopped: liveness.is_alive() && exited,
+            pid: liveness.pid(),
             elapsed: started.elapsed(),
         })
     }
 
-    /// The record's pid still runs and is the daemon the record names: its argv names
-    /// the record's socket, or (once an exiting process has dropped its argv) it started
-    /// when the record was written, so a reused pid is never mistaken for it.
-    fn record_running(&self, record: &SessionRecord) -> bool {
-        if !process_running(record.pid) {
-            return false;
+    /// Ask the session's daemon to exit and wait until its lock is released, up to `wait`; with
+    /// `kill`, signal the lock holder (SIGTERM, then SIGKILL) if it still holds it. Never signals
+    /// anything but the process holding the lock. True once the lock is released.
+    fn end_daemon(
+        &self,
+        session_id: &str,
+        record: Option<&SessionRecord>,
+        wait: Duration,
+        kill: bool,
+    ) -> Result<bool> {
+        let lock = self.life_lock_path(session_id)?;
+        if !liveness::probe(&lock).is_alive() {
+            return Ok(true);
         }
-        if process_is_our_daemon(record.pid, &record.socket_path) {
-            return true;
+        let asked = record.is_some_and(|record| {
+            self.probe(record, Duration::from_secs(1), Some(session_id))
+                .is_some()
+                && exchange_value(
+                    &record.socket_path,
+                    &record.token,
+                    "session.shutdown",
+                    json!({}),
+                    Duration::from_secs(3),
+                )
+                .is_ok()
+        });
+        // A daemon that could not be asked (hung, or already exiting) is waited for only when
+        // the caller will not signal it.
+        if (asked || !kill) && liveness::wait_gone(&lock, Instant::now() + wait) {
+            return Ok(true);
         }
-        // Only fall back to start time when the process has already dropped its argv on
-        // exit; a live process whose non-empty cmdline does not name our socket is a reused
-        // PID and must never be signalled.
-        if process_has_cmdline(record.pid) {
-            return false;
+        if !kill {
+            return Ok(false);
         }
-        let slack = self.boot_timeout.as_secs_f64() + 30.0;
-        process_started_unix(record.pid).is_some_and(|started| {
-            started <= record.started_at + 30.0 && started >= record.started_at - slack
-        })
-    }
-
-    fn owned_records(&self, owner: &str) -> Vec<SessionRecord> {
-        self.list_records()
-            .into_iter()
-            .filter(|record| record.owner.as_deref() == Some(owner) && record.session_id != owner)
-            .collect()
-    }
-
-    fn stop_owned_by_with(&self, owner: &str, deadline: Instant, kill: bool) -> (usize, usize) {
-        let mut stopped = 0;
-        let mut running = 0;
-        for record in self.owned_records(owner) {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if let Ok(outcome) = self.stop_with(&record.session_id, rem, kill) {
-                if outcome.stopped {
-                    stopped += 1;
-                } else if outcome.was_running {
-                    running += 1;
-                }
+        for (sig, grace) in [
+            (libc::SIGTERM, Duration::from_secs(3)),
+            (libc::SIGKILL, Duration::from_secs(2)),
+        ] {
+            if let Ok(Signalled::Gone) = liveness::signal(&lock, sig) {
+                return Ok(true);
+            }
+            if liveness::wait_gone(&lock, Instant::now() + grace) {
+                return Ok(true);
             }
         }
-        (stopped, running)
-    }
-
-    /// Stop every pool worker whose record names `owner`, and only those. The owner's
-    /// daemon stops its workers itself when it shuts down; this also covers an owner that
-    /// was killed or did not finish in time. Returns how many workers were running.
-    pub fn stop_owned_by(&self, owner: &str) -> usize {
-        self.stop_owned_by_with(owner, Instant::now() + STOP_GRACE, true)
-            .0
+        Ok(false)
     }
 
     pub fn restart(&self, session_id: &str) -> Result<SessionStatus> {
@@ -1301,8 +1304,8 @@ impl SessionManager {
                 if status.stale {
                     // A dead daemon's record is reported once and then pruned, so a
                     // machine that crashed sessions does not hand them to every later
-                    // listing. Its /dev/shm snapshots stay for the next start to adopt.
-                    self.prune_stale_record(stem, status.pid);
+                    // listing. Its snapshots stay for the next start to adopt.
+                    self.prune_stale_record(stem);
                 }
                 sessions.push(status);
             }
@@ -1312,23 +1315,19 @@ impl SessionManager {
     }
 
     /// Remove a dead session's record and socket, unless a daemon was started for the same
-    /// session meanwhile: the lock makes a concurrent start wait, and the pid check catches
-    /// a record rewritten between the listing's read and the lock. A live daemon's record is
-    /// never touched.
-    fn prune_stale_record(&self, session_id: &str, pid: Option<u32>) {
+    /// session meanwhile: the lock makes a concurrent start wait, and the session is probed
+    /// again under it. A live daemon's record is never touched.
+    fn prune_stale_record(&self, session_id: &str) {
         let Ok(_lock) = self.lock(session_id) else {
             return;
         };
         let Some(record) = self.read_record(session_id) else {
             return;
         };
-        if Some(record.pid) != pid || pid_alive(record.pid) {
+        if !matches!(self.liveness(session_id), Ok(Liveness::Gone)) {
             return;
         }
-        if record.socket_path.exists()
-            && self.socket_dir_allowed(&record.socket_path)
-            && !socket_has_listener(&record.socket_path)
-        {
+        if record.socket_path.exists() && self.socket_dir_allowed(&record.socket_path) {
             let _ = std::fs::remove_file(&record.socket_path);
         }
         self.remove_record(session_id);
@@ -1399,11 +1398,15 @@ impl SessionManager {
         let started_at = Instant::now();
         let original = original_error.to_string();
         if let Some(record) = self.read_record(session_id) {
-            let alive = pid_alive(record.pid);
-            if alive && process_is_our_daemon(record.pid, &record.socket_path) {
-                terminate_pid(record.pid, Duration::from_secs(3));
+            let _lock = self.lock(session_id)?;
+            if !self.end_daemon(session_id, Some(&record), Duration::ZERO, true)? {
+                return Err(self.unreachable(
+                    session_id,
+                    self.liveness(session_id)?,
+                    "its daemon dropped the connection and did not exit when signalled",
+                ));
             }
-            self.adopt_crash_snapshot(session_id, Some(record.pid));
+            self.adopt_crash_snapshot(session_id);
             self.cleanup_files(&record, true);
         }
 
@@ -1444,26 +1447,19 @@ impl SessionManager {
     }
 }
 
-/// Remove a daemon's own registry entry when it exits cleanly (session.shutdown, idle
-/// timeout, owner gone), so no stale record is left for the next `ba daemon status` /
-/// `list`. Only the record that names `pid` is removed: a record a restarted daemon wrote
-/// for the same session, or one belonging to another process, stays untouched.
-pub fn remove_own_record(runtime_root: &Path, session_id: &str, pid: u32) {
+/// Remove a daemon's registry entry when it exits cleanly (session.shutdown, idle timeout), so no
+/// stale record is left for the next `ba daemon status` / `list`. Called by the daemon while it
+/// still holds the session's lock, so the record is its own: no other daemon of the session can
+/// exist until it releases the lock.
+pub fn remove_own_record(runtime_root: &Path, session_id: &str) {
     if validate_session_id(session_id).is_err() {
         return;
     }
-    let path = runtime_root
-        .join("sessions")
-        .join(format!("{session_id}.json"));
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return;
-    };
-    let Ok(record) = serde_json::from_str::<SessionRecord>(&raw) else {
-        return;
-    };
-    if record.session_id == session_id && record.pid == pid {
-        let _ = std::fs::remove_file(path);
-    }
+    let _ = std::fs::remove_file(
+        runtime_root
+            .join("sessions")
+            .join(format!("{session_id}.json")),
+    );
 }
 
 fn attach_recovery(result: Value, recovery: Option<Value>) -> Value {
@@ -1528,44 +1524,30 @@ fn exchange_value(
     )))
 }
 
-/// The /dev/shm directory a daemon with this pid keeps the session's snapshots in.
-fn session_shm_dir(session_id: &str, pid: u32) -> PathBuf {
-    shm_base_dir().join(format!("{session_id}-{pid}"))
-}
-
-/// Every `<session>-<pid>` snapshot dir of this session whose daemon is gone.
-fn dead_shm_dirs(session_id: &str) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(shm_base_dir()) else {
+/// Every `<session>-<pid>` snapshot dir of this session. Callers act on them only while the
+/// session's lock is released (all of them are then gone daemons') or as the lock holder.
+fn session_shm_dirs(scratch: &Path, session_id: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(scratch) else {
         return Vec::new();
     };
     let prefix = format!("{session_id}-");
     entries
         .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let pid = name.to_str()?.strip_prefix(&prefix)?;
-            if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let pid = pid.parse::<u32>().ok()?;
-            let path = entry.path();
-            (path.is_dir() && !pid_alive(pid)).then_some(path)
+        .filter(|entry| {
+            entry.file_name().to_str().is_some_and(|name| {
+                name.strip_prefix(&prefix)
+                    .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+            })
         })
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
         .collect()
 }
 
-/// The newest snapshot a crashed daemon of this session left in /dev/shm, with its mtime:
-/// in the dir of `pid` when that is known, and in every dead daemon dir of the session
-/// (the dir of a pruned record included).
-fn newest_crash_snapshot(session_id: &str, pid: Option<u32>) -> Option<(PathBuf, SystemTime)> {
-    let mut dirs = dead_shm_dirs(session_id);
-    if let Some(pid) = pid {
-        let dir = session_shm_dir(session_id, pid);
-        if !dirs.contains(&dir) {
-            dirs.push(dir);
-        }
-    }
-    dirs.into_iter()
+/// The newest snapshot a gone daemon of this session left in the scratch folder, with its mtime.
+fn newest_crash_snapshot(scratch: &Path, session_id: &str) -> Option<(PathBuf, SystemTime)> {
+    session_shm_dirs(scratch, session_id)
+        .into_iter()
         .filter_map(|dir| newest_blend(&dir))
         .max_by_key(|(_, modified)| *modified)
 }
@@ -1581,17 +1563,6 @@ fn newest_blend(dir: &Path) -> Option<(PathBuf, SystemTime)> {
             Some((entry.path(), meta.modified().ok()?))
         })
         .max_by_key(|(_, modified)| *modified)
-}
-
-fn socket_has_listener(socket_path: &Path) -> bool {
-    match transport::connect(socket_path) {
-        Ok(stream) => {
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-            true
-        }
-        Err(_) => false,
-    }
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -1630,19 +1601,6 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
-}
-
-/// Poll `done` every 10 ms until it holds or `deadline` passes; returns its last value.
-fn wait_until(deadline: Instant, mut done: impl FnMut() -> bool) -> bool {
-    loop {
-        if done() {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 fn now_unix() -> f64 {

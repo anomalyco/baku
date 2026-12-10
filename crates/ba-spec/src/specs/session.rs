@@ -162,7 +162,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "height": {"type": "integer", "minimum": 4, "maximum": 65536, "default": 1080, "description": "Render height in pixels."},
                     "samples": {"title": "EEVEE taa_render_samples", "type": "integer", "minimum": 1, "maximum": 16777216, "default": 16},
                     "fps": {"type": "integer", "minimum": 1, "maximum": 32767, "default": 24, "description": "Scene frame rate in frames per second."},
-                    "clear_snapshots": {"type": "boolean", "default": false, "description": "Also delete this session's RAM-backed snapshots."}
+                    "clear_snapshots": {"type": "boolean", "default": false, "description": "Also delete this session's snapshots."}
                 },
                 "additionalProperties": false
             }),
@@ -188,7 +188,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "session.open".into(),
             category: "session".into(),
             summary: "Opens a .blend file, replacing the current scene data. → asset.load: add another .blend's data-blocks.".into(),
-            description: "In-memory changes that were not saved or snapshotted are lost.\nUpdates the active filepath and dirty flag.\nUse snapshot.restore for RAM-backed undo within this session; session.reset for an empty scene.".into(),
+            description: "In-memory changes that were not saved or snapshotted are lost.\nUpdates the active filepath and dirty flag.\nUse snapshot.restore for undo within this session; session.reset for an empty scene.".into(),
             side_effects: "Replaces all scene data and the active filepath.".into(),
             cost_hint: "Grows with file size and datablock count.".into(),
             params_schema: json!({
@@ -265,7 +265,7 @@ pub fn specs() -> Vec<CommandSpec> {
             category: "session".into(),
             summary: "Stops this session's daemon and deletes its snapshots. → session.reset: clear and keep running.".into(),
             description: "Answers before stopping the socket server, removing its snapshot files and socket, and shutting Blender down; the connection closes immediately after.\nDoes not wait for jobs: a running job is asked to stop at its next safe point, queued jobs are cancelled.\nUnsaved changes are lost; call session.save or snapshot.save first.".into(),
-            side_effects: "Terminates the daemon process and deletes its RAM-backed snapshots; irreversible for unsaved scene changes.".into(),
+            side_effects: "Terminates the daemon process and deletes its snapshots; irreversible for unsaved scene changes.".into(),
             cost_hint: "Cheap; through ba or MCP, blocks until the process exits.".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
             result_schema: json!({

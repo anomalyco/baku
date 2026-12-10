@@ -25,6 +25,7 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -52,6 +53,9 @@ pub struct SlotRequest {
     /// Session id written into the slot's lock file while it is held, so waiting processes can
     /// name the holder (None = only this process's pid).
     pub holder: Option<String>,
+    /// The holding daemon's life lock, written beside the session so a reader can tell whether
+    /// the holder still runs.
+    pub holder_lock: Option<PathBuf>,
 }
 
 impl SlotRequest {
@@ -64,6 +68,7 @@ impl SlotRequest {
             vram_poll: VRAM_POLL,
             deadline: None,
             holder: None,
+            holder_lock: None,
         }
     }
 }
@@ -105,6 +110,7 @@ impl Drop for GpuSlot {
         // Clear the holder record first: the next holder writes its own, and a reader must
         // never see a released slot's.
         let _ = self.file.set_len(0);
+        crate::liveness::forget_in_forked_children(self.file.as_raw_fd());
         unlock(&self.file);
     }
 }
@@ -241,7 +247,6 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
 
 #[cfg(unix)]
 fn try_lock(file: &File) -> io::Result<bool> {
-    use std::os::fd::AsRawFd;
     loop {
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             return Ok(true);
@@ -266,7 +271,6 @@ fn try_lock(file: &File) -> io::Result<bool> {
 
 #[cfg(unix)]
 fn unlock(file: &File) {
-    use std::os::fd::AsRawFd;
     unsafe {
         libc::flock(file.as_raw_fd(), libc::LOCK_UN);
     }
@@ -279,15 +283,18 @@ fn unlock(file: &File) {
 
 /// Write who holds the slot into its lock file; a read-only lock file (another user's) keeps
 /// no record.
-fn write_holder(file: &File, session: Option<&str>) {
+fn write_holder(file: &File, session: Option<&str>, lock: Option<&Path>) {
     let since = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let record = serde_json::json!({
+    let mut record = serde_json::json!({
         "session": session,
         "pid": std::process::id(),
         "since": since,
     });
+    if let Some(lock) = lock {
+        record["lock"] = serde_json::json!(lock);
+    }
     let mut handle = file;
     let _ = handle.set_len(0);
     let _ = handle.write_all(record.to_string().as_bytes());
@@ -295,12 +302,15 @@ fn write_holder(file: &File, session: Option<&str>) {
 }
 
 /// Who holds the lock file, from the record write_holder left; None when there is none, it
-/// does not parse, or its process is gone (a killed holder leaves its record behind).
+/// does not parse, or it names a session daemon that no longer holds its life lock (a killed
+/// holder leaves its record behind, and a wrapper's flock writes none).
 fn read_holder(path: &Path) -> Option<Holder> {
     let text = std::fs::read_to_string(path).ok()?;
     let record: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
     let pid = u32::try_from(record.get("pid")?.as_u64()?).ok()?;
-    if !crate::pid_alive(pid) {
+    if let Some(lock) = record.get("lock").and_then(serde_json::Value::as_str)
+        && crate::liveness::probe(Path::new(lock)).pid() != Some(pid)
+    {
         return None;
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
@@ -345,14 +355,15 @@ pub fn slot_states(prefix: &Path, slots: usize) -> Vec<SlotState> {
 
 /// Take the first free slot of `prefix`-1..=`slots` without waiting.
 pub fn try_acquire(prefix: &Path, slots: usize) -> io::Result<Option<GpuSlot>> {
-    try_acquire_as(prefix, slots, None)
+    try_acquire_as(prefix, slots, None, None)
 }
 
-/// [`try_acquire`], recording `session` as the slot's holder.
+/// [`try_acquire`], recording `session` (and its daemon's life `lock`) as the slot's holder.
 pub fn try_acquire_as(
     prefix: &Path,
     slots: usize,
     session: Option<&str>,
+    lock: Option<&Path>,
 ) -> io::Result<Option<GpuSlot>> {
     if let Some(parent) = prefix.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -361,7 +372,8 @@ pub fn try_acquire_as(
         let path = lock_path(prefix, index);
         let file = open_lock_file(&path)?;
         if try_lock(&file)? {
-            write_holder(&file, session);
+            write_holder(&file, session, lock);
+            crate::liveness::close_in_forked_children(file.as_raw_fd());
             return Ok(Some(GpuSlot { file, index, path }));
         }
     }
@@ -417,9 +429,13 @@ pub fn acquire(
         vram_check,
     };
     loop {
-        if let Some(slot) =
-            try_acquire_as(&request.prefix, request.slots, request.holder.as_deref())
-                .map_err(AcquireError::Io)?
+        if let Some(slot) = try_acquire_as(
+            &request.prefix,
+            request.slots,
+            request.holder.as_deref(),
+            request.holder_lock.as_deref(),
+        )
+        .map_err(AcquireError::Io)?
         {
             if request.min_free_mib == 0 {
                 return Ok(granted(slot, waiting_for, None, VramCheck::Off));
@@ -557,7 +573,7 @@ mod tests {
             free.iter().all(|s| !s.taken && s.holder.is_none()),
             "{free:?}"
         );
-        let held = try_acquire_as(&prefix, 2, Some("shots"))
+        let held = try_acquire_as(&prefix, 2, Some("shots"), None)
             .unwrap()
             .expect("slot 1");
         let anon = try_acquire(&prefix, 2).unwrap().expect("slot 2");
@@ -578,6 +594,24 @@ mod tests {
             after.iter().all(|s| !s.taken && s.holder.is_none()),
             "a released slot keeps no holder record: {after:?}"
         );
+    }
+
+    /// A daemon killed while holding a slot leaves its record behind; a later holder that writes
+    /// none (a wrapper's flock) must not be reported as that daemon.
+    #[test]
+    fn a_holder_whose_daemon_released_its_life_lock_is_not_named() {
+        let prefix = prefix("gone-holder");
+        let life_path = prefix.dir.join("daemon.lock");
+        let life = crate::LifeLock::acquire(&life_path).unwrap();
+        let held = try_acquire_as(&prefix, 1, Some("gone"), Some(&life_path))
+            .unwrap()
+            .expect("slot 1");
+        let named = slot_states(&prefix, 1)[0].holder.clone().expect("holder");
+        assert_eq!(named.session.as_deref(), Some("gone"));
+        drop(life);
+        let states = slot_states(&prefix, 1);
+        assert!(states[0].taken && states[0].holder.is_none(), "{states:?}");
+        drop(held);
     }
 
     #[test]

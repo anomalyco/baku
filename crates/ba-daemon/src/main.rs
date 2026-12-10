@@ -167,7 +167,10 @@ fn main() {
     opts.gpu = gpu.enabled;
     ba_commands::handlers::gpu::set_reason(gpu.reason);
     // Slots this daemon holds name it, so a waiting process can say who to ask.
-    ba_commands::handlers::gpu::remember_session(&opts.session_id);
+    ba_commands::handlers::gpu::remember_session(
+        &opts.session_id,
+        ba_supervisor::life_lock_path(&opts.runtime_root, &opts.session_id),
+    );
     let current = std::env::var_os(ba_daemon::GL_SHADER_CACHE_SIZE_ENV);
     if let Some(size) = ba_daemon::gl_shader_cache_size_default(
         current.as_deref(),

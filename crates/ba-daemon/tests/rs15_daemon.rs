@@ -698,6 +698,8 @@ fn rs15_daemon_end_to_end_without_gpu() {
     // Blender init (init_gpu = false) happens on this thread, exactly once.
     let served = ba_daemon::serve_session_with(ServerOptions {
         socket_path: socket.clone(),
+
+        runtime_root: socket.parent().unwrap().to_path_buf(),
         session_id: "rs15-test".to_string(),
         token: Some(TOKEN.to_string()),
         gpu: false,

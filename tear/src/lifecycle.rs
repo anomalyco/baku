@@ -26,13 +26,21 @@
 //!   (neither is work, so monitoring cannot keep a session and its VRAM alive), and its socket is
 //!   gone. It is never gone before N seconds of quiet, and `idle_seconds` grows with that quiet.
 //! - **M-LIFE-3** after a stop the daemon process has exited and the session's socket, lock and
-//!   every `/dev/shm/blender-agent/<session>-*` snapshot dir are gone, the record too when the
+//!   every `<scratch>/<session>-*` snapshot dir are gone, the record too when the
 //!   supervisor stopped it, and `ba daemon status` / `ba daemon list` report it not running.
 //!   (`session.shutdown` documents the snapshots and socket; the record belongs to the supervisor,
 //!   so after a socket-level shutdown the check is that the registry reports it not running.)
 //! - **M-LIFE-4** the next command (or `ba daemon start`) starts a fresh session: a new PID that
 //!   answers, the fresh scene, no snapshots, no file, not dirty, and `ba daemon status/list`
-//!   report it running with the record's PID.
+//!   report it running with the life lock holder's PID.
+//! - **M-LIFE-5** after every step, a daemon of the session runs exactly when the model says it
+//!   is up, and running means its life lock is held (`ba_supervisor::probe`).
+//! - **M-LIFE-6** nothing is replaced or deleted under a held lock: the daemon the trial knows still
+//!   holds it, and the last snapshot it saved is still there. A daemon whose lock file was removed
+//!   exits without deleting anything, and the next command recovers as after a crash (M-LIFE-1);
+//!   after its whole runtime folder (snapshots included) was removed, the next command starts a
+//!   fresh session.
+//! - **M-LIFE-7** a socket file removed under a live daemon is bound again by that daemon.
 //!
 //! Timing: idle checks wait explicit durations of N plus a margin and only assert the documented
 //! direction ("still up while a client/job holds it", "gone eventually"); the one lower-bound
@@ -43,7 +51,7 @@ use crate::harness::daemon::bin_dir;
 use crate::harness::probe::probe;
 use crate::harness::{AppTest, Choice, Client, Ctx, Daemon, DaemonOpts, test};
 use crate::model::{self, MeshCounts, Obj, Scene, Source};
-use ba_supervisor::{pid_alive, wait_pid_exit};
+use ba_supervisor::probe as probe_lock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -123,9 +131,8 @@ pub enum Op {
         cli: bool,
     },
     /// SIGKILL the daemon, then recover through the supervisor or the next `ba` command, once
-    /// every thread of the killed process is gone, or (hurry) as soon as the supervisor's
-    /// `pid_alive` calls it dead (its thread-group leader is a zombie while Blender's threads
-    /// may still be exiting and holding the listening socket).
+    /// the kernel released its life lock (every thread of the killed process is gone), or
+    /// (hurry) right away, while the dying daemon may still hold its lock and listener.
     Crash {
         cli: bool,
         hurry: bool,
@@ -148,12 +155,28 @@ pub enum Op {
     Idle {
         mode: IdleMode,
     },
+    /// Remove one of the live session's files from under its daemon.
+    RemoveFile {
+        what: Removed,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum Removed {
+    /// The session's socket file.
+    Socket,
+    /// The session's life lock file.
+    Lock,
+    /// The whole runtime folder, its scratch folder (snapshots) included.
+    Root,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Snap {
     pub scene: Scene,
     pub path: String,
+    /// The daemon that saved it.
+    pub pid: u32,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -274,25 +297,15 @@ fn sup_call(d: &Daemon, prop: &str, cmd: &str, params: Value) -> Result<Value, F
     })
 }
 
-/// True when someone holds an exclusive flock on `path`.
+/// True when someone holds a lock on the file at `path`.
 fn lock_held(path: &Path) -> bool {
-    use std::os::fd::AsRawFd;
-    let Ok(f) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-    else {
-        return false;
-    };
-    // SAFETY: flock on a file we opened; released when f drops.
-    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
+    probe_lock(path).is_alive()
 }
 
-/// Every `/dev/shm/blender-agent/<session>-<pid>` dir of this session (session ids are unique to
-/// the trial, see [`Lifecycle`]'s open).
-fn shm_dirs(session: &str) -> Vec<PathBuf> {
-    let prefix = format!("{session}-");
-    std::fs::read_dir(ba_protocol::shm_base_dir())
+/// Every `<scratch>/<session>-<pid>` snapshot dir of the daemon's session.
+fn shm_dirs(d: &Daemon) -> Vec<PathBuf> {
+    let prefix = format!("{}-", d.session());
+    std::fs::read_dir(d.scratch())
         .into_iter()
         .flatten()
         .flatten()
@@ -353,24 +366,11 @@ fn compare_scene(prop: &str, base: &Base, scene: &Scene, c: &mut Client) -> Resu
 /// The session.info fields a fresh session must share with the one recorded at open.
 const FRESH_INFO: [&str; 4] = ["filepath", "dirty", "snapshots_count", "current_snapshot"];
 
-/// True once no thread of `pid` runs (the leader may stay a zombie until its parent reaps it).
-fn threads_gone(pid: u32) -> bool {
-    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
-        return true;
-    };
-    tasks.flatten().all(|t| {
-        let stat = std::fs::read_to_string(t.path().join("stat")).unwrap_or_default();
-        stat.rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().next())
-            .is_none_or(|state| state == "Z" || state == "X")
-    })
-}
-
-/// Waits until the supervisor calls `pid` dead and none of its threads runs.
-fn wait_threads_gone(pid: u32, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
+/// Waits until `pid` no longer holds `d`'s life lock (the daemon it was is fully gone).
+fn wait_gone(d: &Daemon, pid: u32, extra: Duration) -> bool {
+    let deadline = Instant::now() + EXIT_GRACE + extra;
     loop {
-        if !pid_alive(pid) && threads_gone(pid) {
+        if d.holder() != Some(pid) {
             return true;
         }
         if Instant::now() >= deadline {
@@ -380,21 +380,18 @@ fn wait_threads_gone(pid: u32, timeout: Duration) -> bool {
     }
 }
 
-fn wait_gone(pid: u32, extra: Duration) -> bool {
-    wait_pid_exit(pid, EXIT_GRACE + extra)
-}
-
-/// Waits for `pid` to go away, running `each` between polls (what the trial keeps
-/// doing meanwhile). Returns how long it took, or `None` while it still runs.
+/// Waits until `pid` no longer holds `d`'s life lock, running `each` between polls (what the
+/// trial keeps doing meanwhile). Returns how long it took, or `None` while it still holds it.
 fn wait_gone_while(
+    d: &Daemon,
     pid: u32,
     bound: Duration,
-    mut each: impl FnMut() -> Result<(), Failure>,
+    mut each: impl FnMut(&Daemon) -> Result<(), Failure>,
 ) -> Result<Option<Duration>, Failure> {
     let started = Instant::now();
     while started.elapsed() < bound {
-        each()?;
-        if !pid_alive(pid) {
+        each(d)?;
+        if d.holder() != Some(pid) {
             return Ok(Some(started.elapsed()));
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -492,10 +489,10 @@ impl App {
     /// M-LIFE-3 after a stop of the daemon that had `pid`: exited, socket, shm dirs, lock gone;
     /// the record gone when the supervisor stopped it; the registry says not running.
     fn check_stopped(&mut self, pid: u32, record_too: bool) -> Result<(), Failure> {
-        if !wait_gone(pid, Duration::ZERO) {
+        if !wait_gone(&self.d, pid, Duration::ZERO) {
             return Err(Failure::assert(
                 "M-LIFE-3@process",
-                format!("pid {pid} still runs {EXIT_GRACE:?} after the stop"),
+                format!("pid {pid} still holds the session {EXIT_GRACE:?} after the stop"),
             ));
         }
         let m = self.d.manager().expect("supervised");
@@ -509,7 +506,7 @@ impl App {
                 format!("{} survives the stop", socket.display()),
             ));
         }
-        let dirs = shm_dirs(&session);
+        let dirs = shm_dirs(&self.d);
         if !dirs.is_empty() {
             return Err(Failure::assert(
                 "M-LIFE-3@shm",
@@ -522,7 +519,7 @@ impl App {
         let lock = m
             .lock_path(&session)
             .map_err(|e| harness_fail(e.to_string()))?;
-        if lock_held(&lock) {
+        if lock_held(&lock) || lock_held(self.d.life_lock()) {
             return Err(Failure::assert(
                 "M-LIFE-3@lock",
                 format!("{} is still locked", lock.display()),
@@ -560,7 +557,7 @@ impl App {
     fn check_fresh(&mut self, old_pids: &[u32], ctx: &Ctx<Model>) -> Result<(), Failure> {
         self.d.refresh();
         let pid = self.d.pid();
-        if old_pids.contains(&pid) || !pid_alive(pid) {
+        if old_pids.contains(&pid) || self.d.holder() != Some(pid) {
             return Err(Failure::assert(
                 "M-LIFE-4@pid",
                 format!("expected a new live daemon, record says pid {pid} (old {old_pids:?})"),
@@ -652,12 +649,7 @@ impl Lifecycle {
         ctx: &mut Ctx<Model>,
     ) -> Result<Value, Failure> {
         let old = self.kill(app)?;
-        let gone = if hurry {
-            wait_pid_exit(old, EXIT_GRACE)
-        } else {
-            wait_threads_gone(old, EXIT_GRACE)
-        };
-        if !gone {
+        if !hurry && !wait_gone(&app.d, old, Duration::ZERO) {
             return Err(harness_fail(format!("pid {old} survives SIGKILL")));
         }
         let reply = if cli {
@@ -740,7 +732,7 @@ impl Lifecycle {
     /// After a recovery: a new daemon runs and its scene is the model's (set by the caller).
     fn after_recovery(&self, app: &mut App, old: u32, ctx: &mut Ctx<Model>) -> Result<(), Failure> {
         app.d.refresh();
-        if app.d.pid() == old || !pid_alive(app.d.pid()) {
+        if app.d.pid() == old || app.d.holder() != Some(app.d.pid()) {
             return Err(Failure::assert(
                 "M-LIFE-1@pid",
                 format!(
@@ -761,6 +753,20 @@ impl Lifecycle {
         app.d.refresh();
         let pid = app.d.pid();
         let pids = app.d.pids().to_vec();
+        if ctx.bug("life5-forget-live") {
+            // Planted: a "stop" that decides the daemon is gone without asking its lock and
+            // forgets it (removes its record and socket) while it still runs.
+            let m = app.d.manager().expect("supervised");
+            let _ = std::fs::remove_file(app.d.socket());
+            if let Ok(record) = m.record_path(app.d.session()) {
+                let _ = std::fs::remove_file(record);
+            }
+            app.up = false;
+            ctx.state.up = false;
+            ctx.state.scene = Scene::default();
+            ctx.state.last_snapshot = None;
+            return Ok(json!("forgotten"));
+        }
         let planted = ctx.bug("life3-kill-stop");
         let reply = if planted {
             // Planted: a "stop" that kills without cleaning anything.
@@ -808,15 +814,15 @@ impl Lifecycle {
         }
         if !planted && matches!(how, StopHow::CliRestart) {
             // The old daemon is gone and its snapshots with it; a fresh one runs.
-            if !wait_gone(pid, Duration::ZERO) {
+            if !wait_gone(&app.d, pid, Duration::ZERO) {
                 return Err(Failure::assert(
                     "M-LIFE-3@process",
-                    format!("pid {pid} still runs after ba daemon restart"),
+                    format!("pid {pid} still holds the session after ba daemon restart"),
                 ));
             }
             app.d.refresh();
             let live = format!("{}-{}", app.d.session(), app.d.pid());
-            let stale: Vec<PathBuf> = shm_dirs(app.d.session())
+            let stale: Vec<PathBuf> = shm_dirs(&app.d)
                 .into_iter()
                 .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy() != live))
                 .collect();
@@ -833,6 +839,88 @@ impl Lifecycle {
         ctx.state.up = false;
         let supervisor_stop = planted || matches!(how, StopHow::CliStop | StopHow::Manager);
         app.check_stopped(pid, supervisor_stop)?;
+        Ok(reply)
+    }
+
+    /// Removes one of the live session's files from under its daemon (M-LIFE-6, M-LIFE-7).
+    fn remove_file(
+        &self,
+        app: &mut App,
+        what: Removed,
+        ctx: &mut Ctx<Model>,
+    ) -> Result<Value, Failure> {
+        app.d.refresh();
+        let old = app.d.pid();
+        let io = |e: std::io::Error| harness_fail(format!("remove: {e}"));
+        if let Removed::Socket = what {
+            let socket = app.d.socket().to_path_buf();
+            std::fs::remove_file(&socket).map_err(io)?;
+            let deadline = Instant::now() + EXIT_GRACE;
+            while !socket.exists() {
+                if Instant::now() >= deadline {
+                    return Err(Failure::assert(
+                        "M-LIFE-7@socket",
+                        format!(
+                            "{} isn't bound again {EXIT_GRACE:?} later",
+                            socket.display()
+                        ),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let info = ba_ok(&app.d, "M-LIFE-7", &["session.info"])?;
+            if info["pid"] != json!(old) || info.get("_recovered").is_some() {
+                return Err(Failure::assert(
+                    "M-LIFE-7@pid",
+                    format!(
+                        "another daemon answers after the socket was removed: {info} (was {old})"
+                    ),
+                ));
+            }
+            return Ok(info);
+        }
+        match what {
+            Removed::Lock => std::fs::remove_file(app.d.life_lock()).map_err(io)?,
+            _ => std::fs::remove_dir_all(app.d.runtime_root()).map_err(io)?,
+        }
+        // The daemon exits on its own (it is this host's child: the supervisor reaps it).
+        let deadline = Instant::now() + EXIT_GRACE;
+        while unsafe { libc::kill(old as libc::pid_t, 0) } == 0 {
+            if Instant::now() >= deadline {
+                return Err(Failure::assert(
+                    "M-LIFE-6@exit",
+                    format!("pid {old} still runs {EXIT_GRACE:?} after its {what:?} was removed"),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if let Removed::Root = what {
+            // The scratch folder (the snapshots) went with the runtime folder.
+            ctx.state.last_snapshot = None;
+        } else if let Some(snap) = &ctx.state.last_snapshot
+            && snap.pid == old
+            && !Path::new(&snap.path).is_file()
+        {
+            return Err(Failure::assert(
+                "M-LIFE-6@snapshot",
+                format!("{} was deleted by the daemon that lost its lock", snap.path),
+            ));
+        }
+        let reply = ba_ok(&app.d, "M-LIFE-1", &["session.info"])?;
+        if let Removed::Root = what {
+            // The record and the snapshots went with the folder: a fresh start, nothing to
+            // recover.
+            if reply.get("_recovered").is_some() {
+                return Err(Failure::assert(
+                    "M-LIFE-6@root",
+                    format!("a recovery with nothing to recover: {reply}"),
+                ));
+            }
+        } else {
+            check_recovery(&reply, ctx)?;
+        }
+        restore_model(ctx);
+        self.after_recovery(app, old, ctx)?;
         Ok(reply)
     }
 
@@ -874,7 +962,7 @@ impl Lifecycle {
         )?;
         let n = Duration::from_secs(IDLE_SECS);
         let pid = d.pid();
-        let up = |d: &Daemon| pid_alive(pid) && d.socket().exists();
+        let up = |d: &Daemon| d.holder() == Some(pid) && d.socket().exists();
         let mut c = d.client()?;
         // A command, not a ping: the idle window restarts on work, so the lower-bound
         // checks below need a request that counts as one.
@@ -896,12 +984,12 @@ impl Lifecycle {
                 } else {
                     n + Duration::from_secs(IDLE_SECS + 3)
                 };
-                let gone = wait_gone_while(pid, bound, || {
+                let gone = wait_gone_while(&d, pid, bound, |d| {
                     if busy {
                         c.ok("session.info", json!({}))?;
                     }
                     if monitor {
-                        let st = ba_ok(&d, "M-LIFE-2@monitor", &["daemon", "status"])?;
+                        let st = ba_ok(d, "M-LIFE-2@monitor", &["daemon", "status"])?;
                         if let Some(idle) = st["idle_seconds"].as_f64() {
                             idle_seen.push(idle);
                         }
@@ -990,7 +1078,7 @@ impl Lifecycle {
                 "quiet"
             }
         };
-        if !wait_gone(pid, n + Duration::from_secs(IDLE_SECS + 3)) {
+        if !wait_gone(&d, pid, n + Duration::from_secs(IDLE_SECS + 3)) {
             return Err(Failure::assert(
                 "M-LIFE-2@fire",
                 format!("no idle shutdown {EXIT_GRACE:?}+ after the daemon went quiet ({note})"),
@@ -1025,8 +1113,9 @@ impl AppTest for Lifecycle {
         TestInfo {
             id: "lifecycle".into(),
             description: Some(
-                "M-LIFE-1..4: crash recovery restores the last snapshot, idle shutdown, stop \
-                 cleanup, fresh auto-start (supervised daemons + the ba CLI)"
+                "M-LIFE-1..7: crash recovery restores the last snapshot, idle shutdown, stop \
+                 cleanup, fresh auto-start, alive iff the life lock is held, nothing deleted \
+                 under a held lock, removed files (supervised daemons + the ba CLI)"
                     .into(),
             ),
             max_steps: Some(24),
@@ -1036,7 +1125,7 @@ impl AppTest for Lifecycle {
     }
 
     fn open(&self, ctx: &mut Ctx<Model>) -> Result<App, Failure> {
-        // Unique per host process and seed: snapshot dirs in /dev/shm are global.
+        // Unique per host process and seed.
         let name = format!("life{}-{:x}", std::process::id(), ctx.seed & 0xffff_ffff);
         let d = Daemon::start(&ctx.host, DaemonOpts::supervised(&name))?;
         let mut c = d.client()?;
@@ -1154,6 +1243,13 @@ impl AppTest for Lifecycle {
                 .weight(2),
             );
         }
+        out.push(Choice::generated(
+            "remove_file",
+            g::object([(
+                "RemoveFile",
+                g::object([("what", g::element(["Socket", "Lock", "Root"]))]),
+            )]),
+        ));
         out.push(
             Choice::generated(
                 "stop",
@@ -1207,9 +1303,18 @@ impl AppTest for Lifecycle {
                     sup_call(&app.d, "unexpected-error", "snapshot.save", json!({}))?
                 };
                 let path = r["path"].as_str().unwrap_or_default().to_string();
+                if ctx.bug("life6-clean-held") {
+                    // Planted: a cleanup that ignores the lock and deletes a live daemon's
+                    // snapshot dir.
+                    if let Some(dir) = Path::new(&path).parent() {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                }
+                app.d.refresh();
                 ctx.state.last_snapshot = Some(Snap {
                     scene: ctx.state.scene.clone(),
                     path,
+                    pid: app.d.pid(),
                 });
                 Ok(r)
             }
@@ -1218,12 +1323,41 @@ impl AppTest for Lifecycle {
             Op::Stop { how } => self.stop(app, how, ctx),
             Op::Start { how } => self.start(app, how, ctx),
             Op::Idle { mode } => self.idle(app, mode, ctx),
+            Op::RemoveFile { what } => self.remove_file(app, what, ctx),
         }
     }
 
     fn check(&self, app: &App, ctx: &Ctx<Model>) -> Result<(), Failure> {
+        let holder = app.d.holder();
+        if app.up != holder.is_some() {
+            return Err(Failure::assert(
+                "M-LIFE-5",
+                format!(
+                    "the model says the session is {}, its life lock holder is {holder:?}",
+                    if app.up { "up" } else { "down" }
+                ),
+            ));
+        }
         if !app.up {
             return Ok(());
+        }
+        if holder != Some(app.d.pid()) {
+            return Err(Failure::assert(
+                "M-LIFE-6@holder",
+                format!(
+                    "the session is held by {holder:?}, the trial's daemon is {}",
+                    app.d.pid()
+                ),
+            ));
+        }
+        if let Some(snap) = &ctx.state.last_snapshot
+            && snap.pid == app.d.pid()
+            && !Path::new(&snap.path).is_file()
+        {
+            return Err(Failure::assert(
+                "M-LIFE-6@snapshot",
+                format!("{} of the live daemon {} is gone", snap.path, snap.pid),
+            ));
         }
         let mut c = app.d.client()?;
         compare_scene("lifecycle-model", &app.base, &ctx.state.scene, &mut c)
@@ -1244,30 +1378,15 @@ impl AppTest for Lifecycle {
         let m = app.d.manager().expect("supervised");
         m.stop(app.d.session())
             .map_err(|e| Failure::assert("M-ALL-3@stop", format!("SessionManager::stop: {e}")))?;
-        for &pid in app.d.pids() {
-            wait_pid_exit(pid, EXIT_GRACE);
-        }
+        ba_supervisor::wait_gone(app.d.life_lock(), Instant::now() + EXIT_GRACE);
         app.d.check_leaks().map_err(|mut e| {
-            // Say what a surviving PID is: the record's daemon, a killed one still exiting
-            // (state, live threads) or an orphan the supervisor no longer knows.
-            let record = m.read_record(app.d.session()).map(|r| r.pid);
-            for &pid in app.d.pids() {
-                if pid_alive(pid) {
-                    let stat =
-                        std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-                    let state = stat
-                        .rsplit_once(')')
-                        .map(|(_, r)| r.split_whitespace().take(2).collect::<Vec<_>>().join(" "))
-                        .unwrap_or_default();
-                    let threads = std::fs::read_dir(format!("/proc/{pid}/task"))
-                        .map(|t| t.count())
-                        .unwrap_or(0);
-                    e.message.push_str(&format!(
-                        "; pid {pid}: state/ppid {state}, {threads} threads, killed by the trial: \
-                         {}, record pid {record:?}",
-                        app.killed.contains(&pid)
-                    ));
-                }
+            // Say who still holds the session: a daemon the trial killed (still exiting) or
+            // another one.
+            if let Some(pid) = app.d.holder() {
+                e.message.push_str(&format!(
+                    "; the session is held by pid {pid}, killed by the trial: {}",
+                    app.killed.contains(&pid)
+                ));
             }
             e
         })

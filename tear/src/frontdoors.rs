@@ -883,7 +883,7 @@ impl Mcp {
         })
     }
 
-    /// Closes stdin (EOF) and waits for the child, then verifies its exact PID is gone.
+    /// Closes stdin (EOF) and waits for (and reaps) the child.
     fn finish(&mut self) -> Result<(), Failure> {
         self.closed = true;
         drop(self.stdin.take());
@@ -909,12 +909,6 @@ impl Mcp {
                 ));
             }
         };
-        if pid_alive(pid) {
-            return Err(Failure::assert(
-                "M-ALL-3@mcp",
-                format!("ba mcp pid {pid} is still alive"),
-            ));
-        }
         if !status.success() {
             return Err(Failure::assert(
                 "M-ALL-3@mcp",
@@ -944,10 +938,6 @@ impl Drop for Mcp {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-fn pid_alive(pid: u32) -> bool {
-    pid > 0 && Path::new("/proc").join(pid.to_string()).exists()
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -181,6 +181,8 @@ fn job_and_config_params_are_validated_on_the_socket() {
 
     let served = ba_daemon::serve_session_with(ServerOptions {
         socket_path: socket.clone(),
+
+        runtime_root: socket.parent().unwrap().to_path_buf(),
         session_id: "teartest-fix-params-validation".to_string(),
         token: None,
         gpu: false,

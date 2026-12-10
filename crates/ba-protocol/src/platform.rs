@@ -8,9 +8,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// Environment variable overriding the directory for RAM-backed scratch files (snapshots, mesh
-/// buffers, auto-named renders).
-pub const ENV_SHM_DIR: &str = "BLENDER_AGENT_SHM_DIR";
+/// Environment variable naming the runtime folder, used exactly as given.
+pub const ENV_RUNTIME_DIR: &str = "BLENDER_AGENT_RUNTIME_DIR";
 
 /// Environment variable overriding the directory for persistent local state (the python.* call
 /// log); tests point it at a temp dir.
@@ -20,26 +19,33 @@ fn non_empty(value: Option<OsString>) -> Option<OsString> {
     value.filter(|v| !v.is_empty())
 }
 
-/// Base directory for RAM-backed scratch files, always ending in `blender-agent`.
+/// The runtime folder: every session's record, life lock, socket and log, and the scratch folder.
 ///
-/// `BLENDER_AGENT_SHM_DIR` wins. Otherwise Linux uses `/dev/shm` (tmpfs) when it exists, and every
-/// other platform uses the system temp dir (macOS and Windows have no user-visible tmpfs; their
-/// temp dirs are fast local disk).
-pub fn shm_base_dir() -> PathBuf {
-    if let Some(dir) = non_empty(std::env::var_os(ENV_SHM_DIR)) {
+/// BLENDER_AGENT_RUNTIME_DIR, used exactly as given, else `~/.blender-agent` on every OS: one folder
+/// per user, so every process of the user (a login shell, cron, sudo -u, a service) finds the same
+/// sessions, and nothing age-cleans it under a live daemon (as /tmp, $TMPDIR and /run/user at
+/// logout do). Session liveness is a flock there, so it must be on a local filesystem.
+pub fn runtime_dir() -> PathBuf {
+    if let Some(dir) = non_empty(std::env::var_os(ENV_RUNTIME_DIR)) {
         let dir = PathBuf::from(dir);
-        return if dir.file_name() == Some(std::ffi::OsStr::new("blender-agent")) {
-            dir
-        } else {
-            dir.join("blender-agent")
-        };
+        return std::path::absolute(&dir).unwrap_or(dir);
     }
-    let tmpfs = Path::new("/dev/shm");
-    if cfg!(target_os = "linux") && tmpfs.is_dir() {
-        tmpfs.join("blender-agent")
-    } else {
-        std::env::temp_dir().join("blender-agent")
-    }
+    home_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".blender-agent")
+}
+
+/// The scratch folder of a runtime folder: each session's `<session>-<pid>` dir (snapshots,
+/// auto-named renders) and mesh buffers. On the runtime folder's disk on every OS: a 950 MB scene
+/// saves and restores there no slower than in /dev/shm (measured on Linux, ext4 on NVMe), and
+/// nothing removes it under a live session.
+pub fn scratch_dir_in(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("scratch")
+}
+
+/// [`scratch_dir_in`] of this process's [`runtime_dir`].
+pub fn scratch_dir() -> PathBuf {
+    scratch_dir_in(&runtime_dir())
 }
 
 /// The per-user configuration directory for blender-agent (without the file name).

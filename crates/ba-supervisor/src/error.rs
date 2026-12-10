@@ -24,6 +24,12 @@ pub enum SupervisorError {
     BootTimeout { seconds: f64, log_tail: String },
     /// The session registry disappeared between two operations.
     NotRegistered { session_id: String },
+    /// The session's daemon holds its lock (it runs) but cannot be reached or ended.
+    Unreachable {
+        session_id: String,
+        pid: Option<u32>,
+        reason: String,
+    },
     /// Recovery after a mid-command connection loss also failed.
     RecoveryFailed { command: String, original: String },
     /// Invalid argument supplied by the caller.
@@ -70,6 +76,9 @@ impl SupervisorError {
             Self::RecoveryFailed { .. } => {
                 "The daemon crashed twice. Check the session log before retrying the command."
             }
+            Self::Unreachable { .. } => {
+                "Retry shortly (a daemon re-binds a removed socket file), or end it with 'ba daemon stop --session <name> --kill'."
+            }
             Self::InvalidArgument(_) => "Fix the argument value and retry.",
             Self::Internal(_) => "Retry; if it persists, report the supervisor log line.",
         }
@@ -91,9 +100,10 @@ impl SupervisorError {
         let code = match self {
             Self::InvalidSessionId { .. } | Self::InvalidArgument(_) => ErrorCode::ValidationError,
             Self::DaemonNotFound { .. } | Self::NotRegistered { .. } => ErrorCode::NotFound,
-            Self::DaemonExited { .. } | Self::BootTimeout { .. } | Self::RecoveryFailed { .. } => {
-                ErrorCode::InvalidState
-            }
+            Self::DaemonExited { .. }
+            | Self::BootTimeout { .. }
+            | Self::RecoveryFailed { .. }
+            | Self::Unreachable { .. } => ErrorCode::InvalidState,
             Self::Io { .. } | Self::Internal(_) | Self::Remote(_) => ErrorCode::InternalError,
         };
         CommandError::new(code, self.to_string())
@@ -137,6 +147,16 @@ impl std::fmt::Display for SupervisorError {
             Self::RecoveryFailed { command, original } => write!(
                 f,
                 "daemon crashed again while recovering command {command:?} (original: {original})"
+            ),
+            Self::Unreachable {
+                session_id,
+                pid,
+                reason,
+            } => write!(
+                f,
+                "session {session_id:?} is running (pid {}) but unreachable: {reason}",
+                pid.map(|p| p.to_string())
+                    .unwrap_or_else(|| "unknown".into()),
             ),
             Self::InvalidArgument(msg) => f.write_str(msg),
             Self::Internal(msg) => f.write_str(msg),

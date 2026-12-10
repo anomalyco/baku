@@ -113,22 +113,21 @@ fn error_code(output: &Output) -> String {
         .to_string()
 }
 
-fn wait_dead(pid: u32, timeout: Duration) -> bool {
+/// The pid holding the session's life lock: its running daemon.
+fn holder(runtime: &Path, session: &str) -> Option<u32> {
+    ba_supervisor::probe(&ba_supervisor::life_lock_path(runtime, session)).pid()
+}
+
+/// Waits until `pid` no longer holds the session's life lock (that daemon is fully gone).
+fn wait_dead(runtime: &Path, session: &str, pid: u32, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        let alive = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .map(|stat| {
-                stat.rsplit_once(')')
-                    .map(|(_, rest)| !rest.trim_start().starts_with('Z'))
-                    .unwrap_or(true)
-            })
-            .unwrap_or(false);
-        if !alive {
-            return true;
+    while holder(runtime, session) == Some(pid) {
+        if Instant::now() >= deadline {
+            return false;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    false
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -704,11 +703,7 @@ fn daemon_lifecycle_with_stub_daemon() {
         started["status"]
     );
 
-    let record_path = runtime
-        .path()
-        .join("blender-agent")
-        .join("sessions")
-        .join("life.json");
+    let record_path = runtime.path().join("sessions").join("life.json");
     assert!(
         record_path.is_file(),
         "record missing at {}",
@@ -723,7 +718,6 @@ fn daemon_lifecycle_with_stub_daemon() {
     let record: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
     for field in [
         "session_id",
-        "pid",
         "socket_path",
         "token",
         "started_at",
@@ -732,14 +726,14 @@ fn daemon_lifecycle_with_stub_daemon() {
         assert!(record.get(field).is_some(), "record missing field {field}");
     }
     assert_eq!(record["session_id"], "life");
-    assert_eq!(record["pid"], json!(pid));
+    assert_eq!(holder(runtime.path(), "life"), Some(pid));
     assert_eq!(record["socket_path"], started["socket_path"]);
     assert!(
         record.get("last_snapshot_path").is_none(),
         "no snapshot tracked yet: {record}"
     );
     eprintln!(
-        "lifecycle: record {} has fields session_id/pid/socket_path/token/started_at/log_file",
+        "lifecycle: record {} has fields session_id/socket_path/token/started_at/log_file",
         record_path.display()
     );
 
@@ -793,7 +787,7 @@ fn daemon_lifecycle_with_stub_daemon() {
     assert_ne!(new_pid, pid);
     assert_eq!(restarted["running"], true);
     assert!(
-        wait_dead(pid, Duration::from_secs(5)),
+        wait_dead(runtime.path(), "life", pid, Duration::from_secs(5)),
         "old daemon still alive"
     );
     eprintln!("lifecycle: restart replaced pid {pid} -> {new_pid}");
@@ -819,7 +813,7 @@ fn daemon_lifecycle_with_stub_daemon() {
     assert!(!record_path.exists(), "record must be removed");
     assert!(!Path::new(&socket).exists(), "socket must be removed");
     assert!(
-        wait_dead(new_pid, Duration::from_secs(5)),
+        wait_dead(runtime.path(), "life", new_pid, Duration::from_secs(5)),
         "daemon still alive after stop"
     );
     eprintln!("lifecycle: stop removed record/socket and ended pid {new_pid}");
@@ -956,12 +950,41 @@ fn global_flags_in_any_position_and_daemon_stop_all() {
 
 const RECOVERY_STUB_SOURCE: &str = r##"
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 extern "C" {
     fn syscall(number: i64, ...) -> i64;
+    fn flock(fd: i32, operation: i32) -> i32;
+}
+
+const LOCK_EX: i32 = 2;
+
+/// Like ba-daemon: hold the session's life lock (<runtime>/sessions/<id>.lock) for life.
+fn life_lock(lock: &Path) -> std::fs::File {
+    let _ = std::fs::create_dir_all(lock.parent().unwrap());
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(lock)
+        .expect("lock file");
+    unsafe { flock(file.as_raw_fd(), LOCK_EX) };
+    let _ = file.set_len(0);
+    let _ = write!(file, "{{\"pid\":{},\"started_at\":0}}", std::process::id());
+    file
+}
+
+/// A clean exit, like ba-daemon's: socket, record and snapshots go, then the lock.
+fn clean_exit(socket: &Path, sessions: &Path, session: &str, pid: u32) -> ! {
+    let _ = std::fs::remove_file(socket);
+    let _ = std::fs::remove_dir_all(sessions.with_file_name("scratch")
+        .join(format!("{}-{}", session, pid)));
+    let _ = std::fs::remove_file(sessions.join(format!("{}.json", session)));
+    let _ = std::fs::remove_file(sessions.join(format!("{}.lock", session)));
+    std::process::exit(0);
 }
 
 /// SYS_exit ends only the calling thread (pthread_exit would unwind and abort).
@@ -1014,6 +1037,9 @@ fn main() {
     let idle_secs = arg("--idle-shutdown")
         .and_then(|secs| secs.parse::<u64>().ok())
         .unwrap_or(0);
+    let sessions = PathBuf::from(std::env::var_os("BLENDER_AGENT_RUNTIME_DIR").expect("runtime dir"))
+        .join("sessions");
+    let _life = life_lock(&sessions.join(format!("{}.lock", session)));
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).expect("bind stub daemon");
     listener
@@ -1028,8 +1054,7 @@ fn main() {
             Ok((stream, _)) => stream,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 if idle_secs > 0 && last_activity.elapsed() >= Duration::from_secs(idle_secs) {
-                    let _ = std::fs::remove_file(&socket);
-                    return;
+                    clean_exit(&socket, &sessions, &session, pid);
                 }
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
@@ -1049,7 +1074,7 @@ fn main() {
                     respond(&mut stream, &id, &format!("{{\"path\":{}}}", opened));
                 }
                 "snapshot.save" => {
-                    let dir = PathBuf::from("/dev/shm/blender-agent")
+                    let dir = sessions.with_file_name("scratch")
                         .join(format!("{}-{}", session, pid));
                     let _ = std::fs::create_dir_all(&dir);
                     let path = dir.join("snap-0001.blend");
@@ -1065,10 +1090,7 @@ fn main() {
                 "session.shutdown" if ignore_shutdown => respond(&mut stream, &id, "{\"bye\":true}"),
                 "session.shutdown" => {
                     respond(&mut stream, &id, "{\"bye\":true}");
-                    let _ = std::fs::remove_file(&socket);
-                    let _ = std::fs::remove_dir_all(PathBuf::from("/dev/shm/blender-agent")
-                        .join(format!("{}-{}", session, pid)));
-                    std::process::exit(0);
+                    clean_exit(&socket, &sessions, &session, pid);
                 }
                 // The leader exits (zombie) while another thread still holds the
                 // listener, as right after a SIGKILL of ba-daemon.
@@ -1167,7 +1189,7 @@ impl StubDaemons {
         }
     }
 
-    /// Session names the test uses, so their /dev/shm snapshot dirs are cleaned
+    /// Session names the test uses, so their snapshot dirs are cleaned
     /// up too, even when the daemon that owned one was already dead.
     fn session(mut self, session: &str) -> Self {
         self.sessions.push(session.to_string());
@@ -1178,64 +1200,34 @@ impl StubDaemons {
 impl Drop for StubDaemons {
     fn drop(&mut self) {
         let killed = kill_runtime_daemons(&self.runtime);
-        remove_snapshot_dirs(&killed, &self.sessions);
+        remove_snapshot_dirs(&self.runtime, &killed, &self.sessions);
     }
 }
 
+/// SIGKILL the holder of every session lock in the runtime dir (each a stub daemon the test
+/// started) and wait until the kernel released the lock; returns their pids.
 fn kill_runtime_daemons(runtime: &Path) -> Vec<u32> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
+    let Ok(entries) = std::fs::read_dir(runtime.join("sessions")) else {
         return Vec::new();
     };
     let mut killed = Vec::new();
     for entry in entries.flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-            continue;
-        };
-        if !is_our_stub_daemon(pid, runtime) {
+        let lock = entry.path();
+        if lock.extension().and_then(|ext| ext.to_str()) != Some("lock") {
             continue;
         }
-        // A stub whose main thread already exited (the `test.zombie` state) has
-        // no /proc/<pid>/exe, so the command line is the only marker; retry the
-        // kill until the whole thread group is gone.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            kill_pid(pid);
-            if wait_pid_gone(pid, Duration::from_millis(200)) {
-                break;
-            }
+        if let Ok(ba_supervisor::Signalled::Sent(holder)) =
+            ba_supervisor::signal(&lock, libc::SIGKILL)
+        {
+            ba_supervisor::wait_gone(&lock, Instant::now() + Duration::from_secs(5));
+            killed.push(holder.pid);
         }
-        killed.push(pid);
     }
     killed
 }
 
-fn is_our_stub_daemon(pid: u32, runtime: &Path) -> bool {
-    let process = PathBuf::from(format!("/proc/{pid}"));
-    if let Ok(exe) = std::fs::read_link(process.join("exe"))
-        && exe.starts_with(runtime)
-    {
-        return true;
-    }
-    command_line_names_runtime(&process, runtime)
-}
-
-fn command_line_names_runtime(process: &Path, runtime: &Path) -> bool {
-    let needle = runtime.to_string_lossy();
-    let mut cmdlines = vec![process.join("cmdline")];
-    if let Ok(tasks) = std::fs::read_dir(process.join("task")) {
-        for task in tasks.flatten() {
-            cmdlines.push(task.path().join("cmdline"));
-        }
-    }
-    cmdlines.iter().any(|path| {
-        std::fs::read(path)
-            .map(|bytes| String::from_utf8_lossy(&bytes).contains(needle.as_ref()))
-            .unwrap_or(false)
-    })
-}
-
-fn remove_snapshot_dirs(pids: &[u32], sessions: &[String]) {
-    let Ok(entries) = std::fs::read_dir(ba_protocol::shm_base_dir()) else {
+fn remove_snapshot_dirs(runtime: &Path, pids: &[u32], sessions: &[String]) {
+    let Ok(entries) = std::fs::read_dir(runtime.join("scratch")) else {
         return;
     };
     for entry in entries.flatten() {
@@ -1252,27 +1244,13 @@ fn remove_snapshot_dirs(pids: &[u32], sessions: &[String]) {
     }
 }
 
-fn wait_pid_gone(pid: u32, timeout: Duration) -> bool {
-    let path = PathBuf::from(format!("/proc/{pid}"));
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline && path.exists() {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    !path.exists()
-}
-
 fn session_record(runtime: &Path, session: &str) -> Value {
-    let path = runtime
-        .join("blender-agent")
-        .join("sessions")
-        .join(format!("{session}.json"));
+    let path = runtime.join("sessions").join(format!("{session}.json"));
     serde_json::from_slice(&std::fs::read(path).expect("record")).expect("record JSON")
 }
 
 fn record_pid(runtime: &Path, session: &str) -> u32 {
-    session_record(runtime, session)["pid"]
-        .as_u64()
-        .expect("pid") as u32
+    holder(runtime, session).expect("a running daemon")
 }
 
 /// Send one request straight to the session socket.
@@ -1314,7 +1292,12 @@ fn cli_crash_recovery_restores_snapshot_saved_through_ba() {
     let path = saved["path"].as_str().expect("snapshot path").to_string();
     let old_pid = record_pid(runtime.path(), &session);
     kill_pid(old_pid);
-    assert!(wait_dead(old_pid, Duration::from_secs(5)));
+    assert!(wait_dead(
+        runtime.path(),
+        &session,
+        old_pid,
+        Duration::from_secs(5)
+    ));
 
     let info = ok_json(&run(&["--session", &session, "session.info"]));
     assert_eq!(info["_recovered"], true, "{info}");
@@ -1345,9 +1328,10 @@ fn cli_recovers_when_the_dying_daemon_drops_the_first_request() {
     // Zombie leader whose listener is still open: the CLI must start a new daemon.
     let zombie = record_pid(runtime.path(), &session);
     raw_call(runtime.path(), &session, "test.zombie");
-    assert!(
-        wait_dead(zombie, Duration::from_secs(5)),
-        "leader not a zombie"
+    assert_eq!(
+        holder(runtime.path(), &session),
+        Some(zombie),
+        "a process whose leader exited still holds the lock while a thread runs"
     );
     let info = run(&["--session", &session, "session.info"]);
     kill_pid(zombie);
@@ -1388,9 +1372,10 @@ fn daemon_stop_reports_stopped_only_once_the_process_is_gone() {
     assert!(stop["elapsed_ms"].as_f64().unwrap() >= 0.0, "{stop}");
     assert!(stop.get("workers_stopped").is_none(), "{stop}");
     assert!(stop.get("state").is_none(), "{stop}");
-    assert!(
-        !Path::new(&format!("/proc/{pid}")).exists(),
-        "pid {pid} still runs"
+    assert_eq!(
+        holder(runtime.path(), &session),
+        None,
+        "pid {pid} still holds the session"
     );
 
     // A daemon that ignores session.shutdown: still "stopping" when the wait ends, its
@@ -1415,7 +1400,7 @@ fn daemon_stop_reports_stopped_only_once_the_process_is_gone() {
     assert_eq!(stop["state"], "stopping", "{stop}");
     assert_eq!(stop["pid"], stuck, "{stop}");
     assert!(stop["hint"].as_str().unwrap().contains("--kill"), "{stop}");
-    assert!(Path::new(&format!("/proc/{stuck}")).exists());
+    assert_eq!(holder(runtime.path(), &session), Some(stuck));
     assert_eq!(record_pid(runtime.path(), &session), stuck);
     let killed = ok_json(&run(&[
         "daemon",
@@ -1427,18 +1412,15 @@ fn daemon_stop_reports_stopped_only_once_the_process_is_gone() {
         "--kill",
     ]));
     assert_eq!(killed["stopped"], true, "{killed}");
-    assert!(!Path::new(&format!("/proc/{stuck}")).exists());
+    assert_eq!(holder(runtime.path(), &session), None);
 
     // A daemon already exiting (leader thread gone, another one still tearing down) no
-    // longer answers a ping and used to be reported as not running: it is "stopping"
-    // until its last thread is gone.
+    // longer answers a ping but still holds its lock: it is "stopping" until its last
+    // thread is gone.
     ok_json(&run(&["--session", &session, "daemon", "start"]));
     let exiting = record_pid(runtime.path(), &session);
     raw_call(runtime.path(), &session, "test.zombie");
-    assert!(
-        wait_dead(exiting, Duration::from_secs(5)),
-        "leader not a zombie"
-    );
+    assert_eq!(holder(runtime.path(), &session), Some(exiting));
     let stop = ok_json(&run(&[
         "daemon",
         "stop",
@@ -1451,7 +1433,7 @@ fn daemon_stop_reports_stopped_only_once_the_process_is_gone() {
     assert_eq!(stop["pid"], exiting, "{stop}");
     let killed = ok_json(&run(&["daemon", "stop", "--session", &session, "--kill"]));
     assert_eq!(killed["stopped"], true, "{killed}");
-    assert!(!Path::new(&format!("/proc/{exiting}")).exists());
+    assert_eq!(holder(runtime.path(), &session), None);
 
     // Nothing left: not running, nothing to wait for.
     let again = ok_json(&run(&["daemon", "stop", "--session", &session]));
@@ -1489,7 +1471,12 @@ fn a_panicking_test_stops_its_stub_daemon() {
     let pid = observed.load(Ordering::SeqCst);
     assert!(pid > 0, "the daemon pid was never recorded");
     assert!(
-        wait_pid_gone(pid, Duration::from_secs(5)),
+        wait_dead(
+            runtime.path(),
+            "teartest-fix-leaks-panic",
+            pid,
+            Duration::from_secs(5)
+        ),
         "stub daemon {pid} survived a panicking test"
     );
 }

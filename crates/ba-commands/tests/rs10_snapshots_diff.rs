@@ -1,4 +1,4 @@
-//! RS-10 integration tests: RAM-backed snapshots, undo, and the unified datablock diff.
+//! RS-10 integration tests: snapshots, undo, and the unified datablock diff.
 //!
 //! snapshot.diff hashes every datablock of the live scene and reports added, removed and changed
 //! names (objects and materials by name, every other kind by counts and names), so a transform,
@@ -164,7 +164,7 @@ fn rs10_snapshots_and_datablock_diff() {
         base["path"]
             .as_str()
             .unwrap()
-            .starts_with(ba_protocol::shm_base_dir().to_str().unwrap())
+            .starts_with(ba_protocol::scratch_dir().to_str().unwrap())
     );
     let created = base["created_at"].as_str().unwrap();
     assert!(

@@ -18,6 +18,7 @@
 pub mod cache;
 pub mod error;
 pub mod gpu_slot;
+pub mod liveness;
 pub mod paths;
 pub mod process;
 pub mod session;
@@ -31,14 +32,15 @@ pub use serde_json;
 
 pub use cache::{CacheBucket, CacheStats, ShaderCache};
 pub use error::{Result, SupervisorError};
+pub use liveness::{
+    Holder, LifeLock, Liveness, Signalled, await_shutdown_exit, life_lock_path, probe, signal,
+    wait_gone,
+};
 pub use paths::{
     MAX_SOCKET_PATH_BYTES, SESSION_ID_MAX_LEN, default_gpu_slot_prefix, resolve_runtime_root,
-    socket_path_for, validate_session_id,
+    runtime_fs_network, socket_path_for, validate_session_id,
 };
-pub use process::{
-    FileLock, await_shutdown_exit, pid_alive, process_has_cmdline, process_is_our_daemon,
-    process_running, process_started_unix, terminate_pid, terminate_process, wait_pid_exit,
-};
+pub use process::FileLock;
 pub use session::{
     DEFAULT_SESSION, DaemonLauncher, SessionClient, SessionManager, SessionRecord, SessionState,
     SessionStatus, StopOutcome,

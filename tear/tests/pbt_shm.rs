@@ -1,4 +1,4 @@
-//! P-SHM: the /dev/shm mesh buffer codec (ba-protocol::shm).
+//! P-SHM: the mesh buffer codec (ba-protocol::shm).
 //!
 //! Independent reference rules (from the shm module docs and tear/PROPERTIES.md):
 //! - A mesh is valid when the vertex array is a multiple of 3 floats, every face has at least 3

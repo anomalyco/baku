@@ -156,6 +156,8 @@ fn config_writes_touch_only_the_named_keys() {
     let clients = thread::spawn(move || scenario(&client_socket, &client_config));
     let served = ba_daemon::serve_session_with(ServerOptions {
         socket_path: socket.clone(),
+
+        runtime_root: socket.parent().unwrap().to_path_buf(),
         session_id: "config-persist-test".to_string(),
         token: Some(TOKEN.to_string()),
         gpu: false,

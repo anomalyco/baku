@@ -335,6 +335,8 @@ fn job_contract_matches_docs_without_gpu() {
     // Blender init (init_gpu = false) happens on this thread, exactly once.
     let served = ba_daemon::serve_session_with(ServerOptions {
         socket_path: socket.clone(),
+
+        runtime_root: socket.parent().unwrap().to_path_buf(),
         session_id: SESSION.to_string(),
         token: Some(TOKEN.to_string()),
         gpu: false,

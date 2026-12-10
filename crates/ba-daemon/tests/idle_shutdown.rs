@@ -9,7 +9,7 @@
 //! connected pinned its session forever. Monitoring is not work: only a command on the
 //! actor or a job is.
 
-use ba_supervisor::{SessionClient, SessionManager, pid_alive, wait_pid_exit};
+use ba_supervisor::{SessionClient, SessionManager};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -38,15 +38,40 @@ impl Drop for Tmp {
 }
 
 /// Stops every session of the test's runtime dir, even on panic.
+/// The pid holding the session's life lock: its running daemon.
+fn daemon_pid(manager: &SessionManager, session: &str) -> u32 {
+    manager
+        .liveness(session)
+        .unwrap()
+        .pid()
+        .expect("a running daemon")
+}
+
+/// True while `pid` holds the session's life lock.
+#[allow(dead_code)]
+fn runs(manager: &SessionManager, session: &str, pid: u32) -> bool {
+    manager.liveness(session).unwrap().pid() == Some(pid)
+}
+
+/// Waits up to `timeout` until `pid` no longer holds the session's life lock.
+#[allow(dead_code)]
+fn wait_exit(manager: &SessionManager, session: &str, pid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while runs(manager, session, pid) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
 struct Cleanup(SessionManager);
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
         for record in self.0.list_records() {
             let _ = self.0.stop(&record.session_id);
-            if pid_alive(record.pid) {
-                ba_supervisor::terminate_pid(record.pid, Duration::from_secs(2));
-            }
         }
     }
 }
@@ -102,7 +127,7 @@ fn wait_gone_while_polling(
     let started = Instant::now();
     while started.elapsed() < bound {
         let _ = status(manager, session);
-        if !pid_alive(pid) {
+        if !runs(manager, session, pid) {
             return Some(started.elapsed());
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -120,7 +145,7 @@ fn idle_shutdown_fires_while_a_monitor_polls() {
     let session = format!("{PREFIX}-poll");
     let client = manager.ensure_running(&session).expect("session daemon");
     let record = manager.read_record(&session).expect("record");
-    let pid = record.pid;
+    let pid = daemon_pid(&manager, &session);
     let log_file = record.log_file.clone();
     // A command, so the idle window measured below starts here and not at boot.
     call(&client, "session.info", json!({}));
@@ -162,7 +187,7 @@ fn an_open_connection_does_not_hold_an_idle_session() {
     let session = format!("{PREFIX}-conn");
     let client = manager.ensure_running(&session).expect("session daemon");
     let record = manager.read_record(&session).unwrap();
-    let pid = record.pid;
+    let pid = daemon_pid(&manager, &session);
     call(&client, "session.info", json!({}));
     // A connection of its own, open and silent for longer than the idle limit, as a
     // long-lived client (the MCP server) holds one between calls.
@@ -170,7 +195,7 @@ fn an_open_connection_does_not_hold_an_idle_session() {
     drop(client);
 
     assert!(
-        wait_pid_exit(pid, Duration::from_secs(10 * IDLE_SECS)),
+        wait_exit(&manager, &session, pid, Duration::from_secs(10 * IDLE_SECS)),
         "daemon {pid} outlived its {IDLE_SECS}s idle limit while a client held an idle connection"
     );
     drop(held);
@@ -185,13 +210,13 @@ fn work_restarts_the_idle_window() {
     let _cleanup = Cleanup(manager.clone());
     let session = format!("{PREFIX}-busy");
     let client = manager.ensure_running(&session).expect("session daemon");
-    let pid = manager.read_record(&session).unwrap().pid;
+    let pid = daemon_pid(&manager, &session);
 
     let busy_until = Instant::now() + Duration::from_secs(2 * IDLE_SECS + 1);
     let mut last_call = Instant::now();
     while Instant::now() < busy_until {
         assert!(
-            pid_alive(pid),
+            runs(&manager, &session, pid),
             "the daemon shut down while commands kept coming ({IDLE_SECS}s idle limit)"
         );
         call(&client, "session.info", json!({}));
@@ -200,7 +225,7 @@ fn work_restarts_the_idle_window() {
     }
     drop(client);
     assert!(
-        wait_pid_exit(pid, Duration::from_secs(10 * IDLE_SECS)),
+        wait_exit(&manager, &session, pid, Duration::from_secs(10 * IDLE_SECS)),
         "daemon {pid} never shut down after the work stopped"
     );
     assert!(
@@ -222,11 +247,11 @@ fn idle_shutdown_zero_never_fires() {
     let _cleanup = Cleanup(manager.clone());
     let session = format!("{PREFIX}-never");
     let client = manager.ensure_running(&session).expect("session daemon");
-    let pid = manager.read_record(&session).unwrap().pid;
+    let pid = daemon_pid(&manager, &session);
     drop(client);
 
     assert!(
-        !wait_pid_exit(pid, Duration::from_secs(3 * IDLE_SECS)),
+        !wait_exit(&manager, &session, pid, Duration::from_secs(3 * IDLE_SECS)),
         "daemon {pid} shut down although idle shutdown is disabled"
     );
     let st = status(&manager, &session);
@@ -419,7 +444,7 @@ fn an_mcp_client_reconnects_after_the_idle_shutdown() {
     // The session daemon has the test's short idle limit; the MCP client only joins it
     // (and starts one itself when it is gone, with its own launch config).
     let started = manager.ensure_running(&session).expect("session daemon");
-    let first = manager.read_record(&session).expect("record").pid;
+    let first = daemon_pid(&manager, &session);
     drop(started);
     let mut client = SessionClient::new(SessionClientOptions {
         session_id: session.clone(),
@@ -438,7 +463,12 @@ fn an_mcp_client_reconnects_after_the_idle_shutdown() {
     );
 
     assert!(
-        wait_pid_exit(first, Duration::from_secs(10 * IDLE_SECS)),
+        wait_exit(
+            &manager,
+            &session,
+            first,
+            Duration::from_secs(10 * IDLE_SECS)
+        ),
         "daemon {first} outlived its {IDLE_SECS}s idle limit while the MCP client stayed connected"
     );
     let info = client
@@ -464,7 +494,7 @@ fn gpu_idle_shutdown_releases_vram() {
         .ensure_running(&session)
         .expect("GPU session daemon");
     let record = manager.read_record(&session).expect("record");
-    let pid = record.pid;
+    let pid = daemon_pid(&manager, &session);
     let log_file = record.log_file.clone();
 
     let ping = call(&client, "session.ping", json!({"init_gpu": true}));
@@ -475,7 +505,7 @@ fn gpu_idle_shutdown_releases_vram() {
     drop(client);
 
     assert!(
-        wait_pid_exit(pid, Duration::from_secs(10 * IDLE_SECS)),
+        wait_exit(&manager, &session, pid, Duration::from_secs(10 * IDLE_SECS)),
         "GPU daemon {pid} outlived its {IDLE_SECS}s idle limit (holding {held} MiB)"
     );
     let log = log_at(&log_file);

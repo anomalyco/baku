@@ -155,8 +155,11 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         Ok(response) if response.ok => {
             let build = response.build.clone();
             let mut value = response.result.unwrap_or(Value::Null);
-            if command == "session.shutdown" {
-                ba_supervisor::await_shutdown_exit(&mut value);
+            if command == "session.shutdown"
+                && let Some(lock) = session::Paths::resolve(globals.runtime_dir.as_deref())
+                    .life_lock_path(&resolved.session_id)
+            {
+                ba_supervisor::await_shutdown_exit(&mut value, &lock);
             }
             let mut value = attach_recovery(value, resolved.recovery.take());
             out::attach_daemon_stale(&mut value, build.as_deref(), &resolved.session_id);

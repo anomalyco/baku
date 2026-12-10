@@ -1,25 +1,28 @@
 //! Bug #9: every clean daemon exit (session.shutdown, idle timeout) used to leave
 //! <runtime>/sessions/<id>.json behind, so `ba daemon status`/`list` kept reporting a
 //! "stale" session until the next start happened to clean it up. A daemon now removes its
-//! own registry entry as it exits, and only when that entry names its pid, so a record a
-//! restarted daemon wrote under the same session name, and a crashed daemon's stale record,
-//! are never touched.
+//! own registry entry as it exits, while it still holds the session's life lock (so no other
+//! daemon of the session can have written one); a crashed daemon's record is stale (its lock is
+//! released) until a supervisor finds it.
 //!
 //! The daemons here are the tiny in-process fake from rs14_supervisor: the test binary
 //! re-executes itself with BA_STEP1_FAKE_DAEMON=1 and serves the real wire protocol. Its
 //! clean exit does exactly what ba-daemon's serve_session_with exit path does: unlink the
-//! socket, then call remove_own_record with its own pid. No Blender, no GPU.
+//! socket, call remove_own_record, then release its life lock. No Blender, no GPU.
 
 use ba_supervisor::ba_protocol::{Request, Response, read_frame, write_frame};
 use ba_supervisor::session::{SessionRecord, remove_own_record};
-use ba_supervisor::{DaemonLauncher, SessionManager, SessionState, pid_alive, wait_pid_exit};
+use ba_supervisor::{
+    DaemonLauncher, LifeLock, SessionManager, SessionState, Signalled, life_lock_path, signal,
+    wait_gone,
+};
 use serde_json::json;
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Fake daemon (the child half of the test binary)
@@ -32,13 +35,16 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
         .cloned()
 }
 
+fn runtime_root() -> PathBuf {
+    PathBuf::from(std::env::var_os("BLENDER_AGENT_RUNTIME_DIR").expect("runtime dir"))
+}
+
 /// The exit path serve_session_with runs after its actor returns: the socket goes, then the
-/// daemon's own session record (only if it still names this pid).
+/// daemon's own session record, then its life lock (file removed while held, released on exit).
 fn fake_clean_exit(socket: &Path, session_id: &str) -> ! {
     let _ = fs::remove_file(socket);
-    if let Some(root) = std::env::var_os("BLENDER_AGENT_RUNTIME_DIR") {
-        remove_own_record(Path::new(&root), session_id, std::process::id());
-    }
+    remove_own_record(&runtime_root(), session_id);
+    let _ = fs::remove_file(life_lock_path(&runtime_root(), session_id));
     std::process::exit(0);
 }
 
@@ -58,6 +64,8 @@ fn step1_fake_daemon_entry() {
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|secs| *secs > 0);
 
+    let life = LifeLock::acquire(&life_lock_path(&runtime_root(), &session_id)).expect("life lock");
+    std::mem::forget(life);
     let _ = fs::remove_file(&socket);
     let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind fake socket");
     let _ = fs::set_permissions(&socket, fs::Permissions::from_mode(0o600));
@@ -171,8 +179,10 @@ impl Drop for Cleanup {
     fn drop(&mut self) {
         for record in self.0.list_records() {
             let _ = self.0.stop(&record.session_id);
-            if pid_alive(record.pid) {
-                ba_supervisor::terminate_pid(record.pid, Duration::from_secs(2));
+            if let Ok(lock) = self.0.life_lock_path(&record.session_id)
+                && let Ok(Signalled::Sent(_)) = signal(&lock, libc::SIGKILL)
+            {
+                wait_gone(&lock, Instant::now() + Duration::from_secs(5));
             }
         }
     }
@@ -224,17 +234,23 @@ fn write_record(manager: &SessionManager, record: &SessionRecord) {
         .unwrap();
 }
 
-fn record(manager: &SessionManager, session_id: &str, pid: u32) -> SessionRecord {
+fn record(manager: &SessionManager, session_id: &str) -> SessionRecord {
     SessionRecord {
         session_id: session_id.to_string(),
-        pid,
         socket_path: manager.socket_path(session_id).unwrap(),
         token: "test-token".to_string(),
         started_at: 1.0,
         log_file: manager.log_path(session_id).unwrap(),
         last_snapshot_path: None,
-        owner: None,
     }
+}
+
+/// Wait until no daemon of the session holds its life lock.
+fn wait_exit(manager: &SessionManager, session_id: &str, timeout: Duration) -> bool {
+    wait_gone(
+        &manager.life_lock_path(session_id).unwrap(),
+        Instant::now() + timeout,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -257,9 +273,8 @@ fn clean_shutdown_deletes_the_daemons_own_record() {
         .call("session.shutdown", json!({}))
         .expect("shutdown");
     assert!(
-        wait_pid_exit(started.pid, Duration::from_secs(10)),
-        "daemon {} did not exit",
-        started.pid
+        wait_exit(&manager, session, Duration::from_secs(10)),
+        "the daemon did not exit"
     );
 
     // No manager.stop()/cleanup: the exiting daemon removed its own registry entry.
@@ -286,9 +301,8 @@ fn idle_timeout_deletes_the_daemons_own_record() {
     let path = manager.record_path(session).unwrap();
 
     assert!(
-        wait_pid_exit(started.pid, Duration::from_secs(15)),
-        "daemon {} ignored its 2s idle timeout",
-        started.pid
+        wait_exit(&manager, session, Duration::from_secs(15)),
+        "the daemon ignored its 2s idle timeout"
     );
     assert!(
         !path.exists(),
@@ -303,34 +317,25 @@ fn idle_timeout_deletes_the_daemons_own_record() {
 }
 
 #[test]
-fn record_removal_only_matches_the_daemons_own_pid() {
-    let tmp = TempDir::new("pid");
+fn a_crashed_daemons_record_is_stale_and_a_clean_exit_removes_only_its_own() {
+    let tmp = TempDir::new("own");
     let manager = test_manager(tmp.path(), 0);
     manager.ensure_dirs().unwrap();
     let root = manager.runtime_root.clone();
-    let me = std::process::id();
 
-    // Our own record: removed.
-    write_record(&manager, &record(&manager, "own", me));
-    let own = manager.record_path("own").unwrap();
-    remove_own_record(&root, "own", me);
-    assert!(!own.exists());
-
-    // A dead pid (a crashed daemon): a clean exit elsewhere must never remove it.
-    let crashed = record(&manager, "crashed", 999_999_999);
-    write_record(&manager, &crashed);
-    let path = manager.record_path("crashed").unwrap();
-    remove_own_record(&root, "crashed", me);
-    assert!(path.is_file(), "a crashed daemon's record must stay");
+    // A crashed daemon's record: nobody holds the session's lock, so it is stale.
+    write_record(&manager, &record(&manager, "crashed"));
     assert_eq!(
         manager.status("crashed").unwrap().status,
         SessionState::Stale
     );
-    let _ = fs::remove_file(&path);
 
-    // A restarted daemon's record for the same session (another pid): stays.
-    write_record(&manager, &record(&manager, "restarted", me + 1));
-    let path = manager.record_path("restarted").unwrap();
-    remove_own_record(&root, "restarted", me);
-    assert!(path.is_file(), "a restarted daemon's record must stay");
+    // Another session's clean exit removes its own record and never this one.
+    write_record(&manager, &record(&manager, "own"));
+    remove_own_record(&root, "own");
+    assert!(!manager.record_path("own").unwrap().exists());
+    assert!(
+        manager.record_path("crashed").unwrap().is_file(),
+        "another session's record must stay"
+    );
 }

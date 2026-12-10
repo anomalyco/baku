@@ -50,7 +50,7 @@ use tear_host::{ErasedTest, Failure, GenDesc, TestInfo, g};
 const BUG: &str = "skip-rename";
 /// Other plants (--bug-name): linked duplicates modelled as deep copies (M-AUTH-2 only: the probe
 /// sees data sharing), the wrong expected code for a missing object (M-AUTH-3), an error checked
-/// without its fix hint (M-ALL-2), a mesh buffer of the daemon left in /dev/shm (M-ALL-3).
+/// without its fix hint (M-ALL-2), a mesh buffer of the daemon left in its scratch dir (M-ALL-3).
 const BUG_LINKED: &str = "linked-as-deep";
 const BUG_CODE: &str = "wrong-error-code";
 const BUG_HINT: &str = "drop-fix-hint";
@@ -2549,7 +2549,10 @@ impl AppTest for AuthoringTest {
 
     fn finish(&self, app: &mut App, ctx: &mut Ctx<Scene>) -> Result<(), Failure> {
         if ctx.bug(BUG_LEAK) {
-            let p = ba_protocol::shm_base_dir().join(format!("mesh-teartest-{}.bin", app.d.pid()));
+            let p = app
+                .d
+                .scratch()
+                .join(format!("mesh-teartest-{}.bin", app.d.pid()));
             std::fs::write(&p, b"planted").map_err(|e| Failure::assert("plant", e.to_string()))?;
             app.planted = Some(p);
         }

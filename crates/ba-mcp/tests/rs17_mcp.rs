@@ -1435,12 +1435,10 @@ fn session_target_reads_supervisor_record() {
     let socket = root.join("sockets").join("unit.sock");
     let record = json!({
         "session_id": "unit",
-        "pid": std::process::id(),
         "socket_path": socket,
         "token": "secret-token",
         "started_at": 1.0,
         "log_file": root.join("logs").join("unit.log"),
-        "last_snapshot_path": null
     });
     std::fs::write(sessions.join("unit.json"), record.to_string()).unwrap();
 
@@ -1450,10 +1448,17 @@ fn session_target_reads_supervisor_record() {
         respect_env: false,
         ..SessionClientOptions::default()
     };
+    // Nobody holds the session's life lock: the record is a gone daemon's, not used.
+    let target = resolve_session_target(&options, &root).unwrap();
+    assert_eq!(target.token, None);
+    // Its daemon holds the lock: the record names the socket and token.
+    let life =
+        ba_supervisor::LifeLock::acquire(&ba_supervisor::life_lock_path(&root, "unit")).unwrap();
     let target = resolve_session_target(&options, &root).unwrap();
     assert_eq!(target.session_id, "unit");
     assert_eq!(target.socket_path, socket);
     assert_eq!(target.token.as_deref(), Some("secret-token"));
+    life.release();
 
     let explicit = SessionClientOptions {
         socket_path: Some(root.join("explicit.sock")),

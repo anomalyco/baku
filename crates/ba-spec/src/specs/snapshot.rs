@@ -39,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "snapshot.save".into(),
             category: "snapshot".into(),
             summary: "Saves an in-memory snapshot of the live scene for restore and diff. → session.save: a durable .blend.".into(),
-            description: "Writes to the session's RAM-backed snapshot directory (/dev/shm on Linux, temp dir elsewhere); active filepath unchanged.\nBecomes the current snapshot; the previous current snapshot becomes its parent, which snapshot.restore steps back through.\nThe saved file is hashed once (every datablock: objects, materials, lights, cameras, meshes, actions, worlds, collections, armatures, node trees, scenes), and snapshot.diff re-hashes only the live scene.\nRe-using an existing name overwrites that snapshot in place and keeps its parent.".into(),
+            description: "Writes to the session's snapshot directory (in the runtime folder's scratch dir); active filepath unchanged.\nBecomes the current snapshot; the previous current snapshot becomes its parent, which snapshot.restore steps back through.\nThe saved file is hashed once (every datablock: objects, materials, lights, cameras, meshes, actions, worlds, collections, armatures, node trees, scenes), and snapshot.diff re-hashes only the live scene.\nRe-using an existing name overwrites that snapshot in place and keeps its parent.".into(),
             side_effects: "Creates or overwrites a .blend in the snapshot directory, updates the current snapshot, and consumes RAM.".into(),
             cost_hint: "Grows with scene size.".into(),
             params_schema: json!({
@@ -109,7 +109,7 @@ pub fn specs() -> Vec<CommandSpec> {
             category: "snapshot".into(),
             summary: "Lists data-blocks added, removed or changed since a snapshot. → snapshot.restore: revert.".into(),
             description: "Saves one temporary uncompressed .blend of the live scene, hashes every datablock exactly as snapshot.save did, and removes the temporary file.\nObjects and materials are reported by name; every other kind (scenes, lights, cameras, meshes, actions, worlds, collections, armatures, node trees, other) by counts with their name lists.\nunchanged counts the datablocks whose hash is identical; summary totals all kinds.".into(),
-            side_effects: "Writes and removes one temporary .blend in the session's RAM-backed directory.".into(),
+            side_effects: "Writes and removes one temporary .blend in the session's snapshot directory.".into(),
             cost_hint: "Grows with scene size (one save and one hash pass).".into(),
             params_schema: json!({
                 "type": "object",

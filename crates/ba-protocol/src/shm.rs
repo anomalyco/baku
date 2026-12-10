@@ -1,4 +1,4 @@
-//! RAM-backed bulk mesh buffers under the shared-memory scratch dir (`/dev/shm` on Linux).
+//! Bulk mesh buffers in the runtime folder's scratch dir (`platform::scratch_dir`).
 //!
 //! Blender's C ABI uploads meshes from flat f32 XYZ vertices plus flat i32 face
 //! indices paired with per-face vertex counts (the same shape as
@@ -161,14 +161,14 @@ pub enum ShmError {
     Checksum { expected: u64, actual: u64 },
 }
 
-/// Base directory for shared-memory buffers (see [`crate::platform::shm_base_dir`]).
-pub fn shm_base_dir() -> PathBuf {
-    crate::platform::shm_base_dir()
+/// The scratch dir mesh buffers are written to (see [`crate::platform::scratch_dir`]).
+pub fn scratch_dir() -> PathBuf {
+    crate::platform::scratch_dir()
 }
 
 /// Deterministic path for a named mesh buffer in the current process.
 pub fn mesh_shm_path(name: &str) -> PathBuf {
-    shm_base_dir().join(format!(
+    scratch_dir().join(format!(
         "mesh-{}-{}.bin",
         sanitize_name(name),
         std::process::id()

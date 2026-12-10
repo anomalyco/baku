@@ -227,6 +227,8 @@ fn script_run_over_the_socket() {
     let clients = thread::spawn(move || client_scenario(&client_socket));
     let served = ba_daemon::serve_session_with(ServerOptions {
         socket_path: socket.clone(),
+
+        runtime_root: socket.parent().unwrap().to_path_buf(),
         session_id: "teartest-script-socket".to_string(),
         token: None,
         gpu: false,

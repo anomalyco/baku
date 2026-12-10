@@ -118,6 +118,8 @@ fn daemon_answers_parse_error_for_non_object_body() {
     // Blender init (init_gpu = false) happens on this thread, exactly once.
     let served = ba_daemon::serve_session_with(ServerOptions {
         socket_path: socket.clone(),
+
+        runtime_root: socket.parent().unwrap().to_path_buf(),
         session_id: "teartest-fix-request-not-array".to_string(),
         token: None,
         gpu: false,

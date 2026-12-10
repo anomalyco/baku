@@ -74,6 +74,14 @@ pub fn idle_for() -> Duration {
     Duration::from_millis(now_ms().saturating_sub(LAST_WORK_MS.load(Ordering::SeqCst)))
 }
 
+/// The network filesystem the daemon's runtime folder is on, when it is one (set at start).
+static RUNTIME_FS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Record the network filesystem the runtime folder is on (None: a local one), for session.info.
+pub fn set_runtime_fs(fs: Option<String>) {
+    let _ = RUNTIME_FS.set(fs);
+}
+
 /// [`idle_for`] in seconds, rounded like `uptime_s`.
 pub fn idle_seconds() -> f64 {
     (idle_for().as_secs_f64() * 1000.0).round() / 1000.0
@@ -143,6 +151,11 @@ fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
     });
     if let Some(file) = saved_file_state(&filepath) {
         info["file"] = file;
+    }
+    // Reported, never blocking: session liveness is a flock in the runtime folder, which a
+    // network filesystem only emulates.
+    if let Some(Some(fs)) = RUNTIME_FS.get() {
+        info["runtime_fs"] = json!(fs);
     }
     if params.get("digest").and_then(Value::as_bool) == Some(true) {
         info["digest"] = scene_digest(ctx)?;

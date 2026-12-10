@@ -2,7 +2,7 @@
 //!
 //! By default the harness is GPU-free: it measures init without a GPU context, scene
 //! build, custom properties, depsgraph, scene inspect, state digest and diff
-//! walking, RAM-backed snapshots, and the CLI/daemon round trip. Render
+//! walking, snapshots, and the CLI/daemon round trip. Render
 //! benchmarks (Workbench, EEVEE previews/sequences, contact sheets, Cycles) are
 //! behind `--gpu` because the GPU may be busy with training or another job.
 //!

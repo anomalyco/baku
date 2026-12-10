@@ -1,4 +1,4 @@
-//! RS-01 acceptance tests: framing, config, /dev/shm mesh codec and envelopes.
+//! RS-01 acceptance tests: framing, config, mesh buffer codec and envelopes.
 
 use ba_protocol::*;
 use serde_json::{Value, json};
@@ -400,7 +400,7 @@ fn shm_mesh_codec_roundtrip_and_validation() {
 
     // Named buffers land in the shared-memory base dir with a sanitized name.
     let named = write_mesh_shm("rs01/test mesh", &triangles).unwrap();
-    assert!(named.starts_with(shm_base_dir()));
+    assert!(named.starts_with(scratch_dir()));
     let name = named.file_name().unwrap().to_string_lossy();
     assert!(name.starts_with("mesh-rs01_test_mesh-"));
     assert!(name.ends_with(".bin"));

@@ -16,7 +16,8 @@ The Rust side keeps platform differences in two modules, so most code is shared:
 | Concern | Where | Linux | macOS | Windows |
 | --- | --- | --- | --- | --- |
 | Client/daemon transport | `ba_protocol::transport` | Unix socket | Unix socket | loopback TCP + endpoint file (named pipes planned) |
-| RAM-backed scratch (snapshots, mesh buffers, renders) | `ba_protocol::platform::shm_base_dir` | `/dev/shm/blender-agent` | `$TMPDIR/blender-agent` | `%TEMP%\blender-agent` |
+| Runtime folder (records, life locks, sockets, logs) | `ba_protocol::platform::runtime_dir` | `~/.blender-agent` | `~/.blender-agent` | `%USERPROFILE%\.blender-agent` |
+| Scratch (snapshots, mesh buffers, renders) | `ba_protocol::platform::scratch_dir` | `<runtime folder>/scratch` | `<runtime folder>/scratch` | `<runtime folder>\scratch` |
 | Config file | `ba_protocol::platform::config_dir` | `$XDG_CONFIG_HOME` or `~/.config` | `~/.config/blender-agent` | `%APPDATA%\blender-agent` |
 | Owner-only files | `platform::OwnerOnly` | mode 0600 | mode 0600 | profile ACL (default) |
 | NVIDIA driver detection | `platform::nvidia_driver_present` | `/proc/driver/nvidia/version` | never | `nvapi64.dll` in System32 |
@@ -25,7 +26,7 @@ The Rust side keeps platform differences in two modules, so most code is shared:
 | Cycles device | `cycles_device: AUTO` (default) | OPTIX > CUDA > HIP > ONEAPI > CPU | METAL > CPU | OPTIX > CUDA > HIP > ONEAPI > CPU |
 | Library name / search path | `blender-sys` | `libblender_agent.so`, rpath | `libblender_agent.dylib`, rpath | `blender_agent.dll`, no rpath (PATH / next to exe) |
 
-Every location can be overridden: `BLENDER_AGENT_SHM_DIR`, `BLENDER_AGENT_RUNTIME_DIR`,
+Every location can be overridden: `BLENDER_AGENT_RUNTIME_DIR`,
 `BLENDER_AGENT_CONFIG`, `BLENDER_AGENT_LIB_DIR`, `BLENDER_AGENT_GPU_MEMORY_PROBE`.
 
 `ba-protocol` already builds and passes clippy for `x86_64-pc-windows-gnu`
@@ -35,17 +36,17 @@ Every location can be overridden: `BLENDER_AGENT_SHM_DIR`, `BLENDER_AGENT_RUNTIM
 
 | Code | Linux-only part | macOS | Windows |
 | --- | --- | --- | --- |
-| `ba-supervisor/src/process.rs` | `kill`, `waitpid`, `flock` | works (POSIX) | `OpenProcess`/`TerminateProcess`, `WaitForSingleObject`, `LockFileEx` |
+| `ba-supervisor/src/liveness.rs`, `process.rs` | `flock`, `pthread_atfork`; signal by `pidfd_open`/`pidfd_send_signal` | works; signals with `kill` right after the lock check | `LockFileEx`; `OpenProcess`/`TerminateProcess` |
 | `ba-supervisor/src/gpu_slot.rs` (GPU slots) | `flock` on `<prefix>-<n>.lock`, default prefix `/tmp/ba-<uid>/gpu-slot` | works (POSIX) | `File::try_lock` (`LockFileEx`) path is compiled in; default prefix needs a Windows location |
 | `ba-supervisor/src/session.rs` | `pre_exec` + `setsid`, socket chmod | works | `CREATE_NEW_PROCESS_GROUP`/`DETACHED_PROCESS`; Job Object so workers die with the owner |
-| `ba-supervisor/src/paths.rs` | `geteuid`, `/tmp/ba-<uid>` fallback | works; prefer `$TMPDIR` (`sun_path` is 104 bytes, `MAX_SOCKET_PATH_BYTES` is 100) | `%LOCALAPPDATA%\blender-agent\run`, no uid |
-| `ba-daemon` owner watch, socket chmod | `kill(pid, 0)`, `PermissionsExt` | works | process handle wait; ACLs |
+| `ba-supervisor/src/paths.rs` | `statfs` `f_type` (network filesystem report) | `statfs` `f_fstypename`; `sun_path` is 104 bytes, `MAX_SOCKET_PATH_BYTES` is 100 | no Unix sockets |
+| `ba-daemon` socket chmod | `PermissionsExt` | works | ACLs |
 | `ba-mcp/src/client.rs` | `OsStrExt` on paths | works | `OsStr::to_string_lossy` or `encode_wide` |
 | `ba-commands/src/handlers/render_console.rs` | `memfd_create` + `dup2` on fds 1/2 to capture Blender's console | needs a temp file instead of memfd | CRT `_dup`/`_dup2` on a temp file (Blender's CLOG writes through the CRT) |
 | Shim `ba_init` (`source/creator/ba_shim.cc`) | sets `XDG_CACHE_HOME`, `OPTIX_CACHE_PATH`, `CUDA_CACHE_PATH` from `HOME`; resource discovery for the Linux install layout | Metal caches are OS-managed; resources live in the bundle-like layout | `%LOCALAPPDATA%`; DLL-relative resources |
 | `patches/blender-5.3-ba-lib.patch` CMake | install rules only under `if(UNIX AND NOT APPLE)`; `INSTALL_RPATH "$ORIGIN:$ORIGIN/lib"` | `@loader_path` rpath, APPLE install branch | `.dll` + import `.lib`, `BA_API` must be `__declspec(dllexport)` |
 | `tools/build-blender.sh` | Linux libs, lld, CUDA/OptiX flags | macOS variant | `build-blender.ps1` / `make.bat` variant |
-| Test harnesses (`tear`, stub daemons, `~/work/gpu-slot.sh`) | `/dev/shm`, `flock`, `nvidia-smi` | partial | rewrite needed |
+| Test harnesses (`tear`, stub daemons, `~/work/gpu-slot.sh`) | `flock`, `nvidia-smi`; `rs16_cli`'s stub uses Linux syscall numbers | partial | rewrite needed |
 
 ## macOS (Apple silicon, Metal)
 
@@ -73,8 +74,8 @@ Every location can be overridden: `BLENDER_AGENT_SHM_DIR`, `BLENDER_AGENT_RUNTIM
    OS caches Metal pipelines). Cycles' `kernel_optimization_level` preference is read
    only by the Metal device; ba leaves it at Blender's default (`FULL`), as stock does.
 4. **Rust portability** (M). The transport (Unix sockets) and process code are POSIX and
-   should compile. Port `render_console.rs` from `memfd_create` to an unlinked temp file,
-   prefer `$TMPDIR` for the runtime dir, and keep socket paths under 104 bytes. Verify
+   should compile. Port `render_console.rs` from `memfd_create` to an unlinked temp file.
+   Verify
    that `ba` links only `libSystem` (`otool -L`) and keeps sub-millisecond
    `ba --version`.
 5. **GPU memory probe** (S-M, optional). Apple silicon has unified memory; a Metal
@@ -83,7 +84,7 @@ Every location can be overridden: `BLENDER_AGENT_SHM_DIR`, `BLENDER_AGENT_RUNTIM
    the daemon (not the CLI). Until then pools report `VRAM_UNKNOWN` and `max_workers`
    is the only limit.
 6. **Tests and benchmarks** (M). Workspace tests are platform-neutral except the
-   `/dev/shm` stub daemon in `rs16_cli` and Linux-only GPU checks (`/dev/nvidia*`,
+   stub daemon in `rs16_cli` (Linux syscall numbers) and Linux-only GPU checks (`/dev/nvidia*`,
    `nvidia-smi`) in `gpu_free_render`; gate those with `cfg(target_os = "linux")`. Port
    `tear/run.sh` (uses `flock` and `nvidia-smi` through `gpu-slot.sh`).
 

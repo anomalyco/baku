@@ -192,7 +192,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "path": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Output image file or directory. Defaults to an auto-named file in the session's RAM-backed scratch directory (/dev/shm on Linux, the temp dir elsewhere)."
+                        "description": "Output image file or directory. Defaults to an auto-named file in the session's scratch directory."
                     },
                     "width": {"type": "integer", "minimum": 4, "maximum": 65536, "description": "Width override in pixels."},
                     "height": {"type": "integer", "minimum": 4, "maximum": 65536, "description": "Height override in pixels."},

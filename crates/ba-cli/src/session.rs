@@ -32,6 +32,11 @@ impl Paths {
         }
     }
 
+    /// The session's life lock (held by its daemon while it runs).
+    pub fn life_lock_path(&self, name: &str) -> Option<PathBuf> {
+        self.manager().life_lock_path(name).ok()
+    }
+
     fn manager(&self) -> SessionManager {
         let mut cfg = BaConfig::load_file(BaConfig::config_path()).unwrap_or_default();
         let _ = cfg.apply_env_overrides();
@@ -69,14 +74,13 @@ fn map_sup_err(err: SupervisorError) -> CliError {
 }
 
 fn status_json(st: &SessionStatus) -> Value {
-    json!({
+    let mut out = json!({
         "session_id": st.session_id,
         "running": st.running,
         "healthy": st.healthy,
         "stale": st.stale,
         "status": st.status.as_str(),
         "pid": st.pid,
-        "pid_alive": st.pid_alive,
         "socket_path": st.socket_path.display().to_string(),
         "socket_exists": st.socket_exists,
         "log_file": st.log_file.display().to_string(),
@@ -85,33 +89,19 @@ fn status_json(st: &SessionStatus) -> Value {
         "uptime_s": st.uptime_s,
         "idle_seconds": st.idle_seconds,
         "gpu": st.gpu,
-    })
-}
-
-/// True while pid runs. A zombie or exiting leader counts as dead: after a SIGKILL
-/// the other threads of the daemon may still hold its listener for a moment.
-fn pid_is_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
+    });
+    if let Some(fs) = &st.runtime_fs {
+        out["runtime_fs"] = json!(fs);
     }
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    !matches!(
-        stat.rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().next()),
-        Some("Z" | "X" | "x")
-    )
+    out
 }
 
-/// Fast-path lookup from the session record on disk without a pre-flight socket ping.
-/// The caller falls back to `ensure_session_slow` only if connecting fails or the
-/// connection drops before the first reply.
+/// Fast-path lookup from the session record on disk without a pre-flight socket ping: the
+/// session's daemon holds its life lock. The caller falls back to `ensure_session_slow` only if
+/// connecting fails or the connection drops before the first reply.
 fn fast_record_session(mgr: &SessionManager, name: &str) -> Option<Session> {
     let rec = mgr.read_record(name)?;
-    if !pid_is_alive(rec.pid) {
-        return None;
-    }
+    let pid = mgr.liveness(name).ok()?.pid()?;
     let sock = PathBuf::from(&rec.socket_path);
     if !sock.exists() {
         return None;
@@ -120,7 +110,7 @@ fn fast_record_session(mgr: &SessionManager, name: &str) -> Option<Session> {
         session_id: name.to_string(),
         socket_path: sock,
         token: Some(rec.token),
-        pid: Some(rec.pid),
+        pid: Some(pid),
         recovery: None,
     })
 }
@@ -128,12 +118,11 @@ fn fast_record_session(mgr: &SessionManager, name: &str) -> Option<Session> {
 pub fn ensure_session_slow(paths: &Paths, name: &str) -> Result<Session, CliError> {
     let mgr = paths.manager();
     let (client, recovery) = mgr.ensure_running_ex(name).map_err(map_sup_err)?;
-    let rec = mgr.read_record(name);
     Ok(Session {
         session_id: name.to_string(),
         socket_path: client.socket_path().to_path_buf(),
         token: Some(client.token().to_string()),
-        pid: rec.map(|r| r.pid),
+        pid: mgr.liveness(name).ok().and_then(|l| l.pid()),
         recovery,
     })
 }
@@ -172,18 +161,12 @@ fn stop_json(name: &str, outcome: &StopOutcome, how: StopWait) -> Value {
         "session_id": name,
         "stopped": outcome.stopped,
     });
-    if outcome.workers_stopped > 0 {
-        out["workers_stopped"] = outcome.workers_stopped.into();
-    }
     if outcome.was_running {
         out["elapsed_ms"] = ((outcome.elapsed.as_secs_f64() * 10_000.0).round() / 10.0).into();
     }
     if outcome.was_running && !outcome.stopped {
         out["state"] = "stopping".into();
         out["pid"] = outcome.pid.into();
-        if outcome.workers_running > 0 {
-            out["workers_running"] = outcome.workers_running.into();
-        }
         let kill = if how.kill {
             String::new()
         } else {

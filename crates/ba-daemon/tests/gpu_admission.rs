@@ -8,7 +8,7 @@
 
 use ba_spec::SpecRegistry;
 use ba_supervisor::gpu_slot;
-use ba_supervisor::{SessionClient, SessionManager, SupervisorError, pid_alive};
+use ba_supervisor::{SessionClient, SessionManager, SupervisorError};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -23,15 +23,40 @@ impl Drop for Tmp {
     }
 }
 
+/// The pid holding the session's life lock: its running daemon.
+fn daemon_pid(manager: &SessionManager, session: &str) -> u32 {
+    manager
+        .liveness(session)
+        .unwrap()
+        .pid()
+        .expect("a running daemon")
+}
+
+/// True while `pid` holds the session's life lock.
+#[allow(dead_code)]
+fn runs(manager: &SessionManager, session: &str, pid: u32) -> bool {
+    manager.liveness(session).unwrap().pid() == Some(pid)
+}
+
+/// Waits up to `timeout` until `pid` no longer holds the session's life lock.
+#[allow(dead_code)]
+fn wait_exit(manager: &SessionManager, session: &str, pid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while runs(manager, session, pid) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
 struct Cleanup(SessionManager);
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
         for record in self.0.list_records() {
             let _ = self.0.stop(&record.session_id);
-            if pid_alive(record.pid) {
-                ba_supervisor::terminate_pid(record.pid, Duration::from_secs(2));
-            }
         }
     }
 }
@@ -883,7 +908,7 @@ fn gpu_busy_error_names_the_holding_session() {
     assert_eq!(holder["session_id"], holder_session.as_str(), "{details}");
     assert_eq!(
         holder["pid"],
-        manager.read_record(&holder_session).unwrap().pid,
+        daemon_pid(&manager, &holder_session),
         "{details}"
     );
     assert!(holder["held_s"].is_number(), "{details}");
@@ -933,7 +958,7 @@ fn queued_background_render_gives_up_and_leaves_the_daemon_idle() {
     let _cleanup = Cleanup(manager.clone());
     let session = format!("{PREFIX}-bg");
     let a = manager.ensure_running(&session).expect("daemon");
-    let pid = manager.read_record(&session).expect("record").pid;
+    let pid = daemon_pid(&manager, &session);
     call(
         &a,
         "script.run",
@@ -1006,7 +1031,7 @@ fn queued_background_render_gives_up_and_leaves_the_daemon_idle() {
     // The failed job left the session idle: its idle shutdown fires.
     let bound = Duration::from_secs(10 * IDLE_SECS);
     let gone = Instant::now() + bound;
-    while pid_alive(pid) {
+    while runs(&manager, &session, pid) {
         assert!(
             Instant::now() < gone,
             "daemon {pid} still runs {bound:?} after the failed job, with a {IDLE_SECS}s idle limit"

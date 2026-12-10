@@ -298,6 +298,8 @@ fn gpu_free_daemon_never_touches_the_gpu() {
 
     let served = ba_daemon::serve_session_with(ServerOptions {
         socket_path: socket.clone(),
+
+        runtime_root: socket.parent().unwrap().to_path_buf(),
         session_id: "teartest-fix-render-gpu-free".to_string(),
         token: None,
         gpu: false,

@@ -39,7 +39,7 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str(
         "  --token TOKEN       auth token (default: $BLENDER_AGENT_TOKEN or the session record)\n",
     );
-    text.push_str("  --runtime-dir PATH  runtime root (default: $BLENDER_AGENT_RUNTIME_DIR or $XDG_RUNTIME_DIR/blender-agent)\n");
+    text.push_str("  --runtime-dir PATH  runtime folder (default: $BLENDER_AGENT_RUNTIME_DIR or ~/.blender-agent)\n");
     text.push_str(
         "  --timeout MS        request timeout in ms, or with an s/ms suffix (default 600000)\n",
     );

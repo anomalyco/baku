@@ -79,6 +79,9 @@ pub struct ServerOptions {
     pub config_path: Option<PathBuf>,
     /// Finished jobs kept for `job.list` / `job.status` before trimming.
     pub max_jobs_retained: usize,
+    /// The runtime folder holding the session's life lock and record
+    /// (`ba_supervisor::resolve_runtime_root`: BLENDER_AGENT_RUNTIME_DIR, else ~/.blender-agent).
+    pub runtime_root: PathBuf,
     /// Optional log level override applied before the config file is loaded.
     pub log_level: Option<String>,
 }
@@ -94,11 +97,14 @@ impl Default for ServerOptions {
             config_path: None,
             max_jobs_retained: 256,
             log_level: None,
+            runtime_root: ba_supervisor::resolve_runtime_root(None),
         }
     }
 }
 
-fn prepare_socket_path(path: &Path) -> Result<(), String> {
+/// Bind the session's socket. The caller holds the session's life lock, which makes it the owner
+/// of the path: whatever a gone daemon left there is removed.
+fn bind_socket(path: &Path) -> Result<(transport::Listener, (u64, u64)), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -106,21 +112,70 @@ fn prepare_socket_path(path: &Path) -> Result<(), String> {
             .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
         let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
-    if path.exists() {
-        match transport::connect(path) {
-            Ok(_) => {
-                return Err(format!(
-                    "another ba-daemon is already listening on {}",
-                    path.display()
-                ));
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("cannot remove {}: {}", path.display(), e));
+        }
+        _ => {}
+    }
+    let listener =
+        transport::bind(path).map_err(|e| format!("cannot bind {}: {}", path.display(), e))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("cannot chmod {}: {}", path.display(), e))?;
+    let identity = file_identity(path).ok_or_else(|| format!("{} vanished", path.display()))?;
+    Ok((listener, identity))
+}
+
+/// Device and inode of the file at `path`.
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// How often the daemon checks that its socket and life lock files are still its own.
+const WATCH_TICK: Duration = Duration::from_millis(200);
+
+/// Watch the session's two files until `stop` disconnects. A socket file removed or replaced
+/// under the daemon is bound again (holding the lock, the daemon owns the path; clients find it
+/// only there). A life lock file removed or replaced means every other process now sees the
+/// session as gone and may start a successor: the daemon exits at once, deleting nothing (none of
+/// the session's paths are its own any more), like a crash.
+fn watch_session_files(
+    life: Arc<ba_supervisor::LifeLock>,
+    socket_path: PathBuf,
+    mut identity: (u64, u64),
+    accept: Arc<std::sync::Mutex<Option<thread::JoinHandle<()>>>>,
+    spawn_accept: impl Fn(transport::Listener) -> thread::JoinHandle<()>,
+    stop: mpsc::Receiver<()>,
+) {
+    while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(WATCH_TICK) {
+        if !life.still_at_path() {
+            eprintln!(
+                "ba-daemon: the session lock file {} was removed or replaced; exiting without touching the session's files",
+                life.path().display()
+            );
+            // SAFETY: _exit(2) ends the process without running destructors or atexit handlers,
+            // which would remove files that may now belong to a successor.
+            unsafe { libc::_exit(3) };
+        }
+        if file_identity(&socket_path) == Some(identity) {
+            continue;
+        }
+        match bind_socket(&socket_path) {
+            Ok((listener, bound)) => {
+                identity = bound;
+                eprintln!(
+                    "ba-daemon: the socket file {} was removed or replaced; bound it again",
+                    socket_path.display()
+                );
+                // The previous accept loop keeps waiting on its unlinked socket; it holds
+                // nothing a client can reach and ends with the process.
+                let handle = spawn_accept(listener);
+                *accept.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
             }
-            Err(_) => {
-                std::fs::remove_file(path)
-                    .map_err(|e| format!("cannot remove stale socket {}: {}", path.display(), e))?;
-            }
+            Err(error) => eprintln!("ba-daemon: cannot bind the socket again: {error}"),
         }
     }
-    Ok(())
 }
 
 /// NVIDIA's shader disk cache budget variable, read once when the driver loads.
@@ -176,7 +231,27 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
         config::set_config_path_override(Some(path.clone()));
     }
     let socket_path = opts.socket_path.clone();
-    prepare_socket_path(&socket_path)?;
+    // The session's life lock comes first: holding it makes this daemon the session's only one,
+    // and the owner of its socket path, record and snapshot dirs. It is released last.
+    let lock_path = ba_supervisor::life_lock_path(&opts.runtime_root, &opts.session_id);
+    if let Some(pid) = ba_supervisor::probe(&lock_path).pid() {
+        eprintln!(
+            "ba-daemon: session '{}' is held by pid {pid}; waiting for it to exit",
+            opts.session_id
+        );
+    }
+    let life = Arc::new(
+        ba_supervisor::LifeLock::acquire(&lock_path)
+            .map_err(|e| format!("cannot lock {}: {}", lock_path.display(), e))?,
+    );
+    let runtime_fs = ba_supervisor::runtime_fs_network(&opts.runtime_root);
+    if let Some(fs) = &runtime_fs {
+        eprintln!(
+            "ba-daemon: warning: the runtime folder {} is on {fs}, a network filesystem; session liveness is a flock there, which needs a local filesystem (set BLENDER_AGENT_RUNTIME_DIR to a local folder)",
+            opts.runtime_root.display()
+        );
+    }
+    ba_commands::handlers::session::set_runtime_fs(runtime_fs);
 
     ba_commands::handlers::gpu::set_reason(if opts.gpu {
         "started with --gpu"
@@ -188,10 +263,7 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
         BlenderEngine::init_default(opts.gpu).map_err(|e| format!("ba_init failed: {}", e))?;
     let started = actor::start(&engine, &opts);
 
-    let listener = transport::bind(&socket_path)
-        .map_err(|e| format!("cannot bind {}: {}", socket_path.display(), e))?;
-    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("cannot chmod {}: {}", socket_path.display(), e))?;
+    let (listener, identity) = bind_socket(&socket_path)?;
     println!("READY {}", socket_path.display());
 
     let queue = Arc::new(JobQueue::new(opts.max_jobs_retained));
@@ -208,68 +280,59 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
     let accept_shared = Arc::clone(&shared);
     let accept_tx = tx.clone();
     let accept_opts = Arc::new(opts.clone());
-    let accept_handle =
-        thread::spawn(move || server::accept_loop(listener, accept_shared, accept_tx, accept_opts));
+    let spawn_accept = move |listener| {
+        let (shared, tx, opts) = (
+            Arc::clone(&accept_shared),
+            accept_tx.clone(),
+            Arc::clone(&accept_opts),
+        );
+        thread::spawn(move || server::accept_loop(listener, shared, tx, opts))
+    };
+    let accept = Arc::new(std::sync::Mutex::new(Some(spawn_accept(listener))));
+    let (stop_watch, watch_stopped) = mpsc::channel::<()>();
+    let watcher = {
+        let (life, socket_path, accept) =
+            (Arc::clone(&life), socket_path.clone(), Arc::clone(&accept));
+        thread::spawn(move || {
+            watch_session_files(
+                life,
+                socket_path,
+                identity,
+                accept,
+                spawn_accept,
+                watch_stopped,
+            )
+        })
+    };
 
+    let runtime_root = opts.runtime_root.clone();
     let result = actor::run(engine, opts, started, Arc::clone(&shared), rx);
 
+    // Stop the watch first, so nothing binds the socket again once it is removed below.
+    drop(stop_watch);
+    let _ = watcher.join();
     shared.shutdown.store(true, Ordering::SeqCst);
     // Wake the blocking accept() loop immediately without polling.
     let _ = transport::connect(&socket_path);
     server::shutdown_streams(&shared);
-    let _ = accept_handle.join();
+    let accept_handle = accept.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(handle) = accept_handle {
+        let _ = handle.join();
+    }
     ba_commands::handlers::jobs::set_engine_ready(false);
     let _ = std::fs::remove_file(&socket_path);
-    // Clean exit (session.shutdown, idle timeout, owner gone): drop this daemon's registry
-    // entry, never one a restarted daemon wrote under the same session name. The entry lives
-    // in the runtime root this daemon serves, so take it from the socket a supervisor chose
-    // (`<root>/sockets/<id>.sock`), falling back to the env/default root a hand-started
-    // daemon shares with its clients.
-    let runtime_root = runtime_root_from_socket(&socket_path)
-        .unwrap_or_else(|| ba_supervisor::resolve_runtime_root(None));
-    ba_supervisor::session::remove_own_record(&runtime_root, &session_id, std::process::id());
-    result
-}
-
-/// The runtime root a daemon's socket names: a supervisor binds `<root>/sockets/<id>.sock`
-/// (and sets BLENDER_AGENT_RUNTIME_DIR to the same root). `None` for a socket elsewhere,
-/// such as a supervisor's shortened /tmp path or a hand-set `--socket /tmp/x.sock`.
-fn runtime_root_from_socket(socket_path: &Path) -> Option<PathBuf> {
-    let dir = socket_path.parent()?;
-    if !matches!(
-        dir.file_name().and_then(|name| name.to_str()),
-        Some("sockets" | "sessions")
-    ) {
-        return None;
+    // Clean exit (session.shutdown, idle timeout): drop the session's record, then the lock.
+    ba_supervisor::session::remove_own_record(&runtime_root, &session_id);
+    if let Ok(life) = Arc::try_unwrap(life) {
+        life.release();
     }
-    dir.parent().map(Path::to_path_buf)
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::OsStr;
-
-    #[test]
-    fn a_socket_under_a_runtime_root_names_that_root() {
-        assert_eq!(
-            runtime_root_from_socket(Path::new("/custom/sockets/hero.sock")),
-            Some(PathBuf::from("/custom"))
-        );
-        assert_eq!(
-            runtime_root_from_socket(Path::new("/rt/blender-agent/sockets/hero.sock")),
-            Some(PathBuf::from("/rt/blender-agent"))
-        );
-        // Not a supervisor layout (shortened path, or a hand-set socket file): no root.
-        assert_eq!(
-            runtime_root_from_socket(Path::new("/tmp/ba-501/0f2c.sock")),
-            None
-        );
-        assert_eq!(
-            runtime_root_from_socket(Path::new("/tmp/ba-default.sock")),
-            None
-        );
-    }
 
     #[test]
     fn gl_shader_cache_size_defaults_only_when_unset() {

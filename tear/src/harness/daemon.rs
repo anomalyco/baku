@@ -1,10 +1,10 @@
 //! [`Daemon`]: one real `ba-daemon` per trial, isolated in the trial's data dir.
 //!
-//! Layout under `<data_dir>/<name>-<seed>/`: `rt/blender-agent/` (the supervisor's runtime root:
-//! sessions, logs, locks), `config.json` (BLENDER_AGENT_CONFIG), `xdg/{config,data,state,run,cache}`
-//! and `logs/<session>.log` (direct spawns). The socket path is the supervisor's own
-//! `socket_path_for(runtime_root, session)`: data dirs are long, so it is normally the short
-//! `/tmp/ba-<uid>/<fnv64>.sock` form, unique per trial dir and session.
+//! Layout under `<data_dir>/<name>-<seed>/`: `rt/` (the runtime folder: sessions with their
+//! records and life locks, sockets, logs, locks), `config.json` (BLENDER_AGENT_CONFIG),
+//! `xdg/{config,data,state,run,cache}` and `logs/<session>.log` (direct spawns). The socket path
+//! is the supervisor's own `socket_path_for(runtime_root, session)`: data dirs are long, so it is
+//! normally the short `rt/s/<fnv64>.sock` form.
 //!
 //! Two ways to start ([`Launch`]): `Direct` spawns ba-daemon with explicit flags (`--no-idle` or
 //! `--idle-shutdown N`, `--gpu` only when asked and BA_TEAR_GPU=1) from a dedicated long-lived
@@ -17,16 +17,17 @@
 //! shader cache (a cold EEVEE compile is ~45 s).
 //!
 //! [`Daemon::finish`] stops the daemon the documented way (`session.shutdown` direct,
-//! `SessionManager::stop` supervised) and checks **M-ALL-3**: no PID it ever had is alive, its
-//! socket, session record and `/dev/shm/blender-agent/<session>-<pid>` dir (snapshots) and
-//! `mesh-*-<pid>.bin` buffers are gone, and its lock file isn't held. A leak is a failure,
-//! never a cleanup. Drop only cleans (SIGKILL by exact, argv-verified PID; files removed).
+//! `SessionManager::stop` supervised) and checks **M-ALL-3**: its life lock is released (no
+//! daemon of the session runs) and its file gone, its socket, session record and
+//! `rt/scratch/<session>-<pid>` dirs (snapshots) and `mesh-*-<pid>.bin` buffers are
+//! gone, and the supervisors' lock file isn't held. A leak is a failure, never a cleanup. Drop
+//! only cleans (SIGKILL to the life lock's holder through `ba_supervisor::signal`; files removed).
 
 use super::client::Client;
 use ba_protocol::{BaConfig, GpuMode};
 use ba_supervisor::{
-    DaemonLauncher, SessionManager, ShaderCache, pid_alive, process_is_our_daemon,
-    resolve_runtime_root, socket_path_for, validate_session_id, wait_pid_exit,
+    DaemonLauncher, SessionManager, ShaderCache, Signalled, life_lock_path, probe,
+    resolve_runtime_root, signal, socket_path_for, validate_session_id, wait_gone,
 };
 use serde_json::json;
 use std::os::unix::process::CommandExt;
@@ -162,6 +163,8 @@ pub struct Daemon {
     launch: Launch,
     dir: PathBuf,
     runtime_root: PathBuf,
+    /// The session's life lock: held by its daemon for as long as it runs.
+    lock: PathBuf,
     socket: PathBuf,
     token: Option<String>,
     log: PathBuf,
@@ -226,6 +229,7 @@ impl Daemon {
             launch: opts.launch,
             dir: dir.clone(),
             runtime_root: runtime_root.clone(),
+            lock: life_lock_path(&runtime_root, &session),
             socket: socket.clone(),
             token: None,
             log: dir.join("logs").join(format!("{session}.log")),
@@ -286,11 +290,10 @@ impl Daemon {
                 }
                 let child = on_spawner(move || cmd.spawn())
                     .map_err(|e| fail(format!("spawn {}: {e}", bin.display())))?;
-                d.pid = child.id();
-                d.pids.push(d.pid);
                 d.child = Some(child);
                 d.token = opts.token.clone();
                 d.wait_ready(opts.boot_timeout)?;
+                d.refresh();
             }
             Launch::Supervisor => {
                 let mut cfg = BaConfig {
@@ -313,11 +316,7 @@ impl Daemon {
                 d.log = m.log_path(&session).map_err(|e| fail(e.to_string()))?;
                 let st = m.start(&session);
                 d.manager = Some(m);
-                let st = st.map_err(|e| fail(format!("supervisor start: {e}")))?;
-                if let Some(pid) = st.pid {
-                    d.pid = pid;
-                    d.pids.push(pid);
-                }
+                st.map_err(|e| fail(format!("supervisor start: {e}")))?;
                 d.refresh();
                 if d.pid == 0 {
                     return Err(fail("the supervisor reported no daemon PID"));
@@ -356,16 +355,17 @@ impl Daemon {
         }
     }
 
-    /// Re-reads the supervisor's record (after a restart the PID, and with it the token, change).
+    /// Re-reads who holds the session's life lock and the supervisor's record (after a restart
+    /// the PID, and with it the token, change).
     pub fn refresh(&mut self) {
+        if let Some(pid) = probe(&self.lock).pid() {
+            if !self.pids.contains(&pid) {
+                self.pids.push(pid);
+            }
+            self.pid = pid;
+        }
         let Some(m) = &self.manager else { return };
         if let Some(rec) = m.read_record(&self.session) {
-            if rec.pid != 0 && !self.pids.contains(&rec.pid) {
-                self.pids.push(rec.pid);
-            }
-            if rec.pid != 0 {
-                self.pid = rec.pid;
-            }
             self.socket = rec.socket_path;
             self.token = Some(rec.token);
         }
@@ -406,13 +406,29 @@ impl Daemon {
         &self.runtime_root
     }
 
+    /// The session's life lock file.
+    pub fn life_lock(&self) -> &Path {
+        &self.lock
+    }
+
+    /// The PID holding the session's life lock: the running daemon, None when none runs.
+    pub fn holder(&self) -> Option<u32> {
+        probe(&self.lock).pid()
+    }
+
     pub fn log_path(&self) -> &Path {
         &self.log
     }
 
-    /// The daemon's snapshot / shm dir: `/dev/shm/blender-agent/<session>-<pid>`.
+    /// The runtime folder's scratch dir: the daemons' snapshot dirs and mesh buffers.
+    pub fn scratch(&self) -> PathBuf {
+        ba_protocol::platform::scratch_dir_in(&self.runtime_root)
+    }
+
+    /// The daemon's snapshot dir: `<scratch>/<session>-<pid>`.
     pub fn shm_dir(&self) -> PathBuf {
-        ba_protocol::shm_base_dir().join(format!("{}-{}", self.session, self.pid))
+        self.scratch()
+            .join(format!("{}-{}", self.session, self.pid))
     }
 
     /// The supervisor, for supervised daemons.
@@ -420,8 +436,9 @@ impl Daemon {
         self.manager.as_ref()
     }
 
+    /// A daemon of the session runs: its life lock is held.
     pub fn alive(&self) -> bool {
-        pid_alive(self.pid)
+        probe(&self.lock).is_alive()
     }
 
     /// A new connection (with the token when there is one).
@@ -447,14 +464,9 @@ impl Daemon {
         Ok(())
     }
 
-    /// Sends `signal` to the current PID (exact PID, argv-verified). For crash tests.
-    pub fn signal(&self, signal: i32) -> bool {
-        if self.pid != 0 && pid_alive(self.pid) && process_is_our_daemon(self.pid, &self.socket) {
-            // SAFETY: plain kill(2) on a PID verified to be our daemon.
-            unsafe { libc::kill(self.pid as libc::pid_t, signal) == 0 }
-        } else {
-            false
-        }
+    /// Sends `sig` to the process holding the session's life lock. For crash tests.
+    pub fn signal(&self, sig: i32) -> bool {
+        matches!(signal(&self.lock, sig), Ok(Signalled::Sent(_)))
     }
 
     /// Stops the daemon the documented way (unless it's already gone) and checks M-ALL-3.
@@ -465,14 +477,12 @@ impl Daemon {
             m.stop(&self.session).map_err(|e| {
                 Failure::assert("M-ALL-3@stop", format!("SessionManager::stop: {e}"))
             })?;
-        } else if pid_alive(self.pid) {
+        } else if self.alive() {
             let mut c = self.client()?;
             c.call("session.shutdown", json!({}))?
                 .expect_ok("M-ALL-3@stop")?;
         }
-        for &pid in &self.pids {
-            wait_pid_exit(pid, Duration::from_secs(20));
-        }
+        wait_gone(&self.lock, Instant::now() + Duration::from_secs(20));
         if let Some(c) = self.child.as_mut() {
             let _ = c.try_wait();
         }
@@ -482,10 +492,19 @@ impl Daemon {
     /// M-ALL-3 now: what of this daemon survives (empty when nothing).
     pub fn leaks(&self) -> Vec<(&'static str, String)> {
         let mut out = Vec::new();
-        for &pid in &self.pids {
-            if pid_alive(pid) {
-                out.push(("process", format!("pid {pid} is still running")));
-            }
+        if let ba_supervisor::Liveness::Alive(holder) = probe(&self.lock) {
+            out.push((
+                "process",
+                format!(
+                    "{} is still held ({holder:?}): a daemon of the session runs",
+                    self.lock.display()
+                ),
+            ));
+        } else if self.lock.exists() {
+            out.push((
+                "lock-file",
+                format!("{} survives a clean exit", self.lock.display()),
+            ));
         }
         if self.socket.exists() {
             out.push(("socket", format!("{} still exists", self.socket.display())));
@@ -502,7 +521,7 @@ impl Daemon {
                 out.push(("lock", format!("{} is still locked", p.display())));
             }
         }
-        let base = ba_protocol::shm_base_dir();
+        let base = self.scratch();
         for &pid in &self.pids {
             let dir = base.join(format!("{}-{pid}", self.session));
             if dir.exists() {
@@ -554,13 +573,9 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         self.refresh();
         let mut cleaned = Vec::new();
-        for &pid in &self.pids {
-            if pid_alive(pid) && process_is_our_daemon(pid, &self.socket) {
-                // SAFETY: kill(2) on a PID verified (argv names our socket) to be our daemon.
-                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-                wait_pid_exit(pid, Duration::from_secs(5));
-                cleaned.push(format!("killed pid {pid}"));
-            }
+        if let Ok(Signalled::Sent(holder)) = signal(&self.lock, libc::SIGKILL) {
+            wait_gone(&self.lock, Instant::now() + Duration::from_secs(5));
+            cleaned.push(format!("killed pid {}", holder.pid));
         }
         if let Some(c) = self.child.as_mut() {
             let _ = c.try_wait();
@@ -569,12 +584,14 @@ impl Drop for Daemon {
             let _ = std::fs::remove_file(&self.socket);
             cleaned.push("socket".into());
         }
-        let base = ba_protocol::shm_base_dir();
-        for &pid in &self.pids {
-            let dir = base.join(format!("{}-{pid}", self.session));
-            if dir.exists() && !pid_alive(pid) {
-                let _ = std::fs::remove_dir_all(&dir);
-                cleaned.push(dir.display().to_string());
+        let base = self.scratch();
+        if !self.alive() {
+            for &pid in &self.pids {
+                let dir = base.join(format!("{}-{pid}", self.session));
+                if dir.exists() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    cleaned.push(dir.display().to_string());
+                }
             }
         }
         if !self.finished && !cleaned.is_empty() {
@@ -639,7 +656,10 @@ mod tests {
         }
         let mut d = Daemon::start(&ctx(2), DaemonOpts::direct("harness-kill")).unwrap();
         assert!(d.signal(libc::SIGKILL));
-        wait_pid_exit(d.pid(), Duration::from_secs(5));
+        assert!(wait_gone(
+            d.life_lock(),
+            Instant::now() + Duration::from_secs(5)
+        ));
         let e = d.finish().unwrap_err();
         assert!(e.name.as_deref().unwrap().starts_with("M-ALL-3@"), "{e:?}");
         let c = Client::connect(Path::new("/nonexistent.sock"), None)
