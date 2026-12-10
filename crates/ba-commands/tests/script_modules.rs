@@ -48,11 +48,12 @@ impl<'a> Session<'a> {
     }
 }
 
+/// Canonical, as script.run names files (on macOS `$TMPDIR` is under the /var symlink).
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ba-script-modules-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    dir
+    fs::canonicalize(&dir).unwrap()
 }
 
 #[test]

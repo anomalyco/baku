@@ -249,7 +249,8 @@ fn path_helpers_give_what_bpy_gives() {
 }
 
 /// resolve_ncase matches each component's case to the directory entries that exist, and gives
-/// the path back when a component has no match.
+/// the path back when a component has no match. Like bpy, it gives a path that exists back as
+/// it is, and on a case-insensitive filesystem (macOS's default) a path in the wrong case exists.
 #[test]
 fn resolve_ncase_matches_directory_entries() {
     shared_engine(false, |eng| {
@@ -274,17 +275,24 @@ fn resolve_ncase_matches_directory_entries() {
             missing = js(&dir.join("dir/sub/missing.txt")),
             found = js(&dir.join("Dir/Sub/File.TXT"))
         ));
-        assert_eq!(
-            out,
+        let expected = if dir.join("dir/sub/file.txt").exists() {
+            json!([
+                dir.join("dir/sub/file.txt").to_string_lossy(),
+                format!("{}/", dir.join("dir/sub").to_string_lossy()),
+                dir.join("dir/SUB").to_string_lossy(),
+                dir.join("dir/sub/missing.txt").to_string_lossy(),
+                dir.join("Dir/Sub/File.TXT").to_string_lossy(),
+            ])
+        } else {
             json!([
                 dir.join("Dir/Sub/File.TXT").to_string_lossy(),
                 format!("{}/", dir.join("Dir/Sub").to_string_lossy()),
                 dir.join("Dir/Sub").to_string_lossy(),
                 dir.join("dir/sub/missing.txt").to_string_lossy(),
                 dir.join("Dir/Sub/File.TXT").to_string_lossy(),
-            ]),
-            "{out}"
-        );
+            ])
+        };
+        assert_eq!(out, expected, "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
