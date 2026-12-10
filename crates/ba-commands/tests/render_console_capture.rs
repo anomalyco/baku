@@ -1,5 +1,5 @@
 //! The console capture test lives in its own test binary on purpose: capturing redirects
-//! the process-wide fds 1 and 2 to a memfd, and in the lib's unit-test binary other tests
+//! the process-wide fds 1 and 2 to a scratch file, and in the lib's unit-test binary other tests
 //! (and libtest's own progress lines) keep writing to fd 1, interleaving with and
 //! overwriting the captured C stdio output. With no other test in this binary nothing
 //! else touches those fds, and the test asserts the real capture behaviour.
@@ -42,4 +42,13 @@ fn capture_reads_c_stdio_and_restores_the_console() {
         a.st_dev == b.st_dev && a.st_ino == b.st_ino
     };
     assert!(same);
+    // The capture file is gone from the scratch dir.
+    let prefix = format!("render-console-{}-", std::process::id());
+    let left: Vec<_> = std::fs::read_dir(ba_protocol::scratch_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .collect();
+    assert!(left.is_empty(), "capture files left behind: {left:?}");
 }

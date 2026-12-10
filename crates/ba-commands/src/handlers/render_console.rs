@@ -5,17 +5,19 @@
 //! text ("Error: Could not allocate shadow atlas. Most likely out of GPU memory.", "Error: Shadow
 //! buffer full ...") with printf on stdout, keeping only a generic message in the render result
 //! that the shim never reads. Such a render still returns success with a wrong image (missing
-//! lights, shadows or geometry). Render handlers therefore run with fds 1 and 2 redirected to a
-//! memfd; afterwards the text is copied to the daemon log unchanged and the known lines become
+//! lights, shadows or geometry). Render handlers therefore run with fds 1 and 2 redirected to an
+//! unlinked scratch file; afterwards the text is copied to the daemon log unchanged and the known lines become
 //! result warnings, or a BLENDER_ERROR when GPU memory ran out. A render that failed because
 //! the GPU ran out of memory (Cycles: "Out of memory in CUDA queue enqueue ...") gets the same
 //! out-of-memory hint and details instead of the generic BLENDER_ERROR hint.
 
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Value, json};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Lines that mean an allocation failed, so the frame is certainly incomplete.
 const OUT_OF_MEMORY_MARKERS: &[&str] = &[
@@ -168,21 +170,35 @@ pub fn run_captured(
     apply(result, scan(&text))
 }
 
-/// fds 1 and 2 pointed at a memfd; restored on finish or drop.
+/// fds 1 and 2 pointed at a scratch file; restored on finish or drop.
 struct Capture {
-    memfd: File,
+    file: File,
     saved: [libc::c_int; 2],
+}
+
+/// A read-write file in the scratch dir ([`ba_protocol::scratch_dir`]), unlinked as
+/// soon as it is open, so nothing is left behind whatever happens to the daemon.
+fn scratch_file() -> std::io::Result<File> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = ba_protocol::scratch_dir();
+    std::fs::create_dir_all(&dir)?;
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("render-console-{}-{n}", std::process::id()));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    std::fs::remove_file(&path)?;
+    Ok(file)
 }
 
 impl Capture {
     fn start() -> Option<Self> {
         flush_all();
-        let fd = unsafe { libc::memfd_create(c"ba-render-console".as_ptr(), libc::MFD_CLOEXEC) };
-        if fd < 0 {
-            return None;
-        }
         let mut capture = Self {
-            memfd: unsafe { File::from_raw_fd(fd) },
+            file: scratch_file().ok()?,
             saved: [-1, -1],
         };
         for (slot, target) in [1, 2].into_iter().enumerate() {
@@ -191,7 +207,7 @@ impl Capture {
                 return None;
             }
             capture.saved[slot] = saved;
-            if unsafe { libc::dup2(capture.memfd.as_raw_fd(), target) } < 0 {
+            if unsafe { libc::dup2(capture.file.as_raw_fd(), target) } < 0 {
                 return None;
             }
         }
@@ -202,8 +218,8 @@ impl Capture {
     fn finish(mut self) -> String {
         self.restore();
         let mut bytes = Vec::new();
-        if self.memfd.seek(SeekFrom::Start(0)).is_ok() {
-            let _ = self.memfd.read_to_end(&mut bytes);
+        if self.file.seek(SeekFrom::Start(0)).is_ok() {
+            let _ = self.file.read_to_end(&mut bytes);
         }
         let mut stderr = std::io::stderr();
         let _ = stderr.write_all(&bytes);
