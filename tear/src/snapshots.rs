@@ -257,6 +257,16 @@ impl Live {
         self.keys.remove(name);
         self.vis.remove(name);
     }
+
+    /// What session.save writes and session.open gives back ([`Scene::saved`]): a dropped mesh's
+    /// name is free again after the open, a dropped material's Roughness is gone.
+    fn saved(&self) -> Live {
+        let mut saved = self.clone();
+        saved.scene = self.scene.saved();
+        saved.data_names.retain(|id, _| saved.scene.datas.contains_key(id));
+        saved.rough.retain(|m, _| saved.scene.materials.contains(m));
+        saved
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1334,7 +1344,7 @@ impl SnapshotsTest {
                         format!("session.save wrote no bytes: {v}"),
                     ));
                 }
-                m.files.insert(*slot, m.live.clone());
+                m.files.insert(*slot, m.live.saved());
                 Ok((v, "model"))
             }
             Op::FileOpen { slot } => {

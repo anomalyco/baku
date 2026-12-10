@@ -324,6 +324,22 @@ impl Graph {
 }
 
 impl Scene {
+    /// The scene session.save writes and session.open gives back, as Blender's save: data-blocks
+    /// nothing uses are left out (object data no object holds, a material no object data holds).
+    pub fn saved(&self) -> Scene {
+        let mut saved = self.clone();
+        let held: BTreeSet<u32> = saved.objects.values().filter_map(|o| o.data).collect();
+        saved.datas.retain(|id, _| held.contains(id));
+        let used: BTreeSet<String> = saved
+            .datas
+            .values()
+            .flat_map(|d| d.materials.iter().flatten().cloned())
+            .collect();
+        saved.materials.retain(|m| used.contains(m));
+        saved.graphs.retain(|m, _| used.contains(m));
+        saved
+    }
+
     pub fn new_data(&mut self, mesh: Option<MeshCounts>) -> u32 {
         self.next_data += 1;
         self.datas.insert(

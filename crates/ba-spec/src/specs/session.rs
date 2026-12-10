@@ -220,7 +220,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "session.save".into(),
             category: "session".into(),
             summary: "Write the current scene to a .blend file. → snapshot.save: RAM checkpoints.".into(),
-            description: "Datablocks with zero users are written too, and reload with zero users via session.open.\nUse asset.export for glTF/USD/FBX exchange formats.".into(),
+            description: "As Blender's save: data-blocks nothing uses (zero users, no fake user) are not written; snapshot.save keeps them.\nUse asset.export for glTF/USD/FBX exchange formats.".into(),
             side_effects: "Writes or overwrites the target file; with copy=false also changes the session filepath and clears dirty.".into(),
             cost_hint: "Grows with scene size and compression.".into(),
             params_schema: json!({

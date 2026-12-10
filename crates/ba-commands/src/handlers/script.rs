@@ -1308,7 +1308,7 @@ export default Object.freeze({ data, context });
             let _ = std::fs::create_dir_all(dir);
         }
         ctx.engine
-            .file_save(path, true, false)
+            .file_save_exact(path)
             .map_err(crate::handlers::scene::shim_err)
     }
 

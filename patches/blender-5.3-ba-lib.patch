@@ -709,10 +709,10 @@ index 75b66379..ed21b2d2 100644
          TARGETS blender_cpu_check
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..fd01ffce
+index 00000000..3237db38
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2798 @@
+@@ -0,0 +1,2813 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -775,11 +775,13 @@ index 00000000..fd01ffce
 +#include "BKE_idtype.hh"
 +#include "BKE_image_format.hh"
 +#include "BKE_lib_id.hh"
++#include "BKE_lib_override.hh"
 +#include "BKE_material.hh"
 +#include "BKE_main.hh"
 +#include "BKE_mesh.h"
 +#include "BKE_mesh.hh"
 +#include "BKE_object.hh"
++#include "BKE_packedFile.hh"
 +#include "BKE_report.hh"
 +#include "BKE_scene.hh"
 +
@@ -789,8 +791,10 @@ index 00000000..fd01ffce
 +#include "DEG_depsgraph_build.hh"
 +#include "DEG_depsgraph_query.hh"
 +
++#include "../asset/ED_asset_mark_clear.hh"
 +#include "ED_render.hh"
 +#include "ED_screen.hh"
++#include "ED_util.hh"
 +
 +#include "GPU_context.hh"
 +#include "GPU_platform.hh"
@@ -2325,7 +2329,8 @@ index 00000000..fd01ffce
 +  return BA_OK;
 +}
 +
-+BA_API int32_t ba_file_save(const char *filepath, int32_t copy, int32_t compress, uint64_t *out_bytes)
++BA_API int32_t ba_file_save(
++    const char *filepath, int32_t copy, int32_t compress, int32_t exact, uint64_t *out_bytes)
 +{
 +  bContext *C = require_ctx();
 +  if (!C) return BA_ERR_NOT_INIT;
@@ -2338,9 +2343,21 @@ index 00000000..fd01ffce
 +  params.remap_mode = BLO_WRITE_PATH_REMAP_RELATIVE;
 +  params.use_save_as_copy = (copy != 0);
 +  int write_flags = compress != 0 ? G_FILE_COMPRESS : 0;
-+  /* Blender skips zero-user IDs on write, but snapshots and session saves must restore exactly the
-+   * live scene (the digest lists them). Count them as used while writing; user counts are
-+   * recomputed on read, so they come back with zero users instead of a fake user.
++  ReportList reports;
++  BKE_reports_init(&reports, RPT_STORE);
++  if (exact == 0) {
++    /* What Blender's save does to the data before writing (wm_files.cc wm_file_write). */
++    blender::ed::asset::pre_save_assets(bmain);
++    BKE_lib_override_library_main_operations_create(bmain, true, nullptr);
++    if (G.fileflags & G_FILE_AUTOPACK) {
++      BKE_packedfile_pack_all(bmain, &reports, false);
++    }
++    ED_editors_flush_edits(bmain);
++  }
++  /* Blender skips zero-user IDs on write, as a session save does. Snapshots and rollback copies
++   * (exact) must restore exactly the live scene (the digest lists them): count them as used
++   * while writing; user counts are recomputed on read, so they come back with zero users instead
++   * of a fake user.
 +   * Except an unused library override with a used one of the same reference in its hierarchy
 +   * (ID.copy() of an override is an override, and the copy took its place): reading resolves
 +   * pointers to an override through its reference, so the unused one would displace the copy. */
@@ -2360,8 +2377,8 @@ index 00000000..fd01ffce
 +  };
 +  Vector<ID *> unused_ids;
 +  FOREACH_MAIN_ID_BEGIN (bmain, id_iter) {
-+    if (id_iter->us == 0 && !ID_IS_LINKED(id_iter) && !displaced_override(id_iter) &&
-+        GS(id_iter->name) != ID_LI &&
++    if (exact != 0 && id_iter->us == 0 && !ID_IS_LINKED(id_iter) &&
++        !displaced_override(id_iter) && GS(id_iter->name) != ID_LI &&
 +        (id_iter->tag & ID_TAG_RUNTIME) == 0 &&
 +        (BKE_idtype_get_info_from_id(id_iter)->flags & IDTYPE_FLAGS_NEVER_UNUSED) == 0)
 +    {
@@ -2370,8 +2387,6 @@ index 00000000..fd01ffce
 +    }
 +  }
 +  FOREACH_MAIN_ID_END;
-+  ReportList reports;
-+  BKE_reports_init(&reports, RPT_STORE);
 +  const bool ok = BLO_write_file(bmain, filepath, write_flags, &params, &reports);
 +  for (ID *id : unused_ids) {
 +    id->us = 0;
@@ -3513,10 +3528,10 @@ index 00000000..fd01ffce
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..42b9e3e8
+index 00000000..f049a34b
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,326 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -3609,7 +3624,11 @@ index 00000000..42b9e3e8
 +/* --- Blend file I/O --- */
 +BA_API int32_t ba_file_reset(int32_t width, int32_t height, int32_t samples, int32_t fps);
 +BA_API int32_t ba_file_open(const char *filepath, int32_t allow_scripts, int32_t *out_object_count);
-+BA_API int32_t ba_file_save(const char *filepath, int32_t copy, int32_t compress, uint64_t *out_bytes);
++/* exact: a copy of the live scene for ba's own restores (snapshots, the rollback copy): zero-user
++ * IDs included, nothing changed before the write. 0: what Blender's save writes (its pre-save
++ * steps, zero-user IDs left out). */
++BA_API int32_t ba_file_save(
++    const char *filepath, int32_t copy, int32_t compress, int32_t exact, uint64_t *out_bytes);
 +/* The .blend path the file reports (bpy.data.filepath), for reopening a copy in place. */
 +BA_API int32_t ba_file_set_filepath(const char *path);
 +

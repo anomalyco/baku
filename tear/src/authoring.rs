@@ -2163,7 +2163,8 @@ impl AppTest for AuthoringTest {
                 s.materials.insert(nm);
             }
             Op::Reset => *s = Scene::default(),
-            Op::SaveOpen | Op::Invalid(_) => {}
+            Op::SaveOpen => *s = s.saved(),
+            Op::Invalid(_) => {}
             Op::Transform {
                 obj,
                 loc,

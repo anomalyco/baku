@@ -913,7 +913,7 @@ fn measure_snapshots(
     let path = dir.join(format!("{name}.blend"));
 
     let t = Instant::now();
-    match eng.file_save(&path, true, false) {
+    match eng.file_save_exact(&path) {
         Ok(bytes) => {
             let save_ms = elapsed_ms(t);
             report.add(

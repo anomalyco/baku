@@ -256,7 +256,7 @@ pub fn save(
     };
 
     let t0 = Instant::now();
-    let bytes = engine.file_save(&path, true, false).map_err(|e| {
+    let bytes = engine.file_save_exact(&path).map_err(|e| {
         map_shim_err(e).with_hint(format!(
             "Snapshots are written to {}. Check free space and permissions there (RAM-backed: /dev/shm on Linux; set BLENDER_AGENT_SHM_DIR to move it).",
             state.shm_dir.display()
@@ -477,7 +477,7 @@ fn capture_ids(
     state: &SessionState,
 ) -> Result<BTreeMap<(String, String), u64>, CommandError> {
     let path = state.shm_dir.join("snapshot-diff.blend");
-    let saved = engine.file_save(&path, true, false).and_then(|_| {
+    let saved = engine.file_save_exact(&path).and_then(|_| {
         std::fs::read(&path).map_err(|e| blender_sys::ShimError {
             code: blender_sys::BA_ERR_INVALID_STATE,
             message: format!("Could not read back {}: {e}", path.display()),

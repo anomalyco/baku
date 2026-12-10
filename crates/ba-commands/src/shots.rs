@@ -278,7 +278,7 @@ pub fn scene_digest(
     cameras: &[String],
 ) -> Result<SceneDigest, String> {
     let path = scratch.join("shot-cache-digest.blend");
-    eng.file_save(&path, true, false)
+    eng.file_save_exact(&path)
         .map_err(|e| format!("could not save the scene for the digest: {}", e.message))?;
     let bytes = std::fs::read(&path).map_err(|e| format!("could not read the saved scene: {e}"));
     let _ = std::fs::remove_file(&path);

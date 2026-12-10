@@ -54,7 +54,7 @@ fn digest(eng: &BlenderEngine) -> SceneDigest {
         ba_protocol::platform::state_dir().join(format!("ba-shot-digest-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("scene.blend");
-    eng.file_save(&path, true, false).expect("save copy");
+    eng.file_save_exact(&path).expect("save copy");
     let bytes = std::fs::read(&path).unwrap();
     digest_blend(&bytes, &cams()).expect("digest")
 }
@@ -238,6 +238,6 @@ fn save(eng: &BlenderEngine) -> std::path::PathBuf {
     let dir = ba_protocol::platform::state_dir();
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("ba-shot-digest-{}-x.blend", std::process::id()));
-    eng.file_save(&path, true, false).expect("save copy");
+    eng.file_save_exact(&path).expect("save copy");
     path
 }

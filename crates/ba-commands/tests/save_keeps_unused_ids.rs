@@ -1,5 +1,5 @@
-//! snapshot.save and session.save write the live scene exactly, including datablocks with zero
-//! users (Blender skips those on save by default), so a restore brings them back. GPU-free.
+//! snapshot.save writes the live scene exactly, including datablocks with zero users, so a restore
+//! brings them back; session.save writes what Blender's save does, without them. GPU-free.
 //! The scene is built through script.run's bpy binding, so this needs the crate's `script` feature.
 #![cfg(feature = "script")]
 
@@ -63,7 +63,7 @@ return m === null ? null : [m.users, m.use_fake_user];"
 }
 
 #[test]
-fn saves_keep_zero_user_datablocks() {
+fn snapshots_keep_zero_user_datablocks_and_session_save_drops_them() {
     let mut h = Harness {
         eng: BlenderEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
@@ -100,9 +100,15 @@ fn saves_keep_zero_user_datablocks() {
     h.ok("session.open", json!({"path": blend.to_string_lossy()}));
     assert_eq!(
         h.material_users("Orphan"),
-        json!([0, false]),
-        "session.save + session.open must keep the zero-user material"
+        Value::Null,
+        "session.save writes what Blender's save does: not the zero-user material"
     );
-    h.assert_clean_diff("s1");
+    let diff = h.ok("snapshot.diff", json!({"name": "s1"}));
+    assert_eq!(
+        diff["materials"]["removed"],
+        json!(["Orphan"]),
+        "diff: {diff}"
+    );
+    assert_eq!(diff["objects"]["changed"], json!([]), "diff: {diff}");
     let _ = std::fs::remove_dir_all(&dir);
 }

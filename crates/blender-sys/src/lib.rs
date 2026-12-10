@@ -117,6 +117,7 @@ unsafe extern "C" {
         filepath: *const c_char,
         copy: i32,
         compress: i32,
+        exact: i32,
         out_bytes: *mut u64,
     ) -> c_int;
     pub fn ba_file_set_filepath(path: *const c_char) -> c_int;
@@ -435,14 +436,28 @@ impl BlenderEngine {
         Ok(count)
     }
 
+    /// Write the scene as Blender's save does: its pre-save steps (override operations, edit-mode
+    /// data, autopack) run, and data-blocks nothing uses (zero users, no fake user) are left out.
     pub fn file_save(&self, path: impl AsRef<Path>, copy: bool, compress: bool) -> Result<u64> {
-        let c_path = cstr(&path.as_ref().to_string_lossy())?;
+        self.write_file(path.as_ref(), copy, compress, false)
+    }
+
+    /// Write an exact copy of the live scene, zero-user data-blocks included and nothing changed
+    /// before the write, for ba's own restores (snapshots, the pre-run rollback copy): reopening
+    /// it gives back what was there.
+    pub fn file_save_exact(&self, path: impl AsRef<Path>) -> Result<u64> {
+        self.write_file(path.as_ref(), true, false, true)
+    }
+
+    fn write_file(&self, path: &Path, copy: bool, compress: bool, exact: bool) -> Result<u64> {
+        let c_path = cstr(&path.to_string_lossy())?;
         let mut bytes: u64 = 0;
         check(unsafe {
             ba_file_save(
                 c_path.as_ptr(),
                 if copy { 1 } else { 0 },
                 if compress { 1 } else { 0 },
+                if exact { 1 } else { 0 },
                 &mut bytes,
             )
         })?;
