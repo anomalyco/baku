@@ -56,8 +56,8 @@ pub fn compute_image_stats(path: &Path) -> Result<ImageStats, String> {
     Ok(compute_image_stats_from_rgb8(&img.to_rgb8()))
 }
 
-/// Statistics of top-down RGBA8 pixels as they read back from the PNG
-/// `encode_png_rgba8(.., with_alpha)` writes of them: without alpha, the alpha channel is dropped.
+/// Statistics of top-down RGBA8 pixels as they read back from an RGBA (`with_alpha`) or RGB PNG
+/// of them: without alpha, the alpha channel is dropped.
 pub fn compute_image_stats_from_pixels(
     width: u32,
     height: u32,

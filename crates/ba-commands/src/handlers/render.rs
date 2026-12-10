@@ -1304,10 +1304,9 @@ impl RgbaImage {
         })
     }
 
-    /// PNG bytes; with_alpha false writes RGB8 (alpha dropped), as a render with film
-    /// transparency off expects.
-    fn png(&self, with_alpha: bool) -> Result<Vec<u8>, CommandError> {
-        ba_imaging::encode_png_rgba8(self.width, self.height, &self.data, with_alpha).map_err(|e| {
+    /// PNG bytes with `channels` of the pixels.
+    fn png(&self, channels: ba_imaging::PngChannels) -> Result<Vec<u8>, CommandError> {
+        ba_imaging::encode_png_rgba8(self.width, self.height, &self.data, channels).map_err(|e| {
             CommandError::new(
                 ErrorCode::InternalError,
                 format!("Could not encode PNG: {e}"),
@@ -1980,8 +1979,14 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     let (camera_name, camera_source) = camera_used(eng, params, frame)?;
     let camera = CameraOverride::apply(eng, params)?;
     let film = FilmOverride::apply(eng, params)?;
-    // The file has an alpha channel when the scene's colour mode has one, as stock's does.
-    let alpha = rna_str(eng, "scene.render.image_settings.color_mode").as_deref() == Some("RGBA");
+    // The file has the scene's colour mode's channels (BW one, RGB three, RGBA four), as stock's
+    // does.
+    let channels = match rna_str(eng, "scene.render.image_settings.color_mode").as_deref() {
+        Some("BW") => ba_imaging::PngChannels::Grey,
+        Some("RGBA") => ba_imaging::PngChannels::Rgba,
+        _ => ba_imaging::PngChannels::Rgb,
+    };
+    let alpha = channels == ba_imaging::PngChannels::Rgba;
     let (width_px, height_px, render_ms, bytes, stats, picture) = if format == "PNG" {
         let (image, res) = render_frame_rgba(
             eng,
@@ -1996,7 +2001,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         )?;
         // Rendered: the PNG encode, the statistics and the preview need no GPU.
         super::gpu::release_slot();
-        let png = image.png(alpha)?;
+        let png = image.png(channels)?;
         write_bytes(&out, &png)?;
         let stats = image_stats_json(&out)?;
         let transparent =
@@ -4226,7 +4231,7 @@ mod tests {
         let dir = temp_dir("png");
         let mut img = RgbaImage::filled(7, 5, [0, 0, 0, 255]);
         img.set_pixel(3, 2, [255, 128, 0, 255]);
-        let png = img.png(false).unwrap();
+        let png = img.png(ba_imaging::PngChannels::Rgb).unwrap();
         assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
         let path = dir.join("test.png");
         std::fs::write(&path, &png).unwrap();
@@ -4242,7 +4247,7 @@ mod tests {
         let dir = temp_dir("png_rgba");
         let mut img = RgbaImage::filled(3, 2, [10, 20, 30, 128]);
         img.set_pixel(1, 1, [200, 100, 50, 255]);
-        let png = img.png(true).unwrap();
+        let png = img.png(ba_imaging::PngChannels::Rgba).unwrap();
         let path = dir.join("rgba.png");
         std::fs::write(&path, &png).unwrap();
         let stats = ba_imaging::compute_image_stats(&path).unwrap();

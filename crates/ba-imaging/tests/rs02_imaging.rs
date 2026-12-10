@@ -255,6 +255,20 @@ fn model_images_are_png_only_when_transparent() {
     let from_rgb = model_image_file(&rgb).unwrap();
     assert_eq!(from_rgb.mime, "image/jpeg");
     assert_eq!((from_rgb.width, from_rgb.height), (w, h));
+    // A one-channel greyscale PNG (Blender's BW) becomes a JPEG of its grey.
+    let grey = dir.path().join("grey.png");
+    GrayImage::from_fn(w, h, |x, _| Luma([(x * 255 / w) as u8]))
+        .save(&grey)
+        .unwrap();
+    let from_grey = model_image_file(&grey).unwrap();
+    assert_eq!(from_grey.mime, "image/jpeg");
+    assert_eq!((from_grey.width, from_grey.height), (w, h));
+    let decoded = image::load_from_memory(&from_grey.bytes).unwrap().to_rgb8();
+    assert!(
+        decoded
+            .pixels()
+            .all(|p| p[0].abs_diff(p[1]) <= 2 && p[1].abs_diff(p[2]) <= 2)
+    );
     assert!(model_image_file(&dir.path().join("missing.png")).is_err());
 }
 

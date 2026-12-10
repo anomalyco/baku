@@ -36,5 +36,6 @@ pub use stats::{
     compute_image_stats_from_rgb8, tile_luma,
 };
 pub use thumbnail::{
-    decode_rgba8, decode_tga, encode_png_rgb8, encode_png_rgba8, fit_image_rgb8, image_dimensions,
+    PngChannels, decode_rgba8, decode_tga, encode_png_rgb8, encode_png_rgba8, fit_image_rgb8,
+    image_dimensions,
 };

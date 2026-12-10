@@ -100,7 +100,7 @@ fn render_frame_matches_stock_blender() {
     ok("script.run", json!({"code": SCENE}));
 
     // Each case changes the scene, then ours and stock render the same saved file.
-    let cases: [(&str, Vec<(&str, Value)>); 5] = [
+    let cases: [(&str, Vec<(&str, Value)>); 6] = [
         (
             "dither_1",
             vec![("rna:scene.render.dither_intensity", json!(1.0))],
@@ -132,6 +132,11 @@ fn render_frame_matches_stock_blender() {
                 ("configure", json!({"film_transparent": true})),
                 ("rna:scene.render.image_settings.color_mode", json!("RGBA")),
             ],
+        ),
+        // Greyscale, one channel, over the still transparent film.
+        (
+            "bw",
+            vec![("rna:scene.render.image_settings.color_mode", json!("BW"))],
         ),
     ];
     for (label, steps) in cases {
@@ -210,6 +215,17 @@ fn render_frame_matches_stock_blender() {
             "stock Blender wrote no frame: {}",
             String::from_utf8_lossy(&out.stdout)
         );
+        let channels = |path: &Path| {
+            image::open(path)
+                .unwrap_or_else(|e| panic!("failed to open {}: {e}", path.display()))
+                .color()
+                .channel_count()
+        };
+        assert_eq!(
+            channels(&ours),
+            channels(&stock_png),
+            "{label}: channels differ from stock Blender's"
+        );
         let (a, b) = (read_rgba(&ours), read_rgba(&stock_png));
         assert_eq!(a.len(), b.len(), "{label}: image sizes differ");
         let diffs: Vec<(usize, &[u8], &[u8])> = a
@@ -225,6 +241,33 @@ fn render_frame_matches_stock_blender() {
             diffs.len(),
             &diffs[..diffs.len().min(4)]
         );
+        if label == "bw" {
+            // JPEG, which Blender's writer also writes with one channel.
+            let ours_jpg = dir.join("ours_bw.jpg");
+            ok(
+                "render.frame",
+                json!({"frame": 1, "file_format": "JPEG", "path": ours_jpg.to_string_lossy()}),
+            );
+            Command::new(&stock)
+                .args(["-b", "--factory-startup"])
+                .arg(&blend)
+                .arg("-o")
+                .arg(format!("{}#", prefix.display()))
+                .args(["-F", "JPEG", "-f", "1"])
+                .output()
+                .expect("run stock blender");
+            let stock_jpg = PathBuf::from(format!("{}1.jpg", prefix.display()));
+            assert_eq!(channels(&ours_jpg), 1, "bw: render.frame's JPEG");
+            assert_eq!(
+                channels(&ours_jpg),
+                channels(&stock_jpg),
+                "bw: JPEG channels differ from stock Blender's"
+            );
+            assert!(
+                read_rgba(&ours_jpg) == read_rgba(&stock_jpg),
+                "bw: JPEG pixels differ from stock Blender's"
+            );
+        }
         if label == "film_transparent_rgba" {
             assert!(
                 a.chunks(4).any(|p| p[3] > 0 && p[3] < 255),

@@ -1,6 +1,7 @@
 //! render.frame and render.sequence write the scene's colour mode, as Blender does for a still and
 //! every frame of an animation, so the same state gives the same pixels through either command.
-//! The model-ready preview follows the image's actual transparency, not its channel count.
+//! A BW scene's PNG has one channel. The model-ready preview follows the image's actual
+//! transparency, not its channel count, and takes a one-channel PNG.
 //! Cycles on the CPU, so it runs without a GPU.
 
 #![cfg(feature = "script")]
@@ -65,7 +66,7 @@ fn still_and_sequence_frames_use_the_scenes_colour_mode() {
     };
     call("script.run", json!({"code": SCENE}));
 
-    for (mode, transparent) in [("RGB", true), ("RGBA", false)] {
+    for (mode, transparent) in [("RGB", true), ("RGBA", false), ("BW", true), ("BW", false)] {
         call(
             "script.run",
             json!({"code": format!(
@@ -91,7 +92,11 @@ fn still_and_sequence_frames_use_the_scenes_colour_mode() {
             .find(|p| p.extension().is_some_and(|x| x == "png"))
             .expect("render.sequence wrote a PNG");
         let (a, b) = (decoded(&still), decoded(&frame));
-        let channels = if mode == "RGBA" { 4 } else { 3 };
+        let channels = match mode {
+            "RGBA" => 4,
+            "BW" => 1,
+            _ => 3,
+        };
         assert_eq!(
             a.color().channel_count(),
             channels,
@@ -125,6 +130,31 @@ fn still_and_sequence_frames_use_the_scenes_colour_mode() {
         assert_eq!(
             res["preview"]["mime"], mime,
             "preview of an RGBA frame with film_transparent {transparent}: {res}"
+        );
+    }
+
+    // A BW frame's preview: the small PNG itself, a large one as a JPEG of its grey.
+    call(
+        "script.run",
+        json!({"code": "C.scene.render.image_settings.color_mode = 'BW';\n\
+                        C.scene.render.film_transparent = false;\nreturn 1;"}),
+    );
+    for (width, height, mime) in [(32, 18, "image/png"), (1600, 900, "image/jpeg")] {
+        let path = dir.join(format!("bw-{width}.png"));
+        let res = call(
+            "render.frame",
+            json!({"frame": 1, "width": width, "height": height, "samples": 1,
+                   "path": path.to_string_lossy()}),
+        );
+        assert_eq!(res["preview"]["mime"], mime, "preview of a BW frame: {res}");
+        let preview = res["preview"]["path"].as_str().expect("preview path");
+        // It decodes, at the frame's size or the model's edge cap.
+        let img = decoded(Path::new(preview));
+        assert!(
+            img.width() <= width && img.width() * height == img.height() * width,
+            "preview of a BW frame is {}x{}: {res}",
+            img.width(),
+            img.height()
         );
     }
     let _ = std::fs::remove_dir_all(&dir);

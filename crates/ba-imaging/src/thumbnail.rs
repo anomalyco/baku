@@ -15,13 +15,21 @@ pub fn encode_png_rgb8(img: &RgbImage) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// PNG bytes for row-major, top-down RGBA8 pixels. `with_alpha = false` writes
-/// RGB8 and drops the alpha channel (the format non-transparent renders expect).
+/// The channels a PNG of RGBA8 pixels keeps, as Blender's colour modes BW, RGB and RGBA write
+/// them: `Grey` keeps red (Blender's BW pixels have red = green = blue), `Rgb` drops alpha.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PngChannels {
+    Grey,
+    Rgb,
+    Rgba,
+}
+
+/// PNG bytes for row-major, top-down RGBA8 pixels, with `channels` of them.
 pub fn encode_png_rgba8(
     width: u32,
     height: u32,
     rgba: &[u8],
-    with_alpha: bool,
+    channels: PngChannels,
 ) -> Result<Vec<u8>, String> {
     if rgba.len() != width as usize * height as usize * 4 {
         return Err(format!(
@@ -32,21 +40,18 @@ pub fn encode_png_rgba8(
     let mut out = Vec::new();
     let encoder =
         PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive);
-    if with_alpha {
-        encoder
-            .write_image(rgba, width, height, ExtendedColorType::Rgba8)
-            .map_err(|e| format!("failed to encode PNG: {e}"))?;
-    } else {
-        let rgb: Vec<u8> = rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|px| [px[0], px[1], px[2]])
-            .collect();
-        encoder
-            .write_image(&rgb, width, height, ExtendedColorType::Rgb8)
-            .map_err(|e| format!("failed to encode PNG: {e}"))?;
-    }
+    let pixels = rgba.as_chunks::<4>().0.iter();
+    let (data, color) = match channels {
+        PngChannels::Rgba => (rgba.to_vec(), ExtendedColorType::Rgba8),
+        PngChannels::Rgb => (
+            pixels.flat_map(|px| [px[0], px[1], px[2]]).collect(),
+            ExtendedColorType::Rgb8,
+        ),
+        PngChannels::Grey => (pixels.map(|px| px[0]).collect(), ExtendedColorType::L8),
+    };
+    encoder
+        .write_image(&data, width, height, color)
+        .map_err(|e| format!("failed to encode PNG: {e}"))?;
     Ok(out)
 }
 
@@ -209,7 +214,12 @@ mod tests {
             255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, 10, 20, 30, 255,
         ];
         for with_alpha in [true, false] {
-            let png = encode_png_rgba8(2, 2, &rgba, with_alpha).unwrap();
+            let channels = if with_alpha {
+                PngChannels::Rgba
+            } else {
+                PngChannels::Rgb
+            };
+            let png = encode_png_rgba8(2, 2, &rgba, channels).unwrap();
             assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
             let (w, h, decoded) = decode_rgba8(&png).unwrap();
             assert_eq!((w, h), (2, 2));
@@ -219,7 +229,20 @@ mod tests {
             assert_eq!(decoded[7], if with_alpha { 128 } else { 255 });
             assert_eq!(decoded[11], if with_alpha { 0 } else { 255 });
         }
-        assert!(encode_png_rgba8(2, 2, &rgba[..15], true).is_err());
+        assert!(encode_png_rgba8(2, 2, &rgba[..15], PngChannels::Rgba).is_err());
+    }
+
+    #[test]
+    fn grey_png_is_one_channel_of_red() {
+        let rgba = [
+            7, 7, 7, 255, 128, 128, 128, 0, 250, 250, 250, 40, 0, 0, 0, 255,
+        ];
+        let png = encode_png_rgba8(2, 2, &rgba, PngChannels::Grey).unwrap();
+        // IHDR colour type 0: greyscale, no alpha.
+        assert_eq!(png[25], 0);
+        let img = image::load_from_memory(&png).unwrap();
+        assert_eq!(img.color(), image::ColorType::L8);
+        assert_eq!(img.as_bytes(), &[7, 128, 250, 0]);
     }
 
     #[test]

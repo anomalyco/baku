@@ -204,7 +204,12 @@ fn jpeg_fitted(mut img: RgbImage) -> Result<ModelImage, String> {
 fn png_fitted(mut img: RgbaImage) -> Result<ModelImage, String> {
     loop {
         let encoded = ModelImage {
-            bytes: crate::encode_png_rgba8(img.width(), img.height(), img.as_raw(), true)?,
+            bytes: crate::encode_png_rgba8(
+                img.width(),
+                img.height(),
+                img.as_raw(),
+                crate::PngChannels::Rgba,
+            )?,
             mime: "image/png",
             width: img.width(),
             height: img.height(),
