@@ -9,7 +9,6 @@ blender-sys = { path = "../blender-sys" }
 ba-protocol = { path = "../ba-protocol" }
 ba-spec = { path = "../ba-spec" }
 ba-imaging = { path = "../ba-imaging" }
-image = { workspace = true }
 ba-supervisor = { path = "../ba-supervisor" }
 serde = { workspace = true }
 serde_json = { workspace = true }

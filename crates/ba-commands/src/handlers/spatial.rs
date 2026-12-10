@@ -2322,7 +2322,8 @@ fn handle_fit_points(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
 const REFERENCE_CELLS: f64 = 16.0;
 
 /// camera.fit with reference: block-match a render of the current camera against a reference
-/// image, ray-cast the matched cells' centres from the camera for their world points, and solve
+/// image, ray-cast the matched cells' centres from the camera's near clip plane for their world
+/// points, and solve
 /// the camera that shows those points where the reference does.
 fn handle_fit_reference(
     ctx: &mut CommandContext<'_>,
@@ -2330,13 +2331,13 @@ fn handle_fit_reference(
 ) -> Result<Value, CommandError> {
     let solve = solve_param(params, "reference")?;
     let apply = bool_param(params, "apply");
-    let load = |key: &str| -> Result<image::RgbImage, CommandError> {
+    let load = |key: &str| {
         let path = params.get(key).and_then(Value::as_str).ok_or_else(|| {
             validation(format!(
                 "camera.fit reference needs '{key}', the path of an image"
             ))
         })?;
-        image::open(path).map(|i| i.to_rgb8()).map_err(|e| {
+        ba_imaging::align::read_reference(std::path::Path::new(path)).map_err(|e| {
             CommandError::new(ErrorCode::NotFound, format!("{key} '{path}': {e}"))
                 .with_hint("Pass the path of a PNG or JPEG image.")
         })
@@ -2373,13 +2374,17 @@ fn handle_fit_reference(
     // A match with no correlation carries no information (a weight of zero).
     let correlated: Vec<&ba_imaging::align::BlockMatch> =
         matches.iter().filter(|m| m.response > 0.0).collect();
+    // The rays cover the depths the render draws: from the near clip plane (the direction has
+    // unit depth, so the ray parameter is depth) to the far one.
     let rays: Vec<[f64; 6]> = correlated
         .iter()
         .map(|m| {
             let (o, d) = pose::ray_px(cam, image, [m.center[0] * factor, m.center[1] * factor]);
+            let o = add(o, scale(d, cam.clip_start));
             [o[0], o[1], o[2], d[0], d[1], d[2]]
         })
         .collect();
+    let depth_range = cam.clip_end - cam.clip_start;
     let raw = ctx
         .engine
         .inspect_op_json("spatial_raycast", &json!({"rays": rays}).to_string())
@@ -2395,6 +2400,9 @@ fn handle_fit_reference(
         let Some(world) = hit.get("position").and_then(as_vec3) else {
             continue;
         };
+        if hit.get("distance").and_then(Value::as_f64).unwrap_or(0.0) > depth_range {
+            continue;
+        }
         let target = [
             (m.center[0] + m.shift[0]) * factor,
             (m.center[1] + m.shift[1]) * factor,

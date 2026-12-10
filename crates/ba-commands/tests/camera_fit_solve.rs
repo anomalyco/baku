@@ -336,8 +336,7 @@ fn reference_without_texture_is_refused() {
                 "camera.fit",
                 json!({"reference": flat.to_string_lossy(), "render": render.to_string_lossy()}),
             )
-            .err()
-            .expect("a flat reference answered");
+            .expect_err("a flat reference answered");
         assert!(e.message.contains("no texture"), "{e:?}");
         let _ = std::fs::remove_dir_all(&dir);
     });
