@@ -111,6 +111,15 @@ pub fn default_gpu_slot_prefix() -> PathBuf {
         .join("gpu-slot")
 }
 
+/// The GPU slot lock prefix `config` gives: config.gpu_slot_prefix (`~` expanded), else
+/// [`default_gpu_slot_prefix`].
+pub fn gpu_slot_prefix(config: &ba_protocol::BaConfig) -> PathBuf {
+    match &config.gpu_slot_prefix {
+        Some(path) => ba_protocol::platform::expand_home(&path.to_string_lossy()),
+        None => default_gpu_slot_prefix(),
+    }
+}
+
 /// The session's socket: `<root>/sockets/<id>.sock`, or `<root>/s/<hash>.sock` when that exceeds
 /// the Unix socket path limit (a long home dir or session name). SessionManager::socket_path
 /// rejects a result that is still too long.

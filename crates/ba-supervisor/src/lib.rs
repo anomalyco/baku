@@ -37,8 +37,8 @@ pub use liveness::{
     wait_gone,
 };
 pub use paths::{
-    MAX_SOCKET_PATH_BYTES, SESSION_ID_MAX_LEN, default_gpu_slot_prefix, resolve_runtime_root,
-    runtime_fs_network, socket_path_for, validate_session_id,
+    MAX_SOCKET_PATH_BYTES, SESSION_ID_MAX_LEN, default_gpu_slot_prefix, gpu_slot_prefix,
+    resolve_runtime_root, runtime_fs_network, socket_path_for, validate_session_id,
 };
 pub use process::{FileLock, gpu_devices_open};
 pub use session::{

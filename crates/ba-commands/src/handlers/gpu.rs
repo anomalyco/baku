@@ -194,14 +194,10 @@ pub fn settings_for(config: &BaConfig, gpu_engine: bool, pool_worker: bool) -> O
     if pool_worker || config.gpu_slots == 0 || !(gpu_engine || config.gpu_slots_for_cpu_renders) {
         return None;
     }
-    let prefix = match &config.gpu_slot_prefix {
-        Some(path) => ba_protocol::platform::expand_home(&path.to_string_lossy()),
-        None => ba_supervisor::default_gpu_slot_prefix(),
-    };
     Some(Settings {
         slots: config.gpu_slots,
         min_free_mib: config.gpu_min_free_mib,
-        prefix,
+        prefix: ba_supervisor::gpu_slot_prefix(config),
         timeout: sync_wait_bound(config),
         job_timeout: job_wait_bound(config),
         external: false,

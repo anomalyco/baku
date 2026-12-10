@@ -57,8 +57,8 @@ Every location can be overridden: `BLENDER_AGENT_RUNTIME_DIR`, `BLENDER_AGENT_CO
    enough.
 3. Build ba: `cargo build --release`. `ba` links only `libSystem` and `libiconv`.
 4. Tests and gates, the same commands as on Linux: `cargo test --workspace`, `tear/check.sh`,
-   and `tools/gpu-check.sh` with `BA_STOCK_BLENDER` set to stock Blender 5.3.0
-   (`Blender.app/Contents/MacOS/Blender`).
+   and `tools/gpu-check.sh` (its parity checks run when `BA_STOCK_BLENDER` names stock Blender
+   5.3.0, `Blender.app/Contents/MacOS/Blender`).
 
 On macOS, keep in mind:
 - `$TMPDIR` is 53 bytes long, so a session socket under it rarely fits in 100 bytes. Tests and
