@@ -289,7 +289,9 @@ fn p_scr_4_dotted_module_resolution_and_lexical_escape() {
             let esc = loader.load(None, &format!("../../outside_{base}_{suffix}"));
             prop_assert!(esc.is_err(), "P-SCR-4: escape import accepted");
             prop_assert!(
-                esc.err().unwrap_or_default().contains("outside the module paths"),
+                esc.err()
+                    .unwrap_or_default()
+                    .contains("outside the module paths"),
                 "P-SCR-4: escape error did not report refusal"
             );
         },

@@ -263,7 +263,9 @@ impl Live {
     fn saved(&self) -> Live {
         let mut saved = self.clone();
         saved.scene = self.scene.saved();
-        saved.data_names.retain(|id, _| saved.scene.datas.contains_key(id));
+        saved
+            .data_names
+            .retain(|id, _| saved.scene.datas.contains_key(id));
         saved.rough.retain(|m, _| saved.scene.materials.contains(m));
         saved
     }
