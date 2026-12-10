@@ -32,6 +32,11 @@ The Rust side keeps platform differences in a few modules; everything else is sh
 | Console capture | `ba-commands/src/handlers/render_console.rs` | `dup2` on fds 1/2 onto an unlinked scratch file | the same | CRT `_dup`/`_dup2` on a temp file |
 | GPU cache folders | shim `ba_init` | `$XDG_CACHE_HOME` or `~/.cache/blender-agent`, with `optix/` and `cuda/` | the same folder holds Cycles' Metal kernels; macOS keeps its own Metal cache | `%LOCALAPPDATA%` |
 
+Only Metal gets the background kernel warm-up: OptiX's base kernels load in 0.4-0.7 s cold, and
+its one costly kernel (raytrace, for Bevel and AO nodes: 71-90 s cold, compiled and cached by the
+NVIDIA driver) isn't among the base kernels a warm-up loads, so on Linux it would only add GPU work
+outside the slots.
+
 Every location can be overridden: `BLENDER_AGENT_RUNTIME_DIR`, `BLENDER_AGENT_CONFIG`,
 `BLENDER_AGENT_LIB_DIR`, `BLENDER_AGENT_GPU_MEMORY_PROBE`.
 
