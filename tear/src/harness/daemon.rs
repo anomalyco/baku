@@ -833,8 +833,8 @@ mod tests {
     }
 
     /// A daemon is stopped before its trial folder goes: SIGKILLed while its runtime folder is
-    /// still there. The planted order (the folder first) leaves it to find its lock file gone and
-    /// exit on its own (code 3), which this tells apart.
+    /// still there, then the folder is gone. The planted order (the folder first) leaves it to
+    /// find its lock file gone and exit on its own (code 3), which this tells apart.
     #[test]
     fn a_trial_dir_goes_only_after_its_daemons_are_stopped() {
         use std::os::unix::process::ExitStatusExt;
@@ -855,7 +855,19 @@ mod tests {
                 stop_first,
                 "stop first: {stop_first}, the daemon ended with {status:?}"
             );
-            assert!(!dir.exists());
+            if stop_first {
+                let left: Vec<_> = std::fs::read_dir(&dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .collect();
+                assert!(!dir.exists(), "{} is still there: {left:?}", dir.display());
+            } else {
+                // The planted order removes the folder while the daemon still writes in it: what
+                // is left depends on timing, so only its stop (above) is the property.
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
     }
 
