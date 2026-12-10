@@ -187,6 +187,22 @@ pub struct Model {
     pub up: bool,
 }
 
+/// An idle daemon whose idle shutdown is still to come when its Idle step ends.
+///
+/// Idle(Job) proves a job holds a daemon past its idle limit N: the job must still run when it is
+/// checked, N + 1 s after it was submitted, so it runs longer than that, and the idle shutdown
+/// comes N s after it ends. Waiting for that too would make one act last at least boot + 2N + 1 s
+/// (about 9.3 s with N = 3 on an idle host) against tear's 10 s per-call budget, so the act ends
+/// after the hold check. Every later act starts by checking, without waiting, the pending daemons
+/// that have shut down meanwhile (M-LIFE-2@fire, @socket, @status); Finish waits for the rest, up
+/// to the same deadline.
+struct PendingIdle {
+    d: Daemon,
+    pid: u32,
+    note: &'static str,
+    deadline: Instant,
+}
+
 /// The fresh daemon's scene and info, recorded at open.
 struct Base {
     probe: Value,
@@ -200,6 +216,8 @@ pub struct App {
     base: Base,
     /// Idle daemons that already exited; Finish stops and leak-checks them.
     retired: Vec<Daemon>,
+    /// Idle daemons a job held: their idle shutdown is checked at Finish (see [`PendingIdle`]).
+    pending_idle: Vec<PendingIdle>,
     idle_count: u32,
     seed: u64,
     /// PIDs the trial SIGKILLed (for the leak report).
@@ -368,7 +386,11 @@ const FRESH_INFO: [&str; 4] = ["filepath", "dirty", "snapshots_count", "current_
 
 /// Waits until `pid` no longer holds `d`'s life lock (the daemon it was is fully gone).
 fn wait_gone(d: &Daemon, pid: u32, extra: Duration) -> bool {
-    let deadline = Instant::now() + EXIT_GRACE + extra;
+    wait_gone_until(d, pid, Instant::now() + EXIT_GRACE + extra)
+}
+
+/// [`wait_gone`] up to `deadline`.
+fn wait_gone_until(d: &Daemon, pid: u32, deadline: Instant) -> bool {
     loop {
         if d.holder() != Some(pid) {
             return true;
@@ -1060,7 +1082,14 @@ impl Lifecycle {
                         ),
                     ));
                 }
-                "job held it"
+                let deadline = Instant::now() + EXIT_GRACE + n + Duration::from_secs(IDLE_SECS + 3);
+                app.pending_idle.push(PendingIdle {
+                    d,
+                    pid,
+                    note: "job held it",
+                    deadline,
+                });
+                return Ok(json!({ "idle": "job held it" }));
             }
             IdleMode::Quiet => {
                 drop(c);
@@ -1078,29 +1107,54 @@ impl Lifecycle {
                 "quiet"
             }
         };
-        if !wait_gone(&d, pid, n + Duration::from_secs(IDLE_SECS + 3)) {
-            return Err(Failure::assert(
-                "M-LIFE-2@fire",
-                format!("no idle shutdown {EXIT_GRACE:?}+ after the daemon went quiet ({note})"),
-            ));
-        }
-        if d.socket().exists() {
-            return Err(Failure::assert(
-                "M-LIFE-2@socket",
-                format!("{} survives the idle shutdown", d.socket().display()),
-            ));
-        }
-        let (code, st) = ba(&d, &["daemon", "status"])?;
-        if code != 0 || st["running"] != json!(false) {
-            return Err(Failure::assert(
-                "M-LIFE-2@status",
-                format!("ba daemon status after idle shutdown exited {code}: {st}"),
-            ));
-        }
+        let deadline = Instant::now() + EXIT_GRACE + n + Duration::from_secs(IDLE_SECS + 3);
+        idle_shutdown_fired(&d, pid, note, deadline)?;
         d.refresh();
         app.retired.push(d);
         Ok(json!({ "idle": note }))
     }
+}
+
+/// M-LIFE-2 once the daemon that had `pid` is quiet: its idle shutdown fires by `deadline`, its
+/// socket is gone and `ba daemon status` reports it not running.
+fn idle_shutdown_fired(d: &Daemon, pid: u32, note: &str, deadline: Instant) -> Result<(), Failure> {
+    if !wait_gone_until(d, pid, deadline) {
+        return Err(Failure::assert(
+            "M-LIFE-2@fire",
+            format!("no idle shutdown {EXIT_GRACE:?}+ after the daemon went quiet ({note})"),
+        ));
+    }
+    if d.socket().exists() {
+        return Err(Failure::assert(
+            "M-LIFE-2@socket",
+            format!("{} survives the idle shutdown", d.socket().display()),
+        ));
+    }
+    let (code, st) = ba(d, &["daemon", "status"])?;
+    if code != 0 || st["running"] != json!(false) {
+        return Err(Failure::assert(
+            "M-LIFE-2@status",
+            format!("ba daemon status after idle shutdown exited {code}: {st}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks the pending idle daemons (see [`PendingIdle`]) that have shut down, and those whose
+/// deadline has passed; with `wait`, waits for every one up to its deadline.
+fn settle_pending_idle(app: &mut App, wait: bool) -> Result<(), Failure> {
+    for p in std::mem::take(&mut app.pending_idle) {
+        let due = wait || p.d.holder() != Some(p.pid) || Instant::now() >= p.deadline;
+        if !due {
+            app.pending_idle.push(p);
+            continue;
+        }
+        idle_shutdown_fired(&p.d, p.pid, p.note, p.deadline)?;
+        let mut d = p.d;
+        d.refresh();
+        app.retired.push(d);
+    }
+    Ok(())
 }
 
 impl AppTest for Lifecycle {
@@ -1147,6 +1201,7 @@ impl AppTest for Lifecycle {
                 info,
             },
             retired: Vec::new(),
+            pending_idle: Vec::new(),
             idle_count: 0,
             seed: ctx.seed,
             killed: Vec::new(),
@@ -1273,6 +1328,7 @@ impl AppTest for Lifecycle {
     }
 
     fn act(&self, app: &mut App, op: Op, ctx: &mut Ctx<Model>) -> Result<Value, Failure> {
+        settle_pending_idle(app, false)?;
         match op {
             Op::Create {
                 name,
@@ -1370,6 +1426,7 @@ impl AppTest for Lifecycle {
     /// Stops the main session even when it's already down (after a socket-level session.shutdown
     /// the record is the supervisor's to clean) and checks M-ALL-3.
     fn finish(&self, app: &mut App, _ctx: &mut Ctx<Model>) -> Result<(), Failure> {
+        settle_pending_idle(app, true)?;
         for d in &mut app.retired {
             d.finish()?;
         }
