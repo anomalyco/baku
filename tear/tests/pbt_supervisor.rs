@@ -27,8 +27,12 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
         let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("ba-tear-pbt-{tag}-{}-{seq}", std::process::id()));
+        // /tmp, not $TMPDIR (macOS's is over 50 bytes): a session's socket,
+        // <root>/s/<16 hex>.sock, must fit MAX_SOCKET_PATH_BYTES, as the harness's trials do.
+        let dir = PathBuf::from(format!(
+            "/tmp/ba-tear-pbt-{tag}-{}-{seq}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create per-case temp dir");
         Self(dir)
