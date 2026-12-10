@@ -760,7 +760,7 @@ fn key_location(
     c.call("script.run", json!({ "code": code }))?.ok()
 }
 
-/// The stock script: only the output (path, 8-bit PNG, RGBA when the film is transparent) and,
+/// The stock script: only the output (path, 8-bit PNG in the scene's colour mode) and,
 /// for GPU Cycles, the OptiX device preference (not stored in the file) are set. The second
 /// argument adds samples (the stock-samples plant).
 const STOCK: &str = r#"
@@ -770,7 +770,6 @@ s = bpy.context.scene; r = s.render; im = r.image_settings
 r.filepath = a[0]
 r.use_file_extension = False
 im.file_format = 'PNG'
-im.color_mode = 'RGBA' if r.film_transparent else 'RGB'
 im.color_depth = '8'
 if a[1] != '0':
     s.cycles.samples += int(a[1]); s.eevee.taa_render_samples += int(a[1])
