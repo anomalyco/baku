@@ -625,22 +625,19 @@ pub fn is_control(cmd: &str) -> bool {
     matches!(cmd, "config.get" | "config.set")
 }
 
-/// Daemon-side entry point: validates against the spec when one is registered,
-/// then runs the handler without going through `HandlerRegistry::dispatch`.
+/// Daemon-side entry point for an admitted config command: runs the handler without
+/// `HandlerRegistry::run`.
 pub fn control(
-    cmd: &str,
+    admitted: &crate::Admitted,
     ctx: &mut CommandContext<'_>,
-    params: &Value,
 ) -> Option<Result<Value, CommandError>> {
+    let cmd = admitted.cmd();
     if !is_control(cmd) {
         return None;
     }
-    if let Some(err) = crate::handlers::jobs::validate_control(ctx, cmd, params) {
-        return Some(Err(err));
-    }
-    // The actor runs config commands without HandlerRegistry::dispatch, so a path value
+    // The actor runs config commands without HandlerRegistry::run, so a path value
     // (~/cache, ~/gpu-slot, ~/modules) expands here exactly as it does there.
-    let mut params = params.clone();
+    let mut params = admitted.params().clone();
     crate::expand_path_params(cmd, &mut params, "")
         .expect("config paths never resolve against a .blend");
     Some(match cmd {

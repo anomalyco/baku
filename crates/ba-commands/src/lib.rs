@@ -35,6 +35,26 @@ pub struct HandlerRegistry {
     names: Vec<String>,
 }
 
+/// A request [`HandlerRegistry::admit`] accepted: its command has a handler and its params, read
+/// as the spec's types, match the spec. Only `admit` makes one, so whatever runs one
+/// ([`HandlerRegistry::run`]) needs no validation of its own.
+#[derive(Debug, Clone)]
+pub struct Admitted {
+    cmd: String,
+    /// Coerced to the spec's types, job-submission keys removed.
+    params: Value,
+}
+
+impl Admitted {
+    pub fn cmd(&self) -> &str {
+        &self.cmd
+    }
+
+    pub fn params(&self) -> &Value {
+        &self.params
+    }
+}
+
 impl HandlerRegistry {
     pub fn new() -> Self {
         let mut reg = Self {
@@ -54,6 +74,7 @@ impl HandlerRegistry {
         self.names.clone()
     }
 
+    /// [`admit`](Self::admit), then [`run`](Self::run).
     pub fn dispatch(
         &self,
         cmd: &str,
@@ -63,6 +84,19 @@ impl HandlerRegistry {
         config: &mut BaConfig,
         specs: &SpecRegistry,
     ) -> Result<Value, CommandError> {
+        let admitted = self.admit(cmd, params, specs)?;
+        self.run(&admitted, engine, state, config, specs)
+    }
+
+    /// Everything that decides whether a request can run without the engine: the command is
+    /// known and has a handler, and its params match the spec. The daemon calls it as a request
+    /// arrives, before queueing it, so a bad request is answered at once whatever the queue holds.
+    pub fn admit(
+        &self,
+        cmd: &str,
+        params: &Value,
+        specs: &SpecRegistry,
+    ) -> Result<Admitted, CommandError> {
         let spec = specs.get(cmd).ok_or_else(|| {
             CommandError::new(
                 ErrorCode::UnknownCommand,
@@ -70,12 +104,12 @@ impl HandlerRegistry {
             )
             .with_hint("Run `ba commands` or `ba search <term>` to list available commands.")
         })?;
-        let handler = self.handlers.get(cmd).ok_or_else(|| {
-            CommandError::new(
+        if !self.handlers.contains_key(cmd) {
+            return Err(CommandError::new(
                 ErrorCode::UnknownCommand,
                 format!("Handler not registered for '{}'", cmd),
-            )
-        })?;
+            ));
+        }
 
         let mut clean_params = if params.is_null() {
             serde_json::json!({})
@@ -91,7 +125,27 @@ impl HandlerRegistry {
             );
         }
         // Job-submission keys are the daemon's; the handler sees only its own params.
-        let (_, mut clean_params) = handlers::jobs::extract_job_options(&clean_params);
+        let (_, params) = handlers::jobs::extract_job_options(&clean_params);
+        Ok(Admitted {
+            cmd: cmd.to_string(),
+            params,
+        })
+    }
+
+    /// Runs an admitted request on the engine: path expansion, the pending-evaluation flush
+    /// (every command but the ones that pass it), then the handler.
+    pub fn run(
+        &self,
+        admitted: &Admitted,
+        engine: &BlenderEngine,
+        state: &mut SessionState,
+        config: &mut BaConfig,
+        specs: &SpecRegistry,
+    ) -> Result<Value, CommandError> {
+        let cmd = admitted.cmd();
+        let spec = specs.get(cmd).expect("admitted commands have a spec");
+        let handler = self.handlers[cmd];
+        let mut clean_params = admitted.params.clone();
         // A leading `~` or `//` is resolved here, once, for every command that takes a path.
         expand_path_params(cmd, &mut clean_params, &engine.file_path())?;
 

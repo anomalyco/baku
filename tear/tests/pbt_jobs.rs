@@ -195,7 +195,20 @@ impl KindTag {
                 },
                 2,
             ),
-            Self::RenderFrame => ("render.frame", JobKind::Command, 1),
+            Self::RenderFrame => {
+                static ADMITTED: std::sync::OnceLock<ba_commands::Admitted> =
+                    std::sync::OnceLock::new();
+                let admitted = ADMITTED.get_or_init(|| {
+                    ba_commands::HandlerRegistry::new()
+                        .admit(
+                            "render.frame",
+                            &json!({}),
+                            &ba_spec::SpecRegistry::load_all(),
+                        )
+                        .expect("render.frame with no params is admitted")
+                });
+                ("render.frame", JobKind::Command(admitted.clone()), 1)
+            }
         }
     }
 }

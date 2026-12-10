@@ -73,8 +73,9 @@ impl JobState {
 /// What a job will execute once the actor picks it up.
 #[derive(Debug, Clone)]
 pub enum JobKind {
-    /// Any registered command, dispatched exactly like a synchronous request.
-    Command,
+    /// Any registered command, admitted as it was submitted and run exactly like a synchronous
+    /// request.
+    Command(ba_commands::Admitted),
     /// `daemon.selftest`: CPU-only, stepwise job used to exercise the queue.
     SelfTest { steps: i32, step_ms: u64 },
 }
@@ -82,7 +83,7 @@ pub enum JobKind {
 impl JobKind {
     pub fn label(&self) -> &'static str {
         match self {
-            JobKind::Command => "command",
+            JobKind::Command(_) => "command",
             JobKind::SelfTest { .. } => "selftest",
         }
     }

@@ -13,6 +13,7 @@
 use crate::ServerOptions;
 use crate::jobs::{JobKind, NewJob};
 use ba_commands::handlers::{self, jobs as cmd_jobs};
+use ba_commands::{Admitted, HandlerRegistry};
 use ba_protocol::transport::{Listener, Stream};
 use ba_protocol::{BaConfig, CommandError, ErrorCode, Request, Response, read_frame, write_frame};
 use ba_spec::{CommandPlane, SpecRegistry};
@@ -28,9 +29,10 @@ use std::time::{Duration, Instant};
 
 /// Messages the main-thread actor understands.
 pub(crate) enum ActorMsg {
-    /// Run a command on the actor thread and answer on `reply`.
+    /// Run an admitted command on the actor thread and answer on `reply`.
     Dispatch {
         req: Request,
+        admitted: Admitted,
         reply: Sender<Response>,
     },
     /// A job was queued (or a worker woke up); re-check the queue.
@@ -306,10 +308,22 @@ fn connection_loop(
             continue;
         }
 
+        let admitted = match admit(&req) {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                let resp = Response::err(request_id, error.to_body(), ms(started));
+                let resp = with_deprecations(resp, &deprecations).with_build(build());
+                if write_frame(&mut writer, &resp).is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
         let (reply_tx, reply_rx) = mpsc::channel();
         if tx
             .send(ActorMsg::Dispatch {
                 req,
+                admitted,
                 reply: reply_tx,
             })
             .is_err()
@@ -369,6 +383,15 @@ impl Drop for InFlight<'_> {
 fn specs() -> &'static SpecRegistry {
     static SPECS: OnceLock<SpecRegistry> = OnceLock::new();
     SPECS.get_or_init(SpecRegistry::load_all)
+}
+
+/// The command validation of every request that goes to the actor, done as it arrives: a request
+/// that can't run is answered at once, not after the jobs and commands queued before it.
+fn admit(req: &Request) -> Result<Admitted, CommandError> {
+    static HANDLERS: OnceLock<HandlerRegistry> = OnceLock::new();
+    HANDLERS
+        .get_or_init(HandlerRegistry::new)
+        .admit(&req.cmd, &req.params, specs())
 }
 
 /// Validate control-plane params against the command's spec. These commands never
@@ -461,12 +484,21 @@ fn submit_job(
     params: Value,
     started: Instant,
 ) -> Response {
-    if let Err(error) = validate_job_params(&req.cmd, &request_params(req)) {
-        return Response::err(req.id.clone(), error.to_body(), ms(started)).with_build(build());
-    }
     let cmd = req.cmd.clone();
-    let kind = match cmd.as_str() {
-        "daemon.selftest" => {
+    let checked = match cmd.as_str() {
+        // The selftest job has no handler: its spec is all there is to check.
+        "daemon.selftest" => validate_job_params(&cmd, &request_params(req)).map(|()| None),
+        _ => admit(req).map(Some),
+    };
+    let admitted = match checked {
+        Ok(admitted) => admitted,
+        Err(error) => {
+            return Response::err(req.id.clone(), error.to_body(), ms(started)).with_build(build());
+        }
+    };
+    let kind = match admitted {
+        Some(admitted) => JobKind::Command(admitted),
+        None => {
             let steps = params
                 .get("steps")
                 .and_then(|v| v.as_i64())
@@ -479,11 +511,10 @@ fn submit_job(
                 .min(2000);
             JobKind::SelfTest { steps, step_ms }
         }
-        _ => JobKind::Command,
     };
     let total_frames = match &kind {
         JobKind::SelfTest { steps, .. } => *steps,
-        JobKind::Command => 0,
+        JobKind::Command(_) => 0,
     };
     let record = shared.queue.submit(NewJob {
         cmd: cmd.clone(),

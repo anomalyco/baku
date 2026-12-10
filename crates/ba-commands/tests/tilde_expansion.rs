@@ -475,7 +475,10 @@ fn dispatch_expands_home_for_every_path_parameter() {
                 registered_commands: &names,
             };
             let params = json!({"cache_dir": probe.tilde("cache-control"), "persist": false});
-            let result = control("config.set", &mut ctx, &params)
+            let admitted = handlers
+                .admit("config.set", &params, &specs)
+                .unwrap_or_else(|error| panic!("{}", shown("config.set(admit)", &params, &error)));
+            let result = control(&admitted, &mut ctx)
                 .expect("config.set is a control command")
                 .unwrap_or_else(|error| {
                     panic!("{}", shown("config.set(control)", &params, &error))

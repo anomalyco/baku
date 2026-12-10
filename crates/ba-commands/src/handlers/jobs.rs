@@ -264,23 +264,6 @@ pub fn extract_job_options(params: &Value) -> (JobOptions, Value) {
     (opts, Value::Object(stripped))
 }
 
-/// Validate control-plane params against the command's spec when one is
-/// registered (the daemon answers `config.*` without going through
-/// `HandlerRegistry::dispatch`, so it calls this first).
-pub fn validate_control(
-    ctx: &CommandContext<'_>,
-    cmd: &str,
-    params: &Value,
-) -> Option<CommandError> {
-    let spec = ctx.registry.get(cmd)?;
-    let invalid = ba_spec::check(cmd, params, &spec.params_schema).err()?;
-    Some(
-        CommandError::new(ErrorCode::ValidationError, invalid.message)
-            .with_hint(invalid.hint)
-            .with_details(invalid.details),
-    )
-}
-
 // ---------------------------------------------------------------------------
 // Job scope: progress + cancellation context installed around a running job
 // ---------------------------------------------------------------------------

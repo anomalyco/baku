@@ -25,7 +25,7 @@ use crate::ServerOptions;
 use crate::jobs::{JobKind, JobOutcome, JobQueue, JobRecord};
 use crate::server::{ActorMsg, Shared};
 use ba_commands::handlers::{self, jobs as cmd_jobs};
-use ba_commands::{CommandContext, HandlerRegistry, SessionState};
+use ba_commands::{Admitted, CommandContext, HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode, Request, Response};
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
@@ -79,18 +79,15 @@ impl Actor {
         shared.idle_for() >= limit
     }
 
-    fn dispatch(&mut self, req: &Request) -> Response {
-        handlers::gpu::with_admitted(req.gpu_admitted, || self.dispatch_admitted(req))
+    fn dispatch(&mut self, req: &Request, admitted: &Admitted) -> Response {
+        handlers::gpu::with_admitted(req.gpu_admitted, || self.dispatch_admitted(req, admitted))
     }
 
-    fn dispatch_admitted(&mut self, req: &Request) -> Response {
+    /// `admitted` was validated as the request arrived (`server::admit`); nothing here checks it
+    /// again.
+    fn dispatch_admitted(&mut self, req: &Request, admitted: &Admitted) -> Response {
         let started = Instant::now();
-        let params = if req.params.is_null() {
-            json!({})
-        } else {
-            req.params.clone()
-        };
-        let result = if handlers::config::is_control(&req.cmd) {
+        let result = if handlers::config::is_control(admitted.cmd()) {
             // Config commands may consult scene state: evaluate what is pending first.
             if let Err(error) = ba_commands::eval::flush(&self.engine, &mut self.state) {
                 let elapsed = started.elapsed().as_secs_f64() * 1000.0;
@@ -106,7 +103,7 @@ impl Actor {
                 registered_commands: &names,
             };
             handlers::gpu::run_command(gpu, || {
-                handlers::config::control(&req.cmd, &mut ctx, &params).unwrap_or_else(|| {
+                handlers::config::control(admitted, &mut ctx).unwrap_or_else(|| {
                     Err(CommandError::new(
                         ErrorCode::InternalError,
                         format!("No control handler for '{}'", req.cmd),
@@ -114,9 +111,8 @@ impl Actor {
                 })
             })
         } else {
-            self.handlers.dispatch(
-                &req.cmd,
-                &params,
+            self.handlers.run(
+                admitted,
                 &self.engine,
                 &mut self.state,
                 &mut self.config,
@@ -132,9 +128,8 @@ impl Actor {
 
     fn execute_kind(&mut self, job: &JobRecord) -> Result<Value, CommandError> {
         match &job.kind {
-            JobKind::Command => self.handlers.dispatch(
-                &job.cmd,
-                &job.params,
+            JobKind::Command(admitted) => self.handlers.run(
+                admitted,
                 &self.engine,
                 &mut self.state,
                 &mut self.config,
@@ -235,14 +230,18 @@ fn drain_jobs(actor: &mut Actor, shared: &Shared) {
 
 fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
     match msg {
-        ActorMsg::Dispatch { req, reply } => {
+        ActorMsg::Dispatch {
+            req,
+            admitted,
+            reply,
+        } => {
             // Jobs queued before this request was accepted run first (documented order),
             // even when their Wake is still behind other messages in the channel.
             drain_jobs(actor, shared);
             // A command is work from here to its answer: `idle_seconds` reads 0 meanwhile
             // and the idle window starts when it ends.
             handlers::session::work_started();
-            let resp = actor.dispatch(&req);
+            let resp = actor.dispatch(&req, &admitted);
             handlers::session::work_finished();
             shared.publish_config(&actor.config);
             let _ = reply.send(resp);
