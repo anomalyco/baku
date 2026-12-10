@@ -956,7 +956,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 extern "C" {
+    #[cfg(target_os = "linux")]
     fn syscall(number: i64, ...) -> i64;
+    #[cfg(target_os = "macos")]
+    fn pthread_exit(value: *mut std::ffi::c_void) -> !;
     fn flock(fd: i32, operation: i32) -> i32;
 }
 
@@ -987,11 +990,23 @@ fn clean_exit(socket: &Path, sessions: &Path, session: &str, pid: u32) -> ! {
     std::process::exit(0);
 }
 
-/// SYS_exit ends only the calling thread (pthread_exit would unwind and abort).
-#[cfg(target_arch = "x86_64")]
-const SYS_EXIT: i64 = 60;
-#[cfg(not(target_arch = "x86_64"))]
-const SYS_EXIT: i64 = 93;
+/// Ends only the calling thread, without unwinding its Rust frames. Linux: SYS_exit (glibc's
+/// pthread_exit force-unwinds, which aborts in Rust frames). macOS: pthread_exit, which does
+/// not unwind.
+#[cfg(target_os = "linux")]
+fn exit_this_thread() -> ! {
+    #[cfg(target_arch = "x86_64")]
+    const SYS_EXIT: i64 = 60;
+    #[cfg(not(target_arch = "x86_64"))]
+    const SYS_EXIT: i64 = 93;
+    unsafe { syscall(SYS_EXIT, 0i64) };
+    unreachable!()
+}
+
+#[cfg(target_os = "macos")]
+fn exit_this_thread() -> ! {
+    unsafe { pthread_exit(std::ptr::null_mut()) }
+}
 
 fn read_frame(stream: &mut UnixStream) -> Option<String> {
     let mut len = [0u8; 4];
@@ -1092,14 +1107,13 @@ fn main() {
                     respond(&mut stream, &id, "{\"bye\":true}");
                     clean_exit(&socket, &sessions, &session, pid);
                 }
-                // The leader exits (zombie) while another thread still holds the
+                // The main thread exits while another thread still holds the
                 // listener, as right after a SIGKILL of ba-daemon.
                 "test.zombie" => {
                     respond(&mut stream, &id, "{}");
                     let listener = listener.try_clone().expect("clone listener");
                     std::thread::spawn(move || drop_requests(&listener));
-                    unsafe { syscall(SYS_EXIT, 0i64); }
-                    unreachable!();
+                    exit_this_thread();
                 }
                 // From now on every request is read and dropped without a reply.
                 "test.drop" => {
