@@ -290,6 +290,13 @@ fn client_scenario(socket: &Path, root: &Path) {
         "GPU",
         "render must not rewrite the scene device"
     );
+    // A CPU-pinned render restores the session's device afterwards: still the CPU, never the
+    // stored GPU preference (enumerating its backend opens the GPU).
+    ok(
+        &mut stream,
+        "render.frame",
+        json!({"path": out, "width": 32, "height": 18, "samples": 1, "device": "CPU"}),
+    );
 
     let devices = open_gpu_devices();
     assert!(
