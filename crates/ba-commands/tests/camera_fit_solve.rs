@@ -1,4 +1,4 @@
-//! camera.fit with points: the camera from 2D-3D correspondences. A parented camera with lens
+//! camera.fit with points or a reference image: the camera from 2D-3D correspondences. A parented camera with lens
 //! shift and a non-default rotation mode is moved and zoomed away from a known pose; the solve
 //! recovers that pose and lens from pixels that bpy_extras' world_to_camera_view gives at it
 //! (so the solve's projection is the one scripts and camera.project use), reports it as the
@@ -208,5 +208,137 @@ fn points_solve_refuses_what_does_not_determine_a_camera() {
             json!({"points": [{"object": "Box", "vertex": 99, "pixel": [1, 1]}]}),
         );
         assert!(vertex.contains("vertex 99"), "{vertex}");
+    });
+}
+
+/// A textured room (emission shaders with noise textures: no lights, no sampling noise) seen by
+/// a camera at a known pose; the start camera is moved and turned off it.
+const ROOM: &str = r#"const s = C.scene;
+s.render.engine = "CYCLES"; s.cycles.samples = 4; s.cycles.device = "CPU";
+s.render.resolution_x = 320; s.render.resolution_y = 240; s.render.resolution_percentage = 100;
+if (s.world) { s.world.color = [0, 0, 0]; }
+const textured = (name, scale) => {
+  const m = D.materials.new(name);
+  const nt = m.node_tree;
+  const out = nt.nodes.get("Material Output");
+  for (const n of [...nt.nodes]) { if (n !== out) nt.nodes.remove(n); }
+  const tex = nt.nodes.new("ShaderNodeTexNoise"); tex.inputs.get("Scale").default_value = scale;
+  tex.inputs.get("Detail").default_value = 15.0; tex.inputs.get("Roughness").default_value = 0.75;
+  const em = nt.nodes.new("ShaderNodeEmission");
+  nt.links.new(tex.outputs.get("Color"), em.inputs.get("Color"));
+  nt.links.new(em.outputs.get("Emission"), out.inputs.get("Surface"));
+  return m;
+};
+const box = (name, loc, size, scale) => {
+  const me = D.meshes.new(name);
+  const [x, y, z] = size;
+  me.from_pydata([[-x, -y, 0], [x, -y, 0], [x, y, 0], [-x, y, 0], [-x, -y, z], [x, -y, z], [x, y, z], [-x, y, z]], [],
+    [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]]);
+  me.materials.append(textured(name, scale));
+  const ob = D.objects.new(name, me); s.collection.objects.link(ob); ob.location = loc;
+};
+box("Floor", [0, 0, -0.1], [5, 5, 0.1], 25.0);
+box("WallN", [0, 5, 0], [5, 0.1, 3], 18.0);
+box("WallW", [-5, 0, 0], [0.1, 5, 3], 20.0);
+box("Crate", [0.5, 0.8, 0], [0.6, 0.6, 1.2], 40.0);
+box("Pillar", [-1.6, 2.2, 0], [0.3, 0.3, 2.4], 50.0);
+const cd = D.cameras.new("Cam"); cd.lens = 30.0;
+const cam = D.objects.new("Cam", cd); s.collection.objects.link(cam); s.camera = cam;
+cam.location = [5.0, -5.5, 2.8]; cam.rotation_euler = [1.2, 0.0, 0.75];
+C.view_layer.update();
+return { location: cam.location.toArray(), rotation: cam.rotation_euler.toArray() };"#;
+
+fn cpu_session<'a>(eng: &'a BlenderEngine, name: &str) -> Session<'a> {
+    let mut s = Session::new(eng, name);
+    s.cfg.cycles_device = "CPU".into();
+    s
+}
+
+/// One reference solve from a render of an offset camera lands near the camera that rendered
+/// the reference, and a second (after rendering again) closer still; the pose is measured
+/// against that known camera.
+#[test]
+fn reference_solve_moves_the_camera_to_the_reference_view() {
+    shared_engine(false, |eng| {
+        let mut s = cpu_session(eng, "teartest-camera-fit-reference");
+        let truth = s.script(ROOM);
+        let dir = std::env::temp_dir().join(format!("ba_fit_reference_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        s.ok("render.frame", json!({"path": path("reference.png")}));
+        s.script(
+            "const c = C.scene.camera; c.location = [5.35, -5.2, 3.05]; c.rotation_euler = [1.16, 0.0, 0.81]; return 0;",
+        );
+        let error = |s: &mut Session| -> (f64, f64) {
+            let now = s.script("const c = C.scene.camera; return [c.location.toArray(), c.rotation_euler.toArray()];");
+            let d = |a: &Value, b: &Value| {
+                floats(a)
+                    .iter()
+                    .zip(floats(b))
+                    .map(|(x, y)| (x - y).powi(2))
+                    .sum::<f64>()
+                    .sqrt()
+            };
+            (
+                d(&now[0], &truth["location"]),
+                d(&now[1], &truth["rotation"]),
+            )
+        };
+        let start = error(&mut s);
+        let mut last = start;
+        let mut fits = Vec::new();
+        for round in 0..2 {
+            let render = path(&format!("round{round}.png"));
+            s.ok("render.frame", json!({"path": render}));
+            let fit = s.ok(
+                "camera.fit",
+                json!({"reference": path("reference.png"), "render": render, "apply": true}),
+            );
+            let now = error(&mut s);
+            assert!(
+                now.0 < last.0 && now.1 < last.1,
+                "round {round}: {last:?} -> {now:?} {fit}"
+            );
+            assert!(
+                fit["rms_px"].as_f64().unwrap() < fit["rms_px_before"].as_f64().unwrap(),
+                "{fit}"
+            );
+            last = now;
+            fits.push(fit);
+        }
+        eprintln!("reference solve: start {start:?} -> {last:?}; {fits:?}");
+        // Within a centimetre and a tenth of a degree of the reference camera.
+        assert!(
+            last.0 < 0.01 && last.1 < 0.1f64.to_radians(),
+            "{start:?} -> {last:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// A reference without texture has nothing to match: refused with that reason.
+#[test]
+fn reference_without_texture_is_refused() {
+    shared_engine(false, |eng| {
+        let mut s = cpu_session(eng, "teartest-camera-fit-reference-flat");
+        s.script(ROOM);
+        let dir =
+            std::env::temp_dir().join(format!("ba_fit_reference_flat_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let render = dir.join("render.png");
+        let flat = dir.join("flat.png");
+        s.ok("render.frame", json!({"path": render.to_string_lossy()}));
+        image::RgbImage::from_pixel(320, 240, image::Rgb([128, 128, 128]))
+            .save(&flat)
+            .unwrap();
+        let e = s
+            .call(
+                "camera.fit",
+                json!({"reference": flat.to_string_lossy(), "render": render.to_string_lossy()}),
+            )
+            .err()
+            .expect("a flat reference answered");
+        assert!(e.message.contains("no texture"), "{e:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     });
 }

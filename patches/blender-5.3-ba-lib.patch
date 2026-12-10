@@ -188,7 +188,7 @@ diff --git a/intern/cycles/device/metal/bvh.mm b/intern/cycles/device/metal/bvh.
 index 262e84dc..46b1d202 100644
 --- a/intern/cycles/device/metal/bvh.mm
 +++ b/intern/cycles/device/metal/bvh.mm
-@@ -51,17 +51,6 @@
+@@ -51,17 +51,6 @@ struct BVHMetalBuildThrottler {
    size_t safe_wired_limit = 0;
    int requests_in_flight = 0;
  
@@ -206,7 +206,7 @@ index 262e84dc..46b1d202 100644
    /* Block until we're safely able to wire the requested resources. */
    void acquire(const size_t bytes_to_be_wired)
    {
-@@ -70,6 +59,18 @@ void acquire(const size_t bytes_to_be_wired)
+@@ -70,6 +59,18 @@ struct BVHMetalBuildThrottler {
        {
          thread_scoped_lock lock(mutex);
  
@@ -244,7 +244,7 @@ diff --git a/intern/ghost/intern/GHOST_ContextMTL.mm b/intern/ghost/intern/GHOST
 index 3a30c90a..9de5e8af 100644
 --- a/intern/ghost/intern/GHOST_ContextMTL.mm
 +++ b/intern/ghost/intern/GHOST_ContextMTL.mm
-@@ -435,3 +435,8 @@ fragment float4 fragment_shader(Vertex v [[stage_in]],
+@@ -435,3 +435,8 @@ void GHOST_ContextMTL::metalSwapBuffers()
                                drawable);
    }
  }
@@ -13849,10 +13849,10 @@ index 00000000..afaf50d3
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_spatial.cc b/source/creator/ba_shim_spatial.cc
 new file mode 100644
-index 00000000..255cb9f3
+index 00000000..41aa78a4
 --- /dev/null
 +++ b/source/creator/ba_shim_spatial.cc
-@@ -0,0 +1,935 @@
+@@ -0,0 +1,1067 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -13968,6 +13968,21 @@ index 00000000..255cb9f3
 +    if (!ob || !is_geometry_type(ob->type)) continue;
 +    if ((base.flag & BASE_ENABLED_RENDER) == 0) continue;
 +    if (ob->visibility_flag & OB_HIDE_RENDER) continue;
++    out.push_back(ob);
++  }
++  return out;
++}
++
++/** Objects the camera sees in a render: base enabled for render, hide_render and camera ray
++ * visibility off (their instances are judged by the same flags as they are iterated). */
++std::vector<Object *> camera_visible_objects(Main *bmain, Scene *scene, ViewLayer *vl)
++{
++  std::vector<Object *> out;
++  BKE_view_layer_synced_ensure(*bmain, scene, vl);
++  for (Base &base : *BKE_view_layer_object_bases_get(vl)) {
++    Object *ob = base.object;
++    if (!ob || (base.flag & BASE_ENABLED_RENDER) == 0) continue;
++    if (ob->visibility_flag & (OB_HIDE_RENDER | OB_HIDE_CAMERA)) continue;
 +    out.push_back(ob);
 +  }
 +  return out;
@@ -14632,17 +14647,8 @@ index 00000000..255cb9f3
 +    if (frames.empty()) frames.push_back(scene->r.cfra);
 +    const int long_side = std::clamp(int(num(get(d, "resolution"), 512.0)), 16, 8192);
 +
-+    /* Objects that render: base enabled for render, hide_render and camera ray visibility off. */
-+    BKE_view_layer_synced_ensure(*bmain, scene, vl);
-+    std::set<const Object *> renders;
-+    std::vector<Object *> scope_objects;
-+    for (Base &base : *BKE_view_layer_object_bases_get(vl)) {
-+      Object *ob = base.object;
-+      if (!ob || (base.flag & BASE_ENABLED_RENDER) == 0) continue;
-+      if (ob->visibility_flag & (OB_HIDE_RENDER | OB_HIDE_CAMERA)) continue;
-+      renders.insert(ob);
-+      scope_objects.push_back(ob);
-+    }
++    std::vector<Object *> scope_objects = camera_visible_objects(bmain, scene, vl);
++    const std::set<const Object *> renders(scope_objects.begin(), scope_objects.end());
 +    for (const auto &members : targets) {
 +      scope_objects.insert(scope_objects.end(), members.begin(), members.end());
 +    }
@@ -14778,6 +14784,132 @@ index 00000000..255cb9f3
 +          }
 +        }
 +      }
++    }
++    *out_json = dup_cstr(serialize_json_val(*out));
++    return BA_OK;
++  }
++
++  if (std::strcmp(op, "spatial_raycast") == 0) {
++    /* rays: [[ox, oy, oz, dx, dy, dz], ...] in world space; per ray the nearest surface the
++     * camera sees in a render (what occlusion rasterizes: render-visible objects and their
++     * instances, volume-only faces skipped) at the current frame, or null. */
++    const ArrayValue *ra = get_array(d, "rays");
++    if (!ra) {
++      set_error("spatial_raycast needs rays");
++      return BA_ERR_INVALID_ARG;
++    }
++    std::vector<float3> origins, dirs;
++    for (const auto &rv : ra->elements()) {
++      const auto *a = rv->as_array_value();
++      if (!a || a->elements().size() != 6) {
++        set_error("spatial_raycast: a ray is [ox, oy, oz, dx, dy, dz]");
++        return BA_ERR_INVALID_ARG;
++      }
++      float v[6];
++      for (int i = 0; i < 6; ++i) v[i] = float(num(a->elements()[i].get(), 0.0));
++      origins.emplace_back(v[0], v[1], v[2]);
++      dirs.emplace_back(v[3], v[4], v[5]);
++    }
++    std::vector<Object *> scope_objects = camera_visible_objects(bmain, scene, vl);
++    const std::set<const Object *> renders(scope_objects.begin(), scope_objects.end());
++    HiddenObjectsEvalScope hidden_scope(C, scope_objects);
++    Depsgraph *dg = CTX_data_ensure_evaluated_depsgraph(C);
++    BKE_scene_graph_update_tagged(dg, bmain);
++
++    struct Hit {
++      float distance = FLT_MAX;
++      float3 position;
++      std::string object;
++    };
++    std::vector<Hit> hits(origins.size());
++    DEGObjectIterSettings settings{};
++    settings.depsgraph = dg;
++    settings.flags = DEG_ITER_OBJECT_FLAG_LINKED_DIRECTLY | DEG_ITER_OBJECT_FLAG_LINKED_VIA_SET |
++                     DEG_ITER_OBJECT_FLAG_DUPLI;
++    DEG_OBJECT_ITER_BEGIN (&settings, instance) {
++      const Object *owner = nullptr;
++      if (instance->base_flag & BASE_FROM_DUPLI) {
++        owner = data_.dupli_parent ? DEG_get_original(data_.dupli_parent) : nullptr;
++        if (!owner || !renders.count(owner)) continue;
++        if (instance->visibility_flag & (OB_HIDE_RENDER | OB_HIDE_CAMERA)) continue;
++      }
++      else {
++        owner = DEG_get_original(instance);
++        if (!renders.count(owner)) continue;
++        if (!(BKE_object_visibility(instance, DAG_EVAL_RENDER) & OB_VISIBLE_SELF)) continue;
++      }
++      const Mesh *me = BKE_object_get_evaluated_mesh(instance);
++      if (!me || me->faces_num == 0) continue;
++      const int slots = BKE_id_material_used_with_fallback_eval(me->id);
++      std::vector<bool> skip(slots);
++      bool any_skip = false, all_skip = true;
++      for (int i = 0; i < slots; ++i) {
++        skip[i] = volume_only(BKE_object_material_get_eval(*instance, me->id, short(i + 1)));
++        any_skip |= skip[i];
++        all_skip &= skip[i];
++      }
++      if (all_skip) continue;
++      /* Rays in the object's space: the hit parameter is the world one, the direction keeping its
++       * world length. Only objects whose world bounds a ray crosses build their BVH. */
++      const float4x4 &ow = instance->object_to_world();
++      const float4x4 iw = math::invert(ow);
++      const std::optional<Bounds<float3>> bounds = me->bounds_min_max();
++      const VArraySpan<int> material_index = *me->attributes().lookup_or_default<int>(
++          "material_index", bke::AttrDomain::Face, 0);
++      const Span<int> tri_faces = me->corner_tri_faces();
++      for (size_t r = 0; r < origins.size(); ++r) {
++        const float3 o = math::transform_point(iw, origins[r]);
++        const float3 dir = math::transform_direction(iw, dirs[r]);
++        if (bounds) {
++          float tmin = 0.0f, tmax = hits[r].distance;
++          bool miss = false;
++          for (int a = 0; a < 3 && !miss; ++a) {
++            if (std::fabs(dir[a]) < 1e-20f) {
++              miss = o[a] < bounds->min[a] || o[a] > bounds->max[a];
++              continue;
++            }
++            float t0 = (bounds->min[a] - o[a]) / dir[a], t1 = (bounds->max[a] - o[a]) / dir[a];
++            if (t0 > t1) std::swap(t0, t1);
++            tmin = std::max(tmin, t0);
++            tmax = std::min(tmax, t1);
++            miss = tmin > tmax;
++          }
++          if (miss) continue;
++        }
++        const bke::bvh::Ray ray(o, dir, hits[r].distance);
++        auto take = [&](const bke::bvh::RayHit &h) {
++          if (any_skip) {
++            const int slot = std::clamp(material_index[tri_faces[h.index]], 0, slots - 1);
++            if (skip[slot]) return;
++          }
++          if (h.distance >= 0.0f && h.distance < hits[r].distance) {
++            hits[r].distance = h.distance;
++            hits[r].position = math::transform_point(ow, h.position(ray));
++            hits[r].object = owner->id.name + 2;
++          }
++        };
++        if (any_skip) {
++          me->bvh_tris().ray_intersect_all(ray, take);
++        }
++        else if (const std::optional<bke::bvh::RayHit> h = me->bvh_tris().ray_intersect(ray)) {
++          take(*h);
++        }
++      }
++    }
++    DEG_OBJECT_ITER_END;
++
++    auto out = std::make_shared<DictionaryValue>();
++    auto ha = out->append_array("hits");
++    for (const Hit &h : hits) {
++      if (h.object.empty()) {
++        ha->append_null();
++        continue;
++      }
++      auto hd = ha->append_dict();
++      auto pa = hd->append_array("position");
++      for (int i = 0; i < 3; ++i) pa->append_double(h.position[i]);
++      hd->append_str("object", h.object);
++      hd->append_double("distance", h.distance);
 +    }
 +    *out_json = dup_cstr(serialize_json_val(*out));
 +    return BA_OK;

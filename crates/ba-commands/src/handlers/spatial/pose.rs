@@ -405,6 +405,14 @@ fn ray_of(cam: &Camera, image: Image, pixel: [f64; 2]) -> [f64; 2] {
     [x0 + u * (x1 - x0), y0 + v * (y1 - y0)]
 }
 
+/// The world-space ray (origin, direction) through a pixel: where camera.project's pixel is.
+pub(super) fn ray_px(cam: &Camera, image: Image, pixel: [f64; 2]) -> (V3, V3) {
+    let [rx, ry] = ray_of(cam, image, pixel);
+    let n = normalized_axes(&cam.matrix);
+    let dir = [0, 1, 2].map(|r| n[r][0] * rx + n[r][1] * ry - n[r][2]);
+    (cam.location(), dir)
+}
+
 /// Translation and scale that centre 2D points at the origin with mean distance sqrt(2).
 fn normalize2(points: &[[f64; 2]]) -> (f64, [f64; 2]) {
     let n = points.len() as f64;
@@ -605,6 +613,8 @@ struct Problem<'a> {
     base: &'a Camera,
     image: Image,
     pairs: &'a [Pair],
+    /// Per pair: the square root of its weight, scaling its pixel errors.
+    sqrt_weights: Vec<f64>,
     solve: Solve,
     /// Scene length scale for translation steps.
     unit: f64,
@@ -630,14 +640,14 @@ impl Problem<'_> {
         }
     }
 
-    /// Signed pixel errors, two per pair; None when a point is behind the camera.
+    /// Weighted signed pixel errors, two per pair; None when a point is behind the camera.
     fn residuals(&self, p: &Pose) -> Option<Vec<f64>> {
         let cam = camera_at(self.base, p);
         let mut out = Vec::with_capacity(2 * self.pairs.len());
-        for pair in self.pairs {
+        for (pair, w) in self.pairs.iter().zip(&self.sqrt_weights) {
             let q = project_px(&cam, self.image, pair.world)?;
-            out.push(q[0] - pair.pixel[0]);
-            out.push(q[1] - pair.pixel[1]);
+            out.push(w * (q[0] - pair.pixel[0]));
+            out.push(w * (q[1] - pair.pixel[1]));
         }
         Some(out)
     }
@@ -763,6 +773,57 @@ pub(super) fn solve(
     pairs: &[Pair],
     solve: Solve,
 ) -> Result<Solution, Refusal> {
+    solve_weighted(cam, image, pairs, &vec![1.0; pairs.len()], solve)
+}
+
+/// The precision of a matched pixel: ba_imaging::align's per-cell shifts are within a quarter
+/// pixel of the true shift. The residuals' spread is never taken as finer than that.
+const MATCH_PRECISION_PX: f64 = 0.25;
+
+/// The robust camera for matched pairs with weights (a match's correlation): iteratively
+/// reweighted least squares with Cauchy weights, whose scale (2.3849 times the residuals'
+/// robust standard deviation, 1.4826 times their median, at least the match precision) is set
+/// by the residuals themselves, so wrong matches barely pull the pose. Also returns, per pair,
+/// whether it ends beyond that scale (an outlier).
+pub(super) fn solve_robust(
+    cam: &Camera,
+    image: Image,
+    pairs: &[Pair],
+    weights: &[f64],
+    solve: Solve,
+) -> Result<(Solution, Vec<bool>), Refusal> {
+    let mut solution = solve_weighted(cam, image, pairs, weights, solve)?;
+    let mut outlier = vec![false; pairs.len()];
+    for _ in 0..8 {
+        let mut sorted = solution.residual_px.clone();
+        sorted.sort_by(f64::total_cmp);
+        let median = sorted[sorted.len() / 2];
+        let c = 2.3849 * (1.4826 * median).max(MATCH_PRECISION_PX);
+        let robust: Vec<f64> = weights
+            .iter()
+            .zip(&solution.residual_px)
+            .map(|(w, r)| w / (1.0 + (r / c).powi(2)))
+            .collect();
+        outlier = solution.residual_px.iter().map(|r| *r > c).collect();
+        let next = solve_weighted(&solution.camera, image, pairs, &robust, solve)?;
+        let moved = length(sub(next.camera.location(), solution.camera.location()))
+            + (next.camera.lens - solution.camera.lens).abs() * 1e-3;
+        solution = next;
+        if moved < 1e-9 {
+            break;
+        }
+    }
+    Ok((solution, outlier))
+}
+
+/// The weighted least-squares camera; weights scale each pair's squared pixel error.
+fn solve_weighted(
+    cam: &Camera,
+    image: Image,
+    pairs: &[Pair],
+    weights: &[f64],
+    solve: Solve,
+) -> Result<Solution, Refusal> {
     check_configuration(pairs, solve)?;
     if solve == Solve::Lens {
         let behind: Vec<String> = pairs
@@ -791,6 +852,7 @@ pub(super) fn solve(
         base: cam,
         image,
         pairs,
+        sqrt_weights: weights.iter().map(|w| w.max(0.0).sqrt()).collect(),
         solve,
         unit,
     };
@@ -1279,5 +1341,56 @@ mod tests {
             p < 110.0 && a < 0.4 && l < 0.7,
             "pose_lens: {p} mm {a} deg {l} mm lens"
         );
+    }
+
+    #[test]
+    fn rays_go_through_their_pixels() {
+        let res = [640.0, 360.0];
+        let image = Image {
+            width: res[0],
+            height: res[1],
+        };
+        let base = camera(24.0, [0.07, -0.03], "VERTICAL", res);
+        let cam = look_at(&base, [2.0, -3.0, 1.5], [0.0, 0.0, 0.5], 0.2, 24.0);
+        for pixel in [[0.0, 0.0], [320.0, 180.0], [612.5, 17.25]] {
+            let (o, d) = ray_px(&cam, image, pixel);
+            let q = project_px(&cam, image, add(o, scale(d, 7.0))).unwrap();
+            assert!(
+                (q[0] - pixel[0]).abs() < 1e-9 && (q[1] - pixel[1]).abs() < 1e-9,
+                "{pixel:?} -> {q:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrong_matches_are_flagged_and_do_not_pull_the_pose() {
+        let (start, image, _, truth) = room_shot();
+        let start = start.zoomed(28.0 / start.lens);
+        let world: Vec<V3> = cloud(40)
+            .iter()
+            .map(|p| [1.5 * p[0], 1.5 * p[1], 1.25 * (p[2] + 1.0)])
+            .collect();
+        let mut seed = 5u64;
+        let mut pairs: Vec<Pair> = pairs_for(&truth, image, &world)
+            .into_iter()
+            .map(|p| Pair {
+                pixel: [
+                    p.pixel[0] + 0.25 * gaussian(&mut seed),
+                    p.pixel[1] + 0.25 * gaussian(&mut seed),
+                ],
+                ..p
+            })
+            .collect();
+        for i in [3, 11, 19, 27, 35] {
+            pairs[i].pixel[0] += 40.0;
+            pairs[i].pixel[1] -= 25.0;
+        }
+        let weights = vec![1.0; pairs.len()];
+        let (s, outlier) = solve_robust(&start, image, &pairs, &weights, Solve::Pose).unwrap();
+        let flagged: Vec<usize> = (0..pairs.len()).filter(|&i| outlier[i]).collect();
+        assert_eq!(flagged, vec![3, 11, 19, 27, 35]);
+        // As close as the matches' own quarter-pixel noise allows (see the noise test's scale).
+        assert!(length(sub(s.camera.location(), truth.location())) < 0.02);
+        assert!(angle_between(&s.camera, &truth).to_degrees() < 0.1);
     }
 }

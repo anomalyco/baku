@@ -1872,11 +1872,20 @@ fn fit_measure(frames: &[Frame], offset: V3, k: f64, exact: bool) -> (Projection
 }
 
 pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    if params.get("points").is_some() {
-        return handle_fit_points(ctx, params);
+    match (params.get("points"), params.get("reference")) {
+        (Some(_), Some(_)) => {
+            return Err(validation("pass either points or reference, not both"));
+        }
+        (Some(_), None) => return handle_fit_points(ctx, params),
+        (None, Some(_)) => return handle_fit_reference(ctx, params),
+        (None, None) => {}
     }
-    if params.get("solve").is_some() {
-        return Err(validation("solve applies to a points solve; pass points"));
+    for key in ["solve", "render"] {
+        if params.get(key).is_some() {
+            return Err(validation(format!(
+                "{key} applies to a points or reference solve; pass points or reference"
+            )));
+        }
     }
     let mut objects = str_list(params, "objects").unwrap_or_default();
     if objects.is_empty() {
@@ -2240,19 +2249,7 @@ fn parse_points(params: &Value) -> Result<Vec<(PointRef, [f64; 2])>, CommandErro
 /// camera.fit with points: the least-squares camera (pose, pose and lens, or lens) for 2D-3D
 /// correspondences, starting from the current camera.
 fn handle_fit_points(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    if let Some(key) = FRAMING_PARAMS.iter().find(|k| params.get(**k).is_some()) {
-        return Err(validation(format!(
-            "'{key}' frames objects; a points solve takes points, solve, camera, frame and apply"
-        )));
-    }
-    let solve = match params.get("solve").and_then(Value::as_str) {
-        None => pose::Solve::Pose,
-        Some(name) => pose::Solve::parse(name).ok_or_else(|| {
-            validation(format!(
-                "solve must be pose, pose_lens or lens (got '{name}')"
-            ))
-        })?,
-    };
+    let solve = solve_param(params, "points")?;
     let points = parse_points(params)?;
     let apply = bool_param(params, "apply");
     let mut names: Vec<String> = Vec::new();
@@ -2263,25 +2260,9 @@ fn handle_fit_points(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
             names.push(name.clone());
         }
     }
-    let mut payload = camera_payload(params);
-    payload.insert("objects".into(), json!(names));
-    if let Some(frames) = frames_param(ctx.engine, params)? {
-        payload.insert("frames".into(), json!(frames));
-    }
-    let g = gather(ctx.engine, Value::Object(payload))?;
-    let camera = g.camera.clone().unwrap_or_default();
-    let frame = g
-        .frames
-        .first()
-        .ok_or_else(|| validation("no frame to evaluate"))?;
+    let (g, camera) = gather_solve_camera(ctx.engine, params, &names)?;
+    let frame = &g.frames[0];
     let cam = frame_camera(frame, &camera)?;
-    if !cam.perspective() {
-        return Err(CommandError::new(
-            ErrorCode::InvalidState,
-            format!("Camera '{camera}' is orthographic; a points solve fits perspective cameras"),
-        )
-        .with_hint("Use a perspective camera, or frame with objects and mode \"lens\"."));
-    }
     let mut pairs = Vec::with_capacity(points.len());
     for (i, (point, pixel)) in points.iter().enumerate() {
         let world = match point {
@@ -2314,10 +2295,7 @@ fn handle_fit_points(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
             pixel: *pixel,
         });
     }
-    let image = pose::Image {
-        width: g.width as f64,
-        height: g.height as f64,
-    };
+    let image = render_image(&g);
     let before = pose::residuals_px(cam, image, &pairs);
     let solution = pose::solve(cam, image, &pairs, solve).map_err(|pose::Refusal(reason)| {
         CommandError::new(
@@ -2326,7 +2304,215 @@ fn handle_fit_points(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         )
         .with_hint("Check each pixel against its point (camera.project reports where points land now), or change the points.")
     })?;
-    let key = rna_key(&camera);
+    let mut out = solved_camera(ctx, &camera, cam, frame.frame, &solution, solve, apply)?;
+    out["points"] = json!(pairs.len());
+    out["rms_px_before"] = json!(before.as_deref().map(|r| r5(pose::rms(r))));
+    out["residual_px"] = json!(
+        solution
+            .residual_px
+            .iter()
+            .map(|r| r5(*r))
+            .collect::<Vec<_>>()
+    );
+    Ok(out)
+}
+
+/// Block-matching cells along the image's long side: 16, a few hundred cells, each a patch of
+/// 32 px on a 512 px render.
+const REFERENCE_CELLS: f64 = 16.0;
+
+/// camera.fit with reference: block-match a render of the current camera against a reference
+/// image, ray-cast the matched cells' centres from the camera for their world points, and solve
+/// the camera that shows those points where the reference does.
+fn handle_fit_reference(
+    ctx: &mut CommandContext<'_>,
+    params: &Value,
+) -> Result<Value, CommandError> {
+    let solve = solve_param(params, "reference")?;
+    let apply = bool_param(params, "apply");
+    let load = |key: &str| -> Result<image::RgbImage, CommandError> {
+        let path = params.get(key).and_then(Value::as_str).ok_or_else(|| {
+            validation(format!(
+                "camera.fit reference needs '{key}', the path of an image"
+            ))
+        })?;
+        image::open(path).map(|i| i.to_rgb8()).map_err(|e| {
+            CommandError::new(ErrorCode::NotFound, format!("{key} '{path}': {e}"))
+                .with_hint("Pass the path of a PNG or JPEG image.")
+        })
+    };
+    let reference = load("reference")?;
+    let render = load("render")?;
+    let (g, camera) = gather_solve_camera(ctx.engine, params, &[])?;
+    let frame = &g.frames[0];
+    let cam = frame_camera(frame, &camera)?;
+    let image = render_image(&g);
+    // The render is the camera's frame: the scene's render size, or that size scaled.
+    let (rw, rh) = (f64::from(render.width()), f64::from(render.height()));
+    let factor = image.width / rw;
+    if (rh * factor - image.height).abs() > factor.max(1.0) {
+        return Err(validation(format!(
+            "render is {}x{}, but camera '{camera}' renders {}x{}: pass a render of this camera",
+            render.width(),
+            render.height(),
+            g.width,
+            g.height
+        )));
+    }
+    let (fitted, fit) =
+        ba_imaging::align::fit_reference(&reference, render.width(), render.height());
+    let long = rw.max(rh);
+    let cols = (REFERENCE_CELLS * rw / long).round().max(1.0) as u32;
+    let rows = (REFERENCE_CELLS * rh / long).round().max(1.0) as u32;
+    let matches = ba_imaging::align::block_match(
+        &ba_imaging::align::Luma::from_rgb8(&render),
+        &ba_imaging::align::Luma::from_rgb8(&fitted),
+        cols,
+        rows,
+    );
+    // A match with no correlation carries no information (a weight of zero).
+    let correlated: Vec<&ba_imaging::align::BlockMatch> =
+        matches.iter().filter(|m| m.response > 0.0).collect();
+    let rays: Vec<[f64; 6]> = correlated
+        .iter()
+        .map(|m| {
+            let (o, d) = pose::ray_px(cam, image, [m.center[0] * factor, m.center[1] * factor]);
+            [o[0], o[1], o[2], d[0], d[1], d[2]]
+        })
+        .collect();
+    let raw = ctx
+        .engine
+        .inspect_op_json("spatial_raycast", &json!({"rays": rays}).to_string())
+        .map_err(gather_err)?;
+    let hits = parse_shim(&raw, "spatial_raycast")?;
+    let mut pairs = Vec::new();
+    let mut weights = Vec::new();
+    let mut shifts = Vec::new();
+    for (m, hit) in correlated
+        .iter()
+        .zip(hits["hits"].as_array().into_iter().flatten())
+    {
+        let Some(world) = hit.get("position").and_then(as_vec3) else {
+            continue;
+        };
+        let target = [
+            (m.center[0] + m.shift[0]) * factor,
+            (m.center[1] + m.shift[1]) * factor,
+        ];
+        pairs.push(pose::Pair {
+            world,
+            pixel: target,
+        });
+        weights.push(m.response);
+        shifts.push((m.shift[0].powi(2) + m.shift[1].powi(2)).sqrt() * factor);
+    }
+    let refuse = |reason: String| {
+        CommandError::new(
+            ErrorCode::InvalidState,
+            format!("camera.fit reference: {reason}"),
+        )
+        .with_hint("Pass a render of the current camera and a reference of the same scene, or solve from points.")
+    };
+    if pairs.is_empty() {
+        let reason = if correlated.is_empty() {
+            format!(
+                "no cell of the {cols}x{rows} grid correlates with the reference (it has no texture to match)"
+            )
+        } else {
+            "no matched cell has a surface behind it in the scene".to_string()
+        };
+        return Err(refuse(reason));
+    }
+    let (solution, outlier) = pose::solve_robust(cam, image, &pairs, &weights, solve).map_err(
+        |pose::Refusal(reason)| {
+            refuse(format!(
+                "{reason} ({} cells matched with a surface behind them)",
+                pairs.len()
+            ))
+        },
+    )?;
+    let used: Vec<usize> = (0..pairs.len()).filter(|&i| !outlier[i]).collect();
+    let mut out = solved_camera(ctx, &camera, cam, frame.frame, &solution, solve, apply)?;
+    let rms_of = |v: Vec<f64>| r5(pose::rms(&v));
+    out["rms_px_before"] = json!(rms_of(used.iter().map(|&i| shifts[i]).collect()));
+    out["rms_px"] = json!(rms_of(
+        used.iter().map(|&i| solution.residual_px[i]).collect()
+    ));
+    out["matches"] = json!({
+        "cells": matches.len(),
+        "correlated": correlated.len(),
+        "surface": pairs.len(),
+        "used": used.len(),
+        "rejected": pairs.len() - used.len(),
+    });
+    if fit.aspect_differs {
+        out["reference_crop"] = json!(fit.crop);
+    }
+    Ok(out)
+}
+
+fn solve_param(params: &Value, mode: &str) -> Result<pose::Solve, CommandError> {
+    if let Some(key) = FRAMING_PARAMS.iter().find(|k| params.get(**k).is_some()) {
+        return Err(validation(format!(
+            "'{key}' frames objects; a {mode} solve takes {mode}, solve, camera, frame and apply"
+        )));
+    }
+    match params.get("solve").and_then(Value::as_str) {
+        None => Ok(pose::Solve::Pose),
+        Some(name) => pose::Solve::parse(name).ok_or_else(|| {
+            validation(format!(
+                "solve must be pose, pose_lens or lens (got '{name}')"
+            ))
+        }),
+    }
+}
+
+/// The camera (perspective) and `objects` at the one frame a solve works at.
+fn gather_solve_camera(
+    engine: &BlenderEngine,
+    params: &Value,
+    objects: &[String],
+) -> Result<(Gathered, String), CommandError> {
+    let mut payload = camera_payload(params);
+    payload.insert("objects".into(), json!(objects));
+    if let Some(frames) = frames_param(engine, params)? {
+        payload.insert("frames".into(), json!(frames));
+    }
+    let g = gather(engine, Value::Object(payload))?;
+    let camera = g.camera.clone().unwrap_or_default();
+    let frame = g
+        .frames
+        .first()
+        .ok_or_else(|| validation("no frame to evaluate"))?;
+    if !frame_camera(frame, &camera)?.perspective() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!("Camera '{camera}' is orthographic; a pose solve fits perspective cameras"),
+        )
+        .with_hint("Use a perspective camera, or frame with objects and mode \"lens\"."));
+    }
+    Ok((g, camera))
+}
+
+fn render_image(g: &Gathered) -> pose::Image {
+    pose::Image {
+        width: g.width as f64,
+        height: g.height as f64,
+    }
+}
+
+/// The solved camera as camera.fit reports it (the camera object's own properties as setting
+/// matrix_world writes them, and data.lens), written to the camera with apply.
+fn solved_camera(
+    ctx: &mut CommandContext<'_>,
+    camera: &str,
+    cam: &Camera,
+    frame: i64,
+    solution: &pose::Solution,
+    solve: pose::Solve,
+    apply: bool,
+) -> Result<Value, CommandError> {
+    let key = rna_key(camera);
     let read = |prop: &str| super::scene::rna_opt(ctx.engine, &format!("{key}.{prop}"));
     let basis = read("matrix_basis")
         .as_ref()
@@ -2416,13 +2602,10 @@ fn handle_fit_points(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     let mut out = json!({
         "camera": camera,
         "solve": solve.name(),
-        "frame": frame.frame,
+        "frame": frame,
         "applied": apply,
         "converged": solution.converged,
-        "points": pairs.len(),
-        "rms_px_before": before.as_deref().map(|r| r5(pose::rms(r))),
         "rms_px": r5(solution.rms_px),
-        "residual_px": solution.residual_px.iter().map(|r| r5(*r)).collect::<Vec<_>>(),
         "location": round_vec3(local.location),
         "rotation_mode": mode,
         "lens": r5(solution.camera.lens),
