@@ -3,7 +3,8 @@
 //! transform.
 
 use ba_imaging::align::{
-    Luma, block_match, compare, comparison_composite, distance_to, edges, fit_reference,
+    CellPrior, Luma, block_match, compare, comparison_composite, distance_to, edges, fit_reference,
+    match_cells,
 };
 use image::{Rgb, RgbImage};
 
@@ -236,4 +237,47 @@ fn edges_and_distances() {
             .iter()
             .all(|v| v.is_infinite())
     );
+}
+
+/// Guided matching: with each cell's expected shift a few pixels off a shift far larger than a
+/// patch, the match lands on the true shift; matched without the guide from no prior, a patch
+/// cannot reach it.
+#[test]
+fn guided_cells_reach_shifts_beyond_a_patch() {
+    let shift = [41.0, -27.0];
+    let (render, reference) = pair(256, 256, shift, 1.0, 0.0);
+    let (a, b) = (Luma::from_rgb8(&render), Luma::from_rgb8(&reference));
+    let cells: Vec<CellPrior> = (0..4)
+        .flat_map(|row| (0..4).map(move |col| (col, row)))
+        .map(|(col, row)| CellPrior {
+            cell: [col, row],
+            center: [32.0 + 64.0 * f64::from(col), 32.0 + 64.0 * f64::from(row)],
+            shift: [shift[0] - 5.0, shift[1] + 4.0],
+        })
+        .collect();
+    for m in match_cells(&a, &b, &cells, 32) {
+        // Cells whose reference patch runs off the image edge have nothing to match there.
+        let inside = (0..2).all(|k| {
+            let to = m.center[k] + shift[k];
+            (16.0..=240.0).contains(&to)
+        });
+        if inside {
+            assert!(
+                (m.shift[0] - shift[0]).abs() < 0.25 && (m.shift[1] - shift[1]).abs() < 0.25,
+                "{m:?}"
+            );
+        }
+    }
+    let unguided: Vec<CellPrior> = cells
+        .iter()
+        .map(|c| CellPrior {
+            shift: [0.0, 0.0],
+            ..*c
+        })
+        .collect();
+    let reached = match_cells(&a, &b, &unguided, 32)
+        .iter()
+        .filter(|m| (m.shift[0] - shift[0]).abs() < 0.25 && (m.shift[1] - shift[1]).abs() < 0.25)
+        .count();
+    assert_eq!(reached, 0);
 }

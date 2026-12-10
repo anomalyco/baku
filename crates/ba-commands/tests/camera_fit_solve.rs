@@ -341,3 +341,72 @@ fn reference_without_texture_is_refused() {
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
+
+/// The room with a near occluder: a textured pillar 1.4 m in front of the reference camera, off
+/// to the right, so its parallax disagrees with the room's when the camera moves.
+const OCCLUDER: &str = r#"const cam = C.scene.camera;
+const me = D.meshes.new("Pillar");
+const [x, y, z] = [0.12, 0.12, 1.6];
+me.from_pydata([[-x, -y, -z], [x, -y, -z], [x, y, -z], [-x, y, -z], [-x, -y, z], [x, -y, z], [x, y, z], [-x, y, z]], [],
+  [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]]);
+me.materials.append(D.materials.get("Crate"));
+const pillar = D.objects.new("Pillar", me); C.scene.collection.objects.link(pillar);
+pillar.location = cam.matrix_world.matmul(Vector([0.35, -0.1, -1.4]));
+C.view_layer.update();
+return pillar.location.toArray();"#;
+
+/// From 5%, 10% and 20% of the way between the reference camera and a far start (2.2 m and
+/// about 25 degrees off), with the near occluder in the reference's view, rounds of render and
+/// reference fit land within a centimetre and a tenth of a degree of the reference camera.
+#[test]
+fn reference_solve_reaches_large_offsets_past_a_near_occluder() {
+    shared_engine(false, |eng| {
+        let mut s = cpu_session(eng, "teartest-camera-fit-reference-wide");
+        s.script(ROOM);
+        s.script(OCCLUDER);
+        let dir =
+            std::env::temp_dir().join(format!("ba_fit_reference_wide_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        s.ok("render.frame", json!({"path": path("reference.png")}));
+        let goal = s.script(
+            "const c = C.scene.camera; return [c.location.toArray(), c.rotation_euler.to_quaternion().toArray()];",
+        );
+        let poses = format!(
+            "const goal = {{loc: Vector({}), q: Quaternion({})}};
+             const far = {{loc: goal.loc.add(Vector([-1.6, -1.2, 0.9])), q: Euler([1.45, 0.0, 0.4]).to_quaternion()}};
+             const c = C.scene.camera;",
+            goal[0], goal[1]
+        );
+        for fraction in [0.05, 0.1, 0.2] {
+            s.script(&format!(
+                "{poses} c.location = goal.loc.lerp(far.loc, {fraction}); c.rotation_euler = goal.q.slerp(far.q, {fraction}).to_euler(); return 0;"
+            ));
+            let error = |s: &mut Session| -> (f64, f64) {
+                let e = s.script(&format!(
+                    "{poses} return [c.location.sub(goal.loc).length, 2 * Math.acos(Math.min(1, Math.abs(c.rotation_euler.to_quaternion().toArray().reduce((a, v, i) => a + v * goal.q.toArray()[i], 0))))];"
+                ));
+                (e[0].as_f64().unwrap(), e[1].as_f64().unwrap())
+            };
+            let start = error(&mut s);
+            let mut now = start;
+            for round in 0..5 {
+                let render = path(&format!("{fraction}_{round}.png"));
+                s.ok("render.frame", json!({"path": render}));
+                s.ok(
+                    "camera.fit",
+                    json!({"reference": path("reference.png"), "render": render, "apply": true}),
+                );
+                now = error(&mut s);
+                if now.0 < 0.01 && now.1 < 0.1f64.to_radians() {
+                    break;
+                }
+            }
+            assert!(
+                now.0 < 0.01 && now.1 < 0.1f64.to_radians(),
+                "{fraction} of the way: {start:?} -> {now:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}

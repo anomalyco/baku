@@ -42,8 +42,9 @@ impl Luma {
             .then(|| self.data[(y as usize) * self.width as usize + x as usize])
     }
 
-    /// Mean of `factor` x `factor` blocks (the last partial blocks too).
-    fn box_down(&self, factor: u32) -> Self {
+    /// Mean of `factor` x `factor` blocks (the last partial blocks too): one level of an image
+    /// pyramid.
+    pub fn box_down(&self, factor: u32) -> Self {
         if factor <= 1 {
             return self.clone();
         }
@@ -461,6 +462,211 @@ pub fn block_match(render: &Luma, reference: &Luma, cols: u32, rows: u32) -> Vec
 /// of this size (a power of two, for the FFT).
 const MATCH_CELL_MAX: u32 = 128;
 
+/// A cell to match with its expected shift: where the reference should show the render's
+/// content at `center`, relative to it (from a pose, or a coarser level's match).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CellPrior {
+    pub cell: [u32; 2],
+    pub center: [f64; 2],
+    pub shift: [f64; 2],
+}
+
+/// Guided block matching: per cell, a windowed `patch` x `patch` patch of the render around
+/// `center` (a power of two, at most the image; kept inside it) cross-correlated with the
+/// reference's patch at the cell's expected shift, refined as [`block_match`] refines. The
+/// search reaches half a patch around the expected shift. Cells in the given order.
+pub fn match_cells(
+    render: &Luma,
+    reference: &Luma,
+    cells: &[CellPrior],
+    patch: u32,
+) -> Vec<BlockMatch> {
+    assert_eq!(
+        (render.width, render.height),
+        (reference.width, reference.height),
+        "match_cells needs images of the same size"
+    );
+    let fit = |extent: u32| {
+        let p = pow2_at_least(patch);
+        if p as u32 <= extent {
+            p
+        } else {
+            pow2_at_least(extent) / 2
+        }
+    };
+    let (pw, ph) = (fit(render.width), fit(render.height));
+    cells
+        .iter()
+        .map(|c| {
+            let (ax, ay) = patch_origin(render, c.center[0], c.center[1], pw, ph);
+            let (shift, response) = match_patch(render, reference, ax, ay, pw, ph, c.shift);
+            BlockMatch {
+                cell: c.cell,
+                center: [ax as f64 + pw as f64 / 2.0, ay as f64 + ph as f64 / 2.0],
+                shift,
+                response,
+            }
+        })
+        .collect()
+}
+
+/// Where the reference shows the render's pw x ph patch at (ax, ay): the FFT cross-correlation
+/// of that patch with the reference's patch at the expected shift (rounded, kept inside the
+/// image) finds the peak within half a patch, then [`refine_shift`] makes it exact.
+fn match_patch(
+    render: &Luma,
+    reference: &Luma,
+    ax: i64,
+    ay: i64,
+    pw: usize,
+    ph: usize,
+    expected: [f64; 2],
+) -> ([f64; 2], f64) {
+    let center = [ax as f64 + pw as f64 / 2.0, ay as f64 + ph as f64 / 2.0];
+    let (bx, by) = patch_origin(
+        reference,
+        center[0] + expected[0].round(),
+        center[1] + expected[1].round(),
+        pw,
+        ph,
+    );
+    let a = Spectrum::of(&windowed_patch(render, ax, ay, pw, ph), pw, ph);
+    let b = windowed_patch(reference, bx, by, pw, ph);
+    let (first, mut response) = correlate_with(&a, &b);
+    let mut shift = [(bx - ax) as f64 + first[0], (by - ay) as f64 + first[1]];
+    if let Some(climbed) = climb_shift(render, reference, ax, ay, pw, ph, shift) {
+        shift = climbed;
+    }
+    // Within a pixel of the peak the windowed correlation is exact: two sub-pixel refinements.
+    for _ in 0..2 {
+        let b = windowed_patch_at(
+            reference,
+            ax as f64 + shift[0],
+            ay as f64 + shift[1],
+            pw,
+            ph,
+        );
+        let (residual, r) = correlate_with(&a, &b);
+        // Only a sub-pixel residual refines; a larger one is another peak.
+        if residual[0].abs() <= 1.0 && residual[1].abs() <= 1.0 {
+            shift = [shift[0] + residual[0], shift[1] + residual[1]];
+            response = r;
+        }
+    }
+    (shift, response)
+}
+
+/// The render's pw x ph patch at (ax, ay) as a zero-mean template, and its norm.
+fn template(render: &Luma, ax: i64, ay: i64, pw: usize, ph: usize) -> (Vec<f64>, f64) {
+    let (w, h) = (i64::from(render.width), i64::from(render.height));
+    let mut t: Vec<f64> = (0..ph as i64)
+        .flat_map(|y| (0..pw as i64).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            render.data[((ay + y).clamp(0, h - 1) * w + (ax + x).clamp(0, w - 1)) as usize]
+        })
+        .collect();
+    let mean = t.iter().sum::<f64>() / t.len() as f64;
+    t.iter_mut().for_each(|v| *v -= mean);
+    let norm = t.iter().map(|v| v * v).sum::<f64>().sqrt();
+    (t, norm)
+}
+
+/// Zero-mean normalised cross-correlation of a template with the reference sampled
+/// (bilinearly, edges clamped) at the template's place moved by `shift`.
+fn zncc(
+    reference: &Luma,
+    t: &[f64],
+    norm: f64,
+    ax: i64,
+    ay: i64,
+    pw: usize,
+    shift: [f64; 2],
+) -> f64 {
+    let (w, h) = (i64::from(reference.width), i64::from(reference.height));
+    let v = |x: i64, y: i64| reference.data[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
+    let (x0, y0) = (ax as f64 + shift[0], ay as f64 + shift[1]);
+    let (fx, fy) = (x0.floor(), y0.floor());
+    let (u, s) = (x0 - fx, y0 - fy);
+    let (ix, iy) = (fx as i64, fy as i64);
+    let ph = t.len() / pw;
+    let mut b = Vec::with_capacity(t.len());
+    for y in 0..ph as i64 {
+        for x in 0..pw as i64 {
+            let (px, py) = (ix + x, iy + y);
+            b.push(
+                v(px, py) * (1.0 - u) * (1.0 - s)
+                    + v(px + 1, py) * u * (1.0 - s)
+                    + v(px, py + 1) * (1.0 - u) * s
+                    + v(px + 1, py + 1) * u * s,
+            );
+        }
+    }
+    let mean = b.iter().sum::<f64>() / b.len() as f64;
+    let (mut dot, mut bb) = (0.0, 0.0);
+    for (tv, bv) in t.iter().zip(&b) {
+        let c = bv - mean;
+        dot += tv * c;
+        bb += c * c;
+    }
+    let den = norm * bb.sqrt();
+    if den > 1e-12 { dot / den } else { 0.0 }
+}
+
+/// The shift to within a pixel of the peak near `shift`: a windowed FFT correlation of partly
+/// overlapping patches peaks short of the true shift (pulled toward the patches' current
+/// alignment), so the peak is climbed in the image instead. The render patch is a fixed
+/// template; its zero-mean normalised cross-correlation with the reference climbs one-pixel
+/// steps to its maximum, at most a quarter patch from `shift` (beyond which it is another
+/// peak). None for a patch without texture.
+fn climb_shift(
+    render: &Luma,
+    reference: &Luma,
+    ax: i64,
+    ay: i64,
+    pw: usize,
+    ph: usize,
+    shift: [f64; 2],
+) -> Option<[f64; 2]> {
+    let (t, norm) = template(render, ax, ay, pw, ph);
+    if norm < 1e-9 {
+        return None;
+    }
+    let score = |s: [f64; 2]| zncc(reference, &t, norm, ax, ay, pw, s);
+    let reach = (pw.min(ph) / 4) as f64;
+    let mut at = shift;
+    let mut best = score(at);
+    loop {
+        let mut step = None;
+        for (dx, dy) in [
+            (-1.0, 0.0),
+            (1.0, 0.0),
+            (0.0, -1.0),
+            (0.0, 1.0),
+            (-1.0, -1.0),
+            (1.0, -1.0),
+            (-1.0, 1.0),
+            (1.0, 1.0),
+        ] {
+            let s = [at[0] + dx, at[1] + dy];
+            if (s[0] - shift[0]).abs() > reach || (s[1] - shift[1]).abs() > reach {
+                continue;
+            }
+            let v = score(s);
+            if v > best && step.is_none_or(|(b, _)| v > b) {
+                step = Some((v, s));
+            }
+        }
+        match step {
+            Some((v, s)) => {
+                best = v;
+                at = s;
+            }
+            None => break,
+        }
+    }
+    Some(at)
+}
+
 /// Block matching at one resolution, as [`block_match`] describes it.
 fn match_level(render: &Luma, reference: &Luma, cols: u32, rows: u32) -> Vec<BlockMatch> {
     let coarse = coarse_shift(render, reference);
@@ -486,32 +692,7 @@ fn match_level(render: &Luma, reference: &Luma, cols: u32, rows: u32) -> Vec<Blo
             let y1 = f64::from((row + 1) * render.height / rows);
             let (ax, ay) = patch_origin(render, (x0 + x1) / 2.0, (y0 + y1) / 2.0, pw, ph);
             let center = [ax as f64 + pw as f64 / 2.0, ay as f64 + ph as f64 / 2.0];
-            let (bx, by) = patch_origin(
-                reference,
-                center[0] + offset[0],
-                center[1] + offset[1],
-                pw,
-                ph,
-            );
-            let a = Spectrum::of(&windowed_patch(render, ax, ay, pw, ph), pw, ph);
-            let b = windowed_patch(reference, bx, by, pw, ph);
-            let (first, mut response) = correlate_with(&a, &b);
-            let mut shift = [(bx - ax) as f64 + first[0], (by - ay) as f64 + first[1]];
-            for _ in 0..2 {
-                let b = windowed_patch_at(
-                    reference,
-                    ax as f64 + shift[0],
-                    ay as f64 + shift[1],
-                    pw,
-                    ph,
-                );
-                let (residual, r) = correlate_with(&a, &b);
-                // Only a sub-pixel residual refines; a larger one is another peak.
-                if residual[0].abs() <= 1.0 && residual[1].abs() <= 1.0 {
-                    shift = [shift[0] + residual[0], shift[1] + residual[1]];
-                    response = r;
-                }
-            }
+            let (shift, response) = match_patch(render, reference, ax, ay, pw, ph, offset);
             out.push(BlockMatch {
                 cell: [col, row],
                 center,

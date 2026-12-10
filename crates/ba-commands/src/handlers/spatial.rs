@@ -10,6 +10,7 @@
 
 use crate::shots;
 use crate::{CommandContext, HandlerRegistry};
+use ba_imaging::align::Luma;
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
 use serde_json::{Map, Value, json};
@@ -2317,14 +2318,18 @@ fn handle_fit_points(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     Ok(out)
 }
 
-/// Block-matching cells along the image's long side: 16, a few hundred cells, each a patch of
-/// 32 px on a 512 px render.
-const REFERENCE_CELLS: f64 = 16.0;
+/// The matching patch, in pyramid-level pixels: each level searches half a patch around the
+/// shift the coarser level's pose predicts.
+const REFERENCE_PATCH: u32 = 32;
+/// The coarsest pyramid level keeps at least this many pixels on its long side (4 patches).
+const REFERENCE_LEVEL_MIN: u32 = 128;
+/// Cells along a level's long side: one per patch, at most 16 (256 on a square render).
+const REFERENCE_CELLS_MAX: u32 = 16;
 
 /// camera.fit with reference: block-match a render of the current camera against a reference
-/// image, ray-cast the matched cells' centres from the camera's near clip plane for their world
-/// points, and solve
-/// the camera that shows those points where the reference does.
+/// image, ray-cast the matched cells from the camera's near clip plane for their world points,
+/// and solve the camera that shows those points where the reference does; coarse to fine over
+/// an image pyramid, each level matched where the coarser level's pose predicts.
 fn handle_fit_reference(
     ctx: &mut CommandContext<'_>,
     params: &Value,
@@ -2362,58 +2367,7 @@ fn handle_fit_reference(
     }
     let (fitted, fit) =
         ba_imaging::align::fit_reference(&reference, render.width(), render.height());
-    let long = rw.max(rh);
-    let cols = (REFERENCE_CELLS * rw / long).round().max(1.0) as u32;
-    let rows = (REFERENCE_CELLS * rh / long).round().max(1.0) as u32;
-    let matches = ba_imaging::align::block_match(
-        &ba_imaging::align::Luma::from_rgb8(&render),
-        &ba_imaging::align::Luma::from_rgb8(&fitted),
-        cols,
-        rows,
-    );
-    // A match with no correlation carries no information (a weight of zero).
-    let correlated: Vec<&ba_imaging::align::BlockMatch> =
-        matches.iter().filter(|m| m.response > 0.0).collect();
-    // The rays cover the depths the render draws: from the near clip plane (the direction has
-    // unit depth, so the ray parameter is depth) to the far one.
-    let rays: Vec<[f64; 6]> = correlated
-        .iter()
-        .map(|m| {
-            let (o, d) = pose::ray_px(cam, image, [m.center[0] * factor, m.center[1] * factor]);
-            let o = add(o, scale(d, cam.clip_start));
-            [o[0], o[1], o[2], d[0], d[1], d[2]]
-        })
-        .collect();
-    let depth_range = cam.clip_end - cam.clip_start;
-    let raw = ctx
-        .engine
-        .inspect_op_json("spatial_raycast", &json!({"rays": rays}).to_string())
-        .map_err(gather_err)?;
-    let hits = parse_shim(&raw, "spatial_raycast")?;
-    let mut pairs = Vec::new();
-    let mut weights = Vec::new();
-    let mut shifts = Vec::new();
-    for (m, hit) in correlated
-        .iter()
-        .zip(hits["hits"].as_array().into_iter().flatten())
-    {
-        let Some(world) = hit.get("position").and_then(as_vec3) else {
-            continue;
-        };
-        if hit.get("distance").and_then(Value::as_f64).unwrap_or(0.0) > depth_range {
-            continue;
-        }
-        let target = [
-            (m.center[0] + m.shift[0]) * factor,
-            (m.center[1] + m.shift[1]) * factor,
-        ];
-        pairs.push(pose::Pair {
-            world,
-            pixel: target,
-        });
-        weights.push(m.response);
-        shifts.push((m.shift[0].powi(2) + m.shift[1].powi(2)).sqrt() * factor);
-    }
+    let (render_l, reference_l) = (Luma::from_rgb8(&render), Luma::from_rgb8(&fitted));
     let refuse = |reason: String| {
         CommandError::new(
             ErrorCode::InvalidState,
@@ -2421,25 +2375,224 @@ fn handle_fit_reference(
         )
         .with_hint("Pass a render of the current camera and a reference of the same scene, or solve from points.")
     };
-    if pairs.is_empty() {
-        let reason = if correlated.is_empty() {
-            format!(
-                "no cell of the {cols}x{rows} grid correlates with the reference (it has no texture to match)"
-            )
-        } else {
-            "no matched cell has a surface behind it in the scene".to_string()
-        };
-        return Err(refuse(reason));
+    // Pyramid levels, coarsest first: the images box-filtered by 2^k while the long side keeps
+    // at least REFERENCE_LEVEL_MIN pixels.
+    let long = render.width().max(render.height());
+    let mut factors = vec![1u32];
+    while long / (factors[factors.len() - 1] * 2) >= REFERENCE_LEVEL_MIN {
+        factors.push(factors[factors.len() - 1] * 2);
     }
-    let (solution, outlier) = pose::solve_robust(cam, image, &pairs, &weights, solve).map_err(
-        |pose::Refusal(reason)| {
-            refuse(format!(
-                "{reason} ({} cells matched with a surface behind them)",
-                pairs.len()
-            ))
-        },
-    )?;
-    let used: Vec<usize> = (0..pairs.len()).filter(|&i| !outlier[i]).collect();
+    factors.reverse();
+    let depth_range = cam.clip_end - cam.clip_start;
+    // World points of render pixels (in the scene's image): the rays cover the depths the
+    // render draws, from the near clip plane (the direction has unit depth, so the ray
+    // parameter is depth) to the far one.
+    let cast = |pixels: &[[f64; 2]]| -> Result<Vec<Option<V3>>, CommandError> {
+        let rays: Vec<[f64; 6]> = pixels
+            .iter()
+            .map(|p| {
+                let (o, d) = pose::ray_px(cam, image, *p);
+                let o = add(o, scale(d, cam.clip_start));
+                [o[0], o[1], o[2], d[0], d[1], d[2]]
+            })
+            .collect();
+        let raw = ctx
+            .engine
+            .inspect_op_json("spatial_raycast", &json!({"rays": rays}).to_string())
+            .map_err(gather_err)?;
+        let hits = parse_shim(&raw, "spatial_raycast")?;
+        Ok(hits["hits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|h| {
+                let near = h.get("distance").and_then(Value::as_f64)? <= depth_range;
+                near.then(|| h.get("position").and_then(as_vec3)).flatten()
+            })
+            .collect())
+    };
+    let quarter = f64::from(REFERENCE_PATCH) / 4.0;
+    let offsets = [
+        [0.0, 0.0],
+        [-quarter, 0.0],
+        [quarter, 0.0],
+        [0.0, -quarter],
+        [0.0, quarter],
+    ];
+    let mut estimate = cam.clone();
+    let mut levels = Vec::new();
+    let mut last = None;
+    for (index, &f) in factors.iter().enumerate() {
+        let finest = index + 1 == factors.len();
+        let (r, b) = (render_l.box_down(f), reference_l.box_down(f));
+        let level_long = r.width.max(r.height);
+        let cells_long = (level_long / REFERENCE_PATCH).clamp(1, REFERENCE_CELLS_MAX);
+        let cols = ((cells_long * r.width) as f64 / level_long as f64)
+            .round()
+            .max(1.0) as u32;
+        let rows = ((cells_long * r.height) as f64 / level_long as f64)
+            .round()
+            .max(1.0) as u32;
+        // Level pixels to the scene image's pixels.
+        let to_image = f64::from(f) * factor;
+        let candidates_of = |center: [f64; 2]| -> Vec<[f64; 2]> {
+            offsets
+                .iter()
+                .map(|o| [(center[0] + o[0]) * to_image, (center[1] + o[1]) * to_image])
+                .collect()
+        };
+        let (matches, points) = if index == 0 {
+            let matches = ba_imaging::align::block_match(&r, &b, cols, rows);
+            let pixels: Vec<[f64; 2]> = matches
+                .iter()
+                .flat_map(|m| candidates_of(m.center))
+                .collect();
+            (matches, cast(&pixels)?)
+        } else {
+            // The cells where match_cells puts them, their points, and each cell's shift as the
+            // pose solved at the coarser level predicts it.
+            let centers = grid_centers(r.width, r.height, cols, rows, REFERENCE_PATCH);
+            let pixels: Vec<[f64; 2]> = centers.iter().flat_map(|c| candidates_of(*c)).collect();
+            let points = cast(&pixels)?;
+            let predicted: Vec<Option<[f64; 2]>> = centers
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let p = points[i * offsets.len()]?;
+                    let q = pose::project_px(&estimate, image, p)?;
+                    Some([q[0] / to_image - c[0], q[1] / to_image - c[1]])
+                })
+                .collect();
+            // A cell without a point (sky) is expected to move as the median cell does.
+            let median = |k: usize| {
+                let mut v: Vec<f64> = predicted.iter().flatten().map(|s| s[k]).collect();
+                v.sort_by(f64::total_cmp);
+                v.get(v.len() / 2).copied().unwrap_or(0.0)
+            };
+            let fallback = [median(0), median(1)];
+            let cells: Vec<ba_imaging::align::CellPrior> = centers
+                .iter()
+                .zip(&predicted)
+                .enumerate()
+                .map(|(i, (c, s))| ba_imaging::align::CellPrior {
+                    cell: [i as u32 % cols, i as u32 / cols],
+                    center: *c,
+                    shift: s.unwrap_or(fallback),
+                })
+                .collect();
+            (
+                ba_imaging::align::match_cells(&r, &b, &cells, REFERENCE_PATCH),
+                points,
+            )
+        };
+        // A cell stands for the candidates with a surface behind them, its centre first; one
+        // without a centre point, or without correlation (a weight of zero), carries nothing.
+        let correlated = matches.iter().filter(|m| m.response > 0.0).count();
+        let mut cells = Vec::new();
+        let mut shifts = Vec::new();
+        for (i, m) in matches.iter().enumerate() {
+            let pts = &points[i * offsets.len()..(i + 1) * offsets.len()];
+            if m.response <= 0.0 || pts[0].is_none() {
+                continue;
+            }
+            let candidates: Vec<pose::Pair> = pts
+                .iter()
+                .zip(&offsets)
+                .filter_map(|(p, o)| {
+                    Some(pose::Pair {
+                        world: (*p)?,
+                        pixel: [
+                            (m.center[0] + o[0] + m.shift[0]) * to_image,
+                            (m.center[1] + o[1] + m.shift[1]) * to_image,
+                        ],
+                    })
+                })
+                .collect();
+            cells.push(pose::Cell {
+                candidates,
+                weight: m.response,
+            });
+            shifts.push(m.shift[0].hypot(m.shift[1]) * to_image);
+        }
+        // The lens trades off against the distance; the few cells of a coarse level do not
+        // determine both, so the coarse levels solve the pose and the finest one the lens too.
+        let level_solve = if finest || solve != pose::Solve::PoseLens {
+            solve
+        } else {
+            pose::Solve::Pose
+        };
+        let solved = if cells.is_empty() {
+            Err(pose::Refusal(if correlated == 0 {
+                format!(
+                    "no cell of the {cols}x{rows} grid correlates with the reference (it has no texture to match)"
+                )
+            } else {
+                "no matched cell has a surface behind it in the scene".to_string()
+            }))
+        } else {
+            pose::solve_cells(&estimate, image, &cells, level_solve)
+        };
+        // A level's pose replaces the estimate only when it explains the level's matches better
+        // than the estimate does: a lower median residual over the cells' chosen points.
+        let solved = solved.and_then(|(solution, chosen, outlier)| {
+            let median = |cam: &Camera| {
+                let mut r: Vec<f64> = cells
+                    .iter()
+                    .zip(&chosen)
+                    .map(|(c, &k)| {
+                        let p = c.candidates[k];
+                        pose::project_px(cam, image, p.world).map_or(f64::INFINITY, |q| {
+                            (q[0] - p.pixel[0]).hypot(q[1] - p.pixel[1])
+                        })
+                    })
+                    .collect();
+                r.sort_by(f64::total_cmp);
+                r[r.len() / 2]
+            };
+            let (before, after) = (median(&estimate), median(&solution.camera));
+            if after < before {
+                Ok((solution, chosen, outlier))
+            } else {
+                Err(pose::Refusal(format!(
+                    "no camera explains the matches better than the current one (median {} px before, {} px after): the render and the reference differ too much to match",
+                    r5(before),
+                    r5(after)
+                )))
+            }
+        });
+        match solved {
+            Ok((solution, _, outlier)) => {
+                let used: Vec<usize> = (0..cells.len()).filter(|&i| !outlier[i]).collect();
+                levels.push(json!({
+                    "scale": f,
+                    "cells": matches.len(),
+                    "used": used.len(),
+                    "rms_px": r5(pose::rms(&used.iter().map(|&i| solution.residual_px[i]).collect::<Vec<_>>())),
+                }));
+                estimate = solution.camera.clone();
+                if finest {
+                    last = Some((
+                        solution,
+                        used,
+                        shifts,
+                        matches.len(),
+                        correlated,
+                        cells.len(),
+                    ));
+                }
+            }
+            // A coarse level that cannot solve leaves the estimate to the finer ones.
+            Err(pose::Refusal(reason)) if finest => {
+                return Err(refuse(format!(
+                    "{reason} ({} cells matched with a surface behind them)",
+                    cells.len()
+                )));
+            }
+            Err(_) => {}
+        }
+    }
+    let (solution, used, shifts, cell_count, correlated, surface) =
+        last.expect("the finest level solved or refused");
     let mut out = solved_camera(ctx, &camera, cam, frame.frame, &solution, solve, apply)?;
     let rms_of = |v: Vec<f64>| r5(pose::rms(&v));
     out["rms_px_before"] = json!(rms_of(used.iter().map(|&i| shifts[i]).collect()));
@@ -2447,18 +2600,38 @@ fn handle_fit_reference(
         used.iter().map(|&i| solution.residual_px[i]).collect()
     ));
     out["matches"] = json!({
-        "cells": matches.len(),
-        "correlated": correlated.len(),
-        "surface": pairs.len(),
+        "cells": cell_count,
+        "correlated": correlated,
+        "surface": surface,
         "used": used.len(),
-        "rejected": pairs.len() - used.len(),
+        "rejected": surface - used.len(),
     });
+    out["levels"] = json!(levels);
     if fit.aspect_differs {
         out["reference_crop"] = json!(fit.crop);
     }
     Ok(out)
 }
 
+/// The centres of a cols x rows grid's patches as ba_imaging::align puts them: the cell centre,
+/// moved inward so a patch x patch patch stays inside the image.
+fn grid_centers(width: u32, height: u32, cols: u32, rows: u32, patch: u32) -> Vec<[f64; 2]> {
+    let place = |c: f64, extent: u32| {
+        let p = f64::from(patch.min(extent));
+        let o = (c - p / 2.0)
+            .round()
+            .clamp(0.0, (f64::from(extent) - p).max(0.0));
+        o + p / 2.0
+    };
+    (0..rows)
+        .flat_map(|row| (0..cols).map(move |col| (col, row)))
+        .map(|(col, row)| {
+            let cx = f64::from(col * width / cols + (col + 1) * width / cols) / 2.0;
+            let cy = f64::from(row * height / rows + (row + 1) * height / rows) / 2.0;
+            [place(cx, width), place(cy, height)]
+        })
+        .collect()
+}
 fn solve_param(params: &Value, mode: &str) -> Result<pose::Solve, CommandError> {
     if let Some(key) = FRAMING_PARAMS.iter().find(|k| params.get(**k).is_some()) {
         return Err(validation(format!(

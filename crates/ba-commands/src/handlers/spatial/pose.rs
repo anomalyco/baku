@@ -780,11 +780,29 @@ pub(super) fn solve(
 /// pixel of the true shift. The residuals' spread is never taken as finer than that.
 const MATCH_PRECISION_PX: f64 = 0.25;
 
+/// The robust scale of pixel residuals: the standard deviation of an isotropic 2D Gaussian
+/// error whose residual lengths have this median (a Rayleigh distribution's median is 1.1774
+/// sigma), never finer than the match precision.
+fn robust_sigma(residuals: &[f64]) -> f64 {
+    let mut sorted = residuals.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    (sorted[sorted.len() / 2] / 1.1774).max(MATCH_PRECISION_PX)
+}
+
+/// The Cauchy weight function's scale for 95% efficiency on Gaussian errors, in robust sigmas.
+const CAUCHY_SCALE: f64 = 2.3849;
+
+/// Chauvenet's criterion for n residual lengths of an isotropic 2D Gaussian error: a length the
+/// Gaussian exceeds with probability 1/(2n) (Rayleigh tail exp(-r^2 / 2 sigma^2)), so about half
+/// a residual of n is flagged by chance. Lengths beyond it are outliers.
+fn outlier_limit(sigma: f64, n: usize) -> f64 {
+    sigma * (2.0 * (2.0 * n.max(1) as f64).ln()).sqrt()
+}
+
 /// The robust camera for matched pairs with weights (a match's correlation): iteratively
-/// reweighted least squares with Cauchy weights, whose scale (2.3849 times the residuals'
-/// robust standard deviation, 1.4826 times their median, at least the match precision) is set
-/// by the residuals themselves, so wrong matches barely pull the pose. Also returns, per pair,
-/// whether it ends beyond that scale (an outlier).
+/// reweighted least squares with Cauchy weights whose scale is CAUCHY_SCALE robust sigmas of
+/// the residuals themselves ([`robust_sigma`]), so wrong matches barely pull the pose. Also
+/// returns, per pair, whether it is an outlier ([`outlier_limit`]).
 pub(super) fn solve_robust(
     cam: &Camera,
     image: Image,
@@ -795,16 +813,15 @@ pub(super) fn solve_robust(
     let mut solution = solve_weighted(cam, image, pairs, weights, solve)?;
     let mut outlier = vec![false; pairs.len()];
     for _ in 0..8 {
-        let mut sorted = solution.residual_px.clone();
-        sorted.sort_by(f64::total_cmp);
-        let median = sorted[sorted.len() / 2];
-        let c = 2.3849 * (1.4826 * median).max(MATCH_PRECISION_PX);
+        let sigma = robust_sigma(&solution.residual_px);
+        let c = CAUCHY_SCALE * sigma;
+        let limit = outlier_limit(sigma, pairs.len());
         let robust: Vec<f64> = weights
             .iter()
             .zip(&solution.residual_px)
             .map(|(w, r)| w / (1.0 + (r / c).powi(2)))
             .collect();
-        outlier = solution.residual_px.iter().map(|r| *r > c).collect();
+        outlier = solution.residual_px.iter().map(|r| *r > limit).collect();
         let next = solve_weighted(&solution.camera, image, pairs, &robust, solve)?;
         let moved = length(sub(next.camera.location(), solution.camera.location()))
             + (next.camera.lens - solution.camera.lens).abs() * 1e-3;
@@ -814,6 +831,60 @@ pub(super) fn solve_robust(
         }
     }
     Ok((solution, outlier))
+}
+
+/// A matched cell: its weight (the match's correlation) and the 2D-3D pairs it may stand for,
+/// one per ray cast inside its patch (the centre first), each pixel moved by the cell's shift.
+/// A patch straddling a near and a far surface moves with the one whose texture dominates it,
+/// which need not be the surface at its centre.
+pub(super) struct Cell {
+    pub(super) candidates: Vec<Pair>,
+    pub(super) weight: f64,
+}
+
+/// The robust camera for matched cells: each cell stands for the candidate whose reprojection
+/// through the current solve agrees best with its match (at the start, its centre), solved as
+/// [`solve_robust`]; the choice and the solve repeat until the choice stops changing. Returns
+/// the solution, each cell's chosen candidate and whether it is an outlier.
+pub(super) fn solve_cells(
+    start: &Camera,
+    image: Image,
+    cells: &[Cell],
+    solve: Solve,
+) -> Result<(Solution, Vec<usize>, Vec<bool>), Refusal> {
+    let weights: Vec<f64> = cells.iter().map(|c| c.weight).collect();
+    let mut chosen = vec![0usize; cells.len()];
+    let mut cam = start.clone();
+    let mut result = None;
+    for _ in 0..6 {
+        let pairs: Vec<Pair> = cells
+            .iter()
+            .zip(&chosen)
+            .map(|(c, &k)| c.candidates[k])
+            .collect();
+        let (solution, outlier) = solve_robust(&cam, image, &pairs, &weights, solve)?;
+        let next: Vec<usize> = cells
+            .iter()
+            .map(|c| {
+                let err = |p: &Pair| {
+                    project_px(&solution.camera, image, p.world).map_or(f64::INFINITY, |q| {
+                        (q[0] - p.pixel[0]).hypot(q[1] - p.pixel[1])
+                    })
+                };
+                (0..c.candidates.len())
+                    .min_by(|&a, &b| err(&c.candidates[a]).total_cmp(&err(&c.candidates[b])))
+                    .unwrap_or(0)
+            })
+            .collect();
+        cam = solution.camera.clone();
+        result = Some((solution, outlier));
+        if next == chosen {
+            break;
+        }
+        chosen = next;
+    }
+    let (solution, outlier) = result.expect("one solve ran");
+    Ok((solution, chosen, outlier))
 }
 
 /// The weighted least-squares camera; weights scale each pair's squared pixel error.
