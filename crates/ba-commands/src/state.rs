@@ -36,6 +36,14 @@ pub struct SessionState {
     pub eval_pending: Option<crate::eval::Pending>,
 }
 
+/// This process's own dir for `session_id` in `scratch`: `<scratch>/<session>-<pid>`. It holds
+/// the session's snapshots and auto-named renders, and Blender's session temp dir (ba-daemon points
+/// TMPDIR here). Removed at a clean exit; a killed daemon's is removed while nobody holds the
+/// session's life lock, like the rest of its scratch.
+pub fn session_dir(scratch: &std::path::Path, session_id: &str) -> PathBuf {
+    scratch.join(format!("{}-{}", session_id, std::process::id()))
+}
+
 impl SessionState {
     /// A session whose snapshot dir is in this process's scratch folder
     /// (`ba_protocol::platform::scratch_dir`).
@@ -43,11 +51,10 @@ impl SessionState {
         Self::in_scratch(session_id, &scratch_dir())
     }
 
-    /// A session whose snapshot dir, `<scratch>/<session>-<pid>`, is in `scratch`.
+    /// A session whose snapshot dir is [`session_dir`] in `scratch`.
     pub fn in_scratch(session_id: impl Into<String>, scratch: &std::path::Path) -> Self {
         let session_id = session_id.into();
-        let pid = std::process::id();
-        let shm_dir = scratch.join(format!("{}-{}", session_id, pid));
+        let shm_dir = session_dir(scratch, &session_id);
         let _ = std::fs::create_dir_all(&shm_dir);
         Self {
             session_id,

@@ -1162,13 +1162,29 @@ impl SnapshotsTest {
         Ok(())
     }
 
-    /// One .blend per model snapshot in the session's shm dir, nothing else.
+    /// One .blend per model snapshot in the session's shm dir, and Blender's session temp dir
+    /// (`blender_*`, which ba-daemon keeps there), nothing else.
     fn check_files(&self, app: &App, m: &Model) -> Result<(), Failure> {
         let mut obs: BTreeSet<String> = BTreeSet::new();
+        let mut blender_tmp = 0;
         if let Ok(rd) = std::fs::read_dir(app.d.shm_dir()) {
             for e in rd.flatten() {
-                obs.insert(e.file_name().to_string_lossy().into_owned());
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with("blender_") && e.path().is_dir() {
+                    blender_tmp += 1;
+                } else {
+                    obs.insert(name);
+                }
             }
+        }
+        if blender_tmp != 1 {
+            return Err(Failure::assert(
+                "M-SNAP-2@files",
+                format!(
+                    "{} holds {blender_tmp} Blender session temp dirs (blender_*), not one",
+                    app.d.shm_dir().display()
+                ),
+            ));
         }
         let exp: BTreeSet<String> = m
             .snaps

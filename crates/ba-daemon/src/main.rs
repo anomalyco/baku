@@ -186,6 +186,24 @@ fn main() {
         unsafe { std::env::set_var(ba_daemon::GL_SHADER_CACHE_SIZE_ENV, size) };
     }
 
+    // Blender's session temp dir (bpy.app.tempdir): BKE_tempdir_init makes it in $TMPDIR when the
+    // preferences name no temp dir. Point TMPDIR at this daemon's own session dir in the runtime
+    // folder's scratch, never /tmp: a daemon killed without teardown leaves it where the session's
+    // scratch cleanup removes it. Child processes (ffmpeg, shader compilers) inherit it.
+    let session_dir = ba_commands::state::session_dir(
+        &ba_protocol::platform::scratch_dir_in(&opts.runtime_root),
+        &opts.session_id,
+    );
+    if let Err(error) = std::fs::create_dir_all(&session_dir) {
+        eprintln!(
+            "daemon error: cannot create {}: {error}",
+            session_dir.display()
+        );
+        std::process::exit(1);
+    }
+    // SAFETY: no other threads exist yet, so nothing reads the environment concurrently.
+    unsafe { std::env::set_var("TMPDIR", &session_dir) };
+
     match ba_daemon::serve_session_with(opts) {
         Ok(()) => {}
         Err(error) => {
