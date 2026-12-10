@@ -25,4 +25,5 @@ script = ["dep:psychoscript", "dep:psychoscript-std"]
 
 [dev-dependencies]
 ba-mcp = { path = "../ba-mcp" }
+base64 = { workspace = true }
 image = { workspace = true }

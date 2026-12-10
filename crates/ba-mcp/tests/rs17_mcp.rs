@@ -1047,6 +1047,69 @@ fn only_previews_that_cannot_be_read_are_reported() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+/// script.run's result lists the previews of every image its calls rendered: each is attached,
+/// in order and once, as a render_frame preview is; one that cannot be read is reported.
+#[test]
+fn script_run_attaches_every_preview_it_lists() {
+    let dir = temp_dir("script-previews");
+    let png = dir.join("a.png");
+    std::fs::write(&png, png_bytes()).unwrap();
+    let jpg = dir.join("b.jpg");
+    std::fs::write(&jpg, [0xff, 0xd8, 0xff, 0xe0, 0, 0]).unwrap();
+    let missing = dir.join("gone.png");
+    let spec = SpecRegistry::find_command("script.run").expect("script.run");
+    let call = |result: Value| {
+        let mut mcp = server(FakeClient::ok(result), vec![spec.clone()]);
+        let response = roundtrip(
+            &mut mcp,
+            &[json!({
+                "jsonrpc": "2.0",
+                "id": 36,
+                "method": "tools/call",
+                "params": {"name": "script_run", "arguments": {"code": "return 1;"}}
+            })],
+        );
+        response[0]["result"].clone()
+    };
+    let (png_s, jpg_s) = (png.to_string_lossy(), jpg.to_string_lossy());
+
+    let result = call(json!({"summary": {}, "truncated": false, "result": "ok",
+                             "previews": [jpg_s, png_s, jpg_s]}));
+    let content = result["content"].as_array().unwrap();
+    let mimes: Vec<_> = content.iter().map(|c| c["mimeType"].clone()).collect();
+    assert_eq!(
+        mimes,
+        [Value::Null, json!("image/jpeg"), json!("image/png")]
+    );
+    assert_eq!(
+        STANDARD
+            .decode(content[2]["data"].as_str().unwrap())
+            .unwrap(),
+        png_bytes()
+    );
+    assert!(result["structuredContent"].get("warnings").is_none());
+
+    let result = call(json!({"summary": {}, "truncated": false, "result": "ok"}));
+    assert_eq!(
+        result["content"].as_array().unwrap().len(),
+        1,
+        "no renders, no images"
+    );
+
+    let path = missing.to_string_lossy().to_string();
+    let result = call(json!({"summary": {}, "truncated": false, "result": "ok",
+                             "previews": [path, png_s]}));
+    let content = result["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2, "the readable preview is still attached");
+    assert_eq!(content[1]["mimeType"], "image/png");
+    let warnings = result["structuredContent"]["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].as_str().unwrap().contains(&path),
+        "{warnings:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
 /// A client checking calls against tools/list refuses a bmesh op entry without op, as the daemon does.
 #[test]
 fn bmesh_ops_entries_need_op_in_the_input_schema() {

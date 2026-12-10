@@ -650,7 +650,7 @@ fn mutating_and_image_flags_are_accurate() {
         ("asset.export", false, false),
         ("schema.search", false, false),
         ("schema.describe", false, false),
-        ("script.run", true, false),
+        ("script.run", true, true),
     ];
     assert_eq!(expectations.len(), 34);
     for (name, mutating, returns_image) in expectations {

@@ -35,7 +35,7 @@ pub const MCP_INSTRUCTIONS: &str = "blender-agent: one tool per command (title =
 In code mode call them inside execute as await tools.ba.<tool>(args). ba_describe \
 {\"command\": \"<name>\"} gives a command's signature and an example (full: true for its full \
 text), {\"errors\": true} every error code. A result is structuredContent and the same JSON as \
-text; renders add the picture as an image block. A failed call has isError true and text \
+text; renders add each picture as an image block. A failed call has isError true and text \
 starting with the code (\"NOT_FOUND: ...\"), then the error object as JSON (code mode throws it \
 as the Error message). Values are typed JSON: a text that looks like JSON stays a string. \
 Job-capable tools also take job_name with background: true.";

@@ -1353,7 +1353,6 @@ export default Object.freeze({ data, context });
             }
         }
         if let Some(path) = value["preview"]["path"].as_str()
-            && run.previews.len() < 20
             && !run.previews.iter().any(|f| f == path)
         {
             run.previews.push(path.to_string());

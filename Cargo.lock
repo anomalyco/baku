@@ -51,6 +51,7 @@ dependencies = [
  "ba-protocol",
  "ba-spec",
  "ba-supervisor",
+ "base64",
  "blender-sys",
  "image",
  "libc",

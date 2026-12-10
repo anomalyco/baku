@@ -2,7 +2,7 @@
 //!
 //! Exposes every ba-spec command as an MCP tool with a generated inputSchema,
 //! forwards calls to the in-process Blender daemon over its Unix socket, and
-//! attaches an image block to the results of commands that render.
+//! attaches an image block for each preview in the results of commands that render.
 
 pub mod client;
 pub mod image;

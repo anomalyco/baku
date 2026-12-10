@@ -2,8 +2,8 @@
 //!
 //! A successful call returns the daemon's result as `structuredContent` (it
 //! validates against the tool's outputSchema, see [`crate::tools::output_schema`])
-//! and the same JSON as text, plus an image block for commands that render: the picture is
-//! only ever the image block, never base64 in the text ([`take_image`]). A
+//! and the same JSON as text, plus an image block per preview for commands that render: a picture is
+//! only ever an image block, never base64 in the text ([`take_images`]). A
 //! failed call returns `isError: true` with the error as `structuredContent`
 //! ([`error_value`]) and as text: a line that leads with the stable code, then the
 //! error JSON on a second line. A daemon built from another commit adds one
@@ -17,7 +17,7 @@
 use crate::client::{
     CODE_CONNECTION_ERROR, CODE_DAEMON_ERROR, CODE_PROTOCOL_ERROR, CODE_TIMEOUT, ClientError,
 };
-use crate::image::take_image;
+use crate::image::take_images;
 use crate::tools::{DESCRIBE_TOOL, SESSION_TOOL};
 use ba_protocol::ErrorCode;
 use ba_spec::CommandSpec;
@@ -38,17 +38,18 @@ pub fn tool_result(spec: &CommandSpec, result: &Value) -> Value {
         mcp_job_accepted(&mut structured);
     }
     drop_cli_lines(&mut structured);
-    let image = if spec.returns_image {
-        take_image(&structured).unwrap_or_else(|warning| {
+    let images = if spec.returns_image {
+        let (images, warnings) = take_images(&structured);
+        for warning in warnings {
             add_warning(&mut structured, warning);
-            None
-        })
+        }
+        images
     } else {
-        None
+        Vec::new()
     };
     let text = serde_json::to_string(&structured).unwrap_or_else(|_| "null".to_string());
     let mut content = vec![json!({"type": "text", "text": text})];
-    content.extend(image);
+    content.extend(images);
     json!({"content": content, "structuredContent": structured, "isError": false})
 }
 

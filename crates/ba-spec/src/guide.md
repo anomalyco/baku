@@ -8,7 +8,8 @@ Model
   bpy-identical JavaScript in script.run (D = bpy.data, C = bpy.context; no Python), save,
   render, look at the images. Never reopen a source .blend twice.
   A round is one script.run: edit, then `await ba.session.save({path})` and
-  `return await ba.render.frame({path, preset: 'scene'})` in the same program.
+  `await ba.render.frame({path, preset: 'scene'})` in the same program; MCP attaches each render
+  (the result's previews), so no separate render_frame call.
   Reusable helpers live in ESM .js modules under module_paths, applied to the open scene; no
   builder scripts that rebuild a scene. A module imports what it uses (import bpy from 'bpy';
   import { Vector } from 'mathutils'; import data from './look.json' with { type: 'json' });

@@ -9,6 +9,7 @@ use ba_commands::{HandlerRegistry, SessionState};
 use ba_imaging::MODEL_IMAGE_MAX_EDGE;
 use ba_protocol::{BaConfig, ErrorCode};
 use ba_spec::SpecRegistry;
+use base64::Engine as _;
 use blender_sys::{BlenderEngine, shared_engine};
 use image::GenericImageView;
 use serde_json::{Value, json};
@@ -179,6 +180,52 @@ fn previews_are_model_sized(eng: &BlenderEngine) {
     );
     assert_eq!(run["previews"], json!([run["result"]]), "{run}");
 
+    // Over MCP a script.run that edits, saves and renders twice shows the model both renders, in
+    // call order, model-sized; one that renders nothing attaches nothing.
+    let script_spec = specs.get("script.run").unwrap();
+    let mcp_images = |result: &Value| -> Vec<(String, (u32, u32))> {
+        let content = ba_mcp::result::tool_result(script_spec, result)["content"].clone();
+        content.as_array().unwrap()[1..]
+            .iter()
+            .map(|block| {
+                assert_eq!(block["type"], "image", "{block}");
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(block["data"].as_str().unwrap())
+                    .unwrap();
+                let size = image::load_from_memory(&bytes).unwrap().dimensions();
+                (block["mimeType"].as_str().unwrap().to_string(), size)
+            })
+            .collect()
+    };
+    let round = ok!(
+        "script.run",
+        json!({"code": format!(
+            "D.objects.get('Cube').location.z = 0.5;\n\
+             await ba.session.save({{path: '{blend}'}});\n\
+             await ba.render.frame({{path: '{a}', width: {wide}, height: {high}}});\n\
+             await ba.render.frame({{path: '{b}'}});\n\
+             return 'ok';",
+            blend = dir.join("round.blend").display(),
+            a = dir.join("round_a.png").display(),
+            b = dir.join("round_b.png").display(),
+        )}),
+    );
+    assert_eq!(
+        mcp_images(&round),
+        vec![
+            (
+                "image/jpeg".to_string(),
+                (MODEL_IMAGE_MAX_EDGE, 300 * MODEL_IMAGE_MAX_EDGE / wide)
+            ),
+            ("image/png".to_string(), (64, 36)),
+        ],
+        "{round}"
+    );
+    let edit_only = ok!(
+        "script.run",
+        json!({"code": "D.objects.get('Cube').location.z = 0; return 'ok';"}),
+    );
+    assert_eq!(mcp_images(&edit_only), vec![], "{edit_only}");
     // inline_thumbnail is gone: the preview is the one picture.
     let err = call(
         "render.frame",
