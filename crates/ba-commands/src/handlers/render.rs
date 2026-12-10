@@ -655,11 +655,6 @@ fn set_format(eng: &BlenderEngine, format: &str) -> Result<(), CommandError> {
         })
 }
 
-fn set_color_mode(eng: &BlenderEngine, mode: &str) -> Result<(), CommandError> {
-    eng.rna_set_str("scene.render.image_settings.color_mode", mode)
-        .map_err(|e| err_hint(e, "Allowed color modes: BW, RGB, RGBA."))
-}
-
 fn set_use_file_extension(eng: &BlenderEngine, enabled: bool) -> Result<(), CommandError> {
     eng.rna_set_bool("scene.render.use_file_extension", enabled)
         .map_err(|e| err_hint(e, "Could not update scene.render.use_file_extension."))
@@ -1703,15 +1698,14 @@ fn render_frame_rgba(
     samples: i32,
     simplify_subdiv: i32,
     temp_dir: &Path,
-    alpha: bool,
 ) -> Result<(RgbaImage, BaRenderResult), CommandError> {
     ensure_render_device(eng, engine)?;
     let guard = SceneFormatGuard::capture(eng);
-    // The pixel path reads the scene's colour mode but never writes a file, so it must not touch
+    // The pixel path converts with the scene's colour mode, as Blender's writer does for a still
+    // and every frame of an animation, but never writes a file, so it must not touch
     // `file_format`: writing that property re-derives `im_format.linear_colorspace_settings`
     // (an empty colour space becomes the format's default), which no restore can undo through
     // RNA. Only the TARGA fallback that actually writes a file sets the output format.
-    set_color_mode(eng, if alpha { "RGBA" } else { "RGB" })?;
 
     let temp = TempFile(unique_path(temp_dir, "ba-render"));
     if percentage == 100
@@ -1986,7 +1980,8 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     let (camera_name, camera_source) = camera_used(eng, params, frame)?;
     let camera = CameraOverride::apply(eng, params)?;
     let film = FilmOverride::apply(eng, params)?;
-    let alpha = film_transparent(eng);
+    // The file has an alpha channel when the scene's colour mode has one, as stock's does.
+    let alpha = rna_str(eng, "scene.render.image_settings.color_mode").as_deref() == Some("RGBA");
     let (width_px, height_px, render_ms, bytes, stats, picture) = if format == "PNG" {
         let (image, res) = render_frame_rgba(
             eng,
@@ -1998,7 +1993,6 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             samples,
             simplify,
             &ctx.state.shm_dir,
-            alpha,
         )?;
         // Rendered: the PNG encode, the statistics and the preview need no GPU.
         super::gpu::release_slot();
@@ -2049,7 +2043,6 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         let display = if format == "JPEG" {
             None
         } else {
-            set_color_mode(eng, if alpha { "RGBA" } else { "RGB" })?;
             let (rgba, w, h) = eng.render_result_rgba().map_err(map_err)?;
             Some(RgbaImage {
                 width: w.max(0) as u32,
@@ -2294,7 +2287,6 @@ pub fn handle_contact_sheet(
 
     let guard = SceneFormatGuard::capture(eng);
     set_format(eng, TGA_FORMAT)?;
-    set_color_mode(eng, "RGB")?;
     set_use_file_extension(eng, false)?;
 
     let pattern = tile_dir.path().join("tile_####");
@@ -4693,7 +4685,8 @@ mod tests {
         // Setting the output format directly (script.run does this now) goes through the
         // same writer a render uses.
         set_format(&eng, "PNG").expect("PNG format");
-        set_color_mode(&eng, "RGB").unwrap();
+        eng.rna_set_str("scene.render.image_settings.color_mode", "RGB")
+            .unwrap();
         set_use_file_extension(&eng, true).unwrap();
         assert_eq!(
             set_format(&eng, "GIF").unwrap_err().code,
@@ -4708,7 +4701,8 @@ mod tests {
         {
             let guard = SceneFormatGuard::capture(&eng);
             set_format(&eng, TGA_FORMAT).unwrap();
-            set_color_mode(&eng, "RGB").unwrap();
+            eng.rna_set_str("scene.render.image_settings.color_mode", "RGBA")
+                .unwrap();
             set_use_file_extension(&eng, false).unwrap();
             assert_eq!(
                 rna_str(&eng, "scene.render.image_settings.file_format").as_deref(),
