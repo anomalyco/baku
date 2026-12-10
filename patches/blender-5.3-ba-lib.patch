@@ -8410,10 +8410,10 @@ index 00000000..46cc2adf
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..b0bf00ef
+index 00000000..69ccec0c
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,4538 @@
+@@ -0,0 +1,4547 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -8440,6 +8440,7 @@ index 00000000..b0bf00ef
 +#include <limits>
 +#include <optional>
 +#include <unordered_map>
++#include <utility>
 +
 +#include "MEM_guardedalloc.h"
 +
@@ -8558,32 +8559,40 @@ index 00000000..b0bf00ef
 +};
 +std::vector<PendingAnimWrite> g_pending_anim_writes;
 +
-+/** RNA functions that touch files: refused (see the design note). */
-+const char *const DENIED_FUNCTIONS[] = {
-+    "Image.save",
-+    "Image.save_render",
-+    "Image.unpack",
-+    "ImagePackedFile.save",
-+    "Sound.unpack",
-+    "VectorFont.unpack",
-+    "Library.reload",
-+    "BlendDataLibraries.write",
-+    "BlendDataLibraries.load",
-+    "BlendDataTexts.load",
-+    "MovieClip.reload",
-+    "StudioLights.load",
-+    "VolumeGrids.load",
-+    "VolumeGrids.save",
-+    "RenderResult.load_from_file",
-+    "RenderLayer.load_from_file",
-+    "Depsgraph.debug_relations_graphviz",
-+    "Depsgraph.debug_stats_gnuplot",
-+    "StripsTopLevel.new_image",
-+    "StripsTopLevel.new_movie",
-+    "StripsTopLevel.new_sound",
-+    "StripsMeta.new_image",
-+    "StripsMeta.new_movie",
-+    "StripsMeta.new_sound",
++/** RNA functions that touch files: refused (see the design note), each with what a script can do
++ * instead: a real ba command or binding, or plainly none. */
++const char *const SAVE_IMAGE =
++    "no ba command saves an Image; Image.pixels reads its pixels without a file, render.frame writes "
++    "a rendered image, fs.write writes text";
++const char *const UNPACK =
++    "no ba command unpacks files; packed data stays in the .blend session.save writes";
++const char *const NONE = "ba has no equivalent";
++const char *const NEW_STRIP = "ba has no equivalent: no ba command adds sequencer strips";
++const std::pair<const char *, const char *> DENIED_FUNCTIONS[] = {
++    {"Image.save", SAVE_IMAGE},
++    {"Image.save_render", SAVE_IMAGE},
++    {"ImagePackedFile.save", SAVE_IMAGE},
++    {"Image.unpack", UNPACK},
++    {"Sound.unpack", UNPACK},
++    {"VectorFont.unpack", UNPACK},
++    {"Library.reload",
++     "no ba command reloads a library; session.open reopens the file with its libraries"},
++    {"BlendDataTexts.load", "read the file with fs.read, then D.texts.new(name).from_string(text)"},
++    {"StudioLights.load", NONE},
++    {"VolumeGrids.load", NONE},
++    {"VolumeGrids.save", NONE},
++    {"RenderResult.load_from_file", NONE},
++    {"RenderLayer.load_from_file", NONE},
++    {"Depsgraph.debug_relations_graphviz", NONE},
++    {"Depsgraph.debug_stats_gnuplot", NONE},
++    {"StripsTopLevel.new_image", NEW_STRIP},
++    {"StripsTopLevel.new_movie", NEW_STRIP},
++    {"StripsTopLevel.new_sound",
++     "ba has no equivalent; render.sequence {audio} puts a soundtrack in its MP4"},
++    {"StripsMeta.new_image", NEW_STRIP},
++    {"StripsMeta.new_movie", NEW_STRIP},
++    {"StripsMeta.new_sound",
++     "ba has no equivalent; render.sequence {audio} puts a soundtrack in its MP4"},
 +};
 +
 +/** The kind of the last failure, for the program's Error.code. */
@@ -8604,16 +8613,17 @@ index 00000000..b0bf00ef
 +  return false;
 +}
 +
-+bool denied_function(StructRNA *srna, FunctionRNA *func)
++/** What a script does instead of a refused function, or null when the function is allowed. */
++const char *denied_function(StructRNA *srna, FunctionRNA *func)
 +{
 +  const std::string key = std::string(srna ? RNA_struct_identifier(srna) : "") + "." +
 +                          RNA_function_identifier(func);
-+  for (const char *d : DENIED_FUNCTIONS) {
-+    if (key == d) {
-+      return true;
++  for (const auto &[name, instead] : DENIED_FUNCTIONS) {
++    if (key == name) {
++      return instead;
 +    }
 +  }
-+  return false;
++  return nullptr;
 +}
 +
 +/** Preferences change the machine, not the scene: read-only from scripts. */
@@ -10868,9 +10878,8 @@ index 00000000..b0bf00ef
 +    fail_code("RNA_READ_ONLY", fname + " is read-only under Preferences");
 +    return BA_ERR_INVALID_STATE;
 +  }
-+  if (denied_function(ti.srna, fn)) {
-+    fail_code("RNA_DENIED",
-+              fname + " touches files and cannot run inside a script; use the ba command for it");
++  if (const char *instead = denied_function(ti.srna, fn)) {
++    fail_code("RNA_DENIED", fname + " touches files and cannot run inside a script: " + instead);
 +    return BA_ERR_INVALID_STATE;
 +  }
 +  ParameterList parms;

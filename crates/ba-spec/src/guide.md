@@ -11,7 +11,9 @@ Model
   `await ba.render.frame({path, preset: 'scene'})` in the same program; MCP attaches each render
   (the result's previews), so no separate render_frame call.
   Reusable helpers live in ESM .js modules under module_paths, applied to the open scene; no
-  builder scripts that rebuild a scene. A module imports what it uses (import bpy from 'bpy';
+  builder scripts that rebuild a scene. A helper the next programs need again (projection, image
+  loading, a fitter): fs.write('h.js', src) once with root and module_paths the same directory,
+  then import { f } from './h.js' instead of re-sending it; a rewritten file is read anew. A module imports what it uses (import bpy from 'bpy';
   import { Vector } from 'mathutils'; import data from './look.json' with { type: 'json' });
   programs also have D, C, bpy and the mathutils names as globals.
   script.run takes the program inline as code; path only for an existing file.

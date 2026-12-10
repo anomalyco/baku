@@ -1360,3 +1360,93 @@ fn near_names_are_refused_for_dot_access_only() {
         );
     });
 }
+
+/// A refused file function says what a script can do instead: every ba command or fs method it
+/// names exists, and one with no equivalent says so. One call per family of refused functions.
+#[test]
+fn refused_file_functions_name_what_exists() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let lib = std::env::temp_dir().join(format!("ba-refused-lib-{}.blend", std::process::id()));
+        s.run("D.materials.new('LibMat').use_fake_user = true; return 1;");
+        s.ok("session.save", json!({"path": lib, "copy": true}));
+        s.ok("session.reset", json!({}));
+        let out = s.ok(
+            "script.run",
+            json!({"code": r#"
+            const fail = (f) => { try { f(); return null; } catch (e) { return e.message; } };
+            const img = D.images.new("img", 4, 4);
+            D.libraries.load(params.lib, {link: true, materials: ["LibMat"]});
+            const se = C.scene.sequence_editor_create();
+            const dg = C.evaluated_depsgraph_get();
+            const vol = D.volumes.new("vol");
+            return {
+              image: [fail(() => img.save()), fail(() => img.save_render("/tmp/ba-x.png"))],
+              unpack: [fail(() => img.unpack())],
+              library: [fail(() => D.libraries[0].reload())],
+              text: [fail(() => D.texts.load("/tmp/ba-x.txt"))],
+              none: [fail(() => dg.debug_stats_gnuplot("/tmp/ba-a", "/tmp/ba-b")), fail(() => vol.grids.load())],
+              strips: [fail(() => se.strips.new_image("a", "/tmp/ba-x.png", 1, 1)), fail(() => se.strips.new_sound("s", "/tmp/ba-x.wav", 1, 1))],
+            };
+            "#, "params": {"lib": lib}}),
+        )["result"]
+            .clone();
+        let commands = s.specs.names();
+        let categories: Vec<&str> = commands
+            .iter()
+            .filter_map(|c| c.split_once('.').map(|(cat, _)| cat))
+            .collect();
+        let fs_methods = ["fs.read", "fs.write", "fs.list", "fs.exists", "fs.stat"];
+        // Whether the message names a real command or fs method (and nothing that isn't one), or
+        // says there is none.
+        let names_what_exists = |message: &str| {
+            let mut named = false;
+            for token in message.split(|c: char| !(c.is_ascii_lowercase() || c == '_' || c == '.'))
+            {
+                let token = token.trim_matches('.');
+                let Some((head, _)) = token.split_once('.') else {
+                    continue;
+                };
+                if commands.iter().any(|c| c == token) || fs_methods.contains(&token) {
+                    named = true;
+                } else {
+                    assert!(
+                        head != "fs" && !categories.contains(&head),
+                        "names '{token}', which is not a ba command: {message}"
+                    );
+                }
+            }
+            named || message.contains("no equivalent") || message.contains("no ba command")
+        };
+        for (family, calls) in out.as_object().unwrap() {
+            for message in calls.as_array().unwrap() {
+                let message = message
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{family}: not refused: {out}"));
+                assert!(names_what_exists(message), "{family}: {message}");
+            }
+        }
+        // Where ba has a real way, the message names it.
+        for (family, name) in [
+            ("image", "render.frame"),
+            ("library", "session.open"),
+            ("text", "fs.read"),
+        ] {
+            assert!(
+                out[family][0].as_str().unwrap().contains(name),
+                "{family}: {out}"
+            );
+        }
+        assert!(
+            out["strips"][1]
+                .as_str()
+                .unwrap()
+                .contains("render.sequence"),
+            "{out}"
+        );
+        let _ = std::fs::remove_file(&lib);
+    });
+}
