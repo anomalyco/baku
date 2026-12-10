@@ -12,6 +12,7 @@
 //! - compose_contact_sheet(tiles, cols, border, label_scale, out_path)
 //! - diff_rgba8(a, b, width, alpha) -> PixelDiff, judged by a PixelTolerance (tests)
 
+pub mod align;
 mod compare;
 mod contact_sheet;
 mod font;
@@ -23,8 +24,9 @@ pub use compare::{PixelDiff, PixelTolerance, diff_rgba8};
 pub use contact_sheet::{
     CellInfo, ContactSheetInfo, ContactSheetOptions, ContactSheetTile, DEFAULT_BACKGROUND,
     DEFAULT_LABEL_COLOR, DEFAULT_LABEL_PLATE, DEFAULT_MAX_PIXELS, LabelPosition, RgbTile,
-    auto_cols, auto_label_scale, compose_contact_sheet, compose_contact_sheet_rgb8,
-    compose_contact_sheet_with, frame_label, label_band_height, title_strip_height,
+    auto_cols, auto_label_scale, compose_contact_sheet, compose_contact_sheet_image,
+    compose_contact_sheet_rgb8, compose_contact_sheet_with, frame_label, label_band_height,
+    title_strip_height,
 };
 pub use model_image::{
     MODEL_IMAGE_MAX_BASE64_BYTES, MODEL_IMAGE_MAX_EDGE, ModelImage, base64_len, is_transparent,

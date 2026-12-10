@@ -1,0 +1,966 @@
+//! Image alignment between a render and a reference image of the same size: block matching by
+//! FFT cross-correlation, a global similarity transform fitted to the block matches, edges and
+//! the edge (chamfer) distance between them, and mean luma and colour. Classical measures only,
+//! deterministic: f64 arithmetic in a fixed order, no threads, so the same pixels give the same
+//! numbers.
+//!
+//! Conventions: pixel coordinates are x right, y down, with (0, 0) the top-left pixel's
+//! corner. A shift [dx, dy] says where the reference shows what the render shows: content at
+//! render pixel p appears at reference pixel p + shift, so moving the render's content by
+//! +dx, +dy lines it up with the reference. Luma is Rec. 709 (0.2126 R + 0.7152 G + 0.0722 B) of
+//! the 8-bit display values, 0..1.
+
+use image::{RgbImage, imageops};
+
+/// Luma of an RGB8 image, row-major, 0..1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Luma {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<f64>,
+}
+
+impl Luma {
+    /// Rec. 709 luma of an RGB8 image.
+    pub fn from_rgb8(img: &RgbImage) -> Self {
+        let data = img
+            .pixels()
+            .map(|p| {
+                (0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]))
+                    / 255.0
+            })
+            .collect();
+        Self {
+            width: img.width(),
+            height: img.height(),
+            data,
+        }
+    }
+
+    fn at(&self, x: i64, y: i64) -> Option<f64> {
+        (x >= 0 && y >= 0 && x < i64::from(self.width) && y < i64::from(self.height))
+            .then(|| self.data[(y as usize) * self.width as usize + x as usize])
+    }
+
+    /// Mean of `factor` x `factor` blocks (the last partial blocks too).
+    fn box_down(&self, factor: u32) -> Self {
+        if factor <= 1 {
+            return self.clone();
+        }
+        let (w, h) = (self.width.div_ceil(factor), self.height.div_ceil(factor));
+        let mut data = vec![0.0; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let (mut sum, mut n) = (0.0, 0.0);
+                for yy in y * factor..((y + 1) * factor).min(self.height) {
+                    for xx in x * factor..((x + 1) * factor).min(self.width) {
+                        sum += self.data[(yy * self.width + xx) as usize];
+                        n += 1.0;
+                    }
+                }
+                data[(y * w + x) as usize] = sum / n;
+            }
+        }
+        Self {
+            width: w,
+            height: h,
+            data,
+        }
+    }
+}
+
+/// How a reference image was made the render's size: the centred crop of the reference that
+/// has the render's aspect ratio, scaled uniformly to the render's size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReferenceFit {
+    /// The reference file's size.
+    pub source: [u32; 2],
+    /// The crop of the reference used, [x, y, width, height] in reference pixels; the whole
+    /// image when the aspects agree.
+    pub crop: [u32; 4],
+    /// Render pixels per reference pixel.
+    pub scale: f64,
+    /// The aspect ratios differ, so part of the reference was cropped away.
+    pub aspect_differs: bool,
+}
+
+/// The reference made the render's `width` x `height`: its largest centred crop with the
+/// render's aspect ratio (none when the aspects agree), resized with a Lanczos3 filter (not at
+/// all when the sizes agree).
+pub fn fit_reference(reference: &RgbImage, width: u32, height: u32) -> (RgbImage, ReferenceFit) {
+    let (rw, rh) = reference.dimensions();
+    let (w, h) = (u64::from(width), u64::from(height));
+    let (cw, ch) = if u64::from(rw) * h > w * u64::from(rh) {
+        // Wider than the render: keep the full height.
+        (
+            (((u64::from(rh) * w) as f64 / h as f64).round() as u32).clamp(1, rw),
+            rh,
+        )
+    } else {
+        (
+            rw,
+            (((u64::from(rw) * h) as f64 / w as f64).round() as u32).clamp(1, rh),
+        )
+    };
+    let (cx, cy) = ((rw - cw) / 2, (rh - ch) / 2);
+    let fit = ReferenceFit {
+        source: [rw, rh],
+        crop: [cx, cy, cw, ch],
+        scale: f64::from(width) / f64::from(cw),
+        aspect_differs: (cw, ch) != (rw, rh),
+    };
+    let cropped = if fit.aspect_differs {
+        imageops::crop_imm(reference, cx, cy, cw, ch).to_image()
+    } else {
+        reference.clone()
+    };
+    let fitted = if (cw, ch) == (width, height) {
+        cropped
+    } else {
+        imageops::resize(&cropped, width, height, imageops::FilterType::Lanczos3)
+    };
+    (fitted, fit)
+}
+
+// --------------------------------------------------------------------------- //
+// FFT and phase correlation
+// --------------------------------------------------------------------------- //
+
+/// In-place radix-2 FFT of a power-of-two length; `inverse` scales by 1/n.
+fn fft(re: &mut [f64], im: &mut [f64], inverse: bool) {
+    let n = re.len();
+    let mut j = 0;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j |= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2;
+    while len <= n {
+        let angle = 2.0 * std::f64::consts::PI / len as f64 * if inverse { 1.0 } else { -1.0 };
+        let (wr, wi) = (angle.cos(), angle.sin());
+        for start in (0..n).step_by(len) {
+            let (mut cr, mut ci) = (1.0, 0.0);
+            for k in 0..len / 2 {
+                let (a, b) = (start + k, start + k + len / 2);
+                let (tr, ti) = (re[b] * cr - im[b] * ci, re[b] * ci + im[b] * cr);
+                re[b] = re[a] - tr;
+                im[b] = im[a] - ti;
+                re[a] += tr;
+                im[a] += ti;
+                let next = cr * wr - ci * wi;
+                ci = cr * wi + ci * wr;
+                cr = next;
+            }
+        }
+        len <<= 1;
+    }
+    if inverse {
+        for v in re.iter_mut().chain(im.iter_mut()) {
+            *v /= n as f64;
+        }
+    }
+}
+
+/// 2D FFT of a w x h (powers of two) row-major grid.
+fn fft2(re: &mut [f64], im: &mut [f64], w: usize, h: usize, inverse: bool) {
+    for row in 0..h {
+        fft(
+            &mut re[row * w..(row + 1) * w],
+            &mut im[row * w..(row + 1) * w],
+            inverse,
+        );
+    }
+    let (mut cr, mut ci) = (vec![0.0; h], vec![0.0; h]);
+    for col in 0..w {
+        for row in 0..h {
+            cr[row] = re[row * w + col];
+            ci[row] = im[row * w + col];
+        }
+        fft(&mut cr, &mut ci, inverse);
+        for row in 0..h {
+            re[row * w + col] = cr[row];
+            im[row * w + col] = ci[row];
+        }
+    }
+}
+
+/// Top-left corner of a pw x ph patch centred as near (cx, cy) as the image allows: inside it
+/// when it fits, so no image border shows in the patch (a border lies at the same place in both
+/// patches and would correlate at zero shift).
+fn patch_origin(img: &Luma, cx: f64, cy: f64, pw: usize, ph: usize) -> (i64, i64) {
+    let clamp = |o: f64, size: usize, extent: u32| {
+        let o = o.round() as i64;
+        let max = i64::from(extent) - size as i64;
+        if max >= 0 { o.clamp(0, max) } else { o }
+    };
+    (
+        clamp(cx - pw as f64 / 2.0, pw, img.width),
+        clamp(cy - ph as f64 / 2.0, ph, img.height),
+    )
+}
+
+/// The pw x ph patch of `img` with its top-left at (x0, y0), which may be fractional (sampled
+/// bilinearly, edges clamped), its mean subtracted and a Hann window applied.
+fn windowed_patch_at(img: &Luma, x0: f64, y0: f64, pw: usize, ph: usize) -> Vec<f64> {
+    let (w, h) = (i64::from(img.width), i64::from(img.height));
+    let v = |x: i64, y: i64| img.data[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
+    let (fx, fy) = (x0.floor(), y0.floor());
+    let (ax, ay) = (x0 - fx, y0 - fy);
+    let (ix, iy) = (fx as i64, fy as i64);
+    let mut patch = Vec::with_capacity(pw * ph);
+    for y in 0..ph as i64 {
+        for x in 0..pw as i64 {
+            let (px, py) = (ix + x, iy + y);
+            patch.push(
+                v(px, py) * (1.0 - ax) * (1.0 - ay)
+                    + v(px + 1, py) * ax * (1.0 - ay)
+                    + v(px, py + 1) * (1.0 - ax) * ay
+                    + v(px + 1, py + 1) * ax * ay,
+            );
+        }
+    }
+    let mean = patch.iter().sum::<f64>() / patch.len().max(1) as f64;
+    let hann =
+        |i: usize, n: usize| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos();
+    for y in 0..ph {
+        for x in 0..pw {
+            let v = &mut patch[y * pw + x];
+            *v = (*v - mean) * hann(x, pw) * hann(y, ph);
+        }
+    }
+    patch
+}
+
+/// The pw x ph patch of `img` at (x0, y0), its mean subtracted and a Hann window applied;
+/// pixels outside the image (only when the image is smaller than the patch) count as the mean.
+fn windowed_patch(img: &Luma, x0: i64, y0: i64, pw: usize, ph: usize) -> Vec<f64> {
+    let mut patch = vec![f64::NAN; pw * ph];
+    let (mut sum, mut n) = (0.0, 0.0);
+    for y in 0..ph {
+        for x in 0..pw {
+            if let Some(v) = img.at(x0 + x as i64, y0 + y as i64) {
+                patch[y * pw + x] = v;
+                sum += v;
+                n += 1.0;
+            }
+        }
+    }
+    let mean = if n > 0.0 { sum / n } else { 0.0 };
+    let hann =
+        |i: usize, n: usize| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos();
+    for y in 0..ph {
+        for x in 0..pw {
+            let v = &mut patch[y * pw + x];
+            let centred = if v.is_nan() { 0.0 } else { *v - mean };
+            *v = centred * hann(x, pw) * hann(y, ph);
+        }
+    }
+    patch
+}
+
+/// Cross-correlation of two equally sized windowed, zero-mean patches by FFT: the shift d with
+/// b(p) = a(p - d) at the correlation peak, refined to a fraction of a pixel by a parabola
+/// through the peak and its neighbours on each axis, and the peak normalised by both patches'
+/// energy (1 for identical content, near 0 for unrelated content). Plain rather than
+/// phase-only correlation: whitening the spectrum amplifies the 8-bit quantisation noise of
+/// real images and flattens the peak.
+fn correlate(a: &[f64], b: &[f64], w: usize, h: usize) -> ([f64; 2], f64) {
+    let energy = |p: &[f64]| p.iter().map(|v| v * v).sum::<f64>();
+    let norm = (energy(a) * energy(b)).sqrt();
+    let (mut ar, mut ai) = (a.to_vec(), vec![0.0; w * h]);
+    let (mut br, mut bi) = (b.to_vec(), vec![0.0; w * h]);
+    fft2(&mut ar, &mut ai, w, h, false);
+    fft2(&mut br, &mut bi, w, h, false);
+    let (mut cr, mut ci) = (vec![0.0; w * h], vec![0.0; w * h]);
+    for k in 0..w * h {
+        // B * conj(A).
+        cr[k] = br[k] * ar[k] + bi[k] * ai[k];
+        ci[k] = bi[k] * ar[k] - br[k] * ai[k];
+    }
+    fft2(&mut cr, &mut ci, w, h, true);
+    let mut best = 0;
+    for k in 1..w * h {
+        if cr[k] > cr[best] {
+            best = k;
+        }
+    }
+    let (px, py) = (best % w, best / w);
+    let at = |x: usize, y: usize| cr[(y % h) * w + (x % w)];
+    let sub = |m: f64, c: f64, p: f64| {
+        let d = m - 2.0 * c + p;
+        if d < -1e-12 {
+            (0.5 * (m - p) / d).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        }
+    };
+    let c = at(px, py);
+    let fx = sub(at(px + w - 1, py), c, at(px + 1, py));
+    let fy = sub(at(px, py + h - 1), c, at(px, py + 1));
+    let signed = |p: usize, n: usize| {
+        if p > n / 2 {
+            p as f64 - n as f64
+        } else {
+            p as f64
+        }
+    };
+    let response = if norm > 1e-12 { c / norm } else { 0.0 };
+    ([signed(px, w) + fx, signed(py, h) + fy], response)
+}
+
+// --------------------------------------------------------------------------- //
+// Block matching and the global transform
+// --------------------------------------------------------------------------- //
+
+/// One cell of a block match between a render and a reference.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockMatch {
+    /// [column, row] of the cell in the grid, from the top-left.
+    pub cell: [u32; 2],
+    /// The cell's centre in render pixels.
+    pub center: [f64; 2],
+    /// Where the reference shows the render's content at `center`, relative to it, in pixels.
+    pub shift: [f64; 2],
+    /// Normalised cross-correlation at the match, about 1 for a clean match and near 0 for
+    /// none: a weight for the match, not a threshold.
+    pub response: f64,
+}
+
+fn pow2_at_least(n: u32) -> usize {
+    (n.max(2) as usize).next_power_of_two()
+}
+
+/// The gross shift of the whole reference against the whole render, from the cross-correlation
+/// of both box-filtered to at most 256 px on the long side.
+fn coarse_shift(render: &Luma, reference: &Luma) -> [f64; 2] {
+    let factor = render.width.max(render.height).div_ceil(256).max(1);
+    let (a, b) = (render.box_down(factor), reference.box_down(factor));
+    let (pw, ph) = (pow2_at_least(a.width), pow2_at_least(a.height));
+    let (shift, _) = correlate(
+        &windowed_patch(&a, 0, 0, pw, ph),
+        &windowed_patch(&b, 0, 0, pw, ph),
+        pw,
+        ph,
+    );
+    [shift[0] * f64::from(factor), shift[1] * f64::from(factor)]
+}
+
+/// Block matching of a render against a reference of the same size on a `cols` x `rows` grid:
+/// the gross shift from whole-image cross-correlation, then per cell the cross-correlation of
+/// a windowed power-of-two patch of the render around the cell centre (at least the cell's
+/// size, at most the image's, kept inside the image) with the reference's patch at the same
+/// place moved by that shift, refined twice with the reference patch resampled at the shift
+/// found so far (the residual is then a fraction of a pixel, where the peak is most accurate).
+/// A match's `center` is its render patch's centre. Cells in row-major order.
+pub fn block_match(render: &Luma, reference: &Luma, cols: u32, rows: u32) -> Vec<BlockMatch> {
+    assert_eq!(
+        (render.width, render.height),
+        (reference.width, reference.height),
+        "block_match needs images of the same size"
+    );
+    let coarse = coarse_shift(render, reference);
+    let offset = [coarse[0].round(), coarse[1].round()];
+    let (cols, rows) = (cols.max(1), rows.max(1));
+    let cell_w = render.width.div_ceil(cols);
+    let cell_h = render.height.div_ceil(rows);
+    let fit = |cell: u32, extent: u32| {
+        let p = pow2_at_least(cell);
+        if p as u32 <= extent || p <= 2 {
+            p
+        } else {
+            p / 2
+        }
+    };
+    let (pw, ph) = (fit(cell_w, render.width), fit(cell_h, render.height));
+    let mut out = Vec::with_capacity((cols * rows) as usize);
+    for row in 0..rows {
+        for col in 0..cols {
+            let x0 = f64::from(col * render.width / cols);
+            let x1 = f64::from((col + 1) * render.width / cols);
+            let y0 = f64::from(row * render.height / rows);
+            let y1 = f64::from((row + 1) * render.height / rows);
+            let (ax, ay) = patch_origin(render, (x0 + x1) / 2.0, (y0 + y1) / 2.0, pw, ph);
+            let center = [ax as f64 + pw as f64 / 2.0, ay as f64 + ph as f64 / 2.0];
+            let (bx, by) = patch_origin(
+                reference,
+                center[0] + offset[0],
+                center[1] + offset[1],
+                pw,
+                ph,
+            );
+            let a = windowed_patch(render, ax, ay, pw, ph);
+            let b = windowed_patch(reference, bx, by, pw, ph);
+            let (first, mut response) = correlate(&a, &b, pw, ph);
+            let mut shift = [(bx - ax) as f64 + first[0], (by - ay) as f64 + first[1]];
+            for _ in 0..2 {
+                let b = windowed_patch_at(
+                    reference,
+                    ax as f64 + shift[0],
+                    ay as f64 + shift[1],
+                    pw,
+                    ph,
+                );
+                let (residual, r) = correlate(&a, &b, pw, ph);
+                // Only a sub-pixel residual refines; a larger one is another peak.
+                if residual[0].abs() <= 1.0 && residual[1].abs() <= 1.0 {
+                    shift = [shift[0] + residual[0], shift[1] + residual[1]];
+                    response = r;
+                }
+            }
+            out.push(BlockMatch {
+                cell: [col, row],
+                center,
+                shift,
+                response,
+            });
+        }
+    }
+    out
+}
+
+/// A similarity transform from render to reference pixels: reference = scale * R(rotation) *
+/// (render - centre) + centre + shift, the centre being the image centre.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Similarity {
+    /// Where the reference shows the render's image centre, relative to it, in pixels.
+    pub shift: [f64; 2],
+    /// Reference size over render size of the same content.
+    pub scale: f64,
+    /// Rotation in degrees, positive clockwise on screen (y down).
+    pub rotation_deg: f64,
+}
+
+/// The similarity transform best fitting the block matches: least squares weighted by each
+/// match's response, refined by iteratively reweighted least squares with Cauchy weights whose
+/// scale is the matches' median residual, so a few wrong matches barely pull it.
+pub fn fit_similarity(matches: &[BlockMatch], width: u32, height: u32) -> Similarity {
+    let (cx, cy) = (f64::from(width) / 2.0, f64::from(height) / 2.0);
+    let mut weights: Vec<f64> = matches.iter().map(|m| m.response.max(0.0)).collect();
+    let mut params = [1.0, 0.0, 0.0, 0.0];
+    for _ in 0..10 {
+        // Normal equations for q = [a -b; b a] p + t.
+        let mut ata = [[0.0f64; 4]; 4];
+        let mut atb = [0.0f64; 4];
+        for (m, w) in matches.iter().zip(&weights) {
+            let (px, py) = (m.center[0] - cx, m.center[1] - cy);
+            let (qx, qy) = (px + m.shift[0], py + m.shift[1]);
+            for (row, q) in [([px, -py, 1.0, 0.0], qx), ([py, px, 0.0, 1.0], qy)] {
+                for i in 0..4 {
+                    atb[i] += w * row[i] * q;
+                    for j in 0..4 {
+                        ata[i][j] += w * row[i] * row[j];
+                    }
+                }
+            }
+        }
+        if let Some(solved) = solve4(ata, atb) {
+            params = solved;
+        }
+        let residuals: Vec<f64> = matches
+            .iter()
+            .map(|m| {
+                let (px, py) = (m.center[0] - cx, m.center[1] - cy);
+                let (a, b, tx, ty) = (params[0], params[1], params[2], params[3]);
+                let ex = a * px - b * py + tx - (px + m.shift[0]);
+                let ey = b * px + a * py + ty - (py + m.shift[1]);
+                (ex * ex + ey * ey).sqrt()
+            })
+            .collect();
+        let mut sorted = residuals.clone();
+        sorted.sort_by(f64::total_cmp);
+        let scale = sorted
+            .get(sorted.len() / 2)
+            .copied()
+            .unwrap_or(0.0)
+            .max(1e-3);
+        for ((w, m), r) in weights.iter_mut().zip(matches).zip(&residuals) {
+            *w = m.response.max(0.0) / (1.0 + (r / scale).powi(2));
+        }
+    }
+    let (a, b) = (params[0], params[1]);
+    Similarity {
+        shift: [params[2], params[3]],
+        scale: (a * a + b * b).sqrt(),
+        rotation_deg: b.atan2(a).to_degrees(),
+    }
+}
+
+impl Similarity {
+    /// Where the reference shows render pixel `p`.
+    pub fn apply(&self, p: [f64; 2], width: u32, height: u32) -> [f64; 2] {
+        let (cx, cy) = (f64::from(width) / 2.0, f64::from(height) / 2.0);
+        let (s, c) = self.rotation_deg.to_radians().sin_cos();
+        let (dx, dy) = (p[0] - cx, p[1] - cy);
+        [
+            self.scale * (c * dx - s * dy) + cx + self.shift[0],
+            self.scale * (s * dx + c * dy) + cy + self.shift[1],
+        ]
+    }
+}
+
+/// The reference resampled (bilinear, edges clamped) so that its pixel p shows what the
+/// reference shows at `t`(p): with `t` right, it lines up with the render.
+fn warp(reference: &Luma, t: &Similarity) -> Luma {
+    let (w, h) = (reference.width, reference.height);
+    let v = |x: i64, y: i64| {
+        reference.data
+            [(y.clamp(0, i64::from(h) - 1) * i64::from(w) + x.clamp(0, i64::from(w) - 1)) as usize]
+    };
+    let mut data = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            // Pixel centres: sample at the reference point of this pixel's centre.
+            let q = t.apply([f64::from(x) + 0.5, f64::from(y) + 0.5], w, h);
+            let (fx, fy) = (q[0] - 0.5, q[1] - 0.5);
+            let (x0, y0) = (fx.floor(), fy.floor());
+            let (ax, ay) = (fx - x0, fy - y0);
+            let (x0, y0) = (x0 as i64, y0 as i64);
+            data.push(
+                v(x0, y0) * (1.0 - ax) * (1.0 - ay)
+                    + v(x0 + 1, y0) * ax * (1.0 - ay)
+                    + v(x0, y0 + 1) * (1.0 - ax) * ay
+                    + v(x0 + 1, y0 + 1) * ax * ay,
+            );
+        }
+    }
+    Luma {
+        width: w,
+        height: h,
+        data,
+    }
+}
+
+/// The similarity between a render and a reference of the same size: [`fit_similarity`] to the
+/// `cols` x `rows` block matches, then refined twice by matching the render against the
+/// reference warped by the estimate so far (the residual is small, where the correlation peak is
+/// most accurate) and fitting the composed correspondences again.
+pub fn estimate_similarity(render: &Luma, reference: &Luma, cols: u32, rows: u32) -> Similarity {
+    let (w, h) = (render.width, render.height);
+    let mut estimate = fit_similarity(&block_match(render, reference, cols, rows), w, h);
+    for _ in 0..2 {
+        let warped = warp(reference, &estimate);
+        let matches: Vec<BlockMatch> = block_match(render, &warped, cols, rows)
+            .into_iter()
+            .map(|m| {
+                let q = estimate.apply([m.center[0] + m.shift[0], m.center[1] + m.shift[1]], w, h);
+                BlockMatch {
+                    shift: [q[0] - m.center[0], q[1] - m.center[1]],
+                    ..m
+                }
+            })
+            .collect();
+        estimate = fit_similarity(&matches, w, h);
+    }
+    estimate
+}
+
+/// Gaussian elimination with partial pivoting of a 4x4 system.
+fn solve4(mut m: [[f64; 4]; 4], mut v: [f64; 4]) -> Option<[f64; 4]> {
+    for col in 0..4 {
+        let pivot = (col..4).max_by(|&a, &b| m[a][col].abs().total_cmp(&m[b][col].abs()))?;
+        if m[pivot][col].abs() < 1e-12 {
+            return None;
+        }
+        m.swap(col, pivot);
+        v.swap(col, pivot);
+        for row in col + 1..4 {
+            let f = m[row][col] / m[col][col];
+            for k in col..4 {
+                m[row][k] -= f * m[col][k];
+            }
+            v[row] -= f * v[col];
+        }
+    }
+    let mut x = [0.0; 4];
+    for row in (0..4).rev() {
+        let s: f64 = (row + 1..4).map(|k| m[row][k] * x[k]).sum();
+        x[row] = (v[row] - s) / m[row][row];
+    }
+    Some(x)
+}
+
+// --------------------------------------------------------------------------- //
+// Edges and edge distance
+// --------------------------------------------------------------------------- //
+
+/// Edge pixels: Sobel gradient magnitude thinned to one-pixel ridges (non-maximum suppression
+/// along the gradient direction), kept above the Otsu threshold of the ridge magnitudes, so the
+/// threshold comes from the image itself. Row-major.
+pub fn edges(img: &Luma) -> Vec<bool> {
+    let (w, h) = (img.width as i64, img.height as i64);
+    let v = |x: i64, y: i64| img.data[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
+    let mut gx = vec![0.0; (w * h) as usize];
+    let mut gy = vec![0.0; (w * h) as usize];
+    let mut mag = vec![0.0; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let sx = v(x + 1, y - 1) + 2.0 * v(x + 1, y) + v(x + 1, y + 1)
+                - v(x - 1, y - 1)
+                - 2.0 * v(x - 1, y)
+                - v(x - 1, y + 1);
+            let sy = v(x - 1, y + 1) + 2.0 * v(x, y + 1) + v(x + 1, y + 1)
+                - v(x - 1, y - 1)
+                - 2.0 * v(x, y - 1)
+                - v(x + 1, y - 1);
+            let i = (y * w + x) as usize;
+            gx[i] = sx;
+            gy[i] = sy;
+            mag[i] = (sx * sx + sy * sy).sqrt();
+        }
+    }
+    let m = |x: i64, y: i64| {
+        if x < 0 || y < 0 || x >= w || y >= h {
+            0.0
+        } else {
+            mag[(y * w + x) as usize]
+        }
+    };
+    let mut ridge = vec![0.0; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) as usize;
+            if mag[i] <= 0.0 {
+                continue;
+            }
+            // Quantise the gradient direction to 0, 45, 90 or 135 degrees.
+            let angle = gy[i].atan2(gx[i]).to_degrees().rem_euclid(180.0);
+            let (dx, dy) = if !(22.5..157.5).contains(&angle) {
+                (1, 0)
+            } else if angle < 67.5 {
+                (1, 1)
+            } else if angle < 112.5 {
+                (0, 1)
+            } else {
+                (-1, 1)
+            };
+            if mag[i] >= m(x + dx, y + dy) && mag[i] > m(x - dx, y - dy) {
+                ridge[i] = mag[i];
+            }
+        }
+    }
+    let max = ridge.iter().copied().fold(0.0, f64::max);
+    if max <= 0.0 {
+        return vec![false; (w * h) as usize];
+    }
+    // Otsu over a 256-bin histogram of the ridge magnitudes.
+    let mut hist = [0u64; 256];
+    for &r in ridge.iter().filter(|r| **r > 0.0) {
+        hist[((r / max * 255.0) as usize).min(255)] += 1;
+    }
+    let total: u64 = hist.iter().sum();
+    let sum_all: f64 = hist
+        .iter()
+        .enumerate()
+        .map(|(i, c)| i as f64 * *c as f64)
+        .sum();
+    let (mut w0, mut sum0, mut best, mut threshold) = (0u64, 0.0, -1.0, 0usize);
+    for (t, count) in hist.iter().enumerate() {
+        w0 += count;
+        if w0 == 0 || w0 == total {
+            continue;
+        }
+        sum0 += t as f64 * *count as f64;
+        let w1 = total - w0;
+        let (m0, m1) = (sum0 / w0 as f64, (sum_all - sum0) / w1 as f64);
+        let between = w0 as f64 * w1 as f64 * (m0 - m1).powi(2);
+        if between > best {
+            best = between;
+            threshold = t;
+        }
+    }
+    ridge
+        .iter()
+        .map(|r| *r > 0.0 && ((r / max * 255.0) as usize).min(255) > threshold)
+        .collect()
+}
+
+/// Exact Euclidean distance in pixels from every pixel to the nearest `true` one (Felzenszwalb
+/// and Huttenlocher's two-pass transform); infinite everywhere when there is none.
+pub fn distance_to(mask: &[bool], width: u32, height: u32) -> Vec<f64> {
+    let (w, h) = (width as usize, height as usize);
+    let inf = f64::INFINITY;
+    let mut d: Vec<f64> = mask.iter().map(|m| if *m { 0.0 } else { inf }).collect();
+    let mut line = vec![0.0; w.max(h)];
+    let mut out = vec![0.0; w.max(h)];
+    for x in 0..w {
+        for y in 0..h {
+            line[y] = d[y * w + x];
+        }
+        edt_1d(&line[..h], &mut out[..h]);
+        for y in 0..h {
+            d[y * w + x] = out[y];
+        }
+    }
+    for y in 0..h {
+        line[..w].copy_from_slice(&d[y * w..(y + 1) * w]);
+        edt_1d(&line[..w], &mut out[..w]);
+        d[y * w..(y + 1) * w].copy_from_slice(&out[..w]);
+    }
+    d.iter().map(|v| v.sqrt()).collect()
+}
+
+/// 1D squared distance transform of the sampled function f (lower envelope of parabolas over
+/// its finite samples).
+fn edt_1d(f: &[f64], out: &mut [f64]) {
+    let n = f.len();
+    let Some(first) = f.iter().position(|x| x.is_finite()) else {
+        out.fill(f64::INFINITY);
+        return;
+    };
+    let mut v = vec![0usize; n];
+    let mut z = vec![0.0f64; n + 1];
+    let mut k = 0usize;
+    v[0] = first;
+    z[0] = f64::NEG_INFINITY;
+    z[1] = f64::INFINITY;
+    let meet = |q: usize, p: usize| {
+        ((f[q] + (q * q) as f64) - (f[p] + (p * p) as f64)) / (2.0 * (q as f64 - p as f64))
+    };
+    for (q, value) in f.iter().enumerate().skip(first + 1) {
+        if !value.is_finite() {
+            continue;
+        }
+        let mut s = meet(q, v[k]);
+        while s <= z[k] {
+            k -= 1;
+            s = meet(q, v[k]);
+        }
+        k += 1;
+        v[k] = q;
+        z[k] = s;
+        z[k + 1] = f64::INFINITY;
+    }
+    let mut k = 0;
+    for (q, o) in out.iter_mut().enumerate() {
+        while z[k + 1] < q as f64 {
+            k += 1;
+        }
+        let p = v[k];
+        *o = (q as f64 - p as f64).powi(2) + f[p];
+    }
+}
+
+/// Mean distance from each edge pixel of `a` to the nearest edge of `b` (`b_distance`), within
+/// the rectangle [x0, y0, x1, y1); None when `a` has no edge there or `b` none at all.
+fn mean_edge_distance(a: &[bool], b_distance: &[f64], width: u32, rect: [u32; 4]) -> Option<f64> {
+    let (mut sum, mut n) = (0.0, 0u64);
+    for y in rect[1]..rect[3] {
+        for x in rect[0]..rect[2] {
+            let i = (y * width + x) as usize;
+            if a[i] && b_distance[i].is_finite() {
+                sum += b_distance[i];
+                n += 1;
+            }
+        }
+    }
+    (n > 0).then(|| sum / n as f64)
+}
+
+/// Symmetric edge (chamfer) distance in pixels within a rectangle: the mean of the render's
+/// edges' distance to the reference's edges and the reference's edges' distance to the
+/// render's; one side alone when the other has no edges there; None when neither has.
+fn edge_distance(maps: &EdgeMaps, width: u32, rect: [u32; 4]) -> Option<f64> {
+    let a = mean_edge_distance(&maps.render, &maps.reference_distance, width, rect);
+    let b = mean_edge_distance(&maps.reference, &maps.render_distance, width, rect);
+    match (a, b) {
+        (Some(a), Some(b)) => Some((a + b) / 2.0),
+        (one, other) => one.or(other),
+    }
+}
+
+struct EdgeMaps {
+    render: Vec<bool>,
+    reference: Vec<bool>,
+    render_distance: Vec<f64>,
+    reference_distance: Vec<f64>,
+}
+
+// --------------------------------------------------------------------------- //
+// The comparison
+// --------------------------------------------------------------------------- //
+
+/// One cell of the comparison grid.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RegionComparison {
+    /// [column, row], from the top-left.
+    pub cell: [u32; 2],
+    /// Where the reference shows this cell's content, relative to the render, in pixels.
+    pub shift: [f64; 2],
+    /// Mean luma of the render's cell minus the reference's, -1..1.
+    pub luma_diff: f64,
+    /// Edge distance in pixels within the cell; None when neither image has an edge there.
+    pub edge_distance: Option<f64>,
+}
+
+/// A render compared with a reference of the same size.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Comparison {
+    pub transform: Similarity,
+    /// Edge distance in pixels over the whole image; None when neither has an edge.
+    pub edge_distance: Option<f64>,
+    pub luma_mean: [f64; 2],
+    /// Mean R, G, B (0..1) of the render, then the reference.
+    pub rgb_mean: [[f64; 3]; 2],
+    /// The grid's cells in row-major order.
+    pub regions: Vec<RegionComparison>,
+}
+
+fn rgb_mean(img: &RgbImage) -> [f64; 3] {
+    let mut sum = [0.0; 3];
+    for p in img.pixels() {
+        for c in 0..3 {
+            sum[c] += f64::from(p[c]);
+        }
+    }
+    let n = f64::from(img.width()) * f64::from(img.height()) * 255.0;
+    sum.map(|s| if n > 0.0 { s / n } else { 0.0 })
+}
+
+/// Compares a render with a reference of the same size on a `grid` x `grid` grid: block
+/// matching ([`block_match`]) and the similarity ([`estimate_similarity`]), edge
+/// distances ([`edges`], [`distance_to`]) over the image and per cell, and mean luma and colour.
+pub fn compare(render: &RgbImage, reference: &RgbImage, grid: u32) -> Comparison {
+    let (w, h) = render.dimensions();
+    assert_eq!(
+        reference.dimensions(),
+        (w, h),
+        "compare needs images of the same size"
+    );
+    let (lr, lf) = (Luma::from_rgb8(render), Luma::from_rgb8(reference));
+    let matches = block_match(&lr, &lf, grid, grid);
+    let transform = estimate_similarity(&lr, &lf, grid, grid);
+    let (er, ef) = (edges(&lr), edges(&lf));
+    let maps = EdgeMaps {
+        render_distance: distance_to(&er, w, h),
+        reference_distance: distance_to(&ef, w, h),
+        render: er,
+        reference: ef,
+    };
+    let mean = |l: &Luma, rect: [u32; 4]| {
+        let (mut s, mut n) = (0.0, 0.0);
+        for y in rect[1]..rect[3] {
+            for x in rect[0]..rect[2] {
+                s += l.data[(y * w + x) as usize];
+                n += 1.0;
+            }
+        }
+        if n > 0.0 { s / n } else { 0.0 }
+    };
+    let whole = [0, 0, w, h];
+    let regions = matches
+        .iter()
+        .map(|m| {
+            let [col, row] = m.cell;
+            let rect = [
+                col * w / grid,
+                row * h / grid,
+                (col + 1) * w / grid,
+                (row + 1) * h / grid,
+            ];
+            RegionComparison {
+                cell: m.cell,
+                shift: m.shift,
+                luma_diff: mean(&lr, rect) - mean(&lf, rect),
+                edge_distance: edge_distance(&maps, w, rect),
+            }
+        })
+        .collect();
+    Comparison {
+        transform,
+        edge_distance: edge_distance(&maps, w, whole),
+        luma_mean: [mean(&lr, whole), mean(&lf, whole)],
+        rgb_mean: [rgb_mean(render), rgb_mean(reference)],
+        regions,
+    }
+}
+
+// --------------------------------------------------------------------------- //
+// The composite
+// --------------------------------------------------------------------------- //
+
+/// Colour of the render's edges in the difference panel.
+pub const RENDER_EDGE_COLOR: [u8; 3] = [64, 255, 64];
+/// Colour of the reference's edges in the difference panel.
+pub const REFERENCE_EDGE_COLOR: [u8; 3] = [255, 255, 255];
+
+/// The difference panel: the signed luma difference render - reference as a heat map (red
+/// where the render is brighter, blue where it is darker, black where they agree; intensity
+/// sqrt(|difference|) so small differences show), the reference's edges drawn white and the
+/// render's green over them.
+pub fn difference_panel(render: &RgbImage, reference: &RgbImage) -> RgbImage {
+    let (w, h) = render.dimensions();
+    let (lr, lf) = (Luma::from_rgb8(render), Luma::from_rgb8(reference));
+    let (er, ef) = (edges(&lr), edges(&lf));
+    RgbImage::from_fn(w, h, |x, y| {
+        let i = (y * w + x) as usize;
+        if er[i] {
+            return image::Rgb(RENDER_EDGE_COLOR);
+        }
+        if ef[i] {
+            return image::Rgb(REFERENCE_EDGE_COLOR);
+        }
+        let d = lr.data[i] - lf.data[i];
+        let v = (d.abs().sqrt() * 255.0).round().clamp(0.0, 255.0) as u8;
+        if d >= 0.0 {
+            image::Rgb([v, 0, 0])
+        } else {
+            image::Rgb([0, 0, v])
+        }
+    })
+}
+
+/// The composite a model looks at: render | reference | difference, labelled, laid out in a row
+/// or a column, whichever shows the panels larger within MODEL_IMAGE_MAX_EDGE on the long side.
+pub fn comparison_composite(render: &RgbImage, reference: &RgbImage) -> Result<RgbImage, String> {
+    let (w, h) = render.dimensions();
+    let border = 2u32;
+    let edge = f64::from(crate::MODEL_IMAGE_MAX_EDGE);
+    let row_scale = (edge / f64::from(3 * w + 4 * border)).min(edge / f64::from(h + 2 * border));
+    let col_scale = (edge / f64::from(w + 2 * border)).min(edge / f64::from(3 * h + 4 * border));
+    // The layout that shows the panels larger; a row when both show them at full size.
+    let (row_scale, col_scale) = (row_scale.min(1.0), col_scale.min(1.0));
+    let (cols, scale) = if row_scale >= col_scale {
+        (3, row_scale)
+    } else {
+        (1, col_scale)
+    };
+    let (pw, ph) = (
+        ((f64::from(w) * scale).floor() as u32).max(1),
+        ((f64::from(h) * scale).floor() as u32).max(1),
+    );
+    let small = |img: &RgbImage| {
+        if (pw, ph) == img.dimensions() {
+            img.clone()
+        } else {
+            imageops::resize(img, pw, ph, imageops::FilterType::Triangle)
+        }
+    };
+    let (r, f) = (small(render), small(reference));
+    let diff = difference_panel(&r, &f);
+    let tiles = [(r, "render"), (f, "reference"), (diff, "difference")]
+        .into_iter()
+        .map(|(img, label)| crate::RgbTile {
+            width: img.width(),
+            height: img.height(),
+            rgb: img.into_raw(),
+            frame: 0,
+            label: Some(label.to_string()),
+        })
+        .collect();
+    let options = crate::ContactSheetOptions {
+        cols,
+        border,
+        cell: Some((pw, ph)),
+        label_position: crate::LabelPosition::Over,
+        ..crate::ContactSheetOptions::default()
+    };
+    crate::contact_sheet::compose_contact_sheet_image(tiles, &options)
+}

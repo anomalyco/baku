@@ -299,6 +299,36 @@ pub fn compose_contact_sheet_rgb8(
     compose_frames(&frames, &names, &texts, options, out_path)
 }
 
+/// Composite already-decoded RGB8 tiles into an image in memory, laid out and labelled as
+/// compose_contact_sheet_rgb8 lays out a sheet.
+pub fn compose_contact_sheet_image(
+    tiles: Vec<RgbTile>,
+    options: &ContactSheetOptions,
+) -> Result<RgbImage, String> {
+    let mut frames = Vec::with_capacity(tiles.len());
+    let mut names = Vec::with_capacity(tiles.len());
+    let mut texts = Vec::with_capacity(tiles.len());
+    for tile in tiles {
+        let name = format!("frame {}", tile.frame);
+        texts.push(
+            ContactSheetTile {
+                path: PathBuf::new(),
+                frame: tile.frame,
+                label: tile.label,
+            }
+            .text(),
+        );
+        let img = RgbImage::from_raw(tile.width, tile.height, tile.rgb)
+            .ok_or_else(|| format!("tile {name} pixel buffer does not match its size"))?;
+        frames.push(img);
+        names.push(name);
+    }
+    if frames.is_empty() {
+        return Err("contact sheet requires at least one tile".to_string());
+    }
+    Ok(compose_canvas(&frames, &names, &texts, options)?.0)
+}
+
 fn compose_frames(
     frames: &[RgbImage],
     names: &[String],
@@ -306,6 +336,39 @@ fn compose_frames(
     options: &ContactSheetOptions,
     out_path: &Path,
 ) -> Result<ContactSheetInfo, String> {
+    let (canvas, cols, rows, cells) = compose_canvas(frames, names, texts, options)?;
+    let (width, height) = canvas.dimensions();
+    let png = encode_png_rgb8(&canvas)?;
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create contact-sheet directory {}: {e}",
+                parent.display()
+            )
+        })?;
+    }
+    std::fs::write(out_path, &png)
+        .map_err(|e| format!("failed to write contact sheet {}: {e}", out_path.display()))?;
+
+    Ok(ContactSheetInfo {
+        path: out_path.to_path_buf(),
+        width,
+        height,
+        cols: cols as u32,
+        rows: rows as u32,
+        tiles: frames.len(),
+        bytes: png.len() as u64,
+        cells,
+    })
+}
+
+/// The sheet's canvas, its columns and rows and where each tile landed.
+fn compose_canvas(
+    frames: &[RgbImage],
+    names: &[String],
+    texts: &[TileText],
+    options: &ContactSheetOptions,
+) -> Result<(RgbImage, usize, usize, Vec<CellInfo>), String> {
     let cell_w = options
         .cell
         .map(|c| c.0)
@@ -414,28 +477,7 @@ fn compose_frames(
         }
     }
 
-    let png = encode_png_rgb8(&canvas)?;
-    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "failed to create contact-sheet directory {}: {e}",
-                parent.display()
-            )
-        })?;
-    }
-    std::fs::write(out_path, &png)
-        .map_err(|e| format!("failed to write contact sheet {}: {e}", out_path.display()))?;
-
-    Ok(ContactSheetInfo {
-        path: out_path.to_path_buf(),
-        width,
-        height,
-        cols: cols as u32,
-        rows: rows as u32,
-        tiles: frames.len(),
-        bytes: png.len() as u64,
-        cells,
-    })
+    Ok((canvas, cols, rows, cells))
 }
 
 /// Fill an axis-aligned rectangle, clipped to the canvas and to an optional
