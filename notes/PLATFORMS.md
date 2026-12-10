@@ -42,7 +42,7 @@ Every location can be overridden: `BLENDER_AGENT_RUNTIME_DIR`,
 | `ba-supervisor/src/paths.rs` | `statfs` `f_type` (network filesystem report) | `statfs` `f_fstypename`; `sun_path` is 104 bytes, `MAX_SOCKET_PATH_BYTES` is 100 | no Unix sockets |
 | `ba-daemon` socket chmod | `PermissionsExt` | works | ACLs |
 | `ba-mcp/src/client.rs` | `OsStrExt` on paths | works | `OsStr::to_string_lossy` or `encode_wide` |
-| `ba-commands/src/handlers/render_console.rs` | `memfd_create` + `dup2` on fds 1/2 to capture Blender's console | needs a temp file instead of memfd | CRT `_dup`/`_dup2` on a temp file (Blender's CLOG writes through the CRT) |
+| `ba-commands/src/handlers/render_console.rs` | `dup2` on fds 1/2 onto an unlinked file in the scratch folder to capture Blender's console | works | CRT `_dup`/`_dup2` on a temp file (Blender's CLOG writes through the CRT) |
 | Shim `ba_init` (`source/creator/ba_shim.cc`) | sets `XDG_CACHE_HOME`, `OPTIX_CACHE_PATH`, `CUDA_CACHE_PATH` from `HOME`; resource discovery for the Linux install layout | Metal caches are OS-managed; resources live in the bundle-like layout | `%LOCALAPPDATA%`; DLL-relative resources |
 | `patches/blender-5.3-ba-lib.patch` CMake | install rules only under `if(UNIX AND NOT APPLE)`; `INSTALL_RPATH "$ORIGIN:$ORIGIN/lib"` | `@loader_path` rpath, APPLE install branch | `.dll` + import `.lib`, `BA_API` must be `__declspec(dllexport)` |
 | `tools/build-blender.sh` | Linux libs, lld, CUDA/OptiX flags | macOS variant | `build-blender.ps1` / `make.bat` variant |
@@ -74,10 +74,8 @@ Every location can be overridden: `BLENDER_AGENT_RUNTIME_DIR`,
    OS caches Metal pipelines). Cycles' `kernel_optimization_level` preference is read
    only by the Metal device; ba leaves it at Blender's default (`FULL`), as stock does.
 4. **Rust portability** (M). The transport (Unix sockets) and process code are POSIX and
-   should compile. Port `render_console.rs` from `memfd_create` to an unlinked temp file.
-   Verify
-   that `ba` links only `libSystem` (`otool -L`) and keeps sub-millisecond
-   `ba --version`.
+   should compile. Verify that `ba` links only `libSystem` (`otool -L`) and keeps
+   sub-millisecond `ba --version`.
 5. **GPU memory probe** (S-M, optional). Apple silicon has unified memory; a Metal
    backend for `GpuMemoryBackend` can read `MTLDevice.recommendedMaxWorkingSetSize` and
    `currentAllocatedSize` (per process) through a tiny Objective-C or `objc2` helper in
@@ -126,8 +124,8 @@ by steps 1-2.
    `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so they die with the session, runtime dir under
    `%LOCALAPPDATA%`, and replace chmod with ACLs (or rely on the profile directory).
 6. **Console capture** (S-M). `render_console.rs` captures Blender's stdout/stderr with
-   `memfd` + `dup2`; on Windows use the CRT (`_dup`, `_dup2`, `_fileno`) on a temp
-   file, and also capture `SetStdHandle` handles for code that writes through Win32.
+   `dup2` onto an unlinked scratch file; on Windows use the CRT (`_dup`, `_dup2`,
+   `_fileno`) on a temp file, and also capture `SetStdHandle` handles for code that writes through Win32.
 7. **CLI** (S). `ba.exe` should depend only on system DLLs (kernel32, ntdll, the UCRT);
    check with `dumpbin /dependents` and measure `ba --version` (process start on Windows is
    slower; target a few milliseconds).

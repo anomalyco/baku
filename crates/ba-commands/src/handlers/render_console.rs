@@ -6,10 +6,10 @@
 //! buffer full ...") with printf on stdout, keeping only a generic message in the render result
 //! that the shim never reads. Such a render still returns success with a wrong image (missing
 //! lights, shadows or geometry). Render handlers therefore run with fds 1 and 2 redirected to an
-//! unlinked scratch file; afterwards the text is copied to the daemon log unchanged and the known lines become
-//! result warnings, or a BLENDER_ERROR when GPU memory ran out. A render that failed because
-//! the GPU ran out of memory (Cycles: "Out of memory in CUDA queue enqueue ...") gets the same
-//! out-of-memory hint and details instead of the generic BLENDER_ERROR hint.
+//! unlinked scratch file; afterwards the text is copied to the daemon log unchanged and the known
+//! lines become result warnings, or a BLENDER_ERROR when GPU memory ran out. A render that failed
+//! because the GPU ran out of memory (Cycles: "Out of memory in CUDA queue enqueue ...") gets the
+//! same out-of-memory hint and details instead of the generic BLENDER_ERROR hint.
 
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Value, json};
@@ -176,8 +176,8 @@ struct Capture {
     saved: [libc::c_int; 2],
 }
 
-/// A read-write file in the scratch dir ([`ba_protocol::scratch_dir`]), unlinked as
-/// soon as it is open, so nothing is left behind whatever happens to the daemon.
+/// A read-write file in the scratch folder ([`ba_protocol::scratch_dir`]), unlinked as soon as it
+/// is open, so nothing is left behind whatever happens to the daemon.
 fn scratch_file() -> std::io::Result<File> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = ba_protocol::scratch_dir();
