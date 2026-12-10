@@ -40,7 +40,13 @@ fn main() {
         println!("{}", tests.len());
         return;
     }
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--trial-watchdog") {
+        harness::daemon::run_trial_watchdog(args.get(2).map_or("", String::as_str));
+        return;
+    }
     harness::sanitize_env();
+    harness::daemon::start_trial_watchdog();
     if let Err(e) = tear_host::serve_tests(tests) {
         eprintln!("ba-tear: {e}");
         std::process::exit(1);

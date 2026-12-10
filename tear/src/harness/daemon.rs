@@ -1,10 +1,18 @@
 //! [`Daemon`]: one real `ba-daemon` per trial, isolated in the trial's data dir.
 //!
-//! Layout under `<data_dir>/<name>-<seed>/`: `rt/` (the runtime folder: sessions with their
-//! records and life locks, sockets, logs, locks), `config.json` (BLENDER_AGENT_CONFIG),
-//! `xdg/{config,data,state,run,cache}` and `logs/<session>.log` (direct spawns). The socket path
-//! is the supervisor's own `socket_path_for(runtime_root, session)`: data dirs are long, so it is
-//! normally the short `rt/s/<fnv64>.sock` form.
+//! Layout under the trial's folder [`trial_dir`], `/tmp/ba-tear-<uid>/<fnv64>`: `rt/` (the runtime
+//! folder: sessions with their records and life locks, sockets, logs, locks), `config.json`
+//! (BLENDER_AGENT_CONFIG), `xdg/{config,data,state,run,cache}`, `logs/<session>.log` (direct
+//! spawns) and `owner` (the data dir of the tear run it belongs to). The folder is short by
+//! construction, so the supervisor's socket path (`rt/s/<fnv64>.sock` for long session names)
+//! fits the Unix limit whatever TMPDIR, and with it tear's data dir, is.
+//!
+//! A trial's folder is removed only after every daemon whose life lock is in it has stopped
+//! ([`remove_trial_dir`]): at Drop, and when a trial reuses the folder. A host tear kills (a host
+//! timeout kills its process group) runs no Drop, and supervised daemons run in sessions of
+//! their own, so each host process has a watchdog outside its group ([`start_trial_watchdog`])
+//! that does it for that host's folders once the host is gone. A host's first trial also clears
+//! the folders of runs that ended.
 //!
 //! Two ways to start ([`Launch`]): `Direct` spawns ba-daemon with explicit flags (`--no-idle` or
 //! `--idle-shutdown N`, `--gpu` only when asked and BA_TEAR_GPU=1) from a dedicated long-lived
@@ -116,18 +124,163 @@ pub fn gpu_allowed() -> bool {
     std::env::var("BA_TEAR_GPU").as_deref() == Ok("1")
 }
 
-/// The trial's own folder for `name`, emptied: `<data_dir>/<name>-<seed>`.
-pub fn trial_dir(ctx: &HostCtx, name: &str) -> Result<PathBuf, Failure> {
-    let base = if ctx.data_dir.is_empty() {
+/// Where trial folders live: short and fixed (test scaffolding, never ba runtime state).
+fn trials_base() -> PathBuf {
+    // SAFETY: geteuid has no preconditions.
+    PathBuf::from(format!("/tmp/ba-tear-{}", unsafe { libc::geteuid() }))
+}
+
+/// This host process's token, recorded in every trial folder it makes (`host`), once its
+/// watchdog runs.
+static HOST: OnceLock<String> = OnceLock::new();
+/// The write end of the watchdog's pipe: open exactly as long as this process lives.
+static WATCHDOG: OnceLock<std::io::PipeWriter> = OnceLock::new();
+
+/// Starts this host process's watchdog: `ba-tear --trial-watchdog <token>` in a process group of
+/// its own (tear's kill of the host's group misses it), reading a pipe only this process holds
+/// open (both ends close-on-exec, so no daemon inherits it). When the host is gone, even
+/// SIGKILLed, the pipe reaches EOF and the watchdog stops and removes the host's trial folders.
+pub fn start_trial_watchdog() {
+    let token = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let Ok((reader, writer)) = std::io::pipe() else {
+        return;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let spawned = Command::new(exe)
+        .arg("--trial-watchdog")
+        .arg(&token)
+        .stdin(reader)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+    if spawned.is_ok() {
+        let _ = WATCHDOG.set(writer);
+        let _ = HOST.set(token);
+    }
+}
+
+/// The watchdog (`ba-tear --trial-watchdog <token>`): waits until its host is gone, then stops
+/// and removes the host's trial folders.
+pub fn run_trial_watchdog(token: &str) {
+    let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+    sweep_host_trials(token);
+}
+
+/// Stops and removes the trial folders the host with `token` made.
+fn sweep_host_trials(token: &str) {
+    for entry in std::fs::read_dir(trials_base())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if std::fs::read_to_string(entry.path().join("host")).is_ok_and(|host| host == token) {
+            remove_trial_dir(&entry.path());
+        }
+    }
+}
+
+/// The tear run a trial belongs to: its data dir (tear removes it when the run ends).
+fn trial_owner(ctx: &HostCtx) -> PathBuf {
+    if ctx.data_dir.is_empty() {
         std::env::temp_dir().join(format!("ba-tear-{}", std::process::id()))
     } else {
         PathBuf::from(&ctx.data_dir)
-    };
-    let dir = base.join(format!("{name}-{:x}", ctx.seed));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| Failure::assert("harness", format!("trial dir {}: {e}", dir.display())))?;
+    }
+}
+
+/// The trial's own folder for `name`, emptied: `/tmp/ba-tear-<uid>/<fnv64 of run, name, seed>`.
+/// A host process's first call stops and removes what killed hosts left (see [`sweep_trials`]).
+pub fn trial_dir(ctx: &HostCtx, name: &str) -> Result<PathBuf, Failure> {
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    let owner = trial_owner(ctx);
+    SWEPT.call_once(|| sweep_trials(&owner));
+    let key = format!("{}\0{name}\0{:x}", owner.display(), ctx.seed);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in key.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let dir = trials_base().join(format!("{hash:016x}"));
+    let harness =
+        |e: std::io::Error| Failure::assert("harness", format!("trial dir {}: {e}", dir.display()));
+    if !remove_trial_dir(&dir) {
+        return Err(Failure::assert(
+            "harness",
+            format!("{} still has a running daemon", dir.display()),
+        ));
+    }
+    std::fs::create_dir_all(&dir).map_err(harness)?;
+    std::fs::write(dir.join("owner"), owner.as_os_str().as_encoded_bytes()).map_err(harness)?;
+    if let Some(host) = HOST.get() {
+        std::fs::write(dir.join("host"), host).map_err(harness)?;
+    }
     Ok(dir)
+}
+
+/// Stops and removes the trial folders of runs that ended (their data dir is gone) and of
+/// `owner`'s run that a killed host left (its watchdog normally got them already). Folders of
+/// other running tear runs are left alone; one being created (no owner yet) too.
+fn sweep_trials(owner: &Path) {
+    for entry in std::fs::read_dir(trials_base())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let Ok(recorded) = std::fs::read(entry.path().join("owner")) else {
+            continue;
+        };
+        // SAFETY: the bytes were written from an OsStr by trial_dir on this platform.
+        let recorded =
+            PathBuf::from(unsafe { std::ffi::OsString::from_encoded_bytes_unchecked(recorded) });
+        if recorded == owner || !recorded.exists() {
+            remove_trial_dir(&entry.path());
+        }
+    }
+}
+
+/// Stops every daemon whose life lock is in the trial folder `dir` (SIGKILL to the lock holder,
+/// then waits for the kernel to release the lock), and only then removes the folder, so no daemon
+/// outlives its trial or runs on without its runtime folder. Leaves a folder whose lock is still
+/// held in place and returns false.
+pub fn remove_trial_dir(dir: &Path) -> bool {
+    stop_then_remove(dir, true)
+}
+
+/// [`remove_trial_dir`]; `stop_first: false` is the planted order (the folder first) its test
+/// shows wrong.
+fn stop_then_remove(dir: &Path, stop_first: bool) -> bool {
+    if !stop_first {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    let sessions = dir.join("rt").join("sessions");
+    for entry in std::fs::read_dir(&sessions).into_iter().flatten().flatten() {
+        let lock = entry.path();
+        if lock.extension().and_then(|e| e.to_str()) != Some("lock") {
+            continue;
+        }
+        if let Ok(Signalled::Sent(_)) = signal(&lock, libc::SIGKILL) {
+            wait_gone(&lock, Instant::now() + Duration::from_secs(5));
+        }
+        if probe(&lock).is_alive() {
+            eprintln!(
+                "ba-tear: {} is still held; leaving {}",
+                lock.display(),
+                dir.display()
+            );
+            return false;
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    true
 }
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -601,7 +754,7 @@ impl Drop for Daemon {
                 cleaned.join(", ")
             );
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
+        remove_trial_dir(&self.dir);
     }
 }
 
@@ -611,6 +764,17 @@ mod tests {
 
     fn ctx(seed: u64) -> HostCtx {
         let dir = std::env::temp_dir().join(format!("ba-tear-harness-test-{}", std::process::id()));
+        HostCtx {
+            seed,
+            data_dir: dir.display().to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// A context of its own: a run of its own, apart from the other tests running at the same time.
+    fn ctx_in(tag: &str, seed: u64) -> HostCtx {
+        let dir =
+            std::env::temp_dir().join(format!("ba-tear-harness-{tag}-{}", std::process::id()));
         HostCtx {
             seed,
             data_dir: dir.display().to_string(),
@@ -666,5 +830,115 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(c.name.as_deref(), Some("M-ALL-1@connect"));
+    }
+
+    /// A daemon is stopped before its trial folder goes: SIGKILLed while its runtime folder is
+    /// still there. The planted order (the folder first) leaves it to find its lock file gone and
+    /// exit on its own (code 3), which this tells apart.
+    #[test]
+    fn a_trial_dir_goes_only_after_its_daemons_are_stopped() {
+        use std::os::unix::process::ExitStatusExt;
+        if !have_bins() {
+            return;
+        }
+        for stop_first in [true, false] {
+            let mut d =
+                Daemon::start(&ctx_in("order", 4), DaemonOpts::direct("harness-order")).unwrap();
+            let mut child = d.child.take().expect("a direct daemon's child");
+            let dir = d.dir().to_path_buf();
+            // Its host died: no Drop ran.
+            std::mem::forget(d);
+            stop_then_remove(&dir, stop_first);
+            let status = child.wait().unwrap();
+            assert_eq!(
+                status.signal() == Some(libc::SIGKILL),
+                stop_first,
+                "stop first: {stop_first}, the daemon ended with {status:?}"
+            );
+            assert!(!dir.exists());
+        }
+    }
+
+    /// A supervised daemon outlives a host tear killed (it runs in a session of its own): the
+    /// host's watchdog stops it and removes its folder, and only that host's folders.
+    #[test]
+    fn a_killed_hosts_daemons_are_stopped_by_its_watchdog() {
+        if !have_bins() {
+            return;
+        }
+        let ctx = ctx_in("orphan", 5);
+        let d = Daemon::start(&ctx, DaemonOpts::supervised("harness-orphan")).unwrap();
+        let other = Daemon::start(&ctx, DaemonOpts::supervised("harness-other")).unwrap();
+        let (dir, lock) = (d.dir().to_path_buf(), d.life_lock().to_path_buf());
+        let token = format!("test-host-{}", std::process::id());
+        std::fs::write(dir.join("host"), &token).unwrap();
+        // Its host died: no Drop ran.
+        std::mem::forget(d);
+        assert!(probe(&lock).is_alive());
+        sweep_host_trials(&token);
+        assert!(!probe(&lock).is_alive(), "the orphan still runs");
+        assert!(!dir.exists());
+        assert!(other.alive(), "another host's daemon was stopped");
+        drop(other);
+    }
+
+    /// Trial folders are short whatever the data dir: a long session's socket fits.
+    #[test]
+    fn a_long_data_dir_still_gives_sockets_that_fit() {
+        let long = std::env::temp_dir().join("x".repeat(60));
+        let ctx = HostCtx {
+            seed: u64::MAX,
+            data_dir: long.display().to_string(),
+            ..Default::default()
+        };
+        let dir = trial_dir(&ctx, &"n".repeat(40)).unwrap();
+        let socket = socket_path_for(
+            &dir.join("rt"),
+            &format!("{SESSION_PREFIX}{}", "n".repeat(40)),
+        );
+        assert!(
+            socket.as_os_str().len() <= ba_supervisor::MAX_SOCKET_PATH_BYTES,
+            "{} is too long",
+            socket.display()
+        );
+        assert!(remove_trial_dir(&dir));
+    }
+
+    /// The real watchdog process: when its host is gone (its pipe's write end closed, as at a
+    /// SIGKILL), it stops the host's daemons and removes their trial folders.
+    #[test]
+    fn the_watchdog_stops_a_dead_hosts_daemons() {
+        if !have_bins() {
+            return;
+        }
+        let Some(tear) = bin_dir()
+            .ok()
+            .map(|dir| dir.join("ba-tear"))
+            .filter(|bin| bin.exists())
+        else {
+            eprintln!("skipping: no ba-tear binary (tear/run.sh builds it)");
+            return;
+        };
+        let ctx = ctx_in("watchdog", 6);
+        let d = Daemon::start(&ctx, DaemonOpts::supervised("harness-watchdog")).unwrap();
+        let (dir, lock) = (d.dir().to_path_buf(), d.life_lock().to_path_buf());
+        let token = format!("test-watchdog-{}", std::process::id());
+        std::fs::write(dir.join("host"), &token).unwrap();
+        std::mem::forget(d);
+        let (reader, writer) = std::io::pipe().unwrap();
+        let mut watchdog = Command::new(tear)
+            .arg("--trial-watchdog")
+            .arg(&token)
+            .stdin(reader)
+            .spawn()
+            .unwrap();
+        assert!(probe(&lock).is_alive());
+        drop(writer);
+        assert!(watchdog.wait().unwrap().success());
+        assert!(
+            !probe(&lock).is_alive(),
+            "the dead host's daemon still runs"
+        );
+        assert!(!dir.exists());
     }
 }
