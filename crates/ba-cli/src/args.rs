@@ -25,8 +25,6 @@
 use crate::error::CliError;
 use std::path::PathBuf;
 
-pub const DEFAULT_TIMEOUT_MS: u64 = 600_000;
-
 #[derive(Debug, Clone, Default)]
 pub struct Globals {
     pub session: Option<String>,
