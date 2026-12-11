@@ -833,17 +833,11 @@ fn stock_render(
         None
     };
     let waited = started.elapsed();
-    // The daemons' shader cache: Cycles compiles Metal kernels at the first render (145 s for
-    // one tiny frame, measured on an M4 with a cold cache) and writes them under
-    // $XDG_CACHE_HOME/cycles. Stock Blender compiling its own set would pay that again inside a
-    // 10 s call timeout; the kernels are the same (same build hash), so it reads the session's.
-    let cache = ba_supervisor::ShaderCache::resolve(
-        &ba_protocol::BaConfig::default(),
-        &ba_protocol::platform::runtime_dir(),
-    )
-    .root;
+    // Stock Blender keeps its own caches, as a user's does. Pointed at the daemons' shared cache
+    // it would trim NVIDIA's part of it to the driver's default size (1 GiB), which is less than
+    // the daemons' bound. On macOS the first stock render compiles Cycles' Metal kernels once into
+    // its own cache (145 s for one tiny frame on an M4).
     let o = std::process::Command::new(stock_bin())
-        .env("XDG_CACHE_HOME", &cache)
         .arg("-b")
         .arg("--factory-startup")
         .arg(blend)
