@@ -103,9 +103,22 @@ impl Drop for SessionState {
 }
 
 /// Remove every `<session>-<pid>` dir beside `own` except `own` whose owner is gone. A live
-/// owner's (another process running a session of the same name) is never touched.
+/// owner's (another process running a session of the same name) is never touched, nor is any
+/// while another process holds the session's life lock: its daemon may hold no lock on its dir
+/// (one built before scratch dirs were owned).
 fn remove_other_session_dirs(session_id: &str, own: &std::path::Path) {
-    let Some(Ok(entries)) = own.parent().map(std::fs::read_dir) else {
+    let Some(scratch) = own.parent() else {
+        return;
+    };
+    if let Some(runtime) = scratch.parent() {
+        let life = ba_supervisor::liveness::probe(&ba_supervisor::liveness::life_lock_path(
+            runtime, session_id,
+        ));
+        if life.is_alive() && life.pid() != Some(std::process::id()) {
+            return;
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(scratch) else {
         return;
     };
     let prefix = format!("{session_id}-");
