@@ -728,6 +728,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         prerun: Option<std::path::PathBuf>,
         prerun_filepath: Option<String>,
         prerun_dirty: Option<bool>,
+        /// The pixels of the images the pre-run copy cannot bring back (see keep_unsaved_pixels).
+        prerun_pixels: Vec<KeptPixels>,
         /// The run changed the scene (or was about to): report what changed.
         touched: bool,
         /// Every datablock's hash before the run's first change (crate::blend_digest).
@@ -809,6 +811,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         run.touched = true;
         if run.atomic && run.prerun.is_none() {
             let path = ctx.state.shm_dir.join("script-prerun.blend");
+            run.prerun_pixels = keep_unsaved_pixels();
             save_scene(ctx, &path)?;
             run.prerun = Some(path);
             run.prerun_filepath = Some(ctx.engine.file_path());
@@ -822,6 +825,100 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             run.ids_unverified = run.before_ids.is_none();
         }
         Ok(())
+    }
+
+    /// An image's pixels as they were before the run, by its full name.
+    struct KeptPixels {
+        name: String,
+        /// Image.pixels as floats (exact for byte buffers too: b / 255 rounds back to b).
+        pixels: Vec<u8>,
+    }
+
+    /// RNA's RawPropertyType PROP_RAW_FLOAT.
+    const RAW_FLOAT: i32 = 5;
+
+    /// The index of property `name` of the handle's type (a handle is handle * 65536 + type id).
+    fn rna_prop(h: f64, name: &str) -> Option<u32> {
+        let json = rna::type_json((h as u64 % 65536) as u32).ok()?;
+        let ty: Value = serde_json::from_str(&json).ok()?;
+        let index = ty["props"].as_array()?.iter().position(|p| p[0] == name)?;
+        Some(index as u32)
+    }
+
+    /// bpy.data.images' handles and the indices of their is_dirty, packed_file, name_full and
+    /// pixels; None without images.
+    fn images() -> Option<(Vec<f64>, [u32; 4])> {
+        let data = rna::root(0).ok()?;
+        let coll = rna::get(data, rna_prop(data, "images")?).ok()?;
+        if coll.tag != rna::HANDLE {
+            return None;
+        }
+        let images = rna::coll_items(coll.num, |items| items.to_vec()).ok()?;
+        let first = *images.first()?;
+        let props = ["is_dirty", "packed_file", "name_full", "pixels"].map(|p| rna_prop(first, p));
+        Some((
+            images,
+            props
+                .into_iter()
+                .collect::<Option<Vec<_>>>()?
+                .try_into()
+                .ok()?,
+        ))
+    }
+
+    /// The pixels of every image whose buffer the saved pre-run copy does not hold: a dirty one
+    /// that is not packed (a generated image reopens regenerated, a file one as its file is).
+    /// Clean and packed images reopen exactly, so a run without dirty images copies nothing.
+    fn keep_unsaved_pixels() -> Vec<KeptPixels> {
+        let Some((images, [dirty, packed, name, pixels])) = images() else {
+            return Vec::new();
+        };
+        images
+            .into_iter()
+            .filter_map(|image| {
+                if rna::get(image, dirty).ok()?.num == 0.0
+                    || rna::get(image, packed).ok()?.tag != rna::NONE
+                {
+                    return None;
+                }
+                let name = rna::get(image, name).ok()?.text().into_owned();
+                let len = rna::prop_len(image, pixels).ok()?;
+                let mut buf = vec![0u8; len as usize * 4];
+                rna::prop_foreach(image, pixels, false, &mut buf, RAW_FLOAT, len).ok()?;
+                Some(KeptPixels { name, pixels: buf })
+            })
+            .collect()
+    }
+
+    /// Write the kept pixels back into the reopened images (which marks them dirty, as they
+    /// were); the names of those that could not be, for the error to say so.
+    fn restore_unsaved_pixels(kept: &[KeptPixels]) -> Vec<String> {
+        if kept.is_empty() {
+            return Vec::new();
+        }
+        let mut lost: Vec<String> = kept.iter().map(|k| k.name.clone()).collect();
+        if let Some((images, [_, _, name, pixels])) = images() {
+            for image in images {
+                let Ok(value) = rna::get(image, name) else {
+                    continue;
+                };
+                let image_name = value.text().into_owned();
+                let Some(at) = lost.iter().position(|n| *n == image_name) else {
+                    continue;
+                };
+                let kept = kept.iter().find(|k| k.name == image_name).expect("kept");
+                let len = (kept.pixels.len() / 4) as u32;
+                let mut buf = kept.pixels.clone();
+                if rna::prop_len(image, pixels).ok() == Some(len)
+                    && rna::prop_foreach(image, pixels, true, &mut buf, RAW_FLOAT, len).is_ok()
+                {
+                    lost.remove(at);
+                }
+            }
+        }
+        // Writing them back is the pre-run state, not a change of the run's.
+        rna::sync(false);
+        lost
     }
 
     /// Hash every datablock of the pre-run scene. `saved` is the copy save_prerun already
@@ -896,7 +993,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     && let Some(path) = run.prerun.clone()
                 {
                     rolled = open_scene(ctx, &path).is_ok();
+                    let mut lost_pixels = Vec::new();
                     if rolled {
+                        lost_pixels = restore_unsaved_pixels(&run.prerun_pixels);
                         if let Some(fp) = run.prerun_filepath.take() {
                             // Opening the pre-run copy made Blender report that copy's path: the
                             // file bpy.data.filepath names is the session's own again.
@@ -910,6 +1009,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     }
                     let details = error.details.get_or_insert_with(|| json!({}));
                     details["rolled_back"] = json!(rolled);
+                    if !lost_pixels.is_empty() {
+                        // Their unsaved pixels are as the pre-run file has them, not as they were.
+                        details["pixels_not_restored"] = json!(lost_pixels);
+                    }
                     if rolled {
                         let rolled_back = match rolled_back_to(ctx, run) {
                             Some((scene, sentence)) => {
