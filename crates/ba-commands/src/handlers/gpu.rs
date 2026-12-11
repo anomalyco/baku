@@ -424,17 +424,25 @@ pub fn acquire() -> Result<(), CommandError> {
     if let Some(meter) = &meter {
         meter.begin();
     }
+    let mut waited = false;
     let result = gpu_slot::acquire(&request, &mut probe, cmd_jobs::is_cancelled, |waiting| {
         let row = note_wait(waiting, &settings, started.elapsed());
         set_waiting(Some(row));
         cmd_jobs::stage("gpu_wait");
+        waited = true;
     });
     if let Some(meter) = &meter {
         meter.end();
     }
     set_waiting(None);
     let admission = match result {
-        Ok(admission) => admission,
+        // Admitted after a wait: the job runs again, and says so.
+        Ok(admission) => {
+            if waited {
+                cmd_jobs::stage("running");
+            }
+            admission
+        }
         Err(error) => return Err(acquire_error(error, &settings)),
     };
     let mut warnings = Vec::new();

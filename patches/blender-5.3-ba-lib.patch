@@ -576,7 +576,7 @@ index a322defa..3896d809 100644
  #else
  #  define BLI_SUBPROCESS_SUPPORT 0
 diff --git a/source/blender/draw/engines/eevee/eevee_instance.cc b/source/blender/draw/engines/eevee/eevee_instance.cc
-index bb009b7e..2d2b7993 100644
+index bb009b7e..0ce3f71f 100644
 --- a/source/blender/draw/engines/eevee/eevee_instance.cc
 +++ b/source/blender/draw/engines/eevee/eevee_instance.cc
 @@ -12,6 +12,7 @@
@@ -626,6 +626,20 @@ index bb009b7e..2d2b7993 100644
    velocity.geometry_steps_fill();
  
    end_sync();
+@@ -692,9 +718,12 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
+ 
+   DebugScope debug_scope(debug_scope_render_frame, "EEVEE.render_frame");
+ 
+-  /* TODO: Break on RE_engine_test_break(engine) */
+   double start_time = BLI_time_now_seconds();
+   while (!sampling.finished()) {
++    /* A cancelled render (G.is_break through the render's test_break) stops at the next sample. */
++    if (RE_engine_test_break(engine)) {
++      break;
++    }
+     samples_in_flight->begin_work();
+     this->render_sample();
+ 
 diff --git a/source/blender/draw/engines/eevee/eevee_material.cc b/source/blender/draw/engines/eevee/eevee_material.cc
 index 6454b670..bc5bc6ff 100644
 --- a/source/blender/draw/engines/eevee/eevee_material.cc

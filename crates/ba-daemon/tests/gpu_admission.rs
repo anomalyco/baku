@@ -1155,3 +1155,60 @@ fn a_script_budget_leaves_out_gpu_queue_wait() {
         "{details}"
     );
 }
+
+/// A job admitted after a wait for the GPU says it runs again: its stage leaves gpu_wait.
+#[test]
+fn a_job_admitted_after_a_wait_reports_it_runs() {
+    let root =
+        std::path::Path::new("/tmp").join(format!("ba-gpu-admission-st-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let tmp = Tmp(root);
+    let prefix = tmp.0.join("slots").join("gpu-slot");
+    let manager = manager(
+        &tmp.0,
+        json!({"gpu_slots": 1, "gpu_slots_for_cpu_renders": true, "gpu_slot_prefix": prefix}),
+    );
+    let _cleanup = Cleanup(manager.clone());
+    let a = manager
+        .ensure_running(&format!("{PREFIX}-stage"))
+        .expect("daemon");
+    // A frame that renders until it is cancelled.
+    let code = format!("{}{}", no_adaptive(), scene(1_000_000));
+    call(
+        &a,
+        "script.run",
+        json!({"code": code, "timeout_ms": 120_000}),
+    );
+    let held = gpu_slot::try_acquire(&prefix, 1)
+        .unwrap()
+        .expect("slot free");
+    let path = tmp.0.join("long.png").to_string_lossy().into_owned();
+    let job = call(
+        &a,
+        "render.frame",
+        json!({"path": path, "background": true}),
+    );
+    let id = job["job_id"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while job_state(&a, &id)["stage"] != "gpu_wait" {
+        assert!(Instant::now() < deadline, "the job never queued");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(held);
+    // Admitted: session.ping shows no queue, and the job's stage says it runs.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let view = job_state(&a, &id);
+        let queued = !call(&a, "session.ping", json!({}))["gpu_queue"].is_null();
+        if !queued && view["stage"] == "running" {
+            assert_eq!(view["state"], "running", "{view}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "admitted, still says: {view}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    call(&a, "job.cancel", json!({"job_id": id}));
+    let done = call(&a, "job.wait", json!({"job_id": id, "timeout_ms": 60000}));
+    assert_eq!(done["state"], "cancelled", "{done}");
+}
