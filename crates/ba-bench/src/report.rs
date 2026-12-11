@@ -1,9 +1,9 @@
 //! Benchmark metrics, target evaluation, and deterministic ASCII/Markdown/JSON
 //! rendering for `ba-bench`.
 //!
-//! A metric is a measured value with an optional ceiling/floor taken from
-//! REWRITE.md section 3. Rendering never includes timestamps or host paths so a
-//! run is comparable between hosts.
+//! A metric is a measured value with an optional ceiling/floor, set where it is
+//! measured. Rendering never includes timestamps or host paths so a run is
+//! comparable between hosts.
 
 use serde_json::{Value, json};
 

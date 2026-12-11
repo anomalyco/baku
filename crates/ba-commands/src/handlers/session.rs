@@ -202,7 +202,7 @@ fn scene_digest(ctx: &CommandContext<'_>) -> Result<Value, CommandError> {
     Ok(json!({"scene": format!("{:016x}", digest.global), "cameras": cameras}))
 }
 
-/// Daemon version/commit/date and the loaded lib with its patch hash: ba-release.sh writes
+/// Daemon version/commit/date and the loaded lib with its patch hash: the release build writes
 /// "<sha256 of the patch> <commit>" to .ba-lib-patch next to the lib it installs.
 fn build_info() -> Value {
     let (version, commit, date) = crate::BUILD

@@ -143,12 +143,13 @@ Errors, jobs, config
 
 CLI
 ```js
+// @input: js <<'END'
+await ba.session.open({path: '/path/to/shot.blend'});
+D.objects.get('Hero').location = [1, 0, 0];
+await ba.session.save({path: '/path/to/shot.blend'});
+return await ba.render.frame({path: '/path/to/r1.png', preset: 'scene'});
 
-
-
-
-
-
+END
 const run = await tools.shell({
   workdir: "linux:/path/to",
   command: "ba --session s1 script - <<'EOF'\n" + inputs.js + "\nEOF",

@@ -164,7 +164,7 @@ OPTIONS:
     --strict           exit 2 if any measured metric misses its target
     -h, --help         show this help
 
-Targets come from REWRITE.md section 3. Renders are tiny (320x180, 4 samples)
+Each metric's target is set where it is measured. Renders are tiny (320x180, 4 samples)
 except with --heavy. GPU metrics are skipped, not failed, in GPU-free mode.
 
 "

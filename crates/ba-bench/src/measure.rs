@@ -203,10 +203,7 @@ pub fn measure_scene(
         "open_scene_first",
         round3(first_open_ms),
     ));
-    report.add(
-        Metric::count("scene", "objects", count as f64)
-            .with_note("REWRITE.md example numbers come from a 122-object scene"),
-    );
+    report.add(Metric::count("scene", "objects", count as f64));
 
     // The scene gets its own control empty, so any .blend works.
     let mut prop_error = scene::add_object(eng, "EMPTY", BENCH_CONTROL)

@@ -7,9 +7,7 @@
 //! behind `--gpu` because the GPU may be busy with training or another job.
 //!
 //! It measures a synthetic toy scene built through the C ABI and, when one is given with
-//! `--scene PATH` (or `BA_BENCH_SCENE`), any .blend of your own. The REWRITE.md section 3
-//! numbers were taken on one 122-object production scene; they are an example, not a target
-//! tied to a particular scene.
+//! `--scene PATH` (or `BA_BENCH_SCENE`), any .blend of your own.
 
 mod capture;
 mod cli;
@@ -93,11 +91,11 @@ fn run(args: &cli::Args, out: &mut impl Write) -> i32 {
     if cfg!(debug_assertions) {
         report.note(
             "debug build: timings include unoptimized Rust; run \
-             cargo run --release -p ba-bench for the numbers in REWRITE.md",
+             cargo run --release -p ba-bench for comparable numbers",
         );
     }
     report.note(
-        "REWRITE.md targets assume an idle host; shared CI/GPU machines may miss them. \
+        "The targets assume an idle host; shared CI/GPU machines may miss them. \
          Re-run when the machine is quiet before treating a miss as a regression.",
     );
     report.note(load_note());
@@ -209,8 +207,7 @@ fn run(args: &cli::Args, out: &mut impl Write) -> i32 {
     }
 
     report.note(
-        "Python M1 baselines and targets: REWRITE.md section 3; \
-         full CLI process startup and pool/job numbers are covered by the RS-14/15/16 test suites.",
+        "Full CLI process startup and pool/job numbers are covered by the RS-14/15/16 test suites.",
     );
 
     emit(&report, args, out);
@@ -251,10 +248,7 @@ fn emit(report: &Report, args: &cli::Args, out: &mut impl Write) {
     } else {
         let _ = writeln!(out, "Blender {} | {}", report.blender_version, gpu);
     }
-    let _ = writeln!(
-        out,
-        "method: medians, previews warmed; targets from REWRITE.md section 3"
-    );
+    let _ = writeln!(out, "method: medians, previews warmed");
     let _ = writeln!(out);
     let _ = out.write_all(report.ascii_table().as_bytes());
     let failures = report.failures();
