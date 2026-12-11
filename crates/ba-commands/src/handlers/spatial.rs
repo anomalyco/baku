@@ -2533,7 +2533,9 @@ fn handle_fit_reference(
             pose::solve_cells(&estimate, image, &cells, level_solve)
         };
         // A level's pose replaces the estimate only when it explains the level's matches better
-        // than the estimate does: a lower median residual over the cells' chosen points.
+        // than the estimate does: a lower median residual over the cells' chosen points. Else
+        // the level keeps the camera it started from (at the optimum, or when the views differ
+        // too much to match), and its rms_px says which.
         let solved = solved.and_then(|(solution, chosen, outlier)| {
             let median = |cam: &Camera| {
                 let mut r: Vec<f64> = cells
@@ -2551,14 +2553,18 @@ fn handle_fit_reference(
             };
             let (before, after) = (median(&estimate), median(&solution.camera));
             if after < before {
-                Ok((solution, chosen, outlier))
-            } else {
-                Err(pose::Refusal(format!(
-                    "no camera explains the matches better than the current one (median {} px before, {} px after): the render and the reference differ too much to match",
-                    r5(before),
-                    r5(after)
-                )))
+                return Ok((solution, chosen, outlier));
             }
+            let pairs: Vec<pose::Pair> = cells
+                .iter()
+                .zip(&chosen)
+                .map(|(c, &k)| c.candidates[k])
+                .collect();
+            let (kept, outlier) = pose::evaluate(&estimate, image, &pairs, solution.converged)
+                .ok_or_else(|| {
+                    pose::Refusal("a matched point is behind the current camera".to_string())
+                })?;
+            Ok((kept, chosen, outlier))
         });
         match solved {
             Ok((solution, _, outlier)) => {

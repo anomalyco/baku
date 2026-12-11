@@ -887,6 +887,29 @@ pub(super) fn solve_cells(
     Ok((solution, chosen, outlier))
 }
 
+/// `cam` itself as a solution for `pairs`: its residuals and outliers by the rule
+/// [`solve_robust`] uses. None when a point is behind it.
+pub(super) fn evaluate(
+    cam: &Camera,
+    image: Image,
+    pairs: &[Pair],
+    converged: bool,
+) -> Option<(Solution, Vec<bool>)> {
+    let residual_px = residuals_px(cam, image, pairs)?;
+    let limit = outlier_limit(robust_sigma(&residual_px), pairs.len());
+    let outlier = residual_px.iter().map(|r| *r > limit).collect();
+    let rms_px = rms(&residual_px);
+    Some((
+        Solution {
+            camera: cam.clone(),
+            residual_px,
+            rms_px,
+            converged,
+        },
+        outlier,
+    ))
+}
+
 /// The weighted least-squares camera; weights scale each pair's squared pixel error.
 fn solve_weighted(
     cam: &Camera,
