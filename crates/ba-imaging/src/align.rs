@@ -127,53 +127,93 @@ pub fn fit_reference(reference: &RgbImage, width: u32, height: u32) -> (RgbImage
 // FFT and phase correlation
 // --------------------------------------------------------------------------- //
 
-/// In-place radix-2 FFT of a power-of-two length; `inverse` scales by 1/n.
-fn fft(re: &mut [f64], im: &mut [f64], inverse: bool) {
-    let n = re.len();
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
+/// A radix-2 FFT of one power-of-two length: its bit-reversal permutation and twiddles
+/// exp(-2 pi i k / n) for k < n / 2.
+struct FftPlan {
+    swaps: Vec<(usize, usize)>,
+    cos: Vec<f64>,
+    sin: Vec<f64>,
+}
+
+impl FftPlan {
+    fn new(n: usize) -> Self {
+        let bits = n.trailing_zeros();
+        let swaps = (0..n)
+            .map(|i| {
+                (
+                    i,
+                    if bits == 0 {
+                        0
+                    } else {
+                        i.reverse_bits() >> (usize::BITS - bits)
+                    },
+                )
+            })
+            .filter(|(i, j)| i < j)
+            .collect();
+        let angle = |k: usize| -2.0 * std::f64::consts::PI * k as f64 / n as f64;
+        Self {
+            swaps,
+            cos: (0..n / 2).map(|k| angle(k).cos()).collect(),
+            sin: (0..n / 2).map(|k| angle(k).sin()).collect(),
         }
-        j |= bit;
-        if i < j {
+    }
+
+    /// The plan for length n, made once per thread.
+    fn of(n: usize) -> std::rc::Rc<Self> {
+        thread_local! {
+            static PLANS: std::cell::RefCell<Vec<(usize, std::rc::Rc<FftPlan>)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        PLANS.with(|plans| {
+            let mut plans = plans.borrow_mut();
+            if let Some((_, p)) = plans.iter().find(|(m, _)| *m == n) {
+                return p.clone();
+            }
+            let p = std::rc::Rc::new(FftPlan::new(n));
+            plans.push((n, p.clone()));
+            p
+        })
+    }
+
+    /// In-place FFT of `re`, `im` (this plan's length); `inverse` scales by 1/n.
+    fn run(&self, re: &mut [f64], im: &mut [f64], inverse: bool) {
+        let n = re.len();
+        for &(i, j) in &self.swaps {
             re.swap(i, j);
             im.swap(i, j);
         }
-    }
-    let mut len = 2;
-    while len <= n {
-        let angle = 2.0 * std::f64::consts::PI / len as f64 * if inverse { 1.0 } else { -1.0 };
-        let (wr, wi) = (angle.cos(), angle.sin());
-        for start in (0..n).step_by(len) {
-            let (mut cr, mut ci) = (1.0, 0.0);
-            for k in 0..len / 2 {
-                let (a, b) = (start + k, start + k + len / 2);
-                let (tr, ti) = (re[b] * cr - im[b] * ci, re[b] * ci + im[b] * cr);
-                re[b] = re[a] - tr;
-                im[b] = im[a] - ti;
-                re[a] += tr;
-                im[a] += ti;
-                let next = cr * wr - ci * wi;
-                ci = cr * wi + ci * wr;
-                cr = next;
+        let sign = if inverse { -1.0 } else { 1.0 };
+        let mut len = 2;
+        while len <= n {
+            let (half, stride) = (len / 2, n / len);
+            for start in (0..n).step_by(len) {
+                for k in 0..half {
+                    let (cr, ci) = (self.cos[k * stride], sign * self.sin[k * stride]);
+                    let (a, b) = (start + k, start + k + half);
+                    let (tr, ti) = (re[b] * cr - im[b] * ci, re[b] * ci + im[b] * cr);
+                    re[b] = re[a] - tr;
+                    im[b] = im[a] - ti;
+                    re[a] += tr;
+                    im[a] += ti;
+                }
             }
+            len <<= 1;
         }
-        len <<= 1;
-    }
-    if inverse {
-        for v in re.iter_mut().chain(im.iter_mut()) {
-            *v /= n as f64;
+        if inverse {
+            let scale = 1.0 / n as f64;
+            for v in re.iter_mut().chain(im.iter_mut()) {
+                *v *= scale;
+            }
         }
     }
 }
 
 /// 2D FFT of a w x h (powers of two) row-major grid.
 fn fft2(re: &mut [f64], im: &mut [f64], w: usize, h: usize, inverse: bool) {
+    let (rows, cols) = (FftPlan::of(w), FftPlan::of(h));
     for row in 0..h {
-        fft(
+        rows.run(
             &mut re[row * w..(row + 1) * w],
             &mut im[row * w..(row + 1) * w],
             inverse,
@@ -185,7 +225,7 @@ fn fft2(re: &mut [f64], im: &mut [f64], w: usize, h: usize, inverse: bool) {
             cr[row] = re[row * w + col];
             ci[row] = im[row * w + col];
         }
-        fft(&mut cr, &mut ci, inverse);
+        cols.run(&mut cr, &mut ci, inverse);
         for row in 0..h {
             re[row * w + col] = cr[row];
             im[row * w + col] = ci[row];
@@ -229,15 +269,21 @@ fn windowed_patch_at(img: &Luma, x0: f64, y0: f64, pw: usize, ph: usize) -> Vec<
         }
     }
     let mean = patch.iter().sum::<f64>() / patch.len().max(1) as f64;
-    let hann =
-        |i: usize, n: usize| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos();
+    let (hx, hy) = (hann(pw), hann(ph));
     for y in 0..ph {
         for x in 0..pw {
             let v = &mut patch[y * pw + x];
-            *v = (*v - mean) * hann(x, pw) * hann(y, ph);
+            *v = (*v - mean) * hx[x] * hy[y];
         }
     }
     patch
+}
+
+/// The Hann window of n samples.
+fn hann(n: usize) -> Vec<f64> {
+    (0..n)
+        .map(|i| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos())
+        .collect()
 }
 
 /// The pw x ph patch of `img` at (x0, y0), its mean subtracted and a Hann window applied;
@@ -255,13 +301,12 @@ fn windowed_patch(img: &Luma, x0: i64, y0: i64, pw: usize, ph: usize) -> Vec<f64
         }
     }
     let mean = if n > 0.0 { sum / n } else { 0.0 };
-    let hann =
-        |i: usize, n: usize| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos();
+    let (hx, hy) = (hann(pw), hann(ph));
     for y in 0..ph {
         for x in 0..pw {
             let v = &mut patch[y * pw + x];
             let centred = if v.is_nan() { 0.0 } else { *v - mean };
-            *v = centred * hann(x, pw) * hann(y, ph);
+            *v = centred * hx[x] * hy[y];
         }
     }
     patch
@@ -368,7 +413,7 @@ fn pow2_at_least(n: u32) -> usize {
 
 /// The gross shift of the whole reference against the whole render, from the cross-correlation
 /// of both box-filtered to at most 256 px on the long side.
-fn coarse_shift(render: &Luma, reference: &Luma) -> [f64; 2] {
+pub fn coarse_shift(render: &Luma, reference: &Luma) -> [f64; 2] {
     let factor = render.width.max(render.height).div_ceil(256).max(1);
     let (a, b) = (render.box_down(factor), reference.box_down(factor));
     let (pw, ph) = (pow2_at_least(a.width), pow2_at_least(a.height));
@@ -571,53 +616,17 @@ fn template(render: &Luma, ax: i64, ay: i64, pw: usize, ph: usize) -> (Vec<f64>,
     (t, norm)
 }
 
-/// Zero-mean normalised cross-correlation of a template with the reference sampled
-/// (bilinearly, edges clamped) at the template's place moved by `shift`.
-fn zncc(
-    reference: &Luma,
-    t: &[f64],
-    norm: f64,
-    ax: i64,
-    ay: i64,
-    pw: usize,
-    shift: [f64; 2],
-) -> f64 {
-    let (w, h) = (i64::from(reference.width), i64::from(reference.height));
-    let v = |x: i64, y: i64| reference.data[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
-    let (x0, y0) = (ax as f64 + shift[0], ay as f64 + shift[1]);
-    let (fx, fy) = (x0.floor(), y0.floor());
-    let (u, s) = (x0 - fx, y0 - fy);
-    let (ix, iy) = (fx as i64, fy as i64);
-    let ph = t.len() / pw;
-    let mut b = Vec::with_capacity(t.len());
-    for y in 0..ph as i64 {
-        for x in 0..pw as i64 {
-            let (px, py) = (ix + x, iy + y);
-            b.push(
-                v(px, py) * (1.0 - u) * (1.0 - s)
-                    + v(px + 1, py) * u * (1.0 - s)
-                    + v(px, py + 1) * (1.0 - u) * s
-                    + v(px + 1, py + 1) * u * s,
-            );
-        }
-    }
-    let mean = b.iter().sum::<f64>() / b.len() as f64;
-    let (mut dot, mut bb) = (0.0, 0.0);
-    for (tv, bv) in t.iter().zip(&b) {
-        let c = bv - mean;
-        dot += tv * c;
-        bb += c * c;
-    }
-    let den = norm * bb.sqrt();
-    if den > 1e-12 { dot / den } else { 0.0 }
-}
+/// How far from its expected shift a match is found, as a fraction of the patch: the climb's
+/// reach (beyond it the correlation has another peak).
+pub const MATCH_REACH: f64 = 0.25;
 
 /// The shift to within a pixel of the peak near `shift`: a windowed FFT correlation of partly
 /// overlapping patches peaks short of the true shift (pulled toward the patches' current
 /// alignment), so the peak is climbed in the image instead. The render patch is a fixed
-/// template; its zero-mean normalised cross-correlation with the reference climbs one-pixel
-/// steps to its maximum, at most a quarter patch from `shift` (beyond which it is another
-/// peak). None for a patch without texture.
+/// template; its zero-mean normalised cross-correlation with the reference (sampled
+/// bilinearly at `shift`'s fraction of a pixel, edges clamped) climbs one-pixel steps to its
+/// maximum, at most MATCH_REACH of the patch from `shift` (beyond which it is another peak).
+/// None for a patch without texture.
 fn climb_shift(
     render: &Luma,
     reference: &Luma,
@@ -631,27 +640,70 @@ fn climb_shift(
     if norm < 1e-9 {
         return None;
     }
-    let score = |s: [f64; 2]| zncc(reference, &t, norm, ax, ay, pw, s);
-    let reach = (pw.min(ph) / 4) as f64;
-    let mut at = shift;
-    let mut best = score(at);
+    let reach = (pw.min(ph) as f64 * MATCH_REACH).floor() as i64;
+    // The reference around the patch at `shift`, reach pixels each side, sampled once: every
+    // shift the climb tries is `shift` moved by whole pixels.
+    let (w, h) = (i64::from(reference.width), i64::from(reference.height));
+    let v = |x: i64, y: i64| reference.data[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
+    let (x0, y0) = (ax as f64 + shift[0], ay as f64 + shift[1]);
+    let (fx, fy) = (x0.floor(), y0.floor());
+    let (u, s) = (x0 - fx, y0 - fy);
+    let (ix, iy) = (fx as i64 - reach, fy as i64 - reach);
+    let (ww, wh) = (pw + 2 * reach as usize, ph + 2 * reach as usize);
+    let mut window = Vec::with_capacity(ww * wh);
+    for y in 0..wh as i64 {
+        for x in 0..ww as i64 {
+            let (px, py) = (ix + x, iy + y);
+            window.push(
+                v(px, py) * (1.0 - u) * (1.0 - s)
+                    + v(px + 1, py) * u * (1.0 - s)
+                    + v(px, py + 1) * (1.0 - u) * s
+                    + v(px + 1, py + 1) * u * s,
+            );
+        }
+    }
+    // Zero-mean normalised cross-correlation of the template with the window at a step.
+    let score = |dx: i64, dy: i64| {
+        let at = |x: usize, y: usize| {
+            window[(y + (dy + reach) as usize) * ww + x + (dx + reach) as usize]
+        };
+        let mut sum = 0.0;
+        for y in 0..ph {
+            for x in 0..pw {
+                sum += at(x, y);
+            }
+        }
+        let mean = sum / (pw * ph) as f64;
+        let (mut dot, mut bb) = (0.0, 0.0);
+        for y in 0..ph {
+            for x in 0..pw {
+                let c = at(x, y) - mean;
+                dot += t[y * pw + x] * c;
+                bb += c * c;
+            }
+        }
+        let den = norm * bb.sqrt();
+        if den > 1e-12 { dot / den } else { 0.0 }
+    };
+    let mut at = (0i64, 0i64);
+    let mut best = score(0, 0);
     loop {
         let mut step = None;
         for (dx, dy) in [
-            (-1.0, 0.0),
-            (1.0, 0.0),
-            (0.0, -1.0),
-            (0.0, 1.0),
-            (-1.0, -1.0),
-            (1.0, -1.0),
-            (-1.0, 1.0),
-            (1.0, 1.0),
+            (-1, 0),
+            (1, 0),
+            (0, -1),
+            (0, 1),
+            (-1, -1),
+            (1, -1),
+            (-1, 1),
+            (1, 1),
         ] {
-            let s = [at[0] + dx, at[1] + dy];
-            if (s[0] - shift[0]).abs() > reach || (s[1] - shift[1]).abs() > reach {
+            let s = (at.0 + dx, at.1 + dy);
+            if s.0.abs() > reach || s.1.abs() > reach {
                 continue;
             }
-            let v = score(s);
+            let v = score(s.0, s.1);
             if v > best && step.is_none_or(|(b, _)| v > b) {
                 step = Some((v, s));
             }
@@ -664,7 +716,7 @@ fn climb_shift(
             None => break,
         }
     }
-    Some(at)
+    Some([shift[0] + at.0 as f64, shift[1] + at.1 as f64])
 }
 
 /// Block matching at one resolution, as [`block_match`] describes it.

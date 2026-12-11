@@ -355,6 +355,66 @@ pillar.location = cam.matrix_world.matmul(Vector([0.35, -0.1, -1.4]));
 C.view_layer.update();
 return pillar.location.toArray();"#;
 
+/// Renders the reference from the scene's camera and returns the script prefix that names it
+/// (`goal`), the far start (2.2 m and about 25 degrees off) as `far`, and the camera as `c`.
+fn reference_and_far_start(s: &mut Session, reference: &str) -> String {
+    s.ok("render.frame", json!({"path": reference}));
+    let goal = s.script(
+        "const c = C.scene.camera; return [c.location.toArray(), c.rotation_euler.to_quaternion().toArray()];",
+    );
+    format!(
+        "const goal = {{loc: Vector({}), q: Quaternion({})}};
+         const far = {{loc: goal.loc.add(Vector([-1.6, -1.2, 0.9])), q: Euler([1.45, 0.0, 0.4]).to_quaternion()}};
+         const c = C.scene.camera;",
+        goal[0], goal[1]
+    )
+}
+
+/// From `fraction` of the way between the reference camera and the far start, rounds of render
+/// and reference fit (at most five) until the camera is within a centimetre and a tenth of a
+/// degree of the reference camera: the error (m, rad) before and after, and the scales of the
+/// levels the first fit solved.
+fn approach(
+    s: &mut Session,
+    poses: &str,
+    reference: &str,
+    render: &dyn Fn(usize) -> String,
+    fraction: f64,
+) -> ((f64, f64), (f64, f64), Vec<u64>) {
+    s.script(&format!(
+        "{poses} c.location = goal.loc.lerp(far.loc, {fraction}); c.rotation_euler = goal.q.slerp(far.q, {fraction}).to_euler(); return 0;"
+    ));
+    let error = |s: &mut Session| -> (f64, f64) {
+        let e = s.script(&format!(
+            "{poses} return [c.location.sub(goal.loc).length, 2 * Math.acos(Math.min(1, Math.abs(c.rotation_euler.to_quaternion().toArray().reduce((a, v, i) => a + v * goal.q.toArray()[i], 0))))];"
+        ));
+        (e[0].as_f64().unwrap(), e[1].as_f64().unwrap())
+    };
+    let start = error(s);
+    let (mut now, mut first) = (start, None);
+    for round in 0..5 {
+        let path = render(round);
+        s.ok("render.frame", json!({"path": path}));
+        let fit = s.ok(
+            "camera.fit",
+            json!({"reference": reference, "render": path, "apply": true}),
+        );
+        first.get_or_insert_with(|| {
+            fit["levels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| l["scale"].as_u64().unwrap())
+                .collect()
+        });
+        now = error(s);
+        if now.0 < 0.01 && now.1 < 0.1f64.to_radians() {
+            break;
+        }
+    }
+    (start, now, first.unwrap())
+}
+
 /// From 5%, 10% and 20% of the way between the reference camera and a far start (2.2 m and
 /// about 25 degrees off), with the near occluder in the reference's view, rounds of render and
 /// reference fit land within a centimetre and a tenth of a degree of the reference camera.
@@ -368,40 +428,51 @@ fn reference_solve_reaches_large_offsets_past_a_near_occluder() {
             std::env::temp_dir().join(format!("ba_fit_reference_wide_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
-        s.ok("render.frame", json!({"path": path("reference.png")}));
-        let goal = s.script(
-            "const c = C.scene.camera; return [c.location.toArray(), c.rotation_euler.to_quaternion().toArray()];",
-        );
-        let poses = format!(
-            "const goal = {{loc: Vector({}), q: Quaternion({})}};
-             const far = {{loc: goal.loc.add(Vector([-1.6, -1.2, 0.9])), q: Euler([1.45, 0.0, 0.4]).to_quaternion()}};
-             const c = C.scene.camera;",
-            goal[0], goal[1]
-        );
+        let poses = reference_and_far_start(&mut s, &path("reference.png"));
         for fraction in [0.05, 0.1, 0.2] {
-            s.script(&format!(
-                "{poses} c.location = goal.loc.lerp(far.loc, {fraction}); c.rotation_euler = goal.q.slerp(far.q, {fraction}).to_euler(); return 0;"
-            ));
-            let error = |s: &mut Session| -> (f64, f64) {
-                let e = s.script(&format!(
-                    "{poses} return [c.location.sub(goal.loc).length, 2 * Math.acos(Math.min(1, Math.abs(c.rotation_euler.to_quaternion().toArray().reduce((a, v, i) => a + v * goal.q.toArray()[i], 0))))];"
-                ));
-                (e[0].as_f64().unwrap(), e[1].as_f64().unwrap())
-            };
-            let start = error(&mut s);
-            let mut now = start;
-            for round in 0..5 {
-                let render = path(&format!("{fraction}_{round}.png"));
-                s.ok("render.frame", json!({"path": render}));
-                s.ok(
-                    "camera.fit",
-                    json!({"reference": path("reference.png"), "render": render, "apply": true}),
-                );
-                now = error(&mut s);
-                if now.0 < 0.01 && now.1 < 0.1f64.to_radians() {
-                    break;
-                }
-            }
+            let (start, now, _) = approach(
+                &mut s,
+                &poses,
+                &path("reference.png"),
+                &|round| path(&format!("{fraction}_{round}.png")),
+                fraction,
+            );
+            assert!(
+                now.0 < 0.01 && now.1 < 0.1f64.to_radians(),
+                "{fraction} of the way: {start:?} -> {now:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// At 640x480 the pyramid has three levels (factors 4, 2, 1). From 1% of the way to the far
+/// start the coarsest level's pose predicts every cell within the finest matcher's reach, so
+/// the first fit goes from it straight to the finest; from 30% the coarsest level's residuals
+/// are wider and the first fit takes every level. Both then land on the reference camera.
+#[test]
+fn reference_solve_skips_the_levels_between_when_the_start_is_near() {
+    shared_engine(false, |eng| {
+        let mut s = cpu_session(eng, "teartest-camera-fit-reference-levels");
+        s.script(ROOM);
+        s.script("C.scene.render.resolution_x = 640; C.scene.render.resolution_y = 480; return 0;");
+        let dir =
+            std::env::temp_dir().join(format!("ba_fit_reference_levels_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let poses = reference_and_far_start(&mut s, &path("reference.png"));
+        for (fraction, levels) in [(0.01, vec![4, 1]), (0.3, vec![4, 2, 1])] {
+            let (start, now, first) = approach(
+                &mut s,
+                &poses,
+                &path("reference.png"),
+                &|round| path(&format!("{fraction}_{round}.png")),
+                fraction,
+            );
+            assert_eq!(
+                first, levels,
+                "{fraction} of the way: the first fit's levels"
+            );
             assert!(
                 now.0 < 0.01 && now.1 < 0.1f64.to_radians(),
                 "{fraction} of the way: {start:?} -> {now:?}"

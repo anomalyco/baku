@@ -2422,7 +2422,9 @@ fn handle_fit_reference(
     let mut estimate = cam.clone();
     let mut levels = Vec::new();
     let mut last = None;
-    for (index, &f) in factors.iter().enumerate() {
+    let mut index = 0;
+    while index < factors.len() {
+        let f = factors[index];
         let finest = index + 1 == factors.len();
         let (r, b) = (render_l.box_down(f), reference_l.box_down(f));
         let level_long = r.width.max(r.height);
@@ -2441,19 +2443,18 @@ fn handle_fit_reference(
                 .map(|o| [(center[0] + o[0]) * to_image, (center[1] + o[1]) * to_image])
                 .collect()
         };
-        let (matches, points) = if index == 0 {
-            let matches = ba_imaging::align::block_match(&r, &b, cols, rows);
-            let pixels: Vec<[f64; 2]> = matches
-                .iter()
-                .flat_map(|m| candidates_of(m.center))
-                .collect();
-            (matches, cast(&pixels)?)
+        // The cells where match_cells puts them, their points, and each cell's expected shift:
+        // at the coarsest level the images' gross shift, at a finer one where the pose solved
+        // at a coarser level puts the cell's point.
+        let centers = grid_centers(r.width, r.height, cols, rows, REFERENCE_PATCH);
+        let pixels: Vec<[f64; 2]> = centers.iter().flat_map(|c| candidates_of(*c)).collect();
+        let points = cast(&pixels)?;
+        let fallback;
+        let predicted: Vec<Option<[f64; 2]>> = if index == 0 {
+            let gross = ba_imaging::align::coarse_shift(&r, &b);
+            fallback = [gross[0].round(), gross[1].round()];
+            vec![None; centers.len()]
         } else {
-            // The cells where match_cells puts them, their points, and each cell's shift as the
-            // pose solved at the coarser level predicts it.
-            let centers = grid_centers(r.width, r.height, cols, rows, REFERENCE_PATCH);
-            let pixels: Vec<[f64; 2]> = centers.iter().flat_map(|c| candidates_of(*c)).collect();
-            let points = cast(&pixels)?;
             let predicted: Vec<Option<[f64; 2]>> = centers
                 .iter()
                 .enumerate()
@@ -2469,22 +2470,20 @@ fn handle_fit_reference(
                 v.sort_by(f64::total_cmp);
                 v.get(v.len() / 2).copied().unwrap_or(0.0)
             };
-            let fallback = [median(0), median(1)];
-            let cells: Vec<ba_imaging::align::CellPrior> = centers
-                .iter()
-                .zip(&predicted)
-                .enumerate()
-                .map(|(i, (c, s))| ba_imaging::align::CellPrior {
-                    cell: [i as u32 % cols, i as u32 / cols],
-                    center: *c,
-                    shift: s.unwrap_or(fallback),
-                })
-                .collect();
-            (
-                ba_imaging::align::match_cells(&r, &b, &cells, REFERENCE_PATCH),
-                points,
-            )
+            fallback = [median(0), median(1)];
+            predicted
         };
+        let priors: Vec<ba_imaging::align::CellPrior> = centers
+            .iter()
+            .zip(&predicted)
+            .enumerate()
+            .map(|(i, (c, s))| ba_imaging::align::CellPrior {
+                cell: [i as u32 % cols, i as u32 / cols],
+                center: *c,
+                shift: s.unwrap_or(fallback),
+            })
+            .collect();
+        let matches = ba_imaging::align::match_cells(&r, &b, &priors, REFERENCE_PATCH);
         // A cell stands for the candidates with a surface behind them, its centre first; one
         // without a centre point, or without correlation (a weight of zero), carries nothing.
         let correlated = matches.iter().filter(|m| m.response > 0.0).count();
@@ -2576,6 +2575,21 @@ fn handle_fit_reference(
                     "rms_px": r5(pose::rms(&used.iter().map(|&i| solution.residual_px[i]).collect::<Vec<_>>())),
                 }));
                 estimate = solution.camera.clone();
+                // The level's inliers lie within its outlier limit of where its pose puts them,
+                // so its pose predicts the finer levels' cells to that limit (in full-resolution
+                // pixels, times its factor). The next level is the finest whose matcher reaches
+                // that far (MATCH_REACH of a patch at its scale), so a start
+                // near the reference skips the levels between.
+                let off =
+                    pose::outlier_limit(pose::robust_sigma(&solution.residual_px), cells.len())
+                        * f64::from(f);
+                index = (index + 1..factors.len())
+                    .rev()
+                    .find(|&k| {
+                        off <= f64::from(factors[k] * REFERENCE_PATCH)
+                            * ba_imaging::align::MATCH_REACH
+                    })
+                    .unwrap_or(index + 1);
                 if finest {
                     last = Some((
                         solution,
@@ -2594,7 +2608,7 @@ fn handle_fit_reference(
                     cells.len()
                 )));
             }
-            Err(_) => {}
+            Err(_) => index += 1,
         }
     }
     let (solution, used, shifts, cell_count, correlated, surface) =

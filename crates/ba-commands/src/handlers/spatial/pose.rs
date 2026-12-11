@@ -663,22 +663,41 @@ impl Problem<'_> {
             .collect()
     }
 
-    /// Central-difference Jacobian (rows: residuals, columns: parameters).
+    /// Central-difference Jacobian, one column (all residuals) per parameter.
     fn jacobian(&self, p: &Pose) -> Option<Vec<Vec<f64>>> {
         let k = self.solve.params();
-        let m = 2 * self.pairs.len();
-        let mut j = vec![vec![0.0; k]; m];
+        let mut j = Vec::with_capacity(k);
         for (c, h) in self.deltas().into_iter().enumerate() {
             let mut d = vec![0.0; k];
             d[c] = h;
-            let plus = self.residuals(&self.step(p, &d))?;
+            let mut plus = self.residuals(&self.step(p, &d))?;
             d[c] = -h;
             let minus = self.residuals(&self.step(p, &d))?;
-            for r in 0..m {
-                j[r][c] = (plus[r] - minus[r]) / (2.0 * h);
+            for (v, m) in plus.iter_mut().zip(&minus) {
+                *v = (*v - m) / (2.0 * h);
             }
+            j.push(plus);
         }
         Some(j)
+    }
+
+    /// The normal matrix J^T J and, with residuals, J^T r, from [`Self::jacobian`]'s columns.
+    fn normal(j: &[Vec<f64>], r: Option<&[f64]>) -> (Vec<Vec<f64>>, Vec<f64>) {
+        let k = j.len();
+        let m = j.first().map_or(0, Vec::len);
+        let mut a = vec![vec![0.0; k]; k];
+        let mut g = vec![0.0; k];
+        for i in 0..m {
+            for x in 0..k {
+                if let Some(r) = r {
+                    g[x] += j[x][i] * r[i];
+                }
+                for y in 0..k {
+                    a[x][y] += j[x][i] * j[y][i];
+                }
+            }
+        }
+        (a, g)
     }
 
     /// Refine `start`: the pose, its signed residuals and whether the steps converged.
@@ -692,16 +711,7 @@ impl Problem<'_> {
             let Some(j) = self.jacobian(&pose) else {
                 return Some((pose, r, false));
             };
-            let mut a = vec![vec![0.0; k]; k];
-            let mut g = vec![0.0; k];
-            for (row, res) in j.iter().zip(&r) {
-                for x in 0..k {
-                    g[x] += row[x] * res;
-                    for y in 0..k {
-                        a[x][y] += row[x] * row[y];
-                    }
-                }
-            }
+            let (a, g) = Self::normal(&j, Some(&r));
             let floor = 1e-12 * (0..k).map(|i| a[i][i]).fold(0.0, f64::max).max(1e-300);
             let mut improved = false;
             while lambda < 1e12 {
@@ -746,14 +756,7 @@ impl Problem<'_> {
             return false;
         };
         let k = self.solve.params();
-        let mut a = vec![vec![0.0; k]; k];
-        for row in &j {
-            for x in 0..k {
-                for y in 0..k {
-                    a[x][y] += row[x] * row[y];
-                }
-            }
-        }
+        let (a, _) = Self::normal(&j, None);
         let d: Vec<f64> = (0..k).map(|i| a[i][i].sqrt()).collect();
         if d.iter().any(|v| *v <= 0.0) {
             return false;
@@ -783,7 +786,7 @@ const MATCH_PRECISION_PX: f64 = 0.25;
 /// The robust scale of pixel residuals: the standard deviation of an isotropic 2D Gaussian
 /// error whose residual lengths have this median (a Rayleigh distribution's median is 1.1774
 /// sigma), never finer than the match precision.
-fn robust_sigma(residuals: &[f64]) -> f64 {
+pub(super) fn robust_sigma(residuals: &[f64]) -> f64 {
     let mut sorted = residuals.to_vec();
     sorted.sort_by(f64::total_cmp);
     (sorted[sorted.len() / 2] / 1.1774).max(MATCH_PRECISION_PX)
@@ -795,7 +798,7 @@ const CAUCHY_SCALE: f64 = 2.3849;
 /// Chauvenet's criterion for n residual lengths of an isotropic 2D Gaussian error: a length the
 /// Gaussian exceeds with probability 1/(2n) (Rayleigh tail exp(-r^2 / 2 sigma^2)), so about half
 /// a residual of n is flagged by chance. Lengths beyond it are outliers.
-fn outlier_limit(sigma: f64, n: usize) -> f64 {
+pub(super) fn outlier_limit(sigma: f64, n: usize) -> f64 {
     sigma * (2.0 * (2.0 * n.max(1) as f64).ln()).sqrt()
 }
 
@@ -843,9 +846,10 @@ pub(super) struct Cell {
 }
 
 /// The robust camera for matched cells: each cell stands for the candidate whose reprojection
-/// through the current solve agrees best with its match (at the start, its centre), solved as
-/// [`solve_robust`]; the choice and the solve repeat until the choice stops changing. Returns
-/// the solution, each cell's chosen candidate and whether it is an outlier.
+/// through the current solve agrees best with its match (at the start, its centre; another
+/// candidate only when better by more than a match's precision), solved as [`solve_robust`];
+/// the choice and the solve repeat until the choice stops changing. Returns the solution, each
+/// cell's chosen candidate and whether it is an outlier.
 pub(super) fn solve_cells(
     start: &Camera,
     image: Image,
@@ -863,17 +867,25 @@ pub(super) fn solve_cells(
             .map(|(c, &k)| c.candidates[k])
             .collect();
         let (solution, outlier) = solve_robust(&cam, image, &pairs, &weights, solve)?;
+        // A cell moves to another candidate only when it agrees better by more than a match's
+        // precision: candidates on one surface agree equally, and swapping between them is noise.
         let next: Vec<usize> = cells
             .iter()
-            .map(|c| {
+            .zip(&chosen)
+            .map(|(c, &now)| {
                 let err = |p: &Pair| {
                     project_px(&solution.camera, image, p.world).map_or(f64::INFINITY, |q| {
                         (q[0] - p.pixel[0]).hypot(q[1] - p.pixel[1])
                     })
                 };
-                (0..c.candidates.len())
+                let best = (0..c.candidates.len())
                     .min_by(|&a, &b| err(&c.candidates[a]).total_cmp(&err(&c.candidates[b])))
-                    .unwrap_or(0)
+                    .unwrap_or(now);
+                if err(&c.candidates[best]) < err(&c.candidates[now]) - MATCH_PRECISION_PX {
+                    best
+                } else {
+                    now
+                }
             })
             .collect();
         cam = solution.camera.clone();
