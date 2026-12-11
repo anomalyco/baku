@@ -4,18 +4,17 @@
 //! sends to the session's log. The supervisor reads the lines its daemon wrote (the log from where
 //! it stood at the spawn) and waits while the daemon runs and makes progress: it enters a stage, or
 //! it uses CPU time. A boot slowed by a loaded machine is waited for however long it takes; one
-//! that exits fails at once, and one that does neither for [`STALL`] is stopped. Either error
-//! names the stage and quotes that daemon's own log.
+//! that exits fails at once, and one that does neither for [`SILENCE_LIMIT`] is stopped, as a running
+//! daemon that sends nothing for that long is taken for stopped. A healthy boot is CPU work: the
+//! boots measured for #18 (up to 8 at once, GPU and GPU-free, load up to 210 on 32 CPUs) never went
+//! 1.5 s without using CPU, so this stops only a boot that is blocked (a hung GPU driver, a wedged
+//! disk), never a slow one. Either error names the stage and quotes that daemon's own log.
+//!
+//! [`SILENCE_LIMIT`]: ba_protocol::SILENCE_LIMIT
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-/// How long a booting daemon may make no progress (no stage entered, no CPU time used) before
-/// the supervisor stops it. A healthy boot is CPU work: the boots measured for #18 (up to 8 at
-/// once, GPU and GPU-free, load up to 210 on 32 CPUs) never went 1.5 s without using CPU, so this
-/// stops only a boot that is blocked (a hung GPU driver, a wedged disk), never a slow one.
-pub const STALL: Duration = Duration::from_secs(30);
 
 /// What a boot line starts with: `[ba-daemon] boot: <stage>`.
 const LINE_PREFIX: &str = "[ba-daemon] boot: ";

@@ -269,7 +269,8 @@ pub struct SessionManager {
     pub sockets_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub locks_dir: PathBuf,
-    /// How long a booting daemon may make no progress before it is stopped ([`boot::STALL`]).
+    /// How long a booting daemon may make no progress before it is stopped ([`SILENCE_LIMIT`]; see
+    /// [`boot`]).
     pub boot_stall: Duration,
     pub daemon: DaemonLauncher,
     /// Some: the caller chose GPU or GPU-free ([`Self::set_init_gpu`]); None: decided when a
@@ -313,7 +314,7 @@ impl SessionManager {
             locks_dir: runtime_root.join("locks"),
             runtime_root,
             config,
-            boot_stall: boot::STALL,
+            boot_stall: SILENCE_LIMIT,
             daemon: DaemonLauncher::default(),
             init_gpu: None,
             init_error: None,
