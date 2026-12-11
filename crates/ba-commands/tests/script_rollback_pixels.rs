@@ -156,7 +156,7 @@ fn a_rolled_back_run_leaves_a_packed_image_as_it_was() {
 
 #[test]
 fn a_rolled_back_run_keeps_the_pixels_a_packed_image_was_painted_after_packing() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-px-packed-painted");
         s.run(
             "const p = D.images.new('P', 4, 4, true);\n\
