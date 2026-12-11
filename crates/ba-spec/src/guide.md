@@ -66,6 +66,8 @@ Actions, slots, keys
   act.layers.get(0).strips.get(0).channelbag(act.slots.get(0)).fcurves.
   New keys are BEZIER (CONSTANT on booleans); written handles survive update only as FREE.
   Hide over time with hide_render or hide_viewport keys, not scale.
+  Keys on C.scene.render.* reach a render only after C.scene.frame_set(N), as in stock:
+  render.frame({frame}) alone and render.sequence use the value of the last evaluation.
 
 Append from a library .blend
   D.libraries.load(LIB, {assets_only: true}) lists assets and .catalogs; with no 2nd arg it dumps

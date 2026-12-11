@@ -65,6 +65,50 @@ index 8f7b3c44..7d6022c3 100644
  /* Texture cache generation. */
  
  bool CCL_resolve_texture_cache(const Image *image,
+diff --git a/intern/cycles/blender/geometry.cpp b/intern/cycles/blender/geometry.cpp
+index 33f84351..d523d906 100644
+--- a/intern/cycles/blender/geometry.cpp
++++ b/intern/cycles/blender/geometry.cpp
+@@ -167,8 +167,10 @@ Geometry *BlenderSync::sync_geometry(BObjectInfo &b_ob_info,
+     geometry_map.add(key, geom);
+   }
+   else {
+-    /* Test if we need to update existing geometry. */
+-    sync = geometry_map.update(geom, b_key_id);
++    /* Test if we need to update existing geometry. Motion sampled over another shutter
++     * interval is resampled from scratch. */
++    sync = geometry_map.update(geom, b_key_id) ||
++           (motion_interval_changed_ && geom->has_motion_blur());
+   }
+ 
+   if (!sync) {
+diff --git a/intern/cycles/blender/object.cpp b/intern/cycles/blender/object.cpp
+index 354727e0..2d2ea724 100644
+--- a/intern/cycles/blender/object.cpp
++++ b/intern/cycles/blender/object.cpp
+@@ -242,6 +242,11 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
+       const int time_index = object->motion_step(motion_time);
+       if (time_index >= 0) {
+         object->set_motion_tfm(tfm, time_index);
++        /* The center time tagged the object before its motion steps were synced: a step that
++         * changed while the center transform did not (another shutter interval) is tagged here. */
++        if (object->motion_is_modified()) {
++          object->tag_update(scene);
++        }
+       }
+ 
+       /* mesh deformation */
+@@ -586,6 +591,10 @@ void BlenderSync::sync_objects_and_motion(blender::RenderData &b_render,
+   /* get camera object here to deal with camera switch */
+   blender::Object *b_cam = get_camera_object(b_v3d, b_rv3d);
+ 
++  const MotionInterval interval = motion_interval();
++  motion_interval_changed_ = interval != motion_interval_synced_;
++  motion_interval_synced_ = interval;
++
+   const int frame_center = b_scene->r.cfra;
+   const float subframe_center = b_scene->r.subframe;
+   float frame_center_delta = 0.0f;
 diff --git a/intern/cycles/blender/python.cpp b/intern/cycles/blender/python.cpp
 index 5f9f3a04..fa53592a 100644
 --- a/intern/cycles/blender/python.cpp
@@ -312,6 +356,65 @@ index 26c52a70..edc2e5e7 100644
    void stamp_view_layer_metadata(Scene *scene, const string &view_layer_name);
  
    /* Check whether session error happened.
+diff --git a/intern/cycles/blender/sync.cpp b/intern/cycles/blender/sync.cpp
+index 1bd30c73..7e586997 100644
+--- a/intern/cycles/blender/sync.cpp
++++ b/intern/cycles/blender/sync.cpp
+@@ -315,6 +315,11 @@ void BlenderSync::sync_data(blender::RenderData &b_render,
+     has_updates_ = true;
+   }
+ 
++  /* A keyed shutter changes the interval at an unchanged frame without tagging anything. */
++  if (motion_interval() != motion_interval_synced_) {
++    has_updates_ = true;
++  }
++
+   if (!has_updates_ && !auto_refresh_update) {
+     return;
+   }
+@@ -349,6 +354,18 @@ void BlenderSync::sync_data(blender::RenderData &b_render,
+   has_updates_ = false;
+ }
+ 
++BlenderSync::MotionInterval BlenderSync::motion_interval() const
++{
++  const Scene::MotionType type = scene->need_motion();
++  if (type == Scene::MOTION_NONE) {
++    return {};
++  }
++  return {type,
++          scene->motion_shutter_time(),
++          (type == Scene::MOTION_BLUR) ? scene->camera->get_motion_position() :
++                                         MOTION_POSITION_CENTER};
++}
++
+ /* Integrator */
+ 
+ void BlenderSync::sync_integrator(blender::ViewLayer &b_view_layer,
+diff --git a/intern/cycles/blender/sync.h b/intern/cycles/blender/sync.h
+index 3ef1e136..45823485 100644
+--- a/intern/cycles/blender/sync.h
++++ b/intern/cycles/blender/sync.h
+@@ -301,6 +301,19 @@ class BlenderSync {
+   bool has_updates_ = true;
+ 
+   float frame_last_synced = 0;
++
++  /* Motion type and shutter interval the motion of objects and geometry was last sampled over.
++   * When they change, the scene is synced even if nothing was tagged, and geometry motion is
++   * sampled again. */
++  struct MotionInterval {
++    Scene::MotionType type = Scene::MOTION_NONE;
++    float shuttertime = 0.0f;
++    MotionPosition position = MOTION_POSITION_CENTER;
++    bool operator==(const MotionInterval &other) const = default;
++  };
++  MotionInterval motion_interval() const;
++  MotionInterval motion_interval_synced_;
++  bool motion_interval_changed_ = false;
+ };
+ 
+ CCL_NAMESPACE_END
 diff --git a/intern/cycles/device/metal/bvh.mm b/intern/cycles/device/metal/bvh.mm
 index 262e84dc..46b1d202 100644
 --- a/intern/cycles/device/metal/bvh.mm
