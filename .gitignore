@@ -1,17 +1,10 @@
 target/
 proof_out/
 demo_out/
-__pycache__/
-*.pyc
-*.pyo
-.venv/
-.pytest_cache/
-*.egg-info/
 dist/
 build/
 out/
 bench_out/
 *.blend1
 /tmp/
-node_modules/
 .tear-failures/
