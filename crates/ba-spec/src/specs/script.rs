@@ -97,17 +97,6 @@ pub fn specs() -> Vec<CommandSpec> {
                     "type": "boolean",
                     "default": false,
                     "description": "Include logs, per-command call counts and times, and modules."
-                },
-                "full_result": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Return the whole return value, ignoring max_result_bytes."
-                },
-                "max_result_bytes": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "default": 32768,
-                    "description": "Bytes of the return value's JSON shown; past it the result is cut and result_truncated says so."
                 }
             },
             "required": [],
@@ -127,8 +116,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     },
                     "required": ["calls", "errors", "logs", "elapsed_ms", "gpu_wait_ms"]
                 },
-                "result": {"description": "The program's return value or last expression as JSON; null when it returns nothing; a string cut at max_result_bytes when result_truncated is present."},
-                "result_truncated": {"type": "string", "description": "The result's full size and how to get it."},
+                "result": {"description": "The program's return value or last expression as JSON; null when it returns nothing; null past 32 KiB, when result_file holds it."},
+                "result_file": {"type": "string", "description": "The JSON file in the session's scratch dir holding a result past 32 KiB."},
+                "result_bytes": {"type": "integer", "description": "result_file's size."},
                 "truncated": {"type": "boolean", "description": "Whether max_output_bytes cut the logs or result."},
                 "warnings": {"type": "array", "items": {"type": "string"}, "description": "Distinct command warnings, prefixed with the command; at most 20."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Image, video and .blend paths the commands wrote or returned plus files fs.write wrote; at most 20 from commands."},

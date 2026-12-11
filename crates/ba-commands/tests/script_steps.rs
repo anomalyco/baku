@@ -141,29 +141,16 @@ return {count: scene.objects.length, names};";
             out.get("detail").is_none() && out.get("logs").is_none(),
             "{out}"
         );
-        assert!(out.get("result_truncated").is_none(), "{out}");
+        assert!(out.get("result_file").is_none(), "{out}");
         println!("typical result: {} bytes: {text}", text.len());
 
-        // A big return value is cut with a note; full_result keeps it whole.
+        // A big return value is null in the reply and whole in result_file.
         let big = "return Array.from({length: 5000}, (_, i) => 'item-' + i)";
-        let cut = s.ok("script.run", json!({"code": big}));
-        assert!(cut["result"].is_string(), "{cut}");
-        assert!(
-            cut["result_truncated"]
-                .as_str()
-                .unwrap()
-                .contains("full_result"),
-            "{cut}"
-        );
-
-        let full = s.ok("script.run", json!({"code": big, "full_result": true}));
-        assert_eq!(full["result"].as_array().unwrap().len(), 5000);
-        let small = s.ok("script.run", json!({"code": big, "max_result_bytes": 100}));
-        assert!(
-            small["result"].as_str().unwrap().starts_with("[\"item-0\""),
-            "{small}"
-        );
-        assert!(small.get("result_truncated").is_some(), "{small}");
+        let filed = s.ok("script.run", json!({"code": big}));
+        assert!(filed["result"].is_null(), "{filed}");
+        let path = filed["result_file"].as_str().unwrap();
+        let whole: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(whole.as_array().unwrap().len(), 5000);
 
         // detail: true restores logs and per-command calls.
         let out = s.ok(

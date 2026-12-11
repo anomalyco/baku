@@ -612,10 +612,10 @@ fn js_with(c: &mut Client, code: &str, params: Value) -> Result<Value, Failure> 
     let r = c
         .call(
             "script.run",
-            json!({ "code": code, "params": params, "full_result": true, "timeout_ms": 120_000 }),
+            json!({ "code": code, "params": params, "timeout_ms": 120_000 }),
         )?
         .ok()?;
-    Ok(r.get("result").cloned().unwrap_or(Value::Null))
+    crate::harness::script_value(&r)
 }
 
 /// Writes one property through the binding: `target` is its JS path (`C.scene.cycles.device`).

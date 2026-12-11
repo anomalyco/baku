@@ -144,7 +144,7 @@ impl<'a> Session<'a> {
     fn script(&mut self, code: &str, params: Value) -> Value {
         let out = self.ok(
             "script.run",
-            json!({"code": code, "params": params, "atomic": false, "full_result": true}),
+            json!({"code": code, "params": params, "atomic": false}),
         );
         out["result"].clone()
     }

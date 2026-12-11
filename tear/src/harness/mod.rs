@@ -47,7 +47,7 @@ pub mod daemon;
 pub mod probe;
 
 pub use apptest::{AppTest, Choice, Ctx, test};
-pub use client::{Client, Reply};
+pub use client::{Client, Reply, script_value};
 pub use daemon::{Daemon, DaemonOpts, Launch};
 
 /// Drops every BAKU_* variable (and the deprecated BA_* aliases, except the suite's own

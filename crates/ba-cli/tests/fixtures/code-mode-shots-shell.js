@@ -11,11 +11,15 @@ async function ba(cmd, params = {}) {
 async function baMany(calls) {
   const rows = calls.map(([cmd, params]) => `rows.push(await ba.${cmd}(${JSON.stringify(params)}))`).join("\n")
   const code = `const rows = []\n${rows}\nreturn rows`
-  const r = await tools.shell({ command: `ba script - --max_result_bytes 1000000 <<'BA_JS'\n${code}\nBA_JS` })
+  const r = await tools.shell({ command: `ba script - <<'BA_JS'\n${code}\nBA_JS` })
   if (r.outputPath) throw new Error("script output truncated; ask for less")
   const reply = JSON.parse(r.output.trim().split("\n").pop())
   if (r.exitCode !== 0) throw Object.assign(new Error(), reply.error, { message: `${reply.error.code}: ${reply.error.message} Fix: ${reply.error.fix_hint}` })
-  return reply.result
+  if (!reply.result_file) return reply.result
+  // Past 32 KiB the result is in a file.
+  const f = await tools.shell({ command: `cat '${reply.result_file}'` })
+  if (f.outputPath) throw new Error("result file over the shell's output limit; ask for less")
+  return JSON.parse(f.output)
 }
 
 const subject = ["Hero"]

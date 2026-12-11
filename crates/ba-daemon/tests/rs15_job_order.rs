@@ -185,7 +185,7 @@ fn queued_write_is_visible(socket: &Path, trial: u32) -> bool {
     let probe = ok(
         c.call(
             "script.run",
-            json!({"code": format!("return D.objects.get('J0').keys().includes('{key}');"), "full_result": true}),
+            json!({"code": format!("return D.objects.get('J0').keys().includes('{key}');")}),
         ),
         "probe script.run",
     );

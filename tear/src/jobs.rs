@@ -1563,10 +1563,7 @@ impl Jobs {
             let state = st["state"].as_str().unwrap_or_default().to_string();
             let code = format!("return D.objects.get({HOLDER:?}).keys().includes({key:?});");
             let pr = prober
-                .call(
-                    "script.run",
-                    json!({ "code": code, "full_result": true, "timeout_ms": 120_000 }),
-                )?
+                .call("script.run", json!({ "code": code, "timeout_ms": 120_000 }))?
                 .expect_ok("probe")?;
             h.join()
                 .map_err(|_| fail("round", "the busy client thread panicked"))??

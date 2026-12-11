@@ -27,7 +27,6 @@ fn effective_default(command: &str, param: &str, config: &BaConfig) -> Option<Va
         ("script.run", "max_strings") => json!(script::max_strings(&none)),
         ("script.run", "max_array_length") => json!(script::max_array_length(&none)),
         ("script.run", "max_output_bytes") => json!(script::max_output_bytes(&none)),
-        ("script.run", "max_result_bytes") => json!(script::max_result_bytes(&none)),
         _ => return None,
     })
 }

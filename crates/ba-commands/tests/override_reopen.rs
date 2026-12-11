@@ -86,7 +86,7 @@ impl<'a> Session<'a> {
     fn run(&mut self, code: &str, params: Value) -> Value {
         self.ok(
             "script.run",
-            json!({"code": code, "params": params, "atomic": false, "full_result": true}),
+            json!({"code": code, "params": params, "atomic": false}),
         )
     }
 

@@ -75,14 +75,14 @@ pub fn probe(c: &mut Client) -> Result<Value, Failure> {
     let r = c
         .call(
             "script.run",
-            json!({ "code": SCRIPT, "full_result": true, "timeout_ms": 120_000 }),
+            json!({ "code": SCRIPT, "timeout_ms": 120_000 }),
         )?
         .expect_ok("probe")?;
-    let Some(result) = r.get("result") else {
+    if r.get("result").is_none() {
         return Err(Failure::assert(
             "probe",
             format!("probe returned no result: {r}"),
         ));
-    };
-    Ok(result.clone())
+    }
+    super::client::script_value(&r)
 }

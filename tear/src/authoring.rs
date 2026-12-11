@@ -835,12 +835,13 @@ fn verify_graphs(app: &mut App, s: &Scene, prop: Option<&str>) -> Result<(), Fai
         .c
         .call(
             "script.run",
-            json!({"code": GRAPH_PROBE, "params": {"materials": names}, "full_result": true, "timeout_ms": 120_000}),
+            json!({"code": GRAPH_PROBE, "params": {"materials": names}, "timeout_ms": 120_000}),
         )?
         .expect_ok("probe")?;
+    let probe = crate::harness::script_value(&probe)?;
     for (name, g) in &s.graphs {
         let exp = g.view();
-        let pv = &probe["result"][name];
+        let pv = &probe[name];
         if *pv != exp {
             return Err(Failure::mismatch(
                 format!("{}@graphs", prop.unwrap_or("M-AUTH-2")),

@@ -65,7 +65,7 @@ impl<'a> Session<'a> {
     fn scene(&mut self) -> Value {
         self.ok(
             "script.run",
-            json!({"code": "return { objects: C.scene.objects.length, camera: C.scene.camera ? C.scene.camera.name : null, frame: C.scene.frame_current, filepath: D.filepath };", "full_result": true}),
+            json!({"code": "return { objects: C.scene.objects.length, camera: C.scene.camera ? C.scene.camera.name : null, frame: C.scene.frame_current, filepath: D.filepath };"}),
         )["result"]
             .clone()
     }

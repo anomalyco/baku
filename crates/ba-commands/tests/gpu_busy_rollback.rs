@@ -82,7 +82,7 @@ fn main_test(eng: &BlenderEngine) {
 
     let after = call(
         "script.run",
-        json!({"code": "return D.objects.get('EditBeforeRender') === null;", "full_result": true}),
+        json!({"code": "return D.objects.get('EditBeforeRender') === null;"}),
     )
     .expect("probe");
     assert_eq!(

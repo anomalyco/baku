@@ -70,17 +70,9 @@ pub fn max_output_bytes(params: &Value) -> u64 {
         .max(1)
 }
 
-/// Default cap on the bytes of a run's compact JSON return value in its result.
-pub const DEFAULT_MAX_RESULT_BYTES: u64 = 32 << 10;
-
-/// The cap on the bytes of the return value shown: max_result_bytes, else 32 KiB (~8k tokens).
-pub fn max_result_bytes(params: &Value) -> u64 {
-    params
-        .get("max_result_bytes")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_MAX_RESULT_BYTES)
-        .max(1)
-}
+/// The most bytes of a run's compact JSON return value its result holds (~8k tokens); a larger
+/// one is written to a file in the session's scratch dir instead.
+pub const MAX_RESULT_BYTES: usize = 32 << 10;
 
 /// Whether `op` names a Python-running operator refused inside `script.run`, after
 /// trimming whitespace and normalising case / `_OT_` notation.
@@ -1253,11 +1245,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .get("detail")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            full_result: params
-                .get("full_result")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            max_result_bytes: super::max_result_bytes(params) as usize,
+            result_file: ctx
+                .state
+                .shm_dir
+                .join(format!("script-result-{}.json", ctx.state.command_count)),
             program: entry
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned())
@@ -1466,8 +1457,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// How the result is shaped: compact by default.
     struct Shape {
         detail: bool,
-        full_result: bool,
-        max_result_bytes: usize,
+        /// Where a result over MAX_RESULT_BYTES is written: the session's scratch dir, which goes
+        /// with the session.
+        result_file: std::path::PathBuf,
         /// The program's name in errors: its file, else <program>.
         program: String,
         /// The line of the run's source the program's first line is.
@@ -3740,16 +3732,23 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             Ok(result) => {
                 let mut value = json!({"summary": summary, "truncated": outcome.truncated});
                 let text = result.to_string();
-                if shape.full_result || text.len() <= shape.max_result_bytes {
+                // The result is the whole value, inline or in a file, never part of it.
+                if text.len() <= super::MAX_RESULT_BYTES {
                     value["result"] = result;
                 } else {
-                    let cut = escaped_prefix(&text, shape.max_result_bytes);
-                    value["result"] = json!(format!("{}…", &text[..cut]));
-                    value["result_truncated"] = json!(format!(
-                        "result is {} bytes of JSON, cut to {} as text; pass full_result: true (or a larger max_result_bytes) for all of it",
-                        text.len(),
-                        cut
-                    ));
+                    std::fs::write(&shape.result_file, &text).map_err(|e| {
+                        CommandError::new(
+                            ErrorCode::InternalError,
+                            format!(
+                                "Could not write the result to {}: {e}",
+                                shape.result_file.display()
+                            ),
+                        )
+                        .with_hint("Check free space in the session scratch directory.")
+                    })?;
+                    value["result"] = Value::Null;
+                    value["result_file"] = json!(shape.result_file.to_string_lossy());
+                    value["result_bytes"] = json!(text.len());
                 }
                 if !run.warnings.is_empty() {
                     value["warnings"] = json!(run.warnings);
@@ -3847,22 +3846,6 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 Err(error)
             }
         }
-    }
-
-    /// The longest prefix of text (in bytes) whose JSON string form stays within budget bytes.
-    fn escaped_prefix(text: &str, budget: usize) -> usize {
-        let mut used = 0;
-        for (at, c) in text.char_indices() {
-            used += match c {
-                '"' | '\\' | '\n' | '\r' | '\t' => 2,
-                c if (c as u32) < 0x20 => 6,
-                c => c.len_utf8(),
-            };
-            if used > budget {
-                return at;
-            }
-        }
-        text.len()
     }
 
     /// The modules that are ba's, not the program's: the builtins and psychoscript's module

@@ -35,6 +35,18 @@ pub struct Reply {
     pub raw: Value,
 }
 
+/// A script.run reply's return value, whole: its `result`, or the JSON file `result_file` names
+/// when the value was past the inline limit.
+pub fn script_value(reply: &Value) -> Result<Value, Failure> {
+    let Some(path) = reply.get("result_file").and_then(Value::as_str) else {
+        return Ok(reply.get("result").cloned().unwrap_or(Value::Null));
+    };
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| Failure::assert("reply-shape@result_file", format!("{path}: {e}")))?;
+    serde_json::from_str(&text)
+        .map_err(|e| Failure::assert("reply-shape@result_file", format!("{path}: {e}")))
+}
+
 impl Reply {
     pub fn is_ok(&self) -> bool {
         self.error.is_none()

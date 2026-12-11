@@ -43,11 +43,16 @@ impl<'a> Session<'a> {
         )
     }
 
+    /// The run's whole return value: inline, or in result_file past the inline limit.
     fn run(&mut self, code: &str) -> Value {
-        let params = json!({"code": code, "full_result": true});
-        self.call("script.run", params)
-            .unwrap_or_else(|e| panic!("{code} failed: {e:?}"))["result"]
-            .clone()
+        let params = json!({"code": code});
+        let out = self
+            .call("script.run", params)
+            .unwrap_or_else(|e| panic!("{code} failed: {e:?}"));
+        match out.get("result_file").and_then(Value::as_str) {
+            Some(path) => serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap(),
+            None => out["result"].clone(),
+        }
     }
 
     fn fails(&mut self, code: &str) -> CommandError {

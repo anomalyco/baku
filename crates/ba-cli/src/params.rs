@@ -16,7 +16,7 @@
 //!   key of the object is kept.
 //! * On a command that declares a parameter named `params` (script.run, session.open),
 //!   `--params` is that parameter's typed flag; pass the whole object with `--json`.
-//! * Flag names are the schema's parameter names, snake_case (`--full_result`, `--module_paths`);
+//! * Flag names are the schema's parameter names, snake_case (`--timeout_ms`, `--module_paths`);
 //!   a hyphenated spelling is refused with a hint naming the snake_case flag.
 //!
 //! Validation uses ba-spec's `validate_params`, the same validator the daemon runs, and every
@@ -1074,14 +1074,14 @@ mod tests {
     #[test]
     fn a_hyphenated_flag_names_its_snake_case_parameter() {
         let spec = ba_spec::SpecRegistry::find_command("script.run").unwrap();
-        let err = coerce_params(&spec, &tokens(&["--full-result"])).unwrap_err();
+        let err = coerce_params(&spec, &tokens(&["--max-heap-mb", "64"])).unwrap_err();
         assert_eq!(
             err.message,
-            "params.full-result: unknown parameter (command flags use snake_case: did you mean full_result?)"
+            "params.max-heap-mb: unknown parameter (command flags use snake_case: did you mean max_heap_mb?)"
         );
         let hint = err.fix_hint.clone().unwrap_or_default();
         assert!(
-            hint.contains("command flags use snake_case: did you mean --full_result?"),
+            hint.contains("command flags use snake_case: did you mean --max_heap_mb?"),
             "{err:?}"
         );
         // --module-paths is the same typo: --module_paths is the one spelling.

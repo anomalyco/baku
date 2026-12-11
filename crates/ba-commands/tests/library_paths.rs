@@ -51,7 +51,7 @@ impl<'a> Session<'a> {
     }
 
     fn script(&mut self, code: &str) -> Value {
-        self.ok("script.run", json!({"code": code, "full_result": true}))["result"].clone()
+        self.ok("script.run", json!({"code": code}))["result"].clone()
     }
 
     fn script_err(&mut self, code: &str) -> CommandError {

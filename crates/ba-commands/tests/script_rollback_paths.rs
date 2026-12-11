@@ -44,7 +44,7 @@ impl<'a> Session<'a> {
     }
 
     fn run(&mut self, code: &str) -> Value {
-        self.call("script.run", json!({"code": code, "full_result": true}))
+        self.call("script.run", json!({"code": code}))
             .unwrap_or_else(|e| panic!("{code} failed: {e:?}"))["result"]
             .clone()
     }

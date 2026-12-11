@@ -25,7 +25,7 @@ fn main_test(eng: &BlenderEngine) {
     let mut run = |code: String| {
         handlers.dispatch(
             "script.run",
-            &json!({"code": code, "full_result": true}),
+            &json!({"code": code}),
             eng,
             &mut state,
             &mut cfg,
