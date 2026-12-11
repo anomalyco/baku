@@ -560,6 +560,117 @@ index 3ea67dc9..d4b75cc6 100644
        default:
          /* Unsupported backend. */
          return nullptr;
+diff --git a/source/blender/blenkernel/BKE_bpath.hh b/source/blender/blenkernel/BKE_bpath.hh
+index 8f707265..f100c534 100644
+--- a/source/blender/blenkernel/BKE_bpath.hh
++++ b/source/blender/blenkernel/BKE_bpath.hh
+@@ -60,6 +60,12 @@ enum eBPathForeachFlag {
+    * `ID::library_weak_reference`.
+    */
+   BKE_BPATH_TRAVERSE_SKIP_WEAK_REFERENCES = (1 << 5),
++  /**
++   * A modified path does not tag its ID for a depsgraph update: for paths changed only for a
++   * while and put back before anything evaluates (a save as copy rebases them for the written
++   * file, then restores them).
++   */
++  BKE_BPATH_FOREACH_PATH_NO_DEPSGRAPH_TAG = (1 << 4),
+ 
+   /**
+    * Flags not affecting the generic BPath API. Those may be used by specific IDTypeInfo
+@@ -268,19 +274,22 @@ void BKE_bpath_relative_rebase(Main *bmain,
+                                const char *basedir_src,
+                                const char *basedir_dst,
+                                ReportList *reports,
+-                               BPathSummary *r_summary = nullptr);
++                               BPathSummary *r_summary = nullptr,
++                               eBPathForeachFlag flag_extra = eBPathForeachFlag(0));
+ 
+ /** Make all absolute file paths in given \a bmain relative to given \a basedir. */
+ void BKE_bpath_relative_convert(Main *bmain,
+                                 const char *basedir,
+                                 ReportList *reports,
+-                                BPathSummary *r_summary = nullptr);
++                                BPathSummary *r_summary = nullptr,
++                                eBPathForeachFlag flag_extra = eBPathForeachFlag(0));
+ 
+ /** Make all relative file paths in given \a bmain absolute, using given \a basedir as root. */
+ void BKE_bpath_absolute_convert(Main *bmain,
+                                 const char *basedir,
+                                 ReportList *reports,
+-                                BPathSummary *r_summary = nullptr);
++                                BPathSummary *r_summary = nullptr,
++                                eBPathForeachFlag flag_extra = eBPathForeachFlag(0));
+ 
+ /**
+  * Temp backup of paths from all IDs in given \a bmain.
+diff --git a/source/blender/blenkernel/intern/bpath.cc b/source/blender/blenkernel/intern/bpath.cc
+index fe72aae7..14094d3e 100644
+--- a/source/blender/blenkernel/intern/bpath.cc
++++ b/source/blender/blenkernel/intern/bpath.cc
+@@ -113,7 +113,7 @@ void BKE_bpath_foreach_path_id(BPathForeachPathData *bpath_data, ID *id)
+ 
+   id_type->foreach_path(id, bpath_data);
+ 
+-  if (bpath_data->is_path_modified) {
++  if (bpath_data->is_path_modified && !(flag & BKE_BPATH_FOREACH_PATH_NO_DEPSGRAPH_TAG)) {
+     DEG_id_tag_update(id, ID_RECALC_SOURCE | ID_RECALC_SYNC_TO_EVAL);
+   }
+ }
+@@ -569,10 +569,12 @@ void BKE_bpath_relative_rebase(Main *bmain,
+                                const char *basedir_src,
+                                const char *basedir_dst,
+                                ReportList *reports,
+-                               BPathSummary *r_summary)
++                               BPathSummary *r_summary,
++                               eBPathForeachFlag flag_extra)
+ {
+   BPathRebase_Data data = {nullptr};
+-  const int flag = (BKE_BPATH_FOREACH_PATH_SKIP_LINKED | BKE_BPATH_FOREACH_PATH_SKIP_MULTIFILE);
++  const int flag = (BKE_BPATH_FOREACH_PATH_SKIP_LINKED | BKE_BPATH_FOREACH_PATH_SKIP_MULTIFILE) |
++                   flag_extra;
+ 
+   BLI_assert(basedir_src[0] != '\0');
+   BLI_assert(basedir_dst[0] != '\0');
+@@ -682,10 +684,11 @@ static void bpath_absolute_relative_convert(Main *bmain,
+                                             const char *basedir,
+                                             ReportList *reports,
+                                             BPathForeachPathFunctionCallback callback_function,
+-                                            BPathSummary *r_summary)
++                                            BPathSummary *r_summary,
++                                            eBPathForeachFlag flag_extra)
+ {
+   BPathRemap_Data data = {nullptr};
+-  const int flag = BKE_BPATH_FOREACH_PATH_SKIP_LINKED;
++  const int flag = BKE_BPATH_FOREACH_PATH_SKIP_LINKED | flag_extra;
+ 
+   BLI_assert(basedir[0] != '\0');
+   if (basedir[0] == '\0') {
+@@ -711,19 +714,21 @@ static void bpath_absolute_relative_convert(Main *bmain,
+ void BKE_bpath_relative_convert(Main *bmain,
+                                 const char *basedir,
+                                 ReportList *reports,
+-                                BPathSummary *r_summary)
++                                BPathSummary *r_summary,
++                                eBPathForeachFlag flag_extra)
+ {
+   bpath_absolute_relative_convert(
+-      bmain, basedir, reports, relative_convert_foreach_path_cb, r_summary);
++      bmain, basedir, reports, relative_convert_foreach_path_cb, r_summary, flag_extra);
+ }
+ 
+ void BKE_bpath_absolute_convert(Main *bmain,
+                                 const char *basedir,
+                                 ReportList *reports,
+-                                BPathSummary *r_summary)
++                                BPathSummary *r_summary,
++                                eBPathForeachFlag flag_extra)
+ {
+   bpath_absolute_relative_convert(
+-      bmain, basedir, reports, absolute_convert_foreach_path_cb, r_summary);
++      bmain, basedir, reports, absolute_convert_foreach_path_cb, r_summary, flag_extra);
+ }
+ 
+ /** \} */
 diff --git a/source/blender/blenlib/BLI_subprocess.hh b/source/blender/blenlib/BLI_subprocess.hh
 index a322defa..3896d809 100644
 --- a/source/blender/blenlib/BLI_subprocess.hh
@@ -575,6 +686,55 @@ index a322defa..3896d809 100644
  #  define BLI_SUBPROCESS_SUPPORT 1
  #else
  #  define BLI_SUBPROCESS_SUPPORT 0
+diff --git a/source/blender/blenloader/intern/writefile.cc b/source/blender/blenloader/intern/writefile.cc
+index bca64a8b..9267b621 100644
+--- a/source/blender/blenloader/intern/writefile.cc
++++ b/source/blender/blenloader/intern/writefile.cc
+@@ -2084,25 +2084,30 @@ static bool BLO_write_file_impl(Main *mainvar,
+       if (use_save_as_copy) [[unlikely]] {
+         path_list_backup = BKE_bpath_list_backup(mainvar, path_list_flag);
+       }
++      /* A copy's remapping is put back after the write, before anything evaluates: it tags
++       * nothing for a depsgraph update (which would re-evaluate every data-block with a path). */
++      const eBPathForeachFlag remap_flag = use_save_as_copy ?
++                                               BKE_BPATH_FOREACH_PATH_NO_DEPSGRAPH_TAG :
++                                               eBPathForeachFlag(0);
+ 
+       switch (remap_mode) {
+         case BLO_WRITE_PATH_REMAP_RELATIVE:
+           /* Saved, make relative paths relative to new location (if possible). */
+           BLI_assert(relbase_valid);
+-          BKE_bpath_relative_rebase(mainvar, dir_src, dir_dst, nullptr);
++          BKE_bpath_relative_rebase(mainvar, dir_src, dir_dst, nullptr, nullptr, remap_flag);
+           break;
+         case BLO_WRITE_PATH_REMAP_RELATIVE_ALL:
+           /* If saved, make relative paths relative to new location (if possible). */
+           if (relbase_valid && (BLI_path_cmp(dir_dst, dir_src) != 0)) {
+-            BKE_bpath_relative_rebase(mainvar, dir_src, dir_dst, nullptr);
++            BKE_bpath_relative_rebase(mainvar, dir_src, dir_dst, nullptr, nullptr, remap_flag);
+           }
+           /* Make all absolute paths relative (when requested or unsaved). */
+-          BKE_bpath_relative_convert(mainvar, dir_dst, nullptr);
++          BKE_bpath_relative_convert(mainvar, dir_dst, nullptr, nullptr, remap_flag);
+           break;
+         case BLO_WRITE_PATH_REMAP_ABSOLUTE:
+           /* Make all absolute (when requested or unsaved). */
+           BLI_assert(relbase_valid);
+-          BKE_bpath_absolute_convert(mainvar, dir_src, nullptr);
++          BKE_bpath_absolute_convert(mainvar, dir_src, nullptr, nullptr, remap_flag);
+           break;
+         case BLO_WRITE_PATH_REMAP_NONE:
+           BLI_assert_unreachable(); /* Unreachable. */
+@@ -2128,7 +2133,8 @@ static bool BLO_write_file_impl(Main *mainvar,
+   const bool close_error = !ww.close();
+ 
+   if (path_list_backup) [[unlikely]] {
+-    BKE_bpath_list_restore(mainvar, path_list_flag, path_list_backup);
++    BKE_bpath_list_restore(
++        mainvar, path_list_flag | BKE_BPATH_FOREACH_PATH_NO_DEPSGRAPH_TAG, path_list_backup);
+     BKE_bpath_list_free(path_list_backup);
+   }
+ 
 diff --git a/source/blender/draw/engines/eevee/eevee_instance.cc b/source/blender/draw/engines/eevee/eevee_instance.cc
 index bb009b7e..0ce3f71f 100644
 --- a/source/blender/draw/engines/eevee/eevee_instance.cc
@@ -6553,10 +6713,10 @@ index 00000000..c5600886
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..0d10071d
+index 00000000..4d1fb359
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,1775 @@
+@@ -0,0 +1,1785 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -7566,6 +7726,16 @@ index 00000000..0d10071d
 +
 +  if (std::strcmp(op, "health_facts") == 0) {
 +    return ba_health_facts_json(C, d, out_json);
++  }
++
++  if (std::strcmp(op, "depsgraph_state") == 0) {
++    /* Whether the view layer's depsgraph is fully evaluated (nothing tagged for an update since its
++     * last evaluation), evaluating nothing. */
++    Depsgraph *dg = CTX_data_depsgraph_pointer(C);
++    auto out = std::make_shared<DictionaryValue>();
++    out->append_bool("evaluated", dg != nullptr && DEG_is_fully_evaluated(dg));
++    *out_json = dup_cstr(serialize_json_val(*out));
++    return BA_OK;
 +  }
 +
 +  if (std::strcmp(op, "rna_children") == 0) {
