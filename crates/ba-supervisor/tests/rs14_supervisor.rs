@@ -64,7 +64,7 @@ fn fake_daemon_entry() {
             "args": args,
             "session_id": session_id,
             "idle_timeout": idle,
-            "xdg_cache_home": std::env::var("XDG_CACHE_HOME").ok(),
+            "cache_dir": std::env::var("BLENDER_AGENT_CACHE_DIR").ok(),
             "runtime_dir": std::env::var("BLENDER_AGENT_RUNTIME_DIR").ok(),
             "idle_env": std::env::var("BLENDER_AGENT_IDLE_SHUTDOWN_SECS").ok(),
             "token_env": std::env::var("BLENDER_AGENT_TOKEN").ok(),
@@ -1228,7 +1228,7 @@ fn daemon_receives_idle_timeout_and_cache_env() {
     );
     assert_eq!(value_after("--idle-shutdown"), Some("321"));
     assert_eq!(
-        payload["xdg_cache_home"].as_str(),
+        payload["cache_dir"].as_str(),
         Some(manager.shader_cache().root.to_string_lossy().as_ref())
     );
     assert_eq!(
@@ -1247,8 +1247,8 @@ fn shared_cache_stats_and_clear() {
     let manager = test_manager(tmp.path());
     let cache = manager.shader_cache();
     cache.ensure().unwrap();
-    let spirv = cache.root.join("vk-spirv-cache");
-    let cycles = cache.root.join("cycles/lib/kernel");
+    let spirv = cache.root.join("blender/vk-spirv-cache");
+    let cycles = cache.root.join("optix");
     fs::create_dir_all(&spirv).unwrap();
     fs::create_dir_all(&cycles).unwrap();
     fs::write(spirv.join("a.spv"), vec![0u8; 100]).unwrap();
@@ -1261,7 +1261,7 @@ fn shared_cache_stats_and_clear() {
     let spirv_bucket = stats
         .buckets
         .iter()
-        .find(|b| b.name == "vk-spirv-cache")
+        .find(|b| b.name == "blender/vk-spirv-cache")
         .unwrap();
     assert!(spirv_bucket.exists);
     assert_eq!(spirv_bucket.files, 2);

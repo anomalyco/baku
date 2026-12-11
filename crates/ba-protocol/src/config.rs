@@ -23,7 +23,7 @@ pub const ENV_OVERRIDES: &[&str] = &[
     "BLENDER_AGENT_DEFAULT_TIMEOUT_MS",
     "BLENDER_AGENT_IDLE_SHUTDOWN_SECS",
     "BLENDER_AGENT_LOG_LEVEL",
-    "BLENDER_AGENT_GL_SHADER_CACHE_SIZE",
+    "BLENDER_AGENT_SHADER_CACHE_SIZE",
     "BLENDER_AGENT_GPU_SLOTS",
     "BLENDER_AGENT_GPU_MIN_FREE_MIB",
     "BLENDER_AGENT_GPU_SLOT_PREFIX",
@@ -121,8 +121,8 @@ pub const DEFAULT_SCRIPT_MAX_SOURCE_BYTES: u64 = 64 << 20;
 /// Hard ceiling for config script_max_source_bytes.
 pub const SCRIPT_MAX_SOURCE_BYTES_CEILING: u64 = 1 << 30;
 
-/// Default NVIDIA shader disk cache budget daemons request (4 GiB; the driver default is 1 GiB).
-pub const DEFAULT_GL_SHADER_CACHE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+/// Default bound for the shared shader cache (4 GiB).
+pub const DEFAULT_SHADER_CACHE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -138,7 +138,8 @@ pub struct BaConfig {
     /// Cycles compute device preference: AUTO (first available GPU backend, else CPU), CPU, CUDA,
     /// OPTIX, HIP, METAL or ONEAPI.
     pub cycles_device: String,
-    /// Shared cache root (exported as XDG_CACHE_HOME) for GPU pipeline and Cycles kernel caches.
+    /// The GPU shader and kernel cache shared by all daemons (each sets it as XDG_CACHE_HOME);
+    /// None is `<runtime folder>/shader-cache`.
     pub cache_dir: Option<PathBuf>,
     /// Default command timeout in milliseconds (0 means no client timeout).
     pub default_timeout_ms: u64,
@@ -146,9 +147,9 @@ pub struct BaConfig {
     pub idle_shutdown_secs: u64,
     /// Daemon log filter (error, warn, info, debug, trace).
     pub log_level: String,
-    /// Bytes daemons export as __GL_SHADER_DISK_CACHE_SIZE when it is unset and an NVIDIA driver is
-    /// present (0 = driver default; ignored on other GPUs).
-    pub gl_shader_cache_size: u64,
+    /// Bound in bytes for everything in the shader cache: NVIDIA's driver gets half, Blender's
+    /// least recently used SPIR-V entries are dropped to fit the rest (0 = no shader cache).
+    pub shader_cache_size: u64,
     /// Machine-wide GPU slots: at most this many processes using the same slot prefix render on
     /// the GPU at once; the others queue (0 = no admission).
     pub gpu_slots: usize,
@@ -183,7 +184,7 @@ impl Default for BaConfig {
             default_timeout_ms: 600_000,
             idle_shutdown_secs: 600,
             log_level: "info".to_string(),
-            gl_shader_cache_size: DEFAULT_GL_SHADER_CACHE_SIZE,
+            shader_cache_size: DEFAULT_SHADER_CACHE_SIZE,
             gpu_slots: DEFAULT_GPU_SLOTS,
             gpu_min_free_mib: 0,
             gpu_slot_prefix: None,
@@ -423,8 +424,8 @@ impl BaConfig {
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_LOG_LEVEL") {
             self.log_level = require_non_empty("BLENDER_AGENT_LOG_LEVEL", value)?;
         }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_GL_SHADER_CACHE_SIZE") {
-            self.gl_shader_cache_size = parse_env("BLENDER_AGENT_GL_SHADER_CACHE_SIZE", &value)?;
+        if let Some(value) = clean(&mut get, "BLENDER_AGENT_SHADER_CACHE_SIZE") {
+            self.shader_cache_size = parse_env("BLENDER_AGENT_SHADER_CACHE_SIZE", &value)?;
         }
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_GPU_SLOTS") {
             self.gpu_slots = parse_env("BLENDER_AGENT_GPU_SLOTS", &value)?;

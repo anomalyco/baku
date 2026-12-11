@@ -305,7 +305,7 @@ impl SessionManager {
 
     fn assemble(runtime_dir: Option<PathBuf>, config: BaConfig) -> Self {
         let runtime_root = resolve_runtime_root(runtime_dir.as_deref());
-        let shader_cache = ShaderCache::resolve(&config);
+        let shader_cache = ShaderCache::resolve(&config, &runtime_root);
         Self {
             sessions_dir: runtime_root.join("sessions"),
             sockets_dir: runtime_root.join("sockets"),
@@ -388,7 +388,7 @@ impl SessionManager {
 
     pub fn set_cache_dir(&mut self, cache_dir: Option<PathBuf>) {
         self.config.cache_dir = cache_dir;
-        self.shader_cache = ShaderCache::resolve(&self.config);
+        self.shader_cache = ShaderCache::resolve(&self.config, &self.runtime_root);
     }
 
     pub fn shader_cache(&self) -> &ShaderCache {
@@ -728,8 +728,7 @@ impl SessionManager {
     ///   ba-daemon --socket PATH --session ID --token TOKEN
     ///             [--idle-timeout SECS] [--init-gpu]
     ///
-    /// env: BLENDER_AGENT_TOKEN, XDG_CACHE_HOME (one shared shader cache),
-    /// BLENDER_AGENT_RUNTIME_DIR, BLENDER_AGENT_GPU (+ BLENDER_AGENT_GPU_REASON), BLENDER_AGENT_IDLE_SHUTDOWN_SECS,
+    /// env: BLENDER_AGENT_TOKEN, BLENDER_AGENT_CACHE_DIR (the shared shader cache), BLENDER_AGENT_RUNTIME_DIR, BLENDER_AGENT_GPU (+ BLENDER_AGENT_GPU_REASON), BLENDER_AGENT_IDLE_SHUTDOWN_SECS,
     /// BLENDER_AGENT_SESSION.
     ///
     /// The daemon must bind PATH with mode 0600, answer session.ping with
@@ -796,7 +795,7 @@ impl SessionManager {
             .env("BLENDER_AGENT_TOKEN", token)
             .env("BLENDER_AGENT_GPU", if gpu.enabled { "1" } else { "0" })
             .env(ba_protocol::platform::ENV_GPU_REASON, &gpu.reason)
-            .env("XDG_CACHE_HOME", &self.shader_cache.root)
+            .env("BLENDER_AGENT_CACHE_DIR", &self.shader_cache.root)
             .env("BLENDER_AGENT_RUNTIME_DIR", &self.runtime_root)
             .env(
                 "BLENDER_AGENT_IDLE_SHUTDOWN_SECS",

@@ -30,7 +30,7 @@ The Rust side keeps platform differences in a few modules; everything else is sh
 | Library name / search path | `blender-sys` | `libblender_agent.so`, rpath `$ORIGIN` | `libblender_agent.dylib`, rpath `@loader_path` | `blender_agent.dll`, no rpath (PATH / next to exe) |
 | Headless GPU context | patch, GHOST headless system | Vulkan | Metal offscreen context, no `NSApplication` | Vulkan |
 | Console capture | `ba-commands/src/handlers/render_console.rs` | `dup2` on fds 1/2 onto an unlinked scratch file | the same | CRT `_dup`/`_dup2` on a temp file |
-| GPU cache folders | shim `ba_init` | `$XDG_CACHE_HOME` or `~/.cache/blender-agent`, with `optix/` and `cuda/` | the same folder holds Cycles' Metal kernels; macOS keeps its own Metal cache | `%LOCALAPPDATA%` |
+| GPU cache folders | `ba-daemon` sets `XDG_CACHE_HOME` to the shared shader cache (`config.cache_dir`, default `<runtime folder>/shader-cache`), trimmed to `config.shader_cache_size` | NVIDIA's `nvidia/`, Blender's `blender/vk-spirv-cache` and `blender/vk-pipeline-cache`, Cycles' `optix/` and `cuda/` | Cycles' Metal kernels only: Blender's own cache folder is `~/Library/Caches/Blender` whatever `XDG_CACHE_HOME` says, and compiled Metal shaders go to the system's Metal cache (`$(getconf DARWIN_USER_CACHE_DIR)com.apple.metal`), which macOS bounds itself | `%LOCALAPPDATA%` |
 
 Only Metal gets the background kernel warm-up: OptiX's base kernels load in 0.4-0.7 s cold, and
 its one costly kernel (raytrace, for Bevel and AO nodes: 71-90 s cold, compiled and cached by the
@@ -85,7 +85,7 @@ On macOS, keep in mind:
    (`WITH_VULKAN_BACKEND=ON`, the same headless path as Linux) with OpenGL as fallback.
    Verify a headless Vulkan context works from a service/ssh session (no interactive
    desktop): NVIDIA and AMD drivers allow it; Intel iGPU drivers may need a session.
-   `__GL_SHADER_DISK_CACHE_SIZE` is only exported with an NVIDIA driver; on Windows the
+   `__GL_SHADER_DISK_CACHE_SIZE` is only set with an NVIDIA driver; on Windows the
    NVIDIA cache size is normally a driver-panel setting, so treat the variable as best-effort.
 3. **Cycles** (M). CUDA/OptiX (NVIDIA; OptiX SDK headers at build time, as on Linux), HIP
    (AMD; HIP SDK), oneAPI (Intel Arc; oneAPI DPC++ toolchain). Enable the ones the

@@ -9,7 +9,7 @@ const CONFIG_KEYS: [&str; 15] = [
     "default_timeout_ms",
     "idle_shutdown_secs",
     "log_level",
-    "gl_shader_cache_size",
+    "shader_cache_size",
     "gpu_slots",
     "gpu_min_free_mib",
     "gpu_slot_prefix",
@@ -39,7 +39,7 @@ fn config_properties() -> Value {
         "cache_dir": {
             "type": ["string", "null"],
             "minLength": 1,
-            "description": "Absolute path to the shared cache root for GPU pipeline and Cycles kernel caches, exported to daemons as XDG_CACHE_HOME (honoured where Blender reads XDG_CACHE_HOME, i.e. Linux); null uses the default user cache."
+            "description": "Absolute path of the GPU shader and kernel cache shared by all daemons (NVIDIA's shader disk cache, Blender's SPIR-V and Vulkan pipeline caches, Cycles' OptiX and CUDA kernels): each daemon sets it as XDG_CACHE_HOME, which Blender honours on Linux. null: <runtime folder>/shader-cache."
         },
         "default_timeout_ms": {
             "type": "integer",
@@ -58,12 +58,12 @@ fn config_properties() -> Value {
             "enum": ["error", "warn", "info", "debug", "trace"],
             "description": "Daemon log verbosity."
         },
-        "gl_shader_cache_size": {
+        "shader_cache_size": {
             "type": "integer",
             "minimum": 0,
             "maximum": 68719476736u64,
             "default": 4294967296u64,
-            "description": "NVIDIA shader disk cache budget in bytes, exported to new daemons as __GL_SHADER_DISK_CACHE_SIZE when that variable is unset and an NVIDIA driver is present. 0 leaves the driver default."
+            "description": "Bound in bytes for everything in the shader cache (cache_dir). NVIDIA's driver gets half (__GL_SHADER_DISK_CACHE_SIZE, set by every daemon where an NVIDIA driver is present); a daemon starting or stopping drops Blender's least recently used SPIR-V entries until the whole cache fits. 0 keeps no shader cache."
         },
         "gpu_slots": {
             "type": "integer",

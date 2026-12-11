@@ -177,15 +177,18 @@ fn main() {
         &opts.session_id,
         ba_supervisor::life_lock_path(&opts.runtime_root, &opts.session_id),
     );
-    let current = std::env::var_os(ba_daemon::GL_SHADER_CACHE_SIZE_ENV);
-    if let Some(size) = ba_daemon::gl_shader_cache_size_default(
-        current.as_deref(),
-        config.gl_shader_cache_size,
+    // Every GPU cache goes to the shared shader cache, within its bound, before Blender loads the
+    // GPU driver.
+    let shader_cache = ba_supervisor::ShaderCache::resolve(&config, &opts.runtime_root);
+    for (name, value) in ba_daemon::shader_cache_env(
+        &shader_cache.root,
+        config.shader_cache_size,
         ba_protocol::platform::gpu_vendor_present(ba_protocol::platform::GpuVendor::Nvidia),
     ) {
         // SAFETY: no other threads exist yet, so nothing reads the environment concurrently.
-        unsafe { std::env::set_var(ba_daemon::GL_SHADER_CACHE_SIZE_ENV, size) };
+        unsafe { std::env::set_var(name, value) };
     }
+    trim_shader_cache(&shader_cache, config.shader_cache_size);
 
     // Blender's session temp dir (bpy.app.tempdir): BKE_tempdir_init makes it in $TMPDIR when the
     // preferences name no temp dir. Point TMPDIR at this daemon's own session dir in the runtime
@@ -199,11 +202,27 @@ fn main() {
     // SAFETY: no other threads exist yet, so nothing reads the environment concurrently.
     unsafe { std::env::set_var("TMPDIR", &session_dir) };
 
-    match ba_daemon::serve_session_with(opts) {
-        Ok(()) => {}
-        Err(error) => {
-            eprintln!("daemon error: {}", error);
-            std::process::exit(1);
-        }
+    let served = ba_daemon::serve_session_with(opts);
+    // What this daemon compiled counts against the bound too.
+    trim_shader_cache(&shader_cache, config.shader_cache_size);
+    if let Err(error) = served {
+        eprintln!("daemon error: {}", error);
+        std::process::exit(1);
+    }
+}
+
+/// Bring the shared shader cache within its bound; a failure is logged and never stops the
+/// daemon.
+fn trim_shader_cache(cache: &ba_supervisor::ShaderCache, size: u64) {
+    match cache.trim(size) {
+        Ok(report) if report.removed_entries > 0 => eprintln!(
+            "shader cache {}: {} bytes over the bound of {size}: removed {} SPIR-V entries ({} bytes)",
+            cache.root.display(),
+            report.bytes_before.saturating_sub(size),
+            report.removed_entries,
+            report.removed_bytes
+        ),
+        Ok(_) => {}
+        Err(error) => eprintln!("shader cache {}: {error}", cache.root.display()),
     }
 }

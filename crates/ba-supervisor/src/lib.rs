@@ -12,7 +12,7 @@
 //! restores the last snapshot passed to remember_snapshot (or discovered from
 //! snapshot.save results), and retries once with _recovered/_recovery metadata.
 //!
-//! Every daemon is spawned with the same shared XDG_CACHE_HOME, which is the
+//! Every daemon is spawned with the same shared shader cache (cache::ShaderCache), which is the
 //! single biggest render win: the cold 44.5 s 1080p shader compile becomes 1.55 s.
 
 pub mod boot;

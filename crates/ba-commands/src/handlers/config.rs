@@ -37,7 +37,7 @@ pub const KEYS: &[&str] = &[
     "default_timeout_ms",
     "idle_shutdown_secs",
     "log_level",
-    "gl_shader_cache_size",
+    "shader_cache_size",
     "gpu_slots",
     "gpu_min_free_mib",
     "gpu_slot_prefix",
@@ -56,7 +56,7 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
     ("BLENDER_AGENT_DEFAULT_TIMEOUT_MS", "default_timeout_ms"),
     ("BLENDER_AGENT_IDLE_SHUTDOWN_SECS", "idle_shutdown_secs"),
     ("BLENDER_AGENT_LOG_LEVEL", "log_level"),
-    ("BLENDER_AGENT_GL_SHADER_CACHE_SIZE", "gl_shader_cache_size"),
+    ("BLENDER_AGENT_SHADER_CACHE_SIZE", "shader_cache_size"),
     ("BLENDER_AGENT_GPU_SLOTS", "gpu_slots"),
     ("BLENDER_AGENT_GPU_MIN_FREE_MIB", "gpu_min_free_mib"),
     ("BLENDER_AGENT_GPU_SLOT_PREFIX", "gpu_slot_prefix"),
@@ -71,8 +71,8 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
     ("BLENDER_AGENT_SCRIPT_MODULE_PATHS", "script_module_paths"),
 ];
 
-/// Upper bound for config.gl_shader_cache_size (64 GiB).
-const MAX_GL_SHADER_CACHE_SIZE: u64 = 64 * 1024 * 1024 * 1024;
+/// Upper bound for config.shader_cache_size (64 GiB).
+const MAX_SHADER_CACHE_SIZE: u64 = 64 * 1024 * 1024 * 1024;
 
 static PATH_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
 
@@ -226,7 +226,7 @@ fn parse_env_value(key: &str, raw: &str) -> Option<Value> {
         )),
         "default_timeout_ms"
         | "idle_shutdown_secs"
-        | "gl_shader_cache_size"
+        | "shader_cache_size"
         | "gpu_slots"
         | "gpu_min_free_mib"
         | "script_max_source_bytes" => raw.trim().parse::<u64>().ok().map(|n| json!(n)),
@@ -330,8 +330,8 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
         "log_level" => {
             cfg.log_level = as_choice(key, value, &["trace", "debug", "info", "warn", "error"])?
         }
-        "gl_shader_cache_size" => {
-            cfg.gl_shader_cache_size = as_number(key, value, 0, MAX_GL_SHADER_CACHE_SIZE)?
+        "shader_cache_size" => {
+            cfg.shader_cache_size = as_number(key, value, 0, MAX_SHADER_CACHE_SIZE)?
         }
         "gpu_slots" => cfg.gpu_slots = as_number(key, value, 0, 64)? as usize,
         "gpu_min_free_mib" => cfg.gpu_min_free_mib = as_number(key, value, 0, 1_048_576)?,

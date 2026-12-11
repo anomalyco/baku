@@ -7,7 +7,7 @@
 //!   missing field takes its default and an unknown field is ignored.
 //! - ENV_OVERRIDES lists, in order, the 15 canonical BLENDER_AGENT_* variables mapped by name to
 //!   gpu, default_engine, cycles_device, cache_dir, default_timeout_ms, idle_shutdown_secs,
-//!   log_level, gl_shader_cache_size, gpu_slots, gpu_min_free_mib, gpu_slot_prefix, gpu_slots_for_cpu_renders, script_max_source_bytes
+//!   log_level, shader_cache_size, gpu_slots, gpu_min_free_mib, gpu_slot_prefix, gpu_slots_for_cpu_renders, script_max_source_bytes
 //!   and script_module_paths (the platform's path list, empty entries dropped).
 //! - Precedence is environment over file over default. Values are trimmed first. Booleans accept
 //!   1/true/yes/on and 0/false/no/off case-insensitively; integer fields parse as integers of
@@ -100,8 +100,8 @@ const KEYS: &[KeySpec] = &[
     ),
     key("BLENDER_AGENT_LOG_LEVEL", "log_level", Kind::Text),
     key(
-        "BLENDER_AGENT_GL_SHADER_CACHE_SIZE",
-        "gl_shader_cache_size",
+        "BLENDER_AGENT_SHADER_CACHE_SIZE",
+        "shader_cache_size",
         Kind::U64,
     ),
     key("BLENDER_AGENT_GPU_SLOTS", "gpu_slots", Kind::Usize),
@@ -173,7 +173,7 @@ fn reference_default(env: &str) -> RefValue {
         "BLENDER_AGENT_DEFAULT_TIMEOUT_MS" => RefValue::UInt(600_000),
         "BLENDER_AGENT_IDLE_SHUTDOWN_SECS" => RefValue::UInt(600),
         "BLENDER_AGENT_LOG_LEVEL" => RefValue::Text("info".to_string()),
-        "BLENDER_AGENT_GL_SHADER_CACHE_SIZE" => RefValue::UInt(4 * 1024 * 1024 * 1024),
+        "BLENDER_AGENT_SHADER_CACHE_SIZE" => RefValue::UInt(4 * 1024 * 1024 * 1024),
         "BLENDER_AGENT_GPU_SLOTS" => RefValue::UInt(2),
         "BLENDER_AGENT_GPU_MIN_FREE_MIB" => RefValue::UInt(0),
         "BLENDER_AGENT_GPU_SLOT_PREFIX" => RefValue::CacheDir(None),
@@ -193,7 +193,7 @@ fn field(config: &BaConfig, env: &str) -> RefValue {
         "BLENDER_AGENT_DEFAULT_TIMEOUT_MS" => RefValue::UInt(config.default_timeout_ms),
         "BLENDER_AGENT_IDLE_SHUTDOWN_SECS" => RefValue::UInt(config.idle_shutdown_secs),
         "BLENDER_AGENT_LOG_LEVEL" => RefValue::Text(config.log_level.clone()),
-        "BLENDER_AGENT_GL_SHADER_CACHE_SIZE" => RefValue::UInt(config.gl_shader_cache_size),
+        "BLENDER_AGENT_SHADER_CACHE_SIZE" => RefValue::UInt(config.shader_cache_size),
         "BLENDER_AGENT_GPU_SLOTS" => RefValue::UInt(config.gpu_slots as u64),
         "BLENDER_AGENT_GPU_MIN_FREE_MIB" => RefValue::UInt(config.gpu_min_free_mib),
         "BLENDER_AGENT_GPU_SLOT_PREFIX" => RefValue::CacheDir(config.gpu_slot_prefix.clone()),
@@ -419,7 +419,7 @@ fn config_gen() -> Gen<BaConfig> {
         |(
             (gpu, default_engine, cycles_device),
             (cache_dir, default_timeout_ms, idle_shutdown_secs, log_level),
-            (gl_shader_cache_size, gpu_slots, gpu_min_free_mib, gpu_slot_prefix),
+            (shader_cache_size, gpu_slots, gpu_min_free_mib, gpu_slot_prefix),
             (gpu_slots_for_cpu_renders, priority, script_max_source_bytes, script_module_paths),
         )| BaConfig {
             gpu,
@@ -430,7 +430,7 @@ fn config_gen() -> Gen<BaConfig> {
             default_timeout_ms,
             idle_shutdown_secs,
             log_level,
-            gl_shader_cache_size,
+            shader_cache_size,
             gpu_slots,
             gpu_min_free_mib,
             gpu_slot_prefix,

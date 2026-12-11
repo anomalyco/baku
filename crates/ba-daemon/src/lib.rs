@@ -182,28 +182,29 @@ fn watch_session_files(
     }
 }
 
-/// NVIDIA's shader disk cache budget variable, read once when the driver loads.
-pub const GL_SHADER_CACHE_SIZE_ENV: &str = "__GL_SHADER_DISK_CACHE_SIZE";
-
-/// Value to export as [`GL_SHADER_CACHE_SIZE_ENV`] before Blender loads the GPU driver, or
-/// `None` to leave the environment alone.
+/// The environment a daemon sets before Blender loads the GPU driver so that it uses the shared
+/// shader cache at `root`, bounded by `size` bytes (config.shader_cache_size).
 ///
-/// The driver default (1 GiB) is shared by every daemon on the machine; once other scenes'
-/// shaders fill it, ours are evicted and each fresh daemon recompiles them (one measured
-/// example: a 58-material contact sheet went from ~0.3 s to ~9 s per frame). An existing value
-/// always wins, `config.gl_shader_cache_size = 0` keeps the driver default, and nothing is
-/// exported unless an NVIDIA driver is present (`nvidia_present`; other drivers ignore it).
-pub fn gl_shader_cache_size_default(
-    current: Option<&std::ffi::OsStr>,
-    configured: u64,
+/// Blender, Cycles and NVIDIA's driver keep their caches under XDG_CACHE_HOME. NVIDIA's driver
+/// gets half of the bound (`nvidia_present`; other drivers ignore the variables); with 0 it keeps
+/// no cache. Without a bound of its own the driver keeps 1 GiB, shared by every program of the
+/// user: once other programs' shaders fill it, ours are evicted and each fresh daemon recompiles
+/// them (one measured example: a 58-material contact sheet went from ~0.3 s to ~9 s per frame).
+pub fn shader_cache_env(
+    root: &Path,
+    size: u64,
     nvidia_present: bool,
-) -> Option<String> {
-    match current {
-        _ if !nvidia_present => None,
-        Some(value) if !value.is_empty() => None,
-        _ if configured == 0 => None,
-        _ => Some(configured.to_string()),
+) -> Vec<(&'static str, std::ffi::OsString)> {
+    let mut env = vec![("XDG_CACHE_HOME", root.as_os_str().to_owned())];
+    if nvidia_present {
+        if size == 0 {
+            env.push(("__GL_SHADER_DISK_CACHE", "0".into()));
+        } else {
+            let budget = ba_supervisor::ShaderCache::driver_budget(size);
+            env.push(("__GL_SHADER_DISK_CACHE_SIZE", budget.to_string().into()));
+        }
     }
+    env
 }
 
 /// Serve one session on `socket_path` with the classic four-argument API.
@@ -347,36 +348,42 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsStr;
 
     #[test]
-    fn gl_shader_cache_size_defaults_only_when_unset() {
-        let four_gib = ba_protocol::DEFAULT_GL_SHADER_CACHE_SIZE;
-        assert_eq!(four_gib, 4_294_967_296);
-        // Unset (or empty): the configured budget is exported.
+    fn shader_cache_env_points_every_cache_at_the_root_and_bounds_the_driver() {
+        let root = Path::new("/runtime/shader-cache");
+        let four_gib = ba_protocol::DEFAULT_SHADER_CACHE_SIZE;
+        let env = |size, nvidia| -> Vec<(&str, String)> {
+            shader_cache_env(root, size, nvidia)
+                .into_iter()
+                .map(|(name, value)| (name, value.to_string_lossy().into_owned()))
+                .collect()
+        };
         assert_eq!(
-            gl_shader_cache_size_default(None, four_gib, true).as_deref(),
-            Some("4294967296")
+            env(four_gib, true),
+            [
+                ("XDG_CACHE_HOME", "/runtime/shader-cache".to_string()),
+                ("__GL_SHADER_DISK_CACHE_SIZE", "2147483648".to_string()),
+            ]
         );
         assert_eq!(
-            gl_shader_cache_size_default(Some(OsStr::new("")), four_gib, true).as_deref(),
-            Some("4294967296")
+            env(0, true),
+            [
+                ("XDG_CACHE_HOME", "/runtime/shader-cache".to_string()),
+                ("__GL_SHADER_DISK_CACHE", "0".to_string()),
+            ]
         );
-        // An existing value is never overridden.
+        // Without an NVIDIA driver its variables are never set.
         assert_eq!(
-            gl_shader_cache_size_default(Some(OsStr::new("1073741824")), four_gib, true),
-            None
+            env(four_gib, false),
+            [("XDG_CACHE_HOME", "/runtime/shader-cache".to_string())]
         );
-        // 0 keeps the driver default.
-        assert_eq!(gl_shader_cache_size_default(None, 0, true), None);
-        // Without an NVIDIA driver the variable is never exported.
-        assert_eq!(gl_shader_cache_size_default(None, four_gib, false), None);
     }
 
     #[test]
     fn config_default_requests_four_gib_shader_cache() {
         assert_eq!(
-            ba_protocol::BaConfig::default().gl_shader_cache_size,
+            ba_protocol::BaConfig::default().shader_cache_size,
             4 * 1024 * 1024 * 1024
         );
     }

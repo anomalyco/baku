@@ -196,7 +196,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         default_timeout_ms: 1234,
         idle_shutdown_secs: 42,
         log_level: "debug".into(),
-        gl_shader_cache_size: 0,
+        shader_cache_size: 0,
         gpu_slots: 1,
         gpu_min_free_mib: 4000,
         gpu_slot_prefix: Some(dir.join("gpu-slot")),
@@ -314,13 +314,13 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
             if var == "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS"));
 
     let mut config = BaConfig::default();
-    assert_eq!(config.gl_shader_cache_size, 4 * 1024 * 1024 * 1024);
+    assert_eq!(config.shader_cache_size, 4 * 1024 * 1024 * 1024);
     config
         .apply_env_overrides_with(|name| {
-            (name == "BLENDER_AGENT_GL_SHADER_CACHE_SIZE").then(|| "0".to_string())
+            (name == "BLENDER_AGENT_SHADER_CACHE_SIZE").then(|| "0".to_string())
         })
         .unwrap();
-    assert_eq!(config.gl_shader_cache_size, 0);
+    assert_eq!(config.shader_cache_size, 0);
 
     let mut config = BaConfig::default();
     config
