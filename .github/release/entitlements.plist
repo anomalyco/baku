@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- ba-daemon's hardened-runtime entitlements (sign-macos.sh): Blender's own
+     (release/darwin/entitlements.plist in Blender 5.3) without camera and microphone, which a
+     headless daemon never uses. -->
+<plist version="1.0">
+<dict>
+  <!-- Python ctypes. -->
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+  <true/>
+  <!-- Libraries and Python modules not signed by Anomaly (add-ons, user modules). -->
+  <key>com.apple.security.cs.disable-library-validation</key>
+  <true/>
+  <!-- LLVM (OSL) and the script engine. -->
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+</dict>
+</plist>

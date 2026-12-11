@@ -128,13 +128,20 @@ fi
 
 ninja -C "${BUILD_DIR}" -j "${JOBS}" install
 
-# Copy precompiled Blender 5.3.0 Cycles CUDA/OptiX kernels when available locally
-if [ -d "${PORTABLE_BLENDER}/5.3/scripts/addons_core/cycles/lib" ]; then
+# Cycles' precompiled CUDA/OptiX kernels (Linux), from the official Blender 5.3.0 at
+# PORTABLE_BLENDER_DIR (tools/fetch-cycles-kernels.sh fetches just them): this build makes none
+# (WITH_CYCLES_CUDA_BINARIES=OFF), and without them Cycles has no NVIDIA GPU, so missing ones fail.
+if [ "${PLATFORM_LIBS}" = "linux_x64" ]; then
+  KERNELS="${PORTABLE_BLENDER}/5.3/scripts/addons_core/cycles/lib"
+  for pattern in 'kernel_sm_*.cubin.zst' 'kernel_compute_*.ptx.zst' 'kernel_optix*.ptx.zst'; do
+    if ! compgen -G "${KERNELS}/${pattern}" > /dev/null; then
+      echo "No Cycles kernels ${pattern} in ${KERNELS}: set PORTABLE_BLENDER_DIR to an official Blender 5.3.0, or run tools/fetch-cycles-kernels.sh <dir> and set it to <dir>" >&2
+      exit 1
+    fi
+  done
   mkdir -p "${INSTALL_DIR}/5.3/scripts/addons_core/cycles/lib"
-  cp -n "${PORTABLE_BLENDER}"/5.3/scripts/addons_core/cycles/lib/kernel_sm_*.cubin.zst \
-        "${PORTABLE_BLENDER}"/5.3/scripts/addons_core/cycles/lib/kernel_compute_*.ptx.zst \
-        "${PORTABLE_BLENDER}"/5.3/scripts/addons_core/cycles/lib/kernel_optix*.ptx.zst \
-        "${INSTALL_DIR}/5.3/scripts/addons_core/cycles/lib/" 2>/dev/null || true
+  cp -f "${KERNELS}"/kernel_sm_*.cubin.zst "${KERNELS}"/kernel_compute_*.ptx.zst "${KERNELS}"/kernel_optix*.ptx.zst \
+        "${INSTALL_DIR}/5.3/scripts/addons_core/cycles/lib/"
 fi
 
 echo "Installed ${LIB_FILE} -> ${INSTALL_DIR}/${LIB_FILE}"

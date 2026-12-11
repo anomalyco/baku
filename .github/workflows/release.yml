@@ -1,0 +1,507 @@
+name: Release
+
+# Builds Baku (ba, ba-daemon and the Blender library they drive) for Linux x64 and macOS arm64 from
+# one exact commit of dev, signs it in the isolated release environment using AWS Secrets Manager
+# over GitHub OIDC (role/github/baku-release, anomalyco/secrets), publishes it to Anomaly's release
+# service (https://anoma.ly/release/baku, artifact cli), and mirrors stable releases to GitHub. The
+# layout is Hex's and Darkline's:
+#
+# - build-* and verify-macos run repository code with read-only contents, no environment, no
+#   secrets and no id-token. assemble runs only .github/release/ scripts, also without secrets.
+# - sign-macos and publish run in the release environment (dev only). They check out only
+#   .github/release/, verify every artifact's SHA256SUMS digest, treat artifacts as data, and pass
+#   AWS credentials as step outputs only to .github/release/with-secrets.sh. They use no cache.
+# - No secrets live in GitHub Actions: Apple signing credentials come from shared/* and the
+#   ed25519 release key from baku/release/RELEASE_SIGNING_KEY in AWS Secrets Manager.
+#
+# Two differences from Hex and Darkline:
+# - Nothing runs on push: dev builds are dispatched too (channel dev), never cut on every push to
+#   dev.
+# - The build jobs are cached, since a cold Blender library build is the bulk of a run: the
+#   installed library (keyed on everything that makes it), ccache for its C/C++ objects, and
+#   rust-cache. Only this workflow writes these caches, and it runs only on dev, so no pull
+#   request's cache reaches a release. The release-environment jobs restore no cache.
+#
+# Channels (.github/release/plan.sh), each a dispatch from dev:
+# - check: builds, signs and verifies as dev, assembles the release files, publishes nothing; its
+#   last job pushes and deletes a throwaway v0.0.0-test-<run> tag to prove it can tag.
+# - dev: publishes 0.0.0-dev-<run number> on the dev channel. Without the Apple values it goes out
+#   without macOS.
+# - stable: publishes the latest vX.Y.Z tag bumped by `bump`, with every platform signed, then
+#   tags v<version> on the released commit and mirrors it to GitHub Releases. Tags trigger nothing.
+#
+# A run always releases the commit it runs on (github.sha): there is no ref input, every job
+# checks out github.sha, and plan.sh fails unless the commit it checked out is github.sha.
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Run from dev. check (build, sign and verify; publish nothing), dev (dev channel) or stable (public release).
+        type: choice
+        options: [check, dev, stable]
+        default: check
+      bump:
+        description: Stable only. Which part of the latest vX.Y.Z tag to raise.
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.channel }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Bumped by hand to drop every lib and ccache entry.
+  LIB_CACHE_VERSION: "1"
+
+jobs:
+  plan:
+    if: github.repository == 'anomalyco/baku' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      channel: ${{ steps.plan.outputs.channel }}
+      tag: ${{ steps.plan.outputs.tag }}
+      notes: ${{ steps.plan.outputs.notes }}
+      notes-url: ${{ steps.plan.outputs.notes-url }}
+      service: ${{ steps.plan.outputs.service }}
+      release-channel: ${{ steps.plan.outputs.release-channel }}
+      release-version: ${{ steps.plan.outputs.release-version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /.github/release/
+            /Cargo.toml
+            /changelog/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - id: plan
+        run: SHA=$(git rev-parse HEAD) bash .github/release/plan.sh
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          CHANNEL: ${{ inputs.channel }}
+          BUMP: ${{ inputs.bump }}
+          GH_TOKEN: ${{ github.token }}
+
+  # ---- Build: repository code; no environment, secrets or id-token ------------
+
+  # In Rocky Linux 8, as Blender's own Linux builds are: glibc 2.28 is the floor of Blender's
+  # precompiled libraries, so the release runs where stock Blender 5.3 does (RHEL 8, Debian 10,
+  # Ubuntu 20.04 and later). tools/release-build.sh refuses anything that needs more.
+  build-linux-x64:
+    name: Build Linux x64
+    needs: plan
+    runs-on: blacksmith-32vcpu-ubuntu-2404
+    container:
+      image: rockylinux/rockylinux:8@sha256:e8a49c5403b687db05d4d67333fa45808fbe74f36e683cec7abb1f7d0f2338c6
+    timeout-minutes: 120
+    env:
+      RELEASE_VERSION: ${{ needs.plan.outputs.release-version }}
+      PLATFORM: linux-x64
+      BAKU_LIB_DIR: /opt/baku-lib
+      BA_CI_SRC: /opt/src
+      CCACHE_DIR: /opt/ccache
+      CCACHE_MAXSIZE: 2500M
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+      lib-cache: ${{ steps.lib.outputs.cache-hit == 'true' && 'hit' || 'miss' }}
+    steps:
+      - name: Install the build tools
+        run: |
+          dnf -y -q install dnf-plugins-core epel-release
+          dnf config-manager --set-enabled powertools
+          dnf -y -q install gcc-toolset-14 lld git git-lfs ninja-build cmake ccache zstd xz patch \
+            which findutils diffutils file python3 jq tar curl
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      # The build stamps the commit (ba --version) with git, which refuses a checkout another
+      # user owns.
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - &lib-key
+        id: key
+        name: Lib cache key
+        run: echo "key=baku-lib-$PLATFORM-v$LIB_CACHE_VERSION-${{ hashFiles('tools/build-blender.sh', 'tools/ci-build-lib.sh', 'tools/fetch-cycles-kernels.sh', 'patches/**') }}" >> "$GITHUB_OUTPUT"
+      - id: lib
+        name: Restore the lib
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.BAKU_LIB_DIR }}
+          key: ${{ steps.key.outputs.key }}-rocky8
+      - name: Restore ccache
+        if: steps.lib.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: baku-ccache-${{ env.PLATFORM }}-v${{ env.LIB_CACHE_VERSION }}-rocky8-${{ steps.key.outputs.key }}
+          restore-keys: baku-ccache-${{ env.PLATFORM }}-v${{ env.LIB_CACHE_VERSION }}-rocky8-
+      - name: Build the lib
+        if: steps.lib.outputs.cache-hit != 'true'
+        run: |
+          source /opt/rh/gcc-toolset-14/enable
+          ccache -z
+          start=$(date +%s)
+          CCACHE=ccache tools/ci-build-lib.sh "$BAKU_LIB_DIR"
+          echo "Lib built in $(( $(date +%s) - start )) s." | tee -a "$GITHUB_STEP_SUMMARY"
+          ccache -s | tee -a "$GITHUB_STEP_SUMMARY"
+          rm -rf "$BA_CI_SRC"
+      - name: Save the lib
+        if: steps.lib.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.BAKU_LIB_DIR }}
+          key: ${{ steps.key.outputs.key }}-rocky8
+      - name: Save ccache
+        if: steps.lib.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: baku-ccache-${{ env.PLATFORM }}-v${{ env.LIB_CACHE_VERSION }}-rocky8-${{ steps.key.outputs.key }}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: rocky8
+      - name: Build and pack
+        run: |
+          source /opt/rh/gcc-toolset-14/enable
+          tools/release-build.sh /opt/dist
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-linux-x64
+          path: /opt/dist
+
+  build-darwin-arm64:
+    name: Build macOS arm64
+    needs: plan
+    runs-on: blacksmith-12vcpu-macos-26
+    timeout-minutes: 120
+    env:
+      RELEASE_VERSION: ${{ needs.plan.outputs.release-version }}
+      PLATFORM: darwin-arm64
+      BAKU_LIB_DIR: /Users/runner/baku-lib
+      BA_CI_SRC: /Users/runner/baku-src
+      CCACHE_DIR: /Users/runner/ccache
+      CCACHE_MAXSIZE: 2500M
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,clang_index_store,system_headers
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+      lib-cache: ${{ steps.lib.outputs.cache-hit == 'true' && 'hit' || 'miss' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - *lib-key
+      - id: lib
+        name: Restore the lib
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.BAKU_LIB_DIR }}
+          key: ${{ steps.key.outputs.key }}-macos26
+      - name: Restore ccache
+        if: steps.lib.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: baku-ccache-${{ env.PLATFORM }}-v${{ env.LIB_CACHE_VERSION }}-macos26-${{ steps.key.outputs.key }}
+          restore-keys: baku-ccache-${{ env.PLATFORM }}-v${{ env.LIB_CACHE_VERSION }}-macos26-
+      - name: Build the lib
+        if: steps.lib.outputs.cache-hit != 'true'
+        run: |
+          brew install --quiet ninja ccache git-lfs cmake
+          ccache -z
+          start=$(date +%s)
+          CCACHE=ccache tools/ci-build-lib.sh "$BAKU_LIB_DIR"
+          echo "Lib built in $(( $(date +%s) - start )) s." | tee -a "$GITHUB_STEP_SUMMARY"
+          ccache -s | tee -a "$GITHUB_STEP_SUMMARY"
+          rm -rf "$BA_CI_SRC"
+      - name: Save the lib
+        if: steps.lib.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.BAKU_LIB_DIR }}
+          key: ${{ steps.key.outputs.key }}-macos26
+      - name: Save ccache
+        if: steps.lib.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: baku-ccache-${{ env.PLATFORM }}-v${{ env.LIB_CACHE_VERSION }}-macos26-${{ steps.key.outputs.key }}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: macos26
+      - name: Build and pack
+        run: tools/release-build.sh "$RUNNER_TEMP/dist"
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-darwin-arm64
+          path: ${{ runner.temp }}/dist
+
+  # ---- Sign: release environment; only .github/release/ is checked out --------
+
+  # Signs every Mach-O file with the Developer ID (hardened runtime) and notarizes the archive.
+  # Without the Apple values, dev and check go on without macOS; stable fails.
+  sign-macos:
+    name: Sign macOS
+    needs: [plan, build-darwin-arm64]
+    if: ${{ !cancelled() && needs.build-darwin-arm64.result == 'success' }}
+    runs-on: macos-26
+    timeout-minutes: 90
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RELEASE_VERSION: ${{ needs.plan.outputs.release-version }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+    outputs:
+      signed: ${{ steps.credentials.outputs.available }}
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - &checkout-release
+        name: Check out the release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - id: credentials
+        name: Require the Apple values
+        env:
+          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          ISSUER: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          missing=
+          [ -n "$TEAM_ID" ] || missing="$missing APPLE_TEAM_ID"
+          [ -n "$KEY_ID" ] || missing="$missing APPLE_NOTARY_KEY_ID"
+          [ -n "$ISSUER" ] || missing="$missing APPLE_NOTARY_ISSUER_ID"
+          if [ -z "$missing" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          elif [ "$CHANNEL" = stable ]; then
+            echo "::error::Stable releases need the macOS build signed, and the release environment lacks:$missing."
+            exit 1
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "No macOS target: the release environment lacks$missing." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Download
+        if: steps.credentials.outputs.available == 'true'
+        uses: ./.github/release/download
+        with:
+          pattern: build-darwin-arm64
+          digests: build-darwin-arm64=${{ needs.build-darwin-arm64.outputs.digest }}
+      - id: aws
+        name: Configure AWS credentials
+        if: steps.credentials.outputs.available != 'false'
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: arn:aws:iam::604439173067:role/github/baku-release
+          role-session-name: baku-release-${{ github.run_id }}
+          role-duration-seconds: 900
+          aws-region: us-east-1
+          output-env-credentials: false
+          output-credentials: true
+      - name: Import the certificate and notary key
+        if: steps.credentials.outputs.available == 'true'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          bash .github/release/with-secrets.sh \
+            APPLE_SIGNING_CERTIFICATE=shared/APPLE_SIGNING_CERTIFICATE \
+            APPLE_NOTARY_KEY=shared/APPLE_NOTARY_KEY \
+            -- bash .github/release/macos-credentials.sh "$RUNNER_TEMP/credentials"
+      - name: Sign and notarize
+        if: steps.credentials.outputs.available == 'true'
+        env:
+          RELEASE_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          RELEASE_NOTARY_ISSUER: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
+        run: bash .github/release/sign-macos.sh "$RUNNER_TEMP/in/build-darwin-arm64" "$RUNNER_TEMP/out"
+      - name: Remove the credentials
+        if: always() && steps.credentials.outputs.available == 'true'
+        run: |
+          security delete-keychain "$RUNNER_TEMP/credentials/signing.keychain-db" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/credentials"
+      - id: upload
+        if: steps.credentials.outputs.available == 'true'
+        uses: ./.github/release/upload
+        with:
+          name: sign-darwin-arm64
+          path: ${{ runner.temp }}/out
+
+  # ---- Verify: repository code on the signed files; no secrets ----------------
+
+  # What a Mac checks: the Developer ID signature and the notarization ticket (online, since
+  # bare Mach-O files carry none), and that the signed ba runs.
+  verify-macos:
+    name: Verify macOS
+    needs: [plan, sign-macos]
+    if: ${{ !cancelled() && needs.sign-macos.result == 'success' && needs.sign-macos.outputs.signed == 'true' }}
+    runs-on: blacksmith-6vcpu-macos-26
+    timeout-minutes: 30
+    env:
+      RELEASE_VERSION: ${{ needs.plan.outputs.release-version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/release/download
+        with:
+          pattern: sign-darwin-arm64
+          digests: sign-darwin-arm64=${{ needs.sign-macos.outputs.digest }}
+      - name: Check the signatures
+        run: |
+          prefix="baku-$RELEASE_VERSION-darwin-arm64"
+          check=$(mktemp -d)
+          tar -xJf "$RUNNER_TEMP/in/sign-darwin-arm64/$prefix.tar.xz" -C "$check"
+          for exe in ba ba-daemon; do
+            codesign --verify --strict --verbose=2 "$check/$prefix/bin/$exe"
+            spctl --assess --type open --context context:primary-signature --verbose=2 "$check/$prefix/bin/$exe"
+            codesign -dv --verbose=2 "$check/$prefix/bin/$exe" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Authority=Developer|Runtime)' | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          "$check/$prefix/bin/ba" --version | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # ---- Assemble: release scripts only, on verified artifacts; no secrets -------
+
+  # The release's files as publish makes them (each signed platform, install.sh and SHA256SUMS),
+  # but unsigned, kept for a week to inspect or install from (install.sh's BAKU_RELEASE_URL). A
+  # check run stops here; nothing downstream reads this artifact.
+  assemble:
+    name: Assemble
+    needs: [plan, build-linux-x64, sign-macos, verify-macos]
+    if: >-
+      ${{ !cancelled() && needs.build-linux-x64.result == 'success' && needs.sign-macos.result == 'success'
+      && (needs.verify-macos.result == 'success' || needs.sign-macos.outputs.signed != 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RELEASE_VERSION: ${{ needs.plan.outputs.release-version }}
+      PLATFORMS: ${{ needs.sign-macos.outputs.signed == 'true' && 'linux-x64 darwin-arm64' || 'linux-x64' }}
+    steps:
+      - *checkout-release
+      - &download-release
+        name: Download verified artifacts
+        uses: ./.github/release/download
+        with:
+          pattern: ${{ needs.sign-macos.outputs.signed == 'true' && '{build-linux-x64,sign-darwin-arm64}' || 'build-linux-x64' }}
+          digests: >-
+            build-linux-x64=${{ needs.build-linux-x64.outputs.digest }}
+            sign-darwin-arm64=${{ needs.sign-macos.outputs.digest }}
+      - run: bash .github/release/assemble.sh "$RUNNER_TEMP/in" "$RUNNER_TEMP/dist"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-files-unsigned
+          path: ${{ runner.temp }}/dist
+          retention-days: 7
+          if-no-files-found: error
+
+  # ---- Publish: release environment; only .github/release/ is checked out -----
+
+  # The only job that publishes: to the release service (its OIDC token is the credential) and,
+  # for stable, to GitHub Releases, whose publishing creates the tag v<version> on the released
+  # commit, last, so a failed run leaves no tag.
+  publish:
+    name: Publish
+    needs: [plan, build-linux-x64, sign-macos, verify-macos, assemble]
+    if: ${{ !cancelled() && needs.assemble.result == 'success' && needs.plan.outputs.channel != 'check' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      RELEASE: ${{ needs.plan.outputs.service }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.release-version }}
+      RELEASE_CHANNEL: ${{ needs.plan.outputs.release-channel }}
+      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+      RELEASE_COMMIT: ${{ needs.plan.outputs.sha }}
+      RELEASE_NOTES: ${{ needs.plan.outputs.notes }}
+      NOTES_URL: ${{ needs.plan.outputs.notes-url }}
+      PLATFORMS: ${{ needs.sign-macos.outputs.signed == 'true' && 'linux-x64 darwin-arm64' || 'linux-x64' }}
+    steps:
+      - *checkout-release
+      - name: A stable release holds every platform
+        if: needs.plan.outputs.channel == 'stable'
+        run: '[ "$PLATFORMS" = "linux-x64 darwin-arm64" ] || { echo "::error::Stable releases need every platform, not $PLATFORMS."; exit 1; }'
+      - *download-release
+      - id: aws
+        name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: arn:aws:iam::604439173067:role/github/baku-release
+          role-session-name: baku-release-${{ github.run_id }}
+          role-duration-seconds: 900
+          aws-region: us-east-1
+          output-env-credentials: false
+          output-credentials: true
+      - name: Gather and sign the release files
+        env:
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+        run: |
+          bash .github/release/assemble.sh "$RUNNER_TEMP/in" "$RUNNER_TEMP/dist"
+          bash .github/release/with-secrets.sh \
+            RELEASE_SIGNING_KEY=baku/release/RELEASE_SIGNING_KEY \
+            -- bash .github/release/sign-checksums.sh "$RUNNER_TEMP/dist"
+      - name: Publish to Anomaly's release service
+        run: |
+          bash .github/release/release-service.sh publish "$RUNNER_TEMP/dist" "$NOTES_URL"
+          { echo '### Manifest'; echo '```json'; cat "$RUNNER_TEMP/dist/manifest.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          rm "$RUNNER_TEMP/dist/manifest.json"
+      - name: Mirror the stable release to GitHub Releases
+        if: needs.plan.outputs.channel == 'stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/release/publish-github-release.sh "$RUNNER_TEMP/dist"
+
+  # A check run proves the token can tag: it pushes and deletes a throwaway v0.0.0-test-<run> tag.
+  tag-check:
+    name: Tag check
+    needs: [plan, assemble]
+    if: ${{ !cancelled() && needs.plan.outputs.channel == 'check' && needs.assemble.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      SHA: ${{ github.sha }}
+      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+      RELEASE_TAG_TEST: "1"
+    steps:
+      # Credentials stay so the job can push the tag; it runs nothing but .github/release/.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+      - run: bash .github/release/tag-release.sh
