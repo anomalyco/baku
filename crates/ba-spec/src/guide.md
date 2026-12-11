@@ -86,6 +86,11 @@ Blender 5.3 itself
   matrix_world is stale after location, rotation or scale writes until C.view_layer.update().
   EEVEE glass and water render black unless material.use_raytrace_refraction and
   C.scene.eevee.use_raytracing are both on.
+  EEVEE bakes a keyed Value node or keyed unlinked input into the shader: a value that removes a
+  node (Math Multiply/Divide by 0, Mix Shader factor 0 or 1, Switch) recompiles the shader.
+  Drive per-frame values through an Attribute node (attribute_type 'VIEW_LAYER') reading a
+  keyed FLOAT scene custom property (an INT one rounds the curve): create it non-integer, then
+  key it: C.scene['pulse'] = 0.5; C.scene['pulse'] = 1; C.scene.keyframe_insert('["pulse"]').
   compositor Image Coordinates and Image Info give constant defaults unless their Image input
   is linked.
   drivers: expression ≤ 255 bytes, simple only; drivers.new is AVERAGE until
