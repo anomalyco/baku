@@ -98,6 +98,20 @@ pub type BaProgressCb = Option<
     ),
 >;
 
+/// One frame of [`BlenderEngine::render_frames_rgba`]: top-down RGBA8, valid only during the call.
+/// What [`BlenderEngine::render_frames_rgba`] hands each frame to: (frame, rgba, width, height).
+pub type FrameSink<'a> = dyn FnMut(i32, &[u8], i32, i32) + 'a;
+
+pub type BaFrameRgbaCb = Option<
+    unsafe extern "C" fn(
+        frame: i32,
+        rgba: *const u8,
+        width: i32,
+        height: i32,
+        user_data: *mut c_void,
+    ),
+>;
+
 unsafe extern "C" {
     pub fn ba_init(program_path: *const c_char, init_gpu: i32) -> c_int;
     pub fn ba_shutdown();
@@ -229,6 +243,14 @@ unsafe extern "C" {
         frames: *const i32,
         frames_len: u32,
         cb: BaProgressCb,
+        user_data: *mut c_void,
+        out_res: *mut BaAnimResult,
+    ) -> c_int;
+    pub fn ba_render_frames_rgba(
+        opts: *const BaAnimOpts,
+        frames: *const i32,
+        frames_len: u32,
+        cb: BaFrameRgbaCb,
         user_data: *mut c_void,
         out_res: *mut BaAnimResult,
     ) -> c_int;
@@ -893,6 +915,71 @@ impl BlenderEngine {
         res.width = width;
         res.height = height;
         Ok((data, res))
+    }
+
+    /// `frames` rendered as one render (one setup, persistent data across them), each frame's
+    /// top-down 8-bit RGBA, colour-managed as [`Self::render_result_rgba`] gives it, handed to
+    /// `on_frame(frame, rgba, width, height)` instead of written: the scene's output path, format
+    /// and colour settings are never touched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frames_rgba(
+        &self,
+        engine: Option<&str>,
+        frames: &[i32],
+        width: i32,
+        height: i32,
+        samples: i32,
+        simplify_subdiv: i32,
+        on_frame: &mut FrameSink<'_>,
+    ) -> Result<BaAnimResult> {
+        unsafe extern "C" fn trampoline(
+            frame: i32,
+            rgba: *const u8,
+            width: i32,
+            height: i32,
+            user_data: *mut c_void,
+        ) {
+            // SAFETY: user_data is the `&mut &mut dyn FnMut` below, alive for the whole call; the
+            // shim passes width * height * 4 bytes valid for this call.
+            let on_frame = unsafe { &mut *(user_data as *mut &mut FrameSink<'_>) };
+            let len = (width.max(0) as usize) * (height.max(0) as usize) * 4;
+            let pixels = if rgba.is_null() {
+                &[][..]
+            } else {
+                unsafe { std::slice::from_raw_parts(rgba, len) }
+            };
+            on_frame(frame, pixels, width, height);
+        }
+        let c_eng = match engine {
+            Some(e) => Some(cstr(e)?),
+            None => None,
+        };
+        let opts = BaAnimOpts {
+            filepath_pattern: std::ptr::null(),
+            engine: c_eng.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            frame_start: *frames.first().unwrap_or(&1),
+            frame_end: *frames.last().unwrap_or(&1),
+            frame_step: 1,
+            width,
+            height,
+            percentage: 100,
+            samples,
+            simplify_subdiv,
+            png_compression: -1,
+        };
+        let mut res = BaAnimResult::default();
+        let mut on_frame = on_frame;
+        check(unsafe {
+            ba_render_frames_rgba(
+                &opts,
+                frames.as_ptr(),
+                frames.len() as u32,
+                Some(trampoline),
+                &mut on_frame as *mut &mut FrameSink<'_> as *mut c_void,
+                &mut res,
+            )
+        })?;
+        Ok(res)
     }
 
     /// The last render's result as top-down 8-bit RGBA with its width and height, colour-managed

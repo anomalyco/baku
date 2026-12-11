@@ -64,6 +64,22 @@ fn rgb(path: &Path) -> image::RgbImage {
         .to_rgb8()
 }
 
+/// The scene's output settings, the colour space a format write re-derives included.
+const OUTPUT_SETTINGS: &str = r#"const r = C.scene.render; const im = r.image_settings;
+return {format: im.file_format, mode: im.color_mode, depth: im.color_depth, management: im.color_management,
+  linear: im.linear_colorspace_settings.name, view: im.view_settings.view_transform,
+  display: im.display_settings.display_device, extension: r.use_file_extension, filepath: r.filepath};"#;
+
+/// Whether every count in a script run's `changed` is zero.
+fn nothing_changed(v: &Value) -> bool {
+    match v {
+        Value::Number(n) => n.as_f64() == Some(0.0),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.values().all(nothing_changed),
+        _ => true,
+    }
+}
+
 fn no_warnings(result: &Value) {
     assert_eq!(result["warnings"], json!([]), "{result}");
 }
@@ -100,6 +116,8 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
         json!({"code": "const r = C.scene.render;\nr.engine = 'CYCLES';\nC.scene.cycles.samples = 2;\nC.scene.view_settings.view_transform = 'Standard'"}),
     );
 
+    let output_settings = ok("script.run", json!({"code": OUTPUT_SETTINGS}))["result"].clone();
+
     // The default contact sheet uses the scene's engine, samples and compositor.
     let sheet_path = dir.join("sheet.png");
     let sheet = ok(
@@ -121,6 +139,24 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
     assert_eq!(sheet["preview"]["mime"], "image/png", "{sheet}");
     assert_eq!(sheet["preset"], "scene", "{sheet}");
     assert_eq!(sheet["engine"], "CYCLES", "{sheet}");
+    // It leaves the scene as it found it: the output format, and the colour space that writing a
+    // format re-derives (which no RNA write can set back), are never touched.
+    assert_eq!(
+        ok("script.run", json!({"code": OUTPUT_SETTINGS}))["result"],
+        output_settings
+    );
+    let digested = ok(
+        "script.run",
+        json!({"code": format!(
+            "C.scene.frame_current = C.scene.frame_current; await ba.render.contact_sheet({{frames: [1], tile_width: {W}, tile_height: {H}, path: {:?}}}); return 0;",
+            dir.join("digested.png")
+        )}),
+    );
+    assert!(
+        nothing_changed(&digested["changed"]),
+        "a contact sheet changed the scene: {}",
+        digested["changed"]
+    );
     let sheet_img = rgb(&sheet_path);
     for (i, frame) in [1, 2].into_iter().enumerate() {
         let path = dir.join(format!("frame_{frame}.png"));

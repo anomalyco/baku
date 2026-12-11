@@ -1099,60 +1099,6 @@ fn render_anim_raw(
     Ok((res, frame_intervals(start, &marks)))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_frames_raw(
-    eng: &BlenderEngine,
-    engine: Option<&str>,
-    frames: &[i32],
-    width: i32,
-    height: i32,
-    percentage: i32,
-    samples: i32,
-    simplify_subdiv: i32,
-    png_compression: i32,
-    pattern: &Path,
-) -> Result<(BaAnimResult, Vec<f64>), CommandError> {
-    ensure_render_device(eng, engine)?;
-    let c_pattern = cpath(pattern)?;
-    let c_engine = engine.map(CString::new).transpose().map_err(|_| {
-        invalid(
-            format!("Render engine name contains a NUL byte: {:?}", engine),
-            "Use BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES.",
-        )
-    })?;
-    let opts = BaAnimOpts {
-        filepath_pattern: c_pattern.as_ptr(),
-        engine: c_engine.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-        frame_start: frames.first().copied().unwrap_or(1),
-        frame_end: frames.last().copied().unwrap_or(1),
-        frame_step: 1,
-        width,
-        height,
-        percentage,
-        samples,
-        simplify_subdiv,
-        png_compression,
-    };
-    let mut res = BaAnimResult::default();
-    FRAME_MARKS.with(|m| m.borrow_mut().clear());
-    let start = Instant::now();
-    let rc = unsafe {
-        blender_sys::ba_render_frames(
-            &opts,
-            frames.as_ptr(),
-            frames.len() as u32,
-            Some(on_timed_frame),
-            std::ptr::null_mut(),
-            &mut res,
-        )
-    };
-    let marks = FRAME_MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
-    if rc != blender_sys::BA_OK {
-        return Err(render_err(last_shim_error(rc)));
-    }
-    Ok((res, frame_intervals(start, &marks)))
-}
-
 // --------------------------------------------------------------------------- //
 // Paths & temp files
 // --------------------------------------------------------------------------- //
@@ -1780,6 +1726,67 @@ fn render_frame_rgba(
     Ok((image, res))
 }
 
+/// `frames` rendered as one render (one setup, persistent data across them) through the pixel
+/// path, each kept as an image: nothing is written, so the scene's output path, format and its
+/// colour settings are never touched. Per-frame wall times from the render's start and each
+/// frame, the first holding render setup.
+#[allow(clippy::too_many_arguments)]
+fn render_tiles(
+    eng: &BlenderEngine,
+    engine: Option<&str>,
+    frames: &[i32],
+    width: i32,
+    height: i32,
+    samples: i32,
+    simplify_subdiv: i32,
+) -> Result<(Vec<RgbaImage>, Vec<f64>), CommandError> {
+    ensure_render_device(eng, engine)?;
+    let total = frames.len() as i32;
+    let mut images: Vec<RgbaImage> = Vec::with_capacity(frames.len());
+    FRAME_MARKS.with(|m| m.borrow_mut().clear());
+    let start = Instant::now();
+    let rendered = eng.render_frames_rgba(
+        engine,
+        frames,
+        width,
+        height,
+        samples,
+        simplify_subdiv,
+        &mut |frame, rgba, w, h| {
+            images.push(RgbaImage {
+                width: w.max(0) as u32,
+                height: h.max(0) as u32,
+                data: rgba.to_vec(),
+            });
+            let done = images.len() as i32;
+            // SAFETY: the progress callback takes no user data here.
+            unsafe {
+                on_timed_frame(
+                    frame,
+                    done,
+                    total,
+                    done as f32 / total as f32,
+                    std::ptr::null_mut(),
+                )
+            };
+        },
+    );
+    let marks = FRAME_MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    rendered.map_err(render_err)?;
+    if images.len() != frames.len() {
+        return Err(CommandError::new(
+            ErrorCode::BlenderError,
+            format!(
+                "The render returned {} of {} frames",
+                images.len(),
+                frames.len()
+            ),
+        )
+        .with_hint("Check the Blender console for render errors and retry the command."));
+    }
+    Ok((images, frame_intervals(start, &marks)))
+}
+
 fn find_anim_file(dir: &Path, prefix: &str, frame: i32) -> Option<PathBuf> {
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let path = entry.path();
@@ -1798,24 +1805,6 @@ fn find_anim_file(dir: &Path, prefix: &str, frame: i32) -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn anim_file(dir: &Path, prefix: &str, frame: i32) -> Result<PathBuf, CommandError> {
-    let exact = dir.join(format!("{}{:04}", prefix, frame));
-    if exact.is_file() {
-        return Ok(exact);
-    }
-    find_anim_file(dir, prefix, frame).ok_or_else(|| {
-        CommandError::new(
-            ErrorCode::BlenderError,
-            format!(
-                "Render finished but frame {} is missing in {}",
-                frame,
-                dir.display()
-            ),
-        )
-        .with_hint("Check the Blender console for render errors and retry the command.")
-    })
 }
 
 fn image_stats_json(path: &Path) -> Result<Value, CommandError> {
@@ -2411,191 +2400,97 @@ pub fn handle_contact_sheet(
         )
     })?;
 
-    let guard = SceneFormatGuard::capture(eng);
-    set_format(eng, TGA_FORMAT)?;
-    set_use_file_extension(eng, false)?;
-
-    let pattern = tile_dir.path().join("tile_####");
+    // Each tile renders through the pixel path render.frame uses: the result as the scene's
+    // writer would save it, without writing a file, so the scene's output format (and the colour
+    // space writing it re-derives) is never touched.
     let mut anim_total_ms = 0.0f64;
     let mut anim_frames = 0i32;
     let mut per_frame_times: Vec<f64> = Vec::new();
     let mut rendered_count = 0usize;
     let mut warmup_render_ms: Option<f64> = None;
+    // One image per render_frames entry, in order.
+    let mut rendered: Vec<RgbaImage> = Vec::with_capacity(render_frames.len());
 
-    let _ = &plan;
     let render_result: Result<(), CommandError> = (|| {
         if render_frames.is_empty() {
             return Ok(());
         }
+        let tiles = |frames: &[i32]| {
+            render_tiles(
+                eng,
+                engine.as_deref(),
+                frames,
+                tile_width as i32,
+                tile_height as i32,
+                samples,
+                simplify,
+            )
+        };
         if warmup {
             // Throwaway first frame so shader compilation is not billed to the tiles.
             let t0 = Instant::now();
-            render_frames_raw(
-                eng,
-                engine.as_deref(),
-                &render_frames[..1],
-                tile_width as i32,
-                tile_height as i32,
-                100,
-                samples,
-                simplify,
-                -1,
-                &tile_dir.path().join("warmup_####"),
-            )?;
+            tiles(&render_frames[..1])?;
             warmup_render_ms = Some(ms_since(t0));
         }
-        // One tile per camera: each renders the frame through its camera.
-        if !cameras.is_empty() {
+        if cameras.is_empty() {
+            let (images, intervals) = tiles(&render_frames)?;
+            rendered = images;
+            per_frame_times = intervals;
+        } else {
+            // One tile per camera: each renders its frame through its camera.
             for (index, camera) in cameras.iter().enumerate() {
                 let through = CameraOverride::apply(eng, &json!({"camera": camera}))?;
-                let rendered = render_frames_raw(
-                    eng,
-                    engine.as_deref(),
-                    &render_frames[index..=index],
-                    tile_width as i32,
-                    tile_height as i32,
-                    100,
-                    samples,
-                    simplify,
-                    -1,
-                    &tile_dir.path().join(format!("cam{index}_####")),
-                );
+                let result = tiles(&render_frames[index..=index]);
                 drop(through);
-                let (res, intervals) = rendered?;
-                anim_total_ms += res.total_ms;
-                anim_frames += res.frames_rendered;
-                rendered_count += res.frames_rendered.max(0) as usize;
+                let (images, intervals) = result?;
+                rendered.extend(images);
                 per_frame_times.extend(intervals);
             }
-            return Ok(());
         }
-        let (res, intervals) = render_frames_raw(
-            eng,
-            engine.as_deref(),
-            &render_frames,
-            tile_width as i32,
-            tile_height as i32,
-            100,
-            samples,
-            simplify,
-            -1,
-            &pattern,
-        )?;
-        anim_total_ms = res.total_ms;
-        anim_frames = res.frames_rendered;
-        rendered_count = res.frames_rendered.max(0) as usize;
-        per_frame_times = intervals;
+        anim_total_ms = per_frame_times.iter().sum();
+        anim_frames = rendered.len() as i32;
+        rendered_count = rendered.len();
         Ok(())
     })();
-    drop(guard);
+    FRAME_MARKS.with(|m| m.borrow_mut().clear());
     render_result?;
-    // Every tile is rendered: decoding, tiling, labelling and writing need no GPU.
+    // Every tile is rendered: tiling, labelling and writing need no GPU.
     super::gpu::release_slot();
 
     let shot_images = match (&shot_plan, &mut shot_render) {
         (Some(plan), Some(sr)) => {
-            let images = finish_shot_tiles(&mut ctx.state.shot_tiles, plan, sr, tile_dir.path())?;
+            let images = finish_shot_tiles(
+                &mut ctx.state.shot_tiles,
+                plan,
+                sr,
+                &render_frames,
+                &rendered,
+            )?;
             rekey_rendered_tiles(ctx, plan, sr, &tile_options, &images);
             Some(images)
         }
         _ => None,
     };
-    let mut tile_paths = Vec::with_capacity(frames.len());
-    if shot_images.is_none() {
-        for (index, frame) in frames.iter().enumerate() {
-            let prefix = match cameras.is_empty() {
-                true => "tile_".to_string(),
-                false => format!("cam{index}_"),
-            };
-            tile_paths.push((*frame, anim_file(tile_dir.path(), &prefix, *frame)?));
-        }
-    }
-    let first_is_png = tile_paths
-        .first()
-        .and_then(|(_, p)| std::fs::read(p).ok())
-        .is_some_and(|b| b.starts_with(&[0x89, b'P', b'N', b'G']));
 
     let compose_start = Instant::now();
-    let (sheet_w_out, sheet_h_out, png_len, sheet_cells) = if let Some(images) = &shot_images {
-        let info = compose_tiles(
-            images,
-            &labels,
-            tile_width,
-            tile_height,
-            cols,
-            gutter,
-            label_scale,
-            label_position,
-            title,
-            &out,
-        )?;
-        (info.width, info.height, info.bytes, info.cells)
-    } else if first_is_png {
-        let imaging_tiles: Vec<ba_imaging::ContactSheetTile> = tile_paths
-            .iter()
-            .zip(&labels)
-            .map(|((frame, path), label)| ba_imaging::ContactSheetTile {
-                path: path.clone(),
-                frame: *frame as i64,
-                label: label.clone(),
-            })
-            .collect();
-        let options = ba_imaging::ContactSheetOptions {
-            cols: cols as usize,
-            border: gutter,
-            label_scale,
-            max_pixels: MAX_CONTACT_PIXELS,
-            title: title.map(str::to_string),
-            label_position,
-            ..ba_imaging::ContactSheetOptions::default()
-        };
-        let info = ba_imaging::compose_contact_sheet_with(&imaging_tiles, &options, &out).map_err(
-            |e| {
-                CommandError::new(
-                    ErrorCode::BlenderError,
-                    format!("Could not compose PNG contact sheet: {e}"),
-                )
-            },
-        )?;
-        (info.width, info.height, info.bytes, info.cells)
-    } else {
-        let mut tiles = Vec::with_capacity(tile_paths.len());
-        for (frame, path) in &tile_paths {
-            let bytes = std::fs::read(path).map_err(|e| {
-                io_err(
-                    format!("Could not read rendered tile {}: {}", path.display(), e),
-                    "Check the session scratch directory for free space.",
-                )
-            })?;
-            let image = RgbaImage::from_tga(&bytes).map_err(|e| {
-                CommandError::new(
-                    ErrorCode::BlenderError,
-                    format!(
-                        "Could not decode contact-sheet tile {}: {}",
-                        path.display(),
-                        e
-                    ),
-                )
-                .with_hint(
-                    "This is an internal raster-format mismatch; please report the Blender build.",
-                )
-            })?;
-            tiles.push((*frame, image));
-        }
-        let info = compose_tiles(
-            &tiles,
-            &labels,
-            tile_width,
-            tile_height,
-            cols,
-            gutter,
-            label_scale,
-            label_position,
-            title,
-            &out,
-        )?;
-        (info.width, info.height, info.bytes, info.cells)
+    let tiles: Vec<(i32, RgbaImage)> = match shot_images {
+        Some(images) => images,
+        None => frames.iter().copied().zip(rendered).collect(),
     };
+    let info = compose_tiles(
+        &tiles,
+        &labels,
+        tile_width,
+        tile_height,
+        cols,
+        gutter,
+        label_scale,
+        label_position,
+        title,
+        &out,
+    )?;
+    let (sheet_w_out, sheet_h_out, png_len, sheet_cells) =
+        (info.width, info.height, info.bytes, info.cells);
     let compose_ms = ms_since(compose_start);
     let stats = image_stats_json(&out)?;
     let preview = preview_of_file(ctx, &out, "image/png", png_len)?;
@@ -3748,39 +3643,25 @@ fn finish_shot_tiles(
     cache: &mut crate::shots::TileCache,
     plan: &ShotTilePlan,
     sr: &mut ShotRender,
-    tile_dir: &Path,
+    render_frames: &[i32],
+    rendered: &[RgbaImage],
 ) -> Result<Vec<(i32, RgbaImage)>, CommandError> {
     let mut out = Vec::with_capacity(plan.tiles.len());
     for (i, tile) in plan.tiles.iter().enumerate() {
         let image = match sr.cached[i].clone() {
             Some(image) => image,
             None => {
-                let path = anim_file(tile_dir, "tile_", tile.frame)?;
-                let bytes = std::fs::read(&path).map_err(|e| {
-                    io_err(
-                        format!("Could not read rendered tile {}: {}", path.display(), e),
-                        "Check the session scratch directory for free space.",
-                    )
-                })?;
-                let image = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-                    ba_imaging::decode_rgba8(&bytes).map(|(width, height, data)| RgbaImage {
-                        width,
-                        height,
-                        data,
-                    })
-                } else {
-                    RgbaImage::from_tga(&bytes)
-                }
-                .map_err(|e| {
-                    CommandError::new(
-                        ErrorCode::BlenderError,
-                        format!(
-                            "Could not decode contact-sheet tile {}: {}",
-                            path.display(),
-                            e
-                        ),
-                    )
-                })?;
+                let image = render_frames
+                    .iter()
+                    .position(|f| *f == tile.frame)
+                    .and_then(|k| rendered.get(k))
+                    .cloned()
+                    .ok_or_else(|| {
+                        CommandError::new(
+                            ErrorCode::BlenderError,
+                            format!("Render finished but frame {} has no tile", tile.frame),
+                        )
+                    })?;
                 if let Some(key) = sr.keys[i] {
                     cache.insert(
                         key,
@@ -4354,7 +4235,7 @@ mod tests {
 
         let no_ext = dir.join("tile_0001");
         std::fs::write(&no_ext, b"tga").unwrap();
-        assert_eq!(anim_file(&dir, "tile_", 1).unwrap(), no_ext);
+        assert_eq!(find_anim_file(&dir, "tile_", 1).unwrap(), no_ext);
 
         let with_png = dir.join("tile_0002.png");
         let with_tga = dir.join("tile_0003.tga");
@@ -4363,8 +4244,8 @@ mod tests {
         std::fs::write(&with_tga, b"tga").unwrap();
         std::fs::write(&seq_png, b"png").unwrap();
 
-        assert_eq!(anim_file(&dir, "tile_", 2).unwrap(), with_png);
-        assert_eq!(anim_file(&dir, "tile_", 3).unwrap(), with_tga);
+        assert_eq!(find_anim_file(&dir, "tile_", 2).unwrap(), with_png);
+        assert_eq!(find_anim_file(&dir, "tile_", 3).unwrap(), with_tga);
         assert_eq!(find_anim_file(&dir, "frame_", 12).unwrap(), seq_png);
         assert!(find_anim_file(&dir, "tile_", 99).is_none());
 

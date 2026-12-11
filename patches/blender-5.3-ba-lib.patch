@@ -2530,10 +2530,10 @@ index 75b66379..43cc0bd7 100644
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..67f86619
+index 00000000..c55e09b1
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2932 @@
+@@ -0,0 +1,3063 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -4945,23 +4945,14 @@ index 00000000..67f86619
 +  return BA_OK;
 +}
 +
-+BA_API int32_t ba_render_result_rgba(uint8_t **out_rgba,
-+                                     uint32_t *out_len,
-+                                     int32_t *out_width,
-+                                     int32_t *out_height)
++/* The render result of re as top-down 8-bit RGBA (malloc'ed; free with ba_free_bytes). */
++static int32_t render_result_rgba(Render *re,
++                                  Scene *scene,
++                                  uint8_t **out_rgba,
++                                  uint32_t *out_len,
++                                  int32_t *out_width,
++                                  int32_t *out_height)
 +{
-+  if (!out_rgba || !out_len || !out_width || !out_height) {
-+    set_error("Null argument to ba_render_result_rgba");
-+    return BA_ERR_INVALID_ARG;
-+  }
-+  bContext *C = require_ctx();
-+  if (!C) return BA_ERR_NOT_INIT;
-+  Scene *scene = CTX_data_scene(C);
-+  Render *re = RE_GetSceneRender(scene);
-+  if (!re) {
-+    set_error("Render result not available");
-+    return BA_ERR_INVALID_STATE;
-+  }
 +  /* Produce the 8-bit pixels exactly like Blender's still writer (BKE_image_render_write):
 +   * RE_render_result_rect_to_ibuf + IMB_colormanagement_imbuf_for_write apply the view transform,
 +   * look, the scene's dither, straight alpha for RGBA and alpha over black for RGB, so the result
@@ -5013,6 +5004,26 @@ index 00000000..67f86619
 +  *out_rgba = buf;
 +  *out_len = total;
 +  return BA_OK;
++}
++
++BA_API int32_t ba_render_result_rgba(uint8_t **out_rgba,
++                                     uint32_t *out_len,
++                                     int32_t *out_width,
++                                     int32_t *out_height)
++{
++  if (!out_rgba || !out_len || !out_width || !out_height) {
++    set_error("Null argument to ba_render_result_rgba");
++    return BA_ERR_INVALID_ARG;
++  }
++  bContext *C = require_ctx();
++  if (!C) return BA_ERR_NOT_INIT;
++  Scene *scene = CTX_data_scene(C);
++  Render *re = RE_GetSceneRender(scene);
++  if (!re) {
++    set_error("Render result not available");
++    return BA_ERR_INVALID_STATE;
++  }
++  return render_result_rgba(re, scene, out_rgba, out_len, out_width, out_height);
 +}
 +
 +BA_API int32_t ba_render_anim(const BaAnimOpts *opts,
@@ -5190,6 +5201,126 @@ index 00000000..67f86619
 +  char *err_str = BKE_reports_string(&reports, RPT_ERROR);
 +  BKE_reports_free(&reports);
 +
++  if (cancelled || err_str) {
++    set_error(err_str ? std::string(err_str) : std::string("Frame-list render failed or cancelled"));
++    if (err_str) MEM_delete(err_str);
++    return BA_ERR_BLENDER;
++  }
++
++  out_res->frame_start = frames[0];
++  out_res->frame_end = frames[frames_len - 1];
++  out_res->frame_step = (frames_len >= 2) ? (frames[1] - frames[0]) : 1;
++  out_res->frames_rendered = static_cast<int32_t>(frames_len);
++  out_res->total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
++  return BA_OK;
++}
++
++struct FrameRgbaState {
++  ba_frame_rgba_cb cb;
++  void *user_data;
++  Scene *scene;
++  int32_t error;
++};
++
++/* After each frame of ba_render_frames_rgba (BKE_CB_EVT_RENDER_POST): its pixels to the caller. */
++static void on_render_post_rgba_cb(Main * /*bmain*/,
++                                   PointerRNA ** /*pointers*/,
++                                   int /*pointers_num*/,
++                                   void *arg)
++{
++  auto *st = static_cast<FrameRgbaState *>(arg);
++  if (!st || st->error != BA_OK) {
++    return;
++  }
++  Render *re = RE_GetSceneRender(st->scene);
++  uint8_t *rgba = nullptr;
++  uint32_t len = 0;
++  int32_t w = 0, h = 0;
++  st->error = re ? render_result_rgba(re, st->scene, &rgba, &len, &w, &h) : BA_ERR_INVALID_STATE;
++  if (st->error != BA_OK) {
++    if (!re) set_error("Render result not available");
++    G.is_break = true;
++    return;
++  }
++  st->cb(st->scene->r.cfra, rgba, w, h, st->user_data);
++  std::free(rgba);
++}
++
++BA_API int32_t ba_render_frames_rgba(const BaAnimOpts *opts,
++                                     const int32_t *frames,
++                                     uint32_t frames_len,
++                                     ba_frame_rgba_cb cb,
++                                     void *user_data,
++                                     BaAnimResult *out_res)
++{
++  bContext *C = require_ctx();
++  if (!C) return BA_ERR_NOT_INIT;
++  if (!opts || !frames || frames_len == 0 || !out_res || !cb) {
++    set_error("Invalid args to ba_render_frames_rgba");
++    return BA_ERR_INVALID_ARG;
++  }
++  Main *bmain = CTX_data_main(C);
++  Scene *scene = CTX_data_scene(C);
++  if (!scene || !scene->camera) {
++    set_error("No active camera in scene");
++    return BA_ERR_INVALID_STATE;
++  }
++
++  RenderSettingsGuard guard(scene);
++  if (opts->engine && opts->engine[0]) STRNCPY(scene->r.engine, opts->engine);
++  if (opts->width > 0) scene->r.xsch = opts->width;
++  if (opts->height > 0) scene->r.ysch = opts->height;
++  if (opts->percentage > 0) scene->r.size = opts->percentage;
++  if (opts->samples > 0) {
++    scene->eevee.taa_render_samples = opts->samples;
++    set_cycles_samples(C, scene, opts->samples);
++  }
++  scene->r.mode |= R_PERSISTENT_DATA;
++  if (opts->simplify_subdiv >= 0) {
++    scene->r.mode |= R_SIMPLIFY;
++    scene->r.simplify_subsurf_render = opts->simplify_subdiv;
++  }
++  else if (opts->simplify_subdiv < -1) {
++    scene->r.mode &= ~R_SIMPLIFY;
++  }
++  sync_persistent_simplify_state(scene);
++  /* Nothing is written: the frames go to cb. The output flag is the scene's own again after. */
++  const int save_output = scene->r.mode & R_SAVE_OUTPUT;
++  scene->r.mode &= ~R_SAVE_OUTPUT;
++
++  Render *re = RE_NewSceneRender(scene);
++  G.is_break = false;
++  RE_draw_lock_cb(re, nullptr, nullptr);
++  RE_test_break_cb(re, nullptr, render_break_cb);
++
++  FrameRgbaState state{cb, user_data, scene, BA_OK};
++  bCallbackFuncStore cb_store{};
++  cb_store.func = on_render_post_rgba_cb;
++  cb_store.arg = &state;
++  cb_store.alloc = 0;
++  BKE_callback_add(&cb_store, BKE_CB_EVT_RENDER_POST);
++
++  ReportList reports;
++  BKE_reports_init(&reports, RPT_STORE);
++  RE_SetReports(re, &reports);
++
++  std::vector<int> frame_vec(frames, frames + frames_len);
++  const auto t0 = Clock::now();
++  RE_RenderFrameList(
++      re, bmain, scene, nullptr, nullptr, frame_vec.data(), static_cast<int>(frame_vec.size()));
++  const auto t1 = Clock::now();
++
++  BKE_callback_remove(&cb_store, BKE_CB_EVT_RENDER_POST);
++  RE_SetReports(re, nullptr);
++  scene->r.mode |= save_output;
++  const bool cancelled = G.is_break;
++  char *err_str = BKE_reports_string(&reports, RPT_ERROR);
++  BKE_reports_free(&reports);
++
++  if (state.error != BA_OK) {
++    if (err_str) MEM_delete(err_str);
++    return state.error;
++  }
 +  if (cancelled || err_str) {
 +    set_error(err_str ? std::string(err_str) : std::string("Frame-list render failed or cancelled"));
 +    if (err_str) MEM_delete(err_str);
@@ -5468,10 +5599,10 @@ index 00000000..67f86619
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..d87528b3
+index 00000000..6598b8a5
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,366 @@
+@@ -0,0 +1,379 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -5551,6 +5682,9 @@ index 00000000..d87528b3
 +} BaAnimResult;
 +
 +typedef void (*ba_progress_cb)(int32_t frame, int32_t frames_done, int32_t total_frames, float progress, void *user_data);
++/* One frame of ba_render_frames_rgba: top-down 8-bit RGBA as ba_render_result_rgba gives it, valid
++ * only during the call. */
++typedef void (*ba_frame_rgba_cb)(int32_t frame, const uint8_t *rgba, int32_t width, int32_t height, void *user_data);
 +
 +/* --- Lifecycle & diagnostics --- */
 +BA_API int32_t ba_init(const char *program_path, int32_t init_gpu);
@@ -5680,6 +5814,16 @@ index 00000000..d87528b3
 +                                     uint32_t *out_len,
 +                                     int32_t *out_width,
 +                                     int32_t *out_height);
++/* A frame list rendered as one render (one setup, persistent data across its frames, as
++ * ba_render_frames), each frame handed to cb as RGBA instead of written: the scene's output path,
++ * format and its colour settings are never touched. opts->filepath_pattern and png_compression
++ * are ignored. */
++BA_API int32_t ba_render_frames_rgba(const BaAnimOpts *opts,
++                                     const int32_t *frames,
++                                     uint32_t frames_len,
++                                     ba_frame_rgba_cb cb,
++                                     void *user_data,
++                                     BaAnimResult *out_res);
 +BA_API void ba_render_cancel(void);
 +BA_API int32_t ba_cycles_set_device(const char *device_type, char **out_json);
 +/* Compile, on a background thread, the Cycles kernels a GPU render of the current scene will load,
