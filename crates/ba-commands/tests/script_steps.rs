@@ -368,27 +368,6 @@ fn rollback_and_restore_keep_bpy_data_filepath() {
             "a throw rollback left session.info on the rollback copy"
         );
 
-        // A property an F-curve animates, left overwritten, rolls back the same way.
-        let err = s
-            .call(
-                "script.run",
-                json!({"code": "D.objects['Box'].location.x = 9; return 'done';"}),
-            )
-            .unwrap_err();
-        let details = err.details.as_ref().expect("details");
-        assert_eq!(details["code"], json!("RNA_ANIMATED"), "{err:?}");
-        assert_eq!(details["rolled_back"], json!(true), "{err:?}");
-        assert_eq!(
-            s.ok("script.run", json!({"code": "return D.filepath;"}))["result"],
-            json!(path),
-            "an animated-write rollback left D.filepath on the rollback copy"
-        );
-        assert_eq!(
-            s.ok("session.info", json!({}))["filepath"],
-            json!(path),
-            "an animated-write rollback left session.info on the rollback copy"
-        );
-
         // snapshot.restore opens the snapshot's .blend but keeps the session's file.
         s.ok(
             "script.run",

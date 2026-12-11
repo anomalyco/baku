@@ -1,9 +1,9 @@
 //! Step 1 of the C ABI RNA surface, wired into scripts: the schema oracle describes every
-//! struct a scene needs, multi-output functions return a tuple, linked/driven/animated writes
-//! are refused with their own codes, NaN and out-of-range values are refused, and bpy_struct's
-//! members beyond properties work (id_data, socket links, drivers, keyframe_delete,
-//! id_properties_ui, is_property_set, path_resolve, Mesh.from_pydata, colour components,
-//! bpy.ops context overrides). GPU-free, on the shared engine.
+//! struct a scene needs, multi-output functions return a tuple, linked/driven writes are
+//! refused with their own codes, animated writes warn, NaN and out-of-range values are refused,
+//! and bpy_struct's members beyond properties work (id_data, socket links, drivers,
+//! keyframe_delete, id_properties_ui, is_property_set, path_resolve, Mesh.from_pydata, colour
+//! components, bpy.ops context overrides). GPU-free, on the shared engine.
 #![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
@@ -61,12 +61,6 @@ impl<'a> Session<'a> {
     /// The program's result; the run succeeded.
     fn run(&mut self, code: &str) -> Value {
         self.ok("script.run", json!({"code": code}))["result"].take()
-    }
-
-    /// The program's result, or the run's error.
-    fn try_run(&mut self, code: &str) -> Result<Value, CommandError> {
-        self.call("script.run", json!({"code": code}))
-            .map(|value| value["result"].clone())
     }
 
     fn describe(&mut self, id: &str) -> Value {
@@ -436,11 +430,11 @@ fn linked_sockets_and_drivers_refuse_writes() {
     });
 }
 
-/// #2: a property an F-curve still animates must be keyframed after writing it. A save refuses
-/// (the file is not written, the script sees RNA_ANIMATED); a run that leaves it overwritten
-/// fails and an atomic run rolls back; keyframing the write succeeds.
+/// #2: a write over a property an F-curve still animates is kept, as in bpy: the run succeeds,
+/// its warnings name the property, and session.save writes the file. Keyframing the write, or
+/// a frame change that evaluates the F-curve again, leaves nothing to warn about.
 #[test]
-fn animated_writes_need_keyframes() {
+fn animated_writes_warn_and_are_kept() {
     shared_engine(false, |eng| {
         if !rna_available() {
             return;
@@ -448,95 +442,82 @@ fn animated_writes_need_keyframes() {
         let mut s = Session::new(eng, "teartest-step1-rna-anim");
         s.run(
             r#"
-            const me = D.meshes.new("RollMe");
-            me.from_pydata([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
-                            [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], [],
-                           [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2],
-                            [2, 6, 7, 3], [3, 7, 4, 0]]);
-            C.scene.collection.objects.link(D.objects.new("Roll", me));
+            const ob = D.objects.new("Roll", null);
+            C.scene.collection.objects.link(ob);
+            C.scene.frame_set(1);
+            ob.location.x = 7;
+            ob.keyframe_insert("location", 0, 1);
             return "made";
             "#,
         );
+        let warnings = |value: &Value| -> Vec<String> {
+            value["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        };
 
-        // The keyframe first, so a curve animates location from here on.
-        let out = s.run(
-            r#"
-            const ob = D.objects["Roll"];
-            ob.location.x = 7;
-            ob.keyframe_insert("location", 0, 1);
-            return ob.location.x;
-            "#,
-        );
-        assert_eq!(out.as_f64(), Some(7.0), "{out}");
-
-        // session.save refuses: nothing reaches the disk and the script sees RNA_ANIMATED.
+        // Left overwritten: the run keeps every edit and names location[0].
         let path =
             std::env::temp_dir().join(format!("ba_step1_animated_{}.blend", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let out = s.run(&format!(
-            r#"
-            const ob = D.objects["Roll"];
-            ob.keyframe_insert("location", 0, 1);
-            ob.location.x = 5;
-            let code = "no error";
-            try {{ await ba.session.save({{path: "{path}"}}); }} catch (e) {{ code = e.code; }}
-            ob.keyframe_insert("location", 0, 1);
-            return code;
-            "#,
-            path = path.to_string_lossy()
-        ));
-        assert_eq!(out, json!("RNA_ANIMATED"), "session.save: {out}");
-        assert!(
-            !path.exists(),
-            "session.save wrote {} despite an animated write",
-            path.display()
-        );
-        let _ = std::fs::remove_file(&path);
-
-        // Ending the script with the property overwritten fails the run, names the property and
-        // rolls the scene back to before the run.
-        let before = s.ok("scene.object_inspect", json!({"name": "Roll"}));
-        let err = s
-            .try_run(
+        let out = s.ok(
+            "script.run",
+            json!({"code": format!(
                 r#"
                 const ob = D.objects["Roll"];
                 ob.scale = [3, 3, 3];
-                ob.keyframe_insert("location", 0, 1);
                 ob.location.x = 9;
-                return "finished";
+                await ba.session.save({{path: "{path}"}});
+                return [ob.location.x, ob.scale.x];
                 "#,
-            )
-            .expect_err("the run must fail");
-        assert_eq!(err.code.as_str(), "SCRIPT_ERROR", "{err:?}");
-        assert!(err.message.contains("animated"), "{err:?}");
-        let details = err.details.as_ref().expect("details");
-        assert_eq!(details["code"], json!("RNA_ANIMATED"), "{err:?}");
-        assert_eq!(
-            details["properties"][0]["data_path"],
-            json!("location"),
-            "{err:?}"
+                path = path.to_string_lossy()
+            )}),
         );
-        assert_eq!(details["properties"][0]["index"], json!(0), "{err:?}");
-        assert_eq!(details["rolled_back"], json!(true), "{err:?}");
-        let after = s.ok("scene.object_inspect", json!({"name": "Roll"}));
+        assert_eq!(out["result"], json!([9, 3]), "{out}");
+        let named = warnings(&out);
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert!(
+            named[0].starts_with("Object 'Roll' location[0] "),
+            "{named:?}"
+        );
+        assert!(path.is_file(), "session.save wrote nothing");
+        let _ = std::fs::remove_file(&path);
         assert_eq!(
-            after["transform"], before["transform"],
-            "the run was rolled back: {after} vs {before}"
+            s.run(r#"return D.objects["Roll"].location.x;"#).as_f64(),
+            Some(9.0)
         );
 
-        // Keyframing the write answers it: the same edits are kept.
-        let out = s.run(
-            r#"
+        // Keyframing the write keeps it with nothing to warn about.
+        let out = s.ok(
+            "script.run",
+            json!({"code": r#"
             const ob = D.objects["Roll"];
             ob.location.x = 3;
             ob.keyframe_insert("location", 0, 1);
             return ob.location.x;
-            "#,
+            "#}),
         );
-        assert_eq!(out.as_f64(), Some(3.0), "{out}");
+        assert_eq!(out["result"].as_f64(), Some(3.0), "{out}");
+        assert_eq!(warnings(&out), Vec::<String>::new());
+
+        // A frame change evaluates the F-curve again: the write is gone, as in bpy.
+        let out = s.ok(
+            "script.run",
+            json!({"code": r#"
+            const ob = D.objects["Roll"];
+            ob.location.x = 5;
+            C.scene.frame_set(1);
+            return ob.location.x;
+            "#}),
+        );
+        assert_eq!(out["result"].as_f64(), Some(3.0), "{out}");
+        assert_eq!(warnings(&out), Vec::<String>::new());
     });
 }
-
 /// #10: NaN and Infinity never reach a property, an array, a custom property or foreach_set, and
 /// a value outside a hard range is refused with RNA_RANGE.
 #[test]

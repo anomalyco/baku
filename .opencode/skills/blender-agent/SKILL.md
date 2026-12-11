@@ -90,8 +90,9 @@ sleep or poll. Stop what you started: session.shutdown {} (no name param).
 
 An error carries {code, message, fix_hint, retryable, details?}; details.fix is the corrected
 call {cmd, params} or the accepted values {param, accepted}: apply it. A silent no-op fails at
-write time: RNA_LINKED, RNA_DRIVEN, RNA_ANIMATED (unkeyed write to an animated property),
-RNA_RANGE, RNA_VALUE, RNA_READ_ONLY, VALIDATION_ERROR.
+write time: RNA_LINKED, RNA_DRIVEN, RNA_RANGE, RNA_VALUE, RNA_READ_ONLY, VALIDATION_ERROR. An
+unkeyed write to an animated property holds until the next frame change, as in bpy; the result's
+warnings name it.
 
 ## Append or link from a library .blend
 

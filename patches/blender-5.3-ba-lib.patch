@@ -1997,10 +1997,10 @@ index 75b66379..a12a2ef0 100644
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..2a9cf78a
+index 00000000..72522664
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2945 @@
+@@ -0,0 +1,2951 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -2466,6 +2466,12 @@ index 00000000..2a9cf78a
 +    STRNCPY(scene->r.pic, filepath);
 +    if (changed) {
 +      DEG_id_tag_update(&scene->id, ID_RECALC_SYNC_TO_EVAL | ID_RECALC_PARAMETERS);
++    }
++    /* As stock's render operator ends, rendered or cancelled: the scene is evaluated again at its
++     * frame, which writes the animated values back into the original properties (an unkeyed write
++     * to an animated property ends here, as it does in bpy). */
++    if (bContext *C = ba_creator_context()) {
++      ED_update_for_newframe(CTX_data_main(C), CTX_data_ensure_evaluated_depsgraph(C));
 +    }
 +  }
 +};
@@ -4948,10 +4954,10 @@ index 00000000..2a9cf78a
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..21799f59
+index 00000000..83405055
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,344 @@
+@@ -0,0 +1,346 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -5204,7 +5210,7 @@ index 00000000..21799f59
 +/* The kind of the last ba_rna_* failure: RNA_REMOVED, RNA_READ_ONLY, RNA_TYPE, RNA_CALL,
 + * RNA_DENIED, RNA_THREAD, RNA_INVALID, RNA_VALUE (NaN/Infinity), RNA_RANGE (outside the hard
 + * range), RNA_INDEX (outside a collection's items), RNA_LINKED (a linked node socket), RNA_DRIVEN
-+ * (a property a driver owns), RNA_ANIMATED (a property an F-curve still animates). */
++ * (a property a driver owns). */
 +BA_API const char *ba_rna_error_code(void);
 +BA_API int32_t ba_rna_type_json(uint32_t type, const char **out_json);
 +BA_API int32_t ba_rna_get(uint64_t handle, uint32_t prop, BaRnaValue *out);
@@ -5287,9 +5293,11 @@ index 00000000..21799f59
 +/* struct.path_resolve(path): the value when coerce, else a handle to the struct it ends at. */
 +BA_API int32_t ba_rna_path_resolve(
 +    uint64_t handle, const char *path, int32_t coerce, BaRnaValue *out);
-+/* Properties an earlier write overrode that are still animated: an error when any remain. Called
-+ * before saving and at script exit; edits that keyframe the property clear their entry. */
-+BA_API int32_t ba_rna_check_animated_writes(char **out_json);
++/* Properties an earlier write overrode that an F-curve still animates, as bpy leaves them until an
++ * evaluation of the animation replaces the value: a JSON list (id, data_path, index, action) in
++ * *out_json, NULL when none remain; freed with ba_free_string. Edits that keyframe the property
++ * and evaluations that replace the value clear their entry. Called at script exit. */
++BA_API int32_t ba_rna_animated_writes(char **out_json);
 +
 +#ifdef __cplusplus
 +}
@@ -9866,10 +9874,10 @@ index 00000000..46cc2adf
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..cbcf13ed
+index 00000000..fe6f30ee
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,4555 @@
+@@ -0,0 +1,4583 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -9916,6 +9924,7 @@ index 00000000..cbcf13ed
 +#include "ANIM_keyframing.hh"
 +#include "BKE_anim_data.hh"
 +#include "BKE_animsys.hh"
++#include "BKE_callbacks.hh"
 +#include "BKE_fcurve.hh"
 +#include "BKE_idtype.hh"
 +#include "BKE_lib_id.hh"
@@ -10005,8 +10014,9 @@ index 00000000..cbcf13ed
 +std::deque<std::string> g_tuple_strs;
 +std::deque<std::vector<double>> g_tuple_arrs;
 +
-+/** A write this script made to a property an F-curve still animates: the keyframes no longer
-+ * match the value, so the write is an error unless a keyframe is inserted for it. */
++/** A write this script made to a property an F-curve still animates: as in bpy the value holds
++ * until an evaluation of the animation replaces it, so the run reports it as a warning unless a
++ * keyframe stores it first. */
 +struct PendingAnimWrite {
 +  uint32_t owner_uid;
 +  std::string id_label;
@@ -11305,6 +11315,36 @@ index 00000000..cbcf13ed
 +  });
 +}
 +
++/** An evaluation of the active depsgraph that ran an ID's animation wrote its F-curve values back
++ * into the original properties (frame_set, a frame change a render makes, an update after a
++ * keyframe edit): the writes it replaced no longer hold. A render's own depsgraph writes nothing
++ * back. */
++void drop_replaced_anim_writes(Main *bmain, PointerRNA **pointers, int pointers_num, void * /*arg*/)
++{
++  if (g_pending_anim_writes.empty() || pointers_num < 2 || !pointers[1] || !pointers[1]->data) {
++    return;
++  }
++  Depsgraph *depsgraph = static_cast<Depsgraph *>(pointers[1]->data);
++  if (!DEG_is_active(depsgraph)) {
++    return;
++  }
++  const std::unordered_map<uint32_t, ID *> ids = ids_by_session_uid(bmain);
++  std::erase_if(g_pending_anim_writes, [&](const PendingAnimWrite &entry) {
++    const auto found = ids.find(entry.owner_uid);
++    if (found == ids.end()) {
++      return false;
++    }
++    const ID *evaluated = DEG_get_evaluated_id(depsgraph, found->second);
++    return evaluated != found->second && (evaluated->recalc & ID_RECALC_ANIMATION) != 0;
++  });
++}
++
++/* Both evaluations that can run animation: a frame change, and an update of what was tagged. */
++bCallbackFuncStore g_frame_change_cb = {nullptr, nullptr, drop_replaced_anim_writes, nullptr, 0};
++bCallbackFuncStore g_depsgraph_update_cb = {
++    nullptr, nullptr, drop_replaced_anim_writes, nullptr, 0};
++bool g_anim_eval_cbs_added = false;
++
 +/** A property a driver owns may not be written: the driver would overwrite the value. */
 +bool check_driven_prop(PointerRNA *ptr, PropertyRNA *prop, int index, const std::string &label)
 +{
@@ -11990,6 +12030,11 @@ index 00000000..cbcf13ed
 +  g_tuple_strs.clear();
 +  g_tuple_arrs.clear();
 +  g_pending_anim_writes.clear();
++  if (!g_anim_eval_cbs_added) {
++    BKE_callback_add(&g_frame_change_cb, BKE_CB_EVT_FRAME_CHANGE_POST);
++    BKE_callback_add(&g_depsgraph_update_cb, BKE_CB_EVT_DEPSGRAPH_UPDATE_POST);
++    g_anim_eval_cbs_added = true;
++  }
 +  return BA_OK;
 +}
 +
@@ -14365,11 +14410,9 @@ index 00000000..cbcf13ed
 +  return BA_OK;
 +}
 +
-+BA_API int32_t ba_rna_check_animated_writes(char **out_json)
++BA_API int32_t ba_rna_animated_writes(char **out_json)
 +{
-+  if (out_json) {
-+    *out_json = nullptr;
-+  }
++  *out_json = nullptr;
 +  bContext *C = ba_creator_context();
 +  if (!C || g_pending_anim_writes.empty()) {
 +    g_pending_anim_writes.clear();
@@ -14381,7 +14424,6 @@ index 00000000..cbcf13ed
 +  std::vector<PendingAnimWrite> remaining;
 +  std::ostringstream details;
 +  details << "[";
-+  std::string message;
 +  bool first = true;
 +  for (const PendingAnimWrite &entry : g_pending_anim_writes) {
 +    const auto found = live.find(entry.owner_uid);
@@ -14396,32 +14438,26 @@ index 00000000..cbcf13ed
 +      continue;
 +    }
 +    remaining.push_back(entry);
-+    if (!message.empty()) {
-+      message += "; ";
++    /* An embedded node tree is named the way a script reaches it: from the ID that owns it. */
++    std::string id_label = entry.id_label;
++    std::string data_path = entry.data_path;
++    std::string prefix;
++    if (ID *outer = embedded_owner_for_path(found->second, prefix)) {
++      id_label = id_desc(outer);
++      data_path = join_rna_path(prefix, data_path);
 +    }
-+    message += entry.id_label + " '" + entry.data_path + "'";
-+    if (entry.index >= 0) {
-+      message += "[" + std::to_string(entry.index) + "]";
-+    }
-+    message += " (action '" + action + "')";
-+    details << (first ? "" : ",") << "{\"id\":" << json_escape(entry.id_label.c_str())
-+            << ",\"data_path\":" << json_escape(entry.data_path.c_str())
++    details << (first ? "" : ",") << "{\"id\":" << json_escape(id_label.c_str())
++            << ",\"data_path\":" << json_escape(data_path.c_str())
 +            << ",\"index\":" << entry.index << ",\"action\":" << json_escape(action.c_str())
 +            << "}";
 +    first = false;
 +  }
 +  details << "]";
 +  g_pending_anim_writes = std::move(remaining);
-+  if (g_pending_anim_writes.empty()) {
-+    return BA_OK;
-+  }
-+  fail_code("RNA_ANIMATED",
-+            "these animated properties were overwritten without keyframes: " + message +
-+                "; call keyframe_insert() or edit or remove the F-curve");
-+  if (out_json) {
++  if (!g_pending_anim_writes.empty()) {
 +    *out_json = dup_cstr(details.str());
 +  }
-+  return BA_ERR_INVALID_STATE;
++  return BA_OK;
 +}
 +
 +/** \} */

@@ -1048,30 +1048,29 @@ fn mod_props(ty: &str, v: i64) -> String {
         .collect()
 }
 
-/// A script write of `name`'s location: it lands, or, when an F-curve animates location[keyed],
-/// fails with the RNA_ANIMATED write guard naming exactly that channel and rolls back
-/// (`ba guide`: an unkeyed write to an animated property fails at write time).
+/// A script write of `name`'s location: it lands as in bpy, and when an F-curve animates
+/// location[keyed] the result's warnings name exactly that channel (`ba guide`: an unkeyed write
+/// to an animated property holds until the next frame change).
 fn animated_write(
     r: crate::harness::Reply,
     name: &str,
     keyed: Option<usize>,
 ) -> Result<(), Failure> {
-    let Some(k) = keyed else {
-        r.ok()?;
-        return Ok(());
-    };
-    let e = r.expect_err(
-        "render-model@animated-write",
-        ba_protocol::ErrorCode::ScriptError,
-    )?;
-    let d = e.details.unwrap_or_default();
-    let want = json!({ "code": "RNA_ANIMATED", "rolled_back": true,
-                       "properties": [[format!("Object '{name}'"), "location", k]] });
-    let got = json!({ "code": d["code"], "rolled_back": d["rolled_back"],
-                      "properties": d["properties"].as_array().into_iter().flatten()
-                          .map(|p| json!([p["id"], p["data_path"], p["index"]])).collect::<Vec<_>>() });
-    if want != got {
-        return Err(mismatch("render-model@animated-write", want, got));
+    let result = r.ok()?;
+    let prefix = format!("Object '{name}' location");
+    let got: Vec<&str> = result["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|w| w.starts_with(&prefix))
+        .collect();
+    let want: Vec<String> = keyed
+        .map(|k| format!("{prefix}[{k}] "))
+        .into_iter()
+        .collect();
+    if got.len() != want.len() || !got.iter().zip(&want).all(|(g, w)| g.starts_with(w.as_str())) {
+        return Err(mismatch("render-model@animated-write", json!(want), json!(got)));
     }
     Ok(())
 }

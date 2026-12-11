@@ -47,9 +47,10 @@ The loop
   clip   render.sequence {out_dir, frame_start, frame_end, encode_mp4: "clip.mp4"} (a path)
 
 Trusting edits
-  A silent no-op fails at write time: RNA_LINKED (linked socket or data), RNA_DRIVEN, RNA_ANIMATED
-  (unkeyed write to an animated property), RNA_RANGE (clamped), RNA_VALUE (NaN, ±Inf),
-  RNA_READ_ONLY, VALIDATION_ERROR (unknown param or override key).
+  A silent no-op fails at write time: RNA_LINKED (linked socket or data), RNA_DRIVEN, RNA_RANGE
+  (clamped), RNA_VALUE (NaN, ±Inf), RNA_READ_ONLY, VALIDATION_ERROR (unknown param or override
+  key). An unkeyed write to an animated property holds until the next frame change, as in bpy;
+  the result's warnings name each one (keyframe_insert() keeps the value).
   Read on open, or when session.info's file {size, mtime} changed; after a successful edit look
   at images, don't re-read. A read-only run leaves the scene and the .blend untouched: return
   the data, never throw to probe.

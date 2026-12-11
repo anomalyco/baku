@@ -1103,8 +1103,7 @@ pub mod app {
 
 pub mod rna {
     use super::{
-        BA_ERR_INVALID_ARG, BA_ERR_INVALID_STATE, Result, ShimError, check, last_error_msg,
-        take_owned_string,
+        BA_ERR_INVALID_ARG, BA_ERR_INVALID_STATE, Result, ShimError, check, take_owned_string,
     };
     use libc::{c_char, c_int, c_void};
     use std::ffi::{CStr, CString};
@@ -1196,13 +1195,6 @@ pub mod rna {
         }
     }
 
-    /// Properties an earlier write overrode that an F-curve still animates: the shim's message,
-    /// and its JSON list of them: id, data_path, index and action per entry.
-    pub struct AnimatedWrites {
-        pub error: ShimError,
-        pub details: String,
-    }
-
     /// The library's ba_rna_* functions.
     struct Fns {
         begin: unsafe extern "C" fn() -> c_int,
@@ -1241,7 +1233,7 @@ pub mod rna {
             unsafe extern "C" fn(u64, *const c_char, i32, *mut i32) -> c_int,
         path_from_id: unsafe extern "C" fn(u64, *const c_char, *mut *mut c_char) -> c_int,
         path_resolve: unsafe extern "C" fn(u64, *const c_char, i32, *mut Value) -> c_int,
-        check_animated_writes: unsafe extern "C" fn(*mut *mut c_char) -> c_int,
+        animated_writes: unsafe extern "C" fn(*mut *mut c_char) -> c_int,
     }
 
     /// A function of the loaded library by name.
@@ -1289,7 +1281,7 @@ pub mod rna {
                 property_overridable_library_set: sym(c"ba_rna_property_overridable_library_set")?,
                 path_from_id: sym(c"ba_rna_path_from_id")?,
                 path_resolve: sym(c"ba_rna_path_resolve")?,
-                check_animated_writes: sym(c"ba_rna_check_animated_writes")?,
+                animated_writes: sym(c"ba_rna_animated_writes")?,
             })
         }
     }
@@ -1757,26 +1749,20 @@ pub mod rna {
         Ok(out)
     }
 
-    /// Properties an earlier write overrode that are still animated: an error (RNA_ANIMATED)
-    /// with the shim's list of them when any remain. Edits that keyframe the property clear
-    /// their entry. Called before saving and at script exit.
-    pub fn check_animated_writes() -> std::result::Result<(), AnimatedWrites> {
+    /// Properties an earlier write overrode that an F-curve still animates and no evaluation of
+    /// the animation has replaced since (bpy keeps such a value until then): the shim's list,
+    /// with id, data_path, index and action per entry. Edits that keyframe the property clear
+    /// their entry. Called at script exit.
+    pub fn animated_writes() -> Vec<serde_json::Value> {
         let Some(f) = fns() else {
-            return Ok(());
+            return Vec::new();
         };
         let mut out: *mut c_char = std::ptr::null_mut();
-        let rc = unsafe { (f.check_animated_writes)(&mut out) };
-        // On failure the shim also gives its list of them; free it either way.
-        let details = unsafe { take_owned_string(out) };
-        if rc == 0 {
-            return Ok(());
+        unsafe { (f.animated_writes)(&mut out) };
+        let json = unsafe { take_owned_string(out) };
+        match serde_json::from_str(&json) {
+            Ok(serde_json::Value::Array(entries)) => entries,
+            _ => Vec::new(),
         }
-        Err(AnimatedWrites {
-            error: ShimError {
-                code: rc,
-                message: last_error_msg(),
-            },
-            details,
-        })
     }
 }

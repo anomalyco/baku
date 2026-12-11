@@ -893,22 +893,12 @@ export default Object.freeze({ data, context });
         run: &mut RunState,
         result: Result<Value, CommandError>,
     ) -> Result<Value, CommandError> {
-        let result = match result {
-            Ok(mut value) => {
-                // Still inside the RNA table: a property an earlier write overrode that an
-                // F-curve animates makes the run a failure, rolled back like any other below.
-                match rna::check_animated_writes() {
-                    Err(writes) => Err(animated_writes_error(&writes)),
-                    Ok(()) => {
-                        if run.touched {
-                            digest_into(ctx, run, &mut value);
-                        }
-                        Ok(value)
-                    }
-                }
+        let result = result.map(|mut value| {
+            if run.touched {
+                digest_into(ctx, run, &mut value);
             }
-            Err(error) => Err(error),
-        };
+            value
+        });
         let result = match result {
             Err(mut error) => {
                 let mut rolled = false;
@@ -1187,6 +1177,10 @@ export default Object.freeze({ data, context });
         };
         let imports = loader.stats();
         let mut run = std::mem::take(&mut active.run);
+        if with_rna {
+            run.warnings
+                .extend(animated_write_warnings(&rna::animated_writes()));
+        }
         run.files.extend(
             written
                 .lock()
@@ -1808,14 +1802,6 @@ export default Object.freeze({ data, context });
                 Some(value) => value.to_json().unwrap_or(Value::Null),
             };
             let location = program_location(call.location());
-            // An animated property written without a keyframe must fail before the file is
-            // touched: session.save writes nothing, and an atomic run rolls back cleanly.
-            if cmd == "session.save"
-                && let Err(writes) = rna::check_animated_writes()
-            {
-                let value = Err(animated_writes_value(&cmd, &writes));
-                return psychoscript::Returned::Pending(Box::pin(std::future::ready(value)));
-            }
             let result = with_session(|ctx, _| {
                 if crate::handlers::jobs::is_cancelled() {
                     return Err(cancelled());
@@ -2270,34 +2256,42 @@ export default Object.freeze({ data, context });
         HostValue::Error(Box::new(thrown))
     }
 
-    /// Properties an earlier write overrode that an F-curve still animates, as the details both
-    /// a script's error and a failed run carry.
-    fn animated_writes_details(json: &str) -> Value {
-        let properties = serde_json::from_str::<Value>(json)
-            .ok()
-            .filter(Value::is_array)
-            .unwrap_or_else(|| json!([]));
-        json!({"code": "RNA_ANIMATED", "properties": properties})
-    }
-
-    /// The Error a script sees when it writes over an animated property it does not keyframe.
-    fn animated_writes_value(cmd: &str, writes: &rna::AnimatedWrites) -> HostValue {
-        let thrown = HostError::new(format!("{cmd}: {}", writes.error.message))
-            .with_field("code", "RNA_ANIMATED")
-            .with_field(
-                "details",
-                HostValue::from_json(&animated_writes_details(&writes.details)),
-            )
-            .with_field("command", cmd);
-        HostValue::Error(Box::new(thrown))
-    }
-
-    /// A run that leaves animated properties overwritten is a script failure: the message names
-    /// them, and an atomic run rolls back to before it.
-    fn animated_writes_error(writes: &rna::AnimatedWrites) -> CommandError {
-        CommandError::new(ErrorCode::ScriptError, writes.error.message.clone())
-            .with_details(animated_writes_details(&writes.details))
-            .with_hint("Call keyframe_insert() for each property after writing it (or edit or remove its F-curve), then run again.")
+    /// One warning per property the program left overwritten that an F-curve still animates
+    /// (its written elements together): the value holds, as in bpy, until the next frame change
+    /// evaluates the F-curve again.
+    fn animated_write_warnings(entries: &[Value]) -> Vec<String> {
+        let mut props: Vec<(&str, &str, &str, Vec<i64>)> = Vec::new();
+        for entry in entries {
+            let id = entry["id"].as_str().unwrap_or_default();
+            let path = entry["data_path"].as_str().unwrap_or_default();
+            let action = entry["action"].as_str().unwrap_or_default();
+            let index = entry["index"].as_i64().unwrap_or(-1);
+            match props
+                .iter_mut()
+                .find(|p| p.0 == id && p.1 == path && p.2 == action)
+            {
+                Some(prop) => prop.3.push(index),
+                None => props.push((id, path, action, vec![index])),
+            }
+        }
+        props
+            .into_iter()
+            .map(|(id, path, action, indices)| {
+                let elements = indices
+                    .iter()
+                    .filter(|&&i| i >= 0)
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>();
+                let elements = if elements.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{}]", elements.join(", "))
+                };
+                format!(
+                    "{id} {path}{elements} (action '{action}'): an F-curve animates it; the written value holds until the next frame change evaluates the F-curve again (keyframe_insert() keeps it)"
+                )
+            })
+            .collect()
     }
 
     // --- RNA binding: host functions over blender_sys::rna, working on the program's values in
