@@ -415,7 +415,7 @@ fn config_gen() -> Gen<BaConfig> {
             gpu_slots_for_cpu_renders,
             // 201: no entry; otherwise one prefix at -100..=100.
             gpu_priority: (priority <= 200)
-                .then(|| ("psv-*".to_string(), priority as i32 - 100))
+                .then(|| ("film-*".to_string(), priority as i32 - 100))
                 .into_iter()
                 .collect(),
             script_max_source_bytes,

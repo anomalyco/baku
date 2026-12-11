@@ -1,4 +1,4 @@
-//! Diorama pilot regression: session.reset leaves nothing of an opened file. Everything the
+//! Pilot regression: session.reset leaves nothing of an opened file. Everything the
 //! scene carries (objects and their data, actions, worlds, markers, view layers, render, frame
 //! and unit settings) must return to exactly the fresh-session state, checked through
 //! session.info's digest, scene.inspect and direct bpy reads. Cycles on the CPU, no GPU.

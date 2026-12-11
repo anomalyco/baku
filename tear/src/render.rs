@@ -25,8 +25,8 @@
 //! - **M-REN-5** `Stock`: A sets the scene's engine, renders it with the scene's settings and
 //!   saves a copy; stock Blender 5.3.0 (`$BA_TEAR_STOCK_BLENDER`, default ~/opt/blender/blender)
 //!   renders the same file with `-b --factory-startup --python-expr` (only the output path and an
-//!   8-bit PNG are set, plus the Cycles GPU backend the session itself resolved — OptiX on the
-//!   Linux box, Metal on macOS — a preference that isn't in the file). `Feature` builds the
+//!   8-bit PNG are set, plus the Cycles GPU backend the session itself resolved — OptiX on
+//!   Linux, Metal on macOS — a preference that isn't in the file). `Feature` builds the
 //!   generated material features: inverted-hull outlines (duplicate,
 //!   flipped normals, backface culling, black emission), alpha blending (`surface_render_method`
 //!   dithered vs blended, alpha < 1), Transparent BSDF / transmission, material displacement,
@@ -769,7 +769,7 @@ fn key_location(
 
 /// The stock script: only the output (path, 8-bit PNG in the scene's colour mode) and, for GPU
 /// Cycles, the compute device type this session itself renders with (a preference, not stored
-/// in the file: OPTIX on the Linux box, METAL on macOS, read from `session.ping`'s
+/// in the file: OPTIX on Linux, METAL on macOS, read from `session.ping`'s
 /// `gpu.cycles_device` rather than named here) are set. The second argument adds samples (the
 /// stock-samples plant).
 const STOCK: &str = r#"

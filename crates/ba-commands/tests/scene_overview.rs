@@ -78,8 +78,8 @@ hero.parent = rig;
 hero.parent_type = "BONE";
 hero.parent_bone = "arm";
 
-const clay = D.materials.new("Clay");
-hero.data.materials.append(clay);
+const matte = D.materials.new("Matte");
+hero.data.materials.append(matte);
 
 // A control panel object with a ranged property, and a rig control on a pose bone.
 const ctrl = D.objects.new("CTRL", null);
@@ -256,7 +256,7 @@ fn overview_reports_every_class_the_scene_has() {
                 .as_f64()
                 .is_some()
         );
-        assert_eq!(by_name(&overview["materials"], "name", "Clay")["slots"], 1);
+        assert_eq!(by_name(&overview["materials"], "name", "Matte")["slots"], 1);
 
         // Markers and the shots they bind over the scene range.
         let marker = by_name(&overview["markers"], "name", "s010");

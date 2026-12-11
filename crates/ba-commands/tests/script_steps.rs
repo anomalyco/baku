@@ -315,7 +315,7 @@ fn rollback_and_restore_keep_bpy_data_filepath() {
         let dir = std::env::temp_dir().join(format!("ba-data-fp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("office.blend");
+        let file = dir.join("room.blend");
         let path = file.to_string_lossy().to_string();
 
         s.ok(

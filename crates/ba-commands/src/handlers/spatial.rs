@@ -1959,7 +1959,7 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         // the union exactly (exact silhouettes too: they are measured as view ratios); min_frame
         // zooms until the smallest frame reaches fill, at most until the union meets an edge.
         // An orthographic zoom keeps the camera where it is, so centring shifts it sideways
-        // first (direction unchanged: an isometric/diorama angle stays), in scene units equal
+        // first (direction unchanged: an isometric angle stays), in scene units equal
         // to the union's frame midpoint distance from the axes.
         let centre_ortho = center && !cam.perspective();
         let shift = if centre_ortho {

@@ -93,7 +93,7 @@ fn config_properties() -> Value {
             "type": "object",
             "additionalProperties": {"type": "integer", "minimum": -100, "maximum": 100},
             "default": {},
-            "description": "GPU admission priority by session: an exact session name or a prefix ending in '*' (the longest match wins) to -100..100, default 0. A waiting render goes before every waiting render of lower priority; under constant higher-priority load a lower one waits. Persist it ({\"psv-*\": 10}) so it covers every matching session, restarts included."
+            "description": "GPU admission priority by session: an exact session name or a prefix ending in '*' (the longest match wins) to -100..100, default 0. A waiting render goes before every waiting render of lower priority; under constant higher-priority load a lower one waits. Persist it ({\"film-*\": 10}) so it covers every matching session, restarts included."
         },
         "script_max_source_bytes": {
             "type": "integer",

@@ -201,7 +201,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         gpu_min_free_mib: 4000,
         gpu_slot_prefix: Some(dir.join("gpu-slot")),
         gpu_slots_for_cpu_renders: true,
-        gpu_priority: [("psv-*".to_string(), 10)].into_iter().collect(),
+        gpu_priority: [("film-*".to_string(), 10)].into_iter().collect(),
         script_max_source_bytes: 2 << 20,
         script_module_paths: vec![dir.join("kit")],
     };

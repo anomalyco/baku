@@ -96,12 +96,7 @@ fn main() {
     let scene_path = env::args_os()
         .nth(1)
         .map(PathBuf::from)
-        .or_else(|| env::var_os("BA_PROOF_SCENE").map(PathBuf::from))
-        .or_else(|| {
-            let old = env::var_os("CLAY_BLEND")?;
-            eprintln!("[ba-proof] warning: CLAY_BLEND is deprecated; use BA_PROOF_SCENE");
-            Some(PathBuf::from(old))
-        });
+        .or_else(|| env::var_os("BA_PROOF_SCENE").map(PathBuf::from));
     let out_dir = env::var("PROOF_OUT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| env::temp_dir().join("ba-proof-out"));

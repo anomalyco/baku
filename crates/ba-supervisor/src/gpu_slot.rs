@@ -595,7 +595,7 @@ fn next_seq(dir: &Path) -> io::Result<u64> {
 
 /// File a ticket: created and locked under the queue's admit lock, which every scan holds, so no
 /// scan ever sees the ticket of a live waiter unlocked (it would take it for a dead one's and
-/// remove it under its creator, BA-ISSUES #12).
+/// remove it under its creator).
 fn enqueue(request: &SlotRequest) -> io::Result<Ticket> {
     let dir = queue_dir(&request.prefix);
     std::fs::create_dir_all(&dir)?;
@@ -850,7 +850,7 @@ mod tests {
     }
 
     /// Many requests filing tickets, waiting, being admitted and leaving at once, over and over,
-    /// with the queue emptying again and again (BA-ISSUES #12): no request fails because a queue
+    /// with the queue emptying again and again: no request fails because a queue
     /// file vanished under it.
     #[test]
     fn concurrent_requests_never_lose_a_queue_file() {

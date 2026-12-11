@@ -185,9 +185,9 @@ pub fn settings_for(config: &BaConfig, gpu_engine: bool, pool_worker: bool) -> O
 }
 
 /// The process VRAM (MiB) a render in this daemon is expected to reach before any render here
-/// was measured. Measured on the linux machine's NVIDIA card (driver 620): scene C (1080p
-/// Eevee) peaked at 1549 MiB and O5 at 2615 MiB in one daemon, and the psychoscript video's
-/// daemons held 2-3 GB after rendering; 3000 covers them.
+/// was measured. Measured on an NVIDIA card (driver 620): a 1080p EEVEE scene
+/// peaked at 1549 MiB and a heavier one at 2615 MiB in one daemon, and production daemons held
+/// 2-3 GB after rendering; 3000 covers them.
 pub const DEFAULT_PEAK_MIB: u64 = 3000;
 
 /// How often a holder reads its own VRAM while it renders (one NVML process-list call).
@@ -1182,8 +1182,8 @@ mod tests {
     fn the_session_priority_comes_from_the_config_map() {
         let config = BaConfig {
             gpu_priority: [
-                ("psv-*".to_string(), 10),
-                ("psv-f1".to_string(), 3),
+                ("film-*".to_string(), 10),
+                ("film-a".to_string(), 3),
                 ("p*".to_string(), -5),
             ]
             .into_iter()
@@ -1191,11 +1191,11 @@ mod tests {
             ..BaConfig::default()
         };
         assert_eq!(
-            config.gpu_priority_of("psv-f2"),
+            config.gpu_priority_of("film-b"),
             10,
             "the longest prefix wins"
         );
-        assert_eq!(config.gpu_priority_of("psv-f1"), 3, "an exact name wins");
+        assert_eq!(config.gpu_priority_of("film-a"), 3, "an exact name wins");
         assert_eq!(config.gpu_priority_of("pbench"), -5);
         assert_eq!(config.gpu_priority_of("other"), 0);
     }

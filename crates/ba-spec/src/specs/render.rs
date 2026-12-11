@@ -519,7 +519,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "minLength": 1,
                         "description": "MP4 output path (H.264 at CRF 20, yuv420p, written by the library's FFmpeg as stock Blender writes FFMPEG output; an odd width or height loses its last column or top row); relative paths resolve inside out_dir."
                     },
-                    "detail": crate::detail_param("the result is the output directory, the frame and chunk counts, the timings, the engine, samples, resolution and device, the video path, the frames ba found blank and warnings; the per-frame rows (frame, path, luminance) and the per-chunk timings are left out (more names the call that returns them)."),
+                    "detail": crate::detail_param("the per-frame rows (frame, path, luminance) and the per-chunk timings (more names the call that returns them); the output directory, the frame and chunk counts, the timings, the engine, samples, resolution and device, the video path, the frames ba found blank and warnings stay."),
                 },
                 "required": ["out_dir"],
                 "additionalProperties": false

@@ -378,7 +378,7 @@ fn spawn_probe(gpu: bool) -> Result<Value, String> {
         .and_then(|l| serde_json::from_str(l.trim()).map_err(|e| e.to_string()))
 }
 
-/// The external scene: --scene, then BA_BENCH_SCENE (CLAY_BLEND is a deprecated alias).
+/// The external scene: --scene, then BA_BENCH_SCENE.
 fn resolve_scene(args: &cli::Args) -> Option<PathBuf> {
     if let Some(path) = &args.scene {
         return Some(path.clone());
@@ -386,12 +386,6 @@ fn resolve_scene(args: &cli::Args) -> Option<PathBuf> {
     if let Ok(path) = std::env::var("BA_BENCH_SCENE")
         && !path.is_empty()
     {
-        return Some(PathBuf::from(path));
-    }
-    if let Ok(path) = std::env::var("CLAY_BLEND")
-        && !path.is_empty()
-    {
-        eprintln!("[ba-bench] warning: CLAY_BLEND is deprecated; use BA_BENCH_SCENE");
         return Some(PathBuf::from(path));
     }
     None
