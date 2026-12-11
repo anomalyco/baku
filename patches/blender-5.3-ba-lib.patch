@@ -917,6 +917,251 @@ index 24488c3a..50373b65 100644
      mat->ubo = GPU_uniformbuf_create_ex(256, nullptr, "Dummy UBO");
    }
    else {
+diff --git a/source/blender/gpu/vulkan/vk_pipeline_pool.cc b/source/blender/gpu/vulkan/vk_pipeline_pool.cc
+index 59a92c21..12d4441a 100644
+--- a/source/blender/gpu/vulkan/vk_pipeline_pool.cc
++++ b/source/blender/gpu/vulkan/vk_pipeline_pool.cc
+@@ -6,6 +6,7 @@
+  * \ingroup gpu
+  */
+ 
++#include <random>
+ #include <sstream>
+ 
+ #include "BKE_appdir.hh"
+@@ -55,7 +56,12 @@ VkPipeline VKPipelinePool::get_or_create_compute_pipeline(const VKComputeInfo &c
+   bool created = false;
+   VkPipelineCache vk_pipeline_cache = is_static_shader ? vk_pipeline_cache_static_ :
+                                                          vk_pipeline_cache_non_static_;
+-  return compute_.get_or_create(compute_info, vk_pipeline_cache, vk_pipeline_base, name, created);
++  VkPipeline pipeline = compute_.get_or_create(
++      compute_info, vk_pipeline_cache, vk_pipeline_base, name, created);
++  if (created && is_static_shader) {
++    static_pipelines_created_ = true;
++  }
++  return pipeline;
+ }
+ 
+ template<>
+@@ -137,8 +143,12 @@ VkPipeline VKPipelinePool::get_or_create_graphics_pipeline(const VKGraphicsInfo
+       "otherwise an incorrect fragment output library will be linked.");
+   VkPipelineCache vk_pipeline_cache = is_static_shader ? vk_pipeline_cache_static_ :
+                                                          vk_pipeline_cache_non_static_;
+-  return graphics_.get_or_create(
++  VkPipeline pipeline = graphics_.get_or_create(
+       graphics_info, vk_pipeline_cache, vk_pipeline_base, name, r_created);
++  if (r_created && is_static_shader) {
++    static_pipelines_created_ = true;
++  }
++  return pipeline;
+ }
+ 
+ static VkPipeline create_graphics_pipeline_no_libs(const VKGraphicsInfo &graphics_info,
+@@ -490,8 +500,12 @@ VkPipeline VKPipelinePool::get_or_create_vertex_input_lib(
+     const VKGraphicsInfo::VertexIn &vertex_input_info)
+ {
+   bool created = false;
+-  return vertex_input_libs_.get_or_create(
++  VkPipeline pipeline = vertex_input_libs_.get_or_create(
+       vertex_input_info, vk_pipeline_cache_static_, VK_NULL_HANDLE, "VertexInLib", created);
++  if (created) {
++    static_pipelines_created_ = true;
++  }
++  return pipeline;
+ }
+ 
+ template<>
+@@ -571,8 +585,12 @@ VkPipeline VKPipelinePool::get_or_create_fragment_output_lib(
+     const VKGraphicsInfo::FragmentOut &fragment_output_info)
+ {
+   bool created = false;
+-  return fragment_output_libs_.get_or_create(
++  VkPipeline pipeline = fragment_output_libs_.get_or_create(
+       fragment_output_info, vk_pipeline_cache_static_, VK_NULL_HANDLE, "FragmentOutLib", created);
++  if (created) {
++    static_pipelines_created_ = true;
++  }
++  return pipeline;
+ }
+ 
+ template<>
+@@ -668,36 +686,31 @@ static std::string pipeline_cache_filepath_get()
+   std::string cache_file = cache_dir + "static.bin";
+   return cache_file;
+ }
+-#endif
+ 
+-void VKPipelinePool::read_from_disk()
++/**
++ * Merge the pipeline cache file at \a cache_file into \a vk_pipeline_cache. A file written by
++ * a different driver or Blender build, or one cut short, is ignored. Returns whether a cache was
++ * merged.
++ */
++static bool merge_cache_file(VkPipelineCache vk_pipeline_cache, const std::string &cache_file)
+ {
+-#ifdef WITH_BUILDINFO
+-  /* Don't read the shader cache when GPU debugging is enabled. When enabled we use different
+-   * shaders and compilation settings. Previous generated pipelines will not be used. */
+-  if (bool(G.debug & G_DEBUG_GPU)) {
+-    return;
+-  }
+-
+-  std::string cache_file = pipeline_cache_filepath_get();
+   if (!BLI_exists(cache_file.c_str())) {
+-    return;
++    return false;
+   }
+-
+-  /* Prevent old cache files from being deleted if they're still being used. */
+-  BLI_file_touch(cache_file.c_str());
+-  /* Read cached binary. */
+   fstream file(cache_file, std::ios::binary | std::ios::in | std::ios::ate);
+-  std::streamsize data_size = file.tellg();
++  const std::streamsize file_size = file.tellg();
++  if (file_size < std::streamsize(sizeof(VKPipelineCachePrefixHeader))) {
++    return false;
++  }
+   file.seekg(0, std::ios::beg);
+-  Vector<char> buffer(data_size);
+-  file.read(buffer.data(), data_size);
++  Vector<char> buffer(file_size);
++  file.read(buffer.data(), file_size);
+   file.close();
+ 
+   /* Validate the prefix header. */
+   VKPipelineCachePrefixHeader prefix;
+-  VKPipelineCachePrefixHeader &read_prefix = *reinterpret_cast<VKPipelineCachePrefixHeader *>(
+-      buffer.data());
++  const VKPipelineCachePrefixHeader &read_prefix =
++      *reinterpret_cast<const VKPipelineCachePrefixHeader *>(buffer.data());
+   prefix.data_size = read_prefix.data_size;
+   if (memcmp(&read_prefix, &prefix, sizeof(VKPipelineCachePrefixHeader)) != 0) {
+     /* Headers are different, most likely the cache will not work and potentially crash the driver.
+@@ -707,22 +720,45 @@ void VKPipelinePool::read_from_disk()
+               "Pipeline cache on disk [%s] is ignored as it was written by a different driver or "
+               "Blender version. Cache will be overwritten when exiting.",
+               cache_file.c_str());
+-    return;
++    return false;
++  }
++  if (std::streamsize(sizeof(VKPipelineCachePrefixHeader) + read_prefix.data_size) != file_size) {
++    CLOG_INFO(&LOG, "Pipeline cache on disk [%s] is incomplete and ignored.", cache_file.c_str());
++    return false;
+   }
+ 
+-  CLOG_INFO(&LOG, "Initialize static pipeline cache from disk [%s].", cache_file.c_str());
+   VKDevice &device = VKBackend::get().device;
+   VkPipelineCacheCreateInfo create_info = {};
+   create_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+   create_info.initialDataSize = read_prefix.data_size;
+   create_info.pInitialData = buffer.data() + sizeof(VKPipelineCachePrefixHeader);
+-  VkPipelineCache vk_pipeline_cache = VK_NULL_HANDLE;
++  VkPipelineCache vk_pipeline_cache_disk = VK_NULL_HANDLE;
+   device.functions.vkCreatePipelineCache(
+-      device.vk_handle(), &create_info, nullptr, &vk_pipeline_cache);
+-
++      device.vk_handle(), &create_info, nullptr, &vk_pipeline_cache_disk);
+   device.functions.vkMergePipelineCaches(
+-      device.vk_handle(), vk_pipeline_cache_static_, 1, &vk_pipeline_cache);
+-  device.functions.vkDestroyPipelineCache(device.vk_handle(), vk_pipeline_cache, nullptr);
++      device.vk_handle(), vk_pipeline_cache, 1, &vk_pipeline_cache_disk);
++  device.functions.vkDestroyPipelineCache(device.vk_handle(), vk_pipeline_cache_disk, nullptr);
++  return true;
++}
++#endif
++
++void VKPipelinePool::read_from_disk()
++{
++#ifdef WITH_BUILDINFO
++  /* Don't read the shader cache when GPU debugging is enabled. When enabled we use different
++   * shaders and compilation settings. Previous generated pipelines will not be used. */
++  if (bool(G.debug & G_DEBUG_GPU)) {
++    return;
++  }
++
++  std::string cache_file = pipeline_cache_filepath_get();
++  /* Prevent old cache files from being deleted if they're still being used. */
++  if (BLI_exists(cache_file.c_str())) {
++    BLI_file_touch(cache_file.c_str());
++  }
++  if (merge_cache_file(vk_pipeline_cache_static_, cache_file)) {
++    CLOG_INFO(&LOG, "Initialize static pipeline cache from disk [%s].", cache_file.c_str());
++  }
+ #endif
+ }
+ 
+@@ -735,6 +771,16 @@ void VKPipelinePool::write_to_disk()
+     return;
+   }
+ 
++  if (!static_pipelines_created_) {
++    return;
++  }
++
++  /* Other processes share the file and may have written it since this one read it: merge their
++   * pipelines in first, so a process that created few pipelines doesn't replace a fuller cache
++   * with its own. */
++  std::string cache_file = pipeline_cache_filepath_get();
++  merge_cache_file(vk_pipeline_cache_static_, cache_file);
++
+   VKDevice &device = VKBackend::get().device;
+   size_t data_size;
+   device.functions.vkGetPipelineCacheData(
+@@ -743,15 +789,22 @@ void VKPipelinePool::write_to_disk()
+   device.functions.vkGetPipelineCacheData(
+       device.vk_handle(), vk_pipeline_cache_static_, &data_size, buffer.data());
+ 
+-  std::string cache_file = pipeline_cache_filepath_get();
+   CLOG_INFO(&LOG, "Writing static pipeline cache to disk [%s].", cache_file.c_str());
+ 
+-  fstream file(cache_file, std::ios::binary | std::ios::out);
+-
+-  VKPipelineCachePrefixHeader header;
+-  header.data_size = data_size;
+-  file.write(reinterpret_cast<char *>(&header), sizeof(VKPipelineCachePrefixHeader));
+-  file.write(buffer.data(), data_size);
++  /* Written next to the file and renamed over it, so a process reading it at the same time sees
++   * either the old file or the new one, never a partly written one. */
++  std::random_device random;
++  const std::string tmp_file = cache_file + "." + std::to_string(random()) + ".tmp";
++  {
++    fstream file(tmp_file, std::ios::binary | std::ios::out);
++    VKPipelineCachePrefixHeader header;
++    header.data_size = data_size;
++    file.write(reinterpret_cast<char *>(&header), sizeof(VKPipelineCachePrefixHeader));
++    file.write(buffer.data(), data_size);
++  }
++  if (BLI_rename_overwrite(tmp_file.c_str(), cache_file.c_str()) != 0) {
++    BLI_delete(tmp_file.c_str(), false, false);
++  }
+ #endif
+ }
+ 
+diff --git a/source/blender/gpu/vulkan/vk_pipeline_pool.hh b/source/blender/gpu/vulkan/vk_pipeline_pool.hh
+index 057011a3..93333843 100644
+--- a/source/blender/gpu/vulkan/vk_pipeline_pool.hh
++++ b/source/blender/gpu/vulkan/vk_pipeline_pool.hh
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <cstring>
+ 
+ #include "xxhash.h"
+@@ -383,6 +384,12 @@ class VKPipelinePool : public NonCopyable {
+  private:
+   VkPipelineCache vk_pipeline_cache_static_;
+   VkPipelineCache vk_pipeline_cache_non_static_;
++  /**
++   * Whether this process created any pipeline through `vk_pipeline_cache_static_`. One that
++   * created none has nothing to add and leaves the file on disk as it is (other processes share
++   * it).
++   */
++  std::atomic<bool> static_pipelines_created_ = false;
+ 
+   VKPipelineMap<VKComputeInfo> compute_;
+   VKPipelineMap<VKGraphicsInfo> graphics_;
 diff --git a/source/blender/python/intern/CMakeLists.txt b/source/blender/python/intern/CMakeLists.txt
 index 30ed919d..822d0c5c 100644
 --- a/source/blender/python/intern/CMakeLists.txt
@@ -2284,7 +2529,7 @@ index 75b66379..a12a2ef0 100644
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..e216745a
+index 00000000..177e20f9
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
 @@ -0,0 +1,2927 @@
@@ -2576,17 +2821,17 @@ index 00000000..e216745a
 +  }
 +}
 +
++/* A daemon points XDG_CACHE_HOME at the shared shader cache, within its bound, before it loads the
++ * library; Cycles' OptiX and CUDA kernel caches go there too. A host that sets none keeps
++ * Blender's and the drivers' own caches, as stock Blender does: only a daemon applies the bound,
++ * and a process without it would trim the shared cache to the driver's default size. */
 +static void ensure_gpu_cache_dirs()
 +{
-+  const char *home = std::getenv("HOME");
-+  if (!home || !home[0]) return;
-+  std::string base = std::string(home) + "/.cache/blender-agent";
-+  if (const char *xdg = std::getenv("XDG_CACHE_HOME"); xdg && xdg[0]) {
-+    base = std::string(xdg);
++  const char *xdg = std::getenv("XDG_CACHE_HOME");
++  if (!xdg || !xdg[0]) {
++    return;
 +  }
-+  else {
-+    setenv("XDG_CACHE_HOME", base.c_str(), 0);
-+  }
++  const std::string base(xdg);
 +  std::string optix_dir = base + "/optix";
 +  std::string cuda_dir = base + "/cuda";
 +  mkdir(base.c_str(), 0700);
