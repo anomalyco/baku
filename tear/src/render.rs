@@ -801,13 +801,39 @@ fn stock_bin() -> PathBuf {
 
 /// Ok(false) when stock Blender ran out of GPU memory (the card is shared): no verdict.
 /// `device` is the session's Cycles compute device type (`gpu.cycles_device`), empty when it
-/// has none.
+/// has none. With `gpu`, stock Blender renders on the card every daemon shares, so it takes one
+/// of ba's GPU slots through the same queue as the sessions' renders (the trial daemons'
+/// config: ba's defaults) and holds it while it runs.
 fn stock_render(
     blend: &Path,
     out: &Path,
     extra_samples: i64,
     device: &str,
+    gpu: bool,
 ) -> Result<bool, Failure> {
+    let started = std::time::Instant::now();
+    let slot = if gpu {
+        let config = ba_protocol::BaConfig::default();
+        let request = ba_supervisor::gpu_slot::SlotRequest {
+            holder: Some("tear-stock-blender".into()),
+            ..ba_supervisor::gpu_slot::SlotRequest::new(
+                config.gpu_slots,
+                config.gpu_min_free_mib,
+                ba_supervisor::gpu_slot_prefix(&config),
+            )
+        };
+        let admission = ba_supervisor::gpu_slot::acquire(
+            &request,
+            &mut ba_supervisor::gpu_slot::system_free_mib,
+            || false,
+            |_| {},
+        )
+        .map_err(|e| Failure::assert("stock", format!("GPU slot for stock Blender: {e}")))?;
+        Some(admission)
+    } else {
+        None
+    };
+    let waited = started.elapsed();
     // The daemons' shader cache: Cycles compiles Metal kernels at the first render (145 s for
     // one tiny frame, measured on an M4 with a cold cache) and writes them under
     // $XDG_CACHE_HOME/cycles. Stock Blender compiling its own set would pay that again inside a
@@ -826,6 +852,13 @@ fn stock_render(
         .arg(device)
         .output()
         .map_err(|e| Failure::assert("stock", format!("{}: {e}", stock_bin().display())))?;
+    drop(slot);
+    eprintln!(
+        "ba-tear: render: stock Blender rendered {} in {:.1} s after {:.1} s waiting for a GPU slot",
+        blend.display(),
+        (started.elapsed() - waited).as_secs_f64(),
+        waited.as_secs_f64()
+    );
     if !o.status.success() || !out.exists() {
         let text =
             String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
@@ -1257,7 +1290,7 @@ impl Render {
             set(&mut app.ca, "C.scene.render.dither_intensity", json!(0.0))?;
         }
         let stock_path = app.a.dir().join(format!("stock-{}.png", m.stocks));
-        if !stock_render(&blend, &stock_path, extra, &device)? {
+        if !stock_render(&blend, &stock_path, extra, &device, self.gpu)? {
             return Ok(json!("stock out of GPU memory: no verdict"));
         }
         let stock = Img::read(&stock_path)?;
