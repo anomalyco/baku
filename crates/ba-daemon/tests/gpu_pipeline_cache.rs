@@ -14,7 +14,6 @@
 use ba_supervisor::{SessionClient, SessionManager};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 const PREFIX: &str = "teartest-pipeline-cache";
 
@@ -60,8 +59,6 @@ fn manager(root: &Path) -> SessionManager {
             .env("BLENDER_AGENT_CONFIG", config_file.as_os_str()),
     );
     manager.set_init_gpu(true);
-    manager.set_boot_timeout(Duration::from_secs(60));
-    manager.set_call_timeout(Duration::from_secs(600));
     manager
 }
 
