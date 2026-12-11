@@ -509,13 +509,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     "percentage": {"type": "integer", "minimum": 1, "maximum": 32767, "description": "Resolution percentage override."},
                     "samples": {"type": "integer", "minimum": 1, "maximum": 16777216, "description": "Render-samples override."},
                     "fps": {"type": "integer", "minimum": 1, "maximum": 32767, "description": "Frame rate used when encoding the MP4. Defaults to the scene's frame rate (fps / fps_base)."},
-                    "audio": {"type": "string", "minLength": 1, "description": "Audio file (any format ffmpeg reads) muxed into the video as AAC, padded with silence or cut to the exact frame duration; no limiter or loudness normalisation. Needs encode_mp4."},
+                    "audio": {"type": "string", "minLength": 1, "description": "Audio file (WAV, FLAC, MP3, AAC, ...) muxed into the video as AAC, padded with silence or cut to the exact frame duration; no limiter or loudness normalisation. Needs encode_mp4."},
                     "device": device_schema(),
                     "encode_mp4": {
                         "title": "MP4 file path (not a bool)",
                         "type": "string",
                         "minLength": 1,
-                        "description": "MP4 output path (H.264, yuv420p); relative paths resolve inside out_dir, and ffmpeg must be on PATH."
+                        "description": "MP4 output path (H.264 at CRF 20, yuv420p, written by the library's FFmpeg as stock Blender writes FFMPEG output; an odd width or height loses its last column or top row); relative paths resolve inside out_dir."
                     },
                     "detail": crate::detail_param("the result is the output directory, the frame and chunk counts, the timings, the engine, samples, resolution and device, the video path, the frames ba found blank and warnings; the per-frame rows (frame, path, luminance) and the per-chunk timings are left out (more names the call that returns them)."),
                 },

@@ -3889,141 +3889,47 @@ fn chunk_ranges(frames: &[i32], chunk_size: usize) -> Vec<(i32, i32)> {
         .collect()
 }
 
-/// The sequence's frame rate as a rational (num, den): the fps param, else the scene's
-/// fps / fps_base, so 23.976 is 24000/1001.
-fn frame_rate(eng: &BlenderEngine, params: &Value) -> Result<(u64, u64), CommandError> {
+/// The sequence's frame rate as scene.render gives it, (fps, fps_base): the fps param, else the
+/// scene's. The movie writer makes 23.976 (24 / 1.001) exactly 24000/1001.
+fn frame_rate(eng: &BlenderEngine, params: &Value) -> Result<(i32, f32), CommandError> {
     if let Some(fps) = get_i32(params, "fps")? {
-        return Ok((check_range("fps", fps, 1, FPS_MAX)? as u64, 1));
+        return Ok((check_range("fps", fps, 1, FPS_MAX)?, 1.0));
     }
-    let fps = rna_i32(eng, "scene.render.fps").unwrap_or(24).max(1) as u64;
-    let base = rna_f64(eng, "scene.render.fps_base").unwrap_or(1.0);
-    let (mut num, mut den) = (fps * 1_000_000, ((base * 1e6).round() as u64).max(1));
-    let (mut a, mut b) = (num, den);
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    num /= a;
-    den /= a;
-    Ok((num, den))
+    let fps = rna_i32(eng, "scene.render.fps").unwrap_or(24).max(1);
+    let base = rna_f64(eng, "scene.render.fps_base").unwrap_or(1.0) as f32;
+    Ok((fps, base))
 }
 
-/// Encode the frames to H.264 at `rate` frames per second (num/den). With `audio`, the
-/// file is muxed in as AAC, padded with silence or cut to last exactly as long as the frames
-/// (the movie timescale is the rate's numerator so MP4 edit lists keep that length); no
-/// loudness change.
+/// Encode the frames into `video` through the library's FFmpeg (Blender's movie writer, as stock
+/// writes FFMPEG output): H.264 at CRF 20, yuv420p, at the scene's rate `fps / fps_base`. With
+/// `audio`, the file is its sound as AAC from the first frame, padded with silence or cut to last
+/// exactly as long as the frames; no loudness change. `size` is the frames' size; an odd width or
+/// height loses its last column or top row.
 fn encode_mp4(
     out_dir: &Path,
     frames: &[i32],
-    (num, den): (u64, u64),
+    size: [i32; 2],
+    rate: (i32, f32),
     audio: Option<&Path>,
     video: &Path,
 ) -> Result<(), CommandError> {
     ensure_parent(video)?;
-    let list_path = out_dir.join(format!(
-        ".frames-{}-{}.txt",
-        std::process::id(),
-        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut body = String::new();
-    for frame in frames {
-        let p = frame_png_path(out_dir, *frame);
-        let escaped = p.to_string_lossy().replace('\'', "'\\''");
-        body.push_str(&format!("file '{}'\n", escaped));
-    }
-    std::fs::write(&list_path, body).map_err(|e| {
-        io_err(
-            format!(
-                "Could not write ffmpeg concat list {}: {}",
-                list_path.display(),
-                e
-            ),
-            "Check that the output directory is writable.",
-        )
-    })?;
-
-    let rate = format!("{num}/{den}");
-    let mut command = std::process::Command::new("ffmpeg");
-    command
-        .args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-r",
-            &rate,
-            "-i",
-        ])
-        .arg(&list_path);
-    if let Some(audio) = audio {
-        let seconds = frames.len() as f64 * den as f64 / num as f64;
-        command
-            .arg("-i")
-            .arg(audio)
-            .args(["-map", "0:v", "-map", "1:a", "-af", "apad", "-c:a", "aac"])
-            .args(["-t", &format!("{seconds:.6}")]);
-        if num <= i32::MAX as u64 {
-            command.args(["-movie_timescale", &num.to_string()]);
-        }
-    }
-    let output = command
-        .args([
-            "-vf",
-            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-            "-c:v",
-            "libx264",
-        ])
-        .args(["-pix_fmt", "yuv420p", "-crf", "20", "-r", &rate])
-        .arg(video)
-        .output();
-    let _ = std::fs::remove_file(&list_path);
-    let output = output.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            CommandError::new(
-                ErrorCode::InvalidState,
-                "encode_mp4 requested but ffmpeg is not installed on PATH",
-            )
-            .with_hint("Install ffmpeg on PATH or omit encode_mp4.")
-        } else {
-            io_err(
-                format!("Could not run ffmpeg: {}", e),
-                "Check that ffmpeg is installed and executable.",
-            )
-        }
-    })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let tail: String = stderr
-            .chars()
-            .rev()
-            .take(1500)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        return Err(CommandError::new(
+    let movie_err = |e: blender_sys::ShimError| {
+        CommandError::new(
             ErrorCode::BlenderError,
-            format!("ffmpeg failed with status {}", output.status),
+            format!("encode_mp4: {}", e.message),
         )
-        .with_hint("Check that the frames exist and ffmpeg supports libx264.")
-        .with_details(json!({"stderr_tail": tail})));
-    }
-    let size = std::fs::metadata(video).map(|m| m.len()).unwrap_or(0);
-    if size == 0 {
-        return Err(CommandError::new(
-            ErrorCode::BlenderError,
-            format!(
-                "ffmpeg reported success but wrote no data to {}",
-                video.display()
-            ),
-        )
-        .with_hint("Check disk space and the ffmpeg output path."));
-    }
+        .with_hint("Check that the output path is writable and the audio file is a sound file.")
+    };
+    blender_sys::movie::begin(video, size, rate, frames.len() as i32, audio).map_err(movie_err)?;
+    let appended = frames.iter().try_for_each(|frame| {
+        blender_sys::movie::append_file(&frame_png_path(out_dir, *frame)).map_err(movie_err)
+    });
+    let ended = blender_sys::movie::end().map_err(movie_err);
+    appended?;
+    ended?;
     Ok(())
 }
-
 /// The in-process render of render.sequence: one ba_render_anim call per chunk.
 #[allow(clippy::too_many_arguments)]
 fn render_chunks(
@@ -4160,7 +4066,7 @@ pub fn handle_sequence(
                     ErrorCode::NotFound,
                     format!("Audio file not found: {}", path.display()),
                 )
-                .with_hint("Pass an existing audio file (any format ffmpeg reads)."));
+                .with_hint("Pass an existing audio file (WAV, FLAC, MP3, AAC, ...)."));
             }
             Some(path)
         }
@@ -4307,7 +4213,11 @@ pub fn handle_sequence(
                     out_dir.join(requested)
                 };
                 let rate = frame_rate(eng, params)?;
-                encode_mp4(&out_dir, &frames, rate, audio.as_deref(), &video)?;
+                let size = [
+                    resolution[0] * resolution[2] / 100,
+                    resolution[1] * resolution[2] / 100,
+                ];
+                encode_mp4(&out_dir, &frames, size, rate, audio.as_deref(), &video)?;
                 json!(video.to_string_lossy())
             }
         }

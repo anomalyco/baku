@@ -193,7 +193,7 @@ fn main() {
     // Blender's session temp dir (bpy.app.tempdir): BKE_tempdir_init makes it in $TMPDIR when the
     // preferences name no temp dir. Point TMPDIR at this daemon's own session dir in the runtime
     // folder's scratch, never /tmp: a daemon killed without teardown leaves it where the session's
-    // scratch cleanup removes it. Child processes (ffmpeg, shader compilers) inherit it.
+    // scratch cleanup removes it. Child processes (shader compilers) inherit it.
     // serve_session_with makes the dir, owned, before Blender starts.
     let session_dir = ba_commands::state::session_dir(
         &ba_protocol::platform::scratch_dir_in(&opts.runtime_root),

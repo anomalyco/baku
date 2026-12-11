@@ -196,19 +196,13 @@ fn a_render_holds_its_slot_only_while_it_renders() {
         "released before the call returned"
     );
 
-    // A sequence of three frames, encoded to MP4 when ffmpeg is there.
-    let ffmpeg = std::process::Command::new("ffmpeg")
-        .arg("-version")
-        .output()
-        .is_ok_and(|o| o.status.success());
-    let mut params = json!({
+    // A sequence of three frames, encoded to MP4.
+    let params = json!({
         "frame_start": 1,
         "frame_end": 3,
         "out_dir": dir.join("seq").to_string_lossy(),
+        "encode_mp4": "seq.mp4",
     });
-    if ffmpeg {
-        params["encode_mp4"] = json!("seq.mp4");
-    }
     let watch = Watch::start(&prefix, 2);
     let seq = ok!("render.sequence", params);
     let (windows, ended) = watch.finish();

@@ -1,6 +1,9 @@
-//! render.sequence audio: the encode_mp4 video gets the audio file muxed in as AAC, padded or
-//! cut to exactly the frames' length at the scene's rational frame rate (fps / fps_base), checked
-//! with ffprobe. Cycles CPU at 32x18, so it runs without a GPU; needs ffmpeg and ffprobe on PATH.
+//! render.sequence audio: the encode_mp4 video gets the audio file muxed in as AAC, padded with
+//! silence (shorter audio) or cut (longer audio) at the last frame, timed as stock Blender's movie
+//! writer times it: the video track is exactly the frames at the scene's rational frame rate
+//! (fps / fps_base); the audio ends within one AAC frame (1024 samples) after the video; each track
+//! plays (its edit list) for its length rounded to the movie timescale. Read from the MP4's own
+//! boxes. Cycles CPU at 32x18, so it runs without a GPU.
 
 #![cfg(feature = "script")]
 
@@ -46,36 +49,113 @@ fn write_wav(path: &Path, rate: u32, seconds: f64) {
     std::fs::write(path, bytes).unwrap();
 }
 
-/// ffprobe's streams of `video`: (codec, duration in seconds, r_frame_rate).
-fn probe(video: &Path) -> Vec<(String, f64, String)> {
-    let out = std::process::Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "stream=codec_name,duration,r_frame_rate",
-        ])
-        .args(["-of", "json"])
-        .arg(video)
-        .output()
-        .expect("ffprobe on PATH");
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    v["streams"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| {
-            (
-                s["codec_name"].as_str().unwrap().to_string(),
-                s["duration"].as_str().unwrap().parse().unwrap(),
-                s["r_frame_rate"].as_str().unwrap().to_string(),
-            )
+/// An MP4 track: its handler ("vide", "soun"), its length in seconds as played (the edit list's
+/// when it has one, else its media duration), its timescale, its samples' durations (stts: count,
+/// delta) and the movie timescale its edit list counts in.
+#[derive(Debug)]
+struct Track {
+    kind: String,
+    seconds: f64,
+    timescale: u32,
+    deltas: Vec<(u32, u32)>,
+    movie_timescale: u32,
+}
+
+fn be32(b: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+fn be64(b: &[u8], at: usize) -> u64 {
+    u64::from_be_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+/// The child boxes of a box's payload: (type, payload).
+fn children(data: &[u8]) -> Vec<(String, &[u8])> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + 8 <= data.len() {
+        let (mut size, mut header) = (be32(data, at) as usize, 8);
+        let kind = String::from_utf8_lossy(&data[at + 4..at + 8]).into_owned();
+        if size == 1 {
+            size = be64(data, at + 8) as usize;
+            header = 16;
+        } else if size == 0 {
+            size = data.len() - at;
+        }
+        out.push((kind, &data[at + header..at + size]));
+        at += size;
+    }
+    out
+}
+
+fn child<'a>(data: &'a [u8], kind: &str) -> &'a [u8] {
+    children(data)
+        .into_iter()
+        .find(|(k, _)| k == kind)
+        .unwrap_or_else(|| panic!("no {kind} box"))
+        .1
+}
+
+fn tracks(video: &Path) -> Vec<Track> {
+    let file = std::fs::read(video).unwrap();
+    let moov = child(&file, "moov");
+    let mvhd = child(moov, "mvhd");
+    let movie_timescale = be32(mvhd, if mvhd[0] == 1 { 20 } else { 12 });
+    children(moov)
+        .into_iter()
+        .filter(|(k, _)| k == "trak")
+        .map(|(_, trak)| {
+            let mdia = child(trak, "mdia");
+            let mdhd = child(mdia, "mdhd");
+            let (timescale, duration) = if mdhd[0] == 1 {
+                (be32(mdhd, 20), be64(mdhd, 24))
+            } else {
+                (be32(mdhd, 12), u64::from(be32(mdhd, 16)))
+            };
+            let kind = String::from_utf8_lossy(&child(mdia, "hdlr")[8..12]).into_owned();
+            let stts = child(child(child(mdia, "minf"), "stbl"), "stts");
+            let deltas = (0..be32(stts, 4) as usize)
+                .map(|i| (be32(stts, 8 + 8 * i), be32(stts, 12 + 8 * i)))
+                .collect();
+            let edited = children(trak)
+                .into_iter()
+                .find(|(k, _)| k == "edts")
+                .map(|(_, edts)| {
+                    let elst = child(edts, "elst");
+                    let (v1, count) = (elst[0] == 1, be32(elst, 4) as usize);
+                    let entry = if v1 { 20 } else { 12 };
+                    (0..count)
+                        .map(|i| 8 + i * entry)
+                        .filter(|&at| {
+                            if v1 {
+                                be64(elst, at + 8) as i64 != -1
+                            } else {
+                                be32(elst, at + 4) as i32 != -1
+                            }
+                        })
+                        .map(|at| {
+                            if v1 {
+                                be64(elst, at)
+                            } else {
+                                u64::from(be32(elst, at))
+                            }
+                        })
+                        .sum::<u64>() as f64
+                        / f64::from(movie_timescale)
+                });
+            Track {
+                kind,
+                seconds: edited.unwrap_or(duration as f64 / f64::from(timescale)),
+                timescale,
+                deltas,
+                movie_timescale,
+            }
         })
         .collect()
 }
 
 #[test]
-fn audio_is_muxed_frame_exact_at_the_scene_frame_rate() {
+fn audio_is_muxed_at_the_frames_at_the_scene_frame_rate() {
     shared_engine(false, |eng| {
         let handlers = HandlerRegistry::new();
         let specs = SpecRegistry::load_all();
@@ -110,7 +190,7 @@ fn audio_is_muxed_frame_exact_at_the_scene_frame_rate() {
         let long = dir.join("long.wav");
         write_wav(&short, 48000, 0.2);
         write_wav(&long, 44100, 2.0);
-        for (audio, rate) in [(&short, 48000.0), (&long, 44100.0)] {
+        for audio in [&short, &long] {
             let video = dir.join("shot.mp4");
             call(
                 "render.sequence",
@@ -118,15 +198,29 @@ fn audio_is_muxed_frame_exact_at_the_scene_frame_rate() {
                        "encode_mp4": video, "audio": audio}),
             )
             .unwrap_or_else(|e| panic!("render.sequence with {}: {e:?}", audio.display()));
-            let streams = probe(&video);
-            let (_, video_s, fps) = streams.iter().find(|s| s.0 == "h264").unwrap();
-            let (_, audio_s, _) = streams.iter().find(|s| s.0 == "aac").unwrap();
-            assert_eq!(fps, "24000/1001");
-            assert!((video_s - expected).abs() < 1e-6, "video {video_s} s");
-            // Padded (short) or cut (long) to the frames' length, to the sample.
+            let tracks = tracks(&video);
+            let picture = tracks.iter().find(|t| t.kind == "vide").unwrap();
+            let sound = tracks.iter().find(|t| t.kind == "soun").unwrap();
+            // Exactly the 12 frames, each 1001/24000 s.
+            assert_eq!(picture.deltas.len(), 1, "video {picture:?}");
+            let (count, delta) = picture.deltas[0];
+            assert_eq!(count, 12, "video {picture:?}");
+            assert_eq!(
+                u64::from(delta) * 24000,
+                u64::from(picture.timescale) * 1001,
+                "the frame rate is not 24000/1001: {picture:?}"
+            );
+            // Played for the frames' length, rounded to the movie timescale.
+            let tick = 1.0 / f64::from(picture.movie_timescale);
             assert!(
-                (audio_s - expected).abs() <= 1.0 / rate + 1e-6,
-                "{}: audio {audio_s} s, expected {expected}",
+                (picture.seconds - expected).abs() <= tick,
+                "video {picture:?}, expected {expected} s"
+            );
+            // Padded (short) or cut (long) at the last frame, within one AAC frame after it.
+            let aac_frame = 1024.0 / f64::from(sound.timescale);
+            assert!(
+                sound.seconds >= expected - tick && sound.seconds <= expected + aac_frame + tick,
+                "{}: audio {sound:?}, expected {expected} s to one AAC frame more",
                 audio.display()
             );
         }

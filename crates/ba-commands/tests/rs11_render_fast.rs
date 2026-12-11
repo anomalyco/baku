@@ -164,27 +164,18 @@ fn rs11_gpu_render_suite() {
     assert_eq!(seq["chunks"][0]["frame_start"], 1);
     assert_eq!(seq["chunks"][0]["frame_end"], 7);
 
-    let have_ffmpeg = std::process::Command::new("ffmpeg")
-        .arg("-version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if have_ffmpeg {
-        let seq_mp4 = ok(
-            "render.sequence",
-            json!({
-                "frame_start": 1, "frame_end": 5, "frame_step": 2,
-                "out_dir": p("seq_mp4"), "chunk_size": 3,
-                "width": 160, "height": 90, "samples": 1,
-                "encode_mp4": "sequence.mp4", "fps": 12
-            }),
-        );
-        let video = seq_mp4["video_path"].as_str().expect("no video_path");
-        assert!(std::path::Path::new(video).is_file());
-        assert!(std::fs::metadata(video).unwrap().len() > 0);
-    } else {
-        eprintln!("RS11 ffmpeg not available; MP4 encode check skipped");
-    }
+    let seq_mp4 = ok(
+        "render.sequence",
+        json!({
+            "frame_start": 1, "frame_end": 5, "frame_step": 2,
+            "out_dir": p("seq_mp4"), "chunk_size": 3,
+            "width": 160, "height": 90, "samples": 1,
+            "encode_mp4": "sequence.mp4", "fps": 12
+        }),
+    );
+    let video = seq_mp4["video_path"].as_str().expect("no video_path");
+    assert!(std::path::Path::new(video).is_file());
+    assert!(std::fs::metadata(video).unwrap().len() > 0);
 
     eprintln!(
         "RS11_BENCH contact_sheet_6x320x180 total_ms={} frame_ms={} compose_ms={}",

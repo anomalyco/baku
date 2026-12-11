@@ -11,7 +11,6 @@ use blender_sys::{BlenderEngine, shared_engine};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 struct Session<'a> {
     eng: &'a BlenderEngine,
@@ -158,10 +157,6 @@ fn files_include_written_outputs_and_exclude_inputs() {
         let png = dir.join("frame.png");
         let frames = dir.join("frames");
         let mp4 = dir.join("shot.mp4");
-        let ffmpeg = Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .is_ok_and(|out| out.status.success());
 
         s.ok(
             "script.run",
@@ -169,15 +164,11 @@ fn files_include_written_outputs_and_exclude_inputs() {
         );
         s.ok("session.save", json!({"path": theirs.to_str().unwrap()}));
 
-        let sequence = if ffmpeg {
-            format!(
-                "await ba.render.sequence({{out_dir: {:?}, frame_start: 1, frame_end: 2, encode_mp4: {:?}}});",
-                frames.to_str().unwrap(),
-                mp4.to_str().unwrap()
-            )
-        } else {
-            String::new()
-        };
+        let sequence = format!(
+            "await ba.render.sequence({{out_dir: {:?}, frame_start: 1, frame_end: 2, encode_mp4: {:?}}});",
+            frames.to_str().unwrap(),
+            mp4.to_str().unwrap()
+        );
         let code = format!(
             "await ba.session.save({{path: {:?}}});\nawait ba.render.frame({{path: {:?}, file_format: 'PNG', samples: 1}});\n{sequence}\nconst snap = await ba.snapshot.save({{name: 'step1'}});\nawait ba.session.open({{path: {:?}}});\nreturn snap.path;",
             mine.to_str().unwrap(),
@@ -197,9 +188,7 @@ fn files_include_written_outputs_and_exclude_inputs() {
 
         assert!(listed(&mine), "session.save's output: {out}");
         assert!(listed(&png), "render.frame's PNG: {out}");
-        if ffmpeg {
-            assert!(listed(&mp4), "render.sequence's video_path: {out}");
-        }
+        assert!(listed(&mp4), "render.sequence's video_path: {out}");
         assert!(
             !listed(Path::new(&snapshot)),
             "snapshot.save's internal .blend: {out}"

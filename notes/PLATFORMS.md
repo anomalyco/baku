@@ -46,7 +46,7 @@ Every location can be overridden: `BLENDER_AGENT_RUNTIME_DIR`, `BLENDER_AGENT_CO
 ## macOS (Apple silicon, Metal)
 
 1. Install Xcode (or the Command Line Tools), Homebrew's `cmake`, `ninja` and `git-lfs`, and
-   Rust (`rustup`). `ffmpeg` (Homebrew) is needed only for `render.sequence` to video.
+   Rust (`rustup`).
 2. Build and install the lib: `tools/build-blender.sh`. It clones Blender 5.3.0 and
    `lib/macos_arm64`, applies `patches/blender-5.3-ba-lib.patch` and installs
    `libblender_agent.dylib` with its resources into `~/opt/blender-agent-lib`

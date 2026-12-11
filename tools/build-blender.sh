@@ -8,8 +8,9 @@
 # - USD, Alembic, OpenVDB, OpenSubdiv, OIDN, MaterialX, Fluid/Bullet/Jolt all ON.
 # - WITH_HEADLESS=ON (no windowing system, no audio; GHOST's headless system gives the offscreen
 #   GPU context, so Blender initialises on any thread and outside a GUI session)
-# - WITH_CODEC_FFMPEG=ON (movie files, as stock: the headless preset turns it off; the precompiled
-#   libs' FFmpeg is static, so nothing is installed beside the library)
+# - WITH_CODEC_FFMPEG=ON, WITH_AUDASPACE=ON, WITH_CODEC_SNDFILE=ON (movie files with their sound, as
+#   stock: the headless preset turns them off; the precompiled libs are static, so nothing is
+#   installed beside the library). No audio device: sound is only mixed down into movies.
 # Linux: EEVEE on Vulkan, Cycles CUDA + OptiX. macOS: EEVEE and Cycles on Metal.
 #
 # Measured clean build time on 32-core Linux (28 Ninja jobs + ld.lld): ~6m 27s.
@@ -107,6 +108,8 @@ cmake -S "${BLENDER_DIR}" -B "${BUILD_DIR}" -G Ninja \
   -DWITH_BLENDER_AGENT_LIB=ON \
   -DWITH_HEADLESS=ON \
   -DWITH_CODEC_FFMPEG=ON \
+  -DWITH_AUDASPACE=ON \
+  -DWITH_CODEC_SNDFILE=ON \
   -DWITH_PYTHON=ON \
   -DWITH_PYTHON_INSTALL=ON \
   -DWITH_CYCLES=ON \

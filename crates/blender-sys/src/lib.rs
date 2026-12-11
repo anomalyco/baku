@@ -111,6 +111,9 @@ unsafe extern "C" {
     pub fn ba_app_set(name: *const c_char, value_json: *const c_char) -> c_int;
     pub fn ba_app_is_job_running(job_type: *const c_char, out_running: *mut c_int) -> c_int;
     pub fn ba_app_memory_usage_undo(out_bytes: *mut u64) -> c_int;
+    pub fn ba_movie_begin(opts: *const BaMovieOpts) -> c_int;
+    pub fn ba_movie_append_file(image_path: *const c_char) -> c_int;
+    pub fn ba_movie_end(out_encode_ms: *mut f64) -> c_int;
 
     pub fn ba_file_reset(width: i32, height: i32, samples: i32, fps: i32) -> c_int;
     pub fn ba_file_open(
@@ -1058,10 +1061,64 @@ where
     }
 }
 
-/// Handle-based RNA access for scripts (ba_shim_rna.cc): bpy's layer without Python. Free
-/// functions rather than [BlenderEngine] methods, because a script's host functions cannot
-/// borrow the engine; like every shim call they must run on the engine's thread, between
-/// [rna::begin] and [rna::end].
+/// A movie for ba_movie_begin (ba_shim.h): Blender's movie writer as stock sets it up for FFMPEG
+/// output, an MP4 of H.264 at CRF 20 with the audio file as AAC.
+#[repr(C)]
+pub struct BaMovieOpts {
+    pub filepath: *const c_char,
+    pub width: i32,
+    pub height: i32,
+    pub fps: i32,
+    pub fps_base: f32,
+    pub frame_count: i32,
+    pub audio_path: *const c_char,
+}
+
+/// The movie writer (ba_movie_*): one movie at a time, given its frames from image files or, while
+/// it is open, from each frame ba_render_anim renders.
+pub mod movie {
+    use super::{
+        BaMovieOpts, Result, ba_movie_append_file, ba_movie_begin, ba_movie_end, check, cstr,
+    };
+    use std::path::Path;
+
+    /// Opens the movie at `path`; `fps / fps_base` frames per second, as scene.render.
+    pub fn begin(
+        path: &Path,
+        [width, height]: [i32; 2],
+        (fps, fps_base): (i32, f32),
+        frame_count: i32,
+        audio: Option<&Path>,
+    ) -> Result<()> {
+        let path = cstr(&path.to_string_lossy())?;
+        let audio = audio.map(|a| cstr(&a.to_string_lossy())).transpose()?;
+        let opts = BaMovieOpts {
+            filepath: path.as_ptr(),
+            width,
+            height,
+            fps,
+            fps_base,
+            frame_count,
+            audio_path: audio.as_ref().map_or(std::ptr::null(), |a| a.as_ptr()),
+        };
+        check(unsafe { ba_movie_begin(&opts) })
+    }
+
+    /// Appends the image file as the next frame.
+    pub fn append_file(image: &Path) -> Result<()> {
+        let image = cstr(&image.to_string_lossy())?;
+        check(unsafe { ba_movie_append_file(image.as_ptr()) })
+    }
+
+    /// Closes the movie (an error when it did not get all its frames) and returns the
+    /// milliseconds spent encoding it.
+    pub fn end() -> Result<f64> {
+        let mut encode_ms = 0.0;
+        check(unsafe { ba_movie_end(&mut encode_ms) })?;
+        Ok(encode_ms)
+    }
+}
+
 /// bpy.app: the shim computes its values as bpy_app*.cc does, without Python. A refused write
 /// or call fails with the message "<Python exception type>: <message>".
 pub mod app {
@@ -1100,6 +1157,10 @@ pub mod app {
     }
 }
 
+/// Handle-based RNA access for scripts (ba_shim_rna.cc): bpy's layer without Python. Free
+/// functions rather than [BlenderEngine] methods, because a script's host functions cannot
+/// borrow the engine; like every shim call they must run on the engine's thread, between
+/// [rna::begin] and [rna::end].
 pub mod rna {
     use super::{BA_ERR_INVALID_ARG, Result, ShimError, check, take_owned_string};
     use libc::{c_char, c_int, c_void};
