@@ -569,7 +569,7 @@ fn job_control(req: &Request, started: Instant) -> Response {
         "job.list" => cmd_jobs::list_jobs(&params),
         "job.status" => cmd_jobs::status_job(&params),
         "job.cancel" => cmd_jobs::cancel_job(&params),
-        "job.wait" => cmd_jobs::wait_job(&params, cmd_jobs::DEFAULT_WAIT_MS),
+        "job.wait" => cmd_jobs::wait_job(&params),
         other => Err(CommandError::new(
             ErrorCode::UnknownCommand,
             format!("Unknown job command '{}'", other),
@@ -736,7 +736,10 @@ fn handle_job_wait(
             );
         }
     };
-    let timeout = cmd_jobs::wait_timeout_from_params(&params, cmd_jobs::DEFAULT_WAIT_MS);
+    // Without timeout_ms it waits until the job ends; the keepalives below tell the client the
+    // daemon is alive meanwhile, and a client that leaves ends the wait (the write fails).
+    let deadline =
+        cmd_jobs::wait_timeout_from_params(&params).and_then(|t| Instant::now().checked_add(t));
     let stream_progress = params
         .get("stream_progress")
         .and_then(|v| v.as_bool())
@@ -762,7 +765,6 @@ fn handle_job_wait(
     };
     let Some((backlog, rx)) = subscribed else {
         // Waited in keepalive-sized slices, so the client hears from the daemon meanwhile.
-        let deadline = Instant::now().checked_add(timeout);
         let result = loop {
             let left = deadline.map_or(KEEPALIVE_INTERVAL, |d| {
                 d.saturating_duration_since(Instant::now())
@@ -780,9 +782,6 @@ fn handle_job_wait(
     for event in backlog {
         write_frame(stream, &event)?;
     }
-    let deadline = Instant::now()
-        .checked_add(timeout)
-        .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
     let mut timed_out = false;
     let mut spoke = Instant::now();
     loop {
@@ -799,15 +798,14 @@ fn handle_job_wait(
             break;
         }
         let now = Instant::now();
-        if now >= deadline {
+        if deadline.is_some_and(|d| now >= d) {
             timed_out = true;
             break;
         }
-        match rx.recv_timeout(
-            deadline
-                .saturating_duration_since(now)
-                .min(Duration::from_millis(100)),
-        ) {
+        match rx.recv_timeout(deadline.map_or(Duration::from_millis(100), |d| {
+            d.saturating_duration_since(now)
+                .min(Duration::from_millis(100))
+        })) {
             Ok(event) => {
                 write_frame(stream, &event)?;
                 spoke = Instant::now();

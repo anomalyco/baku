@@ -21,7 +21,7 @@
 //! succeeded|failed|cancelled transitions.
 
 use crate::{CommandContext, HandlerRegistry};
-use ba_protocol::{CommandError, ErrorCode, ProgressEvent};
+use ba_protocol::{CommandError, ErrorCode, KEEPALIVE_INTERVAL, ProgressEvent};
 use ba_spec::job_options;
 use blender_sys::BaProgressCb;
 use serde_json::{Map, Value, json};
@@ -30,13 +30,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// Default `job.wait` timeout when the caller does not pass one: the spec's
-/// `timeout_ms` default (600 s).
-pub const DEFAULT_WAIT_MS: u64 = 600_000;
-/// Hard cap on `job.wait`, matching the spec's `timeout_ms` maximum (24 h), so a
-/// request can never pin a socket forever.
+/// Cap on an explicit `job.wait` `timeout_ms`, the spec's maximum (24 h).
 pub const MAX_WAIT_MS: u64 = 86_400_000;
 
 /// Filtering for `job.list`.
@@ -166,15 +162,15 @@ pub fn job_id_param(params: &Value) -> Result<String, CommandError> {
     Ok(id.to_string())
 }
 
-/// `job.wait` timeout from `timeout_ms`, clamped to the spec's 0..=86400000 ms range.
-/// A timeout of zero returns immediately (a non-blocking poll).
-pub fn wait_timeout_from_params(params: &Value, default_ms: u64) -> Duration {
-    let ms = params
+/// `job.wait`'s deadline from `timeout_ms`, clamped to the spec's 0..=86400000 ms range; zero
+/// returns at once (a non-blocking poll). None without `timeout_ms`: the wait lasts until the
+/// job ends, which its own budget bounds.
+pub fn wait_timeout_from_params(params: &Value) -> Option<Duration> {
+    params
         .get("timeout_ms")
         .and_then(Value::as_f64)
         .filter(|ms| ms.is_finite())
-        .unwrap_or(default_ms as f64);
-    Duration::from_millis(ms.clamp(0.0, MAX_WAIT_MS as f64).round() as u64)
+        .map(|ms| Duration::from_millis(ms.clamp(0.0, MAX_WAIT_MS as f64).round() as u64))
 }
 
 fn no_backend_error(job_id: &str) -> CommandError {
@@ -209,13 +205,25 @@ pub fn status_job(params: &Value) -> Result<Value, CommandError> {
     }
 }
 
-/// `job.wait` implementation (blocking poll; the daemon streams progress instead).
-pub fn wait_job(params: &Value, default_wait_ms: u64) -> Result<Value, CommandError> {
+/// `job.wait` in process (a registry dispatch; scripts have no job.* commands): until the job
+/// ends, or `timeout_ms`. Waited in [`KEEPALIVE_INTERVAL`] slices, so the calling command still
+/// stops when it is cancelled. (A socket's job.wait is the daemon's own loop, which talks to its
+/// client meanwhile.)
+pub fn wait_job(params: &Value) -> Result<Value, CommandError> {
     let id = job_id_param(params)?;
-    let timeout = wait_timeout_from_params(params, default_wait_ms);
-    match backend() {
-        Some(b) => b.wait(&id, timeout),
-        None => Err(no_backend_error(&id)),
+    let Some(backend) = backend() else {
+        return Err(no_backend_error(&id));
+    };
+    let deadline = wait_timeout_from_params(params).and_then(|t| Instant::now().checked_add(t));
+    loop {
+        let left = deadline.map_or(KEEPALIVE_INTERVAL, |d| {
+            d.saturating_duration_since(Instant::now())
+        });
+        let view = backend.wait(&id, left.min(KEEPALIVE_INTERVAL))?;
+        let waiting = deadline.is_none_or(|d| Instant::now() < d);
+        if view["timed_out"] != true || !waiting || is_cancelled() {
+            return Ok(view);
+        }
     }
 }
 
@@ -528,9 +536,7 @@ fn handle_status(_ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
 }
 
 fn handle_wait(_ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    // The documented default is fixed at 600 s (spec default) on every path, so
-    // in-process callers and the daemon's job-control fast path agree.
-    wait_job(params, DEFAULT_WAIT_MS)
+    wait_job(params)
 }
 
 fn handle_cancel(_ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
@@ -656,12 +662,8 @@ mod tests {
         assert_eq!(normalize_state("Done"), "succeeded");
         assert!(is_terminal_state("cancelled"));
         assert!(!is_terminal_state("queued"));
-        let d = wait_timeout_from_params(&json!({"timeout_ms": 999_999_999_999u64}), 10);
-        assert_eq!(d, Duration::from_millis(MAX_WAIT_MS));
-        assert_eq!(
-            wait_timeout_from_params(&json!({}), 10),
-            Duration::from_millis(10)
-        );
+        let d = wait_timeout_from_params(&json!({"timeout_ms": 999_999_999_999u64}));
+        assert_eq!(d, Some(Duration::from_millis(MAX_WAIT_MS)));
         assert!(job_id_param(&json!({"id": "job-1"})).is_ok());
         let missing = job_id_param(&json!({})).unwrap_err();
         assert_eq!(missing.code, ErrorCode::ValidationError);
@@ -674,37 +676,25 @@ mod tests {
 
     #[test]
     fn wait_timeout_honours_timeout_ms() {
-        // Documented default is 600 s, not the old 60 s.
-        assert_eq!(DEFAULT_WAIT_MS, 600_000);
-        assert_eq!(
-            wait_timeout_from_params(&json!({}), DEFAULT_WAIT_MS),
-            Duration::from_secs(600)
-        );
+        // Without timeout_ms there is no deadline: the wait lasts until the job ends.
+        assert_eq!(wait_timeout_from_params(&json!({})), None);
         // timeout_ms is milliseconds, and zero means "poll now".
         assert_eq!(
-            wait_timeout_from_params(&json!({"timeout_ms": 120_000}), DEFAULT_WAIT_MS),
-            Duration::from_secs(120)
+            wait_timeout_from_params(&json!({"timeout_ms": 120_000})),
+            Some(Duration::from_secs(120))
         );
         assert_eq!(
-            wait_timeout_from_params(&json!({"timeout_ms": 200}), DEFAULT_WAIT_MS),
-            Duration::from_millis(200)
-        );
-        assert_eq!(
-            wait_timeout_from_params(&json!({"timeout_ms": 0}), DEFAULT_WAIT_MS),
-            Duration::ZERO
+            wait_timeout_from_params(&json!({"timeout_ms": 0})),
+            Some(Duration::ZERO)
         );
         // Values are clamped to the spec range (0..=86400000 ms).
         assert_eq!(
-            wait_timeout_from_params(&json!({"timeout_ms": 90_000_000}), DEFAULT_WAIT_MS),
-            Duration::from_millis(MAX_WAIT_MS)
+            wait_timeout_from_params(&json!({"timeout_ms": 90_000_000})),
+            Some(Duration::from_millis(MAX_WAIT_MS))
         );
         assert_eq!(
-            wait_timeout_from_params(&json!({"timeout_ms": -5}), DEFAULT_WAIT_MS),
-            Duration::ZERO
-        );
-        assert_eq!(
-            wait_timeout_from_params(&json!({"timeout_ms": "soon"}), 10),
-            Duration::from_millis(10)
+            wait_timeout_from_params(&json!({"timeout_ms": -5})),
+            Some(Duration::ZERO)
         );
     }
 }

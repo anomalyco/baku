@@ -35,6 +35,15 @@ pub fn run_mcp_stdio(session_id: &str, output_schema: bool) -> i32 {
         }),
     );
 
+    // Progress notifications go out between the call's request and its response, on the same
+    // stdout (its lock is reentrant: serve holds it on this thread).
+    server.set_progress_sink(Some(Box::new(|notification| {
+        let mut out = io::stdout().lock();
+        if serde_json::to_writer(&mut out, &notification).is_ok() {
+            let _ = io::Write::write_all(&mut out, b"\n");
+            let _ = io::Write::flush(&mut out);
+        }
+    })));
     let stdin = io::stdin();
     let stdout = io::stdout();
     let result = server.serve(stdin.lock(), &mut stdout.lock(), None);

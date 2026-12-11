@@ -16,10 +16,6 @@ fn effective_default(command: &str, param: &str, config: &BaConfig) -> Option<Va
     let none = json!({});
     Some(match (command, param) {
         ("job.list", "limit") => json!(jobs::JobFilter::from_params(&none).limit),
-        // The daemon answers job.wait with the same default (server.rs handle_job_wait).
-        ("job.wait", "timeout_ms") => {
-            json!(jobs::wait_timeout_from_params(&none, jobs::DEFAULT_WAIT_MS).as_millis() as u64)
-        }
         ("schema.search", "limit") => json!(schema::search_limit(&none).unwrap()),
         ("script.run", "timeout_ms") => json!(script::timeout_ms(&none, config)),
         ("script.run", "max_heap_mb") => json!(script::max_heap_mb(&none)),

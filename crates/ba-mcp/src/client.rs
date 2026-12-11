@@ -69,7 +69,8 @@ pub trait RpcClient {
     fn call(&mut self, cmd: &str, params: Value) -> Result<Value, ClientError>;
 
     /// Like [`RpcClient::call`], handing each ProgressEvent the daemon streams
-    /// before the response (job.wait stream_progress) to `progress`.
+    /// before the response (job.wait stream_progress) to `progress`, and each of its
+    /// keepalives (`{"keepalive": true}`: still working).
     fn call_streaming(
         &mut self,
         cmd: &str,
@@ -159,8 +160,8 @@ impl BlenderClient {
         self.call_streaming(cmd, params, &mut |_| {})
     }
 
-    /// Send one request; frames without "ok" before the response are
-    /// ProgressEvents and go to `progress`.
+    /// Send one request; frames without "ok" before the response (ProgressEvents and
+    /// keepalives) go to `progress`.
     pub fn call_streaming(
         &mut self,
         cmd: &str,
@@ -179,14 +180,19 @@ impl BlenderClient {
         write_frame(&mut self.stream, &request)
             .map_err(|e| ClientError::connection(format!("cannot write request to daemon: {e}")))?;
 
-        let response = Response::read(&mut self.stream, progress)
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::InvalidData => {
-                    ClientError::new(CODE_PROTOCOL_ERROR, format!("invalid daemon response: {e}"))
-                }
-                _ => io_error_to_client(e),
-            })?
-            .ok_or_else(|| ClientError::connection("daemon closed the socket before responding"))?;
+        let progress = std::cell::RefCell::new(progress);
+        let response = Response::read_heard(
+            &mut self.stream,
+            &mut |event| (progress.borrow_mut())(event),
+            &mut || (progress.borrow_mut())(ba_protocol::keepalive()),
+        )
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::InvalidData => {
+                ClientError::new(CODE_PROTOCOL_ERROR, format!("invalid daemon response: {e}"))
+            }
+            _ => io_error_to_client(e),
+        })?
+        .ok_or_else(|| ClientError::connection("daemon closed the socket before responding"))?;
 
         self.build = response.build.clone();
         if response.ok {

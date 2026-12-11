@@ -193,7 +193,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "job_id": {"type": "string", "minLength": 1, "description": "Job id to wait for."},
-                    "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 86400000, "default": 600000, "description": "Maximum time to wait; 0 returns the current record immediately."},
+                    "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 86400000, "description": "Maximum time to wait; without it, until the job ends; 0 returns the current record immediately."},
                     "stream_progress": {"type": "boolean", "default": false, "description": "Stream ProgressEvent frames to this connection while waiting."}
                 },
                 "required": ["job_id"],

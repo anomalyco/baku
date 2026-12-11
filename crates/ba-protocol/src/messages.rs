@@ -152,12 +152,23 @@ impl Response {
         r: &mut R,
         progress: &mut dyn FnMut(Value),
     ) -> std::io::Result<Option<Self>> {
+        Self::read_heard(r, progress, &mut || {})
+    }
+
+    /// [`Response::read`], also calling `heard` on each keepalive: the daemon is still working.
+    pub fn read_heard<R: std::io::Read>(
+        r: &mut R,
+        progress: &mut dyn FnMut(Value),
+        heard: &mut dyn FnMut(),
+    ) -> std::io::Result<Option<Self>> {
         loop {
             let Some(frame) = crate::framing::read_frame::<_, Value>(r)? else {
                 return Ok(None);
             };
             if frame.get("ok").is_none() {
-                if frame.get("keepalive").is_none() {
+                if frame.get("keepalive").is_some() {
+                    heard();
+                } else {
                     progress(frame);
                 }
                 continue;

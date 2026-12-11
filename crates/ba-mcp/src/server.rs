@@ -18,6 +18,7 @@ use ba_spec::{CommandSpec, SpecRegistry};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
+use std::time::{Duration, Instant};
 
 pub const SERVER_NAME: &str = "baku";
 pub const SERVER_VERSION: &str = env!("BA_BUILD_VERSION");
@@ -454,11 +455,21 @@ impl McpServer {
             .cloned();
         let outcome = match (progress_token, self.progress.as_mut()) {
             (Some(token), Some(sink)) => {
+                // Each ProgressEvent, and while there are none, from the daemon's keepalives,
+                // one at once and then one every PROGRESS_EVERY: a client resets its request
+                // timeout on progress, so a call lasts as long as the daemon works.
                 let mut sequence = 0u64;
+                let mut last: Option<Instant> = None;
                 self.client
-                    .call_streaming(&command, arguments, &mut |event| {
+                    .call_streaming(&command, arguments, &mut |frame| {
+                        if frame.get("keepalive").is_some()
+                            && last.is_some_and(|at| at.elapsed() < PROGRESS_EVERY)
+                        {
+                            return;
+                        }
+                        last = Some(Instant::now());
                         sequence += 1;
-                        sink(progress_notification(&token, sequence, &event));
+                        sink(progress_notification(&token, sequence, &frame));
                     })
             }
             _ => self.client.call(&command, arguments),
@@ -627,16 +638,26 @@ impl McpServer {
     }
 }
 
-/// `progress` is the event's sequence number, which the spec requires to
-/// increase; the daemon's ProgressEvent travels verbatim as `message`.
+/// How often a tools/call with a progressToken reports that the daemon still works, when it
+/// sends no ProgressEvents (a job.wait, a long render).
+pub const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+
+/// `progress` is the notification's sequence number, which the spec requires to
+/// increase; the daemon's ProgressEvent travels verbatim as `message`, a keepalive as
+/// "still running".
 fn progress_notification(token: &Value, sequence: u64, event: &Value) -> Value {
+    let message = if event.get("keepalive").is_some() {
+        "still running".to_string()
+    } else {
+        serde_json::to_string(event).unwrap_or_default()
+    };
     json!({
         "jsonrpc": "2.0",
         "method": "notifications/progress",
         "params": {
             "progressToken": token,
             "progress": sequence,
-            "message": serde_json::to_string(event).unwrap_or_default(),
+            "message": message,
         },
     })
 }
