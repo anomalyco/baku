@@ -509,7 +509,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "percentage": {"type": "integer", "minimum": 1, "maximum": 32767, "description": "Resolution percentage override."},
                     "samples": {"type": "integer", "minimum": 1, "maximum": 16777216, "description": "Render-samples override."},
                     "fps": {"type": "integer", "minimum": 1, "maximum": 32767, "description": "Frame rate used when encoding the MP4. Defaults to the scene's frame rate (fps / fps_base)."},
-                    "audio": {"type": "string", "minLength": 1, "description": "Audio file (WAV, FLAC, MP3, AAC, ...) muxed into the video as AAC, padded with silence or cut to the exact frame duration; no limiter or loudness normalisation. Needs encode_mp4."},
+                    "audio": {"type": "string", "minLength": 1, "description": "Audio file (WAV, FLAC, MP3, AAC, ...) muxed into the video as AAC, padded with silence or cut at the last frame (it may run up to one AAC frame past it, as stock's movie output does); no limiter or loudness normalisation. Needs encode_mp4."},
                     "device": device_schema(),
                     "encode_mp4": {
                         "title": "MP4 file path (not a bool)",
