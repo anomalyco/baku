@@ -65,6 +65,17 @@ pub fn is_python_operator(op: &str) -> bool {
     vm::is_python_operator(op)
 }
 
+/// The JavaScript every run carries, by module id: the builtin modules as compiled and the
+/// program's first line ("<program>").
+#[cfg(feature = "script")]
+pub fn js_sources() -> Vec<(&'static str, String)> {
+    vm::MODULES
+        .into_iter()
+        .map(|(id, parts)| (id, parts.concat()))
+        .chain([("<program>", vm::STUB.to_string())])
+        .collect()
+}
+
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("script.run", handle_run);
 }
@@ -645,7 +656,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// the program's, and makes the program's conveniences globals (D, C, bpy, mathutils and
     /// its types, globalThis), which the program may shadow. A module's top level runs before
     /// it, so a module imports what it uses. globalThis's keys are the globals.
-    const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __ba_mathutils from "mathutils"; for (const [__ba_name, __ba_value] of [["D", __ba_bpy.data], ["C", __ba_bpy.context], ["bpy", __ba_bpy.default], ["mathutils", __ba_mathutils.default], ["Vector", __ba_mathutils.Vector], ["Matrix", __ba_mathutils.Matrix], ["Euler", __ba_mathutils.Euler], ["Quaternion", __ba_mathutils.Quaternion], ["Color", __ba_mathutils.Color]]) { __rna.global(__ba_name, __ba_value); } __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#;
+    pub(super) const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __ba_mathutils from "mathutils"; for (const [__ba_name, __ba_value] of [["D", __ba_bpy.data], ["C", __ba_bpy.context], ["bpy", __ba_bpy.default], ["mathutils", __ba_mathutils.default], ["Vector", __ba_mathutils.Vector], ["Matrix", __ba_mathutils.Matrix], ["Euler", __ba_mathutils.Euler], ["Quaternion", __ba_mathutils.Quaternion], ["Color", __ba_mathutils.Color]]) { __rna.global(__ba_name, __ba_value); } __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#;
 
     type Builtins = Vec<(&'static str, CompiledModule)>;
 
@@ -657,26 +668,28 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 { const __ba_fs = __rna.hi(Object.prototype, function (k) { if (k === "then" || k === "toJSON") return undefined; throw new TypeError("fs has no member '" + k + "': its methods are " + Object.keys(this).map((m) => "fs." + m).join(", ") + (/append/i.test(String(k)) ? "; append: fs.write(p, (fs.exists(p) ? fs.read(p) : '') + text)" : "")); }); for (const k of Object.keys(fs)) Object.defineProperty(__ba_fs, k, { value: fs[k], enumerable: true }); __rna.global("fs", __ba_fs); }
 "#;
 
+    /// The builtin modules' sources, each the concatenation of its parts.
+    pub(super) const MODULES: [(&str, &[&str]); 3] = [
+        ("bpy", &[BPY, FS]),
+        ("mathutils", &[MATHUTILS]),
+        ("bpy_extras.object_utils", &[BPY_EXTRAS_OBJECT_UTILS]),
+    ];
+
     /// The builtin modules, compiled once per process.
     fn builtins() -> Result<&'static [(&'static str, CompiledModule)], CommandError> {
-        fn compile(bpy: &str) -> Result<Builtins, String> {
-            let bpy = format!("{bpy}{FS}");
-            [
-                ("bpy", bpy.as_str()),
-                ("mathutils", MATHUTILS),
-                ("bpy_extras.object_utils", BPY_EXTRAS_OBJECT_UTILS),
-            ]
-            .into_iter()
-            .map(|(id, code)| {
-                Modules::precompile(code, id, false)
-                    .map(|compiled| (id, compiled.module))
-                    .map_err(|error| error.to_string())
-            })
-            .collect()
+        fn compile() -> Result<Builtins, String> {
+            MODULES
+                .into_iter()
+                .map(|(id, parts)| {
+                    Modules::precompile(&parts.concat(), id, false)
+                        .map(|compiled| (id, compiled.module))
+                        .map_err(|error| error.to_string())
+                })
+                .collect()
         }
         static COMPILED: OnceLock<Result<Builtins, String>> = OnceLock::new();
         COMPILED
-            .get_or_init(|| compile(BPY))
+            .get_or_init(compile)
             .as_deref()
             .map_err(|message| CommandError::new(ErrorCode::InternalError, message.clone()))
     }

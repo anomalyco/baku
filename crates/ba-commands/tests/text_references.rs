@@ -1,18 +1,24 @@
 //! Every RNA path and ba command that shipped text names exists. The texts are read from their
 //! sources, so new text is checked without a list to keep: the fix_hints where the Rust source
 //! defines them, every spec's prose (summary, description, side effects, cost, example notes and
-//! each schema description, script functions included) through ba-spec, the guide as `ba guide` prints it, and the hints
-//! scene.validate builds at run time.
+//! each schema description, script functions included) through ba-spec, the guide as `ba guide` prints it, the hints
+//! scene.validate builds at run time, and every string literal of the JavaScript each run carries
+//! (script::js_sources: the builtin modules and the program's first line).
 //!
 //! A reference is a dotted name: `C.`/`D.`/`bpy.context.`/`bpy.data.` paths, `scene.` paths,
 //! `view_layer.` paths and paths on a datablock the text names (`material.`, `ob.`, `object.`,
 //! `mesh.`, `world.`, `light.`, `image.`) resolve through script.run on a fresh scene, one
 //! attribute at a time; a name followed by `(` must be a function. `ns.verb` with a command
-//! namespace is a registered command (`ba.ns.verb` too), or else a path on the scene. A hint's
-//! `Set {...} on the scene` names scene paths. Skipped, as prose this cannot resolve: names on
-//! other roots (local variables in examples, result fields such as `stats.mean_luma`), file
-//! names, `{placeholders}` (values), paths below a pointer that is unset on a fresh scene, and
-//! hints passed as a bare variable whose text is not bound to a hint name.
+//! namespace is a registered command (`ba.ns.verb` too), or else a path on the scene;
+//! `config.<key>` is a config key; `bpy.ops.<id>` (and a two-part name that is no path) an
+//! operator. Any other name whose root is a global of the script runtime (`ba`, `fs`, `bpy`,
+//! `JSON`, ...) resolves on it the same way; `Class.member` names an instance member (on the
+//! prototype), as `Matrix.inverted` does. A hint's `Set {...} on the scene` names scene
+//! paths. Skipped, as prose this cannot resolve: names on roots that are no runtime global
+//! (local variables in examples, result fields such as `stats.mean_luma`), file names,
+//! `{placeholders}` and `${...}` (values), paths below a pointer that is unset on a fresh
+//! scene, and hints passed as a bare variable whose text is not bound to a hint name. EXEMPT
+//! lists the references that are meant not to exist; an entry that matches nothing fails.
 
 #![cfg(feature = "script")]
 
@@ -550,6 +556,95 @@ fn placeholders(s: &str) -> String {
     out
 }
 
+/// References meant not to exist, each exactly as the text writes it, with why.
+const EXEMPT: &[(&str, &str)] = &[
+    (
+        "ob.typo",
+        "the guide's deliberate misspelling example (refused-assignment line)",
+    ),
+    (
+        "bpy.ops.x.y",
+        "the guide's placeholder operator in the spelling-examples line",
+    ),
+];
+
+/// The string literals of JavaScript source ('..', "..", `..` with `${..}` as a value), with
+/// comments and regular-expression literals skipped.
+fn js_strings(src: &str) -> Vec<String> {
+    let c: Vec<char> = src.chars().collect();
+    let at = |i: usize| c.get(i).copied().unwrap_or('\0');
+    let mut out = Vec::new();
+    let mut prev = ';';
+    let mut i = 0;
+    while i < c.len() {
+        let ch = c[i];
+        if ch == '/' && at(i + 1) == '/' {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+        } else if ch == '/' && at(i + 1) == '*' {
+            i += 2;
+            while i < c.len() && !(c[i] == '*' && at(i + 1) == '/') {
+                i += 1;
+            }
+            i += 2;
+        } else if ch == '/' && "(,=:[!&|?{};+-*%<>~^".contains(prev) {
+            // A regular-expression literal.
+            i += 1;
+            let mut class = false;
+            while i < c.len() && (class || c[i] != '/') {
+                match c[i] {
+                    '\\' => i += 1,
+                    '[' => class = true,
+                    ']' => class = false,
+                    _ => {}
+                }
+                i += 1;
+            }
+            i += 1;
+            prev = 'x';
+        } else if ch == '\'' || ch == '"' || ch == '`' {
+            let mut text = String::new();
+            i += 1;
+            while i < c.len() && c[i] != ch {
+                if c[i] == '\\' {
+                    text.push(at(i + 1));
+                    i += 2;
+                } else if ch == '`' && c[i] == '$' && at(i + 1) == '{' {
+                    let mut depth = 0;
+                    while i < c.len() {
+                        match c[i] {
+                            '{' => depth += 1,
+                            '}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    text.push_str("<value>");
+                    i += 1;
+                } else {
+                    text.push(c[i]);
+                    i += 1;
+                }
+            }
+            out.push(text);
+            i += 1;
+            prev = 'x';
+        } else {
+            if !ch.is_whitespace() {
+                prev = ch;
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -620,6 +715,12 @@ enum Want {
     ConfigKey(String),
     /// An operator id (`bpy.ops.<id>`), looked up with schema.describe.
     Operator(String),
+    /// A path on a global of the script runtime, when that global exists.
+    Global {
+        root: String,
+        attrs: Vec<String>,
+        call: bool,
+    },
     /// A JS root expression and the attributes after it; the last must be callable when `call`.
     Path {
         root: String,
@@ -685,7 +786,14 @@ fn classify(
             }
         }
         "scene" => path("C.scene", &segs[1..], None),
-        word => typed_root(word).and_then(|root| path(root, &segs[1..], None)),
+        word => match typed_root(word) {
+            Some(root) => path(root, &segs[1..], None),
+            None => Some(Want::Global {
+                root: word.to_string(),
+                attrs: segs[1..].to_vec(),
+                call,
+            }),
+        },
     }
 }
 
@@ -851,6 +959,14 @@ fn shipped_text_names_paths_and_commands_that_exist() {
         }
     }
     let hint_count = texts.len();
+    for (module, source) in ba_commands::handlers::script::js_sources() {
+        for s in js_strings(&source) {
+            texts.push(Text {
+                origin: format!("js {module}"),
+                text: s,
+            });
+        }
+    }
     let all: Vec<ba_spec::CommandSpec> =
         specs.all().into_iter().cloned().chain(functions).collect();
     texts.extend(spec_texts(&all));
@@ -915,7 +1031,7 @@ return true;"#}),
     // Resolve the paths through the live RNA, one attribute at a time.
     let paths: Vec<&Want> = wants
         .keys()
-        .filter(|w| matches!(w, Want::Path { .. }))
+        .filter(|w| matches!(w, Want::Path { .. } | Want::Global { .. }))
         .collect();
     let mut program = String::from(
         "const __probe = {material: D.materials.new('__probe'), \
@@ -926,20 +1042,27 @@ return true;"#}),
          const r = [];\n",
     );
     for want in &paths {
-        let Want::Path {
-            root, attrs, call, ..
-        } = want
-        else {
-            unreachable!()
+        let (root, attrs, call, global) = match want {
+            Want::Path {
+                root, attrs, call, ..
+            } => (root, attrs, call, false),
+            Want::Global { root, attrs, call } => (root, attrs, call, true),
+            _ => unreachable!(),
         };
-        let mut body = format!("let v = {root};");
+        let mut body = if global {
+            format!("if (typeof {root} === 'undefined') return 'no global'; let __v = {root};")
+        } else {
+            format!("let __v = {root};")
+        };
         for a in attrs {
             body.push_str(&format!(
-                " if (v === null) return 'unset'; v = v.{a}; if (v === undefined) return 'no {a}';"
+                " if (__v === null) return 'unset'; \
+                 if (__v.{a} === undefined && typeof __v === 'function' && __v.prototype && '{a}' in __v.prototype) return ''; \
+                 __v = __v.{a}; if (__v === undefined) return 'no {a}';"
             ));
         }
         if *call {
-            body.push_str(" if (typeof v !== 'function') return 'not callable';");
+            body.push_str(" if (typeof __v !== 'function') return 'not callable';");
         }
         body.push_str(" return '';");
         program.push_str(&format!(
@@ -952,17 +1075,25 @@ return true;"#}),
 
     let mut failures = Vec::new();
     let mut unset = Vec::new();
+    let exempted = std::cell::RefCell::new(BTreeSet::new());
     let report = |want: &Want, why: &str, failures: &mut Vec<String>| {
         for (origin, name, text) in &wants[want] {
+            if EXEMPT.iter().any(|(exempt, _)| exempt == name) {
+                exempted.borrow_mut().insert(name.clone());
+                continue;
+            }
             failures.push(format!("{origin}: `{name}` {why}\n    in: {}", text.trim()));
         }
     };
+    let mut not_global = 0;
     for (want, result) in paths.iter().zip(results) {
-        let Want::Path { or_command, .. } = want else {
-            unreachable!()
+        let or_command = match want {
+            Want::Path { or_command, .. } => or_command.clone(),
+            _ => None,
         };
         match result.as_str().unwrap_or("?") {
             "" => {}
+            "no global" => not_global += 1,
             "unset" => unset.push(wants[*want][0].1.clone()),
             // A two-part name that is no path may be an operator id (asset.catalog_new).
             _ if wants[*want][0].1.matches('.').count() == 1
@@ -977,7 +1108,7 @@ return true;"#}),
                     )
                     .is_ok() => {}
             why => {
-                let why = match or_command {
+                let why = match &or_command {
                     Some(c) => format!("is no command ({c}) and no scene path ({why})"),
                     None => format!("does not resolve ({why})"),
                 };
@@ -1018,7 +1149,14 @@ return true;"#}),
         skipped.len(),
         unset.len()
     );
-    eprintln!("skipped: {skipped:?}");
+    for (exempt, why) in EXEMPT {
+        if !exempted.borrow().contains(*exempt) {
+            failures.push(format!(
+                "EXEMPT `{exempt}` ({why}) matches no unresolved reference: remove it"
+            ));
+        }
+    }
+    eprintln!("skipped: {skipped:?}; {not_global} names on roots that are no runtime global");
     assert!(
         failures.is_empty(),
         "{} unresolved references:\n{}",
