@@ -338,12 +338,12 @@ fn restore_to(
     let prev_fp = engine.file_path();
 
     let t0 = Instant::now();
-    let objects = engine.file_open(&path, false).map_err(|e| {
+    let objects = engine.file_open_copy(&path).map_err(|e| {
         map_shim_err(e).with_hint("The snapshot .blend may be corrupt; save a fresh checkpoint.")
     })?;
     let restore_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    // Opening the snapshot made Blender report the snapshot's path; bpy.data.filepath stays the
-    // session's own file (empty when it has none).
+    // The snapshot reports the file it was taken in; bpy.data.filepath stays the session's own
+    // file (empty when it has none).
     let _ = engine.file_set_filepath((!prev_fp.is_empty()).then_some(prev_fp.as_str()));
 
     state.current_snapshot = Some(name.to_string());

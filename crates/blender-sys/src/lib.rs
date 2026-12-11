@@ -130,6 +130,7 @@ unsafe extern "C" {
     pub fn ba_movie_end(out_encode_ms: *mut f64) -> c_int;
 
     pub fn ba_file_reset(width: i32, height: i32, samples: i32, fps: i32) -> c_int;
+    pub fn ba_file_open_copy(filepath: *const c_char, out_object_count: *mut i32) -> c_int;
     pub fn ba_file_open(
         filepath: *const c_char,
         allow_scripts: i32,
@@ -475,15 +476,24 @@ impl BlenderEngine {
         Ok(count)
     }
 
+    /// Restore the scene from a copy [`Self::file_save_exact`] wrote: every path as it was, and
+    /// the file path the copy records (none for a scene that had no file).
+    pub fn file_open_copy(&self, path: impl AsRef<Path>) -> Result<i32> {
+        let c_path = cstr(&path.as_ref().to_string_lossy())?;
+        let mut count: i32 = 0;
+        check(unsafe { ba_file_open_copy(c_path.as_ptr(), &mut count) })?;
+        Ok(count)
+    }
+
     /// Write the scene as Blender's save does: its pre-save steps (override operations, edit-mode
     /// data, autopack) run, and data-blocks nothing uses (zero users, no fake user) are left out.
     pub fn file_save(&self, path: impl AsRef<Path>, copy: bool, compress: bool) -> Result<u64> {
         self.write_file(path.as_ref(), copy, compress, false)
     }
 
-    /// Write an exact copy of the live scene, zero-user data-blocks included and nothing changed
-    /// before the write, for ba's own restores (snapshots, the pre-run rollback copy): reopening
-    /// it gives back what was there.
+    /// Write an exact copy of the live scene, zero-user data-blocks included, nothing changed
+    /// before the write and every path as it is, for ba's own restores (snapshots, the pre-run
+    /// rollback copy): [`Self::file_open_copy`] gives back what was there.
     pub fn file_save_exact(&self, path: impl AsRef<Path>) -> Result<u64> {
         self.write_file(path.as_ref(), true, false, true)
     }
@@ -513,9 +523,9 @@ impl BlenderEngine {
             .unwrap_or_default()
     }
 
-    /// The .blend path the file reports (bpy.data.filepath). Opening a copy (a snapshot, the
-    /// pre-run rollback file) makes Blender report that copy's path; put the session's own back.
-    /// None clears it (a scene that was never opened from or saved to a file).
+    /// The .blend path the file reports (bpy.data.filepath), relative paths rebased onto its
+    /// folder: a restored copy reports the file it was taken in, which may not be the session's
+    /// own any more. None clears it (a scene that was never opened from or saved to a file).
     pub fn file_set_filepath(&self, path: Option<&str>) -> Result<()> {
         let c_path = match path {
             Some(path) => Some(cstr(path)?),

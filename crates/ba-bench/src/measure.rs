@@ -943,7 +943,7 @@ fn measure_snapshots(
                 )),
             );
             let t = Instant::now();
-            match eng.file_open(&path, false) {
+            match eng.file_open_copy(&path) {
                 Ok(count) => report.add(
                     Metric::ms(scene_name, "snapshot_restore", round3(elapsed_ms(t)))
                         .with_note(format!("reopened snapshot with {count} objects")),

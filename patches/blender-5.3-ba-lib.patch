@@ -2530,10 +2530,10 @@ index 75b66379..43cc0bd7 100644
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..77cacaf3
+index 00000000..f0da130a
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,3051 @@
+@@ -0,0 +1,3078 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -4211,7 +4211,13 @@ index 00000000..77cacaf3
 +  return BA_OK;
 +}
 +
-+BA_API int32_t ba_file_open(const char *filepath, int32_t allow_scripts, int32_t *out_object_count)
++/* copy: a copy ba_file_save wrote exactly, read as Blender reads its recovery files: relative paths
++ * resolve against the file the copy records, which the read reports as its path; a copy of a
++ * scene that had no file records none and reports none. */
++static int32_t file_open(const char *filepath,
++                         const bool allow_scripts,
++                         const bool copy,
++                         int32_t *out_object_count)
 +{
 +  bContext *C = require_ctx();
 +  if (!C) return BA_ERR_NOT_INIT;
@@ -4228,7 +4234,17 @@ index 00000000..77cacaf3
 +  BKE_reports_init(&reports, RPT_STORE);
 +  RE_FreePersistentData(nullptr);
 +  g_last_render_scene = nullptr;
-+  const bool ok = WM_file_read(C, filepath, allow_scripts == 0, &reports);
++  if (copy) {
++    G.fileflags |= G_FILE_RECOVER_READ;
++  }
++  const bool ok = WM_file_read(C, filepath, !allow_scripts, &reports);
++  if (copy) {
++    G.fileflags &= ~G_FILE_RECOVER_READ;
++    Main *bmain = CTX_data_main(C);
++    if (ok && bmain && BLI_path_cmp(bmain->filepath, filepath) == 0) {
++      bmain->filepath[0] = '\0';
++    }
++  }
 +  if (!ok) {
 +    char *msg = BKE_reports_string(&reports, RPT_ERROR);
 +    set_error(msg ? std::string(msg) : std::string("WM_file_read failed"));
@@ -4244,6 +4260,16 @@ index 00000000..77cacaf3
 +  return BA_OK;
 +}
 +
++BA_API int32_t ba_file_open(const char *filepath, int32_t allow_scripts, int32_t *out_object_count)
++{
++  return file_open(filepath, allow_scripts != 0, false, out_object_count);
++}
++
++BA_API int32_t ba_file_open_copy(const char *filepath, int32_t *out_object_count)
++{
++  return file_open(filepath, false, true, out_object_count);
++}
++
 +BA_API int32_t ba_file_save(
 +    const char *filepath, int32_t copy, int32_t compress, int32_t exact, uint64_t *out_bytes)
 +{
@@ -4255,9 +4281,11 @@ index 00000000..77cacaf3
 +  }
 +  Main *bmain = CTX_data_main(C);
 +  BlendFileWriteParams params{};
-+  params.remap_mode = BLO_WRITE_PATH_REMAP_RELATIVE;
++  /* An exact copy keeps every path as it is and records the file it belongs to, as Blender's
++   * recovery files do: ba_file_open_copy resolves its relative paths against that file. */
++  params.remap_mode = exact != 0 ? BLO_WRITE_PATH_REMAP_NONE : BLO_WRITE_PATH_REMAP_RELATIVE;
 +  params.use_save_as_copy = (copy != 0);
-+  int write_flags = compress != 0 ? G_FILE_COMPRESS : 0;
++  int write_flags = (compress != 0 ? G_FILE_COMPRESS : 0) | (exact != 0 ? G_FILE_RECOVER_WRITE : 0);
 +  ReportList reports;
 +  BKE_reports_init(&reports, RPT_STORE);
 +  if (exact == 0) {
@@ -4321,11 +4349,10 @@ index 00000000..77cacaf3
 +  return BA_OK;
 +}
 +
-+/* Opening a copy (a snapshot, the pre-run rollback file) makes Blender report that copy's path.
-+ * A caller that opened one to restore the scene in place puts back the session's own path.
-+ * The copy was written with its relative paths (libraries, images, ...) rebased onto the copy's
-+ * folder, so they are rebased back onto the session's file, as saving there would have left them;
-+ * a session file that was never saved had only absolute paths, which the copy made relative. */
++/* The .blend path the file reports (bpy.data.filepath), for a session whose file is not the one the
++ * opened copy records (a snapshot taken before the session was saved elsewhere): its relative paths
++ * (libraries, images, ...) are rebased onto the new file's folder, as saving there would have left
++ * them; with no file, they are made absolute. */
 +BA_API int32_t ba_file_set_filepath(const char *path)
 +{
 +  bContext *C = require_ctx();
@@ -5587,10 +5614,10 @@ index 00000000..77cacaf3
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..6598b8a5
+index 00000000..95c8608d
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,379 @@
+@@ -0,0 +1,383 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -5718,12 +5745,16 @@ index 00000000..6598b8a5
 +/* --- Blend file I/O --- */
 +BA_API int32_t ba_file_reset(int32_t width, int32_t height, int32_t samples, int32_t fps);
 +BA_API int32_t ba_file_open(const char *filepath, int32_t allow_scripts, int32_t *out_object_count);
++/* Restore the scene from an exact copy (ba_file_save exact): its paths as they were, and the file
++ * path it records (none for a scene that had no file). */
++BA_API int32_t ba_file_open_copy(const char *filepath, int32_t *out_object_count);
 +/* exact: a copy of the live scene for ba's own restores (snapshots, the rollback copy): zero-user
-+ * IDs included, nothing changed before the write. 0: what Blender's save writes (its pre-save
-+ * steps, zero-user IDs left out). */
++ * IDs included, nothing changed before the write, every path as it is, and the scene's own file
++ * path recorded (Blender's recovery-file write). 0: what Blender's save writes (its pre-save
++ * steps, zero-user IDs left out, relative paths rebased onto the new place). */
 +BA_API int32_t ba_file_save(
 +    const char *filepath, int32_t copy, int32_t compress, int32_t exact, uint64_t *out_bytes);
-+/* The .blend path the file reports (bpy.data.filepath), for reopening a copy in place. */
++/* The .blend path the file reports (bpy.data.filepath): relative paths rebased onto its folder. */
 +BA_API int32_t ba_file_set_filepath(const char *path);
 +
 +/* --- Direct custom properties & UI metadata --- */

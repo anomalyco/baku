@@ -1471,14 +1471,14 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             .map_err(crate::handlers::scene::shim_err)
     }
 
-    /// Load a saved scene, keeping the session's own file path.
+    /// Restore the scene from an exact copy, keeping the session's own file path.
     fn open_scene(
         ctx: &mut CommandContext<'_>,
         path: &std::path::Path,
     ) -> Result<(), CommandError> {
         let keep = ctx.engine.file_path();
         ctx.engine
-            .file_open(path, false)
+            .file_open_copy(path)
             .map_err(crate::handlers::scene::shim_err)?;
         let _ = ctx
             .engine
