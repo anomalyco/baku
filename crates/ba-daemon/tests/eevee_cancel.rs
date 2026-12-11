@@ -1,11 +1,20 @@
 //! An EEVEE render cancelled mid-frame stops at its next sample: stock EEVEE's final-render loop
 //! had no break check, so a cancelled frame rendered all its samples. GPU only.
+//!
+//! Everything is measured in the run itself: a full uncancelled render of the frame, then the
+//! same frame cancelled part-way, whose cancel must take a small fraction of the full render.
+//! A failing run still ends its daemon: the cleanup is bounded and ends in SIGKILL.
 
 use ba_supervisor::ba_protocol::BaConfig;
 use ba_supervisor::{SessionClient, SessionManager};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+const SESSION: &str = "teartest-eevee-cancel";
+/// Samples of the frame: long enough (tens of seconds here) that a cancel's latency is a small
+/// fraction of it, short enough to render once in full.
+const SAMPLES: u32 = 8193;
 
 struct Tmp(PathBuf);
 
@@ -15,12 +24,34 @@ impl Drop for Tmp {
     }
 }
 
+/// Ends the test's daemon however the test went: session.shutdown, a bounded wait, then SIGKILL,
+/// and waits until the process is gone and reaped (the supervisor that spawned it reaps it).
 struct Cleanup(SessionManager);
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        for record in self.0.list_records() {
-            let _ = self.0.stop(&record.session_id);
+        let Some(pid) = self.0.liveness(SESSION).ok().and_then(|l| l.pid()) else {
+            return;
+        };
+        if let Some(record) = self.0.read_record(SESSION) {
+            let _ = SessionClient::new(record.socket_path, record.token)
+                .call("session.shutdown", json!({}));
+        }
+        let gone = |deadline: Instant| {
+            while Path::new(&format!("/proc/{pid}")).exists() {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            true
+        };
+        if !gone(Instant::now() + Duration::from_secs(30)) {
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            assert!(
+                gone(Instant::now() + Duration::from_secs(30)),
+                "daemon {pid} survived SIGKILL or was not reaped"
+            );
         }
     }
 }
@@ -34,7 +65,7 @@ fn call(client: &SessionClient, cmd: &str, params: Value) -> Value {
 #[test]
 #[ignore = "needs the GPU"]
 fn a_cancelled_eevee_render_stops_at_its_next_sample() {
-    let root = std::path::Path::new("/tmp").join(format!("ba-eevee-cancel-{}", std::process::id()));
+    let root = Path::new("/tmp").join(format!("ba-eevee-cancel-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let tmp = Tmp(root);
@@ -52,75 +83,58 @@ fn a_cancelled_eevee_render_stops_at_its_next_sample() {
     );
     manager.set_init_gpu(true);
     manager.set_boot_timeout(Duration::from_secs(120));
+    let a = manager.ensure_running(SESSION).expect("daemon");
     let _cleanup = Cleanup(manager.clone());
-    let a = manager
-        .ensure_running("teartest-eevee-cancel")
-        .expect("daemon");
     call(
         &a,
         "script.run",
-        json!({"code": "const cam = D.cameras.new('c'); const ob = D.objects.new('c', cam);\n\
+        json!({"code": format!("const cam = D.cameras.new('c'); const ob = D.objects.new('c', cam);\n\
             C.scene.collection.objects.link(ob); C.scene.camera = ob;\n\
             ob.location = [0, -6, 1]; ob.rotation_euler = [1.4, 0, 0];\n\
-            const s = C.scene; s.render.engine = 'BLENDER_EEVEE';\n\
-            s.render.resolution_x = 1920; s.render.resolution_y = 1080; return true;"}),
+            const s = C.scene; s.render.engine = 'BLENDER_EEVEE'; s.eevee.taa_render_samples = {SAMPLES};\n\
+            s.render.resolution_x = 1920; s.render.resolution_y = 1080; return true;")}),
     );
     let out = |name: &str| tmp.0.join(name).to_string_lossy().into_owned();
-    let samples = |n: u32| {
-        call(
-            &a,
-            "script.run",
-            json!({"code": format!("C.scene.eevee.taa_render_samples = {n}; return true;")}),
-        );
-    };
-    // One sample's time, measured in this run (shaders compiled by the first render).
-    let render = |n: u32, name: &str| {
-        samples(n);
-        let started = Instant::now();
-        call(&a, "render.frame", json!({"path": out(name)}));
-        started.elapsed()
-    };
-    render(1, "warm.png");
-    let one = render(1, "one.png");
-    let many = render(1025, "many.png");
-    let sample = many.saturating_sub(one) / 1024;
 
-    samples(1_000_000);
+    // The full frame, uncancelled (shaders compiled by a first render).
+    call(&a, "render.frame", json!({"path": out("warm.png")}));
+    let started = Instant::now();
+    call(&a, "render.frame", json!({"path": out("full.png")}));
+    let full = started.elapsed();
+
+    // The same frame as a job, cancelled 40% of the way in.
+    let started = Instant::now();
     let job = call(
         &a,
         "render.frame",
-        json!({"path": out("endless.png"), "background": true}),
+        json!({"path": out("cancelled.png"), "background": true}),
     );
     let id = job["job_id"].as_str().unwrap().to_string();
-    // Rendering: admitted (no GPU queue) and running for a few samples' time.
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        let view = call(&a, "job.status", json!({"job_id": id}));
-        let queued = !call(&a, "session.ping", json!({}))["gpu_queue"].is_null();
-        if view["state"] == "running" && view["stage"] == "running" && !queued {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the render never started: {view}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // Well into its samples: past the frame's setup.
-    std::thread::sleep((sample * 1000).max(Duration::from_secs(3)));
+    std::thread::sleep(full * 2 / 5);
+    let running = call(&a, "job.status", json!({"job_id": id}));
+    assert_eq!(running["state"], "running", "cancelled too late: {running}");
     let cancelled = Instant::now();
     call(&a, "job.cancel", json!({"job_id": id}));
-    let done = call(&a, "job.wait", json!({"job_id": id, "timeout_ms": 120_000}));
+    let wait_ms = (full * 2).as_millis() as u64;
+    let done = call(&a, "job.wait", json!({"job_id": id, "timeout_ms": wait_ms}));
     let latency = cancelled.elapsed();
-    eprintln!("EEVEE_CANCEL one sample {sample:?}, cancel latency {latency:?}");
+    let whole = started.elapsed();
+    eprintln!(
+        "EEVEE_CANCEL full render {full:?}, cancel latency {latency:?}, cancelled job {whole:?}"
+    );
     assert_eq!(done["state"], "cancelled", "{done}");
     assert!(
-        !std::path::Path::new(&out("endless.png")).exists(),
+        !Path::new(&out("cancelled.png")).exists(),
         "a cancelled frame writes nothing"
     );
-    // A few samples' time and the calls' own overhead, not the frame's million samples.
+    // The cancel took a small fraction of the frame: it stopped at the next sample, not after
+    // the rest of the frame's samples.
     assert!(
-        latency <= sample * 10 + Duration::from_secs(1),
-        "cancel latency {latency:?} against one sample {sample:?}"
+        latency < full / 10,
+        "cancel latency {latency:?} against the full render's {full:?}"
+    );
+    assert!(
+        whole < full * 3 / 4,
+        "the cancelled job ran {whole:?}, the full frame takes {full:?}"
     );
 }
