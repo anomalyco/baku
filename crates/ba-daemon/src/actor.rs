@@ -313,6 +313,7 @@ pub(crate) fn run(
     engine: BlenderEngine,
     opts: ServerOptions,
     (config, status): (BaConfig, handlers::config::ConfigStatus),
+    scratch: ba_supervisor::OwnedDir,
     shared: Arc<Shared>,
     rx: Receiver<ActorMsg>,
 ) -> Result<(), String> {
@@ -322,10 +323,7 @@ pub(crate) fn run(
         engine,
         handlers: HandlerRegistry::new(),
         specs: SpecRegistry::load_all(),
-        state: SessionState::in_scratch(
-            &opts.session_id,
-            &ba_protocol::platform::scratch_dir_in(&opts.runtime_root),
-        ),
+        state: SessionState::in_dir(&opts.session_id, scratch),
         config,
         config_generation: 0,
         queue: Arc::clone(&shared.queue),

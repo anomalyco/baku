@@ -15,7 +15,7 @@
 
 use crate::cache::ShaderCache;
 use crate::error::{Result, SupervisorError};
-use crate::liveness::{self, Liveness, Signalled};
+use crate::liveness::{self, Liveness, Signalled, dir_owned, remove_unowned_dir};
 use crate::paths::{
     MAX_SOCKET_PATH_BYTES, ensure_private_dir, resolve_runtime_root, runtime_fs_network,
     socket_path_for, tail_file, validate_session_id,
@@ -601,9 +601,9 @@ impl SessionManager {
             .any(|candidate| candidate == parent)
     }
 
-    /// Remove a gone daemon's socket, record and snapshot dirs. Only called while the session's
-    /// lock is released (every snapshot dir of the session is then a gone daemon's). With
-    /// preserve_snapshots, the dirs holding a tracked snapshot stay for recovery to restore.
+    /// Remove a gone daemon's socket, record and the session's snapshot dirs whose owner is gone.
+    /// Only called while the session's lock is released. With preserve_snapshots, the dirs holding
+    /// a tracked snapshot stay for recovery to restore.
     fn cleanup_files(&self, record: &SessionRecord, preserve_snapshots: bool) {
         if record.socket_path.exists() && self.socket_dir_allowed(&record.socket_path) {
             let _ = std::fs::remove_file(&record.socket_path);
@@ -629,7 +629,7 @@ impl SessionManager {
             .collect();
         for dir in session_shm_dirs(&self.scratch(), &record.session_id) {
             if std::path::absolute(&dir).is_ok_and(|dir| !keep.contains(&dir)) {
-                let _ = std::fs::remove_dir_all(dir);
+                remove_unowned_dir(&dir);
             }
         }
     }
@@ -637,8 +637,7 @@ impl SessionManager {
     /// Before a crashed daemon's files are cleaned up, track the newest snapshot it
     /// saved in its scratch dir (unless the tracked one is newer), so recovery restores it
     /// whichever front door (socket, ba, MCP) saved it. Only called while the session's lock is
-    /// released, so every snapshot dir of the session is a gone daemon's. Returns whether a
-    /// snapshot was adopted.
+    /// released. Returns whether a snapshot was adopted.
     fn adopt_crash_snapshot(&self, session_id: &str) -> bool {
         let Some((newest, saved_at)) = newest_crash_snapshot(&self.scratch(), session_id) else {
             return false;
@@ -655,10 +654,11 @@ impl SessionManager {
         false
     }
 
-    /// Remove every snapshot dir of the session; only while its lock is released.
+    /// Remove every snapshot dir of the session whose owner is gone; only while its lock is
+    /// released.
     fn remove_shm_dirs(&self, session_id: &str) {
         for dir in session_shm_dirs(&self.scratch(), session_id) {
-            let _ = std::fs::remove_dir_all(dir);
+            remove_unowned_dir(&dir);
         }
     }
 
@@ -1524,8 +1524,9 @@ fn exchange_value(
     )))
 }
 
-/// Every `<session>-<pid>` snapshot dir of this session. Callers act on them only while the
-/// session's lock is released (all of them are then gone daemons') or as the lock holder.
+/// Every `<session>-<pid>` snapshot dir of this session whose owner is gone
+/// ([`crate::liveness::OwnedDir`]): a live owner's (a daemon waiting for the session's lock, an
+/// in-process session of the same name) is never adopted or removed.
 fn session_shm_dirs(scratch: &Path, session_id: &str) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(scratch) else {
         return Vec::new();
@@ -1540,7 +1541,7 @@ fn session_shm_dirs(scratch: &Path, session_id: &str) -> Vec<PathBuf> {
             })
         })
         .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
+        .filter(|path| path.is_dir() && !dir_owned(path))
         .collect()
 }
 

@@ -190,17 +190,11 @@ fn main() {
     // preferences name no temp dir. Point TMPDIR at this daemon's own session dir in the runtime
     // folder's scratch, never /tmp: a daemon killed without teardown leaves it where the session's
     // scratch cleanup removes it. Child processes (ffmpeg, shader compilers) inherit it.
+    // serve_session_with makes the dir, owned, before Blender starts.
     let session_dir = ba_commands::state::session_dir(
         &ba_protocol::platform::scratch_dir_in(&opts.runtime_root),
         &opts.session_id,
     );
-    if let Err(error) = std::fs::create_dir_all(&session_dir) {
-        eprintln!(
-            "daemon error: cannot create {}: {error}",
-            session_dir.display()
-        );
-        std::process::exit(1);
-    }
     // SAFETY: no other threads exist yet, so nothing reads the environment concurrently.
     unsafe { std::env::set_var("TMPDIR", &session_dir) };
 

@@ -270,6 +270,83 @@ pub fn locked_at(file: &File, path: &Path) -> bool {
     }
 }
 
+/// A scratch dir owned by this process for as long as the value lives: an exclusive flock on the
+/// directory itself, so ownership is the kernel's, whatever kind of process the owner is (daemon,
+/// in-process test, embedder) and whatever its name or PID. Dropping it removes the dir (still
+/// holding the lock), then releases the lock. Another process removes the dir only through
+/// [`remove_unowned_dir`], which never touches a dir whose owner lives.
+#[derive(Debug)]
+pub struct OwnedDir {
+    file: File,
+    path: PathBuf,
+}
+
+impl OwnedDir {
+    /// Create the dir (or take over one a gone owner left) and lock it, waiting while a sweeper
+    /// removes it.
+    pub fn create(path: &Path) -> io::Result<Self> {
+        loop {
+            std::fs::create_dir_all(path)?;
+            let file = match File::open(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            flock(&file, libc::LOCK_EX)?;
+            // A sweeper may have removed the dir between create and lock: make it again.
+            if !locked_at(&file, path) {
+                continue;
+            }
+            close_in_forked_children(file.as_raw_fd());
+            return Ok(Self {
+                file,
+                path: path.to_path_buf(),
+            });
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for OwnedDir {
+    fn drop(&mut self) {
+        if locked_at(&self.file, &self.path) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+        forget_in_forked_children(self.file.as_raw_fd());
+    }
+}
+
+/// Whether a live process owns the dir at `path` ([`OwnedDir`]). An unreadable dir counts as
+/// owned: nothing is deleted or adopted on a guess.
+pub fn dir_owned(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return path.exists();
+    };
+    match try_flock(&file, libc::LOCK_SH | libc::LOCK_NB) {
+        Ok(true) => {
+            let _ = flock(&file, libc::LOCK_UN);
+            false
+        }
+        _ => true,
+    }
+}
+
+/// Remove the dir at `path` unless a live process owns it ([`OwnedDir`]), holding its lock
+/// meanwhile so no owner takes it over half removed. True when it was removed.
+pub fn remove_unowned_dir(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    if !matches!(try_flock(&file, libc::LOCK_EX | libc::LOCK_NB), Ok(true))
+        || !locked_at(&file, path)
+    {
+        return false;
+    }
+    std::fs::remove_dir_all(path).is_ok()
+}
 fn read_holder(file: &File) -> Option<Holder> {
     let mut text = String::new();
     let mut handle = file;

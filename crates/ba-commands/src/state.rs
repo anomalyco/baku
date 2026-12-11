@@ -1,4 +1,5 @@
 use ba_protocol::platform::scratch_dir;
+use ba_supervisor::liveness::{OwnedDir, remove_unowned_dir};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -22,6 +23,9 @@ pub struct SessionState {
     pub session_id: String,
     pub started_at: Instant,
     pub shm_dir: PathBuf,
+    /// This process's ownership of `shm_dir`; None when the dir could not be made (the commands
+    /// that write there report it).
+    shm_owner: Option<OwnedDir>,
     pub command_count: u64,
     pub dirty: bool,
     pub shutdown_requested: bool,
@@ -38,28 +42,33 @@ pub struct SessionState {
 
 /// This process's own dir for `session_id` in `scratch`: `<scratch>/<session>-<pid>`. It holds
 /// the session's snapshots and auto-named renders, and Blender's session temp dir (ba-daemon points
-/// TMPDIR here). Removed at a clean exit; a killed daemon's is removed while nobody holds the
-/// session's life lock, like the rest of its scratch.
+/// TMPDIR here). The process owns it as an [`OwnedDir`]: removed at a clean exit; a killed
+/// process's is removed by the next sweep of the session's scratch, never a live owner's.
 pub fn session_dir(scratch: &std::path::Path, session_id: &str) -> PathBuf {
     scratch.join(format!("{}-{}", session_id, std::process::id()))
 }
 
 impl SessionState {
-    /// A session whose snapshot dir is in this process's scratch folder
+    /// A session whose snapshot dir is [`session_dir`] in this process's scratch folder
     /// (`ba_protocol::platform::scratch_dir`).
     pub fn new(session_id: impl Into<String>) -> Self {
-        Self::in_scratch(session_id, &scratch_dir())
+        let session_id = session_id.into();
+        let shm_dir = session_dir(&scratch_dir(), &session_id);
+        let shm_owner = OwnedDir::create(&shm_dir).ok();
+        Self::with_dir(session_id, shm_dir, shm_owner)
     }
 
-    /// A session whose snapshot dir is [`session_dir`] in `scratch`.
-    pub fn in_scratch(session_id: impl Into<String>, scratch: &std::path::Path) -> Self {
-        let session_id = session_id.into();
-        let shm_dir = session_dir(scratch, &session_id);
-        let _ = std::fs::create_dir_all(&shm_dir);
+    /// A session whose snapshot dir is `dir`, which this process already owns.
+    pub fn in_dir(session_id: impl Into<String>, dir: OwnedDir) -> Self {
+        Self::with_dir(session_id.into(), dir.path().to_path_buf(), Some(dir))
+    }
+
+    fn with_dir(session_id: String, shm_dir: PathBuf, shm_owner: Option<OwnedDir>) -> Self {
         Self {
             session_id,
             started_at: Instant::now(),
             shm_dir,
+            shm_owner,
             command_count: 0,
             dirty: false,
             shutdown_requested: false,
@@ -86,15 +95,15 @@ impl SessionState {
 
 impl Drop for SessionState {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.shm_dir);
-        // The session ends with this daemon: the snapshot dirs its crashed predecessors
-        // left for recovery go too.
+        // The session ends with this process: the snapshot dirs its crashed predecessors
+        // left for recovery go too, then its own (dropping its owner).
         remove_other_session_dirs(&self.session_id, &self.shm_dir);
+        self.shm_owner.take();
     }
 }
 
-/// Remove every `<session>-<pid>` dir beside `own` except `own`. Called by the daemon while it
-/// holds the session's life lock, so every other dir of the session is a gone daemon's.
+/// Remove every `<session>-<pid>` dir beside `own` except `own` whose owner is gone. A live
+/// owner's (another process running a session of the same name) is never touched.
 fn remove_other_session_dirs(session_id: &str, own: &std::path::Path) {
     let Some(Ok(entries)) = own.parent().map(std::fs::read_dir) else {
         return;
@@ -106,7 +115,7 @@ fn remove_other_session_dirs(session_id: &str, own: &std::path::Path) {
             continue;
         };
         if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && entry.path() != own {
-            let _ = std::fs::remove_dir_all(entry.path());
+            remove_unowned_dir(&entry.path());
         }
     }
 }

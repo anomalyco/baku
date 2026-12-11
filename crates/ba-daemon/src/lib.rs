@@ -261,6 +261,13 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
     } else {
         "started without --gpu"
     });
+    // The session's scratch dir (the daemon binary's TMPDIR), owned before Blender starts.
+    let scratch = ba_commands::state::session_dir(
+        &ba_protocol::platform::scratch_dir_in(&opts.runtime_root),
+        &opts.session_id,
+    );
+    let scratch = ba_supervisor::OwnedDir::create(&scratch)
+        .map_err(|e| format!("cannot create {}: {}", scratch.display(), e))?;
     // MAIN THREAD: single-init rule. Every later Blender call happens on this thread.
     let engine =
         BlenderEngine::init_default(opts.gpu).map_err(|e| format!("ba_init failed: {}", e))?;
@@ -309,7 +316,7 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
     };
 
     let runtime_root = opts.runtime_root.clone();
-    let result = actor::run(engine, opts, started, Arc::clone(&shared), rx);
+    let result = actor::run(engine, opts, started, scratch, Arc::clone(&shared), rx);
 
     // Stop the watch first, so nothing binds the socket again once it is removed below.
     drop(stop_watch);
