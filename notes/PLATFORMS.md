@@ -109,8 +109,8 @@ On macOS, keep in mind:
 7. **CLI** (S). `ba.exe` should depend only on system DLLs (kernel32, ntdll, the UCRT);
    check with `dumpbin /dependents` and measure `ba --version` (process start on Windows is
    slower; target a few milliseconds).
-8. **Tests** (M-L). Gate Unix-only tests, port the stub daemon, replace `gpu-slot.sh`
-   (`flock`, `nvidia-smi`) with a portable lock, and run tear's GPU-free suites.
+8. **Tests** (M-L). Gate Unix-only tests, port the stub daemon
+   and run tear's GPU-free suites.
 
 Rough total for a working Windows build: 4-6 weeks, dominated by steps 1, 4 and 5.
 

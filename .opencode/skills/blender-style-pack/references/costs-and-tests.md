@@ -10,7 +10,7 @@
 | A long scene, not just the demo | the first real production | Demos underestimate: one pack's demo was 100 ms/frame at 24 samples, its first 557-frame scene 139 ms at 32 samples |
 | One still at hero size | `render.frame` | Heroes and posters: 0.3–1.3 s |
 | GPU minutes per production | sum of review passes, sheets, finals, heroes | 1–8 min per 15–19 s film across packs; the budget a coordinator plans with |
-| Card shared or idle | `nvidia-smi` before and after; say it next to every number | Shared-card numbers were about twice the idle ones |
+| Card shared or idle | `gpu_slot.free_vram_mib` and `gpu_wait_ms` of the renders; say it next to every number | Shared-card numbers were about twice the idle ones |
 
 Write every number with its date, machine, engine and render path.
 

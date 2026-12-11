@@ -52,7 +52,7 @@ fn rgb(path: &Path) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "needs the GPU; run through ~/work/gpu-slot.sh"]
+#[ignore = "needs the GPU"]
 fn cycles_renders_apply_the_default_device_and_previews_override_simplify() {
     let eng = BlenderEngine::init_default(true).expect("ba_init(gpu) failed");
     let handlers = HandlerRegistry::new();
