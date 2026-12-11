@@ -1,8 +1,8 @@
 //! A failed script.run's rollback brings back images exactly as they were before it, unsaved
-//! pixel edits included: a generated (or otherwise dirty, unpacked) image's buffer is not in the
-//! pre-run .blend the rollback reopens, so reopening alone would regenerate it blank and clean.
-//! A packed image's pixels are in that file and come back as they are (with alpha: a packed image
-//! without one comes back opaque, as its PNG has it).
+//! pixel edits included: a dirty image's buffer is not in the pre-run .blend the rollback reopens,
+//! so reopening alone would regenerate a generated one blank and clean, and bring a packed one back
+//! as it was when packed. A clean packed image's pixels are in that file and come back as they are
+//! (with alpha: a packed image without one comes back opaque, as its PNG has it).
 #![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
@@ -150,6 +150,36 @@ fn a_rolled_back_run_leaves_a_packed_image_as_it_was() {
             true,
             "{error:?}"
         );
+        assert_eq!(s.images(&["P"]), before);
+    });
+}
+
+#[test]
+fn a_rolled_back_run_keeps_the_pixels_a_packed_image_was_painted_after_packing() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng, "teartest-px-packed-painted");
+        s.run(
+            "const p = D.images.new('P', 4, 4, true);\n\
+             p.pixels.foreach_set(new Float32Array(64).map((_, i) => ((i * 53) % 256) / 255));\n\
+             p.pack();\n\
+             p.pixels.foreach_set(new Float32Array(64).map((_, i) => ((i * 29) % 256) / 255));\n\
+             return null;",
+        );
+        let before = s.images(&["P"]);
+        assert_eq!(before["P"]["dirty"], true, "{before}");
+        assert!(
+            before["P"]["packed"].as_u64().is_some_and(|n| n > 0),
+            "{before}"
+        );
+
+        let error = s.fails(
+            "D.images['P'].pixels.foreach_set(new Float32Array(64).fill(0.9));\n\
+             C.scene.frame_current = 7;\n\
+             throw new Error('spike');",
+        );
+        let details = error.details.clone().unwrap_or_default();
+        assert_eq!(details["rolled_back"], true, "{error:?}");
+        assert!(details.get("pixels_not_restored").is_none(), "{error:?}");
         assert_eq!(s.images(&["P"]), before);
     });
 }

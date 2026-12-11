@@ -845,9 +845,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         Some(index as u32)
     }
 
-    /// bpy.data.images' handles and the indices of their is_dirty, packed_file, name_full and
-    /// pixels; None without images.
-    fn images() -> Option<(Vec<f64>, [u32; 4])> {
+    /// bpy.data.images' handles and the indices of their is_dirty, name_full and pixels; None
+    /// without images.
+    fn images() -> Option<(Vec<f64>, [u32; 3])> {
         let data = rna::root(0).ok()?;
         let coll = rna::get(data, rna_prop(data, "images")?).ok()?;
         if coll.tag != rna::HANDLE {
@@ -855,7 +855,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         }
         let images = rna::coll_items(coll.num, |items| items.to_vec()).ok()?;
         let first = *images.first()?;
-        let props = ["is_dirty", "packed_file", "name_full", "pixels"].map(|p| rna_prop(first, p));
+        let props = ["is_dirty", "name_full", "pixels"].map(|p| rna_prop(first, p));
         Some((
             images,
             props
@@ -867,18 +867,17 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     }
 
     /// The pixels of every image whose buffer the saved pre-run copy does not hold: a dirty one
-    /// that is not packed (a generated image reopens regenerated, a file one as its file is).
-    /// Clean and packed images reopen exactly, so a run without dirty images copies nothing.
+    /// (a generated image reopens regenerated, a file one as its file is, a packed one as its
+    /// packed file, which holds the pixels it had when packed). Clean images reopen exactly, so a
+    /// run without dirty images copies nothing.
     fn keep_unsaved_pixels() -> Vec<KeptPixels> {
-        let Some((images, [dirty, packed, name, pixels])) = images() else {
+        let Some((images, [dirty, name, pixels])) = images() else {
             return Vec::new();
         };
         images
             .into_iter()
             .filter_map(|image| {
-                if rna::get(image, dirty).ok()?.num == 0.0
-                    || rna::get(image, packed).ok()?.tag != rna::NONE
-                {
+                if rna::get(image, dirty).ok()?.num == 0.0 {
                     return None;
                 }
                 let name = rna::get(image, name).ok()?.text().into_owned();
@@ -897,7 +896,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             return Vec::new();
         }
         let mut lost: Vec<String> = kept.iter().map(|k| k.name.clone()).collect();
-        if let Some((images, [_, _, name, pixels])) = images() {
+        if let Some((images, [_, name, pixels])) = images() {
             for image in images {
                 let Ok(value) = rna::get(image, name) else {
                     continue;
