@@ -1,7 +1,7 @@
 //! The library never starts a copy of its own executable. Blender's subprocess workers
 //! (BlenderSubprocess: OpenGL's parallel shader compilation) run `/proc/self/exe`, which for the
 //! library is the host (ba-daemon, a test binary), so each worker would be another host. Library
-//! builds compile BLI_subprocess out (BLI_SUBPROCESS_SUPPORT 0 under WITH_BLENDER_AGENT_LIB), so no
+//! builds compile BLI_subprocess out (BLI_SUBPROCESS_SUPPORT 0 under WITH_BAKU_LIB), so no
 //! code that could spawn one is linked in, whichever GPU backend the build enables. Checked on the
 //! built library itself: its symbol table names no BlenderSubprocess and no compilation-subprocess
 //! entry point. GPU-free; reads the file, loads nothing.

@@ -1,4 +1,4 @@
-//! Single source of truth for all blender-agent commands, schemas, docs, and validation.
+//! Single source of truth for all Baku commands, schemas, docs, and validation.
 
 pub mod deprecated;
 pub mod describe;

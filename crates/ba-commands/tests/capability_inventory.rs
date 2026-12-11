@@ -1850,7 +1850,7 @@ fn inspect_snapshot_schema_and_cpu_render() {
             "session.info.file: {out}"
         );
         assert!(
-            text(&out["info"][4], "loaded library").contains("libblender_agent"),
+            text(&out["info"][4], "loaded library").contains("libbaku"),
             "{out}"
         );
 

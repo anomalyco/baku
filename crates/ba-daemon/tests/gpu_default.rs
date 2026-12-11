@@ -1,8 +1,8 @@
 //! Sessions get the GPU by default when the machine has a usable GPU device (config gpu =
-//! "auto"), BLENDER_AGENT_GPU and an explicit config gpu win, and session.info / session.ping
+//! "auto"), BAKU_GPU and an explicit config gpu win, and session.info / session.ping
 //! say why a session has no GPU.
 //!
-//! The device probe is faked through BLENDER_AGENT_GPU_DEVICE_PROBE, so this runs the same on
+//! The device probe is faked through BAKU_GPU_DEVICE_PROBE, so this runs the same on
 //! every machine. A GPU-enabled daemon initialises the GPU module lazily: nothing here renders,
 //! so no VRAM is taken.
 
@@ -71,12 +71,12 @@ fn gpu_is_on_by_default_when_a_device_exists_and_says_why_not() {
     let tmp = Tmp(root.clone());
     let config_file = root.join("config.json");
     std::fs::write(&config_file, "{}").unwrap();
-    set_env("BLENDER_AGENT_CONFIG", Some(config_file.to_str().unwrap()));
-    set_env("BLENDER_AGENT_GPU", None);
+    set_env("BAKU_CONFIG", Some(config_file.to_str().unwrap()));
+    set_env("BAKU_GPU", None);
     set_env("BA_INIT_GPU", None);
 
     // auto, no usable device: GPU-free, and every GPU report says why.
-    set_env("BLENDER_AGENT_GPU_DEVICE_PROBE", Some("none"));
+    set_env("BAKU_GPU_DEVICE_PROBE", Some("none"));
     let m = manager(&root);
     m.start("no-device").unwrap();
     let gpu = gpu_of(&m, "no-device");
@@ -86,7 +86,7 @@ fn gpu_is_on_by_default_when_a_device_exists_and_says_why_not() {
     m.stop("no-device").unwrap();
 
     // auto with a device: the GPU, initialised lazily (no backend yet).
-    set_env("BLENDER_AGENT_GPU_DEVICE_PROBE", Some("present"));
+    set_env("BAKU_GPU_DEVICE_PROBE", Some("present"));
     let m = manager(&root);
     m.start("device").unwrap();
     let gpu = gpu_of(&m, "device");
@@ -94,19 +94,19 @@ fn gpu_is_on_by_default_when_a_device_exists_and_says_why_not() {
     assert_eq!(gpu["backend"], "lazy");
     assert_eq!(
         gpu["reason"],
-        "config gpu=auto: BLENDER_AGENT_GPU_DEVICE_PROBE=present"
+        "config gpu=auto: BAKU_GPU_DEVICE_PROBE=present"
     );
     m.stop("device").unwrap();
 
     // The environment wins over auto and a present device.
-    set_env("BLENDER_AGENT_GPU", Some("0"));
+    set_env("BAKU_GPU", Some("0"));
     let m = manager(&root);
     m.start("env-off").unwrap();
     let gpu = gpu_of(&m, "env-off");
     assert_eq!(gpu["enabled"], false, "{gpu}");
-    assert_eq!(gpu["reason"], "env BLENDER_AGENT_GPU=0");
+    assert_eq!(gpu["reason"], "env BAKU_GPU=0");
     m.stop("env-off").unwrap();
-    set_env("BLENDER_AGENT_GPU", None);
+    set_env("BAKU_GPU", None);
 
     // The user config file's gpu = false applies when the environment says nothing.
     std::fs::write(&config_file, r#"{"gpu": false}"#).unwrap();

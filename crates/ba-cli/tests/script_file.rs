@@ -10,9 +10,9 @@ fn ba(dir: &Path, runtime: &Path, session: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ba"))
         .args(args)
         .current_dir(dir)
-        .env("BLENDER_AGENT_SESSION", session)
-        .env("BLENDER_AGENT_RUNTIME_DIR", runtime)
-        .env_remove("BLENDER_AGENT_SCRIPT_MODULE_PATHS")
+        .env("BAKU_SESSION", session)
+        .env("BAKU_RUNTIME_DIR", runtime)
+        .env_remove("BAKU_SCRIPT_MODULE_PATHS")
         .output()
         .unwrap()
 }
@@ -85,7 +85,7 @@ fn script_file_imports_next_to_it_takes_module_paths_and_names_itself_in_errors(
 
     let _ = Command::new(env!("CARGO_BIN_EXE_ba"))
         .args(["daemon", "stop", "--session", &session])
-        .env("BLENDER_AGENT_RUNTIME_DIR", &runtime)
+        .env("BAKU_RUNTIME_DIR", &runtime)
         .output();
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -313,11 +313,7 @@ pub fn resolve_for_call(globals: &Globals) -> Result<Session, CliError> {
         let token = globals
             .token
             .clone()
-            .or_else(|| {
-                std::env::var("BLENDER_AGENT_TOKEN")
-                    .ok()
-                    .filter(|v| !v.is_empty())
-            })
+            .or_else(|| std::env::var("BAKU_TOKEN").ok().filter(|v| !v.is_empty()))
             .or_else(|| token_for_socket(&paths, socket));
         return Ok(Session {
             session_id: globals.session_name(),

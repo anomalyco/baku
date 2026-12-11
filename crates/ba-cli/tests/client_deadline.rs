@@ -28,9 +28,9 @@ impl Runtime {
         command
             .args(["--session", session])
             .args(args)
-            .env("BLENDER_AGENT_RUNTIME_DIR", &self.0)
-            .env("BLENDER_AGENT_GPU", "0")
-            .env("BLENDER_AGENT_CONFIG", self.0.join("config.json"))
+            .env("BAKU_RUNTIME_DIR", &self.0)
+            .env("BAKU_GPU", "0")
+            .env("BAKU_CONFIG", self.0.join("config.json"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -58,7 +58,7 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         let _ = Command::new(env!("CARGO_BIN_EXE_ba"))
             .args(["daemon", "stop", "--all", "--kill"])
-            .env("BLENDER_AGENT_RUNTIME_DIR", &self.0)
+            .env("BAKU_RUNTIME_DIR", &self.0)
             .output();
         let _ = std::fs::remove_dir_all(&self.0);
     }
@@ -298,9 +298,7 @@ fn mcp_waits_for_a_script_longer_than_the_silence_limit() {
     let runtime = Runtime::new("mcp");
     let session = "deadline-mcp";
     let mut command = runtime.command(session, &["mcp"]);
-    command
-        .env("BLENDER_AGENT_SESSION", session)
-        .stderr(Stdio::null());
+    command.env("BAKU_SESSION", session).stderr(Stdio::null());
     let mut mcp = command.spawn().expect("spawn ba mcp");
     let mut input = mcp.stdin.take().unwrap();
     let mut output = BufReader::new(mcp.stdout.take().unwrap());

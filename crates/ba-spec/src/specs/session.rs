@@ -5,10 +5,10 @@ const GPU_INFO: &str = r#"{
     "type": "object",
     "description": "Whether this session holds the GPU, and GPU module status.",
     "properties": {
-        "enabled": {"type": "boolean", "description": "Daemon uses the GPU (--gpu, BLENDER_AGENT_GPU or config.gpu, auto by default). false: GPU-free, so EEVEE/Workbench renders and GPU Cycles are refused."},
+        "enabled": {"type": "boolean", "description": "Daemon uses the GPU (--gpu, BAKU_GPU or config.gpu, auto by default). false: GPU-free, so EEVEE/Workbench renders and GPU Cycles are refused."},
         "backend": {"type": "string", "description": "NONE when GPU-free; 'lazy' until the GPU module initialises (init_gpu or the first GPU render); 'failed' when init_gpu could not initialise it; then VULKAN, OPENGL or METAL."},
         "cycles_device": {"type": "string", "description": "Cycles compute device type: OPTIX, CUDA, HIP, ONEAPI, METAL or CPU. Resolved at session start from config.cycles_device (AUTO takes the first usable of OPTIX, CUDA, HIP, ONEAPI, METAL). Which device a render uses is scene.cycles.device: GPU means this one, CPU means the CPU and takes no GPU slot. A fresh scene says CPU, as in Blender, and a .blend carries its own scene.cycles.device, so a scene with CPU renders on the CPU even in a GPU session; set the property from script.run (D and C) or pass render.frame's device. Which devices of the type are used is Blender's own list, preferences.addons[\"cycles\"].preferences.devices, filled at session start with use set: switch one off there to leave that device out, and Cycles renders on the CPU when none is left on. CPU in a GPU-free session, and when the machine has no usable compute device, which reason then says."},
-        "reason": {"type": "string", "description": "Why the session has the GPU or not, e.g. 'config gpu=false', 'env BLENDER_AGENT_GPU=0', 'config gpu=auto: no usable GPU device', 'init failed: ...'. Present whenever the daemon recorded it (always for ba-daemon)."},
+        "reason": {"type": "string", "description": "Why the session has the GPU or not, e.g. 'config gpu=false', 'env BAKU_GPU=0', 'config gpu=auto: no usable GPU device', 'init failed: ...'. Present whenever the daemon recorded it (always for ba-daemon)."},
         "cycles_kernels": {"type": "string", "enum": ["compiling", "ready", "failed"], "description": "Metal only: the Cycles kernels GPU renders load, compiled in the background from session start into Cycles' own cache. A cold cache (a new machine, macOS update or Blender version) takes minutes, once; a GPU render started while compiling waits for the same compile. Absent when there is nothing to compile."},
         "vendor": {"type": "string", "description": "Present once the GPU module is initialised."},
         "renderer": {"type": "string", "description": "Present once the GPU module is initialised."}
@@ -123,7 +123,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "properties": {
                             "commit": {"type": "string", "description": "Git commit of the daemon build, with a '-dirty' suffix when it was built from uncommitted changes."},
                             "date": {"type": "string"},
-                            "lib": {"type": "string", "description": "Path of the loaded libblender_agent."},
+                            "lib": {"type": "string", "description": "Path of the loaded libbaku."},
                             "lib_patch": {"type": ["string", "null"], "description": "First 12 hex digits of the sha256 of the shim patch; null when the lib dir has no .ba-lib-patch record."}
                         },
                         "required": ["commit", "date", "lib", "lib_patch"]

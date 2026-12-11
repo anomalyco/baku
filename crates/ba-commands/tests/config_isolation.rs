@@ -1,12 +1,12 @@
 //! Regression guard: tests must never write the user's real config
-//! (~/.config/blender-agent/config.json). config.set / config.reset used to persist
+//! (~/.config/baku/config.json). config.set / config.reset used to persist
 //! by default, so spec_contract.rs once reset the machine's config to defaults on
 //! every `cargo test --workspace`; the audit stays strict in case a call persists.
 //!
 //! Every test source (crates/*/tests, tear/src, tear/tests) that runs commands
 //! and can persist a config (names config.set / config.reset, calls
 //! persist_config, or dispatches every spec's examples) must point the config
-//! somewhere private: set_config_path_override, a daemon `config_path`, BLENDER_AGENT_CONFIG,
+//! somewhere private: set_config_path_override, a daemon `config_path`, BAKU_CONFIG,
 //! XDG_CONFIG_HOME or `--config`. A file without one passes only if each of its
 //! config.set / config.reset calls sends `"persist": false`.
 
@@ -19,7 +19,7 @@ const RUNS_COMMANDS: &[&str] = &["HandlerRegistry", "ba_daemon", "UnixStream", "
 const ISOLATION: &[&str] = &[
     "set_config_path_override(Some",
     "config_path: Some(",
-    "BLENDER_AGENT_CONFIG",
+    "BAKU_CONFIG",
     "XDG_CONFIG_HOME",
     "\"--config\"",
 ];
@@ -103,7 +103,7 @@ fn tests_that_persist_config_isolate_the_config_path() {
     assert!(
         offenders.is_empty(),
         "tests would write the user's real config; use set_config_path_override, \
-         BLENDER_AGENT_CONFIG or \"persist\": false:\n{}",
+         BAKU_CONFIG or \"persist\": false:\n{}",
         offenders.join("\n")
     );
 }

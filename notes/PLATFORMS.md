@@ -15,9 +15,9 @@ The Rust side keeps platform differences in a few modules; everything else is sh
 | --- | --- | --- | --- | --- |
 | Client/daemon transport | `ba_protocol::transport` | Unix socket | Unix socket | loopback TCP + endpoint file (named pipes planned) |
 | Socket path limit | `ba_supervisor::paths` | 100 bytes (`MAX_SOCKET_PATH_BYTES`) | the same; `sun_path` is 104 | no Unix sockets |
-| Runtime folder (records, life locks, sockets, logs) | `ba_protocol::platform::runtime_dir` | `~/.blender-agent` | `~/.blender-agent` | `%USERPROFILE%\.blender-agent` |
+| Runtime folder (records, life locks, sockets, logs) | `ba_protocol::platform::runtime_dir` | `~/.baku` | `~/.baku` | `%USERPROFILE%\.baku` |
 | Scratch (snapshots, mesh buffers, renders) | `ba_protocol::platform::scratch_dir` | `<runtime folder>/scratch` | `<runtime folder>/scratch` | `<runtime folder>\scratch` |
-| Config file | `ba_protocol::platform::config_dir` | `$XDG_CONFIG_HOME` or `~/.config` | `~/.config/blender-agent` | `%APPDATA%\blender-agent` |
+| Config file | `ba_protocol::platform::config_dir` | `$XDG_CONFIG_HOME` or `~/.config` | `~/.config/baku` | `%APPDATA%\baku` |
 | Owner-only files | `platform::OwnerOnly` | mode 0600 | mode 0600 | profile ACL (default) |
 | Session and GPU-slot locks | `ba_supervisor::{process, liveness, gpu_slot}` | `flock`; `pthread_atfork` closes them in forked children | the same | `File::try_lock` (`LockFileEx`) |
 | Signalling a lock holder | `ba_supervisor::liveness::send` | `pidfd_open` + `pidfd_send_signal` | `kill` right after the lock check | `OpenProcess`/`TerminateProcess` |
@@ -27,7 +27,7 @@ The Rust side keeps platform differences in a few modules; everything else is sh
 | GPU memory probe (admission headroom, pool VRAM guard) | `ba_supervisor::vram::GpuMemoryBackend` | NVML (dlopen) or none | none (`VRAM_UNKNOWN`; `max_workers` is the only limit) | NVML (dlopen) or none |
 | Cycles device | `cycles_device: AUTO` (default) | OPTIX > CUDA > HIP > ONEAPI > CPU | METAL > CPU | OPTIX > CUDA > HIP > ONEAPI > CPU |
 | Cycles kernels | Blender | CUDA cubins and OptiX PTX installed with the lib | compiled from source on first use; a GPU session compiles them in the background from its start (`gpu.cycles_kernels`) | as Linux |
-| Library name / search path | `blender-sys` | `libblender_agent.so`, rpath `$ORIGIN` | `libblender_agent.dylib`, rpath `@loader_path` | `blender_agent.dll`, no rpath (PATH / next to exe) |
+| Library name / search path | `blender-sys` | `libbaku.so`, rpath `$ORIGIN` | `libbaku.dylib`, rpath `@loader_path` | `baku.dll`, no rpath (PATH / next to exe) |
 | Headless GPU context | patch, GHOST headless system | Vulkan | Metal offscreen context, no `NSApplication` | Vulkan |
 | Console capture | `ba-commands/src/handlers/render_console.rs` | `dup2` on fds 1/2 onto an unlinked scratch file | the same | CRT `_dup`/`_dup2` on a temp file |
 | GPU cache folders | `ba-daemon` sets `XDG_CACHE_HOME` to the shared shader cache (`config.cache_dir`, default `<runtime folder>/shader-cache`), trimmed to `config.shader_cache_size` | NVIDIA's `nvidia/`, Blender's `blender/vk-spirv-cache` and `blender/vk-pipeline-cache`, Cycles' `optix/` and `cuda/` | Cycles' Metal kernels only: Blender's own cache folder is `~/Library/Caches/Blender` whatever `XDG_CACHE_HOME` says, and compiled Metal shaders go to the system's Metal cache (`$(getconf DARWIN_USER_CACHE_DIR)com.apple.metal`), which macOS bounds itself | `%LOCALAPPDATA%` |
@@ -37,8 +37,8 @@ its one costly kernel (raytrace, for Bevel and AO nodes: 71-90 s cold, compiled 
 NVIDIA driver) isn't among the base kernels a warm-up loads, so on Linux it would only add GPU work
 outside the slots.
 
-Every location can be overridden: `BLENDER_AGENT_RUNTIME_DIR`, `BLENDER_AGENT_CONFIG`,
-`BLENDER_AGENT_LIB_DIR`, `BLENDER_AGENT_GPU_MEMORY_PROBE`.
+Every location can be overridden: `BAKU_RUNTIME_DIR`, `BAKU_CONFIG`,
+`BAKU_LIB_DIR`, `BAKU_GPU_MEMORY_PROBE`.
 
 `ba-protocol` builds and passes clippy for `x86_64-pc-windows-gnu`
 (`cargo clippy -p ba-protocol --target x86_64-pc-windows-gnu`).
@@ -49,8 +49,8 @@ Every location can be overridden: `BLENDER_AGENT_RUNTIME_DIR`, `BLENDER_AGENT_CO
    Rust (`rustup`).
 2. Build and install the lib: `tools/build-blender.sh`. It clones Blender 5.3.0 and
    `lib/macos_arm64`, applies `patches/blender-5.3-ba-lib.patch` and installs
-   `libblender_agent.dylib` with its resources into `~/opt/blender-agent-lib`
-   (`BLENDER_AGENT_LIB_DIR`). It builds `WITH_HEADLESS`, so the daemon needs no GUI login and
+   `libbaku.dylib` with its resources into `~/opt/baku-lib`
+   (`BAKU_LIB_DIR`). It builds `WITH_HEADLESS`, so the daemon needs no GUI login and
    works over ssh. It pins `SDKROOT` to `xcrun`'s SDK: the compiler and Blender's CMake would
    otherwise pick different SDKs when both Xcode and the Command Line Tools are installed.
    About 15 minutes cold on an M4 Max (`JOBS=16`). An ad-hoc signature (the linker's) is
@@ -73,13 +73,13 @@ On macOS, keep in mind:
 1. **Blender library build** (L-XL). MSVC 2022 with Blender's precompiled
    `lib/windows_x64` (`make.bat update`, then CMake/Ninja or the VS generator).
    `WITH_PYTHON_MODULE` is supported on Windows (`bpy.pyd`), so the lib target follows it:
-   build `blender_agent.dll` plus its import library `blender_agent.lib`, define
+   build `baku.dll` plus its import library `baku.lib`, define
    `BA_API` as `__declspec(dllexport)` when building the DLL, install the Python runtime,
    datafiles and Blender's dependency DLLs (TBB, OpenImageIO, USD, ...) next to it.
-   `blender-sys` already picks `blender_agent.dll` and skips rpath; `ba-daemon.exe` must
+   `blender-sys` already picks `baku.dll` and skips rpath; `ba-daemon.exe` must
    find the DLLs: either install them next to the exe or call `SetDefaultDllDirectories`
-   / `AddDllDirectory` with `BLENDER_AGENT_LIB_DIR` before the first Blender call (needs
-   delay-loading the DLL, `/DELAYLOAD:blender_agent.dll`).
+   / `AddDllDirectory` with `BAKU_LIB_DIR` before the first Blender call (needs
+   delay-loading the DLL, `/DELAYLOAD:baku.dll`).
 2. **GPU backend** (M). Blender's GPU module has OpenGL, Vulkan and Metal backends; there is
    no Direct3D backend, so "D3D" is not an option for EEVEE/Workbench. Use Vulkan
    (`WITH_VULKAN_BACKEND=ON`, the same headless path as Linux) with OpenGL as fallback.
@@ -92,8 +92,8 @@ On macOS, keep in mind:
    `windows` machine's GPU needs; `AUTO` picks the first that has a device.
 4. **Transport** (M). Today: loopback TCP with an endpoint file holding
    `tcp 127.0.0.1:<port>`. Loopback ports are open to other local users, so the
-   supervisor must always set a token on Windows (`BLENDER_AGENT_TOKEN`, which the daemon
-   already checks). Better: a named-pipe backend (`\\.\pipe\blender-agent-<user>-<session>`)
+   supervisor must always set a token on Windows (`BAKU_TOKEN`, which the daemon
+   already checks). Better: a named-pipe backend (`\\.\pipe\baku-<user>-<session>`)
    with a DACL limited to the current user, implemented in `ba_protocol::transport`'s
    `imp` module with `windows-sys` (bindings only, keeps the CLI small). Callers do not
    change.

@@ -17,7 +17,7 @@ use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void};
 use std::sync::OnceLock;
 
 /// Environment variable that turns VRAM readings off: `none` (tests of the unknown path).
-pub const ENV_GPU_MEMORY_PROBE: &str = "BLENDER_AGENT_GPU_MEMORY_PROBE";
+pub const ENV_GPU_MEMORY_PROBE: &str = "BAKU_GPU_MEMORY_PROBE";
 
 /// Where GPU memory readings come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,7 +128,7 @@ fn load_nvml() -> Option<Nvml> {
 }
 
 /// NVML, loaded and initialised on first use; None when unavailable or turned off with
-/// BLENDER_AGENT_GPU_MEMORY_PROBE=none. Nothing is loaded on a machine without an NVIDIA driver.
+/// BAKU_GPU_MEMORY_PROBE=none. Nothing is loaded on a machine without an NVIDIA driver.
 fn nvml() -> Option<&'static Nvml> {
     static NVML: OnceLock<Option<Nvml>> = OnceLock::new();
     NVML.get_or_init(|| {

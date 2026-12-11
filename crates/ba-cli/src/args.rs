@@ -36,32 +36,26 @@ pub struct Globals {
 }
 
 impl Globals {
-    /// Precedence: --session, then $BLENDER_AGENT_SESSION, then "default".
+    /// Precedence: --session, then $BAKU_SESSION, then "default".
     pub fn session_name(&self) -> String {
         self.session
             .clone()
-            .or_else(|| {
-                std::env::var("BLENDER_AGENT_SESSION")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            })
+            .or_else(|| std::env::var("BAKU_SESSION").ok().filter(|s| !s.is_empty()))
             .unwrap_or_else(|| "default".to_string())
     }
 
     /// True when the caller explicitly selected a session via `--session` or
-    /// `$BLENDER_AGENT_SESSION`.
+    /// `$BAKU_SESSION`.
     pub fn has_explicit_session(&self) -> bool {
         self.session.is_some()
-            || std::env::var("BLENDER_AGENT_SESSION")
+            || std::env::var("BAKU_SESSION")
                 .ok()
                 .is_some_and(|s| !s.is_empty())
     }
 
     #[allow(dead_code)]
     pub fn token_from_env(&self) -> Option<String> {
-        std::env::var("BLENDER_AGENT_TOKEN")
-            .ok()
-            .filter(|s| !s.is_empty())
+        std::env::var("BAKU_TOKEN").ok().filter(|s| !s.is_empty())
     }
 }
 
@@ -327,7 +321,7 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
             "Serve the command registry as MCP tools over stdio (scene.inspect -> scene_inspect,\n",
             "plus ba_describe and ba_session_use, which switches the session this server drives).\n",
             "The session's daemon starts on first use, with the GPU when the machine has one\n",
-            "(BLENDER_AGENT_GPU=1/0 forces it). Keep the outputSchemas for code mode;\n",
+            "(BAKU_GPU=1/0 forces it). Keep the outputSchemas for code mode;\n",
             "--no-output-schema halves tools/list for direct-MCP clients.\n"
         ),
         "daemon" => concat!(
@@ -341,7 +335,7 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
             "Run a JavaScript file (or stdin) with script.run in the session's daemon and\n",
             "print its result; ba describe script.run --full shows the program's globals. FILE's\n",
             "relative imports resolve next to it and errors name it. --module_paths takes a\n",
-            "path list like BLENDER_AGENT_SCRIPT_MODULE_PATHS (or a JSON array); relative\n",
+            "path list like BAKU_SCRIPT_MODULE_PATHS (or a JSON array); relative\n",
             "paths are made absolute.\n"
         ),
         "guide" => {

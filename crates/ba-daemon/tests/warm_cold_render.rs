@@ -61,7 +61,7 @@ fn manager(root: &Path) -> SessionManager {
     let mut manager = SessionManager::new(Some(root.join("rt")), base);
     manager.set_daemon_launcher(
         ba_supervisor::DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon"))
-            .env("BLENDER_AGENT_CONFIG", config_file.as_os_str()),
+            .env("BAKU_CONFIG", config_file.as_os_str()),
     );
     manager.set_init_gpu(false);
     manager

@@ -188,7 +188,7 @@ fn config_writes_touch_only_the_named_keys() {
     )
     .unwrap();
     // SAFETY: set before the daemon or any other thread starts; this test is alone in its binary.
-    unsafe { std::env::set_var("BLENDER_AGENT_GPU_SLOT_PREFIX", "/tmp/env-prefix") };
+    unsafe { std::env::set_var("BAKU_GPU_SLOT_PREFIX", "/tmp/env-prefix") };
 
     let client_socket = socket.clone();
     let client_config = config_path.clone();

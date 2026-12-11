@@ -1,7 +1,7 @@
-//! Wire protocol, error codes, config, framing, transport and platform paths for blender-agent.
+//! Wire protocol, error codes, config, framing, transport and platform paths for Baku.
 //!
 //! The crate intentionally has no Blender dependency: the fast CLI and the MCP
-//! server can speak this protocol without loading libblender_agent.so.
+//! server can speak this protocol without loading libbaku.so.
 
 pub mod config;
 pub mod error;

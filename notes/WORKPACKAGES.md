@@ -10,7 +10,7 @@ All 18 packages branch cleanly from `main` in pre-created git worktrees (`../ba-
 2. **100% Pure Rust:** Write ONLY Rust in your crates. NEVER add Python files or subprocess calls to `blender`.
 3. **In-Process Blender Single-Init Rule:** In any integration test binary that calls `BlenderEngine::init_default(...)`, Blender can only be initialized ONCE per OS process! Put all in-process tests in ONE `#[test] fn ...()` (calling `file_reset` between sub-cases) OR use `std::sync::OnceLock` / `--test-threads=1`.
 4. **GPU-Light Rule:** Any render test MUST use tiny frames (`160x90` or `320x180`, `2–4` samples) and prefer `BLENDER_WORKBENCH` or `eevee_fast` (`simplify_subdiv = 0`). Never leave `ba-daemon` processes running after tests!
-5. **Pre-installed Blender lib:** `~/opt/blender-agent-lib/libblender_agent.so` is ALREADY built and linked automatically via `.cargo/config.toml` (zero env vars needed!).
+5. **Pre-installed Blender lib:** `~/opt/baku-lib/libbaku.so` is ALREADY built and linked automatically via `.cargo/config.toml` (zero env vars needed!).
 6. **Agent-First Specs & Errors:** Every `CommandSpec` must explain *what it does*, *when_to_use* vs alternatives, *side_effects*, *cost_hint*, exact units (meters, radians vs degrees, 0..1), and an example. Every `CommandError` must carry a helpful `.with_hint(...)`.
 7. **Verification command:**
    ```bash

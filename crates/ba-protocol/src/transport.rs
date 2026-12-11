@@ -7,7 +7,7 @@
 //! - Unix (Linux, macOS, BSD): a Unix-domain stream socket at that path.
 //! - Other platforms (Windows): loopback TCP. The daemon binds `127.0.0.1:0` and writes
 //!   `tcp 127.0.0.1:<port>` into the endpoint file; clients read the file and connect. The daemon's
-//!   auth token (`BLENDER_AGENT_TOKEN`) is what keeps other local users out, so set one there.
+//!   auth token (`BAKU_TOKEN`) is what keeps other local users out, so set one there.
 //!   A named-pipe backend can replace this module's `imp` without changing any caller.
 
 use std::io;

@@ -149,7 +149,7 @@ pub enum ShmError {
     },
     #[error("invalid mesh buffer: {0}")]
     Invalid(String),
-    #[error("not a blender-agent mesh buffer (bad magic)")]
+    #[error("not a Baku mesh buffer (bad magic)")]
     BadMagic,
     #[error("unsupported mesh buffer version {0}")]
     UnsupportedVersion(u32),

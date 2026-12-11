@@ -722,15 +722,15 @@ impl Mcp {
         cmd.arg("mcp")
             .arg("--session")
             .arg(daemon.session())
-            .env("BLENDER_AGENT_SOCKET", daemon.socket())
+            .env("BAKU_SOCKET", daemon.socket())
             // An explicit socket never autostarts; be explicit so a vanished daemon can never
             // make the child spawn a second one.
-            .env("BLENDER_AGENT_MCP_AUTOSTART", "0")
+            .env("BAKU_MCP_AUTOSTART", "0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         if let Some(token) = daemon.token() {
-            cmd.env("BLENDER_AGENT_TOKEN", token);
+            cmd.env("BAKU_TOKEN", token);
         }
         let mut child = cmd.spawn().map_err(|e| {
             Failure::assert("mcp-start", format!("spawn {} mcp: {e}", bin.display()))

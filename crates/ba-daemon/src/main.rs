@@ -1,7 +1,7 @@
 //! `ba-daemon` command line (RS-15).
 //!
 //! Spawned by `ba-supervisor` / `ba daemon start`. Prints `READY <socket>` once
-//! bound. GPU: `--gpu` / `--no-gpu`, else BLENDER_AGENT_GPU, else config gpu (default
+//! bound. GPU: `--gpu` / `--no-gpu`, else BAKU_GPU, else config gpu (default
 //! auto: on when this machine has a usable GPU device). The GPU module itself initialises
 //! lazily, so an idle daemon holds no VRAM.
 
@@ -25,9 +25,9 @@ fn usage() {
          Options:\n\
            --socket PATH            Unix socket to listen on (default: <runtime folder>/sockets/<session>.sock)\n\
            --session NAME           Session id reported by session.info (default 'default')\n\
-           --token TOKEN            Required request token (or BLENDER_AGENT_TOKEN)\n\
+           --token TOKEN            Required request token (or BAKU_TOKEN)\n\
            --gpu | --init-gpu       Use Blender's GPU backend (Vulkan, Metal or OpenGL) and Cycles GPU devices.\n\
-                                    Default: BLENDER_AGENT_GPU, else config gpu (auto = when a usable GPU\n\
+                                    Default: BAKU_GPU, else config gpu (auto = when a usable GPU\n\
                                     device exists). Initialised lazily: no VRAM is held while idle.\n\
            --no-gpu                 Force GPU-free mode\n\
            --idle-shutdown SECS     Exit after SECS idle with no clients/jobs (0 disables)\n\
@@ -42,27 +42,31 @@ fn usage() {
 
 fn main() {
     ba_supervisor::boot::enter(ba_supervisor::boot::Stage::Setup);
+    let names = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
+    if let Some(notice) = ba_daemon::renamed_env_notice(names) {
+        eprintln!("{notice}");
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut opts = ServerOptions {
-        token: std::env::var("BLENDER_AGENT_TOKEN")
+        token: std::env::var("BAKU_TOKEN")
             .ok()
             .filter(|token| !token.is_empty()),
         ..ServerOptions::default()
     };
     // --gpu / --no-gpu, or the deprecated BA_INIT_GPU; otherwise the config decides below.
     let mut gpu_flag: Option<(bool, String)> = None;
-    if std::env::var_os("BLENDER_AGENT_GPU").is_none()
+    if std::env::var_os("BAKU_GPU").is_none()
         && let Ok(raw) = std::env::var("BA_INIT_GPU")
     {
-        eprintln!("[ba-daemon] warning: BA_INIT_GPU is deprecated; use BLENDER_AGENT_GPU instead");
+        eprintln!("[ba-daemon] warning: BA_INIT_GPU is deprecated; use BAKU_GPU instead");
         gpu_flag = Some((parse_bool(&raw), format!("env BA_INIT_GPU={}", raw.trim())));
     }
-    if let Ok(raw) = std::env::var("BLENDER_AGENT_IDLE_SHUTDOWN_SECS")
+    if let Ok(raw) = std::env::var("BAKU_IDLE_SHUTDOWN_SECS")
         && let Ok(secs) = raw.trim().parse::<u64>()
     {
         opts.idle_shutdown = Some(Duration::from_secs(secs));
     }
-    if let Ok(raw) = std::env::var("BLENDER_AGENT_CONFIG")
+    if let Ok(raw) = std::env::var("BAKU_CONFIG")
         && !raw.trim().is_empty()
     {
         opts.config_path = Some(PathBuf::from(raw));
@@ -154,7 +158,7 @@ fn main() {
     let cli_override = match &gpu_flag {
         Some((false, flag)) if flag == "--no-gpu" => true,
         Some((true, flag)) if flag == "--gpu" => {
-            std::env::var("BLENDER_AGENT_GPU").ok().as_deref() != Some("1")
+            std::env::var("BAKU_GPU").ok().as_deref() != Some("1")
         }
         _ => false,
     };
@@ -162,7 +166,7 @@ fn main() {
         Some((enabled, reason)) => ba_protocol::GpuDecision { enabled, reason },
         None => config.gpu_decision(ba_protocol::platform::usable_gpu_device),
     };
-    // A supervisor already decided (and passed --gpu and BLENDER_AGENT_GPU to match): keep its why,
+    // A supervisor already decided (and passed --gpu and BAKU_GPU to match): keep its why,
     // unless an explicit --no-gpu or contradicting --gpu flag overrode it.
     if !cli_override
         && let Ok(reason) = std::env::var(ba_protocol::platform::ENV_GPU_REASON)

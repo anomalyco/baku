@@ -1,8 +1,8 @@
-# blender-agent v2 — Pure-Rust In-Process Blender Rewrite
+# Baku v2 — Pure-Rust In-Process Blender Rewrite
 
 > **Historical record.** This is the REWRITE plan and its measurements. It mentions the scenes, hardware and paths used at the time (for example a clay-style production scene and an RTX 5090 on Linux); those are examples, not requirements. The current interface is scene-, style- and platform-neutral: see [AGENT_GUIDE](docs/AGENT_GUIDE.md), [COMMANDS](docs/COMMANDS.md) and [PLATFORMS](docs/PLATFORMS.md).
 
-**License:** GPL-3.0-or-later (Rust links Blender 5.3.0 directly in-process via `libblender_agent.so`).  
+**License:** GPL-3.0-or-later (Rust links Blender 5.3.0 directly in-process via `libbaku.so`).  
 **Reference oracle:** The Milestone 1 Python implementation is preserved at git tag `python-m1`. Once all 18 Rust work packages integrate and pass `cargo test`, the old Python code is removed from `main`.
 
 ---
@@ -29,7 +29,7 @@ Our entire implementation is **100% pure Rust**, split cleanly into two native b
                                        | 4-byte u32 BE length-prefixed JSON
                                        v
   +------------------------------------------------------------------------+
-  |  `ba-daemon`  (Pure Rust session daemon — links `libblender_agent.so`) |
+  |  `ba-daemon`  (Pure Rust session daemon — links `libbaku.so`) |
   |  * In-process Blender 5.3.0 (Vulkan EEVEE + Cycles CUDA/OptiX + Py3.13)|
   |  * Main-thread command actor + multi-client socket server              |
   |  * Priority job queue with live per-frame progress & cancellation      |
@@ -42,7 +42,7 @@ Our entire implementation is **100% pure Rust**, split cleanly into two native b
                                        | Direct in-process C ABI (`ba_*`)
                                        v
   +------------------------------------------------------------------------+
-  |  `libblender_agent.so` (Blender 5.3.0 + thin `ba_shim.cc`, GPL-3.0)    |
+  |  `libbaku.so` (Blender 5.3.0 + thin `ba_shim.cc`, GPL-3.0)    |
   |  * Built from pinned Blender v5.3.0 (02f0899d78e3), WITH_HEADLESS=ON,  |
   |    WITH_VULKAN_BACKEND=ON, WITH_CYCLES=ON (CUDA+OptiX), WITH_PYTHON=ON |
   |  * Embedded Python is ONLY an agent-facing capability (`python.exec`,   |
@@ -52,14 +52,14 @@ Our entire implementation is **100% pure Rust**, split cleanly into two native b
 
 ### Why Two Binaries (`ba` vs `ba-daemon`)?
 We measured a huge systems win during skeleton prototyping:
-- When `ba` linked `libblender_agent.so` directly, Linux `ld.so` spent **45.05 ms** loading & relocating Blender's 227 MB library + 60 bundled shared libs before `main()` even ran.
-- Splitting `ba` (760 KB, links only `libc.so.6`) from `ba-daemon` (848 KB, links `libblender_agent.so`) dropped end-to-end `ba --socket ... session.ping` to **0.31 ms** — a **106× speedup** over `uv run ba` (32.95 ms) and **87× faster** than `.venv/bin/ba` (26.93 ms)!
+- When `ba` linked `libbaku.so` directly, Linux `ld.so` spent **45.05 ms** loading & relocating Blender's 227 MB library + 60 bundled shared libs before `main()` even ran.
+- Splitting `ba` (760 KB, links only `libc.so.6`) from `ba-daemon` (848 KB, links `libbaku.so`) dropped end-to-end `ba --socket ... session.ping` to **0.31 ms** — a **106× speedup** over `uv run ba` (32.95 ms) and **87× faster** than `.venv/bin/ba` (26.93 ms)!
 
 ---
 
 ## 2. Cargo Workspace Layout (12 Crates)
 
-| Crate | Purpose | Links `libblender_agent.so`? |
+| Crate | Purpose | Links `libbaku.so`? |
 |---|---|---:|
 | `crates/blender-sys` | Raw + safe RAII FFI bindings to all 33 `ba_*` C ABI functions (`BlenderEngine`). | **Yes** |
 | `crates/ba-protocol` | 4-byte length-prefixed JSON framing, `Request`/`Response`/`ProgressEvent`, `ErrorCode` + `fix_hint`, `BaConfig`, `/dev/shm` binary mesh buffers. | No |
@@ -97,7 +97,7 @@ All measurements taken on `linux` (32-core Ryzen 9 9950X3D, NVIDIA GeForce RTX 5
 | 6-frame 320×180 contact sheet | 6,297 ms (1,044 ms/frame) | ~2.2 s (ONE `RE_RenderAnim` + Rust `image` tile!) | <= 2.5 s (EEVEE full), <= 1.6 s (`eevee_fast`), <= 0.2 s (`workbench`) |
 | Cold shader compile vs shared disk Vulkan cache | 63.48 s (empty cache) / 2.43 s (cached) | 44.5 s (1st ever) → **1.55 s** (disk cache hit, **28.8× faster!**) | <= 2.0 s warm-cache boot, 0 s on warm worker pool |
 | Cycles GPU (RTX 5090 headless) | Untested | **OPTIX & CUDA BOTH PROVEN!** (non-blank volumetric clay render) | Full Cycles OptiX/CUDA support |
-| Binary / library footprint | 1.3 GB portable Blender + Python venv | `ba` **760 KB**, `ba-daemon` **848 KB**, `libblender_agent.so` **227 MB** (1.2 GB portable bundle) | < 2 MB Rust binaries |
+| Binary / library footprint | 1.3 GB portable Blender + Python venv | `ba` **760 KB**, `ba-daemon` **848 KB**, `libbaku.so` **227 MB** (1.2 GB portable bundle) | < 2 MB Rust binaries |
 
 ### Key Performance Findings Baked into the Design
 1. **Why separate `render.render()` calls took 1.0–1.25 s on `clay.blend`:** Every single call creates and destroys a fresh render `Depsgraph` across 58 `SUBSURF` + 146 `DISPLACE` modifiers (~800 ms CPU).

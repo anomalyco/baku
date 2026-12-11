@@ -6,7 +6,7 @@ index 99491051..bc329bd7 100644
    OFF
  )
  mark_as_advanced(WITH_PYTHON_SAFETY)
-+option(WITH_BLENDER_AGENT_LIB "Build Blender as a shared library (libblender_agent.so) with C ABI shim" OFF)
++option(WITH_BAKU_LIB "Build Blender as a shared library (libbaku.so) with C ABI shim" OFF)
  option(WITH_PYTHON_MODULE "\
  Enable building as a Python module which runs without a user interface, \
  like running regular Blender in background mode. \
@@ -15,8 +15,8 @@ index 99491051..bc329bd7 100644
  endif()
  
 +# Build-wide: code outside source/creator tells library mode apart too (BLI_subprocess.hh).
-+if(WITH_BLENDER_AGENT_LIB)
-+  add_definitions(-DWITH_BLENDER_AGENT_LIB)
++if(WITH_BAKU_LIB)
++  add_definitions(-DWITH_BAKU_LIB)
 +endif()
 +
  # NDEBUG is the standard C define to disable asserts.
@@ -464,7 +464,7 @@ index 5f5a06ad..9fe067bb 100644
    for (Geometry *geom : scene->geometry) {
      const bool prev_has_volume = geom->has_volume;
      geom->has_volume = false;
-+    /* blender-agent: recomputed from the used shaders below like has_volume. It was only ever
++    /* Baku: recomputed from the used shaders below like has_volume. It was only ever
 +     * set, so with persistent data a mesh whose SSS material was replaced stayed "instanced"
 +     * (static transform not applied), unlike a fresh render of the same scene. */
 +    geom->has_surface_bssrdf = false;
@@ -680,9 +680,9 @@ index a322defa..3896d809 100644
   */
  
 -#if defined(_WIN32) || defined(__linux__)
-+/* Not in the blender-agent library: a subprocess runs the current executable, which there is the
++/* Not in the Baku library: a subprocess runs the current executable, which there is the
 + * host program (ba-daemon), not Blender, so every worker would start another host. */
-+#if (defined(_WIN32) || defined(__linux__)) && !defined(WITH_BLENDER_AGENT_LIB)
++#if (defined(_WIN32) || defined(__linux__)) && !defined(WITH_BAKU_LIB)
  #  define BLI_SUBPROCESS_SUPPORT 1
  #else
  #  define BLI_SUBPROCESS_SUPPORT 0
@@ -1437,7 +1437,7 @@ index 30ed919d..822d0c5c 100644
    add_definitions(-DWITH_EXPERIMENTAL_FEATURES)
  endif()
  
-+if(WITH_BLENDER_AGENT_LIB)
++if(WITH_BAKU_LIB)
 +  # bpy.app without Python, for the agent library's binding.
 +  list(APPEND SRC
 +    bpy_app_agent.cc
@@ -1871,7 +1871,7 @@ index 00000000..2c6eabdb
 +/** \file
 + * \ingroup pythonintern
 + *
-+ * `bpy.app` without Python, for the agent library (`WITH_BLENDER_AGENT_LIB`).
++ * `bpy.app` without Python, for the agent library (`WITH_BAKU_LIB`).
 + */
 +
 +#pragma once
@@ -2303,7 +2303,7 @@ index 9ce8c924..9adb857e 100644
    return ret;
  }
  
-+#ifdef WITH_BLENDER_AGENT_LIB
++#ifdef WITH_BAKU_LIB
 +Vector<std::pair<StringRefNull, bool>> BPY_app_build_options_items()
 +{
 +  const auto values = builtopts_values();
@@ -2324,7 +2324,7 @@ index 2f7ef005..59704969 100644
  
  #include <Python.h>
  
-+#ifdef WITH_BLENDER_AGENT_LIB
++#ifdef WITH_BAKU_LIB
 +#  include "BLI_string_ref.hh"
 +#  include "BLI_vector.hh"
 +#endif
@@ -2333,7 +2333,7 @@ index 2f7ef005..59704969 100644
  
  [[nodiscard]] PyObject *BPY_app_build_options_struct();
  
-+#ifdef WITH_BLENDER_AGENT_LIB
++#ifdef WITH_BAKU_LIB
 +/** bpy.app.build_options without Python: each option's name and value, in their order. */
 +Vector<std::pair<StringRefNull, bool>> BPY_app_build_options_items();
 +#endif
@@ -2580,7 +2580,7 @@ index 75b66379..43cc0bd7 100644
  
  # message(STATUS "Configuring blender")
 -if(WITH_PYTHON_MODULE)
-+if(WITH_BLENDER_AGENT_LIB)
++if(WITH_BAKU_LIB)
 +  list(APPEND SRC
 +    ba_shim.cc
 +    ba_shim_scene.cc
@@ -2605,7 +2605,7 @@ index 75b66379..43cc0bd7 100644
 +  set_target_properties(
 +    blender
 +    PROPERTIES
-+      OUTPUT_NAME blender_agent
++      OUTPUT_NAME baku
 +      INSTALL_RPATH "${_ba_origin};${_ba_origin}/lib"
 +      BUILD_WITH_INSTALL_RPATH FALSE
 +  )
@@ -2617,7 +2617,7 @@ index 75b66379..43cc0bd7 100644
        set(TARGETDIR_VER ${PYTHON_SITE_PACKAGES}/bpy/${BLENDER_VERSION})
        set(TARGETDIR_LIB ${PYTHON_SITE_PACKAGES}/bpy/lib)
      endif()
-+  elseif(WITH_BLENDER_AGENT_LIB)
++  elseif(WITH_BAKU_LIB)
 +    set(TARGETDIR_VER "${BLENDER_VERSION}")
 +    set(TARGETDIR_TEXT ".")
 +    set(TARGETDIR_LIB "lib")
@@ -2628,7 +2628,7 @@ index 75b66379..43cc0bd7 100644
        DESTINATION "."
      )
  
-+    if(WITH_BLENDER_AGENT_LIB)
++    if(WITH_BAKU_LIB)
 +      install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/ba_shim.h DESTINATION "include")
 +    endif()
 +
@@ -2652,7 +2652,7 @@ index 75b66379..43cc0bd7 100644
 -    OUTPUT_VARIABLE BLENDER_DATE
 -    OUTPUT_STRIP_TRAILING_WHITESPACE
 -  )
-+  if(WITH_BLENDER_AGENT_LIB)
++  if(WITH_BAKU_LIB)
 +    # Same flat layout as the Linux portable install:
 +    # the library, `lib/`, `${BLENDER_VERSION}/` and `include/ba_shim.h`.
 +    install(
@@ -2791,7 +2791,7 @@ index 75b66379..43cc0bd7 100644
    endif()
  
 -  if(NOT WITH_PYTHON_MODULE AND WITH_PYTHON AND WITH_PYTHON_INSTALL)
-+  if(NOT WITH_PYTHON_MODULE AND NOT WITH_BLENDER_AGENT_LIB AND WITH_PYTHON AND WITH_PYTHON_INSTALL)
++  if(NOT WITH_PYTHON_MODULE AND NOT WITH_BAKU_LIB AND WITH_PYTHON AND WITH_PYTHON_INSTALL)
      cmake_path(GET PYTHON_EXECUTABLE FILENAME PYTHON_EXECUTABLE_NAME_ONLY)
      configure_file(
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
@@ -2801,7 +2801,7 @@ index 00000000..a6210cf5
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
 @@ -0,0 +1,3080 @@
-+/* SPDX-FileCopyrightText: 2026 blender-agent contributors
++/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
 +
@@ -5887,10 +5887,10 @@ index 00000000..95c8608d
 --- /dev/null
 +++ b/source/creator/ba_shim.h
 @@ -0,0 +1,383 @@
-+/* SPDX-FileCopyrightText: 2026 blender-agent contributors
++/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
-+ * Thin, generic C ABI shim compiled directly into libblender_agent.so.
++ * Thin, generic C ABI shim compiled directly into libbaku.so.
 + * Rust crates link this library in-process via blender-sys (FFI).
 + */
 +
@@ -6276,7 +6276,7 @@ index 00000000..c5600886
 --- /dev/null
 +++ b/source/creator/ba_shim_anim.cc
 @@ -0,0 +1,544 @@
-+/* SPDX-FileCopyrightText: 2026 blender-agent contributors
++/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
 + * Pure C++ Driver (with BKE_driver_has_simple_expression guard), 5.x Layered Action
@@ -6826,7 +6826,7 @@ index 00000000..4d1fb359
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
 @@ -0,0 +1,1785 @@
-+/* SPDX-FileCopyrightText: 2026 blender-agent contributors
++/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
 + * Pure C++ deep scene inspection, validation facts, RNA/operator/node-socket oracle,
@@ -8617,10 +8617,10 @@ index 00000000..04079b86
 --- /dev/null
 +++ b/source/creator/ba_shim_health.cc
 @@ -0,0 +1,612 @@
-+/* SPDX-FileCopyrightText: 2026 blender-agent contributors
++/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later */
 +
-+/* Scene health facts for blender-agent (ba_inspect_op_json op "health_facts"): invalid drivers on
++/* Scene health facts for Baku (ba_inspect_op_json op "health_facts"): invalid drivers on
 + * any datablock, dependency cycles found by the depsgraph relations builder, zero-scale objects,
 + * missing image files, render-visible geometry without a material, compositor trees renders skip
 + * and datablock counts.
@@ -9235,7 +9235,7 @@ index 00000000..dd97fb97
 --- /dev/null
 +++ b/source/creator/ba_shim_internal.hh
 @@ -0,0 +1,113 @@
-+/* SPDX-FileCopyrightText: 2026 blender-agent contributors
++/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
 +
@@ -9354,10 +9354,10 @@ index 00000000..4f94262d
 --- /dev/null
 +++ b/source/creator/ba_shim_library.cc
 @@ -0,0 +1,751 @@
-+/* SPDX-FileCopyrightText: 2026 blender-agent contributors
++/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later */
 +
-+/* Library .blend access for blender-agent (ba_library_json):
++/* Library .blend access for Baku (ba_library_json):
 + * - "list": what a .blend offers, without opening it as a scene (data-block names per
 + *   bpy.data collection, plus the asset metadata of the ones marked as assets).
 + * - "load": append or link named data-blocks from it, the C side of bpy.data.libraries.load,
@@ -10514,7 +10514,7 @@ index 00000000..939f0175
 --- /dev/null
 +++ b/source/creator/ba_shim_nodes.cc
 @@ -0,0 +1,488 @@
-+/* SPDX-FileCopyrightText: 2026 blender-agent contributors
++/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
 + * Pure C++ unified Material, NodeTree (Shader / World / NodeGroup / Compositor / GeoNodes) primitives.
@@ -11008,11 +11008,11 @@ index 00000000..46cc2adf
 --- /dev/null
 +++ b/source/creator/ba_shim_rig.cc
 @@ -0,0 +1,247 @@
-+/* SPDX-FileCopyrightText: 2026 blender-agent contributors
++/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later */
 +
 +/** \file
-+ * blender-agent rig ops: vertex groups listed, removed and cleared, and weights from flat
++ * Baku rig ops: vertex groups listed, removed and cleared, and weights from flat
 + * arrays. No operators, no selection, no mode switch. */
 +
 +#include "ba_shim_internal.hh"
@@ -11261,7 +11261,7 @@ index 00000000..61f95be5
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
 @@ -0,0 +1,4581 @@
-+/* SPDX-FileCopyrightText: 2026 blender-agent contributors
++/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
 + * Handle-based RNA access for scripts (psychoscript D / C), modelled on bpy_rna.cc: a script
@@ -15848,7 +15848,7 @@ index 00000000..afaf50d3
 --- /dev/null
 +++ b/source/creator/ba_shim_scene.cc
 @@ -0,0 +1,403 @@
-+/* SPDX-FileCopyrightText: 2026 blender-agent contributors
++/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
 + * Pure C++ object, collection, curve, mesh, BMesh, modifier, constraint & datablock primitives.
@@ -16257,7 +16257,7 @@ index 00000000..41aa78a4
 --- /dev/null
 +++ b/source/creator/ba_shim_spatial.cc
 @@ -0,0 +1,1067 @@
-+/* SPDX-FileCopyrightText: 2026 blender-agent contributors
++/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
 + * Spatial query facts: per-frame camera data and object world bounds, camera-space extents of
@@ -17333,7 +17333,7 @@ index 4257fd0a..ca68b50a 100644
  #include "BKE_volume.hh"
  
 -#ifndef WITH_PYTHON_MODULE
-+#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_BLENDER_AGENT_LIB)
++#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BAKU_LIB)) && !defined(WITH_BAKU_LIB)
  #  include "BLI_args.hh"
  #endif
  
@@ -17342,7 +17342,7 @@ index 4257fd0a..ca68b50a 100644
  /* When building as a Python module, don't use special argument handling
   * so the module loading logic can control the `argv` & `argc`. */
 -#if defined(WIN32) && !defined(WITH_PYTHON_MODULE)
-+#if defined(WIN32) && !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB))
++#if defined(WIN32) && !(defined(WITH_PYTHON_MODULE) || defined(WITH_BAKU_LIB))
  #  define USE_WIN32_UNICODE_ARGS
  #endif
  
@@ -17351,7 +17351,7 @@ index 4257fd0a..ca68b50a 100644
  /** Free data on early exit (if Python calls `sys.exit()` while parsing args for eg). */
  struct CreatorAtExitData {
 -#ifndef WITH_PYTHON_MODULE
-+#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_BLENDER_AGENT_LIB)
++#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BAKU_LIB)) && !defined(WITH_BAKU_LIB)
    bArgs *ba;
  #endif
  
@@ -17360,7 +17360,7 @@ index 4257fd0a..ca68b50a 100644
    CreatorAtExitData *app_init_data = static_cast<CreatorAtExitData *>(user_data);
  
 -#ifndef WITH_PYTHON_MODULE
-+#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_BLENDER_AGENT_LIB)
++#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BAKU_LIB)) && !defined(WITH_BAKU_LIB)
    if (app_init_data->ba) {
      BLI_args_destroy(app_init_data->ba);
      app_init_data->ba = nullptr;
@@ -17369,7 +17369,7 @@ index 4257fd0a..ca68b50a 100644
   * \{ */
  
 -#ifdef WITH_PYTHON_MODULE
-+#if defined(WITH_BLENDER_AGENT_LIB)
++#if defined(WITH_BAKU_LIB)
 +static bContext *g_ba_context = nullptr;
 +
 +int ba_creator_enter(int argc, const char **argv);
@@ -17397,7 +17397,7 @@ index 4257fd0a..ca68b50a 100644
  /* Rename the `main(..)` function, allowing Python initialization to call it. */
  #  define main blender::main_python_enter
 -#endif /* WITH_PYTHON_MODULE */
-+#endif /* WITH_BLENDER_AGENT_LIB / WITH_PYTHON_MODULE */
++#endif /* WITH_BAKU_LIB / WITH_PYTHON_MODULE */
  
  /** \} */
  
@@ -17406,7 +17406,7 @@ index 4257fd0a..ca68b50a 100644
  
    bContext *C;
 -#ifndef WITH_PYTHON_MODULE
-+#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_BLENDER_AGENT_LIB)
++#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BAKU_LIB)) && !defined(WITH_BAKU_LIB)
    bArgs *ba;
  #endif
  
@@ -17415,7 +17415,7 @@ index 4257fd0a..ca68b50a 100644
    app_init_data_early_exit.C = C;
  
 -#ifdef WITH_PYTHON_MODULE
-+#if defined(WITH_BLENDER_AGENT_LIB)
++#if defined(WITH_BAKU_LIB)
 +#  undef main
 +  g_ba_context = C;
 +#elif defined(WITH_PYTHON_MODULE)
@@ -17427,7 +17427,7 @@ index 4257fd0a..ca68b50a 100644
    main_callback_setup();
  
 -#if defined(__APPLE__) && !defined(WITH_PYTHON_MODULE) && !defined(WITH_HEADLESS)
-+#if defined(__APPLE__) && !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_HEADLESS)
++#if defined(__APPLE__) && !(defined(WITH_PYTHON_MODULE) || defined(WITH_BAKU_LIB)) && !defined(WITH_HEADLESS)
    /* Patch to ignore argument finder gives us (PID?). */
    if (argc == 2 && STRPREFIX(argv[1], "-psn_")) {
      static char firstfilebuf[512];
@@ -17436,7 +17436,7 @@ index 4257fd0a..ca68b50a 100644
  
  /* First test for background-mode (#Global.background). */
 -#ifndef WITH_PYTHON_MODULE
-+#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_BLENDER_AGENT_LIB)
++#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BAKU_LIB)) && !defined(WITH_BAKU_LIB)
    ba = BLI_args_create(argc, argv); /* Skip binary path. */
  
    /* Ensure we free on early exit. */
@@ -17445,7 +17445,7 @@ index 4257fd0a..ca68b50a 100644
     * Denormal handling is not enabled for the Python module because just writing `import bpy`
     * should not change the result of unrelated computations. */
 -#ifdef WITH_PYTHON_MODULE
-+#if defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)
++#if defined(WITH_PYTHON_MODULE) || defined(WITH_BAKU_LIB)
    const bool use_flush_denormals_to_zero = false;
  #else
    const bool use_flush_denormals_to_zero = true;
@@ -17454,7 +17454,7 @@ index 4257fd0a..ca68b50a 100644
    fftw::initialize_float();
  
 -#ifndef WITH_PYTHON_MODULE
-+#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_BLENDER_AGENT_LIB)
++#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BAKU_LIB)) && !defined(WITH_BAKU_LIB)
    /* The settings pass includes:
     * - Background-mode assignment (#Global.background), checked by other subsystems
     *   which may be skipped in background mode.
@@ -17463,7 +17463,7 @@ index 4257fd0a..ca68b50a 100644
    /* End second initialization. */
  
 -#if defined(WITH_PYTHON_MODULE) || defined(WITH_HEADLESS)
-+#if (defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) || defined(WITH_HEADLESS)
++#if (defined(WITH_PYTHON_MODULE) || defined(WITH_BAKU_LIB)) || defined(WITH_HEADLESS)
    /* Python module mode ALWAYS runs in background-mode (for now). */
    G.background = true;
    /* Manually using `--background` also forces the audio device. */
@@ -17472,7 +17472,7 @@ index 4257fd0a..ca68b50a 100644
    BKE_materials_init();
  
 -#ifndef WITH_PYTHON_MODULE
-+#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_BLENDER_AGENT_LIB)
++#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BAKU_LIB)) && !defined(WITH_BAKU_LIB)
    if (G.background == 0) {
      BLI_args_parse(ba, ARG_PASS_SETTINGS_GUI, nullptr, nullptr);
    }
@@ -17481,7 +17481,7 @@ index 4257fd0a..ca68b50a 100644
  
  /* OK we are ready for it. */
 -#ifndef WITH_PYTHON_MODULE
-+#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_BLENDER_AGENT_LIB)
++#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BAKU_LIB)) && !defined(WITH_BAKU_LIB)
    /* Handles #ARG_PASS_FINAL. */
    BLI_args_parse(ba, ARG_PASS_FINAL, main_args_handle_load_file, C);
  #endif
@@ -17490,7 +17490,7 @@ index 4257fd0a..ca68b50a 100644
  
  /* Paranoid, avoid accidental re-use. */
 -#ifndef WITH_PYTHON_MODULE
-+#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_BLENDER_AGENT_LIB)
++#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BAKU_LIB)) && !defined(WITH_BAKU_LIB)
    ba = nullptr;
    (void)ba;
  #endif
@@ -17499,7 +17499,7 @@ index 4257fd0a..ca68b50a 100644
  #endif
  
 -#ifndef WITH_PYTHON_MODULE
-+#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BLENDER_AGENT_LIB)) && !defined(WITH_BLENDER_AGENT_LIB)
++#if !(defined(WITH_PYTHON_MODULE) || defined(WITH_BAKU_LIB)) && !defined(WITH_BAKU_LIB)
    if (G.background) {
      int exit_code;
      if (app_state.main_arg_deferred != nullptr) {
@@ -17518,7 +17518,7 @@ index 6621a9b9..bb2ad18e 100644
    /* Essential symbols for the program to start and exit. */
    _fini;
    _init;
-+  /* Exported C ABI shim for blender-agent Rust FFI. */
++  /* Exported C ABI shim for Baku Rust FFI. */
 +  ba_*;
    /* Needed for Python modules to work. */
    Py*;

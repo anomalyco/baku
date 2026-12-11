@@ -46,7 +46,7 @@ fn a_library_without_an_rna_symbol_fails_the_daemon_at_load_naming_it() {
     std::fs::write(&source, stubs).unwrap();
     let built = Command::new("cc")
         .args(["-shared", "-fPIC", "-o"])
-        .arg(dir.join("libblender_agent.so"))
+        .arg(dir.join("libbaku.so"))
         .arg(&source)
         .status()
         .expect("run cc");

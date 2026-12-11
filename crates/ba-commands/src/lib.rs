@@ -1,4 +1,4 @@
-//! In-process Rust command handlers for blender-agent.
+//! In-process Rust command handlers for Baku.
 //! Every handler executes on Blender main thread with direct FFI access to BlenderEngine.
 
 pub mod blend_digest;

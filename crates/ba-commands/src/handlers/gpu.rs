@@ -240,7 +240,7 @@ fn sample_while_held(
             }
         });
     if let Err(error) = spawned {
-        eprintln!("[blender-agent] warning: no VRAM sampler for this render: {error}");
+        eprintln!("[baku] warning: no VRAM sampler for this render: {error}");
     }
 }
 
@@ -490,7 +490,7 @@ pub fn acquire() -> Result<(), CommandError> {
             ba_supervisor::vram::backend().name(),
             settings.min_free_mib
         );
-        eprintln!("[blender-agent] warning: {message}");
+        eprintln!("[baku] warning: {message}");
         warnings.push(json!({"code": "VRAM_UNKNOWN", "message": message}));
     }
     let report = json!({
@@ -649,7 +649,7 @@ fn note_wait(waiting: gpu_slot::Waiting, settings: &Settings) -> Value {
         ),
     };
     eprintln!(
-        "[blender-agent] {place}, until admitted or cancelled ({}-<n>.lock): {who}",
+        "[baku] {place}, until admitted or cancelled ({}-<n>.lock): {who}",
         settings.prefix.display()
     );
     json!({

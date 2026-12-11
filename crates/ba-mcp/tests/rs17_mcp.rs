@@ -1502,13 +1502,13 @@ fn session_target_reads_supervisor_record() {
 }
 
 #[test]
-fn autostarted_daemon_honours_blender_agent_gpu() {
-    let env = |name: &str| (name == "BLENDER_AGENT_GPU").then(|| "1".to_string());
+fn autostarted_daemon_honours_baku_gpu() {
+    let env = |name: &str| (name == "BAKU_GPU").then(|| "1".to_string());
     let config = launch_config(true, env);
     assert_eq!(
         config.gpu,
         GpuMode::On,
-        "ba mcp must read BLENDER_AGENT_GPU like the ba CLI"
+        "ba mcp must read BAKU_GPU like the ba CLI"
     );
     let root = temp_dir("gpu-env");
     let manager = ba_supervisor::SessionManager::new(Some(root.clone()), config);
@@ -1517,7 +1517,7 @@ fn autostarted_daemon_honours_blender_agent_gpu() {
         decision.enabled,
         "the supervisor spawns the daemon with --gpu"
     );
-    assert_eq!(decision.reason, "env BLENDER_AGENT_GPU=1");
+    assert_eq!(decision.reason, "env BAKU_GPU=1");
     let _ = std::fs::remove_dir_all(root);
     assert_eq!(
         launch_config(false, env).gpu,

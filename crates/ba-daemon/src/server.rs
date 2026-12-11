@@ -368,9 +368,7 @@ fn connection_loop(
             && req.token.as_deref() != Some(expected)
         {
             let error = CommandError::new(ErrorCode::AuthError, "Invalid or missing session token")
-                .with_hint(
-                    "Pass the token the daemon was started with (--token or BLENDER_AGENT_TOKEN).",
-                );
+                .with_hint("Pass the token the daemon was started with (--token or BAKU_TOKEN).");
             let resp =
                 Response::err(request_id.clone(), error.to_body(), ms(started)).with_build(build());
             if write_frame(&mut writer, &resp).is_err() {

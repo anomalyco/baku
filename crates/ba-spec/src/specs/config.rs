@@ -24,7 +24,7 @@ fn config_properties() -> Value {
         "gpu": {
             "enum": ["auto", true, false],
             "default": "auto",
-            "description": "Whether new daemons use Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform). auto: enabled when the machine has a usable GPU device. false: GPU-free mode, Cycles on the CPU. Renders still queue for GPU slots. Env BLENDER_AGENT_GPU (auto, 1 or 0) wins; session.info gpu.reason reports which applied."
+            "description": "Whether new daemons use Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform). auto: enabled when the machine has a usable GPU device. false: GPU-free mode, Cycles on the CPU. Renders still queue for GPU slots. Env BAKU_GPU (auto, 1 or 0) wins; session.info gpu.reason reports which applied."
         },
         "default_engine": {
             "type": "string",
@@ -45,7 +45,7 @@ fn config_properties() -> Value {
             "type": "integer",
             "minimum": 1,
             "maximum": 86400000,
-            "description": "Budget of a script.run that passes no timeout_ms: its own work, GPU admission waits left out; a run past it stops with TIMEOUT and is rolled back. Nothing else bounds a command; clients wait as long as the daemon works on it. Without persist, config.set applies it to this session's next script.run. Env BLENDER_AGENT_DEFAULT_TIMEOUT_MS."
+            "description": "Budget of a script.run that passes no timeout_ms: its own work, GPU admission waits left out; a run past it stops with TIMEOUT and is rolled back. Nothing else bounds a command; clients wait as long as the daemon works on it. Without persist, config.set applies it to this session's next script.run. Env BAKU_DEFAULT_TIMEOUT_MS."
         },
         "idle_shutdown_secs": {
             "type": "integer",
@@ -70,24 +70,24 @@ fn config_properties() -> Value {
             "minimum": 0,
             "maximum": 64,
             "default": 2,
-            "description": "Cap on concurrent GPU renders, machine-wide across every process with the same gpu_slot_prefix. A GPU session holds a slot only while a command renders; beyond the cap renders wait in one fair queue (first come first served within a gpu_priority; no deadline: until admitted or cancelled by job.cancel or the client disconnecting), report their place as gpu_queue, and get gpu_wait_ms. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS."
+            "description": "Cap on concurrent GPU renders, machine-wide across every process with the same gpu_slot_prefix. A GPU session holds a slot only while a command renders; beyond the cap renders wait in one fair queue (first come first served within a gpu_priority; no deadline: until admitted or cancelled by job.cancel or the client disconnecting), report their place as gpu_queue, and get gpu_wait_ms. 0 turns admission off. Env BAKU_GPU_SLOTS."
         },
         "gpu_min_free_mib": {
             "type": "integer",
             "minimum": 0,
             "maximum": 1048576,
             "default": 0,
-            "description": "VRAM headroom that holds after admission: a render is admitted only while the card's free VRAM (other programs' and idle daemons' use counts) minus what running renders still have reserved minus its own reservation stays at or above this (MiB). A render reserves its session's expected peak (the highest it reached, else 3000 MiB) minus what the session already holds; it waits in the queue, holding no slot. A render alone on the card needs only this much free. 0 = no check. Where VRAM cannot be measured (NVIDIA via NVML only) the check is skipped with a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB."
+            "description": "VRAM headroom that holds after admission: a render is admitted only while the card's free VRAM (other programs' and idle daemons' use counts) minus what running renders still have reserved minus its own reservation stays at or above this (MiB). A render reserves its session's expected peak (the highest it reached, else 3000 MiB) minus what the session already holds; it waits in the queue, holding no slot. A render alone on the card needs only this much free. 0 = no check. Where VRAM cannot be measured (NVIDIA via NVML only) the check is skipped with a VRAM_UNKNOWN warning. Env BAKU_GPU_MIN_FREE_MIB."
         },
         "gpu_slot_prefix": {
             "type": ["string", "null"],
             "minLength": 1,
-            "description": "Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default ~/.blender-agent/gpu-slot (whatever BLENDER_AGENT_RUNTIME_DIR says). A shared path shares slots across users; a flock wrapper script's prefix with the same slot count counts both against one budget. Env BLENDER_AGENT_GPU_SLOT_PREFIX."
+            "description": "Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default ~/.baku/gpu-slot (whatever BAKU_RUNTIME_DIR says). A shared path shares slots across users; a flock wrapper script's prefix with the same slot count counts both against one budget. Env BAKU_GPU_SLOT_PREFIX."
         },
         "gpu_slots_for_cpu_renders": {
             "type": "boolean",
             "default": false,
-            "description": "Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS."
+            "description": "Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too. Env BAKU_GPU_SLOTS_FOR_CPU_RENDERS."
         },
         "gpu_priority": {
             "type": "object",
@@ -100,13 +100,13 @@ fn config_properties() -> Value {
             "minimum": 1,
             "maximum": 1073741824,
             "default": 67108864,
-            "description": "Cap on a script.run program's UTF-8 source and on each module file it imports. Env BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES."
+            "description": "Cap on a script.run program's UTF-8 source and on each module file it imports. Env BAKU_SCRIPT_MAX_SOURCE_BYTES."
         },
         "script_module_paths": {
             "type": "array",
             "items": {"type": "string"},
             "default": [],
-            "description": "Read-only directories script.run imports module files from (import './x.js' relative to the importing file, or 'kit/rig.js' under a path); files are only read, never outside these directories. script.run module_paths overrides them per call. Env BLENDER_AGENT_SCRIPT_MODULE_PATHS (':'-separated)."
+            "description": "Read-only directories script.run imports module files from (import './x.js' relative to the importing file, or 'kit/rig.js' under a path); files are only read, never outside these directories. script.run module_paths overrides them per call. Env BAKU_SCRIPT_MODULE_PATHS (':'-separated)."
         }
     })
 }
@@ -161,7 +161,7 @@ pub fn specs() -> Vec<CommandSpec> {
             category: "config".into(),
             summary: "Sets configuration: for this session only, or with persist in the config file every running and new daemon uses. → script.run: the scene's render settings.".into(),
             description: "Values are validated against documented types and ranges.\nOne config truth: every daemon re-reads the config file when it changes (before each command, while idle and while queued for the GPU), so persist reaches running daemons too. Without persist the keys apply to this session only and stay over later file changes until it ends.\ngpu and cache_dir are read when a daemon starts (they choose its GPU backend and cache environment).\ndefault_engine does not retarget the open scene's render engine.".into(),
-            side_effects: "Live config of this session daemon; with persist the set keys in the user config file (e.g. ~/.config/blender-agent/config.json), which every running daemon then reads; never scene data.".into(),
+            side_effects: "Live config of this session daemon; with persist the set keys in the user config file (e.g. ~/.config/baku/config.json), which every running daemon then reads; never scene data.".into(),
             cost_hint: "Cheap.".into(),
             params_schema: {
                 let mut props = match config_properties() {

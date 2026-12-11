@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 pub fn help(globals: &Globals) -> i32 {
     let mut text = String::new();
     text.push_str(&format!(
-        "blender-agent CLI (ba {}) - agent-first control of an in-process Blender 5.3 daemon.\n\n",
+        "Baku CLI (ba {}) - agent-first control of an in-process Blender 5.3 daemon.\n\n",
         env!("CARGO_PKG_VERSION")
     ));
     text.push_str(&ba_spec::guide::guide());
@@ -34,23 +34,19 @@ pub fn help(globals: &Globals) -> i32 {
     );
     text.push_str("Global flags:\n");
     text.push_str("  (May appear anywhere on the command line before '--'.)\n");
-    text.push_str(
-        "  --session NAME      named session (default: $BLENDER_AGENT_SESSION or \"default\")\n",
-    );
+    text.push_str("  --session NAME      named session (default: $BAKU_SESSION or \"default\")\n");
     text.push_str("  --socket PATH       connect to an explicit daemon socket (no auto-start)\n");
     text.push_str(
-        "  --token TOKEN       auth token (default: $BLENDER_AGENT_TOKEN or the session record)\n",
+        "  --token TOKEN       auth token (default: $BAKU_TOKEN or the session record)\n",
     );
-    text.push_str("  --runtime-dir PATH  runtime folder (default: $BLENDER_AGENT_RUNTIME_DIR or ~/.blender-agent)\n");
+    text.push_str("  --runtime-dir PATH  runtime folder (default: $BAKU_RUNTIME_DIR or ~/.baku)\n");
     text.push_str("  --pretty            pretty-print JSON output\n");
     text.push_str("  --no-start          never auto-start a daemon\n");
     text.push_str("  -h, --help          show this help; --version prints the version\n\n");
     text.push_str("Environment:\n");
-    text.push_str("  BLENDER_AGENT_GPU=auto|1|0       spawn the daemon with or without a GPU backend, also from ba mcp\n                                   (default: config gpu, auto = when a usable GPU device exists)\n");
-    text.push_str(
-        "  BLENDER_AGENT_DAEMON_BIN         daemon binary to spawn (default: sibling of ba)\n",
-    );
-    text.push_str("  BLENDER_AGENT_CONFIG             config file path override\n\n");
+    text.push_str("  BAKU_GPU=auto|1|0       spawn the daemon with or without a GPU backend, also from ba mcp\n                                   (default: config gpu, auto = when a usable GPU device exists)\n");
+    text.push_str("  BAKU_DAEMON_BIN         daemon binary to spawn (default: sibling of ba)\n");
+    text.push_str("  BAKU_CONFIG             config file path override\n\n");
     output::print_text(&text);
     let _ = globals;
     0

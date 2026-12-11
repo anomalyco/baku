@@ -643,10 +643,7 @@ fn client_scenario(socket: &Path, config_path: &Path) {
                 .all(|c| c.is_ascii_hexdigit()),
         "build.commit is a git short hash: {build}"
     );
-    assert!(
-        build["lib"].as_str().unwrap().contains("blender_agent"),
-        "{build}"
-    );
+    assert!(build["lib"].as_str().unwrap().contains("baku"), "{build}");
     assert!(
         build["lib_patch"].is_null() || build["lib_patch"].as_str().unwrap().len() == 12,
         "{build}"

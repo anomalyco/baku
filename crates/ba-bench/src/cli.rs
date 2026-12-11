@@ -145,7 +145,7 @@ fn parse_repeat(value: &str) -> Result<usize, String> {
 
 pub fn usage() -> &'static str {
     "\
-ba-bench - reproducible blender-agent benchmarks (toy scene + any .blend)
+ba-bench - reproducible Baku benchmarks (toy scene + any .blend)
 
 USAGE:
     ba-bench [OPTIONS]

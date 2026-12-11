@@ -19,7 +19,7 @@ members = [
 version = "0.4.28"
 edition = "2024"
 license = "GPL-3.0-or-later"
-authors = ["blender-agent contributors"]
+authors = ["Baku contributors"]
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

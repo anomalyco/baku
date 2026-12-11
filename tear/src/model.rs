@@ -1,5 +1,5 @@
 //! The scene reference model: what a sequence of documented authoring operations must leave in
-//! the scene, independent of blender-agent's code. Shared by every test that keeps a scene
+//! the scene, independent of Baku's code. Shared by every test that keeps a scene
 //! (authoring, snapshots, frontdoors, render).
 //!
 //! [`Scene`] holds objects by name (type, parent, local transform and parent-inverse, visibility,

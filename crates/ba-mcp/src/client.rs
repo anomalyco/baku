@@ -51,7 +51,7 @@ impl ClientError {
 
     fn connection(message: impl Into<String>) -> Self {
         Self::new(CODE_CONNECTION_ERROR, message)
-            .with_hint("Start a session with 'ba daemon start' or pass BLENDER_AGENT_SOCKET.")
+            .with_hint("Start a session with 'ba daemon start' or pass BAKU_SOCKET.")
     }
 }
 
@@ -63,7 +63,7 @@ impl fmt::Display for ClientError {
 
 impl std::error::Error for ClientError {}
 
-/// Anything that can execute a blender-agent command. Tests inject fakes; the
+/// Anything that can execute a Baku command. Tests inject fakes; the
 /// process uses SessionClient.
 pub trait RpcClient {
     fn call(&mut self, cmd: &str, params: Value) -> Result<Value, ClientError>;
@@ -261,7 +261,7 @@ pub struct SessionClientOptions {
     /// Start (or recover) the session through the supervisor when no live socket is found;
     /// never with an explicit socket.
     pub autostart: bool,
-    /// Read BLENDER_AGENT_SOCKET / BLENDER_AGENT_TOKEN from the environment.
+    /// Read BAKU_SOCKET / BAKU_TOKEN from the environment.
     pub respect_env: bool,
     /// Optional explicit ba-daemon binary (otherwise discovered).
     pub daemon_bin: Option<PathBuf>,
@@ -392,7 +392,7 @@ impl SessionClient {
     /// An explicit socket names one daemon; the supervisor never starts one there.
     fn explicit_socket(&self) -> bool {
         self.options.socket_path.is_some()
-            || (self.options.respect_env && std::env::var_os("BLENDER_AGENT_SOCKET").is_some())
+            || (self.options.respect_env && std::env::var_os("BAKU_SOCKET").is_some())
     }
 
     /// Start or recover the session through the supervisor, the one way ba starts a daemon.
@@ -514,8 +514,8 @@ impl Drop for SessionClient {
     }
 }
 
-/// Config for an auto-started daemon: like the ba CLI, BLENDER_AGENT_GPU and the
-/// other BLENDER_AGENT_* overrides apply when the environment is respected.
+/// Config for an auto-started daemon: like the ba CLI, BAKU_GPU and the
+/// other BAKU_* overrides apply when the environment is respected.
 pub fn launch_config<F>(respect_env: bool, get: F) -> BaConfig
 where
     F: FnMut(&str) -> Option<String>,
@@ -534,7 +534,7 @@ pub fn runtime_root(runtime_dir: Option<PathBuf>) -> PathBuf {
 
 /// Resolve the socket and token for a session.
 ///
-/// Precedence: explicit socket, BLENDER_AGENT_SOCKET, the supervisor session record of a daemon
+/// Precedence: explicit socket, BAKU_SOCKET, the supervisor session record of a daemon
 /// that holds its life lock, then the supervisor's socket path for the session.
 pub fn resolve_session_target(
     options: &SessionClientOptions,
@@ -543,12 +543,12 @@ pub fn resolve_session_target(
     validate_session_id(&options.session_id)?;
 
     let env_socket = if options.respect_env {
-        std::env::var_os("BLENDER_AGENT_SOCKET").map(PathBuf::from)
+        std::env::var_os("BAKU_SOCKET").map(PathBuf::from)
     } else {
         None
     };
     let env_token = if options.respect_env {
-        std::env::var_os("BLENDER_AGENT_TOKEN").map(|value| value.to_string_lossy().into_owned())
+        std::env::var_os("BAKU_TOKEN").map(|value| value.to_string_lossy().into_owned())
     } else {
         None
     };
@@ -604,7 +604,7 @@ fn check_socket_path(path: &Path) -> Result<(), ClientError> {
             "socket path is {len} bytes (Unix limit is ~108): {}",
             path.display()
         ))
-        .with_hint("Use a shorter runtime dir or pass BLENDER_AGENT_SOCKET to a short path."));
+        .with_hint("Use a shorter runtime dir or pass BAKU_SOCKET to a short path."));
     }
     Ok(())
 }

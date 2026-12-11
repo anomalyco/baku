@@ -4,7 +4,7 @@ include!("rpath.rs");
 
 fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let lib_dir = blender_agent_lib_dir();
+    let lib_dir = baku_lib_dir();
 
     println!(
         "cargo:rerun-if-changed={}",
@@ -14,14 +14,14 @@ fn main() {
     println!("cargo:rustc-env=BA_LINKED_LIB_DIR={}", lib_dir.display());
 
     let lib_file = match target_os.as_str() {
-        "windows" => "blender_agent.dll",
-        "macos" => "libblender_agent.dylib",
-        _ => "libblender_agent.so",
+        "windows" => "baku.dll",
+        "macos" => "libbaku.dylib",
+        _ => "libbaku.so",
     };
     let lib_path = lib_dir.join(lib_file);
     if !lib_path.exists() {
         panic!(
-            "{lib_file} not found at {}. Run tools/build-blender.sh or set BLENDER_AGENT_LIB_DIR.",
+            "{lib_file} not found at {}. Run tools/build-blender.sh or set BAKU_LIB_DIR.",
             lib_path.display()
         );
     }
@@ -31,6 +31,6 @@ fn main() {
         "cargo:rustc-link-search=native={}",
         lib_dir.join("lib").display()
     );
-    println!("cargo:rustc-link-lib=dylib=blender_agent");
+    println!("cargo:rustc-link-lib=dylib=baku");
     embed_lib_rpath();
 }

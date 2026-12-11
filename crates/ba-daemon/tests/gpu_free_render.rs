@@ -80,7 +80,7 @@ fn expect_gpu_free_error(stream: &mut UnixStream, cmd: &str, params: Value) -> S
     );
     let hint = error.fix_hint.unwrap_or_default();
     assert!(
-        hint.contains("BLENDER_AGENT_GPU=1") && hint.contains("daemon restart"),
+        hint.contains("BAKU_GPU=1") && hint.contains("daemon restart"),
         "{cmd}: hint must say how to opt in to the GPU: {hint}"
     );
     hint

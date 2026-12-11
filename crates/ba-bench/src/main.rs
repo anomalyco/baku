@@ -1,4 +1,4 @@
-//! `ba-bench`: reproducible benchmarks for the pure-Rust, in-process blender-agent.
+//! `ba-bench`: reproducible benchmarks for the pure-Rust, in-process Baku.
 //!
 //! By default the harness is GPU-free: it measures init without a GPU context, scene
 //! build, custom properties, depsgraph, scene inspect, state digest and diff
@@ -245,7 +245,7 @@ fn emit(report: &Report, args: &cli::Args, out: &mut impl Write) {
 
     let gpu = gpu_summary(&report.gpu);
     let mode = if args.gpu { "gpu" } else { "gpu-free" };
-    let _ = writeln!(out, "blender-agent benchmark (ba-bench, {mode})");
+    let _ = writeln!(out, "Baku benchmark (ba-bench, {mode})");
     if gpu.is_empty() {
         let _ = writeln!(out, "Blender {}", report.blender_version);
     } else {

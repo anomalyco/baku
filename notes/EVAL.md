@@ -1,16 +1,16 @@
 # Agent-usage evaluation
 
-How fresh agents that had never seen blender-agent used it, measured over five rounds. Between rounds, the descriptions, errors and behaviours that caused mistakes were fixed. Raw data stays outside the repo (`~/work/ba-r2-eval/` on the evaluation machine): per-run event logs, extracted calls, judge output and the scripts.
+How fresh agents that had never seen Baku used it, measured over five rounds. Between rounds, the descriptions, errors and behaviours that caused mistakes were fixed. Raw data stays outside the repo (`~/work/ba-r2-eval/` on the evaluation machine): per-run event logs, extracted calls, judge output and the scripts.
 
 ## Setup
 
-- **Agents:** `opencode run --standalone --format json` with a clean config (only the model provider plugin: no skills, memory plugins or project instructions that mention blender-agent). One fresh session per run, in its own work directory with copies of the fixtures, its own blender-agent session and its own config file.
+- **Agents:** `opencode run --standalone --format json` with a clean config (only the model provider plugin: no skills, memory plugins or project instructions that mention Baku). One fresh session per run, in its own work directory with copies of the fixtures, its own Baku session and its own config file.
 - **Models:** `opencode/deepseek-v4.1-flash`, `claude-agent/claude-opus-5-5`, `claude-agent/claude-fable-5-2`.
 - **Front doors** (each run gets exactly one):
   - **CLI:** shell plus file read/write. The prompt points to `ba --help`, `ba describe`, `ba search` and `docs/AGENT_GUIDE.md`, and forbids reading the source.
   - **MCP direct:** only `ba mcp` as an MCP server with its tools listed up front (`--no-output-schema` from round 3). No shell, no file tools, no AGENT_GUIDE.
   - **MCP code mode** (from round 3; the recommended front door): the same server through OpenCode code mode. Tools are not listed; the agent finds them with `search()` and calls `tools.ba.*` from JavaScript. No shell, no file tools, no AGENT_GUIDE.
-- **GPU:** every session ran with `BLENDER_AGENT_GPU=1` behind the built-in GPU admission (2 slots, 4000 MiB free VRAM). In round 2 the card was mostly held by an unrelated process, which shows up as GPU waits.
+- **GPU:** every session ran with `BAKU_GPU=1` behind the built-in GPU admission (2 slots, 4000 MiB free VRAM). In round 2 the card was mostly held by an unrelated process, which shows up as GPU waits.
 
 ## Tasks
 
@@ -43,7 +43,7 @@ Fixtures: `shots.blend` (three cameras, an animated ball, no markers), `driver.b
 
 | After round | Fixes (commits on main) |
 |---|---|
-| 1 | Driver variables and targets in `scene.object_inspect`, the broken target in `scene.validate`, `rna.get/set` on driver paths with a repair hint (c3f3fd9). `ba mcp` honours `BLENDER_AGENT_GPU`, GPU-free hints lead with a per-call retry, `job.wait` over `job.status`, a camera override on renders, near-plane projection, effective render settings (46ee897). MCP tool list cut from ~80k to ~20k tokens and made valid JSON Schema 2020-12 (e7f2fab, 5bafff7). |
+| 1 | Driver variables and targets in `scene.object_inspect`, the broken target in `scene.validate`, `rna.get/set` on driver paths with a repair hint (c3f3fd9). `ba mcp` honours `BAKU_GPU`, GPU-free hints lead with a per-call retry, `job.wait` over `job.status`, a camera override on renders, near-plane projection, effective render settings (46ee897). MCP tool list cut from ~80k to ~20k tokens and made valid JSON Schema 2020-12 (e7f2fab, 5bafff7). |
 | 2 | Renames in snapshot diffs (b03b259). `rna.set` type errors with paste-ready params, driver fix values (f3bdd64). Bounded GPU wait, OOM hints, `camera.fit fill_axis` (87464aa). `include_children` and `ignore_same_hierarchy` (5b243c5). |
 | Item 8 (code mode) | Typed results and `outputSchema`, structured errors and one error table (bf8d2c2, faf3ca0). One canonical name per concept with hidden deprecated aliases (b3552de…4fe1e8b, fe1bee0, 10b695b, 3758191). MCP over HTTP with per-client sessions (1ff6cc3, 67d07a5). Code-mode guide with a tested example (9d5946b). |
 | 3 | `camera.fit` across frames and `exact`; projection follows marker cameras; `object.drop` reports no-ops (82d0eec). MCP hints without CLI quoting, `ba_session_use` on stdio, findable `ba_describe`, "did you mean", python null-result hint (62d1ec2). Float-noise diffs, engine samples, frame changes switch cameras, shutdown waits, `camera.fit` warns on animated channels (cd9d3bd, c41d9f5). Schema fixes for compact `scene.inspect` and `addon.install` (beb92e2, f8eb031). |
@@ -137,7 +137,7 @@ Tool calls the agent spent on T10, ba commands it issued for it (including insid
 
 ## Round 6: full code mode, MCP vs CLI via shell, no guide
 
-From now on, full code mode is the assumed default. That is OpenCode's `experimental.full_codemode`: the model calls only `execute`, with `search` inside it, and every tool runs from code. **The CLI and MCP-direct front doors in rounds 1–5 ran with code mode off.** With code mode off, OpenCode loads every connector tool (Linear, GitHub, Slack, Cloudflare, …) as a direct tool, about 71k tokens unrelated to blender-agent. So their prompt-token numbers above are not representative. Measured on deepseek with a one-word prompt: 75.9k first-step tokens with everything denied, 4.9k in full code mode. Future evals use full code mode only, unless another client is being tested on purpose.
+From now on, full code mode is the assumed default. That is OpenCode's `experimental.full_codemode`: the model calls only `execute`, with `search` inside it, and every tool runs from code. **The CLI and MCP-direct front doors in rounds 1–5 ran with code mode off.** With code mode off, OpenCode loads every connector tool (Linear, GitHub, Slack, Cloudflare, …) as a direct tool, about 71k tokens unrelated to Baku. So their prompt-token numbers above are not representative. Measured on deepseek with a one-word prompt: 75.9k first-step tokens with everything denied, 4.9k in full code mode. Future evals use full code mode only, unless another client is being tested on purpose.
 
 Round 6 ran after the docs were removed (agent-first). The agents got only the README path, plus whatever ba shows itself: `--help`, `commands`, `search`, `describe`, tool descriptions, errors and hints. There was no guide. Two arms, three models each, tasks T1–T10, same harness and the same prompt apart from one sentence:
 

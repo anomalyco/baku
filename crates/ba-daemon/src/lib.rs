@@ -17,7 +17,7 @@
 //!   directory is created 0700 and the socket is 0600.
 //! * **Wire format** (ba-protocol): 4-byte big-endian length + JSON `Request` /
 //!   `Response` / `ProgressEvent` frames over one Unix stream connection.
-//! * **Auth**: when `--token` (or `BLENDER_AGENT_TOKEN`) is set, every request must carry
+//! * **Auth**: when `--token` (or `BAKU_TOKEN`) is set, every request must carry
 //!   the same `token`; otherwise it gets `AUTH_ERROR`.
 //! * **Background jobs**: any command's params may add
 //!   `{"background": true, "job_name": "..."}`.
@@ -29,7 +29,7 @@
 //!   read frames until one has `ok`.
 //! * **job.list / job.status / job.cancel** are answered from the thread-safe queue,
 //!   never through the actor, so they work while a render is in flight.
-//! * **GPU when available**: `--gpu` (ba-daemon decides from BLENDER_AGENT_GPU, else config
+//! * **GPU when available**: `--gpu` (ba-daemon decides from BAKU_GPU, else config
 //!   gpu, auto by default = when a usable GPU device exists). Without it Blender is
 //!   initialised with `init_gpu = 0`: no Vulkan device, no OptiX context. With it the GPU
 //!   module still initialises lazily, so an idle daemon holds no VRAM. session.info gpu (with
@@ -81,7 +81,7 @@ pub struct ServerOptions {
     /// Finished jobs kept for `job.list` / `job.status` before trimming.
     pub max_jobs_retained: usize,
     /// The runtime folder holding the session's life lock and record
-    /// (`ba_supervisor::resolve_runtime_root`: BLENDER_AGENT_RUNTIME_DIR, else ~/.blender-agent).
+    /// (`ba_supervisor::resolve_runtime_root`: BAKU_RUNTIME_DIR, else ~/.baku).
     pub runtime_root: PathBuf,
     /// Optional log level override applied before the config file is loaded.
     pub log_level: Option<String>,
@@ -253,7 +253,7 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
     let runtime_fs = ba_supervisor::runtime_fs_network(&opts.runtime_root);
     if let Some(fs) = &runtime_fs {
         eprintln!(
-            "ba-daemon: warning: the runtime folder {} is on {fs}, a network filesystem; session liveness is a flock there, which needs a local filesystem (set BLENDER_AGENT_RUNTIME_DIR to a local folder)",
+            "ba-daemon: warning: the runtime folder {} is on {fs}, a network filesystem; session liveness is a flock there, which needs a local filesystem (set BAKU_RUNTIME_DIR to a local folder)",
             opts.runtime_root.display()
         );
     }
@@ -387,4 +387,22 @@ mod tests {
             4 * 1024 * 1024 * 1024
         );
     }
+}
+
+/// The line a daemon logs once at startup for the `BLENDER_AGENT_*` variables among `names`:
+/// nothing reads them since blender-agent was renamed Baku, each is now `BAKU_*`. A report,
+/// not compatibility: None when there are none.
+pub fn renamed_env_notice(names: impl IntoIterator<Item = String>) -> Option<String> {
+    const OLD: &str = "BLENDER_AGENT_";
+    let mut old: Vec<String> = names.into_iter().filter(|n| n.starts_with(OLD)).collect();
+    if old.is_empty() {
+        return None;
+    }
+    old.sort();
+    let new: Vec<String> = old.iter().map(|n| n.replacen(OLD, "BAKU_", 1)).collect();
+    Some(format!(
+        "[ba-daemon] warning: ignored {}: renamed to {}",
+        old.join(", "),
+        new.join(", ")
+    ))
 }

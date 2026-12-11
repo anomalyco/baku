@@ -42,7 +42,7 @@ impl DaemonGuard {
         // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
         let root = std::path::Path::new("/tmp")
             .join(format!("ba-cli-latency-{tag}-{}", std::process::id()));
-        let rt_dir = root.join("blender-agent");
+        let rt_dir = root.join("baku");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&rt_dir).expect("mkdir runtime dir");
         let socket = rt_dir.join("lat.sock");
@@ -57,9 +57,9 @@ impl DaemonGuard {
                 "--idle-shutdown",
                 "60",
             ])
-            .env("BLENDER_AGENT_TOKEN", &token)
-            .env("BLENDER_AGENT_GPU", "0")
-            .env("BLENDER_AGENT_RUNTIME_DIR", &rt_dir)
+            .env("BAKU_TOKEN", &token)
+            .env("BAKU_GPU", "0")
+            .env("BAKU_RUNTIME_DIR", &rt_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -96,7 +96,7 @@ impl DaemonGuard {
     }
 
     fn runtime_dir(&self) -> PathBuf {
-        self.root.join("blender-agent")
+        self.root.join("baku")
     }
 
     fn socket(&self) -> &Path {
@@ -147,7 +147,7 @@ impl Drop for DaemonGuard {
                 }
             }
             let _ = std::fs::remove_dir_all(
-                ba_protocol::platform::scratch_dir_in(&self.root.join("blender-agent"))
+                ba_protocol::platform::scratch_dir_in(&self.root.join("baku"))
                     .join(format!("lat-test-{pid}")),
             );
         }
@@ -206,7 +206,7 @@ fn fresh_connections_and_cli_process_ping_are_answered() {
                     ]);
                 }
                 let out = cmd
-                    .env("BLENDER_AGENT_RUNTIME_DIR", &rt_dir)
+                    .env("BAKU_RUNTIME_DIR", &rt_dir)
                     .output()
                     .expect("warmup ba");
                 assert!(out.status.success(), "ba warmup failed ({mode}): {:?}", out);
@@ -225,7 +225,7 @@ fn fresh_connections_and_cli_process_ping_are_answered() {
                     ]);
                 }
                 let out = cmd
-                    .env("BLENDER_AGENT_RUNTIME_DIR", &rt_dir)
+                    .env("BAKU_RUNTIME_DIR", &rt_dir)
                     .output()
                     .expect("run ba");
                 assert!(out.status.success(), "ba failed ({mode}): {:?}", out);
@@ -271,7 +271,7 @@ fn a_panicking_test_stops_its_daemon() {
     let lock = ba_supervisor::life_lock_path(
         &std::path::Path::new("/tmp")
             .join(format!("ba-cli-latency-panic-{}", std::process::id()))
-            .join("blender-agent"),
+            .join("baku"),
         "lat-test",
     );
     assert!(
@@ -285,7 +285,7 @@ fn ba_json(ba_bin: &Path, daemon: &DaemonGuard, args: &[&str]) -> (i32, Value) {
     let out = Command::new(ba_bin)
         .args(["--session", "lat-test", "--no-start"])
         .args(args)
-        .env("BLENDER_AGENT_RUNTIME_DIR", daemon.runtime_dir())
+        .env("BAKU_RUNTIME_DIR", daemon.runtime_dir())
         .stdin(Stdio::null())
         .output()
         .expect("run ba");
@@ -379,7 +379,7 @@ fn cli_and_mcp_submit_background_jobs() {
     // tools/call queues a job on any tool (the daemon validates the full job options).
     let mut mcp = Command::new(&ba_bin)
         .args(["--session", "lat-test", "--no-start", "mcp"])
-        .env("BLENDER_AGENT_RUNTIME_DIR", daemon.runtime_dir())
+        .env("BAKU_RUNTIME_DIR", daemon.runtime_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -438,7 +438,7 @@ fn cli_and_mcp_submit_background_jobs() {
 fn mcp_call(ba_bin: &Path, daemon: &DaemonGuard, tool: &str, arguments: &Value) -> Value {
     let mut mcp = Command::new(ba_bin)
         .args(["--session", "lat-test", "--no-start", "mcp"])
-        .env("BLENDER_AGENT_RUNTIME_DIR", daemon.runtime_dir())
+        .env("BAKU_RUNTIME_DIR", daemon.runtime_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

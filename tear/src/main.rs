@@ -1,4 +1,4 @@
-//! tear model-based tests of blender-agent (see tear/PROPERTIES.md): each test opens real
+//! tear model-based tests of Baku (see tear/PROPERTIES.md): each test opens real
 //! ba-daemon processes per trial (tear/src/harness) and checks them against a model after every
 //! step. Run with tear/run.sh:
 //!   tear/run.sh --test authoring --runs 100 --time 8m

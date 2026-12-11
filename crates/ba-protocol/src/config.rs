@@ -12,24 +12,24 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Environment variable selecting an explicit config file.
-pub const ENV_CONFIG_PATH: &str = "BLENDER_AGENT_CONFIG";
+pub const ENV_CONFIG_PATH: &str = "BAKU_CONFIG";
 
 /// All supported environment overrides, in documentation order.
 pub const ENV_OVERRIDES: &[&str] = &[
-    "BLENDER_AGENT_GPU",
-    "BLENDER_AGENT_DEFAULT_ENGINE",
-    "BLENDER_AGENT_CYCLES_DEVICE",
-    "BLENDER_AGENT_CACHE_DIR",
-    "BLENDER_AGENT_DEFAULT_TIMEOUT_MS",
-    "BLENDER_AGENT_IDLE_SHUTDOWN_SECS",
-    "BLENDER_AGENT_LOG_LEVEL",
-    "BLENDER_AGENT_SHADER_CACHE_SIZE",
-    "BLENDER_AGENT_GPU_SLOTS",
-    "BLENDER_AGENT_GPU_MIN_FREE_MIB",
-    "BLENDER_AGENT_GPU_SLOT_PREFIX",
-    "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS",
-    "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES",
-    "BLENDER_AGENT_SCRIPT_MODULE_PATHS",
+    "BAKU_GPU",
+    "BAKU_DEFAULT_ENGINE",
+    "BAKU_CYCLES_DEVICE",
+    "BAKU_CACHE_DIR",
+    "BAKU_DEFAULT_TIMEOUT_MS",
+    "BAKU_IDLE_SHUTDOWN_SECS",
+    "BAKU_LOG_LEVEL",
+    "BAKU_SHADER_CACHE_SIZE",
+    "BAKU_GPU_SLOTS",
+    "BAKU_GPU_MIN_FREE_MIB",
+    "BAKU_GPU_SLOT_PREFIX",
+    "BAKU_GPU_SLOTS_FOR_CPU_RENDERS",
+    "BAKU_SCRIPT_MAX_SOURCE_BYTES",
+    "BAKU_SCRIPT_MODULE_PATHS",
 ];
 
 /// Default number of machine-wide GPU slots (config gpu_slots).
@@ -251,8 +251,8 @@ impl BaConfig {
 
     /// Resolve the config file path.
     ///
-    /// Order: BLENDER_AGENT_CONFIG, then `config.json` in [`crate::platform::config_dir`]
-    /// ($XDG_CONFIG_HOME/blender-agent, ~/.config/blender-agent, %APPDATA%\blender-agent on
+    /// Order: BAKU_CONFIG, then `config.json` in [`crate::platform::config_dir`]
+    /// ($XDG_CONFIG_HOME/baku, ~/.config/baku, %APPDATA%\baku on
     /// Windows, then a temp-dir fallback).
     pub fn config_path() -> PathBuf {
         if let Some(path) = non_empty_os(std::env::var_os(ENV_CONFIG_PATH)) {
@@ -381,7 +381,7 @@ impl BaConfig {
         }
     }
 
-    /// Apply all BLENDER_AGENT_* overrides to this config.
+    /// Apply all BAKU_* overrides to this config.
     pub fn apply_env_overrides(&mut self) -> Result<(), ConfigError> {
         self.apply_env_overrides_with(|name| std::env::var(name).ok())
     }
@@ -392,63 +392,59 @@ impl BaConfig {
     where
         F: FnMut(&str) -> Option<String>,
     {
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_GPU") {
-            self.gpu = parse_gpu("BLENDER_AGENT_GPU", &value)?;
-            self.gpu_env = Some(format!("BLENDER_AGENT_GPU={value}"));
+        if let Some(value) = clean(&mut get, "BAKU_GPU") {
+            self.gpu = parse_gpu("BAKU_GPU", &value)?;
+            self.gpu_env = Some(format!("BAKU_GPU={value}"));
         } else if let Some(value) = clean(&mut get, "BA_INIT_GPU") {
-            eprintln!(
-                "[blender-agent] warning: BA_INIT_GPU is deprecated; use BLENDER_AGENT_GPU instead"
-            );
+            eprintln!("[baku] warning: BA_INIT_GPU is deprecated; use BAKU_GPU instead");
             self.gpu = parse_gpu("BA_INIT_GPU", &value)?;
             self.gpu_env = Some(format!("BA_INIT_GPU={value}"));
         }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_DEFAULT_ENGINE") {
-            self.default_engine = require_non_empty("BLENDER_AGENT_DEFAULT_ENGINE", value)?;
+        if let Some(value) = clean(&mut get, "BAKU_DEFAULT_ENGINE") {
+            self.default_engine = require_non_empty("BAKU_DEFAULT_ENGINE", value)?;
         }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_CYCLES_DEVICE") {
-            self.cycles_device = require_non_empty("BLENDER_AGENT_CYCLES_DEVICE", value)?;
+        if let Some(value) = clean(&mut get, "BAKU_CYCLES_DEVICE") {
+            self.cycles_device = require_non_empty("BAKU_CYCLES_DEVICE", value)?;
         }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_CACHE_DIR") {
+        if let Some(value) = clean(&mut get, "BAKU_CACHE_DIR") {
             self.cache_dir = if value.is_empty() {
                 None
             } else {
                 Some(PathBuf::from(value))
             };
         }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_DEFAULT_TIMEOUT_MS") {
-            self.default_timeout_ms = parse_env("BLENDER_AGENT_DEFAULT_TIMEOUT_MS", &value)?;
+        if let Some(value) = clean(&mut get, "BAKU_DEFAULT_TIMEOUT_MS") {
+            self.default_timeout_ms = parse_env("BAKU_DEFAULT_TIMEOUT_MS", &value)?;
         }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_IDLE_SHUTDOWN_SECS") {
-            self.idle_shutdown_secs = parse_env("BLENDER_AGENT_IDLE_SHUTDOWN_SECS", &value)?;
+        if let Some(value) = clean(&mut get, "BAKU_IDLE_SHUTDOWN_SECS") {
+            self.idle_shutdown_secs = parse_env("BAKU_IDLE_SHUTDOWN_SECS", &value)?;
         }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_LOG_LEVEL") {
-            self.log_level = require_non_empty("BLENDER_AGENT_LOG_LEVEL", value)?;
+        if let Some(value) = clean(&mut get, "BAKU_LOG_LEVEL") {
+            self.log_level = require_non_empty("BAKU_LOG_LEVEL", value)?;
         }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_SHADER_CACHE_SIZE") {
-            self.shader_cache_size = parse_env("BLENDER_AGENT_SHADER_CACHE_SIZE", &value)?;
+        if let Some(value) = clean(&mut get, "BAKU_SHADER_CACHE_SIZE") {
+            self.shader_cache_size = parse_env("BAKU_SHADER_CACHE_SIZE", &value)?;
         }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_GPU_SLOTS") {
-            self.gpu_slots = parse_env("BLENDER_AGENT_GPU_SLOTS", &value)?;
+        if let Some(value) = clean(&mut get, "BAKU_GPU_SLOTS") {
+            self.gpu_slots = parse_env("BAKU_GPU_SLOTS", &value)?;
         }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_GPU_MIN_FREE_MIB") {
-            self.gpu_min_free_mib = parse_env("BLENDER_AGENT_GPU_MIN_FREE_MIB", &value)?;
+        if let Some(value) = clean(&mut get, "BAKU_GPU_MIN_FREE_MIB") {
+            self.gpu_min_free_mib = parse_env("BAKU_GPU_MIN_FREE_MIB", &value)?;
         }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_GPU_SLOT_PREFIX") {
+        if let Some(value) = clean(&mut get, "BAKU_GPU_SLOT_PREFIX") {
             self.gpu_slot_prefix = if value.is_empty() {
                 None
             } else {
                 Some(PathBuf::from(value))
             };
         }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS") {
-            self.gpu_slots_for_cpu_renders =
-                parse_bool("BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS", &value)?;
+        if let Some(value) = clean(&mut get, "BAKU_GPU_SLOTS_FOR_CPU_RENDERS") {
+            self.gpu_slots_for_cpu_renders = parse_bool("BAKU_GPU_SLOTS_FOR_CPU_RENDERS", &value)?;
         }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES") {
-            self.script_max_source_bytes =
-                parse_env("BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES", &value)?;
+        if let Some(value) = clean(&mut get, "BAKU_SCRIPT_MAX_SOURCE_BYTES") {
+            self.script_max_source_bytes = parse_env("BAKU_SCRIPT_MAX_SOURCE_BYTES", &value)?;
         }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_SCRIPT_MODULE_PATHS") {
+        if let Some(value) = clean(&mut get, "BAKU_SCRIPT_MODULE_PATHS") {
             // The platform's path list (':'-separated, ';' on Windows); empty entries are dropped.
             self.script_module_paths = std::env::split_paths(&value)
                 .filter(|p| !p.as_os_str().is_empty())

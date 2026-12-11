@@ -36,7 +36,7 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
 }
 
 fn runtime_root() -> PathBuf {
-    PathBuf::from(std::env::var_os("BLENDER_AGENT_RUNTIME_DIR").expect("runtime dir"))
+    PathBuf::from(std::env::var_os("BAKU_RUNTIME_DIR").expect("runtime dir"))
 }
 
 /// The exit path serve_session_with runs after its actor returns: the socket goes, then the

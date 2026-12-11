@@ -1,6 +1,6 @@
 # Moving to Blender 5.4 and Following Upstream Releases
 
-Status: **plan** (no code changes). Repo: `anomalyco/blender-agent`.
+Status: **plan** (no code changes). Repo: `anomalyco/baku`.
 Current pin: Blender `v5.3.0` (`02f0899d78e3`, `patches/blender-5.3-ba-lib.patch`).
 Checked: 2026-12-08 against [Blender 5.4 milestone](https://projects.blender.org/blender/blender/milestone/52) and [5.4 release notes](https://developer.blender.org/docs/release_notes/5.4/).
 
@@ -41,8 +41,8 @@ Because 5.4 is in Alpha until 2027-02-03, re-check the release notes and diff `s
 
 | File | Delta | Role | 5.4 conflict risk |
 |---|---:|---|---|
-| `CMakeLists.txt` | +1 | `WITH_BLENDER_AGENT_LIB` option | Low |
-| `source/creator/CMakeLists.txt` | +36 / −1 | Build `libblender_agent.so`, compile `ba_shim*.cc` | Low |
+| `CMakeLists.txt` | +1 | `WITH_BAKU_LIB` option | Low |
+| `source/creator/CMakeLists.txt` | +36 / −1 | Build `libbaku.so`, compile `ba_shim*.cc` | Low |
 | `source/creator/creator.cc` | +41 / −19 | Headless library init/shutdown entry points | Medium (19 hunks) |
 | `source/creator/symbols_unix.map` | +2 | Export `ba_*` symbols | Low |
 | `intern/cycles/blender/CCL_api.h` | +10 | `CCL_DeviceEntry` + `CCL_available_devices` | Low |
@@ -74,22 +74,22 @@ All hardcoded version/pin sites today:
 - `tools/build-blender.sh` (`BLENDER_TAG`, `BLENDER_COMMIT`, precompiled lib branch `blender-v5.3-release`, patch filename, `5.3/scripts/addons_core/cycles/lib`)
 - `~/work/ba-shim-wt.sh` (`PIN`, `PATCH`) — consolidate both scripts to read one version file (e.g. `BLENDER_VERSION` containing `tag`, `commit`, `major_minor`, `lib_branch`, `patch`).
 - Tests: `crates/ba-commands/tests/skeleton_in_process.rs:34`, `crates/ba-daemon/tests/rs15_daemon.rs:211` (replace hardcoded `.starts_with("5.3")` with expected major.minor from env/constant).
-- Docs: `README.md`, `crates/ba-spec/src/guide.md`, `.opencode/skills/blender-agent/SKILL.md`, `crates/ba-spec/src/specs/session.rs:44`, `crates/blender-sys/src/lib.rs:1`.
+- Docs: `README.md`, `crates/ba-spec/src/guide.md`, `.opencode/skills/baku/SKILL.md`, `crates/ba-spec/src/specs/session.rs:44`, `crates/blender-sys/src/lib.rs:1`.
 
 **Execution sequence:**
-1. **Fetch Blender 5.4 & precompiled libs:** fetch `origin` in `~/src/blender`; clone `lib-linux_x64` (`main` for Alpha, `blender-v5.4-release` for Beta) alongside `5.3` libs (do **not** overwrite `5.3` libs or `~/opt/blender-agent-lib` yet).
+1. **Fetch Blender 5.4 & precompiled libs:** fetch `origin` in `~/src/blender`; clone `lib-linux_x64` (`main` for Alpha, `blender-v5.4-release` for Beta) alongside `5.3` libs (do **not** overwrite `5.3` libs or `~/opt/baku-lib` yet).
 2. **Create lane:** new lane `~/src/ba-lanes/blender-5.4` checked out at pinned 5.4 commit; apply `01..06` stock hunks via `git am -3` (resolve conflicts hunk-by-hunk) and drop in `ba_shim*.{cc,h,hh}`.
-3. **Build & link:** compile `libblender_agent.so` in `~/src/ba-lanes/blender-5.4/build`; copy/build 5.4 Cycles CUDA/OptiX kernels; verify `nm -Du libblender_agent.so` has zero non-weak undefined Blender symbols.
+3. **Build & link:** compile `libbaku.so` in `~/src/ba-lanes/blender-5.4/build`; copy/build 5.4 Cycles CUDA/OptiX kernels; verify `nm -Du libbaku.so` has zero non-weak undefined Blender symbols.
 4. **Update `ba_shim*` for 5.4 API changes:** fix compile errors, audit `FCURVE_DISABLED`/`DRIVER_FLAG_INVALID`, `idprop_with_ui`, `BLO_library_append_*`, `ANIM_action_legacy.hh`, and `blend_digest.rs` on a 5.4-saved `.blend` (and verify `.blend` forward-compatibility loading existing 5.3 diorama assets!).
 5. **Re-sync `_bpy_types.py` closure:** run `git -C ~/src/blender diff v5.3.0..<pin> -- scripts/modules/_bpy_types.py`; inspect every added/changed/removed property or method on data classes (`Object`, `Collection`, `Bone`/`PoseBone`/`EditBone`, `BoneCollection`, `Mesh*`, `NodeSocket`, `Library`, `Texture`, `Material`/`Light`/`World`, `Context`); mirror updates in `crates/ba-commands/src/handlers/script.rs` (`BPY`) with tests in `audit_bpy_types.rs`.
 6. **Check stock Blender 5.4 binary:** install portable 5.4 beside `~/opt/blender` (`BA_STOCK_BLENDER`) so `gpu_render_matches_stock` compares 5.4 vs. 5.4 (not 5.4 vs. 5.3).
-7. **Run full gates against the lane lib** (`BLENDER_AGENT_LIB_DIR=~/src/ba-lanes/blender-5.4/lib`):
+7. **Run full gates against the lane lib** (`BAKU_LIB_DIR=~/src/ba-lanes/blender-5.4/lib`):
    - `cargo fmt --all -- --check` & `cargo clippy --workspace --all-targets`
    - `cargo test --workspace -- --test-threads=1`
    - `(cd tear && cargo test -- --test-threads=1)`
    - All `#[ignore]`d GPU tests (incl. `gpu_render_matches_stock`, Cycles OPTIX + CPU admission, persistent data)
    - Re-measure `eevee_material` / `gpu_material` parallel prep win on 5.4 (drop hunk `06` if redundant).
-8. **Release via `~/work/ba-release.sh`** (never `--force`); keep previous 5.3 lib snapshot in `~/opt/blender-agent-lib.prev` (and tagged copy `~/opt/blender-agent-lib-5.3.0`).
+8. **Release via `~/work/ba-release.sh`** (never `--force`); keep previous 5.3 lib snapshot in `~/opt/baku-lib.prev` (and tagged copy `~/opt/baku-lib-5.3.0`).
 9. **Re-run acceptance measurement & real-use audit:**
    - Re-run fresh-agent Build (a) + Edit (b) CLI vs. MCP matrix (`gallium-cli`, `opus-{cli,mcp}`, `neon-{cli,mcp}`) against `office.blend` — compare calls, wall time, `ba` time, tokens, zero builder scripts, zero silent failures against Round 2 (`7d2e314`).
    - Run a short real-use audit on the first production round on 5.4 (error rate per `ba` call, `is_blank`, compositor/volume look drift on `office`/`office_night`/`murk`).
@@ -119,8 +119,8 @@ Source: Ryan Vogel (Anomaly), local Blender 5.4 build on Apple M5 Ultra (code no
 - **Isolate per fix:** import as separate commits/patches under `patches/cycles/` (one patch per optimization, never one blob) on top of the pinned 5.4 commit, referencing Ryan's commit hash and benchmark claim.
 - **Classify by backend:**
   - *Shared (`intern/cycles/integrator/`, `kernel/`, `scene/`, `device/gpu/`):* apply on Linux CUDA/OptiX build first, verify GPU gate (`cycles_persistent_material`, `cycles_persistent_settings`, `gpu_cycles_device`, `gpu_cycles_default_device`, `gpu_render_matches_stock`, `warm_cold_render`), and measure volume + diffuse render time & pixel delta against stock Blender 5.4 on RTX 5090 (before/after wall ms, max LSB diff, VRAM peak).
-  - *Metal-only (`intern/cycles/device/metal/`, `kernel/device/metal/`):* gate on `macbook-m5` / `macbook-m4` once macOS `libblender_agent.dylib` builds (`notes/PLATFORMS.md`); verify zero compile impact on Linux CUDA/OptiX.
-- **Licensing:** `intern/cycles/` is **`Apache-2.0`** (verified in `intern/cycles/scene/geometry.cpp`; combined `libblender_agent.so` linking Blender stays `GPL-3.0-or-later`). Keep `Apache-2.0` SPDX headers and standalone commits inside `intern/cycles/` so patches remain cleanly upstreamable to Blender / standalone Cycles without GPL contamination.
+  - *Metal-only (`intern/cycles/device/metal/`, `kernel/device/metal/`):* gate on `macbook-m5` / `macbook-m4` once macOS `libbaku.dylib` builds (`notes/PLATFORMS.md`); verify zero compile impact on Linux CUDA/OptiX.
+- **Licensing:** `intern/cycles/` is **`Apache-2.0`** (verified in `intern/cycles/scene/geometry.cpp`; combined `libbaku.so` linking Blender stays `GPL-3.0-or-later`). Keep `Apache-2.0` SPDX headers and standalone commits inside `intern/cycles/` so patches remain cleanly upstreamable to Blender / standalone Cycles without GPL contamination.
 - **Upstreaming:** submit the volume drain bug fix (item 5) and backend-agnostic fixes (items 2–4) upstream to `projects.blender.org/blender/blender` PRs immediately after verification; drop each local `patches/cycles/` file as soon as the pinned Blender commit contains it.
 
 ## 7. Risks & Go-Back Path
@@ -136,6 +136,6 @@ Source: Ryan Vogel (Anomaly), local Blender 5.4 build on Apple M5 Ultra (code no
 | Ryan's Cycles kernel changes diverge visually on OptiX | Low–Medium | Test each patch individually against stock 5.4 (`gpu_render_matches_stock` + volume scene); drop/flag any patch failing parity. |
 
 **Go-back path (verified, zero data loss):**
-1. Keep git tag `blender-5.3-last` on `main` immediately before merging the 5.4 switch, and keep `~/opt/blender-agent-lib-5.3.0` + `~/src/blender/lib/linux_x64` (5.3) on disk until one full production round succeeds on 5.4.
+1. Keep git tag `blender-5.3-last` on `main` immediately before merging the 5.4 switch, and keep `~/opt/baku-lib-5.3.0` + `~/src/blender/lib/linux_x64` (5.3) on disk until one full production round succeeds on 5.4.
 2. Back up any `.blend` saved under 5.3 before overwriting it from 5.4 (forward-save risk during Alpha/Beta).
-3. To roll back `ba`: `git revert` (or reset a branch to `blender-5.3-last`), swap `~/opt/blender-agent-lib` symlink/copy back from `~/opt/blender-agent-lib-5.3.0`, run `~/work/ba-release.sh` (runs 5.3 GPU gate), and restart running daemons (`ba daemon restart --session <name>`).
+3. To roll back `ba`: `git revert` (or reset a branch to `blender-5.3-last`), swap `~/opt/baku-lib` symlink/copy back from `~/opt/baku-lib-5.3.0`, run `~/work/ba-release.sh` (runs 5.3 GPU gate), and restart running daemons (`ba daemon restart --session <name>`).

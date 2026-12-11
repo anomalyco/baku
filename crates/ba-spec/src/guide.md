@@ -1,4 +1,4 @@
-blender-agent (ba): reference
+Baku (ba): reference
 
 Model
   One warm Blender 5.3 per named session, started by the first call. Every command has the

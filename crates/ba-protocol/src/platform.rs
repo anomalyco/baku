@@ -9,11 +9,11 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// Environment variable naming the runtime folder, used exactly as given.
-pub const ENV_RUNTIME_DIR: &str = "BLENDER_AGENT_RUNTIME_DIR";
+pub const ENV_RUNTIME_DIR: &str = "BAKU_RUNTIME_DIR";
 
 /// Environment variable overriding the directory for persistent local state (the python.* call
 /// log); tests point it at a temp dir.
-pub const ENV_STATE_DIR: &str = "BLENDER_AGENT_STATE_DIR";
+pub const ENV_STATE_DIR: &str = "BAKU_STATE_DIR";
 
 fn non_empty(value: Option<OsString>) -> Option<OsString> {
     value.filter(|v| !v.is_empty())
@@ -21,7 +21,7 @@ fn non_empty(value: Option<OsString>) -> Option<OsString> {
 
 /// The runtime folder: every session's record, life lock, socket and log, and the scratch folder.
 ///
-/// BLENDER_AGENT_RUNTIME_DIR, used exactly as given, else `~/.blender-agent` on every OS: one folder
+/// BAKU_RUNTIME_DIR, used exactly as given, else `~/.baku` on every OS: one folder
 /// per user, so every process of the user (a login shell, cron, sudo -u, a service) finds the same
 /// sessions, and nothing age-cleans it under a live daemon (as /tmp, $TMPDIR and /run/user at
 /// logout do). Session liveness is a flock there, so it must be on a local filesystem.
@@ -32,7 +32,7 @@ pub fn runtime_dir() -> PathBuf {
     }
     home_dir()
         .unwrap_or_else(|| PathBuf::from("/"))
-        .join(".blender-agent")
+        .join(".baku")
 }
 
 /// The scratch folder of a runtime folder: each session's `<session>-<pid>` dir (snapshots,
@@ -48,48 +48,48 @@ pub fn scratch_dir() -> PathBuf {
     scratch_dir_in(&runtime_dir())
 }
 
-/// The per-user configuration directory for blender-agent (without the file name).
+/// The per-user configuration directory for Baku (without the file name).
 ///
-/// Linux and other Unix: `$XDG_CONFIG_HOME/blender-agent`, then `~/.config/blender-agent` (also on
-/// macOS, as for most command-line tools). Windows: `%APPDATA%\blender-agent`. Falls back to the
+/// Linux and other Unix: `$XDG_CONFIG_HOME/baku`, then `~/.config/baku` (also on
+/// macOS, as for most command-line tools). Windows: `%APPDATA%\baku`. Falls back to the
 /// temp dir when no home is known.
 pub fn config_dir() -> PathBuf {
     if let Some(dir) = non_empty(std::env::var_os("XDG_CONFIG_HOME")) {
-        return PathBuf::from(dir).join("blender-agent");
+        return PathBuf::from(dir).join("baku");
     }
     if cfg!(windows)
         && let Some(dir) = non_empty(std::env::var_os("APPDATA"))
     {
-        return PathBuf::from(dir).join("blender-agent");
+        return PathBuf::from(dir).join("baku");
     }
     if let Some(home) = home_dir() {
-        return home.join(".config").join("blender-agent");
+        return home.join(".config").join("baku");
     }
-    std::env::temp_dir().join("blender-agent")
+    std::env::temp_dir().join("baku")
 }
 
 /// The per-user directory for persistent local state that survives reboots (unlike the runtime
-/// dir), always ending in `blender-agent`.
+/// dir), always ending in `baku`.
 ///
-/// `BLENDER_AGENT_STATE_DIR` wins (used as is). Linux and other Unix: `$XDG_STATE_HOME/blender-agent`,
-/// then `~/.local/state/blender-agent` (also on macOS, as for `config_dir`). Windows:
-/// `%LOCALAPPDATA%\blender-agent`. Falls back to the temp dir when no home is known.
+/// `BAKU_STATE_DIR` wins (used as is). Linux and other Unix: `$XDG_STATE_HOME/baku`,
+/// then `~/.local/state/baku` (also on macOS, as for `config_dir`). Windows:
+/// `%LOCALAPPDATA%\baku`. Falls back to the temp dir when no home is known.
 pub fn state_dir() -> PathBuf {
     if let Some(dir) = non_empty(std::env::var_os(ENV_STATE_DIR)) {
         return PathBuf::from(dir);
     }
     if let Some(dir) = non_empty(std::env::var_os("XDG_STATE_HOME")) {
-        return PathBuf::from(dir).join("blender-agent");
+        return PathBuf::from(dir).join("baku");
     }
     if cfg!(windows)
         && let Some(dir) = non_empty(std::env::var_os("LOCALAPPDATA"))
     {
-        return PathBuf::from(dir).join("blender-agent");
+        return PathBuf::from(dir).join("baku");
     }
     if let Some(home) = home_dir() {
-        return home.join(".local").join("state").join("blender-agent");
+        return home.join(".local").join("state").join("baku");
     }
-    std::env::temp_dir().join("blender-agent")
+    std::env::temp_dir().join("baku")
 }
 
 /// The user's home directory: `HOME`, or `USERPROFILE` on Windows, else the user database's
@@ -132,7 +132,7 @@ impl OwnerOnly for std::fs::OpenOptions {
     }
 }
 
-/// GPU vendors whose drivers blender-agent tunes through environment variables.
+/// GPU vendors whose drivers Baku tunes through environment variables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuVendor {
     Nvidia,
@@ -156,10 +156,10 @@ pub fn nvidia_driver_present() -> bool {
 }
 
 /// Why a supervisor started a daemon with or without the GPU (the daemon reports it as gpu.reason).
-pub const ENV_GPU_REASON: &str = "BLENDER_AGENT_GPU_REASON";
+pub const ENV_GPU_REASON: &str = "BAKU_GPU_REASON";
 
 /// Environment override for [`usable_gpu_device`]: `none` (no usable device) or `present`.
-pub const ENV_GPU_DEVICE_PROBE: &str = "BLENDER_AGENT_GPU_DEVICE_PROBE";
+pub const ENV_GPU_DEVICE_PROBE: &str = "BAKU_GPU_DEVICE_PROBE";
 
 /// A usable GPU device on this machine, described for gpu.reason, or None. Decides config
 /// `gpu = "auto"`. Cheap (a directory listing or a stat) and side-effect free: it never loads a
@@ -212,7 +212,7 @@ pub fn gpu_vendor_present(vendor: GpuVendor) -> bool {
     }
 }
 
-/// Environment variables that only one GPU vendor's driver reads. blender-agent sets them only
+/// Environment variables that only one GPU vendor's driver reads. Baku sets them only
 /// when that vendor's driver is present, so other machines' environments stay untouched.
 pub fn vendor_of_env(name: &str) -> Option<GpuVendor> {
     name.starts_with("__GL_").then_some(GpuVendor::Nvidia)

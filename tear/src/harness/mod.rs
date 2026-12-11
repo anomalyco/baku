@@ -1,4 +1,4 @@
-//! The harness every model-based test of blender-agent shares.
+//! The harness every model-based test of Baku shares.
 //!
 //! - [`apptest`]: [`AppTest`], a test of one app that keeps its model beside it (act calls the app,
 //!   moves the model and compares; check compares at quiet), served by [`test`] as one tear host
@@ -50,15 +50,13 @@ pub use apptest::{AppTest, Choice, Ctx, test};
 pub use client::{Client, Reply};
 pub use daemon::{Daemon, DaemonOpts, Launch};
 
-/// Drops every BLENDER_AGENT_* variable (and the deprecated BA_* aliases, except the suite's own
+/// Drops every BAKU_* variable (and the deprecated BA_* aliases, except the suite's own
 /// BA_TEAR_*) from the host's environment so a user's token, runtime dir or GPU setting can't
 /// leak into the daemons a trial starts. Call once at the top of main, before any thread starts.
 pub fn sanitize_env() {
     let doomed: Vec<String> = std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
-        .filter(|k| {
-            k.starts_with("BLENDER_AGENT_") || (k.starts_with("BA_") && !k.starts_with("BA_TEAR_"))
-        })
+        .filter(|k| k.starts_with("BAKU_") || (k.starts_with("BA_") && !k.starts_with("BA_TEAR_")))
         .collect();
     for k in doomed {
         // SAFETY: called at the start of main while the process is single-threaded.

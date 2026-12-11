@@ -72,7 +72,7 @@ pub struct TrimReport {
 }
 
 impl ShaderCache {
-    /// config.cache_dir (BLENDER_AGENT_CACHE_DIR), else `<runtime_root>/shader-cache`.
+    /// config.cache_dir (BAKU_CACHE_DIR), else `<runtime_root>/shader-cache`.
     pub fn resolve(config: &BaConfig, runtime_root: &Path) -> Self {
         let root = match &config.cache_dir {
             Some(dir) => absolutize(dir.clone()),

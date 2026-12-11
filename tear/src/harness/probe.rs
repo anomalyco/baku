@@ -1,5 +1,5 @@
 //! The independent oracle: a small script.run program that reads Blender's data directly through
-//! the RNA binding (not through any blender-agent handler) and returns the scene in the same shape
+//! the RNA binding (not through any Baku handler) and returns the scene in the same shape
 //! as [`crate::model::Scene::view`]: objects by name with type, parent, local transform, visibility,
 //! collections, material slots, modifiers, constraints, custom properties, drivers and F-curve
 //! key counts, plus mesh counts, material names and scene settings.

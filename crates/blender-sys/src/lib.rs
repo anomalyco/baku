@@ -1,4 +1,4 @@
-//! Safe + raw FFI bindings to `libblender_agent.so` (Blender 5.3.0 in-process C ABI shim).
+//! Safe + raw FFI bindings to `libbaku.so` (Blender 5.3.0 in-process C ABI shim).
 //!
 //! All calls must occur on Blender's main thread (the thread that called `ba_init`).
 
@@ -301,19 +301,19 @@ impl std::error::Error for ShimError {}
 pub type Result<T> = std::result::Result<T, ShimError>;
 
 /// File name of the in-process Blender library on this platform
-/// (`libblender_agent.so`, `libblender_agent.dylib` or `blender_agent.dll`).
+/// (`libbaku.so`, `libbaku.dylib` or `baku.dll`).
 pub fn lib_file_name() -> String {
     format!(
-        "{}blender_agent{}",
+        "{}baku{}",
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
     )
 }
 
-/// Where the library is looked for: `$BLENDER_AGENT_LIB_DIR`, then the directory the build
-/// linked against (also from `BLENDER_AGENT_LIB_DIR` or `~/opt/blender-agent-lib` at build time).
+/// Where the library is looked for: `$BAKU_LIB_DIR`, then the directory the build
+/// linked against (also from `BAKU_LIB_DIR` or `~/opt/baku-lib` at build time).
 pub fn default_lib_path() -> PathBuf {
-    if let Ok(dir) = std::env::var("BLENDER_AGENT_LIB_DIR") {
+    if let Ok(dir) = std::env::var("BAKU_LIB_DIR") {
         return PathBuf::from(dir).join(lib_file_name());
     }
     PathBuf::from(env!("BA_LINKED_LIB_DIR")).join(lib_file_name())

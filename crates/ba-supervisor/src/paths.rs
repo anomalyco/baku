@@ -14,7 +14,7 @@ pub const SESSION_ID_MAX_LEN: usize = 64;
 pub const MAX_SOCKET_PATH_BYTES: usize = 100;
 
 /// Resolve the runtime root: an explicit argument used exactly as given, else
-/// `ba_protocol::platform::runtime_dir` (BLENDER_AGENT_RUNTIME_DIR, else `~/.blender-agent`).
+/// `ba_protocol::platform::runtime_dir` (BAKU_RUNTIME_DIR, else `~/.baku`).
 /// flock needs a local filesystem: [`runtime_fs_network`] reports one that is not.
 pub fn resolve_runtime_root(explicit: Option<&Path>) -> PathBuf {
     if let Some(path) = explicit {
@@ -99,15 +99,15 @@ pub fn validate_session_id(session_id: &str) -> Result<()> {
     }
 }
 
-/// Default GPU slot lock prefix (`~/.blender-agent/gpu-slot`, files `gpu-slot-<n>.lock`): one
-/// fixed per-user location in the home runtime folder, whatever BLENDER_AGENT_RUNTIME_DIR says,
+/// Default GPU slot lock prefix (`~/.baku/gpu-slot`, files `gpu-slot-<n>.lock`): one
+/// fixed per-user location in the home runtime folder, whatever BAKU_RUNTIME_DIR says,
 /// because the GPU belongs to the machine: every daemon of the user, and every script that takes
 /// a slot by path, shares these. Nothing age-cleans it (unlike /tmp). Set config.gpu_slot_prefix
 /// to share slots with other users.
 pub fn default_gpu_slot_prefix() -> PathBuf {
     ba_protocol::platform::home_dir()
         .unwrap_or_else(|| PathBuf::from("/"))
-        .join(".blender-agent")
+        .join(".baku")
         .join("gpu-slot")
 }
 

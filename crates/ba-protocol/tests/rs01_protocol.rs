@@ -243,12 +243,12 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     ));
 
     let values = [
-        ("BLENDER_AGENT_DEFAULT_ENGINE", "BLENDER_EEVEE_NEXT"),
-        ("BLENDER_AGENT_CYCLES_DEVICE", "OPTIX"),
-        ("BLENDER_AGENT_CACHE_DIR", "/tmp/ba-cache"),
-        ("BLENDER_AGENT_DEFAULT_TIMEOUT_MS", "9000"),
-        ("BLENDER_AGENT_IDLE_SHUTDOWN_SECS", "0"),
-        ("BLENDER_AGENT_LOG_LEVEL", "trace"),
+        ("BAKU_DEFAULT_ENGINE", "BLENDER_EEVEE_NEXT"),
+        ("BAKU_CYCLES_DEVICE", "OPTIX"),
+        ("BAKU_CACHE_DIR", "/tmp/ba-cache"),
+        ("BAKU_DEFAULT_TIMEOUT_MS", "9000"),
+        ("BAKU_IDLE_SHUTDOWN_SECS", "0"),
+        ("BAKU_LOG_LEVEL", "trace"),
     ];
     let mut config = BaConfig::default();
     config
@@ -260,18 +260,18 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         })
         .unwrap();
     assert_eq!(config.default_engine, "BLENDER_EEVEE_NEXT");
-    // Deprecated BA_INIT_GPU alias still maps to gpu when BLENDER_AGENT_GPU is unset.
+    // Deprecated BA_INIT_GPU alias still maps to gpu when BAKU_GPU is unset.
     let mut legacy_gpu_cfg = BaConfig::default();
     legacy_gpu_cfg
         .apply_env_overrides_with(|name| (name == "BA_INIT_GPU").then(|| "1".to_string()))
         .unwrap();
     assert_eq!(legacy_gpu_cfg.gpu, GpuMode::On);
     assert_eq!(legacy_gpu_cfg.gpu_env.as_deref(), Some("BA_INIT_GPU=1"));
-    // Canonical BLENDER_AGENT_GPU takes precedence over deprecated BA_INIT_GPU.
+    // Canonical BAKU_GPU takes precedence over deprecated BA_INIT_GPU.
     let mut prec_cfg = BaConfig::default();
     prec_cfg
         .apply_env_overrides_with(|name| match name {
-            "BLENDER_AGENT_GPU" => Some("0".to_string()),
+            "BAKU_GPU" => Some("0".to_string()),
             "BA_INIT_GPU" => Some("1".to_string()),
             _ => None,
         })
@@ -289,35 +289,31 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     // An empty cache dir disables the cache; whitespace is trimmed.
     let mut config = BaConfig::default();
     config
-        .apply_env_overrides_with(|name| {
-            (name == "BLENDER_AGENT_CACHE_DIR").then(|| "   ".to_string())
-        })
+        .apply_env_overrides_with(|name| (name == "BAKU_CACHE_DIR").then(|| "   ".to_string()))
         .unwrap();
     assert_eq!(config.cache_dir, None);
 
     // Bad values are reported with the variable name.
     let mut config = BaConfig::default();
     let err = config
-        .apply_env_overrides_with(|name| {
-            (name == "BLENDER_AGENT_GPU_SLOTS").then(|| "many".to_string())
-        })
+        .apply_env_overrides_with(|name| (name == "BAKU_GPU_SLOTS").then(|| "many".to_string()))
         .unwrap_err();
-    assert!(matches!(err, ConfigError::InvalidEnv { var, .. } if var == "BLENDER_AGENT_GPU_SLOTS"));
+    assert!(matches!(err, ConfigError::InvalidEnv { var, .. } if var == "BAKU_GPU_SLOTS"));
     assert!(err.to_string().contains("expected a"));
 
     let err = config
         .apply_env_overrides_with(|name| {
-            (name == "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS").then(|| "sometimes".to_string())
+            (name == "BAKU_GPU_SLOTS_FOR_CPU_RENDERS").then(|| "sometimes".to_string())
         })
         .unwrap_err();
     assert!(matches!(err, ConfigError::InvalidEnv { var, .. }
-            if var == "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS"));
+            if var == "BAKU_GPU_SLOTS_FOR_CPU_RENDERS"));
 
     let mut config = BaConfig::default();
     assert_eq!(config.shader_cache_size, 4 * 1024 * 1024 * 1024);
     config
         .apply_env_overrides_with(|name| {
-            (name == "BLENDER_AGENT_SHADER_CACHE_SIZE").then(|| "0".to_string())
+            (name == "BAKU_SHADER_CACHE_SIZE").then(|| "0".to_string())
         })
         .unwrap();
     assert_eq!(config.shader_cache_size, 0);
@@ -325,7 +321,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     let mut config = BaConfig::default();
     config
         .apply_env_overrides_with(|name| {
-            (name == "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES").then(|| "2048".to_string())
+            (name == "BAKU_SCRIPT_MAX_SOURCE_BYTES").then(|| "2048".to_string())
         })
         .unwrap();
     assert_eq!(config.script_max_source_bytes, 2048);
@@ -334,10 +330,10 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     assert_eq!((config.gpu_slots, config.gpu_min_free_mib), (2, 0));
     config
         .apply_env_overrides_with(|name| match name {
-            "BLENDER_AGENT_GPU_SLOTS" => Some("1".to_string()),
-            "BLENDER_AGENT_GPU_MIN_FREE_MIB" => Some("4000".to_string()),
-            "BLENDER_AGENT_GPU_SLOT_PREFIX" => Some("/tmp/x-gpu-slot".to_string()),
-            "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS" => Some("yes".to_string()),
+            "BAKU_GPU_SLOTS" => Some("1".to_string()),
+            "BAKU_GPU_MIN_FREE_MIB" => Some("4000".to_string()),
+            "BAKU_GPU_SLOT_PREFIX" => Some("/tmp/x-gpu-slot".to_string()),
+            "BAKU_GPU_SLOTS_FOR_CPU_RENDERS" => Some("yes".to_string()),
             _ => None,
         })
         .unwrap();
@@ -703,23 +699,23 @@ fn gpu_mode_defaults_to_auto_and_explains_its_decision() {
     assert_eq!(decision.reason, "config gpu=false");
     assert!(!decision.enabled);
 
-    // BLENDER_AGENT_GPU wins over the file, either way.
+    // BAKU_GPU wins over the file, either way.
     let mut env_off = BaConfig {
         gpu: GpuMode::On,
         ..BaConfig::default()
     };
     env_off
-        .apply_env_overrides_with(|name| (name == "BLENDER_AGENT_GPU").then(|| "0".to_string()))
+        .apply_env_overrides_with(|name| (name == "BAKU_GPU").then(|| "0".to_string()))
         .unwrap();
     let decision = env_off.gpu_decision(device);
     assert!(!decision.enabled);
-    assert_eq!(decision.reason, "env BLENDER_AGENT_GPU=0");
+    assert_eq!(decision.reason, "env BAKU_GPU=0");
     let mut env_on = BaConfig {
         gpu: GpuMode::Off,
         ..BaConfig::default()
     };
     env_on
-        .apply_env_overrides_with(|name| (name == "BLENDER_AGENT_GPU").then(|| "1".to_string()))
+        .apply_env_overrides_with(|name| (name == "BAKU_GPU").then(|| "1".to_string()))
         .unwrap();
     assert!(env_on.gpu_decision(no_device).enabled);
     let mut env_auto = BaConfig {
@@ -727,11 +723,11 @@ fn gpu_mode_defaults_to_auto_and_explains_its_decision() {
         ..BaConfig::default()
     };
     env_auto
-        .apply_env_overrides_with(|name| (name == "BLENDER_AGENT_GPU").then(|| "auto".to_string()))
+        .apply_env_overrides_with(|name| (name == "BAKU_GPU").then(|| "auto".to_string()))
         .unwrap();
     assert_eq!(
         env_auto.gpu_decision(no_device).reason,
-        "env BLENDER_AGENT_GPU=auto: no usable GPU device"
+        "env BAKU_GPU=auto: no usable GPU device"
     );
 
     // JSON: "auto", true or false; older files with a boolean still load.

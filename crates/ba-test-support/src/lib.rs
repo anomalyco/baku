@@ -1,4 +1,4 @@
-//! Test support for blender-agent's workspace tests and tear: observations of the machine that no
+//! Test support for Baku's workspace tests and tear: observations of the machine that no
 //! production code needs. Nothing here is linked into `ba` or `ba-daemon`.
 
 use std::io;

@@ -1,5 +1,5 @@
 //! The help names only environment variables that exist: of the *_TIMEOUT_MS kind, only
-//! BLENDER_AGENT_DEFAULT_TIMEOUT_MS (the env override of config default_timeout_ms, the script
+//! BAKU_DEFAULT_TIMEOUT_MS (the env override of config default_timeout_ms, the script
 //! budget). The boot and client timeouts are gone.
 
 use std::process::Command;
@@ -7,7 +7,7 @@ use std::process::Command;
 fn ba(args: &[&str]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_ba"))
         .args(args)
-        .env_remove("BLENDER_AGENT_SESSION")
+        .env_remove("BAKU_SESSION")
         .output()
         .expect("run ba");
     format!(
@@ -50,7 +50,7 @@ fn help_names_no_timeout_variable_but_the_script_budget() {
     for (page, text) in &pages {
         for variable in timeout_variables(text) {
             assert_eq!(
-                variable, "BLENDER_AGENT_DEFAULT_TIMEOUT_MS",
+                variable, "BAKU_DEFAULT_TIMEOUT_MS",
                 "{page} names {variable}"
             );
         }

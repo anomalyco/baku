@@ -1,6 +1,6 @@
-# blender-agent properties under tear
+# Baku properties under tear
 
-What the tear suite holds blender-agent to. Every property has an id; a test names the ids it
+What the tear suite holds Baku to. Every property has an id; a test names the ids it
 covers in its doc comment, and a failure's identity (`assert:<name>`) starts with the id
 (`assert:M-SNAP-1@objects.Cube.location`, `P-FR-3` in a PBT panic) so a report maps straight
 back here.
@@ -85,7 +85,7 @@ Two layers (tear's PRINCIPLES.md):
 ### P-CFG config (`ba-protocol::config`)
 - **P-CFG-1** `save_to` then `load_file` round-trips every config.
 - **P-CFG-2** Env override > file > default for every key in `ENV_OVERRIDES`; an invalid env value
-  is an error naming the variable; deprecated `BA_*` aliases lose to `BLENDER_AGENT_*`.
+  is an error naming the variable; deprecated `BA_*` aliases lose to `BAKU_*`.
 
 ### P-JOB job queue (`ba-daemon::JobQueue`)
 - **P-JOB-1** `take_next` order is submission order (FIFO) for any

@@ -2,7 +2,7 @@
 //!
 //! Layout under the trial's folder [`trial_dir`], `/tmp/ba-tear-<uid>/<fnv64>`: `rt/` (the runtime
 //! folder: sessions with their records and life locks, sockets, logs, locks), `config.json`
-//! (BLENDER_AGENT_CONFIG), `xdg/{config,data,state,run,cache}` and `logs/<session>.log` (direct
+//! (BAKU_CONFIG), `xdg/{config,data,state,run,cache}` and `logs/<session>.log` (direct
 //! spawns). The folder is short by construction, so the supervisor's socket path
 //! (`rt/s/<fnv64>.sock` for long session names) fits the Unix limit whatever TMPDIR, and with it
 //! tear's data dir, is.
@@ -606,7 +606,7 @@ impl Daemon {
             xdg.join("cache")
         };
         let mut env: Vec<(&str, PathBuf)> = vec![
-            ("BLENDER_AGENT_CONFIG", config.clone()),
+            ("BAKU_CONFIG", config.clone()),
             ("XDG_CONFIG_HOME", xdg.join("config")),
             ("XDG_DATA_HOME", xdg.join("data")),
             ("XDG_STATE_HOME", xdg.join("state")),
@@ -614,8 +614,8 @@ impl Daemon {
         ];
         if opts.gpu {
             // The run's own slots: a render queues only behind the run's other renders.
-            env.push(("BLENDER_AGENT_GPU_SLOT_PREFIX", run_gpu_slot_prefix()?));
-            env.push(("BLENDER_AGENT_GPU_SLOTS", RUN_GPU_SLOTS.to_string().into()));
+            env.push(("BAKU_GPU_SLOT_PREFIX", run_gpu_slot_prefix()?));
+            env.push(("BAKU_GPU_SLOTS", RUN_GPU_SLOTS.to_string().into()));
         }
         let mut d = Daemon {
             session: session.clone(),
@@ -655,9 +655,9 @@ impl Daemon {
                 for (k, v) in &env {
                     cmd.env(k, v);
                 }
-                cmd.env("BLENDER_AGENT_GPU", if opts.gpu { "1" } else { "0" })
-                    .env("BLENDER_AGENT_RUNTIME_DIR", &runtime_root)
-                    .env("BLENDER_AGENT_CACHE_DIR", &cache);
+                cmd.env("BAKU_GPU", if opts.gpu { "1" } else { "0" })
+                    .env("BAKU_RUNTIME_DIR", &runtime_root)
+                    .env("BAKU_CACHE_DIR", &cache);
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::from(log))
                     .stderr(Stdio::from(log2));

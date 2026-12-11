@@ -2,5 +2,5 @@
 # the user's state dir, and their sessions (life locks, sockets, scratch) out of the user's runtime
 # folder: tests never meet the user's live daemons.
 [env]
-BLENDER_AGENT_STATE_DIR = { value = "target/test-state", relative = true }
-BLENDER_AGENT_RUNTIME_DIR = { value = "target/test-runtime", relative = true }
+BAKU_STATE_DIR = { value = "target/test-state", relative = true }
+BAKU_RUNTIME_DIR = { value = "target/test-runtime", relative = true }

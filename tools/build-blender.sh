@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Reproducible build recipe for the blender-agent library (Blender 5.3.0 library + C ABI shim):
-# libblender_agent.so on Linux, libblender_agent.dylib on macOS.
+# Reproducible build recipe for the Baku library (Blender 5.3.0 library + C ABI shim):
+# libbaku.so on Linux, libbaku.dylib on macOS.
 #
 # Builds stock Blender v5.3.0 (commit 02f0899d78e3) as a shared library with:
-# - WITH_BLENDER_AGENT_LIB=ON (exports ba_* C ABI symbols)
+# - WITH_BAKU_LIB=ON (exports ba_* C ABI symbols)
 # - WITH_PYTHON=ON (embedded Python enabled as an agent capability for python.* & addon.*)
 # - USD, Alembic, OpenVDB, OpenSubdiv, OIDN, MaterialX, Fluid/Bullet/Jolt all ON.
 # - WITH_HEADLESS=ON (no windowing system, no audio; GHOST's headless system gives the offscreen
@@ -24,8 +24,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC_ROOT="${BLENDER_SRC_ROOT:-$HOME/src}"
 BLENDER_DIR="${BLENDER_DIR:-${SRC_ROOT}/blender}"
 OPTIX_DIR="${SRC_ROOT}/optix-dev"
-BUILD_DIR="${BLENDER_BUILD_DIR:-${SRC_ROOT}/build-blender-agent}"
-INSTALL_DIR="${BLENDER_AGENT_LIB_DIR:-$HOME/opt/blender-agent-lib}"
+BUILD_DIR="${BLENDER_BUILD_DIR:-${SRC_ROOT}/build-baku}"
+INSTALL_DIR="${BAKU_LIB_DIR:-$HOME/opt/baku-lib}"
 PORTABLE_BLENDER="${PORTABLE_BLENDER_DIR:-$HOME/opt/blender}"
 JOBS="${JOBS:-28}"
 BLENDER_TAG="v5.3.0"
@@ -38,7 +38,7 @@ case "$(uname -s)" in
     # the Command Line Tools') and Blender's CMAKE_OSX_SYSROOT (the active developer dir's).
     export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
     PLATFORM_LIBS="macos_arm64"
-    LIB_FILE="libblender_agent.dylib"
+    LIB_FILE="libbaku.dylib"
     PLATFORM_ARGS=(
       -DWITH_METAL_BACKEND=ON
       -DWITH_VULKAN_BACKEND=OFF
@@ -49,7 +49,7 @@ case "$(uname -s)" in
     ;;
   *)
     PLATFORM_LIBS="linux_x64"
-    LIB_FILE="libblender_agent.so"
+    LIB_FILE="libbaku.so"
     PLATFORM_ARGS=(
       -DWITH_VULKAN_BACKEND=ON
       -DWITH_OPENGL_BACKEND=OFF
@@ -105,7 +105,7 @@ cmake -S "${BLENDER_DIR}" -B "${BUILD_DIR}" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="${INSTALL_DIR}" \
   -DWITH_INSTALL_PORTABLE=ON \
-  -DWITH_BLENDER_AGENT_LIB=ON \
+  -DWITH_BAKU_LIB=ON \
   -DWITH_HEADLESS=ON \
   -DWITH_CODEC_FFMPEG=ON \
   -DWITH_AUDASPACE=ON \

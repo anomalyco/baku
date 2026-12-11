@@ -64,13 +64,13 @@ fn fake_daemon_entry() {
             "args": args,
             "session_id": session_id,
             "idle_timeout": idle,
-            "cache_dir": std::env::var("BLENDER_AGENT_CACHE_DIR").ok(),
-            "runtime_dir": std::env::var("BLENDER_AGENT_RUNTIME_DIR").ok(),
-            "idle_env": std::env::var("BLENDER_AGENT_IDLE_SHUTDOWN_SECS").ok(),
-            "token_env": std::env::var("BLENDER_AGENT_TOKEN").ok(),
-            "session_env": std::env::var("BLENDER_AGENT_SESSION").ok(),
-            "pool_gpu": std::env::var("BLENDER_AGENT_GPU").ok(),
-            "max_vram_mb": std::env::var("BLENDER_AGENT_MAX_VRAM_MB").ok(),
+            "cache_dir": std::env::var("BAKU_CACHE_DIR").ok(),
+            "runtime_dir": std::env::var("BAKU_RUNTIME_DIR").ok(),
+            "idle_env": std::env::var("BAKU_IDLE_SHUTDOWN_SECS").ok(),
+            "token_env": std::env::var("BAKU_TOKEN").ok(),
+            "session_env": std::env::var("BAKU_SESSION").ok(),
+            "pool_gpu": std::env::var("BAKU_GPU").ok(),
+            "max_vram_mb": std::env::var("BAKU_MAX_VRAM_MB").ok(),
         });
         let _ = fs::write(path, serde_json::to_vec_pretty(&payload).unwrap());
     }
@@ -1067,15 +1067,15 @@ fn runtime_root_is_the_override_as_given_else_one_home_folder() {
         resolve_runtime_root(Some(Path::new("/tmp/example"))),
         PathBuf::from("/tmp/example")
     );
-    let old_agent = std::env::var_os("BLENDER_AGENT_RUNTIME_DIR");
+    let old_agent = std::env::var_os("BAKU_RUNTIME_DIR");
     let old_xdg = std::env::var_os("XDG_RUNTIME_DIR");
     let home = std::env::var_os("HOME").map(PathBuf::from).expect("HOME");
     unsafe {
-        std::env::set_var("BLENDER_AGENT_RUNTIME_DIR", "/tmp/example-rt");
+        std::env::set_var("BAKU_RUNTIME_DIR", "/tmp/example-rt");
     }
     let from_env = resolve_runtime_root(None);
     unsafe {
-        std::env::remove_var("BLENDER_AGENT_RUNTIME_DIR");
+        std::env::remove_var("BAKU_RUNTIME_DIR");
         // XDG_RUNTIME_DIR is per-process environment: it never decides the root.
         std::env::set_var("XDG_RUNTIME_DIR", "/tmp/elsewhere");
     }
@@ -1086,12 +1086,12 @@ fn runtime_root_is_the_override_as_given_else_one_home_folder() {
             None => std::env::remove_var("XDG_RUNTIME_DIR"),
         }
         match old_agent {
-            Some(value) => std::env::set_var("BLENDER_AGENT_RUNTIME_DIR", value),
-            None => std::env::remove_var("BLENDER_AGENT_RUNTIME_DIR"),
+            Some(value) => std::env::set_var("BAKU_RUNTIME_DIR", value),
+            None => std::env::remove_var("BAKU_RUNTIME_DIR"),
         }
     }
     assert_eq!(from_env, PathBuf::from("/tmp/example-rt"));
-    assert_eq!(from_home, home.join(".blender-agent"));
+    assert_eq!(from_home, home.join(".baku"));
 }
 
 #[test]
@@ -1128,10 +1128,7 @@ fn long_socket_paths_use_a_short_name_in_the_runtime_folder() {
     // A runtime folder too long for even the short name is refused, naming the override.
     let too_long = test_manager(&tmp.path().join("y".repeat(90)));
     let error = too_long.start("a").expect_err("too long");
-    assert!(
-        error.to_string().contains("BLENDER_AGENT_RUNTIME_DIR"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("BAKU_RUNTIME_DIR"), "{error}");
 }
 
 #[test]
@@ -1288,7 +1285,7 @@ fn missing_daemon_reports_actionable_error() {
         }
         other => panic!("unexpected error: {other}"),
     }
-    assert!(error.hint().contains("BLENDER_AGENT_DAEMON_BIN"));
+    assert!(error.hint().contains("BAKU_DAEMON_BIN"));
     assert!(!manager.record_path("nodmn").unwrap().exists());
 }
 

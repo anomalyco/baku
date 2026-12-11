@@ -1,5 +1,5 @@
 #!/bin/bash
-# tear/run.sh [--gpu] [TEAR TEST FLAGS...]: build blender-agent's release binaries (ba, ba-daemon)
+# tear/run.sh [--gpu] [TEAR TEST FLAGS...]: build Baku's release binaries (ba, ba-daemon)
 # and the suite's host (ba-tear) into one target folder, then run `tear test` on the host with the
 # tear CLI built from the revision tear/Cargo.toml pins for tear-host (a CLI from another revision
 # may speak another protocol). The CLI installs once per revision into ~/.cache/tear-cli-<rev>/bin.
@@ -8,13 +8,13 @@
 #   tear/run.sh --gpu --test render_gpu --runs 20
 #   tear/run.sh --test authoring --replay tpbt1_…
 #   tear/run.sh --runs 1000 > tear-long.log 2>&1 &   # the long run: in the background
-# --gpu serves the GPU group (render_gpu) and lets its daemons start with BLENDER_AGENT_GPU=1;
+# --gpu serves the GPU group (render_gpu) and lets its daemons start with BAKU_GPU=1;
 # without it the host serves only GPU-free tests and every daemon it starts holds no VRAM.
 # The GPU is shared: a --gpu run is one GPU job. It queues for one of ba's GPU slots with every
 # session's renders before tear starts (ba-tear --hold-gpu-slot; no step clock runs while it
 # waits) and holds it to the end; inside, the trials' daemons and stock Blender queue for the
 # run's own slot, only behind each other.
-# Stock Blender (M-REN-5) comes from BA_TEAR_STOCK_BLENDER. The host drops every BLENDER_AGENT_*
+# Stock Blender (M-REN-5) comes from BA_TEAR_STOCK_BLENDER. The host drops every BAKU_*
 # and BA_* variable except the suite's own BA_TEAR_*, so a machine's BA_STOCK_BLENDER only reaches
 # stock Blender through this handover.
 # --progress (always on here) prints "tear: <test>: N/total runs, F failures, Ts" to stderr once a

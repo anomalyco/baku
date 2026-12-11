@@ -34,7 +34,7 @@ fn a_gpu_run_waits_for_a_machine_slot_and_holds_it_while_its_command_runs() {
         .args(["--hold-gpu-slot", "sh", "-c"])
         .arg(r#"flock -n "$0-1.lock" true && echo free || echo held; echo "$BA_TEAR_GPU_SLOT_PREFIX"; exit 3"#)
         .arg(&prefix)
-        .env("BLENDER_AGENT_CONFIG", &config)
+        .env("BAKU_CONFIG", &config)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

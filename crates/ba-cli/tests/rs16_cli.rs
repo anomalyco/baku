@@ -3,7 +3,7 @@
 //! GPU POLICY: every test gets an isolated runtime dir and never touches a real
 //! Blender session or the GPU. Daemon lifecycle tests spawn a tiny rustc-built
 //! stub that speaks the length-prefixed JSON protocol, so no
-//! libblender_agent.so, no Vulkan/CUDA context and no render command is involved.
+//! libbaku.so, no Vulkan/CUDA context and no render command is involved.
 //! The CLI never passes --init-gpu, so even a real auto-started daemon would
 //! initialise Blender without a GPU backend.
 
@@ -52,7 +52,7 @@ fn ba(runtime: &Path, args: &[&str]) -> Output {
         .args(args)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("BLENDER_AGENT_RUNTIME_DIR", runtime)
+        .env("BAKU_RUNTIME_DIR", runtime)
         .stdin(Stdio::null())
         .output()
         .expect("run ba")
@@ -63,7 +63,7 @@ fn ba_with_stdin(runtime: &Path, args: &[&str], input: &str) -> Output {
         .args(args)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("BLENDER_AGENT_RUNTIME_DIR", runtime)
+        .env("BAKU_RUNTIME_DIR", runtime)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -532,8 +532,8 @@ fn local_validation_never_starts_a_daemon() {
             .args(args)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("BLENDER_AGENT_RUNTIME_DIR", runtime.path())
-            .env("BLENDER_AGENT_DAEMON_BIN", &env_bin)
+            .env("BAKU_RUNTIME_DIR", runtime.path())
+            .env("BAKU_DAEMON_BIN", &env_bin)
             .stdin(Stdio::null())
             .output()
             .expect("run ba")
@@ -1138,7 +1138,7 @@ fn main() {
         .and_then(|secs| secs.parse::<u64>().ok())
         .unwrap_or(0);
     let owner = std::env::var("BA_TEST_OWNER_PID").ok().and_then(|pid| pid.parse::<i32>().ok());
-    let sessions = PathBuf::from(std::env::var_os("BLENDER_AGENT_RUNTIME_DIR").expect("runtime dir"))
+    let sessions = PathBuf::from(std::env::var_os("BAKU_RUNTIME_DIR").expect("runtime dir"))
         .join("sessions");
     let _life = life_lock(&sessions.join(format!("{}.lock", session)));
     let _ = std::fs::remove_file(&socket);
@@ -1287,12 +1287,12 @@ fn stub_runner_owned_by(runtime: &Path, owner: u32) -> impl Fn(&[&str]) -> Outpu
             .args(args)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("BLENDER_AGENT_RUNTIME_DIR", &runtime)
-            .env("BLENDER_AGENT_DAEMON_BIN", &stub)
+            .env("BAKU_RUNTIME_DIR", &runtime)
+            .env("BAKU_DAEMON_BIN", &stub)
             // Every daemon here is reparented when `ba` exits: it ends once its test process is
             // gone (killed before its guard could run), whatever thread of it is left.
             .env("BA_TEST_OWNER_PID", owner.to_string())
-            .env("BLENDER_AGENT_IDLE_SHUTDOWN_SECS", "60")
+            .env("BAKU_IDLE_SHUTDOWN_SECS", "60")
             .stdin(Stdio::null())
             .output()
             .expect("run ba")
@@ -1586,7 +1586,7 @@ fn a_silent_daemon_is_reported_and_a_mutating_command_not_retried() {
         .args(["--socket", socket.to_str().unwrap(), "snapshot.save"])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("BLENDER_AGENT_RUNTIME_DIR", runtime.path())
+        .env("BAKU_RUNTIME_DIR", runtime.path())
         .output()
         .expect("run ba");
     assert_eq!(error_code(&save), "CONNECTION_ERROR");

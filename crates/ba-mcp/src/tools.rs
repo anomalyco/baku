@@ -19,7 +19,7 @@ pub const MAX_TOOL_NAME_LEN: usize = 128;
 
 /// Tool answered by the MCP server from the registry: a command's full spec.
 pub const DESCRIBE_TOOL: &str = "ba_describe";
-/// Server-answered tool that shows or switches the blender-agent session a connection drives.
+/// Server-answered tool that shows or switches the Baku session a connection drives.
 pub const SESSION_TOOL: &str = "ba_session_use";
 
 /// Defaults longer than this (compact JSON) are left to [`DESCRIBE_TOOL`].

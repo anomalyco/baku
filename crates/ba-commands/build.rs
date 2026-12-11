@@ -1,4 +1,4 @@
-// This package's executables and tests link libblender_agent: see blender-sys/rpath.rs.
+// This package's executables and tests link libbaku: see blender-sys/rpath.rs.
 include!("../blender-sys/rpath.rs");
 
 fn main() {

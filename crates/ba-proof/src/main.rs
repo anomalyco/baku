@@ -1,4 +1,4 @@
-//! End-to-end in-process Rust proof binary linking libblender_agent.so directly.
+//! End-to-end in-process Rust proof binary linking libbaku.so directly.
 //!
 //! Opens any .blend (first argument or `BA_PROOF_SCENE`; the factory startup scene when neither
 //! is given), adds a control empty with a custom property, mutates it, evaluates the depsgraph and

@@ -1,4 +1,4 @@
-# psychoscript in blender-agent: `script.run` (spike)
+# psychoscript in Baku: `script.run` (spike)
 
 Status: on main and built by default: `script` is a default feature of `ba-daemon` (it turns on
 `ba-commands/script`); psychoscript is pinned to dev commit aae9ce9 (anomalyco/psychoscript#258
@@ -89,12 +89,12 @@ script is counted per session and logged, to rank the commands scripts still lac
 - `session.info` gains `python: {total, script_attempts, top: [{fingerprint, command,
   count}] (5 most frequent), log}`.
 - One JSON line per call is appended to `python-calls.jsonl` in the persistent state dir
-  (`BLENDER_AGENT_STATE_DIR`, else `$XDG_STATE_HOME/blender-agent`, else
-  `~/.local/state/blender-agent`; `%LOCALAPPDATA%\blender-agent` on Windows), so it survives
+  (`BAKU_STATE_DIR`, else `$XDG_STATE_HOME/baku`, else
+  `~/.local/state/baku`; `%LOCALAPPDATA%\baku` on Windows), so it survives
   reboots: `{"ts": <unix s>, "session": "<id>", "command": "python.exec", "fingerprint":
   "<line> #<8 hex>", "via_script": false}`. It rotates to `python-calls.jsonl.1` at 1 MiB, so at
   most 2 MiB are kept. Nothing leaves the machine. Processes cargo runs (tests, `cargo run`)
-  get `BLENDER_AGENT_STATE_DIR=target/test-state` from `.cargo/config.toml`, so tests never write
+  get `BAKU_STATE_DIR=target/test-state` from `.cargo/config.toml`, so tests never write
   to the real log.
 - The fingerprint is the first code line that is not blank, a comment or an import, cut
   to 60 characters, plus an FNV-1a hash of the whole code; for `python.run_file` it is
@@ -113,7 +113,7 @@ calls: both end `cancelled` well within 2 s and the session keeps serving.
 
 | | |
 |---|---|
-| Toolchain | psychoscript: edition 2024, `rust-version = 1.99.1` (enforced by cargo). blender-agent: edition 2024, no toolchain file or MSRV; linux's default stable is 1.99.1. No change needed there; any other builder needs rustc >= 1.99.1. Adding `rust-version = "1.99.1"` to the workspace would make that explicit. |
+| Toolchain | psychoscript: edition 2024, `rust-version = 1.99.1` (enforced by cargo). Baku: edition 2024, no toolchain file or MSRV; linux's default stable is 1.99.1. No change needed there; any other builder needs rustc >= 1.99.1. Adding `rust-version = "1.99.1"` to the workspace would make that explicit. |
 | Dependency | git dependency on psychoscript dev aae9ce9 (#258 merged), `default-features = false`: no ICU4X locale tables (~5 MB) and no serde_json `preserve_order` (the PR's default-on `preserve-order` feature). Switch to the released crate once #258 is in a release. |
 | Dependency tree | 99 crates (normal + build) without `locale`, 121 with. oxc 0.159 parser stack, regress, num-bigint, url/idna, tz-rs, icu_locale_core, unicode-normalization, serde_json (`preserve_order`, `float_roundtrip`), libc. No C, no cc/cmake/bindgen, no `-sys` crates; build scripts are pure Rust. `#![deny(unsafe_code)]` except one module of OS clock calls. |
 | Licenses | MIT, Apache-2.0, Unicode-3.0, Zlib, Unlicense; `self_cell` is Apache-2.0 OR GPL-2.0-only (Apache applies). All GPL-3.0-compatible. |

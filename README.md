@@ -1,4 +1,4 @@
-# blender-agent
+# Baku
 
 Agent-first headless Blender 5.3. A warm `ba-daemon` per named session runs Blender in the
 same process (scene, depsgraph, GPU device and shader caches stay warm between calls); `ba` is
@@ -12,13 +12,13 @@ Linux x86_64 (macOS and Windows: notes/PLATFORMS.md), Rust 1.88+ (edition 2024; 
 let chains).
 
 ```bash
-tools/build-blender.sh      # builds libblender_agent from pinned Blender 5.3.0 into ~/opt/blender-agent-lib
+tools/build-blender.sh      # builds libbaku from pinned Blender 5.3.0 into ~/opt/baku-lib
 cargo build --release       # ba and ba-daemon in target/release
 export PATH="$PWD/target/release:$PATH"
 ```
 
 A session uses the GPU when this machine has a usable GPU device (config `gpu: auto`, the
-default), so EEVEE, Workbench and Cycles render on it. `BLENDER_AGENT_GPU=0` (or config
+default), so EEVEE, Workbench and Cycles render on it. `BAKU_GPU=0` (or config
 `gpu: false`) keeps Cycles on the CPU.
 
 ## Start
@@ -58,4 +58,4 @@ OpenCode, MCP over stdio (`opencode.json`):
 ## License
 
 GPL-3.0-or-later: `ba-daemon` links Blender in-process, so the binaries and
-`libblender_agent` form one combined work. What you make with it is yours. See `LICENSE`.
+`libbaku` form one combined work. What you make with it is yours. See `LICENSE`.

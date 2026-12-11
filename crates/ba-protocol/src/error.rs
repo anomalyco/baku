@@ -123,7 +123,7 @@ impl ErrorCode {
     pub fn fix_hint(self) -> &'static str {
         match self {
             Self::AuthError => {
-                "Set BLENDER_AGENT_TOKEN to the daemon token, or start a daemon without a token."
+                "Set BAKU_TOKEN to the daemon token, or start a daemon without a token."
             }
             Self::ParseError => {
                 "Send exactly one 4-byte big-endian length-prefixed UTF-8 JSON frame (at most 32 MiB)."

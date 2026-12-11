@@ -5,7 +5,7 @@
 //! - BaConfig is JSON with every field defaulted: save_to then load_file round-trips any config,
 //!   the file is pretty JSON with a trailing newline, a missing/blank file is the default, a
 //!   missing field takes its default and an unknown field is ignored.
-//! - ENV_OVERRIDES lists, in order, the 15 canonical BLENDER_AGENT_* variables mapped by name to
+//! - ENV_OVERRIDES lists, in order, the 15 canonical BAKU_* variables mapped by name to
 //!   gpu, default_engine, cycles_device, cache_dir, default_timeout_ms, idle_shutdown_secs,
 //!   log_level, shader_cache_size, gpu_slots, gpu_min_free_mib, gpu_slot_prefix, gpu_slots_for_cpu_renders, script_max_source_bytes
 //!   and script_module_paths (the platform's path list, empty entries dropped).
@@ -15,7 +15,7 @@
 //!   empty value; cache_dir and gpu_slot_prefix map empty to None. gpu also accepts auto (its
 //!   default; JSON "auto", true or false).
 //! - An invalid value is ConfigError::InvalidEnv naming the variable. BA_INIT_GPU is a deprecated
-//!   alias for BLENDER_AGENT_GPU and loses when both are set.
+//!   alias for BAKU_GPU and loses when both are set.
 //!
 //! Overrides go through apply_env_overrides_with and a closure only; the process environment is
 //! never read or written.
@@ -84,49 +84,29 @@ const fn key(env: &'static str, json: &'static str, kind: Kind) -> KeySpec {
 }
 
 const KEYS: &[KeySpec] = &[
-    key("BLENDER_AGENT_GPU", "gpu", Kind::Gpu),
-    key("BLENDER_AGENT_DEFAULT_ENGINE", "default_engine", Kind::Text),
-    key("BLENDER_AGENT_CYCLES_DEVICE", "cycles_device", Kind::Text),
-    key("BLENDER_AGENT_CACHE_DIR", "cache_dir", Kind::CacheDir),
+    key("BAKU_GPU", "gpu", Kind::Gpu),
+    key("BAKU_DEFAULT_ENGINE", "default_engine", Kind::Text),
+    key("BAKU_CYCLES_DEVICE", "cycles_device", Kind::Text),
+    key("BAKU_CACHE_DIR", "cache_dir", Kind::CacheDir),
+    key("BAKU_DEFAULT_TIMEOUT_MS", "default_timeout_ms", Kind::U64),
+    key("BAKU_IDLE_SHUTDOWN_SECS", "idle_shutdown_secs", Kind::U64),
+    key("BAKU_LOG_LEVEL", "log_level", Kind::Text),
+    key("BAKU_SHADER_CACHE_SIZE", "shader_cache_size", Kind::U64),
+    key("BAKU_GPU_SLOTS", "gpu_slots", Kind::Usize),
+    key("BAKU_GPU_MIN_FREE_MIB", "gpu_min_free_mib", Kind::U64),
+    key("BAKU_GPU_SLOT_PREFIX", "gpu_slot_prefix", Kind::CacheDir),
     key(
-        "BLENDER_AGENT_DEFAULT_TIMEOUT_MS",
-        "default_timeout_ms",
-        Kind::U64,
-    ),
-    key(
-        "BLENDER_AGENT_IDLE_SHUTDOWN_SECS",
-        "idle_shutdown_secs",
-        Kind::U64,
-    ),
-    key("BLENDER_AGENT_LOG_LEVEL", "log_level", Kind::Text),
-    key(
-        "BLENDER_AGENT_SHADER_CACHE_SIZE",
-        "shader_cache_size",
-        Kind::U64,
-    ),
-    key("BLENDER_AGENT_GPU_SLOTS", "gpu_slots", Kind::Usize),
-    key(
-        "BLENDER_AGENT_GPU_MIN_FREE_MIB",
-        "gpu_min_free_mib",
-        Kind::U64,
-    ),
-    key(
-        "BLENDER_AGENT_GPU_SLOT_PREFIX",
-        "gpu_slot_prefix",
-        Kind::CacheDir,
-    ),
-    key(
-        "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS",
+        "BAKU_GPU_SLOTS_FOR_CPU_RENDERS",
         "gpu_slots_for_cpu_renders",
         Kind::Bool,
     ),
     key(
-        "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES",
+        "BAKU_SCRIPT_MAX_SOURCE_BYTES",
         "script_max_source_bytes",
         Kind::U64,
     ),
     key(
-        "BLENDER_AGENT_SCRIPT_MODULE_PATHS",
+        "BAKU_SCRIPT_MODULE_PATHS",
         "script_module_paths",
         Kind::PathList,
     ),
@@ -166,42 +146,40 @@ impl RefValue {
 /// The documented defaults, written out independently of BaConfig::default().
 fn reference_default(env: &str) -> RefValue {
     match env {
-        "BLENDER_AGENT_GPU" => RefValue::Gpu(GpuMode::Auto),
-        "BLENDER_AGENT_DEFAULT_ENGINE" => RefValue::Text("BLENDER_EEVEE".to_string()),
-        "BLENDER_AGENT_CYCLES_DEVICE" => RefValue::Text("AUTO".to_string()),
-        "BLENDER_AGENT_CACHE_DIR" => RefValue::CacheDir(None),
-        "BLENDER_AGENT_DEFAULT_TIMEOUT_MS" => RefValue::UInt(600_000),
-        "BLENDER_AGENT_IDLE_SHUTDOWN_SECS" => RefValue::UInt(600),
-        "BLENDER_AGENT_LOG_LEVEL" => RefValue::Text("info".to_string()),
-        "BLENDER_AGENT_SHADER_CACHE_SIZE" => RefValue::UInt(4 * 1024 * 1024 * 1024),
-        "BLENDER_AGENT_GPU_SLOTS" => RefValue::UInt(2),
-        "BLENDER_AGENT_GPU_MIN_FREE_MIB" => RefValue::UInt(0),
-        "BLENDER_AGENT_GPU_SLOT_PREFIX" => RefValue::CacheDir(None),
-        "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS" => RefValue::Bool(false),
-        "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES" => RefValue::UInt(64 * 1024 * 1024),
-        "BLENDER_AGENT_SCRIPT_MODULE_PATHS" => RefValue::Paths(Vec::new()),
+        "BAKU_GPU" => RefValue::Gpu(GpuMode::Auto),
+        "BAKU_DEFAULT_ENGINE" => RefValue::Text("BLENDER_EEVEE".to_string()),
+        "BAKU_CYCLES_DEVICE" => RefValue::Text("AUTO".to_string()),
+        "BAKU_CACHE_DIR" => RefValue::CacheDir(None),
+        "BAKU_DEFAULT_TIMEOUT_MS" => RefValue::UInt(600_000),
+        "BAKU_IDLE_SHUTDOWN_SECS" => RefValue::UInt(600),
+        "BAKU_LOG_LEVEL" => RefValue::Text("info".to_string()),
+        "BAKU_SHADER_CACHE_SIZE" => RefValue::UInt(4 * 1024 * 1024 * 1024),
+        "BAKU_GPU_SLOTS" => RefValue::UInt(2),
+        "BAKU_GPU_MIN_FREE_MIB" => RefValue::UInt(0),
+        "BAKU_GPU_SLOT_PREFIX" => RefValue::CacheDir(None),
+        "BAKU_GPU_SLOTS_FOR_CPU_RENDERS" => RefValue::Bool(false),
+        "BAKU_SCRIPT_MAX_SOURCE_BYTES" => RefValue::UInt(64 * 1024 * 1024),
+        "BAKU_SCRIPT_MODULE_PATHS" => RefValue::Paths(Vec::new()),
         other => panic!("unknown reference key {other}"),
     }
 }
 
 fn field(config: &BaConfig, env: &str) -> RefValue {
     match env {
-        "BLENDER_AGENT_GPU" => RefValue::Gpu(config.gpu),
-        "BLENDER_AGENT_DEFAULT_ENGINE" => RefValue::Text(config.default_engine.clone()),
-        "BLENDER_AGENT_CYCLES_DEVICE" => RefValue::Text(config.cycles_device.clone()),
-        "BLENDER_AGENT_CACHE_DIR" => RefValue::CacheDir(config.cache_dir.clone()),
-        "BLENDER_AGENT_DEFAULT_TIMEOUT_MS" => RefValue::UInt(config.default_timeout_ms),
-        "BLENDER_AGENT_IDLE_SHUTDOWN_SECS" => RefValue::UInt(config.idle_shutdown_secs),
-        "BLENDER_AGENT_LOG_LEVEL" => RefValue::Text(config.log_level.clone()),
-        "BLENDER_AGENT_SHADER_CACHE_SIZE" => RefValue::UInt(config.shader_cache_size),
-        "BLENDER_AGENT_GPU_SLOTS" => RefValue::UInt(config.gpu_slots as u64),
-        "BLENDER_AGENT_GPU_MIN_FREE_MIB" => RefValue::UInt(config.gpu_min_free_mib),
-        "BLENDER_AGENT_GPU_SLOT_PREFIX" => RefValue::CacheDir(config.gpu_slot_prefix.clone()),
-        "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS" => {
-            RefValue::Bool(config.gpu_slots_for_cpu_renders)
-        }
-        "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES" => RefValue::UInt(config.script_max_source_bytes),
-        "BLENDER_AGENT_SCRIPT_MODULE_PATHS" => RefValue::Paths(config.script_module_paths.clone()),
+        "BAKU_GPU" => RefValue::Gpu(config.gpu),
+        "BAKU_DEFAULT_ENGINE" => RefValue::Text(config.default_engine.clone()),
+        "BAKU_CYCLES_DEVICE" => RefValue::Text(config.cycles_device.clone()),
+        "BAKU_CACHE_DIR" => RefValue::CacheDir(config.cache_dir.clone()),
+        "BAKU_DEFAULT_TIMEOUT_MS" => RefValue::UInt(config.default_timeout_ms),
+        "BAKU_IDLE_SHUTDOWN_SECS" => RefValue::UInt(config.idle_shutdown_secs),
+        "BAKU_LOG_LEVEL" => RefValue::Text(config.log_level.clone()),
+        "BAKU_SHADER_CACHE_SIZE" => RefValue::UInt(config.shader_cache_size),
+        "BAKU_GPU_SLOTS" => RefValue::UInt(config.gpu_slots as u64),
+        "BAKU_GPU_MIN_FREE_MIB" => RefValue::UInt(config.gpu_min_free_mib),
+        "BAKU_GPU_SLOT_PREFIX" => RefValue::CacheDir(config.gpu_slot_prefix.clone()),
+        "BAKU_GPU_SLOTS_FOR_CPU_RENDERS" => RefValue::Bool(config.gpu_slots_for_cpu_renders),
+        "BAKU_SCRIPT_MAX_SOURCE_BYTES" => RefValue::UInt(config.script_max_source_bytes),
+        "BAKU_SCRIPT_MODULE_PATHS" => RefValue::Paths(config.script_module_paths.clone()),
         other => panic!("unknown reference key {other}"),
     }
 }
@@ -696,7 +674,7 @@ fn p_cfg_2_deprecated_gpu_alias_loses() {
             let mut config = start.clone();
             config
                 .apply_env_overrides_with(|name| match name {
-                    "BLENDER_AGENT_GPU" => Some(primary_raw.to_string()),
+                    "BAKU_GPU" => Some(primary_raw.to_string()),
                     "BA_INIT_GPU" => Some(alias_raw.to_string()),
                     _ => None,
                 })
@@ -728,13 +706,13 @@ fn p_cfg_2_deprecated_gpu_alias_loses() {
             let mut config = start.clone();
             let err = config
                 .apply_env_overrides_with(|name| match name {
-                    "BLENDER_AGENT_GPU" => Some("sometimes".to_string()),
+                    "BAKU_GPU" => Some("sometimes".to_string()),
                     "BA_INIT_GPU" => Some(alias_raw.to_string()),
                     _ => None,
                 })
                 .expect_err("a bad canonical value is rejected");
             match &err {
-                ConfigError::InvalidEnv { var, .. } => prop_assert_eq!(*var, "BLENDER_AGENT_GPU"),
+                ConfigError::InvalidEnv { var, .. } => prop_assert_eq!(*var, "BAKU_GPU"),
                 other => prop_assert!(
                     false,
                     "expected InvalidEnv for the canonical, got {other:?}"

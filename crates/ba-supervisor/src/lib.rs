@@ -1,5 +1,5 @@
 //! Session supervision, persistent registry, file locks, GPU slots and shared
-//! shader cache for blender-agent (owned by RS-14).
+//! shader cache for Baku (owned by RS-14).
 //!
 //! Typical CLI flow:
 //!

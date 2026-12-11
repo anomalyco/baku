@@ -459,7 +459,7 @@ pub fn measure_cli_e2e(repeat: usize, report: &mut Report) {
     }
 
     let rt_base = std::env::temp_dir().join(format!("ba-bench-cli-{}", std::process::id()));
-    let rt_dir = rt_base.join("blender-agent");
+    let rt_dir = rt_base.join("baku");
     let _ = std::fs::remove_dir_all(&rt_base);
     if let Err(e) = std::fs::create_dir_all(&rt_dir) {
         report.add(Metric::skipped(
@@ -472,9 +472,9 @@ pub fn measure_cli_e2e(repeat: usize, report: &mut Report) {
 
     let start = std::process::Command::new(&ba_bin)
         .args(["--session", "bench", "daemon", "start"])
-        .env("BLENDER_AGENT_RUNTIME_DIR", &rt_dir)
-        .env("BLENDER_AGENT_DAEMON_BIN", &daemon_bin)
-        .env("BLENDER_AGENT_GPU", "0")
+        .env("BAKU_RUNTIME_DIR", &rt_dir)
+        .env("BAKU_DAEMON_BIN", &daemon_bin)
+        .env("BAKU_GPU", "0")
         .output();
     let start_ok = matches!(&start, Ok(o) if o.status.success());
     if !start_ok {
@@ -557,7 +557,7 @@ pub fn measure_cli_e2e(repeat: usize, report: &mut Report) {
     for _ in 0..2 {
         let _ = std::process::Command::new(&ba_bin)
             .args(["--session", "bench", "session.ping"])
-            .env("BLENDER_AGENT_RUNTIME_DIR", &rt_dir)
+            .env("BAKU_RUNTIME_DIR", &rt_dir)
             .output();
     }
     let mut cli_samples = Vec::with_capacity(runs);
@@ -566,7 +566,7 @@ pub fn measure_cli_e2e(repeat: usize, report: &mut Report) {
         let t = Instant::now();
         let out = std::process::Command::new(&ba_bin)
             .args(["--session", "bench", "session.ping"])
-            .env("BLENDER_AGENT_RUNTIME_DIR", &rt_dir)
+            .env("BAKU_RUNTIME_DIR", &rt_dir)
             .output();
         match out {
             Ok(o) if o.status.success() => cli_samples.push(elapsed_ms(t)),
@@ -594,7 +594,7 @@ pub fn measure_cli_e2e(repeat: usize, report: &mut Report) {
 
     let _ = std::process::Command::new(&ba_bin)
         .args(["--session", "bench", "daemon", "stop"])
-        .env("BLENDER_AGENT_RUNTIME_DIR", &rt_dir)
+        .env("BAKU_RUNTIME_DIR", &rt_dir)
         .output();
     let _ = std::fs::remove_dir_all(&rt_base);
 }

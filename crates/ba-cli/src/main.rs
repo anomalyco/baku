@@ -1,4 +1,4 @@
-//! Ultra-fast native Rust CLI "ba" (links only libc: no libblender_agent.so DT_NEEDED).
+//! Ultra-fast native Rust CLI "ba" (links only libc: no libbaku.so DT_NEEDED).
 //!
 //! Responsibilities:
 //!   * typed flag coercion from the ba-spec registry
@@ -382,9 +382,9 @@ fn run_mcp(globals: &Globals, args: McpArgs) -> i32 {
     // SAFETY: the CLI is single-threaded here and has not spawned any threads;
     // these variables are the documented handoff to ba-mcp (RS-17).
     unsafe {
-        std::env::set_var("BLENDER_AGENT_SESSION", &session);
+        std::env::set_var("BAKU_SESSION", &session);
         if let Some(runtime_dir) = &globals.runtime_dir {
-            std::env::set_var("BLENDER_AGENT_RUNTIME_DIR", runtime_dir);
+            std::env::set_var("BAKU_RUNTIME_DIR", runtime_dir);
         }
     }
     ba_mcp::run_mcp_stdio(&session, !args.no_output_schema)

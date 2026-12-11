@@ -7,15 +7,15 @@
 //! session ends. The file (one agent's settings must not change the machine config for
 //! everyone unless it persists them):
 //!
-//!   $BLENDER_AGENT_CONFIG
-//!   $XDG_CONFIG_HOME/blender-agent/config.json
-//!   ~/.config/blender-agent/config.json   (default)
+//!   $BAKU_CONFIG
+//!   $XDG_CONFIG_HOME/baku/config.json
+//!   ~/.config/baku/config.json   (default)
 //!
 //! Only the keys a call changes are written: they are merged into the file's current
 //! content (other keys, unknown ones included, stay as they are), so a daemon whose live
 //! config came from defaults, the environment or another file never overwrites the
 //! machine's settings. The file is replaced atomically with mode 0600. Environment
-//! overrides (`BLENDER_AGENT_*`) win over the file and are listed by `config.get`.
+//! overrides (`BAKU_*`) win over the file and are listed by `config.get`.
 
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
@@ -49,26 +49,23 @@ pub const KEYS: &[&str] = &[
 
 /// Environment variable -> config key overrides, applied on top of the file.
 pub const ENV_KEYS: &[(&str, &str)] = &[
-    ("BLENDER_AGENT_GPU", "gpu"),
-    ("BLENDER_AGENT_DEFAULT_ENGINE", "default_engine"),
-    ("BLENDER_AGENT_CYCLES_DEVICE", "cycles_device"),
-    ("BLENDER_AGENT_CACHE_DIR", "cache_dir"),
-    ("BLENDER_AGENT_DEFAULT_TIMEOUT_MS", "default_timeout_ms"),
-    ("BLENDER_AGENT_IDLE_SHUTDOWN_SECS", "idle_shutdown_secs"),
-    ("BLENDER_AGENT_LOG_LEVEL", "log_level"),
-    ("BLENDER_AGENT_SHADER_CACHE_SIZE", "shader_cache_size"),
-    ("BLENDER_AGENT_GPU_SLOTS", "gpu_slots"),
-    ("BLENDER_AGENT_GPU_MIN_FREE_MIB", "gpu_min_free_mib"),
-    ("BLENDER_AGENT_GPU_SLOT_PREFIX", "gpu_slot_prefix"),
+    ("BAKU_GPU", "gpu"),
+    ("BAKU_DEFAULT_ENGINE", "default_engine"),
+    ("BAKU_CYCLES_DEVICE", "cycles_device"),
+    ("BAKU_CACHE_DIR", "cache_dir"),
+    ("BAKU_DEFAULT_TIMEOUT_MS", "default_timeout_ms"),
+    ("BAKU_IDLE_SHUTDOWN_SECS", "idle_shutdown_secs"),
+    ("BAKU_LOG_LEVEL", "log_level"),
+    ("BAKU_SHADER_CACHE_SIZE", "shader_cache_size"),
+    ("BAKU_GPU_SLOTS", "gpu_slots"),
+    ("BAKU_GPU_MIN_FREE_MIB", "gpu_min_free_mib"),
+    ("BAKU_GPU_SLOT_PREFIX", "gpu_slot_prefix"),
     (
-        "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS",
+        "BAKU_GPU_SLOTS_FOR_CPU_RENDERS",
         "gpu_slots_for_cpu_renders",
     ),
-    (
-        "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES",
-        "script_max_source_bytes",
-    ),
-    ("BLENDER_AGENT_SCRIPT_MODULE_PATHS", "script_module_paths"),
+    ("BAKU_SCRIPT_MAX_SOURCE_BYTES", "script_max_source_bytes"),
+    ("BAKU_SCRIPT_MODULE_PATHS", "script_module_paths"),
 ];
 
 /// Upper bound for config.shader_cache_size (64 GiB).
@@ -91,7 +88,7 @@ pub fn config_path() -> PathBuf {
     {
         return path;
     }
-    if let Ok(raw) = std::env::var("BLENDER_AGENT_CONFIG")
+    if let Ok(raw) = std::env::var("BAKU_CONFIG")
         && !raw.trim().is_empty()
     {
         return PathBuf::from(raw);
@@ -99,12 +96,12 @@ pub fn config_path() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
         && !xdg.trim().is_empty()
     {
-        return PathBuf::from(xdg).join("blender-agent").join("config.json");
+        return PathBuf::from(xdg).join("baku").join("config.json");
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home)
         .join(".config")
-        .join("blender-agent")
+        .join("baku")
         .join("config.json")
 }
 
@@ -122,7 +119,7 @@ pub struct ConfigStatus {
     pub file_config: Option<BaConfig>,
 }
 
-/// Load the config file, then apply `BLENDER_AGENT_*` environment overrides.
+/// Load the config file, then apply `BAKU_*` environment overrides.
 ///
 /// A missing file is normal (defaults). A malformed file is reported in the
 /// status but never fails daemon startup: a broken config must not brick a
@@ -132,7 +129,7 @@ pub fn load_config() -> (BaConfig, ConfigStatus) {
 }
 
 /// Load the config file at `path` (bypassing the process-global path lookup),
-/// then apply `BLENDER_AGENT_*` environment overrides.
+/// then apply `BAKU_*` environment overrides.
 ///
 /// Handlers and the daemon use [`load_config`]; tests and callers that already
 /// know which file to read use this, so they never share the global override.
@@ -177,7 +174,7 @@ pub fn load_config_from(path: PathBuf) -> (BaConfig, ConfigStatus) {
     )
 }
 
-/// Apply `BLENDER_AGENT_*` overrides, returning the whole env names that were
+/// Apply `BAKU_*` overrides, returning the whole env names that were
 /// recognised and applied.
 pub fn apply_env_overrides(
     cfg: &mut BaConfig,
@@ -1014,8 +1011,8 @@ mod tests {
 
         let mut cfg = BaConfig::default();
         apply_env_overrides(&mut cfg, |key| match key {
-            "BLENDER_AGENT_CACHE_DIR" => Some("~/ba-env-cache".to_string()),
-            "BLENDER_AGENT_SCRIPT_MODULE_PATHS" => Some("~/ba-env-mods".to_string()),
+            "BAKU_CACHE_DIR" => Some("~/ba-env-cache".to_string()),
+            "BAKU_SCRIPT_MODULE_PATHS" => Some("~/ba-env-mods".to_string()),
             _ => None,
         });
         assert_eq!(cfg.cache_dir, Some(home.join("ba-env-cache")));
@@ -1027,17 +1024,17 @@ mod tests {
     fn env_overrides_apply_and_are_reported() {
         let mut cfg = BaConfig::default();
         let applied = apply_env_overrides(&mut cfg, |key| match key {
-            "BLENDER_AGENT_GPU_SLOTS" => Some("9".to_string()),
-            "BLENDER_AGENT_IDLE_SHUTDOWN_SECS" => Some("0".to_string()),
-            "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES" => Some("1024".to_string()),
-            "BLENDER_AGENT_LOG_LEVEL" => Some("debug".to_string()),
+            "BAKU_GPU_SLOTS" => Some("9".to_string()),
+            "BAKU_IDLE_SHUTDOWN_SECS" => Some("0".to_string()),
+            "BAKU_SCRIPT_MAX_SOURCE_BYTES" => Some("1024".to_string()),
+            "BAKU_LOG_LEVEL" => Some("debug".to_string()),
             _ => None,
         });
         assert_eq!(cfg.gpu_slots, 9);
         assert_eq!(cfg.idle_shutdown_secs, 0);
         assert_eq!(cfg.script_max_source_bytes, 1024);
         assert_eq!(cfg.log_level, "debug");
-        assert_eq!(applied["BLENDER_AGENT_GPU_SLOTS"], "9");
+        assert_eq!(applied["BAKU_GPU_SLOTS"], "9");
         assert_eq!(applied.len(), 4);
     }
 

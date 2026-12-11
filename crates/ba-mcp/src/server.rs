@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 
-pub const SERVER_NAME: &str = "blender-agent";
+pub const SERVER_NAME: &str = "baku";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Latest initialize-handshake revision (2025-11-25). Newer stateless MCP
@@ -31,7 +31,7 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
 
 /// What is MCP-specific; [`instructions`] adds the guide's every-route part (`ba guide` without
 /// its CLI section).
-pub const MCP_INSTRUCTIONS: &str = "blender-agent: one tool per command (title = command name). \
+pub const MCP_INSTRUCTIONS: &str = "Baku: one tool per command (title = command name). \
 In code mode call them inside execute as await tools.ba.<tool>(args). ba_describe \
 {\"command\": \"<name>\"} gives a command's signature and an example (full: true for its full \
 text), {\"errors\": true} every error code. A result is structuredContent and the same JSON as \
@@ -109,7 +109,7 @@ impl McpServer {
     /// and drives the named session's client (from `factory` on first use) instead.
     pub fn enable_session_use(&mut self, current: &str, factory: ClientFactory) {
         self.instructions.push_str(&format!(
-            " This server drives blender-agent session '{current}'; {SESSION_TOOL} {{\"name\": \
+            " This server drives Baku session '{current}'; {SESSION_TOOL} {{\"name\": \
              \"<session>\"}} switches it, e.g. to keep working while a background job holds it."
         ));
         self.sessions = Some(SessionUse {

@@ -78,10 +78,10 @@ impl SupervisorError {
             Self::Io { .. } => "Check that the runtime directory exists and is writable (0700).",
             Self::Remote(_) => "The daemon rejected the command; inspect the error details.",
             Self::DaemonNotFound { .. } => {
-                "Build the workspace (cargo build -p ba-daemon) or set BLENDER_AGENT_DAEMON_BIN to the ba-daemon binary."
+                "Build the workspace (cargo build -p ba-daemon) or set BAKU_DAEMON_BIN to the ba-daemon binary."
             }
             Self::DaemonExited { .. } => {
-                "Read the daemon's log tail for why it exited at that stage (a missing libblender_agent.so, a Blender or GPU init failure)."
+                "Read the daemon's log tail for why it exited at that stage (a missing libbaku.so, a Blender or GPU init failure)."
             }
             Self::BootStalled { .. } => {
                 "The daemon was stuck at that stage (blocked on disk or a GPU driver): read its log tail, check the machine (kernel log for the GPU), then retry."

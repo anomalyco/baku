@@ -168,7 +168,7 @@ pub struct SessionStatus {
     pub runtime_fs: Option<String>,
 }
 
-/// How to launch ba-daemon. Defaults are resolved from BLENDER_AGENT_DAEMON_BIN, the
+/// How to launch ba-daemon. Defaults are resolved from BAKU_DAEMON_BIN, the
 /// sibling of the current executable and PATH. Embedders/tests may replace it.
 #[derive(Debug, Clone, Default)]
 pub struct DaemonLauncher {
@@ -406,7 +406,7 @@ impl SessionManager {
         let path = socket_path_for(&self.runtime_root, session_id);
         if path.as_os_str().as_bytes().len() > MAX_SOCKET_PATH_BYTES {
             return Err(SupervisorError::InvalidArgument(format!(
-                "the socket path {} is longer than {MAX_SOCKET_PATH_BYTES} bytes (the Unix socket limit): the runtime folder {} is too long; set BLENDER_AGENT_RUNTIME_DIR to a shorter folder",
+                "the socket path {} is longer than {MAX_SOCKET_PATH_BYTES} bytes (the Unix socket limit): the runtime folder {} is too long; set BAKU_RUNTIME_DIR to a shorter folder",
                 path.display(),
                 self.runtime_root.display()
             )));
@@ -683,9 +683,11 @@ impl SessionManager {
             }
             return Err(SupervisorError::DaemonNotFound { searched });
         }
-        let env_daemon = std::env::var_os("BLENDER_AGENT_DAEMON_BIN").or_else(|| {
+        let env_daemon = std::env::var_os("BAKU_DAEMON_BIN").or_else(|| {
             let legacy = std::env::var_os("BA_DAEMON_BIN")?;
-            eprintln!("[ba-supervisor] warning: BA_DAEMON_BIN is deprecated; use BLENDER_AGENT_DAEMON_BIN instead");
+            eprintln!(
+                "[ba-supervisor] warning: BA_DAEMON_BIN is deprecated; use BAKU_DAEMON_BIN instead"
+            );
             Some(legacy)
         });
         if let Some(value) = env_daemon {
@@ -728,8 +730,8 @@ impl SessionManager {
     ///   ba-daemon --socket PATH --session ID --token TOKEN
     ///             [--idle-timeout SECS] [--init-gpu]
     ///
-    /// env: BLENDER_AGENT_TOKEN, BLENDER_AGENT_CACHE_DIR (the shared shader cache), BLENDER_AGENT_RUNTIME_DIR, BLENDER_AGENT_GPU (+ BLENDER_AGENT_GPU_REASON), BLENDER_AGENT_IDLE_SHUTDOWN_SECS,
-    /// BLENDER_AGENT_SESSION.
+    /// env: BAKU_TOKEN, BAKU_CACHE_DIR (the shared shader cache), BAKU_RUNTIME_DIR, BAKU_GPU (+ BAKU_GPU_REASON), BAKU_IDLE_SHUTDOWN_SECS,
+    /// BAKU_SESSION.
     ///
     /// The daemon must bind PATH with mode 0600, answer session.ping with
     /// pong/session_id, implement session.info/session.shutdown, and use the
@@ -792,16 +794,16 @@ impl SessionManager {
             command.arg("--gpu");
         }
         command
-            .env("BLENDER_AGENT_TOKEN", token)
-            .env("BLENDER_AGENT_GPU", if gpu.enabled { "1" } else { "0" })
+            .env("BAKU_TOKEN", token)
+            .env("BAKU_GPU", if gpu.enabled { "1" } else { "0" })
             .env(ba_protocol::platform::ENV_GPU_REASON, &gpu.reason)
-            .env("BLENDER_AGENT_CACHE_DIR", &self.shader_cache.root)
-            .env("BLENDER_AGENT_RUNTIME_DIR", &self.runtime_root)
+            .env("BAKU_CACHE_DIR", &self.shader_cache.root)
+            .env("BAKU_RUNTIME_DIR", &self.runtime_root)
             .env(
-                "BLENDER_AGENT_IDLE_SHUTDOWN_SECS",
+                "BAKU_IDLE_SHUTDOWN_SECS",
                 self.config.idle_shutdown_secs.to_string(),
             )
-            .env("BLENDER_AGENT_SESSION", session_id);
+            .env("BAKU_SESSION", session_id);
         for (key, value) in &self.daemon.env {
             command.env(key, value);
         }

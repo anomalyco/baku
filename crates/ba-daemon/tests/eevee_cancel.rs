@@ -79,7 +79,7 @@ fn a_cancelled_eevee_render_stops_at_its_next_sample() {
     let mut manager = SessionManager::new(Some(tmp.0.join("rt")), base);
     manager.set_daemon_launcher(
         ba_supervisor::DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon"))
-            .env("BLENDER_AGENT_CONFIG", config.as_os_str()),
+            .env("BAKU_CONFIG", config.as_os_str()),
     );
     manager.set_init_gpu(true);
     let a = manager.ensure_running(SESSION).expect("daemon");

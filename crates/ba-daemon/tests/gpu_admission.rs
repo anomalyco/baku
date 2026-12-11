@@ -81,24 +81,24 @@ fn manager_full(root: &Path, config: Value, gpu: bool, idle_shutdown_secs: u64) 
     // The test's own slots: environment overrides (such as a machine-wide GPU test budget)
     // would win over the config file.
     let launcher = ba_supervisor::DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon"))
-        .env("BLENDER_AGENT_CONFIG", config_file.as_os_str())
+        .env("BAKU_CONFIG", config_file.as_os_str())
         .env(
-            "BLENDER_AGENT_GPU_SLOTS",
+            "BAKU_GPU_SLOTS",
             config["gpu_slots"].as_u64().unwrap_or(2).to_string(),
         )
         .env(
-            "BLENDER_AGENT_GPU_MIN_FREE_MIB",
+            "BAKU_GPU_MIN_FREE_MIB",
             config["gpu_min_free_mib"].as_u64().unwrap_or(0).to_string(),
         )
         .env(
-            "BLENDER_AGENT_GPU_SLOT_PREFIX",
+            "BAKU_GPU_SLOT_PREFIX",
             config["gpu_slot_prefix"].as_str().unwrap_or_default(),
         );
     manager.set_daemon_launcher(if gpu {
         launcher
     } else {
         // Exercise the unknown-probe path on every machine.
-        launcher.env("BLENDER_AGENT_GPU_MEMORY_PROBE", "none")
+        launcher.env("BAKU_GPU_MEMORY_PROBE", "none")
     });
     manager.set_init_gpu(gpu);
     manager

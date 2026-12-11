@@ -56,7 +56,7 @@
 //!
 //! - **M-REN-6** (`render` only) `GpuFree`: a GPU-only request (Workbench/EEVEE preview, frame or
 //!   contact sheet, `session.ping init_gpu`, render.frame's `device: "GPU"`) fails with INVALID_STATE
-//!   and the opt-in hint naming BLENDER_AGENT_GPU=1, the scene (bpy probe) and render settings are
+//!   and the opt-in hint naming BAKU_GPU=1, the scene (bpy probe) and render settings are
 //!   unchanged, and neither daemon has a GPU device open (Linux: a /dev/nvidia* or /dev/dri/*
 //!   node; macOS: an IOGPUDeviceUserClient for its pid). A daemon whose GPU use can't be
 //!   observed fails the property rather than passing it.
@@ -1473,10 +1473,10 @@ impl Render {
             .call(cmd, params.clone())?
             .expect_err("M-REN-6", ba_protocol::ErrorCode::InvalidState)?;
         let hint = e.fix_hint.clone().unwrap_or_default();
-        if !hint.contains("BLENDER_AGENT_GPU=1") {
+        if !hint.contains("BAKU_GPU=1") {
             return Err(mismatch(
                 format!("M-REN-6@hint@{cmd}"),
-                json!("a hint naming BLENDER_AGENT_GPU=1"),
+                json!("a hint naming BAKU_GPU=1"),
                 json!(hint),
             ));
         }

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
-description = "tear tests of blender-agent: model-based tests of real ba-daemon sessions (the host binary) and tear-pbt properties (cargo test)"
+description = "tear tests of Baku: model-based tests of real ba-daemon sessions (the host binary) and tear-pbt properties (cargo test)"
 
 # Not in the root workspace: tear-host and tear-pbt come from the private tear repository, and
 # tear-pbt turns on serde_json's preserve_order, which would change the root workspace's test
@@ -27,7 +27,7 @@ serde_json = "1"
 libc = "0.2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
-# Crates that link libblender_agent.so are test-only so the host binary stays small.
+# Crates that link libbaku.so are test-only so the host binary stays small.
 [dev-dependencies]
 ba-commands = { path = "../crates/ba-commands" }
 ba-daemon = { path = "../crates/ba-daemon" }

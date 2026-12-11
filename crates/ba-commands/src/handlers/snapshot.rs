@@ -258,7 +258,7 @@ pub fn save(
     let t0 = Instant::now();
     let bytes = engine.file_save_exact(&path).map_err(|e| {
         map_shim_err(e).with_hint(format!(
-            "Snapshots are written to {}. Check free space and permissions there (the runtime folder's scratch dir; set BLENDER_AGENT_RUNTIME_DIR to move it).",
+            "Snapshots are written to {}. Check free space and permissions there (the runtime folder's scratch dir; set BAKU_RUNTIME_DIR to move it).",
             state.shm_dir.display()
         ))
     })?;
