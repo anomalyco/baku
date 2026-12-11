@@ -3607,6 +3607,17 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 };
                 let hint = hint.or_else(|| name_hint(&message));
                 let site = error_site(&message, diagnostic.location, shape);
+                let hint = match (&diagnostic.kind, hint) {
+                    (_, Some(hint)) => Some(hint),
+                    (DiagnosticKind::MemoryLimitExceeded, None) => {
+                        Some("Raise max_heap_mb, or keep less data live at once.".to_string())
+                    }
+                    (_, None) if site.is_none() && code == ErrorCode::ScriptError => Some(
+                        "The failure has no line in the program; details carry its logs and calls."
+                            .to_string(),
+                    ),
+                    (_, None) => None,
+                };
                 let at = match &site {
                     Some((file, line, column)) => format!("{file}:{line}:{column}"),
                     None => shape.program.clone(),

@@ -531,3 +531,36 @@ fn a_rolled_back_run_names_the_files_it_saved() {
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
+
+/// A script error without a line doesn't promise one in its hint; the byte limit (its own
+/// kind) names its value and hints at max_heap_mb.
+#[test]
+fn errors_without_a_line_promise_none() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let keep = "const keep = []; for (let i = 0; i < 2100000; i++) keep.push([i, i + 1, i + 2]); return keep.length;";
+        let err = s
+            .call("script.run", json!({"code": keep, "max_heap_mb": 16000}))
+            .unwrap_err();
+        assert_eq!(err.code, ba_protocol::ErrorCode::ScriptError, "{err:?}");
+        let details = err.details.clone().unwrap_or_default();
+        assert!(details.get("line").is_none(), "{err:?}");
+        let hint = err.to_body().fix_hint.unwrap_or_default();
+        assert!(!hint.contains("line and column"), "{err:?}");
+
+        let small =
+            "const keep = []; for (let i = 0; i < 500000; i++) keep.push([i]); return keep.length;";
+        let err = s
+            .call("script.run", json!({"code": small, "max_heap_mb": 8}))
+            .unwrap_err();
+        assert_eq!(
+            err.details.as_ref().unwrap()["kind"],
+            "MemoryLimitExceeded",
+            "{err:?}"
+        );
+        assert!(err.message.contains("8388608 bytes"), "{err:?}");
+        let hint = err.to_body().fix_hint.unwrap_or_default();
+        assert!(hint.contains("max_heap_mb"), "{err:?}");
+        assert!(!hint.contains("line and column"), "{err:?}");
+    });
+}
