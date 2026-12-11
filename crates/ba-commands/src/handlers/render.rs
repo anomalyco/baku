@@ -2189,8 +2189,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         .map(str::to_string)
         .unwrap_or_else(|| rna_str(eng, "scene.render.engine").unwrap_or_default());
     // Read before the overrides go away: device restores the scene's own device on drop.
-    let device_used = render_device(eng, &engine_name);
-    let cpu_warning = cycles_cpu_warning(eng, &engine_name);
+    let (device_used, cpu_warning) = render_device_report(eng, &engine_name);
     drop(film);
     drop(camera);
     drop(device);
@@ -2538,7 +2537,7 @@ pub fn handle_contact_sheet(
         .clone()
         .unwrap_or_else(|| rna_str(eng, "scene.render.engine").unwrap_or_default());
     let first_render_in_session = note_engine_render(&engine_name) && !warmup;
-    let cpu_warning = cycles_cpu_warning(eng, &engine_name);
+    let (_, cpu_warning) = render_device_report(eng, &engine_name);
     note_gpu_backend(eng);
     let render_mode = match plan.mode {
         TilePlanMode::Anim => "anim",
@@ -3868,33 +3867,30 @@ fn render_chunks(
     render_result
 }
 
-/// The warning of a GPU session's Cycles render that runs on the CPU only because the scene asks
-/// for it (`scene.cycles.device` CPU while a GPU compute device is resolved and switched on). It
-/// reports and never blocks; GPU-free sessions render on the CPU by design and get none.
-fn cycles_cpu_warning(eng: &BlenderEngine, engine: &str) -> Option<String> {
-    if !eng.gpu_enabled() || engine != "CYCLES" {
-        return None;
+/// Where a render with `engine` ran: Cycles' compute backend (CPU in a GPU-free session or when the
+/// scene asks for the CPU), GPU for EEVEE and Workbench. With it, for a GPU session's Cycles render
+/// that runs on the CPU only because `scene.cycles.device` says CPU (a GPU compute device resolved and
+/// switched on), the warning saying so: it reports and never blocks, and GPU-free sessions, CPU by
+/// design, get none. One read of the device state.
+fn render_device_report(eng: &BlenderEngine, engine: &str) -> (String, Option<String>) {
+    if engine != "CYCLES" {
+        return ("GPU".into(), None);
+    }
+    if !eng.gpu_enabled() {
+        return ("CPU".into(), None);
     }
     let state = cycles_device_state(eng);
-    (state.scene_device == "CPU" && state.compute_type != "NONE" && state.devices_enabled > 0)
-        .then(|| {
-            format!(
-                "Cycles rendered on the CPU because scene.cycles.device is 'CPU' (Blender's default),                  though this session has a {} GPU: set C.scene.cycles.device = 'GPU' to render on                  the card (saved with the file), or pass device GPU for one call.",
-                state.compute_type
-            )
-        })
-}
-
-/// Device a render with `engine` ran on: Cycles' compute backend (CPU in a GPU-free session or
-/// when the scene asks for the CPU), GPU for EEVEE and Workbench.
-fn render_device(eng: &BlenderEngine, engine: &str) -> String {
-    if engine != "CYCLES" {
-        return "GPU".into();
+    let card = state.compute_type != "NONE" && state.devices_enabled > 0;
+    if card && state.scene_device == "GPU" {
+        return (state.compute_type, None);
     }
-    if !cycles_uses_gpu(eng) {
-        return "CPU".into();
-    }
-    cycles_device_state(eng).compute_type
+    let warning = (card && state.scene_device == "CPU").then(|| {
+        format!(
+            "Cycles rendered on the CPU because scene.cycles.device is 'CPU' (Blender's default), though this session has a {} GPU: set C.scene.cycles.device = 'GPU' to render on the card (saved with the file), or pass device GPU for one call.",
+            state.compute_type
+        )
+    });
+    ("CPU".into(), warning)
 }
 
 /// Render a frame range to `frame_####.png`, chunked through `ba_render_anim`, optional MP4.
@@ -4059,8 +4055,8 @@ pub fn handle_sequence(
         "BLENDER_EEVEE" => Some(or_scene(samples, "scene.eevee.taa_render_samples", 0)),
         _ => None,
     };
-    let device = render_device(eng, &engine_name);
-    warnings.extend(cycles_cpu_warning(eng, &engine_name));
+    let (device, cpu_warning) = render_device_report(eng, &engine_name);
+    warnings.extend(cpu_warning);
 
     let mut frame_files = Vec::with_capacity(frames.len());
     let mut missing = Vec::new();
