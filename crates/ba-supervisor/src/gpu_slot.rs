@@ -11,9 +11,11 @@
 //! priority (higher first), the machine-wide sequence number by arrival, so the sorted names are
 //! the admission order. A request may take a free slot only while more slots are free than live
 //! tickets ahead of it, and decides that under the queue's admit lock, one request at a time;
-//! admitted, it leaves the queue and the next moves up. A ticket whose waiter died is no longer locked: the
-//! kernel released it, and the next scan removes it. Nobody waits on a deadline: a request waits
-//! until it gets a slot or its caller cancels.
+//! admitted, it leaves the queue and the next moves up. A ticket is created and locked under the
+//! admit lock too, so a scan never sees a live waiter's ticket unlocked. A ticket whose waiter
+//! died is no longer locked: the kernel released it, and the next scan removes it. Only tickets
+//! are ever removed; the queue directory, its `seq` and `admit.lock` and the slot files stay.
+//! Nobody waits on a deadline: a request waits until it gets a slot or its caller cancels.
 //!
 //! The slot files are compatible with processes that `flock` `<prefix>-<n>.lock` directly (a
 //! `gpu-slot.sh` wrapper, or a daemon from before the queue): they never share a slot with a
@@ -430,7 +432,8 @@ pub fn queue_dir(prefix: &Path) -> PathBuf {
 }
 
 const TICKET_SUFFIX: &str = ".ticket";
-const NEW_PREFIX: &str = ".new-";
+/// Admission decisions and ticket filing take this lock in the queue directory, one at a time.
+const ADMIT_LOCK: &str = "admit.lock";
 
 /// A request's place in the queue: its ticket file, locked for as long as it waits. Dropping it
 /// leaves the queue.
@@ -481,37 +484,44 @@ fn next_seq(dir: &Path) -> io::Result<u64> {
     Ok(seq)
 }
 
-/// File a ticket: created under a temporary name, locked, then renamed into the queue, so a
-/// scan never sees an unlocked ticket of a live waiter.
+/// File a ticket: created and locked under the queue's admit lock, which every scan holds, so no
+/// scan ever sees the ticket of a live waiter unlocked (it would take it for a dead one's and
+/// remove it under its creator, BA-ISSUES #12).
 fn enqueue(request: &SlotRequest) -> io::Result<Ticket> {
     let dir = queue_dir(&request.prefix);
     std::fs::create_dir_all(&dir)?;
     let seq = next_seq(&dir)?;
     let rank = PRIORITY_MAX - request.priority.clamp(PRIORITY_MIN, PRIORITY_MAX);
     let name = format!("{rank:03}-{seq:020}{TICKET_SUFFIX}");
-    let new = dir.join(format!("{NEW_PREFIX}{}-{seq}", std::process::id()));
-    let file = open_lock_file(&new)?;
+    let path = dir.join(&name);
+    let admit = lock_blocking(&dir.join(ADMIT_LOCK))?;
+    let file = open_lock_file(&path)?;
     if !try_lock(&file)? {
         return Err(io::Error::other("a new queue ticket was already locked"));
     }
+    drop(admit);
     crate::liveness::close_in_forked_children(file.as_raw_fd());
     write_holder(
         &file,
         request.holder.as_deref(),
         request.holder_lock.as_deref(),
     );
-    let path = dir.join(&name);
-    std::fs::rename(&new, &path)?;
     Ok(Ticket { file, path, name })
 }
 
-/// Live tickets ahead of `ticket` and live tickets in all, removing the tickets (and unfinished
-/// new ones) whose waiter died: those are no longer locked.
+/// An existing queue file opened for locking (read-only descriptors lock too); None when it is
+/// gone. A scan must never create the file of a ticket that just left.
+fn open_existing(path: &Path) -> Option<File> {
+    OpenOptions::new().read(true).open(path).ok()
+}
+
+/// Live tickets ahead of `ticket` and live tickets in all, removing the tickets whose waiter
+/// died: those are no longer locked. Call it under the admit lock.
 fn scan(dir: &Path, ticket: &Ticket) -> io::Result<(usize, usize)> {
     let mut names: Vec<String> = std::fs::read_dir(dir)?
         .filter_map(Result::ok)
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name.ends_with(TICKET_SUFFIX) || name.starts_with(NEW_PREFIX))
+        .filter(|name| name.ends_with(TICKET_SUFFIX))
         .collect();
     names.sort();
     let (mut ahead, mut queued) = (0, 0);
@@ -521,7 +531,8 @@ fn scan(dir: &Path, ticket: &Ticket) -> io::Result<(usize, usize)> {
             continue;
         }
         let path = dir.join(&name);
-        let Ok(file) = open_lock_file(&path) else {
+        // Gone since the listing: its waiter left the queue.
+        let Some(file) = open_existing(&path) else {
             continue;
         };
         if try_lock(&file)? {
@@ -530,11 +541,9 @@ fn scan(dir: &Path, ticket: &Ticket) -> io::Result<(usize, usize)> {
             unlock(&file);
             continue;
         }
-        if name.ends_with(TICKET_SUFFIX) {
-            queued += 1;
-            if name < ticket.name {
-                ahead += 1;
-            }
+        queued += 1;
+        if name < ticket.name {
+            ahead += 1;
         }
     }
     Ok((ahead, queued))
@@ -606,7 +615,7 @@ pub fn acquire(
         refresh(&mut slots, &mut min_free_mib);
         // Admission decisions are made one at a time (the queue's admit lock), so the free slots
         // a request counts are not being taken by another queued request meanwhile.
-        let admit = lock_blocking(&dir.join("admit.lock")).map_err(AcquireError::Io)?;
+        let admit = lock_blocking(&dir.join(ADMIT_LOCK)).map_err(AcquireError::Io)?;
         let (ahead, queued) = scan(&dir, &ticket).map_err(AcquireError::Io)?;
         // Every request ahead gets a free slot first: with `ahead` of them waiting, this one may
         // take one only while more than `ahead` are free.
@@ -713,6 +722,44 @@ mod tests {
 
     fn no_vram() -> impl FnMut() -> Option<u64> {
         || None
+    }
+
+    /// Many requests filing tickets, waiting, being admitted and leaving at once, over and over,
+    /// with the queue emptying again and again (BA-ISSUES #12): no request fails because a queue
+    /// file vanished under it.
+    #[test]
+    fn concurrent_requests_never_lose_a_queue_file() {
+        let prefix = prefix("churn");
+        let until = Instant::now() + Duration::from_secs(8);
+        let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cycles = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let threads: Vec<_> = (0..16)
+            .map(|_| {
+                let (p, errors, cycles) = (prefix.to_path_buf(), errors.clone(), cycles.clone());
+                std::thread::spawn(move || {
+                    let request = SlotRequest {
+                        slot_poll: Duration::from_millis(1),
+                        ..fast(2, 0, &p)
+                    };
+                    while Instant::now() < until && errors.lock().unwrap().is_empty() {
+                        match acquire(&request, &mut no_vram(), || false, |_| {}) {
+                            Ok(admission) => drop(admission),
+                            Err(e) => errors.lock().unwrap().push(e.to_string()),
+                        }
+                        cycles.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let errors = errors.lock().unwrap();
+        assert!(
+            errors.is_empty(),
+            "after {} cycles: {errors:?}",
+            cycles.load(Ordering::SeqCst)
+        );
     }
 
     /// Every test's slot prefix goes with the test, so repeated runs of the suite leave
