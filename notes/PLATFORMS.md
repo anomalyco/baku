@@ -24,7 +24,7 @@ The Rust side keeps platform differences in a few modules; everything else is sh
 | Network filesystem report | `ba_supervisor::paths` | `statfs` `f_type` | `statfs` `f_fstypename` | none |
 | Which GPU devices a process holds open (tests only) | `ba_test_support::gpu_devices_open` | `/dev/nvidia*`, `/dev/dri/*` in `/proc/<pid>/fd` | `IOGPUDeviceUserClient`s the pid created (IOKit registry) | none |
 | NVIDIA driver detection | `platform::nvidia_driver_present` | `/proc/driver/nvidia/version` | never | `nvapi64.dll` in System32 |
-| GPU memory probe (pool VRAM guard) | `ba_supervisor::vram::GpuMemoryBackend` | nvidia-smi or none | none (`VRAM_UNKNOWN`; `max_workers` is the only limit) | nvidia-smi or none |
+| GPU memory probe (admission headroom, pool VRAM guard) | `ba_supervisor::vram::GpuMemoryBackend` | NVML (dlopen) or none | none (`VRAM_UNKNOWN`; `max_workers` is the only limit) | NVML (dlopen) or none |
 | Cycles device | `cycles_device: AUTO` (default) | OPTIX > CUDA > HIP > ONEAPI > CPU | METAL > CPU | OPTIX > CUDA > HIP > ONEAPI > CPU |
 | Cycles kernels | Blender | CUDA cubins and OptiX PTX installed with the lib | compiled from source on first use; a GPU session compiles them in the background from its start (`gpu.cycles_kernels`) | as Linux |
 | Library name / search path | `blender-sys` | `libblender_agent.so`, rpath `$ORIGIN` | `libblender_agent.dylib`, rpath `@loader_path` | `blender_agent.dll`, no rpath (PATH / next to exe) |

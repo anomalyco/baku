@@ -1,10 +1,10 @@
-//! A render inside script.run that cannot get the GPU fails the run, and the run's earlier edits
-//! go with it: the error says the scene was rolled back, that the edits before the render were
-//! discarded, and how to split edits from renders (background: true is refused inside a run).
+//! A render inside script.run waits for the GPU as long as it takes; only its caller giving up
+//! (here the client disconnecting) ends the wait. The run then did not complete, so its edits are
+//! rolled back like any failed run's, and a file it saved before the render is reported in
+//! details.saved, still holding the run's state.
 //!
 //! No GPU: the session renders on the CPU with config.gpu_slots_for_cpu_renders, and the test
-//! holds the only slot of its own prefix itself, so the wait times out before any rendering.
-//! Run with --test-threads=1.
+//! holds the only slot of its own prefix itself, so the render queues. Run with --test-threads=1.
 #![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
@@ -12,9 +12,12 @@ use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
 use blender_sys::{BlenderEngine, shared_engine};
 use serde_json::json;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 #[test]
-fn a_busy_gpu_rolls_back_the_run_and_says_so() {
+fn a_cancelled_gpu_wait_rolls_back_the_run_and_names_the_saved_file() {
     shared_engine(false, main_test);
 }
 
@@ -30,7 +33,6 @@ fn main_test(eng: &BlenderEngine) {
         gpu_slots: 1,
         gpu_slots_for_cpu_renders: true,
         gpu_slot_prefix: Some(prefix.clone()),
-        gpu_wait_timeout_ms: 200,
         gpu_min_free_mib: 0,
         ..BaConfig::default()
     };
@@ -43,23 +45,39 @@ fn main_test(eng: &BlenderEngine) {
         .expect("the test holds the only slot");
 
     let png = dir.join("frame.png");
-    let error = call(
-        "script.run",
-        json!({"code": format!(
-            "D.objects.new('EditBeforeRender', null);\nawait ba.render.frame({{path: {:?}, engine: 'CYCLES'}});",
-            png.to_string_lossy()
-        )}),
-    )
-    .expect_err("the render cannot get the GPU");
-    let details = error.details.clone().expect("details");
-    assert_eq!(details["rolled_back"], true, "{error:?}");
+    let saved = dir.join("round.blend");
+    // Nothing ends the wait but the disconnect.
+    let gone = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&gone);
+    let disconnect = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        flag.store(true, Ordering::SeqCst);
+    });
+    let started = std::time::Instant::now();
+    let error = ba_commands::handlers::gpu::with_request_cancel(gone, || {
+        call(
+            "script.run",
+            json!({"code": format!(
+                "C.scene.collection.objects.link(D.objects.new('EditBeforeRender', null));\nawait ba.session.save({{path: {:?}}});\nawait ba.render.frame({{path: {:?}, engine: 'CYCLES'}});",
+                saved.to_string_lossy(),
+                png.to_string_lossy()
+            )}),
+        )
+    })
+    .expect_err("the render never got the GPU");
+    disconnect.join().unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(1400),
+        "it waited until cancelled"
+    );
     assert_eq!(
-        details["first_error"]["details"]["reason"], "GPU_BUSY",
+        error.code,
+        ba_protocol::ErrorCode::JobCancelled,
         "{error:?}"
     );
-    let hint = error.fix_hint.clone().unwrap_or_default();
-    assert!(hint.contains("discarded"), "{hint}");
-    assert!(!hint.contains("resend with background"), "{hint}");
+    let details = error.details.clone().expect("details");
+    assert_eq!(details["rolled_back"], true, "{error:?}");
+    assert_eq!(details["saved"], json!([saved]), "{error:?}");
     drop(held);
 
     let after = call(

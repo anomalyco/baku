@@ -108,33 +108,72 @@ fn scenario(socket: &Path, config_path: &Path) {
     );
 
     // Two clients persisting different keys at once: neither write is lost.
-    let threads: Vec<_> = [
-        ("idle_shutdown_secs", json!(0)),
-        ("gpu_wait_timeout_ms", json!(512)),
-    ]
-    .into_iter()
-    .map(|(key, value)| {
-        let socket = socket.to_path_buf();
-        thread::spawn(move || {
-            let mut client = connect(&socket);
-            call(
-                &mut client,
-                "config.set",
-                json!({key: value, "persist": true}),
-            )
+    let threads: Vec<_> = [("idle_shutdown_secs", json!(0)), ("gpu_slots", json!(3))]
+        .into_iter()
+        .map(|(key, value)| {
+            let socket = socket.to_path_buf();
+            thread::spawn(move || {
+                let mut client = connect(&socket);
+                call(
+                    &mut client,
+                    "config.set",
+                    json!({key: value, "persist": true}),
+                )
+            })
         })
-    })
-    .collect();
+        .collect();
     for handle in threads {
         assert_eq!(handle.join().unwrap()["persisted"], true);
     }
     let on_disk = file(config_path);
     assert_eq!(on_disk["idle_shutdown_secs"], 0);
-    assert_eq!(on_disk["gpu_wait_timeout_ms"], 512);
+    assert_eq!(on_disk["gpu_slots"], 3);
     assert_eq!(on_disk["default_timeout_ms"], 1800000);
     assert_eq!(on_disk["gpu_min_free_mib"], 4000);
     assert_eq!(on_disk["gpu_slot_prefix"], "/tmp/file-prefix");
     assert_eq!(on_disk["future_key"], json!({"kept": true}));
+
+    // One config truth: another process edits the file (here the test, as another session's
+    // persist would) and the running daemon takes it up without a restart. The key this session
+    // set without persist (log_level) stays its own.
+    let mut edited = file(config_path);
+    edited["gpu_min_free_mib"] = json!(2500);
+    edited["log_level"] = json!("warn");
+    fs::write(config_path, edited.to_string()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let live = loop {
+        let live = call(&mut client, "config.get", json!({}));
+        if live["config"]["gpu_min_free_mib"] == 2500 {
+            break live;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the running daemon never read the edited file: {live}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(
+        live["config"]["log_level"], "debug",
+        "a session-only key outlives file changes: {live}"
+    );
+    // A removed key in the file is named and ignored; the rest of the file still applies.
+    edited["gpu_wait_timeout_ms"] = json!(900000);
+    edited["gpu_min_free_mib"] = json!(2600);
+    fs::write(config_path, edited.to_string()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let live = call(&mut client, "config.get", json!({}));
+        if live["config"]["gpu_min_free_mib"] == 2600 {
+            assert_eq!(
+                live["unknown_keys"],
+                json!(["future_key", "gpu_wait_timeout_ms"]),
+                "{live}"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "{live}");
+        thread::sleep(Duration::from_millis(50));
+    }
 
     call(&mut client, "session.shutdown", json!({}));
 }

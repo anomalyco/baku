@@ -1,27 +1,29 @@
-//! VRAM checks for GPU worker pools.
+//! VRAM readings: free VRAM for GPU admission (config.gpu_min_free_mib) and the checks for GPU
+//! worker pools.
 //!
 //! Before a session spawns more GPU workers it compares the card's free VRAM with a
 //! per-worker estimate and starts only as many as fit, so a shared card never runs out
 //! of memory because of the pool.
 //!
-//! Readings go through a [`GpuMemoryBackend`]. The only backend today is `nvidia-smi`
-//! (selected when an NVIDIA driver is installed; NVML is not linked, so there is no hard
-//! dependency). On every other machine (AMD, Intel, Apple) the backend is `None`: readings are
-//! unknown and the pool says so instead of guessing. A new backend needs card memory
+//! Readings go through a [`GpuMemoryBackend`]. The only backend today is NVML, NVIDIA's
+//! management library (`libnvidia-ml.so.1`, installed with the driver), loaded once per process
+//! with dlopen: no build-time dependency, no helper process per reading. Where it cannot be
+//! loaded or initialised (AMD, Intel, Apple, no driver) the backend is `None`: readings are
+//! unknown and callers say so instead of guessing. A new backend needs card memory
 //! (total/used/free) and, for the per-worker estimate, per-process usage.
 
 use std::collections::HashMap;
-use std::process::Command;
+use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void};
 use std::sync::OnceLock;
 
-/// Environment override for the GPU memory backend: `nvidia-smi` or `none`.
+/// Environment variable that turns VRAM readings off: `none` (tests of the unknown path).
 pub const ENV_GPU_MEMORY_PROBE: &str = "BLENDER_AGENT_GPU_MEMORY_PROBE";
 
 /// Where GPU memory readings come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuMemoryBackend {
-    /// `nvidia-smi` (NVIDIA driver present): card memory and per-process usage.
-    NvidiaSmi,
+    /// NVML (NVIDIA driver present and its library loads): card memory and per-process usage.
+    Nvml,
     /// No supported probe on this machine: every reading is unknown.
     None,
 }
@@ -29,7 +31,7 @@ pub enum GpuMemoryBackend {
 impl GpuMemoryBackend {
     pub fn name(self) -> &'static str {
         match self {
-            Self::NvidiaSmi => "nvidia-smi",
+            Self::Nvml => "nvml",
             Self::None => "none",
         }
     }
@@ -37,19 +39,112 @@ impl GpuMemoryBackend {
 
 /// The backend for this machine, chosen once per process.
 pub fn backend() -> GpuMemoryBackend {
-    static BACKEND: OnceLock<GpuMemoryBackend> = OnceLock::new();
-    *BACKEND.get_or_init(|| {
-        match std::env::var(ENV_GPU_MEMORY_PROBE)
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            Some("nvidia-smi") => GpuMemoryBackend::NvidiaSmi,
-            Some("none") => GpuMemoryBackend::None,
-            _ if ba_protocol::platform::nvidia_driver_present() => GpuMemoryBackend::NvidiaSmi,
-            _ => GpuMemoryBackend::None,
+    if nvml().is_some() {
+        GpuMemoryBackend::Nvml
+    } else {
+        GpuMemoryBackend::None
+    }
+}
+
+type Device = *mut c_void;
+type Ret = c_int;
+
+/// `nvmlMemory_t`.
+#[repr(C)]
+#[derive(Default)]
+struct Memory {
+    total: c_ulonglong,
+    free: c_ulonglong,
+    used: c_ulonglong,
+}
+
+/// `nvmlProcessInfo_t` (the v2/v3 layout of the `_v3` process queries).
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct ProcessInfo {
+    pid: c_uint,
+    used_gpu_memory: c_ulonglong,
+    gpu_instance_id: c_uint,
+    compute_instance_id: c_uint,
+}
+
+const NVML_SUCCESS: Ret = 0;
+const NVML_ERROR_INSUFFICIENT_SIZE: Ret = 7;
+/// `NVML_VALUE_NOT_AVAILABLE`: a process whose usage the driver does not report.
+const NOT_AVAILABLE: c_ulonglong = c_ulonglong::MAX;
+const MIB: c_ulonglong = 1024 * 1024;
+
+type ProcessQuery = unsafe extern "C" fn(Device, *mut c_uint, *mut ProcessInfo) -> Ret;
+
+/// The NVML entry points ba uses, resolved once.
+struct Nvml {
+    device_count: unsafe extern "C" fn(*mut c_uint) -> Ret,
+    device_by_index: unsafe extern "C" fn(c_uint, *mut Device) -> Ret,
+    memory_info: unsafe extern "C" fn(Device, *mut Memory) -> Ret,
+    graphics_processes: Option<ProcessQuery>,
+    compute_processes: Option<ProcessQuery>,
+}
+
+// SAFETY: NVML is thread-safe; the struct holds only function pointers into the loaded library,
+// which is never unloaded.
+unsafe impl Send for Nvml {}
+unsafe impl Sync for Nvml {}
+
+#[cfg(unix)]
+fn load_nvml() -> Option<Nvml> {
+    unsafe fn symbol<T: Copy>(lib: *mut c_void, name: &[u8]) -> Option<T> {
+        let ptr = unsafe { libc::dlsym(lib, name.as_ptr() as *const c_char) };
+        // SAFETY: T is the function pointer type of the named symbol.
+        (!ptr.is_null()).then(|| unsafe { std::mem::transmute_copy::<*mut c_void, T>(&ptr) })
+    }
+    // The driver's library; never unloaded (a reading may run on any thread at any time).
+    let lib = [&b"libnvidia-ml.so.1\0"[..], &b"libnvidia-ml.so\0"[..]]
+        .into_iter()
+        .map(|name| unsafe {
+            libc::dlopen(
+                name.as_ptr() as *const c_char,
+                libc::RTLD_NOW | libc::RTLD_LOCAL,
+            )
+        })
+        .find(|lib| !lib.is_null())?;
+    unsafe {
+        let init: unsafe extern "C" fn() -> Ret = symbol(lib, b"nvmlInit_v2\0")?;
+        if init() != NVML_SUCCESS {
+            return None;
+        }
+        Some(Nvml {
+            device_count: symbol(lib, b"nvmlDeviceGetCount_v2\0")?,
+            device_by_index: symbol(lib, b"nvmlDeviceGetHandleByIndex_v2\0")?,
+            memory_info: symbol(lib, b"nvmlDeviceGetMemoryInfo\0")?,
+            graphics_processes: symbol(lib, b"nvmlDeviceGetGraphicsRunningProcesses_v3\0"),
+            compute_processes: symbol(lib, b"nvmlDeviceGetComputeRunningProcesses_v3\0"),
+        })
+    }
+}
+
+#[cfg(not(unix))]
+fn load_nvml() -> Option<Nvml> {
+    None
+}
+
+/// NVML, loaded and initialised on first use; None when unavailable or turned off with
+/// BLENDER_AGENT_GPU_MEMORY_PROBE=none. Nothing is loaded on a machine without an NVIDIA driver.
+fn nvml() -> Option<&'static Nvml> {
+    static NVML: OnceLock<Option<Nvml>> = OnceLock::new();
+    NVML.get_or_init(|| {
+        let wanted = std::env::var(ENV_GPU_MEMORY_PROBE).ok();
+        match wanted.as_deref().map(str::trim) {
+            Some("none") => None,
+            _ if ba_protocol::platform::nvidia_driver_present() => load_nvml(),
+            _ => None,
         }
     })
+    .as_ref()
+}
+
+fn device(nvml: &Nvml, index: c_uint) -> Option<Device> {
+    let mut handle: Device = std::ptr::null_mut();
+    (unsafe { (nvml.device_by_index)(index, &mut handle) } == NVML_SUCCESS).then_some(handle)
 }
 
 /// VRAM kept free on top of the workers' estimate (other processes, render spikes).
@@ -66,75 +161,72 @@ pub struct GpuMemory {
     pub free_mib: u64,
 }
 
-fn nvidia_smi(args: &[&str]) -> Option<String> {
-    let output = Command::new("nvidia-smi").args(args).output().ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
 /// Memory of the first GPU, or None when the [`backend`] cannot measure it.
 pub fn query_gpu_memory() -> Option<GpuMemory> {
-    match backend() {
-        GpuMemoryBackend::NvidiaSmi => parse_gpu_memory(&nvidia_smi(&[
-            "--query-gpu=memory.total,memory.used,memory.free",
-            "--format=csv,noheader,nounits",
-        ])?),
-        GpuMemoryBackend::None => None,
+    let nvml = nvml()?;
+    let handle = device(nvml, 0)?;
+    let mut memory = Memory::default();
+    if unsafe { (nvml.memory_info)(handle, &mut memory) } != NVML_SUCCESS {
+        return None;
     }
-}
-
-/// Parse `nvidia-smi --query-gpu=memory.total,memory.used,memory.free
-/// --format=csv,noheader,nounits` (first GPU).
-pub fn parse_gpu_memory(text: &str) -> Option<GpuMemory> {
-    let line = text.lines().find(|line| !line.trim().is_empty())?;
-    let mut values = line.split(',').map(|v| v.trim().parse::<u64>().ok());
     Some(GpuMemory {
-        total_mib: values.next()??,
-        used_mib: values.next()??,
-        free_mib: values.next()??,
+        total_mib: memory.total / MIB,
+        used_mib: memory.used / MIB,
+        free_mib: memory.free / MIB,
     })
 }
 
-/// VRAM in MiB per process (graphics and compute) on every GPU, or None when the
-/// [`backend`] cannot measure it. With nvidia-smi, `--query-compute-apps` misses graphics
-/// processes such as EEVEE/Workbench renders, so this reads the PIDS section of
-/// `nvidia-smi -q`.
-pub fn process_vram_mib() -> Option<HashMap<u32, u64>> {
-    match backend() {
-        GpuMemoryBackend::NvidiaSmi => {
-            Some(parse_process_vram(&nvidia_smi(&["-q", "-d", "PIDS"])?))
+/// One NVML process list (graphics or compute) of `handle`, growing the buffer as NVML asks.
+fn processes(query: ProcessQuery, handle: Device) -> Option<Vec<ProcessInfo>> {
+    let mut infos = vec![ProcessInfo::default(); 64];
+    loop {
+        let mut count = infos.len() as c_uint;
+        match unsafe { query(handle, &mut count, infos.as_mut_ptr()) } {
+            NVML_SUCCESS => {
+                infos.truncate(count as usize);
+                return Some(infos);
+            }
+            NVML_ERROR_INSUFFICIENT_SIZE => {
+                infos.resize(count as usize + 16, ProcessInfo::default())
+            }
+            _ => return None,
         }
-        GpuMemoryBackend::None => None,
     }
 }
 
-/// Parse the Processes section of `nvidia-smi -q -d PIDS`, summing a pid over GPUs.
-pub fn parse_process_vram(text: &str) -> HashMap<u32, u64> {
+/// VRAM in MiB per process (graphics and compute) on every GPU, or None when the [`backend`]
+/// cannot measure it. A process on several GPUs, or listed as both graphics and compute, is
+/// counted once per GPU at its larger reading.
+pub fn process_vram_mib() -> Option<HashMap<u32, u64>> {
+    let nvml = nvml()?;
+    let mut count: c_uint = 0;
+    if unsafe { (nvml.device_count)(&mut count) } != NVML_SUCCESS {
+        return None;
+    }
     let mut out = HashMap::new();
-    let mut pid: Option<u32> = None;
-    for line in text.lines() {
-        let Some((key, value)) = line.split_once(':') else {
+    for index in 0..count {
+        let Some(handle) = device(nvml, index) else {
             continue;
         };
-        match key.trim() {
-            "Process ID" => pid = value.trim().parse().ok(),
-            "Used GPU Memory" => {
-                if let (Some(p), Some(mib)) = (
-                    pid.take(),
-                    value
-                        .split_whitespace()
-                        .next()
-                        .and_then(|v| v.parse::<u64>().ok()),
-                ) {
-                    *out.entry(p).or_insert(0) += mib;
+        let mut on_device: HashMap<u32, u64> = HashMap::new();
+        for query in [nvml.graphics_processes, nvml.compute_processes]
+            .into_iter()
+            .flatten()
+        {
+            for info in processes(query, handle).unwrap_or_default() {
+                if info.used_gpu_memory == NOT_AVAILABLE {
+                    continue;
                 }
+                let mib = info.used_gpu_memory / MIB;
+                let entry = on_device.entry(info.pid).or_insert(0);
+                *entry = (*entry).max(mib);
             }
-            _ => {}
+        }
+        for (pid, mib) in on_device {
+            *out.entry(pid).or_insert(0) += mib;
         }
     }
-    out
+    Some(out)
 }
 
 /// How many of `wanted` new workers fit into `free_mib` when each needs
@@ -155,49 +247,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_card_memory() {
-        let m = parse_gpu_memory("32607, 16781, 15328\n").unwrap();
-        assert_eq!(
-            m,
-            GpuMemory {
-                total_mib: 32607,
-                used_mib: 16781,
-                free_mib: 15328
-            }
-        );
-        assert_eq!(parse_gpu_memory(""), None);
-        assert_eq!(parse_gpu_memory("[N/A], 1, 2"), None);
-    }
-
-    #[test]
-    fn parses_graphics_and_compute_processes() {
-        let text = "GPU 00000000:01:00.0
-    Processes
-        GPU instance ID                   : N/A
-        Process ID                        : 9996
-            Type                          : G
-            Name                          : /usr/bin/gnome-shell
-            Used GPU Memory               : 138 MiB
-        Process ID                        : 1657578
-            Type                          : C
-            Used GPU Memory               : 16368 MiB
-        Process ID                        : 4242
-            Type                          : G
-            Used GPU Memory               : Not available in WDDM driver model
-";
-        let map = parse_process_vram(text);
-        assert_eq!(map.get(&9996), Some(&138));
-        assert_eq!(map.get(&1657578), Some(&16368));
-        assert_eq!(map.get(&4242), None);
-        assert_eq!(map.len(), 2);
-    }
-
-    #[test]
     fn fit_keeps_headroom() {
         // 15 GB free, 3 GB per worker, 1 GB headroom: 4 fit.
         assert_eq!(workers_that_fit(8, 15_000, 3_000, 1024), 4);
         assert_eq!(workers_that_fit(2, 15_000, 3_000, 1024), 2);
         assert_eq!(workers_that_fit(3, 900, 512, 1024), 0);
         assert_eq!(workers_that_fit(3, 5_000, 0, 0), 3);
+    }
+
+    /// The process struct matches NVML's nvmlProcessInfo_t (v2/v3): 4-byte pid, 8-byte usage,
+    /// two 4-byte ids, 24 bytes in all.
+    #[test]
+    fn process_info_has_nvmls_layout() {
+        assert_eq!(std::mem::size_of::<ProcessInfo>(), 24);
+        assert_eq!(std::mem::offset_of!(ProcessInfo, used_gpu_memory), 8);
+        assert_eq!(std::mem::size_of::<Memory>(), 24);
+    }
+
+    /// Switched off, nothing is read and every reading is unknown.
+    #[test]
+    fn readings_follow_the_backend() {
+        match backend() {
+            GpuMemoryBackend::None => {
+                assert_eq!(query_gpu_memory(), None);
+                assert_eq!(process_vram_mib(), None);
+            }
+            GpuMemoryBackend::Nvml => {
+                let memory = query_gpu_memory().expect("NVML reads card memory");
+                assert!(
+                    memory.total_mib > 0 && memory.free_mib <= memory.total_mib,
+                    "{memory:?}"
+                );
+            }
+        }
     }
 }

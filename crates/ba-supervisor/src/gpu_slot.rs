@@ -1,14 +1,24 @@
-//! Machine-wide GPU admission: a fixed number of GPU slots shared by every process on the
-//! machine, plus an optional free-VRAM gate.
+//! Machine-wide GPU admission: a fair queue in front of a capped number of GPU slots shared by
+//! every process on the machine, plus an optional free-VRAM gate.
 //!
 //! Slot `n` (1..=slots) is an exclusive advisory lock on the file `<prefix>-<n>.lock`. A
-//! process holds one slot only while it uses the GPU and releases it right after; when every
-//! slot is taken it polls until one frees up. Locks belong to the open file, so a crashed or
-//! killed process never leaks a slot, and the files are opened with O_CLOEXEC, so spawned
-//! children do not inherit them.
+//! process holds one slot only while it uses the GPU and releases it right after. Locks belong to
+//! the open file, so a crashed or killed process never leaks a slot, and the files are opened with
+//! O_CLOEXEC, so spawned children do not inherit them.
 //!
-//! The files are compatible with wrappers that run `flock` on `<prefix>-<n>.lock` (such as a
-//! `gpu-slot.sh` script): with the same prefix and slot count, both count against one budget.
+//! Waiting is a queue: [`acquire`] files a ticket in `<prefix>-queue/` and holds an exclusive
+//! lock on it while it waits. Tickets are named `<rank>-<seq>.ticket`: the rank orders by
+//! priority (higher first), the machine-wide sequence number by arrival, so the sorted names are
+//! the admission order. A request may take a free slot only while more slots are free than live
+//! tickets ahead of it, and decides that under the queue's admit lock, one request at a time;
+//! admitted, it leaves the queue and the next moves up. A ticket whose waiter died is no longer locked: the
+//! kernel released it, and the next scan removes it. Nobody waits on a deadline: a request waits
+//! until it gets a slot or its caller cancels.
+//!
+//! The slot files are compatible with processes that `flock` `<prefix>-<n>.lock` directly (a
+//! `gpu-slot.sh` wrapper, or a daemon from before the queue): they never share a slot with a
+//! queued request, though they do not queue themselves and may take a slot that frees before the
+//! first ticket's next poll.
 //!
 //! A lock taken on a file that was replaced between open and lock is dropped and taken again
 //! (fstat == stat by device and inode).
@@ -37,10 +47,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const SLOT_POLL: Duration = Duration::from_millis(20);
 
 /// Default interval between VRAM readings while free VRAM is below the minimum (each
-/// reading may start a probe process such as `nvidia-smi`).
+/// reading is one NVML call).
 pub const VRAM_POLL: Duration = Duration::from_secs(1);
 
-/// What to acquire and how long to wait.
+/// Highest and lowest admission priority; a request's priority is clamped into this range.
+pub const PRIORITY_MAX: i32 = 100;
+pub const PRIORITY_MIN: i32 = -100;
+
+/// Reads the current (slots, min_free_mib) for a waiting request; None keeps what it has.
+pub type Refresh = fn() -> Option<(usize, u64)>;
+
+/// What to acquire.
 #[derive(Debug, Clone)]
 pub struct SlotRequest {
     /// Number of slots on the machine (lock files `<prefix>-1.lock` ..= `<prefix>-<slots>.lock`).
@@ -51,8 +68,12 @@ pub struct SlotRequest {
     pub prefix: PathBuf,
     pub slot_poll: Duration,
     pub vram_poll: Duration,
-    /// Give up at this instant (None = wait until cancelled).
-    pub deadline: Option<Instant>,
+    /// Admission priority: a waiting request is admitted before every waiting request of lower
+    /// priority, and after earlier ones of its own.
+    pub priority: i32,
+    /// Read again while waiting: the current (slots, min_free_mib), so a changed setting applies
+    /// to requests already queued (None = keep the request's).
+    pub refresh: Option<Refresh>,
     /// Session id written into the slot's lock file while it is held, so waiting processes can
     /// name the holder (None = only this process's pid).
     pub holder: Option<String>,
@@ -69,7 +90,8 @@ impl SlotRequest {
             prefix: prefix.into(),
             slot_poll: SLOT_POLL,
             vram_poll: VRAM_POLL,
-            deadline: None,
+            priority: 0,
+            refresh: None,
             holder: None,
             holder_lock: None,
         }
@@ -197,11 +219,6 @@ pub enum AcquireError {
         waited: Duration,
         waiting_for: WaitReason,
     },
-    TimedOut {
-        waited: Duration,
-        waiting_for: WaitReason,
-        free_mib: Option<u64>,
-    },
     Io(io::Error),
 }
 
@@ -215,16 +232,6 @@ impl std::fmt::Display for AcquireError {
                     waiting_for.as_str()
                 )
             }
-            Self::TimedOut {
-                waited,
-                waiting_for,
-                ..
-            } => write!(
-                f,
-                "no GPU {} after {} ms",
-                waiting_for.as_str(),
-                waited.as_millis()
-            ),
             Self::Io(error) => write!(f, "GPU slot lock failed: {error}"),
         }
     }
@@ -371,6 +378,14 @@ pub fn slot_states(prefix: &Path, slots: usize) -> Vec<SlotState> {
         .collect()
 }
 
+/// How many of the slots are free right now (probed and released at once).
+fn free_slots(prefix: &Path, slots: usize) -> usize {
+    slot_states(prefix, slots)
+        .iter()
+        .filter(|state| !state.taken)
+        .count()
+}
+
 /// Take the first free slot of `prefix`-1..=`slots` without waiting.
 pub fn try_acquire(prefix: &Path, slots: usize) -> io::Result<Option<GpuSlot>> {
     try_acquire_as(prefix, slots, None, None)
@@ -397,16 +412,137 @@ pub fn try_acquire_as(
     Ok(None)
 }
 
-/// Sleep for `limit` (cut short by the deadline), checking `stop` every `step`.
-/// Returns true when stopped.
-fn nap(
-    limit: Duration,
-    step: Duration,
-    deadline: Option<Instant>,
-    stop: &mut impl FnMut() -> bool,
-) -> bool {
+/// Where a waiting request stands, reported to [`acquire`]'s `on_wait` whenever it changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waiting {
+    pub reason: WaitReason,
+    /// 1 = first in the queue (next to be admitted); 0 once it holds a slot and waits for VRAM.
+    pub position: usize,
+    /// Live requests waiting in the queue, this one included (0 while it waits for VRAM).
+    pub queued: usize,
+}
+
+/// The queue directory of `prefix`: `<prefix>-queue`.
+pub fn queue_dir(prefix: &Path) -> PathBuf {
+    let mut name = prefix.as_os_str().to_owned();
+    name.push("-queue");
+    PathBuf::from(name)
+}
+
+const TICKET_SUFFIX: &str = ".ticket";
+const NEW_PREFIX: &str = ".new-";
+
+/// A request's place in the queue: its ticket file, locked for as long as it waits. Dropping it
+/// leaves the queue.
+struct Ticket {
+    file: File,
+    path: PathBuf,
+    name: String,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        crate::liveness::forget_in_forked_children(self.file.as_raw_fd());
+        unlock(&self.file);
+    }
+}
+
+/// `path` opened and locked exclusively, waiting for whoever holds it (always briefly: the
+/// sequence counter and admission decisions). Unlocked when the file is dropped.
+fn lock_blocking(path: &Path) -> io::Result<File> {
+    let file = open_lock_file(path)?;
+    #[cfg(unix)]
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINTR) {
+            return Err(error);
+        }
+    }
+    #[cfg(not(unix))]
+    file.lock()?;
+    Ok(file)
+}
+
+/// The next machine-wide sequence number, from the counter file `seq` in the queue directory
+/// (read and written under its own lock).
+fn next_seq(dir: &Path) -> io::Result<u64> {
+    let mut file = lock_blocking(&dir.join("seq"))?;
+    let mut text = String::new();
+    io::Read::read_to_string(&mut file, &mut text)?;
+    let seq = text.trim().parse::<u64>().unwrap_or(0) + 1;
+    file.set_len(0)?;
+    io::Seek::seek(&mut file, io::SeekFrom::Start(0))?;
+    file.write_all(seq.to_string().as_bytes())?;
+    unlock(&file);
+    Ok(seq)
+}
+
+/// File a ticket: created under a temporary name, locked, then renamed into the queue, so a
+/// scan never sees an unlocked ticket of a live waiter.
+fn enqueue(request: &SlotRequest) -> io::Result<Ticket> {
+    let dir = queue_dir(&request.prefix);
+    std::fs::create_dir_all(&dir)?;
+    let seq = next_seq(&dir)?;
+    let rank = PRIORITY_MAX - request.priority.clamp(PRIORITY_MIN, PRIORITY_MAX);
+    let name = format!("{rank:03}-{seq:020}{TICKET_SUFFIX}");
+    let new = dir.join(format!("{NEW_PREFIX}{}-{seq}", std::process::id()));
+    let file = open_lock_file(&new)?;
+    if !try_lock(&file)? {
+        return Err(io::Error::other("a new queue ticket was already locked"));
+    }
+    crate::liveness::close_in_forked_children(file.as_raw_fd());
+    write_holder(
+        &file,
+        request.holder.as_deref(),
+        request.holder_lock.as_deref(),
+    );
+    let path = dir.join(&name);
+    std::fs::rename(&new, &path)?;
+    Ok(Ticket { file, path, name })
+}
+
+/// Live tickets ahead of `ticket` and live tickets in all, removing the tickets (and unfinished
+/// new ones) whose waiter died: those are no longer locked.
+fn scan(dir: &Path, ticket: &Ticket) -> io::Result<(usize, usize)> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.ends_with(TICKET_SUFFIX) || name.starts_with(NEW_PREFIX))
+        .collect();
+    names.sort();
+    let (mut ahead, mut queued) = (0, 0);
+    for name in names {
+        if name == ticket.name {
+            queued += 1;
+            continue;
+        }
+        let path = dir.join(&name);
+        let Ok(file) = open_lock_file(&path) else {
+            continue;
+        };
+        if try_lock(&file)? {
+            // Its waiter is gone: the kernel released the lock with it.
+            let _ = std::fs::remove_file(&path);
+            unlock(&file);
+            continue;
+        }
+        if name.ends_with(TICKET_SUFFIX) {
+            queued += 1;
+            if name < ticket.name {
+                ahead += 1;
+            }
+        }
+    }
+    Ok((ahead, queued))
+}
+
+/// Sleep for `limit`, checking `stop` every `step`. Returns true when stopped.
+fn nap(limit: Duration, step: Duration, stop: &mut impl FnMut() -> bool) -> bool {
     let until = Instant::now() + limit;
-    let until = deadline.map_or(until, |d| d.min(until));
     loop {
         if stop() {
             return true;
@@ -419,101 +555,111 @@ fn nap(
     }
 }
 
-/// Wait for a slot (and, with `min_free_mib`, for free VRAM), checking `cancelled` at least
-/// every `slot_poll`. `on_wait` runs each time the request starts waiting for another
-/// reason, for logs and progress.
+/// Queue for a slot (and, with `min_free_mib`, wait for free VRAM while holding it), checking
+/// `cancelled` at least every `slot_poll`. There is no deadline: the request waits until it is
+/// admitted or cancelled. `on_wait` runs whenever what it waits for or its queue position
+/// changes, for logs and progress.
 pub fn acquire(
     request: &SlotRequest,
     probe: &mut dyn FreeVram,
     mut cancelled: impl FnMut() -> bool,
-    mut on_wait: impl FnMut(WaitReason),
+    mut on_wait: impl FnMut(Waiting),
 ) -> Result<Admission, AcquireError> {
     let started = Instant::now();
     let mut waiting_for: Option<WaitReason> = None;
-    let mut last_free = None;
-    let mut note = |reason: WaitReason, waiting_for: &mut Option<WaitReason>| {
-        if *waiting_for != Some(reason) {
-            *waiting_for = Some(reason);
-            on_wait(reason);
+    let mut last: Option<Waiting> = None;
+    let mut note = |waiting: Waiting, waiting_for: &mut Option<WaitReason>| {
+        *waiting_for = Some(waiting.reason);
+        if last != Some(waiting) {
+            last = Some(waiting);
+            on_wait(waiting);
         }
     };
-    let granted = |slot, waited_for, free_mib, vram_check| Admission {
+    let cancel = |waiting_for: Option<WaitReason>| AcquireError::Cancelled {
+        waited: started.elapsed(),
+        waiting_for: waiting_for.unwrap_or(WaitReason::Slot),
+    };
+    let granted = |slot, slots, waited_for, free_mib, vram_check| Admission {
         slot,
-        slots: request.slots,
+        slots,
         waited: started.elapsed(),
         waited_for,
         free_mib,
         vram_check,
     };
-    loop {
-        if let Some(slot) = try_acquire_as(
-            &request.prefix,
-            request.slots,
-            request.holder.as_deref(),
-            request.holder_lock.as_deref(),
-        )
-        .map_err(AcquireError::Io)?
+    if let Some(parent) = request
+        .prefix
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).map_err(AcquireError::Io)?;
+    }
+    let ticket = enqueue(request).map_err(AcquireError::Io)?;
+    let dir = queue_dir(&request.prefix);
+    let (mut slots, mut min_free_mib) = (request.slots, request.min_free_mib);
+    let refresh = |slots: &mut usize, min_free_mib: &mut u64| {
+        if let Some((s, m)) = request.refresh.and_then(|f| f()) {
+            (*slots, *min_free_mib) = (s.max(1), m);
+        }
+    };
+    let slot = loop {
+        refresh(&mut slots, &mut min_free_mib);
+        // Admission decisions are made one at a time (the queue's admit lock), so the free slots
+        // a request counts are not being taken by another queued request meanwhile.
+        let admit = lock_blocking(&dir.join("admit.lock")).map_err(AcquireError::Io)?;
+        let (ahead, queued) = scan(&dir, &ticket).map_err(AcquireError::Io)?;
+        // Every request ahead gets a free slot first: with `ahead` of them waiting, this one may
+        // take one only while more than `ahead` are free.
+        if (ahead == 0 || ahead < free_slots(&request.prefix, slots))
+            && let Some(slot) = try_acquire_as(
+                &request.prefix,
+                slots,
+                request.holder.as_deref(),
+                request.holder_lock.as_deref(),
+            )
+            .map_err(AcquireError::Io)?
         {
-            if request.min_free_mib == 0 {
-                return Ok(granted(slot, waiting_for, None, VramCheck::Off));
-            }
-            loop {
-                let Some(free) = probe.free_mib() else {
-                    return Ok(granted(slot, waiting_for, None, VramCheck::Unknown));
-                };
-                last_free = Some(free);
-                if free >= request.min_free_mib {
-                    return Ok(granted(slot, waiting_for, Some(free), VramCheck::Ok));
-                }
-                note(WaitReason::Vram, &mut waiting_for);
-                if let Some(error) =
-                    stop_reason(request, started, waiting_for, last_free, &mut cancelled)
-                {
-                    return Err(error);
-                }
-                nap(
-                    request.vram_poll,
-                    request.slot_poll,
-                    request.deadline,
-                    &mut cancelled,
-                );
-            }
+            // Leave the queue before the next decision is made.
+            drop(ticket);
+            drop(admit);
+            break slot;
         }
-        note(WaitReason::Slot, &mut waiting_for);
-        if let Some(error) = stop_reason(request, started, waiting_for, last_free, &mut cancelled) {
-            return Err(error);
-        }
-        nap(
-            request.slot_poll,
-            request.slot_poll,
-            request.deadline,
-            &mut cancelled,
+        drop(admit);
+        note(
+            Waiting {
+                reason: WaitReason::Slot,
+                position: ahead + 1,
+                queued,
+            },
+            &mut waiting_for,
         );
+        if cancelled() || nap(request.slot_poll, request.slot_poll, &mut cancelled) {
+            return Err(cancel(waiting_for));
+        }
+    };
+    loop {
+        refresh(&mut slots, &mut min_free_mib);
+        if min_free_mib == 0 {
+            return Ok(granted(slot, slots, waiting_for, None, VramCheck::Off));
+        }
+        let Some(free) = probe.free_mib() else {
+            return Ok(granted(slot, slots, waiting_for, None, VramCheck::Unknown));
+        };
+        if free >= min_free_mib {
+            return Ok(granted(slot, slots, waiting_for, Some(free), VramCheck::Ok));
+        }
+        note(
+            Waiting {
+                reason: WaitReason::Vram,
+                position: 0,
+                queued: 0,
+            },
+            &mut waiting_for,
+        );
+        if cancelled() || nap(request.vram_poll, request.slot_poll, &mut cancelled) {
+            return Err(cancel(waiting_for));
+        }
     }
-}
-
-fn stop_reason(
-    request: &SlotRequest,
-    started: Instant,
-    waiting_for: Option<WaitReason>,
-    free_mib: Option<u64>,
-    cancelled: &mut impl FnMut() -> bool,
-) -> Option<AcquireError> {
-    let waiting_for = waiting_for.unwrap_or(WaitReason::Slot);
-    if cancelled() {
-        return Some(AcquireError::Cancelled {
-            waited: started.elapsed(),
-            waiting_for,
-        });
-    }
-    if request.deadline.is_some_and(|d| Instant::now() >= d) {
-        return Some(AcquireError::TimedOut {
-            waited: started.elapsed(),
-            waiting_for,
-            free_mib,
-        });
-    }
-    None
 }
 
 #[cfg(test)]
@@ -694,7 +840,7 @@ mod tests {
             &fast(1, 4000, &prefix),
             &mut probe,
             || false,
-            |r| reasons.push(r),
+            |w| reasons.push(w.reason),
         )
         .unwrap();
         assert_eq!(admission.vram_check, VramCheck::Ok);
@@ -716,8 +862,8 @@ mod tests {
                 &fast(1, 0, &p),
                 &mut no_vram(),
                 || false,
-                |r| {
-                    reasons.push(r);
+                |w| {
+                    reasons.push(w.reason);
                     let _ = tx.send(());
                 },
             )
@@ -765,40 +911,244 @@ mod tests {
         }
     }
 
+    /// A waiter's reported place, once it is in the queue.
+    fn queued_at(waiting: &Waiting) -> Option<usize> {
+        (waiting.reason == WaitReason::Slot).then_some(waiting.position)
+    }
+
+    /// Start a waiter on `prefix` (cap `slots`, `priority`) that reports its admission order on
+    /// `admitted` and holds the slot for `hold`; returns once it is queued.
+    fn spawn_waiter(
+        prefix: &Path,
+        slots: usize,
+        priority: i32,
+        label: usize,
+        hold: Duration,
+        admitted: mpsc::Sender<usize>,
+    ) -> std::thread::JoinHandle<()> {
+        let (queued_tx, queued_rx) = mpsc::channel();
+        let p = prefix.to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let mut request = fast(slots, 0, &p);
+            request.priority = priority;
+            let admission = acquire(
+                &request,
+                &mut no_vram(),
+                || false,
+                |w| {
+                    if queued_at(&w).is_some() {
+                        let _ = queued_tx.send(());
+                    }
+                },
+            )
+            .unwrap();
+            admitted.send(label).unwrap();
+            std::thread::sleep(hold);
+            drop(admission);
+        });
+        queued_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter queued");
+        handle
+    }
+
+    /// Many waiters behind a full GPU are admitted one at a time in the order they arrived,
+    /// and every one of them gets in: nobody gives up while it waits, however long that is.
     #[test]
-    fn deadline_times_out_on_slot_and_on_vram() {
-        let prefix = prefix("deadline");
+    fn many_waiters_are_admitted_in_arrival_order() {
+        let prefix = prefix("fifo");
         let held = try_acquire(&prefix, 1).unwrap().unwrap();
-        let mut request = fast(1, 0, &prefix);
-        request.deadline = Some(Instant::now() + Duration::from_millis(40));
-        match acquire(&request, &mut no_vram(), || false, |_| {}) {
-            Err(AcquireError::TimedOut {
-                waiting_for,
-                waited,
-                ..
-            }) => {
-                assert_eq!(waiting_for, WaitReason::Slot);
-                assert!(waited >= Duration::from_millis(35), "{waited:?}");
-            }
-            other => panic!("expected TimedOut, got {other:?}"),
-        }
+        let (tx, rx) = mpsc::channel();
+        let waiters: Vec<_> = (0..8)
+            .map(|i| spawn_waiter(&prefix, 1, 0, i, Duration::from_millis(20), tx.clone()))
+            .collect();
+        // Far longer than any single poll: the queue holds them all.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            rx.try_recv().is_err(),
+            "nobody is admitted while the slot is held"
+        );
         drop(held);
-        let mut request = fast(1, 4000, &prefix);
-        request.deadline = Some(Instant::now() + Duration::from_millis(40));
-        let mut low = || Some(100u64);
-        match acquire(&request, &mut low, || false, |_| {}) {
-            Err(AcquireError::TimedOut {
-                waiting_for,
-                free_mib,
-                ..
-            }) => {
-                assert_eq!(waiting_for, WaitReason::Vram);
-                assert_eq!(free_mib, Some(100));
-            }
-            other => panic!("expected TimedOut, got {other:?}"),
+        let order: Vec<usize> = (0..8)
+            .map(|_| rx.recv_timeout(Duration::from_secs(10)).expect("admitted"))
+            .collect();
+        assert_eq!(order, (0..8).collect::<Vec<_>>());
+        for waiter in waiters {
+            waiter.join().unwrap();
         }
-        // The slot held during the VRAM wait was released with the error.
-        assert!(try_acquire(&prefix, 1).unwrap().is_some());
+        assert!(
+            std::fs::read_dir(queue_dir(&prefix))
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|e| !e.file_name().to_string_lossy().ends_with(TICKET_SUFFIX)),
+            "every ticket left the queue"
+        );
+    }
+
+    /// With two slots, two of the queue are admitted together, still in order.
+    #[test]
+    fn the_cap_admits_that_many_at_once() {
+        let prefix = prefix("cap");
+        let (a, b) = (
+            try_acquire(&prefix, 2).unwrap().unwrap(),
+            try_acquire(&prefix, 2).unwrap().unwrap(),
+        );
+        let (tx, rx) = mpsc::channel();
+        let waiters: Vec<_> = (0..4)
+            .map(|i| spawn_waiter(&prefix, 2, 0, i, Duration::from_millis(300), tx.clone()))
+            .collect();
+        drop(a);
+        drop(b);
+        // The first two of the queue are admitted together (in either order).
+        let mut first = [
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        ];
+        first.sort();
+        assert_eq!(first, [0, 1]);
+        assert!(
+            rx.try_recv().is_err(),
+            "a third waits while two hold the cap"
+        );
+        let mut rest = [
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        ];
+        rest.sort();
+        assert_eq!(rest, [2, 3]);
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
+    }
+
+    /// A higher priority is admitted before every lower one that waits, in arrival order within
+    /// its level; the lower ones follow.
+    #[test]
+    fn higher_priority_goes_first_and_lower_ones_follow() {
+        let prefix = prefix("priority");
+        let held = try_acquire(&prefix, 1).unwrap().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let short = Duration::from_millis(10);
+        let waiters = vec![
+            spawn_waiter(&prefix, 1, 0, 0, short, tx.clone()),
+            spawn_waiter(&prefix, 1, 0, 1, short, tx.clone()),
+            spawn_waiter(&prefix, 1, 10, 2, short, tx.clone()),
+            spawn_waiter(&prefix, 1, 10, 3, short, tx.clone()),
+            spawn_waiter(&prefix, 1, -5, 4, short, tx.clone()),
+        ];
+        drop(held);
+        let order: Vec<usize> = (0..5)
+            .map(|_| rx.recv_timeout(Duration::from_secs(10)).expect("admitted"))
+            .collect();
+        assert_eq!(order, vec![2, 3, 0, 1, 4]);
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
+    }
+
+    /// A waiter reports its place in the queue as it moves up.
+    #[test]
+    fn a_waiter_reports_its_queue_position() {
+        let prefix = prefix("position");
+        let held = try_acquire(&prefix, 1).unwrap().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let first = spawn_waiter(&prefix, 1, 0, 0, Duration::from_millis(200), tx.clone());
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let p = prefix.to_path_buf();
+        let second = std::thread::spawn(move || {
+            acquire(
+                &fast(1, 0, &p),
+                &mut no_vram(),
+                || false,
+                |w| {
+                    let _ = seen_tx.send(w);
+                },
+            )
+            .unwrap()
+        });
+        let at = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!((at.position, at.queued), (2, 2), "{at:?}");
+        drop(held);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+        let next = seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!((next.position, next.queued), (1, 1), "{next:?}");
+        first.join().unwrap();
+        second.join().unwrap();
+    }
+
+    /// A waiter killed in the queue holds nobody up: the kernel released its ticket's lock, and
+    /// the next request removes the ticket and goes ahead.
+    #[test]
+    fn a_dead_waiter_holds_nobody_up() {
+        let available = std::process::Command::new("flock")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !available {
+            return; // util-linux flock(1) not installed
+        }
+        let prefix = prefix("dead");
+        let dir = queue_dir(&prefix);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A waiter that arrived first (lowest sequence number) holds its ticket, then dies.
+        let ticket = dir.join(format!("{:03}-{:020}{TICKET_SUFFIX}", PRIORITY_MAX, 0));
+        let mut waiter = std::process::Command::new("flock")
+            .args(["-F", ticket.to_str().unwrap(), "sleep", "60"])
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let free = |path: &Path| {
+            let Ok(file) = open_lock_file(path) else {
+                return true;
+            };
+            let free = try_lock(&file).unwrap_or(true);
+            if free {
+                unlock(&file);
+            }
+            free
+        };
+        while free(&ticket) {
+            assert!(Instant::now() < deadline, "flock(1) never took the ticket");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (tx, rx) = mpsc::channel();
+        let p = prefix.to_path_buf();
+        let behind = std::thread::spawn(move || {
+            let admission = acquire(
+                &fast(1, 0, &p),
+                &mut no_vram(),
+                || false,
+                |w| {
+                    let _ = tx.send(w);
+                },
+            )
+            .unwrap();
+            admission.slot.index
+        });
+        let at = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(at.position, 2, "behind the live waiter: {at:?}");
+        let _ = waiter.kill();
+        let _ = waiter.wait();
+        assert_eq!(behind.join().unwrap(), 1);
+        assert!(!ticket.exists(), "the dead waiter's ticket was removed");
+    }
+
+    /// A process that takes slot files by plain flock (a daemon from before the queue) never
+    /// shares a slot with a queued request: the queue's first request waits until it lets go.
+    #[test]
+    fn a_plain_flock_holder_keeps_its_slot() {
+        let prefix = prefix("old-holder");
+        let old = try_acquire(&prefix, 1).unwrap().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let waiter = spawn_waiter(&prefix, 1, 0, 0, Duration::ZERO, tx);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            rx.try_recv().is_err(),
+            "admitted while the old holder had the slot"
+        );
+        drop(old);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+        waiter.join().unwrap();
     }
 
     #[test]

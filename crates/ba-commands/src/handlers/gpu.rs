@@ -22,14 +22,16 @@
 //! `gpu_slot.mode = "external"`. Admission is per call: a daemon auto-started by such a client
 //! does not inherit the variable, so its later unwrapped calls queue for slots as usual.
 //!
-//! Waiting is always bounded by config.gpu_wait_timeout_ms (0 = wait until cancelled), for a
-//! synchronous request capped by default_timeout_ms as well; it also honours job.cancel
-//! (background jobs) and daemon shutdown ([`interrupt_waits`]). A wait that runs out fails
-//! the request or the job with TIMEOUT, details.reason GPU_BUSY and details.holders: the
-//! sessions holding the slots, with their idle time, as `ba daemon list` reports them.
+//! Waiting is a machine-wide fair queue (`gpu_slot::acquire`): first come first served within a
+//! priority (config.gpu_priority by session), with no deadline. A wait ends when the render is
+//! admitted or its caller gives up: job.cancel for a background job, the client disconnecting
+//! for a synchronous request ([`with_request_cancel`]), or daemon shutdown
+//! ([`interrupt_waits`]); those fail it with JOB_CANCELLED. While it waits, its place in the
+//! queue and the slots' holders are logged on each change, shown as the job's stage gpu_wait
+//! and, for any request, as `gpu_queue` in session.ping ([`waiting`]). The cap
+//! (config.gpu_slots) and VRAM headroom (config.gpu_min_free_mib) are read again while waiting.
 //! A synchronous request that waits holds the session's actor meanwhile (config.set and scene
-//! commands queue behind it; session.ping and config.get still answer); a background job that
-//! gives up leaves its daemon idle, so it can shut down on its own. Results of commands that
+//! commands queue behind it; session.ping and config.get still answer). Results of commands that
 //! took a slot get `gpu_wait_ms` and a `gpu_slot` object.
 
 use super::jobs as cmd_jobs;
@@ -38,9 +40,9 @@ use ba_supervisor::gpu_slot::{self, AcquireError, Admission, SlotRequest, VramCh
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 /// GPU module info (backend, vendor, renderer) once session.ping init_gpu has read it.
 static GPU_INFO: OnceLock<Value> = OnceLock::new();
@@ -145,10 +147,8 @@ pub struct Settings {
     slots: usize,
     min_free_mib: u64,
     prefix: PathBuf,
-    /// Longest wait of a synchronous request (None = no limit) and the config key that set it.
-    timeout: Option<(Duration, &'static str)>,
-    /// Longest wait of a background job (None = no limit) and the config key that set it.
-    job_timeout: Option<(Duration, &'static str)>,
+    /// This session's admission priority (config.gpu_priority).
+    priority: i32,
     /// An external scheduler admitted this call: take no slot.
     external: bool,
     /// config.gpu_slots_for_cpu_renders: renders that stay on the CPU queue like GPU ones.
@@ -198,35 +198,65 @@ pub fn settings_for(config: &BaConfig, gpu_engine: bool, pool_worker: bool) -> O
         slots: config.gpu_slots,
         min_free_mib: config.gpu_min_free_mib,
         prefix: ba_supervisor::gpu_slot_prefix(config),
-        timeout: sync_wait_bound(config),
-        job_timeout: job_wait_bound(config),
+        priority: SESSION
+            .get()
+            .map_or(0, |session| config.gpu_priority_of(session)),
         external: false,
         cpu_renders: config.gpu_slots_for_cpu_renders,
         probe: gpu_slot::system_free_mib,
     })
 }
 
-/// The shorter of config.gpu_wait_timeout_ms and config.default_timeout_ms (0 = unset).
-fn sync_wait_bound(config: &BaConfig) -> Option<(Duration, &'static str)> {
-    [
-        (config.gpu_wait_timeout_ms, "gpu_wait_timeout_ms"),
-        (config.default_timeout_ms, "default_timeout_ms"),
-    ]
-    .into_iter()
-    .filter(|(ms, _)| *ms > 0)
-    .min_by_key(|(ms, _)| *ms)
-    .map(|(ms, key)| (Duration::from_millis(ms), key))
+thread_local! {
+    /// Set while a synchronous request runs: true once its client disconnected.
+    static REQUEST_GONE: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 
-/// A background job's bound: config.gpu_wait_timeout_ms only (0 = wait until job.cancel).
-/// default_timeout_ms bounds a request waiting on a socket, which a queued job is not.
-fn job_wait_bound(config: &BaConfig) -> Option<(Duration, &'static str)> {
-    (config.gpu_wait_timeout_ms > 0).then(|| {
-        (
-            Duration::from_millis(config.gpu_wait_timeout_ms),
-            "gpu_wait_timeout_ms",
-        )
+/// Run `f` (one synchronous request) with `gone`, which the daemon sets when the request's
+/// client disconnects: a GPU wait then ends instead of admitting a render nobody waits for.
+pub fn with_request_cancel<T>(gone: Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REQUEST_GONE.with(|g| *g.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(REQUEST_GONE.with(|g| g.borrow_mut().replace(gone)));
+    f()
+}
+
+fn request_gone() -> bool {
+    REQUEST_GONE.with(|g| {
+        g.borrow()
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
     })
+}
+
+/// The waits in progress in this process, by the thread waiting: {position, queued,
+/// waiting_for, waited_ms, holders}, for session.ping and job views while the actor waits (a
+/// daemon has one actor thread, so one at most).
+static WAITING: Mutex<Vec<(std::thread::ThreadId, Value)>> = Mutex::new(Vec::new());
+
+/// The GPU wait this daemon is in right now ([`WAITING`]).
+pub fn waiting() -> Option<Value> {
+    let waits = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    waits.first().map(|(_, row)| row.clone())
+}
+
+fn set_waiting(value: Option<Value>) {
+    let me = std::thread::current().id();
+    let mut waits = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    waits.retain(|(thread, _)| *thread != me);
+    if let Some(row) = value {
+        waits.push((me, row));
+    }
+}
+
+/// The current cap and headroom from the live config (ba-daemon), so a queued request follows a
+/// changed setting.
+fn live_admission() -> Option<(usize, u64)> {
+    super::config::live_config().map(|(_, c)| (c.gpu_slots, c.gpu_min_free_mib))
 }
 
 struct Scope {
@@ -371,35 +401,31 @@ pub fn acquire() -> Result<(), CommandError> {
     let mut request = SlotRequest::new(settings.slots, settings.min_free_mib, &settings.prefix);
     request.holder = SESSION.get().cloned();
     request.holder_lock = LIFE_LOCK.get().cloned();
-    // A background job gets its own bound, so a job that cannot be admitted fails instead of
-    // pinning its daemon; a synchronous request gives up at its (possibly shorter) timeout.
-    let in_job = cmd_jobs::current_scope().is_some();
-    let bound = if in_job {
-        settings.job_timeout
-    } else {
-        settings.timeout
-    };
-    request.deadline = bound.map(|(t, _)| Instant::now() + t);
+    request.priority = settings.priority;
+    request.refresh = Some(live_admission);
     let mut probe = settings.probe;
+    let started = std::time::Instant::now();
     let result = gpu_slot::acquire(
         &request,
         &mut probe,
-        || cmd_jobs::is_cancelled() || INTERRUPTED.load(Ordering::SeqCst),
-        |reason| {
+        || cmd_jobs::is_cancelled() || request_gone() || INTERRUPTED.load(Ordering::SeqCst),
+        |waiting| {
+            let row = note_wait(waiting, &settings, started.elapsed());
+            set_waiting(Some(row));
             cmd_jobs::stage("gpu_wait");
-            note_wait(reason, &settings);
         },
     );
+    set_waiting(None);
     let admission = match result {
         Ok(admission) => admission,
-        Err(error) => return Err(acquire_error(error, &settings, bound, in_job)),
+        Err(error) => return Err(acquire_error(error, &settings)),
     };
     let mut warnings = Vec::new();
     if admission.vram_check == VramCheck::Unknown
         && !VRAM_UNKNOWN_WARNED.swap(true, Ordering::SeqCst)
     {
         let message = format!(
-            "Free VRAM could not be measured (GPU memory probe: {}; only NVIDIA via nvidia-smi is supported), so gpu_min_free_mib ({} MiB) is not checked before renders; GPU slots still apply.",
+            "Free VRAM could not be measured (GPU memory probe: {}; only NVIDIA via NVML is supported), so gpu_min_free_mib ({} MiB) is not checked before renders; GPU slots still apply.",
             ba_supervisor::vram::backend().name(),
             settings.min_free_mib
         );
@@ -429,7 +455,7 @@ pub fn acquire() -> Result<(), CommandError> {
     Ok(())
 }
 
-/// Who holds the GPU slots right now, for the GPU_BUSY error and the waiting log: one row per
+/// Who holds the GPU slots right now, for the waiting log and gpu_queue: one row per
 /// taken slot with the holding session and, read like `ba daemon list` does, how long it has
 /// been idle and its GPU state. Best effort and cheap: a holder that left no record (an flock
 /// wrapper) is reported as a taken slot alone, and a session whose record or probe cannot be
@@ -538,118 +564,70 @@ fn holders_text(rows: &[Value]) -> String {
     parts.join("; ")
 }
 
-/// Log what a render is waiting for and who holds the slots, so the daemon log says it
-/// without anyone having to look for lock files.
-fn note_wait(reason: gpu_slot::WaitReason, settings: &Settings) {
+/// Log where a waiting render stands (its place in the queue, or the VRAM it waits for) and who
+/// holds the slots, and return that as the `gpu_queue` row session.ping and job views show.
+fn note_wait(waiting: gpu_slot::Waiting, settings: &Settings, waited: Duration) -> Value {
     let held = holders(settings, false);
     let who = if held.is_empty() {
         "no holder recorded".to_string()
     } else {
         holders_text(&held)
     };
-    let bound = match (
-        cmd_jobs::current_scope().is_some(),
-        settings.job_timeout,
-        settings.timeout,
-    ) {
-        (true, Some((t, key)), _) | (false, _, Some((t, key))) => {
-            format!("up to {} ms (config.{key})", t.as_millis())
-        }
-        (true, None, _) => "until job.cancel".to_string(),
-        (false, _, None) => "unbounded".to_string(),
+    let place = match waiting.reason {
+        gpu_slot::WaitReason::Slot => format!(
+            "queued for a GPU slot at {} of {} (priority {}, cap {})",
+            waiting.position, waiting.queued, settings.priority, settings.slots
+        ),
+        gpu_slot::WaitReason::Vram => format!(
+            "holding a slot, waiting for {} MiB free VRAM (config.gpu_min_free_mib)",
+            settings.min_free_mib
+        ),
     };
     eprintln!(
-        "[blender-agent] waiting {bound} for a GPU {} ({} slots, {}-<n>.lock): {who}",
-        reason.as_str(),
-        settings.slots,
+        "[blender-agent] {place}, until admitted or cancelled ({}-<n>.lock): {who}",
         settings.prefix.display()
     );
+    json!({
+        "waiting_for": waiting.reason.as_str(),
+        "position": waiting.position,
+        "queued": waiting.queued,
+        "priority": settings.priority,
+        "waited_ms": waited.as_millis() as u64,
+        "holders": held,
+    })
 }
 
-fn acquire_error(
-    error: AcquireError,
-    settings: &Settings,
-    bound: Option<(Duration, &'static str)>,
-    in_job: bool,
-) -> CommandError {
+fn acquire_error(error: AcquireError, settings: &Settings) -> CommandError {
     let prefix = settings.prefix.display();
     match error {
         AcquireError::Cancelled {
             waited,
             waiting_for,
-        } => CommandError::new(
-            ErrorCode::JobCancelled,
-            format!(
-                "Cancelled while waiting {} ms for a GPU {}",
-                waited.as_millis(),
-                waiting_for.as_str()
-            ),
-        )
-        .with_details(json!({
-            "gpu_wait_ms": waited.as_millis() as u64,
-            "waiting_for": waiting_for.as_str(),
-        })),
-        AcquireError::TimedOut {
-            waited,
-            waiting_for,
-            free_mib,
         } => {
-            let vram = waiting_for == gpu_slot::WaitReason::Vram;
-            let held = holders(settings, true);
-            let why = match free_mib {
-                Some(free) if vram => format!(
-                    "free VRAM stayed at {free} MiB, below the required {} MiB (config.gpu_min_free_mib)",
-                    settings.min_free_mib
-                ),
-                _ => format!(
-                    "all {} GPU slots ({prefix}-<n>.lock) stayed taken by other renders",
-                    settings.slots
-                ),
-            };
-            let who = if held.is_empty() {
-                String::new()
+            let by = if request_gone() {
+                "the client disconnected"
+            } else if INTERRUPTED.load(Ordering::SeqCst) {
+                "the daemon is shutting down"
             } else {
-                format!("; held by {}", holders_text(&held))
-            };
-            let key = bound.map_or("gpu_wait_timeout_ms", |(_, key)| key);
-            let lower = if vram {
-                " Lower config.gpu_min_free_mib (persist: false) if this render needs less VRAM."
-            } else {
-                ""
-            };
-            let retry = if in_job {
-                "Other processes hold the GPU. Resubmit the job later, or raise \
-                 config.gpu_wait_timeout_ms (0 = queue until job.cancel) if it may wait longer."
-            } else {
-                "Other processes hold the GPU. Retry later, or resend with background: true and \
-                 job.wait (a job queues in stage gpu_wait up to the same \
-                 config.gpu_wait_timeout_ms, 0 = until job.cancel) and keep working in another \
-                 session."
+                "job.cancel"
             };
             CommandError::new(
-                ErrorCode::Timeout,
+                ErrorCode::JobCancelled,
                 format!(
-                    "GPU busy: no GPU admission within {} ms (config.{key}): {why}{who}",
-                    waited.as_millis()
+                    "Cancelled ({by}) while waiting {} ms for a GPU {}",
+                    waited.as_millis(),
+                    waiting_for.as_str()
                 ),
             )
-            .with_hint(format!("{retry}{lower} A GPU-free session (gpu false) renders Cycles on the CPU without admission."))
             .with_details(json!({
-                "reason": "GPU_BUSY",
                 "gpu_wait_ms": waited.as_millis() as u64,
                 "waiting_for": waiting_for.as_str(),
-                "slots": settings.slots,
-                "slots_taken": if vram { Value::Null } else { json!(settings.slots) },
-                "lock_prefix": settings.prefix,
-                "min_free_mib": settings.min_free_mib,
-                "free_vram_mib": free_mib,
-                "timeout_key": key,
-                "holders": held,
+                "cancelled_by": by,
             }))
         }
         AcquireError::Io(error) => CommandError::new(
             ErrorCode::InternalError,
-            format!("Cannot lock a GPU slot file {prefix}-<n>.lock: {error}"),
+            format!("Cannot lock a GPU slot or queue file under {prefix}: {error}"),
         )
         .with_hint("Check that config.gpu_slot_prefix points into a writable directory."),
     }
@@ -692,7 +670,7 @@ mod tests {
     #[test]
     fn skipping_admission_takes_no_slot_and_the_cpu_setting_decides_who_asks() {
         // skip_slot states that this command's rendering takes no GPU slot and waits for none.
-        let (settings, _tmp) = test_settings("skip-default", 1, 1000);
+        let (settings, _tmp) = test_settings("skip-default", 1);
         let prefix = settings.prefix.clone();
         let result = run_command(Some(settings), || {
             skip_slot();
@@ -707,7 +685,7 @@ mod tests {
         assert_eq!(result, json!({"path": "/x.png"}), "{result}");
 
         // A slot already in hand is kept until the command ends.
-        let (settings, _tmp2) = test_settings("skip-after-hold", 1, 1000);
+        let (settings, _tmp2) = test_settings("skip-after-hold", 1);
         let prefix = settings.prefix.clone();
         run_command(Some(settings), || {
             acquire()?;
@@ -722,7 +700,7 @@ mod tests {
 
         // config.gpu_slots_for_cpu_renders asks CPU renders to queue like GPU ones, so a
         // caller that only noticed the rendering is on the CPU asks first and leaves it alone.
-        let (settings, _tmp3) = test_settings("skip-cpu-queue", 1, 1000);
+        let (settings, _tmp3) = test_settings("skip-cpu-queue", 1);
         let queued = run_command(
             Some(Settings {
                 cpu_renders: true,
@@ -737,7 +715,7 @@ mod tests {
         .unwrap();
         assert_eq!(queued["gpu_slot"]["mode"], "slot", "{queued}");
         // Without it, nobody is asked to queue.
-        let (settings, _tmp4) = test_settings("skip-cpu-noqueue", 1, 1000);
+        let (settings, _tmp4) = test_settings("skip-cpu-noqueue", 1);
         run_command(Some(settings), || {
             assert!(!cpu_renders_queue());
             Ok(json!({}))
@@ -755,7 +733,7 @@ mod tests {
         }
     }
 
-    fn test_settings(tag: &str, slots: usize, timeout_ms: u64) -> (Settings, Tmp) {
+    fn test_settings(tag: &str, slots: usize) -> (Settings, Tmp) {
         let dir = std::env::temp_dir().join(format!(
             "ba-gpu-admission-unit-{}-{tag}",
             std::process::id()
@@ -765,8 +743,7 @@ mod tests {
             slots,
             min_free_mib: 0,
             prefix: dir.join("slot"),
-            timeout: Some((Duration::from_millis(timeout_ms), "gpu_wait_timeout_ms")),
-            job_timeout: Some((Duration::from_millis(timeout_ms), "gpu_wait_timeout_ms")),
+            priority: 0,
             external: false,
             cpu_renders: false,
             probe: || None,
@@ -776,7 +753,7 @@ mod tests {
 
     #[test]
     fn externally_admitted_calls_take_no_slot() {
-        let (base, _dir) = test_settings("external", 1, 100);
+        let (base, _dir) = test_settings("external", 1);
         let s = Settings {
             external: true,
             ..base
@@ -843,7 +820,7 @@ mod tests {
 
     #[test]
     fn command_holds_one_slot_until_it_ends_and_reports_it() {
-        let (s, _dir) = test_settings("holds", 1, 1000);
+        let (s, _dir) = test_settings("holds", 1);
         let prefix = s.prefix.clone();
         let result = run_command(Some(s), || {
             acquire()?;
@@ -872,7 +849,7 @@ mod tests {
     /// and files are written without it; a render after that queues for admission again.
     #[test]
     fn release_slot_hands_it_back_before_the_command_ends() {
-        let (s, _dir) = test_settings("release", 1, 1000);
+        let (s, _dir) = test_settings("release", 1);
         let prefix = s.prefix.clone();
         let result = run_command(Some(s), || {
             acquire()?;
@@ -895,7 +872,7 @@ mod tests {
     /// Nothing leaks a slot: a failing command, and one whose handler panics, both give it back.
     #[test]
     fn a_failed_or_panicking_command_leaves_no_slot_held() {
-        let (s, _dir) = test_settings("failure", 1, 1000);
+        let (s, _dir) = test_settings("failure", 1);
         let prefix = s.prefix.clone();
         let error = run_command(Some(s.clone()), || {
             acquire()?;
@@ -922,209 +899,129 @@ mod tests {
 
     #[test]
     fn commands_without_renders_get_no_gpu_fields() {
-        let (s, _dir) = test_settings("no-render", 1, 1000);
+        let (s, _dir) = test_settings("no-render", 1);
         let result = run_command(Some(s), || Ok(json!({"ok": 1}))).unwrap();
         assert_eq!(result, json!({"ok": 1}));
     }
 
+    /// A synchronous request waits for as long as the GPU is busy, then gets its slot: there is
+    /// no deadline that fails healthy work.
     #[test]
-    fn synchronous_wait_times_out_with_a_clear_error() {
-        let (s, _dir) = test_settings("timeout", 1, 150);
-        let _other = gpu_slot::try_acquire(&s.prefix, 1).unwrap().unwrap();
-        let started = Instant::now();
-        let error = run_command(Some(s), || {
+    fn a_synchronous_wait_lasts_until_a_slot_frees() {
+        let (s, _dir) = test_settings("no-deadline", 1);
+        let other = gpu_slot::try_acquire(&s.prefix, 1).unwrap().unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(other);
+        });
+        let result = run_command(Some(s), || {
             acquire()?;
             Ok(json!({}))
         })
-        .unwrap_err();
-        assert!(started.elapsed() >= Duration::from_millis(140));
-        assert_eq!(error.code, ErrorCode::Timeout, "{}", error.message);
-        assert!(error.message.starts_with("GPU busy"), "{}", error.message);
-        assert!(
-            error.message.contains("gpu_wait_timeout_ms"),
-            "{}",
-            error.message
-        );
-        let details = error.details.expect("details");
-        assert_eq!(details["reason"], "GPU_BUSY");
-        assert_eq!(details["waiting_for"], "slot");
-        assert_eq!(
-            (details["slots"].clone(), details["slots_taken"].clone()),
-            (json!(1), json!(1))
-        );
+        .unwrap();
+        releaser.join().unwrap();
+        assert_eq!(result["gpu_slot"]["waited_for"], "slot", "{result}");
+        assert!(result["gpu_wait_ms"].as_f64().unwrap() >= 300.0, "{result}");
+        assert!(waiting().is_none(), "no wait is reported once admitted");
     }
 
-    /// The GPU_BUSY error names who holds the slots, so nobody has to go looking for lock
-    /// files to find out.
+    /// While it waits, the request's place in the queue and the holders are published for
+    /// session.ping, naming the holding session.
     #[test]
-    fn the_busy_error_names_the_holding_session() {
-        let (s, _dir) = test_settings("holders", 2, 150);
-        let _one = gpu_slot::try_acquire_as(&s.prefix, 2, Some("shots-a"), None)
+    fn a_waiting_request_publishes_its_queue_place_and_the_holders() {
+        let (s, _dir) = test_settings("published", 1);
+        let other = gpu_slot::try_acquire_as(&s.prefix, 1, Some("shots-a"), None)
             .unwrap()
             .unwrap();
-        let _two = gpu_slot::try_acquire(&s.prefix, 2).unwrap().unwrap();
-        let error = run_command(Some(s), || {
+        let watcher = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            // Other tests in this process wait too: look for this one's holder.
+            let seen = loop {
+                let found = WAITING
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(_, row)| row.clone())
+                    .find(|row| row["holders"][0]["session_id"] == "shots-a");
+                if let Some(row) = found {
+                    break row;
+                }
+                assert!(std::time::Instant::now() < deadline, "no wait published");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            drop(other);
+            seen
+        });
+        run_command(Some(s), || {
             acquire()?;
             Ok(json!({}))
         })
-        .unwrap_err();
-        assert!(
-            error.message.contains("held by slot 1 session 'shots-a'"),
-            "{}",
-            error.message
+        .unwrap();
+        let row = watcher.join().unwrap();
+        assert_eq!(row["waiting_for"], "slot", "{row}");
+        assert_eq!(
+            (row["position"].clone(), row["queued"].clone()),
+            (json!(1), json!(1)),
+            "{row}"
         );
-        let holders = error.details.expect("details")["holders"].clone();
-        assert_eq!(holders[0]["slot"], 1, "{holders}");
-        assert_eq!(holders[0]["session_id"], "shots-a", "{holders}");
-        assert_eq!(holders[0]["pid"], std::process::id(), "{holders}");
-        assert!(holders[0]["held_s"].is_number(), "{holders}");
-        // The second slot is held by a process that recorded no session (an flock wrapper).
-        assert_eq!(holders[1]["slot"], 2, "{holders}");
-        assert_eq!(holders[1]["session_id"], Value::Null, "{holders}");
+        assert_eq!(row["holders"][0]["session_id"], "shots-a", "{row}");
     }
 
+    /// A synchronous request whose client disconnects stops waiting and takes no slot.
     #[test]
-    fn vram_wait_is_bounded_and_names_free_vs_required() {
-        let (base, _dir) = test_settings("vram", 2, 300);
-        let s = Settings {
-            min_free_mib: 4000,
-            probe: || Some(1500),
-            ..base
-        };
-        let started = Instant::now();
-        let error = run_command(Some(s), || {
-            acquire()?;
-            Ok(json!({}))
-        })
-        .unwrap_err();
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "bounded by the 300 ms wait"
-        );
-        assert_eq!(error.code, ErrorCode::Timeout);
-        assert!(error.message.contains("1500 MiB"), "{}", error.message);
-        assert!(error.message.contains("4000 MiB"), "{}", error.message);
-        let hint = error.fix_hint.clone().unwrap_or_default();
-        assert!(hint.contains("background: true"), "{hint}");
-        assert!(hint.contains("gpu_min_free_mib"), "{hint}");
-        let details = error.details.unwrap();
-        assert_eq!(details["reason"], "GPU_BUSY");
-        assert_eq!(details["waiting_for"], "vram");
-        assert_eq!(details["free_vram_mib"], 1500);
-        assert_eq!(details["min_free_mib"], 4000);
-    }
-
-    #[test]
-    fn sync_wait_bound_is_the_shorter_configured_timeout() {
-        let bound = |gpu_wait_timeout_ms, default_timeout_ms| {
-            sync_wait_bound(&BaConfig {
-                gpu_wait_timeout_ms,
-                default_timeout_ms,
-                ..BaConfig::default()
-            })
-        };
-        assert_eq!(
-            sync_wait_bound(&BaConfig::default()),
-            Some((Duration::from_millis(60_000), "gpu_wait_timeout_ms"))
-        );
-        assert_eq!(
-            bound(60_000, 5_000),
-            Some((Duration::from_millis(5_000), "default_timeout_ms"))
-        );
-        assert_eq!(
-            bound(0, 600_000),
-            Some((Duration::from_millis(600_000), "default_timeout_ms"))
-        );
-        assert_eq!(bound(0, 0), None);
-    }
-
-    #[test]
-    fn job_wait_bound_is_gpu_wait_timeout_ms_alone() {
-        let bound = |gpu_wait_timeout_ms, default_timeout_ms| {
-            job_wait_bound(&BaConfig {
-                gpu_wait_timeout_ms,
-                default_timeout_ms,
-                ..BaConfig::default()
-            })
-        };
-        assert_eq!(
-            job_wait_bound(&BaConfig::default()),
-            Some((Duration::from_millis(60_000), "gpu_wait_timeout_ms"))
-        );
-        assert_eq!(
-            bound(60_000, 5_000),
-            Some((Duration::from_millis(60_000), "gpu_wait_timeout_ms")),
-            "a queued job waits on no socket, so default_timeout_ms does not bound it"
-        );
-        assert_eq!(bound(0, 600_000), None, "0 = queue until job.cancel");
-    }
-
-    /// A queued background job gives up at config.gpu_wait_timeout_ms instead of waiting
-    /// forever, so its daemon ends up idle rather than pinned in stage gpu_wait.
-    #[test]
-    fn queued_job_gives_up_at_its_bound() {
-        let (s, _dir) = test_settings("job-timeout", 1, 150);
-        let _other = gpu_slot::try_acquire(&s.prefix, 1).unwrap().unwrap();
-        let scope = std::sync::Arc::new(cmd_jobs::JobScope::new(
-            "job-1",
-            std::sync::Arc::new(AtomicBool::new(false)),
-            |_| {},
-        ));
-        let started = Instant::now();
-        let error = cmd_jobs::with_job_scope(scope, || {
+    fn a_disconnected_client_cancels_its_wait() {
+        let (s, _dir) = test_settings("gone", 1);
+        let prefix = s.prefix.clone();
+        let other = gpu_slot::try_acquire(&prefix, 1).unwrap().unwrap();
+        let gone = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&gone);
+        let disconnector = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let error = with_request_cancel(gone, || {
             run_command(Some(s), || {
                 acquire()?;
                 Ok(json!({}))
             })
         })
         .unwrap_err();
-        assert!(started.elapsed() >= Duration::from_millis(140));
-        assert!(started.elapsed() < Duration::from_secs(10), "bounded");
-        assert_eq!(error.code, ErrorCode::Timeout, "{}", error.message);
-        assert!(error.message.starts_with("GPU busy"), "{}", error.message);
+        disconnector.join().unwrap();
+        assert_eq!(error.code, ErrorCode::JobCancelled, "{}", error.message);
+        let details = error.details.unwrap();
+        assert_eq!(details["cancelled_by"], "the client disconnected");
+        assert!(details["gpu_wait_ms"].as_u64().unwrap() >= 150);
+        drop(other);
         assert!(
-            error.message.contains("gpu_wait_timeout_ms"),
-            "{}",
-            error.message
+            gpu_slot::try_acquire(&prefix, 1).unwrap().is_some(),
+            "no slot left held"
         );
-        let hint = error.fix_hint.clone().unwrap_or_default();
-        assert!(hint.contains("Resubmit the job later"), "{hint}");
-        assert!(!hint.contains("background: true"), "already a job: {hint}");
-        let details = error.details.expect("details");
-        assert_eq!(details["reason"], "GPU_BUSY");
-        assert_eq!(details["slots_taken"], 1);
     }
 
     #[test]
     fn queued_job_is_cancelled_by_its_scope() {
-        let (base, _dir) = test_settings("cancel", 1, 1);
-        let s = Settings {
-            // gpu_wait_timeout_ms 0: the job queues until cancelled.
-            job_timeout: None,
-            ..base
-        };
+        let (s, _dir) = test_settings("cancel", 1);
         let _other = gpu_slot::try_acquire(&s.prefix, 1).unwrap().unwrap();
-        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = Arc::new(AtomicBool::new(false));
         // The job is cancelled 250 ms into its wait (from its gpu_wait stage), so the reported
         // wait covers those 250 ms however the threads are scheduled.
         let (waiting, wait_began) = std::sync::mpsc::channel();
-        let waiting = std::sync::Mutex::new(waiting);
-        let scope = std::sync::Arc::new(cmd_jobs::JobScope::new(
+        let waiting = Mutex::new(waiting);
+        let scope = Arc::new(cmd_jobs::JobScope::new(
             "job-1",
-            std::sync::Arc::clone(&flag),
+            Arc::clone(&flag),
             move |event| {
                 if event.stage == "gpu_wait" {
                     let _ = waiting.lock().unwrap().send(());
                 }
             },
         ));
-        let f = std::sync::Arc::clone(&flag);
+        let f = Arc::clone(&flag);
         let canceller = std::thread::spawn(move || {
             wait_began.recv().unwrap();
             std::thread::sleep(Duration::from_millis(250));
             f.store(true, Ordering::SeqCst);
         });
-        // A job ignores the 1 ms synchronous timeout and, unbounded, waits until cancelled.
         let error = cmd_jobs::with_job_scope(scope, || {
             run_command(Some(s), || {
                 acquire()?;
@@ -1134,6 +1031,30 @@ mod tests {
         .unwrap_err();
         canceller.join().unwrap();
         assert_eq!(error.code, ErrorCode::JobCancelled, "{}", error.message);
-        assert!(error.details.unwrap()["gpu_wait_ms"].as_u64().unwrap() >= 200);
+        let details = error.details.unwrap();
+        assert_eq!(details["cancelled_by"], "job.cancel");
+        assert!(details["gpu_wait_ms"].as_u64().unwrap() >= 200);
+    }
+
+    #[test]
+    fn the_session_priority_comes_from_the_config_map() {
+        let config = BaConfig {
+            gpu_priority: [
+                ("psv-*".to_string(), 10),
+                ("psv-f1".to_string(), 3),
+                ("p*".to_string(), -5),
+            ]
+            .into_iter()
+            .collect(),
+            ..BaConfig::default()
+        };
+        assert_eq!(
+            config.gpu_priority_of("psv-f2"),
+            10,
+            "the longest prefix wins"
+        );
+        assert_eq!(config.gpu_priority_of("psv-f1"), 3, "an exact name wins");
+        assert_eq!(config.gpu_priority_of("pbench"), -5);
+        assert_eq!(config.gpu_priority_of("other"), 0);
     }
 }

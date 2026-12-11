@@ -13,6 +13,8 @@ use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::json;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// One emissive plane in front of a camera, black world: any render of it is bright.
@@ -41,7 +43,8 @@ sc.camera = cam;
 "#;
 
 /// With every GPU slot held, device CPU renders at once (no slot, no admission wait) where the
-/// same call without it gives up with GPU_BUSY, and both devices are restored afterwards.
+/// same call without it queues for them (until its caller gives up), and both devices are
+/// restored afterwards.
 #[test]
 #[ignore = "needs GPU"]
 fn a_cpu_render_in_a_gpu_session_needs_no_admission() {
@@ -57,7 +60,6 @@ fn a_cpu_render_in_a_gpu_session_needs_no_admission() {
         gpu_slots: 2,
         gpu_min_free_mib: 0,
         gpu_slot_prefix: Some(dir.join("gpu-slot")),
-        gpu_wait_timeout_ms: 800,
         ..BaConfig::default()
     };
     // Resolve the compute device type like a daemon at session start (standing ruling / Bug #3).
@@ -104,10 +106,20 @@ fn a_cpu_render_in_a_gpu_session_needs_no_admission() {
     );
     assert_eq!(cpu["stats"]["is_blank"], false, "{cpu}");
 
-    // Without the override the same render queues for the held slots and gives up.
-    let busy = call("render.frame", json!({"path": out})).unwrap_err();
-    assert_eq!(busy.code, ba_protocol::ErrorCode::Timeout, "{busy:?}");
-    assert!(busy.message.starts_with("GPU busy"), "{}", busy.message);
+    // Without the override the same render queues for the held slots until its client goes.
+    let gone = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&gone);
+    let disconnect = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        flag.store(true, Ordering::SeqCst);
+    });
+    let busy = ba_commands::handlers::gpu::with_request_cancel(gone, || {
+        call("render.frame", json!({"path": out}))
+    })
+    .unwrap_err();
+    disconnect.join().unwrap();
+    assert_eq!(busy.code, ba_protocol::ErrorCode::JobCancelled, "{busy:?}");
+    assert!(busy.details.unwrap()["gpu_wait_ms"].as_u64().unwrap() >= 400);
 
     // The override is per call: the session's device and the scene's own are back.
     assert_eq!(

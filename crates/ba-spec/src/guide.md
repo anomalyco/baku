@@ -121,8 +121,12 @@ Errors, jobs, config
   background: true on any command but job.* returns a job_id (refused inside script.run);
   job.wait blocks, never sleep or poll. A job holds its session: work in another named one.
   Without a GPU Cycles runs on the CPU and EEVEE/Workbench are refused (session.info says why);
-  renders queue for a GPU slot.
-  config.set takes each key as a param ({log_level: 'debug'}); persist: true also saves it.
+  renders queue for a GPU slot, first come first served, with no deadline (session.ping and
+  job.status show gpu_queue). Only cancelling ends a wait (job.cancel, or the client
+  disconnecting); a script.run cancelled that way is rolled back, and details.saved lists the
+  files it saved, which keep its edits.
+  config.set takes each key as a param ({log_level: 'debug'}): this session only; persist: true
+  writes the config file, which every running daemon reads.
   Stop what you started: session.shutdown {}.
 
 CLI

@@ -41,6 +41,8 @@ struct Actor {
     specs: SpecRegistry,
     state: SessionState,
     config: BaConfig,
+    /// The live config generation `config` reflects (handlers::config::live_config).
+    config_generation: u64,
     queue: Arc<JobQueue>,
     opts: ServerOptions,
 }
@@ -58,6 +60,35 @@ fn round3(value: f64) -> f64 {
 }
 
 impl Actor {
+    /// Take up a changed config file: every running daemon uses the file as it is now, under
+    /// the keys this session set without persist.
+    fn refresh_config(&mut self, shared: &Shared) {
+        let Some((generation, next)) = handlers::config::live_config() else {
+            return;
+        };
+        if generation == self.config_generation {
+            return;
+        }
+        self.config_generation = generation;
+        if next.cycles_device != self.config.cycles_device
+            && self.engine.gpu_enabled()
+            && let Err(error) =
+                handlers::render::activate_cycles_device(&self.engine, &next.cycles_device)
+        {
+            log(&format!(
+                "config: Cycles device '{}' rejected ({}); keeping '{}'",
+                next.cycles_device, error.message, self.config.cycles_device
+            ));
+        }
+        LOG_QUIET.store(next.log_level == "error", Ordering::Relaxed);
+        log(&format!(
+            "config: {} changed; applied",
+            handlers::config::config_path().display()
+        ));
+        self.config = next;
+        shared.publish_config(&self.config);
+    }
+
     fn idle_limit(&self) -> Duration {
         match self.opts.idle_shutdown {
             Some(limit) => limit,
@@ -223,6 +254,7 @@ fn drain_jobs(actor: &mut Actor, shared: &Shared) {
         let Some(job) = actor.queue.take_next() else {
             break;
         };
+        actor.refresh_config(shared);
         actor.run_job(job);
         shared.publish_config(&actor.config);
     }
@@ -234,14 +266,16 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
             req,
             admitted,
             reply,
+            gone,
         } => {
+            actor.refresh_config(shared);
             // Jobs queued before this request was accepted run first (documented order),
             // even when their Wake is still behind other messages in the channel.
             drain_jobs(actor, shared);
             // A command is work from here to its answer: `idle_seconds` reads 0 meanwhile
             // and the idle window starts when it ends.
             handlers::session::work_started();
-            let resp = actor.dispatch(&req, &admitted);
+            let resp = handlers::gpu::with_request_cancel(gone, || actor.dispatch(&req, &admitted));
             handlers::session::work_finished();
             shared.publish_config(&actor.config);
             let _ = reply.send(resp);
@@ -258,19 +292,17 @@ pub(crate) fn start(
     engine: &BlenderEngine,
     opts: &ServerOptions,
 ) -> (BaConfig, handlers::config::ConfigStatus) {
-    let (mut config, status) = handlers::config::load_config();
+    // --log-level is this session's own setting, kept over config file changes.
+    let mut overrides = std::collections::BTreeMap::new();
     if let Some(level) = &opts.log_level
         && let Ok(value) = serde_json::to_value(level)
     {
-        let _ = handlers::config::apply_update(&mut config, "log_level", &value);
+        overrides.insert("log_level".to_string(), value);
     }
+    let (config, status) = handlers::config::live_start(overrides);
     LOG_QUIET.store(config.log_level == "error", Ordering::Relaxed);
-    if let Some(error) = &status.parse_error {
-        log(&format!(
-            "config {} is not valid JSON ({}); using defaults",
-            status.path.display(),
-            error
-        ));
+    for line in handlers::config::status_warnings(&status) {
+        log(&line);
     }
     handlers::render::init_cycles_device(engine, &config);
     (config, status)
@@ -295,6 +327,7 @@ pub(crate) fn run(
             &ba_protocol::platform::scratch_dir_in(&opts.runtime_root),
         ),
         config,
+        config_generation: 0,
         queue: Arc::clone(&shared.queue),
         opts: opts.clone(),
     };
@@ -310,7 +343,7 @@ pub(crate) fn run(
     let reason: &str = loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(msg) => handle_msg(&mut actor, &shared, msg),
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => actor.refresh_config(&shared),
             Err(RecvTimeoutError::Disconnected) => break "all clients closed",
         }
         while let Ok(msg) = rx.try_recv() {

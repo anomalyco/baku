@@ -671,6 +671,14 @@ fn job_view(job: &JobRecord, detailed: bool, position: Option<usize>) -> Value {
         "elapsed_ms": duration_ms,
         "queued_ms": queued_ms,
     });
+    // The running job's GPU wait (only one runs per daemon): its place in the queue and holders.
+    if job.state == JobState::Running
+        && job.stage == "gpu_wait"
+        && let (Some(queue), Some(obj)) =
+            (ba_commands::handlers::gpu::waiting(), view.as_object_mut())
+    {
+        obj.insert("gpu_queue".to_string(), queue);
+    }
     if detailed && let Some(obj) = view.as_object_mut() {
         obj.insert("params".to_string(), job.params.clone());
         obj.insert(

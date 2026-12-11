@@ -1,10 +1,11 @@
 //! `config.get` / `config.set`: inspect and persist BaConfig (RS-15).
 //!
-//! The daemon owns one live `BaConfig` for the whole session, so these handlers are
-//! the only supported way to change session defaults (cycles_device, timeouts,
-//! idle shutdown, preview mode, ...) at runtime. Changes apply to this session
-//! immediately and are written to the user config file only with `persist: true`
-//! (one agent's settings must not change the machine config for everyone):
+//! One config truth: every running daemon uses the config file as it is now. A daemon re-reads
+//! it when it changes (checked before each command and while idle or queued for the GPU), so a
+//! `persist: true` change from any session reaches every running daemon. `config.set` without
+//! `persist` sets the keys for this session only: they stay over later file changes until the
+//! session ends. The file (one agent's settings must not change the machine config for
+//! everyone unless it persists them):
 //!
 //!   $BLENDER_AGENT_CONFIG
 //!   $XDG_CONFIG_HOME/blender-agent/config.json
@@ -41,7 +42,7 @@ pub const KEYS: &[&str] = &[
     "gpu_min_free_mib",
     "gpu_slot_prefix",
     "gpu_slots_for_cpu_renders",
-    "gpu_wait_timeout_ms",
+    "gpu_priority",
     "script_max_source_bytes",
     "script_module_paths",
 ];
@@ -63,7 +64,6 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
         "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS",
         "gpu_slots_for_cpu_renders",
     ),
-    ("BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS", "gpu_wait_timeout_ms"),
     (
         "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES",
         "script_max_source_bytes",
@@ -114,6 +114,9 @@ pub struct ConfigStatus {
     pub path: PathBuf,
     pub exists: bool,
     pub parse_error: Option<String>,
+    /// Keys in the file that are not config keys (removed or misspelt): ignored, the rest of the
+    /// file applies.
+    pub unknown_keys: Vec<String>,
     pub env_overrides: BTreeMap<String, String>,
     /// Config parsed from the file before applying environment overrides.
     pub file_config: Option<BaConfig>,
@@ -137,9 +140,17 @@ pub fn load_config_from(path: PathBuf) -> (BaConfig, ConfigStatus) {
     let mut cfg = BaConfig::default();
     let mut exists = false;
     let mut parse_error = None;
+    let mut unknown_keys = Vec::new();
     match fs::read_to_string(&path) {
         Ok(text) => {
             exists = true;
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) {
+                unknown_keys = map
+                    .keys()
+                    .filter(|key| !KEYS.contains(&key.as_str()))
+                    .cloned()
+                    .collect();
+            }
             if !text.trim().is_empty() {
                 match serde_json::from_str::<BaConfig>(&text) {
                     Ok(parsed) => cfg = parsed,
@@ -159,6 +170,7 @@ pub fn load_config_from(path: PathBuf) -> (BaConfig, ConfigStatus) {
             path,
             exists,
             parse_error,
+            unknown_keys,
             env_overrides,
             file_config,
         },
@@ -217,7 +229,6 @@ fn parse_env_value(key: &str, raw: &str) -> Option<Value> {
         | "gl_shader_cache_size"
         | "gpu_slots"
         | "gpu_min_free_mib"
-        | "gpu_wait_timeout_ms"
         | "script_max_source_bytes" => raw.trim().parse::<u64>().ok().map(|n| json!(n)),
         "gpu" => ba_protocol::GpuMode::parse(raw).map(ba_protocol::GpuMode::to_json),
         "gpu_slots_for_cpu_renders" => match raw.trim().to_ascii_lowercase().as_str() {
@@ -332,7 +343,29 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
             }
         }
         "gpu_slots_for_cpu_renders" => cfg.gpu_slots_for_cpu_renders = as_boolean(key, value)?,
-        "gpu_wait_timeout_ms" => cfg.gpu_wait_timeout_ms = as_number(key, value, 0, 86_400_000)?,
+        "gpu_priority" => {
+            let map = value.as_object().ok_or_else(|| {
+                invalid(
+                    key,
+                    "expected an object of session name or prefix* to priority",
+                )
+            })?;
+            cfg.gpu_priority = map
+                .iter()
+                .map(|(pattern, priority)| {
+                    let n = priority
+                        .as_i64()
+                        .filter(|n| (-100..=100).contains(n))
+                        .ok_or_else(|| {
+                            invalid(
+                                key,
+                                format!("'{pattern}': expected an integer in -100..=100"),
+                            )
+                        })?;
+                    Ok((pattern.clone(), n as i32))
+                })
+                .collect::<Result<_, CommandError>>()?;
+        }
         "script_max_source_bytes" => {
             cfg.script_max_source_bytes = as_number(
                 key,
@@ -548,6 +581,109 @@ fn persist_outcome(
     }
 }
 
+/// What identifies one version of the config file: missing, or its modification time, size and
+/// inode.
+type Stamp = Option<(std::time::SystemTime, u64, u64)>;
+
+fn stamp(path: &Path) -> Stamp {
+    let meta = fs::metadata(path).ok()?;
+    Some((
+        meta.modified().ok()?,
+        meta.len(),
+        std::os::unix::fs::MetadataExt::ino(&meta),
+    ))
+}
+
+/// A daemon's live config: the file (and environment) as of its last change, under the keys
+/// this session set without persist.
+struct Live {
+    stamp: Stamp,
+    overrides: BTreeMap<String, Value>,
+    config: BaConfig,
+    generation: u64,
+}
+
+static LIVE: std::sync::Mutex<Option<Live>> = std::sync::Mutex::new(None);
+
+/// What a daemon logs about a loaded config file: an unreadable file (defaults apply) or keys it
+/// ignores.
+pub fn status_warnings(status: &ConfigStatus) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(error) = &status.parse_error {
+        lines.push(format!(
+            "config {} is not valid ({error}); using defaults",
+            status.path.display()
+        ));
+    }
+    if !status.unknown_keys.is_empty() {
+        lines.push(format!(
+            "config {} has keys that are not config keys, ignored (the rest applies): {}; remove them",
+            status.path.display(),
+            status.unknown_keys.join(", ")
+        ));
+    }
+    lines
+}
+
+fn compose(overrides: &BTreeMap<String, Value>) -> (BaConfig, ConfigStatus) {
+    let (mut config, status) = load_config();
+    for (key, value) in overrides {
+        let _ = apply_update(&mut config, key, value);
+    }
+    (config, status)
+}
+
+/// Start live config for this process (ba-daemon): from now on [`live_config`] follows the
+/// file. `overrides` are session-only keys from the start (`--log-level`).
+pub fn live_start(overrides: BTreeMap<String, Value>) -> (BaConfig, ConfigStatus) {
+    let path = config_path();
+    let file = stamp(&path);
+    let (config, status) = compose(&overrides);
+    *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Live {
+        stamp: file,
+        overrides,
+        config: config.clone(),
+        generation: 0,
+    });
+    (config, status)
+}
+
+/// The live config and its generation (bumped whenever the file changed), re-read when the file
+/// changed since the last call; None outside a daemon (no [`live_start`]).
+pub fn live_config() -> Option<(u64, BaConfig)> {
+    let mut guard = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let live = guard.as_mut()?;
+    let now = stamp(&config_path());
+    if now != live.stamp {
+        live.stamp = now;
+        let (config, status) = compose(&live.overrides);
+        for line in status_warnings(&status) {
+            eprintln!("[ba-daemon] {line}");
+        }
+        live.config = config;
+        live.generation += 1;
+    }
+    Some((live.generation, live.config.clone()))
+}
+
+/// config.set's keys in live config: session-only without persist, the file's once persisted.
+fn live_set(updates: &BTreeMap<String, Value>, persisted: bool, config: &BaConfig) {
+    let mut guard = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(live) = guard.as_mut() else {
+        return;
+    };
+    for (key, value) in updates {
+        if persisted {
+            live.overrides.remove(key);
+        } else {
+            live.overrides.insert(key.clone(), value.clone());
+        }
+    }
+    live.config = config.clone();
+    // A persisted write changed the file: take its stamp now, so it is not re-read as news.
+    live.stamp = stamp(&config_path());
+}
+
 fn handle_get(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {
     Ok(get_result(ctx.config))
 }
@@ -563,6 +699,7 @@ pub fn get_result(config: &BaConfig) -> Value {
         "path": status.path,
         "exists": status.exists,
         "parse_error": status.parse_error,
+        "unknown_keys": status.unknown_keys,
         "env_overrides": status.env_overrides,
         "file_config": status.file_config.as_ref().map(|c| json!(c)).unwrap_or(Value::Null),
         "keys": KEYS,
@@ -610,6 +747,7 @@ fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Com
     *ctx.config = next;
     let set: Vec<&str> = updates.keys().map(String::as_str).collect();
     let (persisted, path, bytes, persist_error) = persist_outcome(ctx.config, persist, &set, &[]);
+    live_set(&updates, persisted, ctx.config);
     Ok(json!({
         "config": ctx.config,
         "updated": updates.keys().collect::<Vec<_>>(),
@@ -719,6 +857,27 @@ mod tests {
         assert_eq!(
             cfg.gpu_slots, 3,
             "explicit path must win over the process-global override"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_keys_are_named_and_the_rest_of_the_file_applies() {
+        let dir = temp_dir("unknown");
+        let path = dir.join("config.json");
+        fs::write(
+            &path,
+            r#"{"gpu_min_free_mib": 4000, "gpu_slots": 6, "gpu_wait_timeout_ms": 900000}"#,
+        )
+        .unwrap();
+        let (cfg, status) = load_config_from(path);
+        assert_eq!((cfg.gpu_slots, cfg.gpu_min_free_mib), (6, 4000));
+        assert!(status.parse_error.is_none(), "{status:?}");
+        assert_eq!(status.unknown_keys, vec!["gpu_wait_timeout_ms".to_string()]);
+        let warnings = status_warnings(&status);
+        assert!(
+            warnings.iter().any(|w| w.contains("gpu_wait_timeout_ms")),
+            "{warnings:?}"
         );
         let _ = fs::remove_dir_all(&dir);
     }

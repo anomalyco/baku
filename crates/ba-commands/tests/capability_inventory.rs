@@ -2338,7 +2338,7 @@ fn every_deleted_command_replacement_proven() {
         let config = s.run(
             r#"
             const defaults = (await ba.config.get({})).defaults;
-            const key = "gpu_wait_timeout_ms";
+            const key = "gpu_min_free_mib";
             const target = defaults[key] === 513 ? 512 : 513;
             const changed = await ba.config.set({[key]: target});
             const after = (await ba.config.get({})).config[key];

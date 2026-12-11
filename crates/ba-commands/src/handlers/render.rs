@@ -360,7 +360,7 @@ fn first_usable_device(
 /// Activate a Cycles device and return the backend that was activated with the shim's device
 /// report. `AUTO` tries [`ba_protocol::CYCLES_AUTO_ORDER`] (GPU backends first) and settles on
 /// the first one with a usable device; a GPU-free engine resolves AUTO to CPU without probing.
-pub(crate) fn activate_cycles_device(
+pub fn activate_cycles_device(
     eng: &BlenderEngine,
     device: &str,
 ) -> Result<(String, String), ShimError> {

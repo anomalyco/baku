@@ -34,6 +34,8 @@ pub(crate) enum ActorMsg {
         req: Request,
         admitted: Admitted,
         reply: Sender<Response>,
+        /// Set when the request's client disconnects before the reply.
+        gone: Arc<AtomicBool>,
     },
     /// A job was queued (or a worker woke up); re-check the queue.
     Wake,
@@ -183,6 +185,33 @@ pub(crate) fn accept_loop(
     }
 }
 
+/// Whether the client end of `stream` hung up (a read would return end of file); a pipelined
+/// next request (data waiting) is not a hangup.
+#[cfg(unix)]
+fn peer_closed(stream: &Stream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut byte = 0u8;
+    let n = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            (&mut byte as *mut u8).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    n == 0
+}
+
+#[cfg(not(unix))]
+fn peer_closed(stream: &Stream) -> bool {
+    stream.set_nonblocking(true).is_ok() && {
+        let mut byte = [0u8; 1];
+        let closed = matches!(stream.peek(&mut byte), Ok(0));
+        let _ = stream.set_nonblocking(false);
+        closed
+    }
+}
+
 fn connection_loop(
     mut writer: Stream,
     shared: Arc<Shared>,
@@ -320,11 +349,13 @@ fn connection_loop(
             }
         };
         let (reply_tx, reply_rx) = mpsc::channel();
+        let gone = Arc::new(AtomicBool::new(false));
         if tx
             .send(ActorMsg::Dispatch {
                 req,
                 admitted,
                 reply: reply_tx,
+                gone: Arc::clone(&gone),
             })
             .is_err()
         {
@@ -333,7 +364,18 @@ fn connection_loop(
             let _ = write_frame(&mut writer, &resp);
             break;
         }
-        match reply_rx.recv() {
+        // Watch the socket while the actor works: a client that hangs up cancels a GPU wait.
+        let reply = loop {
+            match reply_rx.recv_timeout(Duration::from_millis(100)) {
+                Err(RecvTimeoutError::Timeout) => {
+                    if !gone.load(Ordering::SeqCst) && peer_closed(&reader) {
+                        gone.store(true, Ordering::SeqCst);
+                    }
+                }
+                other => break other.map_err(|_| ()),
+            }
+        };
+        match reply {
             Ok(resp) => {
                 let resp = with_deprecations(resp, &deprecations).with_build(build());
                 if write_frame(&mut writer, &resp).is_err() {
@@ -459,6 +501,7 @@ fn control_plane(
             "uptime_s": (shared.started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
             "idle_seconds": handlers::session::idle_seconds(),
             "gpu": handlers::gpu::state(shared.gpu, false),
+            "gpu_queue": handlers::gpu::waiting(),
         })),
         ("session.shutdown", _) => {
             // Queued jobs are cancelled when the actor exits; the running one is

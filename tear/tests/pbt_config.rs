@@ -7,7 +7,7 @@
 //!   missing field takes its default and an unknown field is ignored.
 //! - ENV_OVERRIDES lists, in order, the 15 canonical BLENDER_AGENT_* variables mapped by name to
 //!   gpu, default_engine, cycles_device, cache_dir, default_timeout_ms, idle_shutdown_secs,
-//!   log_level, gl_shader_cache_size, gpu_slots, gpu_min_free_mib, gpu_slot_prefix, gpu_slots_for_cpu_renders, gpu_wait_timeout_ms, script_max_source_bytes
+//!   log_level, gl_shader_cache_size, gpu_slots, gpu_min_free_mib, gpu_slot_prefix, gpu_slots_for_cpu_renders, script_max_source_bytes
 //!   and script_module_paths (the platform's path list, empty entries dropped).
 //! - Precedence is environment over file over default. Values are trimmed first. Booleans accept
 //!   1/true/yes/on and 0/false/no/off case-insensitively; integer fields parse as integers of
@@ -121,11 +121,6 @@ const KEYS: &[KeySpec] = &[
         Kind::Bool,
     ),
     key(
-        "BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS",
-        "gpu_wait_timeout_ms",
-        Kind::U64,
-    ),
-    key(
         "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES",
         "script_max_source_bytes",
         Kind::U64,
@@ -183,7 +178,6 @@ fn reference_default(env: &str) -> RefValue {
         "BLENDER_AGENT_GPU_MIN_FREE_MIB" => RefValue::UInt(0),
         "BLENDER_AGENT_GPU_SLOT_PREFIX" => RefValue::CacheDir(None),
         "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS" => RefValue::Bool(false),
-        "BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS" => RefValue::UInt(60_000),
         "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES" => RefValue::UInt(64 * 1024 * 1024),
         "BLENDER_AGENT_SCRIPT_MODULE_PATHS" => RefValue::Paths(Vec::new()),
         other => panic!("unknown reference key {other}"),
@@ -206,7 +200,6 @@ fn field(config: &BaConfig, env: &str) -> RefValue {
         "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS" => {
             RefValue::Bool(config.gpu_slots_for_cpu_renders)
         }
-        "BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS" => RefValue::UInt(config.gpu_wait_timeout_ms),
         "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES" => RefValue::UInt(config.script_max_source_bytes),
         "BLENDER_AGENT_SCRIPT_MODULE_PATHS" => RefValue::Paths(config.script_module_paths.clone()),
         other => panic!("unknown reference key {other}"),
@@ -417,7 +410,7 @@ fn config_gen() -> Gen<BaConfig> {
         )),
         r#gen::tuple((
             r#gen::bool(),
-            r#gen::u64_range(0..=u64::MAX),
+            r#gen::u64_range(0..=201),
             r#gen::u64_range(0..=u64::MAX),
             path_list(),
         )),
@@ -427,12 +420,7 @@ fn config_gen() -> Gen<BaConfig> {
             (gpu, default_engine, cycles_device),
             (cache_dir, default_timeout_ms, idle_shutdown_secs, log_level),
             (gl_shader_cache_size, gpu_slots, gpu_min_free_mib, gpu_slot_prefix),
-            (
-                gpu_slots_for_cpu_renders,
-                gpu_wait_timeout_ms,
-                script_max_source_bytes,
-                script_module_paths,
-            ),
+            (gpu_slots_for_cpu_renders, priority, script_max_source_bytes, script_module_paths),
         )| BaConfig {
             gpu,
             gpu_env: None,
@@ -447,7 +435,11 @@ fn config_gen() -> Gen<BaConfig> {
             gpu_min_free_mib,
             gpu_slot_prefix,
             gpu_slots_for_cpu_renders,
-            gpu_wait_timeout_ms,
+            // 201: no entry; otherwise one prefix at -100..=100.
+            gpu_priority: (priority <= 200)
+                .then(|| ("psv-*".to_string(), priority as i32 - 100))
+                .into_iter()
+                .collect(),
             script_max_source_bytes,
             script_module_paths,
         },

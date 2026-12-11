@@ -28,17 +28,12 @@ pub const ENV_OVERRIDES: &[&str] = &[
     "BLENDER_AGENT_GPU_MIN_FREE_MIB",
     "BLENDER_AGENT_GPU_SLOT_PREFIX",
     "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS",
-    "BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS",
     "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES",
     "BLENDER_AGENT_SCRIPT_MODULE_PATHS",
 ];
 
 /// Default number of machine-wide GPU slots (config gpu_slots).
 pub const DEFAULT_GPU_SLOTS: usize = 2;
-
-/// Default bound on a GPU admission wait, for a synchronous request and a background job
-/// alike (config gpu_wait_timeout_ms).
-pub const DEFAULT_GPU_WAIT_TIMEOUT_MS: u64 = 60_000;
 
 /// Cycles device names accepted by config.cycles_device. AUTO picks the
 /// first entry of [`CYCLES_AUTO_ORDER`] that has a usable device on this machine.
@@ -165,9 +160,10 @@ pub struct BaConfig {
     /// Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too (tests, or throttling
     /// CPU renders).
     pub gpu_slots_for_cpu_renders: bool,
-    /// A synchronous request gives up waiting for a GPU slot / free VRAM after this many
-    /// milliseconds (0 = only default_timeout_ms applies); background jobs keep waiting.
-    pub gpu_wait_timeout_ms: u64,
+    /// GPU admission priority by session: an exact session name, or a prefix ending in `*`
+    /// (the longest match wins), to a number in -100..=100 (default 0). A waiting render is
+    /// admitted before every waiting render of lower priority.
+    pub gpu_priority: std::collections::BTreeMap<String, i32>,
     /// Cap in bytes on a script.run program's source and on each module file it imports.
     pub script_max_source_bytes: u64,
     /// Read-only directories script.run imports module files from (script.run module_paths
@@ -191,7 +187,7 @@ impl Default for BaConfig {
             gpu_min_free_mib: 0,
             gpu_slot_prefix: None,
             gpu_slots_for_cpu_renders: false,
-            gpu_wait_timeout_ms: DEFAULT_GPU_WAIT_TIMEOUT_MS,
+            gpu_priority: std::collections::BTreeMap::new(),
             script_max_source_bytes: DEFAULT_SCRIPT_MAX_SOURCE_BYTES,
             script_module_paths: Vec::new(),
         }
@@ -232,6 +228,25 @@ pub enum ConfigError {
 }
 
 impl BaConfig {
+    /// The GPU admission priority of `session` (config gpu_priority): its exact name, else the
+    /// longest matching `prefix*`, else 0; clamped to -100..=100.
+    pub fn gpu_priority_of(&self, session: &str) -> i32 {
+        let exact = self.gpu_priority.get(session).copied();
+        let prefix = || {
+            self.gpu_priority
+                .iter()
+                .filter_map(|(pattern, priority)| {
+                    let prefix = pattern.strip_suffix('*')?;
+                    session
+                        .starts_with(prefix)
+                        .then_some((prefix.len(), *priority))
+                })
+                .max_by_key(|(len, _)| *len)
+                .map(|(_, priority)| priority)
+        };
+        exact.or_else(prefix).unwrap_or(0).clamp(-100, 100)
+    }
+
     /// Resolve the config file path.
     ///
     /// Order: BLENDER_AGENT_CONFIG, then `config.json` in [`crate::platform::config_dir`]
@@ -426,9 +441,6 @@ impl BaConfig {
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS") {
             self.gpu_slots_for_cpu_renders =
                 parse_bool("BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS", &value)?;
-        }
-        if let Some(value) = clean(&mut get, "BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS") {
-            self.gpu_wait_timeout_ms = parse_env("BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS", &value)?;
         }
         if let Some(value) = clean(&mut get, "BLENDER_AGENT_SCRIPT_MAX_SOURCE_BYTES") {
             self.script_max_source_bytes =

@@ -27,10 +27,12 @@ fn main() {
             holder: Some("gpu-check".into()),
             ..SlotRequest::new(config.gpu_slots, 0, &prefix)
         };
-        let waiting = |reason: gpu_slot::WaitReason| {
+        let waiting = |waiting: gpu_slot::Waiting| {
             eprintln!(
-                "hold-gpu-slot: waiting for a free {} ({}-<n>.lock)",
-                reason.as_str(),
+                "hold-gpu-slot: waiting for a free {} at {} of {} ({}-<n>.lock)",
+                waiting.reason.as_str(),
+                waiting.position,
+                waiting.queued,
                 prefix.display()
             )
         };

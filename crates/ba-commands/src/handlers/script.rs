@@ -912,18 +912,7 @@ export default Object.freeze({ data, context });
                     let details = error.details.get_or_insert_with(|| json!({}));
                     details["rolled_back"] = json!(rolled);
                     if rolled {
-                        let first = &details["first_error"];
-                        let gpu_busy = first["details"]["reason"] == "GPU_BUSY"
-                            && first["code"] == error.code.as_str();
                         error.fix_hint = Some(match error.fix_hint.take() {
-                            // background: true is refused inside a run, so the busy GPU's own
-                            // hint does not apply here.
-                            _ if gpu_busy => "The scene was rolled back to before the run, so \
-                                the run's edits before the render were discarded with it. Save \
-                                edits in one run, then render in the next: render.* at the \
-                                top level (CLI/MCP) with background: true and job.wait queues \
-                                for the GPU (config.gpu_wait_timeout_ms, 0 = until job.cancel)."
-                                .into(),
                             Some(hint) => {
                                 format!("{hint} The scene was rolled back to before the run.")
                             }

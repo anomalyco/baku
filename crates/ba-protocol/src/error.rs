@@ -105,9 +105,7 @@ impl ErrorCode {
                 "Blender failed while running the command (Python exception, GPU out of memory)."
             }
             Self::JobCancelled => "The job was cancelled.",
-            Self::Timeout => {
-                "The command, job wait or GPU-slot wait passed its deadline (details.reason GPU_BUSY for a busy GPU)."
-            }
+            Self::Timeout => "The command or job wait passed its deadline.",
             Self::ScriptError => {
                 "A script.run program threw an error no ba command raised (a TypeError, its own throw, a limit other than time)."
             }

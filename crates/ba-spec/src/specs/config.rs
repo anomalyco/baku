@@ -14,7 +14,7 @@ const CONFIG_KEYS: [&str; 15] = [
     "gpu_min_free_mib",
     "gpu_slot_prefix",
     "gpu_slots_for_cpu_renders",
-    "gpu_wait_timeout_ms",
+    "gpu_priority",
     "script_max_source_bytes",
     "script_module_paths",
 ];
@@ -70,14 +70,14 @@ fn config_properties() -> Value {
             "minimum": 0,
             "maximum": 64,
             "default": 2,
-            "description": "Machine-wide GPU slots, shared by every process with the same gpu_slot_prefix. A GPU session holds one only while a command renders; when all are taken, renders queue and report gpu_wait_ms. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS."
+            "description": "Cap on concurrent GPU renders, machine-wide across every process with the same gpu_slot_prefix. A GPU session holds a slot only while a command renders; beyond the cap renders wait in one fair queue (first come first served within a gpu_priority; no deadline: until admitted or cancelled by job.cancel or the client disconnecting), report their place as gpu_queue, and get gpu_wait_ms. 0 turns admission off. Env BLENDER_AGENT_GPU_SLOTS."
         },
         "gpu_min_free_mib": {
             "type": "integer",
             "minimum": 0,
             "maximum": 1048576,
             "default": 0,
-            "description": "Free VRAM across the whole card (other programs' use counts) that a render waits for after getting a slot. 0 = no check. Where VRAM cannot be measured (nvidia-smi only) the check is skipped with a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB."
+            "description": "Free VRAM across the whole card (other programs' use counts) that a render waits for after getting a slot. 0 = no check. Where VRAM cannot be measured (NVIDIA via NVML only) the check is skipped with a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB."
         },
         "gpu_slot_prefix": {
             "type": ["string", "null"],
@@ -89,12 +89,11 @@ fn config_properties() -> Value {
             "default": false,
             "description": "Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too. Env BLENDER_AGENT_GPU_SLOTS_FOR_CPU_RENDERS."
         },
-        "gpu_wait_timeout_ms": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 86400000,
-            "default": 60000,
-            "description": "Longest a render waits for a GPU slot or gpu_min_free_mib before failing TIMEOUT (details.reason GPU_BUSY, free vs required MiB, the sessions holding the slots). Bounds background jobs at stage gpu_wait too; a synchronous request is also capped by default_timeout_ms. 0: no bound of its own. Env BLENDER_AGENT_GPU_WAIT_TIMEOUT_MS."
+        "gpu_priority": {
+            "type": "object",
+            "additionalProperties": {"type": "integer", "minimum": -100, "maximum": 100},
+            "default": {},
+            "description": "GPU admission priority by session: an exact session name or a prefix ending in '*' (the longest match wins) to -100..100, default 0. A waiting render goes before every waiting render of lower priority; under constant higher-priority load a lower one waits. Persist it ({\"psv-*\": 10}) so it covers every matching session, restarts included."
         },
         "script_max_source_bytes": {
             "type": "integer",
@@ -159,9 +158,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "config.set".into(),
             category: "config".into(),
-            summary: "Sets this session daemon's configuration; persist also saves it for new daemons. → script.run: the scene's render settings.".into(),
-            description: "Values are validated against documented types and ranges.\nRuntime effect by key: timeouts, log_level and the GPU admission keys apply now; cache_dir, idle_shutdown_secs, default_engine and cycles_device reach only new daemons through the file.\ndefault_engine does not retarget the open scene's render engine.".into(),
-            side_effects: "Live config of this session daemon and the set keys in the user config file (e.g. ~/.config/blender-agent/config.json) when persist; never scene data.".into(),
+            summary: "Sets configuration: for this session only, or with persist in the config file every running and new daemon uses. → script.run: the scene's render settings.".into(),
+            description: "Values are validated against documented types and ranges.\nOne config truth: every daemon re-reads the config file when it changes (before each command, while idle and while queued for the GPU), so persist reaches running daemons too. Without persist the keys apply to this session only and stay over later file changes until it ends.\ngpu and cache_dir are read when a daemon starts (they choose its GPU backend and cache environment).\ndefault_engine does not retarget the open scene's render engine.".into(),
+            side_effects: "Live config of this session daemon; with persist the set keys in the user config file (e.g. ~/.config/blender-agent/config.json), which every running daemon then reads; never scene data.".into(),
             cost_hint: "Cheap.".into(),
             params_schema: {
                 let mut props = match config_properties() {
@@ -170,7 +169,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 props.insert(
                     "persist".into(),
-                    json!({"type": "boolean", "default": false, "description": "Also merge the keys set here into the user config file, keeping its other keys, so every new daemon on this machine inherits them."}),
+                    json!({"type": "boolean", "default": false, "description": "Merge the keys set here into the user config file, keeping its other keys: every running and new daemon on this machine uses them (keys a session set without persist stay its own)."}),
                 );
                 props.insert(
                     "apply_engine".into(),

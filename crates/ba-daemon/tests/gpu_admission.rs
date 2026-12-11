@@ -1,14 +1,13 @@
 //! GPU admission end to end, GPU-free: two real daemons share one machine-wide GPU slot
 //! (config gpu_slots = 1, gpu_slots_for_cpu_renders so their Cycles CPU renders take slots like
 //! GPU renders do). A render queues while another process holds the slot, reports gpu_wait_ms,
-//! a queued background render is cancellable with job.cancel and gives up at
-//! config.gpu_wait_timeout_ms (leaving its daemon idle, not pinned), a synchronous one at that
-//! timeout or a shorter default_timeout_ms, with GPU_BUSY details while session.ping still
-//! answers, and the slot is free again as soon as a render returns.
+//! a render waits with no deadline (session.ping answers meanwhile and shows its gpu_queue place),
+//! a queued background render is cancellable with job.cancel, a synchronous one ends when its
+//! client disconnects, and the slot is free again as soon as a render returns.
 
 use ba_spec::SpecRegistry;
 use ba_supervisor::gpu_slot;
-use ba_supervisor::{SessionClient, SessionManager, SupervisorError};
+use ba_supervisor::{SessionClient, SessionManager};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -123,13 +122,6 @@ fn call(client: &SessionClient, cmd: &str, params: Value) -> Value {
     result
 }
 
-fn remote_error(result: Result<Value, SupervisorError>) -> ba_supervisor::ba_protocol::ErrorBody {
-    match result {
-        Err(SupervisorError::Remote(body)) => body,
-        other => panic!("expected a daemon error, got {other:?}"),
-    }
-}
-
 fn job_state(client: &SessionClient, id: &str) -> Value {
     call(client, "job.status", json!({"job_id": id}))
 }
@@ -238,79 +230,68 @@ fn two_daemons_share_one_gpu_slot() {
     assert_eq!(done["state"], "cancelled", "{done}");
     assert!(!Path::new(&out("queued.png")).exists());
 
-    // A synchronous render gives up at config.default_timeout_ms with TIMEOUT.
-    call(
-        &b,
-        "config.set",
-        json!({"default_timeout_ms": 400, "persist": false}),
-    );
-    let started = Instant::now();
-    let error = remote_error(b.call("render.frame", json!({"path": out("timeout.png")})));
-    assert_eq!(
-        error.code,
-        ba_supervisor::ba_protocol::ErrorCode::Timeout,
-        "{error:?}"
-    );
-    assert!(error.message.contains("GPU slot"), "{}", error.message);
-    assert!(started.elapsed() >= Duration::from_millis(390));
-    call(
-        &b,
-        "config.set",
-        json!({"default_timeout_ms": 600000, "persist": false}),
-    );
-
-    // config.gpu_wait_timeout_ms bounds the wait well below default_timeout_ms; the session
-    // still answers session.ping on the control plane meanwhile.
-    call(
-        &b,
-        "config.set",
-        json!({"gpu_wait_timeout_ms": 1500, "persist": false}),
-    );
-    let pinger = {
+    // A synchronous render waits for as long as the slot is held, with no deadline of its own:
+    // here past 2 s. Meanwhile session.ping answers on the control plane and shows where the
+    // render stands in the queue and who holds the slot.
+    let releaser = {
         let b = b.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
-            b.call("session.ping", json!({}))
+            std::thread::sleep(Duration::from_millis(800));
+            let ping = b
+                .call("session.ping", json!({}))
                 .expect("ping during the wait");
-            Instant::now()
+            std::thread::sleep(Duration::from_millis(1400));
+            drop(held);
+            ping
         })
     };
-    let started = Instant::now();
-    let error = remote_error(b.call("render.frame", json!({"path": out("busy.png")})));
-    let render_returned = Instant::now();
-    let waited = started.elapsed();
+    let waited = call(&b, "render.frame", json!({"path": out("waited.png")}));
+    let ping = releaser.join().unwrap();
+    assert_eq!(waited["gpu_slot"]["waited_for"], "slot", "{waited}");
+    assert!(
+        waited["gpu_wait_ms"].as_f64().unwrap() >= 2000.0,
+        "{waited}"
+    );
+    let queue = &ping["gpu_queue"];
+    assert_eq!(queue["waiting_for"], "slot", "{ping}");
     assert_eq!(
-        error.code,
-        ba_supervisor::ba_protocol::ErrorCode::Timeout,
-        "{error:?}"
+        (queue["position"].clone(), queue["queued"].clone()),
+        (json!(1), json!(1)),
+        "{ping}"
     );
-    assert!(error.message.starts_with("GPU busy"), "{}", error.message);
+    assert_eq!(queue["holders"][0]["slot"], 1, "{ping}");
+    assert_eq!(
+        b.call("session.ping", json!({})).unwrap()["gpu_queue"],
+        Value::Null,
+        "no wait once admitted"
+    );
+
+    // A client that gives up (its own timeout here) disconnects, and the daemon stops waiting:
+    // nothing renders for it once the slot frees, and the next request is served at once.
+    let held = gpu_slot::try_acquire(&prefix, 1)
+        .unwrap()
+        .expect("slot free");
+    let mut impatient = manager.clone();
+    impatient.set_call_timeout(Duration::from_millis(700));
+    let gone = impatient
+        .ensure_running(&format!("{PREFIX}-b"))
+        .expect("daemon b again");
     assert!(
-        error.message.contains("gpu_wait_timeout_ms"),
-        "{}",
-        error.message
+        gone.call("render.frame", json!({"path": out("gone.png")}))
+            .is_err()
     );
-    let details = error.details.clone().expect("details");
-    assert_eq!(details["reason"], "GPU_BUSY", "{details}");
-    assert_eq!(details["slots_taken"], 1, "{details}");
-    assert!(
-        error
-            .fix_hint
-            .as_deref()
-            .unwrap_or("")
-            .contains("background: true"),
-        "{error:?}"
-    );
-    assert!(
-        waited >= Duration::from_millis(1490) && waited < Duration::from_secs(30),
-        "{waited:?}"
-    );
-    let pinged = pinger.join().unwrap();
-    assert!(
-        pinged < render_returned,
-        "session.ping must be answered while the render waits for the GPU"
-    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while b.call("session.ping", json!({})).unwrap()["gpu_queue"] != Value::Null {
+        assert!(Instant::now() < deadline, "the abandoned wait never ended");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     drop(held);
+    let after = call(&b, "render.frame", json!({"path": out("after.png")}));
+    assert_eq!(after["gpu_slot"]["waited_for"], Value::Null, "{after}");
+    assert!(
+        !Path::new(&out("gone.png")).exists(),
+        "nothing rendered for a gone client"
+    );
 
     // Two daemons: a's slow sequence holds the slot; b's render queues until a's is done.
     let job = call(
@@ -515,17 +496,24 @@ fn external_admission_is_per_call() {
     assert_eq!(done["state"], "succeeded", "{done}");
     assert_eq!(done["result"]["gpu_slot"]["mode"], "external", "{done}");
     // Admission is per call: the next unflagged call queues for the held slot.
-    call(
+    let plain = call(
         &a,
-        "config.set",
-        json!({"default_timeout_ms": 300, "persist": false}),
+        "render.frame",
+        json!({"path": out("plain.png"), "background": true}),
     );
-    let error = remote_error(a.call("render.frame", json!({"path": out("plain.png")})));
-    assert_eq!(
-        error.code,
-        ba_supervisor::ba_protocol::ErrorCode::Timeout,
-        "{error:?}"
+    let plain_id = plain["job_id"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while job_state(&a, &plain_id)["stage"] != "gpu_wait" {
+        assert!(Instant::now() < deadline, "the unflagged call never queued");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    call(&a, "job.cancel", json!({"job_id": plain_id}));
+    let cancelled = call(
+        &a,
+        "job.wait",
+        json!({"job_id": plain_id, "timeout_ms": 20000}),
     );
+    assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
 
     // The variable in the daemon's own environment admits every call of that daemon.
     let config_file = tmp.0.join("config.json");
@@ -597,22 +585,27 @@ fn external_admission_is_per_call() {
     let (ok, value) = ba_cmd(true, &["render.frame", "--path", &render_out]);
     assert!(ok, "{value}");
     assert_eq!(value["gpu_slot"]["mode"], "external", "{value}");
-    let (ok, _) = ba_cmd(
-        false,
-        &[
-            "config.set",
-            "--json",
-            r#"{"default_timeout_ms": 300, "persist": false}"#,
-        ],
-    );
-    assert!(ok);
     let plain_out = out("cli-plain.png");
-    let (ok, value) = ba_cmd(false, &["render.frame", "--path", &plain_out]);
-    assert!(
-        !ok,
-        "an unflagged call must queue for the held slot: {value}"
+    let (ok, value) = ba_cmd(
+        false,
+        &["render.frame", "--path", &plain_out, "--background", "true"],
     );
-    assert_eq!(value["error"]["code"], "TIMEOUT", "{value}");
+    assert!(ok, "{value}");
+    let job_id = value["job_id"].as_str().expect("job id").to_string();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (_, view) = ba_cmd(false, &["job.status", "--job_id", &job_id]);
+        if view["stage"] == "gpu_wait" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "an unflagged call must queue for the held slot: {view}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = ba_cmd(false, &["job.cancel", "--job_id", &job_id]);
+    assert!(!Path::new(&plain_out).exists());
     let _ = ba_cmd(false, &["daemon", "stop"]);
 }
 
@@ -784,7 +777,7 @@ fn renders_queue_one_render_deep_not_one_session_deep() {
 
 /// render.frame's per-call device: CPU renders on the CPU, so it takes no GPU slot and never
 /// waits for admission - it goes ahead while every slot is held, where the same call without
-/// the override gives up with GPU_BUSY.
+/// the override queues.
 #[test]
 fn a_cpu_render_needs_no_admission() {
     // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
@@ -800,7 +793,6 @@ fn a_cpu_render_needs_no_admission() {
             "gpu_slots": 1,
             "gpu_slots_for_cpu_renders": true,
             "gpu_slot_prefix": prefix,
-            "gpu_wait_timeout_ms": 700,
         }),
     );
     let _cleanup = Cleanup(manager.clone());
@@ -817,12 +809,23 @@ fn a_cpu_render_needs_no_admission() {
         .unwrap()
         .expect("slot free");
 
-    // Without the override the render queues for the held slot and gives up.
-    let error = remote_error(a.call("render.frame", json!({"path": out("waited.png")})));
-    assert_eq!(
-        error.code,
-        ba_supervisor::ba_protocol::ErrorCode::Timeout,
-        "{error:?}"
+    // Without the override the render queues for the held slot (cancelled here).
+    let queued = call(
+        &a,
+        "render.frame",
+        json!({"path": out("waited.png"), "background": true}),
+    );
+    let queued_id = queued["job_id"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while job_state(&a, &queued_id)["stage"] != "gpu_wait" {
+        assert!(Instant::now() < deadline, "the render never queued");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    call(&a, "job.cancel", json!({"job_id": queued_id}));
+    call(
+        &a,
+        "job.wait",
+        json!({"job_id": queued_id, "timeout_ms": 20000}),
     );
 
     // With device CPU it renders at once, and its result has no GPU admission fields.
@@ -857,10 +860,10 @@ fn a_cpu_render_needs_no_admission() {
     assert!(done["result"].get("gpu_slot").is_none(), "{done}");
 }
 
-/// The GPU_BUSY error names the session holding the slot, with its idle time read like
-/// `ba daemon list` does, so nobody needs to look for lock files to find out who to ask.
+/// A waiting render names the session holding the slot (job.status gpu_queue), so nobody needs
+/// to look for lock files to find out who to ask.
 #[test]
-fn gpu_busy_error_names_the_holding_session() {
+fn a_waiting_render_names_the_holding_session() {
     // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
     let root =
         std::path::Path::new("/tmp").join(format!("ba-gpu-admission-who-{}", std::process::id()));
@@ -874,7 +877,6 @@ fn gpu_busy_error_names_the_holding_session() {
             "gpu_slots": 1,
             "gpu_slots_for_cpu_renders": true,
             "gpu_slot_prefix": prefix,
-            "gpu_wait_timeout_ms": 700,
         }),
     );
     let _cleanup = Cleanup(manager.clone());
@@ -913,31 +915,34 @@ fn gpu_busy_error_names_the_holding_session() {
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    let error = remote_error(b.call("render.frame", json!({"path": out("busy.png")})));
-    let details = error.details.clone().expect("details");
-    let holders = details["holders"].as_array().expect("holders");
-    assert_eq!(holders.len(), 1, "{details}");
-    let holder = &holders[0];
-    assert_eq!(holder["slot"], 1, "{details}");
-    assert_eq!(holder["session_id"], holder_session.as_str(), "{details}");
+    let waiting = call(
+        &b,
+        "render.frame",
+        json!({"path": out("busy.png"), "background": true}),
+    );
+    let b_id = waiting["job_id"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let view = loop {
+        let view = job_state(&b, &b_id);
+        if view.get("gpu_queue").is_some() {
+            break view;
+        }
+        assert!(Instant::now() < deadline, "no gpu_queue reported: {view}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let queue = &view["gpu_queue"];
+    assert_eq!(queue["position"], 1, "{view}");
+    let holder = &queue["holders"][0];
+    assert_eq!(holder["slot"], 1, "{view}");
+    assert_eq!(holder["session_id"], holder_session.as_str(), "{view}");
     assert_eq!(
         holder["pid"],
         daemon_pid(&manager, &holder_session),
-        "{details}"
+        "{view}"
     );
-    assert!(holder["held_s"].is_number(), "{details}");
-    assert!(
-        holder["idle_seconds"].is_number(),
-        "the holder's idle time comes from its own session.ping: {details}"
-    );
-    assert_eq!(holder["gpu"]["enabled"], false, "{details}");
-    assert!(
-        error
-            .message
-            .contains(&format!("session '{holder_session}'")),
-        "{}",
-        error.message
-    );
+    assert!(holder["held_s"].is_number(), "{view}");
+    call(&b, "job.cancel", json!({"job_id": b_id}));
+    call(&b, "job.wait", json!({"job_id": b_id, "timeout_ms": 20000}));
     call(&a, "job.cancel", json!({"job_id": a_id}));
     let a_result = call(&a, "job.wait", json!({"job_id": a_id, "timeout_ms": 60000}));
     assert_eq!(a_result["state"], "cancelled", "{a_result}");
@@ -947,12 +952,11 @@ fn gpu_busy_error_names_the_holding_session() {
 /// daemon for an idle one.
 const IDLE_SECS: u64 = 3;
 
-/// A queued background render must give up at config.gpu_wait_timeout_ms instead of waiting
-/// for admission forever: the job fails with TIMEOUT / GPU_BUSY naming free vs required VRAM
-/// and the taken slots, job.cancel still stops a queued job before that, and the daemon is
-/// left idle afterwards, so its idle shutdown fires instead of the job pinning it.
+/// A queued background render waits as long as the GPU is busy, with no deadline: job.cancel
+/// stops it, an uncancelled one keeps its daemon up (past the idle limit) and renders once the
+/// slot frees, and the daemon idles out after that.
 #[test]
-fn queued_background_render_gives_up_and_leaves_the_daemon_idle() {
+fn a_queued_background_render_waits_until_admitted() {
     // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
     let root =
         std::path::Path::new("/tmp").join(format!("ba-gpu-admission-bg-{}", std::process::id()));
@@ -966,7 +970,6 @@ fn queued_background_render_gives_up_and_leaves_the_daemon_idle() {
             "gpu_slots": 1,
             "gpu_slots_for_cpu_renders": true,
             "gpu_slot_prefix": prefix,
-            "gpu_min_free_mib": 1000,
         }),
         false,
         IDLE_SECS,
@@ -984,73 +987,55 @@ fn queued_background_render_gives_up_and_leaves_the_daemon_idle() {
     let held = gpu_slot::try_acquire(&prefix, 1)
         .unwrap()
         .expect("slot free");
-
-    // job.cancel keeps working: with the default minute-long bound, the job is still queued.
-    let job = call(
-        &a,
-        "render.frame",
-        json!({"path": out("cancelled.png"), "background": true}),
-    );
-    let id = job["job_id"].as_str().unwrap().to_string();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let view = job_state(&a, &id);
-        if view["stage"] == "gpu_wait" {
-            break;
+    let queue_up = |name: &str| {
+        let job = call(
+            &a,
+            "render.frame",
+            json!({"path": out(name), "background": true}),
+        );
+        let id = job["job_id"].as_str().unwrap().to_string();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while job_state(&a, &id)["stage"] != "gpu_wait" {
+            assert!(Instant::now() < deadline, "the job never queued");
+            std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(Instant::now() < deadline, "the job never queued: {view}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+        id
+    };
+
+    let id = queue_up("cancelled.png");
     call(&a, "job.cancel", json!({"job_id": id}));
     let done = call(&a, "job.wait", json!({"job_id": id, "timeout_ms": 20000}));
     assert_eq!(done["state"], "cancelled", "{done}");
 
-    // Nobody cancels this one: it fails at the bound instead of pinning the daemon.
-    call(
-        &a,
-        "config.set",
-        json!({"gpu_wait_timeout_ms": 1200, "persist": false}),
+    // Nobody cancels this one: it is still waiting well past the idle limit, its daemon alive.
+    let id = queue_up("queued.png");
+    std::thread::sleep(Duration::from_secs(2 * IDLE_SECS));
+    let view = job_state(&a, &id);
+    assert_eq!(
+        (view["state"].clone(), view["stage"].clone()),
+        (json!("running"), json!("gpu_wait")),
+        "{view}"
     );
-    let job = call(
-        &a,
-        "render.frame",
-        json!({"path": out("queued.png"), "background": true}),
-    );
-    let id = job["job_id"].as_str().unwrap().to_string();
-    let started = Instant::now();
-    let done = call(&a, "job.wait", json!({"job_id": id, "timeout_ms": 30000}));
-    let waited = started.elapsed();
-    assert_eq!(done["state"], "failed", "{done}");
-    assert_eq!(done["error"]["code"], "TIMEOUT", "{done}");
     assert!(
-        done["error"]["message"]
-            .as_str()
-            .unwrap_or_default()
-            .starts_with("GPU busy"),
+        runs(&manager, &session, pid),
+        "the daemon stays up while its job waits"
+    );
+    drop(held);
+    let done = call(&a, "job.wait", json!({"job_id": id, "timeout_ms": 60000}));
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert!(
+        done["result"]["gpu_wait_ms"].as_f64().unwrap() >= (2000 * IDLE_SECS) as f64,
         "{done}"
     );
-    let details = &done["error"]["details"];
-    assert_eq!(details["reason"], "GPU_BUSY", "{details}");
-    assert_eq!(details["slots"], 1, "{details}");
-    assert_eq!(details["slots_taken"], 1, "{details}");
-    assert_eq!(details["min_free_mib"], 1000, "{details}");
-    assert_eq!(details["timeout_key"], "gpu_wait_timeout_ms", "{details}");
-    let hint = done["error"]["fix_hint"].as_str().unwrap_or_default();
-    assert!(hint.contains("Resubmit the job later"), "{hint}");
-    assert!(
-        waited >= Duration::from_millis(1100) && waited < Duration::from_secs(25),
-        "{waited:?}"
-    );
-    assert!(!Path::new(&out("queued.png")).exists(), "nothing rendered");
-    drop(held);
+    assert!(Path::new(&out("queued.png")).is_file());
 
-    // The failed job left the session idle: its idle shutdown fires.
+    // Done: the session is idle and its idle shutdown fires.
     let bound = Duration::from_secs(10 * IDLE_SECS);
     let gone = Instant::now() + bound;
     while runs(&manager, &session, pid) {
         assert!(
             Instant::now() < gone,
-            "daemon {pid} still runs {bound:?} after the failed job, with a {IDLE_SECS}s idle limit"
+            "daemon {pid} still runs {bound:?} after its job, with a {IDLE_SECS}s idle limit"
         );
         std::thread::sleep(Duration::from_millis(250));
     }
