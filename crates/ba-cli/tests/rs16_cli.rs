@@ -997,7 +997,8 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 extern "C" {
     #[cfg(target_os = "linux")]
@@ -1005,9 +1006,38 @@ extern "C" {
     #[cfg(target_os = "macos")]
     fn pthread_exit(value: *mut std::ffi::c_void) -> !;
     fn flock(fd: i32, operation: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
 }
 
 const LOCK_EX: i32 = 2;
+
+/// When the stub last handled a request, in seconds since the epoch (any thread).
+static LAST_ACTIVITY: AtomicU64 = AtomicU64::new(0);
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn touch() {
+    LAST_ACTIVITY.store(now_secs(), Ordering::Relaxed);
+}
+
+/// The stub belongs to the test process `owner` (BA_TEST_OWNER_PID). Any one thread may be all that
+/// is left of it (test.zombie ends the main one; test.drop keeps it in drop_requests), so this
+/// thread ends the whole process once its test is gone, or once it was idle `idle_secs` (like the
+/// real daemon; 0: never).
+fn watchdog(owner: Option<i32>, idle_secs: u64, socket: PathBuf, sessions: PathBuf, session: String) {
+    let pid = std::process::id();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let orphaned = owner.is_some_and(|owner| unsafe { kill(owner, 0) } != 0);
+        let idle = idle_secs > 0
+            && now_secs().saturating_sub(LAST_ACTIVITY.load(Ordering::Relaxed)) >= idle_secs;
+        if orphaned || idle {
+            clean_exit(&socket, &sessions, &session, pid);
+        }
+    });
+}
 
 /// Like ba-daemon: hold the session's life lock (<runtime>/sessions/<id>.lock) for life.
 fn life_lock(lock: &Path) -> std::fs::File {
@@ -1089,6 +1119,7 @@ fn drop_requests(listener: &UnixListener) {
     loop {
         match listener.accept() {
             Ok((mut stream, _)) => {
+                touch();
                 let _ = read_frame(&mut stream);
             }
             Err(_) => std::thread::sleep(Duration::from_millis(20)),
@@ -1102,10 +1133,11 @@ fn main() {
     let socket = PathBuf::from(arg("--socket").expect("--socket"));
     let session = arg("--session").expect("--session");
     // Like the real daemon: 0 disables idle shutdown, otherwise exit once the
-    // session has been idle that long (a backstop if the test process dies).
+    // session has been idle that long.
     let idle_secs = arg("--idle-shutdown")
         .and_then(|secs| secs.parse::<u64>().ok())
         .unwrap_or(0);
+    let owner = std::env::var("BA_TEST_OWNER_PID").ok().and_then(|pid| pid.parse::<i32>().ok());
     let sessions = PathBuf::from(std::env::var_os("BLENDER_AGENT_RUNTIME_DIR").expect("runtime dir"))
         .join("sessions");
     let _life = life_lock(&sessions.join(format!("{}.lock", session)));
@@ -1115,24 +1147,22 @@ fn main() {
         .set_nonblocking(true)
         .expect("nonblocking stub listener");
     let pid = std::process::id();
+    touch();
+    watchdog(owner, idle_secs, socket.clone(), sessions.clone(), session.clone());
     let mut opened = String::from("null");
     let mut ignore_shutdown = false;
     let mut stopping = false;
     let mut old_protocol = false;
-    let mut last_activity = Instant::now();
     loop {
         let mut stream = match listener.accept() {
             Ok((stream, _)) => stream,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if idle_secs > 0 && last_activity.elapsed() >= Duration::from_secs(idle_secs) {
-                    clean_exit(&socket, &sessions, &session, pid);
-                }
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
             Err(_) => continue,
         };
-        last_activity = Instant::now();
+        touch();
         while let Some(frame) = read_frame(&mut stream) {
             let id = field(&frame, "id");
             match field(&frame, "cmd").unwrap_or_default().as_str() {
@@ -1210,7 +1240,7 @@ fn main() {
                 _ => respond(&mut stream, &id, "{}"),
             }
         }
-        last_activity = Instant::now();
+        touch();
     }
 }
 "##;
@@ -1242,8 +1272,14 @@ fn compile_recovery_stub(dir: &Path) -> PathBuf {
     output
 }
 
-/// Compile the recovery stub and return a ba runner that auto-starts it.
+/// Compile the recovery stub and return a ba runner that auto-starts it, owned by this test
+/// process.
 fn stub_runner(runtime: &Path) -> impl Fn(&[&str]) -> Output + use<> {
+    stub_runner_owned_by(runtime, std::process::id())
+}
+
+/// [`stub_runner`] with the stubs owned by process `owner`: they end once it is gone.
+fn stub_runner_owned_by(runtime: &Path, owner: u32) -> impl Fn(&[&str]) -> Output + use<> {
     let stub = compile_recovery_stub(runtime);
     let runtime = runtime.to_path_buf();
     move |args: &[&str]| {
@@ -1253,9 +1289,9 @@ fn stub_runner(runtime: &Path) -> impl Fn(&[&str]) -> Output + use<> {
             .env("PATH", "/usr/bin:/bin")
             .env("BLENDER_AGENT_RUNTIME_DIR", &runtime)
             .env("BLENDER_AGENT_DAEMON_BIN", &stub)
-            // Every daemon here is reparented when `ba` exits; a short idle
-            // timeout (the stub honours --idle-shutdown) bounds the damage if
-            // this test process is killed before its guard can run.
+            // Every daemon here is reparented when `ba` exits: it ends once its test process is
+            // gone (killed before its guard could run), whatever thread of it is left.
+            .env("BA_TEST_OWNER_PID", owner.to_string())
             .env("BLENDER_AGENT_IDLE_SHUTDOWN_SECS", "60")
             .stdin(Stdio::null())
             .output()
@@ -1274,9 +1310,10 @@ fn kill_pid(pid: u32) -> bool {
 
 /// Kills every stub daemon a test started when the test ends, on every path
 /// (a failed assertion or a panic included). The compiled stub lives inside the
-/// test's runtime dir, so any process executing from there belongs to the test.
-/// A daemon that outlives the test process (killed before its guard ran) is
-/// bounded by the stub's --idle-shutdown backstop.
+/// test's runtime dir, so any process executing from there belongs to the test,
+/// a half-exited one (its leader gone, another thread alive) included. A daemon
+/// that outlives the test process (killed before its guard ran) ends itself: it
+/// watches its owner (BA_TEST_OWNER_PID).
 struct StubDaemons {
     runtime: PathBuf,
     sessions: Vec<String>,
@@ -1300,9 +1337,66 @@ impl StubDaemons {
 
 impl Drop for StubDaemons {
     fn drop(&mut self) {
-        let killed = kill_runtime_daemons(&self.runtime);
+        let mut killed = kill_runtime_daemons(&self.runtime);
+        killed.extend(kill_runtime_processes(&self.runtime));
         remove_snapshot_dirs(&self.runtime, &killed, &self.sessions);
+        let left = runtime_processes(&self.runtime);
+        if std::thread::panicking() {
+            if !left.is_empty() {
+                eprintln!(
+                    "stub processes left in {}: {left:?}",
+                    self.runtime.display()
+                );
+            }
+        } else {
+            assert_eq!(
+                left,
+                Vec::<u32>::new(),
+                "stub processes left in {}",
+                self.runtime.display()
+            );
+        }
     }
+}
+
+/// Every process executing a file from the test's runtime dir (the compiled stub lives there).
+fn runtime_processes(runtime: &Path) -> Vec<u32> {
+    let Ok(runtime) = std::fs::canonicalize(runtime) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            // A half-exited process's own exe link is gone with its leader; a live thread's is not.
+            let tasks = std::fs::read_dir(format!("/proc/{pid}/task"))
+                .into_iter()
+                .flatten();
+            std::iter::once(PathBuf::from(format!("/proc/{pid}/exe")))
+                .chain(tasks.flatten().map(|task| task.path().join("exe")))
+                .any(|link| std::fs::read_link(link).is_ok_and(|exe| exe.starts_with(&runtime)))
+        })
+        .collect()
+}
+
+/// SIGKILL every process executing from the runtime dir with kill(2), whatever state it is in
+/// (a half-exited process included: nothing else ends it), and wait until each is gone (it is
+/// reaped by whoever it was reparented to); returns their pids.
+fn kill_runtime_processes(runtime: &Path) -> Vec<u32> {
+    let pids = runtime_processes(runtime);
+    for pid in &pids {
+        unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
+    }
+    for pid in &pids {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Path::new(&format!("/proc/{pid}")).exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    pids
 }
 
 /// SIGKILL the holder of every session lock in the runtime dir (each a stub daemon the test
@@ -1689,4 +1783,52 @@ fn subcommand_help_prints_usage_and_exits_zero() {
     let output = ba(runtime.path(), &["job", "list", "--help"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(stdout_text(&output).starts_with("job.list"), "{output:?}");
+}
+
+#[test]
+fn a_half_exited_stub_dies_with_its_guard() {
+    let runtime = TempDir::new("halfguard");
+    let run = stub_runner(runtime.path());
+    let session = format!("teartest-halfguard{}", std::process::id());
+    let daemons = StubDaemons::new(runtime.path()).session(&session);
+    ok_json(&run(&["--session", &session, "daemon", "start"]));
+    let pid = record_pid(runtime.path(), &session);
+    // Its leader exits, another thread lives on: nothing but SIGKILL ends it.
+    raw_call(runtime.path(), &session, "test.zombie");
+    assert_eq!(holder(runtime.path(), &session), Some(pid));
+    assert_eq!(runtime_processes(runtime.path()), vec![pid]);
+    drop(daemons);
+    assert_eq!(runtime_processes(runtime.path()), Vec::<u32>::new());
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists(),
+        "stub {pid} not reaped"
+    );
+}
+
+#[test]
+fn a_half_exited_stub_ends_once_its_test_is_gone() {
+    let runtime = TempDir::new("halfowner");
+    // Stands in for the test process, killed before its guard could run.
+    let mut owner = Command::new("sleep")
+        .arg("600")
+        .spawn()
+        .expect("spawn owner");
+    let run = stub_runner_owned_by(runtime.path(), owner.id());
+    let session = format!("teartest-halfowner{}", std::process::id());
+    let _daemons = StubDaemons::new(runtime.path()).session(&session);
+    ok_json(&run(&["--session", &session, "daemon", "start"]));
+    let pid = record_pid(runtime.path(), &session);
+    raw_call(runtime.path(), &session, "test.zombie");
+    assert_eq!(runtime_processes(runtime.path()), vec![pid]);
+    owner.kill().expect("kill owner");
+    owner.wait().expect("reap owner");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !runtime_processes(runtime.path()).is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "half-exited stub {pid} outlived its test"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(holder(runtime.path(), &session), None);
 }
