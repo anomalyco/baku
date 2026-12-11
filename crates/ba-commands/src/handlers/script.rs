@@ -2043,11 +2043,19 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 Some(value) => value.to_json().unwrap_or(Value::Null),
             };
             let location = program_location(call.location());
+            // The pre-run state is kept before the first call that can change the scene (its
+            // spec's scene_write for these parameters): a call that cannot leaves nothing to
+            // roll back, and a run of only such calls keeps no copy and digests nothing.
+            let mut writes = true;
             let result = with_session(|ctx, _| {
                 if run_stopped() {
                     return Err(cancelled());
                 }
-                Ok(ctx.registry.get(&cmd).is_none_or(|spec| spec.mutating))
+                writes = ctx
+                    .registry
+                    .get(&cmd)
+                    .is_none_or(|spec| spec.writes_scene(&params));
+                Ok(writes)
             })
             .map(|ready| ready.and_then(prepare))
             .and_then(|ready| {
@@ -2057,7 +2065,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     // free anything the script holds handles to.
                     note_rna_writes(ctx);
                     let result = self::call(ctx, &cmd, params, location, stats);
-                    if ctx.registry.get(&cmd).is_none_or(|spec| spec.mutating) {
+                    if writes {
                         // These replace the file: a handle the program holds into the old one is
                         // stale, so every later use says so instead of reading the new file.
                         if matches!(
@@ -2099,10 +2107,16 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     fn host_call(
         name: &'static str,
         location: Option<(u32, u32)>,
-        write: bool,
         work: HostWork,
     ) -> Result<HostValue, HostValue> {
         let location = program_location(location);
+        // Whether the function changes the scene: its spec's scene_write.
+        let write = with_session(|ctx, _| {
+            ctx.registry
+                .script_function(name)
+                .is_none_or(|spec| spec.writes_scene(&Value::Null))
+        })
+        .unwrap_or(true);
         // Not inside with_session: prepare reaches the run the same way.
         let ready = if run_stopped() {
             Err(cancelled())
@@ -2163,7 +2177,6 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             host_call(
                 "bulk.mesh_upload",
                 call.location(),
-                true,
                 Box::new(move |ctx| {
                     mesh.and_then(|mesh| mesh_upload(ctx, &mesh))
                         .map(Reply::Json)
@@ -2175,7 +2188,6 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             host_call(
                 "bulk.vertex_groups",
                 call.location(),
-                true,
                 Box::new(move |ctx| {
                     let (object, groups, remove, clear) = parsed?;
                     crate::handlers::mesh::apply_vertex_groups(
@@ -2193,7 +2205,6 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             host_call(
                 "bulk.vertex_group_weights",
                 call.location(),
-                false,
                 Box::new(move |ctx| {
                     let (object, only) = parsed?;
                     let listed = crate::handlers::mesh::apply_vertex_groups(

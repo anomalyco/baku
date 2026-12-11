@@ -302,22 +302,31 @@ struct Layout {
     masks: Vec<(usize, usize, u8)>,
     /// Texture-space flag offset and the bounds it makes derived when "auto" is on.
     auto_texspace: Option<(usize, Vec<(usize, usize)>)>,
+    /// (offset, length) of the C strings: what follows a string's terminator is not part of
+    /// it (a shorter value written over a longer one leaves the longer one's tail).
+    strings: Vec<(usize, usize)>,
 }
 
 impl Sdna {
-    fn collect_pointers(&self, si: usize, base: usize, out: &mut Vec<usize>, depth: u32) {
+    /// Pointer members and C strings (`char` arrays: DNA's text type; bytes are uchar or
+    /// int8_t), flattened through nested structs.
+    fn collect_members(&self, si: usize, base: usize, layout: &mut Layout, depth: u32) {
         let mut off = 0;
         for (t, name) in &self.structs[si].members {
             let size = self.member_size(*t, name);
             if name.starts_with('*') || name.starts_with('(') {
-                out.extend((0..size / 8).map(|k| base + off + 8 * k));
+                layout
+                    .pointers
+                    .extend((0..size / 8).map(|k| base + off + 8 * k));
+            } else if name.contains('[') && self.types.get(*t).is_some_and(|n| n == "char") {
+                layout.strings.push((base + off, size));
             } else if depth < 32
                 && let Some(&child) = self.types.get(*t).and_then(|n| self.struct_by_type.get(n))
                 && let Some(&child_size) = self.type_sizes.get(*t)
                 && child_size > 0
             {
                 for k in 0..size / child_size {
-                    self.collect_pointers(child, base + off + k * child_size, out, depth + 1);
+                    self.collect_members(child, base + off + k * child_size, layout, depth + 1);
                 }
             }
             off += size;
@@ -329,7 +338,7 @@ impl Sdna {
         if sdna >= self.structs.len() {
             return layout;
         }
-        self.collect_pointers(sdna, 0, &mut layout.pointers, 0);
+        self.collect_members(sdna, 0, &mut layout, 0);
         let name = self.struct_name(sdna);
         for (st, member, keep) in EVALUATION_FIELDS {
             if st == name
@@ -592,7 +601,8 @@ impl Canon<'_> {
             let layout = self.layout(b.sdna).clone();
             let (pointers, masks) = (&layout.pointers, &layout.masks);
             let is_struct = size > 0 && b.data.len() == size * b.nr && st != "raw_data";
-            if !is_struct || (pointers.is_empty() && masks.is_empty()) {
+            if !is_struct || (pointers.is_empty() && masks.is_empty() && layout.strings.is_empty())
+            {
                 h.write(b.data);
                 continue;
             }
@@ -625,6 +635,15 @@ impl Canon<'_> {
                 for (off, len, keep) in masks {
                     if let Some(s) = data.get_mut(base + off..base + off + len) {
                         s.iter_mut().for_each(|byte| *byte &= keep);
+                    }
+                }
+                // A string hashes as what it reads: its bytes after the terminator as zeros,
+                // which a fresh string has, so a clean scene hashes as before.
+                for (off, len) in &layout.strings {
+                    if let Some(s) = data.get_mut(base + off..base + off + len)
+                        && let Some(end) = s.iter().position(|&c| c == 0)
+                    {
+                        s[end..].fill(0);
                     }
                 }
                 if let Some((flag, bounds)) = &layout.auto_texspace

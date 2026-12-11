@@ -68,6 +68,7 @@ fn test_spec(name: &str, returns_image: bool, mutating: bool) -> CommandSpec {
             note: "Test call".to_string(),
         }],
         mutating,
+        scene_write: ba_spec::schema::SceneWrite::Never,
         returns_image,
         plane: CommandPlane::Scene,
     }

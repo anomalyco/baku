@@ -53,6 +53,7 @@ fn synthetic(params_schema: Value) -> CommandSpec {
             note: "Demo".into(),
         }],
         mutating: false,
+        scene_write: ba_spec::schema::SceneWrite::Never,
         returns_image: false,
         plane: CommandPlane::Scene,
     }

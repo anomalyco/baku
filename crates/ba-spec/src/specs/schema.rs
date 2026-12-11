@@ -186,6 +186,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             ],
             mutating: false,
+            scene_write: crate::schema::SceneWrite::Never,
             returns_image: false,
             plane: CommandPlane::Scene,
         },
@@ -248,6 +249,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
             ],
             mutating: false,
+            scene_write: crate::schema::SceneWrite::Never,
             returns_image: false,
             plane: CommandPlane::Scene,
         },

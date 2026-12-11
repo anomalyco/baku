@@ -40,11 +40,35 @@ pub struct CommandSpec {
     pub result_schema: Value,
     pub examples: Vec<CommandExample>,
     pub mutating: bool,
+    /// Whether a call changes the scene (what the .blend holds): it marks the session as
+    /// having unsaved changes, and a script run keeps its pre-run state before the first one.
+    #[serde(default)]
+    pub scene_write: SceneWrite,
     pub returns_image: bool,
     pub plane: CommandPlane,
 }
 
+/// When a command changes the scene: never (reads, or daemon state only), always, or only
+/// when a boolean parameter is true (a report-only mode otherwise).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneWrite {
+    #[default]
+    Never,
+    Always,
+    When(String),
+}
+
 impl CommandSpec {
+    /// Whether this call, with these parameters, changes the scene.
+    pub fn writes_scene(&self, params: &Value) -> bool {
+        match &self.scene_write {
+            SceneWrite::Never => false,
+            SceneWrite::Always => true,
+            SceneWrite::When(param) => params.get(param).and_then(Value::as_bool) == Some(true),
+        }
+    }
+
     pub fn mcp_tool_name(&self) -> String {
         self.name.replace('.', "_")
     }

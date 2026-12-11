@@ -158,7 +158,7 @@ impl HandlerRegistry {
         // first change, rna::end for the binding's writes, bulk.mesh_upload and bulk.vertex_groups):
         // a program that only reads leaves the flag as it found it.
         let manages_dirty = cmd == "script.run";
-        if spec.mutating && !manages_dirty && !is_dry_run(cmd, &clean_params) {
+        if spec.writes_scene(&clean_params) && !manages_dirty {
             state.dirty = true;
         }
         let mut ctx = CommandContext {
@@ -187,14 +187,6 @@ impl HandlerRegistry {
 impl Default for HandlerRegistry {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// A mutating command called in its report-only mode leaves the session clean.
-fn is_dry_run(cmd: &str, params: &Value) -> bool {
-    match cmd {
-        "camera.fit" => params.get("apply").and_then(Value::as_bool) != Some(true),
-        _ => false,
     }
 }
 

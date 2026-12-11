@@ -114,7 +114,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "previews": {"type": "array", "items": {"type": "string"}, "description": "The preview.path of each image the commands rendered (render.frame, render.contact_sheet), in call order: sized and encoded for a model. MCP attaches each as an image; on the CLI read these to look at the renders."},
                 "changed": {
                     "type": "object",
-                    "description": "Present when the run changed the scene: objects and materials with added/removed/changed counts and up to 10 names; every other datablock kind under datablocks.",
+                    "description": "Present when the run wrote to the scene: an RNA write, or a call whose spec's scene_write says it changes the scene with its parameters (camera.fit only with apply; config.set never), before which the run keeps its pre-run state for rollback. Objects and materials with added/removed/changed counts and up to 10 names; every other datablock kind under datablocks.",
                     "properties": {"objects": {"type": "object"}, "materials": {"type": "object"}, "datablocks": {"type": "object"}}
                 },
                 "problems": {
@@ -204,6 +204,7 @@ pub fn specs() -> Vec<CommandSpec> {
             },
         ],
         mutating: true,
+        scene_write: crate::schema::SceneWrite::Always,
         returns_image: true,
         plane: CommandPlane::Scene,
     }]
