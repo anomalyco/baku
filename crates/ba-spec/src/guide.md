@@ -115,7 +115,8 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
   ob['k'] = 2.0     a new property is INT; an existing FLOAT stays FLOAT; null stores None
   ctrl['k'] = v     tags the owner for drivers
   foreach_get/_set  typed or plain arrays: vertices, UVs, shape keys, Image.pixels, keyframe_points
-  bulk.*            bulk.mesh_upload, bulk.vertex_groups, bulk.vertex_group_weights
+  bulk.*            typed arrays: mesh_upload, vertex_groups, vertex_group_weights;
+                    ba describe bulk.<name>
 
 Errors, jobs, config
   An error is {code, message, fix_hint, retryable, params?, details?}; details.fix is the

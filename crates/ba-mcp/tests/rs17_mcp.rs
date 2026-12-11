@@ -768,6 +768,35 @@ fn ba_describe_serves_server_tools_and_prefixed_names() {
     assert!(fake.calls().is_empty());
 }
 
+/// ba_describe also describes script.run's bulk.* functions (not tools): their full spec.
+#[test]
+fn ba_describe_serves_script_functions() {
+    let fake = FakeClient::ok(json!({}));
+    let mut mcp = McpServer::try_new(Box::new(fake.clone()), SpecRegistry::load_all()).unwrap();
+    let functions = ba_spec::specs::script_functions();
+    let messages: Vec<Value> = functions
+        .iter()
+        .enumerate()
+        .flat_map(|(i, spec)| {
+            [false, true].map(|full| json!({"jsonrpc": "2.0", "id": i as i64 * 2 + i64::from(full), "method": "tools/call", "params": {"name": DESCRIBE_TOOL, "arguments": {"command": spec.name, "full": full}}}))
+        })
+        .collect();
+    let responses = roundtrip(&mut mcp, &messages);
+    let schema = ba_mcp::tools::describe_output_schema();
+    for (spec, pair) in functions.iter().zip(responses.chunks(2)) {
+        for response in pair {
+            assert_eq!(
+                response["result"]["isError"], false,
+                "{}: {response}",
+                spec.name
+            );
+            assert!(validate_params(&text_payload(response), &schema).is_empty());
+        }
+        assert!(text_payload(&pair[0])["signature"].is_string());
+        assert_eq!(text_payload(&pair[1])["params_schema"], spec.params_schema);
+    }
+    assert!(fake.calls().is_empty());
+}
 /// job_status for a job of a session switched away from: NOT_FOUND names that session and the
 /// switch, asking only parked sessions; other errors and unknown ids are unchanged.
 #[test]

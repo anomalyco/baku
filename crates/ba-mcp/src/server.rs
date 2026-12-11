@@ -573,8 +573,11 @@ impl McpServer {
             .unwrap_or_default();
         let full =
             arguments.and_then(|arguments| arguments.get("full")) == Some(&Value::Bool(true));
-        // Command (x.y) or tool (x_y) names, the server's own tools, and names with a client's
-        // "ba_" server prefix (ba_scene_inspect).
+        let more = |name: &str| {
+            format!("More: {DESCRIBE_TOOL} {{\"command\": \"{name}\", \"full\": true}}")
+        };
+        // Command (x.y) or tool (x_y) names, the server's own tools, script.run's functions
+        // (bulk.*), and names with a client's "ba_" server prefix (ba_scene_inspect).
         let lookup = |name: &str| {
             self.tools
                 .resolve(name)
@@ -582,14 +585,20 @@ impl McpServer {
                     if full {
                         describe_value(&entry.spec)
                     } else {
-                        let more = format!(
-                            "More: {DESCRIBE_TOOL} {{\"command\": \"{}\", \"full\": true}}",
-                            entry.spec.name
-                        );
-                        ba_spec::describe::short_value(&entry.spec, &more)
+                        ba_spec::describe::short_value(&entry.spec, &more(&entry.spec.name))
                     }
                 })
                 .or_else(|| server_tool_describe(&name.replace('.', "_")))
+                .or_else(|| {
+                    let spec = ba_spec::specs::script_functions()
+                        .into_iter()
+                        .find(|spec| spec.name == name)?;
+                    Some(if full {
+                        serde_json::to_value(&spec).unwrap_or(Value::Null)
+                    } else {
+                        ba_spec::describe::short_value(&spec, &more(&spec.name))
+                    })
+                })
         };
         match lookup(command).or_else(|| command.strip_prefix("ba_").and_then(lookup)) {
             Some(value) => tool_text(&value),

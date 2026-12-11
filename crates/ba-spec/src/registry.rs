@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 pub struct SpecRegistry {
     specs: BTreeMap<String, CommandSpec>,
+    functions: BTreeMap<String, CommandSpec>,
 }
 
 impl SpecRegistry {
@@ -12,7 +13,23 @@ impl SpecRegistry {
         for s in specs::all_specs() {
             specs.insert(s.name.clone(), s);
         }
-        Self { specs }
+        let functions = specs::script_functions()
+            .into_iter()
+            .map(|s| (s.name.clone(), s))
+            .collect();
+        Self { specs, functions }
+    }
+
+    /// A script function's spec (bulk.*), which describe shows like a command's.
+    pub fn script_function(&self, name: &str) -> Option<&CommandSpec> {
+        self.functions.get(name)
+    }
+
+    /// What describe resolves: a command by name or MCP tool name, else a script function.
+    pub fn describable(&self, name: &str) -> Option<&CommandSpec> {
+        self.get(name)
+            .or_else(|| self.get_by_mcp_name(name))
+            .or_else(|| self.script_function(name))
     }
 
     /// Fast single-command lookup without building the full 34-command registry.

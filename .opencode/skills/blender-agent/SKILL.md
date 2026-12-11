@@ -178,7 +178,8 @@ Hide over time with hide_render (what renders obey) or hide_viewport, never scal
                            Vectors; v * 2 throws; v.length is the magnitude
   foreach_get/_set         typed arrays (fast path) or plain JS arrays, on vertices, UVs, shape
                            keys, Image.pixels, fcurve.keyframe_points
-  bulk.*                   bulk.mesh_upload, bulk.vertex_groups
+  bulk.*                   mesh_upload, vertex_groups, vertex_group_weights;
+                           ba describe bulk.<name>
   ob.keys()                custom-property names (`Object.keys(ob)` is empty)
   ob['k'] = 2.0            new property INT; an existing FLOAT stays FLOAT
   ctrl['k'] = v            auto-tags the owner for drivers

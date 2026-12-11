@@ -373,6 +373,50 @@ fn help_and_registry_commands() {
     }
 }
 
+/// script.run's bulk.* functions are described like commands from the specs their calls are
+/// checked against, without being commands.
+#[test]
+fn describe_resolves_script_functions() {
+    let runtime = TempDir::new("describe-bulk");
+    for spec in ba_spec::specs::script_functions() {
+        let described = ba(
+            runtime.path(),
+            &["describe", &spec.name, "--full", "--json"],
+        );
+        assert_eq!(
+            described.status.code(),
+            Some(0),
+            "{}: {}",
+            spec.name,
+            stderr_text(&described)
+        );
+        let described = stdout_json(&described);
+        assert_eq!(
+            described["params_schema"], spec.params_schema,
+            "{}",
+            spec.name
+        );
+        assert!(described.get("mcp_name").is_none(), "{}", spec.name);
+        let short = ba(runtime.path(), &["describe", &spec.name, "--json"]);
+        assert_eq!(short.status.code(), Some(0));
+        assert!(stdout_json(&short)["signature"].is_string());
+    }
+    // The full text shows the keys of an array's items, here each group's.
+    let human = ba(
+        runtime.path(),
+        &["describe", "bulk.vertex_groups", "--full"],
+    );
+    assert_eq!(human.status.code(), Some(0));
+    let text = stdout_text(&human);
+    for row in ["groups[].name", "groups[].weights", "groups[].indices"] {
+        assert!(text.contains(row), "{row}: {text}");
+    }
+    let commands = stdout_json(&ba(runtime.path(), &["commands", "--json"]));
+    assert!(
+        !commands.to_string().contains("bulk."),
+        "bulk.* are not commands: {commands}"
+    );
+}
 #[test]
 fn describe_search_and_unknown_command() {
     let runtime = TempDir::new("describe");

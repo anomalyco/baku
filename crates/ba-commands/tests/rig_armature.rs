@@ -183,3 +183,51 @@ fn bulk_vertex_groups_round_trip() {
         assert_eq!(err.code, ErrorCode::ValidationError, "{err:?}");
     });
 }
+
+/// Every bulk.* argument is checked against the function's spec: a wrong shape, a key the spec
+/// does not have and a missing one fail with VALIDATION_ERROR pointing at the function's
+/// describe, instead of doing nothing; ba.describe gives the spec inside the script.
+#[test]
+fn bulk_arguments_are_checked_against_their_spec() {
+    shared_engine(false, |eng| {
+        let mut s = Session::new(eng);
+        let out = s.ok(
+            "script.run",
+            json!({"code": r#"
+            const me = D.meshes.new('Strict');
+            me.from_pydata([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [], [[0, 1, 2]]);
+            C.scene.collection.objects.link(D.objects.new('Strict', me));
+            const w = new Float32Array([1, 1, 1]);
+            const calls = {
+              groups_object: () => bulk.vertex_groups({object: 'Strict', groups: {G: w}}),
+              top_key: () => bulk.vertex_groups({object: 'Strict', groups: [{name: 'G', weights: w}], bogus: 1}),
+              group_key: () => bulk.vertex_groups({object: 'Strict', groups: [{name: 'G', weights: w, wieght: 1}]}),
+              plain_weights: () => bulk.vertex_groups({object: 'Strict', groups: [{name: 'G', weights: [1, 1, 1]}]}),
+              number_without_indices: () => bulk.vertex_groups({object: 'Strict', groups: [{name: 'G', weights: 1}]}),
+              bad_mode: () => bulk.vertex_groups({object: 'Strict', groups: [{name: 'G', weights: w, mode: 'MAX'}]}),
+              remove_string: () => bulk.vertex_groups({object: 'Strict', remove: 'G'}),
+              clear_number: () => bulk.vertex_groups({object: 'Strict', clear: 1}),
+              no_argument: () => bulk.vertex_groups(),
+              upload_key: () => bulk.mesh_upload({object: 'Strict', positions: w, face_vertices: new Int32Array([0, 1, 2]), face_sizes: new Int32Array([3]), smoth: true}),
+              upload_missing: () => bulk.mesh_upload({object: 'Strict', positions: w}),
+              weights_groups: () => bulk.vertex_group_weights({object: 'Strict', groups: 'G'}),
+            };
+            const errors = {};
+            for (const [name, call] of Object.entries(calls)) {
+              try { await call(); errors[name] = 'accepted'; }
+              catch (e) { errors[name] = [e.code, e.fix_hint.includes(`ba describe ${e.command} `)]; }
+            }
+            const ok = await bulk.vertex_groups({object: 'Strict', groups: [{name: 'G', weights: w, indices: undefined}]});
+            const spec = ba.describe('bulk.vertex_groups', {full: true});
+            return {errors, created: ok.groups.map((g) => g.name), groups_items: spec.params_schema.properties.groups.items.required};
+            "#}),
+        );
+        let r = &out["result"];
+        for (name, error) in r["errors"].as_object().unwrap() {
+            assert_eq!(error, &json!(["VALIDATION_ERROR", true]), "{name}: {out}");
+        }
+        assert_eq!(r["errors"].as_object().unwrap().len(), 12, "{out}");
+        assert_eq!(r["created"], json!(["G"]), "{out}");
+        assert_eq!(r["groups_items"], json!(["name", "weights"]), "{out}");
+    });
+}

@@ -27,8 +27,8 @@ program sees:
   `text.run_script`) fail with `INVALID_STATE`: scripts replace Python, so needing it
   means a command is missing. Each attempt is counted (below). Everything else is
   callable, renders and saves included.
-- `bulk.mesh_upload({object, positions: Float32Array, face_vertices: Int32Array,
-  face_sizes: Int32Array, smooth?})`: typed arrays into `ba_mesh_upload` without JSON.
+- `bulk.*` (`ba describe bulk.<name>`, from `ba-spec/src/specs/bulk.rs`, which also checks each
+  call's argument): typed arrays into the shim without JSON.
 - `params` (the caller's object) and `console` (lines returned in `logs`).
 - `fs` (its methods: script.run's summary): UTF-8 text files under the `root` param (read and write) and
   the module paths (read only), by relative path, refused outside them like imports; writes are

@@ -1,5 +1,6 @@
 pub mod asset;
 pub mod bake;
+pub mod bulk;
 pub mod config;
 pub mod jobs;
 pub mod mesh;
@@ -42,6 +43,12 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
         .find(|s| s.name == name)
         .map(with_gpu_admission)
         .map(job_options::merge_into)
+}
+
+/// script.run's functions with an argument schema (bulk.*): described like commands, never
+/// dispatched as one.
+pub fn script_functions() -> Vec<CommandSpec> {
+    bulk::specs()
 }
 
 pub fn all_specs() -> Vec<CommandSpec> {

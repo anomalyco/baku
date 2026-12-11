@@ -1511,10 +1511,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// Replace a mesh object's geometry from flat arrays (xyz per vertex; face vertex
     /// indices and per-face sizes), without JSON.
     fn mesh_upload(ctx: &mut CommandContext<'_>, mesh: &MeshArrays) -> Result<Value, CommandError> {
-        let invalid = |message: &str| {
-            CommandError::new(ErrorCode::ValidationError, format!("bulk.mesh_upload: {message}"))
-                .with_hint("Pass {object, positions: Float32Array (x, y, z per vertex), face_vertices: Int32Array, face_sizes: Int32Array}.")
-        };
+        let invalid = |message: &str| bulk_invalid("bulk.mesh_upload", message);
         if !mesh.positions.len().is_multiple_of(3) {
             return Err(invalid("positions length must be a multiple of 3"));
         }
@@ -1625,10 +1622,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .and_then(|options| options.get("full").and_then(Value::as_bool))
                 .unwrap_or(false);
             let registry = specs();
-            let Some(spec) = registry
-                .get(&name)
-                .or_else(|| registry.get_by_mcp_name(&name))
-            else {
+            let Some(spec) = registry.describable(&name) else {
                 let nearest = ba_spec::search::nearest(registry, &name);
                 let error = CommandError::new(ErrorCode::NotFound, format!("no command '{name}'"))
                     .with_hint(format!(
@@ -1644,7 +1638,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             };
             let value = if full {
                 let mut value = serde_json::to_value(spec).unwrap_or(Value::Null);
-                value["mcp_name"] = json!(spec.mcp_tool_name());
+                if registry.script_function(&name).is_none() {
+                    value["mcp_name"] = json!(spec.mcp_tool_name());
+                }
                 value
             } else {
                 let more = format!("More: ba.describe('{}', {{full: true}})", spec.name);
@@ -1992,10 +1988,11 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         }
     }
 
-    /// The `bulk` global: calls that take or give typed arrays.
+    /// The `bulk` global: calls that take or give typed arrays, each argument checked against its
+    /// spec (ba describe bulk.<name>) before it reaches the session.
     fn bulk() -> HostValue {
         let upload = HostFunction::new(move |args, call| {
-            let mesh = mesh_arrays(args.first());
+            let mesh = bulk_arg("bulk.mesh_upload", args.first()).map(mesh_arrays);
             host_call(
                 "bulk.mesh_upload",
                 call.location(),
@@ -2007,7 +2004,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             )
         });
         let vertex_groups = HostFunction::new(move |args, call| {
-            let parsed = vertex_group_arrays(args.first());
+            let parsed = bulk_arg("bulk.vertex_groups", args.first()).and_then(vertex_group_arrays);
             host_call(
                 "bulk.vertex_groups",
                 call.location(),
@@ -2022,32 +2019,16 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             )
         });
         let weights = HostFunction::new(move |args, call| {
-            let arg = args.first();
-            let object = string_field(arg, "object");
-            let only: Option<Vec<String>> = match arg.and_then(|a| a.get("groups")) {
-                Some(HostValue::Array(items)) => Some(
-                    items
-                        .iter()
-                        .flatten()
-                        .filter_map(|v| match v {
-                            HostValue::String(s) => Some(s.to_string_lossy().into_owned()),
-                            _ => None,
-                        })
-                        .collect(),
-                ),
-                _ => None,
-            };
+            let parsed = bulk_arg("bulk.vertex_group_weights", args.first()).map(|arg| {
+                let only = arg.get("groups").map(|_| strings(arg.get("groups")));
+                (string_field(arg, "object"), only)
+            });
             host_call(
                 "bulk.vertex_group_weights",
                 call.location(),
                 false,
                 Box::new(move |ctx| {
-                    let object = object.ok_or_else(|| {
-                        bulk_invalid(
-                            "bulk.vertex_group_weights",
-                            "'object' must be a mesh object name",
-                        )
-                    })?;
+                    let (object, only) = parsed?;
                     let listed = crate::handlers::mesh::apply_vertex_groups(
                         ctx.engine,
                         &object,
@@ -2084,16 +2065,189 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         ])
     }
 
+    /// error_value names the function, so the message does not.
     fn bulk_invalid(name: &str, message: &str) -> CommandError {
-        CommandError::new(ErrorCode::ValidationError, format!("{name}: {message}")).with_hint(
-            format!("Run ba describe script.run for {name}'s arguments."),
-        )
+        CommandError::new(ErrorCode::ValidationError, message)
+            .with_hint(format!("Run ba describe {name} --full for its arguments."))
     }
 
-    fn string_field(arg: Option<&HostValue>, key: &str) -> Option<String> {
-        match arg.and_then(|a| a.get(key)) {
-            Some(HostValue::String(s)) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
+    /// A bulk.* call's argument, once it matches the function's params_schema.
+    fn bulk_arg<'v>(name: &str, arg: Option<&'v HostValue>) -> Result<&'v HostValue, CommandError> {
+        let spec = specs()
+            .script_function(name)
+            .expect("every bulk.* function has a spec");
+        let arg = arg.unwrap_or(&HostValue::Undefined);
+        conform(arg, &spec.params_schema, "argument").map_err(|m| bulk_invalid(name, &m))?;
+        Ok(arg)
+    }
+
+    /// Check a value against the schema subset the bulk.* specs use (type, with the typed-array
+    /// types by constructor name; enum; required, properties and no other keys; items). An
+    /// undefined property is an absent one, as in JavaScript.
+    fn conform(value: &HostValue, schema: &Value, path: &str) -> Result<(), String> {
+        let types: Vec<&str> = match schema.get("type") {
+            Some(Value::String(name)) => vec![name.as_str()],
+            Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        let allowed = schema.get("enum").and_then(Value::as_array);
+        let matches = types.iter().any(|name| is_type(value, name))
+            && allowed.is_none_or(|allowed| {
+                allowed.iter().any(|item| {
+                    item.as_str()
+                        .is_some_and(|item| value.as_str() == Some(item))
+                })
+            });
+        if !matches {
+            return Err(format!(
+                "{path}: expected {}, got {}",
+                shape(schema),
+                host_kind(value)
+            ));
+        }
+        let child = |key: &str| {
+            if path == "argument" {
+                key.to_string()
+            } else {
+                format!("{path}.{key}")
+            }
+        };
+        match value {
+            HostValue::Object(fields) => {
+                let properties = schema.get("properties").and_then(Value::as_object);
+                let given = |key: &str| {
+                    fields
+                        .iter()
+                        .any(|(k, v)| k == key && !matches!(v, HostValue::Undefined))
+                };
+                for key in schema["required"].as_array().into_iter().flatten() {
+                    let key = key.as_str().unwrap_or_default();
+                    if !given(key) {
+                        let expected = properties.map(|p| shape(&p[key])).unwrap_or_default();
+                        return Err(format!("{}: missing, expected {expected}", child(key)));
+                    }
+                }
+                for (key, field) in fields {
+                    if matches!(field, HostValue::Undefined) {
+                        continue;
+                    }
+                    let key = key.to_string_lossy();
+                    let Some(property) = properties.and_then(|p| p.get(key.as_ref())) else {
+                        return Err(format!(
+                            "{}: not accepted, {path} is {}",
+                            child(&key),
+                            shape(schema)
+                        ));
+                    };
+                    conform(field, property, &child(&key))?;
+                }
+            }
+            HostValue::Array(items) => {
+                if let Some(item) = schema.get("items") {
+                    for (i, value) in items.iter().enumerate() {
+                        let value = value.as_ref().unwrap_or(&HostValue::Undefined);
+                        conform(value, item, &format!("{path}[{i}]"))?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn is_type(value: &HostValue, name: &str) -> bool {
+        match (name, value) {
+            ("object", HostValue::Object(_))
+            | ("array", HostValue::Array(_))
+            | ("string", HostValue::String(_))
+            | ("boolean", HostValue::Bool(_)) => true,
+            ("number", HostValue::Number(n)) => n.is_finite(),
+            (name, HostValue::TypedArray(array)) => array.kind().name() == name,
+            _ => false,
+        }
+    }
+
+    /// What a value is, for "got ...".
+    fn host_kind(value: &HostValue) -> &'static str {
+        match value {
+            HostValue::Undefined => "undefined",
+            HostValue::Null => "null",
+            HostValue::Bool(_) => "a boolean",
+            HostValue::Number(n) if n.is_finite() => "a number",
+            HostValue::Number(_) => "a non-finite number",
+            HostValue::String(_) => "a string",
+            HostValue::Array(_) => "an array",
+            HostValue::Object(_) => "an object",
+            HostValue::TypedArray(array) => array.kind().name(),
+            _ => "another kind of value",
+        }
+    }
+
+    /// A schema as the JavaScript value it asks for: {name: string, indices?: Int32Array},
+    /// [string], "REPLACE" | "ADD", Float32Array | number.
+    fn shape(schema: &Value) -> String {
+        if let Some(allowed) = schema.get("enum").and_then(Value::as_array) {
+            return allowed
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join(" | ");
+        }
+        let one = |name: &str| match name {
+            "object" => {
+                let required: Vec<&str> = schema["required"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let keys: Vec<String> = schema["properties"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(key, property)| {
+                        let mark = if required.contains(&key.as_str()) {
+                            ""
+                        } else {
+                            "?"
+                        };
+                        format!("{key}{mark}: {}", shape(property))
+                    })
+                    .collect();
+                format!("{{{}}}", keys.join(", "))
+            }
+            "array" => format!("[{}]", schema.get("items").map(shape).unwrap_or_default()),
+            other => other.to_string(),
+        };
+        match schema.get("type") {
+            Some(Value::String(name)) => one(name),
+            Some(Value::Array(names)) => names
+                .iter()
+                .filter_map(Value::as_str)
+                .map(one)
+                .collect::<Vec<_>>()
+                .join(" | "),
+            _ => "any value".into(),
+        }
+    }
+
+    fn string_field(arg: &HostValue, key: &str) -> String {
+        arg.get(key)
+            .and_then(HostValue::as_str)
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// A checked array of strings; empty when absent.
+    fn strings(value: Option<&HostValue>) -> Vec<String> {
+        match value {
+            Some(HostValue::Array(items)) => items
+                .iter()
+                .flatten()
+                .filter_map(HostValue::as_str)
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -2104,99 +2258,58 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         bool,
     );
 
-    /// The arguments of `bulk.vertex_groups`: weights a Float32Array (or one number with
-    /// indices), indices an Int32Array (omit for one weight per vertex).
-    fn vertex_group_arrays(arg: Option<&HostValue>) -> Result<VertexGroupArgs, CommandError> {
-        const NAME: &str = "bulk.vertex_groups";
-        let object = string_field(arg, "object")
-            .ok_or_else(|| bulk_invalid(NAME, "'object' must be a mesh object name"))?;
-        let mode_of = |value: Option<&HostValue>| match value {
-            None => Ok(0),
-            Some(HostValue::String(s)) => match s.to_string_lossy().as_ref() {
-                "REPLACE" => Ok(0),
-                "ADD" => Ok(1),
-                "SUBTRACT" => Ok(2),
-                _ => Err(bulk_invalid(NAME, "mode must be REPLACE, ADD or SUBTRACT")),
-            },
-            Some(_) => Err(bulk_invalid(NAME, "mode must be a string")),
+    /// The checked argument of `bulk.vertex_groups`: one number as weights needs indices.
+    fn vertex_group_arrays(arg: &HostValue) -> Result<VertexGroupArgs, CommandError> {
+        let mode_of = |value: Option<&HostValue>| match value.and_then(HostValue::as_str) {
+            Some("REPLACE") => Some(0),
+            Some("ADD") => Some(1),
+            Some("SUBTRACT") => Some(2),
+            _ => None,
         };
-        let default_mode = mode_of(arg.and_then(|a| a.get("mode")))?;
+        let default_mode = mode_of(arg.get("mode")).unwrap_or(0);
         let mut groups = Vec::new();
-        if let Some(HostValue::Array(items)) = arg.and_then(|a| a.get("groups")) {
-            for item in items.iter().flatten() {
-                let name = string_field(Some(item), "name")
-                    .ok_or_else(|| bulk_invalid(NAME, "every group needs a name"))?;
-                let indices = match item.get("indices") {
-                    None | Some(HostValue::Undefined) => Vec::new(),
-                    value => typed(value, TypedKind::I32, i32::from_le_bytes).ok_or_else(|| {
-                        bulk_invalid(
-                            NAME,
-                            &format!("group '{name}': indices must be an Int32Array"),
-                        )
-                    })?,
-                };
+        if let Some(HostValue::Array(items)) = arg.get("groups") {
+            for (i, item) in items.iter().flatten().enumerate() {
+                let indices = typed(item.get("indices"), TypedKind::I32, i32::from_le_bytes)
+                    .unwrap_or_default();
                 let weights = match item.get("weights") {
-                    Some(HostValue::Number(n)) if !indices.is_empty() => vec![*n as f32],
-                    value => typed(value, TypedKind::F32, f32::from_le_bytes).ok_or_else(|| {
-                        bulk_invalid(NAME, &format!("group '{name}': weights must be a Float32Array (or one number with indices)"))
-                    })?,
-                };
-                let mode = match item.get("mode") {
-                    None => default_mode,
-                    value => mode_of(value)?,
+                    Some(HostValue::Number(_)) if indices.is_empty() => {
+                        return Err(bulk_invalid(
+                            "bulk.vertex_groups",
+                            &format!(
+                                "groups[{i}].weights: one number needs indices (an Int32Array of at least one vertex); without them, a Float32Array of one weight per vertex"
+                            ),
+                        ));
+                    }
+                    Some(HostValue::Number(n)) => vec![*n as f32],
+                    value => typed(value, TypedKind::F32, f32::from_le_bytes).unwrap_or_default(),
                 };
                 groups.push(crate::handlers::mesh::GroupWeights {
-                    name,
+                    name: string_field(item, "name"),
                     indices,
                     weights,
-                    mode,
+                    mode: mode_of(item.get("mode")).unwrap_or(default_mode),
                 });
             }
         }
-        let remove = match arg.and_then(|a| a.get("remove")) {
-            Some(HostValue::Array(items)) => items
-                .iter()
-                .flatten()
-                .filter_map(|v| match v {
-                    HostValue::String(s) => Some(s.to_string_lossy().into_owned()),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        let clear = matches!(
-            arg.and_then(|a| a.get("clear")),
-            Some(HostValue::Bool(true))
-        );
-        Ok((object, groups, remove, clear))
+        let remove = strings(arg.get("remove"));
+        let clear = matches!(arg.get("clear"), Some(HostValue::Bool(true)));
+        Ok((string_field(arg, "object"), groups, remove, clear))
     }
 
-    fn mesh_arrays(arg: Option<&HostValue>) -> Result<MeshArrays, CommandError> {
-        let field = |key: &str| arg.and_then(|a| a.get(key));
-        let invalid = |message: &str| {
-            CommandError::new(ErrorCode::ValidationError, format!("bulk.mesh_upload: {message}"))
-                .with_hint("Pass {object, positions: Float32Array (x, y, z per vertex), face_vertices: Int32Array, face_sizes: Int32Array}.")
-        };
-        let Some(HostValue::String(object)) = field("object") else {
-            return Err(invalid("'object' must be a mesh object name"));
-        };
-        let positions = typed(field("positions"), TypedKind::F32, f32::from_le_bytes);
-        let face_vertices = typed(field("face_vertices"), TypedKind::I32, i32::from_le_bytes);
-        let face_sizes = typed(field("face_sizes"), TypedKind::I32, i32::from_le_bytes);
-        let (Some(positions), Some(face_vertices), Some(face_sizes)) =
-            (positions, face_vertices, face_sizes)
-        else {
-            return Err(invalid(
-                "positions must be a Float32Array, face_vertices and face_sizes Int32Arrays",
-            ));
-        };
-        Ok(MeshArrays {
-            object: object.to_string_lossy().into_owned(),
-            positions,
-            face_vertices,
-            face_sizes,
+    /// The checked argument of `bulk.mesh_upload`.
+    fn mesh_arrays(arg: &HostValue) -> MeshArrays {
+        let field = |key: &str| arg.get(key);
+        MeshArrays {
+            object: string_field(arg, "object"),
+            positions: typed(field("positions"), TypedKind::F32, f32::from_le_bytes)
+                .unwrap_or_default(),
+            face_vertices: typed(field("face_vertices"), TypedKind::I32, i32::from_le_bytes)
+                .unwrap_or_default(),
+            face_sizes: typed(field("face_sizes"), TypedKind::I32, i32::from_le_bytes)
+                .unwrap_or_default(),
             smooth: matches!(field("smooth"), Some(HostValue::Bool(true))),
-        })
+        }
     }
 
     /// A typed array of `kind`, copied out of the program's buffer once.

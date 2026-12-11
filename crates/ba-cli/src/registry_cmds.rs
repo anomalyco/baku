@@ -182,10 +182,7 @@ pub fn describe(globals: &Globals, args: &[String]) -> i32 {
     };
 
     let registry = SpecRegistry::load_all();
-    let spec = registry
-        .get(&name)
-        .or_else(|| registry.get_by_mcp_name(&name));
-    let Some(spec) = spec else {
+    let Some(spec) = registry.describable(&name) else {
         let error = unknown_command(&name);
         output::print_error(&error, globals.pretty);
         return error.exit;
@@ -346,8 +343,12 @@ fn usage(message: &str) -> i32 {
     error.exit
 }
 
+/// The spec as JSON, with the MCP tool name of a command (a script function has none).
 pub fn spec_value(spec: &CommandSpec) -> Value {
     let mut value = serde_json::to_value(spec).unwrap_or(Value::Null);
+    if SpecRegistry::find_command(&spec.name).is_none() {
+        return value;
+    }
     if let Value::Object(object) = &mut value {
         object.insert("mcp_name".to_string(), Value::String(spec.mcp_tool_name()));
     }
@@ -404,7 +405,7 @@ fn describe_text(spec: &CommandSpec) -> String {
 }
 
 /// One row per property; with `expand_nested`, an object property's own properties follow it
-/// as `name.key` rows (one level).
+/// as `name.key` rows, and an array of objects' item properties as `name[].key` (one level).
 fn schema_table(schema: &Value, expand_nested: bool) -> String {
     let Some(properties) = schema.get("properties").and_then(|value| value.as_object()) else {
         return "  (none)\n".to_string();
@@ -428,14 +429,16 @@ fn schema_table(schema: &Value, expand_nested: bool) -> String {
     let mut rows: Vec<(String, &Value, bool)> = Vec::new();
     for (name, property) in properties {
         rows.push((name.clone(), property, required.contains(name)));
-        let nested = property
-            .get("properties")
-            .and_then(|value| value.as_object());
+        let (owner, prefix) = match property.get("items") {
+            Some(items) if items.get("properties").is_some() => (items, format!("{name}[]")),
+            _ => (property, name.clone()),
+        };
+        let nested = owner.get("properties").and_then(|value| value.as_object());
         if let Some(nested) = nested.filter(|_| expand_nested) {
-            let nested_required = required_of(property);
+            let nested_required = required_of(owner);
             for (key, child) in nested {
                 rows.push((
-                    format!("{name}.{key}"),
+                    format!("{prefix}.{key}"),
                     child,
                     nested_required.contains(key),
                 ));
