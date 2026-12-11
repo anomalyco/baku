@@ -12,15 +12,6 @@ use ba_spec::SpecRegistry;
 use blender_sys::{BlenderEngine, shared_engine};
 use serde_json::{Value, json};
 
-/// An installed library older than the binding runs scripts without D and C; skip then.
-fn rna_available() -> bool {
-    let available = blender_sys::rna::available();
-    if !available {
-        eprintln!("skipped: {}", blender_sys::rna::UNAVAILABLE);
-    }
-    available
-}
-
 struct Session<'a> {
     eng: &'a BlenderEngine,
     handlers: HandlerRegistry,
@@ -93,9 +84,6 @@ fn function<'v>(describe: &'v Value, name: &str) -> &'v Value {
 #[test]
 fn schema_describe_structs_and_functions() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-step1-rna-schema");
         for id in [
             "Object",
@@ -275,9 +263,6 @@ fn schema_describe_structs_and_functions() {
 #[test]
 fn multi_output_functions_return_a_tuple() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-step1-rna-tuple");
         let out = s.run(
             r#"
@@ -317,9 +302,6 @@ fn multi_output_functions_return_a_tuple() {
 #[test]
 fn linked_sockets_and_drivers_refuse_writes() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-step1-rna-driven");
         let out = s.run(
             r#"
@@ -436,9 +418,6 @@ fn linked_sockets_and_drivers_refuse_writes() {
 #[test]
 fn animated_writes_warn_and_are_kept() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-step1-rna-anim");
         s.run(
             r#"
@@ -523,9 +502,6 @@ fn animated_writes_warn_and_are_kept() {
 #[test]
 fn non_finite_and_out_of_range_values_are_refused() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-step1-rna-values");
         let out = s.run(
             r#"
@@ -567,9 +543,6 @@ fn non_finite_and_out_of_range_values_are_refused() {
 #[test]
 fn bpy_struct_members_beyond_properties() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-step1-rna-members");
         let out = s.run(
             r#"
@@ -690,9 +663,6 @@ fn bpy_struct_members_beyond_properties() {
 #[test]
 fn bpy_ops_context_overrides_take_object_names() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-step1-rna-ops");
         let out = s.run(
             r#"
@@ -749,9 +719,6 @@ fn bpy_ops_context_overrides_take_object_names() {
 #[test]
 fn edits_evaluate_in_the_same_script_without_update_tag() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-step1-rna-eval");
         let out = s.run(
             r#"
@@ -811,9 +778,6 @@ fn edits_evaluate_in_the_same_script_without_update_tag() {
 #[test]
 fn the_gallium_review_fixes_stay_fixed() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-step1-rna-gallium");
 
         // A string property's UI default is a string: a number is refused, and the session
@@ -987,9 +951,6 @@ fn the_gallium_review_fixes_stay_fixed() {
 #[test]
 fn object_children_vectors_and_mix_socket_identifiers() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-step1-rna-children");
         let out = s.run(
             r#"
@@ -1069,9 +1030,6 @@ fn object_children_vectors_and_mix_socket_identifiers() {
 #[test]
 fn plain_arrays_foreach_and_bound_box_and_mix_sockets_match_bpy() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-step1-rna-plain");
         let out = s.run(
             r#"
@@ -1207,9 +1165,6 @@ fn plain_arrays_foreach_and_bound_box_and_mix_sockets_match_bpy() {
 #[test]
 fn schema_describe_reports_subtype_default_and_ranges() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-step1-rna-schema-meta");
         let object = s.describe("Object");
         let location = property(&object, "location");
@@ -1248,9 +1203,6 @@ fn schema_describe_reports_subtype_default_and_ranges() {
 #[test]
 fn path_from_id_matches_bpy() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-step1-rna-path-from-id");
         let out = s.run(
             r#"

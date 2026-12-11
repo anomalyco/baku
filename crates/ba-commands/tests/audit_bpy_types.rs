@@ -11,15 +11,6 @@ use ba_spec::SpecRegistry;
 use blender_sys::{BlenderEngine, shared_engine};
 use serde_json::{Value, json};
 
-/// An installed library older than the binding runs scripts without D and C; skip then.
-fn rna_available() -> bool {
-    let available = blender_sys::rna::available();
-    if !available {
-        eprintln!("skipped: {}", blender_sys::rna::UNAVAILABLE);
-    }
-    available
-}
-
 struct Session<'a> {
     eng: &'a BlenderEngine,
     handlers: HandlerRegistry,
@@ -99,9 +90,6 @@ fn unit(value: &Value) -> bool {
 #[test]
 fn collection_index_assignment_is_bpy() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"const me = D.meshes.new('slots');
@@ -150,9 +138,6 @@ fn collection_index_assignment_is_bpy() {
 #[test]
 fn object_and_collection_members() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"const root = D.objects.new('Root', null);
@@ -203,9 +188,6 @@ fn object_and_collection_members() {
 #[test]
 fn bone_pose_and_edit_bone_members() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"const arm = D.armatures.new('Arm');
@@ -369,9 +351,6 @@ fn bone_pose_and_edit_bone_members() {
 #[test]
 fn mesh_keys_and_creases() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"const me = D.meshes.new('grid');
@@ -467,9 +446,6 @@ fn mesh_keys_and_creases() {
 #[test]
 fn matrix_row_writes_through() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"const me = D.meshes.new('mover_me');
@@ -511,9 +487,6 @@ fn matrix_row_writes_through() {
 #[test]
 fn texture_users_and_library_users_id() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let dir = std::env::temp_dir().join(format!("ba_audit_lib_{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
@@ -561,9 +534,6 @@ fn texture_users_and_library_users_id() {
 #[test]
 fn stale_scene_handle_after_session_open() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let dir = std::env::temp_dir().join(format!("ba_audit_open_{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
@@ -591,9 +561,6 @@ fn stale_scene_handle_after_session_open() {
 #[test]
 fn read_only_runs_leave_the_file_alone() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let dir = std::env::temp_dir().join(format!("ba_audit_ro_{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
@@ -652,9 +619,6 @@ fn read_only_runs_leave_the_file_alone() {
 #[test]
 fn nodes_modifier_inputs_and_wrapper_identity() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
 
         // One handle, one JS object: the same data-block compares === within a run.

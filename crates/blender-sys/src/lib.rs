@@ -1061,8 +1061,7 @@ where
 /// Handle-based RNA access for scripts (ba_shim_rna.cc): bpy's layer without Python. Free
 /// functions rather than [BlenderEngine] methods, because a script's host functions cannot
 /// borrow the engine; like every shim call they must run on the engine's thread, between
-/// [rna::begin] and [rna::end]. The symbols are looked up when first used, so binaries still link
-/// and run against a library without them ([rna::available] is then false).
+/// [rna::begin] and [rna::end].
 /// bpy.app: the shim computes its values as bpy_app*.cc does, without Python. A refused write
 /// or call fails with the message "<Python exception type>: <message>".
 pub mod app {
@@ -1102,12 +1101,9 @@ pub mod app {
 }
 
 pub mod rna {
-    use super::{
-        BA_ERR_INVALID_ARG, BA_ERR_INVALID_STATE, Result, ShimError, check, take_owned_string,
-    };
+    use super::{BA_ERR_INVALID_ARG, Result, ShimError, check, take_owned_string};
     use libc::{c_char, c_int, c_void};
     use std::ffi::{CStr, CString};
-    use std::sync::OnceLock;
 
     pub const UNSET: i32 = -1;
     pub const NONE: i32 = 0;
@@ -1195,185 +1191,167 @@ pub mod rna {
         }
     }
 
-    /// The library's ba_rna_* functions.
-    struct Fns {
-        begin: unsafe extern "C" fn() -> c_int,
-        end: unsafe extern "C" fn(*mut i32) -> c_int,
-        invalidate: unsafe extern "C" fn(i32) -> c_int,
-        root: unsafe extern "C" fn(i32, *mut f64) -> c_int,
-        type_json: unsafe extern "C" fn(u32, *mut *const c_char) -> c_int,
-        get: unsafe extern "C" fn(u64, u32, *mut Value) -> c_int,
-        get_index: unsafe extern "C" fn(u64, u32, i32, *mut f64) -> c_int,
-        set: unsafe extern "C" fn(u64, u32, i32, *const Value) -> c_int,
-        coll_len: unsafe extern "C" fn(u64, *mut i32) -> c_int,
-        coll_get: unsafe extern "C" fn(u64, i32, *const c_char, *mut f64) -> c_int,
-        /// Optional: a library older than this binding has no index assignment for collections,
-        /// and says so on use instead of losing every other RNA call with the binding.
-        coll_set_item: Option<unsafe extern "C" fn(u64, i32, *const Value) -> c_int>,
-        coll_items: unsafe extern "C" fn(u64, *mut *const f64, *mut i32) -> c_int,
-        call: unsafe extern "C" fn(u64, u32, *const Value, u32, *mut Value) -> c_int,
-        foreach: unsafe extern "C" fn(u64, *const c_char, i32, *mut c_void, i32, u32) -> c_int,
-        prop_len: unsafe extern "C" fn(u64, u32, *mut u32) -> c_int,
-        prop_foreach: unsafe extern "C" fn(u64, u32, i32, *mut c_void, i32, u32) -> c_int,
-        orphans_purge: unsafe extern "C" fn(i32, i32, i32, *mut u32) -> c_int,
-        keyframe_insert: unsafe extern "C" fn(u64, *const c_char, i32, f64, i32) -> c_int,
-        tuple_data: unsafe extern "C" fn(*mut u32) -> *const Value,
-        id_data: unsafe extern "C" fn(u64, *mut Value) -> c_int,
-        socket_links: unsafe extern "C" fn(u64, *mut Value) -> c_int,
-        driver_add: unsafe extern "C" fn(u64, *const c_char, i32, *mut Value) -> c_int,
-        driver_remove: unsafe extern "C" fn(u64, *const c_char, i32, *mut i32) -> c_int,
-        keyframe_delete: unsafe extern "C" fn(u64, *const c_char, i32, f64, i32, *mut i32) -> c_int,
-        idprop_ui_update: unsafe extern "C" fn(u64, *const c_char, *const c_char) -> c_int,
-        idprop_ui_get: unsafe extern "C" fn(u64, *const c_char, *mut *mut c_char) -> c_int,
-        idprop_ui_clear: unsafe extern "C" fn(u64, *const c_char) -> c_int,
-        is_property_set: unsafe extern "C" fn(u64, *const c_char, *mut i32) -> c_int,
-        is_property_overridable_library:
-            unsafe extern "C" fn(u64, *const c_char, *mut i32) -> c_int,
-        property_overridable_library_set:
-            unsafe extern "C" fn(u64, *const c_char, i32, *mut i32) -> c_int,
-        path_from_id: unsafe extern "C" fn(u64, *const c_char, *mut *mut c_char) -> c_int,
-        path_resolve: unsafe extern "C" fn(u64, *const c_char, i32, *mut Value) -> c_int,
-        animated_writes: unsafe extern "C" fn(*mut *mut c_char) -> c_int,
-    }
-
-    /// A function of the loaded library by name.
-    ///
-    /// # Safety
-    /// F must be the function pointer type ba_shim.h declares for name.
-    unsafe fn sym<F: Copy>(name: &CStr) -> Option<F> {
-        let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
-        (!found.is_null()).then(|| unsafe { std::mem::transmute_copy::<*mut c_void, F>(&found) })
-    }
-
-    fn lookup() -> Option<Fns> {
-        // SAFETY: each field's type is the signature ba_shim.h declares for its symbol.
-        unsafe {
-            Some(Fns {
-                begin: sym(c"ba_rna_begin")?,
-                end: sym(c"ba_rna_end")?,
-                invalidate: sym(c"ba_rna_invalidate")?,
-                root: sym(c"ba_rna_root")?,
-                type_json: sym(c"ba_rna_type_json")?,
-                get: sym(c"ba_rna_get")?,
-                get_index: sym(c"ba_rna_get_index")?,
-                set: sym(c"ba_rna_set")?,
-                coll_len: sym(c"ba_rna_coll_len")?,
-                coll_get: sym(c"ba_rna_coll_get")?,
-                coll_set_item: sym(c"ba_rna_coll_set_item"),
-                coll_items: sym(c"ba_rna_coll_items")?,
-                call: sym(c"ba_rna_call")?,
-                foreach: sym(c"ba_rna_foreach")?,
-                prop_len: sym(c"ba_rna_prop_len")?,
-                prop_foreach: sym(c"ba_rna_prop_foreach")?,
-                orphans_purge: sym(c"ba_rna_orphans_purge")?,
-                keyframe_insert: sym(c"ba_rna_keyframe_insert")?,
-                tuple_data: sym(c"ba_rna_tuple_data")?,
-                id_data: sym(c"ba_rna_id_data")?,
-                socket_links: sym(c"ba_rna_socket_links")?,
-                driver_add: sym(c"ba_rna_driver_add")?,
-                driver_remove: sym(c"ba_rna_driver_remove")?,
-                keyframe_delete: sym(c"ba_rna_keyframe_delete")?,
-                idprop_ui_update: sym(c"ba_rna_idprop_ui_update")?,
-                idprop_ui_get: sym(c"ba_rna_idprop_ui_get")?,
-                idprop_ui_clear: sym(c"ba_rna_idprop_ui_clear")?,
-                is_property_set: sym(c"ba_rna_is_property_set")?,
-                is_property_overridable_library: sym(c"ba_rna_is_property_overridable_library")?,
-                property_overridable_library_set: sym(c"ba_rna_property_overridable_library_set")?,
-                path_from_id: sym(c"ba_rna_path_from_id")?,
-                path_resolve: sym(c"ba_rna_path_resolve")?,
-                animated_writes: sym(c"ba_rna_animated_writes")?,
-            })
-        }
-    }
-
-    fn fns() -> Option<&'static Fns> {
-        static FNS: OnceLock<Option<Fns>> = OnceLock::new();
-        FNS.get_or_init(lookup).as_ref()
-    }
-
-    /// Whether the loaded library has the RNA binding.
-    pub fn available() -> bool {
-        fns().is_some()
-    }
-
-    /// ID property access (bpy's struct[key]), present in newer libraries.
-    struct IdProps {
-        get: unsafe extern "C" fn(u64, *const c_char, *mut Value) -> c_int,
-        set: unsafe extern "C" fn(u64, *const c_char, *const Value) -> c_int,
-        keys: unsafe extern "C" fn(u64, *mut *const c_char) -> c_int,
-        remove: unsafe extern "C" fn(u64, *const c_char) -> c_int,
-    }
-
-    fn idprops() -> Result<&'static IdProps> {
-        static FNS: OnceLock<Option<IdProps>> = OnceLock::new();
-        // SAFETY: each field's type is the signature ba_shim.h declares for its symbol.
-        let fns = FNS.get_or_init(|| unsafe {
-            Some(IdProps {
-                get: sym(c"ba_rna_idprop_get")?,
-                set: sym(c"ba_rna_idprop_set")?,
-                keys: sym(c"ba_rna_idprop_keys")?,
-                remove: sym(c"ba_rna_idprop_remove")?,
-            })
-        });
-        fns.as_ref().ok_or_else(|| ShimError {
-            code: BA_ERR_INVALID_STATE,
-            message: "this libblender_agent has no ID property access (struct[key]): restart the daemon once a newer library is installed".into(),
-        })
+    // The library's ba_rna_* functions (ba_shim.h), linked like every other ba_* function.
+    unsafe extern "C" {
+        fn ba_rna_begin() -> c_int;
+        fn ba_rna_end(out_mutated: *mut i32) -> c_int;
+        fn ba_rna_invalidate(scene_changed: i32) -> c_int;
+        fn ba_rna_root(root: i32, out_handle: *mut f64) -> c_int;
+        fn ba_rna_type_json(type_id: u32, out_json: *mut *const c_char) -> c_int;
+        fn ba_rna_get(handle: u64, prop: u32, out: *mut Value) -> c_int;
+        fn ba_rna_get_index(handle: u64, prop: u32, index: i32, out: *mut f64) -> c_int;
+        fn ba_rna_set(handle: u64, prop: u32, index: i32, value: *const Value) -> c_int;
+        fn ba_rna_coll_len(handle: u64, out_len: *mut i32) -> c_int;
+        fn ba_rna_coll_get(
+            handle: u64,
+            index: i32,
+            name: *const c_char,
+            out_handle: *mut f64,
+        ) -> c_int;
+        fn ba_rna_coll_set_item(handle: u64, index: i32, value: *const Value) -> c_int;
+        fn ba_rna_coll_items(handle: u64, out_items: *mut *const f64, out_len: *mut i32) -> c_int;
+        fn ba_rna_call(
+            handle: u64,
+            func: u32,
+            args: *const Value,
+            num_args: u32,
+            out: *mut Value,
+        ) -> c_int;
+        fn ba_rna_foreach(
+            handle: u64,
+            attr: *const c_char,
+            set: i32,
+            buf: *mut c_void,
+            raw_type: i32,
+            count: u32,
+        ) -> c_int;
+        fn ba_rna_prop_len(handle: u64, prop: u32, out_len: *mut u32) -> c_int;
+        fn ba_rna_prop_foreach(
+            handle: u64,
+            prop: u32,
+            set: i32,
+            buf: *mut c_void,
+            raw_type: i32,
+            count: u32,
+        ) -> c_int;
+        fn ba_rna_orphans_purge(
+            do_local_ids: i32,
+            do_linked_ids: i32,
+            do_recursive: i32,
+            out_removed: *mut u32,
+        ) -> c_int;
+        fn ba_rna_keyframe_insert(
+            handle: u64,
+            data_path: *const c_char,
+            index: i32,
+            frame: f64,
+            use_frame: i32,
+        ) -> c_int;
+        fn ba_rna_tuple_data(out_len: *mut u32) -> *const Value;
+        fn ba_rna_id_data(handle: u64, out: *mut Value) -> c_int;
+        fn ba_rna_socket_links(handle: u64, out: *mut Value) -> c_int;
+        fn ba_rna_driver_add(
+            handle: u64,
+            data_path: *const c_char,
+            index: i32,
+            out: *mut Value,
+        ) -> c_int;
+        fn ba_rna_driver_remove(
+            handle: u64,
+            data_path: *const c_char,
+            index: i32,
+            out_removed: *mut i32,
+        ) -> c_int;
+        fn ba_rna_keyframe_delete(
+            handle: u64,
+            data_path: *const c_char,
+            index: i32,
+            frame: f64,
+            use_frame: i32,
+            out_deleted: *mut i32,
+        ) -> c_int;
+        fn ba_rna_idprop_ui_update(
+            handle: u64,
+            key: *const c_char,
+            spec_json: *const c_char,
+        ) -> c_int;
+        fn ba_rna_idprop_ui_get(
+            handle: u64,
+            key: *const c_char,
+            out_json: *mut *mut c_char,
+        ) -> c_int;
+        fn ba_rna_idprop_ui_clear(handle: u64, key: *const c_char) -> c_int;
+        fn ba_rna_is_property_set(
+            handle: u64,
+            prop_name: *const c_char,
+            out_is_set: *mut i32,
+        ) -> c_int;
+        fn ba_rna_is_property_overridable_library(
+            handle: u64,
+            prop_name: *const c_char,
+            out_overridable: *mut i32,
+        ) -> c_int;
+        fn ba_rna_property_overridable_library_set(
+            handle: u64,
+            prop_name: *const c_char,
+            overridable: i32,
+            out_set: *mut i32,
+        ) -> c_int;
+        fn ba_rna_path_from_id(
+            handle: u64,
+            prop_name: *const c_char,
+            out_path: *mut *mut c_char,
+        ) -> c_int;
+        fn ba_rna_path_resolve(
+            handle: u64,
+            path: *const c_char,
+            coerce: i32,
+            out: *mut Value,
+        ) -> c_int;
+        fn ba_rna_animated_writes(out_json: *mut *mut c_char) -> c_int;
+        fn ba_rna_idprop_get(handle: u64, key: *const c_char, out: *mut Value) -> c_int;
+        fn ba_rna_idprop_set(handle: u64, key: *const c_char, value: *const Value) -> c_int;
+        fn ba_rna_idprop_keys(handle: u64, out_json: *mut *const c_char) -> c_int;
+        fn ba_rna_idprop_remove(handle: u64, key: *const c_char) -> c_int;
+        fn ba_rna_error_code() -> *const c_char;
     }
 
     /// The ID property key of a struct (NONE when it has none).
     pub fn idprop_get(h: f64, key: &str) -> Result<Value> {
         let key = cstring(key)?;
         let mut out = Value::default();
-        check(unsafe { (idprops()?.get)(handle(h), key.as_ptr(), &mut out) })?;
+        check(unsafe { ba_rna_idprop_get(handle(h), key.as_ptr(), &mut out) })?;
         Ok(out)
     }
 
     /// Set, or with NONE remove, the ID property key of a struct.
     pub fn idprop_set(h: f64, key: &str, value: &Value) -> Result<()> {
         let key = cstring(key)?;
-        check(unsafe { (idprops()?.set)(handle(h), key.as_ptr(), value) })
+        check(unsafe { ba_rna_idprop_set(handle(h), key.as_ptr(), value) })
     }
 
     /// Remove a struct's ID property (bpy_struct.pop); NOT_FOUND, changing nothing, when missing.
     pub fn idprop_remove(h: f64, key: &str) -> Result<()> {
         let key = cstring(key)?;
-        check(unsafe { (idprops()?.remove)(handle(h), key.as_ptr()) })
+        check(unsafe { ba_rna_idprop_remove(handle(h), key.as_ptr()) })
     }
 
     /// The names of a struct's ID properties, as a JSON array.
     pub fn idprop_keys(h: f64) -> Result<String> {
         let mut out: *const c_char = std::ptr::null();
-        check(unsafe { (idprops()?.keys)(handle(h), &mut out) })?;
+        check(unsafe { ba_rna_idprop_keys(handle(h), &mut out) })?;
         Ok(unsafe { CStr::from_ptr(out) }
             .to_string_lossy()
             .into_owned())
     }
 
     /// The kind of the last failure (RNA_REMOVED, RNA_READ_ONLY, RNA_TYPE, RNA_CALL, RNA_DENIED,
-    /// RNA_THREAD, RNA_INVALID); RNA_ERROR from a library that does not tell.
+    /// RNA_THREAD, RNA_INVALID).
     pub fn error_code() -> String {
-        type CodeFn = unsafe extern "C" fn() -> *const c_char;
-        static CODE: OnceLock<Option<CodeFn>> = OnceLock::new();
-        // SAFETY: the signature ba_shim.h declares for ba_rna_error_code.
-        let code = CODE.get_or_init(|| unsafe { sym(c"ba_rna_error_code") });
-        match code {
-            Some(f) => unsafe { CStr::from_ptr(f()) }
-                .to_string_lossy()
-                .into_owned(),
-            None => "RNA_ERROR".into(),
-        }
+        unsafe { CStr::from_ptr(ba_rna_error_code()) }
+            .to_string_lossy()
+            .into_owned()
     }
-
-    fn lib() -> Result<&'static Fns> {
-        fns().ok_or_else(|| ShimError {
-            code: BA_ERR_INVALID_STATE,
-            message: UNAVAILABLE.to_string(),
-        })
-    }
-
-    /// Why D and C are missing with an older library.
-    pub const UNAVAILABLE: &str = "this libblender_agent has no RNA binding (D, C): restart the daemon once a library from blender-agent with ba_shim_rna.cc is installed";
 
     /// Encoded handles are handle * 65536 + type id.
     fn handle(encoded: f64) -> u64 {
@@ -1392,15 +1370,13 @@ pub mod rna {
 
     /// Start a script's handle table.
     pub fn begin() -> Result<()> {
-        check(unsafe { (lib()?.begin)() })
+        check(unsafe { ba_rna_begin() })
     }
 
     /// Drop the handle table; whether RNA writes happened (the scene is then marked changed).
     pub fn end() -> bool {
         let mut mutated = 0;
-        if let Some(f) = fns() {
-            unsafe { (f.end)(&mut mutated) };
-        }
+        unsafe { ba_rna_end(&mut mutated) };
         mutated != 0
     }
 
@@ -1408,14 +1384,14 @@ pub mod rna {
     /// scene_changed, something outside the binding changed the scene: every handle is checked
     /// again before its next use.
     pub fn sync(scene_changed: bool) -> bool {
-        fns().is_some_and(|f| unsafe { (f.invalidate)(i32::from(scene_changed)) != 0 })
+        unsafe { ba_rna_invalidate(i32::from(scene_changed)) != 0 }
     }
 
     /// The file was replaced (opened, reset or restored): like [`sync`], and a handle made in
     /// the old file is stale even when the data it names lives at the same address, so every use
     /// says so rather than reading the new file's data through it.
     pub fn file_replaced() -> bool {
-        fns().is_some_and(|f| unsafe { (f.invalidate)(FILE_REPLACED) != 0 })
+        unsafe { ba_rna_invalidate(FILE_REPLACED) != 0 }
     }
 
     /// The shim's mode for [`file_replaced`]: 1 is a changed scene, 2 a replaced file.
@@ -1424,14 +1400,14 @@ pub mod rna {
     /// An encoded handle to 0 = BlendData (bpy.data) or 1 = Context.
     pub fn root(root: i32) -> Result<f64> {
         let mut out = 0.0;
-        check(unsafe { (lib()?.root)(root, &mut out) })?;
+        check(unsafe { ba_rna_root(root, &mut out) })?;
         Ok(out)
     }
 
     /// The JSON description of a type id: properties and functions by index.
     pub fn type_json(ty: u32) -> Result<String> {
         let mut out: *const c_char = std::ptr::null();
-        check(unsafe { (lib()?.type_json)(ty, &mut out) })?;
+        check(unsafe { ba_rna_type_json(ty, &mut out) })?;
         Ok(unsafe { CStr::from_ptr(out) }
             .to_string_lossy()
             .into_owned())
@@ -1439,24 +1415,24 @@ pub mod rna {
 
     pub fn get(h: f64, prop: u32) -> Result<Value> {
         let mut out = Value::default();
-        check(unsafe { (lib()?.get)(handle(h), prop, &mut out) })?;
+        check(unsafe { ba_rna_get(handle(h), prop, &mut out) })?;
         Ok(out)
     }
 
     pub fn get_index(h: f64, prop: u32, index: i32) -> Result<f64> {
         let mut out = 0.0;
-        check(unsafe { (lib()?.get_index)(handle(h), prop, index, &mut out) })?;
+        check(unsafe { ba_rna_get_index(handle(h), prop, index, &mut out) })?;
         Ok(out)
     }
 
     /// Write a property, or one element of an array property when index >= 0.
     pub fn set(h: f64, prop: u32, index: i32, value: &Value) -> Result<()> {
-        check(unsafe { (lib()?.set)(handle(h), prop, index, value) })
+        check(unsafe { ba_rna_set(handle(h), prop, index, value) })
     }
 
     pub fn coll_len(h: f64) -> Result<i32> {
         let mut out = 0;
-        check(unsafe { (lib()?.coll_len)(handle(h), &mut out) })?;
+        check(unsafe { ba_rna_coll_len(handle(h), &mut out) })?;
         Ok(out)
     }
 
@@ -1465,7 +1441,7 @@ pub mod rna {
         let name = name.map(cstring).transpose()?;
         let mut out = -1.0;
         check(unsafe {
-            (lib()?.coll_get)(
+            ba_rna_coll_get(
                 handle(h),
                 index,
                 name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
@@ -1479,18 +1455,14 @@ pub mod rna {
     /// index of -1 its last, NONE a null clears it. A collection that is not assignable (bpy.data
     /// .objects and the like) is refused by the shim.
     pub fn coll_set_item(h: f64, index: i32, value: &Value) -> Result<()> {
-        let set = (lib()?.coll_set_item).ok_or_else(|| ShimError {
-            code: BA_ERR_INVALID_STATE,
-            message: "this libblender_agent cannot assign a collection item by index: restart the daemon once a newer library is installed".into(),
-        })?;
-        check(unsafe { set(handle(h), index, value) })
+        check(unsafe { ba_rna_coll_set_item(handle(h), index, value) })
     }
 
     /// Every item's encoded handle.
     pub fn coll_items<R>(h: f64, f: impl FnOnce(&[f64]) -> R) -> Result<R> {
         let mut items: *const f64 = std::ptr::null();
         let mut len = 0;
-        check(unsafe { (lib()?.coll_items)(handle(h), &mut items, &mut len) })?;
+        check(unsafe { ba_rna_coll_items(handle(h), &mut items, &mut len) })?;
         if items.is_null() {
             return Ok(f(&[]));
         }
@@ -1504,9 +1476,7 @@ pub mod rna {
     /// not given); its first output.
     pub fn call(h: f64, func: u32, args: &[Value]) -> Result<Value> {
         let mut out = Value::default();
-        check(unsafe {
-            (lib()?.call)(handle(h), func, args.as_ptr(), args.len() as u32, &mut out)
-        })?;
+        check(unsafe { ba_rna_call(handle(h), func, args.as_ptr(), args.len() as u32, &mut out) })?;
         Ok(out)
     }
 
@@ -1522,7 +1492,7 @@ pub mod rna {
     ) -> Result<()> {
         let attr = cstring(attr)?;
         check(unsafe {
-            (lib()?.foreach)(
+            ba_rna_foreach(
                 handle(h),
                 attr.as_ptr(),
                 set as i32,
@@ -1537,7 +1507,7 @@ pub mod rna {
     /// the property is not an array.
     pub fn prop_len(h: f64, prop: u32) -> Result<u32> {
         let mut out = 0;
-        check(unsafe { (lib()?.prop_len)(handle(h), prop, &mut out) })?;
+        check(unsafe { ba_rna_prop_len(handle(h), prop, &mut out) })?;
         Ok(out)
     }
 
@@ -1552,7 +1522,7 @@ pub mod rna {
         count: u32,
     ) -> Result<()> {
         check(unsafe {
-            (lib()?.prop_foreach)(
+            ba_rna_prop_foreach(
                 handle(h),
                 prop,
                 set as i32,
@@ -1571,7 +1541,7 @@ pub mod rna {
     ) -> Result<u32> {
         let mut out = 0;
         check(unsafe {
-            (lib()?.orphans_purge)(
+            ba_rna_orphans_purge(
                 i32::from(do_local_ids),
                 i32::from(do_linked_ids),
                 i32::from(do_recursive),
@@ -1585,7 +1555,7 @@ pub mod rna {
     pub fn keyframe_insert(h: f64, data_path: &str, index: i32, frame: Option<f64>) -> Result<()> {
         let path = cstring(data_path)?;
         check(unsafe {
-            (lib()?.keyframe_insert)(
+            ba_rna_keyframe_insert(
                 handle(h),
                 path.as_ptr(),
                 index,
@@ -1598,11 +1568,8 @@ pub mod rna {
     /// The values of a TUPLE result (a function's several outputs), in declaration order;
     /// strings and arrays stay valid until the next rna call.
     pub fn tuple_data() -> Vec<Value> {
-        let Some(f) = fns() else {
-            return Vec::new();
-        };
         let mut len = 0;
-        let data = unsafe { (f.tuple_data)(&mut len) };
+        let data = unsafe { ba_rna_tuple_data(&mut len) };
         if data.is_null() || len == 0 {
             return Vec::new();
         }
@@ -1613,7 +1580,7 @@ pub mod rna {
     /// The ID a struct belongs to (an ID handle for an ID itself); NONE when it has none.
     pub fn id_data(h: f64) -> Result<Value> {
         let mut out = Value::default();
-        check(unsafe { (lib()?.id_data)(handle(h), &mut out) })?;
+        check(unsafe { ba_rna_id_data(handle(h), &mut out) })?;
         Ok(out)
     }
 
@@ -1621,7 +1588,7 @@ pub mod rna {
     /// multi-input order (last connected first), as bpy's socket.links does.
     pub fn socket_links(h: f64) -> Result<Value> {
         let mut out = Value::default();
-        check(unsafe { (lib()?.socket_links)(handle(h), &mut out) })?;
+        check(unsafe { ba_rna_socket_links(handle(h), &mut out) })?;
         Ok(out)
     }
 
@@ -1629,7 +1596,7 @@ pub mod rna {
     pub fn driver_add(h: f64, data_path: &str, index: i32) -> Result<Value> {
         let path = cstring(data_path)?;
         let mut out = Value::default();
-        check(unsafe { (lib()?.driver_add)(handle(h), path.as_ptr(), index, &mut out) })?;
+        check(unsafe { ba_rna_driver_add(handle(h), path.as_ptr(), index, &mut out) })?;
         Ok(out)
     }
 
@@ -1637,7 +1604,7 @@ pub mod rna {
     pub fn driver_remove(h: f64, data_path: &str, index: i32) -> Result<bool> {
         let path = cstring(data_path)?;
         let mut removed = 0;
-        check(unsafe { (lib()?.driver_remove)(handle(h), path.as_ptr(), index, &mut removed) })?;
+        check(unsafe { ba_rna_driver_remove(handle(h), path.as_ptr(), index, &mut removed) })?;
         Ok(removed != 0)
     }
 
@@ -1652,7 +1619,7 @@ pub mod rna {
         let path = cstring(data_path)?;
         let mut deleted = 0;
         check(unsafe {
-            (lib()?.keyframe_delete)(
+            ba_rna_keyframe_delete(
                 handle(h),
                 path.as_ptr(),
                 index,
@@ -1669,28 +1636,28 @@ pub mod rna {
     pub fn idprop_ui_update(h: f64, key: &str, spec_json: &str) -> Result<()> {
         let key = cstring(key)?;
         let spec = cstring(spec_json)?;
-        check(unsafe { (lib()?.idprop_ui_update)(handle(h), key.as_ptr(), spec.as_ptr()) })
+        check(unsafe { ba_rna_idprop_ui_update(handle(h), key.as_ptr(), spec.as_ptr()) })
     }
 
     /// id_properties_ui(key).as_dict(), as JSON.
     pub fn idprop_ui_get(h: f64, key: &str) -> Result<String> {
         let key = cstring(key)?;
         let mut out: *mut c_char = std::ptr::null_mut();
-        check(unsafe { (lib()?.idprop_ui_get)(handle(h), key.as_ptr(), &mut out) })?;
+        check(unsafe { ba_rna_idprop_ui_get(handle(h), key.as_ptr(), &mut out) })?;
         Ok(unsafe { take_owned_string(out) })
     }
 
     /// id_properties_ui(key).clear(): drop the ID property's UI data.
     pub fn idprop_ui_clear(h: f64, key: &str) -> Result<()> {
         let key = cstring(key)?;
-        check(unsafe { (lib()?.idprop_ui_clear)(handle(h), key.as_ptr()) })
+        check(unsafe { ba_rna_idprop_ui_clear(handle(h), key.as_ptr()) })
     }
 
     /// bpy_struct.is_property_set: an RNA property set explicitly, or a custom property present.
     pub fn is_property_set(h: f64, prop_name: &str) -> Result<bool> {
         let name = cstring(prop_name)?;
         let mut is_set = 0;
-        check(unsafe { (lib()?.is_property_set)(handle(h), name.as_ptr(), &mut is_set) })?;
+        check(unsafe { ba_rna_is_property_set(handle(h), name.as_ptr(), &mut is_set) })?;
         Ok(is_set != 0)
     }
 
@@ -1699,7 +1666,7 @@ pub mod rna {
         let name = cstring(prop_name)?;
         let mut overridable = 0;
         check(unsafe {
-            (lib()?.is_property_overridable_library)(handle(h), name.as_ptr(), &mut overridable)
+            ba_rna_is_property_overridable_library(handle(h), name.as_ptr(), &mut overridable)
         })?;
         Ok(overridable != 0)
     }
@@ -1714,7 +1681,7 @@ pub mod rna {
         let name = cstring(prop_name)?;
         let mut set = 0;
         check(unsafe {
-            (lib()?.property_overridable_library_set)(
+            ba_rna_property_overridable_library_set(
                 handle(h),
                 name.as_ptr(),
                 i32::from(overridable),
@@ -1729,7 +1696,7 @@ pub mod rna {
         let name = prop_name.map(cstring).transpose()?;
         let mut out: *mut c_char = std::ptr::null_mut();
         check(unsafe {
-            (lib()?.path_from_id)(
+            ba_rna_path_from_id(
                 handle(h),
                 name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
                 &mut out,
@@ -1744,7 +1711,7 @@ pub mod rna {
         let path = cstring(path)?;
         let mut out = Value::default();
         check(unsafe {
-            (lib()?.path_resolve)(handle(h), path.as_ptr(), i32::from(coerce), &mut out)
+            ba_rna_path_resolve(handle(h), path.as_ptr(), i32::from(coerce), &mut out)
         })?;
         Ok(out)
     }
@@ -1754,11 +1721,8 @@ pub mod rna {
     /// with id, data_path, index and action per entry. Edits that keyframe the property clear
     /// their entry. Called at script exit.
     pub fn animated_writes() -> Vec<serde_json::Value> {
-        let Some(f) = fns() else {
-            return Vec::new();
-        };
         let mut out: *mut c_char = std::ptr::null_mut();
-        unsafe { (f.animated_writes)(&mut out) };
+        unsafe { ba_rna_animated_writes(&mut out) };
         let json = unsafe { take_owned_string(out) };
         match serde_json::from_str(&json) {
             Ok(serde_json::Value::Array(entries)) => entries,

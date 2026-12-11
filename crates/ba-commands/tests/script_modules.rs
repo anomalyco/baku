@@ -708,21 +708,9 @@ fn dynamic_import_uses_module_paths_like_a_static_one() {
     });
 }
 
-/// An installed library older than the binding runs scripts without bpy's RNA; skip then.
-fn rna_available() -> bool {
-    let available = blender_sys::rna::available();
-    if !available {
-        eprintln!("skipped: {}", blender_sys::rna::UNAVAILABLE);
-    }
-    available
-}
-
 #[test]
 fn bpy_and_mathutils_import_statically_and_dynamically_as_the_programs_own() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let root = temp_dir("builtins");
         let out = s
@@ -761,9 +749,6 @@ fn bpy_and_mathutils_import_statically_and_dynamically_as_the_programs_own() {
 #[test]
 fn a_modules_top_level_uses_bpy_and_mathutils_and_shares_their_wrappers() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let root = temp_dir("top-level");
         fs::write(

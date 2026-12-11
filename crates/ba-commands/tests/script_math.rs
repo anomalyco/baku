@@ -396,23 +396,12 @@ return {
     });
 }
 
-fn rna_available() -> bool {
-    let available = blender_sys::rna::available();
-    if !available {
-        eprintln!("skipped: {}", blender_sys::rna::UNAVAILABLE);
-    }
-    available
-}
-
 /// bpy's shapes on the RNA side: a Matrix property is a Matrix (m[r][c], .translation, rows),
 /// a fixed-length float property is a live Vector/Euler/Quaternion/Color whose writes go
 /// straight back, its methods are mathutils', and returning one serializes as plain numbers.
 #[test]
 fn rna_properties_are_mathutils_types() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-script-math-rna");
         let out = s.script(
             r#"const ob = D.objects.new('probe', null);
@@ -591,9 +580,6 @@ return { matrix, liveVector, normalized, euler, quat, color, byMatrix, byFlat, b
 #[test]
 fn returning_mathutils_values_serializes_numbers() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-script-math-return");
         s.script(
             r#"const ob = D.objects.new('return_probe', null);
@@ -634,9 +620,6 @@ return 1;"#,
 #[test]
 fn mathutils_values_behave_as_in_bpy() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-script-math-bpy-traps");
         let out = s.script(
             r#"const ob = D.objects.new('traps', null);
@@ -744,9 +727,6 @@ return { length, mul, primitive, byTranslation, byTranslationX, byElement, rerea
 #[test]
 fn quaternions_vectors_and_sequences_follow_bpy() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-script-math-bpy-traps-2");
         let out = s.script(
             r#"const ob = D.objects.new('traps2', null);
@@ -827,9 +807,6 @@ return { quat, euler, vec, keys, seq };"#,
 #[test]
 fn world_to_camera_view_matches_blender() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-script-math-w2cv");
         let out = s.script(
             r#"import { world_to_camera_view } from 'bpy_extras.object_utils';

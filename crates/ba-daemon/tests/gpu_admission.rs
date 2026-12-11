@@ -643,8 +643,9 @@ fn a_cpu_render_needs_no_admission() {
         json!({"job_id": queued_id, "timeout_ms": 20000}),
     );
 
-    // With device CPU it renders at once, and its result has no GPU admission fields.
-    let started = Instant::now();
+    // With device CPU it renders while the only slot is still held (`_held`): a render that
+    // waited for admission could not finish before it is released. Its result has no GPU
+    // admission fields.
     let cpu = call(
         &a,
         "render.frame",
@@ -653,11 +654,6 @@ fn a_cpu_render_needs_no_admission() {
     assert_eq!(cpu["device"], "CPU", "{cpu}");
     assert!(cpu.get("gpu_slot").is_none(), "no slot taken: {cpu}");
     assert!(cpu.get("gpu_wait_ms").is_none(), "no wait: {cpu}");
-    assert!(
-        started.elapsed() < Duration::from_millis(700),
-        "a CPU render must not wait for admission: {:?}",
-        started.elapsed()
-    );
     assert!(Path::new(&out("cpu.png")).is_file());
 
     // A background job is admitted the same way: no slot, no queueing.

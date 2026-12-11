@@ -9,15 +9,6 @@ use ba_spec::SpecRegistry;
 use blender_sys::{BlenderEngine, shared_engine};
 use serde_json::{Value, json};
 
-/// An installed library older than the binding runs scripts without D and C; skip then.
-fn rna_available() -> bool {
-    let available = blender_sys::rna::available();
-    if !available {
-        eprintln!("skipped: {}", blender_sys::rna::UNAVAILABLE);
-    }
-    available
-}
-
 struct Session<'a> {
     eng: &'a BlenderEngine,
     handlers: HandlerRegistry,
@@ -64,9 +55,6 @@ impl<'a> Session<'a> {
 #[test]
 fn properties_vectors_enums_and_pointers() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -116,9 +104,6 @@ fn properties_vectors_enums_and_pointers() {
 #[test]
 fn collections_and_functions() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -175,9 +160,6 @@ fn collections_and_functions() {
 #[test]
 fn removed_data_raises_instead_of_crashing() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -231,9 +213,6 @@ fn removed_data_raises_instead_of_crashing() {
 #[test]
 fn foreach_shape_keys_and_keyframes() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -278,9 +257,6 @@ fn foreach_shape_keys_and_keyframes() {
 #[test]
 fn file_functions_and_preferences_are_refused() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -309,9 +285,6 @@ fn file_functions_and_preferences_are_refused() {
 #[test]
 fn uncaught_rna_errors_name_the_program_line() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let err = s
             .call(
@@ -330,9 +303,6 @@ fn uncaught_rna_errors_name_the_program_line() {
 #[test]
 fn modules_see_d_and_c() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let dir = std::env::temp_dir().join(format!("ba-script-rna-mod-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("module dir");
@@ -357,9 +327,6 @@ fn modules_see_d_and_c() {
 #[test]
 fn rna_errors_carry_codes() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -390,9 +357,6 @@ fn rna_errors_carry_codes() {
 #[test]
 fn rna_runs_on_blenders_thread_while_computing() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -413,9 +377,6 @@ fn rna_runs_on_blenders_thread_while_computing() {
 #[test]
 fn bpy_spellings_work() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -458,9 +419,6 @@ fn bpy_spellings_work() {
 #[test]
 fn a_ported_bpy_snippet_runs() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -490,9 +448,6 @@ fn a_ported_bpy_snippet_runs() {
 #[test]
 fn handles_survive_other_edits_and_end_only_with_their_data() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -565,9 +520,6 @@ fn handles_survive_other_edits_and_end_only_with_their_data() {
 #[test]
 fn function_results_and_evaluated_data_stay_valid() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -604,9 +556,6 @@ fn function_results_and_evaluated_data_stay_valid() {
 #[test]
 fn id_properties_by_subscript() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -659,9 +608,6 @@ fn id_properties_by_subscript() {
 #[test]
 fn new_ids_at_reused_addresses_are_valid() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -697,9 +643,6 @@ fn new_ids_at_reused_addresses_are_valid() {
 #[test]
 fn members_win_and_programs_may_shadow_d_and_c() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -725,9 +668,6 @@ fn members_win_and_programs_may_shadow_d_and_c() {
 #[test]
 fn non_integer_keys_frozen_prototypes_null_group_delete_and_forged_handles() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -776,9 +716,6 @@ fn non_integer_keys_frozen_prototypes_null_group_delete_and_forged_handles() {
 #[test]
 fn rna_shim_safety_uaf_type_confusion_preferences_files_and_eval_collections() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -901,9 +838,6 @@ fn rna_shim_safety_uaf_type_confusion_preferences_files_and_eval_collections() {
 #[test]
 fn dynamic_string_and_array_outputs() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -936,9 +870,6 @@ fn dynamic_string_and_array_outputs() {
 #[test]
 fn id_properties_refuse_evaluated_and_temporary_ids() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -981,9 +912,6 @@ fn id_properties_refuse_evaluated_and_temporary_ids() {
 #[test]
 fn function_returned_depsgraph_outlives_later_calls() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -1019,9 +947,6 @@ fn function_returned_depsgraph_outlives_later_calls() {
 #[test]
 fn runtime_registered_structs_resolve_like_any_other() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -1112,9 +1037,6 @@ fn runtime_registered_structs_resolve_like_any_other() {
 #[test]
 fn mesh_shade_smooth_and_flat_set_every_polygon() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -1144,9 +1066,6 @@ fn mesh_shade_smooth_and_flat_set_every_polygon() {
 #[test]
 fn object_users_collection_spreads_and_moves_between_collections() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -1182,9 +1101,6 @@ fn object_users_collection_spreads_and_moves_between_collections() {
 #[test]
 fn bpy_collections_spread_into_arrays() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -1225,9 +1141,6 @@ fn bpy_collections_spread_into_arrays() {
 #[test]
 fn collection_find_with_a_function_names_the_array_form() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -1271,9 +1184,6 @@ fn collection_find_with_a_function_names_the_array_form() {
 #[test]
 fn delete_removes_id_properties_as_bpy_del_does() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         s.run(
             r#"
@@ -1322,9 +1232,6 @@ fn delete_removes_id_properties_as_bpy_del_does() {
 #[test]
 fn near_names_are_refused_for_dot_access_only() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -1366,9 +1273,6 @@ fn near_names_are_refused_for_dot_access_only() {
 #[test]
 fn refused_file_functions_name_what_exists() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let lib = std::env::temp_dir().join(format!("ba-refused-lib-{}.blend", std::process::id()));
         s.run("D.materials.new('LibMat').use_fake_user = true; return 1;");
@@ -1457,9 +1361,6 @@ fn refused_file_functions_name_what_exists() {
 #[test]
 fn an_id_is_one_object_across_function_calls() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let png = std::env::temp_dir().join(format!("ba-identity-{}.png", std::process::id()));
         image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]))

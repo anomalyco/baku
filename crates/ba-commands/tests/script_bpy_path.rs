@@ -9,15 +9,6 @@ use blender_sys::{BlenderEngine, shared_engine};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-/// An installed library older than the binding runs scripts without D and C; skip then.
-fn rna_available() -> bool {
-    let available = blender_sys::rna::available();
-    if !available {
-        eprintln!("skipped: {}", blender_sys::rna::UNAVAILABLE);
-    }
-    available
-}
-
 struct Session<'a> {
     eng: &'a BlenderEngine,
     handlers: HandlerRegistry,
@@ -78,9 +69,6 @@ fn js(path: &std::path::Path) -> String {
 #[test]
 fn an_unsaved_file_leaves_double_slash_and_relpath_resolves_against_the_cwd() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let cwd = std::env::current_dir().unwrap();
         let out = s.run(&format!(
@@ -107,9 +95,6 @@ fn an_unsaved_file_leaves_double_slash_and_relpath_resolves_against_the_cwd() {
 #[test]
 fn abspath_and_relpath_resolve_against_the_saved_file() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let dir = temp_dir("saved");
         let blend = dir.join("shot.blend");
@@ -148,9 +133,6 @@ fn abspath_and_relpath_resolve_against_the_saved_file() {
 #[test]
 fn path_helpers_give_what_bpy_gives() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"return {
@@ -254,9 +236,6 @@ fn path_helpers_give_what_bpy_gives() {
 #[test]
 fn resolve_ncase_matches_directory_entries() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let dir = temp_dir("ncase");
         std::fs::create_dir_all(dir.join("Dir/Sub")).unwrap();

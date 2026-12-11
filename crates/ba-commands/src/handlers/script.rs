@@ -641,28 +641,11 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// The builtin module "bpy_extras.object_utils": world_to_camera_view, as Blender's.
     const BPY_EXTRAS_OBJECT_UTILS: &str = include_str!("bpy_extras_object_utils.js");
 
-    /// "bpy" in a build without the RNA binding: data and context say they are missing.
-    const BPY_WITHOUT_RNA: &str = "export const data = __rna.D;
-export const context = __rna.C;
-export default Object.freeze({ data, context });
-";
-
     /// The program's first line: it imports the builtins, so their one instance in the run is
     /// the program's, and makes the program's conveniences globals (D, C, bpy, mathutils and
     /// its types, globalThis), which the program may shadow. A module's top level runs before
-    /// it, so a module imports what it uses.
-    const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __ba_mathutils from "mathutils"; for (const [__ba_name, __ba_value] of [["D", __ba_bpy.data], ["C", __ba_bpy.context], ["bpy", __ba_bpy.default], ["mathutils", __ba_mathutils.default], ["Vector", __ba_mathutils.Vector], ["Matrix", __ba_mathutils.Matrix], ["Euler", __ba_mathutils.Euler], ["Quaternion", __ba_mathutils.Quaternion], ["Color", __ba_mathutils.Color]]) { __rna.global(__ba_name, __ba_value); }"#;
-
-    /// [`STUB`] and, with the RNA binding, globalThis, whose keys are the globals.
-    fn stub(with_rna: bool) -> String {
-        if with_rna {
-            format!(
-                r#"{STUB} __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#
-            )
-        } else {
-            STUB.to_string()
-        }
-    }
+    /// it, so a module imports what it uses. globalThis's keys are the globals.
+    const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __ba_mathutils from "mathutils"; for (const [__ba_name, __ba_value] of [["D", __ba_bpy.data], ["C", __ba_bpy.context], ["bpy", __ba_bpy.default], ["mathutils", __ba_mathutils.default], ["Vector", __ba_mathutils.Vector], ["Matrix", __ba_mathutils.Matrix], ["Euler", __ba_mathutils.Euler], ["Quaternion", __ba_mathutils.Quaternion], ["Color", __ba_mathutils.Color]]) { __rna.global(__ba_name, __ba_value); } __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#;
 
     type Builtins = Vec<(&'static str, CompiledModule)>;
 
@@ -675,7 +658,7 @@ export default Object.freeze({ data, context });
 "#;
 
     /// The builtin modules, compiled once per process.
-    fn builtins(with_rna: bool) -> Result<&'static [(&'static str, CompiledModule)], CommandError> {
+    fn builtins() -> Result<&'static [(&'static str, CompiledModule)], CommandError> {
         fn compile(bpy: &str) -> Result<Builtins, String> {
             let bpy = format!("{bpy}{FS}");
             [
@@ -691,14 +674,9 @@ export default Object.freeze({ data, context });
             })
             .collect()
         }
-        static WITH_RNA: OnceLock<Result<Builtins, String>> = OnceLock::new();
-        static WITHOUT_RNA: OnceLock<Result<Builtins, String>> = OnceLock::new();
-        let compiled = if with_rna {
-            WITH_RNA.get_or_init(|| compile(BPY))
-        } else {
-            WITHOUT_RNA.get_or_init(|| compile(BPY_WITHOUT_RNA))
-        };
-        compiled
+        static COMPILED: OnceLock<Result<Builtins, String>> = OnceLock::new();
+        COMPILED
+            .get_or_init(|| compile(BPY))
             .as_deref()
             .map_err(|message| CommandError::new(ErrorCode::InternalError, message.clone()))
     }
@@ -1092,15 +1070,13 @@ export default Object.freeze({ data, context });
         {
             roots.0.push(dir.to_path_buf());
         }
-        // An older library has no RNA binding: the program runs without D and C.
-        let with_rna = rna::available();
-        let source = format!("{}\n{code}", stub(with_rna));
+        let source = format!("{STUB}\n{code}");
         // The program was measured above; its source has the stub's line too.
         let (modules, loader) = script_modules::modules(
             &roots,
             entry.as_deref(),
             max_source + source.len() - code.len(),
-            builtins(with_rna)?,
+            builtins()?,
         );
         let mut shape = Shape {
             detail: params
@@ -1160,9 +1136,7 @@ export default Object.freeze({ data, context });
             waits: Arc::default(),
             spent: AtomicBool::new(false),
         });
-        if with_rna {
-            rna::begin().map_err(crate::handlers::scene::shim_err)?;
-        }
+        rna::begin().map_err(crate::handlers::scene::shim_err)?;
         // The program runs on this thread, Blender's, so every RNA access is a direct call; its
         // host functions reach ctx through ACTIVE while it runs.
         let mut active = Active {
@@ -1189,17 +1163,14 @@ export default Object.freeze({ data, context });
                     limits,
                     &commands,
                     (Arc::clone(&fs), Arc::clone(&written)),
-                    with_rna,
                     Arc::clone(&budget),
                 )
             }))
         };
         let imports = loader.stats();
         let mut run = std::mem::take(&mut active.run);
-        if with_rna {
-            run.warnings
-                .extend(animated_write_warnings(&rna::animated_writes()));
-        }
+        run.warnings
+            .extend(animated_write_warnings(&rna::animated_writes()));
         run.files.extend(
             written
                 .lock()
@@ -1588,7 +1559,6 @@ export default Object.freeze({ data, context });
         limits: Limits,
         commands: &[String],
         fs: (Arc<crate::handlers::script_fs::Roots>, Written),
-        with_rna: bool,
         budget: Arc<Budget>,
     ) -> Option<Outcome> {
         let fs = fs_object(fs.0, fs.1);
@@ -1601,24 +1571,7 @@ export default Object.freeze({ data, context });
             entries.push(("search".into(), HostValue::Function(search_fn())));
         }
         let data = HostValue::from_json(&data);
-        let rna = if with_rna {
-            rna_functions()
-        } else {
-            let unavailable =
-                HostValue::Object(vec![("unavailable".into(), rna::UNAVAILABLE.into())]);
-            HostValue::Object(vec![
-                ("D".into(), unavailable.clone()),
-                ("C".into(), unavailable),
-                (
-                    "global".into(),
-                    HostValue::Function(HostFunction::direct(rna_global)),
-                ),
-                (
-                    "hi".into(),
-                    HostValue::Function(HostFunction::direct(rna_host_items)),
-                ),
-            ])
-        };
+        let rna = rna_functions();
         let program = Runtime::make()
             .globals(move |_| {
                 [

@@ -15,15 +15,6 @@ use ba_spec::SpecRegistry;
 use blender_sys::{BlenderEngine, shared_engine};
 use serde_json::{Value, json};
 
-/// An installed library older than the binding runs scripts without D and C; skip then.
-fn rna_available() -> bool {
-    let available = blender_sys::rna::available();
-    if !available {
-        eprintln!("skipped: {}", blender_sys::rna::UNAVAILABLE);
-    }
-    available
-}
-
 struct Session<'a> {
     eng: &'a BlenderEngine,
     handlers: HandlerRegistry,
@@ -126,9 +117,6 @@ fn temp_root() -> std::path::PathBuf {
 #[test]
 fn modelling_primitives_meshes_uv_modifiers_and_curves() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-cap-modelling");
         let out = s.run(
             r#"
@@ -355,9 +343,6 @@ fn modelling_primitives_meshes_uv_modifiers_and_curves() {
 #[test]
 fn rigging_armature_bones_pose_weights_and_controls() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-cap-rigging");
         let out = s.run(
             r#"
@@ -469,9 +454,6 @@ fn rigging_armature_bones_pose_weights_and_controls() {
 #[test]
 fn drivers_on_objects_lights_sockets_and_custom_properties() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-cap-drivers");
         let out = s.run(
             r#"
@@ -640,9 +622,6 @@ fn drivers_on_objects_lights_sockets_and_custom_properties() {
 #[test]
 fn ik_and_object_constraints() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-cap-constraints");
         let out = s.run(
             r#"
@@ -747,9 +726,6 @@ fn ik_and_object_constraints() {
 #[test]
 fn animation_nla_and_timeline_markers() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-cap-animation");
         let out = s.run(
             r#"
@@ -937,9 +913,6 @@ fn animation_nla_and_timeline_markers() {
 #[test]
 fn shape_keys_edit_key_and_remove() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-cap-shapekeys");
         let out = s.run(
             r#"
@@ -997,9 +970,6 @@ fn shape_keys_edit_key_and_remove() {
 #[test]
 fn materials_shader_nodes_images_and_world() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-cap-materials");
         let out = s.run(
             r#"
@@ -1153,9 +1123,6 @@ fn materials_shader_nodes_images_and_world() {
 #[test]
 fn geometry_nodes_modifier_evaluates() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-cap-geonodes");
         let out = s.run(
             r#"
@@ -1220,9 +1187,6 @@ fn geometry_nodes_modifier_evaluates() {
 #[test]
 fn lights_and_light_linking() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-cap-lights");
         let out = s.run(
             r#"
@@ -1270,9 +1234,6 @@ fn lights_and_light_linking() {
 #[test]
 fn cameras_projection_fit_and_rays() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-cap-cameras");
         let out = s.run(
             r#"
@@ -1375,9 +1336,6 @@ fn cameras_projection_fit_and_rays() {
 #[test]
 fn compositor_node_group_is_bound() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-cap-compositor");
         let out = s.run(
             r#"
@@ -1444,9 +1402,6 @@ fn compositor_node_group_is_bound() {
 #[test]
 fn rigidbody_bake_to_keyframes_and_clear() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-cap-bake");
         let out = s.run(
             r#"
@@ -1586,9 +1541,6 @@ fn rigidbody_bake_to_keyframes_and_clear() {
 #[test]
 fn assets_mark_library_load_and_export() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-cap-assets");
         let root = temp_root().join("assets");
         std::fs::create_dir_all(&root).unwrap();
@@ -1762,9 +1714,6 @@ fn assets_mark_library_load_and_export() {
 #[test]
 fn inspect_snapshot_schema_and_cpu_render() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-cap-inspect");
         let root = temp_root().join("inspect");
         std::fs::create_dir_all(&root).unwrap();
@@ -2035,9 +1984,6 @@ fn inspect_snapshot_schema_and_cpu_render() {
 #[test]
 fn every_deleted_command_replacement_proven() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng, "teartest-cap-replacements");
 
         // object.drop: a ray from under the raised cube finds the floor at z=0; the cube is
