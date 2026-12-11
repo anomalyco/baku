@@ -823,20 +823,41 @@ impl Daemon {
     pub fn finish(&mut self) -> Result<(), Failure> {
         self.finished = true;
         self.refresh();
-        if let Some(m) = &self.manager {
-            m.stop(&self.session).map_err(|e| {
-                Failure::assert("M-ALL-3@stop", format!("SessionManager::stop: {e}"))
-            })?;
+        let stopped = if let Some(m) = &self.manager {
+            m.stop(&self.session)
+                .map(|_| ())
+                .map_err(|e| Failure::assert("M-ALL-3@stop", format!("SessionManager::stop: {e}")))
         } else if self.alive() {
-            let mut c = self.client()?;
-            c.call("session.shutdown", json!({}))?
-                .expect_ok("M-ALL-3@stop")?;
-        }
+            self.client().and_then(|mut c| {
+                c.call("session.shutdown", json!({}))?
+                    .expect_ok("M-ALL-3@stop")
+                    .map(|_| ())
+            })
+        } else {
+            Ok(())
+        };
+        // Reaped whether or not the stop went through (a daemon dying as it is asked to stop).
         wait_gone(&self.lock, Instant::now() + Duration::from_secs(20));
-        if let Some(c) = self.child.as_mut() {
-            let _ = c.try_wait();
-        }
+        self.reap(Duration::from_secs(10));
+        stopped?;
         self.check_leaks()
+    }
+
+    /// Waits for a direct daemon (this process's child) to exit, up to `grace`, then SIGKILLs and
+    /// waits: a child nobody waits for stays a zombie until tear exits. Its life lock is released
+    /// a moment before the process ends, so a lock that is free says nothing about the reaping.
+    fn reap(&mut self, grace: Duration) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let deadline = Instant::now() + grace;
+        while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
     }
 
     /// M-ALL-3 now: what of this daemon survives (empty when nothing).
@@ -927,9 +948,7 @@ impl Drop for Daemon {
             wait_gone(&self.lock, Instant::now() + Duration::from_secs(5));
             cleaned.push(format!("killed pid {}", holder.pid));
         }
-        if let Some(c) = self.child.as_mut() {
-            let _ = c.try_wait();
-        }
+        self.reap(Duration::ZERO);
         if self.socket.exists() {
             let _ = std::fs::remove_file(&self.socket);
             cleaned.push("socket".into());
@@ -1077,6 +1096,52 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(c.name.as_deref(), Some("M-ALL-1@connect"));
+    }
+
+    /// Whether `pid` is a zombie child of this process: exited and never waited for.
+    fn zombie_child(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        // pid (comm) state ppid ...: comm may hold spaces, so read after its closing paren.
+        let rest = &stat[stat.rfind(')').map_or(0, |i| i + 2)..];
+        let mut fields = rest.split_whitespace();
+        let state = fields.next();
+        let ppid = fields.next().and_then(|p| p.parse::<u32>().ok());
+        state == Some("Z") && ppid == Some(std::process::id())
+    }
+
+    /// Every way a trial's direct daemon ends (finished cleanly, SIGKILLed then finished, dropped
+    /// without finishing, as a failing trial does) leaves no zombie: tear reaps each child as it
+    /// is done with it, not when it exits.
+    #[test]
+    fn ended_daemons_leave_no_zombie_children() {
+        if !have_bins() {
+            return;
+        }
+        let mut pids = Vec::new();
+        for trial in 0..3 {
+            let name = format!("harness-reap-{trial}");
+            let mut clean = Daemon::start(&ctx_in("reap", 8), DaemonOpts::direct(&name)).unwrap();
+            pids.push(clean.pid());
+            clean.finish().unwrap();
+            let mut killed =
+                Daemon::start(&ctx_in("reap", 8), DaemonOpts::direct(&format!("{name}-k")))
+                    .unwrap();
+            pids.push(killed.pid());
+            assert!(killed.signal(libc::SIGKILL));
+            let _ = killed.finish();
+            let dropped =
+                Daemon::start(&ctx_in("reap", 8), DaemonOpts::direct(&format!("{name}-d")))
+                    .unwrap();
+            pids.push(dropped.pid());
+            drop(dropped);
+            let zombies: Vec<u32> = pids.iter().copied().filter(|&p| zombie_child(p)).collect();
+            assert!(
+                zombies.is_empty(),
+                "trial {trial}: zombie daemons {zombies:?} of {pids:?}"
+            );
+        }
     }
 
     /// A daemon is stopped before its trial folder goes: SIGKILLed while its runtime folder is
