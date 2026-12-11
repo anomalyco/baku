@@ -1,6 +1,8 @@
 //! The movie writer gets the same frames whether its image files are decoded one at a time
 //! (one file per ba_movie_append_files call) or in parallel (all files in one call): the MP4s are
-//! byte-identical, with and without sound. Cycles CPU, so it runs without a GPU.
+//! byte-identical, with and without sound, except the value of the `©day` metadata tag, the wall
+//! clock time Blender's writer stamps each movie with (the scene's Date stamp, as stock writes it).
+//! Cycles CPU, so it runs without a GPU.
 
 #![cfg(feature = "script")]
 
@@ -71,6 +73,25 @@ fn write_wav(path: &Path, seconds: f64) {
     std::fs::write(path, bytes).unwrap();
 }
 
+/// The movie with its `©day` value (the encode's date and time) zeroed: the `data` box that
+/// follows the tag's header is [size, "data", type, locale, value].
+fn without_encode_time(mut movie: Vec<u8>) -> Vec<u8> {
+    let tag = b"\xa9day";
+    let at = movie
+        .windows(4)
+        .position(|w| w == tag)
+        .expect("the movie has a \u{a9}day tag");
+    let data = at + 4;
+    assert_eq!(
+        &movie[data + 4..data + 8],
+        b"data",
+        "the \u{a9}day tag's data box"
+    );
+    let size = u32::from_be_bytes(movie[data..data + 4].try_into().unwrap()) as usize;
+    movie[data + 16..data + size].fill(0);
+    movie
+}
+
 #[test]
 fn frames_decoded_in_parallel_give_the_same_movie() {
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
@@ -114,7 +135,7 @@ fn frames_decoded_in_parallel_give_the_same_movie() {
                 movie::append_files(&frames).unwrap();
             }
             movie::end().unwrap();
-            std::fs::read(&video).unwrap()
+            without_encode_time(std::fs::read(&video).unwrap())
         };
         let serial = encode("serial.mp4", true);
         let parallel = encode("parallel.mp4", false);
