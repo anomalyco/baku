@@ -82,7 +82,6 @@ fn a_cancelled_eevee_render_stops_at_its_next_sample() {
             .env("BLENDER_AGENT_CONFIG", config.as_os_str()),
     );
     manager.set_init_gpu(true);
-    manager.set_boot_timeout(Duration::from_secs(120));
     let a = manager.ensure_running(SESSION).expect("daemon");
     let _cleanup = Cleanup(manager.clone());
     call(
