@@ -11,7 +11,6 @@
 set -eu
 cd "$(dirname "$0")/.."
 runs=${1:-5}
-target=${CARGO_TARGET_DIR:-$PWD/target}
 
 stock=${BA_STOCK_BLENDER:-$HOME/opt/blender/blender}
 if [ -x "$stock" ]; then
