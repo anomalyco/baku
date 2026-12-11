@@ -345,6 +345,24 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
     result
 }
 
+/// The line a daemon logs once at startup for the `BLENDER_AGENT_*` variables among `names`:
+/// nothing reads them since blender-agent was renamed Baku, each is now `BAKU_*`. A report,
+/// not compatibility: None when there are none.
+pub fn renamed_env_notice(names: impl IntoIterator<Item = String>) -> Option<String> {
+    const OLD: &str = "BLENDER_AGENT_";
+    let mut old: Vec<String> = names.into_iter().filter(|n| n.starts_with(OLD)).collect();
+    if old.is_empty() {
+        return None;
+    }
+    old.sort();
+    let new: Vec<String> = old.iter().map(|n| n.replacen(OLD, "BAKU_", 1)).collect();
+    Some(format!(
+        "[ba-daemon] warning: ignored {}: renamed to {}",
+        old.join(", "),
+        new.join(", ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,22 +405,4 @@ mod tests {
             4 * 1024 * 1024 * 1024
         );
     }
-}
-
-/// The line a daemon logs once at startup for the `BLENDER_AGENT_*` variables among `names`:
-/// nothing reads them since blender-agent was renamed Baku, each is now `BAKU_*`. A report,
-/// not compatibility: None when there are none.
-pub fn renamed_env_notice(names: impl IntoIterator<Item = String>) -> Option<String> {
-    const OLD: &str = "BLENDER_AGENT_";
-    let mut old: Vec<String> = names.into_iter().filter(|n| n.starts_with(OLD)).collect();
-    if old.is_empty() {
-        return None;
-    }
-    old.sort();
-    let new: Vec<String> = old.iter().map(|n| n.replacen(OLD, "BAKU_", 1)).collect();
-    Some(format!(
-        "[ba-daemon] warning: ignored {}: renamed to {}",
-        old.join(", "),
-        new.join(", ")
-    ))
 }
