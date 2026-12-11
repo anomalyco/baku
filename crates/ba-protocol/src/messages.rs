@@ -9,7 +9,7 @@ use serde_json::Value;
 /// changes (a new frame kind, error code or envelope shape), never for a release that leaves it
 /// alone; a daemon refuses a request with another (or no) version, before running it
 /// (`tests/wire_version.rs` fails until a wire change bumps it).
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// How often a daemon writes [`keepalive`] on a connection whose request it is still working on.
 /// Clients therefore never bound how long a command runs (commands bound themselves: script.run's
@@ -29,32 +29,12 @@ pub fn keepalive() -> Value {
     serde_json::json!({"keepalive": true})
 }
 
-/// Environment variable an external scheduler sets while it holds GPU admission for the
-/// command it runs (for example a flock-based GPU slot wrapper). Clients copy it into each
-/// request's `gpu_admitted`; a daemon whose own environment has it treats every call as
-/// admitted.
-pub const ENV_GPU_ADMITTED: &str = "BLENDER_AGENT_GPU_ADMITTED";
-
-/// True when [`ENV_GPU_ADMITTED`] is set to 1/true/yes/on in this process.
-pub fn env_gpu_admitted() -> bool {
-    std::env::var(ENV_GPU_ADMITTED).is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct Request {
     pub id: Option<String>,
     pub cmd: String,
     pub params: Value,
     pub token: Option<String>,
-    /// The caller already holds GPU admission from an external scheduler: renders of this call
-    /// take no blender-agent GPU slot. Omitted from the wire when false.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub gpu_admitted: bool,
     /// The sender's [`PROTOCOL_VERSION`]; 0 when the request carried none.
     pub protocol: u32,
 }
@@ -71,8 +51,6 @@ struct RequestRepr {
     #[serde(default)]
     token: Option<String>,
     #[serde(default)]
-    gpu_admitted: bool,
-    #[serde(default)]
     protocol: u32,
 }
 
@@ -83,7 +61,6 @@ impl From<RequestRepr> for Request {
             cmd: repr.cmd,
             params: repr.params,
             token: repr.token,
-            gpu_admitted: repr.gpu_admitted,
             protocol: repr.protocol,
         }
     }
@@ -102,7 +79,6 @@ impl Request {
             cmd: cmd.into(),
             params,
             token: None,
-            gpu_admitted: false,
             protocol: PROTOCOL_VERSION,
         }
     }
@@ -114,11 +90,6 @@ impl Request {
 
     pub fn with_token(mut self, token: impl Into<String>) -> Self {
         self.token = Some(token.into());
-        self
-    }
-
-    pub fn with_gpu_admitted(mut self, admitted: bool) -> Self {
-        self.gpu_admitted = admitted;
         self
     }
 }

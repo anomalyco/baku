@@ -169,7 +169,6 @@ fn fresh_connections_and_cli_process_ping_are_answered() {
         cmd: "session.ping".into(),
         params: json!({}),
         token: Some(token.clone()),
-        gpu_admitted: false,
         protocol: ba_protocol::PROTOCOL_VERSION,
     };
     // Warm up 2 connections.
@@ -242,7 +241,6 @@ fn fresh_connections_and_cli_process_ping_are_answered() {
         cmd: "session.shutdown".into(),
         params: json!({}),
         token: Some(token),
-        gpu_admitted: false,
         protocol: ba_protocol::PROTOCOL_VERSION,
     };
     if let Ok(mut s) = UnixStream::connect(&sock_path) {
@@ -363,7 +361,6 @@ fn cli_and_mcp_submit_background_jobs() {
         cmd: "scene.inspect".into(),
         params: json!({"background": true, "job_name": 3}),
         token: Some(daemon.token().to_string()),
-        gpu_admitted: false,
         protocol: ba_protocol::PROTOCOL_VERSION,
     };
     let mut s = UnixStream::connect(daemon.socket()).expect("connect");

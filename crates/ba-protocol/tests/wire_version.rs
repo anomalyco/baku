@@ -8,15 +8,26 @@ use ba_protocol::{
 };
 use serde_json::{Value, json};
 
-const WIRES: &[(u32, &str)] = &[(
-    3,
-    "codes: AUTH_ERROR PARSE_ERROR UNKNOWN_COMMAND VALIDATION_ERROR NOT_FOUND INVALID_STATE DRIVER_UNSAFE BLENDER_ERROR JOB_CANCELLED SESSION_STOPPING TIMEOUT SCRIPT_ERROR INTERNAL_ERROR\n\
+const WIRES: &[(u32, &str)] = &[
+    (
+        3,
+        "codes: AUTH_ERROR PARSE_ERROR UNKNOWN_COMMAND VALIDATION_ERROR NOT_FOUND INVALID_STATE DRIVER_UNSAFE BLENDER_ERROR JOB_CANCELLED SESSION_STOPPING TIMEOUT SCRIPT_ERROR INTERNAL_ERROR\n\
      keepalive: {\"keepalive\":true}\n\
      request: cmd gpu_admitted id params protocol token\n\
      response: build error id ms ok result\n\
      error: code details fix_hint message\n\
      progress: frame frames_done job_id progress stage total_frames",
-)];
+    ),
+    (
+        4,
+        "codes: AUTH_ERROR PARSE_ERROR UNKNOWN_COMMAND VALIDATION_ERROR NOT_FOUND INVALID_STATE DRIVER_UNSAFE BLENDER_ERROR JOB_CANCELLED SESSION_STOPPING TIMEOUT SCRIPT_ERROR INTERNAL_ERROR\n\
+         keepalive: {\"keepalive\":true}\n\
+         request: cmd id params protocol token\n\
+         response: build error id ms ok result\n\
+         error: code details fix_hint message\n\
+         progress: frame frames_done job_id progress stage total_frames",
+    ),
+];
 
 fn keys(value: Value) -> String {
     value
@@ -36,10 +47,7 @@ fn wire() -> String {
         fix_hint: Some("h".into()),
         details: Some(json!({})),
     };
-    let request = Request::new("c", json!({}))
-        .with_id("i")
-        .with_token("t")
-        .with_gpu_admitted(true);
+    let request = Request::new("c", json!({})).with_id("i").with_token("t");
     let response = Response::ok(Some("i".into()), json!({}), 1.0).with_build("b");
     let mut response = serde_json::to_value(response).unwrap();
     response["error"] = serde_json::to_value(&error).unwrap();

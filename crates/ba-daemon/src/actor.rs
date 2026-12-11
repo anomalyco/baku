@@ -110,13 +110,9 @@ impl Actor {
         shared.idle_for() >= limit
     }
 
-    fn dispatch(&mut self, req: &Request, admitted: &Admitted) -> Response {
-        handlers::gpu::with_admitted(req.gpu_admitted, || self.dispatch_admitted(req, admitted))
-    }
-
     /// `admitted` was validated as the request arrived (`server::admit`); nothing here checks it
     /// again.
-    fn dispatch_admitted(&mut self, req: &Request, admitted: &Admitted) -> Response {
+    fn dispatch(&mut self, req: &Request, admitted: &Admitted) -> Response {
         let started = Instant::now();
         let result = if handlers::config::is_control(admitted.cmd()) {
             // Config commands may consult scene state: evaluate what is pending first.
@@ -211,9 +207,7 @@ impl Actor {
         log(&format!("job {} started: {}", job_id, job.cmd));
         let started = Instant::now();
         handlers::session::work_started();
-        let outcome = cmd_jobs::with_job_scope(Arc::clone(&scope), || {
-            handlers::gpu::with_admitted(job.gpu_admitted, || self.execute_kind(&job))
-        });
+        let outcome = cmd_jobs::with_job_scope(Arc::clone(&scope), || self.execute_kind(&job));
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         let cancelled = cancel.load(Ordering::Relaxed) || self.queue.is_cancel_requested(&job_id);
         // A cancel that loses the race against a command that already finished is

@@ -547,7 +547,6 @@ fn do_submit(q: &JobQueue, model: &mut Model, kind: KindTag, named: bool) {
         kind: job_kind,
         session_id: "tear-pbt-jobs".to_string(),
         total_frames,
-        gpu_admitted: false,
     });
 
     model.next_seq += 1;

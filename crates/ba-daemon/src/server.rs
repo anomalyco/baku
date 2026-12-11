@@ -682,7 +682,6 @@ fn submit_job(
         kind,
         session_id: shared.session_id.clone(),
         total_frames,
-        gpu_admitted: req.gpu_admitted,
     });
     let wake_failed = tx.send(ActorMsg::Wake).is_err();
     if wake_failed {

@@ -17,10 +17,20 @@
 //! are ever removed; the queue directory, its `seq` and `admit.lock` and the slot files stay.
 //! Nobody waits on a deadline: a request waits until it gets a slot or its caller cancels.
 //!
-//! The slot files are compatible with processes that `flock` `<prefix>-<n>.lock` directly (a
-//! `gpu-slot.sh` wrapper, or a daemon from before the queue): they never share a slot with a
-//! queued request, though they do not queue themselves and may take a slot that frees before the
-//! first ticket's next poll.
+//! An external process (a stock Blender render, a benchmark harness) takes a slot the same way,
+//! with flock(2) and no PIDs: (1) create `<prefix>-queue/`; (2) lock `<prefix>-queue/seq`,
+//! read its decimal number (empty is 0), write back that number plus one and use it as `seq`,
+//! unlock; (3) create `.new-<pid>-<seq>` in the queue directory, lock it exclusively and keep
+//! it open, then rename it to `<rank:03>-<seq:020>.ticket`, rank = 100 - priority (priority 0
+//! is `100-`); (4) every 20 ms or so: lock `<prefix>-queue/admit.lock`, list `*.ticket` and
+//! `.new-*` sorted, try-lock each other entry (one you can lock is a dead waiter's: delete it),
+//! count the locked tickets that sort before yours as `ahead`, try-lock `<prefix>-<n>.lock` for
+//! n in 1..=gpu_slots and count the free ones; when `ahead` is 0 or below that count, keep a
+//! lock on one free slot file, delete and close the ticket, unlock admit.lock and render;
+//! otherwise unlock admit.lock and wait. Closing the slot file releases the slot. Processes that
+//! `flock` `<prefix>-<n>.lock` without queueing (a daemon from before the queue) never share a
+//! slot with a queued request either, but may take one that frees before the first ticket's next
+//! poll.
 //!
 //! A lock taken on a file that was replaced between open and lock is dropped and taken again
 //! (fstat == stat by device and inode).

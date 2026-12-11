@@ -44,7 +44,6 @@ fn ok(stream: &mut UnixStream, cmd: &str, params: Value) -> Value {
         cmd: cmd.to_string(),
         params: params.clone(),
         token: None,
-        gpu_admitted: false,
         protocol: ba_protocol::PROTOCOL_VERSION,
     };
     write_frame(stream, &request).expect("write request");
@@ -84,7 +83,6 @@ impl Drop for ShutdownOnDrop<'_> {
                 cmd: "session.shutdown".to_string(),
                 params: json!({}),
                 token: None,
-                gpu_admitted: false,
                 protocol: ba_protocol::PROTOCOL_VERSION,
             };
             if write_frame(&mut stream, &request).is_ok() {

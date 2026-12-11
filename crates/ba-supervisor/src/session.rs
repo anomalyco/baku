@@ -803,10 +803,7 @@ impl SessionManager {
                 "BLENDER_AGENT_IDLE_SHUTDOWN_SECS",
                 self.config.idle_shutdown_secs.to_string(),
             )
-            .env("BLENDER_AGENT_SESSION", session_id)
-            // External GPU admission belongs to the calling command, not to a daemon that
-            // outlives it: clients send it per request instead (Request::gpu_admitted).
-            .env_remove(ba_protocol::ENV_GPU_ADMITTED);
+            .env("BLENDER_AGENT_SESSION", session_id);
         for (key, value) in &self.daemon.env {
             command.env(key, value);
         }
@@ -1688,7 +1685,6 @@ fn exchange_value(
         cmd: cmd.to_string(),
         params,
         token: Some(token.to_string()),
-        gpu_admitted: ba_protocol::env_gpu_admitted(),
         protocol: ba_protocol::PROTOCOL_VERSION,
     };
     let response = exchange(socket_path, &request, timeout)

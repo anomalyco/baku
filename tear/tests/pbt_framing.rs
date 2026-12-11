@@ -707,7 +707,6 @@ fn request_gen() -> Gen<Request> {
         cmd,
         params,
         token,
-        gpu_admitted: false,
         protocol: ba_protocol::PROTOCOL_VERSION,
     })
 }

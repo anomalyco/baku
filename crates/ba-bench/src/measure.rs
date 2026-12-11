@@ -371,7 +371,6 @@ pub fn measure_ipc(repeat: usize, report: &mut Report) {
         cmd: "scene.inspect".into(),
         params: json!({"limit": 20, "include_bounds": true}),
         token: None,
-        gpu_admitted: false,
         protocol: ba_protocol::PROTOCOL_VERSION,
     };
     let small = Response::ok(
@@ -512,7 +511,6 @@ pub fn measure_cli_e2e(repeat: usize, report: &mut Report) {
             cmd: "session.ping".into(),
             params: json!({}),
             token: token.clone(),
-            gpu_admitted: false,
             protocol: ba_protocol::PROTOCOL_VERSION,
         };
         let mut ok_all = true;

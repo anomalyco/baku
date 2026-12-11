@@ -133,7 +133,6 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         cmd: command.to_string(),
         params: params.clone(),
         token: session.token.clone(),
-        gpu_admitted: ba_protocol::env_gpu_admitted(),
         protocol: ba_protocol::PROTOCOL_VERSION,
     };
     let mut result = connection.exchange(&request(&resolved));

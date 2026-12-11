@@ -57,7 +57,6 @@ fn call(stream: &mut UnixStream, cmd: &str, params: Value) -> Value {
         cmd: cmd.to_string(),
         params,
         token: Some(TOKEN.to_string()),
-        gpu_admitted: false,
         protocol: ba_protocol::PROTOCOL_VERSION,
     };
     write_frame(stream, &request).expect("write request");
