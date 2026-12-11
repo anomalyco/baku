@@ -1,13 +1,13 @@
 ---
-name: blender-style-pack
-description: Build, extend or review a Blender style pack (a "style kit") that agents use to make films in one consistent look - the library, figure skin, motion helper, set materials, controls, demo build.py, render recipe, README with measured costs, tests and lab stage, and how it plugs into the shared kit (character, scenekit, matkit, bkit) by registration. Use when inventing a new style, deciding what belongs to a style and what to a scene, adding a look variant, escalation knob or scene building block to an existing one, changing shared kit code that styles depend on, or making a film in a pack with blender-agent (fast path, per-shot review at strip size, production template, sound cue sheet). Generic: no style, story or production content.
+name: style-pack
+description: Build, extend or review a style pack (a "style kit" in a shared kit's `styles/`) that agents use to make films in one consistent look - the library, figure skin, motion helper, set materials, controls, demo build.py, render recipe, README with measured costs, tests and lab stage, and how it plugs into the shared kit (rig, scene, materials, helpers) by registration. Use when inventing a new style, deciding what belongs to a style and what to a scene, adding a look variant, escalation knob or scene building block to an existing one, changing shared kit code that styles depend on, or making a film in a pack with Baku (fast path, per-shot review at strip size, production template, sound cue sheet). Generic: no style, story or production content.
 ---
 
-# Blender style packs
+# Style packs
 
 A **style pack** is one folder that gives any agent a finished look: build a scene in it in minutes, render it headless in under a minute, and hand the saved `.blend` to the next agent without anything silently breaking. This skill is how to build one, extend one and use one. It was distilled from six packs built in two days (three of them invented from scratch by one agent and then extended) and from an analysis of 40 agent-hours of scene building. Every rule says why; the references hold the evidence and the detail.
 
-Load the base `blender` skill first (craft, kit APIs, API pitfalls, costs; it lives with the kit, in the kit's repository). This skill sits between it and a production skill. Paths below are relative to the kit root (`blender-kit/`).
+Load your kit's base skill first (craft, kit APIs, API pitfalls, costs), and the `baku` skill for driving Blender through Baku (`ba`: sessions, scripts, renders, the GPU queue). This skill sits between them and a production skill. Paths below are relative to the kit root; module and tool names (`bkit`, `scenekit`, `tools/build_digest.py`, ...) are examples of a kit's parts: use your kit's own.
 
 ## What a pack is, and what it is not
 
@@ -19,7 +19,7 @@ Load the base `blender` skill first (craft, kit APIs, API pitfalls, costs; it li
 
 Why: style code that crept into shared code had to be moved out again in three commits (face adapters, lab stages, set materials, walk-style and shading-mode names), and per-production prop modules got baked to one style's materials, so no other style could reuse them (`references/anatomy.md`). A production that needs something the pack cannot do adds it **to the pack** as a generic opt-in control, shows it in the demo and documents it; it never forks the pack.
 
-**The style is the look, not the place.** Figure construction, materials, camera and lens feel, render settings, colour handling and optional content controls are the style. What a scene contains, what state it is in and how it is lit belong to the scene, which builds them from the pack's blocks (`references/scope-and-blocks.md`). Why: one dial that bundled dirt, haze and a grade into a "look" assumed one kind of place; the owner sent it back, and the rework cost a full run and two re-rendered films.
+**The style is the look, not the place.** Figure construction, materials, camera and lens feel, render settings, colour handling and optional content controls are the style. What a scene contains, what state it is in and how it is lit belong to the scene, which builds them from the pack's blocks (`references/scope-and-blocks.md`). Why: one dial that bundled dirt, haze and a grade into a "look" assumed one kind of place; it was sent back in review, and the rework cost a full run and two re-rendered films.
 
 ## Rules
 
@@ -42,7 +42,7 @@ Ranked by how much time they saved or would have saved.
 **Legibility**
 
 9. **Judge everything at strip size and count pixels.** Text needs ~7 px of cap height to read at all and ~10 px where a 5/S, 8/B or 1/I carries meaning; draw ambiguous glyphs as geometry in the pack (`references/controls.md` "Text and UI"). Why: "1 KB" read as "I KB" at strip size and forced a pack change, rebuilds and re-renders of every affected film.
-10. **Light the action, not the room.** In dark or tinted variants, put a pale practical key where the story happens; keep coloured light for walls. Why: colour contrast vanishes under coloured light (a red prop on a red-lit floor disappeared), and a darker, dirtier variant of one pack was rejected by the owner as too dark.
+10. **Light the action, not the room.** In dark or tinted variants, put a pale practical key where the story happens; keep coloured light for walls. Why: colour contrast vanishes under coloured light (a red prop on a red-lit floor disappeared), and a darker, dirtier variant of one pack was rejected in review as too dark.
 
 **Cost**
 
@@ -51,7 +51,7 @@ Ranked by how much time they saved or would have saved.
 
 **Use**
 
-13. **Agents use the fast path** (`references/agent-workflow.md`): build with `python.run_file`, read the health of the build, inspect with `scene.object_inspect` instead of probe scripts, snapshot before risky edits, review per shot at strip size, render with `render.sequence` (`workers`) and wait with `job.wait`. Why: 19 % of active agent time was `sleep` polling (198 calls, 0 uses of `job.wait`), and about 30 probe scripts re-implemented `object_inspect`.
+13. **Agents use the fast path** (`references/agent-workflow.md`): build the `.blend` with `build.py` in Blender, open it once in a named Baku session, check it with `scene.validate`, inspect with `scene.object_inspect` instead of probe scripts, snapshot before risky edits, review per shot at strip size, render with `render.sequence` and wait with `job.wait`. Why: 19 % of active agent time was `sleep` polling (198 calls, 0 uses of `job.wait`), and about 30 probe scripts re-implemented `object_inspect`.
 14. **Place by measurement, not typed coordinates.** Measure figure and prop sizes, frame cameras from the measured frame height, and use spatial queries where available. Why: production builds held 25–246 hand-typed xyz tuples each, and cameras were retuned 2–5 times after sheets.
 
 **Scope and reuse** (`references/scope-and-blocks.md`)
@@ -69,7 +69,7 @@ Ranked by how much time they saved or would have saved.
 4. **Motion helper:** a `Take` with `pose`, the style's move verbs and `bake()`; hands in body space, keyed after the body.
 5. **Set materials:** `set_materials.py` mapping scenekit roles to the style's materials, so scenekit rooms and props take the look.
 6. **Demo `build.py`:** one set, one or two figures, one cut, every main control used once, and two or three recipes in unrelated settings behind a flag (rule 17). It is the regression test and the template productions start from.
-7. **Render recipe:** `render.sh` that builds, renders through blender-agent (ba queues it for a GPU slot itself), and encodes (nearest-neighbour scale when the look needs it). Cycles packs configure the device per session.
+7. **Render recipe:** `render.sh` that builds, renders through Baku (`ba` queues it for a GPU slot itself), and encodes (nearest-neighbour scale when the look needs it). Cycles packs set `scene.cycles.device = 'GPU'` in `setup()`, next to the engine (Baku never sets it, and a fresh scene says `CPU`).
 8. **Measure and write the README**, then tests (`references/costs-and-tests.md`), then generate the starter card and the index and give the production template the pack's own setup (rule 18), then commit only the pack.
 
 ## Extend a pack
@@ -91,15 +91,15 @@ Ranked by how much time they saved or would have saved.
 - [ ] No production content, renders, frames or `.blend` files in git.
 - [ ] A lesson appended below if anything surprised you.
 
-## blender-agent fast path
+## Baku fast path
 
-On blender-agent main; `ba describe <cmd>` prints its signature and an example (`--full` the full contract), `ba search <words>` finds a command before you write Python (MCP: the `ba_describe` tool).
+The `baku` skill is how to drive Baku; these are the commands a pack's work uses. `ba describe <cmd>` prints a command's signature and an example (`--full` the full contract).
 
-- **Health after a build:** read the `health` block of `python.run_file` (counts, invalid drivers, dependency cycles, missing images, no material, zero scale, a `diff` against the previous run) and `scene.validate`, whose `invalid_driver` issues name the unresolved target with a ready-to-send `fix` (`rna.set` params; `rna.set` on a driver path returns `driver.is_valid`). `scene.object_inspect --name X --frame F` lists each driver's variables and targets with `is_valid`. Keep `bkit.audit_drivers()` in the build for non-simple expressions.
-- **Markers and shots:** the build writes the cut list as camera-bound markers (`marker.add --name 01_wide --frame 1 --camera CAM_wide`; `marker.list`, `marker.move`, `marker.bind_camera`, `marker.remove`); `marker.shots` lists each shot's start, end and camera as Blender switches them. `render.contact_sheet --shots --path /abs/shots.png` renders one tile per shot (`--per_shot 3` for a row of three), cached per shot, so a re-run renders only the shots that changed; `render.sequence` with the shot's `frame_start`/`frame_end` re-renders one shot.
-- **Spatial queries, no render:** `camera.project --camera CAM_ada_ms --objects '["ada_Head"]' --frame_start 49 --frame_end 88 --exact` (in frame, cropped edges, coverage over the shot; project mesh parts, not a rig's armature bounds), `camera.project --frame F` (no objects: everything in shot), `camera.fit --objects '[...]' --fill 0.6` (dry run; `--apply` writes), `scene.raycast --origin '[0, 0, 10]' --direction '[0, 0, -1]'`, `object.drop --name mug`, `scene.overlaps --against '["mug"]' --exact`.
-- **GPU admission:** the daemon queues every GPU render for a machine-wide slot (`gpu_wait_ms` in the result). Run renders directly, never inside a GPU gate or lock script, and don't stop and restart sessions around renders.
-- **Jobs:** `--background` on any command (or `"background": true` in `--json`) returns a `job_id`; `job.wait --job_id job-000001 --timeout_ms 600000` blocks until it ends (on `timed_out`, wait again).
+- **Health after a build:** `scene.validate` (drivers, dependency cycles, missing images or materials, zero scale) and `scene.object_inspect {name, frame}`, which lists each driver's variables and targets. Keep `bkit.audit_drivers()` in the build for non-simple expressions.
+- **Markers and shots:** the build writes the cut list as timeline markers bound to cameras; `scene.inspect` lists the markers and the shots they define. `render.contact_sheet {shots: true, path}` renders one tile per shot (`per_shot: 3` for a row of three), cached per shot, so a re-run renders only the shots that changed; `render.sequence` with the shot's `frame_start`/`frame_end` re-renders one shot.
+- **Spatial queries, no render:** `camera.project {camera, objects, frame_start, frame_end, exact: true}` (in frame, cropped edges, coverage over the shot; project mesh parts, not a rig's armature bounds), `camera.fit {objects, fill: 0.6}` (dry run; `apply: true` writes), `scene.overlaps {against, exact: true}`.
+- **GPU admission:** Baku queues every GPU render for a machine-wide slot (`gpu_wait_ms` in the result). Run renders directly, never inside a GPU gate or lock script, and don't stop and restart sessions around renders.
+- **Jobs:** `background: true` on any command returns a `job_id`; `job.wait {job_id, timeout_ms}` blocks until it ends (on `timed_out`, wait again).
 
 ## References
 
@@ -107,7 +107,7 @@ On blender-agent main; `ba describe <cmd>` prints its signature and an example (
 - `references/scope-and-blocks.md`: style or scene, the three block families, rules for a block, colour without a grade, the reuse test, what defines a pack for reuse, what not to do.
 - `references/controls.md`: control design, escalation knobs, text and UI in-world, glyph collisions.
 - `references/costs-and-tests.md`: how to measure, the cost table, demo regression, unit and bpy tests.
-- `references/agent-workflow.md`: the fast path with blender-agent, the review loop at strip size, the production template (cut list, shots, `timing.json`, `sound.md`).
+- `references/agent-workflow.md`: the fast path with Baku, the review loop at strip size, the production template (cut list, shots, `timing.json`, `sound.md`).
 - `references/pitfalls.md`: traps with evidence.
 - `references/lessons.md`: the dated log. Read it before building; append to it before reporting.
 

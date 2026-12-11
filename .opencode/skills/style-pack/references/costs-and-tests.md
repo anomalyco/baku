@@ -4,7 +4,7 @@
 
 | Number | How | Why |
 |---|---|---|
-| Build seconds, objects, drivers | time `build.py` (or `python.run_file`'s timing); count `bpy.data.objects` and drivers in the build's result | Builds were 0.2–8 s; a build that grows past a few seconds is usually per-piece objects (one object per drop) |
+| Build seconds, objects, drivers | time `build.py`; count `bpy.data.objects` and drivers in the build's result | Builds were 0.2–8 s; a build that grows past a few seconds is usually per-piece objects (one object per drop) |
 | First frame vs steady ms/frame | `render.sequence` result: `chunks[].first_frame_ms` and the per-frame stats; or `bkit.RenderLog` -> `timing.json` | The first frame in a process is shader compile: 106 ms against 11 ms steady (one-bit pack), 726 against 438 (path-traced), 6.5–8 s against 0.5–1 s cold (EEVEE demos), 41–181 s after a material change on a 55-material pack |
 | ms/frame per size and samples | at least review size (640x360, low samples) and final (1280x720 or 1080p) | Path-traced cost grew nearly linearly with pixels (156 ms at 640x360 -> 449 ms at 1280x720, same scene) |
 | A long scene, not just the demo | the first real production | Demos underestimate: one pack's demo was 100 ms/frame at 24 samples, its first 557-frame scene 139 ms at 32 samples |
@@ -17,7 +17,7 @@ Write every number with its date, machine, engine and render path.
 ## The README cost table
 
 ```markdown
-## Measured (<GPU>, <engine> through blender-agent, <workers>, card idle|shared, YYYY-MM-DD)
+## Measured (<GPU>, <engine> through Baku, card idle|shared, YYYY-MM-DD)
 
 | What | Size | Samples | Cost |
 |---|---|---|---|
@@ -34,9 +34,9 @@ Add a sentence on what you pay for ("three to four times the EEVEE packs, for li
 ## Where the cost is and what to do
 
 - **Compile, not frame, dominates small changes.** Material cost in EEVEE is compile time. Batch material changes; a recolour is a cache hit, but an input that crosses **exactly 0** is a new shader (21–71 s on a heavy group, against 1.3 s with 1e-4). Default and key animatable inputs to 1e-4, never 0, when they may move. [lab]
-- **Keep caches warm.** Blender's Vulkan pipeline and SPIR-V caches and NVIDIA's shader disk cache live in blender-agent's shared shader cache (`~/.blender-agent/shader-cache`, bounded by `config.shader_cache_size`). NVIDIA's own default is 1 GB shared with every other program and filled on a shared box, making every chunk recompile for 30–48 s. If frame 1 of a warm run takes more than ~5 s, suspect a cache bound that is too small. [lab]
+- **Keep caches warm.** Blender's Vulkan pipeline and SPIR-V caches and NVIDIA's shader disk cache live in Baku's shared shader cache (`~/.baku/shader-cache`, bounded by the `shader_cache_size` config key). NVIDIA's own default is 1 GB shared with every other program and filled on a shared box, making every chunk recompile for 30–48 s. If frame 1 of a warm run takes more than ~5 s, suspect a cache bound that is too small. [lab]
 - **Render only distinct drawings.** On 2s or 3s with a static or stepped camera, render with `frame_step` = the stepping and hold each image in the encode. Prove it once: in an every-frame render, 105 of 105 even frames were pixel-identical to the odd frame before them.
-- **Workers help long ranges.** `render.sequence {"workers": 2}` on finals; one worker for short ranges, where pool start-up and the scene copy likely cost more than they save [unverified]. Size workers from free VRAM on a shared card (one heavy chunk peaked at 2.7 GB; a fixed 6 chunks dropped geometry next to other jobs).
+- **One warm session renders the range.** `render.sequence` renders in its own session, one chunk after another (`chunk_size` does not change the output); run a long range as a background job and do other scene work in a second session meanwhile.
 - **Opening a file can cost more than rendering it** in a cheap pack (one-bit: 150 drawings in 1.9 s). Keep one warm session per production rather than one per render.
 - **Fixed sample counts.** No sample searches, no simulation seed hunts: a rigid-body collapse search before any pack existed left 555 parameter and log files and took 11 min 44 s of Cycles for 7.5 s of film; every pack renders the same length in under 1.5 min.
 
@@ -49,9 +49,9 @@ Add a sentence on what you pay for ("three to four times the EEVEE packs, for li
 | **Rebuild order** | B built after A in one live session equals a fresh B: nothing outlives `setup()` (World settings, compositor nodes, scene drivers, taken controller names) | a bpy test that builds both orders in one process |
 | **Reuse** | two or three unrelated settings build from the same blocks and validate (`scope-and-blocks.md` "The reuse test") | demo flags; one still each, with mean luma, black level and chroma |
 | **Template and generated pages** | the production template builds for every pack on its own setup; starter cards and the index are fresh | `python3 -I tools/tests/test_new_production.py`, `python3 -I tools/style_starter.py --check`, `python3 -I tools/kit_index.py --check` |
-| **Demo health** | `non_simple 0`, `invalid 0`, `scene.validate` 0 errors, expected object and driver counts | in `build.py`'s result; blender-agent's build health summary when it lands |
+| **Demo health** | `non_simple 0`, `invalid 0`, `scene.validate` 0 errors, expected object and driver counts | in `build.py`'s output, then `scene.validate` on the saved scene |
 | **Unit tests** (plain `python3`) | pure helpers: curves, springs, ballistic bakes, glyph layout, palette grading identity at 0, fps scaling | `python3 -m pytest styles/<style>/tests`; shared: `lib/character/tests/test_*.py` |
-| **bpy tests** | skin builds by name with valid drivers; every face or look control moves something and at its default leaves every driven transform where it was; adapter registered under the right name | `blender -b --factory-startup --python-exit-code 1 --python styles/<style>/tests/test_*_bpy.py`, or `ba python.run_file` in a CPU session |
+| **bpy tests** | skin builds by name with valid drivers; every face or look control moves something and at its default leaves every driven transform where it was; adapter registered under the right name | `blender -b --factory-startup --python-exit-code 1 --python styles/<style>/tests/test_*_bpy.py` |
 | **Knob tests** | knob at 0 returns the original colours and builds no extra objects; knob at 1 builds and validates | unit test for the grade function, bpy test for the build |
 | **Extremes** | the tallest, widest and most extreme pose inside set and frame | one still per extreme before the first film |
 

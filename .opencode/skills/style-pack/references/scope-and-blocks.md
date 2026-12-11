@@ -15,7 +15,7 @@ What belongs in a pack and what belongs to a scene, the building blocks a pack o
 
 The test for any new piece: **could a film in this style take place somewhere this choice would be wrong?** Then it is the scene's, and the pack offers the block it is built from, not the choice itself.
 
-Why: a pack was given one dial for "dirty, damp, airless" that turned on a frame-wide effect, greyed the materials and assumed one kind of room. The owner sent it back: the same style must hold a wet cellar, a pool in an office and a glowing hole in a wall. The rework took a full run and two re-rendered films; rebuilt from blocks with the same keys, they measured the same brightness, a third of the black level and 2.5 to 2.8 times the colourfulness.
+Why: a pack was given one dial for "dirty, damp, airless" that turned on a frame-wide effect, greyed the materials and assumed one kind of room. It was sent back in review: the same style must hold a wet cellar, a pool in an office and a glowing hole in a wall. The rework took a full run and two re-rendered films; rebuilt from blocks with the same keys, they measured the same brightness, a third of the black level and 2.5 to 2.8 times the colourfulness.
 
 ## The three block families
 

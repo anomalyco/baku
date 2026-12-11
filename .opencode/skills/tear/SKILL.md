@@ -9,6 +9,10 @@ tear runs your **real app** through sequences of actions it chooses on a seeded 
 
 Book (source of truth): https://github.com/anomalyco/tear/tree/dev/web/book/src/content/docs — start with `mbt/overview.mdx`, `mbt/writing-tests.mdx`, `mbt/systems.mdx`, `mbt/databases.mdx`, `reference/cli.mdx`. Examples: https://github.com/anomalyco/tear/tree/dev/examples
 
+## In this repo
+
+Baku's suite is the Rust host in `tear/` (`ba-tear`, model-based tests of real `ba-daemon` sessions). Run it with `tear/run.sh` (`--test <id> --runs N --time 8m`; `--gpu` for the GPU tests): it installs the tear CLI pinned in `tear/Cargo.toml`, builds `ba`, `ba-daemon` and the host, and sets the per-act budget (`TEAR_CALL_TIMEOUT_MS`, 20 s). `tear/check.sh` runs the properties plus a short model run and fits a 10-minute tool call. The `tear` on `PATH` may predate the pin (no `--time`, no `--progress`): use the scripts.
+
 ## Steps
 
 1. **Pick the shape.**

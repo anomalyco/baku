@@ -16,7 +16,7 @@ Each was hit while building or using a pack in Blender 5.3. Tags as in the base 
 ## Visibility and geometry
 
 - **`hide_render`, not `visible_camera`, on collection instances.** EEVEE ignores `visible_camera` on collection-instance empties (it works on plain meshes); the instanced wall still rendered. Key `hide_render` for camera-side walls. [lab, stock Blender]
-- **Exact zero scale** trips `scene.validate` (now an info note in blender-agent with the `hide_render` alternative) and a one-axis squash leaves a hairline: hide by 0.001 on every driven axis. [lab]
+- **Exact zero scale** trips `scene.validate` (an info note in Baku with the `hide_render` alternative) and a one-axis squash leaves a hairline: hide by 0.001 on every driven axis. [lab]
 - **Quick primitives have no UVs:** `bmesh.ops.create_*(calc_uvs=True)` writes none unless the bmesh already has a UV layer (`bm.loops.layers.uv.new()` first). UV textures then sample one texel; belts and flipbooks render flat. Procedural packs avoid this with object- or generated-space coordinates, but those swim on deforming meshes (acrylic eyes lost their irises under a flattening modifier). [verified-5.3]
 - **`matrix_world` is stale** after setting location or rotation until `view_layer.update()`; a projection test read a 622 px "radius" before the update. [verified-5.3]
 - **Skinned parts must follow the rig object**, not only its bones: a pack fix was needed when figures were moved by their armature object (a topple helper keys the object). [lab]
@@ -33,9 +33,9 @@ Each was hit while building or using a pack in Blender 5.3. Tags as in the base 
 - **A sun's -Z is the direction the light travels.** Aimed the other way, a face sat entirely in the shadow band. [lab]
 - **Lighting presets can sit outside your room:** a preset's key light at x = -2.8 behind a wall at -2.7 rendered a head black. Check light positions against the set shell. [lab]
 - **Fills with specular** turned a scalp into a glass dome; fills get `specular_factor = 0` and no shadows. Point lights put hot spots in glossy floors. [lab]
-- **The Cycles device is the scene's** (`scene.cycles.device`, saved in the file, `CPU` in a fresh scene): without `C.scene.cycles.device = 'GPU'` a GPU session renders Cycles on the CPU about 20x slower, and the render warns. [lab]
-- **Contact sheets** used to draw with blender-agent's own fast engine and showed none of a shader-made or Cycles look; since blender-agent ea979f1 they default to the scene's engine. Old pack READMEs may still say otherwise. [lab]
-- **Shared-card VRAM pressure** dropped geometry from late frames of a fixed 6-chunk render and once gave silent dark frames; size workers from free VRAM. [lab]
+- **A new scene's Cycles device is the CPU, and Baku never sets it:** without `scene.cycles.device = 'GPU'` a GPU session rendered on the CPU about 20x slower; the render result's `device` says which ran. [lab]
+- **Shot contact sheets default to `eevee_fast`** and show none of a Cycles look: pass `preset: 'scene'` (the default for frame sheets) to see the frame as it will render. [lab]
+- **Shared-card VRAM pressure** dropped geometry from late frames of a fixed 6-chunk render and once gave silent dark frames; set Baku's `gpu_min_free_mib` config key so a GPU render waits for free VRAM (0, the default, admits without checking). [lab]
 
 ## Time
 
@@ -45,7 +45,7 @@ Each was hit while building or using a pack in Blender 5.3. Tags as in the base 
 
 ## Placement
 
-- **Typed coordinates drift.** Production builds held 25–246 xyz literal tuples and 180–1,150 float literals each; cameras were retuned 2–5 times after sheets and rooms showed void past their edges. Measure sizes (`dimensions`, `scene.object_inspect` bounds), frame from the measured frame height (16:9 at 50 mm shows about 0.40 x distance vertically; at 56 mm about 0.36 x), and use the kit's `framing`/`shots` and blender-agent's spatial queries when available. [lab]
+- **Typed coordinates drift.** Production builds held 25–246 xyz literal tuples and 180–1,150 float literals each; cameras were retuned 2–5 times after sheets and rooms showed void past their edges. Measure sizes (`dimensions`, `scene.object_inspect` bounds), frame from the measured frame height (16:9 at 50 mm shows about 0.40 x distance vertically; at 56 mm about 0.36 x), and use the kit's `framing`/`shots` and Baku's `camera.project` and `camera.fit`. [lab]
 - **Keep props off the camera-to-face line;** a monitor between camera and a turned head hid the whole face. [lab]
 - **Flat props are invisible from a low or orthographic camera;** tilt them toward the camera (a sheet on a 30° slope, an upright card in a hand). [lab]
 - **A figure faces -y at turn 0** in the kit rig; know your camera's azimuth and cheat bodies toward the lens, turning only heads toward each other. [lab]

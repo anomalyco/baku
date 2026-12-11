@@ -15,13 +15,13 @@
 
 Every control added after a pack has been used by a production is opt-in:
 
-- The default value reproduces the old look exactly. A function knob (`grim(0)`) returns early; a figure option (`build(..., gore=False)`) builds nothing new; a material option keeps the same node graph.
+- The default value reproduces the old look exactly. A function knob (`dial(0)`) returns early; a figure option (`build(..., extras=False)`) builds nothing new; a material option keeps the same node graph.
 - **Prove it on pixels.** Build the demo on the old commit and the new one, render the same 4–8 frames at review size in the same render path, and compare decoded pixels (`ffmpeg -lavfi psnr` reports `inf` for identical frames). File hashes of PNGs are not enough: they differed only in metadata in one check. Cross-process renders also never hash-match, because EEVEE's noise depends on the previous frame rendered; compare inside one path. [lab]
 - Why it matters: films get sound cut to frame. Pack changes landed mid-production (a family of look variants, a figure fix, a text change) and no delivered frame moved.
 
 ## Escalation knobs: a family of variants without a fork
 
-When an owner asks for "the same style, but darker / dirtier / more grotesque / more stylised", add one dial per axis and a small set of pieces, not a second pack. A dial scales one axis of content or material; a place, its lighting set-up and its dirt are not an axis and are built from blocks (`scope-and-blocks.md`).
+When someone asks for "the same style, but darker / dirtier / more stylised", add one dial per axis and a small set of pieces, not a second pack. A dial scales one axis of content or material; a place, its lighting set-up and its dirt are not an axis and are built from blocks (`scope-and-blocks.md`).
 
 **Shape of the dial** (from a darkening knob that carried a three-step descent):
 
