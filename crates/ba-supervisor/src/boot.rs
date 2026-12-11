@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// How long a booting daemon may make no progress (no stage entered, no CPU time used) before
-/// the supervisor stops it. A healthy boot is CPU work: blocked, it waits on disk or a driver,
-/// which the boots measured for #18 never did for more than a second at a time.
+/// the supervisor stops it. A healthy boot is CPU work: the boots measured for #18 (up to 8 at
+/// once, GPU and GPU-free, load up to 210 on 32 CPUs) never went 1.5 s without using CPU, so this
+/// stops only a boot that is blocked (a hung GPU driver, a wedged disk), never a slow one.
 pub const STALL: Duration = Duration::from_secs(30);
 
 /// What a boot line starts with: `[ba-daemon] boot: <stage>`.
