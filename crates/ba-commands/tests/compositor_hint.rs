@@ -1,5 +1,6 @@
-//! scene.validate's compositor_unbound fix_hint names a property the scene has: setting it as
-//! the hint says, from script.run, binds the tree and clears the warning.
+//! scene.validate's compositor fix_hints name properties the scene has: setting them as the hint
+//! says, from script.run, clears the warning (compositor_unbound binds the tree,
+//! compositor_disabled turns compositing on).
 
 #![cfg(feature = "script")]
 
@@ -9,8 +10,47 @@ use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 
+/// Validate, follow the fix_hint of the issue `code` and check the issue is gone.
+fn follow(ok: &mut dyn FnMut(&str, Value) -> Value, code: &str) {
+    let issues = ok("scene.validate", json!({}))["issues"].clone();
+    let issue = issues
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|issue| issue["code"] == code)
+        .unwrap_or_else(|| panic!("{code} expected: {issues}"))
+        .clone();
+    let hint = issue["fix_hint"].as_str().unwrap().to_string();
+    let set: Value = hint
+        .strip_prefix("Set ")
+        .and_then(|rest| rest.split_once(" on the scene"))
+        .and_then(|(params, _)| serde_json::from_str(params).ok())
+        .unwrap_or_else(|| panic!("the hint names scene properties to set: {hint}"));
+    // Each named scene property takes the value; a string names the node tree.
+    for (property, value) in set.as_object().unwrap() {
+        let value = match value {
+            Value::String(name) => format!("D.node_groups.get({})", json!(name)),
+            other => other.to_string(),
+        };
+        ok(
+            "script.run",
+            json!({"code": format!("C.scene.{property} = {value}; return true;")}),
+        );
+    }
+    let codes: Vec<Value> = ok("scene.validate", json!({}))["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|issue| issue["code"].clone())
+        .collect();
+    assert!(
+        !codes.contains(&json!(code)),
+        "following the hint clears {code}: {hint} -> {codes:?}"
+    );
+}
+
 #[test]
-fn compositor_unbound_hint_binds_the_tree() {
+fn compositor_hints_fix_what_they_warn_about() {
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -37,38 +77,11 @@ C.scene.compositing_node_group = null;
 C.scene.render.use_compositing = true;
 return true;"#}),
     );
-    let issues = ok("scene.validate", json!({}))["issues"].clone();
-    let issue = issues
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|issue| issue["code"] == "compositor_unbound")
-        .unwrap_or_else(|| panic!("an unbound tree with nodes warns: {issues}"))
-        .clone();
-    let hint = issue["fix_hint"].as_str().unwrap();
-    let set: Value = hint
-        .strip_prefix("Set ")
-        .and_then(|rest| rest.split_once(" on the scene"))
-        .and_then(|(params, _)| serde_json::from_str(params).ok())
-        .unwrap_or_else(|| panic!("the hint names scene properties to set: {hint}"));
+    follow(&mut ok, "compositor_unbound");
 
-    // Follow the hint: each named scene property takes the named tree.
-    for (property, name) in set.as_object().unwrap() {
-        ok(
-            "script.run",
-            json!({"code": format!(
-                "C.scene.{property} = D.node_groups.get({name}); return true;"
-            )}),
-        );
-    }
-    let codes: Vec<Value> = ok("scene.validate", json!({}))["issues"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|issue| issue["code"].clone())
-        .collect();
-    assert!(
-        !codes.contains(&json!("compositor_unbound")),
-        "following the hint binds the tree: {hint} -> {codes:?}"
+    ok(
+        "script.run",
+        json!({"code": "C.scene.render.use_compositing = false; return true;"}),
     );
+    follow(&mut ok, "compositor_disabled");
 }
