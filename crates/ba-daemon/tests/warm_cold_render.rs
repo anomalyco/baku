@@ -12,7 +12,6 @@ use ba_imaging::{PixelTolerance, diff_rgba8};
 use ba_supervisor::{SessionClient, SessionManager};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 const PREFIX: &str = "teartest-warm-cold-render";
 
@@ -65,7 +64,6 @@ fn manager(root: &Path) -> SessionManager {
             .env("BLENDER_AGENT_CONFIG", config_file.as_os_str()),
     );
     manager.set_init_gpu(false);
-    manager.set_boot_timeout(Duration::from_secs(60));
     manager
 }
 

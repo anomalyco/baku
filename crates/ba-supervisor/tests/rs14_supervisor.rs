@@ -8,6 +8,7 @@ use ba_supervisor::ba_protocol::error::ErrorBody;
 use ba_supervisor::ba_protocol::{
     CommandError, ErrorCode, Request, Response, read_frame, write_frame,
 };
+use ba_supervisor::boot::{self, Stage};
 use ba_supervisor::serde_json::{self, Value, json};
 use ba_supervisor::{
     DaemonLauncher, LifeLock, Liveness, SessionManager, SessionRecord, SessionState, Signalled,
@@ -48,6 +49,7 @@ fn fake_daemon_entry() {
         std::process::exit(0);
     }
     let args: Vec<String> = std::env::args().collect();
+    boot::enter(Stage::Setup);
     let socket = arg_value(&args, "--socket").expect("fake daemon needs --socket");
     let session_id = arg_value(&args, "--session").unwrap_or_else(|| "fake".to_string());
     let token = arg_value(&args, "--token");
@@ -75,6 +77,7 @@ fn fake_daemon_entry() {
 
     // Like ba-daemon: the session's life lock first, held for the daemon's life. The planted
     // variant takes a bare flock, without LifeLock's close-in-forked-children.
+    boot::enter(Stage::Lock);
     let runtime_root = resolve_runtime_root(None);
     let lock_path = life_lock_path(&runtime_root, &session_id);
     let bare = std::env::var_os("BA_FAKE_BARE_FLOCK").is_some().then(|| {
@@ -97,6 +100,31 @@ fn fake_daemon_entry() {
     let life = bare
         .is_none()
         .then(|| LifeLock::acquire(&lock_path).expect("fake daemon life lock"));
+    // BA_FAKE_BOOT slows, ends or blocks the boot in its 'blender' stage.
+    boot::enter(Stage::Blender);
+    match std::env::var("BA_FAKE_BOOT").as_deref() {
+        Ok("exit") => {
+            eprintln!("fake blender init failed");
+            std::process::exit(3);
+        }
+        Ok("stall") => {
+            eprintln!("fake blender init blocked");
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+        Ok(spin) if spin.starts_with("spin:") => {
+            // Busy for that long, as a Blender init on a loaded machine is.
+            let busy = Duration::from_secs(spin["spin:".len()..].parse().unwrap());
+            let started = Instant::now();
+            let mut work = 0u64;
+            while started.elapsed() < busy {
+                work = std::hint::black_box(work.wrapping_mul(31).wrapping_add(7));
+            }
+        }
+        _ => {}
+    }
+    boot::enter(Stage::Socket);
     let _ = fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).expect("bind fake daemon socket");
     let _ = fs::set_permissions(&socket, fs::Permissions::from_mode(0o600));
@@ -394,7 +422,6 @@ fn test_manager(root: &Path) -> SessionManager {
     };
     let mut manager = SessionManager::new(Some(root.to_path_buf()), config);
     manager.set_daemon_launcher(fake_launcher(None));
-    manager.set_boot_timeout(Duration::from_secs(15));
     manager
 }
 
@@ -1274,8 +1301,7 @@ fn real_daemon_cold_vs_warm_boot() {
         idle_shutdown_secs: 30,
         ..Default::default()
     };
-    let mut manager = SessionManager::new(Some(tmp.path().to_path_buf()), config);
-    manager.set_boot_timeout(Duration::from_secs(60));
+    let manager = SessionManager::new(Some(tmp.path().to_path_buf()), config);
     let _guard = SessionCleanup {
         manager: manager.clone(),
     };
@@ -1440,4 +1466,101 @@ fn a_live_sessions_snapshots_survive_other_sessions_lifecycles() {
     assert_eq!(holder(&manager, &live), Some(live_pid));
     assert!(snapshot.is_file(), "a live session's snapshot was deleted");
     assert!(manager.stop(&live).unwrap());
+}
+
+// ---------------------------------------------------------------------------
+// Boot: no deadline while the daemon makes progress (#18)
+// ---------------------------------------------------------------------------
+
+fn boot_manager(root: &Path, hook: &str) -> SessionManager {
+    let mut manager = test_manager(root);
+    manager
+        .daemon
+        .env
+        .push(("BA_FAKE_BOOT".into(), hook.into()));
+    manager
+}
+
+/// The session's log as a previous daemon left it.
+fn previous_daemon_log(manager: &SessionManager, session_id: &str) {
+    let log = manager.log_path(session_id).unwrap();
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&log, "previous daemon: shutting down\n").unwrap();
+}
+
+#[test]
+fn a_slow_healthy_boot_is_waited_for_past_twenty_seconds() {
+    let tmp = TempDir::new("bootslow");
+    let manager = boot_manager(tmp.path(), "spin:21");
+    let _guard = SessionCleanup {
+        manager: manager.clone(),
+    };
+    let status = manager
+        .start("slow")
+        .expect("a slow boot that works becomes ready");
+    assert!(status.running && status.healthy);
+    let client = manager.ensure_running("slow").unwrap();
+    assert_eq!(client.ping().unwrap()["pong"], true);
+    assert!(manager.stop("slow").unwrap());
+}
+
+#[test]
+fn a_daemon_that_dies_during_boot_fails_at_once_with_its_stage_and_own_log() {
+    let tmp = TempDir::new("bootdies");
+    let mut manager = boot_manager(tmp.path(), "exit");
+    // Only its exit can end this wait.
+    manager.set_boot_stall(Duration::from_secs(24 * 3600));
+    let _guard = SessionCleanup {
+        manager: manager.clone(),
+    };
+    previous_daemon_log(&manager, "dies");
+    let error = manager.start("dies").unwrap_err();
+    let SupervisorError::DaemonExited {
+        pid,
+        stage,
+        ref log_tail,
+        ..
+    } = error
+    else {
+        panic!("expected DaemonExited, got {error:?}");
+    };
+    assert_eq!(stage, Stage::Blender);
+    assert!(log_tail.contains("fake blender init failed"), "{log_tail}");
+    assert!(!log_tail.contains("previous daemon"), "{log_tail}");
+    let details = error.details().unwrap();
+    assert_eq!(details["pid"], pid);
+    assert_eq!(details["stage"], "blender");
+    assert!(!manager.liveness("dies").unwrap().is_alive());
+}
+
+#[test]
+fn a_stalled_boot_is_stopped_after_the_stall_interval_naming_its_stage() {
+    let tmp = TempDir::new("bootstall");
+    let mut manager = boot_manager(tmp.path(), "stall");
+    manager.set_boot_stall(Duration::from_secs(1));
+    let _guard = SessionCleanup {
+        manager: manager.clone(),
+    };
+    previous_daemon_log(&manager, "stalls");
+    let error = manager.start("stalls").unwrap_err();
+    let SupervisorError::BootStalled {
+        stage,
+        stalled,
+        ref log_tail,
+        ..
+    } = error
+    else {
+        panic!("expected BootStalled, got {error:?}");
+    };
+    assert_eq!(stage, Stage::Blender);
+    assert_eq!(stalled, Duration::from_secs(1));
+    assert!(log_tail.contains("fake blender init blocked"), "{log_tail}");
+    assert!(!log_tail.contains("previous daemon"), "{log_tail}");
+    assert_eq!(error.details().unwrap()["stage"], "blender");
+    // The stalled daemon was stopped: the session is free for the next start.
+    assert!(wait_gone(
+        &manager.life_lock_path("stalls").unwrap(),
+        Instant::now() + Duration::from_secs(5)
+    ));
+    assert!(manager.read_record("stalls").is_none());
 }

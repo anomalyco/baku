@@ -67,6 +67,8 @@ pub struct DaemonOpts {
     /// Direct spawns only: require this request token (`--token`). Supervised daemons always
     /// get the supervisor's random token, which [`Daemon::client`] sends.
     pub token: Option<String>,
+    /// Direct spawns only: how long to wait for READY (a supervised boot is waited for while it
+    /// makes progress).
     pub boot_timeout: Duration,
 }
 
@@ -566,7 +568,6 @@ impl Daemon {
                 }
                 m.set_daemon_launcher(launcher);
                 m.set_init_gpu(opts.gpu);
-                m.set_boot_timeout(opts.boot_timeout);
                 d.log = m.log_path(&session).map_err(|e| fail(e.to_string()))?;
                 let st = m.start(&session);
                 d.manager = Some(m);

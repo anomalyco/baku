@@ -100,7 +100,13 @@ fn map_sup_err(err: SupervisorError) -> CliError {
             }
             out
         }
-        other => CliError::connection(other.to_string()).with_hint(hint),
+        other => {
+            let out = CliError::connection(other.to_string()).with_hint(hint);
+            match other.details() {
+                Some(details) => out.with_details(details),
+                None => out,
+            }
+        }
     }
 }
 

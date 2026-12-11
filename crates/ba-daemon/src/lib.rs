@@ -52,6 +52,7 @@ mod server;
 
 use ba_commands::handlers::config;
 use ba_protocol::transport;
+use ba_supervisor::boot::{self, Stage};
 use blender_sys::BlenderEngine;
 use server::{ActorMsg, Shared};
 use std::os::unix::fs::PermissionsExt;
@@ -237,6 +238,7 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
     // The session's life lock comes first: holding it makes this daemon the session's only one,
     // and the owner of its socket path, record and snapshot dirs. It is released last.
     let lock_path = ba_supervisor::life_lock_path(&opts.runtime_root, &opts.session_id);
+    boot::enter(Stage::Lock);
     if let Some(pid) = ba_supervisor::probe(&lock_path).pid() {
         eprintln!(
             "ba-daemon: session '{}' is held by pid {pid}; waiting for it to exit",
@@ -269,10 +271,13 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
     let scratch = ba_supervisor::OwnedDir::create(&scratch)
         .map_err(|e| format!("cannot create {}: {}", scratch.display(), e))?;
     // MAIN THREAD: single-init rule. Every later Blender call happens on this thread.
+    boot::enter(Stage::Blender);
     let engine =
         BlenderEngine::init_default(opts.gpu).map_err(|e| format!("ba_init failed: {}", e))?;
+    boot::enter(Stage::Devices);
     let started = actor::start(&engine, &opts);
 
+    boot::enter(Stage::Socket);
     let (listener, identity) = bind_socket(&socket_path)?;
     println!("READY {}", socket_path.display());
 

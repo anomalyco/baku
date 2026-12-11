@@ -13,12 +13,13 @@
 //! sockets in <runtime>/sockets/<id>.sock (or <runtime>/s/<hash>.sock for long paths), logs in
 //! <runtime>/logs/<id>.log and the supervisors' serialization flocks in <runtime>/locks.
 
+use crate::boot::{self, BootLog};
 use crate::cache::ShaderCache;
 use crate::error::{Result, SupervisorError};
 use crate::liveness::{self, Liveness, Signalled, dir_owned, remove_unowned_dir};
 use crate::paths::{
     MAX_SOCKET_PATH_BYTES, ensure_private_dir, resolve_runtime_root, runtime_fs_network,
-    socket_path_for, tail_file, validate_session_id,
+    socket_path_for, validate_session_id,
 };
 use crate::process::FileLock;
 use ba_protocol::platform::scratch_dir_in;
@@ -43,7 +44,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Session used by the CLI when no --session flag is given.
 pub const DEFAULT_SESSION: &str = "default";
-const DEFAULT_BOOT_TIMEOUT: Duration = Duration::from_secs(20);
 const LOG_TAIL_BYTES: usize = 4000;
 /// How long stop() waits for a session to exit before it terminates what is left.
 const STOP_GRACE: Duration = Duration::from_secs(5);
@@ -169,24 +169,6 @@ pub struct SessionStatus {
     pub runtime_fs: Option<String>,
 }
 
-fn env_boot_timeout() -> Option<Duration> {
-    let raw = std::env::var("BLENDER_AGENT_BOOT_TIMEOUT_MS")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            let legacy = std::env::var("BA_DAEMON_BOOT_TIMEOUT_MS")
-                .ok()
-                .filter(|s| !s.trim().is_empty())?;
-            eprintln!("[ba-supervisor] warning: BA_DAEMON_BOOT_TIMEOUT_MS is deprecated; use BLENDER_AGENT_BOOT_TIMEOUT_MS instead");
-            Some(legacy)
-        })?;
-    raw.trim()
-        .parse::<u64>()
-        .ok()
-        .filter(|ms| *ms > 0)
-        .map(Duration::from_millis)
-}
-
 /// How to launch ba-daemon. Defaults are resolved from BLENDER_AGENT_DAEMON_BIN, the
 /// sibling of the current executable and PATH. Embedders/tests may replace it.
 #[derive(Debug, Clone, Default)]
@@ -287,7 +269,8 @@ pub struct SessionManager {
     pub sockets_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub locks_dir: PathBuf,
-    pub boot_timeout: Duration,
+    /// How long a booting daemon may make no progress before it is stopped ([`boot::STALL`]).
+    pub boot_stall: Duration,
     pub daemon: DaemonLauncher,
     /// Some: the caller chose GPU or GPU-free ([`Self::set_init_gpu`]); None: decided when a
     /// daemon starts ([`Self::gpu_decision`]).
@@ -323,7 +306,6 @@ impl SessionManager {
     fn assemble(runtime_dir: Option<PathBuf>, config: BaConfig) -> Self {
         let runtime_root = resolve_runtime_root(runtime_dir.as_deref());
         let shader_cache = ShaderCache::resolve(&config);
-        let boot_timeout = env_boot_timeout().unwrap_or(DEFAULT_BOOT_TIMEOUT);
         Self {
             sessions_dir: runtime_root.join("sessions"),
             sockets_dir: runtime_root.join("sockets"),
@@ -331,7 +313,7 @@ impl SessionManager {
             locks_dir: runtime_root.join("locks"),
             runtime_root,
             config,
-            boot_timeout,
+            boot_stall: boot::STALL,
             daemon: DaemonLauncher::default(),
             init_gpu: None,
             init_error: None,
@@ -365,8 +347,8 @@ impl SessionManager {
         self.daemon.program = Some(program.into());
     }
 
-    pub fn set_boot_timeout(&mut self, timeout: Duration) {
-        self.boot_timeout = timeout;
+    pub fn set_boot_stall(&mut self, stall: Duration) {
+        self.boot_stall = stall;
     }
 
     pub fn set_init_gpu(&mut self, init_gpu: bool) {
@@ -788,6 +770,11 @@ impl SessionManager {
         let stderr = log
             .try_clone()
             .map_err(|e| SupervisorError::io("clone daemon log handle", e))?;
+        // The session's log is appended to by each of its daemons: this one's starts here.
+        let log_start = log
+            .metadata()
+            .map_err(|e| SupervisorError::io(format!("read daemon log {}", log_file.display()), e))?
+            .len();
 
         let mut command = Command::new(&program);
         command.args(&self.daemon.args);
@@ -839,12 +826,20 @@ impl SessionManager {
             .spawn()
             .map_err(|e| SupervisorError::io(format!("spawn {}", program.display()), e))?;
         let pid = child.id();
-        let deadline = Instant::now() + self.boot_timeout;
+        // No deadline: the boot is waited for while the daemon runs and makes progress (enters a
+        // stage or uses CPU time), however slow a loaded machine makes it.
+        let mut boot_log = BootLog::new(log_file, log_start);
+        let mut cpu = boot::cpu_time(pid);
+        let mut progressed = Instant::now();
         loop {
-            if let Ok(Some(_status)) = child.try_wait() {
+            if let Ok(Some(status)) = child.try_wait() {
+                boot_log.advance();
                 return Err(SupervisorError::DaemonExited {
-                    pid: Some(pid),
-                    log_tail: tail_file(log_file, LOG_TAIL_BYTES),
+                    pid,
+                    stage: boot_log.stage,
+                    status: status.to_string(),
+                    log_file: log_file.to_path_buf(),
+                    log_tail: boot_log.tail(LOG_TAIL_BYTES),
                 });
             }
             if socket_path.exists()
@@ -862,12 +857,19 @@ impl SessionManager {
                 std::thread::spawn(move || child.wait());
                 return Ok(());
             }
-            if Instant::now() >= deadline {
+            let used = boot::cpu_time(pid);
+            if boot_log.advance() || used != cpu {
+                cpu = used;
+                progressed = Instant::now();
+            } else if progressed.elapsed() >= self.boot_stall {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(SupervisorError::BootTimeout {
-                    seconds: self.boot_timeout.as_secs_f64(),
-                    log_tail: tail_file(log_file, LOG_TAIL_BYTES),
+                return Err(SupervisorError::BootStalled {
+                    pid,
+                    stage: boot_log.stage,
+                    stalled: self.boot_stall,
+                    log_file: log_file.to_path_buf(),
+                    log_tail: boot_log.tail(LOG_TAIL_BYTES),
                 });
             }
             std::thread::sleep(Duration::from_millis(10));

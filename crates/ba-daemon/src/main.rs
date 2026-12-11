@@ -41,6 +41,7 @@ fn usage() {
 }
 
 fn main() {
+    ba_supervisor::boot::enter(ba_supervisor::boot::Stage::Setup);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut opts = ServerOptions {
         token: std::env::var("BLENDER_AGENT_TOKEN")

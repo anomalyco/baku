@@ -11,7 +11,6 @@ use ba_supervisor::ba_protocol::BaConfig;
 use ba_supervisor::{DaemonLauncher, SessionManager};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 struct Tmp(PathBuf);
 
@@ -42,7 +41,6 @@ fn manager(root: &Path) -> SessionManager {
     config.apply_env_overrides().unwrap();
     let mut manager = SessionManager::new(Some(root.join("rt")), config);
     manager.set_daemon_launcher(DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon")));
-    manager.set_boot_timeout(Duration::from_secs(60));
     manager
 }
 

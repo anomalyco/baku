@@ -1,8 +1,12 @@
 //! Error type for session supervision, daemon spawning and worker pools (RS-14).
 
+use crate::boot::Stage;
 use ba_protocol::error::ErrorBody;
 use ba_protocol::{CommandError, ErrorCode};
+use serde_json::{Value, json};
 use std::io;
+use std::path::PathBuf;
+use std::time::Duration;
 
 pub type Result<T> = std::result::Result<T, SupervisorError>;
 
@@ -18,10 +22,22 @@ pub enum SupervisorError {
     Remote(ErrorBody),
     /// No ba-daemon executable could be located.
     DaemonNotFound { searched: Vec<String> },
-    /// The daemon exited before it ever answered session.ping.
-    DaemonExited { pid: Option<u32>, log_tail: String },
-    /// The daemon did not become ready inside the boot timeout.
-    BootTimeout { seconds: f64, log_tail: String },
+    /// The daemon exited before it ever answered session.ping, in boot stage `stage`.
+    DaemonExited {
+        pid: u32,
+        stage: Stage,
+        status: String,
+        log_file: PathBuf,
+        log_tail: String,
+    },
+    /// The booting daemon made no progress for `stalled` in `stage` and was stopped.
+    BootStalled {
+        pid: u32,
+        stage: Stage,
+        stalled: Duration,
+        log_file: PathBuf,
+        log_tail: String,
+    },
     /// The session registry disappeared between two operations.
     NotRegistered { session_id: String },
     /// The session's daemon holds its lock (it runs) but cannot be reached or ended.
@@ -65,10 +81,10 @@ impl SupervisorError {
                 "Build the workspace (cargo build -p ba-daemon) or set BLENDER_AGENT_DAEMON_BIN to the ba-daemon binary."
             }
             Self::DaemonExited { .. } => {
-                "Read the daemon log tail; usually a missing libblender_agent.so or an early Blender init failure."
+                "Read the daemon's log tail for why it exited at that stage (a missing libblender_agent.so, a Blender or GPU init failure)."
             }
-            Self::BootTimeout { .. } => {
-                "Increase the boot timeout, or check the daemon log for Blender/GPU initialization stalls."
+            Self::BootStalled { .. } => {
+                "The daemon was stuck at that stage (blocked on disk or a GPU driver): read its log tail, check the machine (kernel log for the GPU), then retry."
             }
             Self::NotRegistered { .. } => {
                 "Retry; the session state file was removed while starting."
@@ -81,6 +97,29 @@ impl SupervisorError {
             }
             Self::InvalidArgument(_) => "Fix the argument value and retry.",
             Self::Internal(_) => "Retry; if it persists, report the supervisor log line.",
+        }
+    }
+
+    /// Structured details for a failed boot: the daemon's pid, its stage and its log.
+    pub fn details(&self) -> Option<Value> {
+        match self {
+            Self::DaemonExited {
+                pid,
+                stage,
+                log_file,
+                ..
+            }
+            | Self::BootStalled {
+                pid,
+                stage,
+                log_file,
+                ..
+            } => Some(json!({
+                "pid": pid,
+                "stage": stage.as_str(),
+                "log_file": log_file.display().to_string(),
+            })),
+            _ => None,
         }
     }
 
@@ -101,14 +140,17 @@ impl SupervisorError {
             Self::InvalidSessionId { .. } | Self::InvalidArgument(_) => ErrorCode::ValidationError,
             Self::DaemonNotFound { .. } | Self::NotRegistered { .. } => ErrorCode::NotFound,
             Self::DaemonExited { .. }
-            | Self::BootTimeout { .. }
+            | Self::BootStalled { .. }
             | Self::RecoveryFailed { .. }
             | Self::Unreachable { .. } => ErrorCode::InvalidState,
             Self::Io { .. } | Self::Internal(_) | Self::Remote(_) => ErrorCode::InternalError,
         };
-        CommandError::new(code, self.to_string())
-            .with_hint(self.hint())
-            .to_body()
+        let error = CommandError::new(code, self.to_string()).with_hint(self.hint());
+        match self.details() {
+            Some(details) => error.with_details(details),
+            None => error,
+        }
+        .to_body()
     }
 }
 
@@ -129,16 +171,27 @@ impl std::fmt::Display for SupervisorError {
                     searched.join(", ")
                 }
             ),
-            Self::DaemonExited { pid, log_tail } => write!(
+            Self::DaemonExited {
+                pid,
+                stage,
+                status,
+                log_tail,
+                ..
+            } => write!(
                 f,
-                "ba-daemon exited before becoming ready (pid {}){}",
-                pid.map(|p| p.to_string())
-                    .unwrap_or_else(|| "unknown".into()),
+                "ba-daemon (pid {pid}) exited during boot stage {stage} ({status}){}",
                 tail_suffix(log_tail)
             ),
-            Self::BootTimeout { seconds, log_tail } => write!(
+            Self::BootStalled {
+                pid,
+                stage,
+                stalled,
+                log_tail,
+                ..
+            } => write!(
                 f,
-                "ba-daemon did not become ready within {seconds:.1}s{}",
+                "ba-daemon (pid {pid}) made no progress for {:.1}s in boot stage {stage} and was stopped{}",
+                stalled.as_secs_f64(),
                 tail_suffix(log_tail)
             ),
             Self::NotRegistered { session_id } => {
@@ -166,9 +219,9 @@ impl std::fmt::Display for SupervisorError {
 
 fn tail_suffix(log_tail: &str) -> String {
     if log_tail.trim().is_empty() {
-        String::new()
+        "; it has written nothing to its log".to_string()
     } else {
-        format!("; log tail: {log_tail}")
+        format!("; its log: {log_tail}")
     }
 }
 

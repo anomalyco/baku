@@ -15,6 +15,7 @@
 //! Every daemon is spawned with the same shared XDG_CACHE_HOME, which is the
 //! single biggest render win: the cold 44.5 s 1080p shader compile becomes 1.55 s.
 
+pub mod boot;
 pub mod cache;
 pub mod error;
 pub mod gpu_slot;

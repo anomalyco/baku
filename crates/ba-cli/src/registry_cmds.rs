@@ -50,9 +50,6 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str(
         "  BLENDER_AGENT_DAEMON_BIN         daemon binary to spawn (default: sibling of ba)\n",
     );
-    text.push_str(
-        "  BLENDER_AGENT_BOOT_TIMEOUT_MS    daemon readiness budget in ms (default: 60000)\n",
-    );
     text.push_str("  BLENDER_AGENT_CONFIG             config file path override\n\n");
     output::print_text(&text);
     let _ = globals;

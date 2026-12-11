@@ -406,9 +406,15 @@ impl SessionClient {
         let client = mgr
             .ensure_running(&self.options.session_id)
             .map_err(|error| {
+                let mut details = json!({"session_id": self.options.session_id});
+                if let (Some(map), Some(Value::Object(boot))) =
+                    (details.as_object_mut(), error.details())
+                {
+                    map.extend(boot);
+                }
                 ClientError::new(CODE_DAEMON_ERROR, error.to_string())
                     .with_hint(error.hint())
-                    .with_details(json!({"session_id": self.options.session_id}))
+                    .with_details(details)
             })?;
         let conn = BlenderClient::connect(
             client.socket_path().to_path_buf(),

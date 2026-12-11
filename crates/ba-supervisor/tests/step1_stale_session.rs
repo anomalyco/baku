@@ -213,7 +213,6 @@ fn test_manager(root: &Path, idle_shutdown_secs: u64) -> SessionManager {
     };
     let mut manager = SessionManager::new(Some(root.join("rt")), config);
     manager.set_daemon_launcher(fake_launcher());
-    manager.set_boot_timeout(Duration::from_secs(15));
     manager.set_init_gpu(false);
     manager
 }

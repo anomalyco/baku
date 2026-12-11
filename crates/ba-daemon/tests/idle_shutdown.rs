@@ -95,7 +95,6 @@ fn manager(root: &Path, idle_shutdown_secs: u64, gpu: bool) -> SessionManager {
             .env("BLENDER_AGENT_CONFIG", config_file.as_os_str()),
     );
     manager.set_init_gpu(gpu);
-    manager.set_boot_timeout(Duration::from_secs(60));
     manager
 }
 

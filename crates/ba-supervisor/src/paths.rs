@@ -161,12 +161,14 @@ pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Read the final limit bytes of a log file, lossily decoded for error messages.
-pub(crate) fn tail_file(path: &Path, limit: usize) -> String {
+/// Read the final limit bytes a log file got after offset `from`, lossily decoded for error
+/// messages.
+pub(crate) fn tail_file(path: &Path, from: u64, limit: usize) -> String {
     let Ok(bytes) = std::fs::read(path) else {
         return String::new();
     };
-    let start = bytes.len().saturating_sub(limit);
+    let from = usize::try_from(from).unwrap_or(usize::MAX).min(bytes.len());
+    let start = bytes.len().saturating_sub(limit).max(from);
     String::from_utf8_lossy(&bytes[start..]).trim().to_string()
 }
 

@@ -101,7 +101,6 @@ fn manager_full(root: &Path, config: Value, gpu: bool, idle_shutdown_secs: u64) 
         launcher.env("BLENDER_AGENT_GPU_MEMORY_PROBE", "none")
     });
     manager.set_init_gpu(gpu);
-    manager.set_boot_timeout(Duration::from_secs(60));
     manager
 }
 

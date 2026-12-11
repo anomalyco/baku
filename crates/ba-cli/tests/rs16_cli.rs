@@ -1209,7 +1209,6 @@ fn stub_runner(runtime: &Path) -> impl Fn(&[&str]) -> Output + use<> {
             .env("PATH", "/usr/bin:/bin")
             .env("BLENDER_AGENT_RUNTIME_DIR", &runtime)
             .env("BLENDER_AGENT_DAEMON_BIN", &stub)
-            .env("BLENDER_AGENT_BOOT_TIMEOUT_MS", "15000")
             // Every daemon here is reparented when `ba` exits; a short idle
             // timeout (the stub honours --idle-shutdown) bounds the damage if
             // this test process is killed before its guard can run.
