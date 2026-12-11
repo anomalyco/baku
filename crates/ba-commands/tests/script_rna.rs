@@ -865,6 +865,50 @@ fn dynamic_string_and_array_outputs() {
     });
 }
 
+/// Dynamic array parameters take a sequence of any length, as bpy's: VertexGroup.add and remove
+/// a list of indices (or an Int32Array), normals_split_custom_set rows of three floats.
+#[test]
+fn dynamic_array_parameters() {
+    shared_engine(false, |eng| {
+        if !rna_available() {
+            return;
+        }
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            bpy.ops.mesh.primitive_cube_add();
+            const ob = C.object;
+            const me = ob.data;
+            const vg = ob.vertex_groups.new({name: "dyn"});
+            vg.add([0, 1, 2], 0.5, "REPLACE");
+            vg.add(new Int32Array([3]), 0.25, "REPLACE");
+            vg.add([], 1.0, "REPLACE");
+            vg.remove([1]);
+            const weights = [0, 1, 2, 3, 4].map((i) => {
+              const g = me.vertices[i].groups;
+              return g.length ? g[0].weight : null;
+            });
+            const errors = {};
+            try { vg.add(0, 1.0, "REPLACE"); } catch (e) { errors.number = e.code; }
+            me.normals_split_custom_set(Array.from({length: me.loops.length}, () => [0, 0, 1]));
+            const round = (v) => [v.x, v.y, v.z].map((n) => Math.round(n * 1000) / 1000);
+            const up = round(me.corner_normals[0].vector);
+            me.normals_split_custom_set_from_vertices(Array.from({length: me.vertices.length}, () => [1, 0, 0]));
+            const side = round(me.corner_normals[0].vector);
+            try { me.normals_split_custom_set([[0, 1]]); } catch (e) { errors.row = e.code; }
+            return {weights, up, side, errors};
+            "#,
+        );
+        assert_eq!(out["weights"], json!([0.5, null, 0.5, 0.25, null]), "{out}");
+        assert_eq!(out["up"], json!([0, 0, 1]), "{out}");
+        assert_eq!(out["side"], json!([1, 0, 0]), "{out}");
+        assert_eq!(
+            out["errors"],
+            json!({"number": "RNA_TYPE", "row": "RNA_TYPE"}),
+            "{out}"
+        );
+    });
+}
 /// An ID property holds a bare ID pointer, so only data-blocks of this file can be stored: an
 /// evaluated copy or a to_mesh() result would dangle as soon as its owner dropped it.
 #[test]

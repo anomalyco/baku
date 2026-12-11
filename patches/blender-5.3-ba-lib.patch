@@ -10137,10 +10137,10 @@ index 00000000..46cc2adf
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..d9eec882
+index 00000000..61f95be5
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,4556 @@
+@@ -0,0 +1,4581 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -12000,12 +12000,37 @@ index 00000000..d9eec882
 +  const int flag = RNA_property_flag(parm);
 +  const int pflag = RNA_parameter_flag(parm);
 +  if (RNA_property_array_check(parm)) {
++    int len = 0;
 +    if (flag & PROP_DYNAMIC) {
-+      return fail(label + ": dynamic array parameters are not supported yet");
++      /* bpy's py_to_array: the parameter is a ParameterDynAlloc sized by the sequence (every
++       * dimension after the first fixed), which RNA_parameter_list_free releases. */
++      int dims[RNA_MAX_ARRAY_DIMENSION];
++      const int totdim = RNA_property_array_dimension(self, parm, dims);
++      int row = 1;
++      for (int d = 1; d < totdim; d++) {
++        row *= dims[d];
++      }
++      if (!ELEM(v.tag, BA_RNA_ARRAY, BA_RNA_BOOL_ARRAY) || v.len % row != 0) {
++        return fail(label + (row > 1 ? ": expected a sequence of rows of " + std::to_string(row) +
++                                           " numbers" :
++                                       std::string(": expected a sequence of numbers")));
++      }
++      len = v.len;
++      ParameterDynAlloc *alloc = static_cast<ParameterDynAlloc *>(data);
++      alloc->array_tot = len;
++      if (len > 0) {
++        const size_t item = t == PROP_FLOAT ? sizeof(float) :
++                            t == PROP_INT   ? sizeof(int) :
++                                              sizeof(bool);
++        alloc->array = MEM_new_zeroed(item * size_t(len), "ba write_parm dyn");
++      }
++      data = alloc->array;
 +    }
-+    const int len = RNA_property_array_length(self, parm);
-+    if (!ELEM(v.tag, BA_RNA_ARRAY, BA_RNA_BOOL_ARRAY) || v.len != len) {
-+      return fail(label + ": expected a sequence of " + std::to_string(len) + " numbers");
++    else {
++      len = RNA_property_array_length(self, parm);
++      if (!ELEM(v.tag, BA_RNA_ARRAY, BA_RNA_BOOL_ARRAY) || v.len != len) {
++        return fail(label + ": expected a sequence of " + std::to_string(len) + " numbers");
++      }
 +    }
 +    if (ELEM(t, PROP_FLOAT, PROP_INT, PROP_BOOLEAN)) {
 +      for (int i = 0; i < len; i++) {
