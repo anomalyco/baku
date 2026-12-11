@@ -1,7 +1,7 @@
 //! Content digest of the live scene, for the per-shot contact-sheet tile cache.
 //!
-//! The scene is saved as a copy (uncompressed, `ba_file_save`) and the .blend is parsed
-//! here: blocks are grouped per datablock (an ID block plus the DATA blocks after it) and
+//! The scene is saved as an exact copy kept in memory (uncompressed, `ba_file_save_exact_to`)
+//! and its bytes are parsed here: blocks are grouped per datablock (an ID block plus the DATA blocks after it) and
 //! every datablock is hashed byte for byte with its SDNA, so anything Blender saves is
 //! covered (animation, drivers, node values, materials, world, render and colour settings,
 //! modifiers, packed files) without listing properties. Pointer members (found through the

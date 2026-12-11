@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 99491051..bc329bd7 100644
+index 99491051..4a2a4ef6 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -220,6 +220,7 @@ Enable internal API error checking to track invalid data to prevent a crash on a
@@ -457,7 +457,7 @@ index 262e84dc..46b1d202 100644
           * only proceed if we're within safe limits. */
          if (wired_memory == 0 || wired_memory + bytes_to_be_wired <= safe_wired_limit) {
 diff --git a/intern/cycles/scene/geometry.cpp b/intern/cycles/scene/geometry.cpp
-index 5f5a06ad..9fe067bb 100644
+index 5f5a06ad..90dec491 100644
 --- a/intern/cycles/scene/geometry.cpp
 +++ b/intern/cycles/scene/geometry.cpp
 @@ -469,6 +469,10 @@ void GeometryManager::device_update_preprocess(Device *device, Scene *scene, Pro
@@ -672,7 +672,7 @@ index fe72aae7..14094d3e 100644
  
  /** \} */
 diff --git a/source/blender/blenlib/BLI_subprocess.hh b/source/blender/blenlib/BLI_subprocess.hh
-index a322defa..3896d809 100644
+index a322defa..97cb007c 100644
 --- a/source/blender/blenlib/BLI_subprocess.hh
 +++ b/source/blender/blenlib/BLI_subprocess.hh
 @@ -15,7 +15,9 @@
@@ -687,10 +687,18 @@ index a322defa..3896d809 100644
  #else
  #  define BLI_SUBPROCESS_SUPPORT 0
 diff --git a/source/blender/blenloader/BLO_writefile.hh b/source/blender/blenloader/BLO_writefile.hh
-index 0394610a..53f7eac7 100644
+index 0394610a..e4337815 100644
 --- a/source/blender/blenloader/BLO_writefile.hh
 +++ b/source/blender/blenloader/BLO_writefile.hh
-@@ -48,6 +48,12 @@ struct BlendFileWriteParams {
+@@ -9,6 +9,7 @@
+  * \brief external `writefile.cc` function prototypes.
+  */
+ 
++#include "BLI_function_ref.hh"
+ #include "BLI_sys_types.hh"
+ 
+ namespace blender {
+@@ -48,6 +49,12 @@ struct BlendFileWriteParams {
    uint use_userdef : 1 = false;
    /** This is writing a copy/paste buffer, not a regular blendfile. */
    uint is_copypaste_buffer : 1 = false;
@@ -703,6 +711,25 @@ index 0394610a..53f7eac7 100644
    const BlendThumbnail *thumb = nullptr;
  };
  
+@@ -60,6 +67,18 @@ extern bool BLO_write_file(Main *mainvar,
+                            const BlendFileWriteParams *params,
+                            ReportList *reports);
+ 
++/**
++ * The bytes #BLO_write_file would write at `filepath` (paths remapped for that location, no
++ * compression), handed to `sink` as they are written; no file is written.
++ * \return Success.
++ */
++extern bool BLO_write_file_to_sink(Main *mainvar,
++                                   const char *filepath,
++                                   int write_flags,
++                                   const BlendFileWriteParams *params,
++                                   ReportList *reports,
++                                   FunctionRef<bool(const void *buf, size_t buf_len)> sink);
++
+ /**
+  * \return Success.
+  */
 diff --git a/source/blender/blenloader/intern/readfile.cc b/source/blender/blenloader/intern/readfile.cc
 index 9c7d4f65..52cb1d4d 100644
 --- a/source/blender/blenloader/intern/readfile.cc
@@ -721,10 +748,50 @@ index 9c7d4f65..52cb1d4d 100644
        }
        else {
 diff --git a/source/blender/blenloader/intern/writefile.cc b/source/blender/blenloader/intern/writefile.cc
-index bca64a8b..fbf25f62 100644
+index bca64a8b..9446fd91 100644
 --- a/source/blender/blenloader/intern/writefile.cc
 +++ b/source/blender/blenloader/intern/writefile.cc
-@@ -1367,6 +1367,10 @@ static void write_id_placeholder(WriteData *wd, ID *id)
+@@ -186,6 +186,8 @@ class WriteWrap {
+ 
+   /** Buffer output (we only want when output isn't already buffered). */
+   bool use_buf = true;
++  /** Writes a file at the path it opens (a temporary one, renamed when complete). */
++  bool writes_file = true;
+ };
+ 
+ class RawWriteWrap : public WriteWrap {
+@@ -220,6 +222,30 @@ bool RawWriteWrap::write(const void *buf, size_t buf_len)
+   return ::write(file_handle, buf, buf_len) == buf_len;
+ }
+ 
++/** Hands the bytes a file write would write to a caller's sink; no file is opened. */
++class SinkWriteWrap : public WriteWrap {
++ public:
++  explicit SinkWriteWrap(const FunctionRef<bool(const void *buf, size_t buf_len)> sink) : sink(sink)
++  {
++    writes_file = false;
++  }
++  bool open(const char * /*filepath*/) override
++  {
++    return true;
++  }
++  bool close() override
++  {
++    return true;
++  }
++  bool write(const void *buf, size_t buf_len) override
++  {
++    return sink(buf, buf_len);
++  }
++
++ private:
++  FunctionRef<bool(const void *buf, size_t buf_len)> sink;
++};
++
+ class ZstdWriteWrap : public WriteWrap {
+   struct ZstdFrame {
+     const void *uncompressed_data = nullptr;
+@@ -1367,6 +1393,10 @@ static void write_id_placeholder(WriteData *wd, ID *id)
  
    /* Only copy required data for the placeholder ID. */
    BLO_Write_IDBuffer id_buffer{*id, wd->use_memfile, true};
@@ -735,7 +802,7 @@ index bca64a8b..fbf25f62 100644
  
    writestruct_at_address(wd, ID_LINK_PLACEHOLDER, ID, 1, id, &id_buffer, nullptr);
  
-@@ -1398,6 +1402,9 @@ static bool write_library_if_needed(WriteData *wd,
+@@ -1398,6 +1428,9 @@ static bool write_library_if_needed(WriteData *wd,
    else {
      for (ID *id : ids) {
        if (id->us == 0) {
@@ -745,7 +812,7 @@ index bca64a8b..fbf25f62 100644
          continue;
        }
        if (id->tag & ID_TAG_EXTERN) {
-@@ -1805,12 +1812,14 @@ static bool write_file_handle(Main *mainvar,
+@@ -1805,12 +1838,14 @@ static bool write_file_handle(Main *mainvar,
                                MemFile *current,
                                const int write_flags,
                                const bool use_userdef,
@@ -760,7 +827,7 @@ index bca64a8b..fbf25f62 100644
    wd->debug_dst = debug_dst;
    wd->filepath = filepath;
    BlendWriter writer = {wd};
-@@ -2084,25 +2093,30 @@ static bool BLO_write_file_impl(Main *mainvar,
+@@ -2084,25 +2119,30 @@ static bool BLO_write_file_impl(Main *mainvar,
        if (use_save_as_copy) [[unlikely]] {
          path_list_backup = BKE_bpath_list_backup(mainvar, path_list_flag);
        }
@@ -795,7 +862,7 @@ index bca64a8b..fbf25f62 100644
            break;
          case BLO_WRITE_PATH_REMAP_NONE:
            BLI_assert_unreachable(); /* Unreachable. */
-@@ -2123,12 +2137,22 @@ static bool BLO_write_file_impl(Main *mainvar,
+@@ -2123,12 +2163,22 @@ static bool BLO_write_file_impl(Main *mainvar,
  
    /* Actual file writing. */
    const bool err = write_file_handle(
@@ -820,7 +887,44 @@ index bca64a8b..fbf25f62 100644
      BKE_bpath_list_free(path_list_backup);
    }
  
-@@ -2194,7 +2218,7 @@ bool BLO_write_file_mem(Main *mainvar, MemFile *compare, MemFile *current, const
+@@ -2140,11 +2190,18 @@ static bool BLO_write_file_impl(Main *mainvar,
+     else {
+       BKE_report(reports, RPT_ERROR, "Failed to write blendfile");
+     }
+-    remove(tempname);
++    if (ww.writes_file) {
++      remove(tempname);
++    }
+ 
+     return false;
+   }
+ 
++  if (!ww.writes_file) {
++    write_file_main_validate_post(mainvar, reports);
++    return true;
++  }
++
+   /* File save to temporary file was successful, now do reverse file history
+    * (move `.blend1` -> `.blend2`, `.blend` -> `.blend1` .. etc). */
+   if (use_save_versions) {
+@@ -2189,12 +2246,24 @@ bool BLO_write_file(Main *mainvar,
+   return BLO_write_file_impl(mainvar, filepath, write_flags, params, reports, raw_wrap);
+ }
+ 
++bool BLO_write_file_to_sink(Main *mainvar,
++                            const char *filepath,
++                            const int write_flags,
++                            const BlendFileWriteParams *params,
++                            ReportList *reports,
++                            const FunctionRef<bool(const void *buf, size_t buf_len)> sink)
++{
++  BLI_assert((write_flags & G_FILE_COMPRESS) == 0);
++  SinkWriteWrap sink_wrap(sink);
++  return BLO_write_file_impl(mainvar, filepath, write_flags, params, reports, sink_wrap);
++}
++
+ bool BLO_write_file_mem(Main *mainvar, MemFile *compare, MemFile *current, const int write_flags)
+ {
    bool use_userdef = false;
  
    const bool err = write_file_handle(
@@ -1430,7 +1534,7 @@ index 057011a3..93333843 100644
    VKPipelineMap<VKComputeInfo> compute_;
    VKPipelineMap<VKGraphicsInfo> graphics_;
 diff --git a/source/blender/python/intern/CMakeLists.txt b/source/blender/python/intern/CMakeLists.txt
-index 30ed919d..822d0c5c 100644
+index 30ed919d..f5b3fd3c 100644
 --- a/source/blender/python/intern/CMakeLists.txt
 +++ b/source/blender/python/intern/CMakeLists.txt
 @@ -363,6 +363,14 @@ if(WITH_EXPERIMENTAL_FEATURES)
@@ -1860,7 +1964,7 @@ index 00000000..83dc4319
 \ No newline at end of file
 diff --git a/source/blender/python/intern/bpy_app_agent.hh b/source/blender/python/intern/bpy_app_agent.hh
 new file mode 100644
-index 00000000..2c6eabdb
+index 00000000..c7a577af
 --- /dev/null
 +++ b/source/blender/python/intern/bpy_app_agent.hh
 @@ -0,0 +1,33 @@
@@ -1899,7 +2003,7 @@ index 00000000..2c6eabdb
 +}  // namespace blender
 \ No newline at end of file
 diff --git a/source/blender/python/intern/bpy_app_build_options.cc b/source/blender/python/intern/bpy_app_build_options.cc
-index 9ce8c924..9adb857e 100644
+index 9ce8c924..f8c3c725 100644
 --- a/source/blender/python/intern/bpy_app_build_options.cc
 +++ b/source/blender/python/intern/bpy_app_build_options.cc
 @@ -10,6 +10,8 @@
@@ -2317,7 +2421,7 @@ index 9ce8c924..9adb857e 100644
 +
  }  // namespace blender
 diff --git a/source/blender/python/intern/bpy_app_build_options.hh b/source/blender/python/intern/bpy_app_build_options.hh
-index 2f7ef005..59704969 100644
+index 2f7ef005..b42f98c2 100644
 --- a/source/blender/python/intern/bpy_app_build_options.hh
 +++ b/source/blender/python/intern/bpy_app_build_options.hh
 @@ -10,8 +10,18 @@
@@ -2554,7 +2658,7 @@ index 293f1cd3..63f229f2 100644
  {
    /* Ensure within GPU render boundary. */
 diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
-index 75b66379..43cc0bd7 100644
+index 75b66379..69a7d2a3 100644
 --- a/source/creator/CMakeLists.txt
 +++ b/source/creator/CMakeLists.txt
 @@ -11,10 +11,17 @@ set(INC
@@ -2797,10 +2901,10 @@ index 75b66379..43cc0bd7 100644
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..a6210cf5
+index 00000000..b0370953
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,3080 @@
+@@ -0,0 +1,3115 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -4537,8 +4641,14 @@ index 00000000..a6210cf5
 +  return file_open(filepath, false, true, out_object_count);
 +}
 +
-+BA_API int32_t ba_file_save(
-+    const char *filepath, int32_t copy, int32_t compress, int32_t exact, uint64_t *out_bytes)
++/* ba_file_save, or with a sink the bytes it would write at filepath, handed to the sink. */
++static int32_t file_save(const char *filepath,
++                         int32_t copy,
++                         int32_t compress,
++                         int32_t exact,
++                         const ba_save_sink_fn sink,
++                         void *sink_user,
++                         uint64_t *out_bytes)
 +{
 +  bContext *C = require_ctx();
 +  if (!C) return BA_ERR_NOT_INIT;
@@ -4599,7 +4709,18 @@ index 00000000..a6210cf5
 +    }
 +  }
 +  FOREACH_MAIN_ID_END;
-+  const bool ok = BLO_write_file(bmain, filepath, write_flags, &params, &reports);
++  uint64_t written = 0;
++  const bool ok = sink ? BLO_write_file_to_sink(
++                             bmain,
++                             filepath,
++                             write_flags,
++                             &params,
++                             &reports,
++                             [&](const void *buf, const size_t len) {
++                               written += len;
++                               return sink(sink_user, static_cast<const uint8_t *>(buf), len) != 0;
++                             }) :
++                         BLO_write_file(bmain, filepath, write_flags, &params, &reports);
 +  for (ID *id : unused_ids) {
 +    id->us = 0;
 +  }
@@ -4610,12 +4731,30 @@ index 00000000..a6210cf5
 +    BKE_reports_free(&reports);
 +    return BA_ERR_IO;
 +  }
-+  if (copy == 0) {
++  if (copy == 0 && !sink) {
 +    STRNCPY(bmain->filepath, filepath);
 +  }
 +  BKE_reports_free(&reports);
-+  if (out_bytes) *out_bytes = file_size_bytes(filepath);
++  if (out_bytes) *out_bytes = sink ? written : file_size_bytes(filepath);
 +  return BA_OK;
++}
++
++BA_API int32_t ba_file_save(
++    const char *filepath, int32_t copy, int32_t compress, int32_t exact, uint64_t *out_bytes)
++{
++  return file_save(filepath, copy, compress, exact, nullptr, nullptr, out_bytes);
++}
++
++BA_API int32_t ba_file_save_exact_to(const char *filepath,
++                                     ba_save_sink_fn sink,
++                                     void *sink_user,
++                                     uint64_t *out_bytes)
++{
++  if (!sink) {
++    set_error("sink is null");
++    return BA_ERR_INVALID_ARG;
++  }
++  return file_save(filepath, 1, 0, 1, sink, sink_user, out_bytes);
 +}
 +
 +/* The .blend path the file reports (bpy.data.filepath), for a session whose file is not the one the
@@ -5883,10 +6022,10 @@ index 00000000..a6210cf5
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..95c8608d
+index 00000000..9fa53032
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,383 @@
+@@ -0,0 +1,391 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -6023,6 +6162,14 @@ index 00000000..95c8608d
 + * steps, zero-user IDs left out, relative paths rebased onto the new place). */
 +BA_API int32_t ba_file_save(
 +    const char *filepath, int32_t copy, int32_t compress, int32_t exact, uint64_t *out_bytes);
++/* Receives the bytes of a save in order; returns 0 to stop the save (it then fails). */
++typedef int32_t (*ba_save_sink_fn)(void *user, const uint8_t *data, uint64_t len);
++/* The bytes ba_file_save(filepath, copy 1, compress 0, exact 1) would write at filepath, handed to
++ * sink as they are written; no file is written. */
++BA_API int32_t ba_file_save_exact_to(const char *filepath,
++                                     ba_save_sink_fn sink,
++                                     void *sink_user,
++                                     uint64_t *out_bytes);
 +/* The .blend path the file reports (bpy.data.filepath): relative paths rebased onto its folder. */
 +BA_API int32_t ba_file_set_filepath(const char *path);
 +
@@ -6272,7 +6419,7 @@ index 00000000..95c8608d
 +#endif /* BA_SHIM_H */
 diff --git a/source/creator/ba_shim_anim.cc b/source/creator/ba_shim_anim.cc
 new file mode 100644
-index 00000000..c5600886
+index 00000000..31f2d1b2
 --- /dev/null
 +++ b/source/creator/ba_shim_anim.cc
 @@ -0,0 +1,544 @@
@@ -6822,7 +6969,7 @@ index 00000000..c5600886
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..4d1fb359
+index 00000000..ead52366
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
 @@ -0,0 +1,1785 @@
@@ -8613,7 +8760,7 @@ index 00000000..4d1fb359
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_health.cc b/source/creator/ba_shim_health.cc
 new file mode 100644
-index 00000000..04079b86
+index 00000000..952dc5f1
 --- /dev/null
 +++ b/source/creator/ba_shim_health.cc
 @@ -0,0 +1,612 @@
@@ -9231,7 +9378,7 @@ index 00000000..04079b86
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_internal.hh b/source/creator/ba_shim_internal.hh
 new file mode 100644
-index 00000000..dd97fb97
+index 00000000..98fa3151
 --- /dev/null
 +++ b/source/creator/ba_shim_internal.hh
 @@ -0,0 +1,113 @@
@@ -9350,7 +9497,7 @@ index 00000000..dd97fb97
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_library.cc b/source/creator/ba_shim_library.cc
 new file mode 100644
-index 00000000..4f94262d
+index 00000000..c25285e3
 --- /dev/null
 +++ b/source/creator/ba_shim_library.cc
 @@ -0,0 +1,751 @@
@@ -10510,7 +10657,7 @@ index 00000000..dce5c967
 +}
 diff --git a/source/creator/ba_shim_nodes.cc b/source/creator/ba_shim_nodes.cc
 new file mode 100644
-index 00000000..939f0175
+index 00000000..9da985ef
 --- /dev/null
 +++ b/source/creator/ba_shim_nodes.cc
 @@ -0,0 +1,488 @@
@@ -11004,7 +11151,7 @@ index 00000000..939f0175
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rig.cc b/source/creator/ba_shim_rig.cc
 new file mode 100644
-index 00000000..46cc2adf
+index 00000000..bbef78dc
 --- /dev/null
 +++ b/source/creator/ba_shim_rig.cc
 @@ -0,0 +1,247 @@
@@ -11257,7 +11404,7 @@ index 00000000..46cc2adf
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..61f95be5
+index 00000000..b8c9f0b0
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
 @@ -0,0 +1,4581 @@
@@ -15844,7 +15991,7 @@ index 00000000..61f95be5
 +/** \} */
 diff --git a/source/creator/ba_shim_scene.cc b/source/creator/ba_shim_scene.cc
 new file mode 100644
-index 00000000..afaf50d3
+index 00000000..a33e4d74
 --- /dev/null
 +++ b/source/creator/ba_shim_scene.cc
 @@ -0,0 +1,403 @@
@@ -16253,7 +16400,7 @@ index 00000000..afaf50d3
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_spatial.cc b/source/creator/ba_shim_spatial.cc
 new file mode 100644
-index 00000000..41aa78a4
+index 00000000..725344d2
 --- /dev/null
 +++ b/source/creator/ba_shim_spatial.cc
 @@ -0,0 +1,1067 @@
@@ -17325,7 +17472,7 @@ index 00000000..41aa78a4
 +
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/creator.cc b/source/creator/creator.cc
-index 4257fd0a..ca68b50a 100644
+index 4257fd0a..67eaf2f9 100644
 --- a/source/creator/creator.cc
 +++ b/source/creator/creator.cc
 @@ -58,7 +58,7 @@
@@ -17511,7 +17658,7 @@ index 4257fd0a..ca68b50a 100644
 +/** \} */
 \ No newline at end of file
 diff --git a/source/creator/symbols_unix.map b/source/creator/symbols_unix.map
-index 6621a9b9..bb2ad18e 100644
+index 6621a9b9..343cc077 100644
 --- a/source/creator/symbols_unix.map
 +++ b/source/creator/symbols_unix.map
 @@ -7,6 +7,8 @@ global:

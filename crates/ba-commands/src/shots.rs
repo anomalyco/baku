@@ -271,18 +271,16 @@ pub fn external_files_stamp(eng: &BlenderEngine) -> u64 {
     h.finish()
 }
 
-/// Save the scene as a copy into the session scratch dir and digest it.
+/// Digest an exact save of the scene, as placed in the session scratch dir, kept in memory.
 pub fn scene_digest(
     eng: &BlenderEngine,
     scratch: &Path,
     cameras: &[String],
 ) -> Result<SceneDigest, String> {
-    let path = scratch.join("shot-cache-digest.blend");
-    eng.file_save_exact(&path)
+    let bytes = eng
+        .file_save_exact_bytes(scratch.join("shot-cache-digest.blend"))
         .map_err(|e| format!("could not save the scene for the digest: {}", e.message))?;
-    let bytes = std::fs::read(&path).map_err(|e| format!("could not read the saved scene: {e}"));
-    let _ = std::fs::remove_file(&path);
-    digest_blend(&bytes?, cameras)
+    digest_blend(&bytes, cameras)
 }
 
 // --------------------------------------------------------------------------- //

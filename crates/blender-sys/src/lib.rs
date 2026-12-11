@@ -144,6 +144,12 @@ unsafe extern "C" {
         out_bytes: *mut u64,
     ) -> c_int;
     pub fn ba_file_set_filepath(path: *const c_char) -> c_int;
+    pub fn ba_file_save_exact_to(
+        filepath: *const c_char,
+        sink: extern "C" fn(*mut libc::c_void, *const u8, u64) -> i32,
+        sink_user: *mut libc::c_void,
+        out_bytes: *mut u64,
+    ) -> c_int;
 
     pub fn ba_mesh_upload(
         obj_name: *const c_char,
@@ -491,6 +497,28 @@ impl BlenderEngine {
     /// rollback copy): [`Self::file_open_copy`] gives back what was there.
     pub fn file_save_exact(&self, path: impl AsRef<Path>) -> Result<u64> {
         self.write_file(path.as_ref(), true, false, true)
+    }
+
+    /// The bytes [`Self::file_save_exact`] would write at `path`, in memory: no file is written.
+    pub fn file_save_exact_bytes(&self, path: impl AsRef<Path>) -> Result<Vec<u8>> {
+        extern "C" fn sink(user: *mut libc::c_void, data: *const u8, len: u64) -> i32 {
+            // SAFETY: user is the Vec below, alive for the call; data holds len bytes.
+            let out = unsafe { &mut *(user as *mut Vec<u8>) };
+            out.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len as usize) });
+            1
+        }
+        let c_path = cstr(&path.as_ref().to_string_lossy())?;
+        let mut out: Vec<u8> = Vec::new();
+        let mut bytes: u64 = 0;
+        check(unsafe {
+            ba_file_save_exact_to(
+                c_path.as_ptr(),
+                sink,
+                &mut out as *mut Vec<u8> as *mut libc::c_void,
+                &mut bytes,
+            )
+        })?;
+        Ok(out)
     }
 
     fn write_file(&self, path: &Path, copy: bool, compress: bool, exact: bool) -> Result<u64> {

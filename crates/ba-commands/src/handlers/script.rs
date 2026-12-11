@@ -812,16 +812,22 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         if run.atomic && run.prerun.is_none() {
             let path = ctx.state.shm_dir.join("script-prerun.blend");
             run.prerun_pixels = keep_unsaved_pixels();
-            save_scene(ctx, &path)?;
+            save_scene_file(ctx, &path)?;
             run.prerun = Some(path);
             run.prerun_filepath = Some(ctx.engine.file_path());
             run.prerun_dirty = Some(ctx.state.dirty);
         }
         // Every datablock's hash before the first change: the run must not claim "unchanged"
-        // about a light, camera, modifier, mesh, timeline marker or scene setting.
+        // about a light, camera, modifier, mesh, timeline marker or scene setting. The pre-run
+        // copy is hashed where its file is, mapped (no copy); without one, from an exact save
+        // kept in memory at the same place.
         if run.before_ids.is_none() && !run.ids_unverified {
-            let saved = run.prerun.clone();
-            run.before_ids = capture_ids(ctx, saved);
+            run.before_ids = match &run.prerun {
+                Some(path) => MappedFile::open(path).and_then(|file| digest_ids(file.bytes())),
+                None => save_scene(ctx, "script-digest-before.blend")
+                    .ok()
+                    .and_then(|bytes| digest_ids(&bytes)),
+            };
             run.ids_unverified = run.before_ids.is_none();
         }
         Ok(())
@@ -920,45 +926,16 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         lost
     }
 
-    /// Hash every datablock of the pre-run scene. `saved` is the copy save_prerun already
-    /// wrote (atomic: true); otherwise a temporary copy is saved and removed.
-    fn capture_ids(
-        ctx: &mut CommandContext<'_>,
-        saved: Option<std::path::PathBuf>,
-    ) -> Option<BTreeMap<(String, String), u64>> {
-        let temporary = saved.is_none();
-        let path = match saved {
-            Some(path) => path,
-            None => {
-                let path = ctx.state.shm_dir.join("script-digest-before.blend");
-                if save_scene(ctx, &path).is_err() {
-                    let _ = std::fs::remove_file(&path);
-                    return None;
-                }
-                path
-            }
-        };
-        let hashes = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| crate::blend_digest::digest_blend_ids(&bytes).ok());
-        if temporary {
-            let _ = std::fs::remove_file(&path);
-        }
-        hashes
+    /// Every datablock's hash in the bytes of an exact save (crate::blend_digest).
+    fn digest_ids(bytes: &[u8]) -> Option<BTreeMap<(String, String), u64>> {
+        crate::blend_digest::digest_blend_ids(bytes).ok()
     }
 
-    /// Hash every datablock of the live scene through a temporary uncompressed save.
+    /// Hash every datablock of the live scene.
     fn capture_ids_now(ctx: &mut CommandContext<'_>) -> Option<BTreeMap<(String, String), u64>> {
-        let path = ctx.state.shm_dir.join("script-digest-after.blend");
-        if save_scene(ctx, &path).is_err() {
-            let _ = std::fs::remove_file(&path);
-            return None;
-        }
-        let hashes = std::fs::read(&path)
+        save_scene(ctx, "script-digest-after.blend")
             .ok()
-            .and_then(|bytes| crate::blend_digest::digest_blend_ids(&bytes).ok());
-        let _ = std::fs::remove_file(&path);
-        hashes
+            .and_then(|bytes| digest_ids(&bytes))
     }
 
     /// Before the program changes the scene, the pre-run state is kept.
@@ -1459,7 +1436,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         roots: Roots,
     }
 
-    fn save_scene(
+    /// An exact save of the scene at `path`: the pre-run copy a rollback reopens.
+    fn save_scene_file(
         ctx: &mut CommandContext<'_>,
         path: &std::path::Path,
     ) -> Result<u64, CommandError> {
@@ -1468,6 +1446,56 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         }
         ctx.engine
             .file_save_exact(path)
+            .map_err(crate::handlers::scene::shim_err)
+    }
+
+    /// A file's bytes mapped read-only: read where they are, never copied.
+    struct MappedFile {
+        ptr: *mut libc::c_void,
+        len: usize,
+    }
+
+    impl MappedFile {
+        fn open(path: &std::path::Path) -> Option<Self> {
+            use std::os::fd::AsRawFd;
+            let file = std::fs::File::open(path).ok()?;
+            let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+            if len == 0 {
+                return None;
+            }
+            // SAFETY: a private read-only mapping of a file this run wrote and nothing else
+            // writes while it is mapped; the descriptor may close once mapped.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            (ptr != libc::MAP_FAILED).then_some(Self { ptr, len })
+        }
+
+        fn bytes(&self) -> &[u8] {
+            // SAFETY: ptr maps len readable bytes for as long as self lives.
+            unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+        }
+    }
+
+    impl Drop for MappedFile {
+        fn drop(&mut self) {
+            // SAFETY: unmaps exactly the mapping open made.
+            unsafe { libc::munmap(self.ptr, self.len) };
+        }
+    }
+
+    /// The bytes of an exact save of the scene, as it would be at `name` in the session's shm dir,
+    /// kept in memory.
+    fn save_scene(ctx: &mut CommandContext<'_>, name: &str) -> Result<Vec<u8>, CommandError> {
+        ctx.engine
+            .file_save_exact_bytes(ctx.state.shm_dir.join(name))
             .map_err(crate::handlers::scene::shim_err)
     }
 
