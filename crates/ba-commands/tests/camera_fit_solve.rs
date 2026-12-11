@@ -101,7 +101,7 @@ return truth;"#;
 
 #[test]
 fn points_solve_recovers_a_known_camera_and_apply_writes_it() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-camera-fit-points");
         let truth = s.script(BUILD);
         let mut points: Vec<Value> = truth["points"].as_array().unwrap().clone();
@@ -169,7 +169,7 @@ fn points_solve_recovers_a_known_camera_and_apply_writes_it() {
 
 #[test]
 fn points_solve_refuses_what_does_not_determine_a_camera() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-camera-fit-points-refusals");
         let truth = s.script(BUILD);
         let points = truth["points"].as_array().unwrap().clone();
@@ -259,7 +259,7 @@ fn cpu_session<'a>(eng: &'a BlenderEngine, name: &str) -> Session<'a> {
 /// against that known camera.
 #[test]
 fn reference_solve_moves_the_camera_to_the_reference_view() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = cpu_session(eng, "teartest-camera-fit-reference");
         let truth = s.script(ROOM);
         let dir = std::env::temp_dir().join(format!("ba_fit_reference_{}", std::process::id()));
@@ -319,7 +319,7 @@ fn reference_solve_moves_the_camera_to_the_reference_view() {
 /// A reference without texture has nothing to match: refused with that reason.
 #[test]
 fn reference_without_texture_is_refused() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = cpu_session(eng, "teartest-camera-fit-reference-flat");
         s.script(ROOM);
         let dir =
@@ -420,7 +420,7 @@ fn approach(
 /// reference fit land within a centimetre and a tenth of a degree of the reference camera.
 #[test]
 fn reference_solve_reaches_large_offsets_past_a_near_occluder() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = cpu_session(eng, "teartest-camera-fit-reference-wide");
         s.script(ROOM);
         s.script(OCCLUDER);
@@ -452,7 +452,7 @@ fn reference_solve_reaches_large_offsets_past_a_near_occluder() {
 /// are wider and the first fit takes every level. Both then land on the reference camera.
 #[test]
 fn reference_solve_skips_the_levels_between_when_the_start_is_near() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = cpu_session(eng, "teartest-camera-fit-reference-levels");
         s.script(ROOM);
         s.script("C.scene.render.resolution_x = 640; C.scene.render.resolution_y = 480; return 0;");

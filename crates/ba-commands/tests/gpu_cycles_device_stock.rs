@@ -10,7 +10,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::shared_engine;
+use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -80,9 +80,8 @@ fn warns_cpu(result: &Value) -> bool {
 /// The session as a daemon starts it (its Cycles compute device resolved), then the stock
 /// steps, rendering before each save. Returns the devices seen and, per render, whether it
 /// warned and the device it reports.
-fn run_session(gpu: bool, dir: &Path) -> (Value, Vec<(bool, String)>) {
-    let dir = dir.to_path_buf();
-    shared_engine(gpu, move |eng| {
+fn run_session(eng: &BlenderEngine, gpu: bool, dir: &Path) -> (Value, Vec<(bool, String)>) {
+    {
         let handlers = HandlerRegistry::new();
         let specs = SpecRegistry::load_all();
         let mut state = SessionState::new("teartest-cycles-device-stock");
@@ -128,7 +127,7 @@ fn run_session(gpu: bool, dir: &Path) -> (Value, Vec<(bool, String)>) {
             seen.push(device(&mut ok));
         }
         (json!(seen), renders)
-    })
+    }
 }
 
 #[test]
@@ -138,7 +137,9 @@ fn a_gpu_session_keeps_the_scenes_cycles_device_as_stock_does_and_warns_on_the_c
         std::env::temp_dir().join(format!("ba_gpu_cycles_device_stock_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let (seen, renders) = run_session(true, &dir);
+    // Its own engine, shut down before the process ends (a GPU engine cannot be the shared one).
+    let eng = BlenderEngine::init_default(true).expect("ba_init(gpu) failed");
+    let (seen, renders) = run_session(&eng, true, &dir);
     assert_eq!(seen, json!(["CPU", "CPU", "GPU", "CPU"]));
     // Fresh (CPU): on the CPU, warned. GPU: on the card, no warning. CPU: on the CPU, warned.
     assert!(renders[0].0 && renders[0].1 == "CPU", "{renders:?}");
@@ -150,8 +151,7 @@ fn a_gpu_session_keeps_the_scenes_cycles_device_as_stock_does_and_warns_on_the_c
 
     // Per call: device CPU is the caller's choice (no warning); device GPU renders on the card
     // and the scene still says CPU afterwards.
-    let dir_in = dir.clone();
-    let (pinned, on_card, after) = shared_engine(true, move |eng| {
+    let (pinned, on_card, after) = {
         let handlers = HandlerRegistry::new();
         let specs = SpecRegistry::load_all();
         let mut state = SessionState::new("teartest-cycles-device-stock");
@@ -161,14 +161,14 @@ fn a_gpu_session_keeps_the_scenes_cycles_device_as_stock_does_and_warns_on_the_c
         };
         let mut ok = |cmd: &str, params: Value| {
             handlers
-                .dispatch(cmd, &params, eng, &mut state, &mut cfg, &specs)
+                .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
                 .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
         };
         ok(
             "script.run",
             json!({"code": format!("{SCENE}\nC.scene.cycles.device = 'CPU'")}),
         );
-        let path = dir_in.join("p.png");
+        let path = dir.join("p.png");
         let pinned = ok("render.frame", json!({"path": path, "device": "CPU"}));
         let on_card = ok("render.frame", json!({"path": path, "device": "GPU"}));
         let after = ok(
@@ -177,7 +177,8 @@ fn a_gpu_session_keeps_the_scenes_cycles_device_as_stock_does_and_warns_on_the_c
         )["result"]
             .clone();
         (pinned, on_card, after)
-    });
+    };
+    drop(eng);
     assert!(!warns_cpu(&pinned) && pinned["device"] == "CPU", "{pinned}");
     assert!(
         !warns_cpu(&on_card) && on_card["device"] != "CPU",

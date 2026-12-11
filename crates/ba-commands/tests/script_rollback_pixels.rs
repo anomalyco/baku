@@ -85,7 +85,7 @@ const OTHER_THEN_FAIL: &str = "C.scene.frame_current = 7;\n\
 
 #[test]
 fn a_rolled_back_run_keeps_unsaved_painted_pixels() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-px-other");
         s.run(PAINTED);
         let before = s.images(&["G", "F"]);
@@ -103,7 +103,7 @@ fn a_rolled_back_run_keeps_unsaved_painted_pixels() {
 
 #[test]
 fn a_rolled_back_run_that_painted_keeps_the_pixels_from_before_it() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-px-painted");
         s.run(PAINTED);
         let before = s.images(&["G", "F"]);
@@ -125,7 +125,7 @@ fn a_rolled_back_run_that_painted_keeps_the_pixels_from_before_it() {
 
 #[test]
 fn a_rolled_back_run_leaves_a_packed_image_as_it_was() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-px-packed");
         s.run(
             "const p = D.images.new('P', 4, 4, true);\n\
@@ -156,7 +156,7 @@ fn a_rolled_back_run_leaves_a_packed_image_as_it_was() {
 
 #[test]
 fn a_rolled_back_run_without_painted_images_keeps_a_clean_generated_one() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-px-clean");
         s.run("D.images.new('C', 4, 4); return null;");
         let before = s.images(&["C"]);

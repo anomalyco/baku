@@ -38,7 +38,7 @@ sc.cycles.seed = 1;
 
 #[test]
 fn render_frame_compares_the_render_with_a_reference() {
-    shared_engine(false, compares_with_a_reference);
+    shared_engine(compares_with_a_reference);
 }
 
 fn compares_with_a_reference(eng: &BlenderEngine) {

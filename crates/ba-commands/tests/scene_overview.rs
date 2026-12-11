@@ -134,7 +134,7 @@ return "built";"#;
 
 #[test]
 fn overview_reports_every_class_the_scene_has() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let handlers = HandlerRegistry::new();
         let specs = SpecRegistry::load_all();
         let mut state = SessionState::new("teartest-scene-overview");
@@ -317,7 +317,7 @@ fn overview_reports_every_class_the_scene_has() {
 
 #[test]
 fn long_overview_sections_are_capped_and_counted() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let handlers = HandlerRegistry::new();
         let specs = SpecRegistry::load_all();
         let mut state = SessionState::new("teartest-scene-overview-caps");
@@ -376,7 +376,7 @@ fn long_overview_sections_are_capped_and_counted() {
 
 #[test]
 fn a_thousand_objects_stay_grouped() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let handlers = HandlerRegistry::new();
         let specs = SpecRegistry::load_all();
         let mut state = SessionState::new("teartest-scene-overview-big");
@@ -426,7 +426,7 @@ fn a_thousand_objects_stay_grouped() {
 /// Every number is rounded alike, bounds included.
 #[test]
 fn cameras_lights_world_view_and_shape_keys_are_reported() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let handlers = HandlerRegistry::new();
         let specs = SpecRegistry::load_all();
         let mut state = SessionState::new("teartest-scene-overview-shot");

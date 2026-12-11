@@ -101,7 +101,7 @@ fn reset_state(s: &mut Session) -> Value {
 
 #[test]
 fn session_reset_leaves_nothing_of_an_opened_file() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let fresh = reset_state(&mut s);
 

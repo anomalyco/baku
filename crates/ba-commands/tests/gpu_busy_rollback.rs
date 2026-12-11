@@ -18,7 +18,7 @@ use std::time::Duration;
 
 #[test]
 fn a_cancelled_gpu_wait_rolls_back_the_run_and_names_the_saved_file() {
-    shared_engine(false, main_test);
+    shared_engine(main_test);
 }
 
 fn main_test(eng: &BlenderEngine) {

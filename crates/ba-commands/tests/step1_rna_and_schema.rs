@@ -83,7 +83,7 @@ fn function<'v>(describe: &'v Value, name: &str) -> &'v Value {
 /// enums intact. #15: a struct's functions are listed, a multi-output one with its outputs.
 #[test]
 fn schema_describe_structs_and_functions() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-step1-rna-schema");
         for id in [
             "Object",
@@ -262,7 +262,7 @@ fn schema_describe_structs_and_functions() {
 /// the struct it names.
 #[test]
 fn multi_output_functions_return_a_tuple() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-step1-rna-tuple");
         let out = s.run(
             r#"
@@ -301,7 +301,7 @@ fn multi_output_functions_return_a_tuple() {
 /// property a driver owns cannot be written until the driver is muted.
 #[test]
 fn linked_sockets_and_drivers_refuse_writes() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-step1-rna-driven");
         let out = s.run(
             r#"
@@ -417,7 +417,7 @@ fn linked_sockets_and_drivers_refuse_writes() {
 /// a frame change that evaluates the F-curve again, leaves nothing to warn about.
 #[test]
 fn animated_writes_warn_and_are_kept() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-step1-rna-anim");
         s.run(
             r#"
@@ -501,7 +501,7 @@ fn animated_writes_warn_and_are_kept() {
 /// a value outside a hard range is refused with RNA_RANGE.
 #[test]
 fn non_finite_and_out_of_range_values_are_refused() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-step1-rna-values");
         let out = s.run(
             r#"
@@ -542,7 +542,7 @@ fn non_finite_and_out_of_range_values_are_refused() {
 /// path_resolve, a light's colour components and a mesh's from_pydata.
 #[test]
 fn bpy_struct_members_beyond_properties() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-step1-rna-members");
         let out = s.run(
             r#"
@@ -662,7 +662,7 @@ fn bpy_struct_members_beyond_properties() {
 /// it, and an unsupported key is refused rather than silently ignored.
 #[test]
 fn bpy_ops_context_overrides_take_object_names() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-step1-rna-ops");
         let out = s.run(
             r#"
@@ -718,7 +718,7 @@ fn bpy_ops_context_overrides_take_object_names() {
 /// property without one too.
 #[test]
 fn edits_evaluate_in_the_same_script_without_update_tag() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-step1-rna-eval");
         let out = s.run(
             r#"
@@ -777,7 +777,7 @@ fn edits_evaluate_in_the_same_script_without_update_tag() {
 /// with no keys does not claim to animate its property.
 #[test]
 fn the_gallium_review_fixes_stay_fixed() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-step1-rna-gallium");
 
         // A string property's UI default is a string: a number is refused, and the session
@@ -950,7 +950,7 @@ fn the_gallium_review_fixes_stay_fixed() {
 /// (`.get('A_Color')` is null; the enabled `.get('A')` is A_Color).
 #[test]
 fn object_children_vectors_and_mix_socket_identifiers() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-step1-rna-children");
         let out = s.run(
             r#"
@@ -1029,7 +1029,7 @@ fn object_children_vectors_and_mix_socket_identifiers() {
 /// is 8 `[x, y, z]` corners, and a ShaderNodeMix's polymorphic sockets are read by name.
 #[test]
 fn plain_arrays_foreach_and_bound_box_and_mix_sockets_match_bpy() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-step1-rna-plain");
         let out = s.run(
             r#"
@@ -1164,7 +1164,7 @@ fn plain_arrays_foreach_and_bound_box_and_mix_sockets_match_bpy() {
 /// default (a list for an array), its hard and soft ranges, and a pointer's fixed type.
 #[test]
 fn schema_describe_reports_subtype_default_and_ranges() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-step1-rna-schema-meta");
         let object = s.describe("Object");
         let location = property(&object, "location");
@@ -1202,7 +1202,7 @@ fn schema_describe_reports_subtype_default_and_ranges() {
 /// property. Expected values are Blender 5.2.1's bpy for the same calls.
 #[test]
 fn path_from_id_matches_bpy() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-step1-rna-path-from-id");
         let out = s.run(
             r#"

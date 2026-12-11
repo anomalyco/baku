@@ -91,7 +91,7 @@ fn node<'a>(nodes: &'a Value, name: &str) -> Option<&'a Value> {
 
 #[test]
 fn the_overview_is_capped_and_smaller_than_detail() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut h = Harness::new(eng, "teartest-step1-compact-inspect");
         let built = h.ok(
             "script.run",
@@ -157,7 +157,7 @@ fn the_overview_is_capped_and_smaller_than_detail() {
 
 #[test]
 fn the_overview_more_call_returns_every_row() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut h = Harness::new(eng, "teartest-step1-compact-more");
         let built = h.ok(
             "script.run",

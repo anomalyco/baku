@@ -53,7 +53,7 @@ impl<'a> Session<'a> {
 
 #[test]
 fn script_run_calls_commands_reports_calls_and_errors() {
-    shared_engine(false, calls_commands_reports_calls_and_errors);
+    shared_engine(calls_commands_reports_calls_and_errors);
 }
 
 fn calls_commands_reports_calls_and_errors(eng: &BlenderEngine) {
@@ -288,7 +288,7 @@ fn calls_commands_reports_calls_and_errors(eng: &BlenderEngine) {
 /// each with its own result.
 #[test]
 fn background_true_is_refused_inside_script_run() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         // The daemon submits a job for a top-level call; a program cannot wait on one, so the
         // call would silently run in line and block the run for its whole duration.
@@ -320,7 +320,7 @@ fn concurrent_scripts_share_one_engine() {
     let workers: Vec<_> = (0..8)
         .map(|i| {
             std::thread::spawn(move || {
-                shared_engine(false, move |eng| {
+                shared_engine(move |eng| {
                     Session::new(eng).ok(
                         "script.run",
                         json!({
@@ -343,7 +343,7 @@ fn concurrent_scripts_share_one_engine() {
 /// TIMEOUT; the engine keeps serving afterwards.
 #[test]
 fn timeout_during_calls_leaves_the_engine_serving() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let meshes = "return (await ba.scene.inspect({type_filter: ['MESH']})).objects.length";
         // Atomic by default: the timed-out run's objects are rolled back.
@@ -387,7 +387,7 @@ fn timeout_during_calls_leaves_the_engine_serving() {
 #[cfg(target_os = "linux")]
 #[test]
 fn scripts_run_on_the_engine_thread() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         for i in 0..60 {
             let outcome = match i % 4 {
@@ -425,7 +425,7 @@ fn scripts_run_on_the_engine_thread() {
 /// (64 MiB); a program over it is a VALIDATION_ERROR naming the key.
 #[test]
 fn programs_over_a_megabyte_run_by_default() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let mut code = String::new();
         for i in 0..16000 {
@@ -449,7 +449,7 @@ fn programs_over_a_megabyte_run_by_default() {
 
 #[test]
 fn python_operators_cannot_bypass_via_whitespace_or_case() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let dir = std::env::temp_dir().join(format!("ba-py-bypass-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -495,7 +495,7 @@ fn python_operators_cannot_bypass_via_whitespace_or_case() {
 /// keeps the run's state while the live scene does not, and the error says which files.
 #[test]
 fn a_rolled_back_run_names_the_files_it_saved() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let dir = std::env::temp_dir().join(format!("ba-script-saved-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -536,7 +536,7 @@ fn a_rolled_back_run_names_the_files_it_saved() {
 /// kind) names its value and hints at max_heap_mb.
 #[test]
 fn errors_without_a_line_promise_none() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let keep = "const keep = []; for (let i = 0; i < 2100000; i++) keep.push([i, i + 1, i + 2]); return keep.length;";
         let err = s

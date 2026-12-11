@@ -83,7 +83,7 @@ return 'set up';"#;
 
 #[test]
 fn removing_a_timeline_marker_reports_a_change() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         s.ok(
             "script.run",
@@ -108,7 +108,7 @@ fn removing_a_timeline_marker_reports_a_change() {
 
 #[test]
 fn light_camera_and_modifier_changes_report_a_change() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         s.ok("script.run", json!({"code": SETUP_LIGHT_CAMERA_MODIFIER}));
         let out = s.ok(
@@ -130,7 +130,7 @@ fn light_camera_and_modifier_changes_report_a_change() {
 
 #[test]
 fn a_read_only_script_reports_no_changes() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         s.ok(
             "script.run",
@@ -149,7 +149,7 @@ fn a_read_only_script_reports_no_changes() {
 
 #[test]
 fn files_include_written_outputs_and_exclude_inputs() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let dir = temp_dir("files");
         let mine = dir.join("mine.blend");

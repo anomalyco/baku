@@ -45,7 +45,7 @@ fn session_save_writes_what_stock_blender_writes() {
         .unwrap();
 
     let (png_in, dir_in) = (png.clone(), dir.clone());
-    let listings = shared_engine(false, move |eng| {
+    let listings = shared_engine(move |eng| {
         let (png, dir) = (png_in, dir_in);
         let handlers = HandlerRegistry::new();
         let specs = SpecRegistry::load_all();

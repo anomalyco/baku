@@ -58,7 +58,7 @@ fn temp_dir(name: &str) -> PathBuf {
 
 #[test]
 fn programs_over_a_megabyte_run_by_default() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let mut code = String::new();
         for i in 0..16000 {
@@ -82,7 +82,7 @@ fn programs_over_a_megabyte_run_by_default() {
 
 #[test]
 fn import_chain_errors_cache_and_isolation() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let root = temp_dir("kit");
         fs::create_dir_all(root.join("lib")).unwrap();
@@ -188,7 +188,7 @@ fn import_chain_errors_cache_and_isolation() {
 
 #[test]
 fn the_entry_file_imports_next_to_it_and_names_itself_in_errors() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let root = temp_dir("entry");
         fs::create_dir_all(root.join("lib")).unwrap();
@@ -240,7 +240,7 @@ fn the_entry_file_imports_next_to_it_and_names_itself_in_errors() {
 
 #[test]
 fn direct_module_runtime_calls_cannot_escape_module_paths() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let root = temp_dir("ba-import-escape");
         let allowed = root.join("allowed");
@@ -302,7 +302,7 @@ fn direct_module_runtime_calls_cannot_escape_module_paths() {
 
 #[test]
 fn dotted_module_names_symlink_retargeting_shadowing_and_spaced_paths() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let root = temp_dir("mod-edge");
         let m1 = root.join("m1");
@@ -401,7 +401,7 @@ fn dotted_module_names_symlink_retargeting_shadowing_and_spaced_paths() {
 }
 #[test]
 fn a_relative_program_import_searches_every_module_path() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let first = temp_dir("search-first");
         let second = temp_dir("search-second");
@@ -474,7 +474,7 @@ fn a_relative_program_import_searches_every_module_path() {
 
 #[test]
 fn a_program_import_leaving_one_root_still_tries_the_others() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let outer = temp_dir("escape-outer");
         let inner = outer.join("inner");
@@ -524,7 +524,7 @@ fn a_program_import_leaving_one_root_still_tries_the_others() {
 
 #[test]
 fn dynamic_import_uses_module_paths_like_a_static_one() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let root = temp_dir("dynamic");
         fs::create_dir_all(root.join("lib")).unwrap();
@@ -710,7 +710,7 @@ fn dynamic_import_uses_module_paths_like_a_static_one() {
 
 #[test]
 fn bpy_and_mathutils_import_statically_and_dynamically_as_the_programs_own() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let root = temp_dir("builtins");
         let out = s
@@ -748,7 +748,7 @@ fn bpy_and_mathutils_import_statically_and_dynamically_as_the_programs_own() {
 
 #[test]
 fn a_modules_top_level_uses_bpy_and_mathutils_and_shares_their_wrappers() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let root = temp_dir("top-level");
         fs::write(
@@ -778,7 +778,7 @@ fn a_modules_top_level_uses_bpy_and_mathutils_and_shares_their_wrappers() {
 
 #[test]
 fn errors_on_a_modules_first_line_name_its_file_line_and_column() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let root = temp_dir("line1");
         fs::write(
@@ -824,7 +824,7 @@ fn errors_on_a_modules_first_line_name_its_file_line_and_column() {
 
 #[test]
 fn a_module_over_the_source_limit_is_refused_statically_and_dynamically() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let root = temp_dir("limit");
         s.cfg.script_max_source_bytes = 2000;

@@ -79,7 +79,7 @@ fn assert_floats(out: &Value, key: &str, want: &[f64], tol: f64) {
 /// namespace itself.
 #[test]
 fn mathutils_is_a_prelude_global() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-script-math-global");
         let out = s.script(
             r#"const v = Vector([1, 2, 3]);
@@ -126,7 +126,7 @@ return {
 /// row/column indexing, to_euler, decompose, inverted and toFlat all agree with Blender.
 #[test]
 fn matrix_reads_a_flat_column_major_matrix_world() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-script-math-matrix");
         let out = s.script(
             r#"const ob = D.objects.new('Probe', null);
@@ -223,7 +223,7 @@ return {
 /// or a Matrix, and Euler, Quaternion and Color convert into each other.
 #[test]
 fn matrix_statics_and_euler_quaternion_color_round_trip() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-script-math-statics");
         let out = s.script(
             r#"const euler = Euler([0, 0, 0]);
@@ -312,7 +312,7 @@ return {
 /// the program's own line — the first line included.
 #[test]
 fn a_program_failure_keeps_the_programs_own_line() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-script-math-lines");
         let err = s
             .call("script.run", json!({"code": "throw new Error('boom');"}))
@@ -348,7 +348,7 @@ fn a_program_failure_keeps_the_programs_own_line() {
 /// message rather than a one-element vector that only fails later.
 #[test]
 fn matrix_translation_scale_and_vector_products() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-script-math-affine");
         let out = s.script(
             r#"const m = Matrix.Translation([1, 2, 3]).matmul(Matrix.Diagonal([2, 3, 4]).to_4x4());
@@ -401,7 +401,7 @@ return {
 /// straight back, its methods are mathutils', and returning one serializes as plain numbers.
 #[test]
 fn rna_properties_are_mathutils_types() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-script-math-rna");
         let out = s.script(
             r#"const ob = D.objects.new('probe', null);
@@ -579,7 +579,7 @@ return { matrix, liveVector, normalized, euler, quat, color, byMatrix, byFlat, b
 /// components for a vector, never the internal {m: [...], n} or live proxy object.
 #[test]
 fn returning_mathutils_values_serializes_numbers() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-script-math-return");
         s.script(
             r#"const ob = D.objects.new('return_probe', null);
@@ -619,7 +619,7 @@ return 1;"#,
 /// write through to their owner, and collections have items().
 #[test]
 fn mathutils_values_behave_as_in_bpy() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-script-math-bpy-traps");
         let out = s.script(
             r#"const ob = D.objects.new('traps', null);
@@ -726,7 +726,7 @@ return { length, mul, primitive, byTranslation, byTranslationX, byElement, rerea
 /// JS iterators keys/values/entries.
 #[test]
 fn quaternions_vectors_and_sequences_follow_bpy() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-script-math-bpy-traps-2");
         let out = s.script(
             r#"const ob = D.objects.new('traps2', null);
@@ -806,7 +806,7 @@ return { quat, euler, vec, keys, seq };"#,
 /// sensor_fit VERTICAL and a scaled object, an ortho camera, and a point behind both.
 #[test]
 fn world_to_camera_view_matches_blender() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-script-math-w2cv");
         let out = s.script(
             r#"import { world_to_camera_view } from 'bpy_extras.object_utils';

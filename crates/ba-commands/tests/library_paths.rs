@@ -171,7 +171,7 @@ fn linking_the_open_file_into_itself_is_refused(s: &mut Session<'_>, dir: &std::
 
 #[test]
 fn library_paths_follow_the_session_file() {
-    shared_engine(false, main_test);
+    shared_engine(main_test);
 }
 
 fn main_test(eng: &BlenderEngine) {

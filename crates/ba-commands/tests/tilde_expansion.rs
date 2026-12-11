@@ -3,7 +3,7 @@
 //! resolves a path of its own. The schema walk below fails when a spec adds a path parameter
 //! that is not covered; the behavior test dispatches every covered parameter with `~/...`.
 //!
-//! GPU-free: `shared_engine(false, ..)` and Cycles CPU renders at 8x8, one sample. Every file
+//! GPU-free: `shared_engine(..)` and Cycles CPU renders at 8x8, one sample. Every file
 //! goes into a short-lived probe directory under `$HOME` that the RAII guard deletes.
 
 use ba_commands::handlers::config::{control, set_config_path_override};
@@ -225,7 +225,7 @@ fn dispatch_expands_home_for_every_path_parameter() {
     let probe = Probe::new();
     let specs = SpecRegistry::load_all();
     let handlers = HandlerRegistry::new();
-    shared_engine(false, move |engine| {
+    shared_engine(move |engine| {
         engine.file_reset(8, 8, 1, 24).expect("file_reset");
         let mut state = SessionState::new("ba-tilde-probe");
         let mut cfg = BaConfig::default();
@@ -517,7 +517,7 @@ fn dispatch_resolves_blender_relative_paths_against_the_saved_file() {
     let probe = Probe::new();
     let specs = SpecRegistry::load_all();
     let handlers = HandlerRegistry::new();
-    shared_engine(false, move |engine| {
+    shared_engine(move |engine| {
         engine.file_reset(8, 8, 1, 24).expect("file_reset");
         let mut state = SessionState::new("ba-tilde-relative");
         let mut cfg = BaConfig::default();

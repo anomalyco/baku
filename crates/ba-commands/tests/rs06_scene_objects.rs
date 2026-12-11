@@ -103,7 +103,7 @@ return D.objects.length;"#;
 fn rs06_scene_object_and_mesh() {
     // Blender can only be initialised once per process, and the overlaps test below needs the
     // same engine, so both run on the one shared engine.
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut h = Harness::new(eng);
         // The engine starts on Blender's own startup scene; the empty-scene check needs a reset.
         h.ok("session.reset", json!({}));
@@ -244,7 +244,7 @@ fn scene_object_and_mesh(h: &mut Harness<'_>) {
 /// every op, and a refusal names the parameters the op takes.
 #[test]
 fn rs06_bmesh_ops_checks_each_op_against_its_params() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut h = Harness::new(eng);
         h.ok("session.reset", json!({}));
         h.run("bpy.ops.mesh.primitive_cube_add(); C.active_object.name = 'B';");
@@ -319,7 +319,7 @@ fn rs06_bmesh_ops_checks_each_op_against_its_params() {
 
 #[test]
 fn rs06_scene_overlaps_reports_box_pairs() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut h = Harness::new(eng);
         scene_overlaps_reports_box_pairs(&mut h);
     });

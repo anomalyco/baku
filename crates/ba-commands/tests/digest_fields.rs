@@ -113,7 +113,7 @@ fn changed_materials(diff: &Value) -> Vec<&str> {
 
 #[test]
 fn every_render_visibility_property_is_in_the_digest() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-r2-digestfields-vis");
 
         for (prop, away) in VISIBILITY_PROPS {
@@ -148,7 +148,7 @@ fn every_render_visibility_property_is_in_the_digest() {
 
 #[test]
 fn material_node_socket_values_are_in_the_digest() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-r2-digestfields-mat");
         let socket = |node: &str, kind: &str, name: &str| {
             format!(
@@ -216,7 +216,7 @@ fn material_node_socket_values_are_in_the_digest() {
 
 #[test]
 fn writing_the_live_values_again_is_not_a_change() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-r2-digestfields-noop");
 
         let diff = s.diff_after(|s| {
@@ -251,7 +251,7 @@ fn writing_the_live_values_again_is_not_a_change() {
 
 #[test]
 fn node_add_remove_and_object_rename_are_reported() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-r2-digestfields-nodes");
 
         let diff = s.diff_after(|s| {
@@ -301,7 +301,7 @@ fn node_add_remove_and_object_rename_are_reported() {
 
 #[test]
 fn a_render_does_not_change_the_digest() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng, "teartest-r2-digestfields-render");
         s.cfg.gpu = ba_protocol::GpuMode::Off;
         s.cfg.cycles_device = "CPU".into();

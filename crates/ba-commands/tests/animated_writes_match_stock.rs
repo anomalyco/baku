@@ -247,7 +247,7 @@ fn animated_writes_hold_until_a_frame_change_like_stock() {
     std::fs::create_dir_all(&dir).unwrap();
     let want = stock_steps(&stock, &dir, STOCK_PY);
 
-    shared_engine(false, move |eng| {
+    shared_engine(move |eng| {
         let handlers = HandlerRegistry::new();
         let specs = SpecRegistry::load_all();
         let mut state = SessionState::new("teartest-animated-writes");
@@ -457,7 +457,7 @@ fn animation_edits_tag_like_stock() {
     std::fs::create_dir_all(&dir).unwrap();
     let want = stock_steps(&stock, &dir, EDITS_PY);
 
-    shared_engine(false, move |eng| {
+    shared_engine(move |eng| {
         let handlers = HandlerRegistry::new();
         let specs = SpecRegistry::load_all();
         let mut state = SessionState::new("teartest-animation-edits");

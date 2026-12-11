@@ -66,7 +66,7 @@ fn leftovers(dir: &Path) -> Vec<String> {
 
 #[test]
 fn fs_reads_writes_and_lists_text_inside_the_roots_only() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let base = temp_dir("roots");
         let (root, kit, outside) = (base.join("prod"), base.join("kit"), base.join("outside"));
@@ -265,7 +265,7 @@ return {path, back: JSON.parse(fs.read('out/report.json')), list: fs.list(), out
 /// fs.read and fs.write stay text-only and the read error says so and names session.open.
 #[test]
 fn fs_sees_a_blend_by_name_and_reads_text_only() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let root = temp_dir("blend");
         fs::create_dir_all(root.join("shots")).unwrap();
@@ -325,7 +325,7 @@ return o;",
 
 #[test]
 fn a_member_fs_does_not_have_throws_at_the_access_naming_fs_methods() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let root = temp_dir("members");
         let run = |s: &mut Session<'_>, code: &str| {
@@ -392,7 +392,7 @@ return [fs.read('a.txt'), fsd.read('a.txt'), require('fs').exists('a.txt'), ns.r
 }
 #[test]
 fn a_run_returns_what_changed_and_the_problems_with_fixes() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         s.ok(
             "script.run",
@@ -441,7 +441,7 @@ fn a_run_returns_what_changed_and_the_problems_with_fixes() {
 /// it), or that none was given.
 #[test]
 fn a_refused_write_names_the_root() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let root = temp_dir("refused-root");
         let elsewhere = temp_dir("refused-elsewhere");
@@ -465,7 +465,7 @@ fn a_refused_write_names_the_root() {
 /// it, and that line works as written, on a new file and an existing one.
 #[test]
 fn an_append_member_names_the_working_idiom() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let root = temp_dir("append");
         let mut idioms = Vec::new();

@@ -25,7 +25,7 @@ return D.objects.length;"#;
 
 #[test]
 fn digest_follows_scene_and_camera_changes() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let handlers = HandlerRegistry::new();
         let specs = SpecRegistry::load_all();
         let mut state = SessionState::new("teartest-session-digest");

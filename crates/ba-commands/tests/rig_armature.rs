@@ -88,7 +88,7 @@ return armature.bones.length;"#;
 
 #[test]
 fn pose_bones_in_world_space_over_frames() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let built = s.ok("script.run", json!({"code": RIG}));
         assert_eq!(built["result"], json!(2), "{built}");
@@ -131,7 +131,7 @@ fn pose_bones_in_world_space_over_frames() {
 
 #[test]
 fn bulk_vertex_groups_round_trip() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         // A 7x7 grid: 49 vertices, 36 quads.
         let built = s.ok(
@@ -189,7 +189,7 @@ fn bulk_vertex_groups_round_trip() {
 /// describe, instead of doing nothing; ba.describe gives the spec inside the script.
 #[test]
 fn bulk_arguments_are_checked_against_their_spec() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.ok(
             "script.run",

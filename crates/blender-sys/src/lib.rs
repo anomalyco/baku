@@ -1072,13 +1072,16 @@ pub fn cycles_kernels_state() -> &'static str {
 /// Run `f` with this process's shared engine, for test binaries whose tests run in parallel:
 /// one engine, created by the first call and kept by one thread for the rest of the process,
 /// so Blender keeps the thread it was initialised on and calls run one at a time. A panic in
-/// `f` resumes on the caller. Every call must ask for the same `init_gpu`.
+/// `f` resumes on the caller.
 ///
 /// The engine is never shut down: Blender's teardown cannot run from an exit handler, because
 /// it frees static data that exit() may already have destroyed (statics Blender creates lazily
 /// register their destructors after any handler registered before them). At exit only the
-/// session temp directory, which the teardown would remove, is removed.
-pub fn shared_engine<R, F>(init_gpu: bool, f: F) -> R
+/// session temp directory, which the teardown would remove, is removed. So it is GPU-free: a
+/// GPU engine left to exit keeps GHOST's Vulkan instance, a static whose destructor then frees
+/// device memory through a driver exit has already finalised (SIGSEGV). A GPU test owns its
+/// engine ([`BlenderEngine::init_default`]`(true)`) and drops it before the process ends.
+pub fn shared_engine<R, F>(f: F) -> R
 where
     R: Send + 'static,
     F: FnOnce(&BlenderEngine) -> R + Send + 'static,
@@ -1086,11 +1089,11 @@ where
     use std::sync::OnceLock;
     use std::sync::mpsc::{self, Sender};
     type Task = Box<dyn FnOnce(&BlenderEngine) + Send>;
-    type Shared = std::result::Result<(Sender<Task>, bool, PathBuf), String>;
+    type Shared = std::result::Result<(Sender<Task>, PathBuf), String>;
     static SHARED: OnceLock<Shared> = OnceLock::new();
 
     extern "C" fn remove_tempdir_at_exit() {
-        if let Some(Ok((_, _, tempdir))) = SHARED.get() {
+        if let Some(Ok((_, tempdir))) = SHARED.get() {
             let _ = std::fs::remove_dir_all(tempdir);
         }
     }
@@ -1101,7 +1104,7 @@ where
         let spawned = std::thread::Builder::new()
             .name("blender".into())
             .spawn(move || {
-                match BlenderEngine::init_default(init_gpu)
+                match BlenderEngine::init_default(false)
                     .and_then(|engine| Ok((engine.tempdir_session()?, engine)))
                 {
                     Ok((tempdir, engine)) => {
@@ -1122,19 +1125,15 @@ where
         }) {
             Ok(tempdir) => {
                 unsafe { libc::atexit(remove_tempdir_at_exit) };
-                Ok((tasks, init_gpu, tempdir))
+                Ok((tasks, tempdir))
             }
             Err(error) => Err(format!("shared engine: ba_init failed: {error}")),
         }
     });
-    let (tasks, shared_gpu, _) = match shared {
+    let (tasks, _) = match shared {
         Ok(shared) => shared,
         Err(error) => panic!("{error}"),
     };
-    assert_eq!(
-        *shared_gpu, init_gpu,
-        "the shared engine was initialised with init_gpu = {shared_gpu}; run tests that need the other setting in their own process (GPU tests with --ignored)"
-    );
     let (reply, answer) = mpsc::channel();
     tasks
         .send(Box::new(move |engine: &BlenderEngine| {

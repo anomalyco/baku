@@ -156,7 +156,7 @@ fn tracks(video: &Path) -> Vec<Track> {
 
 #[test]
 fn audio_is_muxed_at_the_frames_at_the_scene_frame_rate() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let handlers = HandlerRegistry::new();
         let specs = SpecRegistry::load_all();
         let mut state = SessionState::new("teartest-sequence-audio");

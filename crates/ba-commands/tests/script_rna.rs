@@ -54,7 +54,7 @@ impl<'a> Session<'a> {
 
 #[test]
 fn properties_vectors_enums_and_pointers() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -103,7 +103,7 @@ fn properties_vectors_enums_and_pointers() {
 
 #[test]
 fn collections_and_functions() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -159,7 +159,7 @@ fn collections_and_functions() {
 /// Removed data raises a catchable error through every handle that reached it; nothing crashes.
 #[test]
 fn removed_data_raises_instead_of_crashing() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -212,7 +212,7 @@ fn removed_data_raises_instead_of_crashing() {
 
 #[test]
 fn foreach_shape_keys_and_keyframes() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -256,7 +256,7 @@ fn foreach_shape_keys_and_keyframes() {
 
 #[test]
 fn file_functions_and_preferences_are_refused() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -284,7 +284,7 @@ fn file_functions_and_preferences_are_refused() {
 /// An uncaught RNA error fails the call at the program's own line.
 #[test]
 fn uncaught_rna_errors_name_the_program_line() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let err = s
             .call(
@@ -302,7 +302,7 @@ fn uncaught_rna_errors_name_the_program_line() {
 /// Imported modules reach D and C like the program.
 #[test]
 fn modules_see_d_and_c() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let dir = std::env::temp_dir().join(format!("ba-script-rna-mod-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("module dir");
@@ -326,7 +326,7 @@ fn modules_see_d_and_c() {
 /// RNA failures are Errors with a code the program can branch on.
 #[test]
 fn rna_errors_carry_codes() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -356,7 +356,7 @@ fn rna_errors_carry_codes() {
 /// VM's worker thread and fail with RNA_THREAD.
 #[test]
 fn rna_runs_on_blenders_thread_while_computing() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -376,7 +376,7 @@ fn rna_runs_on_blenders_thread_while_computing() {
 /// bpy's spellings: collections by key and index, globalThis, bpy.data/context/ops as the same objects.
 #[test]
 fn bpy_spellings_work() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -418,7 +418,7 @@ fn bpy_spellings_work() {
 /// A bpy snippet ported with its spelling kept: data, a modifier, a keyframe and an operator.
 #[test]
 fn a_ported_bpy_snippet_runs() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -447,7 +447,7 @@ fn a_ported_bpy_snippet_runs() {
 /// evaluation, arrays growing; only the removal of their own data, or a reset, ends them, with an error.
 #[test]
 fn handles_survive_other_edits_and_end_only_with_their_data() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -519,7 +519,7 @@ fn handles_survive_other_edits_and_end_only_with_their_data() {
 /// own animation_data_create, an evaluated object across to_mesh and to_mesh_clear.
 #[test]
 fn function_results_and_evaluated_data_stay_valid() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -555,7 +555,7 @@ fn function_results_and_evaluated_data_stay_valid() {
 /// methods; null removes one; a near-miss of a property name is refused instead of becoming one.
 #[test]
 fn id_properties_by_subscript() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -607,7 +607,7 @@ fn id_properties_by_subscript() {
 /// in between): IDs are told apart by session_uid, not by address.
 #[test]
 fn new_ids_at_reused_addresses_are_valid() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -642,7 +642,7 @@ fn new_ids_at_reused_addresses_are_valid() {
 /// declare its own D and C without breaking bpy.
 #[test]
 fn members_win_and_programs_may_shadow_d_and_c() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -667,7 +667,7 @@ fn members_win_and_programs_may_shadow_d_and_c() {
 
 #[test]
 fn non_integer_keys_frozen_prototypes_null_group_delete_and_forged_handles() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -715,7 +715,7 @@ fn non_integer_keys_frozen_prototypes_null_group_delete_and_forged_handles() {
 
 #[test]
 fn rna_shim_safety_uaf_type_confusion_preferences_files_and_eval_collections() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -837,7 +837,7 @@ fn rna_shim_safety_uaf_type_confusion_preferences_files_and_eval_collections() {
 /// length of their ParameterDynAlloc as a pointer, which closed the daemon's socket.
 #[test]
 fn dynamic_string_and_array_outputs() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -869,7 +869,7 @@ fn dynamic_string_and_array_outputs() {
 /// a list of indices (or an Int32Array), normals_split_custom_set rows of three floats.
 #[test]
 fn dynamic_array_parameters() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -910,7 +910,7 @@ fn dynamic_array_parameters() {
 /// evaluated copy or a to_mesh() result would dangle as soon as its owner dropped it.
 #[test]
 fn id_properties_refuse_evaluated_and_temporary_ids() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -952,7 +952,7 @@ fn id_properties_refuse_evaluated_and_temporary_ids() {
 /// since the last RNA function call"), so the second scene.ray_cast(dg, ...) threw.
 #[test]
 fn function_returned_depsgraph_outlives_later_calls() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -987,7 +987,7 @@ fn function_returned_depsgraph_outlives_later_calls() {
 /// at the access, for Scene/Object/Mesh/Material/Light/Camera/World/ViewLayer alike.
 #[test]
 fn runtime_registered_structs_resolve_like_any_other() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -1077,7 +1077,7 @@ fn runtime_registered_structs_resolve_like_any_other() {
 /// as _bpy_types.py does, so a converted glTF mesh is smooth in one call.
 #[test]
 fn mesh_shade_smooth_and_flat_set_every_polygon() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -1106,7 +1106,7 @@ fn mesh_shade_smooth_and_flat_set_every_polygon() {
 /// unlinking through it moves an object between collections without a stale handle.
 #[test]
 fn object_users_collection_spreads_and_moves_between_collections() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -1141,7 +1141,7 @@ fn object_users_collection_spreads_and_moves_between_collections() {
 /// slots, node sockets) iterates with Symbol.iterator, so [coll] spreads into a plain array.
 #[test]
 fn bpy_collections_spread_into_arrays() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -1181,7 +1181,7 @@ fn bpy_collections_spread_into_arrays() {
 /// TypeError that names the array form, and collections without an RNA find keep JS find.
 #[test]
 fn collection_find_with_a_function_names_the_array_form() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -1224,7 +1224,7 @@ fn collection_find_with_a_function_names_the_array_form() {
 /// delete back.
 #[test]
 fn delete_removes_id_properties_as_bpy_del_does() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         s.run(
             r#"
@@ -1272,7 +1272,7 @@ fn delete_removes_id_properties_as_bpy_del_does() {
 /// fails at the program's line, with no frame of the binding in its stack.
 #[test]
 fn near_names_are_refused_for_dot_access_only() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
@@ -1313,7 +1313,7 @@ fn near_names_are_refused_for_dot_access_only() {
 /// names exists, and one with no equivalent says so. One call per family of refused functions.
 #[test]
 fn refused_file_functions_name_what_exists() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let lib = std::env::temp_dir().join(format!("ba-refused-lib-{}.blend", std::process::id()));
         s.run("D.materials.new('LibMat').use_fake_user = true; return 1;");
@@ -1401,7 +1401,7 @@ fn refused_file_functions_name_what_exists() {
 /// property, before and after RNA function calls (each of which ends the handles' epoch).
 #[test]
 fn an_id_is_one_object_across_function_calls() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let png = std::env::temp_dir().join(format!("ba-identity-{}.png", std::process::id()));
         image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]))

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 #[test]
 fn pointer_and_none_properties_are_inspected() {
-    shared_engine(false, main_test);
+    shared_engine(main_test);
 }
 
 fn main_test(eng: &BlenderEngine) {

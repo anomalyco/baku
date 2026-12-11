@@ -68,7 +68,7 @@ fn js(path: &std::path::Path) -> String {
 /// working directory, as os.path.relpath does.
 #[test]
 fn an_unsaved_file_leaves_double_slash_and_relpath_resolves_against_the_cwd() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let cwd = std::env::current_dir().unwrap();
         let out = s.run(&format!(
@@ -94,7 +94,7 @@ fn an_unsaved_file_leaves_double_slash_and_relpath_resolves_against_the_cwd() {
 /// The same calls on a saved file: "//" is its directory, and relpath gives "//" back.
 #[test]
 fn abspath_and_relpath_resolve_against_the_saved_file() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let dir = temp_dir("saved");
         let blend = dir.join("shot.blend");
@@ -132,7 +132,7 @@ fn abspath_and_relpath_resolve_against_the_saved_file() {
 /// The string helpers, on the values path.py gives for the same input.
 #[test]
 fn path_helpers_give_what_bpy_gives() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let out = s.run(
             r#"return {
@@ -235,7 +235,7 @@ fn path_helpers_give_what_bpy_gives() {
 /// it is, and on a case-insensitive filesystem (macOS's default) a path in the wrong case exists.
 #[test]
 fn resolve_ncase_matches_directory_entries() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let dir = temp_dir("ncase");
         std::fs::create_dir_all(dir.join("Dir/Sub")).unwrap();

@@ -412,5 +412,5 @@ fn property_overridable_library_set_is_bpy_identical(s: &mut Session<'_>, fx: &F
 
 #[test]
 fn override_edits_a_reopen_drops_are_reported() {
-    shared_engine(false, main_test);
+    shared_engine(main_test);
 }

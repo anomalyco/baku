@@ -876,5 +876,5 @@ fn loading_a_blend_has_one_way(s: &mut Session<'_>) {
 
 #[test]
 fn assets_come_from_a_library_blend() {
-    shared_engine(false, main_test);
+    shared_engine(main_test);
 }

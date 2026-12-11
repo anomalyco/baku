@@ -102,7 +102,7 @@ fn nothing_changed(v: &Value) -> bool {
 
 #[test]
 fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_scene() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let dir = std::env::temp_dir().join(format!("ba_scene_write_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = |name: &str| dir.join(name).to_string_lossy().into_owned();

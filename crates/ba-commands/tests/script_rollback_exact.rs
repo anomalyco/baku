@@ -96,7 +96,7 @@ fn edits_and_renders(png: &Path) -> String {
 
 #[test]
 fn a_rolled_back_run_leaves_the_opened_file_exactly() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let dir = temp_dir("rollback-exact");
         let prefix = dir.join("slot");
         let cfg = BaConfig {
@@ -159,7 +159,7 @@ fn a_rolled_back_run_leaves_the_opened_file_exactly() {
 
 #[test]
 fn a_rolled_back_run_that_loaded_its_scene_says_what_is_left() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let dir = temp_dir("rollback-says");
         let mut s = Session::new(eng, "teartest-rollback-says", BaConfig::default());
         let blend = dir.join("many.blend");

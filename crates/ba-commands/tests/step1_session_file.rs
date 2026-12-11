@@ -15,7 +15,7 @@ const CUBE_JS: &str = "const me = D.meshes.new(name + 'Me');\nme.from_pydata([[-
 
 #[test]
 fn file_state_follows_the_saved_blend() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let handlers = HandlerRegistry::new();
         let specs = SpecRegistry::load_all();
         let mut state = SessionState::new("teartest-session-file-state");

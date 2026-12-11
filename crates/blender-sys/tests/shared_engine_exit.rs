@@ -15,7 +15,7 @@ fn child_uses_the_shared_engine() {
     let Some(record) = std::env::var_os(CHILD) else {
         return;
     };
-    let tempdir = blender_sys::shared_engine(false, |eng| {
+    let tempdir = blender_sys::shared_engine(|eng| {
         // Enumerating Cycles devices creates statics after the exit handler was registered.
         eng.cycles_set_device("CPU").expect("Cycles CPU device");
         eng.tempdir_session().expect("session temp dir")

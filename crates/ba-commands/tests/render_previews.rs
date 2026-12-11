@@ -58,7 +58,7 @@ fn check_preview(result: &Value) -> image::DynamicImage {
 
 #[test]
 fn render_previews_are_model_sized_and_the_written_files_stay_full_size() {
-    shared_engine(false, previews_are_model_sized);
+    shared_engine(previews_are_model_sized);
 }
 
 fn previews_are_model_sized(eng: &BlenderEngine) {
@@ -287,7 +287,7 @@ fn previews_are_model_sized(eng: &BlenderEngine) {
 /// transform, look, exposure, gamma and display applied, with no second render.
 #[test]
 fn exr_previews_are_colour_managed_as_blender_saves_a_png() {
-    shared_engine(false, exr_previews_are_colour_managed);
+    shared_engine(exr_previews_are_colour_managed);
 }
 
 fn exr_previews_are_colour_managed(eng: &BlenderEngine) {

@@ -61,7 +61,7 @@ fn create_empty(name: &str) -> Value {
 
 #[test]
 fn failures_roll_back_unless_atomic_is_false() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         s.ok("script.run", create_empty("Keep"));
         let code = "C.scene.collection.objects.link(D.objects.new('Half', null));\nthrow new Error('late failure');";
@@ -107,7 +107,7 @@ fn failures_roll_back_unless_atomic_is_false() {
 
 #[test]
 fn the_session_stays_live_between_runs() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         s.ok("script.run", create_empty("Live"));
         let out = s.ok(
@@ -120,7 +120,7 @@ fn the_session_stays_live_between_runs() {
 
 #[test]
 fn results_are_compact_with_truncation_and_detail() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         // A typical script: a few dozen objects, logs, a modest return value.
         let typical = "const names = [];
@@ -183,7 +183,7 @@ return {count: scene.objects.length, names};";
 
 #[test]
 fn errors_are_three_lines_with_location_and_hint() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let short = |err: &CommandError| {
             let lines = err.message.lines().count()
@@ -232,7 +232,7 @@ fn errors_are_three_lines_with_location_and_hint() {
 
 #[test]
 fn atomic_rollback_covers_idprops_bpy_ops_and_filepath() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         s.ok(
             "script.run",
@@ -310,7 +310,7 @@ fn atomic_rollback_covers_idprops_bpy_ops_and_filepath() {
 /// own file again (empty when it never opened one), the same after snapshot.restore.
 #[test]
 fn rollback_and_restore_keep_bpy_data_filepath() {
-    shared_engine(false, |eng| {
+    shared_engine(|eng| {
         let mut s = Session::new(eng);
         let dir = std::env::temp_dir().join(format!("ba-data-fp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

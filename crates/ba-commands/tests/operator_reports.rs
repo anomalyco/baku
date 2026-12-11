@@ -14,7 +14,7 @@ const CUBE_WITH_SUBSURF: &str = "await ba.session.reset({});\nconst me = D.meshe
 
 #[test]
 fn an_operator_error_report_fails_the_call() {
-    shared_engine(false, main_test);
+    shared_engine(main_test);
 }
 
 fn main_test(eng: &BlenderEngine) {
