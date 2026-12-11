@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds ba and ba-daemon in release mode against the lib in BAKU_LIB_DIR, stamped with
-# RELEASE_VERSION, and packs them with the lib as one prefix:
+# RELEASE_VERSION (BAKU_VERSION), and packs them with the lib as one prefix:
 #
 #   bin/ba, bin/ba-daemon    executables; they find the lib in ../lib ($ORIGIN/../lib on Linux,
 #                            @loader_path/../lib on macOS), wherever the prefix is unpacked
@@ -31,27 +31,10 @@ case "$platform" in
 esac
 name="baku-$v-$platform"
 
-# ---- Version: [workspace.package] and the workspace's own Cargo.lock entries ---------------
-# Not committed: git is told the two files are unchanged, so the build's commit stamp has no
-# "-dirty" (ba-cli/build.rs).
+# The version ba --version and the daemon report: BAKU_VERSION at build time, so the tree stays
+# as committed and the commit stamp clean.
 cd "$root"
-python3 -I - "$v" <<'PY'
-import re, sys
-v = sys.argv[1]
-toml = open("Cargo.toml").read()
-toml, n = re.subn(r'(\[workspace\.package\]\nversion = ")[^"]*', r"\g<1>" + v, toml)
-assert n == 1, "no [workspace.package] version in Cargo.toml"
-open("Cargo.toml", "w").write(toml)
-# The workspace's crates are the lock's packages without a source.
-blocks = open("Cargo.lock").read().split("\n\n")
-for i, block in enumerate(blocks):
-    if block.startswith("[[package]]") and "\nsource = " not in block:
-        blocks[i] = re.sub(r'\nversion = "[^"]*"', '\nversion = "' + v + '"', block, count=1)
-open("Cargo.lock", "w").write("\n\n".join(blocks))
-PY
-git update-index --assume-unchanged Cargo.toml Cargo.lock
-
-cargo build --release --locked -p ba-cli -p ba-daemon
+BAKU_VERSION="$v" cargo build --release --locked -p ba-cli -p ba-daemon
 target="${CARGO_TARGET_DIR:-$root/target}/release"
 
 # ---- Package ----------------------------------------------------------------------------------
