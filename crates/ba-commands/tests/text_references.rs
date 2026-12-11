@@ -18,7 +18,8 @@
 //! (local variables in examples, result fields such as `stats.mean_luma`), file names,
 //! `{placeholders}` and `${...}` (values), paths below a pointer that is unset on a fresh
 //! scene, and hints passed as a bare variable whose text is not bound to a hint name. EXEMPT
-//! lists the references that are meant not to exist; an entry that matches nothing fails.
+//! lists the references that are meant not to exist, each in the text it is in; an entry that
+//! matches nothing fails.
 
 #![cfg(feature = "script")]
 
@@ -556,17 +557,42 @@ fn placeholders(s: &str) -> String {
     out
 }
 
-/// References meant not to exist, each exactly as the text writes it, with why.
-const EXEMPT: &[(&str, &str)] = &[
+/// References meant not to exist: the text they are in (its origin as the failure names it, or
+/// that origin's prefix up to a space: `guide` is every guide line), the reference exactly as the
+/// text writes it, and why.
+const EXEMPT: &[(&str, &str, &str)] = &[
     (
+        "guide",
         "ob.typo",
         "the guide's deliberate misspelling example (refused-assignment line)",
     ),
     (
+        "guide",
         "bpy.ops.x.y",
         "the guide's placeholder operator in the spelling-examples line",
     ),
+    (
+        "spec schema.search description",
+        "bpy.types",
+        "Blender's API namespace the schema index covers; ba's bpy has no types",
+    ),
+    (
+        "spec schema.search result/properties/items/items/properties/id",
+        "bpy.types",
+        "Blender's API namespace the schema index covers; ba's bpy has no types",
+    ),
 ];
+
+/// The EXEMPT entry (its index) that covers `name` in the text from `origin`.
+fn exemption(origin: &str, name: &str) -> Option<usize> {
+    EXEMPT.iter().position(|(source, reference, _)| {
+        *reference == name
+            && (origin == *source
+                || origin
+                    .strip_prefix(source)
+                    .is_some_and(|rest| rest.starts_with(' ')))
+    })
+}
 
 /// The string literals of JavaScript source ('..', "..", `..` with `${..}` as a value), with
 /// comments and regular-expression literals skipped.
@@ -883,6 +909,10 @@ fn spec_texts(specs: &[ba_spec::CommandSpec]) -> Vec<Text> {
 
 #[test]
 fn shipped_text_names_paths_and_commands_that_exist() {
+    // The test dispatches commands: keep any config write off the user's config.
+    let dir = std::env::temp_dir().join(format!("ba_text_references_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    ba_commands::handlers::config::set_config_path_override(Some(dir.join("config.json")));
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -1078,8 +1108,8 @@ return true;"#}),
     let exempted = std::cell::RefCell::new(BTreeSet::new());
     let report = |want: &Want, why: &str, failures: &mut Vec<String>| {
         for (origin, name, text) in &wants[want] {
-            if EXEMPT.iter().any(|(exempt, _)| exempt == name) {
-                exempted.borrow_mut().insert(name.clone());
+            if let Some(entry) = exemption(origin, name) {
+                exempted.borrow_mut().insert(entry);
                 continue;
             }
             failures.push(format!("{origin}: `{name}` {why}\n    in: {}", text.trim()));
@@ -1149,10 +1179,10 @@ return true;"#}),
         skipped.len(),
         unset.len()
     );
-    for (exempt, why) in EXEMPT {
-        if !exempted.borrow().contains(*exempt) {
+    for (entry, (source, exempt, why)) in EXEMPT.iter().enumerate() {
+        if !exempted.borrow().contains(&entry) {
             failures.push(format!(
-                "EXEMPT `{exempt}` ({why}) matches no unresolved reference: remove it"
+                "EXEMPT `{exempt}` in {source} ({why}) matches no unresolved reference: remove it"
             ));
         }
     }
