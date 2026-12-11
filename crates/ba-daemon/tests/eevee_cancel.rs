@@ -82,8 +82,8 @@ fn a_cancelled_eevee_render_stops_at_its_next_sample() {
     };
     render(1, "warm.png");
     let one = render(1, "one.png");
-    let many = render(33, "many.png");
-    let sample = many.saturating_sub(one) / 32;
+    let many = render(1025, "many.png");
+    let sample = many.saturating_sub(one) / 1024;
 
     samples(1_000_000);
     let job = call(
@@ -106,7 +106,8 @@ fn a_cancelled_eevee_render_stops_at_its_next_sample() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    std::thread::sleep((sample * 20).max(Duration::from_millis(500)));
+    // Well into its samples: past the frame's setup.
+    std::thread::sleep((sample * 1000).max(Duration::from_secs(3)));
     let cancelled = Instant::now();
     call(&a, "job.cancel", json!({"job_id": id}));
     let done = call(&a, "job.wait", json!({"job_id": id, "timeout_ms": 120_000}));
