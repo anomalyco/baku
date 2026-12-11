@@ -2,8 +2,9 @@
 //! uses the value of the last evaluation, as `blender -b -f N` does, and `frame_set(N)` before
 //! `render.frame()` uses the keyed value, as stock `frame_set(N)` and a still render do, also on
 //! a warm session that already rendered that frame (Cycles' persistent data resamples the
-//! objects' motion when the shutter interval changes). Keyed: the motion blur shutter and the
-//! motion blur position, on a monkey moving along x. Cycles CPU, so it runs without a GPU.
+//! objects' motion when the shutter interval changes, and lowers its sample count). Keyed: the
+//! motion blur shutter, the motion blur position and Cycles' samples, on a monkey moving along x.
+//! Cycles CPU, so it runs without a GPU.
 //! Compares against `~/opt/blender/blender -b` (BA_STOCK_BLENDER overrides); skipped when stock
 //! Blender is missing.
 
@@ -111,8 +112,10 @@ fn keyed_render_settings_match_stock_blender() {
     let png = |name: &str| dir.join(format!("{name}.png"));
 
     // (label, owner, property, value at frame 1, value at frame 5, whether render.frame({frame})
-    // alone keeps the last evaluation's value: scene.render's do, Cycles reads its own settings
-    // from the evaluated scene)
+    // alone keeps the last evaluation's value (scene.render's do, Cycles reads its own settings
+    // from the evaluated scene), the frames frame_set renders after render.frame({frame: 5}):
+    // frame 5 first warm-renders the frame just rendered with the other shutter, frame 1 first
+    // drops from 16 spp to 1 while the scene's own value stays 1)
     let cases = [
         (
             "shutter",
@@ -121,6 +124,7 @@ fn keyed_render_settings_match_stock_blender() {
             "0.05",
             "1.5",
             true,
+            [5, 1],
         ),
         (
             "position",
@@ -129,10 +133,12 @@ fn keyed_render_settings_match_stock_blender() {
             "'START'",
             "'END'",
             true,
+            [5, 1],
         ),
+        ("samples", "cycles", "samples", "1", "16", false, [1, 5]),
     ];
     let mut failures = Vec::new();
-    for (label, owner, prop, at1, at5, stale_alone) in cases {
+    for (label, owner, prop, at1, at5, stale_alone, frames) in cases {
         ok("session.reset", json!({"width": 64, "height": 36}));
         ok("script.run", json!({"code": SCENE}));
         ok(
@@ -168,8 +174,7 @@ fn keyed_render_settings_match_stock_blender() {
             .output()
             .expect("run stock blender");
         let stock_f5 = PathBuf::from(format!("{}5.png", prefix.display()));
-        // frame_set(N), then render.frame(), as stock frame_set(N) and a still render; frame 5
-        // was just rendered with the other value, so this is a warm render of the same frame.
+        // frame_set(N), then render.frame(), as stock frame_set(N) and a still render.
         let stock_set = |frame: i32| -> PathBuf {
             let out = png(&format!("stock_{label}_set{frame}"));
             Command::new(&stock)
@@ -191,7 +196,7 @@ fn keyed_render_settings_match_stock_blender() {
             }
         };
         compare(&format!("{label}_frame5"), &ours, &stock_f5);
-        for frame in [5, 1] {
+        for frame in frames {
             ok(
                 "script.run",
                 json!({"code": format!("C.scene.frame_set({frame}); return true;")}),

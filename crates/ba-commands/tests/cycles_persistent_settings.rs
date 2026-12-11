@@ -1,7 +1,8 @@
 //! A warm (persistent-data) Cycles render after a Cycles settings change equals a cold render
 //! of the same saved state: sample count (the scene's samples and the render.frame override, and
 //! the restore after the override), adaptive sampling, seed, sampling pattern, bounces, denoise,
-//! and with motion blur on: the shutter time, the motion blur position and the sample count.
+//! and with motion blur on: the shutter time, the motion blur position and the sample count (set
+//! and keyed).
 //! Cycles CPU, so it runs without a GPU.
 
 #![cfg(feature = "script")]
@@ -266,7 +267,7 @@ fn warm_cycles_render_after_settings_change_equals_cold() {
         json!({}),
     ));
     // Motion blur on the moving monkey and the velocity cube: the shutter interval (shutter time, position)
-    // and the sample count.
+    // and the sample count, which indexes the blue-noise sequence the shutter time is drawn from.
     run(&mut ok, MOTION);
     failures.extend(check(
         &mut ok,
@@ -286,6 +287,44 @@ fn warm_cycles_render_after_settings_change_equals_cold() {
         &|ok| run(ok, &samples(1)),
         json!({}),
     ));
+    // Keyed samples: frame 2 renders at 8 spp, then frame 1 at 1 spp warm, while the scene's
+    // own value stays at frame 1's.
+    {
+        run(
+            &mut ok,
+            "const c = C.scene.cycles;\n\
+             c.samples = 1; c.keyframe_insert('samples', {frame: 1});\n\
+             c.samples = 8; c.keyframe_insert('samples', {frame: 2});\n\
+             C.scene.frame_set(1);",
+        );
+        ok(
+            "render.frame",
+            json!({"frame": 2, "path": png("keyed_samples_before").to_string_lossy()}),
+        );
+        ok(
+            "render.frame",
+            json!({"frame": 1, "path": png("keyed_samples_warm").to_string_lossy()}),
+        );
+        let blend = dir.join("keyed_samples.blend");
+        ok(
+            "session.save",
+            json!({"path": blend.to_string_lossy(), "copy": true}),
+        );
+        ok("session.open", json!({"path": blend.to_string_lossy()}));
+        ok(
+            "render.frame",
+            json!({"frame": 1, "path": png("keyed_samples_cold").to_string_lossy()}),
+        );
+        let d = max_diff(
+            &read_rgba(&png("keyed_samples_warm")),
+            &read_rgba(&png("keyed_samples_cold")),
+        );
+        if d != 0 {
+            failures.push(format!(
+                "keyed_samples: warm differs from cold by up to {d}/255"
+            ));
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
         failures.is_empty(),

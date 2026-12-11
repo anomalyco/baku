@@ -472,7 +472,7 @@ index 5f5a06ad..9fe067bb 100644
      update_attribute_realloc_flags(device_update_flags, geom->attributes);
  
 diff --git a/intern/cycles/session/session.cpp b/intern/cycles/session/session.cpp
-index 26b4501d..d73b3d80 100644
+index 26b4501d..4b6a9dd5 100644
 --- a/intern/cycles/session/session.cpp
 +++ b/intern/cycles/session/session.cpp
 @@ -126,6 +126,13 @@ void Session::start()
@@ -489,6 +489,15 @@ index 26b4501d..d73b3d80 100644
  void Session::cancel(bool quick)
  {
    /* Cancel any long running device operations (e.g. shader compilations). */
+@@ -318,7 +325,7 @@ RenderWork Session::run_update_for_next_iteration()
+   const bool reset_buffers = delayed_reset_buffer_params();
+ 
+   /* Update scene */
+-  const bool reset_scene = update_scene(delayed_reset_.do_reset);
++  const bool reset_scene = update_scene(reset_buffers);
+ 
+   /* Update buffers for new parameters. After scene update which influences the passes used. */
+   bool have_tiles = true;
 diff --git a/intern/cycles/session/session.h b/intern/cycles/session/session.h
 index f86f1264..5e0ea75e 100644
 --- a/intern/cycles/session/session.h
@@ -2261,10 +2270,10 @@ index 75b66379..a12a2ef0 100644
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..0e28dc94
+index 00000000..e216745a
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2955 @@
+@@ -0,0 +1,2927 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -2446,12 +2455,7 @@ index 00000000..0e28dc94
 +  }
 +}
 +
-+/* Copy of the scene's Cycles settings (the add-on's "cycles" property group) at the last Cycles
-+ * render. Cycles' persistent data keeps sample-count dependent state (lowering samples from 4 to
-+ * 1 gave a different image than a cold render, as in stock with use_persistent_data), so any
-+ * change of these settings starts the next Cycles render cold. */
-+static IDProperty *g_last_cycles_settings = nullptr;
-+
++/* The scene's Cycles settings: the add-on's "cycles" property group. */
 +static const IDProperty *scene_cycles_settings(Scene *scene)
 +{
 +  if (IDProperty *sys = IDP_ID_system_properties_get(&scene->id)) {
@@ -2463,24 +2467,6 @@ index 00000000..0e28dc94
 +    return IDP_GetPropertyFromGroup_null(props, "cycles");
 +  }
 +  return nullptr;
-+}
-+
-+static bool cycles_settings_changed(Scene *scene)
-+{
-+  if (!STREQ(scene->r.engine, "CYCLES")) {
-+    return false;
-+  }
-+  const IDProperty *cur = scene_cycles_settings(scene);
-+  const bool changed = !((g_last_cycles_settings == nullptr && cur == nullptr) ||
-+                         (g_last_cycles_settings && cur &&
-+                          IDP_EqualsProperties(g_last_cycles_settings, cur)));
-+  if (changed) {
-+    if (g_last_cycles_settings) {
-+      IDP_FreeProperty(g_last_cycles_settings);
-+    }
-+    g_last_cycles_settings = cur ? IDP_CopyProperty(cur) : nullptr;
-+  }
-+  return changed;
 +}
 +
 +/* Identity, mesh data and visibility of every object at the last Cycles render. Cycles' persistent
@@ -2554,7 +2540,6 @@ index 00000000..0e28dc94
 +{
 +  const bool simplify_on = (scene->r.mode & R_SIMPLIFY) != 0;
 +  const int subdiv = simplify_on ? scene->r.simplify_subsurf_render : -1;
-+  const bool cycles_changed = cycles_settings_changed(scene);
 +  /* Only a Cycles render cares about the object set: EEVEE's persistent data syncs it itself, so
 +   * the signature is taken and compared on Cycles renders only. */
 +  const bool is_cycles = std::strcmp(scene->r.engine, "CYCLES") == 0;
@@ -2565,7 +2550,7 @@ index 00000000..0e28dc94
 +  }
 +  const bool structure_changed = is_cycles && g_last_cycles_structure != structure;
 +  if (g_last_render_scene != scene || g_last_simplify_on != simplify_on ||
-+      g_last_simplify_subdiv != subdiv || cycles_changed || structure_changed)
++      g_last_simplify_subdiv != subdiv || structure_changed)
 +  {
 +    RE_FreePersistentData(scene);
 +    g_last_render_scene = scene;
@@ -3787,10 +3772,6 @@ index 00000000..0e28dc94
 +#endif
 +  RE_FreePersistentData(nullptr);
 +  g_last_render_scene = nullptr;
-+  if (g_last_cycles_settings) {
-+    IDP_FreeProperty(g_last_cycles_settings);
-+    g_last_cycles_settings = nullptr;
-+  }
 +  ba_creator_exit();
 +  g_initialized = false;
 +  g_gpu_initialized = false;
