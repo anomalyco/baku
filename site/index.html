@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en" class="no-js">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title data-c="title">Baku: Agents write Psychoscript. Blender does the rest.</title>
+<meta name="description" data-c-attr="content:description" content="Baku lets AI agents drive real Blender from the command line or MCP, building, animating and rendering whole scenes from scripts.">
+<meta name="theme-color" content="#f3ead8">
+<meta name="color-scheme" content="light">
+<link rel="icon" type="image/svg+xml" sizes="32x32" href="brand/mark-32-p3.svg">
+<link rel="icon" type="image/svg+xml" sizes="16x16" href="brand/mark-16-p3.svg">
+<link rel="apple-touch-icon" href="src/ui/apple-touch-icon.png">
+<link rel="preload" href="fonts/SpaceGrotesk-400-500.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/JetBrainsMono-Regular.woff2" as="font" type="font/woff2" crossorigin>
+<script>
+/* Before the first paint: with JavaScript the page runs over the engine (WebGPU where it exists, else the same engine on WebGL2), reduced
+   motion too (the engine is told). The HTML by itself is the still page; src/ui/app.js goes back to it if the engine cannot start. */
+(function (d) {
+  var c = d.documentElement.classList, q = location.search, gl = !/[?&]still\b/.test(q);
+  c.remove('no-js'); c.add('js', gl ? 'gl' : 'fb');
+  if (gl && !/[?&]engine=stub\b/.test(q)) { var l = d.createElement('link'); l.rel = 'modulepreload'; l.href = 'src/gl/main.js'; d.head.appendChild(l); }
+})(document);
+</script>
+<style>
+@font-face{font-family:"Space Grotesk";src:url(fonts/SpaceGrotesk-400-500.woff2) format("woff2");font-weight:400 500;font-style:normal;font-display:swap}
+@font-face{font-family:"JetBrains Mono";src:url(fonts/JetBrainsMono-Regular.woff2) format("woff2");font-weight:400;font-style:normal;font-display:swap}
+:root{--cyan:#1cc8bd;--cyan2:#63e6d0;--magenta:#d9309f;--magenta2:#f562b9;--iris:#ffdb26;--cream:#f3ead8;--ink:#1d1614;--space:#120c16;--well:#fbf3e2}
+*,*::before,*::after{box-sizing:border-box}
+html{background:var(--cream);color:var(--ink);-webkit-text-size-adjust:100%;text-size-adjust:100%}
+html.deep{background:var(--space)}
+body{margin:0;font:400 18px/1.45 "Space Grotesk",system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+svg{display:block}
+a{color:inherit;text-underline-offset:.22em;text-decoration-thickness:1.5px}
+:focus-visible{outline:3px solid var(--cyan);outline-offset:3px;border-radius:8px}
+.vh{position:absolute!important;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap;border:0}
+
+/* Official Anomaly press artwork, inline for the first paint. */
+#signature{display:block;width:96px;margin:0 auto 24px;color:var(--ink)}
+#signature svg{width:100%;height:auto}
+.gl #signature{position:fixed;right:max(32px,env(safe-area-inset-right));bottom:max(24px,env(safe-area-inset-bottom));margin:0;z-index:2;transform-origin:center}
+.frame{position:absolute}
+html:not(.gl-on) .cube{background:url(fallback/hero-still.webp) center center/auto 100% no-repeat;mask-image:linear-gradient(#000 87%,transparent),linear-gradient(90deg,transparent,#000 8%,#000 92%,transparent);mask-composite:intersect}
+html:not(.gl) .dive{display:grid;place-items:center;min-height:clamp(360px,50vh,520px);padding:28px 20px;background:var(--space) url(fallback/tunnel-still.webp) center/cover}
+html:not(.gl) .card{background:rgba(18,12,22,.65);backdrop-filter:blur(12px);color:var(--cream);padding:26px 28px;border-radius:20px}
+html:not(.gl) .landing{background:var(--space);padding:64px 16px 32px;color:var(--cream)}
+html:not(.gl) .btn:not(.primary){color:inherit;box-shadow:inset 0 0 0 1.5px rgba(243,234,216,.8)}
+html:not(.gl) footer{color:var(--cream)}
+/* Base layout for the still and animated stations. */
+.hero{position:relative;display:flex;flex-direction:column;align-items:center;text-align:center;padding:0 16px 30px}
+.lockup{display:none}
+.cube{position:relative;width:100vw;height:min(49svh,88vw,610px);margin:0 -16px;overflow:hidden}
+
+
+.stack{display:flex;flex-direction:column;align-items:center;width:100%}
+.wordmark{margin:4px 0 0;line-height:0}
+.wordmark svg{height:clamp(66px,13vw,112px);width:auto}
+.tagline{margin:14px 0 0;font-weight:500;font-size:clamp(20px,3.4vw,29px);line-height:1.2;letter-spacing:-.012em;text-wrap:balance}
+.install{margin-top:24px;width:100%;max-width:580px}
+.pill{display:flex;flex-direction:column;background:var(--well);color:var(--ink);box-shadow:inset 0 0 0 1.5px var(--ink);border-radius:24px;overflow:hidden;text-align:left}
+.cmd{display:block;margin:0;padding:16px 20px 14px;font:400 15px/1.35 "JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0;white-space:nowrap;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:thin;scrollbar-color:rgba(29,22,20,.45) transparent;-webkit-user-select:all;user-select:all}
+.cmd span{white-space:nowrap}
+.cmd.fade{-webkit-mask-image:linear-gradient(to right,#000 85%,transparent);mask-image:linear-gradient(to right,#000 85%,transparent)}
+.cmd:focus-visible{outline-offset:-5px;border-radius:20px}
+.copy{appearance:none;-webkit-appearance:none;display:grid;place-items:center;margin:0;border:0;border-top:1.5px solid var(--ink);background:transparent;color:var(--ink);font:500 16px/1 "Space Grotesk",system-ui,sans-serif;min-height:46px;padding:0 20px;cursor:pointer;touch-action:manipulation}
+.copy>span{grid-area:1/1}
+.copy .c-done,.copy[data-state=done] .c-idle{visibility:hidden}
+.copy[data-state=done] .c-done{visibility:visible}
+.copy:hover{background:rgba(29,22,20,.07)}
+.copy:focus-visible{outline-offset:-5px;border-radius:18px}
+.no-js .copy{display:none}
+.more{margin:18px 0 0;font-size:17px;font-weight:500}
+.dive{padding:14px 20px 0;text-align:center}
+.card{position:relative;margin:0 auto;max-width:36ch}
+.card p{margin:0;font-size:clamp(19px,2.3vw,23px);line-height:1.38;text-wrap:balance}
+.landing{text-align:center;padding:34px 16px 30px}
+.landing .install{display:none;margin:0 auto 26px}
+.downloads{list-style:none;margin:0 auto;padding:0;display:flex;flex-direction:column;gap:12px;max-width:380px}
+.btn{display:flex;align-items:center;justify-content:center;min-height:50px;padding:0 24px;border-radius:999px;font-weight:500;font-size:17px;line-height:1.1;text-decoration:none;color:var(--ink);box-shadow:inset 0 0 0 1.5px var(--ink);touch-action:manipulation}
+.btn:hover{background:rgba(29,22,20,.07)}
+.btn.primary{background:var(--cyan);box-shadow:inset 0 0 0 1.5px var(--ink)}
+.btn.primary:hover{background:var(--cyan2)}
+footer{margin-top:44px;font-size:13px;line-height:1.5;color:rgba(29,22,20,.7)}
+footer p{margin:0 auto 4px}
+.trademark{font-size:12px;line-height:1.4;text-wrap:balance}
+.gl footer #signature{position:absolute;inset:auto 0 0;margin:0 auto;color:var(--cream)}
+@media(min-width:768px){.gl footer{max-width:calc(100% - 240px)}}
+@media (min-width:768px){
+  .pill{flex-direction:row;align-items:stretch;border-radius:999px;width:max-content;max-width:100%;margin:0 auto}
+  .cmd{padding:.82em .9em .78em 1.5em;font-size:clamp(15px,1.56vw,20px);overflow-x:auto;min-width:0}
+  .cmd:focus-visible{border-radius:999px}
+  .copy{border-top:0;border-left:1.5px solid var(--ink);min-height:0;padding:0 1.5em 0 1.2em;font-size:clamp(15px,1.3vw,17px)}
+  .copy:focus-visible{border-radius:999px}
+  .install{max-width:none}
+  .downloads{flex-direction:row;flex-wrap:wrap;justify-content:center;max-width:none}
+}
+
+/* ---------- THE PAGE OVER THE ENGINE (every device with JavaScript): the canvas fixed behind everything, three stations over three screens of scroll
+   (phone layout below). Heights in svh (the small viewport: a phone's address bar coming and going changes nothing);
+   the canvas is 100lvh tall and never resizes with it. */
+.gl body{background:transparent}
+#gl,.still-layer{position:fixed;left:0;top:0;width:100vw;height:100vh;height:100lvh;z-index:-1;display:block;pointer-events:none}
+.gl .hero{position:sticky;top:0;min-height:100vh;min-height:100svh;padding:0 max(16px,env(safe-area-inset-right)) 24px max(16px,env(safe-area-inset-left))}
+.gl .cube{width:100%;height:calc(26svh + min(31vw,24svh));margin:0;overflow:visible;}
+.gl .cube>.frame{left:50%;top:26svh;width:min(53.6vw,42svh);height:min(53.6vw,42svh);transform:translate(-50%,-50%)}
+
+.gl-on .cube{visibility:hidden}
+.gl:not(.gl-on) #gl{visibility:hidden}
+.gl .wordmark{margin:0}
+.gl .wordmark svg{height:clamp(50px,8.9vh,84px);height:clamp(50px,8.9svh,84px)}
+.gl .tagline{margin-top:8px;font-size:20px}
+.gl .install{margin-top:18px}
+.gl .more{margin-top:14px}
+.gl .dive{display:flow-root;height:200vh;height:200svh;padding:0;overflow:visible;overflow-x:clip;text-align:left}
+.gl .card{position:sticky;top:55vh;top:55svh;width:max-content;max-width:calc(100vw - 40px);margin:55vh auto 0;margin-top:55svh;transform:translateY(-50%);padding:26px 28px 28px;border-radius:20px;color:var(--cream);background:rgba(18,12,22,.55);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);opacity:var(--card-o,0)}
+@supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){.gl .card{background:rgba(18,12,22,.8)}}
+.gl .card::before{content:"";position:absolute;z-index:-1;inset:-30vh -4vw;pointer-events:none;background:radial-gradient(closest-side,rgba(18,12,22,.4) 0,rgba(18,12,22,.34) 45%,rgba(18,12,22,0) 100%)}
+.gl .card p{max-width:22ch;font-size:clamp(22px,6vw,28px);line-height:1.24;letter-spacing:-.012em;text-wrap:wrap}
+.gl .landing{min-height:100vh;min-height:100svh;color:var(--cream);display:flex;flex-direction:column;align-items:center;padding:0 max(16px,env(safe-area-inset-right)) max(20px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left))}
+.gl .landing .mid{width:100%;margin-top:26vh;margin-top:26svh}
+.gl .landing .install{display:block}
+.gl .landing :focus-visible{outline-color:var(--cyan2)}
+.gl .btn{color:var(--cream);box-shadow:inset 0 0 0 1.5px rgba(243,234,216,.8)}
+.gl .btn:hover{background:rgba(243,234,216,.1)}
+.gl .btn.primary{color:var(--ink);box-shadow:none}
+.gl .btn.primary:hover{background:var(--cyan2)}
+.gl footer{margin-top:auto;padding-top:22px;color:rgba(243,234,216,.72)}
+@media (min-width:768px){
+  .gl .hero{height:100vh;height:100svh;padding:0;display:block}
+  .gl .lockup{display:block;position:absolute;top:max(32px,env(safe-area-inset-top));left:max(32px,env(safe-area-inset-left));line-height:0}
+  .gl .lockup svg{height:44px;width:auto}
+  .gl .cube{position:absolute;left:50%;top:42vh;top:42svh;width:min(37svh,54vw);height:min(37svh,54vw);margin:0;transform:translate(-50%,-50%)}
+  .gl .cube>.frame{left:0;top:0;width:100%;height:100%;transform:none}
+  .gl .stack{position:absolute;left:0;right:0;top:63.5vh;top:63.5svh;padding:0 24px}
+  .gl .wordmark svg{height:min(11.4svh,28vw)}
+  .gl .tagline{margin-top:1.1vh;font-size:clamp(20px,3.15vh,30px)}
+  .gl .install{margin-top:2.3vh;width:auto;max-width:100%}
+  .gl .more{margin-top:1.5vh}
+  .gl .card{top:50vh;top:50svh;margin-top:50vh;margin-top:50svh;max-width:min(92vw,680px)}
+  .gl .card::before{inset:-34vh -32vw}
+  .gl .card p{font-size:clamp(26px,3.7vh,34px)}
+  .gl .landing{padding:0 24px 22px}
+  .gl .landing .mid{margin-top:50vh;margin-top:50svh}
+}
+.gl:not(.gl-on) .cube{position:relative;top:auto;left:auto;transform:none;width:100vw;max-width:none;margin-inline:calc(50% - 50vw)}
+@media(min-width:768px){
+  .gl:not(.gl-on) .cube{height:63.5svh;background-size:auto min(112%,105vw);background-position:50% 0}
+  .gl:not(.gl-on) .frame{left:50%;top:42svh;width:min(37svh,54vw);height:min(37svh,54vw);transform:translate(-50%,-50%)}
+  .gl .lockup{z-index:1}
+}
+@media(max-width:767px){
+  html:not(.gl-on) .cube{background-image:url(fallback/hero-phone.webp)}
+  .gl #signature{width:86px;right:calc(50vw - 43px);bottom:max(22px,env(safe-area-inset-bottom))}
+  .gl .landing footer{position:relative;padding-bottom:54px}
+}
+@media(max-height:700px) and (max-width:767px){
+  .gl .cube{height:43svh}
+  .gl .cube>.frame{top:22svh;width:min(53.6vw,36svh);height:min(53.6vw,36svh)}
+  .gl .more,.gl .install{margin-top:10px}
+  .gl .landing footer{padding-bottom:48px}
+  .gl #signature{width:72px;right:calc(50vw - 36px);bottom:max(12px,env(safe-area-inset-bottom))}
+}
+@media(max-height:610px) and (max-width:767px){
+  .gl .cube{height:36svh}
+  .gl .cube>.frame{top:18svh;height:30svh;width:30svh}
+  .gl .wordmark svg{height:8svh}
+  .gl .landing .mid{margin-top:24svh}
+  .gl .landing footer{padding:10px 0 40px}
+  .gl .landing .install{margin:0 auto 14px}
+  .gl .downloads{gap:8px}
+  .gl .btn{min-height:44px}
+}
+@media(max-height:640px) and (min-width:768px){
+  .gl .stack{top:55svh}
+  .gl .cube,.gl:not(.gl-on) .frame{top:31svh;width:36svh;height:36svh}
+  .gl:not(.gl-on) .cube{height:55svh}
+  .gl .install,.gl .more{margin-top:7px}
+  .gl .cmd{font-size:15px;padding:.65em 1em}
+  .gl .landing .mid{margin-top:38svh}
+  .gl #signature{width:76px;right:18px;bottom:12px}
+  .gl .tagline{font-size:18px}
+}
+@media(max-width:767px) and (orientation:landscape){
+  .gl #signature{right:max(16px,env(safe-area-inset-right));bottom:8px}
+  .gl .hero{padding-bottom:0}
+  .gl .landing .mid{margin-top:30svh}
+  .gl .landing footer{padding:8px 0 38px}
+  .gl .landing{padding-bottom:max(8px,env(safe-area-inset-bottom))}
+  .gl .landing .install{margin:0 auto 12px}
+  .gl .pill{flex-direction:row;border-radius:999px}
+  .gl .copy{border:0;border-left:1.5px solid var(--ink);min-height:0}
+  .gl .cmd{padding:10px 16px}
+  .gl .downloads{flex-direction:row;max-width:none;justify-content:center;gap:8px}
+  .gl .btn{font-size:14px;padding:0 14px;min-height:42px}
+  .gl .card{top:50svh;margin-top:50svh}
+  .gl .card p{font-size:20px;max-width:32ch}
+}
+@media (prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<main id="top">
+  <section class="hero" aria-labelledby="name">
+    <div class="lockup" aria-hidden="true"><svg focusable="false" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1362.8 512"><defs><linearGradient id="lk-l" gradientUnits="userSpaceOnUse" x1="0" y1="254.7" x2="0" y2="487.4"><stop stop-color="#1cc8bd"/><stop offset="1" stop-color="#63e6d0"/></linearGradient><linearGradient id="lk-r" gradientUnits="userSpaceOnUse" x1="0" y1="254.7" x2="0" y2="487.4"><stop stop-color="#d9309f"/><stop offset="1" stop-color="#f562b9"/></linearGradient></defs><path fill="#1d1614" d="M222.2 12L432.4 133.3L432.4 286.6A26.2 26.2 0 0 1 419.2 309.4L367.7 339.1A10.3 10.3 0 0 0 362.5 348L362.5 384.8A46.8 46.8 0 0 1 269 384.8L269 375.6A17.1 17.1 0 0 0 234.8 375.6L234.8 385.3A21.7 21.7 0 0 0 238.1 396.8A67.3 67.3 0 1 1 124.2 396.8A21.7 21.7 0 0 0 127.5 385.3L127.5 380.7A21.7 21.7 0 0 0 108.1 359.1A113.1 113.1 0 0 1 28.4 313.1A85.6 85.6 0 0 1 12 262.8L12 133.3Z"/><path fill="url(#lk-l)" d="M209.6 261.9L209.6 385.3A46.8 46.8 0 0 0 216.8 410.2A42.2 42.2 0 1 1 145.4 410.2A46.8 46.8 0 0 0 152.6 385.3L152.6 380.7A46.8 46.8 0 0 0 110.7 334.2A88 88 0 0 1 48.7 298.4A60.5 60.5 0 0 1 37.1 262.8L37.1 162.3Z"/><path fill="url(#lk-r)" d="M234.8 261.9L407.3 162.3L407.3 286.6A1.1 1.1 0 0 1 406.7 287.6L355.1 317.4A35.4 35.4 0 0 0 337.4 348L337.4 384.8A21.7 21.7 0 0 1 294.1 384.8L294.1 375.6A42.2 42.2 0 0 0 234.8 337Z"/><path fill="#f3ead8" d="M222.2 41L394.7 140.6L222.2 240.2L49.7 140.6Z"/><path fill="#1d1614" d="M83.9 140.6L165.4 93.5A80.3 46.3 0 0 1 279 93.5L360.5 140.6L279 187.7A80.3 46.3 0 0 1 165.4 187.7Z"/><path fill="#f3ead8" d="M129.6 140.6L175.9 113.8L175.9 167.3ZM314.8 140.6L268.5 167.3L268.5 113.8Z"/><path fill="#ffdb26" d="M156.7 140.6A65.5 37.8 0 1 1 287.7 140.6A65.5 37.8 0 1 1 156.7 140.6Z"/><path fill="#1d1614" d="M186.8 140.6A35.4 20.4 0 1 1 257.6 140.6A35.4 20.4 0 1 1 186.8 140.6Z"/><path fill="#f3ead8" d="M230.3 128.3A13.1 7.6 0 1 1 256.5 128.3A13.1 7.6 0 1 1 230.3 128.3Z"/><g fill="#1d1614"><path d="M662.5 70L544.4 70L544.4 317.8C544.4 322.3 548 326 552.4 326L662.5 326C671.9 326 681.1 324.2 689.7 320.7C697.8 317.4 705.2 312.7 711.5 306.8C748.4 272.6 739.5 212.8 695.3 189.8C740.8 162.3 736.2 94.7 686.6 74.6C678.9 71.6 670.7 70 662.5 70ZM646.4 170.9L599.3 170.9L599.3 115.3L646.4 115.3C650.2 115.3 654 116.2 657.5 117.7C684.9 129.5 676.4 170.9 646.4 170.9ZM644.5 280.7L599.3 280.7L599.3 209L643.9 209C648.9 209 653.9 210 658.5 212.1C685.7 224.1 686.7 262.5 660.6 276.5C655.7 279.1 650 280.7 644.5 280.7Z"/><path d="M864.9 326L931.7 326C936.2 326 939.7 322.3 939.7 317.8L939.7 143.1L884.9 143.1L884.9 152.9C874.2 146.6 862.5 142.5 850.1 140.9C839 139.5 827.5 140.3 816.6 143.1C806.2 145.9 796.3 150.5 787.4 156.8C733.2 195 735 279.3 791.1 314.8C806.3 324.5 824.2 329.5 842.3 328.9C846.2 328.7 850.2 328.3 854.1 327.6C857.7 327.1 861.2 326 864.9 326ZM842.8 191.5C850 191.5 857 193.6 863.2 197.5C891.6 215.1 888.9 260.8 858.1 274.4C853.2 276.5 847.9 277.6 842.6 277.6C835.4 277.6 828.3 275.4 822.3 271.6C794.1 253.5 796.7 208.3 827.7 194.7C832.5 192.6 837.7 191.5 842.8 191.5Z"/><path d="M957.3 70L957.3 341.9C957.3 351 956.4 360.1 956 369.3C955.8 374.3 955.2 379.8 957.5 384.5C963.7 397.2 981.9 397.1 987.9 384.3C993.2 373 983.3 347.8 987.6 336.4C989.4 331.5 993.7 327.8 998.8 326.5C1003.3 325.3 1007.7 327.1 1010.8 322.5C1011.6 321.2 1012.1 319.6 1012.1 318.1L1012.1 288.6L1028.4 270.3L1074.8 323.3C1076.4 325 1078.6 326 1080.9 326L1131.9 326C1138.8 326 1142.3 317.7 1137.9 312.6L1064.7 229.2L1140.9 143.1L1073.6 143.1L1012.1 212.6L1012.1 70L957.3 70Z"/><path d="M1282.3 326L1305.5 326C1310.1 326 1314.5 328.3 1317.3 332C1322.3 338.8 1317.8 345.5 1323.5 352.5C1332.4 363.5 1350.5 357.4 1350.8 343.2C1350.9 338.1 1349.3 333.2 1349.3 328.2L1349.3 143.1L1294.5 143.1L1294.5 243.6C1294.5 249.8 1292.7 256.1 1289.7 261.5C1274.4 289.1 1234 287.4 1221 258.6C1218.9 254 1217.7 248.7 1217.7 243.6L1217.7 143.1L1162.8 143.1L1162.8 235.7C1162.8 280 1194.5 318.5 1237.9 327.1C1247.3 329 1257 329.4 1266.5 328.3C1271.8 327.8 1277 326 1282.3 326Z"/></g></svg></div>
+    <div class="cube" id="cube" aria-hidden="true"><div class="frame"></div></div>
+    <div class="stack">
+      <h1 class="wordmark" id="name"><svg role="img" aria-label="Baku" focusable="false" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2205 886"><g fill="#1d1614"><path d="M323 0L0 0L0 677.7C0 689.8 9.8 700 22 700L323 700C348.5 700 373.8 695 397.3 685.4C419.4 676.5 439.6 663.5 457 647.4C557.9 554 533.4 390.5 412.5 327.5C537 252.3 524.4 67.5 388.7 12.7C367.9 4.3 345.4 0 323 0ZM279 276L150 276L150 124L279 124C289.4 124 299.7 126.2 309.2 130.3C384.3 162.8 360.9 276 279 276ZM273.6 576L150 576L150 380L272 380C285.7 380 299.4 382.9 311.9 388.5C386.3 421.5 389.2 526.5 317.8 564.6C304.4 571.8 288.8 576 273.6 576Z"/><path d="M876.3 700L1059 700C1071.2 700 1081 689.8 1081 677.7L1081 200L931 200L931 226.6C901.7 209.5 869.7 198.2 836 193.9C805.5 190 774.1 192.1 744.4 200C715.8 207.5 688.7 220.2 664.5 237.3C516.3 341.8 521.1 572.2 674.6 669.5C716.2 695.8 765.2 709.6 814.5 707.8C825.3 707.5 836.1 706.3 846.8 704.5C856.6 702.9 866.3 700 876.3 700ZM816 332.3C835.7 332.3 854.9 338.1 871.6 348.5C949.4 396.7 941.9 521.6 857.8 558.8C844.5 564.7 830 567.7 815.4 567.7C795.8 567.6 776.3 561.7 759.9 551.2C682.8 501.8 689.9 378.2 774.7 340.9C787.7 335.2 801.9 332.3 816 332.3Z"/><path d="M1129 0L1129 743.4C1129 768.4 1126.6 793.3 1125.5 818.3C1124.9 832.2 1123.3 847 1129.6 860C1146.4 894.7 1196.4 894.3 1212.7 859.5C1227.2 828.5 1200.1 759.6 1211.9 728.4C1216.9 715 1228.5 704.8 1242.4 701.3C1254.8 698.2 1266.7 702.9 1275.2 690.3C1277.5 686.9 1279 682.6 1279 678.5L1279 597.8L1323.4 547.6L1450.4 692.5C1454.6 697.2 1460.7 700 1467 700L1606.4 700C1625.2 700 1635 677.2 1622.8 663.3L1422.8 435.3L1631 200L1447 200L1279 389.8L1279 0L1129 0Z"/><path d="M2017.8 700L2081.1 700C2093.7 700 2105.8 706.2 2113.3 716.3C2127.1 734.9 2114.9 753.4 2130.4 772.4C2154.8 802.5 2204.1 785.8 2205 747C2205.3 733.2 2201 719.8 2201 706L2201 200L2051 200L2051 474.7C2051 491.6 2046.2 508.9 2038 523.6C1996 599.1 1885.7 594.5 1850.1 515.8C1844.4 503.1 1841 488.7 1841 474.7L1841 200L1691 200L1691 453C1691 574.1 1777.6 679.6 1896.4 703.1C1922.1 708.2 1948.6 709.3 1974.6 706.4C1989 704.8 2003.3 700 2017.8 700Z"/></g></svg></h1>
+      <p class="tagline" data-c="tagline">Agents write Psychoscript. Blender does the rest.</p>
+      <div class="install" data-install>
+        <div class="pill">
+          <code class="cmd" tabindex="0" role="group" aria-label="Install command" data-c-attr="aria-label:installLabel" data-cmd><span>curl</span> <span>-fsSL</span> <span>https://anoma.ly/release/baku/cli/stable/install</span> <span>|</span> <span>sh</span></code>
+          <button class="copy" type="button" aria-label="Copy the install command" data-c-attr="aria-label:copy.label"><span class="c-idle" data-c="copy.idle">copy</span><span class="c-done" aria-hidden="true" data-c="copy.done">copied</span></button>
+        </div>
+      </div>
+      <p class="more"><a href="#downloads"><span data-c="downloadsLink">Downloads</span> <span aria-hidden="true">↓</span></a></p>
+    </div>
+  </section>
+  <a id="signature" href="https://anoma.ly/" aria-label="Anomaly"><svg xmlns="http://www.w3.org/2000/svg" width="1639" height="719" fill="none" viewBox="0 0 1639 719"><path fill="currentColor" d="M1385.59 324.626c-11.75 2.012-54.94 26.277-80.43 41.16 26.08-54.635 94.3-186.627 122.45-227.739 6.22-9.051 1.16-35.404-12.4-21.16-21.78 22.889-75.36 98.048-115.08 163.822-1.57-6.156-6.87-10.192-10.02-10.413-6.34-.443-18.47 1.505-33.23 4.819 13.36-41.655 26.04-78.332 28.54-91.006.58-2.907.96-6.13.55-7.822-1.01-3.887-7.94-14.311-7.94-14.311s.85-2.434.59-4.607c-1.04-9.898-11.72-20.13-16.77-15.344-48.1 45.84-141.18 159.466-169.71 227.684-4.44 10.574-10.43 25.007-8.17 33.743 1.57 6.118 11.34 8.313 16.75 8.578 6.05-5.132 15.82-17.449 24.26-31.295 9.11-14.894 19.77-31.456 31.19-48.57 15.78-5.586 36.87-12.651 58.11-19.594-1.83 8.3-3.28 15.53-4.15 20.986-5.31 33.904 3.58 51.342 6.39 51.539 1.77.124 6.47-2.986 9.28-6.909 0 0 3.08-5.264 3.94-8.908 4.93-20.931 11.71-44.566 18.93-67.907 22.19-7.141 40.78-13.02 48.34-15.402-24.52 41.064-43.08 77.745-44.26 94.668-1.3 18.578 22.19 29.404 53.3 24.172 32.52-13.485 85.94-48.068 104.83-57.669 4.65-7.157-6.43-25.731-25.29-22.515m-205.54-27.524c21.56-31.029 43.47-61.09 60.75-83.274-7.12 23.046-14.13 48.291-19.76 70.533-14.09 4.004-28.35 8.448-40.99 12.741"/><path fill="currentColor" d="M1620.25 167.239c-27.46 10.285-94.22 74.924-150.43 134.896-10.43-37.574-29.1-87.818-50.58-97.822-6.39.271-21.26 8.527-16.36 23.683 2.29 7.114 25.67 74.655 36.13 107.961-42.26 47.684-78.58 94.46-94.65 125.156-11.1 21.255-.56 39.301 18.73 38.609 76.37-107.161 222.18-274.05 271.05-325.504 0 0-4.32-10.543-13.85-6.977zm-512.15.578c-20.72 21.225-55.33 59.807-87.36 100.384 19.95-60.959 54.2-167.777 54.72-175.148.71-10.153-25.23-28.217-31.95-21.091-85.802 90.969-238.36 356.547-270.931 467.376 2.287 11.534 15.618 6.458 20.087-1.884 33.858-63.425 147.008-246.088 211.134-344.733-19.453 54.796-42.413 125.294-45.168 149.589-2.385 21.147 6.101 33.04 14.923 33.657 5.593.391 13.515-9.863 17.393-14.618 18.982-23.35 53.622-67.674 81.292-101.375-16.23 49.164-35.37 109.801-40.75 139.733-2.71 15.115 13.94 27.768 17.49 21.289 21.81-39.969 90.49-201.707 96.64-227.579 4.21-17.655-30.82-32.387-37.52-25.524zM736.551 71.698s-94.2 199.18-131.542 263.873c2.425-48.164 10.466-124.845 13.753-148.121 2.406-17.139-31.562-6.628-34.916-4.52-25.116 31.197-56.208 76.638-84.582 121.514-1.483-2.522-3.37-4.128-5.668-4.175-10.813-.19-26.282.391-44.884 1.547 38.414-94.057 76.119-191.45 82.762-219.555 4.068-17.175-26.122-47.742-51.92-46.182-44.58 39.283-153.675 166.64-251.503 290.402-81.814 12.343-159.586 27.84-198.734 43.922-14.255 11.285-21.493 37.648-6.36 41.314 30.54-6.783 92.84-13.575 153.323-18.642-58.961 77.164-107.525 145.909-125.171 181.407-5.503 18.813-2.745 47.348 10.396 30.959 49.309-61.589 114.014-139.446 179.545-217.247 49.187-3.211 86.846-4.47 88.184-2.563 3.355 4.883 4.374 85.258.448 118.201l-.425 1.218c-.72 10.304 30.137 1.125 33.932-5.677 9.444-16.912 37.218-80.725 67.574-153.955a2906 2906 0 0 0 45.835-4.353c-30.035 49.748-53.381 93.388-56.894 108.56-3.571 15.471 7.185 28.883 12.528 20.981 48.134-71.232 104.926-148.661 144.972-204.019-6.275 51.976-11.034 130.813-7.125 146.127 3.722 14.734 34.074 4.688 39.446.151 23.416-19.828 126.675-260.624 138.708-321.04 2.684-13.568-3.809-34.542-11.564-20.195zm-270.745 53.095c-22.801 61.742-45.828 122.939-67.047 180.937-29.461 2.701-62.604 6.279-96.929 10.567 62.603-73.696 121.618-142.467 163.939-191.507zM357.16 423.22c2.329-29.54 1.268-47.262.547-54.757-.661-7.264-15.344-11.994-36.482-14.493 19.615-1.614 39.895-3.03 61.7-4.679-9.179 25.546-17.813 50.3-25.805 73.964zm536.722-169.105c11.318-63.678-81.729-78.423-145.279-58.077-.702 10.041 15.892 11.164 25.962 10.659.262.018.49-.004.756-.023-42.448 28.209-100.25 83.951-103.666 132.801-1.76 25.159 33.861 47.111 52.067 48.384 52.666 3.683 160.898-81.674 170.122-133.746zM717.879 361.376c1.197-38.16 70.42-123.449 103.692-153.131 20.209 3.908 27.834 13.548 28.274 31.529-2.693 38.509-86.257 108.246-131.969 121.639z"/></svg></a>
+
+  <section class="dive" aria-label="What Baku is">
+    <div class="card"><p data-c="description">Baku lets AI agents drive real Blender from the command line or MCP, building, animating and rendering whole scenes from scripts.</p></div>
+  </section>
+
+  <section class="landing" id="downloads" aria-labelledby="dl">
+    <div class="mid">
+      <h2 class="vh" id="dl" data-c="downloadsHeading">Install and downloads</h2>
+      <div class="install" data-install>
+        <div class="pill">
+          <code class="cmd" tabindex="0" role="group" aria-label="Install command" data-c-attr="aria-label:installLabel" data-cmd><span>curl</span> <span>-fsSL</span> <span>https://anoma.ly/release/baku/cli/stable/install</span> <span>|</span> <span>sh</span></code>
+          <button class="copy" type="button" aria-label="Copy the install command" data-c-attr="aria-label:copy.label"><span class="c-idle" data-c="copy.idle">copy</span><span class="c-done" aria-hidden="true" data-c="copy.done">copied</span></button>
+        </div>
+      </div>
+      <ul class="downloads">
+        <li><a class="btn primary" href="https://anoma.ly/release/baku/cli/stable/linux-x64" data-href="downloads.linux.href" data-c="downloads.linux.label">Linux x86_64</a></li>
+        <li><a class="btn" href="https://anoma.ly/release/baku/cli/stable/darwin-arm64" data-href="downloads.mac.href" data-c="downloads.mac.label">macOS Apple Silicon</a></li>
+        <li><a class="btn" href="https://github.com/anomalyco/baku" data-href="downloads.source.href" data-c="downloads.source.label">Source on GitHub</a></li>
+      </ul>
+    </div>
+    <footer>
+      <p class="trademark" data-c="footer.trademark">Blender is a registered trademark of the Blender Foundation. Baku is an independent project.</p>
+      <p><a href="https://psychoscript.com" data-href="footer.psychoscript.href" data-c="footer.psychoscript.label">Psychoscript</a></p>
+    </footer>
+  </section>
+</main>
+<p class="vh" id="live" role="status" aria-live="polite"></p>
+<script type="module" src="src/ui/app.js"></script>
+</body>
+</html>

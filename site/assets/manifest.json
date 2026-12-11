@@ -1,0 +1,393 @@
+{
+ "files": {
+  "shrooms.glb": {
+   "file": "shrooms.glb",
+   "src": "assets/src/shrooms/shrooms.glb",
+   "src_mtime": 1797027237392.5273,
+   "bytes_src": 682544,
+   "bytes": 310612,
+   "bytes_gzip": 219058,
+   "triangles": 10422,
+   "vertices": 8134,
+   "budgets": [
+    {
+     "name": "shroom_a",
+     "triangles": 3334,
+     "budget": 4000,
+     "kind": "mushroom",
+     "ok": true
+    },
+    {
+     "name": "shroom_b",
+     "triangles": 3374,
+     "budget": 4000,
+     "kind": "mushroom",
+     "ok": true
+    },
+    {
+     "name": "shroom_c",
+     "triangles": 3714,
+     "budget": 4000,
+     "kind": "mushroom",
+     "ok": true
+    }
+   ],
+   "roots": [
+    {
+     "name": "shroom_a",
+     "triangles": 3334
+    },
+    {
+     "name": "shroom_b",
+     "triangles": 3374
+    },
+    {
+     "name": "shroom_c",
+     "triangles": 3714
+    }
+   ],
+   "nodes": [
+    "shroom_a",
+    "shroom_b",
+    "shroom_c"
+   ],
+   "clips": [],
+   "morph_targets": {
+    "shroom_a": [
+     "grow",
+     "breathe"
+    ],
+    "shroom_b": [
+     "grow",
+     "breathe"
+    ],
+    "shroom_c": [
+     "grow",
+     "breathe"
+    ]
+   },
+   "materials": [
+    "shroom_cap_cyan",
+    "shroom_dots",
+    "shroom_stem",
+    "glow",
+    "shroom_cap_magenta"
+   ],
+   "textures": [],
+   "position_grid_m": 0.0000152587890625,
+   "over_budget": false,
+   "problems": [],
+   "notes": [],
+   "packed_at": "2026-12-11T22:36:40.866Z"
+  },
+  "cube.glb": {
+   "file": "cube.glb",
+   "src": "assets/src/cube/cube.glb",
+   "src_mtime": 1797027679639.4548,
+   "bytes_src": 251016,
+   "bytes": 75452,
+   "bytes_gzip": 16708,
+   "triangles": 5420,
+   "vertices": 3113,
+   "budgets": [
+    {
+     "name": "cube",
+     "triangles": 5420,
+     "budget": 6000,
+     "kind": "cube",
+     "ok": true
+    }
+   ],
+   "roots": [
+    {
+     "name": "body",
+     "triangles": 5420
+    }
+   ],
+   "nodes": [
+    "body",
+    "eye",
+    "highlight",
+    "iris",
+    "lid_lower",
+    "lid_upper",
+    "pupil",
+    "sclera"
+   ],
+   "clips": [],
+   "morph_targets": {
+    "lid_lower": [
+     "closed"
+    ],
+    "lid_upper": [
+     "closed"
+    ],
+    "body": [
+     "drip_hero",
+     "drip_short",
+     "sag"
+    ]
+   },
+   "materials": [
+    "cream",
+    "yellow",
+    "ink",
+    "cyan",
+    "magenta"
+   ],
+   "textures": [],
+   "position_grid_m": 0.0001220703125,
+   "over_budget": false,
+   "problems": [],
+   "notes": [],
+   "packed_at": "2026-12-11T22:36:40.143Z"
+  },
+  "props.glb": {
+   "file": "props.glb",
+   "src": "assets/src/props/props.glb",
+   "src_mtime": 1797027796414.992,
+   "bytes_src": 1745196,
+   "bytes": 581504,
+   "bytes_gzip": 347391,
+   "triangles": 35908,
+   "vertices": 30477,
+   "budgets": [
+    {
+     "name": "alarm_clock",
+     "triangles": 7122,
+     "budget": 8000,
+     "kind": "prop",
+     "ok": true
+    },
+    {
+     "name": "clock",
+     "triangles": 7630,
+     "budget": 8000,
+     "kind": "prop",
+     "ok": true
+    },
+    {
+     "name": "floppy",
+     "triangles": 44,
+     "budget": 8000,
+     "kind": "prop",
+     "ok": true
+    },
+    {
+     "name": "keyboard",
+     "triangles": 7552,
+     "budget": 8000,
+     "kind": "prop",
+     "ok": true
+    },
+    {
+     "name": "mug",
+     "triangles": 2576,
+     "budget": 8000,
+     "kind": "prop",
+     "ok": true
+    },
+    {
+     "name": "tv",
+     "triangles": 10984,
+     "budget": 12000,
+     "kind": "tv",
+     "ok": true
+    }
+   ],
+   "roots": [
+    {
+     "name": "alarm_clock",
+     "triangles": 7122
+    },
+    {
+     "name": "clock",
+     "triangles": 7630
+    },
+    {
+     "name": "floppy",
+     "triangles": 44
+    },
+    {
+     "name": "keyboard",
+     "triangles": 7552
+    },
+    {
+     "name": "mug",
+     "triangles": 2576
+    },
+    {
+     "name": "tv",
+     "triangles": 10984
+    }
+   ],
+   "nodes": [
+    "alarm_clock",
+    "alarm_clock_body",
+    "alarm_hand_h",
+    "alarm_hand_m",
+    "alarm_hand_s",
+    "clock",
+    "clock_body",
+    "clock_hand_h",
+    "clock_hand_m",
+    "clock_hand_s",
+    "floppy",
+    "floppy_body",
+    "keyboard",
+    "keyboard_body",
+    "mug",
+    "mug_body",
+    "tv",
+    "tv_body",
+    "tv_screen"
+   ],
+   "clips": [],
+   "morph_targets": {
+    "clock_body": [
+     "droop",
+     "wave"
+    ],
+    "clock_hand_h": [
+     "droop",
+     "wave"
+    ],
+    "clock_hand_m": [
+     "droop",
+     "wave"
+    ],
+    "clock_hand_s": [
+     "droop",
+     "wave"
+    ]
+   },
+   "materials": [
+    "teal",
+    "chrome",
+    "alarm_face",
+    "brass",
+    "ink",
+    "scarlet",
+    "orange",
+    "clock_face",
+    "floppy",
+    "dark",
+    "black",
+    "cream",
+    "tan",
+    "mug_glaze",
+    "coffee",
+    "wood",
+    "brushed",
+    "tv_dial",
+    "beige",
+    "lamp",
+    "screen"
+   ],
+   "textures": [
+    {
+     "name": "props_atlas",
+     "size": [
+      1024,
+      1024
+     ],
+     "bytes": 80998
+    },
+    {
+     "name": "screen",
+     "size": [
+      512,
+      384
+     ],
+     "bytes": 22542
+    }
+   ],
+   "position_grid_m": 0.0001220703125,
+   "over_budget": false,
+   "problems": [],
+   "notes": [],
+   "packed_at": "2026-12-11T22:36:40.838Z"
+  },
+  "lamp.glb": {
+   "file": "lamp.glb",
+   "src": "assets/src/lamp/lamp.glb",
+   "src_mtime": 1797027828024.52,
+   "bytes_src": 150156,
+   "bytes": 67904,
+   "bytes_gzip": 48422,
+   "triangles": 4472,
+   "vertices": 2704,
+   "budgets": [
+    {
+     "name": "lamp",
+     "triangles": 4472,
+     "budget": 5000,
+     "kind": "lamp",
+     "ok": true
+    }
+   ],
+   "roots": [
+    {
+     "name": "lamp",
+     "triangles": 4472
+    }
+   ],
+   "nodes": [
+    "lamp",
+    "bulb",
+    "cap",
+    "stem"
+   ],
+   "clips": [],
+   "morph_targets": {},
+   "materials": [
+    "bulb",
+    "glow",
+    "cap_under",
+    "stem"
+   ],
+   "textures": [
+    {
+     "name": "lamp_cap",
+     "size": [
+      512,
+      512
+     ],
+     "bytes": 11455
+    }
+   ],
+   "position_grid_m": 0.000030517578125,
+   "over_budget": false,
+   "problems": [],
+   "notes": [],
+   "packed_at": "2026-12-11T22:36:40.300Z"
+  }
+ },
+ "total_bytes": 1035472,
+ "total_budget_bytes": 6000000,
+ "generated": "2026-12-11T22:36:40.867Z",
+ "decoders": "EXT_meshopt_compression (vertex codec v0), KHR_mesh_quantization, KHR_texture_basisu (ETC1S and UASTC+zstd): see tools/README.md",
+ "cube": "cube.glb",
+ "lamp": "lamp.glb",
+ "collections": {
+  "shrooms": {
+   "file": "shrooms.glb",
+   "roots": [
+    "shroom_a",
+    "shroom_b",
+    "shroom_c"
+   ]
+  },
+  "props": {
+   "file": "props.glb",
+   "roots": [
+    "alarm_clock",
+    "clock",
+    "floppy",
+    "keyboard",
+    "mug",
+    "tv"
+   ]
+  }
+ }
+}
