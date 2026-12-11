@@ -26,7 +26,7 @@ From 15 sessions, 40 wall hours, 1,655 tool calls:
 9. **Write back** approved values to `build.py` and the keys; rebuild from scratch before the final.
 10. **Stop every session you started, by name** (`ba --session <name> session.shutdown`), never `ba daemon stop --all` on a shared machine.
 
-**Cycles packs:** a render runs on the scene's `cycles.device`; Baku never sets it, and a fresh scene says `'CPU'`. Set `scene.cycles.device = 'GPU'` in `setup()`, next to the engine (it is saved in the `.blend`); for a single render on the GPU, pass `device: 'GPU'` to `render.frame`, `render.contact_sheet` or `render.sequence`; otherwise the same file renders on the CPU about twenty times slower with no warning. The render result's `device` says which ran (`OPTIX`, `CUDA`, `METAL` or `CPU`).
+**Cycles packs:** a render runs on the scene's `cycles.device`; Baku never sets it, and a fresh scene says `'CPU'`. Set `scene.cycles.device = 'GPU'` in `setup()`, next to the engine (it is saved in the `.blend`); for a single render on the GPU, pass `device: 'GPU'` to `render.frame`, `render.contact_sheet` or `render.sequence`; otherwise the same file renders on the CPU about twenty times slower (the render's `warnings` say so). The render result's `device` says which ran (`OPTIX`, `CUDA`, `METAL` or `CPU`).
 
 **Frame stats are hints.** Per-frame brightness and blank flags are for frames that are not meant to be dark; cuts, blackouts and flashes are intentional. Look at a flagged frame; never stop or retry a render on a flag alone.
 
