@@ -869,12 +869,14 @@ dependencies = [
 
 [[package]]
 name = "psychoscript"
-version = "0.5.1"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "322d36ce6ed5a03f47a79031d919f9851f933830d0b3ed855f8aebf0fd230d61"
+checksum = "54aea9c5bb834279ff546474c730fff32e6c3a382eb8c5440ba7fdc1bc8bd316"
 dependencies = [
+ "hashbrown",
  "icu_locale_core",
  "idna_adapter",
+ "js-sys",
  "libc",
  "memchr",
  "num-bigint",
@@ -899,9 +901,9 @@ dependencies = [
 
 [[package]]
 name = "psychoscript-std"
-version = "0.3.2"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4169058db8bfc2e8ba34c7dd399ac159f0abff976fc50b5165c92f37ee3a3a6"
+checksum = "dfe7eea7926d725b30cc9cf23e1a8b1e1b13861d6816e55ba073ab1063064e9d"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -910,6 +912,7 @@ dependencies = [
  "oxc_semantic",
  "oxc_span",
  "psychoscript",
+ "regress",
  "serde_json",
  "thiserror",
  "zeroize",

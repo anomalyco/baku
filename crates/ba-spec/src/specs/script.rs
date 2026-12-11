@@ -46,6 +46,27 @@ pub fn specs() -> Vec<CommandSpec> {
                     "default": 1024,
                     "description": "Cap on the program's reachable memory in MiB; the program stops when it is exceeded."
                 },
+                "max_objects": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 4294967295u64,
+                    "default": 2000000,
+                    "description": "Cap on the objects (arrays, plain objects, functions) the program holds live at once; the program stops when it is reached. Independent of max_heap_mb."
+                },
+                "max_strings": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 4294967295u64,
+                    "default": 4000000,
+                    "description": "Cap on the strings the program holds live at once; the program stops when it is reached. Independent of max_heap_mb."
+                },
+                "max_array_length": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 4294967295u64,
+                    "default": 10000000,
+                    "description": "Longest array (and typed array) the program may make; an ArrayBuffer holds at most 8 times as many bytes. Longer throws a RangeError."
+                },
                 "max_output_bytes": {
                     "type": "integer",
                     "minimum": 1,

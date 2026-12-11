@@ -15,9 +15,9 @@ serde_json = { workspace = true }
 libc = { workspace = true }
 # Without default features: their serde_json preserve_order would change every crate's JSON maps,
 # and the ICU locale data stays out.
-psychoscript = { version = "=0.5.1", default-features = false, optional = true }
+psychoscript = { version = "=0.8.0", default-features = false, optional = true }
 # script.run's ES modules (static and dynamic import, live bindings).
-psychoscript-std = { version = "=0.3.2", default-features = false, features = ["modules"], optional = true }
+psychoscript-std = { version = "=0.6.0", default-features = false, features = ["modules"], optional = true }
 
 [features]
 # script.run's JavaScript VM; ba-daemon's "script" feature turns it on.

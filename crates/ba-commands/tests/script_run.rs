@@ -564,3 +564,72 @@ fn errors_without_a_line_promise_none() {
         assert!(!hint.contains("line and column"), "{err:?}");
     });
 }
+
+/// The engine's live-object cap is script.run's max_objects: raised, a run keeps 3M arrays; reached,
+/// the error says which setting raises it.
+#[test]
+fn max_objects_raises_the_live_object_cap() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let keep = "const keep = []; for (let i = 0; i < 3000000; i++) keep.push([i, i + 1, i + 2]); return keep.length;";
+        let out = s.ok(
+            "script.run",
+            json!({"code": keep, "max_heap_mb": 4096, "max_objects": 3500000}),
+        );
+        assert_eq!(out["result"], json!(3000000), "{out}");
+
+        let err = s
+            .call("script.run", json!({"code": keep, "max_heap_mb": 4096}))
+            .unwrap_err();
+        assert_eq!(err.code, ba_protocol::ErrorCode::ScriptError, "{err:?}");
+        assert_eq!(
+            err.details.as_ref().unwrap()["kind"],
+            "ObjectLimitExceeded",
+            "{err:?}"
+        );
+        assert!(
+            err.message.contains("live object limit of 2000000"),
+            "{err:?}"
+        );
+        assert!(err.message.contains("live objects)"), "{err:?}");
+        let hint = err.to_body().fix_hint.unwrap_or_default();
+        assert!(hint.contains("max_objects"), "{err:?}");
+    });
+}
+
+/// max_strings and max_array_length raise their caps the same way.
+#[test]
+fn max_strings_and_max_array_length_raise_their_caps() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let strings = "const keep = []; for (let i = 0; i < 4500000; i++) keep.push('s' + i); return keep.length;";
+        let err = s
+            .call("script.run", json!({"code": strings, "max_heap_mb": 4096}))
+            .unwrap_err();
+        assert_eq!(
+            err.details.as_ref().unwrap()["kind"],
+            "StringLimitExceeded",
+            "{err:?}"
+        );
+        assert!(
+            err.to_body()
+                .fix_hint
+                .unwrap_or_default()
+                .contains("max_strings"),
+            "{err:?}"
+        );
+        let out = s.ok(
+            "script.run",
+            json!({"code": strings, "max_heap_mb": 4096, "max_strings": 6000000}),
+        );
+        assert_eq!(out["result"], json!(4500000), "{out}");
+
+        let typed = "return new Float64Array(16000000).length;";
+        assert!(s.call("script.run", json!({"code": typed})).is_err());
+        let out = s.ok(
+            "script.run",
+            json!({"code": typed, "max_array_length": 20000000}),
+        );
+        assert_eq!(out["result"], json!(16000000), "{out}");
+    });
+}

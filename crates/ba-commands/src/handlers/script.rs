@@ -37,6 +37,30 @@ pub fn max_heap_mb(params: &Value) -> u64 {
         .max(1)
 }
 
+/// The cap on the objects the program holds live at once.
+pub fn max_objects(params: &Value) -> u64 {
+    engine_cap(params, "max_objects", 2_000_000)
+}
+
+/// The cap on the strings the program holds live at once.
+pub fn max_strings(params: &Value) -> u64 {
+    engine_cap(params, "max_strings", 4_000_000)
+}
+
+/// The cap on an array's length (and, times 8, an ArrayBuffer's bytes).
+pub fn max_array_length(params: &Value) -> u64 {
+    engine_cap(params, "max_array_length", 10_000_000)
+}
+
+/// One of the engine's count caps: the param, else the engine's default, within 1..=u32::MAX.
+fn engine_cap(params: &Value, key: &str, default: u64) -> u64 {
+    params
+        .get(key)
+        .and_then(Value::as_u64)
+        .unwrap_or(default)
+        .clamp(1, u64::from(u32::MAX))
+}
+
 /// The cap on the bytes of logs and result kept.
 pub fn max_output_bytes(params: &Value) -> u64 {
     params
@@ -1259,6 +1283,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         // the commands' GPU admission waits.
         let limits = Limits {
             max_heap_bytes: Some(super::max_heap_mb(params) << 20),
+            max_objects: Some(super::max_objects(params) as usize),
+            max_strings: Some(super::max_strings(params) as usize),
+            max_array_length: Some(super::max_array_length(params) as usize),
             max_output_bytes: Some(super::max_output_bytes(params) as usize),
             max_value_depth: Some(MAX_VALUE_DEPTH),
             max_source_bytes: Some(max_source.max(prepared.code().len())),
@@ -3766,6 +3793,14 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     (DiagnosticKind::MemoryLimitExceeded, None) => {
                         Some("Raise max_heap_mb, or keep less data live at once.".to_string())
                     }
+                    (DiagnosticKind::ObjectLimitExceeded, None) => Some(
+                        "Raise script.run's max_objects, or keep bulk data in typed arrays (one object each) and build meshes with bulk.mesh_upload."
+                            .to_string(),
+                    ),
+                    (DiagnosticKind::StringLimitExceeded, None) => Some(
+                        "Raise script.run's max_strings, or keep fewer strings live at once."
+                            .to_string(),
+                    ),
                     (_, None) if site.is_none() && code == ErrorCode::ScriptError => Some(
                         "The failure has no line in the program; details carry its logs and calls."
                             .to_string(),
