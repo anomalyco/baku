@@ -1108,14 +1108,24 @@ mod tests {
             .args(["-F", file.to_str().unwrap(), "sleep", "60"])
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while reserved(&dir).unwrap() != (9000, 1) {
+        // Probe without removing: `reserved` would delete the file before the holder locks it.
+        let locked = |path: &Path| {
+            let file = open_lock_file(path).unwrap();
+            let free = try_lock(&file).unwrap();
+            if free {
+                unlock(&file);
+            }
+            !free
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !locked(&file) {
             assert!(
                 Instant::now() < deadline,
                 "the holder never locked its reservation"
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert_eq!(reserved(&dir).unwrap(), (9000, 1));
         // Another slot holder, so the request is not alone on the card.
         let _other = try_acquire(&prefix, 2).unwrap().unwrap();
         let (tx, rx) = mpsc::channel();
