@@ -686,11 +686,81 @@ index a322defa..3896d809 100644
  #  define BLI_SUBPROCESS_SUPPORT 1
  #else
  #  define BLI_SUBPROCESS_SUPPORT 0
+diff --git a/source/blender/blenloader/BLO_writefile.hh b/source/blender/blenloader/BLO_writefile.hh
+index 0394610a..53f7eac7 100644
+--- a/source/blender/blenloader/BLO_writefile.hh
++++ b/source/blender/blenloader/BLO_writefile.hh
+@@ -48,6 +48,12 @@ struct BlendFileWriteParams {
+   uint use_userdef : 1 = false;
+   /** This is writing a copy/paste buffer, not a regular blendfile. */
+   uint is_copypaste_buffer : 1 = false;
++  /**
++   * Also write the linked IDs nothing uses, which a save drops (an undo step keeps them),
++   * recording the indirectly linked ones as such: reading the file gives back every linked ID
++   * there was.
++   */
++  uint use_unused_linked_ids : 1 = false;
+   const BlendThumbnail *thumb = nullptr;
+ };
+ 
+diff --git a/source/blender/blenloader/intern/readfile.cc b/source/blender/blenloader/intern/readfile.cc
+index 9c7d4f65..52cb1d4d 100644
+--- a/source/blender/blenloader/intern/readfile.cc
++++ b/source/blender/blenloader/intern/readfile.cc
+@@ -3697,7 +3697,11 @@ static BHead *read_libblock(FileData *fd,
+     id_read_tags.is_link_placeholder = true;
+ 
+     if (placeholder_set_indirect_extern) {
+-      if (id->flag & ID_FLAG_INDIRECT_WEAK_LINK) {
++      /* A file written with #BlendFileWriteParams::use_unused_linked_ids records the placeholders
++       * of indirectly linked IDs (undo steps restore linked IDs in their own way). */
++      if ((id->flag & ID_FLAG_INDIRECT_WEAK_LINK) ||
++          (!(fd->flags & FD_FLAGS_IS_MEMFILE) && (id->tag & ID_TAG_INDIRECT)))
++      {
+         id_tag |= ID_TAG_INDIRECT;
+       }
+       else {
 diff --git a/source/blender/blenloader/intern/writefile.cc b/source/blender/blenloader/intern/writefile.cc
-index bca64a8b..9267b621 100644
+index bca64a8b..fbf25f62 100644
 --- a/source/blender/blenloader/intern/writefile.cc
 +++ b/source/blender/blenloader/intern/writefile.cc
-@@ -2084,25 +2084,30 @@ static bool BLO_write_file_impl(Main *mainvar,
+@@ -1367,6 +1367,10 @@ static void write_id_placeholder(WriteData *wd, ID *id)
+ 
+   /* Only copy required data for the placeholder ID. */
+   BLO_Write_IDBuffer id_buffer{*id, wd->use_memfile, true};
++  if (wd->use_unused_linked_ids) {
++    /* Read back as indirectly linked, as it was (see #read_libblock). */
++    id_buffer.get()->tag = id->tag & ID_TAG_INDIRECT;
++  }
+ 
+   writestruct_at_address(wd, ID_LINK_PLACEHOLDER, ID, 1, id, &id_buffer, nullptr);
+ 
+@@ -1398,6 +1402,9 @@ static bool write_library_if_needed(WriteData *wd,
+   else {
+     for (ID *id : ids) {
+       if (id->us == 0) {
++        if (wd->use_unused_linked_ids) {
++          ids_used_from_library.append(id);
++        }
+         continue;
+       }
+       if (id->tag & ID_TAG_EXTERN) {
+@@ -1805,12 +1812,14 @@ static bool write_file_handle(Main *mainvar,
+                               MemFile *current,
+                               const int write_flags,
+                               const bool use_userdef,
++                              const bool use_unused_linked_ids,
+                               const BlendThumbnail *thumb,
+                               std::ostream *debug_dst)
+ {
+   WriteData *wd;
+ 
+   wd = mywrite_begin(ww, compare, current);
++  wd->use_unused_linked_ids = use_unused_linked_ids;
+   wd->debug_dst = debug_dst;
+   wd->filepath = filepath;
+   BlendWriter writer = {wd};
+@@ -2084,25 +2093,30 @@ static bool BLO_write_file_impl(Main *mainvar,
        if (use_save_as_copy) [[unlikely]] {
          path_list_backup = BKE_bpath_list_backup(mainvar, path_list_flag);
        }
@@ -725,7 +795,22 @@ index bca64a8b..9267b621 100644
            break;
          case BLO_WRITE_PATH_REMAP_NONE:
            BLI_assert_unreachable(); /* Unreachable. */
-@@ -2128,7 +2133,8 @@ static bool BLO_write_file_impl(Main *mainvar,
+@@ -2123,12 +2137,22 @@ static bool BLO_write_file_impl(Main *mainvar,
+ 
+   /* Actual file writing. */
+   const bool err = write_file_handle(
+-      mainvar, &ww, filepath, nullptr, nullptr, write_flags, use_userdef, thumb, debug_dst);
++      mainvar,
++      &ww,
++      filepath,
++      nullptr,
++      nullptr,
++      write_flags,
++      use_userdef,
++      params->use_unused_linked_ids,
++      thumb,
++      debug_dst);
+ 
    const bool close_error = !ww.close();
  
    if (path_list_backup) [[unlikely]] {
@@ -735,6 +820,28 @@ index bca64a8b..9267b621 100644
      BKE_bpath_list_free(path_list_backup);
    }
  
+@@ -2194,7 +2218,7 @@ bool BLO_write_file_mem(Main *mainvar, MemFile *compare, MemFile *current, const
+   bool use_userdef = false;
+ 
+   const bool err = write_file_handle(
+-      mainvar, nullptr, "", compare, current, write_flags, use_userdef, nullptr, nullptr);
++      mainvar, nullptr, "", compare, current, write_flags, use_userdef, false, nullptr, nullptr);
+ 
+   return (err == 0);
+ }
+diff --git a/source/blender/blenloader/intern/writefile.hh b/source/blender/blenloader/intern/writefile.hh
+index 7b547e14..d4a98d72 100644
+--- a/source/blender/blenloader/intern/writefile.hh
++++ b/source/blender/blenloader/intern/writefile.hh
+@@ -133,6 +133,8 @@ struct WriteData {
+   MemFileWriteData mem;
+   /** When true, write to #WriteData.current, could also call 'is_undo'. */
+   bool use_memfile;
++  /** See #BlendFileWriteParams::use_unused_linked_ids. */
++  bool use_unused_linked_ids = false;
+ 
+   /**
+    * Wrap writing, so we can use ZSTD or
 diff --git a/source/blender/draw/engines/eevee/eevee_instance.cc b/source/blender/draw/engines/eevee/eevee_instance.cc
 index bb009b7e..0ce3f71f 100644
 --- a/source/blender/draw/engines/eevee/eevee_instance.cc
@@ -2690,10 +2797,10 @@ index 75b66379..43cc0bd7 100644
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..f0da130a
+index 00000000..a6210cf5
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,3078 @@
+@@ -0,0 +1,3080 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -4445,6 +4552,8 @@ index 00000000..f0da130a
 +   * recovery files do: ba_file_open_copy resolves its relative paths against that file. */
 +  params.remap_mode = exact != 0 ? BLO_WRITE_PATH_REMAP_NONE : BLO_WRITE_PATH_REMAP_RELATIVE;
 +  params.use_save_as_copy = (copy != 0);
++  /* And the linked IDs nothing uses, which a save drops (an undo step keeps them). */
++  params.use_unused_linked_ids = (exact != 0);
 +  int write_flags = (compress != 0 ? G_FILE_COMPRESS : 0) | (exact != 0 ? G_FILE_RECOVER_WRITE : 0);
 +  ReportList reports;
 +  BKE_reports_init(&reports, RPT_STORE);
@@ -4457,7 +4566,7 @@ index 00000000..f0da130a
 +    }
 +    ED_editors_flush_edits(bmain);
 +  }
-+  /* Blender skips zero-user IDs on write, as a session save does. Snapshots and rollback copies
++  /* Blender skips zero-user local IDs on write, as a session save does. Snapshots and rollback copies
 +   * (exact) must restore exactly the live scene (the digest lists them): count them as used
 +   * while writing; user counts are recomputed on read, so they come back with zero users instead
 +   * of a fake user.
