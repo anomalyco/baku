@@ -26,7 +26,7 @@ From 15 sessions, 40 wall hours, 1,655 tool calls:
 9. **Write back** approved values to `build.py` and the keys; rebuild from scratch before the final.
 10. **Stop every session you started, by name** (`ba daemon stop --session <name>`), never `--all` on a shared machine.
 
-**Cycles packs:** the device is not stored in the `.blend`. In a GPU session, call `render.configure {"engine": "CYCLES", "cycles_device": "AUTO"}` once after opening; otherwise the same file renders on the CPU about twenty times slower with no warning.
+**Cycles packs:** set `C.scene.cycles.device = 'GPU'` in every Cycles build. The scene's device is saved in the `.blend` and is `CPU` in a fresh scene, as in Blender; ba never sets it. A GPU session renders a `CPU` scene on the CPU, about twenty times slower, and the render's warnings name `scene.cycles.device`.
 
 **Frame stats are hints.** Per-frame brightness and blank flags are for frames that are not meant to be dark; cuts, blackouts and flashes are intentional. Look at a flagged frame; never stop or retry a render on a flag alone.
 

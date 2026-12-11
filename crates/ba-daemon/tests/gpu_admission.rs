@@ -388,6 +388,7 @@ fn gpu_daemons_queue_for_one_slot() {
         "script.run",
         json!({"code": "const sc = C.scene;
 sc.render.engine = 'CYCLES';
+sc.cycles.device = 'GPU';
 sc.cycles.samples = 2048;
 sc.cycles.use_denoising = false;
 sc.render.resolution_x = 320;

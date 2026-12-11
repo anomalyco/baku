@@ -33,7 +33,7 @@ Each was hit while building or using a pack in Blender 5.3. Tags as in the base 
 - **A sun's -Z is the direction the light travels.** Aimed the other way, a face sat entirely in the shadow band. [lab]
 - **Lighting presets can sit outside your room:** a preset's key light at x = -2.8 behind a wall at -2.7 rendered a head black. Check light positions against the set shell. [lab]
 - **Fills with specular** turned a scalp into a glass dome; fills get `specular_factor = 0` and no shadows. Point lights put hot spots in glossy floors. [lab]
-- **The Cycles device is per session,** not in the file: without `render.configure` a GPU session rendered on the CPU about 20x slower. [lab]
+- **The Cycles device is the scene's** (`scene.cycles.device`, saved in the file, `CPU` in a fresh scene): without `C.scene.cycles.device = 'GPU'` a GPU session renders Cycles on the CPU about 20x slower, and the render warns. [lab]
 - **Contact sheets** used to draw with blender-agent's own fast engine and showed none of a shader-made or Cycles look; since blender-agent ea979f1 they default to the scene's engine. Old pack READMEs may still say otherwise. [lab]
 - **Shared-card VRAM pressure** dropped geometry from late frames of a fixed 6-chunk render and once gave silent dark frames; size workers from free VRAM. [lab]
 

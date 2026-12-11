@@ -22,6 +22,7 @@ const SCENE: &str = r#"
 const sc = C.scene;
 sc.render.engine = 'BLENDER_EEVEE';
 sc.eevee.taa_render_samples = 8;
+sc.cycles.device = 'GPU';
 sc.cycles.samples = 8;
 sc.cycles.use_denoising = false;
 sc.cycles.seed = 0;

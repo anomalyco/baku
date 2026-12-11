@@ -148,7 +148,7 @@ fn with_gpu_free_retry(err: CommandError, cmd: &str) -> CommandError {
 /// EEVEE and Workbench need Vulkan, which the shim would otherwise bring up lazily (and keep
 /// for the daemon's lifetime), so they fail fast with `INVALID_STATE`. Cycles renders run on
 /// the CPU because the process has no compute device type, whatever `scene.cycles.device`
-/// says; the scene's own value is left as it is.
+/// says; ba never writes the scene's value.
 ///
 /// It is also where a render takes its GPU slot (see `super::gpu`), held while it renders.
 /// A render that does not use the card takes none and waits for none: that is decided here,
@@ -180,20 +180,15 @@ fn ensure_render_device(eng: &BlenderEngine, engine: Option<&str>) -> Result<(),
         )
         .with_hint(GPU_OPT_IN_HINT));
     }
-    let scene_device = rna_str(eng, "scene.cycles.device");
-    // A scene that already asks for the CPU needs no pinning, and pinning writes
-    // scene.cycles.device, which would materialise the Cycles property group on the scene
-    // (and its add-on defaults) even though nothing was authored there.
-    if scene_device.as_deref() != Some("CPU") {
+    // Session start left no compute device type; a script may have set one in the preferences
+    // since, which would have Cycles open the GPU.
+    if cycles_device_state(eng).compute_type != "NONE" {
         eng.cycles_set_device("CPU").map_err(|e| {
             err_hint(
                 e,
                 "Could not pin Cycles to the CPU in this GPU-free session.",
             )
         })?;
-        if let Some(device) = scene_device.filter(|d| d != "CPU") {
-            let _ = eng.rna_set_str("scene.cycles.device", &device);
-        }
     }
     super::gpu::acquire()
 }
@@ -390,19 +385,16 @@ pub fn activate_cycles_device(
 /// only Blender's UI ever fills in, and a headless process renders on the CPU however
 /// `scene.cycles.device` is set.
 ///
-/// The type is a preference, not scene data, so it is resolved once and left in place; setting
-/// it also sets `scene.cycles.device` to match, which is this session's default. A .blend
-/// opened later brings its own value, and that value then decides, as it does in Blender.
+/// The type is a preference, not scene data, so it is resolved once and left in place. The
+/// scene's `scene.cycles.device` is never written: as in Blender it is CPU in a fresh scene and
+/// whatever a .blend or a script sets, so a scene renders on the card only when it asks for GPU
+/// (a GPU session's Cycles render that runs on the CPU for that reason says so in its warnings).
 pub fn init_cycles_device(eng: &BlenderEngine, config: &ba_protocol::BaConfig) {
     if !eng.gpu_enabled() {
         // No compute device: the Cycles add-on preference becomes NONE (Linux's default; Apple
         // silicon's is METAL, which has Cycles enumerate, and so open, the GPU even for a CPU
-        // render). The scene keeps its own scene.cycles.device.
-        let scene_device = rna_str(eng, "scene.cycles.device");
+        // render).
         let _ = activate_cycles_device(eng, "CPU");
-        if let Some(device) = scene_device {
-            let _ = eng.rna_set_str("scene.cycles.device", &device);
-        }
         return;
     }
     if let Err(e) = activate_cycles_device(eng, &config.cycles_device) {
@@ -825,9 +817,10 @@ impl Drop for CameraOverride<'_> {
 
 /// render.*'s `device` for one call: which processor the Cycles render runs on, whatever the
 /// scene and the session are set to. AUTO (the default) changes nothing. CPU pins Cycles to the
-/// CPU for this call, which then takes no GPU slot and never waits for admission; GPU activates
-/// a Cycles GPU backend. The scene's own `scene.cycles.device` and the device this process had
-/// chosen are restored on drop.
+/// CPU for this call (no compute device type), which then takes no GPU slot and never waits for
+/// admission; GPU activates a Cycles GPU backend and, when the scene asks for the CPU, has it ask
+/// for the GPU for this call. The device this process had chosen and the scene's own
+/// `scene.cycles.device` are restored on drop.
 ///
 /// `device` is about Cycles: EEVEE and Workbench render on the GPU only, so with them anything
 /// other than AUTO is refused instead of silently ignored.
@@ -835,7 +828,7 @@ struct DeviceOverride<'a> {
     eng: &'a BlenderEngine,
     /// The device this process rendered Cycles with before the call.
     previous: String,
-    /// scene.cycles.device as the scene has it (CPU or GPU).
+    /// scene.cycles.device as the scene had it, when this call changed it.
     scene_device: Option<String>,
 }
 
@@ -879,10 +872,10 @@ impl<'a> DeviceOverride<'a> {
                 "Drop device (or pass AUTO), or render with Cycles (engine CYCLES, or preset scene in a Cycles scene).",
             ));
         }
-        let guard = Self {
+        let mut guard = Self {
             eng,
             previous: Self::current_device(ctx),
-            scene_device: rna_str(eng, "scene.cycles.device"),
+            scene_device: None,
         };
         if requested == "CPU" {
             activate_cycles_device(eng, "CPU")
@@ -900,6 +893,12 @@ impl<'a> DeviceOverride<'a> {
                 .with_hint(GPU_OPT_IN_HINT));
             }
             activate_cycles_gpu_device(eng)?;
+            let scene_device = rna_str(eng, "scene.cycles.device");
+            if scene_device.as_deref() != Some("GPU") {
+                eng.rna_set_str("scene.cycles.device", "GPU")
+                    .map_err(|e| err_hint(e, "Could not have this render use the GPU."))?;
+                guard.scene_device = scene_device;
+            }
         }
         Ok(Some(guard))
     }
@@ -920,8 +919,6 @@ impl<'a> DeviceOverride<'a> {
 impl Drop for DeviceOverride<'_> {
     fn drop(&mut self) {
         let _ = activate_cycles_device(self.eng, &self.previous);
-        // Activating a device also writes scene.cycles.device; the scene's own value is not
-        // ours to change.
         if let Some(device) = &self.scene_device {
             let _ = self.eng.rna_set_str("scene.cycles.device", device);
         }
@@ -2193,6 +2190,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         .unwrap_or_else(|| rna_str(eng, "scene.render.engine").unwrap_or_default());
     // Read before the overrides go away: device restores the scene's own device on drop.
     let device_used = render_device(eng, &engine_name);
+    let cpu_warning = cycles_cpu_warning(eng, &engine_name);
     drop(film);
     drop(camera);
     drop(device);
@@ -2216,7 +2214,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "camera_source": camera_source,
         "stats": stats,
         "preview": picture,
-        "warnings": [],
+        "warnings": cpu_warning.into_iter().collect::<Vec<_>>(),
     });
     if let Some(report) = reference_report {
         result["reference"] = report;
@@ -2540,6 +2538,7 @@ pub fn handle_contact_sheet(
         .clone()
         .unwrap_or_else(|| rna_str(eng, "scene.render.engine").unwrap_or_default());
     let first_render_in_session = note_engine_render(&engine_name) && !warmup;
+    let cpu_warning = cycles_cpu_warning(eng, &engine_name);
     note_gpu_backend(eng);
     let render_mode = match plan.mode {
         TilePlanMode::Anim => "anim",
@@ -2584,6 +2583,9 @@ pub fn handle_contact_sheet(
         "requested_frames": requested,
         "preview": preview,
     });
+    if let Some(warning) = cpu_warning {
+        result["warnings"] = json!([warning]);
+    }
     if let (Some(plan), Some(sr)) = (&shot_plan, &shot_render) {
         result["shots"] = shot_report(plan, sr);
         result["cache"] = cache_report(sr, &ctx.state.shot_tiles);
@@ -3866,6 +3868,23 @@ fn render_chunks(
     render_result
 }
 
+/// The warning of a GPU session's Cycles render that runs on the CPU only because the scene asks
+/// for it (`scene.cycles.device` CPU while a GPU compute device is resolved and switched on). It
+/// reports and never blocks; GPU-free sessions render on the CPU by design and get none.
+fn cycles_cpu_warning(eng: &BlenderEngine, engine: &str) -> Option<String> {
+    if !eng.gpu_enabled() || engine != "CYCLES" {
+        return None;
+    }
+    let state = cycles_device_state(eng);
+    (state.scene_device == "CPU" && state.compute_type != "NONE" && state.devices_enabled > 0)
+        .then(|| {
+            format!(
+                "Cycles rendered on the CPU because scene.cycles.device is 'CPU' (Blender's default),                  though this session has a {} GPU: set C.scene.cycles.device = 'GPU' to render on                  the card (saved with the file), or pass device GPU for one call.",
+                state.compute_type
+            )
+        })
+}
+
 /// Device a render with `engine` ran on: Cycles' compute backend (CPU in a GPU-free session or
 /// when the scene asks for the CPU), GPU for EEVEE and Workbench.
 fn render_device(eng: &BlenderEngine, engine: &str) -> String {
@@ -3971,7 +3990,7 @@ pub fn handle_sequence(
         1,
         10000,
     )? as usize;
-    let warnings: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
 
     let width = get_i32(params, "width")?.unwrap_or(0);
     let height = get_i32(params, "height")?.unwrap_or(0);
@@ -4041,6 +4060,7 @@ pub fn handle_sequence(
         _ => None,
     };
     let device = render_device(eng, &engine_name);
+    warnings.extend(cycles_cpu_warning(eng, &engine_name));
 
     let mut frame_files = Vec::with_capacity(frames.len());
     let mut missing = Vec::new();

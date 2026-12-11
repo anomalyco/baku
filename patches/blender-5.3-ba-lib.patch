@@ -2530,10 +2530,10 @@ index 75b66379..43cc0bd7 100644
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..c55e09b1
+index 00000000..77cacaf3
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,3063 @@
+@@ -0,0 +1,3051 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -5419,21 +5419,10 @@ index 00000000..c55e09b1
 +  resolved = "CPU";
 +#endif
 +  is_cpu = (resolved == "CPU");
-+  /* Configure Cycles scene.cycles.device directly via RNA + addon prefs via RNA! */
-+  Scene *scene = CTX_data_scene(C);
-+  PointerRNA sptr = RNA_id_pointer_create(&scene->id);
-+  PointerRNA cptr{};
-+  PropertyRNA *cprop = nullptr;
++  /* Only the add-on preferences, as Blender's Preferences > System > Cycles Render Devices: the
++   * compute device type and its devices. scene.cycles.device is the scene's own (CPU in a fresh
++   * scene, as stock) and is never written here. */
 +  int idx = -1;
-+  if (RNA_path_resolve_property_full(&sptr, "cycles.device", &cptr, &cprop, &idx) && cprop) {
-+    int eval = 0;
-+    const char *scene_dev = is_cpu ? "CPU" : "GPU";
-+    if (RNA_property_enum_value(C, &cptr, cprop, scene_dev, &eval)) {
-+      RNA_property_enum_set(&cptr, cprop, eval);
-+      RNA_property_update(C, &cptr, cprop);
-+    }
-+  }
-+  /* Update Cycles addon compute_device_type in UserDef addons via RNA (no Python!) */
 +  PointerRNA uptr = RNA_pointer_create_discrete(nullptr, RNA_Preferences, &U);
 +  std::string addon_path = "addons[\"cycles\"].preferences.compute_device_type";
 +  PointerRNA aptr{};
@@ -5492,7 +5481,6 @@ index 00000000..c55e09b1
 +  if (out_json) {
 +    auto out = std::make_shared<DictionaryValue>();
 +    out->append_str("device_type", resolved);
-+    out->append_str("scene_device", is_cpu ? "CPU" : "GPU");
 +    auto darr = out->append_array("devices");
 +#ifdef WITH_CYCLES
 +    for (const CCL_DeviceEntry &dev : active_devs) {

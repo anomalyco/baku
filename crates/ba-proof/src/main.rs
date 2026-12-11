@@ -266,7 +266,11 @@ fn main() {
     // 9. Cycles in-process on every GPU backend this machine has (tiny 320x180 8spp)
     let mut cycles = serde_json::Map::new();
     for backend in ["OPTIX", "CUDA", "HIP", "METAL", "ONEAPI"] {
-        let entry = match eng.cycles_set_device(backend) {
+        // The backend is a preference; the scene asks for the GPU itself, as in Blender.
+        let entry = match eng.cycles_set_device(backend).and_then(|devices| {
+            eng.rna_set_str("scene.cycles.device", "GPU")
+                .map(|()| devices)
+        }) {
             Err(e) => serde_json::json!({"available": false, "err": e.to_string()}),
             Ok(devices) => {
                 let file = out_dir.join(format!("cycles_{}.png", backend.to_lowercase()));
