@@ -870,9 +870,6 @@ fn dynamic_string_and_array_outputs() {
 #[test]
 fn dynamic_array_parameters() {
     shared_engine(false, |eng| {
-        if !rna_available() {
-            return;
-        }
         let mut s = Session::new(eng);
         let out = s.run(
             r#"
