@@ -244,23 +244,44 @@ fn sample_while_held(
     }
 }
 
-/// The waits in progress in this process, by the thread waiting: {position, queued,
-/// waiting_for, waited_ms, holders}, for session.ping and job views while the actor waits (a
-/// daemon has one actor thread, so one at most).
-static WAITING: Mutex<Vec<(std::thread::ThreadId, Value)>> = Mutex::new(Vec::new());
-
-/// The GPU wait this daemon is in right now ([`WAITING`]).
-pub fn waiting() -> Option<Value> {
-    let waits = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-    waits.first().map(|(_, row)| row.clone())
+/// One wait in progress: the thread waiting, when it started, and its last place in the queue
+/// ({position, queued, waiting_for, priority, holders}).
+struct Wait {
+    thread: std::thread::ThreadId,
+    started: std::time::Instant,
+    row: Value,
 }
 
-fn set_waiting(value: Option<Value>) {
-    let me = std::thread::current().id();
+impl Wait {
+    /// The row with `waited_ms` as of now: the place changes only now and then, the time always.
+    fn now(&self) -> Value {
+        let mut row = self.row.clone();
+        row["waited_ms"] = json!(self.started.elapsed().as_millis() as u64);
+        row
+    }
+}
+
+/// The waits in progress in this process, for session.ping and job views while the actor waits
+/// (a daemon has one actor thread, so one at most).
+static WAITING: Mutex<Vec<Wait>> = Mutex::new(Vec::new());
+
+/// The GPU wait this daemon is in right now ([`WAITING`]), with `waited_ms` up to date.
+pub fn waiting() -> Option<Value> {
+    let waits = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    waits.first().map(Wait::now)
+}
+
+/// Publish (or with None, end) the current thread's wait, which began at `started`.
+fn set_waiting(started: std::time::Instant, row: Option<Value>) {
+    let thread = std::thread::current().id();
     let mut waits = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-    waits.retain(|(thread, _)| *thread != me);
-    if let Some(row) = value {
-        waits.push((me, row));
+    waits.retain(|wait| wait.thread != thread);
+    if let Some(row) = row {
+        waits.push(Wait {
+            thread,
+            started,
+            row,
+        });
     }
 }
 
@@ -442,15 +463,14 @@ pub fn acquire() -> Result<(), CommandError> {
     }
     let mut waited = false;
     let result = gpu_slot::acquire(&request, &mut probe, cmd_jobs::is_cancelled, |waiting| {
-        let row = note_wait(waiting, &settings, started.elapsed());
-        set_waiting(Some(row));
+        set_waiting(started, Some(note_wait(waiting, &settings)));
         cmd_jobs::stage("gpu_wait");
         waited = true;
     });
     if let Some(meter) = &meter {
         meter.end();
     }
-    set_waiting(None);
+    set_waiting(started, None);
     let admission = match result {
         // Admitted after a wait: the job runs again, and says so.
         Ok(admission) => {
@@ -611,7 +631,7 @@ fn holders_text(rows: &[Value]) -> String {
 
 /// Log where a waiting render stands (its place in the queue, or the VRAM it waits for) and who
 /// holds the slots, and return that as the `gpu_queue` row session.ping and job views show.
-fn note_wait(waiting: gpu_slot::Waiting, settings: &Settings, waited: Duration) -> Value {
+fn note_wait(waiting: gpu_slot::Waiting, settings: &Settings) -> Value {
     let held = holders(settings, false);
     let who = if held.is_empty() {
         "no holder recorded".to_string()
@@ -624,8 +644,8 @@ fn note_wait(waiting: gpu_slot::Waiting, settings: &Settings, waited: Duration) 
             waiting.position, waiting.queued, settings.priority, settings.slots
         ),
         gpu_slot::WaitReason::Vram => format!(
-            "holding a slot, waiting for {} MiB free VRAM (config.gpu_min_free_mib)",
-            settings.min_free_mib
+            "first in the queue at {} of {}, waiting until {} MiB of VRAM stay free beyond the running renders' reservations (config.gpu_min_free_mib)",
+            waiting.position, waiting.queued, settings.min_free_mib
         ),
     };
     eprintln!(
@@ -637,7 +657,6 @@ fn note_wait(waiting: gpu_slot::Waiting, settings: &Settings, waited: Duration) 
         "position": waiting.position,
         "queued": waiting.queued,
         "priority": settings.priority,
-        "waited_ms": waited.as_millis() as u64,
         "holders": held,
     })
 }
@@ -1014,11 +1033,8 @@ mod tests {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             // Other tests in this process wait too: look for this one's holder.
             let seen = loop {
-                let found = WAITING
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|(_, row)| row.clone())
+                let found = waits()
+                    .into_iter()
                     .find(|row| row["holders"][0]["session_id"] == "shots-a");
                 if let Some(row) = found {
                     break row;
@@ -1042,6 +1058,55 @@ mod tests {
             "{row}"
         );
         assert_eq!(row["holders"][0]["session_id"], "shots-a", "{row}");
+    }
+
+    /// Every wait in this process as session.ping would show it (tests run several at once).
+    fn waits() -> Vec<Value> {
+        WAITING.lock().unwrap().iter().map(Wait::now).collect()
+    }
+
+    /// waited_ms counts the whole wait as it goes, also while the place in the queue stays the
+    /// same (it was the time of the last change of place, so 0 for a request first in line).
+    #[test]
+    fn waited_ms_grows_while_the_place_in_the_queue_stays() {
+        let (s, _dir) = test_settings("waited", 1);
+        let other = gpu_slot::try_acquire_as(&s.prefix, 1, Some("shots-w"), None)
+            .unwrap()
+            .unwrap();
+        let watcher = std::thread::spawn(move || {
+            let mine = || {
+                waits()
+                    .into_iter()
+                    .find(|row| row["holders"][0]["session_id"] == "shots-w")
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let first = loop {
+                if let Some(row) = mine() {
+                    break row;
+                }
+                assert!(std::time::Instant::now() < deadline, "no wait published");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            std::thread::sleep(Duration::from_millis(300));
+            let later = mine().expect("still waiting");
+            drop(other);
+            (first, later)
+        });
+        run_command(Some(s), || {
+            acquire()?;
+            Ok(json!({}))
+        })
+        .unwrap();
+        let (first, later) = watcher.join().unwrap();
+        assert_eq!(first["position"], later["position"], "{first} {later}");
+        let (a, b) = (
+            first["waited_ms"].as_u64().unwrap(),
+            later["waited_ms"].as_u64().unwrap(),
+        );
+        assert!(
+            b >= a + 300,
+            "waited_ms {a} then {b} after 300 ms in the same place"
+        );
     }
 
     /// A synchronous request whose client disconnects stops waiting and takes no slot.

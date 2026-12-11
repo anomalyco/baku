@@ -37,10 +37,11 @@ fn main() {
                 prefix.display()
             )
         };
-        gpu_slot::acquire(&request, &mut gpu_slot::system_free_mib, || false, waiting).unwrap_or_else(|e| {
-            eprintln!("hold-gpu-slot: {e}");
-            exit(1);
-        })
+        gpu_slot::acquire(&request, &mut gpu_slot::system_free_mib, || false, waiting)
+            .unwrap_or_else(|e| {
+                eprintln!("hold-gpu-slot: {e}");
+                exit(1);
+            })
     });
     let held = admission
         .as_ref()
