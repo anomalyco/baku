@@ -3922,9 +3922,11 @@ fn encode_mp4(
         .with_hint("Check that the output path is writable and the audio file is a sound file.")
     };
     blender_sys::movie::begin(video, size, rate, frames.len() as i32, audio).map_err(movie_err)?;
-    let appended = frames.iter().try_for_each(|frame| {
-        blender_sys::movie::append_file(&frame_png_path(out_dir, *frame)).map_err(movie_err)
-    });
+    let images: Vec<PathBuf> = frames
+        .iter()
+        .map(|frame| frame_png_path(out_dir, *frame))
+        .collect();
+    let appended = blender_sys::movie::append_files(&images).map_err(movie_err);
     let ended = blender_sys::movie::end().map_err(movie_err);
     appended?;
     ended?;

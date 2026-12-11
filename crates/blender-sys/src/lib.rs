@@ -112,7 +112,7 @@ unsafe extern "C" {
     pub fn ba_app_is_job_running(job_type: *const c_char, out_running: *mut c_int) -> c_int;
     pub fn ba_app_memory_usage_undo(out_bytes: *mut u64) -> c_int;
     pub fn ba_movie_begin(opts: *const BaMovieOpts) -> c_int;
-    pub fn ba_movie_append_file(image_path: *const c_char) -> c_int;
+    pub fn ba_movie_append_files(image_paths: *const *const c_char, count: i32) -> c_int;
     pub fn ba_movie_end(out_encode_ms: *mut f64) -> c_int;
 
     pub fn ba_file_reset(width: i32, height: i32, samples: i32, fps: i32) -> c_int;
@@ -1078,7 +1078,7 @@ pub struct BaMovieOpts {
 /// it is open, from each frame ba_render_anim renders.
 pub mod movie {
     use super::{
-        BaMovieOpts, Result, ba_movie_append_file, ba_movie_begin, ba_movie_end, check, cstr,
+        BaMovieOpts, Result, ba_movie_append_files, ba_movie_begin, ba_movie_end, check, cstr,
     };
     use std::path::Path;
 
@@ -1104,10 +1104,15 @@ pub mod movie {
         check(unsafe { ba_movie_begin(&opts) })
     }
 
-    /// Appends the image file as the next frame.
-    pub fn append_file(image: &Path) -> Result<()> {
-        let image = cstr(&image.to_string_lossy())?;
-        check(unsafe { ba_movie_append_file(image.as_ptr()) })
+    /// Appends the image files as the next frames, in order (the library decodes them in
+    /// parallel).
+    pub fn append_files(images: &[impl AsRef<Path>]) -> Result<()> {
+        let images = images
+            .iter()
+            .map(|image| cstr(&image.as_ref().to_string_lossy()))
+            .collect::<Result<Vec<_>>>()?;
+        let pointers: Vec<*const libc::c_char> = images.iter().map(|c| c.as_ptr()).collect();
+        check(unsafe { ba_movie_append_files(pointers.as_ptr(), pointers.len() as i32) })
     }
 
     /// Closes the movie (an error when it did not get all its frames) and returns the

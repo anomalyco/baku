@@ -2287,7 +2287,7 @@ index 293f1cd3..63f229f2 100644
  {
    /* Ensure within GPU render boundary. */
 diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
-index 75b66379..a12a2ef0 100644
+index 75b66379..43cc0bd7 100644
 --- a/source/creator/CMakeLists.txt
 +++ b/source/creator/CMakeLists.txt
 @@ -11,10 +11,17 @@ set(INC
@@ -2308,7 +2308,7 @@ index 75b66379..a12a2ef0 100644
    PRIVATE bf::blenlib
    PRIVATE bf::bmesh
    bf_compositor
-@@ -298,7 +305,35 @@ endif()
+@@ -298,7 +305,36 @@ endif()
  add_c_and_cxx_flags_custom_test(blender)
  
  # message(STATUS "Configuring blender")
@@ -2325,6 +2325,7 @@ index 75b66379..a12a2ef0 100644
 +    ba_shim_library.cc
 +    ba_shim_rig.cc
 +    ba_shim_rna.cc
++    ba_shim_movie.cc
 +    ba_shim.h
 +    ba_shim_internal.hh
 +  )
@@ -2345,7 +2346,7 @@ index 75b66379..a12a2ef0 100644
    add_definitions(-DWITH_PYTHON_MODULE)
  
    # Creates `./bpy/__init__.so` which can be imported as a Python module.
-@@ -439,6 +474,10 @@ elseif(APPLE)
+@@ -439,6 +475,10 @@ elseif(APPLE)
        set(TARGETDIR_VER ${PYTHON_SITE_PACKAGES}/bpy/${BLENDER_VERSION})
        set(TARGETDIR_LIB ${PYTHON_SITE_PACKAGES}/bpy/lib)
      endif()
@@ -2356,7 +2357,7 @@ index 75b66379..a12a2ef0 100644
    else()
      set(TARGETDIR_VER "Blender.app/Contents/Resources/${BLENDER_VERSION}")
      set(TARGETDIR_LIB "Blender.app/Contents/Resources/lib")
-@@ -854,6 +893,10 @@ if(UNIX AND NOT APPLE)
+@@ -854,6 +894,10 @@ if(UNIX AND NOT APPLE)
        DESTINATION "."
      )
  
@@ -2367,7 +2368,7 @@ index 75b66379..a12a2ef0 100644
      if(WITH_CPU_CHECK)
        install(
          TARGETS blender_cpu_check
-@@ -1830,80 +1873,90 @@ elseif(WIN32)
+@@ -1830,80 +1874,90 @@ elseif(WIN32)
      windows_process_platform_bundled_libraries("${PLATFORM_BUNDLED_LIBRARIES}")
    endif()
  elseif(APPLE)
@@ -2518,7 +2519,7 @@ index 75b66379..a12a2ef0 100644
    endif()
  
    if(PLATFORM_BUNDLED_LIBRARIES AND TARGETDIR_LIB)
-@@ -1951,7 +2004,7 @@ elseif(APPLE)
+@@ -1951,7 +2005,7 @@ elseif(APPLE)
      )
    endif()
  
@@ -2529,10 +2530,10 @@ index 75b66379..a12a2ef0 100644
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..177e20f9
+index 00000000..67f86619
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,2927 @@
+@@ -0,0 +1,2932 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -3003,6 +3004,9 @@ index 00000000..177e20f9
 +                               void *arg)
 +{
 +  auto *st = static_cast<AnimProgressState *>(arg);
++  if (st && st->scene) {
++    ba_internal::ba_movie_append_rendered(st->scene);
++  }
 +  if (!st || !st->cb) {
 +    return;
 +  }
@@ -5072,7 +5076,8 @@ index 00000000..177e20f9
 +
 +  AnimProgressState prog_state{cb, user_data, total_frames, 0, scene};
 +  bCallbackFuncStore cb_store{};
-+  if (cb) {
++  const bool hooked = cb || ba_internal::ba_movie_open();
++  if (hooked) {
 +    cb_store.func = on_render_write_cb;
 +    cb_store.arg = &prog_state;
 +    cb_store.alloc = 0;
@@ -5087,7 +5092,7 @@ index 00000000..177e20f9
 +  RE_RenderAnim(re, bmain, scene, nullptr, nullptr, opts->frame_start, opts->frame_end, step);
 +  const auto t1 = Clock::now();
 +
-+  if (cb) BKE_callback_remove(&cb_store, BKE_CB_EVT_RENDER_WRITE);
++  if (hooked) BKE_callback_remove(&cb_store, BKE_CB_EVT_RENDER_WRITE);
 +  RE_SetReports(re, nullptr);
 +  const bool cancelled = G.is_break;
 +  char *err_str = BKE_reports_string(&reports, RPT_ERROR);
@@ -5161,7 +5166,8 @@ index 00000000..177e20f9
 +
 +  AnimProgressState prog_state{cb, user_data, static_cast<int>(frames_len), 0, scene};
 +  bCallbackFuncStore cb_store{};
-+  if (cb) {
++  const bool hooked = cb || ba_internal::ba_movie_open();
++  if (hooked) {
 +    cb_store.func = on_render_write_cb;
 +    cb_store.arg = &prog_state;
 +    cb_store.alloc = 0;
@@ -5178,7 +5184,7 @@ index 00000000..177e20f9
 +      re, bmain, scene, nullptr, nullptr, frame_vec.data(), static_cast<int>(frame_vec.size()));
 +  const auto t1 = Clock::now();
 +
-+  if (cb) BKE_callback_remove(&cb_store, BKE_CB_EVT_RENDER_WRITE);
++  if (hooked) BKE_callback_remove(&cb_store, BKE_CB_EVT_RENDER_WRITE);
 +  RE_SetReports(re, nullptr);
 +  const bool cancelled = G.is_break;
 +  char *err_str = BKE_reports_string(&reports, RPT_ERROR);
@@ -5462,10 +5468,10 @@ index 00000000..177e20f9
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..83405055
+index 00000000..d87528b3
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,366 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -5567,6 +5573,26 @@ index 00000000..83405055
 +BA_API int32_t ba_app_is_job_running(const char *job_type, int32_t *out_running);
 +/* bpy.app.memory_usage_undo(). */
 +BA_API int32_t ba_app_memory_usage_undo(uint64_t *out_bytes);
++
++/* --- Movies (render.sequence's encode_mp4) ---
++ * Blender's movie writer, as stock sets it up for FFMPEG output: an MP4 of H.264 at CRF 20, RGB,
++ * with the audio file (if any) as AAC from the first frame. One movie at a time: begin, then
++ * frame_count frames (from image files, or from each frame ba_render_anim renders while the movie
++ * is open), then end, which reports the time spent encoding. */
++typedef struct BaMovieOpts {
++  const char *filepath;   /* written as given */
++  int32_t width;
++  int32_t height;
++  int32_t fps;            /* frames per second = fps / fps_base, as scene.render */
++  float fps_base;
++  int32_t frame_count;
++  const char *audio_path; /* NULL: no sound */
++} BaMovieOpts;
++BA_API int32_t ba_movie_begin(const BaMovieOpts *opts);
++/* Appends the image files as the next frames, in order (decoded in parallel). */
++BA_API int32_t ba_movie_append_files(const char *const *image_paths, int32_t count);
++BA_API int32_t ba_movie_end(double *out_encode_ms);
++
 +/* --- Blend file I/O --- */
 +BA_API int32_t ba_file_reset(int32_t width, int32_t height, int32_t samples, int32_t fps);
 +BA_API int32_t ba_file_open(const char *filepath, int32_t allow_scripts, int32_t *out_object_count);
@@ -8763,10 +8789,10 @@ index 00000000..04079b86
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_internal.hh b/source/creator/ba_shim_internal.hh
 new file mode 100644
-index 00000000..737c0ee0
+index 00000000..dd97fb97
 --- /dev/null
 +++ b/source/creator/ba_shim_internal.hh
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,113 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -8874,6 +8900,10 @@ index 00000000..737c0ee0
 +  bContext *C_;
 +  std::vector<Object *> enabled_;
 +};
++
++/** While a movie is open (ba_movie_begin), appends the frame the scene's render just wrote. */
++void ba_movie_append_rendered(Scene *scene);
++bool ba_movie_open();
 +
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_library.cc b/source/creator/ba_shim_library.cc
@@ -9633,6 +9663,409 @@ index 00000000..4f94262d
 +}
 +
 +}  // extern "C"
+diff --git a/source/creator/ba_shim_movie.cc b/source/creator/ba_shim_movie.cc
+new file mode 100644
+index 00000000..dce5c967
+--- /dev/null
++++ b/source/creator/ba_shim_movie.cc
+@@ -0,0 +1,397 @@
++/* SPDX-FileCopyrightText: 2026 Blender Authors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++
++/** \file
++ * render.sequence's movie (encode_mp4): Blender's own movie writer, set up as stock sets it up
++ * when a scene's output becomes FFMPEG, in a temporary scene that holds the movie's settings and
++ * its one sound (the audio file, from the first frame). Frames are appended from image files
++ * (decoded in parallel, appended in order) or,
++ * while a movie is open, from each frame #ba_render_anim renders. H.264 in yuv420p needs even sizes:
++ * an odd width or height loses its last column or top row.
++ */
++
++#include <algorithm>
++#include <chrono>
++#include <thread>
++#include <string>
++
++#include "BKE_context.hh"
++#include "BKE_image_format.hh"
++#include "BKE_layer.hh"
++#include "BKE_lib_id.hh"
++#include "BKE_main.hh"
++#include "BKE_report.hh"
++#include "BKE_scene.hh"
++#include "BKE_sound.hh"
++
++#include "BLI_path_utils.hh"
++#include "BLI_string.hh"
++#include "BLI_threads.hh"
++#include "BLI_task.hh"
++#include "BLI_vector.hh"
++
++#include "DEG_depsgraph.hh"
++#include "DEG_depsgraph_build.hh"
++#include "DEG_depsgraph_query.hh"
++
++#include "DNA_scene_types.h"
++#include "DNA_sound_types.h"
++
++#include "IMB_colormanagement.hh"
++#include "IMB_imbuf.hh"
++
++#include "MOV_enums.hh"
++#include "MOV_util.hh"
++#include "MOV_write.hh"
++
++#include "RE_pipeline.h"
++
++#include "SEQ_add.hh"
++#include "SEQ_sequencer.hh"
++
++#include "ba_shim.h"
++#include "ba_shim_internal.hh"
++
++using namespace blender;
++using namespace blender::ba_internal;
++
++namespace {
++
++using Clock = std::chrono::steady_clock;
++
++struct BaMovie {
++  /** The scene the frames come from: its view and display settings colour-manage them. */
++  Scene *source = nullptr;
++  /** Temporary: the movie's settings and sound. */
++  Scene *scene = nullptr;
++  bSound *sound = nullptr;
++  Depsgraph *depsgraph = nullptr;
++  ImageFormatData format{};
++  MovieWriter *writer = nullptr;
++  /** The movie's size: the frames' size made even. */
++  int width = 0;
++  int height = 0;
++  int frames = 0;
++  int appended = 0;
++  double encode_ms = 0.0;
++};
++
++BaMovie *g_movie = nullptr;
++
++double ms_since(const Clock::time_point t0)
++{
++  return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
++}
++
++/** The path as a render output path: Blender expands `{...}` templates in it. */
++std::string escaped_template(const char *path)
++{
++  std::string out;
++  for (const char *c = path; *c; c++) {
++    out += *c;
++    if (ELEM(*c, '{', '}')) {
++      out += *c;
++    }
++  }
++  return out;
++}
++
++void movie_free(Main *bmain, BaMovie *movie)
++{
++  if (movie->writer) {
++    MOV_write_end(movie->writer);
++  }
++  BKE_image_format_free(&movie->format);
++  if (movie->depsgraph) {
++    DEG_graph_free(movie->depsgraph);
++  }
++  if (movie->scene) {
++    BKE_id_delete(bmain, &movie->scene->id);
++  }
++  if (movie->sound) {
++    BKE_id_delete(bmain, &movie->sound->id);
++  }
++  delete movie;
++}
++
++/** Appends one frame, given as an image already colour-managed for writing. */
++int32_t movie_append(ImBuf *ibuf);
++
++}  // namespace
++
++BA_API int32_t ba_movie_begin(const BaMovieOpts *opts)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  if (!opts || !opts->filepath || !opts->filepath[0] || opts->frame_count < 1 ||
++      opts->width < 1 || opts->height < 1 || opts->fps < 1 || opts->fps_base <= 0.0f)
++  {
++    set_error("Invalid arguments to ba_movie_begin");
++    return BA_ERR_INVALID_ARG;
++  }
++  if (g_movie) {
++    set_error("a movie is already open");
++    return BA_ERR_INVALID_STATE;
++  }
++  const auto t0 = Clock::now();
++  Main *bmain = CTX_data_main(C);
++  BaMovie *movie = new BaMovie();
++  movie->source = CTX_data_scene(C);
++  movie->frames = opts->frame_count;
++  movie->width = opts->width & ~1;
++  movie->height = opts->height & ~1;
++
++  Scene *scene = BKE_scene_add(bmain, "ba_movie");
++  movie->scene = scene;
++  RenderData &rd = scene->r;
++  rd.xsch = movie->width;
++  rd.ysch = movie->height;
++  rd.size = 100;
++  rd.xasp = rd.yasp = 1.0f;
++  rd.frs_sec = short(opts->fps);
++  rd.frs_sec_base = opts->fps_base;
++  rd.sfra = 1;
++  rd.efra = opts->frame_count;
++  rd.scemode &= ~R_EXTENSION;
++  STRNCPY(rd.pic, escaped_template(opts->filepath).c_str());
++  /* As choosing FFMPEG output in stock Blender does, then the movie's own choices: an MP4 of
++   * H.264 at CRF 20 (HIGH), RGB, AAC sound. */
++  BKE_image_format_media_type_set(&rd.im_format, &scene->id, MEDIA_TYPE_VIDEO);
++  BKE_image_format_set(&rd.im_format, &scene->id, R_IMF_IMTYPE_FFMPEG);
++  MOV_validate_output_settings(&rd, &rd.im_format);
++  rd.im_format.color_mode = ImColorMode::RGB;
++  rd.ffcodecdata.type = FFMPEG_MPEG4;
++  rd.ffcodecdata.codec = FFMPEG_CODEC_ID_H264;
++  rd.ffcodecdata.constant_rate_factor = FFM_CRF_HIGH;
++  rd.ffcodecdata.audio_codec = opts->audio_path ? FFMPEG_CODEC_ID_AAC : FFMPEG_CODEC_ID_NONE;
++
++  if (opts->audio_path) {
++    seq::LoadData load{};
++    seq::add_load_data_init(&load, "audio", opts->audio_path, 1, 1);
++    Editing *ed = seq::editing_ensure(scene);
++    Strip *strip = seq::add_sound_strip(bmain, scene, &ed->seqbase, &load);
++    if (!strip || !strip->sound) {
++      set_error(std::string("Could not read the audio file ") + opts->audio_path);
++      movie_free(bmain, movie);
++      return BA_ERR_IO;
++    }
++    movie->sound = strip->sound;
++  }
++
++  ViewLayer *view_layer = BKE_view_layer_default_render(scene);
++  movie->depsgraph = DEG_graph_new(bmain, scene, view_layer, DAG_EVAL_RENDER);
++  DEG_graph_build_for_render_pipeline(movie->depsgraph);
++  DEG_evaluate_on_framechange(movie->depsgraph, 1.0f);
++  BKE_scene_update_sound(movie->depsgraph, bmain);
++  Scene *scene_eval = DEG_get_evaluated_scene(movie->depsgraph);
++
++  BKE_image_format_init_for_write(&movie->format, movie->source, &rd.im_format, true);
++  ReportList reports;
++  BKE_reports_init(&reports, RPT_STORE);
++  movie->writer = MOV_write_begin(scene_eval,
++                                  nullptr,
++                                  &scene_eval->r,
++                                  &movie->format,
++                                  movie->width,
++                                  movie->height,
++                                  &reports,
++                                  false,
++                                  "");
++  char *error = BKE_reports_string(&reports, RPT_ERROR);
++  BKE_reports_free(&reports);
++  if (!movie->writer) {
++    set_error(error ? std::string(error) : std::string("Could not start the movie"));
++    if (error) {
++      MEM_delete(error);
++    }
++    movie_free(bmain, movie);
++    return BA_ERR_IO;
++  }
++  if (error) {
++    MEM_delete(error);
++  }
++  movie->encode_ms = ms_since(t0);
++  g_movie = movie;
++  return BA_OK;
++}
++
++namespace {
++
++int32_t movie_append(ImBuf *ibuf)
++{
++  BaMovie *movie = g_movie;
++  if (movie->appended >= movie->frames) {
++    set_error("the movie already has all its frames");
++    return BA_ERR_INVALID_STATE;
++  }
++  if (ibuf->x != movie->width || ibuf->y != movie->height) {
++    if (ibuf->x < movie->width || ibuf->y < movie->height) {
++      set_error("a frame is " + std::to_string(ibuf->x) + "x" + std::to_string(ibuf->y) +
++                ", the movie " + std::to_string(movie->width) + "x" +
++                std::to_string(movie->height));
++      return BA_ERR_INVALID_ARG;
++    }
++    IMB_crop(ibuf, int2(0, 0), int2(movie->width, movie->height));
++  }
++  Scene *scene_eval = DEG_get_evaluated_scene(movie->depsgraph);
++  ReportList reports;
++  BKE_reports_init(&reports, RPT_STORE);
++  const bool ok = MOV_write_append(movie->writer,
++                                   scene_eval,
++                                   nullptr,
++                                   &scene_eval->r,
++                                   &movie->format,
++                                   1,
++                                   movie->appended + 1,
++                                   ibuf,
++                                   "",
++                                   &reports);
++  char *error = BKE_reports_string(&reports, RPT_ERROR);
++  BKE_reports_free(&reports);
++  if (!ok) {
++    set_error(error ? std::string(error) : std::string("Could not write a movie frame"));
++  }
++  if (error) {
++    MEM_delete(error);
++  }
++  if (!ok) {
++    return BA_ERR_IO;
++  }
++  movie->appended++;
++  return BA_OK;
++}
++
++}  // namespace
++
++namespace {
++
++/** The images at paths[range], decoded in parallel: null where one could not be read. */
++Vector<ImBuf *> load_frames(const char *const *paths, const IndexRange range)
++{
++  Vector<ImBuf *> frames(range.size(), nullptr);
++  threading::parallel_for(IndexRange(range.size()), 1, [&](const IndexRange part) {
++    for (const int64_t i : part) {
++      frames[i] = IMB_load_image_from_filepath(paths[range[i]], ImBufFlags::ByteData);
++    }
++  });
++  return frames;
++}
++
++}  // namespace
++
++BA_API int32_t ba_movie_append_files(const char *const *image_paths, int32_t count)
++{
++  if (!g_movie) {
++    set_error("no movie is open");
++    return BA_ERR_INVALID_STATE;
++  }
++  if (!image_paths || count < 0) {
++    set_error("Invalid arguments to ba_movie_append_files");
++    return BA_ERR_INVALID_ARG;
++  }
++  const auto t0 = Clock::now();
++  /* One frame per core decodes while the batch before it is appended, in order. */
++  const int64_t batch = std::max(BLI_system_thread_count(), 1);
++  const IndexRange all(count);
++  Vector<ImBuf *> current = load_frames(image_paths, all.slice(0, std::min<int64_t>(batch, count)));
++  int32_t rc = BA_OK;
++  for (int64_t start = 0; start < count; start += batch) {
++    const IndexRange next = all.drop_front(std::min<int64_t>(start + batch, count))
++                                .take_front(batch);
++    Vector<ImBuf *> upcoming;
++    std::thread loader;
++    if (!next.is_empty()) {
++      loader = std::thread([&]() { upcoming = load_frames(image_paths, next); });
++    }
++    for (const int64_t i : current.index_range()) {
++      if (rc == BA_OK) {
++        if (current[i]) {
++          rc = movie_append(current[i]);
++        }
++        else {
++          set_error(std::string("Could not read the frame ") + image_paths[start + i]);
++          rc = BA_ERR_IO;
++        }
++      }
++      if (current[i]) {
++        IMB_freeImBuf(current[i]);
++      }
++    }
++    if (loader.joinable()) {
++      loader.join();
++    }
++    current = std::move(upcoming);
++  }
++  for (ImBuf *ibuf : current) {
++    if (ibuf) {
++      IMB_freeImBuf(ibuf);
++    }
++  }
++  g_movie->encode_ms += ms_since(t0);
++  return rc;
++}
++namespace blender::ba_internal {
++
++void ba_movie_append_rendered(Scene *scene)
++{
++  if (!g_movie) {
++    return;
++  }
++  const auto t0 = Clock::now();
++  Render *re = RE_GetSceneRender(scene);
++  RenderResult *rr = re ? RE_AcquireResultRead(re) : nullptr;
++  if (rr) {
++    /* As RE_WriteRenderViewsMovie appends a rendered frame. */
++    ImBuf *ibuf = RE_render_result_rect_to_ibuf(
++        rr, &g_movie->format, scene->r.dither_intensity, 0);
++    IMB_colormanagement_imbuf_for_write(ibuf, true, false, &g_movie->format);
++    movie_append(ibuf);
++    IMB_freeImBuf(ibuf);
++  }
++  if (re) {
++    RE_ReleaseResult(re);
++  }
++  g_movie->encode_ms += ms_since(t0);
++}
++
++bool ba_movie_open()
++{
++  return g_movie != nullptr;
++}
++
++}  // namespace blender::ba_internal
++
++BA_API int32_t ba_movie_end(double *out_encode_ms)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  if (!g_movie) {
++    set_error("no movie is open");
++    return BA_ERR_INVALID_STATE;
++  }
++  BaMovie *movie = g_movie;
++  g_movie = nullptr;
++  const auto t0 = Clock::now();
++  const bool complete = movie->appended == movie->frames;
++  if (movie->writer) {
++    MOV_write_end(movie->writer);
++    movie->writer = nullptr;
++  }
++  movie->encode_ms += ms_since(t0);
++  if (out_encode_ms) {
++    *out_encode_ms = movie->encode_ms;
++  }
++  const int frames = movie->frames, appended = movie->appended;
++  movie_free(CTX_data_main(C), movie);
++  if (!complete) {
++    set_error("the movie got " + std::to_string(appended) + " of its " + std::to_string(frames) +
++              " frames");
++    return BA_ERR_INVALID_STATE;
++  }
++  return BA_OK;
++}
 diff --git a/source/creator/ba_shim_nodes.cc b/source/creator/ba_shim_nodes.cc
 new file mode 100644
 index 00000000..939f0175
