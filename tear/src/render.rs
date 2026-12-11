@@ -1069,8 +1069,17 @@ fn animated_write(
         .map(|k| format!("{prefix}[{k}] "))
         .into_iter()
         .collect();
-    if got.len() != want.len() || !got.iter().zip(&want).all(|(g, w)| g.starts_with(w.as_str())) {
-        return Err(mismatch("render-model@animated-write", json!(want), json!(got)));
+    if got.len() != want.len()
+        || !got
+            .iter()
+            .zip(&want)
+            .all(|(g, w)| g.starts_with(w.as_str()))
+    {
+        return Err(mismatch(
+            "render-model@animated-write",
+            json!(want),
+            json!(got),
+        ));
     }
     Ok(())
 }
