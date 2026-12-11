@@ -495,6 +495,35 @@ impl Drop for TrialDir {
 /// then waits for the kernel to release the lock), and only then removes the folder, so no daemon
 /// outlives its trial or runs on without its runtime folder. Leaves a folder whose lock is still
 /// held in place and returns false. Only the holder of the folder's trial lock calls it.
+/// SIGKILLs the holder of life lock `lock` and waits until it has exited or let the lock go,
+/// however long its exit takes (a loaded machine can take seconds to tear a Blender process
+/// down; SIGKILL can't be refused, so the wait ends). Returns the pid it killed.
+fn kill_and_wait(lock: &Path) -> Option<u32> {
+    let Ok(Signalled::Sent(holder)) = signal(lock, libc::SIGKILL) else {
+        return None;
+    };
+    // SAFETY: pidfd_open on an integer; the fd is closed below.
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, holder.pid as libc::pid_t, 0) };
+    // Already gone (ESRCH): nothing to wait for. A lock still held then belongs to another
+    // process, which the caller reports.
+    while pidfd >= 0 && probe(lock).is_alive() {
+        let mut poll = libc::pollfd {
+            fd: pidfd as i32,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd we own. Readable once the process has exited.
+        if unsafe { libc::poll(&mut poll, 1, 100) } > 0 {
+            break;
+        }
+    }
+    if pidfd >= 0 {
+        // SAFETY: ours, closed once.
+        unsafe { libc::close(pidfd as i32) };
+    }
+    Some(holder.pid)
+}
+
 fn stop_then_remove(dir: &Path, stop_first: bool) -> bool {
     if !stop_first {
         let _ = std::fs::remove_dir_all(dir);
@@ -505,9 +534,7 @@ fn stop_then_remove(dir: &Path, stop_first: bool) -> bool {
         if lock.extension().and_then(|e| e.to_str()) != Some("lock") {
             continue;
         }
-        if let Ok(Signalled::Sent(_)) = signal(&lock, libc::SIGKILL) {
-            wait_gone(&lock, Instant::now() + Duration::from_secs(5));
-        }
+        kill_and_wait(&lock);
         if probe(&lock).is_alive() {
             eprintln!(
                 "ba-tear: {} is still held; leaving {}",
@@ -944,9 +971,8 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         self.refresh();
         let mut cleaned = Vec::new();
-        if let Ok(Signalled::Sent(holder)) = signal(&self.lock, libc::SIGKILL) {
-            wait_gone(&self.lock, Instant::now() + Duration::from_secs(5));
-            cleaned.push(format!("killed pid {}", holder.pid));
+        if let Some(pid) = kill_and_wait(&self.lock) {
+            cleaned.push(format!("killed pid {pid}"));
         }
         self.reap(Duration::ZERO);
         if self.socket.exists() {
