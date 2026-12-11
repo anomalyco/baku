@@ -109,10 +109,12 @@ fn with_gpu_admission(mut spec: CommandSpec) -> CommandSpec {
                     "waited_for": {"type": ["string", "null"], "enum": ["slot", "vram", null], "description": "What it queued for last. slot: all slots taken. vram: free VRAM below gpu_min_free_mib. null: granted at once."},
                     "min_free_mib": {"type": "integer", "description": "config.gpu_min_free_mib."},
                     "free_vram_mib": {"type": ["integer", "null"], "description": "Free VRAM of the card when the slot was granted; null when not checked."},
+                    "reserved_mib": {"type": ["integer", "null"], "description": "VRAM this render reserved: the session's expected peak minus what it already held. null when not checked."},
+                    "others_reserved_mib": {"type": ["integer", "null"], "description": "VRAM the other running renders still had reserved when this one was admitted. null when not checked."},
                     "vram_check": {"type": "string", "enum": ["off", "ok", "unknown"], "description": "off: gpu_min_free_mib is 0. ok: free VRAM reached it. unknown: VRAM not measurable on this machine, so not checked."},
                     "warnings": {"type": "array", "items": {"type": "object"}, "description": "VRAM_UNKNOWN once per daemon when gpu_min_free_mib is set but VRAM cannot be measured."}
                 },
-                "required": ["slot", "slots", "lock", "waited_for", "min_free_mib", "free_vram_mib", "vram_check", "warnings"],
+                "required": ["slot", "slots", "lock", "waited_for", "min_free_mib", "free_vram_mib", "reserved_mib", "others_reserved_mib", "vram_check", "warnings"],
                 "additionalProperties": false
             }),
         );

@@ -77,7 +77,7 @@ fn config_properties() -> Value {
             "minimum": 0,
             "maximum": 1048576,
             "default": 0,
-            "description": "Free VRAM across the whole card (other programs' use counts) that a render waits for after getting a slot. 0 = no check. Where VRAM cannot be measured (NVIDIA via NVML only) the check is skipped with a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB."
+            "description": "VRAM headroom that holds after admission: a render is admitted only while the card's free VRAM (other programs' and idle daemons' use counts) minus what running renders still have reserved minus its own reservation stays at or above this (MiB). A render reserves its session's expected peak (the highest it reached, else 3000 MiB) minus what the session already holds; it waits in the queue, holding no slot. A render alone on the card needs only this much free. 0 = no check. Where VRAM cannot be measured (NVIDIA via NVML only) the check is skipped with a VRAM_UNKNOWN warning. Env BLENDER_AGENT_GPU_MIN_FREE_MIB."
         },
         "gpu_slot_prefix": {
             "type": ["string", "null"],

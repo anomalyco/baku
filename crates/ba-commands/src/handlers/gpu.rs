@@ -24,6 +24,15 @@
 //! queue and the slots' holders are logged on each change, shown as the job's stage gpu_wait
 //! and, for any request, as `gpu_queue` in session.ping ([`waiting`]). The cap
 //! (config.gpu_slots) and VRAM headroom (config.gpu_min_free_mib) are read again while waiting.
+//!
+//! VRAM headroom holds after admission: each render reserves what it may still allocate, the
+//! daemon's expected peak ([`expected_peak_mib`]: the highest process VRAM a render here
+//! reached, else [`DEFAULT_PEAK_MIB`]) minus what the process already holds, and a render is
+//! admitted only while free VRAM minus every reservation minus its own stays at or above
+//! config.gpu_min_free_mib (`gpu_slot::acquire`). While it renders, a sampler lowers the
+//! reservation as the process allocates and raises the stored peak. Idle daemons reserve
+//! nothing; what they hold is already missing from the card's free VRAM. A session's pool
+//! workers are separate processes and are not sampled.
 //! A synchronous request that waits holds the session's actor meanwhile (config.set and scene
 //! commands queue behind it; session.ping and config.get still answer). Results of commands that
 //! took a slot get `gpu_wait_ms` and a `gpu_slot` object.
@@ -35,7 +44,7 @@ use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// GPU module info (backend, vendor, renderer) once session.ping init_gpu has read it.
@@ -147,6 +156,8 @@ pub struct Settings {
     cpu_renders: bool,
     /// Free VRAM probe (MiB).
     probe: fn() -> Option<u64>,
+    /// This process's VRAM (MiB), for its reservation and stored peak.
+    used: fn() -> Option<u64>,
 }
 
 /// Admission settings for a command in this daemon, or None when its renders take no slot.
@@ -169,7 +180,68 @@ pub fn settings_for(config: &BaConfig, gpu_engine: bool, pool_worker: bool) -> O
             .map_or(0, |session| config.gpu_priority_of(session)),
         cpu_renders: config.gpu_slots_for_cpu_renders,
         probe: gpu_slot::system_free_mib,
+        used: own_vram_mib,
     })
+}
+
+/// The process VRAM (MiB) a render in this daemon is expected to reach before any render here
+/// was measured. Measured on the linux machine's NVIDIA card (driver 620): scene C (1080p
+/// Eevee) peaked at 1549 MiB and O5 at 2615 MiB in one daemon, and the psychoscript video's
+/// daemons held 2-3 GB after rendering; 3000 covers them.
+pub const DEFAULT_PEAK_MIB: u64 = 3000;
+
+/// How often a holder reads its own VRAM while it renders (one NVML process-list call).
+const SAMPLE_EVERY: Duration = Duration::from_millis(250);
+
+/// The highest process VRAM (MiB) this daemon reached while holding a slot; 0 = none measured.
+/// The highest rather than the latest: Blender keeps a daemon's textures, shaders and batch
+/// caches between renders, and a lighter render after a heavy one would make the latest
+/// undersize the next heavy one; a daemon whose GPU caches were freed allocates up to its old
+/// peak again.
+static PEAK_MIB: AtomicU64 = AtomicU64::new(0);
+
+/// The process VRAM the next render here is expected to reach (MiB).
+pub fn expected_peak_mib() -> u64 {
+    match PEAK_MIB.load(Ordering::SeqCst) {
+        0 => DEFAULT_PEAK_MIB,
+        peak => peak,
+    }
+}
+
+/// This process's VRAM on every GPU (MiB): 0 when NVML lists it nowhere, None without NVML.
+fn own_vram_mib() -> Option<u64> {
+    ba_supervisor::vram::process_vram_mib()
+        .map(|by_pid| by_pid.get(&std::process::id()).copied().unwrap_or(0))
+}
+
+/// While the slot is held, read this process's VRAM every [`SAMPLE_EVERY`]: raise the stored
+/// peak and lower the reservation to what the render may still allocate. One last reading after
+/// release catches a render shorter than a sample. Ends when the reservation is dropped.
+fn sample_while_held(
+    reservation: std::sync::Weak<gpu_slot::Reservation>,
+    peak: u64,
+    used: fn() -> Option<u64>,
+) {
+    let spawned = std::thread::Builder::new()
+        .name("gpu-vram-sampler".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(SAMPLE_EVERY);
+                let held = reservation.upgrade();
+                if let Some(mib) = used() {
+                    PEAK_MIB.fetch_max(mib, Ordering::SeqCst);
+                    if let Some(held) = &held {
+                        held.update(peak.saturating_sub(mib));
+                    }
+                }
+                if held.is_none() {
+                    return;
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        eprintln!("[blender-agent] warning: no VRAM sampler for this render: {error}");
+    }
 }
 
 /// The waits in progress in this process, by the thread waiting: {position, queued,
@@ -359,6 +431,9 @@ pub fn acquire() -> Result<(), CommandError> {
     request.holder_lock = LIFE_LOCK.get().cloned();
     request.priority = settings.priority;
     request.refresh = Some(live_admission);
+    // What this render may still allocate: the expected peak minus what this process holds.
+    let peak = expected_peak_mib();
+    request.expected_mib = peak.saturating_sub((settings.used)().unwrap_or(0));
     let mut probe = settings.probe;
     let started = std::time::Instant::now();
     let meter = METER.with(|m| m.borrow().clone());
@@ -405,9 +480,14 @@ pub fn acquire() -> Result<(), CommandError> {
         "waited_for": admission.waited_for.map(|r| r.as_str()),
         "min_free_mib": settings.min_free_mib,
         "free_vram_mib": admission.free_mib,
+        "reserved_mib": admission.reservation.as_ref().map(|_| request.expected_mib),
+        "others_reserved_mib": admission.others_reserved_mib,
         "vram_check": admission.vram_check.as_str(),
         "warnings": warnings,
     });
+    if let Some(reservation) = &admission.reservation {
+        sample_while_held(Arc::downgrade(reservation), peak, settings.used);
+    }
     SCOPE.with(|s| {
         if let Some(scope) = s.borrow_mut().as_mut() {
             scope.waited += admission.waited;
@@ -712,8 +792,71 @@ mod tests {
             priority: 0,
             cpu_renders: false,
             probe: || None,
+            used: || None,
         };
         (settings, Tmp(dir))
+    }
+
+    /// The reservations in a slot prefix's queue directory, as other processes read them (MiB).
+    fn reserved_in(prefix: &std::path::Path) -> Vec<u64> {
+        std::fs::read_dir(gpu_slot::queue_dir(prefix))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".reserve"))
+            .map(|e| {
+                std::fs::read_to_string(e.path())
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    static USED: AtomicU64 = AtomicU64::new(0);
+
+    /// A first render reserves the default peak minus what the process holds; growing past it
+    /// raises the stored peak (its reservation falls to nothing), and the next render here
+    /// expects the new peak.
+    #[test]
+    fn a_render_past_its_reservation_raises_the_stored_peak() {
+        let (base, _dir) = test_settings("peak", 2);
+        let s = Settings {
+            min_free_mib: 4000,
+            probe: || Some(10_000),
+            used: || Some(USED.load(Ordering::SeqCst)),
+            ..base
+        };
+        let prefix = s.prefix.clone();
+        assert_eq!(
+            expected_peak_mib(),
+            DEFAULT_PEAK_MIB,
+            "nothing measured yet"
+        );
+        USED.store(500, Ordering::SeqCst);
+        let grown = DEFAULT_PEAK_MIB + 2000;
+        let result = run_command(Some(s), || {
+            acquire()?;
+            assert_eq!(reserved_in(&prefix), [DEFAULT_PEAK_MIB - 500]);
+            USED.store(grown, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while expected_peak_mib() != grown || reserved_in(&prefix) != [0] {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the peak was not raised"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(json!({}))
+        })
+        .unwrap();
+        assert_eq!(result["gpu_slot"]["reserved_mib"], DEFAULT_PEAK_MIB - 500);
+        assert_eq!(result["gpu_slot"]["vram_check"], "ok");
+        assert!(reserved_in(&prefix).is_empty(), "released with the slot");
+        // A lighter reading afterwards keeps the highest peak.
+        USED.store(1000, Ordering::SeqCst);
+        PEAK_MIB.fetch_max(1000, Ordering::SeqCst);
+        assert_eq!(expected_peak_mib(), grown);
     }
 
     #[test]

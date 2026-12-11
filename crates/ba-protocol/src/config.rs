@@ -152,8 +152,9 @@ pub struct BaConfig {
     /// Machine-wide GPU slots: at most this many processes using the same slot prefix render on
     /// the GPU at once; the others queue (0 = no admission).
     pub gpu_slots: usize,
-    /// A render that got a slot also waits until the card reports this much free VRAM in MiB
-    /// (0 = no VRAM check; skipped with a warning where VRAM cannot be measured).
+    /// VRAM headroom in MiB kept after admission: free VRAM minus the running renders'
+    /// reservations minus a render's own must stay at least this (0 = no VRAM check; skipped
+    /// with a warning where VRAM cannot be measured).
     pub gpu_min_free_mib: u64,
     /// Lock file prefix of the GPU slots (`<prefix>-<n>.lock`); None = the per-user default.
     pub gpu_slot_prefix: Option<PathBuf>,

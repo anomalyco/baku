@@ -40,8 +40,18 @@
 //! looking for lock files. A wrapper's slot has no record, and neither has one whose holder was
 //! killed; both are reported as taken by an unknown process.
 //!
-//! With `min_free_mib > 0`, a process that got a slot also waits (holding it, like the
-//! wrappers) until the card reports at least that much free VRAM. Readings come from
+//! With `min_free_mib > 0`, admission also needs VRAM headroom that holds after admission.
+//! Every admitted request reserves the VRAM it still expects to allocate
+//! ([`SlotRequest::expected_mib`]): a file `<prefix>-queue/<ticket>.reserve` it keeps locked
+//! while it holds its slot, holding that amount in MiB as a decimal number. Its holder lowers
+//! the number as the render allocates ([`Reservation::update`]), so memory already allocated
+//! counts once, in the card's free VRAM, and never again as reserved. A request at the head of
+//! the queue is admitted only while
+//! `free - (sum of live reservations) - expected_mib >= min_free_mib`, decided under the admit
+//! lock, so two requests never spend the same headroom. A request alone (no slot taken, no
+//! reservation) needs only `free >= min_free_mib`, so a peak larger than the card cannot block
+//! it forever. A reservation whose holder died is no longer locked and is removed by the next
+//! decision. While it waits for VRAM a request holds its ticket, not a slot. Readings come from
 //! [`crate::vram`]; where the probe is unknown (no supported backend) the check is skipped and
 //! reported as [`VramCheck::Unknown`].
 //!
@@ -92,6 +102,9 @@ pub struct SlotRequest {
     /// The holding daemon's life lock, written beside the session so a reader can tell whether
     /// the holder still runs.
     pub holder_lock: Option<PathBuf>,
+    /// VRAM (MiB) this request still expects to allocate once admitted: reserved while it holds
+    /// its slot (with `min_free_mib > 0` and a known probe; 0 = reserve nothing).
+    pub expected_mib: u64,
 }
 
 impl SlotRequest {
@@ -106,6 +119,7 @@ impl SlotRequest {
             refresh: None,
             holder: None,
             holder_lock: None,
+            expected_mib: 0,
         }
     }
 }
@@ -221,7 +235,92 @@ pub struct Admission {
     pub waited_for: Option<WaitReason>,
     /// Last free VRAM reading (None when not checked or unknown).
     pub free_mib: Option<u64>,
+    /// What the other admitted requests had reserved when this one was admitted (MiB).
+    pub others_reserved_mib: Option<u64>,
     pub vram_check: VramCheck,
+    /// This request's reservation, held with the slot (None when nothing was checked).
+    pub reservation: Option<std::sync::Arc<Reservation>>,
+}
+
+/// An admitted request's VRAM reservation: its locked `.reserve` file in the queue directory,
+/// holding the MiB it still expects to allocate. Dropping it removes the reservation.
+#[derive(Debug)]
+pub struct Reservation {
+    file: File,
+    path: PathBuf,
+}
+
+impl Reservation {
+    /// Set what this request still expects to allocate (what it reserved minus what it has
+    /// allocated since): the card's free VRAM already shows the rest.
+    pub fn update(&self, outstanding_mib: u64) {
+        write_reserved(&self.file, outstanding_mib);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        crate::liveness::forget_in_forked_children(self.file.as_raw_fd());
+        unlock(&self.file);
+    }
+}
+
+const RESERVE_SUFFIX: &str = ".reserve";
+
+/// One fixed-width write at offset 0, so a reader never sees half a number.
+fn write_reserved(file: &File, mib: u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        let _ = file.write_at(format!("{mib:020}\n").as_bytes(), 0);
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = file;
+        let _ = io::Seek::seek(&mut file, io::SeekFrom::Start(0));
+        let _ = file.write_all(format!("{mib:020}\n").as_bytes());
+    }
+}
+
+/// Reserve `mib` for the request holding `ticket` (under the admit lock).
+fn reserve(dir: &Path, ticket: &Ticket, mib: u64) -> io::Result<Reservation> {
+    let stem = ticket.name.trim_end_matches(TICKET_SUFFIX);
+    let path = dir.join(format!("{stem}{RESERVE_SUFFIX}"));
+    let file = open_lock_file(&path)?;
+    if !try_lock(&file)? {
+        return Err(io::Error::other("a new reservation was already locked"));
+    }
+    crate::liveness::close_in_forked_children(file.as_raw_fd());
+    write_reserved(&file, mib);
+    Ok(Reservation { file, path })
+}
+
+/// The live reservations in `dir` (MiB in all, and how many), removing those whose holder
+/// died: those are no longer locked.
+fn reserved(dir: &Path) -> io::Result<(u64, usize)> {
+    let (mut total, mut count) = (0u64, 0);
+    for entry in std::fs::read_dir(dir)?.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some(&RESERVE_SUFFIX[1..]) {
+            continue;
+        }
+        let Ok(file) = open_lock_file(&path) else {
+            continue;
+        };
+        if try_lock(&file)? {
+            let _ = std::fs::remove_file(&path);
+            unlock(&file);
+            continue;
+        }
+        let mib = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        total = total.saturating_add(mib);
+        count += 1;
+    }
+    Ok((total, count))
 }
 
 /// Why no slot was granted.
@@ -428,9 +527,9 @@ pub fn try_acquire_as(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Waiting {
     pub reason: WaitReason,
-    /// 1 = first in the queue (next to be admitted); 0 once it holds a slot and waits for VRAM.
+    /// 1 = first in the queue (next to be admitted).
     pub position: usize,
-    /// Live requests waiting in the queue, this one included (0 while it waits for VRAM).
+    /// Live requests waiting in the queue, this one included.
     pub queued: usize,
 }
 
@@ -574,8 +673,8 @@ fn nap(limit: Duration, step: Duration, stop: &mut impl FnMut() -> bool) -> bool
     }
 }
 
-/// Queue for a slot (and, with `min_free_mib`, wait for free VRAM while holding it), checking
-/// `cancelled` at least every `slot_poll`. There is no deadline: the request waits until it is
+/// Queue for a slot (and, with `min_free_mib`, for VRAM headroom beyond the live reservations),
+/// checking `cancelled` at least every `slot_poll`. There is no deadline: the request waits until it is
 /// admitted or cancelled. `on_wait` runs whenever what it waits for or its queue position
 /// changes, for logs and progress.
 pub fn acquire(
@@ -598,14 +697,7 @@ pub fn acquire(
         waited: started.elapsed(),
         waiting_for: waiting_for.unwrap_or(WaitReason::Slot),
     };
-    let granted = |slot, slots, waited_for, free_mib, vram_check| Admission {
-        slot,
-        slots,
-        waited: started.elapsed(),
-        waited_for,
-        free_mib,
-        vram_check,
-    };
+
     if let Some(parent) = request
         .prefix
         .parent()
@@ -621,61 +713,84 @@ pub fn acquire(
             (*slots, *min_free_mib) = (s.max(1), m);
         }
     };
-    let slot = loop {
+    loop {
         refresh(&mut slots, &mut min_free_mib);
         // Admission decisions are made one at a time (the queue's admit lock), so the free slots
-        // a request counts are not being taken by another queued request meanwhile.
+        // and the VRAM headroom a request counts are not being taken by another queued request
+        // meanwhile.
         let admit = lock_blocking(&dir.join(ADMIT_LOCK)).map_err(AcquireError::Io)?;
         let (ahead, queued) = scan(&dir, &ticket).map_err(AcquireError::Io)?;
+        let free_slots = free_slots(&request.prefix, slots);
         // Every request ahead gets a free slot first: with `ahead` of them waiting, this one may
         // take one only while more than `ahead` are free.
-        if (ahead == 0 || ahead < free_slots(&request.prefix, slots))
-            && let Some(slot) = try_acquire_as(
-                &request.prefix,
-                slots,
-                request.holder.as_deref(),
-                request.holder_lock.as_deref(),
-            )
-            .map_err(AcquireError::Io)?
-        {
-            // Leave the queue before the next decision is made.
-            drop(ticket);
-            drop(admit);
-            break slot;
-        }
+        let reason = if ahead == 0 || ahead < free_slots {
+            let vram = if min_free_mib == 0 {
+                Ok((VramCheck::Off, None, None))
+            } else if let Some(free) = probe.free_mib() {
+                let (others, holders) = reserved(&dir).map_err(AcquireError::Io)?;
+                let alone = holders == 0 && free_slots == slots;
+                let need = if alone { 0 } else { request.expected_mib };
+                if free.saturating_sub(others).saturating_sub(need) >= min_free_mib {
+                    Ok((VramCheck::Ok, Some(free), Some(others)))
+                } else {
+                    Err(WaitReason::Vram)
+                }
+            } else {
+                Ok((VramCheck::Unknown, None, None))
+            };
+            match vram {
+                Ok((vram_check, free_mib, others_reserved_mib)) => {
+                    if let Some(slot) = try_acquire_as(
+                        &request.prefix,
+                        slots,
+                        request.holder.as_deref(),
+                        request.holder_lock.as_deref(),
+                    )
+                    .map_err(AcquireError::Io)?
+                    {
+                        let reservation = match vram_check {
+                            VramCheck::Ok => Some(std::sync::Arc::new(
+                                reserve(&dir, &ticket, request.expected_mib)
+                                    .map_err(AcquireError::Io)?,
+                            )),
+                            _ => None,
+                        };
+                        // Leave the queue before the next decision is made.
+                        drop(ticket);
+                        drop(admit);
+                        return Ok(Admission {
+                            slot,
+                            slots,
+                            waited: started.elapsed(),
+                            waited_for: waiting_for,
+                            free_mib,
+                            others_reserved_mib,
+                            vram_check,
+                            reservation,
+                        });
+                    }
+                    WaitReason::Slot
+                }
+                Err(reason) => reason,
+            }
+        } else {
+            WaitReason::Slot
+        };
         drop(admit);
         note(
             Waiting {
-                reason: WaitReason::Slot,
+                reason,
                 position: ahead + 1,
                 queued,
             },
             &mut waiting_for,
         );
-        if cancelled() || nap(request.slot_poll, request.slot_poll, &mut cancelled) {
-            return Err(cancel(waiting_for));
-        }
-    };
-    loop {
-        refresh(&mut slots, &mut min_free_mib);
-        if min_free_mib == 0 {
-            return Ok(granted(slot, slots, waiting_for, None, VramCheck::Off));
-        }
-        let Some(free) = probe.free_mib() else {
-            return Ok(granted(slot, slots, waiting_for, None, VramCheck::Unknown));
+        // VRAM is read at most every vram_poll (each reading is an NVML call).
+        let limit = match reason {
+            WaitReason::Slot => request.slot_poll,
+            WaitReason::Vram => request.vram_poll,
         };
-        if free >= min_free_mib {
-            return Ok(granted(slot, slots, waiting_for, Some(free), VramCheck::Ok));
-        }
-        note(
-            Waiting {
-                reason: WaitReason::Vram,
-                position: 0,
-                queued: 0,
-            },
-            &mut waiting_for,
-        );
-        if cancelled() || nap(request.vram_poll, request.slot_poll, &mut cancelled) {
+        if cancelled() || nap(limit, request.slot_poll, &mut cancelled) {
             return Err(cancel(waiting_for));
         }
     }
@@ -684,7 +799,7 @@ pub fn acquire(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, mpsc};
 
     /// A slot prefix in its own temporary directory, removed when the test ends (also on
@@ -884,8 +999,9 @@ mod tests {
         assert_eq!(admission.free_mib, None);
     }
 
+    /// Waiting for VRAM holds the request's ticket, not a slot: the slot stays free meanwhile.
     #[test]
-    fn waits_for_free_vram_while_holding_the_slot() {
+    fn waits_for_free_vram_without_holding_a_slot() {
         let prefix = prefix("vram");
         let readings = std::cell::Cell::new(0u32);
         let mut probe = || {
@@ -893,18 +1009,158 @@ mod tests {
             Some(if readings.get() < 3 { 1000 } else { 6000 })
         };
         let mut reasons = Vec::new();
+        let mut slot_free = Vec::new();
         let admission = acquire(
             &fast(1, 4000, &prefix),
             &mut probe,
             || false,
-            |w| reasons.push(w.reason),
+            |w| {
+                reasons.push(w.reason);
+                slot_free.push(!slot_states(&prefix, 1)[0].taken);
+            },
         )
         .unwrap();
         assert_eq!(admission.vram_check, VramCheck::Ok);
         assert_eq!(admission.free_mib, Some(6000));
         assert_eq!(admission.waited_for, Some(WaitReason::Vram));
         assert_eq!(reasons, vec![WaitReason::Vram]);
+        assert_eq!(slot_free, vec![true]);
         assert_eq!(readings.get(), 3);
+    }
+
+    /// With 10000 MiB free and nothing allocated yet, two requests expecting 3000 MiB each fit
+    /// above a 4000 MiB headroom; a third waits for VRAM until one of them ends.
+    #[test]
+    fn concurrent_admissions_keep_free_minus_reservations_above_the_headroom() {
+        let prefix = prefix("reserve");
+        let request = SlotRequest {
+            expected_mib: 3000,
+            ..fast(4, 4000, &prefix)
+        };
+        let a = acquire(&request, &mut || Some(10_000), || false, |_| {}).unwrap();
+        let b = acquire(&request, &mut || Some(10_000), || false, |_| {}).unwrap();
+        assert_eq!(a.others_reserved_mib, Some(0));
+        assert_eq!(b.others_reserved_mib, Some(3000));
+        assert_eq!(reserved(&queue_dir(&prefix)).unwrap(), (6000, 2));
+        let (tx, rx) = mpsc::channel();
+        let third_request = request.clone();
+        let third = std::thread::spawn(move || {
+            acquire(
+                &third_request,
+                &mut || Some(10_000),
+                || false,
+                |w| {
+                    let _ = tx.send(w.reason);
+                },
+            )
+            .unwrap()
+            .others_reserved_mib
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WaitReason::Vram
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!third.is_finished(), "10000 - 6000 - 3000 < 4000 admitted");
+        drop(a);
+        assert_eq!(third.join().unwrap(), Some(3000));
+        drop(b);
+        assert_eq!(reserved(&queue_dir(&prefix)).unwrap(), (0, 0));
+    }
+
+    /// Memory a holder has allocated counts once: it lowers its reservation by as much as the
+    /// card's free VRAM drops, so the next request sees the same headroom as before.
+    #[test]
+    fn allocated_memory_is_not_counted_twice() {
+        let prefix = prefix("once");
+        let free = Arc::new(AtomicU64::new(10_000));
+        let probe = |free: Arc<AtomicU64>| move || Some(free.load(Ordering::SeqCst));
+        let request = SlotRequest {
+            expected_mib: 3000,
+            ..fast(2, 4000, &prefix)
+        };
+        let a = acquire(&request, &mut probe(free.clone()), || false, |_| {}).unwrap();
+        // a allocates 2000 of its 3000.
+        free.store(8000, Ordering::SeqCst);
+        a.reservation.as_ref().expect("reserved").update(1000);
+        // 8000 - 1000 - 3000 = 4000: admitted at once. Counting a's 2000 both as used and as
+        // reserved would leave 2000.
+        let b = acquire(
+            &request,
+            &mut probe(free.clone()),
+            || false,
+            |w| panic!("waited: {w:?}"),
+        )
+        .unwrap();
+        assert_eq!(b.others_reserved_mib, Some(1000));
+    }
+
+    /// A reservation whose holder died is no longer locked: the next decision removes it and
+    /// admits the request it held back.
+    #[test]
+    fn a_dead_holders_reservation_vanishes() {
+        let prefix = prefix("dead-reserve");
+        let dir = queue_dir(&prefix);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{:03}-{:020}{RESERVE_SUFFIX}", PRIORITY_MAX, 0));
+        std::fs::write(&file, format!("{:020}\n", 9000)).unwrap();
+        let mut holder = std::process::Command::new("flock")
+            .args(["-F", file.to_str().unwrap(), "sleep", "60"])
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reserved(&dir).unwrap() != (9000, 1) {
+            assert!(
+                Instant::now() < deadline,
+                "the holder never locked its reservation"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Another slot holder, so the request is not alone on the card.
+        let _other = try_acquire(&prefix, 2).unwrap().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let request = SlotRequest {
+            expected_mib: 3000,
+            ..fast(2, 4000, &prefix)
+        };
+        let waiter = std::thread::spawn(move || {
+            acquire(
+                &request,
+                &mut || Some(10_000),
+                || false,
+                |w| {
+                    let _ = tx.send(w.reason);
+                },
+            )
+            .map(|a| a.others_reserved_mib)
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WaitReason::Vram
+        );
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        assert_eq!(waiter.join().unwrap().unwrap(), Some(0));
+        assert!(!file.exists(), "the dead reservation was removed");
+    }
+
+    /// Alone on the card (no slot taken, no reservation), a request needs only the headroom: a
+    /// peak larger than the card does not hold it back forever.
+    #[test]
+    fn a_request_alone_needs_only_the_headroom() {
+        let prefix = prefix("alone");
+        let request = SlotRequest {
+            expected_mib: 50_000,
+            ..fast(2, 4000, &prefix)
+        };
+        let admission = acquire(
+            &request,
+            &mut || Some(10_000),
+            || false,
+            |w| panic!("waited: {w:?}"),
+        )
+        .unwrap();
+        assert_eq!(admission.vram_check, VramCheck::Ok);
     }
 
     #[test]
