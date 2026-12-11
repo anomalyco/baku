@@ -12,6 +12,7 @@ members = [
     "crates/ba-cli",
     "crates/ba-bench",
     "crates/ba-proof",
+    "crates/ba-test-support",
 ]
 
 [workspace.package]

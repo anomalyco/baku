@@ -1,0 +1,7 @@
+[package]
+name = "ba-test-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Test support for blender-agent's tests and tear: machine observations no production code needs"

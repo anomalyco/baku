@@ -124,6 +124,7 @@ dependencies = [
  "ba-protocol",
  "ba-spec",
  "ba-supervisor",
+ "ba-test-support",
  "image",
  "libc",
  "psychoscript-std",
@@ -133,6 +134,10 @@ dependencies = [
  "tear-host",
  "tear-pbt",
 ]
+
+[[package]]
+name = "ba-test-support"
+version = "0.3.0"
 
 [[package]]
 name = "base64"

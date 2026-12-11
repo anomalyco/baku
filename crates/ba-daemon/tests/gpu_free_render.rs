@@ -270,7 +270,7 @@ fn client_scenario(socket: &Path, root: &Path) {
         json!({"path": out, "width": 32, "height": 18, "samples": 1, "device": "CPU"}),
     );
 
-    let devices = ba_supervisor::gpu_devices_open(std::process::id())
+    let devices = ba_test_support::gpu_devices_open(std::process::id())
         .expect("observe this process's GPU devices");
     assert!(
         devices.is_empty(),

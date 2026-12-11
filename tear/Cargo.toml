@@ -20,6 +20,7 @@ ba-protocol = { path = "../crates/ba-protocol" }
 ba-spec = { path = "../crates/ba-spec" }
 ba-supervisor = { path = "../crates/ba-supervisor" }
 ba-imaging = { path = "../crates/ba-imaging" }
+ba-test-support = { path = "../crates/ba-test-support" }
 tear-host = { git = "ssh://git@github.com/anomalyco/tear.git", rev = "3b20f144e30b6e1313cbc2bce7d91d046167411c" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

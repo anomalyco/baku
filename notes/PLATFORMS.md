@@ -22,7 +22,7 @@ The Rust side keeps platform differences in a few modules; everything else is sh
 | Session and GPU-slot locks | `ba_supervisor::{process, liveness, gpu_slot}` | `flock`; `pthread_atfork` closes them in forked children | the same | `File::try_lock` (`LockFileEx`) |
 | Signalling a lock holder | `ba_supervisor::liveness::send` | `pidfd_open` + `pidfd_send_signal` | `kill` right after the lock check | `OpenProcess`/`TerminateProcess` |
 | Network filesystem report | `ba_supervisor::paths` | `statfs` `f_type` | `statfs` `f_fstypename` | none |
-| Which GPU devices a process holds open | `ba_supervisor::gpu_devices_open` | `/dev/nvidia*`, `/dev/dri/*` in `/proc/<pid>/fd` | `IOGPUDeviceUserClient`s the pid created (`ioreg`) | none |
+| Which GPU devices a process holds open (tests only) | `ba_test_support::gpu_devices_open` | `/dev/nvidia*`, `/dev/dri/*` in `/proc/<pid>/fd` | `IOGPUDeviceUserClient`s the pid created (IOKit registry) | none |
 | NVIDIA driver detection | `platform::nvidia_driver_present` | `/proc/driver/nvidia/version` | never | `nvapi64.dll` in System32 |
 | GPU memory probe (pool VRAM guard) | `ba_supervisor::vram::GpuMemoryBackend` | nvidia-smi or none | none (`VRAM_UNKNOWN`; `max_workers` is the only limit) | nvidia-smi or none |
 | Cycles device | `cycles_device: AUTO` (default) | OPTIX > CUDA > HIP > ONEAPI > CPU | METAL > CPU | OPTIX > CUDA > HIP > ONEAPI > CPU |

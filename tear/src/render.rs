@@ -150,11 +150,11 @@ const GPU_ONLY: [(&str, &str); 8] = [
     ),
 ];
 
-/// The first GPU device `pid` has open, if any (`ba_supervisor::gpu_devices_open`: Linux
+/// The first GPU device `pid` has open, if any (`ba_test_support::gpu_devices_open`: Linux
 /// device nodes, macOS GPU user clients). A process whose GPU use cannot be observed is a
 /// failure, not "no device": M-REN-6 never passes vacuously.
 fn gpu_device_open(pid: u32) -> Result<Option<String>, Failure> {
-    let open = ba_supervisor::gpu_devices_open(pid).map_err(|e| {
+    let open = ba_test_support::gpu_devices_open(pid).map_err(|e| {
         Failure::assert(
             "M-REN-6@vram",
             format!("cannot observe pid {pid}'s GPU devices: {e}"),
