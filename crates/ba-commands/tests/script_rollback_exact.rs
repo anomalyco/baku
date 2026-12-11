@@ -147,7 +147,7 @@ fn a_rolled_back_run_leaves_the_opened_file_exactly() {
             flag.store(true, Ordering::SeqCst);
         });
         let error =
-            ba_commands::handlers::gpu::with_request_cancel(gone, || s.fails(&work, json!({})));
+            ba_commands::handlers::jobs::with_request_cancel(gone, || s.fails(&work, json!({})));
         disconnect.join().unwrap();
         drop(held);
         assert_eq!(error.code, ErrorCode::JobCancelled, "{error:?}");
