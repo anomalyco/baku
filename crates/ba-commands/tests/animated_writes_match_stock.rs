@@ -3,7 +3,8 @@
 //! evaluates the F-curve again, and the run succeeds with a warning naming each property still
 //! overwritten at its end. Checked against stock `blender -b --python` step by step on a keyed
 //! pose bone, an object's location and a material node input, and for render.frame and
-//! render.sequence on Cycles CPU. GPU-free; needs stock Blender (BA_STOCK_BLENDER, default
+//! render.sequence on Cycles CPU. The animation edits a script makes through RNA functions tag
+//! what stock's functions tag. GPU-free; needs stock Blender (BA_STOCK_BLENDER, default
 //! ~/opt/blender/blender).
 
 #![cfg(feature = "script")]
@@ -11,7 +12,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
-use blender_sys::BlenderEngine;
+use blender_sys::shared_engine;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -164,9 +165,25 @@ steps["after_render_sequence"] = st()
 print("STOCK_STEPS " + json.dumps(steps))
 "#;
 
-fn stock_steps(stock: &Path, dir: &Path) -> Value {
+/// Stock Blender: BA_STOCK_BLENDER, default ~/opt/blender/blender.
+fn stock_blender() -> PathBuf {
+    let stock = std::env::var_os("BA_STOCK_BLENDER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("opt/blender/blender")
+        });
+    assert!(
+        stock.is_file(),
+        "stock Blender not found at {}",
+        stock.display()
+    );
+    stock
+}
+
+/// What `py` prints as its STOCK_STEPS line when stock Blender runs it with `dir` as argument.
+fn stock_steps(stock: &Path, dir: &Path, py: &str) -> Value {
     let script = dir.join("stock_steps.py");
-    std::fs::write(&script, STOCK_PY).unwrap();
+    std::fs::write(&script, py).unwrap();
     let out = Command::new(stock)
         .args([
             "-b",
@@ -224,56 +241,47 @@ fn first_pixel(path: &Path) -> [u8; 4] {
 
 #[test]
 fn animated_writes_hold_until_a_frame_change_like_stock() {
-    let stock = std::env::var_os("BA_STOCK_BLENDER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("opt/blender/blender")
-        });
-    assert!(
-        stock.is_file(),
-        "stock Blender not found at {}",
-        stock.display()
-    );
+    let stock = stock_blender();
     let dir = std::env::temp_dir().join(format!("ba_animated_writes_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let want = stock_steps(&stock, &dir);
+    let want = stock_steps(&stock, &dir, STOCK_PY);
 
-    let eng = BlenderEngine::init_default(false).expect("ba_init failed");
-    let handlers = HandlerRegistry::new();
-    let specs = SpecRegistry::load_all();
-    let mut state = SessionState::new("teartest-animated-writes");
-    let mut cfg = BaConfig {
-        gpu: ba_protocol::GpuMode::Off,
-        cycles_device: "CPU".into(),
-        ..BaConfig::default()
-    };
-    let mut ok = |cmd: &str, params: Value| -> Value {
-        handlers
-            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
-            .unwrap_or_else(|e| panic!("{cmd} failed: {e:?}"))
-    };
-    let script =
-        |code: &str| json!({"code": format!("{STATE_JS}\n{code}"), "params": {"dir": dir}});
-    let warnings = |value: &Value| -> Vec<String> {
-        value["warnings"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(String::from)
-            .collect()
-    };
-    ok("session.reset", json!({}));
-    ok("script.run", json!({"code": SETUP_JS}));
+    shared_engine(false, move |eng| {
+        let handlers = HandlerRegistry::new();
+        let specs = SpecRegistry::load_all();
+        let mut state = SessionState::new("teartest-animated-writes");
+        let mut cfg = BaConfig {
+            gpu: ba_protocol::GpuMode::Off,
+            cycles_device: "CPU".into(),
+            ..BaConfig::default()
+        };
+        let mut ok = |cmd: &str, params: Value| -> Value {
+            handlers
+                .dispatch(cmd, &params, eng, &mut state, &mut cfg, &specs)
+                .unwrap_or_else(|e| panic!("{cmd} failed: {e:?}"))
+        };
+        let script =
+            |code: &str| json!({"code": format!("{STATE_JS}\n{code}"), "params": {"dir": dir}});
+        let warnings = |value: &Value| -> Vec<String> {
+            value["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        };
+        ok("session.reset", json!({}));
+        ok("script.run", json!({"code": SETUP_JS}));
 
-    let mut got = serde_json::Map::new();
-    // The write succeeds and holds through a depsgraph update; the run's warnings name each
-    // property it left overwritten, with its owner and data path.
-    let first = ok(
-        "script.run",
-        script(
-            r#"
+        let mut got = serde_json::Map::new();
+        // The write succeeds and holds through a depsgraph update; the run's warnings name each
+        // property it left overwritten, with its owner and data path.
+        let first = ok(
+            "script.run",
+            script(
+                r#"
         const steps = {};
         write();
         steps.read_back = st();
@@ -287,87 +295,185 @@ fn animated_writes_hold_until_a_frame_change_like_stock() {
         steps.view_layer_update = st();
         return steps;
         "#,
-        ),
-    );
-    for (k, v) in first["result"].as_object().unwrap() {
-        got.insert(k.clone(), v.clone());
-    }
-    let named = warnings(&first);
-    for prop in [
-        "Object 'Rig' pose.bones[\"B\"].rotation_quaternion[0, 1, 2, 3]",
-        "Object 'Probe' location[0, 1, 2]",
-        "Material 'M' node_tree.nodes[\"Principled BSDF\"].inputs[2].default_value",
-        "Material 'E' node_tree.nodes[\"Emission\"].inputs[1].default_value",
-    ] {
-        assert_eq!(
-            named.iter().filter(|w| w.starts_with(prop)).count(),
-            1,
-            "no warning names {prop}: {named:?}"
+            ),
         );
-    }
-    assert_eq!(named.len(), 4, "{named:?}");
+        for (k, v) in first["result"].as_object().unwrap() {
+            got.insert(k.clone(), v.clone());
+        }
+        let named = warnings(&first);
+        for prop in [
+            "Object 'Rig' pose.bones[\"B\"].rotation_quaternion[0, 1, 2, 3]",
+            "Object 'Probe' location[0, 1, 2]",
+            "Material 'M' node_tree.nodes[\"Principled BSDF\"].inputs[2].default_value",
+            "Material 'E' node_tree.nodes[\"Emission\"].inputs[1].default_value",
+        ] {
+            assert_eq!(
+                named.iter().filter(|w| w.starts_with(prop)).count(),
+                1,
+                "no warning names {prop}: {named:?}"
+            );
+        }
+        assert_eq!(named.len(), 4, "{named:?}");
 
-    // session.save writes the file as stock does.
-    let blend = dir.join("written.blend");
-    ok("session.save", json!({"path": blend}));
-    assert!(blend.is_file(), "session.save wrote nothing");
+        // session.save writes the file as stock does.
+        let blend = dir.join("written.blend");
+        ok("session.save", json!({"path": blend}));
+        assert!(blend.is_file(), "session.save wrote nothing");
 
-    // The next run still sees the written values; a frame change evaluates the F-curves again,
-    // and nothing is left overwritten to warn about.
-    let second = ok(
-        "script.run",
-        script(
-            r#"
+        // The next run still sees the written values; a frame change evaluates the F-curves again,
+        // and nothing is left overwritten to warn about.
+        let second = ok(
+            "script.run",
+            script(
+                r#"
         const steps = {next_run: st()};
         C.scene.frame_set(5);
         steps.frame_set_5 = st();
         return steps;
         "#,
-        ),
-    );
-    for (k, v) in second["result"].as_object().unwrap() {
-        got.insert(k.clone(), v.clone());
-    }
-    assert_eq!(warnings(&second), Vec::<String>::new());
+            ),
+        );
+        for (k, v) in second["result"].as_object().unwrap() {
+            got.insert(k.clone(), v.clone());
+        }
+        assert_eq!(warnings(&second), Vec::<String>::new());
 
-    // A render without a frame change renders the keyed value and puts the keyed values back.
-    let frame = ok(
-        "script.run",
-        script(
-            r#"
+        // A render without a frame change renders the keyed value and puts the keyed values back.
+        let frame = ok(
+            "script.run",
+            script(
+                r#"
         C.scene.frame_set(1);
         write();
         await ba.render.frame({path: params.dir + "/ba_frame.png", preset: "scene"});
         return st();
         "#,
-        ),
-    );
-    got.insert("after_render_frame".into(), frame["result"].clone());
-    assert_eq!(warnings(&frame), Vec::<String>::new());
-    let sequence = ok(
-        "script.run",
-        script(
-            r#"
+            ),
+        );
+        got.insert("after_render_frame".into(), frame["result"].clone());
+        assert_eq!(warnings(&frame), Vec::<String>::new());
+        let sequence = ok(
+            "script.run",
+            script(
+                r#"
         write();
         await ba.render.sequence({out_dir: params.dir + "/seq", frame_start: 1, frame_end: 1});
         return st();
         "#,
-        ),
-    );
-    got.insert("after_render_sequence".into(), sequence["result"].clone());
-    assert_eq!(warnings(&sequence), Vec::<String>::new());
+            ),
+        );
+        got.insert("after_render_sequence".into(), sequence["result"].clone());
+        assert_eq!(warnings(&sequence), Vec::<String>::new());
 
-    assert_same("steps", &Value::Object(got), &want);
-    let stock_frame = first_pixel(&dir.join("stock_frame.png"));
-    assert_eq!(first_pixel(&dir.join("ba_frame.png")), stock_frame);
-    assert_eq!(
-        first_pixel(&dir.join("seq/frame_0001.png")),
-        first_pixel(&dir.join("stock_seq_0001.png"))
-    );
-    assert_eq!(
-        &stock_frame[..3],
-        &[0, 0, 0],
-        "the keyed Strength 0 renders black"
-    );
+        assert_same("steps", &Value::Object(got), &want);
+        let stock_frame = first_pixel(&dir.join("stock_frame.png"));
+        assert_eq!(first_pixel(&dir.join("ba_frame.png")), stock_frame);
+        assert_eq!(
+            first_pixel(&dir.join("seq/frame_0001.png")),
+            first_pixel(&dir.join("stock_seq_0001.png"))
+        );
+        assert_eq!(
+            &stock_frame[..3],
+            &[0, 0, 0],
+            "the keyed Strength 0 renders black"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// The animation edits a script makes through RNA functions, each followed by an update and a
+/// frame change, in the same order in both: ba tags exactly what stock's functions tag (a lookup
+/// such as channelbag() nothing, modifiers.new nothing, keyframe_points.insert the animation).
+const EDITS_JS: &str = r#"
+const sc = C.scene;
+for (const o of [...D.objects]) D.objects.remove(o, {do_unlink: true});
+const ob = D.objects.new("Probe", null); sc.collection.objects.link(ob);
+sc.frame_set(1);
+ob.location = [0, 0, 0]; ob.keyframe_insert("location", {index: 0, frame: 1});
+ob.location = [10, 0, 0]; ob.keyframe_insert("location", {index: 0, frame: 10});
+sc.frame_set(1);
+const ad = ob.animation_data, act = ad.action;
+const fc = act.layers[0].strips[0].channelbag(ad.action_slot).fcurves[0];
+const loc = () => Array.from(ob.location);
+const steps = {};
+fc.keyframe_points.insert(1, 5);
+steps.insert = loc(); C.view_layer.update(); steps.insert_update = loc();
+sc.frame_set(1); steps.insert_frame = loc();
+const m = fc.modifiers.new("GENERATOR");
+C.view_layer.update(); steps.mod_update = loc(); sc.frame_set(3); steps.mod_frame = loc();
+fc.modifiers.remove(m);
+C.view_layer.update(); steps.modrm_update = loc(); sc.frame_set(3); steps.modrm_frame = loc();
+ob.location.x = 7;
+act.layers[0].strips[0].channelbag(ad.action_slot);
+C.view_layer.update(); steps.lookup_update = loc();
+const fc2 = act.fcurve_ensure_for_datablock(ob, "location", {index: 1});
+C.view_layer.update(); steps.ensure_update = loc();
+fc2.keyframe_points.add(2); fc2.keyframe_points.foreach_set("co", new Float32Array([1, 2, 10, 4]));
+fc2.update();
+C.view_layer.update(); steps.add_update = loc(); sc.frame_set(4); steps.add_frame = loc();
+fc.keyframe_points.remove(fc.keyframe_points[0]);
+C.view_layer.update(); steps.remove_update = loc(); sc.frame_set(4); steps.remove_frame = loc();
+return steps;
+"#;
+
+const EDITS_PY: &str = r#"
+import bpy, json
+D = bpy.data; C = bpy.context; sc = C.scene
+for o in list(D.objects): D.objects.remove(o, do_unlink=True)
+ob = D.objects.new("Probe", None); sc.collection.objects.link(ob)
+sc.frame_set(1)
+ob.location = (0, 0, 0); ob.keyframe_insert("location", index=0, frame=1)
+ob.location = (10, 0, 0); ob.keyframe_insert("location", index=0, frame=10)
+sc.frame_set(1)
+ad = ob.animation_data; act = ad.action
+fc = act.layers[0].strips[0].channelbag(ad.action_slot).fcurves[0]
+loc = lambda: list(ob.location)
+steps = {}
+fc.keyframe_points.insert(1, 5)
+steps["insert"] = loc(); C.view_layer.update(); steps["insert_update"] = loc()
+sc.frame_set(1); steps["insert_frame"] = loc()
+m = fc.modifiers.new("GENERATOR")
+C.view_layer.update(); steps["mod_update"] = loc(); sc.frame_set(3); steps["mod_frame"] = loc()
+fc.modifiers.remove(m)
+C.view_layer.update(); steps["modrm_update"] = loc(); sc.frame_set(3); steps["modrm_frame"] = loc()
+ob.location.x = 7
+act.layers[0].strips[0].channelbag(ad.action_slot)
+C.view_layer.update(); steps["lookup_update"] = loc()
+fc2 = act.fcurve_ensure_for_datablock(ob, "location", index=1)
+C.view_layer.update(); steps["ensure_update"] = loc()
+fc2.keyframe_points.add(2); fc2.keyframe_points.foreach_set("co", [1, 2, 10, 4])
+fc2.update()
+C.view_layer.update(); steps["add_update"] = loc(); sc.frame_set(4); steps["add_frame"] = loc()
+fc.keyframe_points.remove(fc.keyframe_points[0])
+C.view_layer.update(); steps["remove_update"] = loc(); sc.frame_set(4); steps["remove_frame"] = loc()
+print("STOCK_STEPS " + json.dumps(steps))
+"#;
+
+#[test]
+fn animation_edits_tag_like_stock() {
+    let stock = stock_blender();
+    let dir = std::env::temp_dir().join(format!("ba_animation_edits_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let want = stock_steps(&stock, &dir, EDITS_PY);
+
+    shared_engine(false, move |eng| {
+        let handlers = HandlerRegistry::new();
+        let specs = SpecRegistry::load_all();
+        let mut state = SessionState::new("teartest-animation-edits");
+        let mut cfg = BaConfig {
+            gpu: ba_protocol::GpuMode::Off,
+            cycles_device: "CPU".into(),
+            ..BaConfig::default()
+        };
+        let mut ok = |cmd: &str, params: Value| -> Value {
+            handlers
+                .dispatch(cmd, &params, eng, &mut state, &mut cfg, &specs)
+                .unwrap_or_else(|e| panic!("{cmd} failed: {e:?}"))
+        };
+        ok("session.reset", json!({}));
+        let got = ok("script.run", json!({"code": EDITS_JS}))["result"].take();
+        assert_same("edits", &got, &want);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
 }

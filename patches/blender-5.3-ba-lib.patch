@@ -9874,10 +9874,10 @@ index 00000000..46cc2adf
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..fe6f30ee
+index 00000000..d9eec882
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,4583 @@
+@@ -0,0 +1,4556 @@
 +/* SPDX-FileCopyrightText: 2026 blender-agent contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -12399,12 +12399,6 @@ index 00000000..fe6f30ee
 +  std::vector<std::pair<uint64_t, PointerRNA *>> ptr_parms;
 +  /* Every output parameter, in declaration order: one is the result, several a tuple. */
 +  std::vector<std::pair<PropertyRNA *, void *>> outs;
-+  /* The call may free the ID whose struct this is (a remove function): snapshot what names it
-+   * again before it runs. */
-+  ID *const owner_id = h->ptr.owner_id;
-+  const uint32_t owner_uid = owner_id ? owner_id->session_uid : 0;
-+  const short owner_idcode = owner_id ? short(GS(owner_id->name)) : 0;
-+  const bool owner_embedded = owner_id && outside_main(owner_id);
 +  const bool self_is_coll = h->coll != nullptr;
 +  uint32_t i = 0;
 +  bool ok = true;
@@ -12449,28 +12443,7 @@ index 00000000..fe6f30ee
 +      g_id_epoch++;
 +    }
 +    g_mutated = true;
-+    /* owner_id may have been freed above: find the ID again by its session uid and idcode, and do
-+     * not touch the old pointer. Embedded IDs die with their owner, not with a call on themselves. */
-+    ID *live_owner = nullptr;
-+    if (owner_id) {
-+      live_owner = owner_embedded ?
-+                       owner_id :
-+                       BKE_libblock_find_session_uid(CTX_data_main(C), owner_idcode, owner_uid);
-+    }
-+    if (ok && live_owner) {
-+      /* Creating an F-Curve or editing one in an action must evaluate in this script, and every
-+       * ID that plays the action (an NLA strip included) must be tagged with it. */
-+      const bool action_fn = std::strcmp(RNA_function_identifier(fn),
-+                                         "fcurve_ensure_for_datablock") == 0;
-+      if (action_fn || GS(live_owner->name) == ID_AC) {
-+        DEG_id_tag_update(live_owner, ID_RECALC_ANIMATION | ID_RECALC_SYNC_TO_EVAL);
-+        Main *bmain = CTX_data_main(C);
-+        if (GS(live_owner->name) == ID_AC) {
-+          tag_action_users(bmain, reinterpret_cast<bAction *>(live_owner));
-+        }
-+        DEG_relations_tag_update(bmain);
-+      }
-+    }
++    /* The function tags what it changed, as in bpy (a lookup such as channelbag() tags nothing). */
 +    for (auto &[ph, pp] : ptr_parms) {
 +      if (pp->data == nullptr) {
 +        g_handles[ph].dead = true;
