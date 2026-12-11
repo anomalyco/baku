@@ -126,7 +126,7 @@ jobs:
           dnf -y -q install dnf-plugins-core epel-release
           dnf config-manager --set-enabled powertools
           dnf -y -q install gcc-toolset-14 lld git git-lfs ninja-build cmake ccache zstd xz patch \
-            which findutils diffutils file python3 jq tar curl
+            which findutils diffutils file jq tar curl
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
