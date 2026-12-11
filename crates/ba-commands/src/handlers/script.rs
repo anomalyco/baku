@@ -966,10 +966,14 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             Some(name) => format!("camera '{name}'"),
             None => "no camera".into(),
         };
+        let counted = match objects {
+            1 => "1 object".to_string(),
+            n => format!("{n} objects"),
+        };
         let held = if path.is_empty() {
-            format!("an unsaved scene ({objects} objects, {camera})")
+            format!("an unsaved scene ({counted}, {camera})")
         } else {
-            format!("{path} ({objects} objects, {camera})")
+            format!("{path} ({counted}, {camera})")
         };
         let mut sentence = format!("The scene was rolled back to before the run: {held}.");
         if let Some(replaced) = &run.replaced {
