@@ -639,8 +639,11 @@ impl McpServer {
 }
 
 /// How often a tools/call with a progressToken reports that the daemon still works, when it
-/// sends no ProgressEvents (a job.wait, a long render).
-pub const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+/// sends no ProgressEvents (a job.wait, a long render): half the shortest window a client resets
+/// on progress, the MCP TypeScript SDK's default request timeout of 60 s (with
+/// resetTimeoutOnProgress). Claude Code's stdio idle limit is 30 min; OpenCode and the Python SDK
+/// do not reset on progress (12 h and no limit by default).
+pub const PROGRESS_EVERY: Duration = Duration::from_secs(30);
 
 /// `progress` is the notification's sequence number, which the spec requires to
 /// increase; the daemon's ProgressEvent travels verbatim as `message`, a keepalive as
