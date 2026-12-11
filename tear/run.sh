@@ -10,14 +10,10 @@
 #   tear/run.sh --runs 1000 > tear-long.log 2>&1 &   # the long run: in the background
 # --gpu serves the GPU group (render_gpu) and lets its daemons start with BLENDER_AGENT_GPU=1;
 # without it the host serves only GPU-free tests and every daemon it starts holds no VRAM.
-# The GPU is shared: with --gpu the whole tear run (its GPU daemons and the stock-Blender renders
-# of M-REN-5) holds a slot of the machine's GPU gate for its duration. BA_TEAR_GPU_WRAP names the
-# gate (default ~/work/gpu-slot.sh; it is used only where that file exists, and BA_TEAR_GPU_WRAP=
-# runs without one). The slot is one of ba's own (the wrapper's default prefix), so the run queues
-# behind other sessions' renders; GPU_SLOT_PREFIX, CSK_GPU_SLOTS=2 and CSK_MIN_FREE_MIB=4000 can be
-# overridden from the environment. Without a wrapper the run is gated only by ba's own GPU slots,
-# which serialise its renders one at a time but know nothing of the stock-Blender renders of
-# M-REN-5 (a bare Blender process) or of the run's idle time; set BA_TEAR_GPU_WRAP to gate those.
+# The GPU is shared: a --gpu run is one GPU job. It queues for one of ba's GPU slots with every
+# session's renders before tear starts (ba-tear --hold-gpu-slot; no step clock runs while it
+# waits) and holds it to the end; inside, the trials' daemons and stock Blender queue for the
+# run's own slot, only behind each other.
 # Stock Blender (M-REN-5) comes from BA_TEAR_STOCK_BLENDER. The host drops every BLENDER_AGENT_*
 # and BA_* variable except the suite's own BA_TEAR_*, so a machine's BA_STOCK_BLENDER only reaches
 # stock Blender through this handover.
@@ -63,19 +59,8 @@ if [ "$gpu" = 1 ]; then
   # Metal cache, nothing to compile on other devices). Wait for that once, outside the per-act
   # budget, in a GPU daemon the harness starts as it starts the trials' (see ba-tear's
   # wait_for_cycles_kernels); a long compile is bounded only by the caller's own timeout.
-  "$CARGO_TARGET_DIR/release/ba-tear" --wait-cycles-kernels
-  wrap=${BA_TEAR_GPU_WRAP-$HOME/work/gpu-slot.sh}
-  if [ -n "$wrap" ] && [ -x "$wrap" ]; then
-    # No GPU_SLOT_PREFIX default: the wrapper then locks the slot files ba's own daemons use, so the run
-    # queues behind other sessions' renders instead of sharing the card with them.
-    export CSK_GPU_SLOTS=${CSK_GPU_SLOTS:-2}
-    export CSK_MIN_FREE_MIB=${CSK_MIN_FREE_MIB:-4000}
-    exec "$wrap" "$tear" test --host "$CARGO_TARGET_DIR/release/ba-tear" --progress ${args[@]+"${args[@]}"}
-  elif [ -n "${BA_TEAR_GPU_WRAP:-}" ]; then
-    echo "tear/run.sh: BA_TEAR_GPU_WRAP=$BA_TEAR_GPU_WRAP is not executable" >&2
-    exit 2
-  else
-    echo "tear/run.sh: no GPU wrapper at $wrap; this run is gated only by ba's own GPU slots" >&2
-  fi
+  host=$CARGO_TARGET_DIR/release/ba-tear
+  exec "$host" --hold-gpu-slot bash -c '"$1" --wait-cycles-kernels || exit 1; shift; exec "$@"' \
+    bash "$host" "$tear" test --host "$host" --progress ${args[@]+"${args[@]}"}
 fi
 exec "$tear" test --host "$CARGO_TARGET_DIR/release/ba-tear" --progress ${args[@]+"${args[@]}"}

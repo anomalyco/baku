@@ -8,7 +8,8 @@
 //! `ba-tear --count` prints how many tests this host serves; tear/run.sh uses it to skip the
 //! model-based stage cleanly when none are registered. `ba-tear --wait-cycles-kernels` waits for
 //! a GPU session's Cycles kernels before GPU trials (see
-//! [`harness::daemon::wait_for_cycles_kernels`]).
+//! [`harness::daemon::wait_for_cycles_kernels`]). `ba-tear --hold-gpu-slot <command>` runs a GPU
+//! run holding one of the machine's GPU slots (see [`harness::daemon::hold_gpu_slot`]).
 
 // The harness's API is wider than the tests in this binary use yet.
 #![allow(dead_code, unused_imports)]
@@ -43,6 +44,9 @@ fn main() {
         return;
     }
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--hold-gpu-slot") {
+        std::process::exit(harness::daemon::hold_gpu_slot(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("--trial-watchdog") {
         harness::daemon::run_trial_watchdog();
         return;

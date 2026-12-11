@@ -127,6 +127,96 @@ pub fn gpu_allowed() -> bool {
     std::env::var("BA_TEAR_GPU").as_deref() == Ok("1")
 }
 
+/// How many slots the run's own GPU slot prefix has: the run holds one of the machine's.
+pub const RUN_GPU_SLOTS: usize = 1;
+
+/// The run's own GPU slot prefix (BA_TEAR_GPU_SLOT_PREFIX, set by [`hold_gpu_slot`]): the trials'
+/// GPU daemons and stock Blender take their slots there, through ba's admission, so they queue
+/// only behind each other.
+pub fn run_gpu_slot_prefix() -> Result<PathBuf, Failure> {
+    std::env::var_os("BA_TEAR_GPU_SLOT_PREFIX")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            fail("BA_TEAR_GPU_SLOT_PREFIX is unset: GPU trials run through tear/run.sh --gpu, which holds the run's GPU slot")
+        })
+}
+
+/// `ba-tear --hold-gpu-slot <command> [args...]`, how tear/run.sh --gpu runs tear: the GPU run is
+/// one GPU job on the machine. It queues for one of ba's GPU slots (the user's config: cap,
+/// prefix, VRAM headroom) with every session's renders, with no deadline, before any step's
+/// clock starts: tear times every host call, so a step must never wait for renders outside the
+/// run. Then it runs the command holding that slot, with BA_TEAR_GPU_SLOT_PREFIX naming the
+/// run's own prefix ([`run_gpu_slot_prefix`]). Returns the command's exit code.
+pub fn hold_gpu_slot(command: &[String]) -> i32 {
+    use ba_supervisor::gpu_slot::{self, SlotRequest};
+    let Some((program, args)) = command.split_first() else {
+        eprintln!("usage: ba-tear --hold-gpu-slot <command> [args...]");
+        return 2;
+    };
+    let config = match BaConfig::load() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("ba-tear: {e}");
+            return 2;
+        }
+    };
+    let run_dir = std::env::temp_dir().join(format!("ba-tear-gpu-{}", std::process::id()));
+    if let Err(e) = std::fs::create_dir_all(&run_dir) {
+        eprintln!("ba-tear: {}: {e}", run_dir.display());
+        return 1;
+    }
+    let prefix = ba_supervisor::gpu_slot_prefix(&config);
+    let started = Instant::now();
+    let admission = if config.gpu_slots == 0 {
+        None
+    } else {
+        let request = SlotRequest {
+            holder: Some("tear-gpu-run".into()),
+            ..SlotRequest::new(config.gpu_slots, config.gpu_min_free_mib, &prefix)
+        };
+        let queued = |w: gpu_slot::Waiting| {
+            eprintln!(
+                "ba-tear: queued for a GPU {} at {} of {} ({}-<n>.lock)",
+                w.reason.as_str(),
+                w.position,
+                w.queued,
+                prefix.display()
+            )
+        };
+        match gpu_slot::acquire(&request, &mut gpu_slot::system_free_mib, || false, queued) {
+            Ok(admission) => Some(admission),
+            Err(e) => {
+                eprintln!("ba-tear: {e}");
+                let _ = std::fs::remove_dir_all(&run_dir);
+                return 1;
+            }
+        }
+    };
+    eprintln!(
+        "ba-tear: the run holds GPU slot {} after {:.1} s",
+        admission.as_ref().map_or("none (gpu_slots 0)".into(), |a| a
+            .slot
+            .path
+            .display()
+            .to_string()),
+        started.elapsed().as_secs_f64()
+    );
+    let status = Command::new(program)
+        .args(args)
+        .env("BA_TEAR_GPU_SLOT_PREFIX", run_dir.join("gpu-slot"))
+        .status();
+    drop(admission);
+    let _ = std::fs::remove_dir_all(&run_dir);
+    match status {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("ba-tear: {program}: {e}");
+            127
+        }
+    }
+}
+
 /// `ba-tear --wait-cycles-kernels`, tear/run.sh's step before GPU trials. A GPU session compiles
 /// Cycles' kernels in the background from its start (`gpu.cycles_kernels`: minutes on a cold
 /// Metal cache, nothing to compile on other devices). One GPU daemon, started as the trials start
@@ -492,13 +582,18 @@ impl Daemon {
         } else {
             xdg.join("cache")
         };
-        let env: Vec<(&str, PathBuf)> = vec![
+        let mut env: Vec<(&str, PathBuf)> = vec![
             ("BLENDER_AGENT_CONFIG", config.clone()),
             ("XDG_CONFIG_HOME", xdg.join("config")),
             ("XDG_DATA_HOME", xdg.join("data")),
             ("XDG_STATE_HOME", xdg.join("state")),
             ("XDG_RUNTIME_DIR", xdg.join("run")),
         ];
+        if opts.gpu {
+            // The run's own slots: a render queues only behind the run's other renders.
+            env.push(("BLENDER_AGENT_GPU_SLOT_PREFIX", run_gpu_slot_prefix()?));
+            env.push(("BLENDER_AGENT_GPU_SLOTS", RUN_GPU_SLOTS.to_string().into()));
+        }
         let mut d = Daemon {
             session: session.clone(),
             launch: opts.launch,

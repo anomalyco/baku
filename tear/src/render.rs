@@ -801,9 +801,9 @@ fn stock_bin() -> PathBuf {
 
 /// Ok(false) when stock Blender ran out of GPU memory (the card is shared): no verdict.
 /// `device` is the session's Cycles compute device type (`gpu.cycles_device`), empty when it
-/// has none. With `gpu`, stock Blender renders on the card every daemon shares, so it takes one
-/// of ba's GPU slots through the same queue as the sessions' renders (the trial daemons'
-/// config: ba's defaults) and holds it while it runs.
+/// has none. With `gpu`, stock Blender takes a slot of the run's own GPU slots through ba's
+/// queue, like the trials' daemons' renders, and holds it while it runs: it never renders beside
+/// them, and the run as a whole holds one of the machine's slots (`ba-tear --hold-gpu-slot`).
 fn stock_render(
     blend: &Path,
     out: &Path,
@@ -813,13 +813,12 @@ fn stock_render(
 ) -> Result<bool, Failure> {
     let started = std::time::Instant::now();
     let slot = if gpu {
-        let config = ba_protocol::BaConfig::default();
         let request = ba_supervisor::gpu_slot::SlotRequest {
             holder: Some("tear-stock-blender".into()),
             ..ba_supervisor::gpu_slot::SlotRequest::new(
-                config.gpu_slots,
-                config.gpu_min_free_mib,
-                ba_supervisor::gpu_slot_prefix(&config),
+                crate::harness::daemon::RUN_GPU_SLOTS,
+                0,
+                crate::harness::daemon::run_gpu_slot_prefix()?,
             )
         };
         let admission = ba_supervisor::gpu_slot::acquire(
