@@ -742,6 +742,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         save_issues: Vec<Value>,
         /// The .blend files session.save wrote: they keep the run's state when it is rolled back.
         saved: Vec<String>,
+        /// The run's last call that replaced the file (session.open, session.reset,
+        /// snapshot.restore) and what it loaded: a rollback undoes it.
+        replaced: Option<Value>,
     }
 
     thread_local! {
@@ -908,11 +911,19 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     let details = error.details.get_or_insert_with(|| json!({}));
                     details["rolled_back"] = json!(rolled);
                     if rolled {
-                        error.fix_hint = Some(match error.fix_hint.take() {
-                            Some(hint) => {
-                                format!("{hint} The scene was rolled back to before the run.")
+                        let rolled_back = match rolled_back_to(ctx, run) {
+                            Some((scene, sentence)) => {
+                                details["scene"] = scene;
+                                if let Some(replaced) = &run.replaced {
+                                    details["undone"] = replaced.clone();
+                                }
+                                sentence
                             }
                             None => "The scene was rolled back to before the run.".into(),
+                        };
+                        error.fix_hint = Some(match error.fix_hint.take() {
+                            Some(hint) => format!("{hint} {rolled_back}"),
+                            None => rolled_back,
                         });
                         // Rolling back reverts the live scene, not what the run saved.
                         if !run.saved.is_empty() {
@@ -938,6 +949,45 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             let _ = std::fs::remove_file(path);
         }
         result
+    }
+
+    /// When the run replaced the file or the pre-run scene is empty, what the rolled-back
+    /// session holds (its file or an unsaved scene, objects, camera) and the sentence that
+    /// says so, naming what the run had loaded: a run that built or opened its scene leaves
+    /// nothing of it.
+    fn rolled_back_to(ctx: &mut CommandContext<'_>, run: &RunState) -> Option<(Value, String)> {
+        let view = crate::handlers::scene::scene_view(ctx.engine).ok()?;
+        if run.replaced.is_none() && !view.objects.is_empty() {
+            return None;
+        }
+        let path = ctx.engine.file_path();
+        let objects = view.objects.len();
+        let camera = match &view.camera {
+            Some(name) => format!("camera '{name}'"),
+            None => "no camera".into(),
+        };
+        let held = if path.is_empty() {
+            format!("an unsaved scene ({objects} objects, {camera})")
+        } else {
+            format!("{path} ({objects} objects, {camera})")
+        };
+        let mut sentence = format!("The scene was rolled back to before the run: {held}.");
+        if let Some(replaced) = &run.replaced {
+            let command = replaced["command"].as_str().unwrap_or_default();
+            sentence.push_str(
+                &match (replaced["path"].as_str(), replaced["name"].as_str()) {
+                    (Some(loaded), _) => format!(" The run's {command} of {loaded} was undone."),
+                    (_, Some(name)) => format!(" The run's {command} of '{name}' was undone."),
+                    _ => format!(" The run's {command} was undone."),
+                },
+            );
+        }
+        let scene = json!({
+            "filepath": (!path.is_empty()).then_some(path),
+            "objects": objects,
+            "camera": view.camera,
+        });
+        Some((scene, sentence))
     }
 
     fn handlers() -> &'static HandlerRegistry {
@@ -1336,6 +1386,16 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 
     /// Warnings, written files and previews of a call's result, for the run's compact summary.
     fn collect(run: &mut RunState, cmd: &str, value: &Value) {
+        match cmd {
+            "session.open" => {
+                run.replaced = Some(json!({"command": cmd, "path": value["path"]}));
+            }
+            "snapshot.restore" => {
+                run.replaced = Some(json!({"command": cmd, "name": value["name"]}));
+            }
+            "session.reset" => run.replaced = Some(json!({"command": cmd})),
+            _ => {}
+        }
         if cmd == "session.save" {
             run.save_issues = value["problems"]["top"]
                 .as_array()
