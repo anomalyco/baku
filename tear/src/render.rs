@@ -837,7 +837,11 @@ fn stock_render(
     // one tiny frame, measured on an M4 with a cold cache) and writes them under
     // $XDG_CACHE_HOME/cycles. Stock Blender compiling its own set would pay that again inside a
     // 10 s call timeout; the kernels are the same (same build hash), so it reads the session's.
-    let cache = ba_supervisor::ShaderCache::resolve(&ba_protocol::BaConfig::default()).root;
+    let cache = ba_supervisor::ShaderCache::resolve(
+        &ba_protocol::BaConfig::default(),
+        &ba_protocol::platform::runtime_dir(),
+    )
+    .root;
     let o = std::process::Command::new(stock_bin())
         .env("XDG_CACHE_HOME", &cache)
         .arg("-b")

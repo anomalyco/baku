@@ -601,7 +601,7 @@ impl Daemon {
             std::os::unix::fs::PermissionsExt::from_mode(0o700),
         );
         let cache = if opts.gpu {
-            ShaderCache::resolve(&BaConfig::default()).root
+            ShaderCache::resolve(&BaConfig::default(), &ba_protocol::platform::runtime_dir()).root
         } else {
             xdg.join("cache")
         };
@@ -657,7 +657,7 @@ impl Daemon {
                 }
                 cmd.env("BLENDER_AGENT_GPU", if opts.gpu { "1" } else { "0" })
                     .env("BLENDER_AGENT_RUNTIME_DIR", &runtime_root)
-                    .env("XDG_CACHE_HOME", &cache);
+                    .env("BLENDER_AGENT_CACHE_DIR", &cache);
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::from(log))
                     .stderr(Stdio::from(log2));
