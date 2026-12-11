@@ -1,9 +1,10 @@
 //! `hold-gpu-slot <command> [args...]` runs the command while holding one of ba's GPU slots: the
 //! slots every daemon's render takes (config.gpu_slots lock files at the config's slot prefix,
-//! [`ba_supervisor::gpu_slot_prefix`]), so the command queues behind other sessions' renders and
-//! they behind it. tools/gpu-check.sh runs through it. The command gets BA_GPU_SLOT_HELD, the
-//! held slot's lock file; with gpu_slots 0 nothing is held and the variable is empty. Exits with
-//! the command's status.
+//! [`ba_supervisor::gpu_slot_prefix`]), through the same queue and VRAM headroom
+//! (config.gpu_min_free_mib), so a GPU process ba doesn't run (stock Blender in a benchmark)
+//! queues behind other sessions' renders and they behind it. The command gets BA_GPU_SLOT_HELD,
+//! the held slot's lock file; with gpu_slots 0 nothing is held and the variable is empty. Exits
+//! with the command's status.
 
 use ba_protocol::BaConfig;
 use ba_supervisor::gpu_slot::{self, SlotRequest};
@@ -24,8 +25,8 @@ fn main() {
     command.args(args);
     let admission = (config.gpu_slots > 0).then(|| {
         let request = SlotRequest {
-            holder: Some("gpu-check".into()),
-            ..SlotRequest::new(config.gpu_slots, 0, &prefix)
+            holder: Some("hold-gpu-slot".into()),
+            ..SlotRequest::new(config.gpu_slots, config.gpu_min_free_mib, &prefix)
         };
         let waiting = |waiting: gpu_slot::Waiting| {
             eprintln!(
@@ -36,7 +37,7 @@ fn main() {
                 prefix.display()
             )
         };
-        gpu_slot::acquire(&request, &mut || None, || false, waiting).unwrap_or_else(|e| {
+        gpu_slot::acquire(&request, &mut gpu_slot::system_free_mib, || false, waiting).unwrap_or_else(|e| {
             eprintln!("hold-gpu-slot: {e}");
             exit(1);
         })

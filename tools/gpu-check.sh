@@ -3,9 +3,8 @@
 # 1. The workspace's GPU tests, chosen by their ignore reason ("needs GPU", "needs the GPU", ...;
 #    benchmarks and other ignored tests are left out), built and run with --release one at a time.
 # 2. tear's GPU render model: tear/run.sh --gpu --test render_gpu, RUNS runs (5 by default).
-# The whole check holds one of ba's own GPU slots (config.gpu_slots lock files at config's
-# gpu_slot_prefix, else ~/.blender-agent/gpu-slot), so it queues behind other sessions' renders
-# and theirs behind it. Stock Blender of the lib's version (BA_STOCK_BLENDER, else
+# Every render of the check queues for ba's own GPU slots like any session's (stock Blender's in
+# tear's Stock step too); the check holds no slot of its own. Stock Blender of the lib's version (BA_STOCK_BLENDER, else
 # ~/opt/blender/blender) is the parity reference: without it the parity checks (the test that
 # needs stock Blender, tear's Stock and Dither steps) are left out, and the check says so.
 # Both steps run; the check fails when either does.
@@ -13,11 +12,6 @@ set -eu
 cd "$(dirname "$0")/.."
 runs=${1:-5}
 target=${CARGO_TARGET_DIR:-$PWD/target}
-if [ -z "${BA_GPU_SLOT_HELD+held}" ]; then
-  cargo build --release -q -p ba-supervisor --example hold-gpu-slot
-  exec "$target/release/examples/hold-gpu-slot" "$0" "$@"
-fi
-echo "tools/gpu-check.sh: holding GPU slot ${BA_GPU_SLOT_HELD:-none (gpu_slots 0)}" >&2
 
 stock=${BA_STOCK_BLENDER:-$HOME/opt/blender/blender}
 if [ -x "$stock" ]; then
