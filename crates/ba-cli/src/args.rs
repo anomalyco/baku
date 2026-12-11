@@ -167,8 +167,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
                 continue;
             }
             if command.is_none() {
-                return Err(CliError::parse(format!("unknown global flag '--{name}'"))
-                    .with_hint("See ba --help for supported global flags."));
+                return Err(misplaced_flag(arg, &argv[i + 1..]));
             }
             rest.push(arg.clone());
             i += 1;
@@ -201,8 +200,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
 
         if command.is_none() {
             if arg.starts_with('-') && arg != "-" {
-                return Err(CliError::parse(format!("unknown global flag '{arg}'"))
-                    .with_hint("See ba --help for supported global flags."));
+                return Err(misplaced_flag(arg, &argv[i + 1..]));
             }
             command = Some(arg.clone());
             i += 1;
@@ -283,6 +281,42 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         globals,
         invocation,
     })
+}
+
+/// The error for `flag`, not a global flag, given before the command name; `after` is the rest of
+/// the command line. A parameter of the command that follows is named as such, with the one place
+/// it goes: after the command name.
+fn misplaced_flag(flag: &str, after: &[String]) -> CliError {
+    let name = flag.trim_start_matches('-');
+    let name = name.split_once('=').map_or(name, |(name, _)| name);
+    // The command: the first word that names one (flag values, the misplaced one's included,
+    // are skipped).
+    let command_of = |word: &str| match word {
+        "script" => Some("script.run".to_string()),
+        other => ba_spec::SpecRegistry::find_command(other).map(|_| other.to_string()),
+    };
+    let found = after
+        .iter()
+        .take_while(|word| *word != "--")
+        .find_map(|word| command_of(word).map(|cmd| (word.as_str(), cmd)));
+    let unknown = CliError::parse(format!("unknown global flag '{flag}'")).with_hint(
+        "See ba --help for the global flags; a command's parameters go after the command name.",
+    );
+    let Some((word, cmd)) = found else {
+        return unknown;
+    };
+    let is_param = ba_spec::SpecRegistry::find_command(&cmd)
+        .is_some_and(|spec| spec.params_schema["properties"].get(name).is_some());
+    if !is_param {
+        return unknown;
+    }
+    CliError::parse(format!(
+        "'--{name}' is a parameter of {cmd}, not a global flag: it goes after the command name"
+    ))
+    .with_hint(format!(
+        "ba [global flags] {word} --{name} <value> ...: a command's parameters follow it; global flags (--session, --pretty, ...) may go anywhere."
+    ))
+    .with_details(serde_json::json!({"flag": format!("--{name}"), "command": cmd}))
 }
 
 /// Usage of the CLI's own subcommands for --help. Registry commands (including

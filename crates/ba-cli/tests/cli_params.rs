@@ -505,3 +505,38 @@ fn an_unknown_flag_names_the_parameter_it_probably_meant() {
         "hint names the flag"
     );
 }
+
+#[test]
+fn a_command_parameter_before_the_command_names_its_place() {
+    let argv: Vec<String> = ["--session", "s", "--timeout_ms", "5000", "script", "-"]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+    let error = args::parse(&argv).expect_err("a command parameter given as a global flag");
+    assert_eq!(error.code, "PARSE_ERROR");
+    let details = error.details.clone().expect("details");
+    assert_eq!(details["flag"], "--timeout_ms", "{error:?}");
+    assert_eq!(details["command"], "script.run", "{error:?}");
+    let hint = error.fix_hint.clone().unwrap_or_default();
+    assert!(hint.contains("script --timeout_ms"), "{error:?}");
+
+    // The --name=value form and a registry command name it the same way.
+    let argv: Vec<String> = ["--samples=4", "render.frame", "--path", "/tmp/x.png"]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+    let error = args::parse(&argv).expect_err("a command parameter given as a global flag");
+    assert_eq!(
+        error.details.clone().expect("details")["command"],
+        "render.frame"
+    );
+
+    // A flag of no command stays an unknown global flag.
+    let argv: Vec<String> = ["--nope", "script", "-"]
+        .iter()
+        .map(|a| a.to_string())
+        .collect();
+    let error = args::parse(&argv).expect_err("unknown flag");
+    assert_eq!(error.code, "PARSE_ERROR");
+    assert!(error.details.is_none(), "{error:?}");
+}

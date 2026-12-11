@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": MAX_TIMEOUT_MS,
-                    "description": "Wall-clock budget including the commands' time; a run past it stops with TIMEOUT and is rolled back. Defaults to config.default_timeout_ms. The only limit on a run's length: the client waits as long as it works."
+                    "description": "Budget of the run's own work: its wall time, commands included, less what they wait for GPU admission. A run past it stops with TIMEOUT (which splits the elapsed time) and is rolled back. Defaults to config.default_timeout_ms. The only limit on a run's length: the client waits as long as it works. On the CLI it follows the command: ba script --timeout_ms N."
                 },
                 "max_heap_mb": {
                     "type": "integer",
@@ -101,9 +101,10 @@ pub fn specs() -> Vec<CommandSpec> {
                         "calls": {"type": "integer", "minimum": 0, "description": "ba calls made."},
                         "errors": {"type": "integer", "minimum": 0, "description": "ba calls that failed, caught or not."},
                         "logs": {"type": "integer", "minimum": 0, "description": "console lines, in detail.logs."},
-                        "elapsed_ms": {"type": "number", "description": "Wall time of the whole program."}
+                        "elapsed_ms": {"type": "number", "description": "Wall time of the whole program."},
+                        "gpu_wait_ms": {"type": "number", "minimum": 0, "description": "Of elapsed_ms, the time its commands waited for GPU admission (slot and VRAM); not counted against timeout_ms."}
                     },
-                    "required": ["calls", "errors", "logs", "elapsed_ms"]
+                    "required": ["calls", "errors", "logs", "elapsed_ms", "gpu_wait_ms"]
                 },
                 "result": {"description": "The program's return value or last expression as JSON; null when it returns nothing; a string cut at max_result_bytes when result_truncated is present."},
                 "result_truncated": {"type": "string", "description": "The result's full size and how to get it."},

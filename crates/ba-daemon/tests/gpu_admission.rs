@@ -1049,3 +1049,110 @@ fn ba_commands_terminal(view: &Value) -> bool {
         Some("succeeded" | "failed" | "cancelled")
     )
 }
+
+/// Holds the GPU slot until session `client`'s script has run `ms` with its render queued, then
+/// frees it.
+fn release_after_wait(
+    client: &SessionClient,
+    held: impl Send + 'static,
+    ms: u64,
+) -> std::thread::JoinHandle<()> {
+    let client = client.clone();
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let ping = call(&client, "session.ping", json!({}));
+            if !ping["gpu_queue"].is_null()
+                && ping["running"]["ms"].as_u64().is_some_and(|run| run >= ms)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the render never queued for {ms} ms: {ping}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(held);
+    })
+}
+
+/// A script's budget (timeout_ms) bounds its own work: what its renders wait for GPU admission is
+/// left out and reported; its own work past the budget still times out, and the error splits the
+/// elapsed time into work and wait.
+#[test]
+fn a_script_budget_leaves_out_gpu_queue_wait() {
+    const BUDGET: u64 = 1500;
+    let root = std::path::Path::new("/tmp").join(format!("ba-gpu-budget-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let tmp = Tmp(root);
+    let prefix = tmp.0.join("slots").join("gpu-slot");
+    let manager = manager(
+        &tmp.0,
+        json!({"gpu_slots": 1, "gpu_slots_for_cpu_renders": true, "gpu_slot_prefix": prefix}),
+    );
+    let _cleanup = Cleanup(manager.clone());
+    let b = manager
+        .ensure_running(&format!("{PREFIX}-budget"))
+        .expect("daemon");
+    call(
+        &b,
+        "script.run",
+        json!({"code": scene(1), "timeout_ms": 120_000}),
+    );
+    let out = |name: &str| tmp.0.join(name).to_string_lossy().into_owned();
+
+    // The render waits in the queue past the script's budget: the script still completes, and its
+    // summary reports the wait.
+    let held = gpu_slot::try_acquire(&prefix, 1)
+        .unwrap()
+        .expect("slot free");
+    let release = release_after_wait(&b, held, 3 * BUDGET);
+    let code = format!(
+        "await ba.render.frame({{path: {:?}}});\nreturn 'done';",
+        out("queued.png")
+    );
+    let done = call(
+        &b,
+        "script.run",
+        json!({"code": code, "timeout_ms": BUDGET}),
+    );
+    release.join().unwrap();
+    assert_eq!(done["result"], "done", "{done}");
+    assert!(
+        done["summary"]["gpu_wait_ms"].as_f64().unwrap() > BUDGET as f64,
+        "{done}"
+    );
+
+    // Its own work past the budget, after a queue wait, times out; the error splits the elapsed
+    // time.
+    let held = gpu_slot::try_acquire(&prefix, 1)
+        .unwrap()
+        .expect("slot free");
+    let release = release_after_wait(&b, held, BUDGET);
+    let code = format!(
+        "await ba.render.frame({{path: {:?}}});\nwhile (true) {{}}",
+        out("then-work.png")
+    );
+    let error = match b.call("script.run", json!({"code": code, "timeout_ms": BUDGET})) {
+        Err(ba_supervisor::SupervisorError::Remote(error)) => error,
+        other => panic!("expected the run's TIMEOUT: {other:?}"),
+    };
+    release.join().unwrap();
+    assert_eq!(error.code.as_str(), "TIMEOUT", "{error:?}");
+    let details = error.details.expect("details");
+    assert_eq!(details["timeout_ms"], BUDGET, "{details}");
+    assert_eq!(details["timeout_from"], "timeout_ms", "{details}");
+    let number = |key: &str| {
+        details[key]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{key}: {details}"))
+    };
+    assert!(number("gpu_wait_ms") > 0.0, "{details}");
+    assert!(number("work_ms") >= BUDGET as f64, "{details}");
+    assert!(
+        number("elapsed_ms") >= number("work_ms") + number("gpu_wait_ms") - 1.0,
+        "{details}"
+    );
+}

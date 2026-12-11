@@ -40,7 +40,7 @@ use ba_supervisor::gpu_slot::{self, AcquireError, Admission, SlotRequest, VramCh
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -248,6 +248,54 @@ thread_local! {
 
 static VRAM_UNKNOWN_WARNED: AtomicBool = AtomicBool::new(false);
 
+/// How long the commands of one run (a script) waited for GPU admission, slot and VRAM, a wait in
+/// progress included: what a run's budget leaves out. Readable from any thread.
+#[derive(Default)]
+pub struct AdmissionWait {
+    waited_us: AtomicU64,
+    since: Mutex<Option<std::time::Instant>>,
+}
+
+impl AdmissionWait {
+    pub fn total(&self) -> Duration {
+        let waiting = self
+            .since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map_or(Duration::ZERO, |since| since.elapsed());
+        Duration::from_micros(self.waited_us.load(Ordering::SeqCst)) + waiting
+    }
+
+    fn begin(&self) {
+        *self.since.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+    }
+
+    fn end(&self) {
+        let mut since = self.since.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(began) = since.take() {
+            self.waited_us
+                .fetch_add(began.elapsed().as_micros() as u64, Ordering::SeqCst);
+        }
+    }
+}
+
+thread_local! {
+    /// The meter of the run on this thread, if any ([`with_admission_wait`]).
+    static METER: RefCell<Option<std::sync::Arc<AdmissionWait>>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with `meter` counting this thread's GPU admission waits.
+pub fn with_admission_wait<T>(meter: std::sync::Arc<AdmissionWait>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::sync::Arc<AdmissionWait>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            METER.with(|m| *m.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(METER.with(|m| m.borrow_mut().replace(meter)));
+    f()
+}
+
 /// Clears the scope even if the handler panics.
 struct ScopeGuard;
 
@@ -372,11 +420,18 @@ pub fn acquire() -> Result<(), CommandError> {
     request.refresh = Some(live_admission);
     let mut probe = settings.probe;
     let started = std::time::Instant::now();
+    let meter = METER.with(|m| m.borrow().clone());
+    if let Some(meter) = &meter {
+        meter.begin();
+    }
     let result = gpu_slot::acquire(&request, &mut probe, cmd_jobs::is_cancelled, |waiting| {
         let row = note_wait(waiting, &settings, started.elapsed());
         set_waiting(Some(row));
         cmd_jobs::stage("gpu_wait");
     });
+    if let Some(meter) = &meter {
+        meter.end();
+    }
     set_waiting(None);
     let admission = match result {
         Ok(admission) => admission,

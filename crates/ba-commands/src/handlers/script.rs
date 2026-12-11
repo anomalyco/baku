@@ -10,7 +10,8 @@ use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use serde_json::Value;
 
-/// The program's wall-clock budget: timeout_ms, else config.default_timeout_ms.
+/// The program's budget: timeout_ms, else config.default_timeout_ms. It bounds the run's own work,
+/// its wall time less what its commands wait for GPU admission.
 pub fn timeout_ms(params: &Value, config: &BaConfig) -> u64 {
     budget(params, config).0
 }
@@ -1117,7 +1118,6 @@ export default Object.freeze({ data, context });
                 .unwrap_or_else(|| "<program>".into()),
             program_line: 1,
             roots: roots.clone(),
-            budget: super::budget(params, ctx.config),
         };
         loader.begin();
         // The program's imports are found and compiled before it runs; their errors are the
@@ -1133,8 +1133,9 @@ export default Object.freeze({ data, context });
             max_bytes: max_source as u64,
         });
         let written: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        // The budget is kept by the run's watcher ([`Budget`]), not the VM: the VM's clock counts
+        // the commands' GPU admission waits.
         let limits = Limits {
-            timeout_ms: Some(super::timeout_ms(params, ctx.config)),
             max_heap_bytes: Some(super::max_heap_mb(params) << 20),
             max_output_bytes: Some(super::max_output_bytes(params) as usize),
             max_value_depth: Some(MAX_VALUE_DEPTH),
@@ -1151,6 +1152,14 @@ export default Object.freeze({ data, context });
             .collect();
 
         let started = Instant::now();
+        let (budget_ms, budget_from) = super::budget(params, ctx.config);
+        let budget = Arc::new(Budget {
+            ms: budget_ms,
+            from: budget_from,
+            started,
+            waits: Arc::default(),
+            spent: AtomicBool::new(false),
+        });
         if with_rna {
             rna::begin().map_err(crate::handlers::scene::shim_err)?;
         }
@@ -1181,6 +1190,7 @@ export default Object.freeze({ data, context });
                     &commands,
                     (Arc::clone(&fs), Arc::clone(&written)),
                     with_rna,
+                    Arc::clone(&budget),
                 )
             }))
         };
@@ -1202,7 +1212,17 @@ export default Object.freeze({ data, context });
         let mut seen = std::collections::BTreeSet::new();
         run.files.retain(|file| seen.insert(file.clone()));
         let result = match outcome {
-            Ok(Some(outcome)) => finish(outcome, active.stats, imports, &run, &shape, started),
+            Ok(Some(outcome)) => finish(
+                outcome,
+                active.stats,
+                imports,
+                &run,
+                &shape,
+                started,
+                budget.waits.total(),
+            ),
+            // Stopped by the watcher: its budget, or a cancel.
+            Ok(None) if budget.spent() => Err(budget.timed_out(&active.stats, &shape)),
             Ok(None) => Err(cancelled()),
             Err(_) => Err(CommandError::new(
                 ErrorCode::InternalError,
@@ -1310,8 +1330,6 @@ export default Object.freeze({ data, context });
         program_line: u32,
         /// The module paths, which module names in errors are relative to.
         roots: Roots,
-        /// [`super::budget`]: what a TimeoutExceeded names.
-        budget: (u64, &'static str),
     }
 
     fn save_scene(
@@ -1571,6 +1589,7 @@ export default Object.freeze({ data, context });
         commands: &[String],
         fs: (Arc<crate::handlers::script_fs::Roots>, Written),
         with_rna: bool,
+        budget: Arc<Budget>,
     ) -> Option<Outcome> {
         let fs = fs_object(fs.0, fs.1);
         let bulk = bulk();
@@ -1615,15 +1634,23 @@ export default Object.freeze({ data, context });
             .offload(false)
             .program_lines(program_line, u32::MAX)
             .program(prepared.code(), &prepared.program_options());
-        // A cancelled run (job.cancel, its client gone, daemon shutdown): the program computes on
-        // this thread, so a watcher stops it at its next step; host calls check the flag themselves.
-        let _watch = crate::handlers::jobs::cancellable().then(|| {
-            CancelWatch::start(crate::handlers::jobs::cancel_check(), program.suspender())
-        });
-        match block_on(program.run_resumable_async()) {
-            Ok(RunOutcome::Done(outcome)) => Some(outcome),
-            Ok(RunOutcome::Suspended(_)) | Err(_) => None,
-        }
+        // A cancelled run (job.cancel, its client gone, daemon shutdown) or one whose budget is
+        // spent: the program computes on this thread, so a watcher stops it at its next step; host
+        // calls check the same themselves.
+        let _watch = RunWatch::start(
+            crate::handlers::jobs::cancel_check(),
+            Arc::clone(&budget),
+            program.suspender(),
+        );
+        let waits = Arc::clone(&budget.waits);
+        with_budget(budget, || {
+            crate::handlers::gpu::with_admission_wait(waits, || {
+                match block_on(program.run_resumable_async()) {
+                    Ok(RunOutcome::Done(outcome)) => Some(outcome),
+                    Ok(RunOutcome::Suspended(_)) | Err(_) => None,
+                }
+            })
+        })
     }
 
     fn specs() -> &'static ba_spec::SpecRegistry {
@@ -1723,22 +1750,108 @@ export default Object.freeze({ data, context });
         })
     }
 
-    /// A thread that suspends the run once it is cancelled; it ends with the run.
-    struct CancelWatch {
+    /// The run's budget (timeout_ms): its wall time less what its commands waited for GPU
+    /// admission (slot and VRAM), which the caller does not control. Kept by ba, not by the VM,
+    /// whose clock cannot leave the waits out.
+    pub(super) struct Budget {
+        ms: u64,
+        from: &'static str,
+        started: Instant,
+        waits: Arc<crate::handlers::gpu::AdmissionWait>,
+        spent: AtomicBool,
+    }
+
+    impl Budget {
+        /// True once the run's own work reached the budget, and from then on.
+        fn spent(&self) -> bool {
+            if !self.spent.load(Ordering::SeqCst) {
+                let work = self.started.elapsed().saturating_sub(self.waits.total());
+                if work >= Duration::from_millis(self.ms) {
+                    self.spent.store(true, Ordering::SeqCst);
+                }
+            }
+            self.spent.load(Ordering::SeqCst)
+        }
+
+        /// The TIMEOUT of a run stopped by its budget, the elapsed time split into its own work
+        /// and the GPU admission wait left out of it.
+        fn timed_out(&self, stats: &Stats, shape: &Shape) -> CommandError {
+            let elapsed = self.started.elapsed();
+            let waited = self.waits.total().min(elapsed);
+            let ms = |d: Duration| round3(d.as_secs_f64() * 1000.0);
+            let (budget, from) = (self.ms, self.from);
+            let raise = match from {
+                "timeout_ms" => "pass a larger timeout_ms",
+                _ => "pass timeout_ms, or raise config.default_timeout_ms (config.set)",
+            };
+            let errors: u64 = stats.commands.values().map(|c| c.1).sum();
+            CommandError::new(
+                ErrorCode::Timeout,
+                format!(
+                    "{}: its own work reached its budget, {from} = {budget} ms: {} ms elapsed, of which {} ms waiting for GPU admission (not counted).",
+                    shape.program,
+                    ms(elapsed),
+                    ms(waited),
+                ),
+            )
+            .with_hint(format!(
+                "{raise}. Waiting for GPU admission does not count; only this budget stops a run: the client waits as long as it works."
+            ))
+            .with_details(json!({
+                "kind": "TimeoutExceeded",
+                "timeout_ms": budget,
+                "timeout_from": from,
+                "elapsed_ms": ms(elapsed),
+                "gpu_wait_ms": ms(waited),
+                "work_ms": ms(elapsed - waited),
+                "summary": {"calls": stats.count, "errors": errors},
+            }))
+        }
+    }
+
+    thread_local! {
+        /// The budget of the run on this thread, for its host calls.
+        static BUDGET: std::cell::RefCell<Option<Arc<Budget>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    fn with_budget<T>(budget: Arc<Budget>, f: impl FnOnce() -> T) -> T {
+        struct Restore(Option<Arc<Budget>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                BUDGET.with(|b| *b.borrow_mut() = self.0.take());
+            }
+        }
+        let _restore = Restore(BUDGET.with(|b| b.borrow_mut().replace(budget)));
+        f()
+    }
+
+    /// The run on this thread is to stop: cancelled, or its budget spent.
+    fn run_stopped() -> bool {
+        crate::handlers::jobs::is_cancelled()
+            || BUDGET.with(|b| b.borrow().as_ref().is_some_and(|b| b.spent()))
+    }
+
+    /// A thread that suspends the run once it is cancelled or its budget is spent; it ends with
+    /// the run.
+    struct RunWatch {
         done: Arc<AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
-    impl CancelWatch {
-        fn start(cancelled: impl Fn() -> bool + Send + 'static, suspender: Suspender) -> Self {
+    impl RunWatch {
+        fn start(
+            cancelled: impl Fn() -> bool + Send + 'static,
+            budget: Arc<Budget>,
+            suspender: Suspender,
+        ) -> Self {
             let done = Arc::new(AtomicBool::new(false));
             let watching = Arc::clone(&done);
             let thread = std::thread::Builder::new()
-                .name("ba-script-cancel".into())
+                .name("ba-script-watch".into())
                 .spawn(move || {
                     while !watching.load(Ordering::Relaxed) {
-                        // A suspend is refused while a host call runs; the call checks the flag.
-                        if cancelled() && suspender.suspend(None).is_ok() {
+                        // A suspend is refused while a host call runs; the call checks the same.
+                        if (cancelled() || budget.spent()) && suspender.suspend(None).is_ok() {
                             return;
                         }
                         std::thread::sleep(CANCEL_POLL);
@@ -1749,7 +1862,7 @@ export default Object.freeze({ data, context });
         }
     }
 
-    impl Drop for CancelWatch {
+    impl Drop for RunWatch {
         fn drop(&mut self) {
             self.done.store(true, Ordering::Relaxed);
             if let Some(thread) = self.thread.take() {
@@ -1767,7 +1880,7 @@ export default Object.freeze({ data, context });
     }
 
     /// Drive the future on this thread to its end. A cancelled run ends too, never abandoned:
-    /// the [`CancelWatch`] suspends it at its next step (host calls check the flag and fail),
+    /// the [`RunWatch`] suspends it at its next step (host calls check the flag and fail),
     /// and dropping it unanswered would leave that suspend, and the actor joining the watcher,
     /// waiting forever.
     fn block_on<F: Future>(future: F) -> F::Output {
@@ -1815,7 +1928,7 @@ export default Object.freeze({ data, context });
             };
             let location = program_location(call.location());
             let result = with_session(|ctx, _| {
-                if crate::handlers::jobs::is_cancelled() {
+                if run_stopped() {
                     return Err(cancelled());
                 }
                 Ok(ctx.registry.get(&cmd).is_none_or(|spec| spec.mutating))
@@ -1875,7 +1988,7 @@ export default Object.freeze({ data, context });
     ) -> Result<HostValue, HostValue> {
         let location = program_location(location);
         // Not inside with_session: prepare reaches the run the same way.
-        let ready = if crate::handlers::jobs::is_cancelled() {
+        let ready = if run_stopped() {
             Err(cancelled())
         } else if write {
             prepare(true)
@@ -3283,6 +3396,7 @@ export default Object.freeze({ data, context });
         run: &RunState,
         shape: &Shape,
         started: Instant,
+        gpu_wait: Duration,
     ) -> Result<Value, CommandError> {
         let elapsed_ms = round3(started.elapsed().as_secs_f64() * 1000.0);
         let logs: Vec<String> = outcome.log_lines();
@@ -3292,6 +3406,7 @@ export default Object.freeze({ data, context });
             "errors": errors,
             "logs": logs.len(),
             "elapsed_ms": elapsed_ms,
+            "gpu_wait_ms": round3(gpu_wait.as_secs_f64() * 1000.0),
         });
         let detail = || {
             let mut commands = Map::new();
@@ -3353,19 +3468,6 @@ export default Object.freeze({ data, context });
                     .filter(|(exact, _)| raw_err == exact.as_str())
                     .map(|(_, error)| error);
                 let (code, hint) = match (&diagnostic.kind, from_command) {
-                    (DiagnosticKind::TimeoutExceeded, _) => {
-                        let (ms, from) = shape.budget;
-                        let raise = match from {
-                            "timeout_ms" => "pass a larger timeout_ms",
-                            _ => "pass timeout_ms, or raise config.default_timeout_ms (config.set)",
-                        };
-                        (
-                            ErrorCode::Timeout,
-                            Some(format!(
-                                "The run's budget is {from} = {ms} ms; {raise}. Only this budget stops a run: the client waits as long as it works."
-                            )),
-                        )
-                    }
                     (_, Some(error)) => (error.code, error.fix_hint.clone()),
                     (DiagnosticKind::ParseError | DiagnosticKind::UnsupportedSyntax, _) => (
                         ErrorCode::ValidationError,
@@ -3380,16 +3482,8 @@ export default Object.freeze({ data, context });
                     None => shape.program.clone(),
                 };
                 // One line: the message without its stack (the stack goes in details).
-                let mut first_line = message.lines().next().unwrap_or("").trim().to_string();
-                if matches!(diagnostic.kind, DiagnosticKind::TimeoutExceeded) {
-                    first_line =
-                        format!("{first_line} ({} = {} ms)", shape.budget.1, shape.budget.0);
-                }
+                let first_line = message.lines().next().unwrap_or("").trim().to_string();
                 let mut details = json!({"kind": diagnostic.kind.name(), "summary": summary});
-                if matches!(diagnostic.kind, DiagnosticKind::TimeoutExceeded) {
-                    details["timeout_ms"] = json!(shape.budget.0);
-                    details["timeout_from"] = json!(shape.budget.1);
-                }
                 if let Some((file, line, column)) = &site {
                     details["file"] = json!(file);
                     details["line"] = json!(line);
