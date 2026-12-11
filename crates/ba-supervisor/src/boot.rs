@@ -1,7 +1,7 @@
-//! A daemon's boot, as the supervisor that spawned it watches it.
+//! A daemon's boot, as whoever spawned it watches it ([`wait_ready`]: the supervisor, tear's harness).
 //!
-//! ba-daemon reports each stage of its boot with [`enter`]: one line on stderr, which a supervisor
-//! sends to the session's log. The supervisor reads the lines its daemon wrote (the log from where
+//! ba-daemon reports each stage of its boot with [`enter`]: one line on stderr, which its spawner
+//! sends to the session's log. The spawner reads the lines its daemon wrote (the log from where
 //! it stood at the spawn) and waits while the daemon runs and makes progress: it enters a stage, or
 //! it uses CPU time. A boot slowed by a loaded machine is waited for however long it takes; one
 //! that exits fails at once, and one that does neither for [`SILENCE_LIMIT`] is stopped, as a running
@@ -12,9 +12,11 @@
 //!
 //! [`SILENCE_LIMIT`]: ba_protocol::SILENCE_LIMIT
 
+use crate::error::SupervisorError;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::Child;
+use std::time::{Duration, Instant};
 
 /// What a boot line starts with: `[ba-daemon] boot: <stage>`.
 const LINE_PREFIX: &str = "[ba-daemon] boot: ";
@@ -84,18 +86,71 @@ pub fn enter(stage: Stage) {
     eprintln!("{LINE_PREFIX}{}", stage.as_str());
 }
 
+/// How much of a failed boot's log an error quotes.
+const LOG_TAIL_BYTES: usize = 4000;
+
+/// Wait for a daemon the caller spawned (stdout and stderr to `log`, which held `log_start` bytes
+/// at the spawn) until `ready` says it answers. No deadline: it is waited for while it runs and makes
+/// progress (enters a stage or uses CPU time). It fails at once when the daemon exits
+/// ([`SupervisorError::DaemonExited`]) and, after `stall` without progress, stops it
+/// ([`SupervisorError::BootStalled`]); both name the stage and quote only its own log. The one
+/// stall interval is [`SILENCE_LIMIT`] (tests pass shorter ones).
+pub fn wait_ready(
+    child: &mut Child,
+    log: &Path,
+    log_start: u64,
+    stall: Duration,
+    mut ready: impl FnMut() -> bool,
+) -> Result<(), SupervisorError> {
+    let pid = child.id();
+    let mut boot_log = BootLog::new(log, log_start);
+    let mut cpu = cpu_time(pid);
+    let mut progressed = Instant::now();
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            boot_log.advance();
+            return Err(SupervisorError::DaemonExited {
+                pid,
+                stage: boot_log.stage,
+                status: status.to_string(),
+                log_file: log.to_path_buf(),
+                log_tail: boot_log.tail(LOG_TAIL_BYTES),
+            });
+        }
+        if ready() {
+            return Ok(());
+        }
+        let used = cpu_time(pid);
+        if boot_log.advance() || used != cpu {
+            cpu = used;
+            progressed = Instant::now();
+        } else if progressed.elapsed() >= stall {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SupervisorError::BootStalled {
+                pid,
+                stage: boot_log.stage,
+                stalled: stall,
+                log_file: log.to_path_buf(),
+                log_tail: boot_log.tail(LOG_TAIL_BYTES),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// The boot lines one daemon wrote to its log, read from where the log stood when it was spawned.
 #[derive(Debug)]
-pub(crate) struct BootLog {
+struct BootLog {
     path: PathBuf,
     start: u64,
     read_to: u64,
     partial: Vec<u8>,
-    pub(crate) stage: Stage,
+    stage: Stage,
 }
 
 impl BootLog {
-    pub(crate) fn new(path: &Path, start: u64) -> Self {
+    fn new(path: &Path, start: u64) -> Self {
         Self {
             path: path.to_path_buf(),
             start,
@@ -106,7 +161,7 @@ impl BootLog {
     }
 
     /// Read what the daemon wrote since the last call; true when it entered a stage.
-    pub(crate) fn advance(&mut self) -> bool {
+    fn advance(&mut self) -> bool {
         let Ok(mut file) = std::fs::File::open(&self.path) else {
             return false;
         };
@@ -135,13 +190,13 @@ impl BootLog {
     }
 
     /// The end of what this daemon wrote, at most `limit` bytes.
-    pub(crate) fn tail(&self, limit: usize) -> String {
+    fn tail(&self, limit: usize) -> String {
         crate::paths::tail_file(&self.path, self.start, limit)
     }
 }
 
 /// CPU time a process has used (all its threads), when the platform reports it.
-pub(crate) fn cpu_time(pid: u32) -> Option<Duration> {
+fn cpu_time(pid: u32) -> Option<Duration> {
     #[cfg(target_os = "linux")]
     {
         // /proc/<pid>/stat: utime and stime are fields 14 and 15, after the parenthesised name.

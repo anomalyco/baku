@@ -33,7 +33,7 @@
 //! only cleans (SIGKILL to the life lock's holder through `ba_supervisor::signal`; files removed).
 
 use super::client::Client;
-use ba_protocol::{BaConfig, GpuMode};
+use ba_protocol::{BaConfig, GpuMode, SILENCE_LIMIT};
 use ba_supervisor::{
     DaemonLauncher, SessionManager, ShaderCache, Signalled, life_lock_path, probe,
     resolve_runtime_root, signal, socket_path_for, validate_session_id, wait_gone,
@@ -67,9 +67,6 @@ pub struct DaemonOpts {
     /// Direct spawns only: require this request token (`--token`). Supervised daemons always
     /// get the supervisor's random token, which [`Daemon::client`] sends.
     pub token: Option<String>,
-    /// Direct spawns only: how long to wait for READY (a supervised boot is waited for while it
-    /// makes progress).
-    pub boot_timeout: Duration,
 }
 
 impl DaemonOpts {
@@ -80,7 +77,6 @@ impl DaemonOpts {
             gpu: false,
             idle_shutdown_secs: None,
             token: None,
-            boot_timeout: Duration::from_secs(120),
         }
     }
 
@@ -670,7 +666,7 @@ impl Daemon {
                     .map_err(|e| fail(format!("spawn {}: {e}", bin.display())))?;
                 d.child = Some(child);
                 d.token = opts.token.clone();
-                d.wait_ready(opts.boot_timeout)?;
+                d.wait_ready()?;
                 d.refresh();
             }
             Launch::Supervisor => {
@@ -703,33 +699,22 @@ impl Daemon {
         Ok(d)
     }
 
-    fn wait_ready(&mut self, timeout: Duration) -> Result<(), Failure> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(c) = self.child.as_mut()
-                && let Ok(Some(status)) = c.try_wait()
-            {
-                return Err(fail(format!(
-                    "ba-daemon exited during boot ({status}): {}",
-                    tail(&self.log)
-                )));
-            }
-            if self.socket.exists()
-                && let Ok(mut c) = Client::connect(&self.socket, self.token.clone())
-                && c.call("session.ping", json!({}))
-                    .map(|r| r.is_ok())
-                    .unwrap_or(false)
-            {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(fail(format!(
-                    "ba-daemon didn't answer within {timeout:?}: {}",
-                    tail(&self.log)
-                )));
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+    /// Waits for the directly spawned daemon as the supervisor does ([`ba_supervisor::boot::wait_ready`]):
+    /// while it runs and makes progress, failing when it exits or stalls for [`SILENCE_LIMIT`].
+    fn wait_ready(&mut self) -> Result<(), Failure> {
+        let (socket, token) = (self.socket.clone(), self.token.clone());
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| fail("no daemon was spawned"))?;
+        // The log was created empty for this daemon.
+        ba_supervisor::boot::wait_ready(child, &self.log, 0, SILENCE_LIMIT, || {
+            socket.exists()
+                && Client::connect(&socket, token.clone())
+                    .and_then(|mut c| c.call("session.ping", json!({})))
+                    .is_ok_and(|r| r.is_ok())
+        })
+        .map_err(|e| fail(format!("ba-daemon boot: {e}")))
     }
 
     /// Re-reads who holds the session's life lock and the supervisor's record (after a restart

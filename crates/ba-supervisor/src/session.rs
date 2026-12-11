@@ -13,7 +13,7 @@
 //! sockets in <runtime>/sockets/<id>.sock (or <runtime>/s/<hash>.sock for long paths), logs in
 //! <runtime>/logs/<id>.log and the supervisors' serialization flocks in <runtime>/locks.
 
-use crate::boot::{self, BootLog};
+use crate::boot;
 use crate::cache::ShaderCache;
 use crate::error::{Result, SupervisorError};
 use crate::liveness::{self, Liveness, Signalled, dir_owned, remove_unowned_dir};
@@ -44,7 +44,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Session used by the CLI when no --session flag is given.
 pub const DEFAULT_SESSION: &str = "default";
-const LOG_TAIL_BYTES: usize = 4000;
 /// How long stop() waits for a session to exit before it terminates what is left.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 /// How often [`SessionManager::await_exit`] checks the lock, and pings the daemon.
@@ -823,24 +822,8 @@ impl SessionManager {
         let mut child = command
             .spawn()
             .map_err(|e| SupervisorError::io(format!("spawn {}", program.display()), e))?;
-        let pid = child.id();
-        // No deadline: the boot is waited for while the daemon runs and makes progress (enters a
-        // stage or uses CPU time), however slow a loaded machine makes it.
-        let mut boot_log = BootLog::new(log_file, log_start);
-        let mut cpu = boot::cpu_time(pid);
-        let mut progressed = Instant::now();
-        loop {
-            if let Ok(Some(status)) = child.try_wait() {
-                boot_log.advance();
-                return Err(SupervisorError::DaemonExited {
-                    pid,
-                    stage: boot_log.stage,
-                    status: status.to_string(),
-                    log_file: log_file.to_path_buf(),
-                    log_tail: boot_log.tail(LOG_TAIL_BYTES),
-                });
-            }
-            if socket_path.exists()
+        boot::wait_ready(&mut child, log_file, log_start, self.boot_stall, || {
+            socket_path.exists()
                 && exchange_value(
                     socket_path,
                     token,
@@ -849,29 +832,11 @@ impl SessionManager {
                     Duration::from_secs(1),
                 )
                 .is_ok()
-            {
-                // Reap the daemon when it exits, so a long-lived supervisor (ba mcp) keeps no
-                // zombie. Its liveness is its lock, not this handle.
-                std::thread::spawn(move || child.wait());
-                return Ok(());
-            }
-            let used = boot::cpu_time(pid);
-            if boot_log.advance() || used != cpu {
-                cpu = used;
-                progressed = Instant::now();
-            } else if progressed.elapsed() >= self.boot_stall {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(SupervisorError::BootStalled {
-                    pid,
-                    stage: boot_log.stage,
-                    stalled: self.boot_stall,
-                    log_file: log_file.to_path_buf(),
-                    log_tail: boot_log.tail(LOG_TAIL_BYTES),
-                });
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        })?;
+        // Reap the daemon when it exits, so a long-lived supervisor (ba mcp) keeps no zombie. Its
+        // liveness is its lock, not this handle.
+        std::thread::spawn(move || child.wait());
+        Ok(())
     }
 
     // -- lifecycle --------------------------------------------------------
