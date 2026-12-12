@@ -185,6 +185,10 @@ fn stock_steps(stock: &Path, dir: &Path, py: &str) -> Value {
     let script = dir.join("stock_steps.py");
     std::fs::write(&script, py).unwrap();
     let out = Command::new(stock)
+        // A stock Blender loads its own libs: cargo test puts our no-Python libusd_ms
+        // on LD_LIBRARY_PATH, which must not shadow the binary's own.
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("BLENDER_SYSTEM_RESOURCES")
         .args([
             "-b",
             "--factory-startup",

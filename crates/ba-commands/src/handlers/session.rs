@@ -88,7 +88,7 @@ pub fn idle_seconds() -> f64 {
 }
 
 /// The hint on a refused operator.
-pub const OP_REFUSED_HINT: &str = "Blender's own operators work, except those that can run code or Python files, enable add-ons, change preferences or start programs: for those, use Baku's commands, D and C.";
+pub const OP_REFUSED_HINT: &str = "Blender's own operators work, except the ones whose work is running Python, which this lib has no interpreter for: for those, use Baku's commands, the native bl_ops operators in script.run, D and C.";
 
 pub fn map_shim_err(e: ShimError) -> CommandError {
     if e.code == blender_sys::BA_ERR_OP_REFUSED {
@@ -256,12 +256,34 @@ fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
 fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     // Already home-expanded by HandlerRegistry::dispatch.
     let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let run_scripts = params
+        .get("run_scripts")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    // The file's registered Psychoscript runs in this thread's VM after it opens, so a
+    // session.open inside a running program would replace that program's VM state.
+    if run_scripts && crate::handlers::script::in_script() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "session.open run_scripts: a script.run program is already running on this thread, and a nested run would replace its VM state",
+        )
+        .with_hint(
+            "Call session.open with run_scripts from its own request; inside a program, D.texts reads the open file's text blocks without running them.",
+        ));
+    }
+    // Opening never executes anything Blender itself would run: its text scripts (Python
+    // included) run only through run_scripts, in Baku's confined Psychoscript VM below.
     let objects = ctx
         .engine
         .file_open(Path::new(path))
         .map_err(map_shim_err)?;
     ctx.state.dirty = false;
-    Ok(json!({"path": path, "object_count": objects}))
+    let mut result = json!({"path": path, "object_count": objects});
+    if run_scripts {
+        let ran = crate::handlers::script::run_text_scripts(ctx)?;
+        result["scripts_ran"] = json!(ran);
+    }
+    Ok(result)
 }
 
 fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {

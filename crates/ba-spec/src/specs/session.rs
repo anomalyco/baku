@@ -196,13 +196,14 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "session.open".into(),
             category: "session".into(),
             summary: "Opens a .blend file, replacing the current scene data. → asset.load: add another .blend's data-blocks.".into(),
-            description: "In-memory changes that were not saved or snapshotted are lost.\nUpdates the active filepath and dirty flag.\nUse snapshot.restore for undo within this session; session.reset for an empty scene.".into(),
-            side_effects: "Replaces all scene data and the active filepath.".into(),
+            description: "In-memory changes that were not saved or snapshotted are lost.\nUpdates the active filepath and dirty flag.\nOpening never runs what Blender itself would: a file's scripts are Text datablocks, and with run_scripts: true (default off) every one marked Register (use_module) runs after the open in Baku's confined Psychoscript VM, in datablock order, each atomic and with the default runtime caps; the result lists them in scripts_ran. Python text blocks do not run: a registered one fails with its name.\nUse snapshot.restore for undo within this session; session.reset for an empty scene.".into(),
+            side_effects: "Replaces all scene data and the active filepath; with run_scripts, also runs the file's registered Psychoscript, which changes whatever it changes.".into(),
             cost_hint: "Grows with file size and datablock count.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "minLength": 1, "description": "Absolute path to a .blend file; relative paths resolve against the daemon's working directory."}
+                    "path": {"type": "string", "minLength": 1, "description": "Absolute path to a .blend file; relative paths resolve against the daemon's working directory."},
+                    "run_scripts": {"type": "boolean", "default": false, "description": "After opening, run the file's registered Psychoscript text blocks (Text datablocks with use_module, Blender's Register flag) in the confined VM, in datablock order. Off by default: opening never executes anything. A registered text block that is Python fails with a clear error naming it, and nothing runs it."}
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -211,12 +212,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
-                    "object_count": {"type": "integer", "description": "Objects in the opened scene."}
+                    "object_count": {"type": "integer", "description": "Objects in the opened scene."},
+                    "scripts_ran": {"type": "array", "items": {"type": "string"}, "description": "Present with run_scripts: the text blocks run, in order."}
                 },
                 "required": ["path", "object_count"]
             }),
             examples: vec![
-                CommandExample { params: json!({"path": "/data/scene.blend"}), note: "Load a scene; scripts it carries never run.".into() },
+                CommandExample { params: json!({"path": "/data/scene.blend"}), note: "Load a scene; its text blocks stay text, nothing runs.".into() },
+                CommandExample { params: json!({"path": "/tmp/trusted.blend", "run_scripts": true}), note: "Load a file and run its registered Psychoscript text blocks.".into() },
             ],
             mutating: true,
             scene_write: crate::schema::SceneWrite::Always,

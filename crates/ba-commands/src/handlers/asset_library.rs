@@ -201,7 +201,24 @@ fn available(
 /// asset.load - append or link named data-blocks from a library .blend.
 pub fn handle_load(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let started = Instant::now();
-    let (path, _) = library_path(params)?;
+    let (path, file) = library_path(params)?;
+    if file
+        .extension()
+        .and_then(|v| v.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf"))
+    {
+        if params.get("datablocks").is_some()
+            || ["link", "override", "assets_only", "reuse_local", "relative"]
+                .iter()
+                .any(|k| params[k] == true)
+        {
+            return Err(invalid(
+                "Library options apply only to .blend files",
+                "Pass only path to import the glTF scene.",
+            ));
+        }
+        return super::asset::handle_import(ctx, params);
+    }
     let link = params.get("link").and_then(Value::as_bool).unwrap_or(false);
     let make_override = params
         .get("override")

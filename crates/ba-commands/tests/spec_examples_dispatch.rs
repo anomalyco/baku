@@ -19,6 +19,7 @@ use std::fs;
 const SIDE_EFFECTING: &[&str] = &[
     "asset.catalog",
     "asset.export",
+    "asset.import",
     "asset.library",
     "asset.load",
     "bake.physics",

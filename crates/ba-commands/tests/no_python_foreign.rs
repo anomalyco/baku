@@ -1,7 +1,6 @@
-//! A Python operator that is not Blender's own is refused, whatever it does: here one registered
-//! by a startup module of a script directory BLENDER_SYSTEM_SCRIPTS adds (environment-controlled,
-//! outside the bundled scripts). Its own binary: the variable must be set before Blender starts.
-//! GPU-free.
+//! A .py startup module cannot put an operator into Baku's lib: there is no Python interpreter to
+//! import it, so the module never runs and its operator does not exist. Its own binary: the
+//! environment variable must be set before Blender starts. GPU-free.
 #![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
@@ -11,7 +10,7 @@ use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 
 #[test]
-fn a_python_operator_that_is_not_blenders_own_is_refused() {
+fn a_startup_python_module_registers_nothing() {
     let dir = std::env::temp_dir().join(format!("ba-no-python-foreign-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("startup")).unwrap();
@@ -28,10 +27,15 @@ fn a_python_operator_that_is_not_blenders_own_is_refused() {
     unsafe { std::env::set_var("BLENDER_SYSTEM_SCRIPTS", &dir) };
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
 
+    // No interpreter, so the startup module is never imported and nothing it defines exists.
     let refused: Value = serde_json::from_str(&eng.op_refused_json().unwrap()).unwrap();
-    assert_eq!(
-        refused["foreign"],
-        json!(["object.foreign_marker"]),
+    assert_eq!(refused["interpreter"], json!(false), "{refused}");
+    assert!(
+        !refused["refused"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id == "object.foreign_marker"),
         "{refused}"
     );
 
@@ -49,12 +53,9 @@ fn a_python_operator_that_is_not_blenders_own_is_refused() {
             &specs,
         )
         .unwrap_err();
-    assert!(
-        err.message
-            .contains("is a Python operator that is not Blender's own, so Baku refuses it"),
-        "{err:?}"
-    );
-    // Blender's own Python operators still work beside it.
+    assert_eq!(err.code.as_str(), "NOT_FOUND", "{err:?}");
+    assert!(err.message.contains("Operator not found"), "{err:?}");
+    // Baku's own operators still work beside it.
     let out = handlers
         .dispatch(
             "script.run",
@@ -66,6 +67,6 @@ fn a_python_operator_that_is_not_blenders_own_is_refused() {
         )
         .unwrap();
     assert_eq!(out["result"], json!(["FINISHED"]), "{out}");
-    assert!(!marker.exists(), "the foreign operator ran");
+    assert!(!marker.exists(), "the startup module ran");
     let _ = std::fs::remove_dir_all(&dir);
 }

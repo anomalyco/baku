@@ -1,0 +1,11 @@
+[package]
+name = "ba-fluid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Python-free Mantaflow fluid simulation driver powered by Psychoscript"
+
+[dependencies]
+libc = { workspace = true }
+psychoscript = { version = "=0.9.0", default-features = false, features = ["compiler"] }
+serde_json = { workspace = true }

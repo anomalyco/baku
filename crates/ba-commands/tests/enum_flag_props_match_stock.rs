@@ -175,6 +175,8 @@ fn enum_flag_properties_take_item_lists_as_stock_takes_sets() {
     let script = dir.join("stock.py");
     std::fs::write(&script, format!("FLAGS = {:?}\n{STOCK_PY}", FLAGS)).unwrap();
     let out = Command::new(stock_blender())
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("DYLD_LIBRARY_PATH")
         .args([
             "-b",
             "--factory-startup",

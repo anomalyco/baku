@@ -58,6 +58,7 @@ impl Admitted {
 
 impl HandlerRegistry {
     pub fn new() -> Self {
+        ba_freestyle::register_hooks();
         let mut reg = Self {
             handlers: BTreeMap::new(),
             names: Vec::new(),
@@ -204,6 +205,7 @@ impl Default for HandlerRegistry {
 pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("asset.catalog", "path"),
     ("asset.export", "path"),
+    ("asset.import", "path"),
     ("asset.library", "path"),
     ("asset.load", "path"),
     ("camera.fit", "reference"),

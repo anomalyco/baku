@@ -32,7 +32,7 @@ impl SpecRegistry {
             .or_else(|| self.script_function(name))
     }
 
-    /// Fast single-command lookup without building the full 34-command registry.
+    /// Fast single-command lookup without building the full command registry.
     pub fn find_command(name: &str) -> Option<CommandSpec> {
         specs::find_spec(name)
     }

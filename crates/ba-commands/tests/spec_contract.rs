@@ -1,5 +1,5 @@
 //! Contract test: verifies 100% 1:1 parity between ba-spec and ba-commands
-//! HandlerRegistry (every one of the 34 commands), spec metadata hygiene, and GPU-free
+//! HandlerRegistry (every one of the 35 commands), spec metadata hygiene, and GPU-free
 //! in-process dispatch across command families against the real Blender 5.3 engine.
 
 use ba_commands::handlers::config::set_config_path_override;
@@ -10,7 +10,7 @@ use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-/// The whole command plane after the 34-command cut.
+/// The whole command plane after the 35-command cut.
 const COMMANDS: &[&str] = &[
     "session.open",
     "session.save",
@@ -32,6 +32,7 @@ const COMMANDS: &[&str] = &[
     "asset.load",
     "asset.catalog",
     "asset.export",
+    "asset.import",
     "bake.physics",
     "bake.clear",
     "snapshot.save",
@@ -49,15 +50,15 @@ const COMMANDS: &[&str] = &[
 ];
 
 #[test]
-fn all_34_specs_match_handlers_and_dispatch_gpu_free() {
+fn all_35_specs_match_handlers_and_dispatch_gpu_free() {
     let specs = SpecRegistry::load_all();
     let handlers = HandlerRegistry::new();
 
     let spec_names: BTreeSet<String> = specs.names().into_iter().collect();
     assert_eq!(
         spec_names.len(),
-        34,
-        "the command plane is exactly 34 commands"
+        35,
+        "the command plane is exactly 35 commands"
     );
     for name in COMMANDS {
         assert!(spec_names.contains(*name), "{name} is missing");

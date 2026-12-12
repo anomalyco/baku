@@ -4,7 +4,10 @@
 #
 # Builds stock Blender v5.3.0 (commit 02f0899d78e3) as a shared library with:
 # - WITH_BAKU_LIB=ON (exports ba_* C ABI symbols)
-# - WITH_PYTHON=ON (embedded Python enabled as an agent capability for python.* & addon.*)
+# - WITH_PYTHON=OFF: no CPython in the package. Scene scripts run in the confined Psychoscript VM
+#   (script.run), the operators and exporters Blender writes in Python are native crates (bl_ops,
+#   glTF, FBX, Cycles registration, Mantaflow, Freestyle style modules), and USD is the
+#   Python/GL/X11-free OpenUSD 26.08 under BLENDER_LIBDIR.
 # - USD, Alembic, OpenVDB, OpenSubdiv, OIDN, MaterialX, Fluid/Bullet/Jolt all ON.
 # - WITH_HEADLESS=ON (no windowing system, no audio; GHOST's headless system gives the offscreen
 #   GPU context, so Blender initialises on any thread and outside a GUI session)
@@ -82,12 +85,41 @@ if [ "${ACTUAL_COMMIT}" != "${BLENDER_COMMIT}" ]; then
   echo "WARNING: Blender HEAD is ${ACTUAL_COMMIT}, expected pinned ${BLENDER_COMMIT}" >&2
 fi
 
-if [ ! -e "${LIBDIR}/.git" ]; then
+# The lib dir inside the source tree is cloned once; BLENDER_LIBDIR names a prepared one (a lane's
+# overlay, a Python/GL/X11-free OpenUSD) and is used as it is.
+if [ -z "${BLENDER_LIBDIR:-}" ] && [ ! -e "${LIBDIR}/.git" ]; then
   git clone --depth 1 --branch blender-v5.3-release "https://projects.blender.org/blender/lib-${PLATFORM_LIBS}.git" "${LIBDIR}"
+fi
+[ -d "${LIBDIR}" ] || { echo "No lib dir at ${LIBDIR}: set BLENDER_LIBDIR to Blender's precompiled libs" >&2; exit 1; }
+
+# Blender's stock libusd_ms links Python (and X11/GL on Linux). If LIBDIR's USD still carries
+# Python or X11/GL, build a Python/GL/X11/Vulkan-free OpenUSD v26.08 overlay via
+# tools/build-usd-nopy.sh so WITH_PYTHON=OFF ships zero CPython and zero X11/GL dependencies.
+usd_needs_nopy() {
+  local usd_lib
+  if [ "${PLATFORM_LIBS}" = "macos_arm64" ]; then
+    usd_lib="${LIBDIR}/usd/lib/libusd_ms.dylib"
+    [ -f "${usd_lib}" ] || return 1
+    nm -u "${usd_lib}" 2>/dev/null | grep -qE 'Py_|PyObject|boost.*python' && return 0
+    otool -L "${usd_lib}" 2>/dev/null | grep -qiE 'OpenGL|libpython' && return 0
+  else
+    usd_lib="${LIBDIR}/usd/lib/libusd_ms.so"
+    [ -f "${usd_lib}" ] || return 1
+    nm -D -u "${usd_lib}" 2>/dev/null | grep -qE 'Py_|PyObject|boost.*python' && return 0
+    ldd "${usd_lib}" 2>/dev/null | grep -qE 'libX11|libGL\.|libGLX|libvulkan|libpython' && return 0
+  fi
+  return 1
+}
+if usd_needs_nopy; then
+  USD_WORKDIR="${BAKU_USD_WORKDIR:-${SRC_ROOT}/usd-nopy-${PLATFORM_LIBS}}"
+  USD_OVERLAY="${SRC_ROOT}/libdir-nopy-${PLATFORM_LIBS}"
+  WORKDIR="${USD_WORKDIR}" OVERLAY_DIR="${USD_OVERLAY}" BASE_LIBDIR="${LIBDIR}" \
+    BLENDER_SRC="${BLENDER_DIR}" JOBS="${JOBS}" bash "${REPO_ROOT}/tools/build-usd-nopy.sh"
+  LIBDIR="${USD_OVERLAY}"
 fi
 
 EXTRA_ARGS=()
-if [ -n "${BLENDER_LIBDIR:-}" ]; then
+if [ -n "${BLENDER_LIBDIR:-}" ] || [ "${LIBDIR}" != "${BLENDER_DIR}/lib/${PLATFORM_LIBS}" ]; then
   EXTRA_ARGS+=("-DLIBDIR=${LIBDIR}")
 fi
 if [ -n "${CCACHE:-}" ]; then
@@ -120,9 +152,16 @@ cmake -S "${BLENDER_DIR}" -B "${BUILD_DIR}" -G Ninja \
   -DWITH_CODEC_FFMPEG=ON \
   -DWITH_AUDASPACE=ON \
   -DWITH_CODEC_SNDFILE=ON \
-  -DWITH_PYTHON=ON \
-  -DWITH_PYTHON_INSTALL=ON \
+  -DWITH_PYTHON=OFF \
+  -DWITH_PYTHON_INSTALL=OFF \
   -DWITH_CYCLES=ON \
+  -DWITH_MOD_FLUID=ON \
+  -DWITH_FREESTYLE=ON \
+  -DWITH_USD=ON \
+  -DWITH_HYDRA=OFF \
+  -DWITH_DRACO=OFF \
+  -DWITH_MESHOPTIMIZER=OFF \
+  -DWITH_KTX=OFF \
   -DWITH_CYCLES_DEVICE_HIP=OFF \
   -DWITH_CYCLES_DEVICE_ONEAPI=OFF \
   -DWITH_XR_OPENXR=OFF \
@@ -138,33 +177,34 @@ fi
 
 ninja -C "${BUILD_DIR}" -j "${JOBS}" install
 
-# Blender's Python interpreter goes: WITH_PYTHON_INSTALL installs it beside the standard library,
-# with no option to leave it out, and nothing in Baku runs it (libbaku embeds Python).
-rm -rf "${INSTALL_DIR}/5.3/python/bin"
+# No CPython ships. WITH_PYTHON=OFF builds Blender without an interpreter: no 5.3/python tree, no
+# libpython (static or shared), and no Python source under 5.3/. The build refuses rather than
+# ship one, so a changed CMake default cannot put an interpreter back in the package.
+no_python() {
+  local found
+  found="$(find "${INSTALL_DIR}" \( -name 'libpython*' -o -name 'python3*' \) -print -quit)"
+  [ -z "${found}" ] || { echo "libpython in the install: ${found}" >&2; exit 1; }
+  # OpenUSD's schema-codegen templates are for usdGenSchema, a Python tool this package does not
+  # ship: the plugin data the library needs does not include them.
+  rm -rf "${INSTALL_DIR}/lib/usd/usd/resources/codegenTemplates"
+  # No Python at all: scripts/ and extensions/ are not installed without an interpreter, and the
+  # plugin data beside libusd_ms carries none.
+  found="$(find "${INSTALL_DIR}" -name '*.py' -print -quit)"
+  [ -z "${found}" ] || { echo "Python source in the install: ${found}" >&2; exit 1; }
+  [ ! -e "${INSTALL_DIR}/5.3/python" ] || { echo "5.3/python exists: the lib ships an interpreter" >&2; exit 1; }
+  # The library itself imports no Python C API symbol and links no libpython.
+  case "$(uname -s)" in
+    Darwin)
+      otool -L "${INSTALL_DIR}/${LIB_FILE}" | grep -qi 'libpython' && { echo "${LIB_FILE} links libpython" >&2; exit 1; }
+      nm -gU "${INSTALL_DIR}/${LIB_FILE}" | grep -qE 'Py_Initialize|PyRun_|PyEval_' && { echo "${LIB_FILE} exports the Python C API" >&2; exit 1; } ;;
+    *)
+      ldd "${INSTALL_DIR}/${LIB_FILE}" | grep -qi 'libpython' && { echo "${LIB_FILE} links libpython" >&2; exit 1; }
+      nm -D "${INSTALL_DIR}/${LIB_FILE}" | grep -qE 'Py_Initialize|PyRun_|PyEval_' && { echo "${LIB_FILE} exports the Python C API" >&2; exit 1; } ;;
+  esac
+  true
+}
+no_python
 
-# Bundled Python that nothing in Baku reaches: not imported by Blender's startup, Cycles, glTF
-# (with numpy and Draco), FBX or any other kept module, and opened by no boot, render or export
-# (traced). The ones a script could still reach through preferences.addon_enable are add-ons.
-(
-  cd "${INSTALL_DIR}/5.3"
-  shopt -s nullglob
-  py=python/lib/python3.13
-  # The static libpython, twice (two copies): only for linking extensions against it.
-  rm -f python/lib/libpython3.*.a "${py}"/config-3.*/libpython3.*.a
-  # Packaging and build tools: no pip, setuptools or Cython build runs here.
-  rm -rf "${py}"/ensurepip "${py}"/venv "${py}"/site-packages/{pip,setuptools,pkg_resources,_distutils_hack,Cython,pyximport,pyproject_metadata}
-  rm -rf "${py}"/site-packages/{pip,setuptools,Cython,pyproject_metadata}-*.{dist,egg}-info "${py}"/site-packages/{cython.py,distutils-precedence.pth}
-  # Python bindings of libraries Blender itself uses natively (USD, MaterialX, OpenTimelineIO,
-  # OpenVDB, OpenEXR, OpenColorIO): no kept module imports them. OpenImageIO's stay: the UV layout
-  # export (io_mesh_uv_layout, enabled) writes PNGs with it.
-  rm -rf "${py}"/site-packages/{pxr,MaterialX,opentimelineio,PyOpenColorIO,Imath.py}
-  rm -f "${py}"/site-packages/{openvdb,OpenEXR}.*.so
-  # Developer tools: docs, formatting and the interactive help's topics.
-  rm -rf "${py}"/site-packages/{docutils,autopep8.py,pycodestyle.py} "${py}"/site-packages/{docutils,autopep8,pycodestyle}-*.dist-info "${py}"/pydoc_data
-  # Add-ons not enabled at start, for interactive Blender: rigging (rigify), Hydra Storm (built
-  # without its Python bindings above), VR (built WITH_XR_OPENXR=OFF), translation and node-editor UI.
-  rm -rf scripts/addons_core/{rigify,hydra_storm,viewport_vr_preview,ui_translate,node_wrangler}
-)
 # Cycles' precompiled CUDA/OptiX kernels (Linux), from the official Blender 5.3.0 at
 # PORTABLE_BLENDER_DIR (tools/fetch-cycles-kernels.sh fetches just them): this build makes none
 # (WITH_CYCLES_CUDA_BINARIES=OFF), and without them Cycles has no NVIDIA GPU, so missing ones fail.

@@ -166,6 +166,10 @@ fn keyed_render_settings_match_stock_blender() {
         );
         let prefix = dir.join(format!("stock_{label}_f"));
         Command::new(&stock)
+            // A stock Blender loads its own libs: cargo test puts our no-Python libusd_ms
+            // on LD_LIBRARY_PATH, which must not shadow the binary's own.
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("BLENDER_SYSTEM_RESOURCES")
             .args(["-b", "--factory-startup"])
             .arg(&blend)
             .arg("-o")
@@ -178,6 +182,10 @@ fn keyed_render_settings_match_stock_blender() {
         let stock_set = |frame: i32| -> PathBuf {
             let out = png(&format!("stock_{label}_set{frame}"));
             Command::new(&stock)
+                // A stock Blender loads its own libs: cargo test puts our no-Python libusd_ms
+                // on LD_LIBRARY_PATH, which must not shadow the binary's own.
+                .env_remove("LD_LIBRARY_PATH")
+                .env_remove("BLENDER_SYSTEM_RESOURCES")
                 .args(["-b", "--factory-startup"])
                 .arg(&blend)
                 .args(["--python-expr", STOCK_FRAME_SET, "--"])

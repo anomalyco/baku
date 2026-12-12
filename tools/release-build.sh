@@ -4,16 +4,19 @@
 #
 #   bin/ba, bin/ba-daemon    executables; they find the lib in ../lib ($ORIGIN/../lib on Linux,
 #                            @loader_path/../lib on macOS), wherever the prefix is unpacked
-#   lib/                     the lib tree: libbaku, Blender's libraries in lib/lib and
-#                            its data dir (5.3/: Python, scripts, Cycles kernels)
+#   lib/                     the lib tree: libbaku, Blender's libraries in lib/lib (OpenUSD
+#                            included) and its data dir (5.3/: datafiles, Cycles kernels; no
+#                            Python)
 #   skills/baku/             the agent skill (.opencode/skills/baku), which the README's setup
 #                            has agents copy
 #
 # into <out>/baku-<version>-<platform>.tar.zst (Linux) or .tar.xz (macOS, whose tar reads no zstd).
 # It refuses the package when any executable or library in it searches an absolute directory for
 # libraries, when (Linux) one needs a newer glibc or libstdc++ than RHEL 8's (Blender's own floor:
-# glibc 2.28), when the skill is missing, or when the packed `ba --version`, run from a copy
-# elsewhere, doesn't name the version. The release workflow runs it; it also works locally.
+# glibc 2.28), when it carries CPython at all (a 5.3/python tree, a libpython, a .py file, or
+# libbaku or libusd_ms linking libpython or exporting the Python C API — on Linux also X11 or GL),
+# when the skill is missing, or when the packed `ba --version`, run from a copy elsewhere, doesn't
+# name the version. The release workflow runs it; it also works locally.
 #
 # usage: tools/release-build.sh <out>
 # Environment: RELEASE_VERSION, PLATFORM (linux-x64 or darwin-arm64), BAKU_LIB_DIR.
@@ -109,6 +112,38 @@ else
   echo "Checked $machos Mach-O files: search paths relative, links only the system and the package."
   otool -l "$pkg/bin/ba-daemon" | grep -A2 LC_RPATH || true
 fi
+# The lib carries no CPython: no interpreter tree, no libpython, no Python source, and neither
+# libbaku nor the OpenUSD it loads links libpython (or, on Linux, X11 or GL) or exports the Python
+# C API. A Python interpreter that creeps back in is refused here, whatever the build did.
+[ ! -e "$pkg/lib/5.3/python" ] || bad="$bad
+lib/5.3/python in the package: the lib ships a Python interpreter"
+shopt -s nullglob
+for f in "$pkg"/lib/libpython* "$pkg"/lib/python3*; do bad="$bad
+libpython in the package: ${f#"$pkg/"}"; done
+for f in $(find "$pkg/lib" -name "*.py" -print -quit); do bad="$bad
+Python source in the package: ${f#"$pkg/"}"; done
+libs=("$pkg"/lib/libbaku.*)
+if [ "$platform" = linux-x64 ]; then
+  libs+=("$pkg"/lib/libusd_ms.so "$pkg"/lib/lib/libusd_ms.so)
+fi
+for lib in "${libs[@]}"; do
+  [ -f "$lib" ] || continue
+  rel=${lib#"$pkg/"}
+  if [ "$platform" = linux-x64 ]; then
+    for dep in libpython libX11 libGL libGLX; do
+      readelf -d "$lib" | grep -q "NEEDED.*$dep\." && bad="$bad
+$rel links $dep"
+    done
+    nm -D "$lib" | grep -qE "Py_Initialize|PyRun_|PyEval_" && bad="$bad
+$rel exports the Python C API"
+  else
+    otool -L "$lib" | grep -qi "libpython" && bad="$bad
+$rel links libpython"
+    nm -gU "$lib" | grep -q "Py_Initialize" && bad="$bad
+$rel exports the Python C API"
+  fi
+done
+echo "No CPython: no 5.3/python, no libpython, no .py; libbaku and libusd_ms link none."
 [ -z "$bad" ] || die "the package isn't relocatable or portable:$(printf '%b' "$bad" | head -40)"
 
 # The packed ba, run from a copy at another path.

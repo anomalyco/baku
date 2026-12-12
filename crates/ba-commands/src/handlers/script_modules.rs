@@ -150,20 +150,19 @@ struct RunStats {
     compile_ms: f64,
 }
 
-/// ba's module loader: the builtins, then files under the module paths.
+/// ba's module loader: the builtins, then files under the module paths. Builtin sources are handed
+/// to the module system to compile (once per module system), so `bl_ops`' table can be larger than
+/// the 256 KiB a module defaults to; module files stay under `max_source_bytes`.
 pub struct Loader {
-    builtins: Vec<(String, CompiledModule)>,
     files: Option<FsLoader>,
+    max_source_bytes: usize,
     stats: Mutex<RunStats>,
 }
 
 impl Loader {
-    /// `entry` is the program's file, whose directory its own relative imports resolve against.
-    pub fn new(
-        roots: &Roots,
-        entry: Option<&Path>,
-        builtins: Vec<(String, CompiledModule)>,
-    ) -> Self {
+    /// `entry` is the program's file, whose directory its own relative imports resolve against;
+    /// `max_source_bytes` bounds each module file it reads.
+    pub fn new(roots: &Roots, entry: Option<&Path>, max_source_bytes: usize) -> Self {
         let files = (!roots.0.is_empty()).then(|| {
             let roots_for = roots.clone();
             let entry = entry.map(Path::to_path_buf);
@@ -174,8 +173,8 @@ impl Loader {
                 })
         });
         Self {
-            builtins,
             files,
+            max_source_bytes,
             stats: Mutex::default(),
         }
     }
@@ -202,11 +201,11 @@ impl ModuleLoader for Loader {
         referrer: Option<&str>,
         specifier: &str,
     ) -> Result<Option<LoadedModule>, String> {
-        if let Some((id, module)) = self.builtins.iter().find(|(id, _)| id == specifier) {
-            return Ok(Some(LoadedModule::Compiled {
-                id: id.clone(),
-                module: module.clone(),
-                has_tla: false,
+        if let Some(source) = super::script::builtin_source(specifier) {
+            return Ok(Some(LoadedModule::Source {
+                id: specifier.to_string(),
+                code: source.to_string(),
+                typescript: false,
             }));
         }
         let Some(files) = &self.files else {
@@ -217,6 +216,15 @@ impl ModuleLoader for Loader {
             };
         };
         let loaded = files.load(referrer, specifier)?;
+        if let Some(LoadedModule::Source { id, code, .. }) = &loaded
+            && code.len() > self.max_source_bytes
+        {
+            return Err(format!(
+                "module \"{id}\" is {} bytes, over config.script_max_source_bytes {}",
+                code.len(),
+                self.max_source_bytes
+            ));
+        }
         let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
         match &loaded {
             Some(LoadedModule::Source { id, .. }) => {
@@ -242,25 +250,24 @@ impl ModuleLoader for Loader {
     }
 }
 
-/// The module system of runs with these module paths, program file, source limit and builtins:
-/// one per process for each, so compiled modules outlive the run.
+/// The headroom the builtin modules compile with: they are Baku's own code, and the bl_ops
+/// operator table alone is past the 256 KiB a module is compiled with by default. Module files are
+/// still held to the caller's limit, by `Loader::new`.
+const BUILTIN_SOURCE_BYTES: usize = 4 << 20;
+
+/// The module system of runs with these module paths, program file and source limit: one per
+/// process for each, so compiled modules outlive the run.
 pub fn modules(
     roots: &Roots,
     entry: Option<&Path>,
     max_source_bytes: usize,
-    builtins: &'static [(&'static str, CompiledModule)],
 ) -> (Modules, Arc<Loader>) {
-    /// Module paths, the program file's directory, the source limit, the builtins' address.
-    type Key = (Vec<PathBuf>, Option<PathBuf>, usize, usize);
+    /// Module paths, the program file's directory, the source limit.
+    type Key = (Vec<PathBuf>, Option<PathBuf>, usize);
     type Systems = HashMap<Key, (Modules, Arc<Loader>)>;
     static CACHE: OnceLock<Mutex<Systems>> = OnceLock::new();
     let entry_dir = entry.and_then(Path::parent).map(Path::to_path_buf);
-    let key: Key = (
-        roots.0.clone(),
-        entry_dir,
-        max_source_bytes,
-        builtins.as_ptr() as usize,
-    );
+    let key: Key = (roots.0.clone(), entry_dir, max_source_bytes);
     let mut cache = CACHE
         .get_or_init(Default::default)
         .lock()
@@ -268,13 +275,11 @@ pub fn modules(
     cache
         .entry(key)
         .or_insert_with(|| {
-            let builtins = builtins
-                .iter()
-                .map(|(id, module)| (id.to_string(), module.clone()))
-                .collect();
-            let loader = Arc::new(Loader::new(roots, entry, builtins));
+            let loader = Arc::new(Loader::new(roots, entry, max_source_bytes));
             let modules = Modules::from_arc(loader.clone()).with_limits(Limits {
-                max_source_bytes: Some(max_source_bytes),
+                // The builtins are compiled by this module system too (as sources): they get the
+                // headroom; the loader keeps module files to `max_source_bytes`.
+                max_source_bytes: Some(max_source_bytes.max(BUILTIN_SOURCE_BYTES)),
                 ..Limits::default()
             });
             (modules, loader)

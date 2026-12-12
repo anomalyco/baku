@@ -4,6 +4,9 @@
 
 #![allow(non_camel_case_types)]
 
+mod cycles;
+pub mod freestyle;
+
 use libc::{c_char, c_double, c_float, c_int, c_void};
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
@@ -17,7 +20,8 @@ pub const BA_ERR_BLENDER: i32 = 5;
 pub const BA_ERR_DRIVER_UNSAFE: i32 = 6;
 pub const BA_ERR_IO: i32 = 7;
 pub const BA_ERR_INTERNAL: i32 = 8;
-/// The operator is refused: it can run code (see `ba_op_call_json` in ba_shim.h).
+/// The operator is refused: it runs Python, and this lib has no interpreter (see
+/// `ba_op_call_json` in ba_shim.h).
 pub const BA_ERR_OP_REFUSED: i32 = 9;
 
 #[repr(C)]
@@ -429,8 +433,13 @@ impl BlenderEngine {
             }
             EngineLife::Fresh => {}
         }
+        ba_fluid::register();
         let c_prog = cstr(&program_path.as_ref().to_string_lossy())?;
-        check(unsafe { ba_init(c_prog.as_ptr(), if init_gpu { 1 } else { 0 }) })?;
+        cycles::install_hooks();
+        if let Err(err) = check(unsafe { ba_init(c_prog.as_ptr(), if init_gpu { 1 } else { 0 }) }) {
+            ba_fluid::unregister();
+            return Err(err);
+        }
         *life = EngineLife::Live;
         // Asked for the GPU, a machine without a usable backend (no Vulkan driver or device) still
         // comes up, GPU-free.
@@ -746,9 +755,9 @@ impl BlenderEngine {
         Ok(unsafe { take_owned_string(out) })
     }
 
-    /// The operators the shim refuses, as JSON: {"blocked": the audited blocked set, "native":
-    /// registered native operators that run Python, "foreign": registered Python operators that
-    /// are not Blender's own}.
+    /// The lib's Python state and the operators the shim refuses, as JSON: {"interpreter": false
+    /// (this lib has no Python interpreter), "refused": the registered native operators whose work
+    /// is running Python}.
     pub fn op_refused_json(&self) -> Result<String> {
         let mut out: *mut c_char = std::ptr::null_mut();
         check(unsafe { ba_op_refused_json(&mut out) })?;
@@ -1103,8 +1112,16 @@ impl Drop for BlenderEngine {
     fn drop(&mut self) {
         let mut life = engine_life();
         unsafe { ba_shutdown() };
+        ba_fluid::unregister();
         *life = EngineLife::ShutDown;
     }
+}
+
+/// Compile an OSL shader file to `.oso` bytecode via Cycles' OSL compiler.
+pub fn cycles_osl_compile(input: &Path, output: &Path) -> Result<bool> {
+    let c_in = cstr(&input.to_string_lossy())?;
+    let c_out = cstr(&output.to_string_lossy())?;
+    Ok(unsafe { cycles::ffi::ba_ccl_osl_compile(c_in.as_ptr(), c_out.as_ptr()) } != 0)
 }
 
 /// The background Cycles kernel warm-up ([`BlenderEngine::cycles_warm_kernels`]): "none" (no

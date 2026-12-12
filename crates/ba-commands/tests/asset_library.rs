@@ -862,16 +862,13 @@ fn loading_a_blend_has_one_way(s: &mut Session<'_>) {
         commands.iter().any(|name| name == "asset.load"),
         "{commands:?}"
     );
-    for gone in ["asset.import", "asset.append", "asset.link"] {
+    for gone in ["asset.append", "asset.link"] {
         assert!(
             !commands.iter().any(|name| name == gone),
             "{gone} should not exist: {commands:?}"
         );
     }
-    assert!(
-        s.specs.get("asset.import").is_none(),
-        "spec still registered"
-    );
+    assert!(s.specs.get("asset.import").is_some(), "glTF import missing");
 }
 
 #[test]

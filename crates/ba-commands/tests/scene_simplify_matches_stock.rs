@@ -54,6 +54,10 @@ fn rgb(path: &Path) -> Vec<u8> {
 /// Render frame 1 of `blend` with stock Blender to `<prefix>1.png`.
 fn stock_render(stock: &Path, blend: &Path, prefix: &Path) {
     let status = Command::new(stock)
+        // A stock Blender loads its own libs: cargo test puts our no-Python libusd_ms
+        // on LD_LIBRARY_PATH, which must not shadow the binary's own.
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("BLENDER_SYSTEM_RESOURCES")
         .args(["-b", "--factory-startup"])
         .arg(blend)
         .arg("-o")

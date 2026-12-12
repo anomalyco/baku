@@ -1,0 +1,4 @@
+#!/bin/sh
+# Khronos launches "blender" via PATH. Install the adapter before its scripts.
+exec "$BLENDER" --factory-startup --disable-autoexec -t 2 --background \
+    --python-exit-code 1 --python "$BA_GLTF_HOOK" "$@"
