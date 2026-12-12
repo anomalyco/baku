@@ -85,9 +85,9 @@ pub fn is_python_operator(op: &str) -> bool {
 /// program's first line ("<program>").
 #[cfg(feature = "script")]
 pub fn js_sources() -> Vec<(&'static str, String)> {
-    vm::MODULES
-        .into_iter()
-        .map(|(id, parts)| (id, parts.concat()))
+    vm::module_sources()
+        .iter()
+        .map(|(id, source)| (*id, source.clone()))
         .chain([("<program>", vm::STUB.to_string())])
         .collect()
 }
@@ -152,6 +152,7 @@ mod vm {
     /// it), so its state (the wrapper cache, the D and C roots) is the run's.
     const BPY: &str = r#"
 import { Vector as __Vector, Matrix as __Matrix, Euler as __Euler, Quaternion as __Quaternion, Color as __Color } from "mathutils";
+import { bind as __blops_bind, has as __blops_has, poll as __blops_poll, call as __blops_call } from "bl_ops";
 const __T = [];
 const __VP = new Map();
 const __CK = [];
@@ -494,7 +495,7 @@ Object.defineProperty(__D, "orphans_purge", { configurable: true, get() { return
 const __OM = new Map();
 function __nm(v) { return v !== null && typeof v === "object" && v.__h !== undefined ? v.name : Array.isArray(v) ? v.map(__nm) : v; }
 function __names(o) { if (o === undefined || o === null) return null; const r = {}; for (const k of Object.keys(o)) { r[k] = __nm(o[k]); } return JSON.stringify(r); }
-function __opfn(id) { const f = function (kw, override) { return __rna.op(id, __names(kw === undefined ? {} : kw), __names(override)); }; f.poll = function () { return __rna.op(id, null, null); }; return f; }
+function __opfn(id) { const f = function (kw, override) { if (__blops_has(id)) { return __blops_call(id, __C, __D, kw === undefined ? {} : kw, override); } return __rna.op(id, __names(kw === undefined ? {} : kw), __names(override)); }; f.poll = function () { if (__blops_has(id)) { return __blops_poll(id, __C, __D, null); } return __rna.op(id, null, null); }; return f; }
 function __opmod(m) { let o = __OM.get(m); if (o === undefined) { const fns = new Map(); o = __rna.hi(Object.prototype, function (n) { let f = fns.get(n); if (f === undefined) { f = __opfn(m + "." + n); fns.set(n, f); } return f; }, undefined); __OM.set(m, o); } return o; }
 const __LIBFLAGS = ["link", "override", "relative", "assets_only", "reuse_local"];
 /* What only a listing reads: they narrow what it lists, so on their own they are not a load. */
@@ -639,6 +640,8 @@ const __path = {
   extensions_audio: new Set([".aac", ".ac3", ".aif", ".aiff", ".eac3", ".flac", ".m4a", ".mka", ".mp2", ".mp3", ".oga", ".ogg", ".opus", ".wav", ".wma"]),
 };
 const __ops = __rna.hi(Object.prototype, __opmod, undefined);
+/* The native operators' bodies reach bpy through this one handle. */
+__blops_bind({ data: __D, context: __C, ops: __ops, get path() { return __path; } });
 export { __D as data, __C as context, __ops as ops, __path as path };
 /* bpy.app (bpy_app*.cc), read from the library each time a member is read. Members holding Python
  * objects (handlers, timers, translations, icons, driver_namespace, python_args, help_text) have no
@@ -684,21 +687,31 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 { const __ba_fs = __rna.hi(Object.prototype, function (k) { if (k === "then" || k === "toJSON") return undefined; throw new TypeError("fs has no member '" + k + "': its methods are " + Object.keys(this).map((m) => "fs." + m).join(", ") + (/append/i.test(String(k)) ? "; append: fs.write(p, (fs.exists(p) ? fs.read(p) : '') + text)" : "")); }); for (const k of Object.keys(fs)) Object.defineProperty(__ba_fs, k, { value: fs[k], enumerable: true }); __rna.global("fs", __ba_fs); }
 "#;
 
-    /// The builtin modules' sources, each the concatenation of its parts.
-    pub(super) const MODULES: [(&str, &[&str]); 3] = [
-        ("bpy", &[BPY, FS]),
-        ("mathutils", &[MATHUTILS]),
-        ("bpy_extras.object_utils", &[BPY_EXTRAS_OBJECT_UTILS]),
-    ];
+    /// The builtin modules' sources: bpy (with fs), mathutils, bpy_extras.object_utils, and
+    /// bl_ops, the native operator framework whose source carries its metadata table.
+    pub(super) fn module_sources() -> &'static [(&'static str, String)] {
+        static SOURCES: OnceLock<Vec<(&'static str, String)>> = OnceLock::new();
+        SOURCES.get_or_init(|| {
+            vec![
+                ("bpy", [BPY, FS].concat()),
+                ("mathutils", MATHUTILS.to_string()),
+                (
+                    "bpy_extras.object_utils",
+                    BPY_EXTRAS_OBJECT_UTILS.to_string(),
+                ),
+                ("bl_ops", ba_bl_ops::js_module_source()),
+            ]
+        })
+    }
 
     /// The builtin modules, compiled once per process.
     fn builtins() -> Result<&'static [(&'static str, CompiledModule)], CommandError> {
         fn compile() -> Result<Builtins, String> {
-            MODULES
-                .into_iter()
-                .map(|(id, parts)| {
-                    Modules::precompile(&parts.concat(), id, false)
-                        .map(|compiled| (id, compiled.module))
+            module_sources()
+                .iter()
+                .map(|(id, source)| {
+                    Modules::precompile(source, id, false)
+                        .map(|compiled| (*id, compiled.module))
                         .map_err(|error| error.to_string())
                 })
                 .collect()
@@ -3051,7 +3064,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     }
 
     /// Run one Blender operator in place without dispatching a command:
-    /// public command: bpy.ops calls it from inside the program with its own kwargs.
+    /// public command: bpy.ops calls it from inside the program with its own kwargs. The native
+    /// bl_ops operators never reach it: bpy.ops runs them itself, on a build without Python too.
     fn op_call(
         ctx: &mut CommandContext<'_>,
         op: &str,
@@ -3195,6 +3209,14 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         // The spelling is the user's, but a name with surrounding whitespace must not split the
         // message across lines: trim it wherever it is named.
         let shown = op.trim();
+        // The native operators run in the bl_ops runtime (bpy.ops checks __bl_ops first), so a
+        // call reaching here means that check was bypassed: refuse rather than fall back to the
+        // stock Python operator, which a build without Python does not have at all.
+        if ba_bl_ops::is_native_bl_op(&canonical_operator(&op)) {
+            return Err(cx.error(&format!(
+                "bpy.ops.{shown} is a native bl_ops operator and runs through the bl_ops module, not RNA"
+            )));
+        }
         if is_python_operator(&op) {
             return Err(cx.error(&format!(
                 "bpy.ops.{shown} runs Python, which script.run does not allow: use commands, D and C"

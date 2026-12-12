@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/ba-bl-ops",
     "crates/blender-sys",
     "crates/ba-protocol",
     "crates/ba-spec",

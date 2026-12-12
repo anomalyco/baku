@@ -31,6 +31,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ba-bl-ops"
+version = "0.4.30"
+
+[[package]]
 name = "ba-cli"
 version = "0.4.30"
 dependencies = [
@@ -47,6 +51,7 @@ dependencies = [
 name = "ba-commands"
 version = "0.4.30"
 dependencies = [
+ "ba-bl-ops",
  "ba-imaging",
  "ba-mcp",
  "ba-protocol",
