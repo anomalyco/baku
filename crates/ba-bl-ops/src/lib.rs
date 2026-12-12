@@ -21,7 +21,7 @@ pub enum PropKind {
     Float,
     String,
     Enum,
-    /// An operator collection (a list of property groups, e.g. wm.batch_rename.actions).
+    /// An RNA collection of structs (e.g. wm.batch_rename.actions or ImportHelper's `files`).
     Collection,
 }
 
@@ -35,6 +35,7 @@ pub enum PropDefault {
     Ints(&'static [i64]),
     Floats(&'static [f64]),
     Bools(&'static [bool]),
+    Strs(&'static [&'static str]),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -81,6 +82,7 @@ impl OpSpec {
     }
 }
 
+mod specs_b2;
 mod specs_b4;
 
 /// Batch 1's native operators, in Blender registration order. Later batches live in their
@@ -1087,23 +1089,29 @@ pub static SPECS: &[OpSpec] = &[
     },
 ];
 
+/// Every batch's operator table, in registration order. A new batch appends its own file's
+/// `SPECS` here, so batches never share an edit in the table itself.
+pub static BATCHES: &[&[OpSpec]] = &[
+    SPECS,
+    specs_b2::SPECS,
+    specs_b3::SPECS,
+    specs_b4::SPECS,
+    specs_b5::SPECS,
+];
+
 /// Whether the identifier, canonical lowercase category.name, is implemented natively.
 pub fn is_native_bl_op(id: &str) -> bool {
     all_specs().iter().any(|spec| spec.id == id)
 }
 
-/// Every native operator: Batch 1's table and each later batch's own file.
+/// Every native operator, in Blender registration order.
 pub fn all_specs() -> &'static [OpSpec] {
     static ALL: std::sync::OnceLock<Vec<OpSpec>> = std::sync::OnceLock::new();
     ALL.get_or_init(|| {
-        let mut all = Vec::with_capacity(
-            SPECS.len() + specs_b3::SPECS.len() + specs_b4::SPECS.len() + specs_b5::SPECS.len(),
-        );
-        all.extend_from_slice(SPECS);
-        all.extend_from_slice(specs_b3::SPECS);
-        all.extend_from_slice(specs_b4::SPECS);
-        all.extend_from_slice(specs_b5::SPECS);
-        all
+        BATCHES
+            .iter()
+            .flat_map(|batch| batch.iter().copied())
+            .collect()
     })
     .as_slice()
 }
@@ -1268,6 +1276,7 @@ fn push_json_default(out: &mut String, default: &PropDefault) {
             }
             out.push(']');
         }
+        PropDefault::Strs(values) => push_json_strings(out, values),
     }
 }
 
@@ -1319,7 +1328,15 @@ mod tests {
             assert!(!spec.label.is_empty(), "{} has no label", spec.id);
             for prop in spec.props {
                 assert!(!prop.name.is_empty(), "{} has an unnamed property", spec.id);
-                assert_eq!(prop.name, prop.name.to_ascii_lowercase());
+                /* The name is the RNA identifier verbatim, which stock spells PREF_BOX_DIV. */
+                assert!(
+                    prop.name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                    "{}: property name {} is not an RNA identifier",
+                    spec.id,
+                    prop.name
+                );
                 if prop.kind == PropKind::Enum {
                     assert!(
                         !prop.items.is_empty(),

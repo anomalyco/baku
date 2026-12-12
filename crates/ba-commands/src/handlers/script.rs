@@ -406,6 +406,10 @@ function __args(name, names, args) {
   if (kw !== null) { for (const k of Object.keys(kw)) { if (!names.includes(k)) { throw new TypeError(name + "(): unexpected argument '" + k + "'; parameters: " + names.join(", ")); } } }
   return out;
 }
+/* The run's caches: a type id, a handle and a property index mean what this run's RNA table
+   says, so a module kept between runs starts each one empty (the STUB calls reset()). Without
+   it a type id a later run hands to another struct would resolve to the earlier run's shape. */
+function __reset() { __T.length = 0; __CK.length = 0; __VP.clear(); __AK.clear(); __TI.clear(); __WC.clear(); }
 function __proto(t) {
   const known = __T[t]; if (known !== undefined) { return known; }
   const info = JSON.parse(__rna.type(t));
@@ -712,7 +716,7 @@ const __path = {
 const __ops = __rna.hi(Object.prototype, __opmod, undefined);
 /* The native operators' bodies reach bpy through this one handle. */
 __blops_bind({ data: __D, context: __C, ops: __ops, get path() { return __path; } });
-export { __D as data, __C as context, __ops as ops, __path as path };
+export { __D as data, __C as context, __ops as ops, __path as path, __reset as reset };
 /* bpy.app (bpy_app*.cc), read from the library each time a member is read. Members holding Python
  * objects (handlers, timers, translations, icons, driver_namespace, python_args, help_text) have no
  * counterpart: script.run runs no Python. Tuples are arrays, bytes are strings. */
@@ -745,7 +749,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// the program's, and makes the program's conveniences globals (D, C, bpy, mathutils and
     /// its types, globalThis), which the program may shadow. A module's top level runs before
     /// it, so a module imports what it uses. globalThis's keys are the globals.
-    pub(super) const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __ba_mathutils from "mathutils"; for (const [__ba_name, __ba_value] of [["D", __ba_bpy.data], ["C", __ba_bpy.context], ["bpy", __ba_bpy.default], ["mathutils", __ba_mathutils.default], ["Vector", __ba_mathutils.Vector], ["Matrix", __ba_mathutils.Matrix], ["Euler", __ba_mathutils.Euler], ["Quaternion", __ba_mathutils.Quaternion], ["Color", __ba_mathutils.Color]]) { __rna.global(__ba_name, __ba_value); } __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#;
+    pub(super) const STUB: &str = r#"import * as __ba_bpy from "bpy"; __ba_bpy.reset(); import * as __ba_mathutils from "mathutils"; for (const [__ba_name, __ba_value] of [["D", __ba_bpy.data], ["C", __ba_bpy.context], ["bpy", __ba_bpy.default], ["mathutils", __ba_mathutils.default], ["Vector", __ba_mathutils.Vector], ["Matrix", __ba_mathutils.Matrix], ["Euler", __ba_mathutils.Euler], ["Quaternion", __ba_mathutils.Quaternion], ["Color", __ba_mathutils.Color]]) { __rna.global(__ba_name, __ba_value); } __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#;
 
     type Builtins = Vec<(&'static str, CompiledModule)>;
 

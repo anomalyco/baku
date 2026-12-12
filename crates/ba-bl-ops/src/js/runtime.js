@@ -104,13 +104,18 @@ function __bl_enum_ids(prop) {
 function __bl_coerce(id, prop, value) {
   const where = "bpy.ops." + id + "()";
   if (prop.kind === "collection") {
-    /* A sequence of property-group objects, as bpy takes a list of dicts for a CollectionProperty. */
-    if (!Array.isArray(value)) {
+    /* An RNA collection property: a list of structs, each given as an object of its fields
+       ({name: "a.png"}) or as a bare string, which names it. */
+    const list = __bl_seq(value);
+    if (list === null) {
       throw new TypeError(where + ": '" + prop.name + "' expects a sequence of objects");
     }
-    return value.map(function (item) {
+    return list.map(function (item) {
+      if (typeof item === "string") {
+        return { name: item };
+      }
       if (item === null || typeof item !== "object" || Array.isArray(item)) {
-        throw new TypeError(where + ": '" + prop.name + "' expects a sequence of objects");
+        throw new TypeError(where + ": '" + prop.name + "' expects objects or strings");
       }
       return Object.assign({}, item);
     });

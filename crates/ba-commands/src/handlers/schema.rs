@@ -796,6 +796,7 @@ fn native_default(value: &ba_bl_ops::PropDefault) -> Value {
         PropDefault::Ints(values) => json!(values),
         PropDefault::Floats(values) => json!(values),
         PropDefault::Bools(values) => json!(values),
+        PropDefault::Strs(values) => json!(values),
     }
 }
 
