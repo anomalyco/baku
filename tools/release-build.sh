@@ -71,7 +71,7 @@ if [ "$platform" = linux-x64 ]; then
     while IFS= read -r p; do
       case "$p" in "" | '$ORIGIN' | '$ORIGIN/'*) ;; *) bad="$bad\n$rel searches $p" ;; esac
     done <<< "$paths"
-    symbols="$(objdump -T "$file" 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^\(?GLIBC/) print $i }' | tr -d '()' | tr '\n' ' ')"
+    symbols="$({ objdump -T "$file" 2>/dev/null || true; } | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^\(?GLIBC/) print $i }' | tr -d '()' | tr '\n' ' ')"
     glibc="$(newest GLIBC_ <<< "$symbols")"
     glibcxx="$(newest GLIBCXX_ <<< "$symbols")"
     if [ -n "$glibc" ] && newer "$glibc" 2.28; then bad="$bad\n$rel needs GLIBC_$glibc (floor 2.28)"; fi
