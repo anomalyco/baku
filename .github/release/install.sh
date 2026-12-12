@@ -129,6 +129,18 @@ if [ -n "${BAKU_RELEASE_URL:-}" ]; then
   base="${BAKU_RELEASE_URL%/}"
   channel="${BAKU_CHANNEL:-local}"
 elif [ -n "$install_version" ]; then
+  # It goes into a URL, so it must be a SemVer version, v?X.Y.Z[-prerelease], and nothing that
+  # could point the download elsewhere (no /, .., % or newline).
+  semver="${install_version#v}"
+  core="${semver%%-*}"
+  pre=""
+  [ "$core" = "$semver" ] || pre="${semver#*-}"
+  bad_version() { fail "--version must be a version like 1.2.3 or 1.2.3-beta.1, not '$install_version'"; }
+  case "$core" in "" | *[!0-9.]* | .* | *. | *..*) bad_version ;; esac
+  [ "$(printf '%s' "$core" | tr -cd . | wc -c | tr -d ' ')" = 2 ] || bad_version
+  if [ "$core" != "$semver" ]; then
+    case "$pre" in "" | *[!0-9A-Za-z.-]* | *..*) bad_version ;; esac
+  fi
   channel="stable"
   base="https://github.com/$repo/releases/download/v${install_version#v}"
 else
