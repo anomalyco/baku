@@ -6,7 +6,7 @@
 #
 #   baku-<version>-darwin-arm64.tar.xz   bin/ba (anomaly.baku.cli), bin/ba-daemon
 #                                        (anomaly.baku.daemon, entitlements.plist), Blender's
-#                                        Python (anomaly.baku.python, the same entitlements) and
+#                                        Python (anomaly.baku.python, no entitlements) and
 #                                        every Mach-O library under lib/; notarized, not stapled (bare
 #                                        Mach-O files cannot hold a ticket; Gatekeeper finds the
 #                                        ticket online, and curl downloads carry no quarantine)
@@ -21,6 +21,7 @@ build=$(cd "$1" && pwd)
 out=$2
 release=$(cd "$(dirname "$0")" && pwd)
 archive=$(archive darwin-arm64)
+PYTHON=lib/5.3/python/bin/python3.13
 prefix=${archive%.tar.xz}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -43,18 +44,19 @@ while IFS= read -r file; do
   case "$file" in bin/"$CLI" | bin/"$CLI-daemon" | lib/*) ;; *) die "Unexpected code in $archive: $file" ;; esac
   [ "$(lipo -archs "$root/$file")" = arm64 ] || die "$file is not a thin arm64 Mach-O."
   if [ "${file#lib/}" = "$file" ]; then continue; fi
-  # The one executable under lib/ is Blender's Python interpreter (WITH_PYTHON_INSTALL).
+  # The one executable under lib/ is Blender's Python interpreter (WITH_PYTHON_INSTALL), by exact
+  # path: a Blender or Python update comes back through review here.
   case "$(file -b "$root/$file")" in
-    *executable*) [[ "$file" =~ ^lib/[0-9.]+/python/bin/python3\.[0-9]+$ ]] || die "Unexpected executable in lib/: $file" ;;
+    *executable*) [ "$file" = "$PYTHON" ] || die "Unexpected executable in lib/: $file" ;;
   esac
 done < "$work/macho"
 echo "Signing $(wc -l < "$work/macho" | tr -d ' ') Mach-O files."
 
 # Libraries first, then the executables that load them.
-grep '^lib/' "$work/macho" | grep -v '/python/bin/' | while IFS= read -r file; do sign "$root/$file" > /dev/null; done
-grep '/python/bin/' "$work/macho" | while IFS= read -r file; do
-  sign --identifier "$ID.python" --entitlements "$release/entitlements.plist" "$root/$file"
-done
+grep '^lib/' "$work/macho" | grep -vxF "$PYTHON" | while IFS= read -r file; do sign "$root/$file" > /dev/null; done
+# Hardened runtime, no entitlements: nothing in Baku runs it (bpy embeds Python in ba-daemon, the
+# library starts no subprocess, and script.run is JavaScript); it ships because Blender installs it.
+if grep -qxF "$PYTHON" "$work/macho"; then sign --identifier "$ID.python" "$root/$PYTHON"; fi
 sign --identifier "$ID.daemon" --entitlements "$release/entitlements.plist" "$root/bin/$CLI-daemon"
 sign --identifier "$ID.cli" "$root/bin/$CLI"
 while IFS= read -r file; do
