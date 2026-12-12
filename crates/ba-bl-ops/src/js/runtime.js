@@ -182,17 +182,21 @@ function __bl_coerce(id, prop, value) {
   return value;
 }
 
-/* A context view: everything reads through C, except the three members an override replaces. */
+/* A context view: everything reads through C, except the members an override replaces. The
+   three selection members are the usual ones; any other key (animated_id, nla_strip,
+   constraint, armature, active_bone, ...) is a context pointer the operator reads, as
+   bpy's temp_override() provides it. */
 function __bl_context(C, override_) {
   if (override_ === null || override_ === undefined) {
+    return C;
+  }
+  const keys = Object.keys(override_);
+  if (keys.length === 0) {
     return C;
   }
   const active = override_.active_object;
   const object = override_.object;
   const selected = override_.selected_objects;
-  if (active === undefined && object === undefined && selected === undefined) {
-    return C;
-  }
   const ctx = Object.create(C);
   const active_ = active !== undefined ? active : object;
   if (active_ !== undefined) {
@@ -208,6 +212,13 @@ function __bl_context(C, override_) {
       configurable: true,
       get: function () { return list.filter(function (ob) { return ob.is_editable; }); },
     });
+  }
+  for (const key of keys) {
+    if (key === "active_object" || key === "object" || key === "selected_objects") {
+      continue;
+    }
+    const value = override_[key];
+    Object.defineProperty(ctx, key, { configurable: true, get: function () { return value; } });
   }
   return ctx;
 }
