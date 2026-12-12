@@ -10,18 +10,22 @@
 #                     stable release yet
 # BAKU_INSTALL_VERSION a stable version to install instead, from its GitHub release (or
 #                     sh -s -- --version <version>)
-# BAKU_PREFIX         where @NAME@ goes (bin/ and lib/): default ${XDG_DATA_HOME:-~/.local/share}/@APP@
+# BAKU_PREFIX         where @NAME@ goes: default ${XDG_DATA_HOME:-~/.local/share}/@APP@, holding
+#                     versions/<version>/ (bin/, lib/, skills/), current -> versions/<version>
+#                     and install.json, the receipt an update reads
 # BAKU_INSTALL        directory for the @CLI@ link: default ~/.local/bin
 # BAKU_RELEASE_URL    a URL (https://, http:// or file://) of a directory holding a release's files
 #                     and SHA256SUMS, instead of the release service: a mirror, a local build, or a
 #                     GitHub release fetched with `gh release download`
 #
-# Every download must match the release's SHA256SUMS. When this script carries a release key,
-# SHA256SUMS must carry its ed25519 signature, checked with OpenSSL 3 (SHA256SUMS.sig) or, where
-# there's none (stock macOS has LibreSSL, RHEL 8 OpenSSL 1.1), with ssh-keygen -Y verify from
-# OpenSSH 8.1 or later (SHA256SUMS.sshsig). With neither, nothing is installed unless
-# BAKU_ALLOW_UNVERIFIED=1 or --allow-unverified (sh -s -- --allow-unverified) says to go on with
-# the checksums alone.
+# Every download must match the release's SHA256SUMS, and SHA256SUMS must carry the release key's
+# ed25519 signature, checked with OpenSSL 3 (SHA256SUMS.sig; openssl, or openssl3 as EPEL installs
+# it on RHEL 8) or, where there's none (stock macOS has LibreSSL), with ssh-keygen -Y verify from
+# OpenSSH 8.1 or later (SHA256SUMS.sshsig). Without either, nothing is installed.
+#
+# An update unpacks the new version beside the running one and swaps current to it in one rename,
+# so a daemon still running the previous version keeps its files: the previous version stays until
+# the next install, which removes it.
 # Linux x64 with glibc 2.28 or newer, zstd to unpack it, and the X11 and OpenGL client libraries
 # stock Blender needs too (libX11, libXext, libSM, libICE, libGL), or macOS on Apple silicon. GPU
 # rendering needs the NVIDIA driver (Cycles CUDA/OptiX, EEVEE on Vulkan) on Linux; Metal on macOS.
@@ -50,25 +54,22 @@ esac
 prefix="${BAKU_PREFIX:-${XDG_DATA_HOME:-$HOME/.local/share}/$app}"
 prefix="${prefix%/}"
 dir="${BAKU_INSTALL:-$HOME/.local/bin}"
-# ours <dir>: whether <dir> is a prefix this script installed (its receipt, install.json, which an
-# update reads).
+# ours <dir>: whether <dir> is a prefix this script installed (its receipt, install.json).
 ours() {
-  [ -f "$1/install.json" ] && grep -q "\"app\":\"$app\"" "$1/install.json"
-}
-
-# link <name>: $dir/<name> -> $prefix/bin/<name>; a file there that isn't a link stays.
-link() {
-  if [ -e "$dir/$1" ] && [ ! -L "$dir/$1" ]; then
-    fail "$dir/$1 exists and is not a link; remove it, or set BAKU_INSTALL to another directory"
-  fi
-  ln -sfn "$prefix/bin/$1" "$dir/$1"
+  { [ -f "$1/install.json" ] && grep -q "\"app\":\"$app\"" "$1/install.json"; } ||
+    [ "$(ls -A "$1" 2>/dev/null)" = versions ] # an install that stopped before its receipt
 }
 
 uninstall() {
+  # Links this script made: to current/ now, to the prefix itself before versioned installs.
   for file in "$cli" "$cli-daemon"; do
-    if [ -L "$dir/$file" ] && [ "$(readlink "$dir/$file")" = "$prefix/bin/$file" ]; then
-      rm -f "$dir/$file"
-      echo "Removed $dir/$file"
+    if [ -L "$dir/$file" ]; then
+      case "$(readlink "$dir/$file")" in
+        "$prefix/current/bin/$file" | "$prefix/bin/$file")
+          rm -f "$dir/$file"
+          echo "Removed $dir/$file"
+          ;;
+      esac
     fi
   done
   if ours "$prefix"; then
@@ -79,13 +80,11 @@ uninstall() {
 }
 
 action=install
-allow_unverified="${BAKU_ALLOW_UNVERIFIED:-}"
 install_version="${BAKU_INSTALL_VERSION:-}"
-usage="usage: install.sh [install|uninstall] [--version <version>] [--allow-unverified]"
+usage="usage: install.sh [install|uninstall] [--version <version>]"
 while [ $# -gt 0 ]; do
   case "$1" in
     install | uninstall) action="$1" ;;
-    --allow-unverified) allow_unverified=1 ;;
     --version) [ $# -gt 1 ] || fail "$usage"; install_version="$2"; shift ;;
     --version=*) install_version="${1#--version=}" ;;
     *) fail "$usage" ;;
@@ -96,6 +95,7 @@ if [ "$action" = uninstall ]; then
   uninstall
   exit 0
 fi
+[ -n "$signing_key" ] || fail "this install script carries no release key, so it can't verify a release"
 
 if [ "$platform" = linux-x64 ]; then
   glibc="$(ldd --version 2>/dev/null | head -n 1 | sed -n 's/.* \([0-9][0-9]*\)\.\([0-9][0-9]*\)$/\1 \2/p')"
@@ -116,9 +116,9 @@ if [ -e "$prefix" ] && ! ours "$prefix"; then
   fail "$prefix exists and is not a $name install; remove it, or set BAKU_PREFIX to another directory"
 fi
 
-mkdir -p "$(dirname "$prefix")"
-# Unpacked beside the prefix, so the final move is a rename on one filesystem.
-tmp="$(mktemp -d "$(dirname "$prefix")/.$app-install.XXXXXX")"
+mkdir -p "$prefix/versions"
+# Unpacked beside the versions, so putting one in place is a rename on one filesystem.
+tmp="$(mktemp -d "$prefix/versions/.install.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
 # A file comes from $base/<name> (BAKU_RELEASE_URL or a GitHub release), else from the release
@@ -180,35 +180,45 @@ fetch() {
 
 fetch SHA256SUMS sha256sums || fail "no SHA256SUMS at $where"
 verified=""
-unverified=""
-if [ -n "$signing_key" ]; then
-  if command -v openssl >/dev/null 2>&1 && openssl pkeyutl -help 2>&1 | grep -q -- '-rawin'; then
-    fetch SHA256SUMS.sig sha256sums-sig || fail "the release at $where is not signed (no SHA256SUMS.sig)"
-    printf -- '-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n' "$signing_key" > "$tmp/release.pub"
-    openssl pkeyutl -verify -pubin -inkey "$tmp/release.pub" -rawin -in "$tmp/SHA256SUMS" -sigfile "$tmp/SHA256SUMS.sig" >/dev/null 2>&1 ||
-      fail "SHA256SUMS does not carry the release key's signature; refusing to install"
-    verified="OpenSSL"
-  # OpenSSH before 8.1 has no -Y, and says so; any other failure is the signature's.
-  elif [ -n "$ssh_key" ] && command -v ssh-keygen >/dev/null 2>&1 && ! ssh-keygen -Y verify </dev/null 2>&1 | grep -qi -e 'illegal option' -e 'unknown option' -e 'unsupported operation'; then
-    fetch SHA256SUMS.sshsig sha256sums-sshsig || fail "the release at $where has no signature ssh-keygen reads (no SHA256SUMS.sshsig)"
-    printf 'release namespaces="%s" ssh-ed25519 %s\n' "$id" "$ssh_key" > "$tmp/signers"
-    ssh-keygen -Y verify -f "$tmp/signers" -I release -n "$id" -s "$tmp/SHA256SUMS.sshsig" < "$tmp/SHA256SUMS" >/dev/null 2>&1 ||
-      fail "SHA256SUMS does not carry the release key's signature; refusing to install"
-    verified="ssh-keygen"
-  else
-    unverified="$( (openssl version || echo "no openssl") 2>/dev/null | head -n 1), and no ssh-keygen with -Y verify"
-    [ -n "$allow_unverified" ] ||
-      fail "can't check the release's signature: that needs OpenSSL 3 or ssh-keygen from OpenSSH 8.1 or later, and this system has $unverified. Install one, or run again with BAKU_ALLOW_UNVERIFIED=1 (or sh -s -- --allow-unverified) to install on the checksums alone"
-    echo "$cli: warning: the release's signature was NOT verified ($unverified); the downloads are checked against SHA256SUMS only, as you asked." >&2
+# OpenSSL 3 checks ed25519 (pkeyutl -rawin); RHEL 8 ships 1.1.1 as openssl and OpenSSL 3 from EPEL
+# as openssl3, so either name will do.
+ossl=""
+for candidate in openssl openssl3; do
+  if command -v "$candidate" >/dev/null 2>&1 && "$candidate" pkeyutl -help 2>&1 | grep -q -- '-rawin'; then
+    ossl="$candidate"
+    break
   fi
+done
+if [ -n "$ossl" ]; then
+  fetch SHA256SUMS.sig sha256sums-sig || fail "the release at $where is not signed (no SHA256SUMS.sig)"
+  printf -- '-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n' "$signing_key" > "$tmp/release.pub"
+  "$ossl" pkeyutl -verify -pubin -inkey "$tmp/release.pub" -rawin -in "$tmp/SHA256SUMS" -sigfile "$tmp/SHA256SUMS.sig" >/dev/null 2>&1 ||
+    fail "SHA256SUMS does not carry the release key's signature; refusing to install"
+  verified="$ossl"
+# OpenSSH before 8.1 has no -Y, and says so; any other failure is the signature's.
+elif [ -n "$ssh_key" ] && command -v ssh-keygen >/dev/null 2>&1 && ! ssh-keygen -Y verify </dev/null 2>&1 | grep -qi -e 'illegal option' -e 'unknown option' -e 'unsupported operation'; then
+  fetch SHA256SUMS.sshsig sha256sums-sshsig || fail "the release at $where has no signature ssh-keygen reads (no SHA256SUMS.sshsig)"
+  printf 'release namespaces="%s" ssh-ed25519 %s\n' "$id" "$ssh_key" > "$tmp/signers"
+  ssh-keygen -Y verify -f "$tmp/signers" -I release -n "$id" -s "$tmp/SHA256SUMS.sshsig" < "$tmp/SHA256SUMS" >/dev/null 2>&1 ||
+    fail "SHA256SUMS does not carry the release key's signature; refusing to install"
+  verified="ssh-keygen"
+else
+  fail "can't check the release's signature: that needs OpenSSL 3 or ssh-keygen from OpenSSH 8.1 or later, and this system has $( (openssl version || echo "no openssl") 2>/dev/null | head -n 1) and no ssh-keygen with -Y verify.
+On RHEL 8, Rocky 8 or Alma 8: dnf install epel-release && dnf install openssl3, then run this again"
 fi
-[ -z "$verified" ] || echo "Verified the release's signature ($verified)."
+echo "Verified the release's signature ($verified)."
 
 archive="$(awk -v re="^$app-.+-$platform\\\\.$ext\$" '$2 ~ re { print $2; exit }' "$tmp/SHA256SUMS")"
 [ -n "$archive" ] || fail "the release at $where has no $platform build"
 version="${archive#"$app-"}"
 version="${version%"-$platform.$ext"}"
+# It names a folder: a version's characters only.
+case "$version" in "" | .* | *[!0-9A-Za-z.-]* | *..*) fail "the release at $where has an unexpected version '$version'" ;; esac
 expected="$(awk -v f="$archive" '$2 == f { print $1 }' "$tmp/SHA256SUMS")"
+if [ "$(readlink "$prefix/current" 2>/dev/null)" = "versions/$version" ] && [ -x "$prefix/versions/$version/bin/$cli" ]; then
+  echo "$name $version is already installed and current."
+  exit 0
+fi
 url="${base:-$service/files/$expected}/$archive"
 echo "Downloading $name $version ($channel) for $platform..."
 curl -fSL --progress-bar -o "$tmp/$archive" "$url" || fail "could not download $url"
@@ -235,30 +245,65 @@ Install them, then run this again:
   Fedora, RHEL, Rocky:   dnf install libX11 libXext libSM libICE libglvnd-glx"
 fi
 
-# Only an install from a channel updates itself; one from elsewhere (BAKU_RELEASE_URL without
-# BAKU_CHANNEL) writes a receipt without one.
-root="$(cd "$(dirname "$prefix")" && pwd -P)/$(basename "$prefix")"
+# The receipt: only an install from a channel updates itself; one from elsewhere (BAKU_RELEASE_URL
+# without BAKU_CHANNEL) has none.
+root="$(cd "$prefix" && pwd -P)"
+escaped="$(printf '%s' "$root" | sed 's/[\\"]/\\&/g')"
 case "$channel" in
-  stable | dev) printf '{"app":"%s","artifact":"cli","channel":"%s","method":"direct","root":"%s"}\n' "$app" "$channel" "$(printf '%s' "$root" | sed 's/[\\"]/\\&/g')" > "$new/install.json" ;;
-  *) printf '{"app":"%s","artifact":"cli","method":"direct","root":"%s"}\n' "$app" "$(printf '%s' "$root" | sed 's/[\\"]/\\&/g')" > "$new/install.json" ;;
+  stable | dev) printf '{"app":"%s","artifact":"cli","channel":"%s","method":"direct","root":"%s"}\n' "$app" "$channel" "$escaped" > "$tmp/install.json" ;;
+  *) printf '{"app":"%s","artifact":"cli","method":"direct","root":"%s"}\n' "$app" "$escaped" > "$tmp/install.json" ;;
 esac
 
-# The old prefix is moved aside, not deleted, until the new one is in place: a running daemon
-# keeps the files it has open either way.
-if [ -e "$prefix" ]; then
-  mv "$prefix" "$tmp/previous"
+# An install from before versioned folders (bin/ and lib/ in the prefix itself) becomes the
+# previous version, kept until the next install like any other.
+previous=""
+if [ -d "$prefix/bin" ] && [ ! -L "$prefix/current" ]; then
+  previous="flat"
+  mkdir "$prefix/versions/$previous"
+  for entry in bin lib skills LICENSE; do
+    [ ! -e "$prefix/$entry" ] || mv "$prefix/$entry" "$prefix/versions/$previous/"
+  done
+elif [ -L "$prefix/current" ]; then
+  previous="$(readlink "$prefix/current")"
+  previous="${previous#versions/}"
 fi
-mv "$new" "$prefix"
-mkdir -p "$dir"
-link "$cli"
 
-echo "Installed $("$prefix/bin/$cli" --version) to $prefix, linked from $dir/$cli"
-if [ -n "$unverified" ]; then
-  echo "Signature NOT verified ($unverified)."
+# A leftover copy of this version that isn't current (a failed or older install) is replaced.
+rm -rf "$prefix/versions/$version"
+mv "$new" "$prefix/versions/$version"
+# current moves in one rename, so it always names a whole version.
+ln -s "versions/$version" "$tmp/current"
+case "$platform" in
+  linux-*) mv -T "$tmp/current" "$prefix/current" ;;
+  darwin-*) mv -h "$tmp/current" "$prefix/current" ;;
+esac
+mv -f "$tmp/install.json" "$prefix/install.json"
+
+# Keep the current version and the one before it, which a daemon may still be running.
+for old in "$prefix"/versions/* "$prefix"/versions/.[!.]*; do
+  [ -e "$old" ] || continue
+  case "$(basename "$old")" in
+    "$version" | "$previous" | "$(basename "$tmp")") ;;
+    *) rm -rf "$old" ;;
+  esac
+done
+
+mkdir -p "$dir"
+if [ -e "$dir/$cli" ] && [ ! -L "$dir/$cli" ]; then
+  fail "$dir/$cli exists and is not a link; remove it, or set BAKU_INSTALL to another directory"
 fi
+ln -sfn "$prefix/current/bin/$cli" "$dir/$cli"
+# The ba-daemon link earlier installs made; ba finds ba-daemon beside its own path.
+if [ -L "$dir/$cli-daemon" ] && [ "$(readlink "$dir/$cli-daemon")" = "$prefix/bin/$cli-daemon" ]; then
+  rm -f "$dir/$cli-daemon"
+fi
+
+echo "Installed $("$prefix/current/bin/$cli" --version) to $prefix/versions/$version, linked from $dir/$cli"
 case ":$PATH:" in
   *":$dir:"*) ;;
   *) echo "Add $dir to your PATH to run $cli, for example:"
      echo "  export PATH=\"$dir:\$PATH\"" ;;
 esac
-echo "A session already running keeps the previous build until: $cli session.save, then $cli session.shutdown."
+if [ -n "$previous" ] && [ "$previous" != "$version" ]; then
+  echo "A session already running keeps $previous until: $cli session.save, then $cli session.shutdown."
+fi
