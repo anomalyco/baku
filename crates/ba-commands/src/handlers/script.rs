@@ -3243,6 +3243,34 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         let has_override = override_value
             .as_object()
             .is_some_and(|object| !object.is_empty());
+        if canonical_operator(op) == "uv.export_layout" {
+            // The io_mesh_uv_layout add-on is a native port: poll its own context (stock's
+            // active_object is a mesh with a UV layer), then write the layout.
+            let polled = crate::handlers::asset::poll_uv_layout(&override_value).map_err(|e| {
+                CommandError::new(ErrorCode::BlenderError, format!("Operator '{op}': {e}"))
+            })?;
+            if !polled {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidState,
+                    format!("Operator '{}' poll() is false in this context", op),
+                )
+                .with_hint("uv.export_layout needs an active mesh object with a UV layer; supply context_override with active_object/selected_objects to pick another one.")
+                .with_details(json!({"op": op, "context_override": override_value})));
+            }
+            let started = Instant::now();
+            let result =
+                crate::handlers::asset::export_uv_layout(ctx.engine, &args, &override_value)
+                    .map_err(|e| {
+                        CommandError::new(ErrorCode::BlenderError, format!("Operator '{op}': {e}"))
+                    })?;
+            return Ok(json!({
+                "op": op,
+                "polled": true,
+                "status": ["FINISHED"],
+                "elapsed_ms": round3(started.elapsed().as_secs_f64() * 1000.0),
+                "files": result.get("files").cloned().unwrap_or(Value::Null),
+            }));
+        }
         if matches!(op, "import_scene.gltf" | "export_scene.gltf") {
             let path = args["filepath"]
                 .as_str()
@@ -3363,7 +3391,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         // The native operators run in the bl_ops runtime (bpy.ops checks __bl_ops first), so a
         // call reaching here means that check was bypassed: refuse rather than fall back to the
         // stock Python operator, which a build without Python does not have at all.
-        if ba_bl_ops::is_native_bl_op(&canonical_operator(&op)) {
+        // uv.export_layout's metadata lives in the bl_ops table (schema.search and
+        // schema.describe expose it), but its body is the native exporter, reached here.
+        let native_exporter = canonical_operator(&op) == "uv.export_layout";
+        if !native_exporter && ba_bl_ops::is_native_bl_op(&canonical_operator(&op)) {
             return Err(cx.error(&format!(
                 "bpy.ops.{shown} is a native bl_ops operator and runs through the bl_ops module, not RNA"
             )));
@@ -3373,6 +3404,12 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .and_then(|t| serde_json::from_str(&t).ok())
         };
         if args.get(1).is_null() {
+            if native_exporter {
+                return match crate::handlers::asset::poll_uv_layout(&Value::Null) {
+                    Ok(polled) => Ok(Val::bool(polled)),
+                    Err(error) => Err(cx.error(&format!("bpy.ops.{shown}: {error}"))),
+                };
+            }
             if matches!(op.as_str(), "import_scene.gltf" | "export_scene.gltf") {
                 return Ok(Val::bool(true));
             }
