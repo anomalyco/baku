@@ -16,6 +16,7 @@ pub const BLENDER_VERSION: &str = "5.3.0";
 mod specs_b5;
 
 mod specs_poselib;
+mod specs_svg;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PropKind {
@@ -1103,6 +1104,7 @@ pub static BATCHES: &[&[OpSpec]] = &[
     specs_b5::SPECS,
     specs_uv_layout::SPECS,
     specs_poselib::SPECS,
+    specs_svg::SPECS,
 ];
 
 /// Whether the identifier, canonical lowercase category.name, is implemented natively.

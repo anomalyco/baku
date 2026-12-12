@@ -3289,6 +3289,25 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 json!({"op":op,"polled":true,"status":["FINISHED"],"elapsed_ms":round3(started.elapsed().as_secs_f64()*1000.)}),
             );
         }
+        if canonical_operator(op) == "import_curve.svg" {
+            let started = Instant::now();
+            let outcome = crate::handlers::asset::import_svg_operator(ctx.engine, &args)
+                .map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?;
+            let (status, reports) = match outcome {
+                crate::handlers::asset::svg::Outcome::Finished => (json!(["FINISHED"]), json!([])),
+                crate::handlers::asset::svg::Outcome::Cancelled(message) => (
+                    json!(["CANCELLED"]),
+                    if message.is_empty() {
+                        json!([])
+                    } else {
+                        json!([{"type": "WARNING", "message": message}])
+                    },
+                ),
+            };
+            return Ok(
+                json!({"op":op,"polled":true,"status":status,"reports":reports,"elapsed_ms":round3(started.elapsed().as_secs_f64()*1000.)}),
+            );
+        }
         let polled = ctx.engine.op_poll(op).map_err(|e| {
             if e.code == blender_sys::BA_ERR_OP_REFUSED {
                 return crate::handlers::session::map_shim_err(e);
@@ -3391,10 +3410,11 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         // The native operators run in the bl_ops runtime (bpy.ops checks __bl_ops first), so a
         // call reaching here means that check was bypassed: refuse rather than fall back to the
         // stock Python operator, which a build without Python does not have at all.
-        // uv.export_layout's metadata lives in the bl_ops table (schema.search and
-        // schema.describe expose it), but its body is the native exporter, reached here.
-        let native_exporter = canonical_operator(&op) == "uv.export_layout";
-        if !native_exporter && ba_bl_ops::is_native_bl_op(&canonical_operator(&op)) {
+        // Host-dispatched native Rust I/O operators live in the bl_ops metadata table (so
+        // schema.search/describe expose them), while their bodies run behind op_call here.
+        let canonical = canonical_operator(&op);
+        let host_dispatched = matches!(canonical.as_str(), "uv.export_layout" | "import_curve.svg");
+        if !host_dispatched && ba_bl_ops::is_native_bl_op(&canonical) {
             return Err(cx.error(&format!(
                 "bpy.ops.{shown} is a native bl_ops operator and runs through the bl_ops module, not RNA"
             )));
@@ -3404,13 +3424,16 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .and_then(|t| serde_json::from_str(&t).ok())
         };
         if args.get(1).is_null() {
-            if native_exporter {
+            if canonical == "uv.export_layout" {
                 return match crate::handlers::asset::poll_uv_layout(&Value::Null) {
                     Ok(polled) => Ok(Val::bool(polled)),
                     Err(error) => Err(cx.error(&format!("bpy.ops.{shown}: {error}"))),
                 };
             }
-            if matches!(op.as_str(), "import_scene.gltf" | "export_scene.gltf") {
+            if matches!(
+                canonical.as_str(),
+                "import_scene.gltf" | "export_scene.gltf" | "import_curve.svg"
+            ) {
                 return Ok(Val::bool(true));
             }
             let polled = with_session(|ctx, _| ctx.engine.op_poll(&op));
