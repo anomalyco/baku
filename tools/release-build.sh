@@ -6,12 +6,14 @@
 #                            @loader_path/../lib on macOS), wherever the prefix is unpacked
 #   lib/                     the lib tree: libbaku, Blender's libraries in lib/lib and
 #                            its data dir (5.3/: Python, scripts, Cycles kernels)
+#   skills/baku/             the agent skill (.opencode/skills/baku), which the README's setup
+#                            has agents copy
 #
 # into <out>/baku-<version>-<platform>.tar.zst (Linux) or .tar.xz (macOS, whose tar reads no zstd).
 # It refuses the package when any executable or library in it searches an absolute directory for
 # libraries, when (Linux) one needs a newer glibc or libstdc++ than RHEL 8's (Blender's own floor:
-# glibc 2.28), or when the packed `ba --version`, run from a copy elsewhere, doesn't name the
-# version. The release workflow runs it; it also works locally.
+# glibc 2.28), when the skill is missing, or when the packed `ba --version`, run from a copy
+# elsewhere, doesn't name the version. The release workflow runs it; it also works locally.
 #
 # usage: tools/release-build.sh <out>
 # Environment: RELEASE_VERSION, PLATFORM (linux-x64 or darwin-arm64), BAKU_LIB_DIR.
@@ -50,9 +52,13 @@ rm -rf "$pkg/lib/include" "$pkg/lib/blender-launcher" "$pkg/lib/blender.desktop"
   "$pkg/lib/blender.svg" "$pkg/lib/blender-symbolic.svg" "$pkg/lib/blender-system-info.sh" \
   "$pkg/lib/blender-thumbnailer"
 cp LICENSE "$pkg/LICENSE"
+# The agent skill the README's setup points at (~/.local/share/baku/skills/baku).
+mkdir -p "$pkg/skills"
+cp -R .opencode/skills/baku "$pkg/skills/baku"
 
 # ---- Gates ------------------------------------------------------------------------------------
 bad=""
+[ -s "$pkg/skills/baku/SKILL.md" ] || bad="$bad\nno skills/baku/SKILL.md"
 # Links stay inside the package (a repeated local install can leave absolute self-links).
 while IFS= read -r link; do
   case "$(readlink "$link")" in /* | *..*) bad="$bad
