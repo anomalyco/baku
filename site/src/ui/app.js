@@ -60,8 +60,10 @@ function toStill(why) {
   if (gone) return; gone = true; stop();
   if (engine) { try { engine.dispose(); } catch (e) { /* */ } engine = null; }
   $('.hero').removeAttribute('style');
+  $('.stack').removeAttribute('style');
   $('.hero').after($('#signature'));
   $('#signature').removeAttribute('style');
+  $('.card').removeAttribute('style'); $('.landing').removeAttribute('style');
   const c = $('#gl'); if (c) c.remove(); $('#cube').style.visibility = '';
   cls.remove('gl', 'gl-on', 'deep'); cls.add('fb'); root.style.removeProperty('--card-o'); root.dataset.fallback = why;      // (`fb` + data-fallback: what the checks read)
 }
@@ -71,14 +73,18 @@ function toStill(why) {
 function cubeBox() {
   const r = $('.frame').getBoundingClientRect(), tag = $('.tagline').getBoundingClientRect();
   const top = $('.hero').getBoundingClientRect().top;
+  const stack = $('.stack').getBoundingClientRect();
+  const pill = $('.hero .pill').getBoundingClientRect();
+  const textHeight = $('.more').getBoundingClientRect().bottom - stack.top;
   return { cx: r.left + r.width / 2, cy: r.top + r.height / 2 - top, size: r.height,
+    textCenter: stack.top + textHeight / 2 - top, textHeight, textWidth: Math.max(tag.width, pill.width),
     tagline: tag.top + tag.height / 2 - top, width: innerWidth };
 }
 
 // The signature dives into the pupil and reappears from the same vanishing point in space.
 // Opposite print-colour shadows pull apart in transit and register again on landing.
 function signaturePath() {
-  const el = $('#signature'), hero = $('.hero');
+  const el = $('#signature'), hero = $('.hero'), stack = $('.stack');
   const footer = $('.landing footer');
   let dx, dy;
   const measure = () => {
@@ -87,13 +93,16 @@ function signaturePath() {
   };
   measure();
   return { measure, update(p) {
-    const opacity = 1 - smooth(0.018, 0.128, p);
+    const opacity = 1 - smooth(0, 0.075, p);
+    // As the eye comes forward, recede the lettering without sliding
+    // Downloads into the signature. Skip style churn once out of sight.
+    if (p <= 0.075 || stack.style.transform) {
+      stack.style.transform = calm || !p || !opacity ? '' : `scale(${1 - p * 4})`;
+    }
     hero.style.opacity = opacity;
     hero.style.pointerEvents = opacity ? '' : 'none';
-    const landing = p > 0.5;
-    // A narrow landing has no side margin. Let the same signature scroll in
-    // below the legal line and link, never across a download button.
-    const docked = landing && innerWidth < 768;
+    // Keep the landing centred too, below the legal line and link.
+    const docked = p > 0.5;
     if (docked !== (el.parentElement === footer)) {
       if (docked) { el.removeAttribute('style'); footer.append(el); }
       else { hero.after(el); measure(); }
@@ -102,17 +111,17 @@ function signaturePath() {
       el.style.opacity = smooth(0.91, 0.985, p);
       return;
     }
-    const flight = landing ? 1 - smooth(0.695, 0.94, p) : smooth(0.035, 0.291, p);
+    const flight = smooth(0.033, 0.255, p);
     const arc = Math.sin(Math.PI * flight);
     el.style.opacity = 1 - smooth(0.92, 1, flight);
     el.style.visibility = flight === 1 ? 'hidden' : '';
-    el.style.color = landing || p > 0.23 ? 'var(--cream)' : 'var(--ink)';
+    el.style.color = p > 0.215 ? 'var(--cream)' : 'var(--ink)';
     if (calm) return;
-    const side = innerWidth < 768 ? 0.27 : 0.065;
-    const x = dx * flight + innerWidth * side * arc * (landing ? -1 : 1);
+    const side = innerWidth < 768 ? 0.27 : 0.19;
+    const x = dx * flight + innerWidth * side * arc;
     const y = dy * flight - innerHeight * 0.12 * arc;
-    el.style.transform = flight ? `translate3d(${x}px,${y}px,0) rotate(${arc * (landing ? -17 : 22)}deg) scale(${1 - flight * 0.78 + arc * 0.65})` : '';
-    el.style.filter = flight ? `drop-shadow(${-4 * arc}px 0 var(--cyan)) drop-shadow(${4 * arc}px 0 var(--magenta))` : '';
+    el.style.transform = flight ? `translate3d(${x}px,${y}px,0) rotate(${arc * 22}deg) scale(${1 - flight * 0.78 + arc * 0.65})` : '';
+    el.style.filter = flight > 0 && flight < 1 ? `drop-shadow(${-4 * arc}px 0 var(--cyan)) drop-shadow(${4 * arc}px 0 var(--magenta))` : '';
   }};
 }
 
@@ -127,32 +136,56 @@ async function startGL() {
   } catch (e) { console.warn('[baku] the engine did not start; the still page instead:', e); return toStill('no engine'); }
   if (gone) { try { engine.dispose(); } catch (e) { /* */ } engine = null; return; }
   cls.add('gl-on');
+  box = cubeBox();
+  engine.setCubeBox?.(box);
+  document.fonts.ready.then(() => engine?.setCubeBox?.(cubeBox()));
   const signature = signaturePath();
   const debug = engine._debug;
   const report = window.__baku = {
     backend: debug?.engine.backend, tier: debug?.tier, adapter: debug?.adapter?.vendor,
-    reducedMotion: calm, assets: debug?.engine.status
+    reducedMotion: calm, assets: debug?.engine.status, progress: 0
   };
   engine.onStats?.(s => { report.stats = s; report.backend = s.backend; });
   if (engine.onLost) engine.onLost(() => toStill('device lost'));
 
-  // the scroll: the browser's own position, eased (lerp 0.08 a frame at 60 Hz, the same pace at any refresh rate), 0..1 over the page
-  const range = () => Math.max(1, root.scrollHeight - innerHeight), target = () => Math.min(1, Math.max(0, scrollY / range()));
-  let p = target(), sent = -1, last = performance.now();
+  // Read native scroll on demand, easing only while catching up.
+  const card = $('.card'), landing = $('.landing');
+  let range = Math.max(1, root.scrollHeight - innerHeight);
+  const target = () => Math.min(1, Math.max(0, scrollY / range));
+  let p = target(), sent = -1, lastCard = -1, lastLanding = -1, last = performance.now();
   const frame = (now) => {
-    raf = requestAnimationFrame(frame);
-    const dt = Math.min(100, now - last); last = now; const t = target();
-    p = calm ? t : p + (t - p) * (1 - Math.pow(1 - 0.08, dt / (1000 / 60)));
+    raf = 0;
+    const dt = Math.max(0, Math.min(100, now - last)); last = now; const t = target();
+    // Native scrolling remains free. Bound only the visual camera's catch-up
+    // after an anchor jump or trackpad fling, especially through the eye.
+    const step = (t - p) * (1 - Math.exp(-dt * 0.012));
+    const maxStep = Math.min(0.032, dt * 0.0011);
+    p = calm || Math.abs(t - p) * range < 2 ? t : p + Math.max(-maxStep, Math.min(maxStep, step));
     if (Math.abs(t - p) < 0.00004) p = t;
-    if (p === sent) return; sent = p; engine.setProgress(p); signature.update(p);
-    const s = p * 3;                                      // how far down, in screens: the description is there from 115 to 200
-    root.style.setProperty('--card-o', (smooth(1.10, 1.20, s) * (1 - smooth(1.95, 2.05, s))).toFixed(3));
+    if (p !== t) raf = requestAnimationFrame(frame);
+    if (p === sent) return;
+    const prior = sent;
+    report.progress = sent = p; engine.setProgress(p);
+    if (p < 0.26 || prior < 0.26 || p > 0.91 || prior > 0.91 || (p > 0.5) !== (prior > 0.5)) signature.update(p);
+    const alpha = smooth(0.367, 0.402, p) * (1 - smooth(0.632, 0.683, p));
+    if (alpha !== lastCard) {
+      card.classList.toggle('active', alpha > 0);
+      card.style.opacity = lastCard = alpha;
+    }
+    const land = smooth(0.70, 0.81, p);
+    if (land !== lastLanding) landing.style.opacity = lastLanding = land;
     cls.toggle('deep', p > 0.62);                         // past the tunnel the ground under the page is deep space (an overscroll at the bottom shows no paper)
   };
   $('.hero').addEventListener('focusin', () => {
     if (target() > 0.06) scrollTo({top: 0, behavior: 'instant'});
   });
   frame(last);
+  const scroll = () => {
+    if (!engine || d.hidden || raf) return;
+    last = performance.now() - 1000/60;
+    frame(last + 1000/60);
+  };
+  addEventListener('scroll', scroll, { passive: true });
   d.addEventListener('visibilitychange', () => { if (d.hidden) stop(); else if (!raf && engine) { last = performance.now(); raf = requestAnimationFrame(frame); } });
   // The pointer, -1..1, x to the right, y UP: the mouse or pen as it moves; a finger while it is down and dragging (passive: scrolling is never
   // held up), and when it lifts the engine is told (releasePointer: the eye drifts back to its own gaze). Not with reduced motion.
@@ -166,7 +199,8 @@ async function startGL() {
   let timer = 0;
   addEventListener('resize', () => { clearTimeout(timer); timer = setTimeout(() => {
     if (!engine) return;
-    box = cubeBox(); engine.setCubeBox?.(box);
+    range = Math.max(1, root.scrollHeight - innerHeight);
+    box = cubeBox(); engine.setCubeBox?.(box); scroll();
     signature.measure(); signature.update(p);
   }, 250); }, { passive: true });
 }

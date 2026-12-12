@@ -1,5 +1,5 @@
-// src/gl/cube.js - THE CUBE (the look is brand/mark-p3.svg).
-// The model (assets/cube.glb): a 2 m cube, +Y up; from the hero view (+X +Y +Z) its +Z face is the mark's
+// src/gl/cube.js - THE CUBE.
+// The model (assets/runtime/cube.bin): a 2 m cube, +Y up; from the hero view (+X +Y +Z) its +Z face is the mark's
 // left face (cyan), +X its right face (magenta), +Y carries the eye. What the engine does with it, all in TSL:
 //   body      its four primitives baked into one mesh, one material: the face's colour running to the tip colour down the face (TEXCOORD_0.v), ink
 //             where TEXCOORD_2.x says keyline; the underside ink, except under the drips
@@ -12,17 +12,12 @@
 //             their morph target 'closed': a blink every 5-7 s at random; in the landing the eye stays shut
 //   drop      dripFall(): a drop lets go of the hero drip, falls slowly at first, and spreads as a soft ring
 import { THREE, T, U, PAL, finish, worldNormal } from './tsl.js';
-import { bake, meshOf } from './merge.js';
+import { meshOf } from './merge.js';
 const { Fn, uniform, vec2, vec3, vec4, float, uv, attribute, positionLocal, normalLocal, positionGeometry, mix, smoothstep, pow, clamp, length, max, dot, normalize, select, fwidth, cameraPosition, positionWorld } = T;
 
-export function makeCube(gltfScene, portalTexture) {
+export function makeCube({ body: geo, lids }, portalTexture, idleTexture) {
   const group = new THREE.Group(); group.name = 'cube';
-  const root = gltfScene; const bodyNode = root.getObjectByName('body'); if (!bodyNode) throw new Error('cube.glb: no node "body"');
-  const isEye = (o) => /^(eye|sclera|iris|pupil|highlight|lid_upper|lid_lower)/.test(o.name);
-  const kindOf = (mat) => ({ cyan: 0, magenta: 1, cream: 2, ink: 3 }[mat.name] ?? 3);
-  // ------------------------------------------------------------ body and contour
-  const geo = bake(bodyNode, { skip: isEye, extras: ['uv1', 'uv2'], colorOf: (mat) => [kindOf(mat), 0, 0] });      // (the colour channel carries which face it is)
-  if (!geo || !geo.attributes.uv2) throw new Error('cube.glb: the body has no TEXCOORD_2');
+  // Prejoined geometry, identical float precision to the original cube.
   const u = { shade: uniform(1), lampK: uniform(0), lampDir: uniform(new THREE.Vector3(0, 1, 0)) };
   const bodyMat = new THREE.MeshBasicNodeMaterial(); bodyMat.fog = false;
   bodyMat.fragmentNode = Fn(() => { const kind = attribute('color', 'vec3').x, down = uv().y, drip = attribute('uv1', 'vec2'), key = attribute('uv2', 'vec2').x;
@@ -45,6 +40,7 @@ export function makeCube(gltfScene, portalTexture) {
   const ue = { asleep: uniform(0), opening: uniform(0), pupil: uniform(new THREE.Vector3(0, 0, 1)) };     // the pupil's place on the face (x, z) and its scale
   const irisGeo = new THREE.BufferGeometry(); const H = 0.469;
   irisGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-H, 0.004, -H, H, 0.004, -H, H, 0.004, H, -H, 0.004, H]), 3)); irisGeo.setIndex([0, 2, 1, 0, 3, 2]);
+  const pupilView = T.texture(idleTexture, T.screenUV);
   const irisMat = new THREE.MeshBasicNodeMaterial(); irisMat.fog = false; irisMat.side = THREE.DoubleSide; irisMat.polygonOffset = true; irisMat.polygonOffsetFactor = -2; irisMat.polygonOffsetUnits = -8;
   irisMat.fragmentNode = Fn(() => { const e = positionGeometry.xz; const aa = fwidth(e.x).add(fwidth(e.y)).add(1e-5);
     const disc = (centre, r) => float(1).sub(smoothstep(aa.negate(), aa, length(e.sub(centre)).sub(r)));
@@ -60,16 +56,16 @@ export function makeCube(gltfScene, portalTexture) {
     c.assign(mix(c, mix(PAL.INK, PAL.CREAM, smoothstep(aa.mul(-0.45), aa.mul(0.45), edge)), ue.asleep));
     // A live view down the tube opens *inside* the pupil. By the scene hand-off it covers every pixel.
     const aperture = disc(ue.pupil.xy, ue.pupil.z.mul(0.253).mul(ue.opening));
-    const tube = T.texture(portalTexture, T.screenUV).rgb;
+    const tube = pupilView.rgb;
     return vec4(finish(mix(c.mul(u.shade), tube, aperture.mul(T.smoothstep(0, 0.08, ue.opening)))), 1.0); })();
   const iris = new THREE.Mesh(irisGeo, irisMat); iris.name = 'eye_iris'; iris.renderOrder = 2; iris.frustumCulled = false; eye.add(iris);
-  // the two lids, from the model (their place under the model's `eye` node kept)
-  const lids = []; const eyeNode = root.getObjectByName('eye');
-  for (const n of ['lid_upper', 'lid_lower']) { const src = root.getObjectByName(n); if (!src) continue; const g = bake(src, {}); if (!g) continue;
-    const m = new THREE.MeshBasicNodeMaterial(); m.fog = false; m.side = THREE.DoubleSide; m.polygonOffset = true; m.polygonOffsetFactor = -4; m.polygonOffsetUnits = -16; m.fragmentNode = vec4(finish(PAL.INK), 1.0);
-    const lid = meshOf(g, m); lid.name = n; lid.renderOrder = 3; lid.frustumCulled = false; src.updateWorldMatrix(true, false);
-    lid.applyMatrix4(new THREE.Matrix4().copy(root.matrixWorld).invert().multiply(src.matrixWorld)); group.add(lid); lids.push(lid); }
-  void eyeNode;
+  // Both moving lids share a single indexed mesh and blink channel.
+  const lidMat = new THREE.MeshBasicNodeMaterial();
+  lidMat.fog = false; lidMat.side = THREE.DoubleSide;
+  lidMat.polygonOffset = true; lidMat.polygonOffsetFactor = -4; lidMat.polygonOffsetUnits = -16;
+  lidMat.fragmentNode = vec4(finish(PAL.INK), 1.0);
+  const lid = meshOf(lids, lidMat);
+  lid.renderOrder = 3; lid.frustumCulled = false; group.add(lid);
 
   // ------------------------------------------------------------ the drop that lets go, and its ring
   const dropMat = new THREE.MeshBasicNodeMaterial(); dropMat.fog = false;
@@ -91,6 +87,8 @@ export function makeCube(gltfScene, portalTexture) {
   const wave = (x) => { x = ((x % 1) + 1) % 1; const k = x < 0.45 ? x / 0.45 : 1 - (x - 0.45) / 0.55; return k * k * (3 - 2 * k); };
   // o: { pointer (Vector2, x right, y up), hover, closed 0..1, dilate, lampDir (world, Vector3) | null, lamp 0..1, shade, still 0..1 }
   function update(dt, t, o) {
+    // Do not sample the render attachment when the far cube is in the tunnel.
+    pupilView.value = o.opening > 0 ? portalTexture : idleTexture;
     ue.opening.value = o.opening;
     st.hover += ((o.hover ? 1 : 0) - st.hover) * Math.min(1, dt * 5);
     st.drip += dt * (1 + 0.6 * st.hover) * (1 - 0.7 * o.still);
@@ -98,9 +96,9 @@ export function makeCube(gltfScene, portalTexture) {
     if (st.blink < 0 && t > st.blinkAt) st.blink = 0;
     let open = 1; if (st.blink >= 0) { st.blink += dt; const b = st.blink; open = b < 0.09 ? 1 - b / 0.09 : b < 0.13 ? 0 : Math.min(1, (b - 0.13) / 0.2); if (b > 0.33) { st.blink = -1; st.blinkAt = t + 5 + Math.random() * 2; } }
     open = Math.min(Math.max(o.still, open * open * (3 - 2 * open)), 1 - o.closed);
-    for (const l of lids) if (l.morphTargetDictionary && l.morphTargetDictionary.closed !== undefined) l.morphTargetInfluences[l.morphTargetDictionary.closed] = 1 - open;
+    lid.morphTargetInfluences[0] = 1 - open;
     ue.asleep.value = o.closed;
-    for (const l of lids) l.visible = !o.closed;
+    lid.visible = !o.closed;
     iris.visible = open > 0.02 || !!o.closed;
     // the pupil: towards the pointer, in the face's plane (as the hero lens sees the face: right = (+x, -z), up = (-x, -z)), never out of the iris
     const pz = 1 + 0.42 * st.hover * (1 - o.still) + o.dilate; const maxOff = Math.max(0, 0.469 - 0.253 * pz - 0.03);

@@ -1,0 +1,9 @@
+{
+  "name": "baku-site-build",
+  "private": true,
+  "type": "module",
+  "description": "Build dependencies for tools/build.sh: three's sources for the site-only bundle (tools/site-three.js).",
+  "dependencies": {
+    "three": "0.187.0"
+  }
+}

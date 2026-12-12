@@ -1,6 +1,6 @@
 # Baku website
 
-The Baku landing page: one static HTML page over a WebGPU scene (three.js r187 with TSL), with the same scene on WebGL2 where WebGPU is missing and a still page without JavaScript. No framework and no build step is needed to preview it.
+The Baku landing page: one static HTML page over a three.js r187 scene written in TSL. It runs on WebGPU, or on WebGL2 where WebGPU is missing, and the page is complete without JavaScript. No framework, and no build step is needed to preview it.
 
 ## Preview
 
@@ -26,22 +26,23 @@ Switches in the address:
 
 ```sh
 cd site
-bash tools/build.sh             # needs bun; writes dist/
+bash tools/build.sh             # needs bun; installs tools/node_modules (three) once, writes dist/
 node tools/serve.mjs --root dist --gzip
 ```
 
-`tools/build.sh` checks that `index.html` matches `src/content.js`, bundles and minifies `src/ui/app.js` and `src/gl/main.js` into `dist/build/`, and copies only the files the page loads. Deploy `dist/` to any static host; serve `.wasm` and `.glb` with compression for the best first load.
+`tools/build.sh` checks that `index.html` matches `src/content.js`, bundles and minifies `src/ui/app.js` and `src/gl/main.js` into `dist/build/`, bundles only the parts of three.js the site uses (`tools/site-three.js`), and copies only the files the page loads. Set `SITE_ORIGIN=https://…` to make the `og:image` link absolute for link previews. Deploy `dist/` to any static host.
 
 ## Layout
 
 | path | what |
 |---|---|
 | `index.html` | the page, its CSS inline |
+| `favicon.*`, `apple-touch-icon.png`, `icon-*.png`, `manifest.json`, `og-image.png` | icons, web manifest and the link-preview image (mark A) |
 | `src/content.js`, `src/ui/` | strings, page behaviour, the bake script |
-| `src/gl/` | the scene: cube, tunnel, props, mushrooms, lamp, backgrounds |
-| `assets/*.glb` | packed models: meshopt geometry, KTX2 (Basis) textures; `manifest.json` lists their nodes, morph targets and sizes. The unpacked source models are not part of this repository. |
-| `fallback/*.webp` | stills for reduced motion and for the page without JavaScript |
+| `src/gl/` | the scene: cube, tunnel and optical-printer pass, props, mushrooms, lamp, backgrounds |
+| `assets/runtime/` | the models, joined and packed at build time: gzipped meshopt geometry (`*.bin`) and WebP textures. The source models and the packer are not part of this repository. |
+| `fallback/*.webp` | stills for the page without the 3D scene |
 | `fonts/` | Space Grotesk and JetBrains Mono subsets (SIL Open Font License, `OFL-*.txt`); `build.sh` remakes them |
-| `brand/` | the Baku mark, lockups and app icon (SVG), the Anomaly wordmark |
-| `vendor/` | three.js r187, its loaders and the Basis transcoder (MIT / Apache-2.0); `build.sh` remakes them from npm |
-| `tools/` | `serve.mjs` (local static server), `build.sh` (writes `dist/`) |
+| `brand/` | the Baku lockup (inlined by the bake script) and the Anomaly wordmark |
+| `vendor/` | three.js r187 and the meshoptimizer decoder (MIT); `build.sh` remakes them from npm |
+| `tools/` | `serve.mjs` (local static server), `build.sh` (writes `dist/`), `site-three.js` (the site-only three.js bundle) |

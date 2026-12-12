@@ -1,10 +1,11 @@
-// src/gl/shrooms.js - fly agarics on the tube's wall (assets/shrooms.glb), in the brand colours.
+// src/gl/shrooms.js - fly agarics on the tube's wall (assets/runtime/shrooms.bin), in the brand colours.
 // Each of the three variants is baked into one geometry and drawn INSTANCED (three draw calls for all of them), each instance with its
 // own morph weights: `grow` rises as the lens comes near, `breathe` swings (the cap spreads, the stem stretches); the glowing margin and gills
 // pulse with it. Only the mushrooms near the lens are drawn.
 import { THREE, T, U, PAL, finish, fogged, lit, worldNormal } from './tsl.js';
-import { bake, meshOf } from './merge.js';
+import { meshOf } from './merge.js';
 import { TUNNEL } from './background.js';
+import { cycle } from './process.js';
 const { Fn, uniform, vec4, float, attribute, max, mix } = T;
 
 export function makeShrooms({ count = 54 } = {}) {
@@ -16,12 +17,13 @@ export function makeShrooms({ count = 54 } = {}) {
   inst.sort((a, b) => b.z - a.z);                                // in the order the lens meets them
   const mat = new THREE.MeshBasicNodeMaterial(); mat.fog = false;
   mat.fragmentNode = Fn(() => { const col = attribute('color', 'vec3'), aux = attribute('aux', 'vec3'), g = attribute('_glow', 'float');
-    const cap = T.select(attribute('pink', 'float').greaterThan(0.5), PAL.MAG_A, PAL.CYAN_A);
+    const ink = attribute('pink', 'float').mul(3.14159);
+    const cap = cycle(ink.add(T.positionWorld.z.mul(0.27)).add(U.time.mul(0.53)));
     const tint = T.select(col.g.lessThan(0.38).or(col.r.lessThan(0.38)), cap, col);
     const glow = max(g, aux.z.mul(0.6)).mul(u.glow);
     return vec4(finish(fogged(lit(tint, worldNormal()).mul(float(1).sub(glow.mul(0.35))).add(tint.mul(glow).mul(0.75)))), 1.0); })();
-  function setAll(root) { root.updateMatrixWorld(true);
-    ['shroom_a', 'shroom_b', 'shroom_c'].forEach((name, k) => { const node = root.getObjectByName(name); if (!node) return; const geo = bake(node, { extras: ['_glow'] }); if (!geo) return;
+  function setAll(root) {
+    ['shroom_a', 'shroom_b', 'shroom_c'].forEach((name, k) => { const geo = root[name];
       if (!geo.attributes._glow) geo.setAttribute('_glow', new THREE.BufferAttribute(new Float32Array(geo.attributes.position.count), 1));
       const mine = inst.filter((x) => x.k === k); const pink = new THREE.InstancedBufferAttribute(new Float32Array(mine.length), 1);
       geo.setAttribute('pink', pink);
@@ -37,10 +39,11 @@ export function makeShrooms({ count = 54 } = {}) {
   const M = new THREE.Matrix4(), Q = new THREE.Quaternion(), Q2 = new THREE.Quaternion(), S = new THREE.Vector3(), P = new THREE.Vector3(), Y = new THREE.Vector3(0, 1, 0), UP = new THREE.Vector3();
   function update(t, camZ) { u.glow.value = 0.72 + 0.28 * Math.sin(t * 1.25);
     for (const s of sets) { let n = 0;
-      for (const it of s.mine) { const d = camZ - it.z; if (d < -1.5 || d > 30) continue;                  // behind the lens, or still too far to see
+      for (let j = 0; j < s.mine.length; j++) { const it = s.mine[j]; const d = camZ - it.z; if (d < -1.5) continue; if (d > 22) break;                  // behind the lens, or still too far to see
         const g0 = 1 - THREE.MathUtils.smoothstep(d, 8, 26), grow = 1.06 * (1 - Math.pow(1 - g0, 3)), breathe = grow * (0.5 + 0.5 * Math.sin(t * 1.25 + it.ph));
-        UP.set(-Math.cos(it.a), -Math.sin(it.a), it.lean).normalize(); Q.setFromUnitVectors(Y, UP); Q2.setFromAxisAngle(Y, it.spin); Q.multiply(Q2);
-        P.set(Math.cos(it.a) * (TUNNEL.R - 0.03), Math.sin(it.a) * (TUNNEL.R - 0.03), it.z); S.setScalar(it.s); M.compose(P, Q, S); s.im.setMatrixAt(n, M); s.pink.setX(n, it.pink);
+        UP.set(-Math.cos(it.a), -Math.sin(it.a), it.lean + 0.24 * Math.sin(t * 0.86 + it.ph)).normalize(); Q.setFromUnitVectors(Y, UP); Q2.setFromAxisAngle(Y, it.spin); Q.multiply(Q2);
+        P.set(Math.cos(it.a) * (TUNNEL.R - 0.03), Math.sin(it.a) * (TUNNEL.R - 0.03), it.z); const sway = Math.sin(it.ph + t * 1.22);
+        S.set(1 + 0.18 * sway, 1.10 - 0.2 * sway, 1 + 0.18 * sway).multiplyScalar(it.s); M.compose(P, Q, S); s.im.setMatrixAt(n, M); s.pink.setX(n, it.pink);
         const o = n * s.len; s.data[o] = 1; s.data[o + 1 + s.gi] = grow; s.data[o + 1 + s.bi] = breathe; n++; }
       // (three reads the per-instance weights only when a mesh has at least two instances: a lone mushroom gets an unseen second one)
       if (n === 1) { s.im.setMatrixAt(1, ZERO); n = 2; }

@@ -10,12 +10,11 @@ export const T = THREE.TSL;
 const { uniform, vec2, vec3, float, screenCoordinate, screenSize, mix, exp, max, min, length, abs, dot, normalize, smoothstep, cameraPosition, positionWorld, normalWorld, reflect, pow } = T;
 
 export const hex3 = (h) => vec3(((h >> 16) & 255) / 255, ((h >> 8) & 255) / 255, (h & 255) / 255);
-export const PAL = { CYAN_A: hex3(0x1cc8bd), CYAN_B: hex3(0x63e6d0), MAG_A: hex3(0xd9309f), MAG_B: hex3(0xf562b9), IRIS: hex3(0xffdb26), CREAM: hex3(0xf3ead8), INK: hex3(0x1d1614), SPACE: hex3(0x120c16),
-  VIOLET: vec3(0.42, 0.17, 0.56) };                             // hue 278: clear of the forbidden 190-255 band
+export const PAL = { CYAN_A: hex3(0x1cc8bd), CYAN_B: hex3(0x63e6d0), MAG_A: hex3(0xd9309f), MAG_B: hex3(0xf562b9), IRIS: hex3(0xffdb26), CREAM: hex3(0xf3ead8), INK: hex3(0x1d1614), SPACE: hex3(0x120c16) };
 
 // One set of uniforms for the whole engine; main.js writes them once a frame.
 export const U = {
-  time: uniform(0), ink: uniform(0), dim: uniform(0),            // seconds; the dive's ink 0..1; the dimming behind the description 0..1
+  time: uniform(0), dim: uniform(0), motion: uniform(0), exposure: uniform(1),            // seconds; the dimming behind the description 0..1
   fog: uniform(0), far: uniform(new THREE.Vector3(0.114, 0.086, 0.078)),          // the tube's distance fog 0..1 and what it fades to
   keyDir: uniform(new THREE.Vector3(-0.35, 0.8, 0.5).normalize()), amb: uniform(0.62), key: uniform(0.38),        // one cheap light for the things that are lit
   lampPos: uniform(new THREE.Vector3()), lamp: uniform(0),       // the landing's lamp: where, how strong
@@ -27,10 +26,14 @@ export const U = {
 // screen position round the middle of the picture, in picture heights, y up
 export const centred = () => { const s = screenCoordinate.xy.sub(screenSize.mul(0.5)).div(screenSize.y); return vec2(s.x, s.y.negate()); };
 
-// the last steps of every surface: the dimming to 60 % behind the description's card, then the ink that swallows the picture in the dive
+// A cyan and magenta plate can overlap after filtering. Knock out excess
+// blue there, preserving the brand pigments and the low values in deep space.
+export const register = c => vec3(c.r, c.g, min(c.b, max(max(c.r, c.g), 0.095)));
+
+// Quiet the area behind the HTML description.
 export const finish = (c) => { const p = centred(); const q = abs(p).sub(vec2(0.34, 0.15)); const box = length(max(q, 0.0)).add(min(max(q.x, q.y), 0.0));
   const dimmed = c.mul(float(1).sub(U.dim.mul(0.4).mul(float(1).sub(smoothstep(0.0, 0.24, box)))));
-  return mix(dimmed, PAL.INK, U.ink); };
+  return register(mix(PAL.INK, dimmed, U.exposure)); };
 // the tube's distance fog (the same on its wall, its portals and everything that flies in it)
 export const fogged = (c) => { const t = length(positionWorld.sub(cameraPosition)); const f = float(1).sub(exp(max(t.sub(1.5), 0.0).mul(-0.062))); return mix(c, U.far, f.mul(U.fog)); };
 // one cheap light: ambient + a wrapped key, and in the landing the lamp's warm light falling off with distance
@@ -43,15 +46,38 @@ export const chrome = (tint, n) => { const v = normalize(cameraPosition.sub(posi
   return mix(PAL.INK.mul(1.6), PAL.CREAM, sky).mul(tint).add(band.mul(0.25)).add(pow(max(dot(r, U.keyDir), 0.0), 24.0).mul(0.6)); };
 export const worldNormal = () => normalize(normalWorld);
 
-// A small tiling noise texture (256 x 256, four independent smooth fields in its four channels), made once on the CPU: the paper's marbling
-// and the nebula read it a few times instead of computing noise for every pixel.
-export function makeNoiseTexture(size = 256) {
-  const data = new Uint8Array(size * size * 4); const lat = (seed, n) => { const g = new Float32Array(n * n); let s = seed; for (let i = 0; i < n * n; i++) { s = (s * 16807) % 2147483647; g[i] = s / 2147483647; } return g; };
-  for (let ch = 0; ch < 4; ch++) { const L = [[4, 0.55], [8, 0.28], [16, 0.17]].map(([n, a], o) => ({ n, a, g: lat(1234 + ch * 977 + o * 131, n) }));
-    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) { let v = 0;
-      for (const { n, a, g } of L) { const fx = x / size * n, fy = y / size * n; const x0 = Math.floor(fx), y0 = Math.floor(fy); let tx = fx - x0, ty = fy - y0; tx = tx * tx * tx * (tx * (tx * 6 - 15) + 10); ty = ty * ty * ty * (ty * (ty * 6 - 15) + 10);
-        const x1 = (x0 + 1) % n, y1 = (y0 + 1) % n; v += a * ((g[y0 * n + x0] * (1 - tx) + g[y0 * n + x1] * tx) * (1 - ty) + (g[y1 * n + x0] * (1 - tx) + g[y1 * n + x1] * tx) * ty); }
-      data[(y * size + x) * 4 + ch] = Math.max(0, Math.min(255, Math.round(v * 255))); } }
+// Evaluate separable lattice weights once per axis instead of recomputing
+// the quintic and iterating objects in the innermost pixel loop.
+export function makeNoiseTexture(size) {
+  const data = new Uint8Array(size * size * 4);
+  const buffer = new Float32Array(size * size);
+  const ease = new Float32Array(size);
+  for (let ch = 0; ch < 4; ch++) {
+    buffer.fill(0);
+    for (let level = 0; level < 3; level++) {
+      const n = 4 << level, span = size / n, weight = [0.55,0.28,0.17][level];
+      const grid = new Float32Array(n*n);
+      let seed = 1234 + ch * 977 + level * 131;
+      for (let i=0; i<grid.length; i++) {
+        seed = seed * 16807 % 2147483647;
+        grid[i] = seed / 2147483647;
+      }
+      for (let i=0; i<size; i++) {
+        const t = (i % span) / span;
+        ease[i] = t*t*t*(t*(t*6-15)+10);
+      }
+      for (let y=0; y<size; y++) {
+        const row = Math.floor(y / span) * n, next = (row + n) % grid.length, ty = ease[y];
+        for (let x=0; x<size; x++) {
+          const j = Math.floor(x / span), k = (j+1) % n, tx = ease[x];
+          const a = grid[row+j]*(1-tx) + grid[row+k]*tx;
+          const b = grid[next+j]*(1-tx) + grid[next+k]*tx;
+          buffer[y*size+x] += weight * (a*(1-ty) + b*ty);
+        }
+      }
+    }
+    for (let i=0; i<buffer.length; i++) data[4*i+ch] = Math.round(buffer[i]*255);
+  }
   const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat, THREE.UnsignedByteType); tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.magFilter = THREE.LinearFilter; tex.minFilter = THREE.LinearFilter; tex.generateMipmaps = false;
   tex.colorSpace = THREE.NoColorSpace; tex.needsUpdate = true; return tex;
 }
