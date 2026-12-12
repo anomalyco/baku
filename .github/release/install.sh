@@ -10,7 +10,7 @@
 #                     stable release yet
 # BAKU_VERSION        a stable version to install instead, from its GitHub release
 # BAKU_PREFIX         where @NAME@ goes (bin/ and lib/): default ${XDG_DATA_HOME:-~/.local/share}/@APP@
-# BAKU_INSTALL        directory for the @CLI@ and @CLI@-daemon links: default ~/.local/bin
+# BAKU_INSTALL        directory for the @CLI@ link: default ~/.local/bin
 # BAKU_RELEASE_URL    a URL (https://, http:// or file://) of a directory holding a release's files
 #                     and SHA256SUMS, instead of the release service: a mirror, a local build, or a
 #                     GitHub release fetched with `gh release download`
@@ -222,7 +222,6 @@ fi
 mv "$new" "$prefix"
 mkdir -p "$dir"
 link "$cli"
-link "$cli-daemon"
 
 echo "Installed $("$prefix/bin/$cli" --version) to $prefix, linked from $dir/$cli"
 if [ -n "$unverified" ]; then
