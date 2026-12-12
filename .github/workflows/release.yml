@@ -137,7 +137,9 @@ jobs:
       - &lib-key
         id: key
         name: Lib cache key
-        run: echo "key=baku-lib-$PLATFORM-v$LIB_CACHE_VERSION-${{ hashFiles('tools/build-blender.sh', 'tools/ci-build-lib.sh', 'tools/fetch-cycles-kernels.sh', 'patches/**') }}" >> "$GITHUB_OUTPUT"
+        env:
+          LIB_HASH: ${{ hashFiles('tools/build-blender.sh', 'tools/ci-build-lib.sh', 'tools/fetch-cycles-kernels.sh', 'patches/**') }}
+        run: echo "key=baku-lib-$PLATFORM-v$LIB_CACHE_VERSION-$LIB_HASH" >> "$GITHUB_OUTPUT"
       - id: lib
         name: Restore the lib
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -317,7 +319,7 @@ jobs:
           digests: build-darwin-arm64=${{ needs.build-darwin-arm64.outputs.digest }}
       - id: aws
         name: Configure AWS credentials
-        if: steps.credentials.outputs.available != 'false'
+        if: steps.credentials.outputs.available == 'true'
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: arn:aws:iam::604439173067:role/github/baku-release
