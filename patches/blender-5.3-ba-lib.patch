@@ -6498,6 +6498,152 @@ index 057011a3..93333843 100644
  
    VKPipelineMap<VKComputeInfo> compute_;
    VKPipelineMap<VKGraphicsInfo> graphics_;
+diff --git a/source/blender/imbuf/intern/oiio/openimageio_support.cc b/source/blender/imbuf/intern/oiio/openimageio_support.cc
+index 97368a65..daba0118 100644
+--- a/source/blender/imbuf/intern/oiio/openimageio_support.cc
++++ b/source/blender/imbuf/intern/oiio/openimageio_support.cc
+@@ -11,9 +11,14 @@
+ #include <OpenImageIO/imagebuf.h>
+ #include <OpenImageIO/imagebufalgo.h>
+ 
++#include <algorithm>
++#include <cerrno>
+ #include <cmath>
+ #include <cstddef>
++#include <cstdio>
++#include <optional>
+ 
++#include "BLI_fileops.hh"
+ #include "BLI_listbase_iterator.hh"
+ #include "BLI_string_utf8.hh"
+ 
+@@ -77,6 +82,85 @@ struct MemoryBufferWriter : public Filesystem::IOProxy {
+   Vector<uint8_t> buffer;
+ };
+ 
++/* An OIIO IOProxy writing a file that keeps the first OS error of its writes, flush and close.
++ * OIIO's own file proxy writes through a buffered FILE and its close() cannot report the flush,
++ * so a write failing there (a full disk, a file size limit) left an empty or truncated file that
++ * reported success. */
++struct CheckedFileWriter : public Filesystem::IOProxy {
++  FILE *file = nullptr;
++  /* Where the next fwrite lands, so a sequential write needs no seek or tell. */
++  int64_t file_pos = 0;
++  int error = 0;
++
++  CheckedFileWriter(const char *filepath) : IOProxy(filepath, Write)
++  {
++    file = BLI_fopen(filepath, "wb");
++    if (!file) {
++      error = errno ? errno : EIO;
++      m_mode = Closed;
++    }
++  }
++
++  ~CheckedFileWriter() override
++  {
++    close();
++  }
++
++  const char *proxytype() const override
++  {
++    return "CheckedFileWriter";
++  }
++
++  void close() override
++  {
++    if (file) {
++      if (fflush(file) != 0 && !error) {
++        error = errno ? errno : EIO;
++      }
++      if (fclose(file) != 0 && !error) {
++        error = errno ? errno : EIO;
++      }
++      file = nullptr;
++    }
++    m_mode = Closed;
++  }
++
++  size_t write(const void *buf, size_t size) override
++  {
++    size = pwrite(buf, size, m_pos);
++    m_pos += size;
++    return size;
++  }
++
++  size_t pwrite(const void *buf, size_t size, int64_t offset) override
++  {
++    if (!file || error) {
++      return 0;
++    }
++    if (offset != file_pos) {
++      if (BLI_fseek(file, offset, SEEK_SET) != 0) {
++        error = errno ? errno : EIO;
++        return 0;
++      }
++      file_pos = offset;
++    }
++    const size_t written = fwrite(buf, 1, size, file);
++    file_pos += int64_t(written);
++    file_size = std::max(file_size, file_pos);
++    if (written != size) {
++      error = errno ? errno : EIO;
++    }
++    return written;
++  }
++
++  size_t size() const override
++  {
++    return size_t(file_size);
++  }
++
++  int64_t file_size = 0;
++};
++
+ /* Utility to in-place expand an n-component pixel buffer into a 4-component buffer. */
+ template<typename T>
+ static void fill_all_channels(T *pixels, int width, int height, int components, T alpha)
+@@ -392,15 +476,36 @@ bool imb_oiio_write(const WriteContext &ctx, const char *filepath, const ImageSp
+ 
+   bool write_ok = false;
+   bool close_ok = false;
+-  if (out->open(filepath, file_spec)) {
++  /* Through a writer that reports what the OS refused, when the format takes one. */
++  std::optional<CheckedFileWriter> file;
++  if (out->supports("ioproxy")) {
++    file.emplace(filepath);
++    if (file->error == 0) {
++      out->set_ioproxy(&*file);
++    }
++  }
++  if ((!file || file->error == 0) && out->open(filepath, file_spec)) {
+     write_ok = final_buf.write(out.get());
+     close_ok = out->close();
+   }
++  int error = 0;
++  if (file) {
++    file->close();
++    error = file->error;
++  }
+ 
+-  const bool all_ok = write_ok && close_ok;
++  const bool all_ok = write_ok && close_ok && error == 0;
+   if (!all_ok) {
+-    CLOG_ERROR(&LOG_WRITE, "OpenImageIO write failed: %s", out->geterror().c_str());
+-    errno = 0; /* Prevent higher level layers from calling `perror` unnecessarily. */
++    if (error) {
++      CLOG_ERROR(&LOG_WRITE, "Could not write \"%s\": %s", filepath, strerror(error));
++      /* No empty or truncated file is left as if written. */
++      BLI_delete(filepath, false, false);
++    }
++    else {
++      CLOG_ERROR(&LOG_WRITE, "OpenImageIO write failed: %s", out->geterror().c_str());
++    }
++    /* The OS error for the caller's report (zero when OIIO failed on its own). */
++    errno = error;
+   }
+ 
+   return all_ok;
 diff --git a/source/blender/imbuf/movie/intern/movie_write.cc b/source/blender/imbuf/movie/intern/movie_write.cc
 index 1619c284..d9e6e642 100644
 --- a/source/blender/imbuf/movie/intern/movie_write.cc
@@ -7283,16 +7429,17 @@ index 2c262d52..f9f7a90b 100644
    const char *imports[] = {"bpy", nullptr};
    BPY_run_string_eval(C, imports, "bpy.utils.load_scripts_extensions()");
 diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
-index 75b66379..3dfddd81 100644
+index 75b66379..5d468c1b 100644
 --- a/source/creator/CMakeLists.txt
 +++ b/source/creator/CMakeLists.txt
-@@ -11,10 +11,21 @@ set(INC
+@@ -11,10 +11,22 @@ set(INC
    ../blender/editors/include
    ../blender/io/usd
    ../blender/makesrna
 +  ../blender/blenloader
 +  ../blender/animrig
 +  ../blender/depsgraph
++  ../blender/draw
 +  ../blender/nodes
 +  ../blender/imbuf/intern/oiio
 +  ../blender/io/alembic
@@ -7308,7 +7455,7 @@ index 75b66379..3dfddd81 100644
    PRIVATE bf::blenlib
    PRIVATE bf::bmesh
    bf_compositor
-@@ -24,6 +35,8 @@ set(LIB
+@@ -24,6 +36,8 @@ set(LIB
    PRIVATE bf::gpu
    PRIVATE bf::imbuf
    PRIVATE bf::imbuf::movie
@@ -7317,7 +7464,7 @@ index 75b66379..3dfddd81 100644
    PRIVATE bf::intern::clog
    PRIVATE bf::intern::guardedalloc
    PRIVATE bf::render
-@@ -61,6 +74,26 @@ endif()
+@@ -61,6 +75,26 @@ endif()
  if(WITH_CYCLES)
    add_definitions(-DWITH_CYCLES)
    list(APPEND INC ../../intern/cycles/blender)
@@ -7344,7 +7491,7 @@ index 75b66379..3dfddd81 100644
  endif()
  
  if(WITH_OPENGL_BACKEND)
-@@ -298,7 +331,173 @@ endif()
+@@ -298,7 +332,173 @@ endif()
  add_c_and_cxx_flags_custom_test(blender)
  
  # message(STATUS "Configuring blender")
@@ -7519,7 +7666,7 @@ index 75b66379..3dfddd81 100644
    add_definitions(-DWITH_PYTHON_MODULE)
  
    # Creates `./bpy/__init__.so` which can be imported as a Python module.
-@@ -439,6 +638,10 @@ elseif(APPLE)
+@@ -439,6 +639,10 @@ elseif(APPLE)
        set(TARGETDIR_VER ${PYTHON_SITE_PACKAGES}/bpy/${BLENDER_VERSION})
        set(TARGETDIR_LIB ${PYTHON_SITE_PACKAGES}/bpy/lib)
      endif()
@@ -7530,7 +7677,7 @@ index 75b66379..3dfddd81 100644
    else()
      set(TARGETDIR_VER "Blender.app/Contents/Resources/${BLENDER_VERSION}")
      set(TARGETDIR_LIB "Blender.app/Contents/Resources/lib")
-@@ -463,11 +666,11 @@ endif()
+@@ -463,11 +667,11 @@ endif()
  if(WITH_PYTHON)
    # install(CODE "message(\"copying blender scripts...\")")
  
@@ -7546,7 +7693,7 @@ index 75b66379..3dfddd81 100644
    endif()
  
    install(
-@@ -854,6 +1057,15 @@ if(UNIX AND NOT APPLE)
+@@ -854,6 +1058,15 @@ if(UNIX AND NOT APPLE)
        DESTINATION "."
      )
  
@@ -7562,7 +7709,7 @@ index 75b66379..3dfddd81 100644
      if(WITH_CPU_CHECK)
        install(
          TARGETS blender_cpu_check
-@@ -1830,80 +2042,90 @@ elseif(WIN32)
+@@ -1830,80 +2043,90 @@ elseif(WIN32)
      windows_process_platform_bundled_libraries("${PLATFORM_BUNDLED_LIBRARIES}")
    endif()
  elseif(APPLE)
@@ -7713,7 +7860,7 @@ index 75b66379..3dfddd81 100644
    endif()
  
    if(PLATFORM_BUNDLED_LIBRARIES AND TARGETDIR_LIB)
-@@ -1951,7 +2173,7 @@ elseif(APPLE)
+@@ -1951,7 +2174,7 @@ elseif(APPLE)
      )
    endif()
  
@@ -7722,7 +7869,7 @@ index 75b66379..3dfddd81 100644
      cmake_path(GET PYTHON_EXECUTABLE FILENAME PYTHON_EXECUTABLE_NAME_ONLY)
      configure_file(
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
-@@ -2135,11 +2357,15 @@ if((DEFINED LIBDIR) AND TARGETDIR_LIB)
+@@ -2135,11 +2358,15 @@ if((DEFINED LIBDIR) AND TARGETDIR_LIB)
        )
        install(DIRECTORY ${LIBDIR}/usd/plugin/usd/ DESTINATION ${TARGETDIR_LIB}/usd)
      else()
@@ -8418,10 +8565,10 @@ index 00000000..c7a577af
 \ No newline at end of file
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..7f0c5853
+index 00000000..79d215c7
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,3217 @@
+@@ -0,0 +1,3246 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -8485,6 +8632,7 @@ index 00000000..7f0c5853
 +#include "BKE_global.hh"
 +#include "BKE_idprop.hh"
 +#include "BKE_image.hh"
++#include "BKE_image_gpu.hh"
 +#include "BKE_idtype.hh"
 +#include "BKE_image_format.hh"
 +#include "BKE_lib_id.hh"
@@ -8512,6 +8660,7 @@ index 00000000..7f0c5853
 +
 +#include "GPU_context.hh"
 +#include "GPU_init_exit.hh"
++#include "GPU_state.hh"
 +#include "GPU_platform.hh"
 +
 +#include "IMB_colormanagement.hh"
@@ -8524,6 +8673,8 @@ index 00000000..7f0c5853
 +#include "RNA_types.hh"
 +
 +#include "RE_pipeline.h"
++
++#include "DRW_engine.hh"
 +#ifdef WITH_CYCLES
 +#  include "CCL_api.h"
 +#endif
@@ -10127,6 +10278,31 @@ index 00000000..7f0c5853
 +  *out_bytes = BPY_app_agent_memory_usage_undo();
 +  return BA_OK;
 +}
++BA_API int32_t ba_gpu_release(void)
++{
++  bContext *C = require_ctx();
++  if (!C) return BA_ERR_NOT_INIT;
++  if (!g_gpu_initialized) return BA_OK;
++  /* What a render keeps for the next one: the persistent render engines with their render
++   * depsgraphs (EEVEE's buffers, mesh batches, GPU materials; Cycles' device data), as Blender frees
++   * them when persistent data is switched off, and every image's GPU textures. The scene, the GPU
++   * context and the compiled shaders stay. */
++  RE_FreePersistentData(nullptr);
++  g_last_render_scene = nullptr;
++  DRW_gpu_context_enable();
++  BKE_image_free_all_gpu_texture_caches(CTX_data_main(C));
++  /* Vulkan destroys a freed resource only once the GPU has passed the work that used it: hand the
++   * discarded resources over as the end of a render does, then wait for the GPU, so the memory is
++   * back with the driver now rather than at the next render. */
++  GPU_render_begin();
++  GPU_render_step(true);
++  GPU_render_end();
++  GPU_finish();
++  GPU_finish();
++  DRW_gpu_context_disable();
++  return BA_OK;
++}
++
 +BA_API int32_t ba_gpu_info_json(char **out_json)
 +{
 +  if (!out_json) {
@@ -11641,10 +11817,10 @@ index 00000000..7f0c5853
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..1ec6c9ee
+index 00000000..236392b6
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,702 @@
+@@ -0,0 +1,706 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -11744,6 +11920,10 @@ index 00000000..1ec6c9ee
 +BA_API void ba_free_string(char *s);
 +BA_API void ba_free_bytes(uint8_t *buf);
 +BA_API int32_t ba_gpu_info_json(char **out_json);
++/* Give back the GPU memory renders keep for the next one (persistent render engines and their
++ * render depsgraphs, image GPU textures) and wait until the driver has it back; the scene, the GPU
++ * context and compiled shaders stay. No-op before the GPU is initialised. */
++BA_API int32_t ba_gpu_release(void);
 +/* Blender's session temp directory (bpy.app.tempdir), which ba_shutdown removes; *out_path is
 + * freed with ba_free_string. */
 +BA_API int32_t ba_tempdir_session(char **out_path);
