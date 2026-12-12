@@ -290,6 +290,9 @@ ARGS=(
   -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG"
   -DCMAKE_INSTALL_PREFIX="$PREFIX"
   -DBUILD_SHARED_LIBS=ON
+  -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
+  -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF
+  -DCMAKE_INSTALL_RPATH="$( [ "$(uname -s)" = Darwin ] && printf '%s' '@loader_path' || printf '%s' '$ORIGIN' )"
 
   # ---- the point of this build -------------------------------------------
   -DPXR_BUILD_MONOLITHIC=ON
