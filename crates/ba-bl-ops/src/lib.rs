@@ -8,6 +8,8 @@
 //!
 //! Zero C++: everything here is Rust metadata and JavaScript run by script.run.
 
+mod specs_b3;
+
 pub const BLENDER_VERSION: &str = "5.3.0";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -75,8 +77,8 @@ impl OpSpec {
     }
 }
 
-/// Every native operator, in Blender registration order.
-pub static SPECS: &[OpSpec] = &[
+/// Batch 1's operators, in Blender registration order.
+static SPECS_B1: &[OpSpec] = &[
     OpSpec {
         id: "mesh.primitive_torus_add",
         label: "Add Torus",
@@ -1078,19 +1080,19 @@ pub static SPECS: &[OpSpec] = &[
     },
 ];
 
-/// Whether the identifier, canonical lowercase category.name, is implemented natively.
-pub fn is_native_bl_op(id: &str) -> bool {
-    SPECS.iter().any(|spec| spec.id == id)
+/// Every native operator, in Blender registration order: each batch's own table, in turn.
+pub fn all_specs() -> impl Iterator<Item = &'static OpSpec> {
+    SPECS_B1.iter().chain(specs_b3::SPECS.iter())
 }
 
-/// Every native operator.
-pub fn all_specs() -> &'static [OpSpec] {
-    SPECS
+/// Whether the identifier, canonical lowercase category.name, is implemented natively.
+pub fn is_native_bl_op(id: &str) -> bool {
+    find_spec(id).is_some()
 }
 
 /// The native operator called id.
 pub fn find_spec(id: &str) -> Option<&'static OpSpec> {
-    SPECS.iter().find(|spec| spec.id == id)
+    all_specs().find(|spec| spec.id == id)
 }
 
 /// The JavaScript parts of the "bl_ops" builtin module, concatenated in this order. Batches 2-5
@@ -1125,7 +1127,7 @@ pub fn js_module_source() -> String {
 /// items included, so bpy.ops applies exactly stock's defaults.
 pub fn specs_json() -> String {
     let mut out = String::from("[");
-    for (index, spec) in SPECS.iter().enumerate() {
+    for (index, spec) in all_specs().enumerate() {
         if index > 0 {
             out.push(',');
         }
@@ -1284,7 +1286,7 @@ mod tests {
     #[test]
     fn every_spec_is_canonical_and_unique() {
         let mut seen = std::collections::BTreeSet::new();
-        for spec in SPECS {
+        for spec in all_specs() {
             assert!(seen.insert(spec.id), "duplicate spec {}", spec.id);
             assert_eq!(spec.id, spec.id.to_ascii_lowercase(), "{}", spec.id);
             let (category, name) = spec.id.split_once('.').expect("category.name");
@@ -1343,8 +1345,8 @@ mod tests {
     fn the_table_round_trips_through_the_json_the_runtime_installs() {
         let json = specs_json();
         assert!(json.starts_with('[') && json.ends_with(']'));
-        assert_eq!(json.matches("\"props\":[").count(), SPECS.len());
-        for spec in SPECS {
+        assert_eq!(json.matches("\"props\":[").count(), all_specs().count());
+        for spec in all_specs() {
             assert!(
                 json.contains(&format!("\"id\":\"{}\"", spec.id)),
                 "{}",
