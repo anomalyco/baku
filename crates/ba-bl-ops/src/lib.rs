@@ -1,5 +1,6 @@
 //! Native Rust + Psychoscript implementations of Blender 5.3 headless-useful
-//! scripts/startup/bl_operators/ operators, as the "bl_ops" builtin module.
+//! scripts/startup/bl_operators/ operators and of the pose_library add-on (scripts/addons_core/
+//! pose_library/), as the "bl_ops" builtin module.
 //!
 //! The metadata table reproduces the live RNA of each stock operator: its idname, label,
 //! description, options and every declared property (name, type, subtype, default, range,
@@ -13,6 +14,8 @@ mod specs_b3;
 pub const BLENDER_VERSION: &str = "5.3.0";
 
 mod specs_b5;
+
+mod specs_poselib;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PropKind {
@@ -1099,6 +1102,7 @@ pub static BATCHES: &[&[OpSpec]] = &[
     specs_b4::SPECS,
     specs_b5::SPECS,
     specs_uv_layout::SPECS,
+    specs_poselib::SPECS,
 ];
 
 /// Whether the identifier, canonical lowercase category.name, is implemented natively.
@@ -1123,15 +1127,18 @@ pub fn find_spec(id: &str) -> Option<&'static OpSpec> {
     all_specs().iter().find(|spec| spec.id == id)
 }
 
-/// The JavaScript parts of the "bl_ops" builtin module, concatenated in this order. Batches 2-5
-/// add their operators in their own file, so parallel work never touches one file.
-pub const JS_PARTS: [&str; 6] = [
+/// The JavaScript parts of the "bl_ops" builtin module, concatenated in this order. Every batch
+/// after the first adds its operators in its own file, so parallel work never touches one file;
+/// addon_poselib.js is the add-on module (scripts/addons_core/pose_library) rather than a batch
+/// of startup operators.
+pub const JS_PARTS: [&str; 7] = [
     include_str!("js/runtime.js"),
     include_str!("js/b1_core_object_mesh.js"),
     include_str!("js/b2_uv_paint_img_gn.js"),
     include_str!("js/b3_fx_physics_constraints.js"),
     include_str!("js/b4_anim_rig_transform.js"),
     include_str!("js/b5_seq_freestyle_props.js"),
+    include_str!("js/addon_poselib.js"),
 ];
 
 /// The source of the "bl_ops" builtin module: the runtime and batch files, then the operator
