@@ -40,10 +40,7 @@ export function makePortals() {
     const cream = smoothstep(2.40, 2.52, r).mul(float(1).sub(smoothstep(2.54, 2.59, r))).mul(s)
       .mul(float(1).sub(smoothstep(7, 19, length(positionWorld.sub(T.cameraPosition)))));
     const lit = mix(mix(fogged(c2.mul(pulse)), c2, 0.33), PAL.CREAM, cream);
-    // Keep the moving portals saturated, while compressing the white/ink
-    // contrast when the camera is crossing multiple rings per second.
-    const rolling = mix(lit, print.mul(0.70), U.motion.mul(0.38));
-    return vec4(finish(rolling), 1.0); })();
+    return vec4(finish(lit), 1.0); })();
   const mesh = new THREE.InstancedMesh(geo, mat, TUNNEL.rings.length); mesh.name = 'portals'; mesh.frustumCulled = false;
   const M = new THREE.Matrix4(), Q = new THREE.Quaternion(), P = new THREE.Vector3(), S = new THREE.Vector3(1, 1, 1), Z = new THREE.Vector3(0, 0, 1);
   TUNNEL.rings.forEach((z, i) => { Q.setFromAxisAngle(Z, i * 0.6); P.set(0, 0, z); M.compose(P, Q, S); mesh.setMatrixAt(i, M); }); mesh.instanceMatrix.needsUpdate = true;

@@ -1,10 +1,10 @@
 // src/ui/stub-engine.js: NOT the site's engine (that is src/gl/main.js). A stand-in with the same contract, for building and testing the
 // page before the engine exists and without a GPU (address: ?engine=stub; &stub=slow: it reports 10 frames a second at its lowest tier;
 // &stub=lost: it loses its device after a second). It draws the three grounds flat (cream, rings, deep space) and a box where the page says the
-// cube belongs, and writes down what the page tells it in window.__stub.
+// mushroom belongs, and writes down what the page tells it in window.__stub.
 export async function init(canvas, opts) {
   const g = canvas.getContext('2d'), mode = new URLSearchParams(location.search).get('stub');
-  const log = (window.__stub = { quality: opts && opts.quality, reducedMotion: !!(opts && opts.reducedMotion), box: opts && opts.cubeBox, progress: 0, pointer: [0, 0], hover: false, drips: 0, frames: 0, boxes: 0 });
+  const log = (window.__stub = { quality: opts && opts.quality, reducedMotion: !!(opts && opts.reducedMotion), box: opts && opts.heroBox, progress: 0, pointer: [0, 0], hover: false, drips: 0, frames: 0, boxes: 0 });
   let raf = 0, stats = null, lost = null, t0 = performance.now(), n = 0;
   const mix = (a, b, t) => a.map((v, i) => Math.round(v + (b[i] - v) * t)), rgb = (c) => 'rgb(' + c.join(',') + ')', sat = (x) => Math.min(1, Math.max(0, x));
   const CREAM = [243, 234, 216], INK = [29, 22, 20], SPACE = [18, 12, 22], CYAN = [28, 200, 189], MAG = [217, 48, 159];
@@ -21,7 +21,7 @@ export async function init(canvas, opts) {
   raf = requestAnimationFrame(draw);
   if (mode === 'lost') setTimeout(() => { if (lost) lost('the stand-in lost its device'); }, 1000);
   return {
-    setProgress(p) { log.progress = p; }, setPointer(x, y) { log.pointer = [x, y]; }, setInstallHover(on) { log.hover = !!on; }, dripFall() { log.drips++; }, setCubeBox(b) { log.box = b; log.boxes++; }, setHeroRect(r) { log.rect = r; }, releasePointer() { log.released = (log.released || 0) + 1; },
+    setProgress(p) { log.progress = p; }, setPointer(x, y) { log.pointer = [x, y]; }, setInstallHover(on) { log.hover = !!on; }, dripFall() { log.drips++; }, setHeroBox(b) { log.box = b; log.boxes++; }, setHeroRect(r) { log.rect = r; }, releasePointer() { log.released = (log.released || 0) + 1; },
     onStats(cb) { stats = cb; }, onLost(cb) { lost = cb; }, dispose() { cancelAnimationFrame(raf); log.disposed = true; },
   };
 }

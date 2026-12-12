@@ -11,13 +11,12 @@ export function makePrism(source) {
   });
   const history = [buffer(), buffer()];
   const echo = texture(history[0].texture), latest = texture(history[1].texture);
-  const retention = uniform(0), flow = uniform(0), velocity = U.motion, strength = uniform(0);
+  const retention = uniform(0), flow = uniform(0), strength = uniform(0);
   const luma = c => dot(c, vec3(0.22, 0.68, 0.10));
   const image = uv => texture(source.texture, uv).rgb;
   const aspect = vec2(U.aspect, 1);
 
-  // A slow outward curl and a decaying exposure. Keep a second, unwarped
-  // luminance history for damping contrasts during a fast scroll.
+  // A slow curl and a constant time decay, independent of scroll speed.
   const expose = fullScreen(Fn(() => {
     const p = screenUV.sub(0.5).mul(aspect);
     const radius = length(p);
@@ -31,8 +30,7 @@ export function makePrism(source) {
     const delta = luma(old.rgb).sub(luma(current)).max(0);
     const color = mix(current, old.rgb, retention)
       .add(dye.mul(delta).mul(float(1).sub(retention)).mul(0.72));
-    const lum = mix(luma(current), echo.sample(screenUV).a, retention);
-    return vec4(color, lum);
+    return vec4(color, 1);
   })());
   const print = fullScreen(Fn(() => {
     const p = screenUV.sub(0.5).mul(aspect);
@@ -49,7 +47,7 @@ export function makePrism(source) {
     const ghosts = latest.sample(reflected);
     const last = latest.sample(uv);
     const aura = smoothstep(0.1, 0.46, r).mul(smoothstep(0.18, 0.72, luma(ghosts.rgb)));
-    const body = mix(scene, last.rgb, velocity.mul(0.34).add(0.09));
+    const body = mix(scene, last.rgb, 0.12);
 
     // Print the two displaced edges in cyan and magenta rather than splitting
     // RGB channels, which would introduce a blue fringe outside the palette.
@@ -61,10 +59,7 @@ export function makePrism(source) {
     const trail = smoothstep(0.07, 0.62, luma(last.rgb).sub(mid));
     const ghost = mix(body, foil, aura.mul(0.55).add(trail.mul(0.37)).mul(float(1).sub(mid)));
     const edge = mix(mix(ghost, PAL.CYAN_B, left.mul(0.85)), PAL.MAG_B, right.mul(0.85));
-    // Compress luminance in flight without the old grey veil.
-    const exposure = edge.mul(last.a.add(0.24).div(luma(edge).add(0.24)).clamp(0.45, 1.4));
-    const damped = mix(edge, exposure, velocity.mul(0.65));
-    return vec4(register(mix(scene, damped, strength)), 1);
+    return vec4(register(mix(scene, edge, strength)), 1);
   })());
 
   let read = 0, valid = false, elapsed = 0;

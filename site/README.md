@@ -39,7 +39,7 @@ node tools/serve.mjs --root dist --gzip
 | `index.html` | the page, its CSS inline |
 | `favicon.*`, `apple-touch-icon.png`, `icon-*.png`, `manifest.json`, `og-image.png` | icons, web manifest and the link-preview image (mark A) |
 | `src/content.js`, `src/ui/` | strings, page behaviour, the bake script |
-| `src/gl/` | the scene: cube, tunnel and optical-printer pass, props, mushrooms, lamp, backgrounds |
+| `src/gl/` | the scene: the 3D mushroom (mark A), tunnel and optical-printer pass, props, wall mushrooms, lamp, backgrounds |
 | `assets/runtime/` | the models, joined and packed at build time: gzipped meshopt geometry (`*.bin`) and WebP textures. The source models and the packer are not part of this repository. |
 | `fallback/*.webp` | stills for the page without the 3D scene |
 | `fonts/` | Space Grotesk and JetBrains Mono subsets (SIL Open Font License, `OFL-*.txt`); `build.sh` remakes them |

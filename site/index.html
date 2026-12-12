@@ -32,7 +32,7 @@
   var c = d.documentElement.classList, q = location.search, gl = !/[?&]still\b/.test(q);
   c.remove('no-js'); c.add('js', gl ? 'gl' : 'fb');
   if (gl && !/[?&]engine=stub\b/.test(q)) {
-    for (const url of ['vendor/three.webgpu.min.js','vendor/meshopt.js','src/gl/main.js','assets/runtime/cube.bin']) {
+    for (const url of ['vendor/three.webgpu.min.js','vendor/meshopt.js','src/gl/main.js','assets/runtime/mushroom.bin']) {
       const link = d.createElement('link');
       link.rel = url.endsWith('.bin') ? 'preload' : 'modulepreload';
       if (link.rel === 'preload') { link.as = 'fetch'; link.crossOrigin = 'anonymous'; }
@@ -64,7 +64,7 @@ a{color:inherit;text-underline-offset:.22em;text-decoration-thickness:1.5px}
 .hint .drop{transform-origin:50% 0;animation:drip 4s cubic-bezier(.5,0,.8,.4) infinite}
 @keyframes drip{0%,58%{transform:translateY(0) scale(.55,.5);opacity:1}78%{transform:translateY(1px) scale(.8,1.25);opacity:1}86%{transform:translateY(4px) scale(.9,1.1);opacity:1}100%{transform:translateY(22px) scale(.9,1.05);opacity:0}}
 .frame{position:absolute}
-html:not(.gl-on) .cube{background:url(fallback/hero-still.webp) center center/auto 100% no-repeat;mask-image:linear-gradient(#000 87%,transparent),linear-gradient(90deg,transparent,#000 8%,#000 92%,transparent);mask-composite:intersect}
+html:not(.gl-on) .mascot{background:url(fallback/hero-still.webp) center center/auto 100% no-repeat;mask-image:linear-gradient(#000 87%,transparent),linear-gradient(90deg,transparent,#000 8%,#000 92%,transparent);mask-composite:intersect}
 html:not(.gl) .dive{display:grid;place-items:center;min-height:clamp(360px,50vh,520px);padding:28px 20px;background:var(--space) url(fallback/tunnel-still.webp) center/cover}
 html:not(.gl) .card{background:rgba(18,12,22,.65);backdrop-filter:blur(12px);color:var(--cream);padding:26px 28px;border-radius:20px}
 html:not(.gl) .landing{background:var(--space);padding:64px 16px 32px;color:var(--cream)}
@@ -73,7 +73,7 @@ html:not(.gl) footer{color:var(--cream)}
 /* Base layout for the still and animated stations. */
 .hero{position:relative;display:flex;flex-direction:column;align-items:center;text-align:center;padding:0 16px 30px}
 .lockup{display:none}
-.cube{position:relative;width:100vw;height:min(49svh,88vw,610px);margin:0 -16px;overflow:hidden}
+.mascot{position:relative;width:100vw;height:min(49svh,88vw,610px);margin:0 -16px;overflow:hidden}
 
 
 .stack{display:flex;flex-direction:column;align-items:center;width:100%}
@@ -125,10 +125,10 @@ footer p{margin:0 auto 4px}
 .gl body{background:transparent}
 #gl,.still-layer{position:fixed;left:0;top:0;width:100vw;height:100vh;height:100lvh;z-index:-1;display:block;pointer-events:none}
 .gl .hero{position:sticky;top:0;min-height:100vh;min-height:100svh;padding:0 max(16px,env(safe-area-inset-right)) 24px max(16px,env(safe-area-inset-left))}
-.gl .cube{width:100%;height:calc(26svh + min(31vw,24svh));margin:0;overflow:visible;}
-.gl .cube>.frame{left:50%;top:26svh;width:min(53.6vw,42svh);height:min(53.6vw,42svh);transform:translate(-50%,-50%)}
+.gl .mascot{width:100%;height:calc(26svh + min(31vw,24svh));margin:0;overflow:visible;}
+.gl .mascot>.frame{left:50%;top:26svh;width:min(53.6vw,42svh);height:min(53.6vw,42svh);transform:translate(-50%,-50%)}
 
-.gl-on .cube{visibility:hidden}
+.gl-on .mascot{visibility:hidden}
 .gl:not(.gl-on) #gl{visibility:hidden}
 .gl .wordmark{margin:0}
 .gl .wordmark svg{height:clamp(50px,8.9vh,84px);height:clamp(50px,8.9svh,84px)}
@@ -136,10 +136,9 @@ footer p{margin:0 auto 4px}
 .gl .install{margin-top:18px}
 .gl .more{margin-top:14px}
 .gl .dive{display:flow-root;height:80vh;height:80svh;padding:0;overflow:visible;overflow-x:clip;text-align:left}
-.gl .card{position:fixed;left:50%;top:55vh;top:55svh;width:max-content;max-width:calc(100vw - 40px);margin:0;transform:translate(-50%,-50%);padding:26px 28px 28px;border-radius:20px;color:var(--cream);background:rgba(18,12,22,.55);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);opacity:var(--card-o,0)}
+.gl .card{position:fixed;left:50%;top:55vh;top:55svh;width:max-content;max-width:calc(100vw - 40px);margin:0;transform:translate(-50%,-50%);padding:26px 28px 28px;border-radius:20px;color:var(--cream);background:rgba(18,12,22,.76);box-shadow:0 8px 38px rgba(18,12,22,.15);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);opacity:var(--card-o,0)}
 @supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){.gl .card{background:rgba(18,12,22,.8)}}
 .gl .card:not(.active){visibility:hidden}
-.gl .card::before{content:"";position:absolute;z-index:-1;inset:-30vh -4vw;pointer-events:none;background:radial-gradient(closest-side,rgba(18,12,22,.4) 0,rgba(18,12,22,.34) 45%,rgba(18,12,22,0) 100%)}
 .gl .card p{max-width:22ch;font-size:clamp(22px,6vw,28px);line-height:1.24;letter-spacing:-.012em;text-wrap:wrap}
 .gl .landing{opacity:0;min-height:100vh;min-height:100svh;color:var(--cream);display:flex;flex-direction:column;align-items:center;padding:0 max(16px,env(safe-area-inset-right)) max(20px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left))}
 .gl .landing .mid{width:100%;margin-top:26vh;margin-top:26svh}
@@ -154,8 +153,8 @@ footer p{margin:0 auto 4px}
   .gl .hero{height:100vh;height:100svh;padding:0;display:block}
   .lockup{display:block;z-index:1;position:absolute;top:max(32px,env(safe-area-inset-top));left:max(32px,env(safe-area-inset-left));line-height:0}
   .lockup svg{height:44px;width:auto}
-  .gl .cube{position:absolute;left:50%;top:42vh;top:42svh;width:min(37svh,54vw);height:min(37svh,54vw);margin:0;transform:translate(-50%,-50%)}
-  .gl .cube>.frame{left:0;top:0;width:100%;height:100%;transform:none}
+  .gl .mascot{position:absolute;left:50%;top:42vh;top:42svh;width:min(37svh,54vw);height:min(37svh,54vw);margin:0;transform:translate(-50%,-50%)}
+  .gl .mascot>.frame{left:0;top:0;width:100%;height:100%;transform:none}
   .gl .stack{position:absolute;left:0;right:0;top:63.5vh;top:63.5svh;padding:0 24px}
   .gl .wordmark svg{height:min(10.4svh,28vw)}
   .gl .tagline{margin-top:.55svh;font-size:clamp(18px,3.1svh,30px)}
@@ -165,31 +164,30 @@ footer p{margin:0 auto 4px}
   .gl .hint{height:min(34px,3.8svh);margin-top:4px}
   .gl .landing footer{position:relative;padding-bottom:clamp(40px,6.2svh,62px)}
   .gl .card{top:50vh;top:50svh;max-width:min(92vw,680px)}
-  .gl .card::before{inset:-34vh -32vw}
   .gl .card p{font-size:clamp(26px,3.7vh,34px)}
   .gl .landing{padding:0 24px 22px}
   .gl .landing .mid{margin-top:50vh;margin-top:50svh}
 }
-.gl:not(.gl-on) .cube{position:relative;top:auto;left:auto;transform:none;width:100vw;max-width:none;margin-inline:calc(50% - 50vw)}
+.gl:not(.gl-on) .mascot{position:relative;top:auto;left:auto;transform:none;width:100vw;max-width:none;margin-inline:calc(50% - 50vw)}
 @media(min-width:768px){
-  .gl:not(.gl-on) .cube{height:63.5svh;background-size:auto min(112%,105vw);background-position:50% 0}
+  .gl:not(.gl-on) .mascot{height:63.5svh;background-size:auto min(112%,105vw);background-position:50% 0}
   .gl:not(.gl-on) .frame{left:50%;top:42svh;width:min(37svh,54vw);height:min(37svh,54vw);transform:translate(-50%,-50%)}
 }
 @media(max-width:767px){
-  html:not(.gl-on) .cube{background-image:url(fallback/hero-phone.webp)}
+  html:not(.gl-on) .mascot{background-image:url(fallback/hero-phone.webp)}
   .gl #signature{width:86px;bottom:max(22px,env(safe-area-inset-bottom))}
   .gl .landing footer{position:relative;padding-bottom:54px}
 }
 @media(max-height:700px) and (max-width:767px){
-  .gl .cube{height:43svh}
-  .gl .cube>.frame{top:22svh;width:min(53.6vw,36svh);height:min(53.6vw,36svh)}
+  .gl .mascot{height:43svh}
+  .gl .mascot>.frame{top:22svh;width:min(53.6vw,36svh);height:min(53.6vw,36svh)}
   .gl .more,.gl .install{margin-top:10px}
   .gl .landing footer{padding-bottom:48px}
   .gl #signature{width:72px;bottom:max(12px,env(safe-area-inset-bottom))}
 }
 @media(max-height:610px) and (max-width:767px){
-  .gl .cube{height:36svh}
-  .gl .cube>.frame{top:18svh;height:30svh;width:30svh}
+  .gl .mascot{height:36svh}
+  .gl .mascot>.frame{top:18svh;height:30svh;width:30svh}
   .gl .wordmark svg{height:8svh}
   .gl .landing .mid{margin-top:24svh}
   .gl .landing footer{padding:10px 0 40px}
@@ -199,8 +197,8 @@ footer p{margin:0 auto 4px}
 }
 @media(max-height:640px) and (min-width:768px){
   .gl .stack{top:55svh}
-  .gl .cube,.gl:not(.gl-on) .frame{top:31svh;width:36svh;height:36svh}
-  .gl:not(.gl-on) .cube{height:55svh}
+  .gl .mascot,.gl:not(.gl-on) .frame{top:31svh;width:36svh;height:36svh}
+  .gl:not(.gl-on) .mascot{height:55svh}
   .gl .install,.gl .more{margin-top:7px}
   .gl .cmd{font-size:15px;padding:.65em 1em}
   .gl .landing .mid{margin-top:38svh}
@@ -232,8 +230,8 @@ footer p{margin:0 auto 4px}
 }
 @media(max-height:460px) and (orientation:landscape){
   .gl .stack{top:49svh}
-  .gl .cube,.gl:not(.gl-on) .frame{top:24svh;width:35svh;height:35svh}
-  .gl:not(.gl-on) .cube{height:49svh}
+  .gl .mascot,.gl:not(.gl-on) .frame{top:24svh;width:35svh;height:35svh}
+  .gl:not(.gl-on) .mascot{height:49svh}
   .gl .more{line-height:1.2;font-size:14px;margin-top:3px}
   .gl .wordmark svg{height:8.5svh}
   .gl .tagline{font-size:16px;margin-top:2px}
@@ -246,8 +244,8 @@ footer p{margin:0 auto 4px}
   .gl .hero .cmd{padding:.42em 1em}
 }
 @media(max-width:767px) and (max-height:460px) and (orientation:landscape){
-  .gl .cube,.gl:not(.gl-on) .cube{position:relative;width:100%;top:0;height:38svh}
-  .gl .cube>.frame,.gl:not(.gl-on) .frame{top:18svh;width:32svh;height:32svh}
+  .gl .mascot,.gl:not(.gl-on) .mascot{position:relative;width:100%;top:0;height:38svh}
+  .gl .mascot>.frame,.gl:not(.gl-on) .frame{top:18svh;width:32svh;height:32svh}
 }
 @media(max-height:520px) and (max-width:480px){
   .gl .hero .install{margin-top:6px}
@@ -263,7 +261,7 @@ footer p{margin:0 auto 4px}
 <main id="top">
   <section class="hero" aria-labelledby="name">
     <div class="lockup" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1374 512"><title>Baku</title><defs><linearGradient id="cy" gradientUnits="userSpaceOnUse" x1="0" y1="292" x2="0" y2="450"><stop stop-color="#1cc8bd"/><stop offset="1" stop-color="#63e6d0"/></linearGradient><linearGradient id="mg" gradientUnits="userSpaceOnUse" x1="0" y1="150" x2="0" y2="458"><stop stop-color="#d9309f"/><stop offset="1" stop-color="#f562b9"/></linearGradient></defs><path fill="#1d1614" fill-rule="evenodd" d="M303.8 335.2L303.8 230.9C303.8 223.2 298.6 218 290.9 218L180.7 218C173 218 167.8 223.2 167.8 230.9L167.8 335.2C167.8 345.2 165.2 355.2 160.3 363.9C158.5 367 156.5 370 154.1 372.7C151.5 375.8 148.8 378.7 146.6 382.1C138.1 395.1 137.6 410.7 145.5 424.1C153.8 438.4 169 447.5 184 453.1C215.2 464.8 254 465 285.3 454C303.5 447.6 323.1 435.6 329.7 416.5C333.7 404.9 331.7 392.3 325 382.1C321.3 376.3 316.2 371.8 312.6 366C306.8 356.8 303.8 346 303.8 335.2Z"/><path fill="url(#cy)" fill-rule="evenodd" d="M279.8 335.3L279.8 242L191.8 242L191.8 335.3C191.8 351.8 186.7 368.1 177.5 381.6C175.9 383.9 174.2 386.2 172.4 388.3C170.9 390.1 169.1 391.8 167.7 393.8C163.5 399.3 162.5 405.4 166 411.7C171.5 421.5 183.8 427.6 194 431.2C218.7 440.1 249.3 440.3 274.2 432.4C285.7 428.7 303.1 420.8 307.1 408.4C309.9 399.6 304.3 394.4 299.2 388.3C297.2 385.9 295.2 383.3 293.5 380.6C284.7 367.2 279.8 351.4 279.8 335.3Z"/><path fill="#1d1614" fill-rule="evenodd" d="M47.8 310.4L47.8 361.5C47.8 368 45.4 370.6 42.3 375.8C41.1 377.8 40 380 39.1 382.2C34.4 393.2 33.5 405.7 36.8 417.3C47.1 454 92 468.2 121.5 443.9C126.7 439.6 131.1 434.3 134.3 428.4C141.6 414.9 142.8 398.7 137.4 384.4C136.3 381.4 134.9 378.5 133.3 375.8C130.2 370.6 127.8 368 127.8 361.6L127.8 314.1C127.8 308.5 132.3 304 138 304L331.7 304C337.3 304 341.8 308.5 341.8 314.1L341.8 335.9C341.8 341.1 342.9 346.2 345.1 350.9C347 355.3 349.9 359.2 353.4 362.4C376.4 383.7 413.8 367.2 413.8 335.9L413.8 313.2C413.8 309.1 416.2 305.4 420 303.8C421.9 303.1 423.9 302.9 425.8 302.3C427.8 301.8 429.7 301.2 431.5 300.4C440.4 296.6 447.9 290.1 452.9 281.9C460.4 269.5 460.1 258.6 458.8 244.8C457.2 227.3 453.4 210 447.7 193.4C439.4 169.2 427 146.4 411 126.4C353.8 54.8 258.4 25 170.7 51.7C146.2 59.1 123 70.8 102.5 86C80.7 102.2 61.7 122.3 47.2 145.2C30 172.2 18.5 202.8 14 234.5C13.4 239.2 12.8 244 12.5 248.7C11.8 257.5 11.7 265.2 14.7 273.6C18 282.6 24.1 290.6 32 296C34 297.3 36.1 298.5 38.3 299.5C39.7 300.2 41.3 300.7 42.7 301.5C45.9 303.3 47.8 306.7 47.8 310.4Z"/><path fill="url(#mg)" fill-rule="evenodd" d="M71.8 309.9L71.8 361.6C71.8 368 70.4 374.3 67.7 380.1C66.3 383 64.4 385.5 62.8 388.3C59.6 393.8 58.2 400.3 59 406.7C62.7 435 101.1 441.4 113.8 415.9C117.5 408.4 117.8 399.4 114.5 391.6C112.7 387.6 109.9 384.2 108 380.2C105.2 374.5 103.8 368.1 103.8 361.7L103.8 314C103.8 295.3 119.1 280 137.8 280L331.8 280C350.2 280 365.8 295.2 365.8 313.7L365.8 335.8C365.8 338.6 366.7 341.4 368.5 343.5C375.6 352.4 389.8 347.1 389.8 335.8L389.8 313.1C389.8 300.1 397.5 287.9 409.3 282.3C418 278.2 424.4 280.3 431.2 271.2C436.6 264 435.8 256.5 435 248.1C433.7 233.4 430.7 218.8 426.2 204.7C418.6 181.1 406.6 159 390.9 139.7C376.8 122.4 359.7 107.4 340.6 95.7C322.2 84.4 302 76.1 281 71.2C197.7 51.9 111.2 87.9 66 160.3C51.6 183.4 42.1 209.4 38 236.3C37.1 242.4 35.5 254.4 36.1 260.2C36.3 262.2 36.8 264.2 37.5 266C39.6 271.3 43.7 275.6 48.8 278C51.7 279.3 54.6 280.5 57.3 282.3C66.2 288.5 71.8 299.1 71.8 309.9Z"/><path fill="#f3ead8" fill-rule="evenodd" d="M44.8 232C43.8 237.6 43.1 243.3 42.6 249C43.8 251.1 45.3 252.9 47.5 254C50.1 255.2 53 255.3 55.6 254.2C68 248.8 63.1 226.6 50 229.2C48 229.6 46.3 230.6 44.8 232ZM91.2 156.1C87.7 156 84.2 157.3 81.4 159.6C68.7 170.4 75.4 195.7 92.4 195.9C96 196 99.5 194.7 102.2 192.4C114.9 181.6 108.2 156.3 91.2 156.1ZM154.7 89.8C142.5 95.5 130.9 102.4 120 110.4C120.6 112.7 121.6 114.8 123.2 116.7C132.1 126.4 148.7 121.6 155.8 112.3C161.3 105.2 161.8 95.9 154.7 89.8ZM155.8 243C149.4 243 141.3 247.2 141.8 254.6C142 257 143.2 259.2 144.9 260.9C146 262 147.4 262.9 148.8 263.5C151 264.5 153.4 265 155.8 265C162.2 265 170.3 260.8 169.8 253.4C169.6 251 168.4 248.8 166.7 247.1C165.6 246 164.2 245.1 162.8 244.5C160.6 243.5 158.2 243 155.8 243ZM249.2 72.5C241.7 72 234.3 71.9 226.8 72.2C221.1 76.8 221.7 82.9 228 86.5C233.6 89.8 241.6 89.9 247.3 86.7C253.6 83.3 254.8 77.3 249.2 72.5ZM301.8 245C299.4 245 297 245.4 294.8 246.3C288.1 248.9 283.8 256.1 289.4 262.2C292.6 265.7 297.7 267.1 302.4 267C304.8 266.9 307.2 266.4 309.4 265.5C310.8 264.9 312.2 264.1 313.4 263C315.2 261.4 316.5 259.3 316.8 256.9C317.6 249 308.3 245 301.8 245ZM351.1 109.9C340.8 102.5 330.1 96.1 318.7 90.6C316.2 93.8 315 97.6 315.6 101.6C317.7 117.8 343.1 126.2 351.1 109.9ZM385.2 160.1C369.2 159.9 361.8 185 373.3 196C375.6 198.3 378.6 199.7 381.8 199.9C384.6 200 387.4 199.3 389.8 197.8C398.1 193 401.6 181.8 399.2 172.7C397.5 166.2 392.4 160.2 385.2 160.1ZM429.4 253.2C428.8 245.2 427.8 237.2 426.3 229.3C424.7 229 423.2 228.9 421.6 229.3C419.3 229.8 417.3 231.3 415.8 233.1C408 243 417 260.8 429.4 253.2Z"/><path fill="#1d1614" fill-rule="evenodd" d="M119.8 180C129.7 194.6 142 207.3 156.5 217.3C204.1 250.2 267.5 250.2 315.1 217.3C329.6 207.3 341.9 194.6 351.8 180C341.9 165.4 329.6 152.7 315.1 142.7C267.5 109.8 204.1 109.8 156.5 142.7C142 152.7 129.7 165.4 119.8 180Z"/><path fill="#f3ead8" fill-rule="evenodd" d="M143.5 180C152.6 190.6 163.3 199.8 175.4 206.8C226.2 236.2 290.2 224.6 328.1 180C290.2 135.4 226.2 123.8 175.4 153.2C163.3 160.2 152.6 169.4 143.5 180Z"/><path fill="#ffdb26" fill-rule="evenodd" d="M235.8 137C229 137 222.2 137.6 215.5 138.7C214.4 138.9 213.1 139 212 139.5C208.2 141.1 202 147.1 199.3 150.4C182.3 171.3 186.6 202.6 208.5 218.2C209.7 219.1 211.1 220.3 212.6 220.7C213.7 221.1 215 221.2 216.1 221.4C222.4 222.4 228.8 223 235.2 223C241.2 223 247.2 222.6 253.1 221.7C255.4 221.4 258.1 221.3 260.1 220.2C264.6 217.8 268.6 214 271.9 210.1C286.2 192.9 286.4 167.7 272.3 150.4C269.6 147.1 263.4 141.1 259.6 139.5C258.5 139 257.2 138.9 256.1 138.7C249.4 137.6 242.6 137 235.8 137Z"/><path fill="#1d1614" fill-rule="evenodd" d="M235.8 155C231 155 226.2 156.4 222.2 159C205.6 169.8 207.7 195.1 225.9 202.9C229.2 204.4 232.8 205.1 236.4 205C240 204.9 243.6 204 246.8 202.4C264.6 193.7 265.5 168.4 248.4 158.4C244.6 156.2 240.2 155 235.8 155Z"/><path fill="#f3ead8" fill-rule="evenodd" d="M248.8 157.5C246.8 157.5 244.8 158.1 243.2 159.3C235.8 164.7 239.7 176.5 248.8 176.5C250.8 176.5 252.8 175.9 254.4 174.7C261.8 169.3 257.9 157.5 248.8 157.5Z"/><g fill="#1d1614"><path d="M673.7 128L555.6 128L555.6 375.8C555.6 380.3 559.2 384 563.7 384L673.7 384C683.1 384 692.3 382.2 700.9 378.7C709 375.4 716.4 370.7 722.7 364.8C759.6 330.6 750.7 270.8 706.5 247.8C752 220.3 747.4 152.7 697.8 132.6C690.2 129.6 681.9 128 673.7 128ZM657.7 228.9L610.5 228.9L610.5 173.3L657.7 173.3C661.5 173.3 665.2 174.2 668.7 175.7C696.2 187.5 687.6 228.9 657.7 228.9ZM655.7 338.7L610.5 338.7L610.5 267L655.1 267C660.1 267 665.1 268 669.7 270.1C696.9 282.1 698 320.5 671.8 334.5C666.9 337.1 661.2 338.7 655.7 338.7Z"/><path d="M876.1 384L942.9 384C947.4 384 951 380.3 951 375.8L951 201.1L896.1 201.1L896.1 210.9C885.4 204.6 873.7 200.5 861.4 198.9C850.2 197.5 838.7 198.3 827.9 201.1C817.4 203.9 807.5 208.5 798.6 214.8C744.4 253 746.2 337.3 802.3 372.8C817.5 382.5 835.5 387.5 853.5 386.9C857.4 386.7 861.4 386.3 865.3 385.6C868.9 385.1 872.4 384 876.1 384ZM854 249.5C861.2 249.5 868.3 251.6 874.4 255.5C902.8 273.1 900.1 318.8 869.3 332.4C864.5 334.5 859.2 335.6 853.8 335.6C846.7 335.6 839.5 333.4 833.5 329.6C805.3 311.5 807.9 266.3 838.9 252.7C843.7 250.6 848.9 249.5 854 249.5Z"/><path d="M968.5 128L968.5 399.9C968.5 409 967.6 418.1 967.2 427.3C967 432.3 966.4 437.8 968.7 442.5C974.9 455.2 993.2 455.1 999.1 442.3C1004.4 431 994.5 405.8 998.8 394.4C1000.7 389.5 1004.9 385.8 1010 384.5C1014.5 383.3 1018.9 385.1 1022 380.5C1022.8 379.2 1023.4 377.6 1023.4 376.1L1023.4 346.6L1039.6 328.3L1086 381.3C1087.6 383 1089.8 384 1092.1 384L1143.1 384C1150 384 1153.6 375.7 1149.1 370.6L1076 287.2L1152.1 201.1L1084.8 201.1L1023.4 270.6L1023.4 128L968.5 128Z"/><path d="M1293.6 384L1316.7 384C1321.3 384 1325.7 386.3 1328.5 390C1333.5 396.8 1329.1 403.5 1334.7 410.5C1343.7 421.5 1361.7 415.4 1362 401.2C1362.1 396.1 1360.6 391.2 1360.6 386.2L1360.6 201.1L1305.7 201.1L1305.7 301.6C1305.7 307.8 1303.9 314.1 1300.9 319.5C1285.6 347.1 1245.2 345.4 1232.2 316.6C1230.1 312 1228.9 306.7 1228.9 301.6L1228.9 201.1L1174 201.1L1174 293.7C1174 338 1205.7 376.5 1249.2 385.1C1258.6 387 1268.2 387.4 1277.8 386.3C1283 385.8 1288.3 384 1293.6 384Z"/></g></svg></div>
-    <div class="cube" id="cube" aria-hidden="true"><div class="frame"></div></div>
+    <div class="mascot" id="mascot" aria-hidden="true"><div class="frame"></div></div>
     <div class="stack">
       <h1 class="wordmark" id="name"><svg role="img" aria-label="Baku" focusable="false" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2205 886"><g fill="#1d1614"><path d="M323 0L0 0L0 677.7C0 689.8 9.8 700 22 700L323 700C348.5 700 373.8 695 397.3 685.4C419.4 676.5 439.6 663.5 457 647.4C557.9 554 533.4 390.5 412.5 327.5C537 252.3 524.4 67.5 388.7 12.7C367.9 4.3 345.4 0 323 0ZM279 276L150 276L150 124L279 124C289.4 124 299.7 126.2 309.2 130.3C384.3 162.8 360.9 276 279 276ZM273.6 576L150 576L150 380L272 380C285.7 380 299.4 382.9 311.9 388.5C386.3 421.5 389.2 526.5 317.8 564.6C304.4 571.8 288.8 576 273.6 576Z"/><path d="M876.3 700L1059 700C1071.2 700 1081 689.8 1081 677.7L1081 200L931 200L931 226.6C901.7 209.5 869.7 198.2 836 193.9C805.5 190 774.1 192.1 744.4 200C715.8 207.5 688.7 220.2 664.5 237.3C516.3 341.8 521.1 572.2 674.6 669.5C716.2 695.8 765.2 709.6 814.5 707.8C825.3 707.5 836.1 706.3 846.8 704.5C856.6 702.9 866.3 700 876.3 700ZM816 332.3C835.7 332.3 854.9 338.1 871.6 348.5C949.4 396.7 941.9 521.6 857.8 558.8C844.5 564.7 830 567.7 815.4 567.7C795.8 567.6 776.3 561.7 759.9 551.2C682.8 501.8 689.9 378.2 774.7 340.9C787.7 335.2 801.9 332.3 816 332.3Z"/><path d="M1129 0L1129 743.4C1129 768.4 1126.6 793.3 1125.5 818.3C1124.9 832.2 1123.3 847 1129.6 860C1146.4 894.7 1196.4 894.3 1212.7 859.5C1227.2 828.5 1200.1 759.6 1211.9 728.4C1216.9 715 1228.5 704.8 1242.4 701.3C1254.8 698.2 1266.7 702.9 1275.2 690.3C1277.5 686.9 1279 682.6 1279 678.5L1279 597.8L1323.4 547.6L1450.4 692.5C1454.6 697.2 1460.7 700 1467 700L1606.4 700C1625.2 700 1635 677.2 1622.8 663.3L1422.8 435.3L1631 200L1447 200L1279 389.8L1279 0L1129 0Z"/><path d="M2017.8 700L2081.1 700C2093.7 700 2105.8 706.2 2113.3 716.3C2127.1 734.9 2114.9 753.4 2130.4 772.4C2154.8 802.5 2204.1 785.8 2205 747C2205.3 733.2 2201 719.8 2201 706L2201 200L2051 200L2051 474.7C2051 491.6 2046.2 508.9 2038 523.6C1996 599.1 1885.7 594.5 1850.1 515.8C1844.4 503.1 1841 488.7 1841 474.7L1841 200L1691 200L1691 453C1691 574.1 1777.6 679.6 1896.4 703.1C1922.1 708.2 1948.6 709.3 1974.6 706.4C1989 704.8 2003.3 700 2017.8 700Z"/></g></svg></h1>
       <p class="tagline" data-c="tagline">Agents write Psychoscript. Blender does the rest.</p>

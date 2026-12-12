@@ -1,7 +1,7 @@
 // Site-only build. All materials are explicit node materials, so the full
 // standard-material translation library is needed only by the offline GLB packer.
 export {
-  AdditiveBlending, BackSide, Box3, BufferAttribute, BufferGeometry, Color, DataTexture,
+  AdditiveBlending, AlwaysDepth, BackSide, Box3, BufferAttribute, BufferGeometry, Color, DataTexture,
   DoubleSide, Euler, Group, InstancedBufferAttribute, InstancedMesh, LinearFilter,
   LinearSRGBColorSpace, MathUtils, Matrix3, Matrix4, Mesh, MeshBasicNodeMaterial,
   NoColorSpace, NoToneMapping, PerspectiveCamera, PlaneGeometry, Quaternion, RenderTarget,

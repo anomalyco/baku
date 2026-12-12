@@ -51,7 +51,7 @@ export function makeLoader() {
   }
   async function load(key) {
     try {
-      const maps = key === 'props' ? ['props_atlas','screen'] : key === 'lamp' ? ['lamp_cap'] : [];
+      const maps = key === 'mushroom' ? ['spots'] : key === 'props' ? ['props_atlas','screen'] : key === 'lamp' ? ['lamp_cap'] : [];
       const [group] = await Promise.all([geometry(key), ...maps.map(image)]);
       status.loaded.push(key);
       return group;

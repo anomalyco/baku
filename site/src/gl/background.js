@@ -10,22 +10,11 @@ export function fullScreen(fragment) { const geo = new THREE.BufferGeometry(); g
   const mat = new THREE.MeshBasicNodeMaterial(); mat.vertexNode = vec4(positionGeometry.xy, 0.99995, 1.0); mat.fragmentNode = fragment; mat.depthWrite = false; mat.depthTest = true; mat.fog = false;
   const mesh = new THREE.Mesh(geo, mat); mesh.frustumCulled = false; mesh.renderOrder = 900; return mesh; }
 
-export function makeBackground(noiseTex, farTexture, softTexture, blurredTexture) {
+export function makeBackground(noiseTex, softTexture) {
   const u = {
     plate: uniform(new THREE.Vector3()), center: uniform(new THREE.Vector2(0.1, 0.37)), margin: uniform(1), dive: uniform(0), sky: uniform(0),
-    shadow: uniform(new THREE.Vector3(0, -0.2, 0.2)), shadowK: uniform(1), textY: uniform(-0.28), farMix: uniform(0), farStep: uniform(new THREE.Vector2()), R: uniform(TUNNEL.R), L: uniform(TUNNEL.L) };
+    shadow: uniform(new THREE.Vector3(0, -0.2, 0.2)), shadowK: uniform(1), textY: uniform(-0.28), R: uniform(TUNNEL.R), L: uniform(TUNNEL.L) };
   // ---------------------------------------------------------------- HERO: paper
-  const blurMesh = fullScreen(Fn(() => {
-    // Five Gaussian weights per axis folded into three linear samples. Offsets are
-    // in source texels, so the blur stays smooth when the paper's resolution changes.
-    const far = vec4(0).toVar();
-    for (const x of [-1, 0, 1]) for (const y of [-1, 0, 1]) {
-      const offset = u.farStep.mul(vec2(x * 1.28, y * 1.28));
-      const weight = (x ? 0.30 : 0.40) * (y ? 0.30 : 0.40);
-      far.addAssign(texture(farTexture, T.screenUV.add(offset)).mul(weight));
-    }
-    return far;
-  })());
   const paper = Fn(() => {
     const p = centred(), t = U.time;
     // the field bends round the pointer, as a slow stream round a stone
@@ -36,7 +25,7 @@ export function makeBackground(noiseTex, farTexture, softTexture, blurredTexture
     const f = texture(noiseTex, q.add(w2.mul(0.75)).add(vec2(0.71, 0.53))).x;
     const m = sin(f.mul(15.0).add(w2.x.mul(2.5)));
     const vc = smoothstep(0.55, 0.98, m), vm = smoothstep(0.55, 0.98, m.negate());        // cyan veins and magenta veins: separate bands
-    // calmer where the text stands: the middle column, from under the cube to the bottom
+    // calmer where the text stands: the middle column, from under the mushroom to the bottom
     const plate = vec2(p.x.div(U.aspect.mul(0.44)), p.y.sub(u.textY).div(0.28));
     const calm = float(1).sub(smoothstep(0.52, 1.2, length(plate)));
     const k = mix(0.08, 0.025, calm);
@@ -45,17 +34,15 @@ export function makeBackground(noiseTex, farTexture, softTexture, blurredTexture
     c.mulAssign(float(1).sub(smoothstep(0.35, 1.1, length(p.mul(vec2(0.8, 1.0)))).mul(0.035)));          // the paper darkens a little towards its edges
     c.addAssign(texture(noiseTex, screenCoordinate.xy.div(256.0)).w.sub(0.5).mul(0.014));               // grain
     c.assign(flowerPaper(p, w2, u, c));
-    const s = p.sub(u.shadow.xy).div(vec2(u.shadow.z.mul(1.9), u.shadow.z.mul(0.5)));                   // the cube's soft shadow on the paper
+    const s = p.sub(u.shadow.xy).div(vec2(u.shadow.z.mul(1.9), u.shadow.z.mul(0.5)));                   // the mushroom's soft shadow on the paper
     c.assign(mix(c, PAL.INK, exp(dot(s, s).mul(-1.6)).mul(u.shadowK).mul(0.10)));
-    const far = texture(blurredTexture, T.screenUV);
-    const printed = c.mul(float(1).sub(far.a.mul(u.farMix))).add(far.rgb.mul(u.farMix));
-    // Knock the finished composite back to paper, including shadow, props and grain.
+    // Knock the finished composite back to paper, including shadow and grain.
     // Soft superellipse hugs the pill corners; ink coverage is 6% throughout its core.
     const xy = abs(vec2(p.x, p.y.sub(u.plate.z)).div(u.plate.xy));
     const square = xy.mul(xy);
     const knockout = float(1).sub(smoothstep(1, 3.5, dot(square, square)))
       .mul(float(1).sub(smoothstep(0.13, 0.65, u.dive)));
-    return vec4(finish(mix(printed, PAL.CREAM, knockout.mul(0.94))), 1.0);
+    return vec4(finish(mix(c, PAL.CREAM, knockout.mul(0.94))), 1.0);
   });
   // ---------------------------------------------------------------- TUNNEL and SPACE
   const hash2 = (p) => { const n = fract(sin(dot(p, vec2(127.1, 311.7))).mul(43758.5453)); return vec2(n, fract(sin(dot(p, vec2(269.5, 183.3))).mul(43758.5453))); };
@@ -130,5 +117,5 @@ export function makeBackground(noiseTex, farTexture, softTexture, blurredTexture
   const paperMesh = fullScreen(paper()), tubeMesh = fullScreen(tube()), spaceMesh = fullScreen(spaceOnly()); paperMesh.name = 'bg_paper'; tubeMesh.name = 'bg_tube'; spaceMesh.name = 'bg_space'; tubeMesh.visible = false; spaceMesh.visible = false;
   const softMesh = fullScreen(texture(softTexture, T.screenUV));
   softMesh.visible = false;
-  return { paperMesh, softMesh, blurMesh, tubeMesh, spaceMesh, uniforms: u };
+  return { paperMesh, softMesh, tubeMesh, spaceMesh, uniforms: u };
 }

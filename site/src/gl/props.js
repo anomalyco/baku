@@ -36,7 +36,7 @@ export function makeProps() {
         const glass = sRGBTransferOETF(texture(screen, uv()).rgb).mul(1.05).add(PAL.INK.mul(0.5));
         c = select(aux.z.greaterThan(1.5), glass, c);
       }
-      return vec4(finish(mix(fogged(c), PAL.CREAM, U.haze)), 1.0); })(); mats.push(m); return m; };
+      return vec4(finish(fogged(c)), 1.0); })(); mats.push(m); return m; };
   function setAll(root, maps) {
     PROP_NAMES.forEach((name, i) => {
       const geo = root[name];
@@ -48,24 +48,36 @@ export function makeProps() {
       body.geometry.boundingSphere.radius *= 1.6;               // (the clock's morphs reach out of its rest shape)
       group.add(holder); items.push(it); }); }
   const e = new THREE.Euler();
-  const smallSlots = [0,1], wideSlots = [0,1,4], offsetX = [-0.32,0.29,0.39], offsetY = [0.2,0.29,0.04];
-  // Shallow orbits in camera space keep the moving props in the margins.
-  function updateHero(t, p, pointer, camera, phone) {
-    const h = 2 * Math.tan(camera.fov * Math.PI / 360) * 48;
-    const slots = phone ? smallSlots : wideSlots;
-    for (let j=0; j<items.length; j++) { const it=items[j];
-      const slot = slots.indexOf(it.i);
-      it.holder.visible = slot >= 0;
-      if (slot < 0) continue;
-      const a = Math.PI * 2 * t / 60 + slot * 2.1;
-      const x = phone ? (slot ? 0.38 : -0.38) + 0.028 * Math.cos(a)
-        : offsetX[slot] + 0.058 * Math.cos(a);
-      const y = phone ? 0.29 + 0.105 * Math.sin(a) : offsetY[slot] + 0.092 * Math.sin(a);
-      it.holder.position.set(x * h * camera.aspect, y * h, -48).applyMatrix4(camera.matrixWorld);
-      it.holder.scale.setScalar(h * (phone ? 0.052 * camera.aspect / 0.65 : 0.075));
-      e.set(0.14 + 0.12 * Math.cos(a) + pointer.y * 0.07, 0.42 * Math.sin(a) - pointer.x * 0.07, 0.35 * Math.sin(2*a + 1));
+  const desktop = [0,1,4], mobile = [0,1];
+  const homeX = [-0.30,0.265,0.342], homeY = [0.32,0.205,0.515];
+  let center = 0.42, size = 0.37;
+  function setFrame(cy,h) { center = cy; size = h; }
+  // Camera-space rails, at different depths. As the lens advances, the props
+  // grow and sweep past its edges instead of fading into the paper.
+  function updateHero(t,p,pointer,camera,phone) {
+    const slots = phone ? mobile : desktop;
+    const focus = camera.position.z;
+    const tangent = Math.tan(camera.fov * Math.PI/360);
+    for (let j=0; j<items.length; j++) {
+      const it = items[j], i = slots.indexOf(it.i);
+      it.holder.visible = i >= 0;
+      if (i < 0) continue;
+      const a = t * (0.36 + i*0.052) + i*2.44;
+      const side = i === 0 ? -1 : 1;
+      const fly = THREE.MathUtils.smoothstep(p, 0.016 + i*0.021, 0.138 + i*0.024);
+      const sizePx = phone ? camera.aspect*(i ? 0.158 : 0.19) : Math.min(0.195, camera.aspect*0.138)*(i ? 0.77 : 1);
+      const idleX = phone ? side*0.362 : homeX[i];
+      const idleY = phone ? center + size*(i ? 0.11 : -0.49) : homeY[i];
+      const x = idleX + Math.cos(a)*0.025 - pointer.x*0.016 + side*fly*0.61;
+      const y = idleY + Math.sin(a)*(phone ? 0.028 : 0.061) + pointer.y*0.021 + (i === 1 ? -0.27 : 0.17)*fly;
+      const depth = focus * (0.70 + 0.07*i) * (1 - 0.54*fly);
+      const height = 2*tangent*depth;
+      it.holder.position.set(x*height*camera.aspect,(0.5-y)*height,-depth).applyMatrix4(camera.matrixWorld);
+      it.holder.scale.setScalar(height*sizePx*(1 + 0.11*Math.sin(a) + 1.42*fly)/SIZE[it.name]);
+      e.set(0.10 + 0.15*Math.cos(a) + pointer.y*0.13, -side*(0.28+0.29*Math.sin(a))-pointer.x*0.12,
+        -side*0.21 + 0.19*Math.sin(a*1.37) + side*fly*0.84);
       it.holder.quaternion.setFromEuler(e).premultiply(camera.quaternion);
-      animate(it, t, 0);
+      animate(it,t,0);
     }
   }
   // DIVE: zOf(p) is where the lens is on the tube's axis at progress p; each prop hangs where the lens is at its own moment
@@ -80,5 +92,5 @@ export function makeProps() {
   function animate(it, t, near) {
     const d = it.body.morphTargetDictionary; if (d) { const f = it.body.morphTargetInfluences; if (d.droop !== undefined) f[d.droop] = 0.12 + 0.88 * near; if (d.wave !== undefined) f[d.wave] = 0.12 + 0.1 * Math.sin(t * 0.9); } }
   function dispose() { group.traverse((o) => { if (o.isMesh) o.geometry.dispose(); }); mats.forEach((m) => m.dispose()); }
-  return { group, items, setAll, updateHero, updateTunnel, dispose };
+  return { group, items, setFrame, setAll, updateHero, updateTunnel, dispose };
 }

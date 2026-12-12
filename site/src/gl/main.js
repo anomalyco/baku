@@ -1,10 +1,10 @@
 // One TSL scene for WebGPU and WebGL2. The page owns the hero box and smoothed timeline.
-// At rest only the distant props need a small render target. During the eye transition the
+// Hero props render directly into the scene. During the eye transition the
 // iris samples the live tunnel; inside, the optical printer runs only for the dive.
 import { makePrism } from './prism.js';
 import { THREE, U, makeNoiseTexture } from './tsl.js';
 import { makeBackground, TUNNEL } from './background.js';
-import { makeCube } from './cube.js';
+import { makeMushroom, EYE_Y, EYE_Z } from './mushroom.js';
 import { makePortals } from './tunnel.js';
 import { makeProps } from './props.js';
 import { makeShrooms } from './shrooms.js';
@@ -27,48 +27,44 @@ function pickTier(quality) {
   return navigator.userAgentData?.mobile || smallTouch || constrained ? 'low' : 'high';
 }
 
-export async function init(canvas, { quality = 'auto', cubeBox = null, reducedMotion = false, forceWebGL = false } = {}) {
+export async function init(canvas, { quality = 'auto', heroBox = null, reducedMotion = false, forceWebGL = false } = {}) {
   // Three requests an adapter itself and falls back automatically. Don't
   // serialise an extra GPU round trip before the first fetch.
   const tierName = pickTier(quality), tier = TIERS[tierName];
-  const P = { p: 0, pointer: new THREE.Vector2(), hover: false, statsCb: null, lostCb: null, disposed: false, losses: 0, drips: 0, box: cubeBox, boxDirty: true };      // what the page set: survives a new device
+  const P = { p: 0, pointer: new THREE.Vector2(), hover: false, statsCb: null, lostCb: null, disposed: false, losses: 0, drips: 0, box: heroBox, boxDirty: true };      // what the page set: survives a new device
   let E = await boot();
 
   async function boot() {
     const renderer = new THREE.WebGPURenderer({ canvas, forceWebGL: forceWebGL || !navigator.gpu, antialias: tier.antialias, alpha: false, powerPreference: 'high-performance' });
     renderer.toneMapping = THREE.NoToneMapping; renderer.outputColorSpace = THREE.LinearSRGBColorSpace;          // straight to the canvas: see tsl.js
     const loader = makeLoader();
-    const [, cubeScene] = await Promise.all([renderer.init(), loader.load('cube')]);
+    const [, model] = await Promise.all([renderer.init(), loader.load('mushroom')]);
     const backend = renderer.backend.isWebGPUBackend ? 'webgpu' : 'webgl2';
     renderer.setClearColor(0xf3ead8, 1);
     const scene = new THREE.Scene(); const camera = new THREE.PerspectiveCamera(20, 1, 0.02, 400);
-    if (!cubeScene) { renderer.dispose(); throw new Error('the cube could not be loaded: ' + loader.status.missing.join('; ')); }
+    if (!model) { renderer.dispose(); throw new Error('the mushroom could not be loaded: ' + loader.status.missing.join('; ')); }
     const noise = makeNoiseTexture(128);
-    const far = new THREE.RenderTarget(1, 1, {
-      minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false,
-      samples: tier.antialias ? 4 : 0
-    });
     const portal = new THREE.RenderTarget(1, 1);
     // Reduced motion bypasses both feedback and colour separation entirely.
     const prism = reducedMotion ? null : makePrism(portal);
-    const farScene = new THREE.Scene();
-    const blurred = new THREE.RenderTarget(1, 1, { depthBuffer: false });
-    let farAt = -Infinity;
     const softScene = new THREE.Scene(), softPaper = new THREE.RenderTarget(1, 1, { depthBuffer: false });
-    const bg = makeBackground(noise, far.texture, softPaper.texture, blurred.texture); scene.add(bg.paperMesh, bg.tubeMesh, bg.spaceMesh, bg.softMesh);
-    const cube = makeCube(cubeScene, portal.texture, noise); scene.add(cube.group);
+    const bg = makeBackground(noise, softPaper.texture); scene.add(bg.paperMesh, bg.tubeMesh, bg.spaceMesh, bg.softMesh);
+    const hero = makeMushroom(model, loader.textures.get('spots'), portal.texture, noise);
+    scene.add(hero.group);
     const portals = makePortals(); portals.mesh.visible = false; scene.add(portals.mesh);
     const props = makeProps(); scene.add(props.group);
     const shrooms = makeShrooms({ count: tier.shrooms }); shrooms.group.visible = false; scene.add(shrooms.group);
     const lamp = makeLamp(); scene.add(lamp.group);
 
     const S = { t: 0, last: 0, raf: 0, alive: true, w: 0, h: 0, step: 0, ema: 16.7, slow: 0, calm: 0, blockUp: 0, blockLen: 20, triedUpAt: -1e9, frames: 0, acc: 0, ptr: new THREE.Vector2(), world: -1, pixels: 0, base: 1 };
-    const UP_ISO = new THREE.Vector3(-1, 2, -1).normalize(), FARV = new THREE.Vector3(-1, 0, -1).normalize(), WY = new THREE.Vector3(0, 1, 0), EYE = new THREE.Vector3(0, 1.012, 0);
-    const R_ISO = new THREE.Vector3(1, 0, -1).normalize(), T0 = new THREE.Vector3(); let D0 = 30;      // where the hero lens looks and from how far: from the page's box for the cube (framing())
-    const CUBE_LAND = new THREE.Vector3(9.5, 5.2, -(TUNNEL.L + 45)), LAMP_AT = new THREE.Vector3(-7.5, 3.4, -(TUNNEL.L + 22));
-    const tgt = new THREE.Vector3(), pos = new THREE.Vector3(), up = new THREE.Vector3(), v = new THREE.Vector3(), lampDir = new THREE.Vector3();
+    // A long lens gives the 512-box master its near-orthographic silhouette
+    // while preserving real parallax when the cap turns and the camera dives.
+    const T0 = new THREE.Vector3(), EYE = new THREE.Vector3(0, EYE_Y, EYE_Z);
+    let D0 = 30;
+    const FAR_HERO = new THREE.Vector3(9.5, 5.2, -(TUNNEL.L + 45)), LAMP_AT = new THREE.Vector3(-7.5, 3.4, -(TUNNEL.L + 22));
+    const tgt = new THREE.Vector3(), v = new THREE.Vector3();
     const INKC = new THREE.Vector3(0.114, 0.086, 0.078), SPACEC = new THREE.Vector3(0.071, 0.047, 0.086);
-    const cubeIn = { reduced: reducedMotion, opening: 0, pointer: S.ptr, hover: false, closed: 0, dilate: 0, lampDir, lamp: 0, shade: 1, still: 0 };
+    const state = { reduced: reducedMotion, opening: 0, pointer: new THREE.Vector2(), hover: false, landing: false, dilate: 0, shade: 1, still: 0 };
     const zOf = (p) => { const e = inv(0.30, TIMELINE.settled, p); return lerp(1.2, -(TUNNEL.L + 9), 1 - Math.pow(1 - e, 1.25)) - 2.5 * inv(TIMELINE.settled, 1, p); };
 
     let sizeDirty = true;
@@ -81,23 +77,19 @@ export async function init(canvas, { quality = 'auto', cubeBox = null, reducedMo
       S.base = ceil; S.floor = floor; while (S.step > 0 && ceil * STEPS[S.step - 1] <= floor) S.step--;
       const ratio = Math.max(floor, ceil * STEPS[S.step]); S.lowest = ratio <= floor + 1e-6 || S.step === STEPS.length - 1;
       // Below the ceiling, take resolution from the soft paper first, never from the hero's keylines.
-      const hero = P.p < 0.21;
-      const density = hero ? ceil : ratio;
-      S.hero = hero;
-      if (hero && S.step > 0) softPaper.setSize(Math.ceil(w*ratio/2), Math.ceil(h*ratio/2));
+      const onPaper = P.p < 0.21;
+      const density = onPaper ? ceil : ratio;
+      S.hero = onPaper;
+      if (onPaper && S.step > 0) softPaper.setSize(Math.ceil(w*ratio/2), Math.ceil(h*ratio/2));
       renderer.setPixelRatio(density); renderer.setSize(w, h, false); camera.aspect = w / h; U.aspect.value = w / h; S.pixels = Math.round(w * density) * Math.round(h * density);
-      // the landing's far cube and lamp stand ABOVE the text (it begins half way down a wide screen, a quarter down a phone): upper right and upper left
-      const b = sat((sat(w / h / 1.6) - 0.3) / 0.7); CUBE_LAND.set(lerp(3.2, 9.5, b), lerp(11.5, 5.2, b), -(TUNNEL.L + 45)); LAMP_AT.set(lerp(-2.3, -6.4, b), lerp(7.2, 3.1, b), -(TUNNEL.L + lerp(30, 25, b)));
+      // the landing's far mushroom and lamp stand ABOVE the text (it begins half way down a wide screen, a quarter down a phone): upper right and upper left
+      const b = sat((sat(w / h / 1.6) - 0.3) / 0.7); FAR_HERO.set(lerp(3.2, 9.5, b), lerp(11.5, 5.2, b), -(TUNNEL.L + 45)); LAMP_AT.set(lerp(-2.3, -6.4, b), lerp(7.2, 3.1, b), -(TUNNEL.L + lerp(30, 25, b)));
       if (w < 768) {
-        CUBE_LAND.x = -Math.min(3.6, 8.4 * w/h); LAMP_AT.x = Math.min(2.45, 5.8 * w/h);
-        if (w > h) { CUBE_LAND.x = -9; LAMP_AT.x = 6; }
+        FAR_HERO.x = -Math.min(3.6, 8.4 * w/h); LAMP_AT.x = Math.min(2.45, 5.8 * w/h);
+        if (w > h) { FAR_HERO.x = -9; LAMP_AT.x = 6; }
       }
-      far.setSize(Math.ceil(w*ceil/4), Math.ceil(h*ceil/4));
-      blurred.setSize(far.width, far.height); farAt = -Infinity;
-      bg.uniforms.farStep.value.set(1 / far.width, 1 / far.height);
       P.boxDirty = true; }
-    // The hero's framing from the page's box: the mark's square (side `size`, middle (cx, cy), CSS pixels of the canvas). In the mark the contour
-    // is 0.821 of the square wide (3.1 m of cube and contour, seen from the isometric view) and the pupil sits 0.2254 of it above its middle.
+    // Fit the mascot and its strokes into the DOM square on every device.
     function framing() { P.boxDirty = false; const w = S.w, h = S.h; const bx = P.box && P.box.size > 0 ? P.box : { cx: w / 2, cy: 0.42 * h, size: 0.37 * h };
       bg.uniforms.center.value.set(0.5 - bx.cy / h + bx.size * 0.05 / h, bx.size / h);
       bg.uniforms.margin.value = w < 768 ? 0 : 1;
@@ -110,8 +102,11 @@ export async function init(canvas, { quality = 'auto', cubeBox = null, reducedMo
       );
       bg.uniforms.textY.value = 0.5 - bx.tagline / h;
       if (!Number.isFinite(bg.uniforms.textY.value)) bg.uniforms.textY.value = -0.28;
-      const ppm = 0.80 * bx.size / 3.1; D0 = h / (2 * Math.tan(10 * DEG) * ppm);
-      T0.copy(EYE).addScaledVector(R_ISO, -(bx.cx - w / 2) / ppm).addScaledVector(UP_ISO, -(h / 2 - (bx.cy - 0.27 * bx.size)) / ppm); }
+      const ppm = bx.size / 4;
+      D0 = h / (2 * Math.tan(4.5 * DEG) * ppm);
+      T0.set((w/2 - bx.cx)/ppm, (bx.cy - h/2)/ppm, 0);
+      props.setFrame(bx.cy/h, bx.size/h);
+    }
     // the adaptive resolution: frame time in, render scale out
     function adapt(dtMs, now) { if (dtMs > 100 || dtMs < 1) return;         // (a tab that slept)
       S.ema += (dtMs - S.ema) * 0.08;
@@ -129,7 +124,7 @@ export async function init(canvas, { quality = 'auto', cubeBox = null, reducedMo
     }
     const stats = { backend, tier: tierName, fps: 0, ms: 0, calls: 0, triangles: 0, scale: 1, pixels: 0, lowest: false };
     const samples = [{...stats}, {...stats}];
-    let sample = 0, previous = 0, speed = 0;
+    let sample = 0;
     let lastPose = -1, lastFade = -1, loaded = -1;
     function renderStill() {
       const first = ss(TIMELINE.hero - 0.035, TIMELINE.hero + 0.035, P.p);
@@ -178,10 +173,6 @@ export async function init(canvas, { quality = 'auto', cubeBox = null, reducedMo
       const dtMs = S.last ? Math.max(0, now - S.last) : 16.7; S.last = now;
       const dt = Math.min(0.1, Math.max(0, dtMs / 1000)); S.t += dt;
       adapt(dtMs, now);
-      const rate = Math.abs(P.p - previous) / Math.max(0.001, dt);
-      const moving = ss(0.022, 0.105, rate);
-      speed += (moving - speed) * (1 - Math.exp(-dt * (moving > speed ? 24 : 5)));
-      previous = P.p;
       S.ptr.lerp(P.pointer, Math.min(1, dt * 5));
       if (P.p > PUPIL && P.p < TIMELINE.swap) {
         portal.setSize(canvas.width, canvas.height);
@@ -204,60 +195,41 @@ export async function init(canvas, { quality = 'auto', cubeBox = null, reducedMo
       const world = !throughEye && p < TIMELINE.swap ? 0 : 1;
       bg.uniforms.dive.value = ss(0.076, 0.221, p);
       bg.uniforms.sky.value = ss(0.638, 0.768, p);
-      U.motion.value = speed;
-      // Close down the bright parts as the camera crosses the eyelids and
-      // first portal. This smooth envelope is applied only once: the nested
-      // tunnel is already seen through the iris material in the hero pass.
-      const shutter = ss(0.15, 0.254, p) * (1 - ss(0.389, 0.494, p));
-      U.exposure.value = throughEye ? 1 : 1 - speed * shutter * 0.66;
-      // The tunnel occludes the far cube until the exit. Avoid drawing its
-      // double shell and eye into the screen effect or the live iris.
-      cube.group.visible = !throughEye && (world === 0 || p > 0.615);
-      cubeIn.opening = 0;
+      // The text card owns its scrim. Every pass uses constant exposure.
+      hero.group.visible = !throughEye && (world === 0 || p > 0.615);
+      state.opening = 0;
       if (world !== S.world) { S.world = world; bg.paperMesh.visible = world === 0; if (world === 0) { bg.tubeMesh.visible = false; bg.spaceMesh.visible = false; portals.mesh.visible = false; shrooms.group.visible = false; } }
-      cubeIn.hover = P.hover;
-
-      cubeIn.closed = 0; cubeIn.dilate = 0; cubeIn.lamp = 0; cubeIn.shade = 1; cubeIn.still = 0;
+      state.hover = P.hover;
+      state.landing = world === 1; state.dilate = 0; state.shade = 1; state.still = 0;
       if (world === 0) {
         // ---------------------------------------------------------- HERO and the way into the eye
-        const lift = inv(0, 0.295, p);
-        const rise = 0.35 * lift + 0.65 * ss(0, 0.295, p); const el = lerp(35.264, 89.2, rise) * DEG;
-        // Nonzero initial slope: every pixel enlarges the cube. Keep the
-        // signed pose at rest, then accelerate through the iris.
-        const k = inv(0, TIMELINE.swap, p);
-        const e = 0.19 * k + 0.81 * ss(0.092, 0.36, p);
         if (P.boxDirty) framing();
-        const dist = Math.exp(lerp(Math.log(D0), Math.log(0.18 / Math.hypot(camera.aspect, 1)), e)) * (1 - 0.03 * ss(0.02, 0.14, p));
-        camera.fov = lerp(20, 56, ss(0.16, 0.34, p)); camera.near = Math.max(0.01, Math.min(2, dist * 0.2)); camera.far = dist + 80;
-        tgt.copy(T0).lerp(EYE, ss(TIMELINE.rise, 0.25, p));
-        pos.set(Math.cos(el) * Math.SQRT1_2, Math.sin(el), Math.cos(el) * Math.SQRT1_2).multiplyScalar(dist).add(tgt);
-        up.copy(WY).lerp(FARV, ss(0.5, 0.95, rise)).normalize();
-        camera.position.copy(pos); camera.up.copy(up); camera.lookAt(tgt);
-        // the cube: a slow sway of 6 degrees, breathing on the downbeat; both die away as the lens goes in
-        const calm = 1 - ss(0.08, 0.265, p);
-        cube.group.position.set(0, 0, 0); cube.group.rotation.set(0, 3 * DEG * Math.sin(t * 2 * Math.PI / 9.5) * calm, 0);
-        cubeIn.dilate = 0.4 * ss(PUPIL, 0.33, p); cubeIn.opening = ss(PUPIL, 0.317, p); cubeIn.still = 1 - calm;
-        U.pointer.value.copy(S.ptr); U.fog.value = 0; U.amb.value = 0.66; U.key.value = 0.40; U.lamp.value = 0; U.haze.value = 0.19;
-        // the shadow on the paper, under the cube
-        camera.updateMatrixWorld(); camera.updateProjectionMatrix();
-        v.set(0, -3.4, 0).project(camera); bg.uniforms.shadow.value.set(v.x * 0.5 * camera.aspect, v.y * 0.5, 2.1 / (2 * dist * Math.tan(camera.fov * DEG / 2))); bg.uniforms.shadowK.value = 1 - ss(0.10, 0.22, p);
-        if (props.group.parent !== farScene) farScene.add(props.group);
-        bg.uniforms.farMix.value = 0.8 * (1 - ss(0.10, 0.205, p));
-        // The out-of-focus layer moves a few pixels a second. Cache its
-        // premultiplied blur rather than shading 9 samples per screen pixel.
-        if (bg.uniforms.farMix.value > 0 && t - farAt >= 1 / 15) {
-          farAt = t;
-          props.group.visible = true;
-          props.updateHero(t, p, S.ptr, camera, S.w < 768);
-          U.dim.value = 0;
-          renderer.setRenderTarget(far);
-          renderer.setClearColor(0, 0);
-          renderer.render(farScene, camera);
-          renderer.setRenderTarget(blurred);
-          renderer.render(bg.blurMesh, camera);
-          renderer.setRenderTarget(null);
-          renderer.setClearColor(0xf3ead8, 1);
+        const k = inv(0, TIMELINE.swap, p);
+        const e = 0.18*k + 0.82*ss(0.078, TIMELINE.swap, p);
+        const dist = Math.exp(lerp(Math.log(D0 - EYE_Z), Math.log(0.158 / Math.hypot(camera.aspect, 1)), e));
+        const settle = ss(0.04,0.175,p);
+        camera.fov = lerp(9, 48, ss(0.155, 0.33, p));
+        camera.near = Math.max(0.003, Math.min(1, dist*0.12)); camera.far = dist+80;
+        tgt.copy(T0).lerp(EYE,ss(0,0.215,p));
+        camera.position.set(tgt.x, tgt.y, dist+EYE_Z);
+        camera.up.set(0,1,0); camera.rotation.set(0,0,0);
+        const idle = reducedMotion ? 0 : 1-settle;
+        hero.group.position.set(0, 0.038*Math.sin(t*1.04)*idle, 0);
+        hero.group.rotation.set(0.041*Math.sin(t*0.84)*idle,
+          (0.112*Math.sin(t*0.68)+S.ptr.x*0.052)*idle,0.031*Math.sin(t*0.66)*idle);
+        state.dilate = ss(PUPIL,0.33,p); state.opening = ss(PUPIL,0.326,p); state.still = settle;
+        state.pointer.copy(S.ptr);
+        if (P.tracking && P.box) {
+          state.pointer.y += 2*(P.box.cy - 76/512 * P.box.size)/S.h - 1;
+          state.pointer.multiplyScalar(1.55);
         }
+        U.pointer.value.copy(S.ptr); U.fog.value = 0; U.amb.value = 0.76; U.key.value = 0.36; U.lamp.value = 0;
+        camera.updateMatrixWorld(); camera.updateProjectionMatrix();
+        v.set(0, -1.78, 0).project(camera);
+        bg.uniforms.shadow.value.set(v.x*0.5*camera.aspect, v.y*0.5, 1.36/(2*dist*Math.tan(camera.fov*DEG/2)));
+        bg.uniforms.shadowK.value = 1 - ss(0.04,0.14,p);
+        props.group.visible = p < 0.207;
+        if (props.group.visible) props.updateHero(t,p,S.ptr,camera,S.w < 768);
         if (lamp.group.visible) lamp.update(t, 0, LAMP_AT);
       } else {
         // ---------------------------------------------------------- the TUBE and the LANDING
@@ -268,19 +240,21 @@ export async function init(canvas, { quality = 'auto', cubeBox = null, reducedMo
         if (straight) camera.rotation.set(0,0,0); else camera.rotation.set(0.03 * S.ptr.y, -0.045 * S.ptr.x, 0.22 * Math.sin(e * 2.6) * (1 - out), 'YXZ');
         
         const inTube = z > -(TUNNEL.L + 0.5); bg.tubeMesh.visible = inTube; bg.spaceMesh.visible = !inTube; portals.mesh.visible = inTube; shrooms.group.visible = inTube; if (inTube) shrooms.update(t, z);
-        if (props.group.parent !== scene) scene.add(props.group);
         props.group.visible = p < TIMELINE.landing + 0.03; if (props.group.visible) props.updateTunnel(t, p, zOf);
-        // the cube, far off in space: eye shut, turning slowly; it comes out of the dark as the tube ends
-        cube.group.position.copy(CUBE_LAND); cube.group.rotation.set(S.w < 768 ? 0.94 : 0.75, -0.76 + 0.32 * Math.sin(t * 0.19), 0.09);
-        cubeIn.closed = 1; cubeIn.still = 0.6; cubeIn.shade = 0.93 * ss(0.58, TIMELINE.landing + 0.02, p); cubeIn.lamp = out;
-        lamp.update(t, ss(0.55, TIMELINE.landing, p), LAMP_AT); lampDir.copy(LAMP_AT).sub(CUBE_LAND).normalize();
-        U.haze.value = 0; U.fog.value = 1 - out; U.far.value.copy(INKC).lerp(SPACEC, ss(0.60, TIMELINE.landing, p)); U.amb.value = lerp(0.5, 0.2, out); U.key.value = lerp(0.5, 0.05, out);
+        // The mascot sits off the optical axis, particularly on phones.
+        // Face the actual lens position so the cap never exposes its underside.
+        hero.group.position.copy(FAR_HERO);
+        hero.group.position.y += 0.12 * Math.sin(t*0.62);
+        hero.group.lookAt(camera.position);
+        state.still = 1;
+        state.shade = ss(0.58,0.727,p);
+        lamp.update(t,ss(0.55,TIMELINE.landing,p),LAMP_AT);
+        U.fog.value = 1 - out; U.far.value.copy(INKC).lerp(SPACEC, ss(0.60, TIMELINE.landing, p)); U.amb.value = lerp(0.5, 0.2, out); U.key.value = lerp(0.5, 0.05, out);
         camera.updateMatrixWorld(); camera.updateProjectionMatrix();
       }
       // Lens axes, clock and scrim falloff.
       const m = camera.matrixWorld.elements; U.camR.value.set(m[0], m[1], m[2]); U.camU.value.set(m[4], m[5], m[6]); U.camF.value.set(-m[8], -m[9], -m[10]);
       const th = Math.tan(camera.fov * DEG / 2); U.tan.value.set(th * camera.aspect, th); U.time.value = t;
-      U.dim.value = ss(TIMELINE.cardIn, TIMELINE.cardIn + 0.03, p) * (1 - ss(TIMELINE.cardOut - 0.03, TIMELINE.cardOut, p));
       const soft = world === 0 && S.hero && S.step > 0;
       bg.softMesh.visible = soft;
       if (soft) {
@@ -290,8 +264,8 @@ export async function init(canvas, { quality = 'auto', cubeBox = null, reducedMo
         renderer.setRenderTarget(null);
       } else if (bg.paperMesh.parent !== scene) scene.add(bg.paperMesh);
       if (!throughEye) {
-        while (P.drips > 0) { P.drips--; cube.dripFall(); }
-        if (cube.group.visible) cube.group.scale.setScalar(cube.update(dt, t, cubeIn));
+        while (P.drips > 0) { P.drips--; hero.dripFall(); }
+        if (hero.group.visible) hero.group.scale.setScalar(hero.update(dt,t,state) * (state.landing ? 0.93 : 1));
       } else renderer.setRenderTarget(portal);
       if (prism && !throughEye && world === 1 && p < 0.75) {
         portal.setSize(canvas.width, canvas.height);
@@ -300,6 +274,7 @@ export async function init(canvas, { quality = 'auto', cubeBox = null, reducedMo
         prism.draw(renderer, camera, dt, ss(0.36,0.408,p) * (1 - ss(0.67,0.75,p)));
       } else {
         prism?.reset();
+        if (!throughEye) renderer.setRenderTarget(null);
         renderer.render(scene, camera);
         if (throughEye) renderer.setRenderTarget(null);
       }
@@ -314,8 +289,8 @@ export async function init(canvas, { quality = 'auto', cubeBox = null, reducedMo
     function dispose() {
       geometryObserver.disconnect(); observer.disconnect();
       document.removeEventListener('visibilitychange', visibility);
-      loader.dispose(); blurred.dispose();
-      S.alive = false; cancelAnimationFrame(S.raf); still?.remove(); far.dispose(); portal.dispose(); prism?.dispose(); softPaper.dispose(); try { cube.dispose(); portals.dispose(); props.dispose(); shrooms.dispose(); lamp.dispose(); noise.dispose(); for (const m of [bg.paperMesh, bg.tubeMesh, bg.spaceMesh, bg.softMesh, bg.blurMesh]) { m.geometry.dispose(); m.material.dispose(); } renderer.dispose(); } catch (e) { /* the device may be gone */ } }
+      loader.dispose();
+      S.alive = false; cancelAnimationFrame(S.raf); still?.remove(); portal.dispose(); prism?.dispose(); softPaper.dispose(); try { hero.dispose(); portals.dispose(); props.dispose(); shrooms.dispose(); lamp.dispose(); noise.dispose(); for (const m of [bg.paperMesh, bg.tubeMesh, bg.spaceMesh, bg.softMesh]) { m.geometry.dispose(); m.material.dispose(); } renderer.dispose(); } catch (e) { /* the device may be gone */ } }
 
     // Compile on the matching target, one program per idle frame. Never
     // leave a render target bound while waiting for the next frame.
@@ -327,7 +302,7 @@ export async function init(canvas, { quality = 'auto', cubeBox = null, reducedMo
           await new Promise(resolve => requestAnimationFrame(resolve));
           if (!S.alive || !onScreen || document.hidden) break;
           const [mesh, target, parent = null] = jobs.shift();
-          if (P.p > 0.222 && target !== null || P.p >= 0.62) continue;
+          if ((P.p > PUPIL && target !== null) || P.p >= 0.62) continue;
           const visible = mesh.visible, culled = mesh.frustumCulled;
           let promise;
           try {
@@ -350,11 +325,8 @@ export async function init(canvas, { quality = 'auto', cubeBox = null, reducedMo
       const models = await loader.load('props');
       if (models && S.alive) {
         props.setAll(models, loader.textures);
-        for (const item of props.items) {
-          if (item.name !== 'clock') jobs.push([item.body, far, farScene]);
-          jobs.push([item.body, portal, scene]);
-        }
-        farAt = -Infinity; wake(); drain();
+        for (const item of props.items) jobs.push([item.body, portal, scene]);
+        wake(); drain();
       }
       loader.status.heroReady = true;
     };
@@ -405,9 +377,9 @@ export async function init(canvas, { quality = 'auto', cubeBox = null, reducedMo
 
   const api = {
     setProgress(p) { P.p = sat(+p || 0); E.stream(); E.wake(); },
-    releasePointer() { P.pointer.set(0, 0); },
-    setPointer(x, y) { P.pointer.set(Math.max(-1, Math.min(1, +x || 0)), Math.max(-1, Math.min(1, +y || 0))); },
-    setCubeBox(box) { P.box = box || null; P.boxDirty = true; E.wake(); },
+    releasePointer() { P.tracking = false; P.pointer.set(0, 0); },
+    setPointer(x, y) { P.tracking = true; P.pointer.set(Math.max(-1, Math.min(1, +x || 0)), Math.max(-1, Math.min(1, +y || 0))); },
+    setHeroBox(box) { P.box = box || null; P.boxDirty = true; E.wake(); },
     setInstallHover(on) { P.hover = !reducedMotion && !!on; },
     dripFall() { if (reducedMotion) return; P.drips = Math.min(2, P.drips + 1); },
     onStats(cb) { P.statsCb = typeof cb === 'function' ? cb : null; },

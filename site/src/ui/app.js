@@ -64,13 +64,13 @@ function toStill(why) {
   $('.hero').after($('#signature'));
   $('#signature').removeAttribute('style');
   $('.card').removeAttribute('style'); $('.landing').removeAttribute('style');
-  const c = $('#gl'); if (c) c.remove(); $('#cube').style.visibility = '';
+  const c = $('#gl'); if (c) c.remove(); $('#mascot').style.visibility = '';
   cls.remove('gl', 'gl-on', 'deep'); cls.add('fb'); root.style.removeProperty('--card-o'); root.dataset.fallback = why;      // (`fb` + data-fallback: what the checks read)
 }
 
 // ---------------------------------------------------------------- the page over the engine
 // The hero stays pinned until its ink fades. All coordinates are local to the sticky section.
-function cubeBox() {
+function heroBox() {
   const r = $('.frame').getBoundingClientRect(), tag = $('.tagline').getBoundingClientRect();
   const top = $('.hero').getBoundingClientRect().top;
   const stack = $('.stack').getBoundingClientRect();
@@ -128,17 +128,17 @@ function signaturePath() {
 async function startGL() {
   const stub = Q.get('engine') === 'stub' && import.meta.url.includes('/src/');
   const canvas = d.createElement('canvas'); canvas.id = 'gl'; canvas.setAttribute('aria-hidden', 'true'); d.body.prepend(canvas);
-  let box = cubeBox();
+  let box = heroBox();
   try {
     const url = new URL(stub ? './stub-engine.js' : '../gl/main.js', import.meta.url);
     const mod = await import(url.href);
-    engine = await Promise.race([mod.init(canvas, { quality: 'auto', cubeBox: box, reducedMotion: calm, forceWebGL: Q.has('fallback') || Q.get('backend') === 'webgl2' }), new Promise((_, no) => setTimeout(() => no(new Error('the engine did not start in 20 s')), 20000))]);
+    engine = await Promise.race([mod.init(canvas, { quality: 'auto', heroBox: box, reducedMotion: calm, forceWebGL: Q.has('fallback') || Q.get('backend') === 'webgl2' }), new Promise((_, no) => setTimeout(() => no(new Error('the engine did not start in 20 s')), 20000))]);
   } catch (e) { console.warn('[baku] the engine did not start; the still page instead:', e); return toStill('no engine'); }
   if (gone) { try { engine.dispose(); } catch (e) { /* */ } engine = null; return; }
   cls.add('gl-on');
-  box = cubeBox();
-  engine.setCubeBox?.(box);
-  document.fonts.ready.then(() => engine?.setCubeBox?.(cubeBox()));
+  box = heroBox();
+  engine.setHeroBox?.(box);
+  document.fonts.ready.then(() => engine?.setHeroBox?.(heroBox()));
   const signature = signaturePath();
   const debug = engine._debug;
   const report = window.__baku = {
@@ -195,12 +195,12 @@ async function startGL() {
     const touch = (e) => { const t = e.touches[0]; if (t) point(t.clientX, t.clientY); }, lift = (e) => { if (engine && engine.releasePointer && !e.touches.length) engine.releasePointer(); };
     addEventListener('touchstart', touch, { passive: true }); addEventListener('touchmove', touch, { passive: true }); addEventListener('touchend', lift, { passive: true }); addEventListener('touchcancel', lift, { passive: true });
   }
-  // the layout changes (a turned phone, a resized window; NOT the address bar coming and going: the width stays): the cube's place again, once it settles
+  // the layout changes (a turned phone, a resized window; NOT the address bar coming and going: the width stays): the mushroom's place again, once it settles
   let timer = 0;
   addEventListener('resize', () => { clearTimeout(timer); timer = setTimeout(() => {
     if (!engine) return;
     range = Math.max(1, root.scrollHeight - innerHeight);
-    box = cubeBox(); engine.setCubeBox?.(box); scroll();
+    box = heroBox(); engine.setHeroBox?.(box); scroll();
     signature.measure(); signature.update(p);
   }, 250); }, { passive: true });
 }

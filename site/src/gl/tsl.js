@@ -1,5 +1,5 @@
 // src/gl/tsl.js - what every part of the engine shares: three for WebGPU and its shading language TSL, the brand palette, the
-// shared uniforms, the small noise texture, and the last steps every surface takes (light, fog, the description's dimming, the dive's ink).
+// shared uniforms, the small noise texture, and the last steps every surface takes (light, fog and ink registration).
 //
 // COLOUR: the renderer writes straight to the canvas (no tone mapping, output colour space = working colour space, so three adds no extra
 // full-screen pass and no intermediate target). Every material here therefore outputs sRGB DISPLAY values itself: the palette's hex values
@@ -14,11 +14,10 @@ export const PAL = { CYAN_A: hex3(0x1cc8bd), CYAN_B: hex3(0x63e6d0), MAG_A: hex3
 
 // One set of uniforms for the whole engine; main.js writes them once a frame.
 export const U = {
-  time: uniform(0), dim: uniform(0), motion: uniform(0), exposure: uniform(1),            // seconds; the dimming behind the description 0..1
+  time: uniform(0),
   fog: uniform(0), far: uniform(new THREE.Vector3(0.114, 0.086, 0.078)),          // the tube's distance fog 0..1 and what it fades to
   keyDir: uniform(new THREE.Vector3(-0.35, 0.8, 0.5).normalize()), amb: uniform(0.62), key: uniform(0.38),        // one cheap light for the things that are lit
   lampPos: uniform(new THREE.Vector3()), lamp: uniform(0),       // the landing's lamp: where, how strong
-  haze: uniform(0),                                              // the hero's props sit far back in the paper's light: how much of it lies over them
   pointer: uniform(new THREE.Vector2()), aspect: uniform(1),
   camR: uniform(new THREE.Vector3(1, 0, 0)), camU: uniform(new THREE.Vector3(0, 1, 0)), camF: uniform(new THREE.Vector3(0, 0, -1)), tan: uniform(new THREE.Vector2(1, 1)),      // the lens' axes and half-angles (the tube's rays)
 };
@@ -30,10 +29,8 @@ export const centred = () => { const s = screenCoordinate.xy.sub(screenSize.mul(
 // blue there, preserving the brand pigments and the low values in deep space.
 export const register = c => vec3(c.r, c.g, min(c.b, max(max(c.r, c.g), 0.095)));
 
-// Quiet the area behind the HTML description.
-export const finish = (c) => { const p = centred(); const q = abs(p).sub(vec2(0.34, 0.15)); const box = length(max(q, 0.0)).add(min(max(q.x, q.y), 0.0));
-  const dimmed = c.mul(float(1).sub(U.dim.mul(0.4).mul(float(1).sub(smoothstep(0.0, 0.24, box)))));
-  return register(mix(PAL.INK, dimmed, U.exposure)); };
+// Keep luminance independent of scroll. The HTML card carries its own scrim.
+export const finish = register;
 // the tube's distance fog (the same on its wall, its portals and everything that flies in it)
 export const fogged = (c) => { const t = length(positionWorld.sub(cameraPosition)); const f = float(1).sub(exp(max(t.sub(1.5), 0.0).mul(-0.062))); return mix(c, U.far, f.mul(U.fog)); };
 // one cheap light: ambient + a wrapped key, and in the landing the lamp's warm light falling off with distance
