@@ -11,6 +11,31 @@ export function cycle(phase) {
   return mix(PAL.IRIS, paper, smoothstep(0.09, 0.31, abs(wave)));
 }
 
+// Tunnel-only ink wheel. Run the long way between cyan and magenta,
+// via mint, citron, iris yellow and coral. Never blend across RGB blue.
+export function diveInk(phase) {
+  const x = cos(phase);
+  const mint = mix(PAL.CYAN_A, PAL.CYAN_B, smoothstep(-0.86, -0.58, x));
+  const citron = mix(mint, PAL.IRIS, smoothstep(-0.58, -0.08, x));
+  const rose = mix(PAL.IRIS, PAL.MAG_B, smoothstep(0.06, 0.53, x));
+  const hot = mix(rose, PAL.MAG_A, smoothstep(0.53, 0.82, x));
+  const ink = mix(citron, hot, smoothstep(-0.08, 0.06, x));
+  // Increase chroma about the brightest channel without raising the whites.
+  const peak = max(max(ink.r, ink.g), ink.b);
+  return ink.mul(1.22).sub(peak.mul(0.13)).clamp(0.035, 1);
+}
+
+// Light the flying surfaces from two sides. This uses the same clock as
+// the walls, but follows the object's world-space depth, not the camera.
+export function spill(color, normal, phase) {
+  const key = diveInk(phase.add(normal.x.mul(1.7)).add(normal.y));
+  const facing = abs(T.dot(normal, T.normalize(T.cameraPosition.sub(T.positionWorld))));
+  const rim = float(1).sub(smoothstep(0, 0.62, facing));
+  const light = key.mul(rim.mul(0.48).add(0.15));
+  const bounce = color.mul(key.mul(0.4).add(0.90));
+  return mix(color, bounce.add(light), U.fog);
+}
+
 // Wavy annuli in polar space. The same sixfold flower is printed on the paper,
 // opens into the pupil, and leaves a negative afterimage in the landing sky.
 export function bloom(point, time, zoom) {

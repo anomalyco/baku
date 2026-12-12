@@ -1,6 +1,7 @@
 // Each prop is one baked mesh including the TV screen and alarm hands.
 // UVs and the real code on the screen are preserved from the source model.
 import { THREE, T, U, PAL, finish, fogged, lit, chrome, worldNormal } from './tsl.js';
+import { spill } from './process.js';
 import { meshOf } from './merge.js';
 const { Fn, vec3, vec4, float, uv, attribute, texture, mix, select, sRGBTransferOETF } = T;
 
@@ -30,6 +31,7 @@ export function makeProps() {
       const chroma = T.max(base.r, base.g).sub(T.min(T.min(base.r, base.g), base.b));
       base = mix(paper, paint.mul(lightness.mul(0.75).add(0.5)), T.smoothstep(0.1, 0.36, chroma));
       let c = mix(lit(base, n), chrome(base, n), aux.y).add(base.mul(aux.z.max(0)).mul(0.6));
+      c = spill(c, n, T.positionWorld.z.mul(0.38).sub(U.time.mul(0.57)));
       if (name === 'tv') {
         const glass = sRGBTransferOETF(texture(screen, uv()).rgb).mul(1.05).add(PAL.INK.mul(0.5));
         c = select(aux.z.greaterThan(1.5), glass, c);

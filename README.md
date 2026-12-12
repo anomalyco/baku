@@ -7,7 +7,7 @@
 
 Agents write [Psychoscript](https://github.com/anomalyco/psychoscript). Blender does the rest.
 
-Baku is a headless Blender 5.3 for AI agents, driven through the `ba` CLI or its MCP server, on Linux x86_64 and macOS on Apple silicon.
+No add-on, no arbitrary Python: agents get a confined language, exact rollback and snapshots in a headless Blender that stays warm.
 
 ## Install
 

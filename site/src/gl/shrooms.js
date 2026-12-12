@@ -5,7 +5,7 @@
 import { THREE, T, U, PAL, finish, fogged, lit, worldNormal } from './tsl.js';
 import { meshOf } from './merge.js';
 import { TUNNEL } from './background.js';
-import { cycle } from './process.js';
+import { diveInk, spill } from './process.js';
 const { Fn, uniform, vec4, float, attribute, max, mix } = T;
 
 export function makeShrooms({ count = 54 } = {}) {
@@ -18,10 +18,14 @@ export function makeShrooms({ count = 54 } = {}) {
   const mat = new THREE.MeshBasicNodeMaterial(); mat.fog = false;
   mat.fragmentNode = Fn(() => { const col = attribute('color', 'vec3'), aux = attribute('aux', 'vec3'), g = attribute('_glow', 'float');
     const ink = attribute('pink', 'float').mul(3.14159);
-    const cap = cycle(ink.add(T.positionWorld.z.mul(0.27)).add(U.time.mul(0.53)));
+    const phase = ink.add(T.positionWorld.z.mul(0.29)).add(U.time.mul(0.51));
+    const cap = diveInk(phase);
+    const n = worldNormal();
     const tint = T.select(col.g.lessThan(0.38).or(col.r.lessThan(0.38)), cap, col);
     const glow = max(g, aux.z.mul(0.6)).mul(u.glow);
-    return vec4(finish(fogged(lit(tint, worldNormal()).mul(float(1).sub(glow.mul(0.35))).add(tint.mul(glow).mul(0.75)))), 1.0); })();
+    const surface = lit(tint, n).mul(1.13).add(cap.mul(glow).mul(0.34));
+    const color = spill(surface, n, phase.add(2.4));
+    return vec4(finish(fogged(color)), 1.0); })();
   function setAll(root) {
     ['shroom_a', 'shroom_b', 'shroom_c'].forEach((name, k) => { const geo = root[name];
       if (!geo.attributes._glow) geo.setAttribute('_glow', new THREE.BufferAttribute(new Float32Array(geo.attributes.position.count), 1));

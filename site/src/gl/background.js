@@ -1,7 +1,7 @@
 // Each backdrop uses one far-plane triangle. The breathing print, tube
 // and stars share a pigment cycle and a common optical centre.
 import { THREE, T, U, PAL, centred, finish } from './tsl.js';
-import { flowerPaper, afterimage, cycle } from './process.js';
+import { flowerPaper, afterimage, diveInk } from './process.js';
 const { Fn, uniform, vec2, vec3, vec4, float, texture, positionGeometry, sin, cos, exp, dot, mix, smoothstep, length, abs, fract, floor, sqrt, max, min, atan, asin, clamp, select, fwidth, normalize, mod, step, cameraPosition, screenCoordinate, screenSize } = T;
 
 export const TUNNEL = { R: 3.2, L: 56, rings: [-7, -18, -29, -40, -51] };
@@ -96,24 +96,32 @@ export function makeBackground(noiseTex, farTexture, softTexture, blurredTexture
     const turn = select(par.lessThan(0.5), 1.0, -1.0).mul(U.time).mul(0.098).add(zi.mul(0.37));
     const wn = 12.0; const w = fract(ang.add(turn).div(6.2831853).mul(wn));
     // Floor-based parity also works for negative Z on WGSL (remainder differs from GLSL mod).
-    const light = cycle(zi.mul(1.57).add(U.time.mul(0.42)).add(0.47));
-    const lightB = mix(light, PAL.CREAM, 0.23);
+    // Stagger the dye around each petal as well as along the flight. The
+    // bordering band carries the opposite ink, so the wall never goes neutral.
+    const phase = ang.mul(3).add(zi.mul(1.72)).add(zf.mul(0.86)).add(U.time.mul(0.48));
+    const light = diveInk(phase);
+    const reverse = diveInk(phase.add(3.14159));
+    const shadow = mix(PAL.INK, reverse, 0.31);
     // (the widths of one pixel in ring and wedge units, from the geometry instead of screen derivatives: no seam where the angle wraps)
     const px = t.mul(U.tan.y).mul(2.0).div(screenSize.y);
     const fz = px.div(bw).div(sqrt(a)).mul(1.5).add(1e-4).min(0.5), fw = px.div(u.R).div(6.2831853).mul(wn).mul(1.5).add(1e-4).min(0.5);
     const edge = smoothstep(0.0, fz, zf).mul(float(1).sub(smoothstep(float(1).sub(fz), 1.0, zf)));
     const wedge = clamp(smoothstep(float(0.5).sub(fw), float(0.5).add(fw), w).mul(float(1).sub(smoothstep(float(1).sub(fw), 1.0, w))).add(float(1).sub(smoothstep(0.0, fw, w))), 0.0, 1.0);
-    const ring0 = select(par.lessThan(0.5), mix(mix(light, lightB, zf), PAL.INK, wedge.mul(0.92)), mix(PAL.INK, PAL.CREAM, wedge));
-    const lip = smoothstep(0.91, 0.98, zf).mul(edge);
-    const ring1 = mix(mix(PAL.INK, ring0, mix(1.0, edge, 0.85)), PAL.IRIS, lip.mul(0.79));
+    const painted = mix(light, shadow, wedge);
+    const paper = mix(reverse.mul(0.76), mix(light, PAL.CREAM, 0.84), wedge);
+    const ring0 = select(par.lessThan(0.5), painted, paper);
+    const lip = smoothstep(0.87, 0.94, zf).mul(edge);
+    const ring1 = mix(mix(PAL.INK, ring0, edge), reverse, lip);
     const fine = smoothstep(0.35, 0.9, max(fz, fw));           // too fine to draw (far away): the mean, so it never shimmers
-    const mean = select(par.lessThan(0.5), mix(light, PAL.INK, 0.46), PAL.INK);
+    const mean = mix(light, shadow, 0.45);
     const ring = mix(ring1, mean, fine);
-    const pulse = sin(z.mul(0.35).add(U.time.mul(0.9))).mul(0.09).add(0.91);      // a slow pulse of light running down the tube
-    const fog = float(1).sub(exp(max(t.sub(1.5), 0.0).mul(-0.046)));
+    const pulse = sin(z.mul(0.35).add(U.time.mul(0.9))).mul(0.08).add(1.03);      // a slow pulse of light running down the tube
+    const fog = float(1).sub(exp(max(t.sub(1.5), 0.0).mul(-0.032)));
     // Preserve the paper white on nearby spokes; distant ones still recede into fog.
-    const cream = par.mul(wedge).mul(edge).mul(float(1).sub(smoothstep(7, 19, t)));
-    const wall = mix(mix(ring.mul(pulse), U.far, fog), PAL.CREAM, cream);
+    const cream = par.mul(wedge).mul(edge).mul(float(1).sub(smoothstep(0.27, 0.52, zf)))
+      .mul(float(1).sub(smoothstep(7, 19, t)));
+    const mist = mix(U.far, light, 0.18);
+    const wall = mix(mix(ring.mul(pulse), mist, fog), PAL.CREAM, cream);
     return vec4(finish(mix(sp, wall, inside)), 1.0);
   });
   // SPACE alone, once the lens is out of the tube (the landing, where a visitor stays longest): no tube arithmetic at all
