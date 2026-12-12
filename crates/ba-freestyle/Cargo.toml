@@ -1,0 +1,15 @@
+[package]
+name = "ba-freestyle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blender-sys = { path = "../blender-sys" }
+libc = { workspace = true }
+psychoscript = { version = "=0.8.1", default-features = false, optional = true }
+psychoscript-std = { version = "=0.6.1", default-features = false, features = ["modules"], optional = true }
+
+[features]
+default = []
+script = ["dep:psychoscript", "dep:psychoscript-std"]

@@ -53,6 +53,7 @@ version = "0.4.30"
 dependencies = [
  "ba-bl-ops",
  "ba-fluid",
+ "ba-freestyle",
  "ba-imaging",
  "ba-mcp",
  "ba-protocol",
@@ -102,6 +103,16 @@ dependencies = [
  "libc",
  "psychoscript",
  "serde_json",
+]
+
+[[package]]
+name = "ba-freestyle"
+version = "0.4.30"
+dependencies = [
+ "blender-sys",
+ "libc",
+ "psychoscript",
+ "psychoscript-std",
 ]
 
 [[package]]

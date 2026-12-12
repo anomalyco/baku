@@ -4560,6 +4560,1335 @@ index cb8e2a69..d5f88ad4 100644
  }
  
  void DRW_gpu_context_destroy()
+diff --git a/source/blender/freestyle/CMakeLists.txt b/source/blender/freestyle/CMakeLists.txt
+index cefa1b1f..eeff2aba 100644
+--- a/source/blender/freestyle/CMakeLists.txt
++++ b/source/blender/freestyle/CMakeLists.txt
+@@ -50,312 +50,6 @@ set(SRC
+   intern/image/Image.h
+   intern/image/ImagePyramid.cpp
+   intern/image/ImagePyramid.h
+-  intern/python/BPy_BBox.cpp
+-  intern/python/BPy_BBox.h
+-  intern/python/BPy_BinaryPredicate0D.cpp
+-  intern/python/BPy_BinaryPredicate0D.h
+-  intern/python/BPy_BinaryPredicate1D.cpp
+-  intern/python/BPy_BinaryPredicate1D.h
+-  intern/python/BPy_ContextFunctions.cpp
+-  intern/python/BPy_ContextFunctions.h
+-  intern/python/BPy_Convert.cpp
+-  intern/python/BPy_Convert.h
+-  intern/python/BPy_Freestyle.cpp
+-  intern/python/BPy_Freestyle.h
+-  intern/python/BPy_FrsMaterial.cpp
+-  intern/python/BPy_FrsMaterial.h
+-  intern/python/BPy_FrsNoise.cpp
+-  intern/python/BPy_FrsNoise.h
+-  intern/python/BPy_Id.cpp
+-  intern/python/BPy_Id.h
+-  intern/python/BPy_IntegrationType.cpp
+-  intern/python/BPy_IntegrationType.h
+-  intern/python/BPy_Interface0D.cpp
+-  intern/python/BPy_Interface0D.h
+-  intern/python/BPy_Interface1D.cpp
+-  intern/python/BPy_Interface1D.h
+-  intern/python/BPy_Iterator.cpp
+-  intern/python/BPy_Iterator.h
+-  intern/python/BPy_MediumType.cpp
+-  intern/python/BPy_MediumType.h
+-  intern/python/BPy_Nature.cpp
+-  intern/python/BPy_Nature.h
+-  intern/python/BPy_Operators.cpp
+-  intern/python/BPy_Operators.h
+-  intern/python/BPy_SShape.cpp
+-  intern/python/BPy_SShape.h
+-  intern/python/BPy_StrokeAttribute.cpp
+-  intern/python/BPy_StrokeAttribute.h
+-  intern/python/BPy_StrokeShader.cpp
+-  intern/python/BPy_StrokeShader.h
+-  intern/python/BPy_UnaryFunction0D.cpp
+-  intern/python/BPy_UnaryFunction0D.h
+-  intern/python/BPy_UnaryFunction1D.cpp
+-  intern/python/BPy_UnaryFunction1D.h
+-  intern/python/BPy_UnaryPredicate0D.cpp
+-  intern/python/BPy_UnaryPredicate0D.h
+-  intern/python/BPy_UnaryPredicate1D.cpp
+-  intern/python/BPy_UnaryPredicate1D.h
+-  intern/python/BPy_ViewMap.cpp
+-  intern/python/BPy_ViewMap.h
+-  intern/python/BPy_ViewShape.cpp
+-  intern/python/BPy_ViewShape.h
+-  intern/python/BinaryPredicate1D/BPy_FalseBP1D.cpp
+-  intern/python/BinaryPredicate1D/BPy_FalseBP1D.h
+-  intern/python/BinaryPredicate1D/BPy_Length2DBP1D.cpp
+-  intern/python/BinaryPredicate1D/BPy_Length2DBP1D.h
+-  intern/python/BinaryPredicate1D/BPy_SameShapeIdBP1D.cpp
+-  intern/python/BinaryPredicate1D/BPy_SameShapeIdBP1D.h
+-  intern/python/BinaryPredicate1D/BPy_TrueBP1D.cpp
+-  intern/python/BinaryPredicate1D/BPy_TrueBP1D.h
+-  intern/python/BinaryPredicate1D/BPy_ViewMapGradientNormBP1D.cpp
+-  intern/python/BinaryPredicate1D/BPy_ViewMapGradientNormBP1D.h
+-  intern/python/Director.cpp
+-  intern/python/Director.h
+-  intern/python/Interface0D/BPy_CurvePoint.cpp
+-  intern/python/Interface0D/BPy_CurvePoint.h
+-  intern/python/Interface0D/BPy_SVertex.cpp
+-  intern/python/Interface0D/BPy_SVertex.h
+-  intern/python/Interface0D/BPy_ViewVertex.cpp
+-  intern/python/Interface0D/BPy_ViewVertex.h
+-  intern/python/Interface0D/CurvePoint/BPy_StrokeVertex.cpp
+-  intern/python/Interface0D/CurvePoint/BPy_StrokeVertex.h
+-  intern/python/Interface0D/ViewVertex/BPy_NonTVertex.cpp
+-  intern/python/Interface0D/ViewVertex/BPy_NonTVertex.h
+-  intern/python/Interface0D/ViewVertex/BPy_TVertex.cpp
+-  intern/python/Interface0D/ViewVertex/BPy_TVertex.h
+-  intern/python/Interface1D/BPy_FEdge.cpp
+-  intern/python/Interface1D/BPy_FEdge.h
+-  intern/python/Interface1D/BPy_FrsCurve.cpp
+-  intern/python/Interface1D/BPy_FrsCurve.h
+-  intern/python/Interface1D/BPy_Stroke.cpp
+-  intern/python/Interface1D/BPy_Stroke.h
+-  intern/python/Interface1D/BPy_ViewEdge.cpp
+-  intern/python/Interface1D/BPy_ViewEdge.h
+-  intern/python/Interface1D/Curve/BPy_Chain.cpp
+-  intern/python/Interface1D/Curve/BPy_Chain.h
+-  intern/python/Interface1D/FEdge/BPy_FEdgeSharp.cpp
+-  intern/python/Interface1D/FEdge/BPy_FEdgeSharp.h
+-  intern/python/Interface1D/FEdge/BPy_FEdgeSmooth.cpp
+-  intern/python/Interface1D/FEdge/BPy_FEdgeSmooth.h
+-  intern/python/Iterator/BPy_AdjacencyIterator.cpp
+-  intern/python/Iterator/BPy_AdjacencyIterator.h
+-  intern/python/Iterator/BPy_ChainPredicateIterator.cpp
+-  intern/python/Iterator/BPy_ChainPredicateIterator.h
+-  intern/python/Iterator/BPy_ChainSilhouetteIterator.cpp
+-  intern/python/Iterator/BPy_ChainSilhouetteIterator.h
+-  intern/python/Iterator/BPy_ChainingIterator.cpp
+-  intern/python/Iterator/BPy_ChainingIterator.h
+-  intern/python/Iterator/BPy_CurvePointIterator.cpp
+-  intern/python/Iterator/BPy_CurvePointIterator.h
+-  intern/python/Iterator/BPy_Interface0DIterator.cpp
+-  intern/python/Iterator/BPy_Interface0DIterator.h
+-  intern/python/Iterator/BPy_SVertexIterator.cpp
+-  intern/python/Iterator/BPy_SVertexIterator.h
+-  intern/python/Iterator/BPy_StrokeVertexIterator.cpp
+-  intern/python/Iterator/BPy_StrokeVertexIterator.h
+-  intern/python/Iterator/BPy_ViewEdgeIterator.cpp
+-  intern/python/Iterator/BPy_ViewEdgeIterator.h
+-  intern/python/Iterator/BPy_orientedViewEdgeIterator.cpp
+-  intern/python/Iterator/BPy_orientedViewEdgeIterator.h
+-  intern/python/StrokeShader/BPy_BackboneStretcherShader.cpp
+-  intern/python/StrokeShader/BPy_BackboneStretcherShader.h
+-  intern/python/StrokeShader/BPy_BezierCurveShader.cpp
+-  intern/python/StrokeShader/BPy_BezierCurveShader.h
+-  intern/python/StrokeShader/BPy_BlenderTextureShader.cpp
+-  intern/python/StrokeShader/BPy_BlenderTextureShader.h
+-  intern/python/StrokeShader/BPy_CalligraphicShader.cpp
+-  intern/python/StrokeShader/BPy_CalligraphicShader.h
+-  intern/python/StrokeShader/BPy_ColorNoiseShader.cpp
+-  intern/python/StrokeShader/BPy_ColorNoiseShader.h
+-  intern/python/StrokeShader/BPy_ConstantColorShader.cpp
+-  intern/python/StrokeShader/BPy_ConstantColorShader.h
+-  intern/python/StrokeShader/BPy_ConstantThicknessShader.cpp
+-  intern/python/StrokeShader/BPy_ConstantThicknessShader.h
+-  intern/python/StrokeShader/BPy_ConstrainedIncreasingThicknessShader.cpp
+-  intern/python/StrokeShader/BPy_ConstrainedIncreasingThicknessShader.h
+-  intern/python/StrokeShader/BPy_GuidingLinesShader.cpp
+-  intern/python/StrokeShader/BPy_GuidingLinesShader.h
+-  intern/python/StrokeShader/BPy_IncreasingColorShader.cpp
+-  intern/python/StrokeShader/BPy_IncreasingColorShader.h
+-  intern/python/StrokeShader/BPy_IncreasingThicknessShader.cpp
+-  intern/python/StrokeShader/BPy_IncreasingThicknessShader.h
+-  intern/python/StrokeShader/BPy_PolygonalizationShader.cpp
+-  intern/python/StrokeShader/BPy_PolygonalizationShader.h
+-  intern/python/StrokeShader/BPy_SamplingShader.cpp
+-  intern/python/StrokeShader/BPy_SamplingShader.h
+-  intern/python/StrokeShader/BPy_SmoothingShader.cpp
+-  intern/python/StrokeShader/BPy_SmoothingShader.h
+-  intern/python/StrokeShader/BPy_SpatialNoiseShader.cpp
+-  intern/python/StrokeShader/BPy_SpatialNoiseShader.h
+-  intern/python/StrokeShader/BPy_StrokeTextureStepShader.cpp
+-  intern/python/StrokeShader/BPy_StrokeTextureStepShader.h
+-  intern/python/StrokeShader/BPy_ThicknessNoiseShader.cpp
+-  intern/python/StrokeShader/BPy_ThicknessNoiseShader.h
+-  intern/python/StrokeShader/BPy_TipRemoverShader.cpp
+-  intern/python/StrokeShader/BPy_TipRemoverShader.h
+-  intern/python/UnaryFunction0D/BPy_UnaryFunction0DDouble.cpp
+-  intern/python/UnaryFunction0D/BPy_UnaryFunction0DDouble.h
+-  intern/python/UnaryFunction0D/BPy_UnaryFunction0DEdgeNature.cpp
+-  intern/python/UnaryFunction0D/BPy_UnaryFunction0DEdgeNature.h
+-  intern/python/UnaryFunction0D/BPy_UnaryFunction0DFloat.cpp
+-  intern/python/UnaryFunction0D/BPy_UnaryFunction0DFloat.h
+-  intern/python/UnaryFunction0D/BPy_UnaryFunction0DId.cpp
+-  intern/python/UnaryFunction0D/BPy_UnaryFunction0DId.h
+-  intern/python/UnaryFunction0D/BPy_UnaryFunction0DMaterial.cpp
+-  intern/python/UnaryFunction0D/BPy_UnaryFunction0DMaterial.h
+-  intern/python/UnaryFunction0D/BPy_UnaryFunction0DUnsigned.cpp
+-  intern/python/UnaryFunction0D/BPy_UnaryFunction0DUnsigned.h
+-  intern/python/UnaryFunction0D/BPy_UnaryFunction0DVec2f.cpp
+-  intern/python/UnaryFunction0D/BPy_UnaryFunction0DVec2f.h
+-  intern/python/UnaryFunction0D/BPy_UnaryFunction0DVec3f.cpp
+-  intern/python/UnaryFunction0D/BPy_UnaryFunction0DVec3f.h
+-  intern/python/UnaryFunction0D/BPy_UnaryFunction0DVectorViewShape.cpp
+-  intern/python/UnaryFunction0D/BPy_UnaryFunction0DVectorViewShape.h
+-  intern/python/UnaryFunction0D/BPy_UnaryFunction0DViewShape.cpp
+-  intern/python/UnaryFunction0D/BPy_UnaryFunction0DViewShape.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_Id/BPy_ShapeIdF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_Id/BPy_ShapeIdF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_Material/BPy_MaterialF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_Material/BPy_MaterialF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_Nature_EdgeNature/BPy_CurveNatureF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_Nature_EdgeNature/BPy_CurveNatureF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_Vec2f/BPy_Normal2DF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_Vec2f/BPy_Normal2DF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_Vec2f/BPy_VertexOrientation2DF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_Vec2f/BPy_VertexOrientation2DF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_Vec3f/BPy_VertexOrientation3DF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_Vec3f/BPy_VertexOrientation3DF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_ViewShape/BPy_GetOccludeeF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_ViewShape/BPy_GetOccludeeF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_ViewShape/BPy_GetShapeF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_ViewShape/BPy_GetShapeF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_Curvature2DAngleF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_Curvature2DAngleF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_DensityF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_DensityF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetProjectedXF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetProjectedXF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetProjectedYF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetProjectedYF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetProjectedZF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetProjectedZF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetXF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetXF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetYF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetYF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetZF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetZF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_LocalAverageDepthF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_LocalAverageDepthF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_ZDiscontinuityF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_ZDiscontinuityF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_GetCurvilinearAbscissaF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_GetCurvilinearAbscissaF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_GetParameterF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_GetParameterF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_GetViewMapGradientNormF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_GetViewMapGradientNormF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_ReadCompleteViewMapPixelF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_ReadCompleteViewMapPixelF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_ReadMapPixelF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_ReadMapPixelF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_ReadSteerableViewMapPixelF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_ReadSteerableViewMapPixelF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_unsigned_int/BPy_QuantitativeInvisibilityF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_unsigned_int/BPy_QuantitativeInvisibilityF0D.h
+-  intern/python/UnaryFunction0D/UnaryFunction0D_vector_ViewShape/BPy_GetOccludersF0D.cpp
+-  intern/python/UnaryFunction0D/UnaryFunction0D_vector_ViewShape/BPy_GetOccludersF0D.h
+-  intern/python/UnaryFunction1D/BPy_UnaryFunction1DDouble.cpp
+-  intern/python/UnaryFunction1D/BPy_UnaryFunction1DDouble.h
+-  intern/python/UnaryFunction1D/BPy_UnaryFunction1DEdgeNature.cpp
+-  intern/python/UnaryFunction1D/BPy_UnaryFunction1DEdgeNature.h
+-  intern/python/UnaryFunction1D/BPy_UnaryFunction1DFloat.cpp
+-  intern/python/UnaryFunction1D/BPy_UnaryFunction1DFloat.h
+-  intern/python/UnaryFunction1D/BPy_UnaryFunction1DUnsigned.cpp
+-  intern/python/UnaryFunction1D/BPy_UnaryFunction1DUnsigned.h
+-  intern/python/UnaryFunction1D/BPy_UnaryFunction1DVec2f.cpp
+-  intern/python/UnaryFunction1D/BPy_UnaryFunction1DVec2f.h
+-  intern/python/UnaryFunction1D/BPy_UnaryFunction1DVec3f.cpp
+-  intern/python/UnaryFunction1D/BPy_UnaryFunction1DVec3f.h
+-  intern/python/UnaryFunction1D/BPy_UnaryFunction1DVectorViewShape.cpp
+-  intern/python/UnaryFunction1D/BPy_UnaryFunction1DVectorViewShape.h
+-  intern/python/UnaryFunction1D/BPy_UnaryFunction1DVoid.cpp
+-  intern/python/UnaryFunction1D/BPy_UnaryFunction1DVoid.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_Nature_EdgeNature/BPy_CurveNatureF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_Nature_EdgeNature/BPy_CurveNatureF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_Vec2f/BPy_Normal2DF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_Vec2f/BPy_Normal2DF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_Vec2f/BPy_Orientation2DF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_Vec2f/BPy_Orientation2DF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_Vec3f/BPy_Orientation3DF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_Vec3f/BPy_Orientation3DF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_Curvature2DAngleF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_Curvature2DAngleF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_DensityF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_DensityF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetCompleteViewMapDensityF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetCompleteViewMapDensityF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetDirectionalViewMapDensityF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetDirectionalViewMapDensityF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetProjectedXF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetProjectedXF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetProjectedYF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetProjectedYF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetProjectedZF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetProjectedZF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetSteerableViewMapDensityF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetSteerableViewMapDensityF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetViewMapGradientNormF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetViewMapGradientNormF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetXF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetXF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetYF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetYF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetZF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetZF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_LocalAverageDepthF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_LocalAverageDepthF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_ZDiscontinuityF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_ZDiscontinuityF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_unsigned_int/BPy_QuantitativeInvisibilityF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_unsigned_int/BPy_QuantitativeInvisibilityF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_vector_ViewShape/BPy_GetOccludeeF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_vector_ViewShape/BPy_GetOccludeeF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_vector_ViewShape/BPy_GetOccludersF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_vector_ViewShape/BPy_GetOccludersF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_vector_ViewShape/BPy_GetShapeF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_vector_ViewShape/BPy_GetShapeF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_void/BPy_ChainingTimeStampF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_void/BPy_ChainingTimeStampF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_void/BPy_IncrementChainingTimeStampF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_void/BPy_IncrementChainingTimeStampF1D.h
+-  intern/python/UnaryFunction1D/UnaryFunction1D_void/BPy_TimeStampF1D.cpp
+-  intern/python/UnaryFunction1D/UnaryFunction1D_void/BPy_TimeStampF1D.h
+-  intern/python/UnaryPredicate0D/BPy_FalseUP0D.cpp
+-  intern/python/UnaryPredicate0D/BPy_FalseUP0D.h
+-  intern/python/UnaryPredicate0D/BPy_TrueUP0D.cpp
+-  intern/python/UnaryPredicate0D/BPy_TrueUP0D.h
+-  intern/python/UnaryPredicate1D/BPy_ContourUP1D.cpp
+-  intern/python/UnaryPredicate1D/BPy_ContourUP1D.h
+-  intern/python/UnaryPredicate1D/BPy_DensityLowerThanUP1D.cpp
+-  intern/python/UnaryPredicate1D/BPy_DensityLowerThanUP1D.h
+-  intern/python/UnaryPredicate1D/BPy_EqualToChainingTimeStampUP1D.cpp
+-  intern/python/UnaryPredicate1D/BPy_EqualToChainingTimeStampUP1D.h
+-  intern/python/UnaryPredicate1D/BPy_EqualToTimeStampUP1D.cpp
+-  intern/python/UnaryPredicate1D/BPy_EqualToTimeStampUP1D.h
+-  intern/python/UnaryPredicate1D/BPy_ExternalContourUP1D.cpp
+-  intern/python/UnaryPredicate1D/BPy_ExternalContourUP1D.h
+-  intern/python/UnaryPredicate1D/BPy_FalseUP1D.cpp
+-  intern/python/UnaryPredicate1D/BPy_FalseUP1D.h
+-  intern/python/UnaryPredicate1D/BPy_QuantitativeInvisibilityUP1D.cpp
+-  intern/python/UnaryPredicate1D/BPy_QuantitativeInvisibilityUP1D.h
+-  intern/python/UnaryPredicate1D/BPy_ShapeUP1D.cpp
+-  intern/python/UnaryPredicate1D/BPy_ShapeUP1D.h
+-  intern/python/UnaryPredicate1D/BPy_TrueUP1D.cpp
+-  intern/python/UnaryPredicate1D/BPy_TrueUP1D.h
+-  intern/python/UnaryPredicate1D/BPy_WithinImageBoundaryUP1D.cpp
+-  intern/python/UnaryPredicate1D/BPy_WithinImageBoundaryUP1D.h
+   intern/scene_graph/DrawingStyle.h
+   intern/scene_graph/FrsMaterial.h
+   intern/scene_graph/IndexedFaceSet.cpp
+@@ -458,8 +152,6 @@ set(SRC
+   intern/system/ProgressBar.h
+   intern/system/PseudoNoise.cpp
+   intern/system/PseudoNoise.h
+-  intern/system/PythonInterpreter.cpp
+-  intern/system/PythonInterpreter.h
+   intern/system/RandGen.cpp
+   intern/system/RandGen.h
+   intern/system/RenderMonitor.h
+@@ -529,6 +221,319 @@ set(SRC
+   intern/winged_edge/WingedEdgeBuilder.h
+ )
+ 
++if(WITH_PYTHON AND NOT WITH_BAKU_LIB)
++  list(APPEND SRC
++    intern/python/BPy_BBox.cpp
++    intern/python/BPy_BBox.h
++    intern/python/BPy_BinaryPredicate0D.cpp
++    intern/python/BPy_BinaryPredicate0D.h
++    intern/python/BPy_BinaryPredicate1D.cpp
++    intern/python/BPy_BinaryPredicate1D.h
++    intern/python/BPy_ContextFunctions.cpp
++    intern/python/BPy_ContextFunctions.h
++    intern/python/BPy_Convert.cpp
++    intern/python/BPy_Convert.h
++    intern/python/BPy_Freestyle.cpp
++    intern/python/BPy_Freestyle.h
++    intern/python/BPy_FrsMaterial.cpp
++    intern/python/BPy_FrsMaterial.h
++    intern/python/BPy_FrsNoise.cpp
++    intern/python/BPy_FrsNoise.h
++    intern/python/BPy_Id.cpp
++    intern/python/BPy_Id.h
++    intern/python/BPy_IntegrationType.cpp
++    intern/python/BPy_IntegrationType.h
++    intern/python/BPy_Interface0D.cpp
++    intern/python/BPy_Interface0D.h
++    intern/python/BPy_Interface1D.cpp
++    intern/python/BPy_Interface1D.h
++    intern/python/BPy_Iterator.cpp
++    intern/python/BPy_Iterator.h
++    intern/python/BPy_MediumType.cpp
++    intern/python/BPy_MediumType.h
++    intern/python/BPy_Nature.cpp
++    intern/python/BPy_Nature.h
++    intern/python/BPy_Operators.cpp
++    intern/python/BPy_Operators.h
++    intern/python/BPy_SShape.cpp
++    intern/python/BPy_SShape.h
++    intern/python/BPy_StrokeAttribute.cpp
++    intern/python/BPy_StrokeAttribute.h
++    intern/python/BPy_StrokeShader.cpp
++    intern/python/BPy_StrokeShader.h
++    intern/python/BPy_UnaryFunction0D.cpp
++    intern/python/BPy_UnaryFunction0D.h
++    intern/python/BPy_UnaryFunction1D.cpp
++    intern/python/BPy_UnaryFunction1D.h
++    intern/python/BPy_UnaryPredicate0D.cpp
++    intern/python/BPy_UnaryPredicate0D.h
++    intern/python/BPy_UnaryPredicate1D.cpp
++    intern/python/BPy_UnaryPredicate1D.h
++    intern/python/BPy_ViewMap.cpp
++    intern/python/BPy_ViewMap.h
++    intern/python/BPy_ViewShape.cpp
++    intern/python/BPy_ViewShape.h
++    intern/python/BinaryPredicate1D/BPy_FalseBP1D.cpp
++    intern/python/BinaryPredicate1D/BPy_FalseBP1D.h
++    intern/python/BinaryPredicate1D/BPy_Length2DBP1D.cpp
++    intern/python/BinaryPredicate1D/BPy_Length2DBP1D.h
++    intern/python/BinaryPredicate1D/BPy_SameShapeIdBP1D.cpp
++    intern/python/BinaryPredicate1D/BPy_SameShapeIdBP1D.h
++    intern/python/BinaryPredicate1D/BPy_TrueBP1D.cpp
++    intern/python/BinaryPredicate1D/BPy_TrueBP1D.h
++    intern/python/BinaryPredicate1D/BPy_ViewMapGradientNormBP1D.cpp
++    intern/python/BinaryPredicate1D/BPy_ViewMapGradientNormBP1D.h
++    intern/python/Director.cpp
++    intern/python/Director.h
++    intern/python/Interface0D/BPy_CurvePoint.cpp
++    intern/python/Interface0D/BPy_CurvePoint.h
++    intern/python/Interface0D/BPy_SVertex.cpp
++    intern/python/Interface0D/BPy_SVertex.h
++    intern/python/Interface0D/BPy_ViewVertex.cpp
++    intern/python/Interface0D/BPy_ViewVertex.h
++    intern/python/Interface0D/CurvePoint/BPy_StrokeVertex.cpp
++    intern/python/Interface0D/CurvePoint/BPy_StrokeVertex.h
++    intern/python/Interface0D/ViewVertex/BPy_NonTVertex.cpp
++    intern/python/Interface0D/ViewVertex/BPy_NonTVertex.h
++    intern/python/Interface0D/ViewVertex/BPy_TVertex.cpp
++    intern/python/Interface0D/ViewVertex/BPy_TVertex.h
++    intern/python/Interface1D/BPy_FEdge.cpp
++    intern/python/Interface1D/BPy_FEdge.h
++    intern/python/Interface1D/BPy_FrsCurve.cpp
++    intern/python/Interface1D/BPy_FrsCurve.h
++    intern/python/Interface1D/BPy_Stroke.cpp
++    intern/python/Interface1D/BPy_Stroke.h
++    intern/python/Interface1D/BPy_ViewEdge.cpp
++    intern/python/Interface1D/BPy_ViewEdge.h
++    intern/python/Interface1D/Curve/BPy_Chain.cpp
++    intern/python/Interface1D/Curve/BPy_Chain.h
++    intern/python/Interface1D/FEdge/BPy_FEdgeSharp.cpp
++    intern/python/Interface1D/FEdge/BPy_FEdgeSharp.h
++    intern/python/Interface1D/FEdge/BPy_FEdgeSmooth.cpp
++    intern/python/Interface1D/FEdge/BPy_FEdgeSmooth.h
++    intern/python/Iterator/BPy_AdjacencyIterator.cpp
++    intern/python/Iterator/BPy_AdjacencyIterator.h
++    intern/python/Iterator/BPy_ChainPredicateIterator.cpp
++    intern/python/Iterator/BPy_ChainPredicateIterator.h
++    intern/python/Iterator/BPy_ChainSilhouetteIterator.cpp
++    intern/python/Iterator/BPy_ChainSilhouetteIterator.h
++    intern/python/Iterator/BPy_ChainingIterator.cpp
++    intern/python/Iterator/BPy_ChainingIterator.h
++    intern/python/Iterator/BPy_CurvePointIterator.cpp
++    intern/python/Iterator/BPy_CurvePointIterator.h
++    intern/python/Iterator/BPy_Interface0DIterator.cpp
++    intern/python/Iterator/BPy_Interface0DIterator.h
++    intern/python/Iterator/BPy_SVertexIterator.cpp
++    intern/python/Iterator/BPy_SVertexIterator.h
++    intern/python/Iterator/BPy_StrokeVertexIterator.cpp
++    intern/python/Iterator/BPy_StrokeVertexIterator.h
++    intern/python/Iterator/BPy_ViewEdgeIterator.cpp
++    intern/python/Iterator/BPy_ViewEdgeIterator.h
++    intern/python/Iterator/BPy_orientedViewEdgeIterator.cpp
++    intern/python/Iterator/BPy_orientedViewEdgeIterator.h
++    intern/python/StrokeShader/BPy_BackboneStretcherShader.cpp
++    intern/python/StrokeShader/BPy_BackboneStretcherShader.h
++    intern/python/StrokeShader/BPy_BezierCurveShader.cpp
++    intern/python/StrokeShader/BPy_BezierCurveShader.h
++    intern/python/StrokeShader/BPy_BlenderTextureShader.cpp
++    intern/python/StrokeShader/BPy_BlenderTextureShader.h
++    intern/python/StrokeShader/BPy_CalligraphicShader.cpp
++    intern/python/StrokeShader/BPy_CalligraphicShader.h
++    intern/python/StrokeShader/BPy_ColorNoiseShader.cpp
++    intern/python/StrokeShader/BPy_ColorNoiseShader.h
++    intern/python/StrokeShader/BPy_ConstantColorShader.cpp
++    intern/python/StrokeShader/BPy_ConstantColorShader.h
++    intern/python/StrokeShader/BPy_ConstantThicknessShader.cpp
++    intern/python/StrokeShader/BPy_ConstantThicknessShader.h
++    intern/python/StrokeShader/BPy_ConstrainedIncreasingThicknessShader.cpp
++    intern/python/StrokeShader/BPy_ConstrainedIncreasingThicknessShader.h
++    intern/python/StrokeShader/BPy_GuidingLinesShader.cpp
++    intern/python/StrokeShader/BPy_GuidingLinesShader.h
++    intern/python/StrokeShader/BPy_IncreasingColorShader.cpp
++    intern/python/StrokeShader/BPy_IncreasingColorShader.h
++    intern/python/StrokeShader/BPy_IncreasingThicknessShader.cpp
++    intern/python/StrokeShader/BPy_IncreasingThicknessShader.h
++    intern/python/StrokeShader/BPy_PolygonalizationShader.cpp
++    intern/python/StrokeShader/BPy_PolygonalizationShader.h
++    intern/python/StrokeShader/BPy_SamplingShader.cpp
++    intern/python/StrokeShader/BPy_SamplingShader.h
++    intern/python/StrokeShader/BPy_SmoothingShader.cpp
++    intern/python/StrokeShader/BPy_SmoothingShader.h
++    intern/python/StrokeShader/BPy_SpatialNoiseShader.cpp
++    intern/python/StrokeShader/BPy_SpatialNoiseShader.h
++    intern/python/StrokeShader/BPy_StrokeTextureStepShader.cpp
++    intern/python/StrokeShader/BPy_StrokeTextureStepShader.h
++    intern/python/StrokeShader/BPy_ThicknessNoiseShader.cpp
++    intern/python/StrokeShader/BPy_ThicknessNoiseShader.h
++    intern/python/StrokeShader/BPy_TipRemoverShader.cpp
++    intern/python/StrokeShader/BPy_TipRemoverShader.h
++    intern/python/UnaryFunction0D/BPy_UnaryFunction0DDouble.cpp
++    intern/python/UnaryFunction0D/BPy_UnaryFunction0DDouble.h
++    intern/python/UnaryFunction0D/BPy_UnaryFunction0DEdgeNature.cpp
++    intern/python/UnaryFunction0D/BPy_UnaryFunction0DEdgeNature.h
++    intern/python/UnaryFunction0D/BPy_UnaryFunction0DFloat.cpp
++    intern/python/UnaryFunction0D/BPy_UnaryFunction0DFloat.h
++    intern/python/UnaryFunction0D/BPy_UnaryFunction0DId.cpp
++    intern/python/UnaryFunction0D/BPy_UnaryFunction0DId.h
++    intern/python/UnaryFunction0D/BPy_UnaryFunction0DMaterial.cpp
++    intern/python/UnaryFunction0D/BPy_UnaryFunction0DMaterial.h
++    intern/python/UnaryFunction0D/BPy_UnaryFunction0DUnsigned.cpp
++    intern/python/UnaryFunction0D/BPy_UnaryFunction0DUnsigned.h
++    intern/python/UnaryFunction0D/BPy_UnaryFunction0DVec2f.cpp
++    intern/python/UnaryFunction0D/BPy_UnaryFunction0DVec2f.h
++    intern/python/UnaryFunction0D/BPy_UnaryFunction0DVec3f.cpp
++    intern/python/UnaryFunction0D/BPy_UnaryFunction0DVec3f.h
++    intern/python/UnaryFunction0D/BPy_UnaryFunction0DVectorViewShape.cpp
++    intern/python/UnaryFunction0D/BPy_UnaryFunction0DVectorViewShape.h
++    intern/python/UnaryFunction0D/BPy_UnaryFunction0DViewShape.cpp
++    intern/python/UnaryFunction0D/BPy_UnaryFunction0DViewShape.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_Id/BPy_ShapeIdF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_Id/BPy_ShapeIdF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_Material/BPy_MaterialF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_Material/BPy_MaterialF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_Nature_EdgeNature/BPy_CurveNatureF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_Nature_EdgeNature/BPy_CurveNatureF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_Vec2f/BPy_Normal2DF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_Vec2f/BPy_Normal2DF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_Vec2f/BPy_VertexOrientation2DF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_Vec2f/BPy_VertexOrientation2DF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_Vec3f/BPy_VertexOrientation3DF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_Vec3f/BPy_VertexOrientation3DF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_ViewShape/BPy_GetOccludeeF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_ViewShape/BPy_GetOccludeeF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_ViewShape/BPy_GetShapeF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_ViewShape/BPy_GetShapeF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_Curvature2DAngleF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_Curvature2DAngleF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_DensityF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_DensityF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetProjectedXF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetProjectedXF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetProjectedYF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetProjectedYF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetProjectedZF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetProjectedZF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetXF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetXF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetYF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetYF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetZF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_GetZF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_LocalAverageDepthF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_LocalAverageDepthF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_ZDiscontinuityF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_double/BPy_ZDiscontinuityF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_GetCurvilinearAbscissaF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_GetCurvilinearAbscissaF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_GetParameterF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_GetParameterF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_GetViewMapGradientNormF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_GetViewMapGradientNormF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_ReadCompleteViewMapPixelF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_ReadCompleteViewMapPixelF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_ReadMapPixelF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_ReadMapPixelF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_ReadSteerableViewMapPixelF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_float/BPy_ReadSteerableViewMapPixelF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_unsigned_int/BPy_QuantitativeInvisibilityF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_unsigned_int/BPy_QuantitativeInvisibilityF0D.h
++    intern/python/UnaryFunction0D/UnaryFunction0D_vector_ViewShape/BPy_GetOccludersF0D.cpp
++    intern/python/UnaryFunction0D/UnaryFunction0D_vector_ViewShape/BPy_GetOccludersF0D.h
++    intern/python/UnaryFunction1D/BPy_UnaryFunction1DDouble.cpp
++    intern/python/UnaryFunction1D/BPy_UnaryFunction1DDouble.h
++    intern/python/UnaryFunction1D/BPy_UnaryFunction1DEdgeNature.cpp
++    intern/python/UnaryFunction1D/BPy_UnaryFunction1DEdgeNature.h
++    intern/python/UnaryFunction1D/BPy_UnaryFunction1DFloat.cpp
++    intern/python/UnaryFunction1D/BPy_UnaryFunction1DFloat.h
++    intern/python/UnaryFunction1D/BPy_UnaryFunction1DUnsigned.cpp
++    intern/python/UnaryFunction1D/BPy_UnaryFunction1DUnsigned.h
++    intern/python/UnaryFunction1D/BPy_UnaryFunction1DVec2f.cpp
++    intern/python/UnaryFunction1D/BPy_UnaryFunction1DVec2f.h
++    intern/python/UnaryFunction1D/BPy_UnaryFunction1DVec3f.cpp
++    intern/python/UnaryFunction1D/BPy_UnaryFunction1DVec3f.h
++    intern/python/UnaryFunction1D/BPy_UnaryFunction1DVectorViewShape.cpp
++    intern/python/UnaryFunction1D/BPy_UnaryFunction1DVectorViewShape.h
++    intern/python/UnaryFunction1D/BPy_UnaryFunction1DVoid.cpp
++    intern/python/UnaryFunction1D/BPy_UnaryFunction1DVoid.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_Nature_EdgeNature/BPy_CurveNatureF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_Nature_EdgeNature/BPy_CurveNatureF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_Vec2f/BPy_Normal2DF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_Vec2f/BPy_Normal2DF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_Vec2f/BPy_Orientation2DF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_Vec2f/BPy_Orientation2DF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_Vec3f/BPy_Orientation3DF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_Vec3f/BPy_Orientation3DF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_Curvature2DAngleF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_Curvature2DAngleF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_DensityF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_DensityF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetCompleteViewMapDensityF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetCompleteViewMapDensityF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetDirectionalViewMapDensityF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetDirectionalViewMapDensityF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetProjectedXF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetProjectedXF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetProjectedYF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetProjectedYF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetProjectedZF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetProjectedZF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetSteerableViewMapDensityF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetSteerableViewMapDensityF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetViewMapGradientNormF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetViewMapGradientNormF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetXF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetXF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetYF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetYF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetZF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_GetZF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_LocalAverageDepthF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_LocalAverageDepthF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_ZDiscontinuityF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_double/BPy_ZDiscontinuityF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_unsigned_int/BPy_QuantitativeInvisibilityF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_unsigned_int/BPy_QuantitativeInvisibilityF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_vector_ViewShape/BPy_GetOccludeeF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_vector_ViewShape/BPy_GetOccludeeF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_vector_ViewShape/BPy_GetOccludersF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_vector_ViewShape/BPy_GetOccludersF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_vector_ViewShape/BPy_GetShapeF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_vector_ViewShape/BPy_GetShapeF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_void/BPy_ChainingTimeStampF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_void/BPy_ChainingTimeStampF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_void/BPy_IncrementChainingTimeStampF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_void/BPy_IncrementChainingTimeStampF1D.h
++    intern/python/UnaryFunction1D/UnaryFunction1D_void/BPy_TimeStampF1D.cpp
++    intern/python/UnaryFunction1D/UnaryFunction1D_void/BPy_TimeStampF1D.h
++    intern/python/UnaryPredicate0D/BPy_FalseUP0D.cpp
++    intern/python/UnaryPredicate0D/BPy_FalseUP0D.h
++    intern/python/UnaryPredicate0D/BPy_TrueUP0D.cpp
++    intern/python/UnaryPredicate0D/BPy_TrueUP0D.h
++    intern/python/UnaryPredicate1D/BPy_ContourUP1D.cpp
++    intern/python/UnaryPredicate1D/BPy_ContourUP1D.h
++    intern/python/UnaryPredicate1D/BPy_DensityLowerThanUP1D.cpp
++    intern/python/UnaryPredicate1D/BPy_DensityLowerThanUP1D.h
++    intern/python/UnaryPredicate1D/BPy_EqualToChainingTimeStampUP1D.cpp
++    intern/python/UnaryPredicate1D/BPy_EqualToChainingTimeStampUP1D.h
++    intern/python/UnaryPredicate1D/BPy_EqualToTimeStampUP1D.cpp
++    intern/python/UnaryPredicate1D/BPy_EqualToTimeStampUP1D.h
++    intern/python/UnaryPredicate1D/BPy_ExternalContourUP1D.cpp
++    intern/python/UnaryPredicate1D/BPy_ExternalContourUP1D.h
++    intern/python/UnaryPredicate1D/BPy_FalseUP1D.cpp
++    intern/python/UnaryPredicate1D/BPy_FalseUP1D.h
++    intern/python/UnaryPredicate1D/BPy_QuantitativeInvisibilityUP1D.cpp
++    intern/python/UnaryPredicate1D/BPy_QuantitativeInvisibilityUP1D.h
++    intern/python/UnaryPredicate1D/BPy_ShapeUP1D.cpp
++    intern/python/UnaryPredicate1D/BPy_ShapeUP1D.h
++    intern/python/UnaryPredicate1D/BPy_TrueUP1D.cpp
++    intern/python/UnaryPredicate1D/BPy_TrueUP1D.h
++    intern/python/UnaryPredicate1D/BPy_WithinImageBoundaryUP1D.cpp
++    intern/python/UnaryPredicate1D/BPy_WithinImageBoundaryUP1D.h
++    intern/system/PythonInterpreter.cpp
++    intern/system/PythonInterpreter.h
++  )
++endif()
++
+ set(LIB
+   PRIVATE bf::blenkernel
+   PRIVATE bf::blenlib
+@@ -538,16 +543,19 @@ set(LIB
+   PRIVATE bf::imbuf
+   PRIVATE bf::intern::clog
+   PRIVATE bf::intern::guardedalloc
+-  bf_python_mathutils
+   PRIVATE bf::render
+-  PRIVATE bf::dependencies::optional::python
+ )
+ 
++if(WITH_PYTHON AND NOT WITH_BAKU_LIB)
++  list(APPEND LIB
++    bf_python_mathutils
++    PRIVATE bf::dependencies::optional::python
++  )
++endif()
++
+ set(INC
+   .
+   ../makesrna
+-  ../python
+-  ../python/intern
+   ../render/intern
+ 
+   # RNA_prototypes.hh
+@@ -557,6 +565,13 @@ set(INC
+ set(INC_SYS
+ )
+ 
++if(WITH_PYTHON AND NOT WITH_BAKU_LIB)
++  list(APPEND INC
++    ../python
++    ../python/intern
++  )
++endif()
++
+ add_definitions(-DWITH_FREESTYLE)
+ 
+ if(WITH_PYTHON_MODULE)
+diff --git a/source/blender/freestyle/FRS_freestyle.h b/source/blender/freestyle/FRS_freestyle.h
+index 9c0f7da6..bc83e2de 100644
+--- a/source/blender/freestyle/FRS_freestyle.h
++++ b/source/blender/freestyle/FRS_freestyle.h
+@@ -51,6 +51,23 @@ void FRS_delete_active_lineset(struct FreestyleConfig *config);
+  */
+ bool FRS_move_active_lineset(struct FreestyleConfig *config, int direction);
+ 
++/* Native (non-Python) style module hooks */
++typedef int (*FRS_EditorHookFn)(const struct Scene *scene,
++                                const char *view_layer_name,
++                                const char *lineset_name);
++typedef int (*FRS_ScriptHookFn)(const struct Scene *scene,
++                                const char *view_layer_name,
++                                const char *name,
++                                const char *source_utf8,
++                                const char *filepath);
++void FRS_set_native_hooks(FRS_EditorHookFn editor_fn, FRS_ScriptHookFn script_fn);
++int FRS_call_editor_hook(const char *view_layer_name, const char *lineset_name);
++int FRS_call_script_hook(const char *view_layer_name,
++                         const char *name,
++                         const char *source_utf8,
++                         const char *filepath);
++int FRS_last_stroke_count(void);
++
+ /* Testing */
+ struct Material *FRS_create_stroke_material(struct Main *bmain,
+                                             struct FreestyleLineStyle *linestyle);
+diff --git a/source/blender/freestyle/FRS_precomp.h b/source/blender/freestyle/FRS_precomp.h
+index 23b65fcf..06bb25bb 100644
+--- a/source/blender/freestyle/FRS_precomp.h
++++ b/source/blender/freestyle/FRS_precomp.h
+@@ -8,7 +8,9 @@
+  * Pre-compiled headers, see: D2606.
+  */
+ 
+-#include <Python.h>
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
++#  include <Python.h>
++#endif
+ 
+ #include <algorithm>
+ #include <deque>
+@@ -29,6 +31,7 @@
+ #include <time.h>
+ #include <vector>
+ 
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+ #include "intern/python/BPy_BBox.h"
+ #include "intern/python/BPy_BinaryPredicate0D.h"
+ #include "intern/python/BPy_BinaryPredicate1D.h"
+@@ -55,3 +58,4 @@
+ #include "intern/python/BPy_ViewMap.h"
+ #include "intern/python/BPy_ViewShape.h"
+ #include "intern/python/Director.h"
++#endif
+diff --git a/source/blender/freestyle/intern/application/Controller.cpp b/source/blender/freestyle/intern/application/Controller.cpp
+index 99f4226a..2db848c1 100644
+--- a/source/blender/freestyle/intern/application/Controller.cpp
++++ b/source/blender/freestyle/intern/application/Controller.cpp
+@@ -7,9 +7,11 @@
+  */
+ 
+ #include "intern/blender_interface/BlenderStrokeRenderer.h"
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+ extern "C" {
+ #include <Python.h>
+ }
++#endif
+ 
+ #include <cfloat>
+ #include <fstream>
+@@ -34,7 +36,9 @@ extern "C" {
+ #include "../stroke/StyleModule.h"
+ #include "../stroke/TextStrokeRenderer.h"
+ 
+-#include "../system/PythonInterpreter.h"
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
++#  include "../system/PythonInterpreter.h"
++#endif
+ #include "../system/StringUtils.h"
+ 
+ #include "../view_map/SteerableViewMap.h"
+@@ -105,7 +109,11 @@ Controller::Controller()
+ 
+   _Canvas = new AppCanvas;
+ 
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+   _inter = new PythonInterpreter();
++#else
++  _inter = new NativeInterpreter();
++#endif
+   _EnableViewMapCache = false;
+   _EnableQI = true;
+   _EnableFaceSmoothness = false;
+@@ -204,8 +212,12 @@ void Controller::setPassZ(float *buf, int width, int height)
+ 
+ void Controller::setContext(blender::bContext *C)
+ {
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+   PythonInterpreter *py_inter = dynamic_cast<PythonInterpreter *>(_inter);
+   py_inter->setContext(C);
++#else
++  (void)C;
++#endif
+ }
+ 
+ bool Controller::hitViewMapCache()
+@@ -935,6 +947,7 @@ void Controller::InsertStyleModule(uint index, const char *iFileName)
+   _Canvas->InsertStyleModule(index, sm);
+ }
+ 
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+ void Controller::InsertStyleModule(uint index, const char *iName, const char *iBuffer)
+ {
+   StyleModule *sm = new BufferedStyleModule(iBuffer, iName, _inter);
+@@ -946,6 +959,27 @@ void Controller::InsertStyleModule(uint index, const char *iName, blender::Text
+   StyleModule *sm = new BlenderStyleModule(iText, iName, _inter);
+   _Canvas->InsertStyleModule(index, sm);
+ }
++#else
++void Controller::InsertStyleModule(uint /*index*/, const char * /*iName*/, const char * /*iBuffer*/) {}
++void Controller::InsertStyleModule(uint /*index*/, const char * /*iName*/, blender::Text * /*iText*/) {}
++
++void Controller::InsertLinesetStyleModule(uint index,
++                                          const char *layer_name,
++                                          const char *lineset_name)
++{
++  StyleModule *sm = new LinesetStyleModule(layer_name, lineset_name, _inter);
++  _Canvas->InsertStyleModule(index, sm);
++}
++
++void Controller::InsertScriptStyleModule(uint index,
++                                         const char *layer_name,
++                                         const char *iName,
++                                         blender::Text *iText)
++{
++  StyleModule *sm = new BlenderStyleModule(layer_name, iText, iName, _inter);
++  _Canvas->InsertStyleModule(index, sm);
++}
++#endif
+ 
+ void Controller::AddStyleModule(const char * /*iFileName*/)
+ {
+diff --git a/source/blender/freestyle/intern/application/Controller.h b/source/blender/freestyle/intern/application/Controller.h
+index 99c1299f..7b31af1a 100644
+--- a/source/blender/freestyle/intern/application/Controller.h
++++ b/source/blender/freestyle/intern/application/Controller.h
+@@ -66,6 +66,13 @@ class Controller {
+   void InsertStyleModule(uint index, const char *iFileName);
+   void InsertStyleModule(uint index, const char *iName, const char *iBuffer);
+   void InsertStyleModule(uint index, const char *iName, struct blender::Text *iText);
++#if !defined(WITH_PYTHON) || defined(WITH_BAKU_LIB)
++  void InsertLinesetStyleModule(uint index, const char *layer_name, const char *lineset_name);
++  void InsertScriptStyleModule(uint index,
++                               const char *layer_name,
++                               const char *iName,
++                               struct blender::Text *iText);
++#endif
+   void AddStyleModule(const char *iFileName);
+   void RemoveStyleModule(uint index);
+   void ReloadStyleModule(uint index, const char *iFileName);
+diff --git a/source/blender/freestyle/intern/blender_interface/BlenderStyleModule.h b/source/blender/freestyle/intern/blender_interface/BlenderStyleModule.h
+index 1aaff886..8c827686 100644
+--- a/source/blender/freestyle/intern/blender_interface/BlenderStyleModule.h
++++ b/source/blender/freestyle/intern/blender_interface/BlenderStyleModule.h
+@@ -9,7 +9,14 @@
+  */
+ 
+ #include "../stroke/StyleModule.h"
+-#include "../system/PythonInterpreter.h"
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
++#  include "../system/PythonInterpreter.h"
++#else
++#  include "BKE_text.h"
++#  include "DNA_text_types.h"
++#  include "FRS_freestyle.h"
++#  include "MEM_guardedalloc.h"
++#endif
+ 
+ #include "BLI_utildefines.hh"  // BLI_assert()
+ 
+@@ -19,6 +26,7 @@ struct Text;
+ 
+ namespace Freestyle {
+ 
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+ class BufferedStyleModule : public StyleModule {
+  public:
+   BufferedStyleModule(const string &buffer, const string &file_name, Interpreter *inter)
+@@ -66,5 +74,79 @@ class BlenderStyleModule : public StyleModule {
+ 
+   MEM_CXX_CLASS_ALLOC_FUNCS("Freestyle:BlenderStyleModule")
+ };
++#else
++class NativeInterpreter : public Interpreter {
++ public:
++  NativeInterpreter()
++  {
++    _language = "Native";
++  }
++
++  int interpretFile(const string & /*filename*/) override
++  {
++    return -1;
++  }
++
++  void reset() override {}
++};
++
++class LinesetStyleModule : public StyleModule {
++ public:
++  LinesetStyleModule(const string &layer_name, const string &lineset_name, Interpreter *inter)
++      : StyleModule(lineset_name, inter), _layer_name(layer_name), _lineset_name(lineset_name)
++  {
++  }
++
++  ~LinesetStyleModule() override = default;
++
++ protected:
++  int interpret() override
++  {
++    return blender::FRS_call_editor_hook(_layer_name.c_str(), _lineset_name.c_str());
++  }
++
++ private:
++  string _layer_name;
++  string _lineset_name;
++
++  MEM_CXX_CLASS_ALLOC_FUNCS("Freestyle:LinesetStyleModule")
++};
++
++class BlenderStyleModule : public StyleModule {
++ public:
++  BlenderStyleModule(const string &layer_name,
++                     blender::Text *text,
++                     const string &name,
++                     Interpreter *inter)
++      : StyleModule(name, inter), _layer_name(layer_name), _text(text)
++  {
++  }
++
++  ~BlenderStyleModule() override = default;
++
++ protected:
++  int interpret() override
++  {
++    if (!_text) {
++      return 1;
++    }
++    size_t len = 0;
++    char *buf = blender::txt_to_buf(_text, &len);
++    const char *src = buf ? buf : "";
++    const char *fp = _text->filepath ? _text->filepath : "";
++    int rc = blender::FRS_call_script_hook(_layer_name.c_str(), getFileName().c_str(), src, fp);
++    if (buf) {
++      MEM_delete(buf);
++    }
++    return rc;
++  }
++
++ private:
++  string _layer_name;
++  struct blender::Text *_text;
++
++  MEM_CXX_CLASS_ALLOC_FUNCS("Freestyle:BlenderStyleModule")
++};
++#endif
+ 
+-} /* namespace Freestyle */
++} /* namespace Freestyle */
+\ No newline at end of file
+diff --git a/source/blender/freestyle/intern/blender_interface/FRS_freestyle.cpp b/source/blender/freestyle/intern/blender_interface/FRS_freestyle.cpp
+index 0d229109..207a268b 100644
+--- a/source/blender/freestyle/intern/blender_interface/FRS_freestyle.cpp
++++ b/source/blender/freestyle/intern/blender_interface/FRS_freestyle.cpp
+@@ -40,7 +40,9 @@
+ #include "BLI_math_rotation_c.hh"
+ #include "BLI_string_utf8.hh"
+ 
+-#include "BPY_extern.hh"
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
++#  include "BPY_extern.hh"
++#endif
+ 
+ #include "DEG_depsgraph_query.hh"
+ 
+@@ -66,6 +68,43 @@ static Config::Path *pathconfig = nullptr;
+ static Controller *controller = nullptr;
+ static AppView *view = nullptr;
+ 
++// native (non-Python) style module hooks & last stroke count
++static FRS_EditorHookFn g_frs_editor_hook = nullptr;
++static FRS_ScriptHookFn g_frs_script_hook = nullptr;
++static int g_frs_last_stroke_count = 0;
++
++void FRS_set_native_hooks(FRS_EditorHookFn editor_fn, FRS_ScriptHookFn script_fn)
++{
++  g_frs_editor_hook = editor_fn;
++  g_frs_script_hook = script_fn;
++}
++
++int FRS_call_editor_hook(const char *view_layer_name, const char *lineset_name)
++{
++  if (!g_frs_editor_hook) {
++    CLOG_ERROR(&LOG, "Freestyle native editor hook not registered");
++    return 1;
++  }
++  return g_frs_editor_hook(g_freestyle.scene, view_layer_name, lineset_name);
++}
++
++int FRS_call_script_hook(const char *view_layer_name,
++                         const char *name,
++                         const char *source_utf8,
++                         const char *filepath)
++{
++  if (!g_frs_script_hook) {
++    CLOG_ERROR(&LOG, "Freestyle native script hook not registered");
++    return 1;
++  }
++  return g_frs_script_hook(g_freestyle.scene, view_layer_name, name, source_utf8, filepath);
++}
++
++int FRS_last_stroke_count(void)
++{
++  return g_frs_last_stroke_count;
++}
++
+ // line set buffer for copy & paste
+ static FreestyleLineSet lineset_buffer;
+ static bool lineset_copied = false;
+@@ -168,6 +207,7 @@ static void init_view(Render *re)
+   }
+ }
+ 
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+ static char *escape_quotes(char *name)
+ {
+   char *s = MEM_new_array_uninitialized<char>(strlen(name) * 2 + 1, "escape_quotes");
+@@ -193,6 +233,7 @@ static char *create_lineset_handler(char *layer_name, char *lineset_name)
+   MEM_delete(s2);
+   return text;
+ }
++#endif
+ 
+ struct edge_type_condition {
+   int edge_type, value;
+@@ -311,6 +352,7 @@ static void prepare(Render *re, ViewLayer *view_layer, Depsgraph *depsgraph)
+         if (module_conf.script && module_conf.is_displayed) {
+           const char *id_name = module_conf.script->id.name + 2;
+ 
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+           /* Style modules are Python scripts, skip them if auto-run is disabled. */
+           if (!(G.f & G_FLAG_SCRIPT_AUTOEXEC)) {
+             if (!(G.f & G_FLAG_SCRIPT_AUTOEXEC_FAIL_QUIET)) {
+@@ -320,6 +362,7 @@ static void prepare(Render *re, ViewLayer *view_layer, Depsgraph *depsgraph)
+             CLOG_WARN(&LOG, "Scripts disabled, skipping style module '%s'", id_name);
+             continue;
+           }
++#endif
+ 
+           if (G.debug & G_DEBUG_FREESTYLE) {
+             cout << "  " << layer_count + 1 << ": " << id_name;
+@@ -328,7 +371,11 @@ static void prepare(Render *re, ViewLayer *view_layer, Depsgraph *depsgraph)
+             }
+             cout << endl;
+           }
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+           controller->InsertStyleModule(layer_count, id_name, module_conf.script);
++#else
++          controller->InsertScriptStyleModule(layer_count, view_layer->name, id_name, module_conf.script);
++#endif
+           controller->toggleLayer(layer_count, true);
+           layer_count++;
+         }
+@@ -368,10 +415,15 @@ static void prepare(Render *re, ViewLayer *view_layer, Depsgraph *depsgraph)
+             cout << "  " << layer_count + 1 << ": " << lineset.name << " - "
+                  << (lineset.linestyle ? (lineset.linestyle->id.name + 2) : "<null>") << endl;
+           }
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+           char *buffer = create_lineset_handler(view_layer->name, lineset.name);
+           controller->InsertStyleModule(layer_count, lineset.name, buffer);
+           controller->toggleLayer(layer_count, true);
+           MEM_delete(buffer);
++#else
++          controller->InsertLinesetStyleModule(layer_count, view_layer->name, lineset.name);
++          controller->toggleLayer(layer_count, true);
++#endif
+           if (!(lineset.selection & FREESTYLE_SEL_EDGE_TYPES) || !lineset.edge_types) {
+             ++use_ridges_and_valleys;
+             ++use_suggestive_contours;
+@@ -662,6 +714,7 @@ void FRS_do_stroke_rendering(Render *re, ViewLayer *view_layer)
+       re->i.infostr = nullptr;
+       g_freestyle.scene = DEG_get_evaluated_scene(depsgraph);
+       int strokeCount = controller->DrawStrokes();
++      g_frs_last_stroke_count = strokeCount;
+       Render *freestyle_render = nullptr;
+       if (strokeCount > 0) {
+         freestyle_render = controller->RenderStrokes(re, true);
+diff --git a/source/blender/freestyle/intern/stroke/ChainingIterators.cpp b/source/blender/freestyle/intern/stroke/ChainingIterators.cpp
+index 9f53d504..a577880d 100644
+--- a/source/blender/freestyle/intern/stroke/ChainingIterators.cpp
++++ b/source/blender/freestyle/intern/stroke/ChainingIterators.cpp
+@@ -7,7 +7,9 @@
+  * \brief Chaining iterators
+  */
+ 
+-#include "../python/Director.h"
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
++#  include "../python/Director.h"
++#endif
+ 
+ #include "ChainingIterators.h"
+ 
+@@ -51,12 +53,21 @@ bool AdjacencyIterator::isValid(ViewEdge *edge)
+ 
+ int ChainingIterator::init()
+ {
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+   return Director_BPy_ChainingIterator_init(this);
++#else
++  return 0;
++#endif
+ }
+ 
+ int ChainingIterator::traverse(const AdjacencyIterator &it)
+ {
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+   return Director_BPy_ChainingIterator_traverse(this, const_cast<AdjacencyIterator &>(it));
++#else
++  (void)it;
++  return -1;
++#endif
+ }
+ 
+ int ChainingIterator::increment()
+diff --git a/source/blender/freestyle/intern/stroke/Predicates0D.cpp b/source/blender/freestyle/intern/stroke/Predicates0D.cpp
+index 9f28b406..6fbe5def 100644
+--- a/source/blender/freestyle/intern/stroke/Predicates0D.cpp
++++ b/source/blender/freestyle/intern/stroke/Predicates0D.cpp
+@@ -8,18 +8,31 @@
+ 
+ #include "Predicates0D.h"
+ 
+-#include "../python/Director.h"
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
++#  include "../python/Director.h"
++#endif
+ 
+ namespace Freestyle {
+ 
+ int UnaryPredicate0D::operator()(Interface0DIterator &it)
+ {
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+   return Director_BPy_UnaryPredicate0D___call__(this, it);
++#else
++  (void)it;
++  return -1;
++#endif
+ }
+ 
+ int BinaryPredicate0D::operator()(Interface0D &inter1, Interface0D &inter2)
+ {
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+   return Director_BPy_BinaryPredicate0D___call__(this, inter1, inter2);
++#else
++  (void)inter1;
++  (void)inter2;
++  return -1;
++#endif
+ }
+ 
+ } /* namespace Freestyle */
+diff --git a/source/blender/freestyle/intern/stroke/Predicates1D.cpp b/source/blender/freestyle/intern/stroke/Predicates1D.cpp
+index d94952d0..96a8e22a 100644
+--- a/source/blender/freestyle/intern/stroke/Predicates1D.cpp
++++ b/source/blender/freestyle/intern/stroke/Predicates1D.cpp
+@@ -8,18 +8,31 @@
+ 
+ #include "Predicates1D.h"
+ 
+-#include "../python/Director.h"
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
++#  include "../python/Director.h"
++#endif
+ 
+ namespace Freestyle {
+ 
+ int UnaryPredicate1D::operator()(Interface1D &inter)
+ {
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+   return Director_BPy_UnaryPredicate1D___call__(this, inter);
++#else
++  (void)inter;
++  return -1;
++#endif
+ }
+ 
+ int BinaryPredicate1D::operator()(Interface1D &inter1, Interface1D &inter2)
+ {
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+   return Director_BPy_BinaryPredicate1D___call__(this, inter1, inter2);
++#else
++  (void)inter1;
++  (void)inter2;
++  return -1;
++#endif
+ }
+ 
+ } /* namespace Freestyle */
+diff --git a/source/blender/freestyle/intern/stroke/StrokeShader.cpp b/source/blender/freestyle/intern/stroke/StrokeShader.cpp
+index d9cb028e..e98f75c0 100644
+--- a/source/blender/freestyle/intern/stroke/StrokeShader.cpp
++++ b/source/blender/freestyle/intern/stroke/StrokeShader.cpp
+@@ -8,13 +8,20 @@
+ 
+ #include "StrokeShader.h"
+ 
+-#include "../python/Director.h"
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
++#  include "../python/Director.h"
++#endif
+ 
+ namespace Freestyle {
+ 
+ int StrokeShader::shade(Stroke &ioStroke) const
+ {
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+   return Director_BPy_StrokeShader_shade(const_cast<StrokeShader *>(this), ioStroke);
++#else
++  (void)ioStroke;
++  return -1;
++#endif
+ }
+ 
+ } /* namespace Freestyle */
+diff --git a/source/blender/freestyle/intern/view_map/Functions0D.h b/source/blender/freestyle/intern/view_map/Functions0D.h
+index 72b8ed03..299a0010 100644
+--- a/source/blender/freestyle/intern/view_map/Functions0D.h
++++ b/source/blender/freestyle/intern/view_map/Functions0D.h
+@@ -16,7 +16,9 @@
+ 
+ #include "../geometry/Geom.h"
+ 
+-#include "../python/Director.h"
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
++#  include "../python/Director.h"
++#endif
+ 
+ #include "../scene_graph/FrsMaterial.h"
+ 
+@@ -86,7 +88,12 @@ template<class T> class UnaryFunction0D {
+   /* FIXME move the implementation to Functions0D.cpp */
+   virtual int operator()(Interface0DIterator &iter)
+   {
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+     return Director_BPy_UnaryFunction0D___call__(this, py_uf0D, iter);
++#else
++    (void)iter;
++    return -1;
++#endif
+   }
+ 
+   MEM_CXX_CLASS_ALLOC_FUNCS("Freestyle:UnaryFunction0D")
+diff --git a/source/blender/freestyle/intern/view_map/Functions1D.h b/source/blender/freestyle/intern/view_map/Functions1D.h
+index 3909b434..58b36811 100644
+--- a/source/blender/freestyle/intern/view_map/Functions1D.h
++++ b/source/blender/freestyle/intern/view_map/Functions1D.h
+@@ -17,7 +17,9 @@
+ #include "../system/Precision.h"
+ #include "../system/TimeStamp.h"
+ 
+-#include "../python/Director.h"
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
++#  include "../python/Director.h"
++#endif
+ 
+ #include "MEM_guardedalloc.h"
+ 
+@@ -84,7 +86,12 @@ template<class T> class UnaryFunction1D {
+   /* FIXME move the implementation to Functions1D.cpp */
+   virtual int operator()(Interface1D &inter)
+   {
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+     return Director_BPy_UnaryFunction1D___call__(this, py_uf1D, inter);
++#else
++    (void)inter;
++    return -1;
++#endif
+   }
+ 
+   /** Sets the integration method */
+@@ -129,7 +136,12 @@ class UnaryFunction1D_void {
+   /* FIXME move the implementation to Functions1D.cpp */
+   int operator()(Interface1D &inter)
+   {
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+     return Director_BPy_UnaryFunction1D___call__(this, py_uf1D, inter);
++#else
++    (void)inter;
++    return -1;
++#endif
+   }
+ 
+   void setIntegrationType(IntegrationType integration)
+diff --git a/source/blender/freestyle/intern/view_map/Interface0D.cpp b/source/blender/freestyle/intern/view_map/Interface0D.cpp
+index b1b146c4..4c37b91e 100644
+--- a/source/blender/freestyle/intern/view_map/Interface0D.cpp
++++ b/source/blender/freestyle/intern/view_map/Interface0D.cpp
+@@ -6,9 +6,15 @@
+  * \ingroup freestyle
+  */
+ 
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+ extern "C" {
+ #include <Python.h>
+ }
++#else
++#include <cstdio>
++#define PyErr_SetString(_exc, msg) fprintf(stderr, "Freestyle: %s\n", (msg))
++#define PyExc_TypeError 0
++#endif
+ 
+ #include "Interface0D.h"
+ 
+diff --git a/source/blender/freestyle/intern/view_map/Interface1D.cpp b/source/blender/freestyle/intern/view_map/Interface1D.cpp
+index ade34dee..c58d6ba6 100644
+--- a/source/blender/freestyle/intern/view_map/Interface1D.cpp
++++ b/source/blender/freestyle/intern/view_map/Interface1D.cpp
+@@ -6,9 +6,15 @@
+  * \ingroup freestyle
+  */
+ 
++#if defined(WITH_PYTHON) && !defined(WITH_BAKU_LIB)
+ extern "C" {
+ #include <Python.h>
+ }
++#else
++#include <cstdio>
++#define PyErr_SetString(_exc, msg) fprintf(stderr, "Freestyle: %s\n", (msg))
++#define PyExc_TypeError 0
++#endif
+ 
+ #include "Interface1D.h"
+ 
 diff --git a/source/blender/gpu/GPU_material.hh b/source/blender/gpu/GPU_material.hh
 index 45088ee4..e4af42ac 100644
 --- a/source/blender/gpu/GPU_material.hh
@@ -5174,10 +6503,25 @@ index 0ffd942e..eb46801e 100644
  
  #endif /* WITH_FFMPEG */
 diff --git a/source/blender/python/intern/CMakeLists.txt b/source/blender/python/intern/CMakeLists.txt
-index 30ed919d..80a02820 100644
+index 30ed919d..9a7558b3 100644
 --- a/source/blender/python/intern/CMakeLists.txt
 +++ b/source/blender/python/intern/CMakeLists.txt
-@@ -288,6 +288,9 @@ endif()
+@@ -221,9 +221,11 @@ if(WITH_EMBREE)
+ endif()
+ 
+ if(WITH_FREESTYLE)
+-  list(APPEND INC
+-    ../../freestyle/intern/python
+-  )
++  if(NOT WITH_BAKU_LIB)
++    list(APPEND INC
++      ../../freestyle/intern/python
++    )
++  endif()
+   add_definitions(-DWITH_FREESTYLE)
+ endif()
+ 
+@@ -288,6 +290,9 @@ endif()
  
  if(WITH_MOD_FLUID)
    add_definitions(-DWITH_FLUID)
@@ -5187,6 +6531,28 @@ index 30ed919d..80a02820 100644
  endif()
  
  if(WITH_IO_WAVEFRONT_OBJ)
+diff --git a/source/blender/python/intern/bpy.cc b/source/blender/python/intern/bpy.cc
+index 4a6a0471..46394606 100644
+--- a/source/blender/python/intern/bpy.cc
++++ b/source/blender/python/intern/bpy.cc
+@@ -59,7 +59,7 @@
+ #include "../generic/idprop_py_ui_api.hh"
+ #include "bpy_msgbus.hh"
+ 
+-#ifdef WITH_FREESTYLE
++#if defined(WITH_FREESTYLE) && !defined(WITH_BAKU_LIB)
+ #  include "BPy_Freestyle.h"
+ #endif
+ 
+@@ -778,7 +778,7 @@ void BPy_init_modules(bContext *C)
+   /* stand alone utility modules not related to blender directly */
+   IDProp_Init_Types(); /* not actually a submodule, just types */
+   IDPropertyUIData_Init_Types();
+-#ifdef WITH_FREESTYLE
++#if defined(WITH_FREESTYLE) && !defined(WITH_BAKU_LIB)
+   Freestyle_Init();
+ #endif
+ 
 diff --git a/source/blender/python/intern/bpy_interface.cc b/source/blender/python/intern/bpy_interface.cc
 index 27f35042..113cec53 100644
 --- a/source/blender/python/intern/bpy_interface.cc
@@ -5526,7 +6892,7 @@ index 2c262d52..f9f7a90b 100644
    const char *imports[] = {"bpy", nullptr};
    BPY_run_string_eval(C, imports, "bpy.utils.load_scripts_extensions()");
 diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
-index 75b66379..6d9d06b1 100644
+index 75b66379..a75eac1f 100644
 --- a/source/creator/CMakeLists.txt
 +++ b/source/creator/CMakeLists.txt
 @@ -11,10 +11,21 @@ set(INC
@@ -5580,7 +6946,7 @@ index 75b66379..6d9d06b1 100644
  if(WITH_OPENGL_BACKEND)
    add_definitions(-DWITH_OPENGL_BACKEND)
  endif()
-@@ -298,7 +324,167 @@ endif()
+@@ -298,7 +324,173 @@ endif()
  add_c_and_cxx_flags_custom_test(blender)
  
  # message(STATUS "Configuring blender")
@@ -5728,6 +7094,12 @@ index 75b66379..6d9d06b1 100644
 +  endif()
 +  set_source_files_properties(ba_app_agent.cc PROPERTIES COMPILE_DEFINITIONS "${_ba_app_defs}")
 +
++  if(WITH_FREESTYLE)
++    list(APPEND SRC
++      ba_shim_freestyle.cc
++      ba_shim_freestyle.h
++    )
++  endif()
 +  add_library(blender SHARED ${SRC})
 +  # The sha256 of the Baku patch the library is built from, which ba_lib_patch() reports
 +  # (tools/build-blender.sh sets it).
@@ -5749,7 +7121,7 @@ index 75b66379..6d9d06b1 100644
    add_definitions(-DWITH_PYTHON_MODULE)
  
    # Creates `./bpy/__init__.so` which can be imported as a Python module.
-@@ -439,6 +625,10 @@ elseif(APPLE)
+@@ -439,6 +631,10 @@ elseif(APPLE)
        set(TARGETDIR_VER ${PYTHON_SITE_PACKAGES}/bpy/${BLENDER_VERSION})
        set(TARGETDIR_LIB ${PYTHON_SITE_PACKAGES}/bpy/lib)
      endif()
@@ -5760,13 +7132,30 @@ index 75b66379..6d9d06b1 100644
    else()
      set(TARGETDIR_VER "Blender.app/Contents/Resources/${BLENDER_VERSION}")
      set(TARGETDIR_LIB "Blender.app/Contents/Resources/lib")
-@@ -854,6 +1044,14 @@ if(UNIX AND NOT APPLE)
+@@ -463,11 +659,11 @@ endif()
+ if(WITH_PYTHON)
+   # install(CODE "message(\"copying blender scripts...\")")
+ 
+-  # do not install freestyle dir if disabled
+-  if(NOT WITH_FREESTYLE)
+-    set(FREESTYLE_EXCLUDE_CONDITIONAL "freestyle/*")
++  # do not install freestyle dir if disabled or native Baku Freestyle is used
++  if(NOT WITH_FREESTYLE OR WITH_BAKU_LIB)
++    set(FREESTYLE_EXCLUDE_CONDITIONAL "freestyle")
+   else()
+-    set(FREESTYLE_EXCLUDE_CONDITIONAL "_freestyle/*")  # Dummy, won't do anything.
++    set(FREESTYLE_EXCLUDE_CONDITIONAL "_freestyle")  # Dummy, won't do anything.
+   endif()
+ 
+   install(
+@@ -854,6 +1050,15 @@ if(UNIX AND NOT APPLE)
        DESTINATION "."
      )
  
 +    if(WITH_BAKU_LIB)
 +      install(FILES
 +        ${CMAKE_CURRENT_SOURCE_DIR}/ba_shim.h
++        ${CMAKE_CURRENT_SOURCE_DIR}/ba_shim_freestyle.h
 +        ${CMAKE_SOURCE_DIR}/intern/mantaflow/extern/manta_fluid_driver.h
 +        DESTINATION "include"
 +      )
@@ -5775,7 +7164,7 @@ index 75b66379..6d9d06b1 100644
      if(WITH_CPU_CHECK)
        install(
          TARGETS blender_cpu_check
-@@ -1830,80 +2028,90 @@ elseif(WIN32)
+@@ -1830,80 +2035,90 @@ elseif(WIN32)
      windows_process_platform_bundled_libraries("${PLATFORM_BUNDLED_LIBRARIES}")
    endif()
  elseif(APPLE)
@@ -5799,7 +7188,7 @@ index 75b66379..6d9d06b1 100644
 +      TARGETS blender
 +      LIBRARY DESTINATION "."
 +    )
-+    install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/ba_shim.h DESTINATION "include")
++    install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/ba_shim.h ${CMAKE_CURRENT_SOURCE_DIR}/ba_shim_freestyle.h DESTINATION "include")
 +  else()
 +    if(NOT WITH_PYTHON_MODULE)
 +      # Uppercase name for app bundle.
@@ -5926,7 +7315,7 @@ index 75b66379..6d9d06b1 100644
    endif()
  
    if(PLATFORM_BUNDLED_LIBRARIES AND TARGETDIR_LIB)
-@@ -1951,7 +2159,7 @@ elseif(APPLE)
+@@ -1951,7 +2166,7 @@ elseif(APPLE)
      )
    endif()
  
@@ -11016,7 +12405,7 @@ index 00000000..31f2d1b2
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..a4d9c221
+index 00000000..f961af63
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
 @@ -0,0 +1,1789 @@
@@ -13292,6 +14681,1198 @@ index 00000000..d525d7e7
 +}  // extern "C"
 +
 +#endif  // WITH_FLUID
+\ No newline at end of file
+diff --git a/source/creator/ba_shim_freestyle.cc b/source/creator/ba_shim_freestyle.cc
+new file mode 100644
+index 00000000..d0b2c20d
+--- /dev/null
++++ b/source/creator/ba_shim_freestyle.cc
+@@ -0,0 +1,875 @@
++/* SPDX-FileCopyrightText: 2026 Baku contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * Thin, stateless C ABI adapter over Blender's C++ Freestyle core (zero Python, zero stylization
++ * logic).
++ */
++
++#include "ba_shim_freestyle.h"
++
++#include <cstring>
++#include <set>
++#include <string>
++#include <vector>
++
++#include "BKE_collection.hh"
++#include "BKE_colorband.hh"
++#include "BKE_colortools.hh"
++#include "BKE_global.hh"
++#include "BKE_material.hh"
++#include "BLI_listbase.hh"
++#include "BLI_math_matrix_c.hh"
++#include "BLI_math_vector_c.hh"
++#include "BLI_string.hh"
++#include "DNA_ID.h"
++#include "DNA_camera_types.h"
++#include "DNA_collection_types.h"
++#include "DNA_color_types.h"
++#include "DNA_freestyle_types.h"
++#include "DNA_layer_types.h"
++#include "DNA_linestyle_types.h"
++#include "DNA_object_types.h"
++#include "DNA_scene_types.h"
++#include "FRS_freestyle.h"
++
++#include "intern/geometry/Noise.h"
++#include "intern/scene_graph/FrsMaterial.h"
++#include "intern/stroke/AdvancedFunctions0D.h"
++#include "intern/stroke/AdvancedFunctions1D.h"
++#include "intern/stroke/AdvancedStrokeShaders.h"
++#include "intern/stroke/BasicStrokeShaders.h"
++#include "intern/stroke/ChainingIterators.h"
++#include "intern/stroke/ContextFunctions.h"
++#include "intern/stroke/Operators.h"
++#include "intern/stroke/Predicates0D.h"
++#include "intern/stroke/Predicates1D.h"
++#include "intern/stroke/Stroke.h"
++#include "intern/stroke/StrokeIterators.h"
++#include "intern/stroke/StrokeShader.h"
++#include "intern/system/PseudoNoise.h"
++#include "intern/system/RandGen.h"
++#include "intern/view_map/Functions0D.h"
++#include "intern/view_map/Functions1D.h"
++#include "intern/view_map/Silhouette.h"
++#include "intern/view_map/ViewMap.h"
++#include "intern/winged_edge/Curvature.h"
++
++using namespace Freestyle;
++using namespace blender;
++
++namespace {
++
++static const FreestyleLineSet *find_lineset(const void *scene_ptr,
++                                            const char *vl_name,
++                                            const char *ls_name,
++                                            const Scene **out_scene = nullptr)
++{
++  const Scene *sc = static_cast<const Scene *>(scene_ptr ? scene_ptr : g_freestyle.scene);
++  if (!sc || !vl_name || !ls_name) {
++    return nullptr;
++  }
++  if (out_scene) {
++    *out_scene = sc;
++  }
++  const ViewLayer *vl = static_cast<const ViewLayer *>(
++      BLI_findstring(&sc->view_layers, vl_name, offsetof(ViewLayer, name)));
++  if (!vl) {
++    return nullptr;
++  }
++  return static_cast<const FreestyleLineSet *>(
++      BLI_findstring(&vl->freestyle_config.linesets, ls_name, offsetof(FreestyleLineSet, name)));
++}
++
++static void collect_collection_names(Collection *col,
++                                     std::set<Collection *> &visited,
++                                     void (*cb)(const char *, void *),
++                                     void *ctx)
++{
++  if (!col || !visited.insert(col).second) {
++    return;
++  }
++  FOREACH_COLLECTION_OBJECT_RECURSIVE_BEGIN (col, ob) {
++    if ((ob->transflag & OB_DUPLICOLLECTION) && ob->instance_collection) {
++      collect_collection_names(ob->instance_collection, visited, cb, ctx);
++    }
++    else {
++      if (ob->id.lib && ob->id.lib->filepath[0]) {
++        std::string q = std::string(ob->id.lib->filepath) + "/" + (ob->id.name + 2);
++        cb(q.c_str(), ctx);
++      }
++      else {
++        cb(ob->id.name + 2, ctx);
++      }
++    }
++  }
++  FOREACH_COLLECTION_OBJECT_RECURSIVE_END;
++}
++
++static void fill_target_cam(Object *target, const float inv_cam[4][4], BaFrsModifierPod &pod)
++{
++  if (!target) {
++    return;
++  }
++  pod.has_target = 1;
++  mul_v3_m4v3(pod.target_cam_loc, inv_cam, target->loc);
++}
++
++static StrokeVertex *stroke_vert_at(Stroke *st, int32_t idx)
++{
++  if (!st || idx < 0 || idx >= st->vertices_size()) {
++    return nullptr;
++  }
++  return &st->strokeVerticeAt(uint(idx));
++}
++
++static bool stroke_i0d_at(Stroke *st, int32_t idx, Interface0DIterator *out)
++{
++  if (!st || idx < 0 || idx >= st->vertices_size()) {
++    return false;
++  }
++  auto it = st->strokeVerticesBegin();
++  for (int32_t i = 0; i < idx; ++i) {
++    ++it;
++  }
++  *out = it.castToInterface0DIterator();
++  return true;
++}
++
++struct BaUP0D final : public UnaryPredicate0D {
++  int32_t (*fn)(void *, void *);
++  void *ctx;
++  BaUP0D(int32_t (*f)(void *, void *), void *c) : fn(f), ctx(c) {}
++  int operator()(Interface0DIterator &it) override
++  {
++    int32_t r = fn(ctx, &it);
++    if (r < 0) return -1;
++    result = (r != 0);
++    return 0;
++  }
++};
++
++struct BaUP1D final : public UnaryPredicate1D {
++  int32_t (*fn)(void *, void *);
++  void *ctx;
++  BaUP1D(int32_t (*f)(void *, void *), void *c) : fn(f), ctx(c) {}
++  int operator()(Interface1D &inter) override
++  {
++    int32_t r = fn(ctx, &inter);
++    if (r < 0) return -1;
++    result = (r != 0);
++    return 0;
++  }
++};
++
++struct BaBP1D final : public BinaryPredicate1D {
++  int32_t (*fn)(void *, void *, void *);
++  void *ctx;
++  BaBP1D(int32_t (*f)(void *, void *, void *), void *c) : fn(f), ctx(c) {}
++  int operator()(Interface1D &a, Interface1D &b) override
++  {
++    int32_t r = fn(ctx, &a, &b);
++    if (r < 0) return -1;
++    result = (r != 0);
++    return 0;
++  }
++};
++
++struct BaUF0D final : public UnaryFunction0D<double> {
++  int32_t (*fn)(void *, void *, double *);
++  void *ctx;
++  BaUF0D(int32_t (*f)(void *, void *, double *), void *c) : fn(f), ctx(c) {}
++  int operator()(Interface0DIterator &it) override
++  {
++    double out = 0.0;
++    if (fn(ctx, &it, &out) < 0) return -1;
++    result = out;
++    return 0;
++  }
++};
++
++struct BaChainIt final : public ChainingIterator {
++  int32_t (*init_fn)(void *);
++  void *(*trav_fn)(void *, void *, void *);
++  void *ctx;
++  BaChainIt(bool s, bool u, int32_t (*inf)(void *), void *(*tf)(void *, void *, void *), void *c)
++      : ChainingIterator(s, u, nullptr, true), init_fn(inf), trav_fn(tf), ctx(c) {}
++  int init() override { return init_fn ? init_fn(ctx) : 0; }
++  int traverse(const AdjacencyIterator &it) override
++  {
++    AdjacencyIterator copy(it);
++    result = static_cast<ViewEdge *>(trav_fn(ctx, this, &copy));
++    return 0;
++  }
++};
++
++struct BaShader final : public StrokeShader {
++  int32_t (*fn)(void *, void *);
++  void *ctx;
++  BaShader(int32_t (*f)(void *, void *), void *c) : fn(f), ctx(c) {}
++  int shade(Stroke &s) const override { return fn(ctx, &s); }
++};
++
++struct BaNoisePair {
++  Noise noise;
++  PseudoNoise pnoise;
++  explicit BaNoisePair(long seed) : noise(seed), pnoise() {}
++};
++
++static void copy_mat(const FrsMaterial &m, BaFrsMaterialPod *out)
++{
++  memcpy(out->line, m.line(), sizeof(out->line));
++  memcpy(out->diffuse, m.diffuse(), sizeof(out->diffuse));
++  memcpy(out->specular, m.specular(), sizeof(out->specular));
++  out->shininess = m.shininess();
++  out->priority = m.priority();
++}
++
++}  // namespace
++
++extern "C" {
++
++void ba_freestyle_register_hooks(ba_frs_editor_fn editor_fn, ba_frs_script_fn script_fn)
++{
++  FRS_set_native_hooks(reinterpret_cast<FRS_EditorHookFn>(editor_fn),
++                       reinterpret_cast<FRS_ScriptHookFn>(script_fn));
++}
++
++int32_t ba_freestyle_last_stroke_count(void) { return FRS_last_stroke_count(); }
++
++int32_t ba_freestyle_debug_enabled(void) { return (G.debug & G_DEBUG_FREESTYLE) ? 1 : 0; }
++
++int32_t ba_frs_read_lineset(const void *scene_ptr,
++                            const char *vl_name,
++                            const char *ls_name,
++                            BaFrsLineSetPod *out_ls,
++                            BaFrsLineStylePod *out_style)
++{
++  const Scene *sc = nullptr;
++  const FreestyleLineSet *ls = find_lineset(scene_ptr, vl_name, ls_name, &sc);
++  if (!ls || !out_ls || !out_style) {
++    return 0;
++  }
++  memset(out_ls, 0, sizeof(*out_ls));
++  memset(out_style, 0, sizeof(*out_style));
++  out_ls->flags = int32_t(ls->flags);
++  out_ls->selection = int32_t(ls->selection);
++  out_ls->qi = int32_t(ls->qi);
++  out_ls->qi_start = ls->qi_start;
++  out_ls->qi_end = ls->qi_end;
++  out_ls->edge_types = int32_t(ls->edge_types);
++  out_ls->exclude_edge_types = int32_t(ls->exclude_edge_types);
++  out_ls->has_collection = ls->group ? 1 : 0;
++  out_ls->has_linestyle = ls->linestyle ? 1 : 0;
++  if (sc->camera && sc->camera->data) {
++    const Camera *cam = reinterpret_cast<const Camera *>(sc->camera->data);
++    out_style->camera_is_persp = (cam->type == CAM_PERSP) ? 1 : 0;
++    float inv[4][4];
++    invert_m4_m4(inv, sc->camera->object_to_world().ptr());
++    memcpy(out_style->camera_inv_world, inv, sizeof(inv));
++  }
++  if (!ls->linestyle) {
++    return 1;
++  }
++  const FreestyleLineStyle *st = ls->linestyle;
++  out_style->r = st->r;
++  out_style->g = st->g;
++  out_style->b = st->b;
++  out_style->alpha = st->alpha;
++  out_style->thickness = st->thickness;
++  out_style->thickness_position = int32_t(st->thickness_position);
++  out_style->thickness_ratio = st->thickness_ratio;
++  out_style->flag = int32_t(st->flag);
++  out_style->caps = int32_t(st->caps);
++  out_style->chaining = int32_t(st->chaining);
++  out_style->rounds = st->rounds;
++  out_style->split_length = st->split_length;
++  out_style->min_angle = st->min_angle;
++  out_style->max_angle = st->max_angle;
++  out_style->min_length = st->min_length;
++  out_style->max_length = st->max_length;
++  out_style->chain_count = st->chain_count;
++  out_style->split_dash[0] = st->split_dash1; out_style->split_gap[0] = st->split_gap1;
++  out_style->split_dash[1] = st->split_dash2; out_style->split_gap[1] = st->split_gap2;
++  out_style->split_dash[2] = st->split_dash3; out_style->split_gap[2] = st->split_gap3;
++  out_style->dash[0] = st->dash1; out_style->gap[0] = st->gap1;
++  out_style->dash[1] = st->dash2; out_style->gap[1] = st->gap2;
++  out_style->dash[2] = st->dash3; out_style->gap[2] = st->gap3;
++  out_style->sort_key = int32_t(st->sort_key);
++  out_style->integration_type = int32_t(st->integration_type);
++  out_style->texstep = st->texstep;
++  out_style->use_nodes = st->use_nodes ? 1 : 0;
++  out_style->nodetree = st->nodetree;
++  return 1;
++}
++
++void ba_frs_lineset_collection_names(const void *scene_ptr,
++                                     const char *vl_name,
++                                     const char *ls_name,
++                                     void (*cb)(const char *, void *),
++                                     void *ctx)
++{
++  const FreestyleLineSet *ls = find_lineset(scene_ptr, vl_name, ls_name);
++  if (!ls || !ls->group || !cb) {
++    return;
++  }
++  std::set<Collection *> visited;
++  collect_collection_names(ls->group, visited, cb, ctx);
++}
++
++void ba_frs_linestyle_modifiers(const void *scene_ptr,
++                                const char *vl_name,
++                                const char *ls_name,
++                                int32_t kind,
++                                void (*cb)(const BaFrsModifierPod *, void *),
++                                void *ctx)
++{
++  const Scene *sc = nullptr;
++  const FreestyleLineSet *ls = find_lineset(scene_ptr, vl_name, ls_name, &sc);
++  if (!ls || !ls->linestyle || !cb) return;
++  float inv_cam[4][4];
++  unit_m4(inv_cam);
++  if (sc->camera) invert_m4_m4(inv_cam, sc->camera->object_to_world().ptr());
++  const FreestyleLineStyle *st = ls->linestyle;
++  const ListBaseT<LineStyleModifier> *list =
++      (kind == 0) ? &st->color_modifiers :
++      (kind == 1) ? &st->alpha_modifiers :
++      (kind == 2) ? &st->thickness_modifiers : &st->geometry_modifiers;
++
++#define C_AS(T) auto *x = static_cast<const T *>(raw)
++  for (const LineStyleModifier &m : *list) {
++    if (!(m.flags & LS_MODIFIER_ENABLED)) continue;
++    BaFrsModifierPod p{};
++    p.kind = kind; p.mod_type = int32_t(m.type); p.blend = int32_t(m.blend); p.influence = m.influence;
++    const void *raw = &m;
++    if (kind == 0) {
++      switch (m.type) {
++        case LS_MODIFIER_ALONG_STROKE: { C_AS(LineStyleColorModifier_AlongStroke); p.color_ramp = x->color_ramp; break; }
++        case LS_MODIFIER_DISTANCE_FROM_CAMERA: { C_AS(LineStyleColorModifier_DistanceFromCamera); p.color_ramp = x->color_ramp; p.f[0] = x->range_min; p.f[1] = x->range_max; break; }
++        case LS_MODIFIER_DISTANCE_FROM_OBJECT: { C_AS(LineStyleColorModifier_DistanceFromObject); p.color_ramp = x->color_ramp; p.f[0] = x->range_min; p.f[1] = x->range_max; fill_target_cam(x->target, inv_cam, p); break; }
++        case LS_MODIFIER_MATERIAL: { C_AS(LineStyleColorModifier_Material); p.color_ramp = x->color_ramp; p.flags = int32_t(x->flags); p.i[0] = int32_t(x->mat_attr); break; }
++        case LS_MODIFIER_TANGENT: { C_AS(LineStyleColorModifier_Tangent); p.color_ramp = x->color_ramp; break; }
++        case LS_MODIFIER_NOISE: { C_AS(LineStyleColorModifier_Noise); p.color_ramp = x->color_ramp; p.f[0] = x->amplitude; p.f[1] = x->period; p.i[0] = x->seed; break; }
++        case LS_MODIFIER_CREASE_ANGLE: { C_AS(LineStyleColorModifier_CreaseAngle); p.color_ramp = x->color_ramp; p.f[0] = x->min_angle; p.f[1] = x->max_angle; break; }
++        case LS_MODIFIER_CURVATURE_3D: { C_AS(LineStyleColorModifier_Curvature_3D); p.color_ramp = x->color_ramp; p.f[0] = x->min_curvature; p.f[1] = x->max_curvature; break; }
++        default: break;
++      }
++    } else if (kind == 1) {
++      switch (m.type) {
++        case LS_MODIFIER_ALONG_STROKE: { C_AS(LineStyleAlphaModifier_AlongStroke); p.curve = x->curve; p.flags = int32_t(x->flags); break; }
++        case LS_MODIFIER_DISTANCE_FROM_CAMERA: { C_AS(LineStyleAlphaModifier_DistanceFromCamera); p.curve = x->curve; p.flags = int32_t(x->flags); p.f[0] = x->range_min; p.f[1] = x->range_max; break; }
++        case LS_MODIFIER_DISTANCE_FROM_OBJECT: { C_AS(LineStyleAlphaModifier_DistanceFromObject); p.curve = x->curve; p.flags = int32_t(x->flags); p.f[0] = x->range_min; p.f[1] = x->range_max; fill_target_cam(x->target, inv_cam, p); break; }
++        case LS_MODIFIER_MATERIAL: { C_AS(LineStyleAlphaModifier_Material); p.curve = x->curve; p.flags = int32_t(x->flags); p.i[0] = int32_t(x->mat_attr); break; }
++        case LS_MODIFIER_TANGENT: { C_AS(LineStyleAlphaModifier_Tangent); p.curve = x->curve; p.flags = int32_t(x->flags); break; }
++        case LS_MODIFIER_NOISE: { C_AS(LineStyleAlphaModifier_Noise); p.curve = x->curve; p.flags = int32_t(x->flags); p.f[0] = x->amplitude; p.f[1] = x->period; p.i[0] = x->seed; break; }
++        case LS_MODIFIER_CREASE_ANGLE: { C_AS(LineStyleAlphaModifier_CreaseAngle); p.curve = x->curve; p.flags = int32_t(x->flags); p.f[0] = x->min_angle; p.f[1] = x->max_angle; break; }
++        case LS_MODIFIER_CURVATURE_3D: { C_AS(LineStyleAlphaModifier_Curvature_3D); p.curve = x->curve; p.flags = int32_t(x->flags); p.f[0] = x->min_curvature; p.f[1] = x->max_curvature; break; }
++        default: break;
++      }
++    } else if (kind == 2) {
++      switch (m.type) {
++        case LS_MODIFIER_ALONG_STROKE: { C_AS(LineStyleThicknessModifier_AlongStroke); p.curve = x->curve; p.flags = int32_t(x->flags); p.f[2] = x->value_min; p.f[3] = x->value_max; break; }
++        case LS_MODIFIER_DISTANCE_FROM_CAMERA: { C_AS(LineStyleThicknessModifier_DistanceFromCamera); p.curve = x->curve; p.flags = int32_t(x->flags); p.f[0] = x->range_min; p.f[1] = x->range_max; p.f[2] = x->value_min; p.f[3] = x->value_max; break; }
++        case LS_MODIFIER_DISTANCE_FROM_OBJECT: { C_AS(LineStyleThicknessModifier_DistanceFromObject); p.curve = x->curve; p.flags = int32_t(x->flags); p.f[0] = x->range_min; p.f[1] = x->range_max; p.f[2] = x->value_min; p.f[3] = x->value_max; fill_target_cam(x->target, inv_cam, p); break; }
++        case LS_MODIFIER_MATERIAL: { C_AS(LineStyleThicknessModifier_Material); p.curve = x->curve; p.flags = int32_t(x->flags); p.i[0] = int32_t(x->mat_attr); p.f[2] = x->value_min; p.f[3] = x->value_max; break; }
++        case LS_MODIFIER_CALLIGRAPHY: { C_AS(LineStyleThicknessModifier_Calligraphy); p.f[0] = x->orientation; p.f[2] = x->min_thickness; p.f[3] = x->max_thickness; break; }
++        case LS_MODIFIER_TANGENT: { C_AS(LineStyleThicknessModifier_Tangent); p.curve = x->curve; p.flags = int32_t(x->flags); p.f[2] = x->min_thickness; p.f[3] = x->max_thickness; break; }
++        case LS_MODIFIER_NOISE: { C_AS(LineStyleThicknessModifier_Noise); p.flags = int32_t(x->flags); p.f[0] = x->amplitude; p.f[1] = x->period; p.i[0] = x->seed; break; }
++        case LS_MODIFIER_CREASE_ANGLE: { C_AS(LineStyleThicknessModifier_CreaseAngle); p.curve = x->curve; p.flags = int32_t(x->flags); p.f[0] = x->min_angle; p.f[1] = x->max_angle; p.f[2] = x->min_thickness; p.f[3] = x->max_thickness; break; }
++        case LS_MODIFIER_CURVATURE_3D: { C_AS(LineStyleThicknessModifier_Curvature_3D); p.curve = x->curve; p.flags = int32_t(x->flags); p.f[0] = x->min_curvature; p.f[1] = x->max_curvature; p.f[2] = x->min_thickness; p.f[3] = x->max_thickness; break; }
++        default: break;
++      }
++    } else {
++      switch (m.type) {
++        case LS_MODIFIER_SAMPLING: { C_AS(LineStyleGeometryModifier_Sampling); p.f[0] = x->sampling; break; }
++        case LS_MODIFIER_BEZIER_CURVE: { C_AS(LineStyleGeometryModifier_BezierCurve); p.f[0] = x->error; break; }
++        case LS_MODIFIER_SIMPLIFICATION: { C_AS(LineStyleGeometryModifier_Simplification); p.f[0] = x->tolerance; break; }
++        case LS_MODIFIER_SINUS_DISPLACEMENT: { C_AS(LineStyleGeometryModifier_SinusDisplacement); p.f[0] = x->wavelength; p.f[1] = x->amplitude; p.f[2] = x->phase; break; }
++        case LS_MODIFIER_SPATIAL_NOISE: { C_AS(LineStyleGeometryModifier_SpatialNoise); p.f[0] = x->amplitude; p.f[1] = x->scale; p.i[0] = int32_t(x->octaves); p.flags = int32_t(x->flags); break; }
++        case LS_MODIFIER_PERLIN_NOISE_1D: { C_AS(LineStyleGeometryModifier_PerlinNoise1D); p.f[0] = x->frequency; p.f[1] = x->amplitude; p.f[2] = x->angle; p.i[0] = int32_t(x->octaves); p.i[1] = x->seed; break; }
++        case LS_MODIFIER_PERLIN_NOISE_2D: { C_AS(LineStyleGeometryModifier_PerlinNoise2D); p.f[0] = x->frequency; p.f[1] = x->amplitude; p.f[2] = x->angle; p.i[0] = int32_t(x->octaves); p.i[1] = x->seed; break; }
++        case LS_MODIFIER_BACKBONE_STRETCHER: { C_AS(LineStyleGeometryModifier_BackboneStretcher); p.f[0] = x->backbone_length; break; }
++        case LS_MODIFIER_TIP_REMOVER: { C_AS(LineStyleGeometryModifier_TipRemover); p.f[0] = x->tip_length; break; }
++        case LS_MODIFIER_POLYGONIZATION: { C_AS(LineStyleGeometryModifier_Polygonalization); p.f[0] = x->error; break; }
++        case LS_MODIFIER_GUIDING_LINES: { C_AS(LineStyleGeometryModifier_GuidingLines); p.f[0] = x->offset; break; }
++        case LS_MODIFIER_BLUEPRINT: { C_AS(LineStyleGeometryModifier_Blueprint); p.flags = int32_t(x->flags); p.f[0] = x->backbone_length; p.i[0] = int32_t(x->rounds); p.i[1] = int32_t(x->random_radius); p.i[2] = int32_t(x->random_center); p.i[3] = int32_t(x->random_backbone); break; }
++        case LS_MODIFIER_2D_OFFSET: { C_AS(LineStyleGeometryModifier_2DOffset); p.f[0] = x->start; p.f[1] = x->end; p.f[2] = x->x; p.f[3] = x->y; break; }
++        case LS_MODIFIER_2D_TRANSFORM: { C_AS(LineStyleGeometryModifier_2DTransform); p.i[0] = int32_t(x->pivot); p.f[0] = x->scale_x; p.f[1] = x->scale_y; p.f[2] = x->angle; p.f[3] = x->pivot_u; p.f[4] = x->pivot_x; p.f[5] = x->pivot_y; break; }
++        default: break;
++      }
++    }
++    cb(&p, ctx);
++  }
++#undef C_AS
++}
++int32_t ba_frs_colorband_eval(const void *color_ramp, float t, float out_rgba[4])
++{
++  if (!color_ramp || !out_rgba) return 0;
++  return BKE_colorband_evaluate(static_cast<const ColorBand *>(color_ramp), t, out_rgba) ? 1 : 0;
++}
++
++void ba_frs_ramp_blend(int32_t blend_type, float col1[3], float fac, const float col2[3])
++{
++  float a[4] = {col1[0], col1[1], col1[2], 1.0f};
++  float b[4] = {col2[0], col2[1], col2[2], 1.0f};
++  ramp_blend(blend_type, a, fac, b);
++  col1[0] = a[0]; col1[1] = a[1]; col1[2] = a[2];
++}
++
++float ba_frs_curvemapping_eval(void *curve, int32_t curve_idx, float t)
++{
++  if (!curve) return t;
++  CurveMapping *cm = static_cast<CurveMapping *>(curve);
++  BKE_curvemapping_init(cm);
++  float r = BKE_curvemapping_evaluateF(cm, curve_idx, t);
++  if (r < cm->clipr.ymin) r = cm->clipr.ymin;
++  if (r > cm->clipr.ymax) r = cm->clipr.ymax;
++  return r;
++}
++
++void *ba_frs_up0d_cb(int32_t (*fn)(void *, void *), void *ctx) { return new BaUP0D(fn, ctx); }
++void ba_frs_up0d_free(void *p) { delete static_cast<UnaryPredicate0D *>(p); }
++
++void *ba_frs_up1d_cb(int32_t (*fn)(void *, void *), void *ctx) { return new BaUP1D(fn, ctx); }
++void *ba_frs_up1d_native(int32_t kind, int32_t arg_i, const double args_d[4])
++{
++  switch (kind) {
++    case 0: return new Predicates1D::TrueUP1D();
++    case 1: return new Predicates1D::FalseUP1D();
++    case 2: return new Predicates1D::ContourUP1D();
++    case 3: return new Predicates1D::ExternalContourUP1D();
++    case 4: return new Predicates1D::QuantitativeInvisibilityUP1D(uint(arg_i));
++    case 5: return new Predicates1D::WithinImageBoundaryUP1D(args_d[0], args_d[1], args_d[2], args_d[3]);
++    case 6: return new Predicates1D::ShapeUP1D(uint(arg_i), args_d ? uint(args_d[0]) : 0);
++    case 7: return new Predicates1D::EqualToTimeStampUP1D(uint(arg_i));
++    case 8: return new Predicates1D::EqualToChainingTimeStampUP1D(uint(arg_i));
++    default: return nullptr;
++  }
++}
++int32_t ba_frs_up1d_eval(void *p, void *i1d)
++{
++  auto *u = static_cast<UnaryPredicate1D *>(p);
++  if ((*u)(*static_cast<Interface1D *>(i1d)) < 0) return -1;
++  return u->result ? 1 : 0;
++}
++void ba_frs_up1d_free(void *p) { delete static_cast<UnaryPredicate1D *>(p); }
++
++void *ba_frs_bp1d_cb(int32_t (*fn)(void *, void *, void *), void *ctx) { return new BaBP1D(fn, ctx); }
++void *ba_frs_bp1d_native(int32_t kind)
++{
++  switch (kind) {
++    case 0: return new Predicates1D::TrueBP1D();
++    case 1: return new Predicates1D::FalseBP1D();
++    case 2: return new Predicates1D::Length2DBP1D();
++    case 3: return new Predicates1D::SameShapeIdBP1D();
++    default: return nullptr;
++  }
++}
++int32_t ba_frs_bp1d_eval(void *p, void *a, void *b)
++{
++  auto *bp = static_cast<BinaryPredicate1D *>(p);
++  if ((*bp)(*static_cast<Interface1D *>(a), *static_cast<Interface1D *>(b)) < 0) return -1;
++  return bp->result ? 1 : 0;
++}
++void ba_frs_bp1d_free(void *p) { delete static_cast<BinaryPredicate1D *>(p); }
++
++void *ba_frs_uf0d_cb(int32_t (*fn)(void *, void *, double *), void *ctx) { return new BaUF0D(fn, ctx); }
++void ba_frs_uf0d_free(void *p) { delete static_cast<UnaryFunction0D<double> *>(p); }
++
++void *ba_frs_chain_it_cb(int32_t stay_sel, int32_t stay_unvis, int32_t (*init_fn)(void *),
++                         void *(*traverse_fn)(void *, void *, void *), void *ctx)
++{
++  return new BaChainIt(stay_sel != 0, stay_unvis != 0, init_fn, traverse_fn, ctx);
++}
++void *ba_frs_chain_it_silhouette(int32_t stay_sel) { return new ChainSilhouetteIterator(stay_sel != 0); }
++void *ba_frs_chain_it_predicate(void *up1d, void *bp1d, int32_t stay_sel, int32_t stay_unvis)
++{
++  return new ChainPredicateIterator(*static_cast<UnaryPredicate1D *>(up1d),
++                                    *static_cast<BinaryPredicate1D *>(bp1d),
++                                    stay_sel != 0, stay_unvis != 0);
++}
++void ba_frs_chain_it_free(void *p) { delete static_cast<ChainingIterator *>(p); }
++void *ba_frs_chain_it_current_edge(void *c_it) { return static_cast<ChainingIterator *>(c_it)->getCurrentEdge(); }
++void *ba_frs_chain_it_next_vertex(void *c_it) { return static_cast<ChainingIterator *>(c_it)->getVertex(); }
++
++void *ba_frs_shader_cb(int32_t (*shade_fn)(void *, void *), void *ctx) { return new BaShader(shade_fn, ctx); }
++void *ba_frs_shader_native(int32_t kind, const double f[8], const int32_t ia[4], const void *ptr)
++{
++  using namespace StrokeShaders;
++  switch (kind) {
++    case 0: return new ConstantColorShader(float(f[0]), float(f[1]), float(f[2]), float(f[3]));
++    case 1: return new ConstantThicknessShader(float(f[0]));
++    case 2: return new IncreasingColorShader(float(f[0]), float(f[1]), float(f[2]), float(f[3]),
++                                             float(f[4]), float(f[5]), float(f[6]), float(f[7]));
++    case 3: return new IncreasingThicknessShader(float(f[0]), float(f[1]));
++    case 4: return new ConstrainedIncreasingThicknessShader(float(f[0]), float(f[1]), float(f[2]));
++    case 5: return new SamplingShader(float(f[0]));
++    case 6: return new BezierCurveShader(float(f[0]));
++    case 7: return new SpatialNoiseShader(float(f[0]), float(f[1]), ia[0], ia[1] != 0, ia[2] != 0);
++    case 8: return new BackboneStretcherShader(float(f[0]));
++    case 9: return new TipRemoverShader(f[0]);
++    case 10: return new PolygonalizationShader(float(f[0]));
++    case 11: return new GuidingLinesShader(float(f[0]));
++    case 12: return new SmoothingShader(ia[0], f[0], f[1], f[2], f[3], f[4], f[5], f[6]);
++    case 13: return new CalligraphicShader(f[0], f[1], Vec2f(float(f[2]), float(f[3])), ia[0] != 0);
++    case 14: return new BlenderTextureShader(static_cast<bNodeTree *>(const_cast<void *>(ptr)));
++    case 15: return new StrokeTextureStepShader(float(f[0]));
++    case 16: return new ColorNoiseShader(float(f[0]), float(f[1]));
++    case 17: return new ThicknessNoiseShader(float(f[0]), float(f[1]));
++    default: return nullptr;
++  }
++}
++void ba_frs_shader_free(void *p) { delete static_cast<StrokeShader *>(p); }
++
++int32_t ba_frs_op_select(void *up1d) { return Operators::select(*static_cast<UnaryPredicate1D *>(up1d)); }
++int32_t ba_frs_op_chain(void *c_it, void *up1d)
++{
++  return Operators::chain(*static_cast<ChainingIterator *>(c_it), *static_cast<UnaryPredicate1D *>(up1d));
++}
++int32_t ba_frs_op_bidirectional_chain(void *c_it, void *up1d_or_null)
++{
++  auto *ci = static_cast<ChainingIterator *>(c_it);
++  return up1d_or_null ? Operators::bidirectionalChain(*ci, *static_cast<UnaryPredicate1D *>(up1d_or_null))
++                      : Operators::bidirectionalChain(*ci);
++}
++int32_t ba_frs_op_sequential_split1(void *up0d, float sampling)
++{
++  return Operators::sequentialSplit(*static_cast<UnaryPredicate0D *>(up0d), sampling);
++}
++int32_t ba_frs_op_sequential_split2(void *start_up0d, void *stop_up0d, float sampling)
++{
++  return Operators::sequentialSplit(*static_cast<UnaryPredicate0D *>(start_up0d),
++                                    *static_cast<UnaryPredicate0D *>(stop_up0d), sampling);
++}
++int32_t ba_frs_op_recursive_split(void *uf0d, void *up0d_or_null, void *up1d, float sampling)
++{
++  auto &f = *static_cast<UnaryFunction0D<double> *>(uf0d);
++  auto &p1 = *static_cast<UnaryPredicate1D *>(up1d);
++  return up0d_or_null ? Operators::recursiveSplit(f, *static_cast<UnaryPredicate0D *>(up0d_or_null), p1, sampling)
++                      : Operators::recursiveSplit(f, p1, sampling);
++}
++int32_t ba_frs_op_sort(void *bp1d) { return Operators::sort(*static_cast<BinaryPredicate1D *>(bp1d)); }
++int32_t ba_frs_op_create(void *up1d, void *const *shaders, int32_t n_shaders)
++{
++  std::vector<StrokeShader *> list;
++  list.reserve(size_t(n_shaders > 0 ? n_shaders : 0));
++  for (int32_t i = 0; i < n_shaders; ++i) {
++    list.push_back(static_cast<StrokeShader *>(shaders[i]));
++  }
++  return Operators::create(*static_cast<UnaryPredicate1D *>(up1d), list);
++}
++uint32_t ba_frs_op_strokes_size(void) { return Operators::getStrokesSize(); }
++uint32_t ba_frs_op_chains_size(void) { return Operators::getChainsSize(); }
++uint32_t ba_frs_op_viewedges_size(void) { return Operators::getViewEdgesSize(); }
++void ba_frs_op_reset(int32_t remove_strokes) { Operators::reset(remove_strokes != 0); }
++
++uint32_t ba_frs_cf_time_stamp(void) { return ContextFunctions::GetTimeStampCF(); }
++uint32_t ba_frs_cf_canvas_width(void) { return ContextFunctions::GetCanvasWidthCF(); }
++uint32_t ba_frs_cf_canvas_height(void) { return ContextFunctions::GetCanvasHeightCF(); }
++void ba_frs_cf_border(double out_minmax[4])
++{
++  BBox<Vec2i> b = ContextFunctions::GetBorderCF();
++  out_minmax[0] = b.getMin()[0]; out_minmax[1] = b.getMin()[1];
++  out_minmax[2] = b.getMax()[0]; out_minmax[3] = b.getMax()[1];
++}
++float ba_frs_cf_read_complete_vm(int32_t level, uint32_t x, uint32_t y)
++{
++  return ContextFunctions::ReadCompleteViewMapPixelCF(level, x, y);
++}
++float ba_frs_cf_read_directional_vm(int32_t orient, int32_t level, uint32_t x, uint32_t y)
++{
++  return ContextFunctions::ReadDirectionalViewMapPixelCF(orient, level, x, y);
++}
++
++int32_t ba_frs_i1d_info(void *i1d_ptr, double *len2d, uint32_t *nat, uint32_t *id1, uint32_t *id2, int32_t *is_ve)
++{
++  auto *i1d = static_cast<Interface1D *>(i1d_ptr);
++  if (!i1d) return 0;
++  if (len2d) *len2d = i1d->getLength2D();
++  if (nat) *nat = i1d->getNature();
++  Id id = i1d->getId();
++  if (id1) *id1 = id.getFirst();
++  if (id2) *id2 = id.getSecond();
++  if (is_ve) *is_ve = (dynamic_cast<ViewEdge *>(i1d) != nullptr) ? 1 : 0;
++  return 1;
++}
++
++int32_t ba_frs_ve_read(void *i1d_ptr, BaFrsViewEdgePod *out)
++{
++  auto *ve = dynamic_cast<ViewEdge *>(static_cast<Interface1D *>(i1d_ptr));
++  if (!ve || !out) return 0;
++  Id id = ve->getId();
++  out->id_first = id.getFirst();
++  out->id_second = id.getSecond();
++  out->nature = ve->getNature();
++  out->time_stamp = ve->getTimeStamp();
++  out->chaining_time_stamp = ve->getChainingTimeStamp();
++  out->qi = ve->qi();
++  out->length_2d = ve->getLength2D();
++  out->first_fedge = ve->fedgeA();
++  out->last_fedge = ve->fedgeB();
++  out->first_vv = ve->A();
++  out->last_vv = ve->B();
++  ViewShape *vs = ve->viewShape();
++  out->shape_name = vs ? vs->getName().c_str() : "";
++  out->shape_lib_path = vs ? vs->getLibraryPath().c_str() : "";
++  return 1;
++}
++
++int32_t ba_frs_fedge_read(void *fe_ptr, BaFrsFEdgePod *out)
++{
++  auto *fe = static_cast<FEdge *>(fe_ptr);
++  if (!fe || !out) return 0;
++  memset(out, 0, sizeof(*out));
++  out->is_smooth = fe->isSmooth() ? 1 : 0;
++  out->nature = fe->getNature();
++  out->next_fedge = fe->nextEdge();
++  out->viewedge = fe->viewedge();
++  if (SVertex *a = fe->vertexA()) { out->pt_a_2d[0] = a->getProjectedX(); out->pt_a_2d[1] = a->getProjectedY(); }
++  if (SVertex *b = fe->vertexB()) { out->pt_b_2d[0] = b->getProjectedX(); out->pt_b_2d[1] = b->getProjectedY(); }
++  if (auto *sm = dynamic_cast<FEdgeSmooth *>(fe)) {
++    const Vec3r &n = sm->normal();
++    out->normal_left[0] = n[0]; out->normal_left[1] = n[1]; out->normal_left[2] = n[2];
++    out->face_mark_left = sm->faceMark() ? 1 : 0;
++    out->mat_idx_left = sm->frs_materialIndex();
++  }
++  else if (auto *sh = dynamic_cast<FEdgeSharp *>(fe)) {
++    const Vec3r &nl = sh->normalB();
++    const Vec3r &nr = sh->normalA();
++    out->normal_left[0] = nl[0]; out->normal_left[1] = nl[1]; out->normal_left[2] = nl[2];
++    out->normal_right[0] = nr[0]; out->normal_right[1] = nr[1]; out->normal_right[2] = nr[2];
++    out->face_mark_left = sh->bFaceMark() ? 1 : 0;
++    out->face_mark_right = sh->aFaceMark() ? 1 : 0;
++    out->mat_idx_left = sh->bFrsMaterialIndex();
++    out->mat_idx_right = sh->aFrsMaterialIndex();
++  }
++  return 1;
++}
++
++int32_t ba_frs_fedge_material(void *fe_ptr, int32_t side, BaFrsMaterialPod *out)
++{
++  auto *fe = static_cast<FEdge *>(fe_ptr);
++  if (!fe || !out) return 0;
++  if (auto *sm = dynamic_cast<FEdgeSmooth *>(fe)) {
++    copy_mat(sm->frs_material(), out);
++    return 1;
++  }
++  if (auto *sh = dynamic_cast<FEdgeSharp *>(fe)) {
++    const FrsMaterial &r = sh->aFrsMaterial();
++    const FrsMaterial &l = sh->bFrsMaterial();
++    const FrsMaterial &pick = (side == 1) ? l : (side == 2) ? r : ((r.priority() > l.priority()) ? r : l);
++    copy_mat(pick, out);
++    return 1;
++  }
++  return 0;
++}
++
++double ba_frs_f1d_eval(void *i1d_ptr, int32_t kind, int32_t integ)
++{
++  auto &i1d = *static_cast<Interface1D *>(i1d_ptr);
++  IntegrationType it = static_cast<IntegrationType>(integ);
++  switch (kind) {
++    case 0: { Functions1D::QuantitativeInvisibilityF1D f(it); f(i1d); return double(f.result); }
++    case 1: { Functions1D::CurveNatureF1D f(it); f(i1d); return double(f.result); }
++    case 2: { Functions1D::GetZF1D f(it); f(i1d); return f.result; }
++    case 3: { Functions1D::GetProjectedXF1D f(it); f(i1d); return f.result; }
++    case 4: { Functions1D::GetProjectedYF1D f(it); f(i1d); return f.result; }
++    case 5: { Functions1D::GetProjectedZF1D f(it); f(i1d); return f.result; }
++    case 6: { Functions1D::ZDiscontinuityF1D f(it); f(i1d); return f.result; }
++    case 7: { Functions1D::Curvature2DAngleF1D f(it); f(i1d); return f.result; }
++    case 8: { Functions1D::LocalAverageDepthF1D f(2.0, it); f(i1d); return f.result; }
++    case 9: { Functions1D::DensityF1D f(double(integ > 0 ? integ : 2)); f(i1d); return f.result; }
++    default: return 0.0;
++  }
++}
++
++int32_t ba_frs_vv_is_tvertex(void *vv)
++{
++  return (dynamic_cast<TVertex *>(static_cast<ViewVertex *>(vv)) != nullptr) ? 1 : 0;
++}
++
++void *ba_frs_tvertex_mate(void *vv, void *ve)
++{
++  auto *tv = dynamic_cast<TVertex *>(static_cast<ViewVertex *>(vv));
++  return (tv && ve) ? tv->mate(static_cast<ViewEdge *>(ve)) : nullptr;
++}
++
++int32_t ba_frs_adj_collect(void *adj_ptr, void **out_ves, int32_t *out_inc, int32_t cap)
++{
++  AdjacencyIterator it(*static_cast<AdjacencyIterator *>(adj_ptr));
++  int32_t n = 0;
++  for (; !it.isEnd() && n < cap; ++it, ++n) {
++    out_ves[n] = *it;
++    if (out_inc) out_inc[n] = it.isIncoming() ? 1 : 0;
++  }
++  return n;
++}
++
++void ba_frs_it0d_state(void *it_ptr, BaFrsI0DState *out)
++{
++  auto &it = *static_cast<Interface0DIterator *>(it_ptr);
++  memset(out, 0, sizeof(*out));
++  out->is_begin = it.isBegin() ? 1 : 0;
++  out->is_end = it.isEnd() ? 1 : 0;
++  out->at_last = it.atLast() ? 1 : 0;
++  if (!it.isEnd()) {
++    out->t = it.t();
++    out->u = it.u();
++    out->nature = it->getNature();
++    out->pt2d[0] = it->getProjectedX(); out->pt2d[1] = it->getProjectedY();
++    out->pt3d[0] = it->getX(); out->pt3d[1] = it->getY(); out->pt3d[2] = it->getZ();
++  }
++}
++
++void *ba_frs_it0d_fedge_offset(void *it_ptr, int32_t off_a, int32_t off_b)
++{
++  Interface0DIterator a(*static_cast<Interface0DIterator *>(it_ptr));
++  Interface0DIterator b(a);
++  for (int32_t i = 0; i < off_a; ++i) ++a;
++  for (int32_t i = 0; i > off_a; --i) --a;
++  for (int32_t i = 0; i < off_b; ++i) ++b;
++  for (int32_t i = 0; i > off_b; --i) --b;
++  if (a.isEnd() || b.isEnd()) return nullptr;
++  return a->getFEdge(*b);
++}
++
++double ba_frs_f0d_eval(void *it_ptr, int32_t kind, double param, double out_v[3])
++{
++  auto &it = *static_cast<Interface0DIterator *>(it_ptr);
++  switch (kind) {
++    case 0: { Functions0D::Curvature2DAngleF0D f; f(it); return f.result; }
++    case 1: { Functions0D::VertexOrientation2DF0D f; f(it); if (out_v) { out_v[0] = f.result[0]; out_v[1] = f.result[1]; } return 0.0; }
++    case 2: { Functions0D::Normal2DF0D f; f(it); if (out_v) { out_v[0] = f.result[0]; out_v[1] = f.result[1]; } return 0.0; }
++    case 3: { Functions0D::QuantitativeInvisibilityF0D f; f(it); return double(f.result); }
++    case 4: { Functions0D::ZDiscontinuityF0D f; f(it); return f.result; }
++    case 5: { Functions0D::GetProjectedZF0D f; f(it); return f.result; }
++    case 6: { Functions0D::DensityF0D f(param > 0 ? param : 2.0); f(it); return f.result; }
++    default: return 0.0;
++  }
++}
++
++int32_t ba_frs_stroke_len(void *st) { return st ? static_cast<Stroke *>(st)->vertices_size() : 0; }
++double ba_frs_stroke_length_2d(void *st) { return st ? static_cast<Stroke *>(st)->getLength2D() : 0.0; }
++
++int32_t ba_frs_stroke_get_vert(void *st_ptr, int32_t idx, BaFrsStrokeVertPod *out)
++{
++  StrokeVertex *sv = stroke_vert_at(static_cast<Stroke *>(st_ptr), idx);
++  if (!sv || !out) return 0;
++  memset(out, 0, sizeof(*out));
++  out->pt2d[0] = sv->x(); out->pt2d[1] = sv->y();
++  Vec3r p3 = sv->getPoint3D();
++  out->pt3d[0] = p3[0]; out->pt3d[1] = p3[1]; out->pt3d[2] = p3[2];
++  out->u = sv->u();
++  out->curv_abscissa = sv->curvilinearAbscissa();
++  out->stroke_len = sv->strokeLength();
++  out->t2d = sv->t2d();
++  out->nature = sv->getNature();
++  const StrokeAttribute &a = sv->attribute();
++  memcpy(out->color, a.getColor(), sizeof(out->color));
++  out->alpha = a.getAlpha();
++  memcpy(out->thickness, a.getThickness(), sizeof(out->thickness));
++  out->visible = a.isVisible() ? 1 : 0;
++  SVertex *sa = sv->A();
++  SVertex *sb = sv->B();
++  out->fedge = (sa && sb) ? sa->getFEdge(*sb) : nullptr;
++  const CurvatureInfo *c1 = sa ? sa->getCurvatureInfo() : nullptr;
++  const CurvatureInfo *c2 = sb ? sb->getCurvatureInfo() : nullptr;
++  if (c1 || c2) {
++    out->has_kr = 1;
++    out->kr = !c1 ? c2->Kr : !c2 ? c1->Kr : (c1->Kr + double(sv->t2d()) * (c2->Kr - c1->Kr));
++  }
++  return 1;
++}
++
++void ba_frs_stroke_set_point(void *st, int32_t idx, double x, double y)
++{
++  if (StrokeVertex *sv = stroke_vert_at(static_cast<Stroke *>(st), idx)) {
++    sv->setPoint(x, y);
++  }
++}
++
++void ba_frs_stroke_set_attr(void *st, int32_t idx, const float color[3], float alpha,
++                            const float thickness[2], int32_t visible)
++{
++  if (StrokeVertex *sv = stroke_vert_at(static_cast<Stroke *>(st), idx)) {
++    StrokeAttribute &a = sv->attribute();
++    if (color) a.setColor(color[0], color[1], color[2]);
++    if (alpha >= -1e20f) a.setAlpha(alpha);
++    if (thickness) a.setThickness(thickness[0], thickness[1]);
++    if (visible >= 0) a.setVisible(visible != 0);
++  }
++}
++
++int32_t ba_frs_stroke_resample_n(void *st, int32_t n) { return static_cast<Stroke *>(st)->Resample(int(n)); }
++int32_t ba_frs_stroke_resample_step(void *st, float step) { return static_cast<Stroke *>(st)->Resample(step); }
++void ba_frs_stroke_update_length(void *st) { static_cast<Stroke *>(st)->UpdateLength(); }
++
++void ba_frs_stroke_remove_at(void *st_ptr, int32_t idx)
++{
++  auto *st = static_cast<Stroke *>(st_ptr);
++  if (StrokeVertex *sv = stroke_vert_at(st, idx)) {
++    st->RemoveVertex(sv);
++  }
++}
++
++void ba_frs_stroke_vert_orient2d(void *st_ptr, int32_t idx, double out_dir[2])
++{
++  out_dir[0] = 0.0; out_dir[1] = 0.0;
++  auto *st = static_cast<Stroke *>(st_ptr);
++  const int32_t n = st ? st->vertices_size() : 0;
++  if (idx < 0 || idx >= n) return;
++  const StrokeVertex &svB = st->strokeVerticeAt(uint(idx));
++  const StrokeVertex &svA = (idx == 0) ? svB : st->strokeVerticeAt(uint(idx - 1));
++  const StrokeVertex &svC = (idx + 1 >= n) ? svB : st->strokeVerticeAt(uint(idx + 1));
++  Vec2f A(svA.getProjectedX(), svA.getProjectedY());
++  Vec2f B(svB.getProjectedX(), svB.getProjectedY());
++  Vec2f C(svC.getProjectedX(), svC.getProjectedY());
++  Vec2f AB(B - A); if (AB.norm() != 0) AB.normalize();
++  Vec2f BC(C - B); if (BC.norm() != 0) BC.normalize();
++  Vec2f r = AB + BC;
++  out_dir[0] = r[0]; out_dir[1] = r[1];
++}
++
++void ba_frs_stroke_vert_normal2d(void *st_ptr, int32_t idx, double out_dir[2])
++{
++  out_dir[0] = 0.0; out_dir[1] = 0.0;
++  Interface0DIterator it;
++  if (!stroke_i0d_at(static_cast<Stroke *>(st_ptr), idx, &it)) return;
++  Functions0D::Normal2DF0D f;
++  f(it);
++  out_dir[0] = f.result[0]; out_dir[1] = f.result[1];
++}
++
++double ba_frs_stroke_vert_f0d(void *st_ptr, int32_t idx, int32_t kind, double param)
++{
++  Interface0DIterator it;
++  if (!stroke_i0d_at(static_cast<Stroke *>(st_ptr), idx, &it)) return 0.0;
++  return ba_frs_f0d_eval(&it, kind, param, nullptr);
++}
++
++void *ba_frs_noise_new(int64_t seed) { return new BaNoisePair(long(seed)); }
++void ba_frs_noise_free(void *n) { delete static_cast<BaNoisePair *>(n); }
++float ba_frs_noise_turb1(void *n, float v, float freq, float amp, uint32_t oct)
++{
++  return static_cast<BaNoisePair *>(n)->noise.turbulence1(v, freq, amp, oct);
++}
++float ba_frs_noise_turb2(void *n, float x, float y, float freq, float amp, uint32_t oct)
++{
++  Vec2f v(x, y);
++  return static_cast<BaNoisePair *>(n)->noise.turbulence2(v, freq, amp, oct);
++}
++float ba_frs_noise_turb3(void *n, float x, float y, float z, float freq, float amp, uint32_t oct)
++{
++  Vec3f v(x, y, z);
++  return static_cast<BaNoisePair *>(n)->noise.turbulence3(v, freq, amp, oct);
++}
++double ba_frs_pseudonoise_smooth(void *n, double v, uint32_t oct)
++{
++  return static_cast<BaNoisePair *>(n)->pnoise.turbulenceSmooth(v, oct);
++}
++double ba_frs_randgen_drand48(uint32_t seed_or_0)
++{
++  if (seed_or_0) RandGen::srand48(seed_or_0);
++  return RandGen::drand48();
++}
++
++}  // extern "C"
+\ No newline at end of file
+diff --git a/source/creator/ba_shim_freestyle.h b/source/creator/ba_shim_freestyle.h
+new file mode 100644
+index 00000000..67f6cfed
+--- /dev/null
++++ b/source/creator/ba_shim_freestyle.h
+@@ -0,0 +1,303 @@
++/* SPDX-FileCopyrightText: 2026 Baku contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * Thin, stateless C ABI adapter over Blender's C++ Freestyle core (zero Python, zero stylization
++ * logic). All Parameter Editor logic lives in Rust (ba-freestyle) and custom style modules run in
++ * Psychoscript over this exact surface.
++ */
++
++#ifndef BA_SHIM_FREESTYLE_H
++#define BA_SHIM_FREESTYLE_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#if !defined(BA_API)
++#  if defined(_WIN32)
++#    define BA_API __declspec(dllexport)
++#  else
++#    define BA_API __attribute__((visibility("default")))
++#  endif
++#endif
++
++/* --- Native style-module hooks (called from Freestyle::Controller::DrawStrokes) --- */
++typedef int32_t (*ba_frs_editor_fn)(const void *scene,
++                                    const char *view_layer_name,
++                                    const char *lineset_name);
++typedef int32_t (*ba_frs_script_fn)(const void *scene,
++                                    const char *view_layer_name,
++                                    const char *name,
++                                    const char *source_utf8,
++                                    const char *filepath);
++
++BA_API void ba_freestyle_register_hooks(ba_frs_editor_fn editor_fn, ba_frs_script_fn script_fn);
++BA_API int32_t ba_freestyle_last_stroke_count(void);
++BA_API int32_t ba_freestyle_debug_enabled(void);
++
++/* --- DNA POD snapshots (evaluated scene) --- */
++typedef struct BaFrsLineSetPod {
++  int32_t flags;
++  int32_t selection;
++  int32_t qi;
++  int32_t qi_start;
++  int32_t qi_end;
++  int32_t edge_types;
++  int32_t exclude_edge_types;
++  int32_t has_collection;
++  int32_t has_linestyle;
++} BaFrsLineSetPod;
++
++typedef struct BaFrsLineStylePod {
++  float r, g, b, alpha;
++  float thickness;
++  int32_t thickness_position;
++  float thickness_ratio;
++  int32_t flag;
++  int32_t caps;
++  int32_t chaining;
++  uint32_t rounds;
++  float split_length;
++  float min_angle, max_angle;
++  float min_length, max_length;
++  uint32_t chain_count;
++  uint16_t split_dash[3];
++  uint16_t split_gap[3];
++  uint16_t dash[3];
++  uint16_t gap[3];
++  int32_t sort_key;
++  int32_t integration_type;
++  float texstep;
++  int32_t use_nodes;
++  const void *nodetree;
++  int32_t camera_is_persp;
++  float camera_inv_world[16];
++} BaFrsLineStylePod;
++
++typedef struct BaFrsModifierPod {
++  int32_t kind;     /* 0=color, 1=alpha, 2=thickness, 3=geometry */
++  int32_t mod_type; /* eLineStyleModifier_Type */
++  int32_t blend;
++  int32_t flags;
++  float influence;
++  float f[8];       /* modifier-specific floats */
++  int32_t i[6];     /* modifier-specific ints / enums / counts */
++  int32_t has_target;
++  float target_cam_loc[3];
++  const void *color_ramp;
++  void *curve;
++} BaFrsModifierPod;
++
++typedef struct BaFrsMaterialPod {
++  float line[4];
++  float diffuse[4];
++  float specular[4];
++  float shininess;
++  int32_t priority;
++} BaFrsMaterialPod;
++
++typedef struct BaFrsFEdgePod {
++  int32_t is_smooth;
++  uint32_t nature;
++  double normal_left[3];  /* smooth: normal; sharp: normalB (left) */
++  double normal_right[3]; /* sharp: normalA (right) */
++  int32_t face_mark_left;
++  int32_t face_mark_right;
++  uint32_t mat_idx_left;
++  uint32_t mat_idx_right;
++  double pt_a_2d[2];
++  double pt_b_2d[2];
++  void *next_fedge;
++  void *viewedge;
++} BaFrsFEdgePod;
++
++typedef struct BaFrsViewEdgePod {
++  uint32_t id_first;
++  uint32_t id_second;
++  uint32_t nature;
++  uint32_t time_stamp;
++  uint32_t chaining_time_stamp;
++  int32_t qi;
++  double length_2d;
++  void *first_fedge;
++  void *last_fedge;
++  void *first_vv;
++  void *last_vv;
++  const char *shape_name;
++  const char *shape_lib_path;
++} BaFrsViewEdgePod;
++
++typedef struct BaFrsI0DState {
++  int32_t is_begin;
++  int32_t is_end;
++  int32_t at_last;
++  float t;
++  float u;
++  uint32_t nature;
++  double pt2d[2];
++  double pt3d[3];
++} BaFrsI0DState;
++
++typedef struct BaFrsStrokeVertPod {
++  double pt2d[2];
++  double pt3d[3];
++  float u;
++  float curv_abscissa;
++  float stroke_len;
++  float t2d;
++  uint32_t nature;
++  float color[3];
++  float alpha;
++  float thickness[2];
++  int32_t visible;
++  int32_t has_kr;
++  double kr;
++  void *fedge;
++} BaFrsStrokeVertPod;
++
++/* --- Scene / LineSet / LineStyle / BKE evaluators --- */
++BA_API int32_t ba_frs_read_lineset(const void *scene,
++                                   const char *vl_name,
++                                   const char *ls_name,
++                                   BaFrsLineSetPod *out_ls,
++                                   BaFrsLineStylePod *out_style);
++BA_API void ba_frs_lineset_collection_names(const void *scene,
++                                            const char *vl_name,
++                                            const char *ls_name,
++                                            void (*cb)(const char *qualified_name, void *ctx),
++                                            void *ctx);
++BA_API void ba_frs_linestyle_modifiers(const void *scene,
++                                       const char *vl_name,
++                                       const char *ls_name,
++                                       int32_t kind,
++                                       void (*cb)(const BaFrsModifierPod *mod, void *ctx),
++                                       void *ctx);
++BA_API int32_t ba_frs_colorband_eval(const void *color_ramp, float t, float out_rgba[4]);
++BA_API void ba_frs_ramp_blend(int32_t blend_type, float col1[3], float fac, const float col2[3]);
++BA_API float ba_frs_curvemapping_eval(void *curve, int32_t curve_idx, float t);
++
++/* --- Callback & native factories --- */
++BA_API void *ba_frs_up0d_cb(int32_t (*fn)(void *ctx, void *it0d), void *ctx);
++BA_API void ba_frs_up0d_free(void *p);
++
++BA_API void *ba_frs_up1d_cb(int32_t (*fn)(void *ctx, void *i1d), void *ctx);
++/* kind: 0=True, 1=False, 2=Contour, 3=ExtContour, 4=QI(arg_i), 5=WithinImageBoundary(args_d[4]),
++ *       6=Shape(id1=arg_i,id2=args_d[0]), 7=EqTS(arg_i), 8=EqChainTS(arg_i) */
++BA_API void *ba_frs_up1d_native(int32_t kind, int32_t arg_i, const double args_d[4]);
++BA_API int32_t ba_frs_up1d_eval(void *p, void *i1d);
++BA_API void ba_frs_up1d_free(void *p);
++
++BA_API void *ba_frs_bp1d_cb(int32_t (*fn)(void *ctx, void *a, void *b), void *ctx);
++/* kind: 0=True, 1=False, 2=Length2D, 3=SameShapeId */
++BA_API void *ba_frs_bp1d_native(int32_t kind);
++BA_API int32_t ba_frs_bp1d_eval(void *p, void *a, void *b);
++BA_API void ba_frs_bp1d_free(void *p);
++
++BA_API void *ba_frs_uf0d_cb(int32_t (*fn)(void *ctx, void *it0d, double *out), void *ctx);
++BA_API void ba_frs_uf0d_free(void *p);
++
++BA_API void *ba_frs_chain_it_cb(
++    int32_t stay_sel,
++    int32_t stay_unvis,
++    int32_t (*init_fn)(void *ctx),
++    void *(*traverse_fn)(void *ctx, void *c_it, void *adj_it),
++    void *ctx);
++BA_API void *ba_frs_chain_it_silhouette(int32_t stay_sel);
++BA_API void *ba_frs_chain_it_predicate(void *up1d, void *bp1d, int32_t stay_sel, int32_t stay_unvis);
++BA_API void ba_frs_chain_it_free(void *p);
++BA_API void *ba_frs_chain_it_current_edge(void *c_it);
++BA_API void *ba_frs_chain_it_next_vertex(void *c_it);
++
++BA_API void *ba_frs_shader_cb(int32_t (*shade_fn)(void *ctx, void *stroke), void *ctx);
++/* kind: 0=ConstantColor(rgba), 1=ConstantThickness(t), 2=IncreasingColor(c1,c2),
++ *       3=IncreasingThickness(min,max), 4=ConstrainedIncThick(min,max,ratio),
++ *       5=Sampling(s), 6=BezierCurve(err), 7=SpatialNoise(amp,scale,oct,smooth,pure),
++ *       8=BackboneStretcher(len), 9=TipRemover(len), 10=Polygonalization(err),
++ *       11=GuidingLines(off), 12=Smoothing(8 params), 13=Calligraphic(min,max,ox,oy,clamp),
++ *       14=BlenderTexture(nodetree ptr), 15=StrokeTextureStep(step),
++ *       16=ColorNoise(amp,per), 17=ThicknessNoise(amp,per) */
++BA_API void *ba_frs_shader_native(int32_t kind, const double fargs[8], const int32_t iargs[4], const void *ptr);
++BA_API void ba_frs_shader_free(void *p);
++
++/* --- Operators --- */
++BA_API int32_t ba_frs_op_select(void *up1d);
++BA_API int32_t ba_frs_op_chain(void *c_it, void *up1d);
++BA_API int32_t ba_frs_op_bidirectional_chain(void *c_it, void *up1d_or_null);
++BA_API int32_t ba_frs_op_sequential_split1(void *up0d, float sampling);
++BA_API int32_t ba_frs_op_sequential_split2(void *start_up0d, void *stop_up0d, float sampling);
++BA_API int32_t ba_frs_op_recursive_split(void *uf0d, void *up0d_or_null, void *up1d, float sampling);
++BA_API int32_t ba_frs_op_sort(void *bp1d);
++BA_API int32_t ba_frs_op_create(void *up1d, void *const *shaders, int32_t n_shaders);
++BA_API uint32_t ba_frs_op_strokes_size(void);
++BA_API uint32_t ba_frs_op_chains_size(void);
++BA_API uint32_t ba_frs_op_viewedges_size(void);
++BA_API void ba_frs_op_reset(int32_t remove_strokes);
++
++/* --- ContextFunctions --- */
++BA_API uint32_t ba_frs_cf_time_stamp(void);
++BA_API uint32_t ba_frs_cf_canvas_width(void);
++BA_API uint32_t ba_frs_cf_canvas_height(void);
++BA_API void ba_frs_cf_border(double out_minmax[4]);
++BA_API float ba_frs_cf_read_complete_vm(int32_t level, uint32_t x, uint32_t y);
++BA_API float ba_frs_cf_read_directional_vm(int32_t orient, int32_t level, uint32_t x, uint32_t y);
++
++/* --- ViewMap / Interface0D / Interface1D / Functions0D/1D --- */
++BA_API int32_t ba_frs_i1d_info(void *i1d,
++                               double *out_len2d,
++                               uint32_t *out_nature,
++                               uint32_t *out_id1,
++                               uint32_t *out_id2,
++                               int32_t *out_is_ve);
++BA_API int32_t ba_frs_ve_read(void *i1d, BaFrsViewEdgePod *out);
++BA_API int32_t ba_frs_fedge_read(void *fe, BaFrsFEdgePod *out);
++/* side: 0=priority/smooth, 1=left, 2=right */
++BA_API int32_t ba_frs_fedge_material(void *fe, int32_t side, BaFrsMaterialPod *out);
++/* kind: 0=QI, 1=CurveNature, 2=GetZ, 3=GetProjX, 4=GetProjY, 5=GetProjZ,
++ *       6=ZDiscontinuity, 7=Curvature2DAngle, 8=LocalAvgDepth, 9=Density(integ=wsize) */
++BA_API double ba_frs_f1d_eval(void *i1d, int32_t kind, int32_t integ);
++BA_API int32_t ba_frs_vv_is_tvertex(void *vv);
++BA_API void *ba_frs_tvertex_mate(void *vv, void *ve);
++BA_API int32_t ba_frs_adj_collect(void *adj_it, void **out_ves, int32_t *out_inc, int32_t cap);
++
++BA_API void ba_frs_it0d_state(void *it0d, BaFrsI0DState *out);
++/* Returns FEdge between vertex at (it0d + off_a) and (it0d + off_b) without mutating it0d. */
++BA_API void *ba_frs_it0d_fedge_offset(void *it0d, int32_t off_a, int32_t off_b);
++/* kind: 0=Curvature2DAngle, 1=VertexOrientation2D(out_v[0..2]), 2=Normal2D(out_v[0..2]),
++ *       3=QI, 4=ZDiscontinuity, 5=GetProjZ, 6=Density(param) */
++BA_API double ba_frs_f0d_eval(void *it0d, int32_t kind, double param, double out_v[3]);
++
++/* --- Stroke & StrokeVertex --- */
++BA_API int32_t ba_frs_stroke_len(void *stroke);
++BA_API double ba_frs_stroke_length_2d(void *stroke);
++BA_API int32_t ba_frs_stroke_get_vert(void *stroke, int32_t idx, BaFrsStrokeVertPod *out);
++BA_API void ba_frs_stroke_set_point(void *stroke, int32_t idx, double x, double y);
++BA_API void ba_frs_stroke_set_attr(void *stroke,
++                                   int32_t idx,
++                                   const float color[3],
++                                   float alpha,
++                                   const float thickness[2],
++                                   int32_t visible);
++BA_API int32_t ba_frs_stroke_resample_n(void *stroke, int32_t n);
++BA_API int32_t ba_frs_stroke_resample_step(void *stroke, float step);
++BA_API void ba_frs_stroke_update_length(void *stroke);
++BA_API void ba_frs_stroke_remove_at(void *stroke, int32_t idx);
++BA_API void ba_frs_stroke_vert_orient2d(void *stroke, int32_t idx, double out_dir[2]);
++BA_API void ba_frs_stroke_vert_normal2d(void *stroke, int32_t idx, double out_dir[2]);
++BA_API double ba_frs_stroke_vert_f0d(void *stroke, int32_t idx, int32_t kind, double param);
++
++/* --- Noise / PseudoNoise / RandGen --- */
++BA_API void *ba_frs_noise_new(int64_t seed);
++BA_API void ba_frs_noise_free(void *n);
++BA_API float ba_frs_noise_turb1(void *n, float v, float freq, float amp, uint32_t oct);
++BA_API float ba_frs_noise_turb2(void *n, float x, float y, float freq, float amp, uint32_t oct);
++BA_API float ba_frs_noise_turb3(void *n, float x, float y, float z, float freq, float amp, uint32_t oct);
++BA_API double ba_frs_pseudonoise_smooth(void *n, double v, uint32_t oct);
++BA_API double ba_frs_randgen_drand48(uint32_t seed_or_0);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* BA_SHIM_FREESTYLE_H */
 \ No newline at end of file
 diff --git a/source/creator/ba_shim_health.cc b/source/creator/ba_shim_health.cc
 new file mode 100644

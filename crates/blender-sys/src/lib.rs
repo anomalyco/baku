@@ -5,6 +5,7 @@
 #![allow(non_camel_case_types)]
 
 mod cycles;
+pub mod freestyle;
 
 use libc::{c_char, c_double, c_float, c_int, c_void};
 use std::ffi::{CStr, CString};

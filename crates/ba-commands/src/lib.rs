@@ -58,6 +58,7 @@ impl Admitted {
 
 impl HandlerRegistry {
     pub fn new() -> Self {
+        ba_freestyle::register_hooks();
         let mut reg = Self {
             handlers: BTreeMap::new(),
             names: Vec::new(),

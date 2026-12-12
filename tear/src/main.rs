@@ -16,6 +16,7 @@
 
 mod authoring;
 mod export;
+mod freestyle;
 mod frontdoors;
 mod harness;
 mod jobs;
@@ -30,6 +31,7 @@ fn tests() -> Vec<Box<dyn tear_host::ErasedTest>> {
     // Each test module adds itself here: tests.extend(<module>::tests());
     tests.extend(authoring::tests());
     tests.extend(export::tests());
+    tests.extend(freestyle::tests());
     tests.extend(frontdoors::tests());
     tests.extend(lifecycle::tests());
     tests.extend(render::tests());
