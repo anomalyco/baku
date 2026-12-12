@@ -8,6 +8,7 @@
 mod fbx;
 mod gltf;
 mod scene;
+pub mod svg;
 pub mod uv_layout;
 
 use crate::handlers::session::map_shim_err;
@@ -611,6 +612,14 @@ pub fn handle_import(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
 
 pub fn import_gltf(engine: &BlenderEngine, path: &Path, options: &Value) -> Result<Value, String> {
     gltf::import::load(engine, path, options)
+}
+
+/// Import SVG as curves through the native port of Blender's `io_curve_svg` add-on.
+pub fn import_svg_operator(
+    engine: &BlenderEngine,
+    options: &Value,
+) -> Result<svg::Outcome, String> {
+    svg::import_operator(engine, options)
 }
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("asset.export", handle_export);
