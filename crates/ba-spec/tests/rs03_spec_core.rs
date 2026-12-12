@@ -381,7 +381,14 @@ fn core_command_parameter_contracts() {
     assert_ok("session.open", json!({"path": "/data/scene.blend"}));
     assert_ok(
         "session.open",
+        json!({"path": "/data/scene.blend", "run_scripts": true}),
+    );
+    // allow_scripts is gone: opening never runs Blender's own scripts, and run_scripts is the
+    // only opt-in (Psychoscript, in the confined VM).
+    assert_err(
+        "session.open",
         json!({"path": "/data/scene.blend", "allow_scripts": true}),
+        "unexpected parameter",
     );
     assert_err("session.reset", json!({"width": 3}), "< minimum 4");
     assert_ok(

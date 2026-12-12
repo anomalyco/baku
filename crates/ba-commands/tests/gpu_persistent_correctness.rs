@@ -195,10 +195,7 @@ impl Harness {
             "session.save",
             json!({"path": blend.to_string_lossy(), "copy": true}),
         );
-        self.ok(
-            "session.open",
-            json!({"path": blend.to_string_lossy(), "allow_scripts": false}),
-        );
+        self.ok("session.open", json!({"path": blend.to_string_lossy()}));
         let cold_png = self.render_to(&format!("{name}_cold"), frame, w, h);
         let _ = std::fs::remove_file(&blend);
         cold_png
@@ -457,10 +454,7 @@ return true;"}),
     if let Some(ext) = ExternalScene::from_env() {
         let frame = ext.frame;
         let tmp_save_dir = h.dir.clone();
-        h.ok(
-            "session.open",
-            json!({"path": ext.path.to_string_lossy(), "allow_scripts": false}),
-        );
+        h.ok("session.open", json!({"path": ext.path.to_string_lossy()}));
         let ext_before = h.render_to("10_ext_before", frame, 480, 270);
         let ext_repeat = h.render_to("10_ext_repeat", frame, 480, 270);
         assert_eq!(

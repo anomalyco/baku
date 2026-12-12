@@ -9,6 +9,8 @@
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use serde_json::Value;
+#[cfg(feature = "script")]
+use serde_json::json;
 
 /// The program's budget: timeout_ms, else config.default_timeout_ms. It bounds the run's own work,
 /// its wall time less what its commands wait for GPU admission.
@@ -90,6 +92,62 @@ pub fn js_sources() -> Vec<(&'static str, String)> {
         .map(|(id, parts)| (id, parts.concat()))
         .chain([("<program>", vm::STUB.to_string())])
         .collect()
+}
+
+/// Whether a script.run program is running on this thread: Blender's thread, by its confined VM.
+/// A command that would start another VM here (session.open's run_scripts) must refuse: it would
+/// replace the running program's state.
+#[cfg(feature = "script")]
+pub fn in_script() -> bool {
+    vm::in_script()
+}
+
+#[cfg(not(feature = "script"))]
+pub fn in_script() -> bool {
+    false
+}
+
+/// session.open's run_scripts: every Text datablock Blender would register (use_module, the
+/// Register flag) runs in the confined VM, in bpy.data.texts order, each atomic and with the
+/// default runtime caps (no root, no module paths: nothing comes from the file but the source).
+/// Returns the names run, in order. The first failure stops it, with that block's name in the
+/// error and the blocks that did run in `details.scripts_ran`.
+#[cfg(feature = "script")]
+pub fn run_text_scripts(ctx: &mut CommandContext<'_>) -> Result<Vec<String>, CommandError> {
+    let blocks = crate::handlers::texts::listing().map_err(|message| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("session.open: reading bpy.data.texts failed: {message}"),
+        )
+    })?;
+    let mut ran: Vec<String> = Vec::new();
+    for block in blocks.iter().filter(|block| block.use_module) {
+        // Nothing comes from the file or the config: no root, no module paths, the default caps.
+        let params = json!({"text": block.name, "atomic": true, "module_paths": []});
+        if let Err(error) = handle_run(ctx, &params) {
+            let mut details = error.details.clone().unwrap_or_else(|| json!({}));
+            if let Value::Object(map) = &mut details {
+                map.insert("text".into(), json!(block.name));
+                map.insert("scripts_ran".into(), json!(ran));
+            }
+            return Err(CommandError {
+                details: Some(details),
+                ..error
+            });
+        }
+        ran.push(block.name.clone());
+    }
+    Ok(ran)
+}
+
+/// Without the VM there is nothing to run a file's scripts with.
+#[cfg(not(feature = "script"))]
+pub fn run_text_scripts(_ctx: &mut CommandContext<'_>) -> Result<Vec<String>, CommandError> {
+    Err(CommandError::new(
+        ErrorCode::InvalidState,
+        "session.open run_scripts needs script.run's confined VM, and this ba-daemon was built without it (--no-default-features)",
+    )
+    .with_hint("Rebuild ba-daemon with its default features to run a file's Psychoscript text blocks."))
 }
 
 pub fn register(reg: &mut HandlerRegistry) {
@@ -808,6 +866,11 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         !ACTIVE.with(Cell::get).is_null()
     }
 
+    /// Whether a program is running on this thread (see the top-level `in_script`).
+    pub(super) fn in_script() -> bool {
+        on_session_thread()
+    }
+
     /// f with the session and stats of the script running on this thread.
     fn with_session<R>(f: impl FnOnce(&mut CommandContext<'_>, &mut Stats) -> R) -> Option<R> {
         let active = ACTIVE.with(Cell::get);
@@ -1175,44 +1238,93 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             None => None,
         };
         let mut roots = module_roots(params, ctx.config)?;
+        // One way to pass the program: code, the path of its file, or the name of a Text
+        // datablock in the open file. The params are checked before any of them is read.
+        let code_param = params.get("code").and_then(Value::as_str);
+        let path_param = params.get("path").and_then(Value::as_str);
+        let text_name = params.get("text").and_then(Value::as_str);
+        let ways: Vec<&str> = [
+            code_param.map(|_| "code"),
+            path_param.map(|_| "path"),
+            text_name.map(|_| "text"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if ways.len() > 1 {
+            let mut given = Vec::new();
+            if code_param.is_some() {
+                given.push("code".to_string());
+            }
+            if let Some(path) = path_param {
+                given.push(format!("path '{path}'"));
+            }
+            if let Some(name) = text_name {
+                given.push(format!("text '{name}'"));
+            }
+            let list = match ways.as_slice() {
+                [a, b] => format!("{a} and {b}"),
+                [a, b, c] => format!("{a}, {b} and {c}"),
+                _ => ways.join(", "),
+            };
+            let word = if ways.len() == 2 { "both" } else { "all" };
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                format!("script.run: {list} {word} given ({})", given.join(" and ")),
+            )
+            .with_hint(
+                "Pass the program one way: code with the source, path with its file, or text with the name of a Text datablock in the open .blend.",
+            ));
+        }
         // The program's file: path runs it, errors name it, and its directory is a module root
         // for its relative imports.
-        let entry = match params.get("path").and_then(Value::as_str) {
+        let entry = match path_param {
             Some(path) => Some(entry_path(path, root.as_deref())?),
             None => None,
         };
-        // One way to pass the program: code, or the path of its file.
-        let code = match (params.get("code").and_then(Value::as_str), &entry) {
-            (Some(_), Some(path)) => {
-                return Err(CommandError::new(
-                    ErrorCode::ValidationError,
-                    format!(
-                        "script.run: code and path both given ('{}')",
-                        path.display()
-                    ),
-                )
-                .with_hint(
-                    "Pass the program one way: code with the source, or path with its file.",
-                ));
+        // The program's source and the name errors report it by: <program> for code, the file
+        // for path, the Text datablock for text.
+        let (code, program, program_param) = match (code_param, &entry, text_name) {
+            (Some(code), None, None) => (code.to_string(), "<program>".to_string(), "code"),
+            (None, Some(path), None) => (
+                std::fs::read_to_string(path).map_err(|error| {
+                    CommandError::new(
+                        ErrorCode::ValidationError,
+                        format!(
+                            "script.run: path '{}' is not readable: {error}",
+                            path.display()
+                        ),
+                    )
+                    .with_hint("Pass a readable UTF-8 .js file.")
+                })?,
+                path.to_string_lossy().into_owned(),
+                "path",
+            ),
+            (None, None, Some(name)) => {
+                let block = crate::handlers::texts::get(name).map_err(|message| {
+                    CommandError::new(
+                        ErrorCode::InternalError,
+                        format!("script.run: reading bpy.data.texts failed: {message}"),
+                    )
+                })?;
+                let Some(block) = block else {
+                    return Err(CommandError::new(
+                        ErrorCode::NotFound,
+                        format!("script.run: no Text datablock named '{name}' in bpy.data.texts"),
+                    )
+                    .with_hint(
+                        "text names a Text datablock of the open .blend; D.texts lists them, and session.open opens the file.",
+                    ));
+                };
+                (block.source, block.meta.name, "text")
             }
-            (Some(code), None) => code.to_string(),
-            (None, Some(path)) => std::fs::read_to_string(path).map_err(|error| {
-                CommandError::new(
-                    ErrorCode::ValidationError,
-                    format!(
-                        "script.run: path '{}' is not readable: {error}",
-                        path.display()
-                    ),
-                )
-                .with_hint("Pass a readable UTF-8 .js file.")
-            })?,
-            (None, None) => {
+            _ => {
                 return Err(CommandError::new(
                     ErrorCode::ValidationError,
-                    "script.run: no program: pass code or path",
+                    "script.run: no program: pass code, path or text",
                 )
                 .with_hint(
-                    "code carries the source; path names its file (ba script FILE sends it).",
+                    "code carries the source; path names its file (ba script FILE sends it); text names a Text datablock in the open .blend.",
                 ));
             }
         };
@@ -1249,10 +1361,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .state
                 .shm_dir
                 .join(format!("script-result-{}.json", ctx.state.command_count)),
-            program: entry
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "<program>".into()),
+            program,
+            program_param,
             program_line: 1,
             roots: roots.clone(),
         };
@@ -1460,8 +1570,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         /// Where a result over MAX_RESULT_BYTES is written: the session's scratch dir, which goes
         /// with the session.
         result_file: std::path::PathBuf,
-        /// The program's name in errors: its file, else <program>.
+        /// The program's name in errors: its file, its Text datablock, else <program>.
         program: String,
+        /// The parameter the program came from (code, path or text), for a fix to name.
+        program_param: &'static str,
         /// The line of the run's source the program's first line is.
         program_line: u32,
         /// The module paths, which module names in errors are relative to.
@@ -3911,14 +4023,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 
     /// A program whose imports could not be prepared: a module (or the program) that does not
     /// parse or compile is a syntax error at its place in its file, an import that does not
-    /// resolve names its specifier. `details.param` is the input to fix: the program's (code or
-    /// path), or module_paths for a module file's.
+    /// resolve names its specifier. `details.param` is the input to fix: the program's (code,
+    /// path or text), or module_paths for a module file's.
     fn prepare_error(error: ModuleError, shape: &Shape) -> CommandError {
-        let program_param = if shape.program == "<program>" {
-            "code"
-        } else {
-            "path"
-        };
+        let program_param = shape.program_param;
         match error {
             ModuleError::Parse { name, diagnostic } | ModuleError::Compile { name, diagnostic } => {
                 // The program's source starts with the stub's line.
