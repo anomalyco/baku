@@ -9,6 +9,20 @@
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use serde_json::Value;
+#[cfg(feature = "script")]
+use serde_json::json;
+
+/// Whether a nested command should reuse the running program's RNA handles.
+pub(super) fn rna_active() -> bool {
+    #[cfg(feature = "script")]
+    {
+        vm::on_session_thread()
+    }
+    #[cfg(not(feature = "script"))]
+    {
+        false
+    }
+}
 
 /// The program's budget: timeout_ms, else config.default_timeout_ms. It bounds the run's own work,
 /// its wall time less what its commands wait for GPU admission.
@@ -87,11 +101,67 @@ pub const MAX_RESULT_BYTES: usize = 32 << 10;
 /// program's first line ("<program>").
 #[cfg(feature = "script")]
 pub fn js_sources() -> Vec<(&'static str, String)> {
-    vm::MODULES
-        .into_iter()
-        .map(|(id, parts)| (id, parts.concat()))
+    vm::module_sources()
+        .iter()
+        .map(|(id, source)| (*id, source.clone()))
         .chain([("<program>", vm::STUB.to_string())])
         .collect()
+}
+
+/// Whether a script.run program is running on this thread: Blender's thread, by its confined VM.
+/// A command that would start another VM here (session.open's run_scripts) must refuse: it would
+/// replace the running program's state.
+#[cfg(feature = "script")]
+pub fn in_script() -> bool {
+    vm::in_script()
+}
+
+#[cfg(not(feature = "script"))]
+pub fn in_script() -> bool {
+    false
+}
+
+/// session.open's run_scripts: every Text datablock Blender would register (use_module, the
+/// Register flag) runs in the confined VM, in bpy.data.texts order, each atomic and with the
+/// default runtime caps (no root, no module paths: nothing comes from the file but the source).
+/// Returns the names run, in order. The first failure stops it, with that block's name in the
+/// error and the blocks that did run in `details.scripts_ran`.
+#[cfg(feature = "script")]
+pub fn run_text_scripts(ctx: &mut CommandContext<'_>) -> Result<Vec<String>, CommandError> {
+    let blocks = crate::handlers::texts::listing().map_err(|message| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("session.open: reading bpy.data.texts failed: {message}"),
+        )
+    })?;
+    let mut ran: Vec<String> = Vec::new();
+    for block in blocks.iter().filter(|block| block.use_module) {
+        // Nothing comes from the file or the config: no root, no module paths, the default caps.
+        let params = json!({"text": block.name, "atomic": true, "module_paths": []});
+        if let Err(error) = handle_run(ctx, &params) {
+            let mut details = error.details.clone().unwrap_or_else(|| json!({}));
+            if let Value::Object(map) = &mut details {
+                map.insert("text".into(), json!(block.name));
+                map.insert("scripts_ran".into(), json!(ran));
+            }
+            return Err(CommandError {
+                details: Some(details),
+                ..error
+            });
+        }
+        ran.push(block.name.clone());
+    }
+    Ok(ran)
+}
+
+/// Without the VM there is nothing to run a file's scripts with.
+#[cfg(not(feature = "script"))]
+pub fn run_text_scripts(_ctx: &mut CommandContext<'_>) -> Result<Vec<String>, CommandError> {
+    Err(CommandError::new(
+        ErrorCode::InvalidState,
+        "session.open run_scripts needs script.run's confined VM, and this ba-daemon was built without it (--no-default-features)",
+    )
+    .with_hint("Rebuild ba-daemon with its default features to run a file's Psychoscript text blocks."))
 }
 
 pub fn register(reg: &mut HandlerRegistry) {
@@ -112,6 +182,14 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
     vm::run(ctx, params)
 }
 
+/// The source of a builtin module ("bpy", "mathutils", "bpy_extras.object_utils", "bl_ops"), which
+/// the module loader hands the module system to compile: Baku's own code, larger than the 256 KiB a
+/// module defaults to, so it is not precompiled under that default.
+#[cfg(feature = "script")]
+pub(crate) fn builtin_source(id: &str) -> Option<&'static str> {
+    vm::builtin_source(id)
+}
+
 #[cfg(feature = "script")]
 mod vm {
     use super::*;
@@ -119,8 +197,8 @@ mod vm {
     use crate::handlers::script_modules::{self, Roots};
     use blender_sys::{app, rna};
     use psychoscript::{
-        Args, CompiledModule, DiagnosticKind, HostCtx, HostError, HostFunction, HostValue,
-        LimitNames, Limits, Outcome, RunOutcome, Runtime, Suspender, TypedArray, TypedKind, Val,
+        Args, DiagnosticKind, HostCtx, HostError, HostFunction, HostValue, LimitNames, Limits,
+        Outcome, RunOutcome, Runtime, Suspender, TypedArray, TypedKind, Val,
     };
     use psychoscript_std::modules::{ModuleError, Modules, PreparedEntry};
     use serde_json::{Map, json};
@@ -136,12 +214,24 @@ mod vm {
     const MAX_VALUE_DEPTH: usize = 128;
     /// How long to wait for the program when it is not ready (a timeout or slice wakes it).
     const CANCEL_POLL: Duration = Duration::from_millis(5);
+
+    /// Canonical lowercase `category.name` form of an operator identifier (handling
+    /// surrounding whitespace, mixed case and Blender's `CATEGORY_OT_name` form).
+    pub(super) fn canonical_operator(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if let Some((cat, name)) = trimmed.split_once("_OT_") {
+            format!("{}.{}", cat.to_ascii_lowercase(), name.to_ascii_lowercase())
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
+    }
     /// The builtin module "bpy", the JavaScript side of the RNA binding: one accessor prototype
     /// per RNA type, built from the type's description on first use, over the __rna host
     /// functions. Evaluated once per run by its first importer (the program's first line imports
     /// it), so its state (the wrapper cache, the D and C roots) is the run's.
     const BPY: &str = r#"
 import { Vector as __Vector, Matrix as __Matrix, Euler as __Euler, Quaternion as __Quaternion, Color as __Color } from "mathutils";
+import { bind as __blops_bind, has as __blops_has, poll as __blops_poll, call as __blops_call } from "bl_ops";
 const __T = [];
 const __VP = new Map();
 const __CK = [];
@@ -325,6 +415,10 @@ function __args(name, names, args) {
   if (kw !== null) { for (const k of Object.keys(kw)) { if (!names.includes(k)) { throw new TypeError(name + "(): unexpected argument '" + k + "'; parameters: " + names.join(", ")); } } }
   return out;
 }
+/* The run's caches: a type id, a handle and a property index mean what this run's RNA table
+   says, so a module kept between runs starts each one empty (the STUB calls reset()). Without
+   it a type id a later run hands to another struct would resolve to the earlier run's shape. */
+function __reset() { __T.length = 0; __CK.length = 0; __VP.clear(); __AK.clear(); __TI.clear(); __WC.clear(); __lib_install(); }
 function __proto(t) {
   const known = __T[t]; if (known !== undefined) { return known; }
   const info = JSON.parse(__rna.type(t));
@@ -484,7 +578,7 @@ Object.defineProperty(__D, "orphans_purge", { configurable: true, get() { return
 const __OM = new Map();
 function __nm(v) { return v !== null && typeof v === "object" && v.__h !== undefined ? v.name : Array.isArray(v) ? v.map(__nm) : v; }
 function __names(o) { if (o === undefined || o === null) return null; const r = {}; for (const k of Object.keys(o)) { r[k] = __nm(o[k]); } return JSON.stringify(r); }
-function __opfn(id) { const f = function (kw, override) { return __rna.op(id, __names(kw === undefined ? {} : kw), __names(override)); }; f.poll = function () { return __rna.op(id, null, null); }; return f; }
+function __opfn(id) { const f = function (kw, override) { if (__blops_has(id)) { return __blops_call(id, __C, __D, kw === undefined ? {} : kw, override); } return __rna.op(id, __names(kw === undefined ? {} : kw), __names(override)); }; f.poll = function () { if (__blops_has(id)) { return __blops_poll(id, __C, __D, null); } return __rna.op(id, null, null); }; return f; }
 function __opmod(m) { let o = __OM.get(m); if (o === undefined) { const fns = new Map(); o = __rna.hi(Object.prototype, function (n) { let f = fns.get(n); if (f === undefined) { f = __opfn(m + "." + n); fns.set(n, f); } return f; }, undefined); __OM.set(m, o); } return o; }
 const __LIBFLAGS = ["link", "override", "relative", "assets_only", "reuse_local"];
 /* What only a listing reads: they narrow what it lists, so on their own they are not a load. */
@@ -536,9 +630,11 @@ function __libcatalog(datablock, catalog_path) {
   datablock.asset_data.catalog_id = found.id;
   return { id: found.id, path: found.path, simple_name: found.simple_name, created: answer.created.includes(want) };
 }
-const __LIBP = Object.getPrototypeOf(__D.libraries);
-__libmember(__LIBP, "load", __libload);
-__libmember(__LIBP, "catalog", __libcatalog);
+/* Installed after every reset: a run's reset is what rebuilds the type prototypes and the wrapper
+   cache (__T, __WC), so the collection bpy.data.libraries wraps is a different object each run and
+   the members defined at module evaluation would be on the previous one. */
+function __lib_install() { const libraries = __D.libraries; const proto = Object.getPrototypeOf(libraries); __libmember(proto, "load", __libload); __libmember(proto, "catalog", __libcatalog); __libmember(libraries, "load", __libload); __libmember(libraries, "catalog", __libcatalog); }
+__lib_install();
 /* bpy.path (scripts/modules/bpy/path.py): "//" against the open file, and bpy's path helpers,
    with POSIX os.path rules (ba runs on POSIX). module_names lists Python modules, and ba has
    no Python. */
@@ -629,7 +725,9 @@ const __path = {
   extensions_audio: new Set([".aac", ".ac3", ".aif", ".aiff", ".eac3", ".flac", ".m4a", ".mka", ".mp2", ".mp3", ".oga", ".ogg", ".opus", ".wav", ".wma"]),
 };
 const __ops = __rna.hi(Object.prototype, __opmod, undefined);
-export { __D as data, __C as context, __ops as ops, __path as path };
+/* The native operators' bodies reach bpy through this one handle. */
+__blops_bind({ data: __D, context: __C, ops: __ops, get path() { return __path; } });
+export { __D as data, __C as context, __ops as ops, __path as path, __reset as reset };
 /* bpy.app (bpy_app*.cc), read from the library each time a member is read. Members holding Python
  * objects (handlers, timers, translations, icons, driver_namespace, python_args, help_text) have no
  * counterpart: script.run runs no Python. Tuples are arrays, bytes are strings. */
@@ -662,9 +760,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// the program's, and makes the program's conveniences globals (D, C, bpy, mathutils and
     /// its types, globalThis), which the program may shadow. A module's top level runs before
     /// it, so a module imports what it uses. globalThis's keys are the globals.
-    pub(super) const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __ba_mathutils from "mathutils"; for (const [__ba_name, __ba_value] of [["D", __ba_bpy.data], ["C", __ba_bpy.context], ["bpy", __ba_bpy.default], ["mathutils", __ba_mathutils.default], ["Vector", __ba_mathutils.Vector], ["Matrix", __ba_mathutils.Matrix], ["Euler", __ba_mathutils.Euler], ["Quaternion", __ba_mathutils.Quaternion], ["Color", __ba_mathutils.Color]]) { __rna.global(__ba_name, __ba_value); } __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#;
-
-    type Builtins = Vec<(&'static str, CompiledModule)>;
+    pub(super) const STUB: &str = r#"import * as __ba_bpy from "bpy"; __ba_bpy.reset(); import * as __ba_mathutils from "mathutils"; for (const [__ba_name, __ba_value] of [["D", __ba_bpy.data], ["C", __ba_bpy.context], ["bpy", __ba_bpy.default], ["mathutils", __ba_mathutils.default], ["Vector", __ba_mathutils.Vector], ["Matrix", __ba_mathutils.Matrix], ["Euler", __ba_mathutils.Euler], ["Quaternion", __ba_mathutils.Quaternion], ["Color", __ba_mathutils.Color]]) { __rna.global(__ba_name, __ba_value); } __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#;
 
     /// fs, made by "bpy" (the first module a run evaluates, before any import binds fs): reading a
     /// member fs does not have throws a TypeError naming its methods, at the read, and for an append
@@ -674,31 +770,31 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 { const __ba_fs = __rna.hi(Object.prototype, function (k) { if (k === "then" || k === "toJSON") return undefined; throw new TypeError("fs has no member '" + k + "': its methods are " + Object.keys(this).map((m) => "fs." + m).join(", ") + (/append/i.test(String(k)) ? "; append: fs.write(p, (fs.exists(p) ? fs.read(p) : '') + text)" : "")); }); for (const k of Object.keys(fs)) Object.defineProperty(__ba_fs, k, { value: fs[k], enumerable: true }); __rna.global("fs", __ba_fs); }
 "#;
 
-    /// The builtin modules' sources, each the concatenation of its parts.
-    pub(super) const MODULES: [(&str, &[&str]); 3] = [
-        ("bpy", &[BPY, FS]),
-        ("mathutils", &[MATHUTILS]),
-        ("bpy_extras.object_utils", &[BPY_EXTRAS_OBJECT_UTILS]),
-    ];
-
-    /// The builtin modules, compiled once per process.
-    fn builtins() -> Result<&'static [(&'static str, CompiledModule)], CommandError> {
-        fn compile() -> Result<Builtins, String> {
-            MODULES
-                .into_iter()
-                .map(|(id, parts)| {
-                    Modules::precompile(&parts.concat(), id, false)
-                        .map(|compiled| (id, compiled.module))
-                        .map_err(|error| error.to_string())
-                })
-                .collect()
-        }
-        static COMPILED: OnceLock<Result<Builtins, String>> = OnceLock::new();
-        COMPILED
-            .get_or_init(compile)
-            .as_deref()
-            .map_err(|message| CommandError::new(ErrorCode::InternalError, message.clone()))
+    /// The source of a builtin module, by the specifier its import names it with.
+    pub(super) fn builtin_source(id: &str) -> Option<&'static str> {
+        module_sources()
+            .iter()
+            .find(|(name, _)| *name == id)
+            .map(|(_, source)| source.as_str())
     }
+
+    /// The builtin modules' sources: bpy (with fs), mathutils, bpy_extras.object_utils, and
+    /// bl_ops, the native operator framework whose source carries its metadata table.
+    pub(super) fn module_sources() -> &'static [(&'static str, String)] {
+        static SOURCES: OnceLock<Vec<(&'static str, String)>> = OnceLock::new();
+        SOURCES.get_or_init(|| {
+            vec![
+                ("bpy", [BPY, FS].concat()),
+                ("mathutils", MATHUTILS.to_string()),
+                (
+                    "bpy_extras.object_utils",
+                    BPY_EXTRAS_OBJECT_UTILS.to_string(),
+                ),
+                ("bl_ops", ba_bl_ops::js_module_source()),
+            ]
+        })
+    }
+
     type HostWork = Box<dyn FnOnce(&mut CommandContext<'_>) -> Result<Reply, CommandError>>;
 
     /// What a bulk.* call gives back to the program.
@@ -794,8 +890,13 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     }
 
     /// Whether this thread is running a script: Blender (and the RNA binding) is reachable.
-    fn on_session_thread() -> bool {
+    pub(super) fn on_session_thread() -> bool {
         !ACTIVE.with(Cell::get).is_null()
+    }
+
+    /// Whether a program is running on this thread (see the top-level `in_script`).
+    pub(super) fn in_script() -> bool {
+        on_session_thread()
     }
 
     /// f with the session and stats of the script running on this thread.
@@ -1165,44 +1266,93 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             None => None,
         };
         let mut roots = module_roots(params, ctx.config)?;
+        // One way to pass the program: code, the path of its file, or the name of a Text
+        // datablock in the open file. The params are checked before any of them is read.
+        let code_param = params.get("code").and_then(Value::as_str);
+        let path_param = params.get("path").and_then(Value::as_str);
+        let text_name = params.get("text").and_then(Value::as_str);
+        let ways: Vec<&str> = [
+            code_param.map(|_| "code"),
+            path_param.map(|_| "path"),
+            text_name.map(|_| "text"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if ways.len() > 1 {
+            let mut given = Vec::new();
+            if code_param.is_some() {
+                given.push("code".to_string());
+            }
+            if let Some(path) = path_param {
+                given.push(format!("path '{path}'"));
+            }
+            if let Some(name) = text_name {
+                given.push(format!("text '{name}'"));
+            }
+            let list = match ways.as_slice() {
+                [a, b] => format!("{a} and {b}"),
+                [a, b, c] => format!("{a}, {b} and {c}"),
+                _ => ways.join(", "),
+            };
+            let word = if ways.len() == 2 { "both" } else { "all" };
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                format!("script.run: {list} {word} given ({})", given.join(" and ")),
+            )
+            .with_hint(
+                "Pass the program one way: code with the source, path with its file, or text with the name of a Text datablock in the open .blend.",
+            ));
+        }
         // The program's file: path runs it, errors name it, and its directory is a module root
         // for its relative imports.
-        let entry = match params.get("path").and_then(Value::as_str) {
+        let entry = match path_param {
             Some(path) => Some(entry_path(path, root.as_deref())?),
             None => None,
         };
-        // One way to pass the program: code, or the path of its file.
-        let code = match (params.get("code").and_then(Value::as_str), &entry) {
-            (Some(_), Some(path)) => {
-                return Err(CommandError::new(
-                    ErrorCode::ValidationError,
-                    format!(
-                        "script.run: code and path both given ('{}')",
-                        path.display()
-                    ),
-                )
-                .with_hint(
-                    "Pass the program one way: code with the source, or path with its file.",
-                ));
+        // The program's source and the name errors report it by: <program> for code, the file
+        // for path, the Text datablock for text.
+        let (code, program, program_param) = match (code_param, &entry, text_name) {
+            (Some(code), None, None) => (code.to_string(), "<program>".to_string(), "code"),
+            (None, Some(path), None) => (
+                std::fs::read_to_string(path).map_err(|error| {
+                    CommandError::new(
+                        ErrorCode::ValidationError,
+                        format!(
+                            "script.run: path '{}' is not readable: {error}",
+                            path.display()
+                        ),
+                    )
+                    .with_hint("Pass a readable UTF-8 .js file.")
+                })?,
+                path.to_string_lossy().into_owned(),
+                "path",
+            ),
+            (None, None, Some(name)) => {
+                let block = crate::handlers::texts::get(name).map_err(|message| {
+                    CommandError::new(
+                        ErrorCode::InternalError,
+                        format!("script.run: reading bpy.data.texts failed: {message}"),
+                    )
+                })?;
+                let Some(block) = block else {
+                    return Err(CommandError::new(
+                        ErrorCode::NotFound,
+                        format!("script.run: no Text datablock named '{name}' in bpy.data.texts"),
+                    )
+                    .with_hint(
+                        "text names a Text datablock of the open .blend; D.texts lists them, and session.open opens the file.",
+                    ));
+                };
+                (block.source, block.meta.name, "text")
             }
-            (Some(code), None) => code.to_string(),
-            (None, Some(path)) => std::fs::read_to_string(path).map_err(|error| {
-                CommandError::new(
-                    ErrorCode::ValidationError,
-                    format!(
-                        "script.run: path '{}' is not readable: {error}",
-                        path.display()
-                    ),
-                )
-                .with_hint("Pass a readable UTF-8 .js file.")
-            })?,
-            (None, None) => {
+            _ => {
                 return Err(CommandError::new(
                     ErrorCode::ValidationError,
-                    "script.run: no program: pass code or path",
+                    "script.run: no program: pass code, path or text",
                 )
                 .with_hint(
-                    "code carries the source; path names its file (ba script FILE sends it).",
+                    "code carries the source; path names its file (ba script FILE sends it); text names a Text datablock in the open .blend.",
                 ));
             }
         };
@@ -1228,7 +1378,6 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             &roots,
             entry.as_deref(),
             max_source + source.len() - code.len(),
-            builtins()?,
         );
         let mut shape = Shape {
             detail: params
@@ -1239,10 +1388,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .state
                 .scratch_dir
                 .join(format!("script-result-{}.json", ctx.state.command_count)),
-            program: entry
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "<program>".into()),
+            program,
+            program_param,
             program_line: 1,
             roots: roots.clone(),
         };
@@ -1458,8 +1605,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         /// Where a result over MAX_RESULT_BYTES is written: the session's scratch dir, which goes
         /// with the session.
         result_file: std::path::PathBuf,
-        /// The program's name in errors: its file, else <program>.
+        /// The program's name in errors: its file, its Text datablock, else <program>.
         program: String,
+        /// The parameter the program came from (code, path or text), for a fix to name.
+        program_param: &'static str,
         /// The line of the run's source the program's first line is.
         program_line: u32,
         /// The module paths, which module names in errors are relative to.
@@ -1586,11 +1735,12 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         }
         // A call whose path is an input or internal scratch, not a file it wrote for the
         // caller: session.open reads a .blend, snapshot.save writes one in the scratch dir.
-        const NOT_WRITTEN: [&str; 6] = [
+        const NOT_WRITTEN: [&str; 7] = [
             "session.open",
             "snapshot.save",
             "snapshot.restore",
             "asset.library",
+            "asset.import",
             "asset.load",
             "asset.catalog",
         ];
@@ -3033,7 +3183,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     }
 
     /// Run one Blender operator in place without dispatching a command:
-    /// public command: bpy.ops calls it from inside the program with its own kwargs.
+    /// public command: bpy.ops calls it from inside the program with its own kwargs. The native
+    /// bl_ops operators never reach it: bpy.ops runs them itself, on a build without Python too.
     fn op_call(
         ctx: &mut CommandContext<'_>,
         op: &str,
@@ -3093,6 +3244,24 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         let has_override = override_value
             .as_object()
             .is_some_and(|object| !object.is_empty());
+        if matches!(op, "import_scene.gltf" | "export_scene.gltf") {
+            let path = args["filepath"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    CommandError::new(ErrorCode::ValidationError, "glTF needs a filepath")
+                })?;
+            let started = Instant::now();
+            if op == "import_scene.gltf" {
+                crate::handlers::asset::import_gltf(ctx.engine, std::path::Path::new(path), &args)
+            } else {
+                crate::handlers::asset::export_gltf(ctx.engine, &args)
+            }
+            .map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?;
+            return Ok(
+                json!({"op":op,"polled":true,"status":["FINISHED"],"elapsed_ms":round3(started.elapsed().as_secs_f64()*1000.)}),
+            );
+        }
         let polled = ctx.engine.op_poll(op).map_err(|e| {
             if e.code == blender_sys::BA_ERR_OP_REFUSED {
                 return crate::handlers::session::map_shim_err(e);
@@ -3192,11 +3361,22 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         // The spelling is the user's, but a name with surrounding whitespace must not split the
         // message across lines: trim it wherever it is named.
         let shown = op.trim();
+        // The native operators run in the bl_ops runtime (bpy.ops checks __bl_ops first), so a
+        // call reaching here means that check was bypassed: refuse rather than fall back to the
+        // stock Python operator, which a build without Python does not have at all.
+        if ba_bl_ops::is_native_bl_op(&canonical_operator(&op)) {
+            return Err(cx.error(&format!(
+                "bpy.ops.{shown} is a native bl_ops operator and runs through the bl_ops module, not RNA"
+            )));
+        }
         let parse = |cx: &mut HostCtx<'a>, index: usize| -> Option<Value> {
             cx.text(args.get(index))
                 .and_then(|t| serde_json::from_str(&t).ok())
         };
         if args.get(1).is_null() {
+            if matches!(op.as_str(), "import_scene.gltf" | "export_scene.gltf") {
+                return Ok(Val::bool(true));
+            }
             let polled = with_session(|ctx, _| ctx.engine.op_poll(&op));
             return match polled {
                 Some(Ok(can_run)) => Ok(Val::bool(can_run)),
@@ -3902,14 +4082,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 
     /// A program whose imports could not be prepared: a module (or the program) that does not
     /// parse or compile is a syntax error at its place in its file, an import that does not
-    /// resolve names its specifier. `details.param` is the input to fix: the program's (code or
-    /// path), or module_paths for a module file's.
+    /// resolve names its specifier. `details.param` is the input to fix: the program's (code,
+    /// path or text), or module_paths for a module file's.
     fn prepare_error(error: ModuleError, shape: &Shape) -> CommandError {
-        let program_param = if shape.program == "<program>" {
-            "code"
-        } else {
-            "path"
-        };
+        let program_param = shape.program_param;
         match error {
             ModuleError::Parse { name, diagnostic } | ModuleError::Compile { name, diagnostic } => {
                 // The program's source starts with the stub's line.

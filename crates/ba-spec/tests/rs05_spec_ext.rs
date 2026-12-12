@@ -21,6 +21,7 @@ const EXPECTED: &[(&str, &str, bool, bool)] = &[
     ("bake.clear", "bake", true, false),
     ("asset.library", "asset", false, false),
     ("asset.load", "asset", true, false),
+    ("asset.import", "asset", true, false),
     ("asset.catalog", "asset", false, false),
     ("asset.export", "asset", false, false),
     ("schema.search", "schema", false, false),
@@ -303,8 +304,8 @@ fn rs05_asset_export_formats_match_contract() {
             .is_some()
     );
     assert!(
-        registry.get("asset.import").is_none(),
-        "asset.import is gone"
+        registry.get("asset.import").is_some(),
+        "native glTF import is registered"
     );
 }
 

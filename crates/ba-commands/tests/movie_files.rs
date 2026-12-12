@@ -109,6 +109,9 @@ fn read_rgba(path: &Path) -> Vec<u8> {
 /// Stock Blender's bpy.app.ffmpeg and version_string, through its Python.
 fn stock_app(stock: &Path) -> Value {
     let out = Command::new(stock)
+        // A stock Blender loads its own libs: cargo test puts our no-Python libusd_ms
+        // on LD_LIBRARY_PATH, which must not shadow the binary's own.
+        .env_remove("LD_LIBRARY_PATH")
         .args(["-b", "--factory-startup", "--python-expr"])
         .arg(
             "import bpy, json; f = bpy.app.ffmpeg; print('APP' + json.dumps({'supported': f.supported, \
@@ -219,6 +222,10 @@ fn movies_load_and_render_as_stock_blender_does() {
         );
         let prefix = dir.join("stock_");
         let out = Command::new(&stock)
+            // A stock Blender loads its own libs: cargo test puts our no-Python libusd_ms
+            // on LD_LIBRARY_PATH, which must not shadow the binary's own.
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("BLENDER_SYSTEM_RESOURCES")
             .args(["-b", "--factory-startup"])
             .arg(&blend)
             .arg("-o")

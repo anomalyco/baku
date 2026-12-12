@@ -37,3 +37,5 @@ ba-cli = { path = "../crates/ba-cli" }
 tear-pbt = { git = "https://github.com/anomalyco/tear.git", rev = "3b20f144e30b6e1313cbc2bce7d91d046167411c" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 regex-lite = "0.1"
+ufbx-write = { path = "../crates/ufbx-write" }
+ufbx = "0.11.7"

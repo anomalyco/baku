@@ -330,13 +330,13 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
             "--session, default \"default\"), list every session, or stop them all with --all.\n"
         ),
         "script" => concat!(
-            "Usage: ba script <FILE | -> [--params OBJ] [--module_paths DIR:DIR] [--root DIR]\n",
+            "Usage: ba script <FILE | -> [--text NAME] [--params OBJ] [--module_paths DIR:DIR] [--root DIR]\n",
             "                 [--timeout_ms N]\n\n",
-            "Run a JavaScript file (or stdin) with script.run in the session's daemon and\n",
-            "print its result; ba describe script.run --full shows the program's globals. FILE's\n",
-            "relative imports resolve next to it and errors name it. --module_paths takes a\n",
-            "path list like BAKU_SCRIPT_MODULE_PATHS (or a JSON array); relative\n",
-            "paths are made absolute.\n"
+            "Run a JavaScript file (or stdin, or --text NAME, a Text datablock the open .blend\n",
+            "carries) with script.run in the session's daemon and print its result; ba describe\n",
+            "script.run --full shows the program's globals. FILE's relative imports resolve next\n",
+            "to it and errors name it. --module_paths takes a path list like\n",
+            "BAKU_SCRIPT_MODULE_PATHS (or a JSON array); relative paths are made absolute.\n"
         ),
         "guide" => {
             "Usage: ba guide\n\nPrint the guide: what to use when, the workflow, errors, jobs and sessions.\n"
@@ -750,6 +750,14 @@ mod tests {
             Invocation::Run { cmd, args } => {
                 assert_eq!(cmd, "script.run");
                 assert_eq!(args, vec!["--code", "return 2"]);
+            }
+            other => panic!("expected script.run, got {other:?}"),
+        }
+        // A text block's name passes straight through: the daemon reads it from the open file.
+        match parsed_for(&["script", "--text", "Build"]).invocation {
+            Invocation::Run { cmd, args } => {
+                assert_eq!(cmd, "script.run");
+                assert_eq!(args, vec!["--text", "Build"]);
             }
             other => panic!("expected script.run, got {other:?}"),
         }

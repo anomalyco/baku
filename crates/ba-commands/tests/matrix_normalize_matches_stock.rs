@@ -115,6 +115,7 @@ fn matrix_normalize_matches_stock() {
     let script = dir.join("stock.py");
     std::fs::write(&script, format!("CASES = {:?}\n{STOCK_PY}", CASES)).unwrap();
     let out = Command::new(stock_blender())
+        .env_remove("BLENDER_SYSTEM_RESOURCES")
         .args([
             "-b",
             "--factory-startup",

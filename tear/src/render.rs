@@ -293,6 +293,22 @@ pub enum Op {
         transparent: Option<bool>,
         size: Option<usize>,
     },
+    CyclesSettings {
+        max_bounces: i64,
+        diffuse_bounces: i64,
+        glossy_bounces: i64,
+        transmission_bounces: i64,
+        transparent_max_bounces: i64,
+        pixel_filter: usize,
+        filter_width_tenths: i64,
+        sampling_pattern: usize,
+        clamp_indirect: i64,
+        caustics_reflective: bool,
+        caustics_refractive: bool,
+        use_light_tree: bool,
+        blur_glossy_tenths: i64,
+        adaptive: bool,
+    },
     RnaEdit {
         obj: usize,
         what: usize,
@@ -1828,6 +1844,29 @@ impl AppTest for Render {
                 ),
             ),
             Choice::generated(
+                "cycles_settings",
+                op(
+                    "CyclesSettings",
+                    vec![
+                        ("max_bounces", g::int(1, 12)),
+                        ("diffuse_bounces", g::int(0, 6)),
+                        ("glossy_bounces", g::int(0, 6)),
+                        ("transmission_bounces", g::int(0, 8)),
+                        ("transparent_max_bounces", g::int(0, 8)),
+                        ("pixel_filter", g::int(0, 2)),
+                        ("filter_width_tenths", g::int(10, 30)),
+                        ("sampling_pattern", g::int(0, 2)),
+                        ("clamp_indirect", g::int(0, 20)),
+                        ("caustics_reflective", g::boolean()),
+                        ("caustics_refractive", g::boolean()),
+                        ("use_light_tree", g::boolean()),
+                        ("blur_glossy_tenths", g::int(0, 20)),
+                        ("adaptive", g::boolean()),
+                    ],
+                ),
+            )
+            .weight(2),
+            Choice::generated(
                 "rna_edit",
                 op(
                     "RnaEdit",
@@ -2224,6 +2263,52 @@ impl AppTest for Render {
                 let dev = js(c, &code)?;
                 if dev != json!(want) {
                     return Err(mismatch("render.configure@scene_device", json!(want), dev));
+                }
+            }
+            Op::CyclesSettings {
+                max_bounces,
+                diffuse_bounces,
+                glossy_bounces,
+                transmission_bounces,
+                transparent_max_bounces,
+                pixel_filter,
+                filter_width_tenths,
+                sampling_pattern,
+                clamp_indirect,
+                caustics_reflective,
+                caustics_refractive,
+                use_light_tree,
+                blur_glossy_tenths,
+                adaptive,
+            } => {
+                const FILTERS: &[&str] = &["BOX", "GAUSSIAN", "BLACKMAN_HARRIS"];
+                const PATTERNS: &[&str] = &["AUTOMATIC", "TABULATED_SOBOL", "BLUE_NOISE"];
+                let pf = FILTERS[pixel_filter % FILTERS.len()];
+                let sp = PATTERNS[sampling_pattern % PATTERNS.len()];
+                let fw = filter_width_tenths as f64 / 10.0;
+                let bg = blur_glossy_tenths as f64 / 10.0;
+                let code = format!(
+                    "const c = C.scene.cycles;\n\
+                     c.max_bounces = {max_bounces};\n\
+                     c.diffuse_bounces = {diffuse_bounces};\n\
+                     c.glossy_bounces = {glossy_bounces};\n\
+                     c.transmission_bounces = {transmission_bounces};\n\
+                     c.transparent_max_bounces = {transparent_max_bounces};\n\
+                     c.pixel_filter_type = {pf:?};\n\
+                     c.filter_width = {fw};\n\
+                     c.sampling_pattern = {sp:?};\n\
+                     c.sample_clamp_indirect = {clamp_indirect};\n\
+                     c.caustics_reflective = {caustics_reflective};\n\
+                     c.caustics_refractive = {caustics_refractive};\n\
+                     c.use_light_tree = {use_light_tree};\n\
+                     c.blur_glossy = {bg};\n\
+                     c.use_adaptive_sampling = {adaptive};\n\
+                     return [c.max_bounces, c.pixel_filter_type, c.sampling_pattern, c.use_light_tree];"
+                );
+                let got = js(c, &code)?;
+                let want = json!([max_bounces, pf, sp, use_light_tree]);
+                if got != want {
+                    return Err(mismatch("cycles_settings@readback", want, got));
                 }
             }
             Op::RnaEdit { obj: i, what, v } => {

@@ -19,7 +19,8 @@ Model
   rewritten file is read anew. A module imports what it uses (import bpy from 'bpy';
   import { Vector } from 'mathutils'; import data from './look.json' with { type: 'json' });
   programs also have D, C, bpy and the mathutils names as globals.
-  script.run takes the program inline as code; path only for an existing file.
+  script.run takes the program inline as code, path for an existing file, or text, the name of
+  a Text datablock; session.open {run_scripts: true} runs a .blend's registered (use_module) ones.
   After a ba update: session.save, then session.shutdown (the next call starts the new build);
   a stale daemon reports daemon_stale in every result.
 

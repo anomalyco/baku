@@ -202,6 +202,10 @@ fn render_frame_matches_stock_blender() {
         );
         let prefix = dir.join(format!("stock_{label}_"));
         let out = Command::new(&stock)
+            // A stock Blender loads its own libs: cargo test puts our no-Python libusd_ms
+            // on LD_LIBRARY_PATH, which must not shadow the binary's own.
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("BLENDER_SYSTEM_RESOURCES")
             .args(["-b", "--factory-startup"])
             .arg(&blend)
             .arg("-o")
@@ -249,6 +253,10 @@ fn render_frame_matches_stock_blender() {
                 json!({"frame": 1, "file_format": "JPEG", "path": ours_jpg.to_string_lossy()}),
             );
             Command::new(&stock)
+                // A stock Blender loads its own libs: cargo test puts our no-Python libusd_ms
+                // on LD_LIBRARY_PATH, which must not shadow the binary's own.
+                .env_remove("LD_LIBRARY_PATH")
+                .env_remove("BLENDER_SYSTEM_RESOURCES")
                 .args(["-b", "--factory-startup"])
                 .arg(&blend)
                 .arg("-o")

@@ -135,6 +135,10 @@ fn gpu_renders_match_stock_blender() {
             );
             let prefix = dir.join(format!("stock_{tag}_"));
             let out = Command::new(&stock)
+                // A stock Blender loads its own libs: cargo test puts our no-Python libusd_ms
+                // on LD_LIBRARY_PATH, which must not shadow the binary's own.
+                .env_remove("LD_LIBRARY_PATH")
+                .env_remove("BLENDER_SYSTEM_RESOURCES")
                 .args(["-b", "--factory-startup"])
                 .arg(&blend)
                 .arg("-o")

@@ -28,6 +28,10 @@ fn main() {
         "cargo:rerun-if-changed={}",
         lib_dir.join("include/ba_shim.h").display()
     );
+    println!(
+        "cargo:rerun-if-changed={}",
+        lib_dir.join("include/ba_shim_freestyle.h").display()
+    );
 
     let lib_file = match target_os.as_str() {
         "windows" => "baku.dll",

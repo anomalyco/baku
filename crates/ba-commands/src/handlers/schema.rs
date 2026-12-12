@@ -155,7 +155,7 @@ fn trigram_key(window: &[u8]) -> u32 {
 }
 
 impl OracleIndex {
-    fn new(raw: RawIndex) -> Self {
+    fn new(mut raw: RawIndex) -> Self {
         let modifiers: BTreeSet<String> = raw.modifiers.iter().cloned().collect();
         let constraints: BTreeSet<String> = raw.constraints.iter().cloned().collect();
         let mut entries = Vec::with_capacity(raw.structs.len() + raw.operators.len());
@@ -201,6 +201,38 @@ impl OracleIndex {
                 inputs: Vec::new(),
                 outputs: Vec::new(),
             });
+        }
+
+        // The native operators (crates/ba-bl-ops) are always part of the oracle, on a build
+        // without Python too, and always headless-safe: script.run executes them itself.
+        for spec in ba_bl_ops::all_specs() {
+            match entries
+                .iter_mut()
+                .find(|entry| entry.kind == KIND_OPERATOR && entry.id == spec.id)
+            {
+                Some(entry) => entry.headless_safe = Some(true),
+                None => entries.push(Entry {
+                    kind: KIND_OPERATOR,
+                    id: spec.id.to_string(),
+                    name: spec.label.to_string(),
+                    description: spec.description.to_string(),
+                    id_lower: spec.id.to_lowercase(),
+                    name_lower: spec.label.to_lowercase(),
+                    haystack: format!("{} {} {}", spec.id, spec.label, spec.description)
+                        .to_lowercase(),
+                    headless_safe: Some(true),
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                }),
+            }
+            raw.operators
+                .entry(spec.id.to_string())
+                .and_modify(|operator| operator.headless_safe = true)
+                .or_insert(RawOperator {
+                    name: spec.label.to_string(),
+                    description: spec.description.to_string(),
+                    headless_safe: true,
+                });
         }
 
         let mut postings: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -752,6 +784,82 @@ fn struct_payload(raw: &Value, kind: &str) -> Value {
     })
 }
 
+/// A native operator's default, as the operator table holds it.
+fn native_default(value: &ba_bl_ops::PropDefault) -> Value {
+    use ba_bl_ops::PropDefault;
+    match value {
+        PropDefault::Bool(value) => json!(value),
+        PropDefault::Int(value) => json!(value),
+        PropDefault::Float(value) => json!(value),
+        PropDefault::Str(value) => json!(value),
+        PropDefault::Flags(values) => json!(values.to_vec()),
+        PropDefault::Ints(values) => json!(values),
+        PropDefault::Floats(values) => json!(values),
+        PropDefault::Bools(values) => json!(values),
+        PropDefault::Strs(values) => json!(values),
+    }
+}
+
+/// schema.describe's operator payload for a native operator, in the same shape as the C++
+/// introspection's (assemble_property): the RNA type, range, default and enum items.
+fn native_operator_payload(spec: &ba_bl_ops::OpSpec) -> Value {
+    use ba_bl_ops::PropKind;
+    let parameters: Vec<Value> = spec
+        .props
+        .iter()
+        .map(|prop| {
+            let mut item = json!({
+                "name": prop.name,
+                "type": match prop.kind {
+                    PropKind::Bool => "BOOLEAN",
+                    PropKind::Int => "INT",
+                    PropKind::Float => "FLOAT",
+                    PropKind::String => "STRING",
+                    PropKind::Enum => "ENUM",
+                    PropKind::Collection => "COLLECTION",
+                },
+                "subtype": prop.subtype,
+                "description": prop.description,
+                "readonly": false,
+                "animatable": false,
+                "required": prop.is_required,
+                "inherited_from": Value::Null,
+                "default": native_default(&prop.default),
+            });
+            if prop.array_length > 1 {
+                item["array_length"] = json!(prop.array_length);
+            }
+            if let Some(value) = prop.min {
+                item["hard_min"] = json!(value);
+            }
+            if let Some(value) = prop.max {
+                item["hard_max"] = json!(value);
+            }
+            if let Some(value) = prop.soft_min {
+                item["soft_min"] = json!(value);
+            }
+            if let Some(value) = prop.soft_max {
+                item["soft_max"] = json!(value);
+            }
+            if prop.kind == PropKind::Enum {
+                item["enum"] = json!(prop.items.iter().map(|item| item.id).collect::<Vec<_>>());
+            }
+            item
+        })
+        .collect();
+    json!({
+        "kind": KIND_OPERATOR,
+        "id": spec.id,
+        "name": spec.label,
+        "description": spec.description,
+        "blender_version": ba_bl_ops::BLENDER_VERSION,
+        "base": Value::Null,
+        "headless_safe": true,
+        "poll_error": Value::Null,
+        "parameters": parameters,
+    })
+}
+
 fn operator_payload(raw: &Value) -> Value {
     let parameters: Vec<Value> = raw
         .get("parameters")
@@ -830,6 +938,18 @@ pub fn handle_describe(
     let Some((resolved_id, kind)) = resolve(&index, identifier, requested_kind) else {
         return Err(not_found(&index, identifier, requested_kind));
     };
+    // A native operator describes from its own table: full parameter schemas, no C++ round trip.
+    if kind == KIND_OPERATOR
+        && let Some(spec) = ba_bl_ops::find_spec(&resolved_id)
+    {
+        let cache_key = format!("{}:{}", kind, resolved_id);
+        if let Some(payload) = lock_cache().describes.get(&cache_key).cloned() {
+            return Ok(payload);
+        }
+        let payload = native_operator_payload(spec);
+        lock_cache().describes.insert(cache_key, payload.clone());
+        return Ok(payload);
+    }
     let cache_key = format!("{}:{}", kind, resolved_id);
     if let Some(payload) = lock_cache().describes.get(&cache_key).cloned() {
         return Ok(payload);

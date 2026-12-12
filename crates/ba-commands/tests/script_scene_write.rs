@@ -136,6 +136,15 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
             "asset.export",
             json!({"path": path("cube.glb"), "format": "GLTF", "objects": ["Cube"]}),
         );
+        command(
+            "asset.export",
+            json!({"path": path("cube.fbx"), "format": "FBX", "objects": ["Cube"]}),
+        );
+        s.ok(
+            "asset.export",
+            json!({"path":path("base.glb"),"objects":["Cube"]}),
+        );
+        command("asset.import", json!({"path":path("base.glb")}));
         command("asset.library", json!({"path": path("library.blend")}));
         command(
             "asset.load",
