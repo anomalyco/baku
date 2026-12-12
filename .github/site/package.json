@@ -1,0 +1,8 @@
+{
+  "name": "baku-site-deploy",
+  "private": true,
+  "description": "The pinned wrangler the site deploy runs (.github/workflows/deploy.yml); npm ci --ignore-scripts installs exactly package-lock.json.",
+  "dependencies": {
+    "wrangler": "4.153.0"
+  }
+}

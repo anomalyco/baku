@@ -8,3 +8,4 @@ bench_out/
 *.blend1
 /tmp/
 .tear-failures/
+node_modules/

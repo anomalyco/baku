@@ -1,0 +1,183 @@
+name: Deploy site
+
+# Builds the Baku landing page (site/, site/tools/build.sh) and deploys it to https://anoma.ly/baku
+# as a static-assets Worker, baku-production-site, routed on the anoma.ly zone (Darkline's site
+# deploy, without its R2 and Worker code). Abattoir's rule: production only deploys, so a push to
+# production deploys; a dispatch from dev builds the site and checks the Worker config without
+# deploying.
+#
+# - build runs repository code (bun, site/tools/build.sh) with no environment and no secrets, and
+#   uploads the site with a SHA256SUMS whose digest it reports.
+# - deploy runs in the production environment (production branch only), checks out only
+#   .github/, verifies the artifact against that digest, assumes role/github/baku-production and
+#   mints a short-lived, IP-bound Cloudflare token for it (.github/site/cloudflare-token.sh). The
+#   AWS session goes only to the token step, the token only to the deploy step, which runs the
+#   wrangler pinned in .github/site/package-lock.json. No cache anywhere.
+# - verify checks the live page against the built one, without secrets.
+on:
+  push:
+    branches: [production]
+    paths:
+      - "site/**"
+      - ".github/site/**"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    if: github.repository == 'anomalyco/baku' && (github.ref == 'refs/heads/production' || github.ref == 'refs/heads/dev')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+      page: ${{ steps.build.outputs.page }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          no-cache: true
+      - id: build
+        name: Build
+        run: |
+          bash site/tools/build.sh
+          # Served under /baku/: the files go to dist/baku/ for the Worker's assets directory.
+          mkdir -p "$RUNNER_TEMP/site/baku"
+          cp -R site/dist/. "$RUNNER_TEMP/site/baku/"
+          echo "page=$(sha256sum site/dist/index.html | cut -c1-64)" >> "$GITHUB_OUTPUT"
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: site
+          path: ${{ runner.temp }}/site
+          retention-days: 7
+
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/production'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out the deploy scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /.github/release/
+            /.github/site/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          # Nothing from the Actions cache, which jobs running repository code share.
+          package-manager-cache: false
+      - name: Install the pinned wrangler
+        working-directory: .github/site
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Download
+        uses: ./.github/release/download
+        with:
+          pattern: site
+          digests: site=${{ needs.build.outputs.digest }}
+      - name: Check the site
+        run: |
+          site="$RUNNER_TEMP/in/site"
+          test -s "$site/baku/index.html"
+          # The page and nothing outside /baku/; every file fits Workers Static Assets (25 MiB).
+          [ "$(cd "$site" && find . -mindepth 1 -maxdepth 1 | LC_ALL=C sort | tr '\n' ' ')" = "./SHA256SUMS ./baku " ]
+          big=$(find "$site" -type f -size +26214400c)
+          [ -z "$big" ] || { echo "::error::Over the 25 MiB a static asset may have: $big"; exit 1; }
+          rm "$site/SHA256SUMS"
+          mv "$site" .github/site/dist
+      - id: aws
+        name: Assume the site role
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: arn:aws:iam::604439173067:role/github/baku-production
+          role-session-name: baku-site-${{ github.run_id }}
+          role-duration-seconds: 900
+          aws-region: us-east-1
+          output-env-credentials: false
+          output-credentials: true
+      - name: Mint the short-lived Cloudflare token
+        id: cloudflare
+        env:
+          CLOUDFLARE_TOKEN_URL: ${{ vars.CLOUDFLARE_TOKEN_URL }}
+          CLOUDFLARE_ACCOUNT_ID: 15d29c8639fd3733b1b5486a2acfd968
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+        run: bash .github/site/cloudflare-token.sh
+      - name: Deploy
+        working-directory: .github/site
+        env:
+          CLOUDFLARE_ACCOUNT_ID: 15d29c8639fd3733b1b5486a2acfd968
+          CLOUDFLARE_API_TOKEN: ${{ steps.cloudflare.outputs.token }}
+        run: node_modules/.bin/wrangler deploy --config wrangler.json --env production --no-autoconfig --experimental-provision=false
+
+  # A dispatch from dev: the same Worker config, checked by wrangler without deploying.
+  dry-run:
+    needs: build
+    if: github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /.github/release/
+            /.github/site/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - working-directory: .github/site
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - uses: ./.github/release/download
+        with:
+          pattern: site
+          digests: site=${{ needs.build.outputs.digest }}
+      - working-directory: .github/site
+        run: |
+          rm "$RUNNER_TEMP/in/site/SHA256SUMS"
+          mv "$RUNNER_TEMP/in/site" dist
+          node_modules/.bin/wrangler deploy --config wrangler.json --env production --dry-run --outdir "$RUNNER_TEMP/out"
+
+  verify:
+    needs: [build, deploy]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: The live page is the one built
+        env:
+          PAGE: ${{ needs.build.outputs.page }}
+        run: |
+          get() { curl --fail --silent --show-error --retry 6 --retry-all-errors --retry-delay 10 --max-time 30 "$1?check=$GITHUB_RUN_ID" -o "$2"; }
+          get https://anoma.ly/baku/ index.html
+          printf '%s  index.html\n' "$PAGE" | sha256sum --check
+          # Without the slash, the same page (auto-trailing-slash).
+          code=$(curl --silent --location --max-time 30 -o slash.html -w '%{http_code}' "https://anoma.ly/baku?check=$GITHUB_RUN_ID")
+          [ "$code" = 200 ] && cmp index.html slash.html
+          get https://anoma.ly/baku/build/ui/app.js app.js
