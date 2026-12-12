@@ -21,8 +21,9 @@
 # OpenSSH 8.1 or later (SHA256SUMS.sshsig). With neither, nothing is installed unless
 # BAKU_ALLOW_UNVERIFIED=1 or --allow-unverified (sh -s -- --allow-unverified) says to go on with
 # the checksums alone.
-# Linux x64 with glibc 2.28 or newer (zstd unpacks it), or macOS on Apple silicon. GPU rendering
-# needs the NVIDIA driver and a Vulkan driver on Linux; Metal on macOS.
+# Linux x64 with glibc 2.28 or newer, zstd to unpack it, and the X11 and OpenGL client libraries
+# stock Blender needs too (libX11, libXext, libSM, libICE, libGL), or macOS on Apple silicon. GPU
+# rendering needs the NVIDIA driver (Cycles CUDA/OptiX, EEVEE on Vulkan) on Linux; Metal on macOS.
 set -eu
 
 name="@NAME@"
@@ -205,6 +206,16 @@ fi
 rm -f "$tmp/$archive"
 new="$tmp/unpacked/$app-$version-$platform"
 [ -x "$new/bin/$cli" ] && [ -x "$new/bin/$cli-daemon" ] && [ -d "$new/lib" ] || fail "$archive is not a $name $platform build"
+
+# Like stock Blender, the library needs the system's X11 and OpenGL client libraries (USD links
+# them), even headless; desktops have them, minimal containers don't.
+if [ "$platform" = linux-x64 ] && command -v ldd >/dev/null 2>&1; then
+  missing="$(ldd "$new/bin/$cli-daemon" 2>/dev/null | awk '/not found/ { print $1 }' | sort -u | tr '\n' ' ')"
+  [ -z "$missing" ] || fail "$name needs system libraries this system lacks: $missing
+Install them, then run this again:
+  Debian, Ubuntu:        apt install libx11-6 libxext6 libsm6 libice6 libgl1
+  Fedora, RHEL, Rocky:   dnf install libX11 libXext libSM libICE libglvnd-glx"
+fi
 
 # Only an install from a channel updates itself; one from elsewhere (BAKU_RELEASE_URL without
 # BAKU_CHANNEL) writes a receipt without one.
