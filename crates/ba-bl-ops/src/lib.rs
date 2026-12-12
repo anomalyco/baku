@@ -81,6 +81,8 @@ impl OpSpec {
     }
 }
 
+mod specs_b4;
+
 /// Batch 1's native operators, in Blender registration order. Later batches live in their
 /// own specs_<batch>.rs and all_specs() (below) is the whole table.
 pub static SPECS: &[OpSpec] = &[
@@ -1094,10 +1096,12 @@ pub fn is_native_bl_op(id: &str) -> bool {
 pub fn all_specs() -> &'static [OpSpec] {
     static ALL: std::sync::OnceLock<Vec<OpSpec>> = std::sync::OnceLock::new();
     ALL.get_or_init(|| {
-        let mut all =
-            Vec::with_capacity(SPECS.len() + specs_b3::SPECS.len() + specs_b5::SPECS.len());
+        let mut all = Vec::with_capacity(
+            SPECS.len() + specs_b3::SPECS.len() + specs_b4::SPECS.len() + specs_b5::SPECS.len(),
+        );
         all.extend_from_slice(SPECS);
         all.extend_from_slice(specs_b3::SPECS);
+        all.extend_from_slice(specs_b4::SPECS);
         all.extend_from_slice(specs_b5::SPECS);
         all
     })
