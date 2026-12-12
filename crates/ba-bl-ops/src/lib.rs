@@ -84,6 +84,7 @@ impl OpSpec {
 
 mod specs_b2;
 mod specs_b4;
+mod specs_uv_layout;
 
 /// Batch 1's native operators, in Blender registration order. Later batches live in their
 /// own specs_<batch>.rs and all_specs() (below) is the whole table.
@@ -1097,6 +1098,7 @@ pub static BATCHES: &[&[OpSpec]] = &[
     specs_b3::SPECS,
     specs_b4::SPECS,
     specs_b5::SPECS,
+    specs_uv_layout::SPECS,
 ];
 
 /// Whether the identifier, canonical lowercase category.name, is implemented natively.

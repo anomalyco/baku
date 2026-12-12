@@ -8,6 +8,7 @@
 mod fbx;
 mod gltf;
 mod scene;
+pub mod uv_layout;
 
 use crate::handlers::session::map_shim_err;
 use crate::{CommandContext, HandlerRegistry};
@@ -560,6 +561,21 @@ pub fn export_gltf(engine: &BlenderEngine, options: &Value) -> Result<Value, Str
         },
     };
     gltf::export(engine, &request, options)
+}
+
+/// Native implementation of the io_mesh_uv_layout add-on's uv.export_layout operator: the same
+/// keyword arguments, the same context (active and selected objects, with context_override).
+pub fn export_uv_layout(
+    engine: &BlenderEngine,
+    options: &Value,
+    override_value: &Value,
+) -> Result<Value, String> {
+    uv_layout::export(engine, options, override_value)
+}
+
+/// uv.export_layout.poll(): the context's active object is a mesh that has a UV layer.
+pub fn poll_uv_layout(override_value: &Value) -> Result<bool, String> {
+    uv_layout::poll(override_value)
 }
 
 /// Import glTF 2.0 through the same native reader used by the Blender-style operator.
