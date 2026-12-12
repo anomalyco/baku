@@ -15,12 +15,13 @@ mod inner {
     use psychoscript_std::modules::{LoadedModule, ModuleLoader, Modules};
     use std::cell::RefCell;
     use std::ffi::CStr;
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
+
+    static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
     thread_local! {
         /// Scoped opaque pointers valid ONLY during the active C++ -> JS callback frame.
         static LIVE_HANDLES: RefCell<HandleScope> = RefCell::new(HandleScope::default());
-        static LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,16 +91,16 @@ mod inner {
     }
 
     pub fn last_error() -> Option<String> {
-        LAST_ERROR.with(|e| e.borrow().clone())
+        LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn set_error(msg: String) {
         eprintln!("Freestyle script error: {msg}");
-        LAST_ERROR.with(|e| *e.borrow_mut() = Some(msg));
+        *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
     }
 
-    fn clear_error() {
-        LAST_ERROR.with(|e| *e.borrow_mut() = None);
+    pub fn clear_error() {
+        *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Detects unmistakable legacy Python style modules so we emit a clear diagnostic instead of a
@@ -1836,7 +1837,10 @@ export const Operators = Object.freeze({
 }
 
 #[cfg(feature = "script")]
-pub use inner::{last_error, run_script_module, set_error};
+pub use inner::{clear_error, last_error, run_script_module, set_error};
+
+#[cfg(not(feature = "script"))]
+pub fn clear_error() {}
 
 #[cfg(not(feature = "script"))]
 pub fn last_error() -> Option<String> {

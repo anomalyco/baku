@@ -271,9 +271,15 @@ fn scripts_a_file_carries_never_run() {
             "session.open after use_scripts"
         );
 
-        s.ok(
-            "render.frame",
-            json!({"path": dir.join("frame.png"), "engine": "CYCLES"}),
+        let fs_err = s
+            .call(
+                "render.frame",
+                json!({"path": dir.join("frame.png"), "engine": "CYCLES"}),
+            )
+            .expect_err("Python Freestyle style module must fail render.frame");
+        assert!(
+            fs_err.message.contains("Python") && fs_err.message.contains("Psychoscript"),
+            "Python Freestyle style module must fail clearly: {fs_err:?}"
         );
         assert_eq!(ran(), Vec::<String>::new(), "render with a style module");
         let _ = std::fs::remove_dir_all(&dir);

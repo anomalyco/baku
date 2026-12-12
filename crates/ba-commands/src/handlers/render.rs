@@ -1005,6 +1005,14 @@ fn last_shim_error(code: i32) -> ShimError {
     ShimError { code, message }
 }
 
+fn check_freestyle_script_error() -> Result<(), CommandError> {
+    if let Some(msg) = ba_freestyle::last_script_error() {
+        return Err(CommandError::new(ErrorCode::BlenderError, msg).with_hint(
+            "Port custom Freestyle style modules to Psychoscript (JavaScript) using `import { Operators, ... } from \"freestyle\"`, or switch Freestyle control mode to EDITOR.",
+        ));
+    }
+    Ok(())
+}
 #[allow(clippy::too_many_arguments)]
 fn render_frame_raw(
     eng: &BlenderEngine,
@@ -1040,10 +1048,12 @@ fn render_frame_raw(
         write_still: 1,
     };
     let mut res = BaRenderResult::default();
+    ba_freestyle::clear_script_error();
     let rc = unsafe { blender_sys::ba_render_frame(&opts, &mut res) };
     if rc != blender_sys::BA_OK {
         return Err(render_err(last_shim_error(rc)));
     }
+    check_freestyle_script_error()?;
     Ok(res)
 }
 
@@ -1085,6 +1095,7 @@ fn render_anim_raw(
     };
     let mut res = BaAnimResult::default();
     FRAME_MARKS.with(|m| m.borrow_mut().clear());
+    ba_freestyle::clear_script_error();
     let start = Instant::now();
     let rc = unsafe {
         blender_sys::ba_render_anim(&opts, Some(on_timed_frame), std::ptr::null_mut(), &mut res)
@@ -1093,6 +1104,7 @@ fn render_anim_raw(
     if rc != blender_sys::BA_OK {
         return Err(render_err(last_shim_error(rc)));
     }
+    check_freestyle_script_error()?;
     Ok((res, frame_intervals(start, &marks)))
 }
 
@@ -1668,9 +1680,11 @@ fn render_frame_rgba(
     // RNA. Only the TARGA fallback that actually writes a file sets the output format.
 
     let temp = TempFile(unique_path(temp_dir, "ba-render"));
+    ba_freestyle::clear_script_error();
     let pixels = (percentage == 100).then(|| {
         eng.render_result_pixels(engine, Some(frame), width, height, samples, simplify_subdiv)
     });
+    check_freestyle_script_error()?;
     // The pixel path's failure falls back to a file render, unless the command was cancelled:
     // that would render the frame again.
     if pixels.as_ref().is_some_and(Result::is_err) && super::jobs::is_cancelled() {
@@ -1744,6 +1758,7 @@ fn render_tiles(
     let total = frames.len() as i32;
     let mut images: Vec<RgbaImage> = Vec::with_capacity(frames.len());
     FRAME_MARKS.with(|m| m.borrow_mut().clear());
+    ba_freestyle::clear_script_error();
     let start = Instant::now();
     let rendered = eng.render_frames_rgba(
         engine,

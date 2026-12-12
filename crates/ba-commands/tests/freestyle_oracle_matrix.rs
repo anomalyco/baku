@@ -675,9 +675,19 @@ Operators.create(TrueUP1D(), [BackboneStretcherShader(6.0), TipRemoverShader(3.0
         }),
     );
     let py_out = dir.join("py_rejected.png");
-    ok(
-        "render.frame",
-        json!({"frame": 1, "path": py_out.to_string_lossy()}),
+    let err = handlers
+        .dispatch(
+            "render.frame",
+            &json!({"frame": 1, "path": py_out.to_string_lossy()}),
+            &eng,
+            &mut state,
+            &mut cfg,
+            &specs,
+        )
+        .expect_err("Python text style module must fail render.frame with a clear diagnostic");
+    assert!(
+        err.message.contains("Python") && err.message.contains("Psychoscript"),
+        "unexpected render.frame error: {err:?}"
     );
     let err_msg = ba_freestyle::last_script_error()
         .expect("Python text style module must record a clear diagnostic error");

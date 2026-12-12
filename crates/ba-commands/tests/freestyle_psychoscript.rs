@@ -133,12 +133,22 @@ fn freestyle_psychoscript_custom_style_modules() {
         }),
     );
     let out2 = dir.join("legacy_rejected.png");
-    ok(
-        "render.frame",
-        json!({"frame": 1, "path": out2.to_string_lossy()}),
+    let err = handlers
+        .dispatch(
+            "render.frame",
+            &json!({"frame": 1, "path": out2.to_string_lossy()}),
+            &eng,
+            &mut state,
+            &mut cfg,
+            &specs,
+        )
+        .expect_err("Python Freestyle style module must fail render.frame with a clear message");
+    assert!(
+        err.message.contains("Python") && err.message.contains("Psychoscript"),
+        "unexpected render.frame error: {err:?}"
     );
     let err_msg = ba_freestyle::last_script_error()
-        .expect("Python text style module must record a diagnostic");
+        .expect("Python text style module must also record last_script_error");
     assert!(
         err_msg.contains("Python") && err_msg.contains("Psychoscript"),
         "unexpected diagnostic: {err_msg}"

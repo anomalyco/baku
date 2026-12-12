@@ -37,6 +37,11 @@ pub fn last_stroke_gen_us() -> u64 {
     LAST_STROKE_GEN_US.load(Ordering::Relaxed)
 }
 
+/// Clear any prior Freestyle style module error before starting a new render.
+pub fn clear_script_error() {
+    script::clear_error();
+}
+
 /// Last error message from a Psychoscript Freestyle style module (for diagnostics & tests).
 pub fn last_script_error() -> Option<String> {
     script::last_error()
