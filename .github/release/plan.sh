@@ -2,8 +2,8 @@
 # plan.sh: decides what this run builds and where it publishes, from the event, the ref and the
 # v* tags, and writes the plan to $GITHUB_OUTPUT (Darkline's and Hex's):
 #
-#   check  a dispatch from dev: builds, signs and verifies as dev without publishing; its last
-#          job pushes and deletes a throwaway tag.
+#   check  a dispatch from dev or no-python: builds, signs and verifies as dev without publishing;
+#          on dev, its last job pushes and deletes a throwaway tag.
 #   dev    a dispatch from dev: 0.0.0-dev-<run number> on the release service's dev channel
 #          (reruns add .<attempt>).
 #   stable a dispatch from dev: the latest vX.Y.Z tag bumped by BUMP (or Cargo.toml's
@@ -16,7 +16,13 @@
 . "$(dirname "$0")/lib.sh"
 
 [ -n "$SHA" ] && [ "$SHA" = "${GITHUB_SHA:-}" ] || die "The checked-out commit $SHA is not this run's commit ${GITHUB_SHA:-}."
-[ "$REF_TYPE" = branch ] && [ "$REF_NAME" = dev ] || die "Releases run from dev, not $REF_TYPE $REF_NAME."
+if [ "$REF_TYPE" = branch ] && [ "$REF_NAME" = dev ]; then
+  :
+elif [ "$REF_TYPE" = branch ] && [ "$REF_NAME" = no-python ] && [ "$CHANNEL" = check ]; then
+  :
+else
+  die "Releases run from dev (or check from no-python), not $CHANNEL on $REF_TYPE $REF_NAME."
+fi
 [ "$EVENT" = workflow_dispatch ] || die "Releases are dispatched by hand, not run on $EVENT."
 
 base=$(awk '/^\[workspace\.package\]/ { p = 1; next } /^\[/ { p = 0 } p && /^version = "/ { gsub(/^version = "|"$/, ""); print; exit }' Cargo.toml)

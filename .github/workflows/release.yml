@@ -8,7 +8,8 @@ name: Release
 #
 # - build-* and verify-macos run repository code with read-only contents, no environment, no
 #   secrets and no id-token. assemble runs only .github/release/ scripts, also without secrets.
-# - sign-macos and publish run in the release environment (dev only). They check out only
+# - sign-macos and publish run in the release environment (dev, plus channel check on no-python for
+#   sign-macos only; publish is dev-only). They check out only
 #   .github/release/, verify every artifact's SHA256SUMS digest, treat artifacts as data, and pass
 #   AWS credentials as step outputs only to .github/release/with-secrets.sh. They use no cache.
 # - No secrets live in GitHub Actions: Apple signing credentials come from shared/* and the
@@ -19,12 +20,12 @@ name: Release
 #   dev.
 # - The build jobs are cached, since a cold Blender library build is the bulk of a run: the
 #   installed library (keyed on everything that makes it), ccache for its C/C++ objects, and
-#   rust-cache. Only this workflow writes these caches, and it runs only on dev, so no pull
-#   request's cache reaches a release. The release-environment jobs restore no cache.
+#   rust-cache. Only this workflow writes these caches; GitHub scopes branch caches so caches from
+#   no-python check runs never reach dev releases. The release-environment jobs restore no cache.
 #
-# Channels (.github/release/plan.sh), each a dispatch from dev:
-# - check: builds, signs and verifies as dev, assembles the release files, publishes nothing; its
-#   last job pushes and deletes a throwaway v0.0.0-test-<run> tag to prove it can tag.
+# Channels (.github/release/plan.sh), each a dispatch from dev (check is also allowed on no-python):
+# - check: builds, signs and verifies as dev, assembles the release files, publishes nothing; on
+#   dev, its last job pushes and deletes a throwaway v0.0.0-test-<run> tag to prove it can tag.
 # - dev: publishes 0.0.0-dev-<run number> on the dev channel. Without the Apple values it goes out
 #   without macOS.
 # - stable: publishes the latest vX.Y.Z tag bumped by `bump`, with every platform signed, then
@@ -36,7 +37,7 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: Run from dev. check (build, sign and verify; publish nothing), dev (dev channel) or stable (public release).
+        description: Run from dev (or check from no-python). check (build, sign and verify; publish nothing), dev (dev channel) or stable (public release).
         type: choice
         options: [check, dev, stable]
         default: check
@@ -50,7 +51,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.channel }}
+  group: release-${{ inputs.channel }}-${{ github.ref_name }}
   cancel-in-progress: false
 
 defaults:
@@ -65,7 +66,7 @@ env:
 
 jobs:
   plan:
-    if: github.repository == 'anomalyco/baku' && github.ref == 'refs/heads/dev'
+    if: github.repository == 'anomalyco/baku' && (github.ref == 'refs/heads/dev' || (github.ref == 'refs/heads/no-python' && inputs.channel == 'check'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -433,7 +434,7 @@ jobs:
   publish:
     name: Publish
     needs: [plan, build-linux-x64, sign-macos, verify-macos, assemble]
-    if: ${{ !cancelled() && needs.assemble.result == 'success' && needs.plan.outputs.channel != 'check' }}
+    if: ${{ !cancelled() && github.ref == 'refs/heads/dev' && needs.assemble.result == 'success' && needs.plan.outputs.channel != 'check' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: release
@@ -490,7 +491,7 @@ jobs:
   tag-check:
     name: Tag check
     needs: [plan, assemble]
-    if: ${{ !cancelled() && needs.plan.outputs.channel == 'check' && needs.assemble.result == 'success' }}
+    if: ${{ !cancelled() && github.ref == 'refs/heads/dev' && needs.plan.outputs.channel == 'check' && needs.assemble.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
