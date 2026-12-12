@@ -4,19 +4,39 @@
 
 #![cfg(target_os = "linux")]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Every function ba_shim.h declares (BA_API ... ba_name(...)).
-fn shim_functions(header: &Path) -> Vec<String> {
-    let text = std::fs::read_to_string(header).expect("read ba_shim.h");
-    let mut names = Vec::new();
-    for declaration in text.split("BA_API").skip(1) {
-        let head = declaration.split('(').next().unwrap_or_default();
-        if let Some(name) = head.split_whitespace().last() {
-            let name = name.trim_start_matches('*');
-            if name.starts_with("ba_") && !names.iter().any(|known| known == name) {
-                names.push(name.to_string());
+/// Every function the shim headers in `include/` declare (BA_API ... ba_name(...)): `ba_shim.h`
+/// and the per-area headers beside it (`ba_shim_freestyle.h`, ...), which blender-sys links too,
+/// so a library missing one of their symbols fails the load as a library missing ba_rna_get does.
+fn shim_functions(include: &Path) -> Vec<String> {
+    let mut headers: Vec<PathBuf> = std::fs::read_dir(include)
+        .expect("read include/")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("ba_shim") && name.ends_with(".h"))
+        })
+        .collect();
+    headers.sort();
+    assert!(
+        !headers.is_empty(),
+        "no ba_shim*.h under {}",
+        include.display()
+    );
+    let mut names: Vec<String> = Vec::new();
+    for header in headers {
+        let text = std::fs::read_to_string(&header).expect("read a shim header");
+        for declaration in text.split("BA_API").skip(1) {
+            let head = declaration.split('(').next().unwrap_or_default();
+            if let Some(name) = head.split_whitespace().last() {
+                let name = name.trim_start_matches('*');
+                if name.starts_with("ba_") && !names.iter().any(|known| known == name) {
+                    names.push(name.to_string());
+                }
             }
         }
     }
@@ -26,8 +46,8 @@ fn shim_functions(header: &Path) -> Vec<String> {
 #[test]
 fn a_library_without_an_rna_symbol_fails_the_daemon_at_load_naming_it() {
     let lib = blender_sys::loaded_lib_path();
-    let header = lib.parent().unwrap().join("include").join("ba_shim.h");
-    let functions = shim_functions(&header);
+    let include = lib.parent().unwrap().join("include");
+    let functions = shim_functions(&include);
     let missing = "ba_rna_get";
     assert!(
         functions.iter().any(|name| name == missing),

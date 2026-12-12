@@ -1080,7 +1080,16 @@ mod tests {
         releaser.join().unwrap();
         assert_eq!(result["gpu_slot"]["waited_for"], "slot", "{result}");
         assert!(result["gpu_wait_ms"].as_f64().unwrap() >= 300.0, "{result}");
-        assert!(waiting().is_none(), "no wait is reported once admitted");
+        // Another test in this process may be waiting while this one is admitted: look for this
+        // thread's wait, the one this command published and ended.
+        assert!(
+            WAITING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .all(|wait| wait.thread != std::thread::current().id()),
+            "no wait is reported once admitted"
+        );
     }
 
     /// While it waits, the request's place in the queue and the holders are published for

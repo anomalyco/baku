@@ -35,6 +35,21 @@ function __bl_install_specs(specs) {
   }
 }
 
+/* The datafiles directories the environment names (BAKU_LIB_DIR, BLENDER_SYSTEM_DATAFILES,
+   BLENDER_SYSTEM_RESOURCES), installed from Rust after the batch files, so an operator that
+   loads shipped assets finds its distribution's datafiles even when the program is not an
+   install (a test binary in a target tree, a daemon started through another program). */
+const __bl_datafiles = [];
+function __bl_install_datafiles(roots) {
+  for (const root of roots) {
+    __bl_datafiles.push(root);
+  }
+}
+
+function __bl_datafile_roots() {
+  return __bl_datafiles.slice();
+}
+
 function __bl_register(id, impl) {
   if (typeof id !== "string" || id.indexOf(".") < 0) {
     throw new Error("bl_ops: register() needs a 'category.name' id, got " + id);

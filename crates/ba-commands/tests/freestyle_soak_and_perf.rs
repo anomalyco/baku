@@ -47,6 +47,15 @@ g.seed = 7; g.amplitude = 2.0;
 return true;
 "#;
 
+/// The live heap of the process: every byte malloc holds for the program, across all of its
+/// arenas, mapped blocks included (`mallinfo2`). A leak grows this; free space an allocator keeps
+/// after the program freed it does not, so it is the leak metric, where RSS alone is not.
+fn live_heap_bytes() -> Option<u64> {
+    // SAFETY: mallinfo2 reads the allocator's own accounting and touches no memory of ours.
+    let info = unsafe { libc::mallinfo2() };
+    Some(info.uordblks as u64 + info.hblkhd as u64)
+}
+
 fn read_rss_kb() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     for line in status.lines() {
@@ -102,6 +111,7 @@ fn freestyle_soak_renders_and_rollbacks_no_leaks() {
         }
     }
     let rss_start = read_rss_kb();
+    let live_start = live_heap_bytes();
 
     // 40 cycles of: render -> toggle view_map_cache -> failed atomic script rollback -> render
     for iter in 0..40 {
@@ -150,14 +160,28 @@ fn freestyle_soak_renders_and_rollbacks_no_leaks() {
         );
     }
 
-    if let (Some(start), Some(end)) = (rss_start, read_rss_kb()) {
-        let growth_mb = end.saturating_sub(start) as f64 / 1024.0;
+    if let (Some(start), Some(live_start)) = (rss_start, live_start) {
+        let end = read_rss_kb().unwrap_or(start);
+        let live_end = live_heap_bytes().unwrap_or(live_start);
+        let rss_mb = end.saturating_sub(start) as f64 / 1024.0;
+        let live_mb = live_end.saturating_sub(live_start) as f64 / (1 << 20) as f64;
         eprintln!(
-            "Freestyle soak (85 renders + 40 rollbacks): RSS {start} KB -> {end} KB (growth {growth_mb:.2} MiB)"
+            "Freestyle soak (85 renders + 40 rollbacks): RSS {start} KB -> {end} KB (growth {rss_mb:.2} MiB), \
+             live heap {:.2} MiB -> {:.2} MiB (growth {live_mb:.2} MiB)",
+            live_start as f64 / (1 << 20) as f64,
+            live_end as f64 / (1 << 20) as f64
+        );
+        // What the soak must not leak is memory the process still holds: the live heap. RSS also
+        // carries the free space the allocator keeps after the run's churn (script runs evaluate
+        // the builtins, renders allocate their own), which the process does not hold and a later
+        // run reuses; its bound is only a guard against runaway growth.
+        assert!(
+            live_mb < 8.0,
+            "Freestyle soak leaked live memory: {live_mb:.2} MiB growth"
         );
         assert!(
-            growth_mb < 64.0,
-            "Freestyle soak leaked too much memory: {growth_mb:.2} MiB growth"
+            rss_mb < 128.0,
+            "Freestyle soak's RSS grew {rss_mb:.2} MiB, past what allocator pools keep"
         );
     }
 

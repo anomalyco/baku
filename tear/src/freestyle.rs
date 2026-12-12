@@ -535,6 +535,10 @@ impl AppTest for FreestyleTest {
                 if compare_stock && let Some(stock) = stock_blender() {
                     let pref = app.dir.join(format!("stock_{id}_"));
                     let out = Command::new(&stock)
+                        // A stock Blender loads its own libs: the harness may put our
+                        // no-Python libusd_ms on LD_LIBRARY_PATH, which must not shadow it.
+                        .env_remove("LD_LIBRARY_PATH")
+                        .env_remove("DYLD_LIBRARY_PATH")
                         .args(["-b", "--factory-startup", "--enable-autoexec"])
                         .arg(&blend)
                         .args(["-E", "CYCLES", "-o"])

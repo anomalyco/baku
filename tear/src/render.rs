@@ -854,6 +854,10 @@ fn stock_render(
     // the daemons' bound. On macOS the first stock render compiles Cycles' Metal kernels once into
     // its own cache (145 s for one tiny frame on an M4).
     let o = std::process::Command::new(stock_bin())
+        // A stock Blender loads its own libs: the harness may put our no-Python libusd_ms on
+        // LD_LIBRARY_PATH, which must not shadow the binary's own.
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("DYLD_LIBRARY_PATH")
         .arg("-b")
         .arg("--factory-startup")
         .arg(blend)

@@ -496,30 +496,32 @@ fn parity(
 }
 
 /// A background session has no UI, so a port that needs the system datafiles gets them from
-/// where a baku install keeps them: <program>/../lib/<major.minor>/datafiles. The test program
-/// lives in the target tree, so the test links that directory beside it, as an install does.
-fn install_shipped_datafiles() -> PathBuf {
+/// where a baku install keeps them: the lib directory's <major.minor>/datafiles, named by
+/// BAKU_LIB_DIR (the default install is ~/opt/baku/lib), BLENDER_SYSTEM_DATAFILES or
+/// BLENDER_SYSTEM_RESOURCES. The bl_ops runtime reads those and falls back to the program's own
+/// <program>/../lib, so the test never links anything into the target tree (a gate binds it
+/// read-only).
+fn shipped_datafiles() -> PathBuf {
     let lib_dir = std::env::var_os("BAKU_LIB_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("work/no-python/v050/lib")
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join("opt").join("baku").join("lib"))
         });
-    let datafiles = lib_dir.join("5.3/datafiles");
+    let datafiles = match (
+        std::env::var_os("BLENDER_SYSTEM_DATAFILES").map(PathBuf::from),
+        std::env::var_os("BLENDER_SYSTEM_RESOURCES").map(PathBuf::from),
+    ) {
+        (Some(dir), _) => dir,
+        (None, Some(dir)) => dir.join("datafiles"),
+        (None, None) => lib_dir.unwrap_or_default().join("5.3").join("datafiles"),
+    };
     assert!(
         datafiles.is_dir(),
-        "the distribution's datafiles are not at {} (set BAKU_LIB_DIR)",
+        "the distribution's datafiles are not at {} (set BAKU_LIB_DIR or BLENDER_SYSTEM_RESOURCES)",
         datafiles.display()
     );
-    let exe = std::env::current_exe().expect("the test binary's path");
-    let link = exe
-        .parent()
-        .expect("the test binary's directory")
-        .join("..")
-        .join("lib");
-    if !link.exists() {
-        std::os::unix::fs::symlink(&lib_dir, &link).expect("link the distribution's datafiles");
-    }
-    link
+    datafiles
 }
 /// The JavaScript half of the dump, member for member the same as PREAMBLE_PY.
 const PREAMBLE_JS: &str = r#"
@@ -860,7 +862,9 @@ fn batch_three_operators_match_stock_blender() {
     let dir = std::env::temp_dir().join(format!("ba_bl_ops_b3_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let link = install_shipped_datafiles();
+    // Resolve (and assert) the distribution's datafiles: the operators read them from the
+    // environment, so nothing is linked or written into the target tree.
+    shipped_datafiles();
     shared_engine(move |eng| {
         let mut state = SessionState::new("teartest-bl-ops-b3");
         let mut cfg = BaConfig {
@@ -977,7 +981,8 @@ fn batch_three_operators_match_stock_blender() {
             "gp = bpy.data.grease_pencils.new('GP')\ngo = bpy.data.objects.new('GP', gp)\nbpy.context.scene.collection.objects.link(go)\ngp.layers.new('Only')\nselect(['GP'], 'GP')\nerrors = {}\ntry:\n    errors['above'] = list(bpy.ops.grease_pencil.relative_layer_mask_add())\nexcept Exception as error:\n    errors['above'] = str(error)\nbox('A', (1.0, 1.0, 1.0))\nselect(['A'], 'A')\ntry:\n    bpy.ops.grease_pencil.relative_layer_mask_add()\n    errors['mesh'] = 'ok'\nexcept Exception as error:\n    errors['mesh'] = 'poll_failed' if 'poll() failed' in str(error) else str(error)\nRESULT['error'] = errors",
             "const gp = D.grease_pencils.new('GP');\nconst go = D.objects.new('GP', gp);\nC.scene.collection.objects.link(go);\ngp.layers.new('Only');\n_select(['GP'], 'GP');\nconst errors = {};\ntry { errors.above = bpy.ops.grease_pencil.relative_layer_mask_add({}); }\ncatch (error) { errors.above = String(error.message); }\n_box('A', [1.0, 1.0, 1.0]);\n_select(['A'], 'A');\ntry { bpy.ops.grease_pencil.relative_layer_mask_add({}); errors.mesh = 'ok'; }\ncatch (error) { const message = String(error && error.message); errors.mesh = message.indexOf('poll') >= 0 ? 'poll_failed' : message; }\n__case.error = errors;",
         );
-        assert!(link.exists(), "the datafiles link");
+        // The environment still names the distribution's datafiles: nothing was linked.
+        assert!(shipped_datafiles().is_dir());
     });
 }
 
