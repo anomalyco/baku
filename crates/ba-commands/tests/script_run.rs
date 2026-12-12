@@ -462,15 +462,15 @@ fn python_operators_are_refused_however_spelled() {
         )
         .unwrap();
 
-        // The refusal is the operator's (the one a spelling resolves to), not its name's: a
-        // spelling with trivia is no operator id, and any other reaches the operator and is
-        // refused. The module and the operator are bracketed, so the exact spelling survives.
+        // A native operator whose work is running Python is refused, and the refusal is the
+        // operator's (the one a spelling resolves to), not its name's: a spelling with trivia is
+        // no operator id, and any other reaches the operator and is refused. The module and the
+        // operator are bracketed, so the exact spelling survives.
         for (module, name) in [
             ("SCRIPT", "python_file_run "),
             ("\tSCRIPT", "python_file_run"),
             ("Script", "python_file_run"),
             ("TEXT", "run_script\n"),
-            ("SCRIPT", "execute_preset"),
         ] {
             let call = format!(
                 "return bpy.ops[{:?}][{:?}]({{filepath: {:?}}});",
@@ -487,6 +487,18 @@ fn python_operators_are_refused_however_spelled() {
             };
             assert!(err.message.contains(expected), "{module}.{name}: {err:?}");
         }
+
+        // An operator Blender's own Python modules register does not exist here: no interpreter
+        // is loaded, so nothing defines it and the call is NOT_FOUND, as no_python.rs requires of
+        // this lib. It is not refused: a refusal would mean the operator exists.
+        let err = s
+            .call(
+                "script.run",
+                json!({"code": format!("return bpy.ops['SCRIPT']['execute_preset']({{filepath: {:?}}});", py.to_string_lossy())}),
+            )
+            .unwrap_err();
+        assert_eq!(err.code.as_str(), "NOT_FOUND", "{err:?}");
+        assert!(err.message.contains("Operator not found"), "{err:?}");
 
         assert!(!marker.exists(), "Python script executed");
         let _ = std::fs::remove_dir_all(&dir);

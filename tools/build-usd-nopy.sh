@@ -271,6 +271,29 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# 2b. honour the requested install RPATH
+# ---------------------------------------------------------------------------
+# USD 26.08's cmake/macros/Private.cmake hardcodes INSTALL_RPATH_USE_LINK_PATH TRUE and
+# INSTALL_RPATH "${final}" ($ORIGIN/lib plus the absolute link dirs of MaterialX, OpenSubdiv and
+# TBB), overriding the CMAKE_INSTALL_RPATH above. The installed library must search only its own
+# $ORIGIN (Linux) / @loader_path (macOS) - exactly what Blender's own prebuilt libusd_ms.so does -
+# so the file is patched before configure.
+PRIVATE_CMAKE="$SRC_DIR/cmake/macros/Private.cmake"
+if [ -f "$PRIVATE_CMAKE" ] && grep -q 'INSTALL_RPATH_USE_LINK_PATH TRUE' "$PRIVATE_CMAKE"; then
+  log "step 2b/6: patching $PRIVATE_CMAKE (INSTALL_RPATH is \${CMAKE_INSTALL_RPATH}, no link path)"
+  if [ "$(uname -s)" = Darwin ]; then
+    SED_INPLACE=(sed -i '')
+  else
+    SED_INPLACE=(sed -i)
+  fi
+  "${SED_INPLACE[@]}" \
+    -e 's/INSTALL_RPATH_USE_LINK_PATH TRUE/INSTALL_RPATH_USE_LINK_PATH FALSE/' \
+    -e 's|INSTALL_RPATH "${final}"|INSTALL_RPATH "${CMAKE_INSTALL_RPATH}"|' "$PRIVATE_CMAKE"
+  grep -q 'INSTALL_RPATH_USE_LINK_PATH FALSE' "$PRIVATE_CMAKE" || \
+    die "patching $PRIVATE_CMAKE did not take"
+fi
+
+# ---------------------------------------------------------------------------
 # 3. configure
 # ---------------------------------------------------------------------------
 CMAKE="${CMAKE:-cmake}"
@@ -389,12 +412,14 @@ if [ "$PLATFORM" = "linux" ]; then
   UNDEF="$(nm -D -u "$LIB" | grep -E 'Py_|PyObject|_ZN5boost6python|boost::python' || true)"
   DEPS_CMD="ldd"
   UNDEF_CMD="nm -D -u"
+  RUNPATH="$(readelf -d "$LIB" | sed -n 's/.*\(RUNPATH\|RPATH\).*\[\(.*\)\].*/\2/p')"
 else
   DEPS="$(otool -L "$LIB")"
   BANNED_RE='OpenGL|X11|libpython|libboost_python|libpython3'
   UNDEF="$(nm -u "$LIB" | grep -E 'Py_|PyObject|_ZN5boost6python|boost::python' || true)"
   DEPS_CMD="otool -L"
   UNDEF_CMD="nm -u"
+  RUNPATH="$(otool -l "$LIB" | sed -n 's/^ *path \(.*\) (offset [0-9]*)$/\1/p' | paste -sd: -)"
 fi
 BANNED="$(printf '%s\n' "$DEPS" | grep -E "$BANNED_RE" || true)"
 BANNED_COUNT="$(printf '%s' "$BANNED" | grep -c . || true)"
@@ -415,6 +440,7 @@ SIZE_HUMAN="$(du -h "$LIB" | cut -f1)"
   printf 'build seconds   : %s\n' "$BUILD_SECONDS"
   printf 'jobs / nice     : %s / %s\n' "$JOBS" "$NICE_LEVEL"
   printf 'link deps       : %s entries (%s)\n' "$DEPS_COUNT" "$DEPS_CMD"
+  printf 'runpath         : %s\n' "${RUNPATH:-<none>}"
   printf 'banned deps     : %s (X11/GL/vulkan/python/boost_python)\n' "$BANNED_COUNT"
   printf 'undefined py sym: %s (%s)\n' "$UNDEF_COUNT" "$UNDEF_CMD"
   printf 'plugin descr.   : %s plugInfo.json under lib/usd\n' "$PLUGINS"
@@ -440,6 +466,11 @@ STATUS=0
 [ "$UNDEF_COUNT" -eq 0 ]  || { warn "FAIL: $UNDEF_COUNT undefined Python symbols"; STATUS=1; }
 [ "$PLUGINS" -gt 0 ]      || { warn "FAIL: no plugin descriptors in $PREFIX/lib/usd"; STATUS=1; }
 [ "$HEADERS" -gt 0 ]      || { warn "FAIL: no headers in $PREFIX/include/pxr"; STATUS=1; }
+case "$PLATFORM:$RUNPATH" in
+  linux:'$ORIGIN') ;;
+  macos:@loader_path) ;;
+  *) warn "FAIL: the library's RUNPATH is '${RUNPATH:-<none>}', not $([ "$PLATFORM" = Darwin ] && printf '%s' @loader_path || printf '%s' '$ORIGIN')"; STATUS=1 ;;
+esac
 
 if [ "$STATUS" -eq 0 ]; then
   log "step 6/6: verification passed - 0 banned deps, 0 Python symbols"

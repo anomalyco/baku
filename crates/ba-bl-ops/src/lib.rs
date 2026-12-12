@@ -1133,8 +1133,8 @@ pub const JS_PARTS: [&str; 6] = [
 ];
 
 /// The source of the "bl_ops" builtin module: the runtime and batch files, then the operator
-/// table as JSON. A single module scope, so a batch file registers through the runtime's
-/// register without imports.
+/// table as JSON and the datafiles roots the environment names. A single module scope, so a batch
+/// file registers through the runtime's register without imports.
 pub fn js_module_source() -> String {
     let mut out = String::new();
     for part in JS_PARTS {
@@ -1146,7 +1146,55 @@ pub fn js_module_source() -> String {
     out.push_str("__bl_install_specs(");
     out.push_str(&specs_json());
     out.push_str(");\n");
+    let roots = installed_datafiles();
+    out.push_str("__bl_install_datafiles([");
+    for (i, root) in roots.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_string(&mut out, root);
+    }
+    out.push_str("]);\n");
     out
+}
+
+/// Where an install keeps Blender's datafiles, as the environment names them: operators that load
+/// shipped assets (object.quick_fur's hair node groups) read them before the program-relative
+/// places, because a run whose program is not an install (a test binary in a target tree, a
+/// daemon started through another program) still has its distribution's datafiles.
+///
+/// `BAKU_LIB_DIR` is a distribution's lib directory (`<lib>/<major.minor>/datafiles`), the same
+/// layout its `5.3/` directory has and the default install `~/opt/baku/lib` beside it;
+/// `BLENDER_SYSTEM_DATAFILES` is the datafiles directory itself and `BLENDER_SYSTEM_RESOURCES` its
+/// parent, as Blender reads them.
+fn installed_datafiles() -> Vec<String> {
+    let version = &BLENDER_VERSION[..BLENDER_VERSION.rfind('.').unwrap_or(BLENDER_VERSION.len())];
+    let mut roots = Vec::new();
+    let lib = std::env::var_os("BAKU_LIB_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|home| {
+                    std::path::PathBuf::from(home)
+                        .join("opt")
+                        .join("baku")
+                        .join("lib")
+                })
+        });
+    if let Some(lib) = lib {
+        roots.push(lib.join(version).join("datafiles"));
+    }
+    if let Some(dir) = std::env::var_os("BLENDER_SYSTEM_DATAFILES") {
+        roots.push(std::path::PathBuf::from(dir));
+    }
+    if let Some(dir) = std::env::var_os("BLENDER_SYSTEM_RESOURCES") {
+        roots.push(std::path::PathBuf::from(dir).join("datafiles"));
+    }
+    roots
+        .into_iter()
+        .map(|root| root.to_string_lossy().into_owned())
+        .collect()
 }
 
 /// The operator table as the JSON the JavaScript runtime installs: defaults, ranges and enum

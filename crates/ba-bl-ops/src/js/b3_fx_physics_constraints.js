@@ -411,22 +411,28 @@ __bl_register("object.quick_explode", {
 /* --- object.quick_fur (object_quick_effects.py, QuickFur) ----------------------------- */
 
 /* The datafiles directory bpy.utils.system_resource('DATAFILES') names: bpy.utils is a Python
-   module script.run does not have, so the directory is read from where an install keeps it,
-   beside the program (<bin>/../lib/<major.minor>/datafiles, the baku layout) or as Blender's own
-   release keeps it (<bin>/../<major.minor>/datafiles). */
+   module script.run does not have, so the directory is read first where the environment says an
+   install keeps it (BAKU_LIB_DIR, BLENDER_SYSTEM_DATAFILES, BLENDER_SYSTEM_RESOURCES: the
+   runtime installed those before the first operator ran), then beside the program
+   (<bin>/../lib/<major.minor>/datafiles, the baku layout) or as Blender's own release keeps it
+   (<bin>/../<major.minor>/datafiles). */
 function __bl_b3_datafiles() {
+  const roots = __bl_datafile_roots();
   const app = __bl_b3_program_bpy().app;
   if (app === undefined || app === null) {
-    throw new Error("bpy.app is not reachable: the datafiles directory cannot be found");
+    if (roots.length === 0) {
+      throw new Error("bpy.app is not reachable: the datafiles directory cannot be found");
+    }
+    return roots;
   }
   const version = String(app.version_string).split(".").slice(0, 2).join(".");
   const program = String(app.binary_path);
   const dir = program.slice(0, program.lastIndexOf("/"));
-  return [
+  return roots.concat([
     dir + "/../lib/" + version + "/datafiles",
     dir + "/../" + version + "/datafiles",
     dir + "/" + version + "/datafiles",
-  ];
+  ]);
 }
 
 /* bpy.data.libraries.load(...) as the stock body reads it: the node groups, in the order asked
