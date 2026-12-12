@@ -12,6 +12,8 @@ mod specs_b3;
 
 pub const BLENDER_VERSION: &str = "5.3.0";
 
+mod specs_b5;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PropKind {
     Bool,
@@ -19,6 +21,8 @@ pub enum PropKind {
     Float,
     String,
     Enum,
+    /// An operator collection (a list of property groups, e.g. wm.batch_rename.actions).
+    Collection,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -77,8 +81,9 @@ impl OpSpec {
     }
 }
 
-/// Batch 1's operators, in Blender registration order.
-static SPECS_B1: &[OpSpec] = &[
+/// Batch 1's native operators, in Blender registration order. Later batches live in their
+/// own specs_<batch>.rs and all_specs() (below) is the whole table.
+pub static SPECS: &[OpSpec] = &[
     OpSpec {
         id: "mesh.primitive_torus_add",
         label: "Add Torus",
@@ -1080,19 +1085,28 @@ static SPECS_B1: &[OpSpec] = &[
     },
 ];
 
-/// Every native operator, in Blender registration order: each batch's own table, in turn.
-pub fn all_specs() -> impl Iterator<Item = &'static OpSpec> {
-    SPECS_B1.iter().chain(specs_b3::SPECS.iter())
-}
-
 /// Whether the identifier, canonical lowercase category.name, is implemented natively.
 pub fn is_native_bl_op(id: &str) -> bool {
-    find_spec(id).is_some()
+    all_specs().iter().any(|spec| spec.id == id)
+}
+
+/// Every native operator: Batch 1's table and each later batch's own file.
+pub fn all_specs() -> &'static [OpSpec] {
+    static ALL: std::sync::OnceLock<Vec<OpSpec>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut all =
+            Vec::with_capacity(SPECS.len() + specs_b3::SPECS.len() + specs_b5::SPECS.len());
+        all.extend_from_slice(SPECS);
+        all.extend_from_slice(specs_b3::SPECS);
+        all.extend_from_slice(specs_b5::SPECS);
+        all
+    })
+    .as_slice()
 }
 
 /// The native operator called id.
 pub fn find_spec(id: &str) -> Option<&'static OpSpec> {
-    all_specs().find(|spec| spec.id == id)
+    all_specs().iter().find(|spec| spec.id == id)
 }
 
 /// The JavaScript parts of the "bl_ops" builtin module, concatenated in this order. Batches 2-5
@@ -1127,7 +1141,7 @@ pub fn js_module_source() -> String {
 /// items included, so bpy.ops applies exactly stock's defaults.
 pub fn specs_json() -> String {
     let mut out = String::from("[");
-    for (index, spec) in all_specs().enumerate() {
+    for (index, spec) in all_specs().iter().enumerate() {
         if index > 0 {
             out.push(',');
         }
@@ -1164,6 +1178,7 @@ pub fn specs_json() -> String {
                     PropKind::Float => "float",
                     PropKind::String => "string",
                     PropKind::Enum => "enum",
+                    PropKind::Collection => "collection",
                 },
             );
             out.push_str(&format!(
@@ -1345,7 +1360,7 @@ mod tests {
     fn the_table_round_trips_through_the_json_the_runtime_installs() {
         let json = specs_json();
         assert!(json.starts_with('[') && json.ends_with(']'));
-        assert_eq!(json.matches("\"props\":[").count(), all_specs().count());
+        assert_eq!(json.matches("\"props\":[").count(), all_specs().len());
         for spec in all_specs() {
             assert!(
                 json.contains(&format!("\"id\":\"{}\"", spec.id)),

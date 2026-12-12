@@ -78,6 +78,9 @@ function __bl_seq(value) {
 }
 
 function __bl_default_of(prop) {
+  if (prop.kind === "collection") {
+    return [];
+  }
   if (prop.array_length > 0) {
     return Array.isArray(prop.default) ? prop.default.slice() : new Array(prop.array_length).fill(0);
   }
@@ -100,6 +103,18 @@ function __bl_enum_ids(prop) {
 
 function __bl_coerce(id, prop, value) {
   const where = "bpy.ops." + id + "()";
+  if (prop.kind === "collection") {
+    /* A sequence of property-group objects, as bpy takes a list of dicts for a CollectionProperty. */
+    if (!Array.isArray(value)) {
+      throw new TypeError(where + ": '" + prop.name + "' expects a sequence of objects");
+    }
+    return value.map(function (item) {
+      if (item === null || typeof item !== "object" || Array.isArray(item)) {
+        throw new TypeError(where + ": '" + prop.name + "' expects a sequence of objects");
+      }
+      return Object.assign({}, item);
+    });
+  }
   if (prop.kind === "enum") {
     if (prop.is_enum_flag) {
       let list;

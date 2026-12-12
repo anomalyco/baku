@@ -815,6 +815,7 @@ fn native_operator_payload(spec: &ba_bl_ops::OpSpec) -> Value {
                     PropKind::Float => "FLOAT",
                     PropKind::String => "STRING",
                     PropKind::Enum => "ENUM",
+                    PropKind::Collection => "COLLECTION",
                 },
                 "subtype": prop.subtype,
                 "description": prop.description,
