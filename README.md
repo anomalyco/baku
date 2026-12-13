@@ -9,7 +9,8 @@ Agents write [Psychoscript](https://github.com/anomalyco/psychoscript). Blender 
 
 No add-on, no arbitrary Python: agents get a confined language, exact rollback and snapshots in a headless Blender that stays warm.
 
-Runs on Linux x86_64 and macOS on Apple silicon. For Windows x64, see the [source build](tools/windows.md).
+Runs on Linux x86_64 and macOS on Apple silicon. Source builds are also available for
+[Windows x64](tools/windows.md) and [Linux ARM64](tools/linux-arm64.md) (experimental, tested on NVIDIA GB10).
 
 ## Install
 
