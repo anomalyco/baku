@@ -140,7 +140,7 @@ jobs:
         id: key
         name: Lib cache key
         env:
-          LIB_HASH: ${{ hashFiles('tools/blender-platform.sh', 'tools/build-blender.sh', 'tools/ci-build-lib.sh', 'tools/fetch-cycles-kernels.sh', 'patches/**') }}
+          LIB_HASH: ${{ hashFiles('tools/blender-platform.sh', 'tools/build-blender.sh', 'tools/ci-build-lib.sh', 'tools/fetch-cycles-kernels.sh', 'patches/**', '!patches/blender-5.3-kdtree.patch') }}
         run: echo "key=baku-lib-$PLATFORM-v$LIB_CACHE_VERSION-$LIB_HASH" >> "$GITHUB_OUTPUT"
       - id: lib
         name: Restore the lib
@@ -296,7 +296,7 @@ jobs:
       - id: key
         name: Lib cache key
         env:
-          LIB_HASH: ${{ hashFiles('patches/**', 'tools/build-blender.ps1', 'tools/msvc.ps1') }}
+          LIB_HASH: ${{ hashFiles('patches/**', '!patches/blender-5.3-kdtree.patch', 'tools/build-blender.ps1', 'tools/msvc.ps1') }}
         run: echo "key=baku-lib-$PLATFORM-v$LIB_CACHE_VERSION-$LIB_HASH-vs2022" >> "$GITHUB_OUTPUT"
       - id: lib
         name: Restore the lib
