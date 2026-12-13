@@ -17345,10 +17345,10 @@ index 00000000..42e1289b
 +/** \} */
 diff --git a/source/creator/ba_shim_scene.cc b/source/creator/ba_shim_scene.cc
 new file mode 100644
-index 00000000..a33e4d74
+index 00000000..7b2c7a49
 --- /dev/null
 +++ b/source/creator/ba_shim_scene.cc
-@@ -0,0 +1,403 @@
+@@ -0,0 +1,463 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -17511,6 +17511,53 @@ index 00000000..a33e4d74
 +  return BA_OK;
 +}
 +
++/* Resolve the write set against this step's BMesh, not the source mesh or UI selection. */
++static bool tag_vertex_selection(BMesh *bm, const DictionaryValue *op)
++{
++  const auto *value = op->lookup("selection");
++  if (!value || op->lookup_str("selection").value_or("") == "all") {
++    BM_mesh_elem_hflag_enable_all(bm, BM_VERT, BM_ELEM_TAG, false);
++    return true;
++  }
++  const auto *selection = (*value)->as_dictionary_value();
++  if (!selection || selection->elements().size() != 1) {
++    return false;
++  }
++  const auto &entry = selection->elements()[0];
++  const auto *indices = entry.second->as_array_value();
++  const auto &key = entry.first;
++  if (!indices || (key != "verts" && key != "indices" && key != "edges" && key != "faces")) {
++    return false;
++  }
++  const char kind = key == "edges" ? BM_EDGE : key == "faces" ? BM_FACE : BM_VERT;
++  const int count = kind == BM_EDGE ? bm->totedge : kind == BM_FACE ? bm->totface : bm->totvert;
++  BM_mesh_elem_hflag_disable_all(bm, BM_VERT, BM_ELEM_TAG, false);
++  BM_mesh_elem_table_ensure(bm, kind);
++  for (const auto &item : indices->elements()) {
++    const auto *index = item->as_int_value();
++    if (!index || index->value() < 0 || index->value() >= count) {
++      return false;
++    }
++    const int i = int(index->value());
++    if (kind == BM_EDGE) {
++      BMEdge *edge = BM_edge_at_index(bm, i);
++      BM_elem_flag_enable(edge->v1, BM_ELEM_TAG);
++      BM_elem_flag_enable(edge->v2, BM_ELEM_TAG);
++    }
++    else if (kind == BM_FACE) {
++      BMIter iter;
++      BMVert *v;
++      BM_ITER_ELEM (v, &iter, BM_face_at_index(bm, i), BM_VERTS_OF_FACE) {
++        BM_elem_flag_enable(v, BM_ELEM_TAG);
++      }
++    }
++    else {
++      BM_elem_flag_enable(BM_vert_at_index(bm, i), BM_ELEM_TAG);
++    }
++  }
++  return true;
++}
++
 +BA_API int32_t ba_bmesh_ops_json(const char *obj_name, const char *ops_json, char **out_json)
 +{
 +  bContext *C = require_ctx();
@@ -17584,7 +17631,11 @@ index 00000000..a33e4d74
 +    else if (op_name == "smooth") {
 +      float factor = static_cast<float>(d->lookup_double("factor").value_or(0.5));
 +      int iters = static_cast<int>(d->lookup_int("iterations").value_or(1));
-+      BM_mesh_elem_hflag_enable_all(bm, BM_VERT, BM_ELEM_TAG, false);
++      if (!tag_vertex_selection(bm, d)) {
++        BM_mesh_free(bm);
++        set_error("Invalid smooth selection: expected 'all' or one in-range index list");
++        return BA_ERR_INVALID_ARG;
++      }
 +      for (int it = 0; it < std::max(1, iters); ++it) {
 +        BMO_op_callf(bm, 0, "smooth_vert verts=%hv factor=%f use_axis_x=%b use_axis_y=%b use_axis_z=%b",
 +                     BM_ELEM_TAG, factor, true, true, true);
@@ -17701,9 +17752,17 @@ index 00000000..a33e4d74
 +      float delta_scalar = static_cast<float>(d->lookup_double("delta").value_or(0.0));
 +      if (radius <= 1e-6f) radius = 0.5f;
 +      BM_mesh_normals_update(bm);
++      if (!tag_vertex_selection(bm, d)) {
++        BM_mesh_free(bm);
++        set_error("Invalid gaussian_deform selection: expected 'all' or one in-range index list");
++        return BA_ERR_INVALID_ARG;
++      }
 +      BMIter iter;
 +      BMVert *v;
 +      BM_ITER_MESH (v, &iter, bm, BM_VERTS_OF_MESH) {
++        if (!BM_elem_flag_test(v, BM_ELEM_TAG)) {
++          continue;
++        }
 +        float dist = len_v3v3(v->co, center);
 +        float w = std::exp(-(dist / radius) * (dist / radius));
 +        if (has_offset) {
@@ -17713,6 +17772,7 @@ index 00000000..a33e4d74
 +          madd_v3_v3fl(v->co, v->no, delta_scalar * w);
 +        }
 +      }
++      BM_mesh_elem_hflag_disable_all(bm, BM_VERT, BM_ELEM_TAG, false);
 +      ops_applied++;
 +    }
 +    else if (op_name == "set_smooth_shading") {

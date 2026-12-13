@@ -239,6 +239,59 @@ fn scene_object_and_mesh(h: &mut Harness<'_>) {
     assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
 }
 
+#[test]
+fn rs06_vertex_selection_limits_deformation_and_smoothing() {
+    shared_engine(|eng| {
+        let mut h = Harness::new(eng);
+        let read = "const points = []; for (const v of D.objects.get('B').data.vertices) \
+                    points.push(v.co.toArray()); return points;";
+        for op in [
+            json!({"op":"gaussian_deform", "radius":2.0, "delta":0.1, "selection":{"verts":[0]}}),
+            json!({"op":"smooth", "iterations":2, "factor":0.5, "selection":{"verts":[0]}}),
+        ] {
+            h.ok("session.reset", json!({}));
+            h.run("bpy.ops.mesh.primitive_cube_add(); C.active_object.name = 'B';");
+            let before = h.run(read);
+            h.ok("mesh.bmesh_ops", json!({"object":"B", "ops":[op]}));
+            let after = h.run(read);
+            let a = before["result"].as_array().unwrap();
+            let b = after["result"].as_array().unwrap();
+            assert_eq!(a.len(), 8);
+            assert_ne!(a[0], b[0], "{op}");
+            assert_eq!(a[1..], b[1..], "{op}");
+        }
+
+        // Resolve against the current mesh, clear tags between steps, and treat [] as none.
+        h.ok(
+            "mesh.bmesh_ops",
+            json!({"object":"B","ops":[{"op":"subdivide","cuts":1}]}),
+        );
+        let before = h.run(read);
+        h.ok(
+            "mesh.bmesh_ops",
+            json!({"object":"B","ops":[
+                {"op":"gaussian_deform","radius":2.0,"delta":0.1,"selection":{"indices":[8,8]}},
+                {"op":"smooth","selection":{"verts":[]}}
+            ]}),
+        );
+        let after = h.run(read);
+        let a = before["result"].as_array().unwrap();
+        let b = after["result"].as_array().unwrap();
+        assert_eq!(a.len(), b.len());
+        for i in 0..a.len() {
+            assert_eq!(a[i] != b[i], i == 8);
+        }
+
+        // A bad index must not commit an earlier edit in the same pipeline.
+        let bad = json!({"object":"B","ops":[
+            {"op":"smooth","selection":"all"},
+            {"op":"gaussian_deform","delta":0.1,"selection":{"verts":[a.len()]}}
+        ]});
+        assert!(h.call("mesh.bmesh_ops", bad).is_err());
+        assert_eq!(h.run(read)["result"], after["result"]);
+    });
+}
+
 /// Each bmesh op entry is checked against its own op's parameters (the command schema lists
 /// only the op names): the inputs accepted and refused are the same as when the schema held
 /// every op, and a refusal names the parameters the op takes.
