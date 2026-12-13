@@ -34,6 +34,7 @@ PATCH_FILE="${BAKU_PATCH:-${REPO_ROOT}/patches/blender-5.3-ba-lib.patch}"
 BLENDER_TAG="v5.3.0"
 BLENDER_COMMIT="02f0899d78e374b63e7181d9061e1f7ab03419cc"
 OPTIX_TAG="v8.1.0"
+OPTIX_COMMIT="50021ea0af6d41609a97777ceebbdf1e1d34efe7"
 
 PLATFORM_LIBS="$(bash "${REPO_ROOT}/tools/blender-platform.sh")"
 case "$PLATFORM_LIBS" in
@@ -100,6 +101,10 @@ fi
 if [[ $PLATFORM_LIBS == linux_* ]] && [ ! -d "${OPTIX_DIR}/.git" ]; then
   git clone --depth 1 --branch "${OPTIX_TAG}" https://github.com/NVIDIA/optix-dev.git "${OPTIX_DIR}"
 fi
+if [[ $PLATFORM_LIBS == linux_* ]] && [ "$(git -C "${OPTIX_DIR}" rev-parse HEAD)" != "${OPTIX_COMMIT}" ]; then
+  echo "OptiX ${OPTIX_TAG} in ${OPTIX_DIR} is not the pinned ${OPTIX_COMMIT}" >&2
+  exit 1
+fi
 
 # Clang 18 needs a dependent template disambiguator in Blender 5.3.0.
 # Keep this compiler fix separate from the versioned Baku ABI patch.
@@ -141,7 +146,7 @@ cmake -S "${BLENDER_DIR}" -B "${BUILD_DIR}" -G Ninja \
   -DWITH_BLENDER_THUMBNAILER=OFF \
   -DWITH_DOC_MANPAGE=OFF \
   "${PLATFORM_ARGS[@]}" \
-  "${EXTRA_ARGS[@]}"
+  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
 if [ -n "${BLENDER_CONFIGURE_ONLY:-}" ]; then
   exit 0
