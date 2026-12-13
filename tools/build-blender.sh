@@ -138,7 +138,7 @@ cmake -S "${BLENDER_DIR}" -B "${BUILD_DIR}" -G Ninja \
   -DWITH_BLENDER_THUMBNAILER=OFF \
   -DWITH_DOC_MANPAGE=OFF \
   "${PLATFORM_ARGS[@]}" \
-  "${EXTRA_ARGS[@]}"
+  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
 if [ -n "${BLENDER_CONFIGURE_ONLY:-}" ]; then
   exit 0
