@@ -13,6 +13,7 @@ export const CONTENT = {
   downloads: {
     linux: { label: 'Linux x86_64', href: 'https://anoma.ly/release/baku/cli/stable/linux-x64' },
     mac: { label: 'macOS Apple Silicon', href: 'https://anoma.ly/release/baku/cli/stable/darwin-arm64' },
+    windows: { label: 'Windows x86_64', href: 'https://anoma.ly/release/baku/cli/stable/windows-x64' },
     source: { label: 'Source on GitHub', href: 'https://github.com/anomalyco/baku' },
   },
   footer: {

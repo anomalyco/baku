@@ -124,6 +124,13 @@ footer p{margin:0 auto 4px}
   .install{max-width:none}
   .downloads{flex-direction:row;flex-wrap:wrap;justify-content:center;max-width:none}
 }
+@media (min-width:768px) and (max-width:899px){
+  .btn{padding:0 12px;font-size:16px}
+}
+@media (max-width:767px) and (max-height:740px){
+  .downloads{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .btn{padding:4px 8px;font-size:15px;text-wrap:balance}
+}
 
 /* ---------- THE PAGE OVER THE ENGINE (every device with JavaScript): the canvas fixed behind everything, three stations over 1.8 screens of scroll
    (phone layout below). Heights in svh (the small viewport: a phone's address bar coming and going changes nothing);
@@ -221,8 +228,8 @@ footer p{margin:0 auto 4px}
   .gl .pill{flex-direction:row;border-radius:999px}
   .gl .copy{border:0;border-left:1.5px solid var(--ink);min-height:0}
   .gl .cmd{padding:10px 16px}
-  .gl .downloads{flex-direction:row;max-width:none;justify-content:center;gap:8px}
-  .gl .btn{font-size:14px;padding:0 14px;min-height:42px}
+  .gl .downloads{max-width:480px}
+  .gl .btn{font-size:14px;min-height:44px}
   .gl .card{top:50svh}
   .gl .card p{font-size:20px;max-width:32ch}
 }
@@ -299,6 +306,7 @@ footer p{margin:0 auto 4px}
       <ul class="downloads">
         <li><a class="btn primary" href="https://anoma.ly/release/baku/cli/stable/linux-x64" data-href="downloads.linux.href" data-c="downloads.linux.label">Linux x86_64</a></li>
         <li><a class="btn" href="https://anoma.ly/release/baku/cli/stable/darwin-arm64" data-href="downloads.mac.href" data-c="downloads.mac.label">macOS Apple Silicon</a></li>
+        <li><a class="btn" href="https://anoma.ly/release/baku/cli/stable/windows-x64" data-href="downloads.windows.href" data-c="downloads.windows.label">Windows x86_64</a></li>
         <li><a class="btn" href="https://github.com/anomalyco/baku" data-href="downloads.source.href" data-c="downloads.source.label">Source on GitHub</a></li>
       </ul>
       <p class="download-version">Baku v0.6.1</p>

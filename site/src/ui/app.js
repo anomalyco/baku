@@ -208,8 +208,10 @@ async function startGL() {
 hydrate(); pills();
 // UA-CH reports the OS; Safari on iPad can expose a desktop Mac platform.
 const platform = navigator.userAgentData?.platform || navigator.platform;
-if (/^Mac/i.test(platform) && navigator.maxTouchPoints <= 1) {
+const isMac = /^Mac/i.test(platform) && navigator.maxTouchPoints <= 1;
+const preferred = /^Win/i.test(platform) ? 'windows' : isMac ? 'mac' : null;
+if (preferred) {
   $('.downloads .primary').classList.remove('primary');
-  $('[data-href="downloads.mac.href"]').classList.add('primary');
+  $(`[data-href="downloads.${preferred}.href"]`).classList.add('primary');
 }
 if (cls.contains('gl')) startGL();
