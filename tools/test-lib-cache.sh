@@ -21,7 +21,8 @@ for platform in darwin-arm64 windows-x64; do
   other=$(key "$platform")
   [ "$other" != "$LIB_RECIPE_KEY" ]
 done
-for input in patches/blender-5.3-ba-lib.patch tools/build-blender.sh tools/build-blender.ps1 \
+for input in patches/blender-5.4-ba-lib.patch patches/blender-5.4-metal-m5.patch \
+  tools/build-blender.sh tools/build-blender.ps1 \
   tools/build-usd-nopy.sh tools/build-usd-nopy.ps1 tools/fetch-cycles-kernels.sh tools/ci-build-lib.sh \
   tools/msvc.ps1 tools/build-edit-codecs.sh crates/ba-edit/src/codec/sys.rs .github/workflows/release.yml; do
   cp "$input" original

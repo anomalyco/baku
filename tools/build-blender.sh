@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Reproducible build recipe for the Baku library (Blender 5.3.0 library + C ABI shim):
+# Reproducible build recipe for the Baku library (Blender 5.4.0 alpha library + C ABI shim):
 # libbaku.so on Linux, libbaku.dylib on macOS.
 #
-# Builds stock Blender v5.3.0 (commit 02f0899d78e3) as a shared library with:
+# Builds stock Blender 5.4.0 alpha (commit 19b49268ac05) as a shared library with:
 # - WITH_BAKU_LIB=ON (exports ba_* C ABI symbols)
 # - WITH_PYTHON=OFF: no CPython in the package. Scene scripts run in the confined Psychoscript VM
 #   (script.run), the operators and exporters Blender writes in Python are native crates (bl_ops,
@@ -23,10 +23,11 @@
 # Overrides: BLENDER_DIR (source tree, e.g. a git worktree), BLENDER_BUILD_DIR, BLENDER_LIBDIR
 # (precompiled libs, to share one checkout between trees), BAKU_USD_WORKDIR (OpenUSD build root),
 # CCACHE (compiler launcher), BAKU_PATCH (the patch file the source tree carries, default
-# patches/blender-5.3-ba-lib.patch: applied when the tree is clean, verified by reverse apply when
+# patches/blender-5.4-ba-lib.patch: applied when the tree is clean, verified by reverse apply when
 # already present, refused when it neither applies nor reverses, and its sha256 built into the
 # library, which ba_lib_patch() reports), BLENDER_CONFIGURE_ONLY=1 (stop after cmake),
-# BAKU_SCAN_ONLY=1 (run only the Python-free gate against the existing install).
+# BAKU_SCAN_ONLY=1 (run only the Python-free gate against the existing install),
+# BAKU_METAL_M5=1 (macOS: apply the candidate Metal layer on a fresh Blender checkout).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -37,9 +38,8 @@ BUILD_DIR="${BLENDER_BUILD_DIR:-${SRC_ROOT}/build-baku}"
 INSTALL_DIR="${BAKU_LIB_DIR:-$HOME/opt/baku/lib}"
 PORTABLE_BLENDER="${PORTABLE_BLENDER_DIR:-$HOME/opt/blender}"
 JOBS="${JOBS:-28}"
-PATCH_FILE="${BAKU_PATCH:-${REPO_ROOT}/patches/blender-5.3-ba-lib.patch}"
-BLENDER_TAG="v5.3.0"
-BLENDER_COMMIT="02f0899d78e374b63e7181d9061e1f7ab03419cc"
+PATCH_FILE="${BAKU_PATCH:-${REPO_ROOT}/patches/blender-5.4-ba-lib.patch}"
+BLENDER_COMMIT="19b49268ac05cb5f3acdecb16927c0342a6836f8"
 OPTIX_TAG="v8.1.0"
 OPTIX_COMMIT="50021ea0af6d41609a97777ceebbdf1e1d34efe7"
 
@@ -65,6 +65,9 @@ case "$(uname -s)" in
     LIB_EXT="so"
     LIB_FILE="libbaku.so"
     PLATFORM_ARGS=(
+      # Blender 5.4 defaults to jemalloc on Linux. Its initial-exec TLS works for a
+      # process linked at startup but can exhaust glibc's static TLS reserve on dlopen.
+      -DWITH_MEM_JEMALLOC=OFF
       -DWITH_VULKAN_BACKEND=ON
       -DWITH_OPENGL_BACKEND=OFF
       -DWITH_CYCLES_DEVICE_CUDA=ON
@@ -85,8 +88,8 @@ case "$(uname -s)" in
 esac
 LIBDIR="${BLENDER_LIBDIR:-${BLENDER_DIR}/lib/${PLATFORM_LIBS}}"
 
-# No CPython ships. WITH_PYTHON=OFF builds Blender without an interpreter: no 5.3/python tree, no
-# libpython (static or shared), and no Python source under 5.3/. The build refuses rather than
+# No CPython ships. WITH_PYTHON=OFF builds Blender without an interpreter: no 5.4/python tree, no
+# libpython (static or shared), and no Python source under 5.4/. The build refuses rather than
 # ship one, so a changed CMake default cannot put an interpreter back in the package.
 #
 # Fail-closed contract, every ELF/Mach-O file in the install:
@@ -117,7 +120,7 @@ is_binary() {
 }
 
 # The libraries the package cannot ship without, at the exact paths the loader uses. Both platforms
-# install the flat WITH_BAKU_LIB layout (patches/blender-5.3-ba-lib.patch): the shim at the prefix
+# install the flat WITH_BAKU_LIB layout (patches/blender-5.4-ba-lib.patch): the shim at the prefix
 # root, OpenUSD and the native KTX bridge under lib/.
 REQUIRED_LIBS=("libbaku.${LIB_EXT}" "lib/libusd_ms.${LIB_EXT}" "lib/libbf_intern_ktx_bridge.${LIB_EXT}")
 
@@ -243,6 +246,10 @@ no_python() {
           bad=$((bad + 1))
         fi
         if [ "${required}" -eq 1 ]; then
+          if [ "${base}" = libbaku.so ] && [[ "${deps}" == *STATIC_TLS* ]]; then
+            echo "ERROR: libbaku.so requires static TLS and may fail to load via dlopen" >&2
+            bad=$((bad + 1))
+          fi
           # libbaku.so links the bundled libvulkan.so.1 (WITH_VULKAN_BACKEND=ON), never X11/GL;
           # libusd_ms.so and libbf_intern_ktx_bridge.so must link neither X11/GL nor Vulkan.
           local ban_re='NEEDED.*\[(libX11|libGLX|libGL\.|libOpenGL|libvulkan)'
@@ -275,7 +282,7 @@ no_python() {
 
   # No Python payload anywhere: no interpreter tree, no libpython (including lib/lib/libpython*),
   # no Python source or caches. The single exemption is Blender's own SPDX license text.
-  [ ! -e "${INSTALL_DIR}/5.3/python" ] || { echo "ERROR: 5.3/python exists: the lib ships an interpreter" >&2; bad=$((bad + 1)); }
+  [ ! -e "${INSTALL_DIR}/5.4/python" ] || { echo "ERROR: 5.4/python exists: the lib ships an interpreter" >&2; bad=$((bad + 1)); }
   while IFS= read -r -d '' file; do
     rel="${file#"${INSTALL_DIR}"/}"
     case "${rel}" in
@@ -311,17 +318,36 @@ export PATH="$HOME/.local/bin:$PATH"
 mkdir -p "${SRC_ROOT}"
 
 if [ ! -e "${BLENDER_DIR}/.git" ]; then
-  git clone --depth 1 --branch "${BLENDER_TAG}" https://projects.blender.org/blender/blender.git "${BLENDER_DIR}"
+  git init -q "${BLENDER_DIR}"
+  git -C "${BLENDER_DIR}" remote add origin https://projects.blender.org/blender/blender.git
+  git -C "${BLENDER_DIR}" fetch --depth 1 origin "${BLENDER_COMMIT}"
+  # Materialize Blender assets even when the host has no global LFS filters.
+  git -C "${BLENDER_DIR}" lfs install --local
+  GIT_LFS_SKIP_SMUDGE=1 git -C "${BLENDER_DIR}" checkout --detach FETCH_HEAD
+  git -C "${BLENDER_DIR}" lfs pull --exclude='tests/**'
 fi
 ACTUAL_COMMIT="$(git -C "${BLENDER_DIR}" rev-parse HEAD)"
 if [ "${ACTUAL_COMMIT}" != "${BLENDER_COMMIT}" ]; then
-  echo "WARNING: Blender HEAD is ${ACTUAL_COMMIT}, expected pinned ${BLENDER_COMMIT}" >&2
+  echo "ERROR: Blender HEAD is ${ACTUAL_COMMIT}, expected pinned ${BLENDER_COMMIT}" >&2
+  exit 1
 fi
 
 # The lib dir inside the source tree is cloned once; BLENDER_LIBDIR names a prepared one (a lane's
 # overlay, a Python/GL/X11-free OpenUSD) and is used as it is.
-if [ -z "${BLENDER_LIBDIR:-}" ] && [ ! -e "${LIBDIR}/.git" ]; then
-  git clone --depth 1 --branch blender-v5.3-release "https://projects.blender.org/blender/lib-${PLATFORM_LIBS}.git" "${LIBDIR}"
+if [ -z "${BLENDER_LIBDIR:-}" ]; then
+  lib_commit="$(git -C "${BLENDER_DIR}" rev-parse "HEAD:lib/${PLATFORM_LIBS}")"
+  if [ ! -e "${LIBDIR}/.git" ]; then
+    git init -q "${LIBDIR}"
+    git -C "${LIBDIR}" remote add origin "https://projects.blender.org/blender/lib-${PLATFORM_LIBS}.git"
+    git -C "${LIBDIR}" fetch --depth 1 origin "$lib_commit"
+    GIT_LFS_SKIP_SMUDGE=1 git -C "${LIBDIR}" checkout --detach FETCH_HEAD
+  fi
+  [ "$(git -C "${LIBDIR}" rev-parse HEAD)" = "$lib_commit" ] || {
+    echo "Expected ${PLATFORM_LIBS} at $lib_commit in ${LIBDIR}" >&2
+    exit 1
+  }
+  git -C "${LIBDIR}" lfs install --local
+  git -C "${LIBDIR}" lfs pull
 fi
 [ -d "${LIBDIR}" ] || { echo "No lib dir at ${LIBDIR}: set BLENDER_LIBDIR to Blender's precompiled libs" >&2; exit 1; }
 
@@ -436,21 +462,38 @@ fi
 # different patch version (or unrelated edits), and silently computing a new hash over it would
 # stamp the library with a patch it was not built from.
 [ -f "${PATCH_FILE}" ] || { echo "No patch file ${PATCH_FILE}: set BAKU_PATCH to the patch the source tree carries" >&2; exit 1; }
-if command -v sha256sum > /dev/null; then
-  PATCH_SHA256="$(sha256sum "${PATCH_FILE}" | cut -d ' ' -f 1)"
-else
-  PATCH_SHA256="$(shasum -a 256 "${PATCH_FILE}" | cut -d ' ' -f 1)"
+# The Metal wavefront patch changes a GPU kernel signature and packed state. It is
+# only for locally compiled Metal kernels, never the stock CUDA/OptiX/HIP archives.
+# Feed git the whole series as one diff: reverse apply then unwinds the overlapping
+# ShaderCache (#194) hunks in reverse order. Fingerprint the exact same bytes.
+METAL_PATCH="${REPO_ROOT}/patches/blender-5.4-metal-m5.patch"
+PATCH_SERIES=("$PATCH_FILE")
+if [ "$PLATFORM_LIBS" = macos_arm64 ]; then
+  case "${BAKU_METAL_M5:-0}" in
+    1) PATCH_SERIES+=("$METAL_PATCH") ;;
+    0) ;;
+    *) echo "BAKU_METAL_M5 must be 0 or 1" >&2; exit 1 ;;
+  esac
 fi
+if command -v sha256sum > /dev/null; then
+  PATCH_SHA256="$(cat "${PATCH_SERIES[@]}" | sha256sum | cut -d ' ' -f 1)"
+else
+  PATCH_SHA256="$(cat "${PATCH_SERIES[@]}" | shasum -a 256 | cut -d ' ' -f 1)"
+fi
+
+apply_series() {
+  cat "${PATCH_SERIES[@]}" | git -C "${BLENDER_DIR}" apply "$@" -
+}
 
 patch_state() {
   # Prints 0 when already applied and reversible, 1 when it applies cleanly to this tree, 2 when
   # neither (a different patch version or unrelated edits). The state is printed because
   # `case "$(patch_state)"` matches text, not the function's exit status.
-  if git -C "${BLENDER_DIR}" apply --check --reverse "${PATCH_FILE}" > /dev/null 2>&1; then
+  if apply_series --check --reverse > /dev/null 2>&1; then
     printf '0'
     return 0
   fi
-  if git -C "${BLENDER_DIR}" apply --check "${PATCH_FILE}" > /dev/null 2>&1; then
+  if apply_series --check > /dev/null 2>&1; then
     printf '1'
     return 0
   fi
@@ -459,19 +502,19 @@ patch_state() {
 
 case "$(patch_state)" in
   0)
-    echo "Shim patch already applied (sha256 ${PATCH_SHA256}); verified by reverse apply."
+    echo "Patch series already applied (sha256 ${PATCH_SHA256}); verified by reverse apply."
     ;;
   1)
-    git -C "${BLENDER_DIR}" apply "${PATCH_FILE}"
-    if ! git -C "${BLENDER_DIR}" apply --check --reverse "${PATCH_FILE}" > /dev/null 2>&1; then
+    apply_series
+    if ! apply_series --check --reverse > /dev/null 2>&1; then
       echo "ERROR: applied ${PATCH_FILE} to ${BLENDER_DIR}, but it does not reverse-apply: the tree was changed under the patch" >&2
       exit 1
     fi
-    echo "Applied shim patch sha256 ${PATCH_SHA256}."
+    echo "Applied patch series sha256 ${PATCH_SHA256}."
     ;;
   *)
     {
-      echo "ERROR: ${PATCH_FILE} neither applies to nor reverse-applies from ${BLENDER_DIR}."
+      echo "ERROR: ${PATCH_SERIES[*]} neither applies to nor reverse-applies from ${BLENDER_DIR}."
       echo "The tree carries a different patch version or unrelated edits to the files the patch"
       echo "touches; refusing to build and stamp a patch hash over it. Use a clean tree at"
       echo "${BLENDER_COMMIT} (for example: git -C ${BLENDER_DIR} reset --hard ${BLENDER_COMMIT} if"
@@ -526,20 +569,20 @@ ninja -C "${BUILD_DIR}" -j "${JOBS}" install
 rm -rf "${INSTALL_DIR}/lib/usd/usd/resources/codegenTemplates"
 
 no_python
-# Cycles' precompiled CUDA/OptiX and HIP kernels (Linux), from the official Blender 5.3.0 at
+# Cycles' precompiled CUDA/OptiX and HIP kernels (Linux), from the official Blender 5.4.0 alpha at
 # PORTABLE_BLENDER_DIR (tools/fetch-cycles-kernels.sh fetches just them): this build makes none
 # (WITH_CYCLES_{CUDA,HIP}_BINARIES=OFF); without them Cycles has no NVIDIA/AMD GPU, so missing ones fail.
 if [ "${PLATFORM_LIBS}" = "linux_x64" ]; then
-  KERNELS="${PORTABLE_BLENDER}/5.3/scripts/addons_core/cycles/lib"
+  KERNELS="${PORTABLE_BLENDER}/5.4/scripts/addons_core/cycles/lib"
   for pattern in 'kernel_sm_*.cubin.zst' 'kernel_compute_*.ptx.zst' 'kernel_optix*.ptx.zst' 'kernel_gfx*.fatbin.zst'; do
     if ! compgen -G "${KERNELS}/${pattern}" > /dev/null; then
-      echo "No Cycles kernels ${pattern} in ${KERNELS}: set PORTABLE_BLENDER_DIR to an official Blender 5.3.0, or run tools/fetch-cycles-kernels.sh <dir> and set it to <dir>" >&2
+      echo "No Cycles kernels ${pattern} in ${KERNELS}: set PORTABLE_BLENDER_DIR to Blender 5.4.0 alpha 19b49268ac05, or run tools/fetch-cycles-kernels.sh <dir> and set it to <dir>" >&2
       exit 1
     fi
   done
-  mkdir -p "${INSTALL_DIR}/5.3/scripts/addons_core/cycles/lib"
+  mkdir -p "${INSTALL_DIR}/5.4/scripts/addons_core/cycles/lib"
   cp -f "${KERNELS}"/kernel_sm_*.cubin.zst "${KERNELS}"/kernel_compute_*.ptx.zst "${KERNELS}"/kernel_optix*.ptx.zst "${KERNELS}"/kernel_gfx*.fatbin.zst \
-        "${INSTALL_DIR}/5.3/scripts/addons_core/cycles/lib/"
+        "${INSTALL_DIR}/5.4/scripts/addons_core/cycles/lib/"
 fi
 
 echo "Installed ${LIB_FILE} -> ${INSTALL_DIR}/${LIB_FILE}"
