@@ -29,7 +29,8 @@ Set up Baku, a headless Blender for agents
 1. Install it:
    curl -fsSL https://anoma.ly/release/baku/cli/stable/install | sh
 2. Add the skill: copy ~/.local/share/baku/current/skills/baku into your
-   skills folder.
+   skills folder. Check that "baku" is listed. If it's missing, refresh
+   the skill list or ask the user to do so.
 3. Connect it: use the ba CLI, or add the MCP server "baku" with
    the command: ba mcp --session film7-shot04
    Replace film7-shot04 with a unique name. Without --session or

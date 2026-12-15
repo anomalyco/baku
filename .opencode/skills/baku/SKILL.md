@@ -1,6 +1,6 @@
 ---
 name: baku
-description: Drive Blender 5.3 through Baku (the `ba` CLI) - open a .blend once in a named session, edit it with bpy-style JavaScript in one script per round, save, render stills and contact sheets, cut PNG sequences with WAV into MP4, and judge the images. Use for any scene build, edit, animation, render or asset work done through ba.
+description: Drive headless Blender 5.3 with Baku (the `ba` CLI). Open a .blend once in a named session. Edit it in Psychoscript (bpy-style JavaScript) with one "ba script" call per round, then save. Review stills with "ba render.frame" and contact sheets with "ba render.contact_sheet". Cut PNG sequences with WAV audio into MP4. Use for scene builds, edits, animation, rendering and asset work through ba.
 ---
 
 # Baku
