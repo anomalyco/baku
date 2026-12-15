@@ -265,7 +265,7 @@ impl Output {
             fs::hard_link(&self.stage, &self.path).map_err(|e| {
                 io(e).with_hint("Choose a fresh path on a filesystem supporting hard links.")
             })?;
-            value["path"] = json!(self.path);
+            value["path"] = json!(ba_supervisor::paths::display_path(&self.path));
             Ok(value)
         });
         if let Err(e) = fs::remove_file(&self.stage)
@@ -325,7 +325,7 @@ impl Log {
             }
             if let Some(output) = output {
                 separate(&path, output)?;
-                entry[key] = json!(output);
+                entry[key] = json!(ba_supervisor::paths::display_path(output));
             }
         }
         let line = format!("{entry}\n");
@@ -379,7 +379,7 @@ impl Log {
     }
 
     pub fn receipt(&self) -> Value {
-        json!({"path":self.path,"bytes":self.line.len()})
+        json!({"path":ba_supervisor::paths::display_path(&self.path),"bytes":self.line.len()})
     }
 
     pub fn append(self) -> Result<(), CommandError> {
@@ -442,4 +442,46 @@ fn same_log(file: &File, expected: &Metadata, path: &Path) -> Result<(), Command
         return Err(io_error(path, "log changed during the run"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_and_log_receipt_strip_windows_verbatim_prefix() {
+        let dir = std::env::temp_dir().join(format!(
+            "baku-post-files-display-{}",
+            getrandom::u64().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let canonical = fs::canonicalize(&dir).unwrap();
+        let path = canonical.join("take01.blend");
+        let stage = canonical.join(".ba-stage.blend");
+        let out = Output {
+            path: path.clone(),
+            stage,
+        };
+        let published = out
+            .publish(|staged| {
+                fs::write(staged, b"blend").unwrap();
+                Ok(json!({"bytes": 5}))
+            })
+            .unwrap();
+        let expected = ba_supervisor::paths::display_path(&path);
+        assert_eq!(published["path"], json!(expected));
+        assert!(!expected.starts_with(r"\\?\"));
+
+        let log = Log {
+            path: canonical.join("takes.jsonl"),
+            line: "{\"round\":1}\n".into(),
+            existing: None,
+        };
+        let receipt = log.receipt();
+        let expected_log = ba_supervisor::paths::display_path(&log.path);
+        assert_eq!(receipt["path"], json!(expected_log));
+        assert!(!expected_log.starts_with(r"\\?\"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

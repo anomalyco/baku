@@ -115,8 +115,11 @@ fn edit_save_preview_and_append_then_reopen_the_copy() {
             first["changed"]["datablocks"]["lights"]["changed"], 1,
             "{first}"
         );
-        assert_eq!(post["save"]["path"], json!(blend));
-        assert_eq!(first["files"], json!([blend, png]));
+        let blend_str = ba_supervisor::paths::display_path(&blend);
+        let png_str = ba_supervisor::paths::display_path(&png);
+        assert_eq!(post["save"]["path"], json!(blend_str));
+        assert_eq!(first["files"], json!([blend_str, png_str]));
+        assert!(!blend_str.starts_with(r"\\?\"));
         assert_eq!(post["save"]["bytes"], fs::metadata(&blend).unwrap().len());
         assert_eq!(post["preview"]["bytes"], fs::metadata(&png).unwrap().len());
         assert_eq!(post["preview"]["samples"], 1, "{first}");
@@ -152,13 +155,16 @@ fn edit_save_preview_and_append_then_reopen_the_copy() {
                 .map(|v| (v * 1e4).round() / 1e4),
             post["preview"]["stats"]["mean_luma"].as_f64()
         );
-        assert_eq!(post["log"]["path"], json!(log));
+        assert_eq!(
+            post["log"]["path"],
+            json!(ba_supervisor::paths::display_path(&log))
+        );
         let row = fs::read_to_string(&log).unwrap();
         assert_eq!(row.lines().count(), 1);
         assert!(row.ends_with('\n'));
         assert_eq!(
             serde_json::from_str::<Value>(&row).unwrap(),
-            json!({"round":1,"rationale":"More\nlight","blend":blend,"png":png})
+            json!({"round":1,"rationale":"More\nlight","blend":blend_str,"png":png_str})
         );
         assert_eq!(s.engine.file_path(), source.to_str().unwrap());
         assert!(s.state.dirty);
@@ -238,7 +244,11 @@ fn edit_save_preview_and_append_then_reopen_the_copy() {
         assert!(rows.starts_with(&row) && rows.ends_with('\n'));
         assert_eq!(
             serde_json::from_str::<Value>(&rows[row.len()..]).unwrap(),
-            json!({"round":2,"blend":dir.join("take02.blend"),"png":dir.join("other.png")})
+            json!({
+                "round": 2,
+                "blend": ba_supervisor::paths::display_path(&dir.join("take02.blend")),
+                "png": ba_supervisor::paths::display_path(&dir.join("other.png"))
+            })
         );
         for (path, energy) in [(source, 1), (blend, 3), (dir.join("take02.blend"), 5)] {
             s.ok("session.open", json!({"path":path}));
