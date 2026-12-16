@@ -69,6 +69,15 @@ impl CommandSpec {
         }
     }
 
+    /// The endpoint to actually invoke, as opposed to the normalized lookup key.
+    pub fn mcp_endpoint(&self) -> String {
+        if crate::SpecRegistry::via_exec(&self.name) {
+            "ba_exec".into()
+        } else {
+            self.mcp_tool_name()
+        }
+    }
+
     pub fn mcp_tool_name(&self) -> String {
         self.name.replace('.', "_")
     }

@@ -111,7 +111,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "atomic": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Roll the scene back to before the run when the run fails, bpy.app writes and the files image.save, texture.*, fs.write and fs.write_bytes wrote included (details.files); false keeps the changes made up to the failure. Files the run saved with session.save, renders and exports keep its state; details.saved lists the saves; config.set changes stay. When the run opened, reset or restored the file, or started from an empty scene, details.scene is what the session holds after the rollback (filepath, objects, camera) and details.undone the call it undid."
+                    "description": "Roll the scene back to before the run when the run fails, bpy.app writes and the files image.save, export.glb, texture.*, fs.write and fs.write_bytes wrote included (details.files); false keeps the changes made up to the failure. Files the run saved with session.save, renders and asset.export keep its state; details.saved lists the saves; config.set changes stay. When the run opened, reset or restored the file, or started from an empty scene, details.scene is what the session holds after the rollback (filepath, objects, camera) and details.undone the call it undid."
                 },
                 "rollback": {
                     "type": "boolean",
@@ -119,9 +119,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     "description": concat!(
                         "Build temporary geometry or text, measure it or await ba.camera.project, then return JSON normally (ok:true; result_file in scratch over 32 KiB). ",
                         "Requires atomic:true (default) and no post. Before replying, undo successful runs too: restore the scene, filepath, dirty flag and bpy.app values without a named snapshot. ",
-                        "fs.write, fs.write_bytes, ba.image.save and ba.texture.* are visible during the run; overwritten files are restored byte for byte and new files removed. No changed, problems or files receipt. ",
+                        "fs.write, fs.write_bytes, ba.image.save, ba.export.glb and ba.texture.* are visible during the run; overwritten files are restored byte for byte and new files removed. No changed, problems or files receipt. ",
                         "Program errors still fail and roll back. An incomplete restore fails the request (details.files reports failures or outside edits, which are left alone). ",
-                        "Allowed commands: camera.fit/project, mesh.bmesh_ops, mesh.sculpt_strokes, scene.inspect/object_inspect/overlaps/validate, schema.describe/search, config.get, session.info, image.save and texture.project/delight/extract. ",
+                        "Allowed commands: camera.fit/project, mesh.bmesh_ops, mesh.sculpt_strokes, scene.inspect/object_inspect/overlaps/validate, schema.describe/search, config.get, session.info, image.save/stats/diff, export.glb and texture.project/delight/extract. ",
                         "Use D, C and bulk for scene edits. Raw Blender operators are limited to non-file mesh, curve, transform and object.{add,text_add,camera_add,light_add,empty_add,convert,join,delete,duplicate,select_all,mode_set,origin_set,transform_apply,modifier_add,modifier_apply}. ",
                         "Session changes, snapshots, asset/library commands, config changes, renders, bakes, fluid solves and untracked output are refused. A text program retains its closed profile."
                     )

@@ -28,8 +28,8 @@ pub const SERVER_VERSION: &str = env!("BA_BUILD_VERSION");
 const UNSUPPORTED_VERSION: i64 = -32022;
 const STATELESS_VERSION: &str = "2026-07-28";
 
-fn exec_spec(command: &str) -> Option<CommandSpec> {
-    (command == "mesh.sculpt_strokes" || command.starts_with("texture."))
+fn unlisted_spec(command: &str) -> Option<CommandSpec> {
+    SpecRegistry::via_exec(command)
         .then(|| SpecRegistry::find_command(command))
         .flatten()
 }
@@ -699,9 +699,9 @@ impl McpServer {
                 .get("command")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let spec = exec_spec(command).ok_or_else(|| {
+            let spec = unlisted_spec(command).ok_or_else(|| {
                 ProtocolError::invalid_params(
-                    "Expected mesh.sculpt_strokes, texture.project, texture.extract or texture.delight",
+                    "Expected mesh.sculpt_strokes, texture.project, texture.extract, texture.delight, image.stats, image.diff or export.glb",
                 )
             })?;
             let mut params = envelope
@@ -1090,9 +1090,9 @@ impl McpServer {
             } else {
                 name
             };
-            if let Some(mut spec) = exec_spec(name) {
+            if let Some(mut spec) = unlisted_spec(name) {
                 // Describe what tools/call actually accepts, not an unlisted
-                // standalone tool. Address the envelope, never its inner params.
+                // dedicated tool. Address the envelope, never its inner params.
                 for example in &mut spec.examples {
                     example.params = json!({"command":name,"params":example.params});
                 }

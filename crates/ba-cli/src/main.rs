@@ -168,11 +168,15 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         }
     }
 
+    let image_paths = image::CallerPaths::resolve(command, &mut params);
     ba_ext::Policy::forward(command, &mut params);
     // One keyed creation, or a command on a session still pending its reset, goes through the
     // shared logical path; every other call keeps the CLI's direct daemon flow.
     match session::logical_dispatch(globals, command, &params) {
-        Ok(Some(value)) => {
+        Ok(Some(mut value)) => {
+            if let Some(paths) = &image_paths {
+                paths.restore(&mut value);
+            }
             out::print_json(&value, globals.pretty);
             return if value.get("ok") == Some(&Value::Bool(false)) {
                 ba_mcp::result::EXIT_CHECK_FAILED
@@ -261,7 +265,10 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
             .map_err(CliError::internal)
             .and_then(|_| session::call_logical(globals, name, command, &params, None));
         return match retried {
-            Ok(value) => {
+            Ok(mut value) => {
+                if let Some(paths) = &image_paths {
+                    paths.restore(&mut value);
+                }
                 out::print_json(&value, globals.pretty);
                 if value["ok"] == false {
                     ba_mcp::result::EXIT_CHECK_FAILED
@@ -307,6 +314,9 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         Ok(response) if response.ok => {
             let build = response.build.clone();
             let mut value = response.result.unwrap_or(Value::Null);
+            if let Some(paths) = &image_paths {
+                paths.restore(&mut value);
+            }
             if command == "session.shutdown" && globals.socket.is_none() {
                 let paths = session::Paths::resolve(globals.runtime_dir.as_deref());
                 paths

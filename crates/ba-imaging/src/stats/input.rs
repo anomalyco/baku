@@ -1,6 +1,6 @@
 //! Inputs for display-referred image measurements.
 
-use exr::prelude::read_first_rgba_layer_from_file;
+use exr::prelude::{ReadChannels, ReadLayers, read};
 use image::{DynamicImage, ImageFormat, ImageReader, Rgb, RgbImage};
 use std::{path::Path, str::FromStr};
 
@@ -14,6 +14,20 @@ pub(super) fn decode(path: &Path) -> Result<DynamicImage, String> {
     let reader = ImageReader::open(path)
         .and_then(|r| r.with_guessed_format())
         .map_err(error)?;
+    decode_reader(path, reader)
+}
+
+pub(super) fn decode_bytes(path: &Path, bytes: &[u8]) -> Result<DynamicImage, String> {
+    let reader = ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    decode_reader(path, reader)
+}
+
+fn decode_reader<R: std::io::BufRead + std::io::Seek>(
+    path: &Path,
+    reader: ImageReader<R>,
+) -> Result<DynamicImage, String> {
     if reader.format() != Some(ImageFormat::OpenExr) {
         return reader
             .decode()
@@ -30,21 +44,26 @@ pub(super) fn decode(path: &Path) -> Result<DynamicImage, String> {
         (encoded * 255.).round() as u8
     }
 
-    let image = read_first_rgba_layer_from_file(
-        path,
-        |size, _| {
-            // Bound the output allocation like ImageReader, even for an invalid header.
-            let n = size.width().checked_mul(size.height())?;
-            (n <= 512 * 1024 * 1024 / 3)
-                .then(|| RgbImage::new(size.width() as u32, size.height() as u32))
-        },
-        |out, pos, (r, g, b, _): (f32, f32, f32, f32)| {
-            if let Some(img) = out {
-                img.put_pixel(pos.x() as u32, pos.y() as u32, Rgb([r, g, b].map(srgb)));
-            }
-        },
-    )
-    .map_err(|e| format!("{}: {e}", path.display()))?;
+    let image = read()
+        .no_deep_data()
+        .largest_resolution_level()
+        .rgba_channels(
+            |size, _| {
+                // Bound the output allocation like ImageReader, even for an invalid header.
+                let n = size.width().checked_mul(size.height())?;
+                (n <= 512 * 1024 * 1024 / 3)
+                    .then(|| RgbImage::new(size.width() as u32, size.height() as u32))
+            },
+            |out, pos, (r, g, b, _): (f32, f32, f32, f32)| {
+                if let Some(img) = out {
+                    img.put_pixel(pos.x() as u32, pos.y() as u32, Rgb([r, g, b].map(srgb)));
+                }
+            },
+        )
+        .first_valid_layer()
+        .all_attributes()
+        .from_buffered(reader.into_inner())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     image
         .layer_data
         .channel_data

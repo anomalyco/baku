@@ -254,3 +254,28 @@ fn an_unexpected_key_names_the_parameter_it_probably_meant() {
         vec!["params.qqq: unexpected parameter"]
     );
 }
+
+#[test]
+fn image_inputs_and_results_are_exclusive() {
+    for p in [
+        json!({"a":"a","sequence":"*"}),
+        json!({"b":"b","sequence":"*"}),
+        json!({"a":"a","b":"b","sequence":"*"}),
+    ] {
+        assert!(!validate("image.diff", p.clone()).is_empty(), "{p}");
+    }
+    for cmd in ["image.stats", "image.diff"] {
+        let spec = ba_spec::SpecRegistry::find_command(cmd).unwrap();
+        for receipt in [
+            json!({}),
+            json!({"path":"x"}),
+            json!({"results":[]}),
+            json!({"results":[{"width":1}]}),
+        ] {
+            assert!(
+                !ba_spec::validate_params(&receipt, &spec.result_schema).is_empty(),
+                "{receipt}"
+            );
+        }
+    }
+}

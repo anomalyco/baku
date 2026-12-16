@@ -49,14 +49,26 @@ impl SpecRegistry {
         self.specs.values().collect()
     }
 
+    /// Commands routed through ba_exec instead of dedicated MCP tools.
+    /// Use an explicit allowlist: future commands need their own review.
+    pub fn via_exec(name: &str) -> bool {
+        matches!(
+            name,
+            "texture.extract"
+                | "texture.project"
+                | "texture.delight"
+                | "image.stats"
+                | "image.diff"
+                | "export.glb"
+                | "mesh.sculpt_strokes"
+        )
+    }
+
     /// CLI/daemon diagnostics need no dedicated tool: agents can call them via script.run.
     pub fn mcp_commands(&self) -> Vec<&CommandSpec> {
         self.specs
             .values()
-            .filter(|s| {
-                !matches!(s.name.as_str(), "scene.lint" | "mesh.sculpt_strokes")
-                    && s.category != "texture"
-            })
+            .filter(|s| s.name != "scene.lint" && !Self::via_exec(&s.name))
             .collect()
     }
 

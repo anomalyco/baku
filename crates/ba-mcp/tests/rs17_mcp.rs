@@ -1802,6 +1802,16 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
                 );
                 continue;
             }
+            if spec.name == "render.contact_sheet"
+                && matches!(key.as_str(), "targets" | "stats_overlay")
+            {
+                assert!(props.get(&key).is_none());
+                let args = json!({"targets":["Cube"],"stats_overlay":true});
+                for contract in [&schema, &spec.params_schema] {
+                    assert!(ba_spec::validate_params(&args, contract).is_empty());
+                }
+                continue;
+            }
             if spec.name == "image.save" && matches!(key.as_str(), "raw" | "bit_depth") {
                 // Full describe owns the optional raw encoding controls. Both
                 // schemas must accept a data map without growing tools/list.

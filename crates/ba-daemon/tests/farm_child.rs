@@ -527,6 +527,27 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &BlenderEng
         Some(render_export::MISSING_DATA)
     );
     fs::write(sidecar, saved).unwrap();
+    // Different proxy clocks in one scene: a hold and reverse on a strided
+    // index, a separate unindexed take, and unchanged scene-time VDB/Water.
+    script(
+        r#"
+        D.objects['Explicit']["baku_fluid_frames"]="[4,2,1,3]";
+        D.objects['liquid']["baku_fluid_frames"]="[4,3,3,2]";
+    "#,
+    );
+    let local = ba_commands::render_export::fluids::Local::discover(engine)
+        .unwrap()
+        .unwrap();
+    let bound = local.bind(engine, 1).unwrap();
+    let mapped = script(
+        "return [D.objects['Explicit'].data.vertices[0].co[0],D.objects['liquid'].data.attributes.get('foam').data[0].value];",
+    );
+    assert_eq!(mapped[0].as_f64(), Some(4.));
+    assert_eq!(mapped[1].as_f64(), Some(0.75));
+    bound.finish().unwrap();
+    engine
+        .file_save(root.join("main.blend"), false, false)
+        .unwrap();
     let take = Bundle::capture(engine, &root, &[1, 2, 3, 4], true)
         .unwrap()
         .unwrap();
@@ -554,7 +575,7 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &BlenderEng
         let guard = take.bind(engine, frame, &root).unwrap();
         assert_eq!(
             script("return D.objects['Explicit'].data.vertices[0].co[0];").as_f64(),
-            Some(frame as f64)
+            Some([4., 2., 1., 3.][frame as usize - 1])
         );
         let attributes = script(
             r#"
@@ -566,7 +587,7 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &BlenderEng
                 field("foam","kind"),field("foam","wall_limit")];"#,
         );
         let sample = if frame < 3 { 1.0 } else { 3.0 };
-        assert_eq!(attributes[0], sample / 4.);
+        assert_eq!(attributes[0], if frame == 4 { 0.25 } else { 0.75 });
         assert_eq!(attributes[1], 1.0);
         assert_eq!(attributes[2], attributes[7]);
         assert_eq!(attributes[3], 0.0);

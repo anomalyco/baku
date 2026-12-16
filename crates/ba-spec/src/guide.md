@@ -423,6 +423,8 @@ physics
   .bfluid = Baku Fluid, a generic binary fluid cache for water, beer, espresso, honey, blood, etc.
   For lightweight render.sequence playback, save the scene and set a proxy mesh object's
   baku_fluid_sequence_dir to "//take" and baku_fluid_layer to liquid, spray, wetting, thin_film or shallow_water.
+  Optional on each proxy: baku_fluid_frames = JSON.stringify([1,4,7,8,9]) maps scene frames 1..5 to
+  positive solver frames before stride. Set it on all layers and cover the rendered range, even while hidden.
   Keep sequence.json and .scalars companions. Use Blender Volume sequences for smoke/fire (.vdb).
   Farm workers receive only referenced samples under the saved scene's folder.
   take.gpu_fluid.layers lists the sampled tracks. liquid: .bfluid mesh + velocity;
