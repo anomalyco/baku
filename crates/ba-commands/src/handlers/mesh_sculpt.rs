@@ -1,13 +1,20 @@
 //! Ordered brushes on the base mesh. Read RNA once, compute in metres (f64), then commit
 //! coordinates once. No iteration over hash tables or parallel floating-point reductions.
-use super::asset::{rna::R, unit_scale_cm};
+use super::asset::{
+    rna::{Arg, R},
+    unit_scale_cm,
+};
 use crate::CommandContext;
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
 use glam::{DMat4, DVec3 as V, Vec3};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{cell::RefCell, cmp::Reverse, collections::BinaryHeap};
+use std::{
+    cell::{OnceCell, RefCell},
+    cmp::Reverse,
+    collections::BinaryHeap,
+};
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -136,6 +143,7 @@ struct Topology {
     corners: Vec<i32>,
     neighbours: Rows,
     faces: Rows,
+    components: OnceCell<Vec<usize>>,
 }
 
 impl Topology {
@@ -182,8 +190,34 @@ impl Topology {
             corners,
             neighbours,
             faces,
+            components: OnceCell::new(),
         };
         Ok(())
+    }
+
+    // A curve may cross a gap in the sampling, but must never switch sheets.
+    // Label once per topology, lazily so a pin only visits its brush neighbourhood.
+    fn components(&self) -> &[usize] {
+        self.components.get_or_init(|| {
+            let mut labels = vec![usize::MAX; self.neighbours.offsets.len() - 1];
+            let mut stack = Vec::new();
+            for root in 0..labels.len() {
+                if labels[root] != usize::MAX {
+                    continue;
+                }
+                labels[root] = root;
+                stack.push(root);
+                while let Some(i) = stack.pop() {
+                    for &j in self.neighbours.row(i) {
+                        if labels[j] == usize::MAX {
+                            labels[j] = root;
+                            stack.push(j);
+                        }
+                    }
+                }
+            }
+            labels
+        })
     }
 
     // Newell area vectors, with the query vertex as origin for precision. An isolated
@@ -280,7 +314,27 @@ impl Index {
         }
     }
 
-    fn nearest(&self, p: &[V], q: V, r: f64, sign: V) -> Option<usize> {
+    fn exact(&self, p: &[V], q: V) -> Option<usize> {
+        let mut id = None;
+        self.query(1, Bounds { lo: q, hi: q }, &mut |start| {
+            if id.is_none() {
+                id = p[start..p.len().min(start + BLOCK)]
+                    .iter()
+                    .position(|&v| v == q)
+                    .map(|k| start + k);
+            }
+        });
+        id
+    }
+
+    fn nearest(
+        &self,
+        p: &[V],
+        q: V,
+        r: f64,
+        sign: V,
+        allowed: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
         let mut best = r * r;
         let mut id = None;
         let mut tie = [f64::INFINITY; 3];
@@ -297,7 +351,10 @@ impl Index {
                 }
                 for (k, &v) in p[start..p.len().min(start + BLOCK)].iter().enumerate() {
                     let d = v.distance_squared(q);
-                    if d < best || (d == best && (v * sign).to_array() < tie) {
+                    // An equidistant candidate can only replace a real in-radius hit.
+                    if (d < best || (id.is_some() && d == best && (v * sign).to_array() < tie))
+                        && allowed(start + k)
+                    {
                         best = d;
                         id = Some(start + k);
                         tie = (v * sign).to_array();
@@ -345,10 +402,25 @@ impl Brush<'_> {
         let mut ids = Vec::new();
         let p = &mesh.p;
         if self.stroke.topology_aware.unwrap_or(true) {
-            let mut seeds = Vec::new();
+            let mut heap = BinaryHeap::new();
+            let labels = (self.path.len() > 1).then(|| mesh.topo.components());
+            let mut component: Option<(&[usize], usize)> = None;
             let mut seed = |q: V| {
-                if let Some(i) = mesh.index.nearest(p, q, r, self.sign) {
-                    seeds.push(i);
+                let allowed = |i: usize| component.is_none_or(|(labels, root)| labels[i] == root);
+                if let Some(i) = mesh.index.nearest(p, q, r, self.sign, allowed) {
+                    if component.is_none() {
+                        component = labels.map(|labels| (labels, labels[i]));
+                    }
+                    // Seed every sampled vertex independently. Diagonal steps on a
+                    // quad grid need not have an edge inside the brush radius.
+                    if dist[i].is_infinite() {
+                        let d = p[i].distance(self.spine(p[i])).min(p[i].distance(q));
+                        if d < r {
+                            ids.push(i);
+                            dist[i] = d;
+                            heap.push(Reverse((d.to_bits(), i)));
+                        }
+                    }
                 }
             };
             seed(self.path[0]);
@@ -363,32 +435,13 @@ impl Brush<'_> {
                     seed(pair[0].lerp(pair[1], k as f64 / steps as f64));
                 }
             }
-            let Some(&start) = seeds.first() else {
-                return Ok(Vec::new());
-            };
-            seeds.sort_unstable();
-            seeds.dedup();
-            // A later sample can snap across a gap if the opposite lip is more
-            // densely tessellated. Activate it only once the brush can reach it
-            // on this sheet. Shorter labels propagate again, including backwards.
-            let mut heap = BinaryHeap::new();
-            dist[start] = p[start].distance(self.spine(p[start]));
-            if dist[start] >= r {
-                dist[start] = f64::INFINITY;
-                return Ok(Vec::new());
-            }
-            ids.push(start);
-            heap.push(Reverse((dist[start].to_bits(), start)));
             while let Some(Reverse((bits, i))) = heap.pop() {
                 let d = f64::from_bits(bits);
                 if d != dist[i] {
                     continue;
                 }
                 for &j in mesh.topo.neighbours.row(i) {
-                    let mut next = d + p[i].distance(p[j]);
-                    if seeds.len() > 1 && dist[j].is_infinite() && seeds.binary_search(&j).is_ok() {
-                        next = p[j].distance(self.spine(p[j]));
-                    }
+                    let next = d + p[i].distance(p[j]);
                     if next < r && next < dist[j] {
                         if dist[j].is_infinite() {
                             ids.push(j);
@@ -430,6 +483,7 @@ struct Surface<'a> {
     p: Vec<V>,
     index: Index,
     topo: &'a Topology,
+    orientation: f64,
 }
 
 struct Edit {
@@ -439,6 +493,11 @@ struct Edit {
 }
 
 impl Surface<'_> {
+    // A reflection reverses polygon winding, not the object's exterior.
+    fn area(&self, i: usize) -> V {
+        self.topo.area(&self.p, i) * self.orientation
+    }
+
     fn relax(&self, i: usize) -> V {
         let row = self.topo.neighbours.row(i);
         row.iter().map(|&j| self.p[j] - self.p[i]).sum::<V>() / row.len().max(1) as f64
@@ -450,7 +509,7 @@ impl Surface<'_> {
         let strength = s.strength.unwrap_or_default();
         let plane = if matches!(s.op, Op::Flatten | Op::Clay) {
             hits.iter()
-                .map(|&(i, w)| self.topo.area(&self.p, i) * w)
+                .map(|&(i, w)| self.area(i) * w)
                 .sum::<V>()
                 .normalize_or_zero()
         } else {
@@ -474,7 +533,7 @@ impl Surface<'_> {
                         }
                     }
                     op => {
-                        let n = self.topo.area(&self.p, i).normalize_or_zero();
+                        let n = self.area(i).normalize_or_zero();
                         let tangent = || {
                             let toward = brush.spine(v) - v;
                             toward - n * toward.dot(n)
@@ -500,29 +559,33 @@ impl Surface<'_> {
             .collect())
     }
 
-    // A Taubin pair suppresses shrinkage near its pass band, but on a coarse
-    // closed mesh even the lowest frequencies can lie outside it. Account for
-    // that residual on the edited patch only. Unchanged faces cancel in the
-    // signed volume difference; triangulate each polygon about its centroid
-    // so rotating the corner list does not choose a different diagonal.
-    fn patch_volume(&self, faces: &[usize], origin: V) -> f64 {
-        faces
-            .iter()
-            .map(|&f| {
-                let face = &self.topo.corners
-                    [self.topo.starts[f] as usize..self.topo.starts[f + 1] as usize];
-                let mut prev = self.p[face[face.len() - 1] as usize] - origin;
-                let mut center = V::ZERO;
-                let mut area = V::ZERO;
-                for &i in face {
-                    let next = self.p[i as usize] - origin;
-                    center += next;
-                    area += prev.cross(next);
-                    prev = next;
+    // Volume and its derivative must use exactly the same triangles. For
+    // V6 = a · (b × c), the three derivatives are the cyclic cross products.
+    // Use a fixed nearby origin: unchanged faces cancel in the volume difference.
+    fn volume6(&self, faces: &[usize], origin: V, mut gradient: Option<&mut [V]>) -> f64 {
+        let mut volume = 0.;
+        for &f in faces {
+            let face =
+                &self.topo.corners[self.topo.starts[f] as usize..self.topo.starts[f + 1] as usize];
+            if face.len() < 3 {
+                continue;
+            }
+            let i = face[0] as usize;
+            let a = self.p[i] - origin;
+            for edge in face[1..].windows(2) {
+                let (j, k) = (edge[0] as usize, edge[1] as usize);
+                let b = self.p[j] - origin;
+                let c = self.p[k] - origin;
+                let bc = b.cross(c);
+                volume += a.dot(bc);
+                if let Some(g) = gradient.as_deref_mut() {
+                    g[i] += bc;
+                    g[j] += c.cross(a);
+                    g[k] += a.cross(b);
                 }
-                center.dot(area) / (6. * face.len() as f64)
-            })
-            .sum()
+            }
+        }
+        volume
     }
 
     fn taubin(&mut self, edits: &mut [Edit], strength: f64) {
@@ -543,7 +606,11 @@ impl Surface<'_> {
             faces.sort_unstable();
             faces.dedup();
         }
-        let target = self.patch_volume(&faces, origin);
+        let target = self.volume6(&faces, origin, None);
+        let max_step = edits
+            .iter()
+            .map(|e| e.displacement.length())
+            .fold(0., f64::max);
         // Umbrella λ/μ, with a Jacobi barrier between and within the two passes.
         for e in edits.iter() {
             self.p[e.i] += e.displacement;
@@ -557,24 +624,44 @@ impl Surface<'_> {
         if faces.is_empty() {
             return;
         }
-        // Project along area-weighted normals. On triangles the volume
-        // gradient is one sixth of the sum of incident oriented area vectors.
-        for _ in 0..5 {
-            let residual = target - self.patch_volume(&faces, origin);
+        // Project the residual onto the masked gradient. Bound each correction
+        // by the brush's own motion and backtrack on overshoot: a nearly collapsed
+        // fan must not turn a tiny derivative into an unbounded displacement.
+        let mut gradient = vec![V::ZERO; self.p.len()];
+        for _ in 0..8 {
+            for e in edits.iter() {
+                gradient[e.i] = V::ZERO;
+            }
+            let residual = target - self.volume6(&faces, origin, Some(&mut gradient));
             if residual.abs() <= target.abs() * 1e-10 {
                 break;
             }
             let mut derivative = 0.;
             for e in edits.iter_mut() {
-                let area = self.topo.area(&self.p, e.i);
-                e.displacement = area.normalize_or_zero() * e.w;
-                derivative += e.displacement.dot(area) / 6.;
+                let g = gradient[e.i];
+                e.displacement = g.normalize_or_zero() * e.w;
+                derivative += e.displacement.dot(g);
             }
             if derivative <= 0. {
                 break;
             }
-            for e in edits.iter() {
-                self.p[e.i] += e.displacement * (residual / derivative);
+            let mut step = (residual / derivative).clamp(-max_step, max_step);
+            let mut improved = false;
+            for _ in 0..8 {
+                for e in edits.iter() {
+                    self.p[e.i] += e.displacement * step;
+                }
+                if (target - self.volume6(&faces, origin, None)).abs() < residual.abs() {
+                    improved = true;
+                    break;
+                }
+                for e in edits.iter() {
+                    self.p[e.i] -= e.displacement * step;
+                }
+                step *= 0.5;
+            }
+            if !improved {
+                break;
             }
         }
     }
@@ -628,9 +715,7 @@ impl Surface<'_> {
                 if self.p[i][axis] == 0. {
                     pairs.push((i, i));
                 } else if self.p[i][axis] > 0.
-                    && let Some(j) = self
-                        .index
-                        .nearest(&self.p, self.p[i] * brush.sign, 0., V::ONE)
+                    && let Some(j) = self.index.exact(&self.p, self.p[i] * brush.sign)
                     && edits.binary_search_by_key(&j, |edit| edit.i).is_ok()
                     && mask.is_none_or(|m| m[i] == m[j])
                 {
@@ -662,21 +747,64 @@ impl Surface<'_> {
     }
 }
 
-fn sculpt(engine: &BlenderEngine, params: &Value, topo: &mut Topology) -> Result<Value, String> {
-    let name = params["object"].as_str().ok_or("Expected object")?;
+fn invalid(message: impl std::fmt::Display) -> CommandError {
+    CommandError::new(
+        ErrorCode::ValidationError,
+        format!("mesh.sculpt_strokes: {message}"),
+    )
+}
+
+fn editable_mesh(name: &str) -> Result<(R, R), CommandError> {
+    let ob = R::data()
+        .and_then(|data| data.ptr("objects")?.named(name))
+        .map_err(invalid)?
+        .ok_or_else(|| {
+            CommandError::new(ErrorCode::NotFound, format!("Object '{name}' not found"))
+        })?;
+    if ob.string("type").map_err(invalid)? != "MESH"
+        || ob.string("mode").map_err(invalid)? != "OBJECT"
+    {
+        return Err(
+            CommandError::new(ErrorCode::InvalidState, "Expected a mesh in object mode")
+                .with_hint("Select a mesh and leave edit or sculpt mode."),
+        );
+    }
+    let mesh = ob.ptr("data").map_err(invalid)?;
+    if mesh.opt("shape_keys").map_err(invalid)?.is_some() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!("Mesh '{name}' has shape keys that can overwrite the sculpt."),
+        )
+        .with_hint("Apply or remove shape keys on a local copy before sculpting."));
+    }
+    for id in [ob, mesh] {
+        if id.opt("library").map_err(invalid)?.is_some()
+            || id.opt("override_library").map_err(invalid)?.is_some()
+            || !id.boolean("is_editable").map_err(invalid)?
+        {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                format!("'{name}' uses linked, overridden or read-only data."),
+            )
+            .with_hint("Make both the object and its mesh local and editable before sculpting."));
+        }
+    }
+    Ok((ob, mesh))
+}
+
+fn sculpt(
+    engine: &BlenderEngine,
+    name: &str,
+    params: &Value,
+    topo: &mut Topology,
+    ob: R,
+    mesh: R,
+) -> Result<Value, String> {
     let strokes: Vec<Stroke> =
         serde_json::from_value(params["strokes"].clone()).map_err(|e| e.to_string())?;
     for (i, s) in strokes.iter().enumerate() {
         s.check().map_err(|e| format!("strokes[{i}]: {e}"))?;
     }
-    let ob = R::data()?
-        .ptr("objects")?
-        .named(name)?
-        .ok_or("Mesh object not found")?;
-    if ob.string("type")? != "MESH" || ob.string("mode")? != "OBJECT" {
-        return Err("Expected a mesh in object mode".into());
-    }
-    let mesh = ob.ptr("data")?;
     let vertices = mesh.ptr("vertices")?;
     let mut coords = vertices.floats("co", 3)?;
     let n = coords.len() / 3;
@@ -689,7 +817,8 @@ fn sculpt(engine: &BlenderEngine, params: &Value, topo: &mut Topology) -> Result
     } else {
         DMat4::IDENTITY
     };
-    if world.determinant() == 0. || !world.is_finite() {
+    let determinant = world.determinant();
+    if determinant == 0. || !world.is_finite() {
         return Err("Invalid or singular world transform".into());
     }
     let inverse = world.inverse();
@@ -716,7 +845,12 @@ fn sculpt(engine: &BlenderEngine, params: &Value, topo: &mut Topology) -> Result
     topo.load(mesh, n)?;
     let index = Index::new(&p);
     let before = index.boxes[1];
-    let mut surface = Surface { p, index, topo };
+    let mut surface = Surface {
+        p,
+        index,
+        topo,
+        orientation: determinant.signum(),
+    };
     let mut dist = vec![f64::INFINITY; n];
     let mut changed = Vec::new();
     for s in &strokes {
@@ -764,6 +898,10 @@ fn sculpt(engine: &BlenderEngine, params: &Value, topo: &mut Topology) -> Result
             .ok_or("Missing position attribute")?
             .ptr("data")?
             .put("vector", &mut coords)?;
+        // The raw attribute write skips rna_MeshVertex_co_set. Reassign one
+        // unchanged value through that setter to call tag_positions_changed()
+        // (bounds, BVH, corner triangles and normals), even for deferred normals.
+        vertices.at(0)?.write("co", Arg::Array(&coords[..3]))?;
         if params["recalc_normals"] != false {
             mesh.invoke("update")?;
         }
@@ -777,13 +915,12 @@ fn sculpt(engine: &BlenderEngine, params: &Value, topo: &mut Topology) -> Result
 
 pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let out = crate::mirror::with_scope(|| {
-        LAST.with_borrow_mut(|topo| sculpt(ctx.engine, params, topo))
-            .map_err(|e| {
-                CommandError::new(
-                    ErrorCode::ValidationError,
-                    format!("mesh.sculpt_strokes: {e}"),
-                )
-            })
+        let name = params["object"]
+            .as_str()
+            .ok_or_else(|| invalid("Expected object"))?;
+        let (ob, mesh) = editable_mesh(name)?;
+        LAST.with_borrow_mut(|topo| sculpt(ctx.engine, name, params, topo, ob, mesh))
+            .map_err(invalid)
     })?;
     crate::eval::mark(ctx.state, crate::eval::Pending::Tagged);
     Ok(out)

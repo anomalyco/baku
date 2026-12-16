@@ -239,7 +239,15 @@ fn check_rollback(engine: &BlenderEngine, k: i32) {
     let before = read(&mut s);
     let delta = k as f64 * 0.001;
     let recipe = json!({"object":"Head","space":"world","strokes":[{"op":"grab","at":[0,0,1],"delta":[0,0,delta],"radius":0.1,"mask_group":"M","falloff":"constant"}]});
-    let code = "const r=await ba.mesh.sculpt_strokes(params); if(r.vertices_affected!==2) throw new Error('bad mask');";
+    let code = r#"
+        const o=D.objects['Head'];
+        if(o.dimensions[2]!==0) throw new Error('stale bounds after rollback');
+        const r=await ba.mesh.sculpt_strokes(params);
+        if(r.vertices_affected!==2) throw new Error('bad mask');
+        C.view_layer.update();
+        if(Math.abs(o.dimensions[2]-params.strokes[0].delta[2])>1e-6)
+            throw new Error('stale bounds before rollback');
+    "#;
     let bad = json!({"object":"Head","strokes":[recipe["strokes"][0],{"op":"grab","at":[0,0,0],"radius":0.1}]});
     assert!(s.call(CMD, bad).is_err());
     assert_eq!(bits(&before), bits(&read(&mut s)));
@@ -328,7 +336,250 @@ fn cross_platform_recipe() {
         }
         assert_eq!(
             hash.finalize().to_hex().as_str(),
-            "5d12e47c68dac6f5f57c2f9ab4b6b6a5d2a3dece9027632409981bef9bc9b4eb"
+            "afab7f731c09658d67c6d73d472d0146c9e5410062825248e38686e0ba7f73ef"
         );
+    });
+}
+
+#[test]
+fn quad_pyramid_volume() {
+    shared_engine(|engine| {
+        let mut s = head(engine);
+        // Unit square base, unit height. Measure independently as two tetrahedra.
+        let mut worst = 0.0_f64;
+        for (at, radius) in [
+            ([0., 0., 0.], 3.),
+            ([0.5, 0.5, 1.], 3.),
+            ([0., 0., 0.], 1.1),
+            ([0., 0., 0.], 0.9),
+        ] {
+            engine
+                .mesh_upload(
+                    "Head",
+                    &[0., 0., 0., 1., 0., 0., 1., 1., 0., 0., 1., 0., 0.5, 0.5, 1.],
+                    &[0, 3, 2, 1, 0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4],
+                    &[4, 3, 3, 3, 3],
+                    true,
+                )
+                .unwrap();
+            let receipt = sculpt(
+                &mut s,
+                json!([{"op":"smooth","at":at,"radius":radius,"strength":1,"preserve_volume":true,"falloff":"constant"}]),
+            );
+            let p = read(&mut s)
+                .into_iter()
+                .map(|v| glam::Vec3::from(v).as_dvec3())
+                .collect::<Vec<_>>();
+            let tet = |i: usize, j: usize| (p[i] - p[0]).cross(p[j] - p[0]).dot(p[4] - p[0]) / 6.;
+            let vol = tet(1, 2) + tet(2, 3);
+            worst = worst.max((vol * 3. - 1.).abs());
+            assert!(p.iter().all(|v| v.abs().max_element() < 2.), "{receipt}");
+        }
+        assert!(worst < 0.005, "relative volume change: {worst}");
+    });
+}
+
+#[test]
+fn warm_bounds_and_raycast() {
+    shared_engine(|engine| {
+        let mut s = head(engine);
+        let inspect = |s: &mut Scene<'_>| {
+            let bounds = s.js(r#"
+                const o=D.objects["Head"], e=o.evaluated_get(C.evaluated_depsgraph_get());
+                const hit=o.ray_cast([0.25,0.25,4],[0,0,-1]);
+                return [o.dimensions[2],Math.max(...o.bound_box.map(v=>v[2])),
+                        e.dimensions[2],Math.max(...e.bound_box.map(v=>v[2])),hit[1][2]];
+            "#);
+            let hits: Value = serde_json::from_str(
+                &engine
+                    .inspect_op_json("spatial_raycast", r#"{"rays":[[0.25,0.25,4,0,0,-1]]}"#)
+                    .unwrap(),
+            )
+            .unwrap();
+            (bounds, hits["hits"][0]["position"][2].clone())
+        };
+        for recalc in [false, true] {
+            engine
+                .mesh_upload(
+                    "Head",
+                    &[0., 0., 0., 1., 0., 0., 1., 1., 0., 0., 1., 0.],
+                    &[0, 1, 2, 3],
+                    &[4],
+                    true,
+                )
+                .unwrap();
+            let (before, hit) = inspect(&mut s);
+            assert!(
+                before
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .chain([&hit])
+                    .all(|n| n.as_f64().unwrap().abs() < 1e-5)
+            );
+            s.ok(
+                CMD,
+                json!({
+                    "object":"Head","recalc_normals":recalc,
+                    "strokes":[{"op":"grab","at":[0.5,0,0],"radius":0.75,"delta":[0,0,2],
+                                "falloff":"constant","topology_aware":false}]
+                }),
+            );
+            let (bounds, hit) = inspect(&mut s);
+            let scene = s.ok(
+                "scene.inspect",
+                json!({"name_prefix":"Head","include_bounds":true}),
+            );
+            assert_eq!(
+                scene["objects"][0]["world_bbox"]["max"][2].as_f64(),
+                Some(2.)
+            );
+            for (value, expected) in bounds
+                .as_array()
+                .unwrap()
+                .iter()
+                .chain([&hit])
+                .zip([2., 2., 2., 2., 1.5, 1.5])
+            {
+                assert!(
+                    (value.as_f64().unwrap() - expected).abs() < 1e-5,
+                    "recalc_normals={recalc}, bounds={bounds}, ray={hit}"
+                );
+            }
+        }
+    });
+}
+
+fn refused(s: &mut Scene<'_>, object: &str) {
+    let before = bits(&read(s));
+    let err = s
+        .call(
+            CMD,
+            json!({
+                "object":object,
+                "strokes":[{"op":"grab","at":[0,0,0],"radius":0.5,"delta":[0,0,1]}]
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ba_protocol::ErrorCode::InvalidState, "{err:?}");
+    assert!(err.fix_hint.is_some());
+    assert_eq!(before, bits(&read(s)));
+}
+
+#[test]
+fn reject_shape_keys() {
+    shared_engine(|engine| {
+        let mut s = head(engine);
+        grid(engine, 3, 3, 1, 1.);
+        s.js("D.objects['Head'].shape_key_add({name:'Basis'})");
+        refused(&mut s, "Head");
+    });
+}
+
+#[test]
+fn reject_linked_data() {
+    shared_engine(|engine| {
+        let mut s = head(engine);
+        grid(engine, 3, 3, 1, 1.);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("library.blend");
+        s.ok("session.save", json!({"path":file}));
+        s.ok("session.reset", json!({}));
+        s.ok(
+            "script.run",
+            json!({"params":{"path":file},"code":r#"
+            const loaded=D.libraries.load(params.path,{objects:['Head'],link:true});
+            const linked=loaded.objects[0];
+            C.scene.collection.objects.link(linked);
+            if(!linked.data.library) throw new Error("expected linked data");
+            C.scene.collection.objects.link(D.objects.new("Local",linked.data));
+        "#}),
+        );
+        refused(&mut s, "Head");
+        refused(&mut s, "Local");
+    });
+}
+
+#[test]
+fn reflected_world_brush_signs() {
+    shared_engine(|engine| {
+        let mut s = head(engine);
+        s.js("D.objects['Head'].scale=[-1,1,1]");
+        let mut actual = Vec::new();
+        for op in ["inflate", "deflate", "ridge", "crease", "clay"] {
+            grid(engine, 3, 3, 1, 1.);
+            s.ok(
+                CMD,
+                json!({
+                    "object":"Head","space":"world",
+                    "strokes":[{"op":op,"at":[0,0,0],"radius":0.5,"strength":0.125}]
+                }),
+            );
+            actual.push(read(&mut s)[4][2]);
+        }
+        assert_eq!(actual, [0.125, -0.125, 0.125, -0.125, 0.125]);
+    });
+}
+
+#[test]
+fn diagonal_curve_reaches_tail() {
+    shared_engine(|engine| {
+        let mut s = head(engine);
+        grid(engine, 9, 9, 1, 1.);
+        sculpt(
+            &mut s,
+            json!([{"op":"grab","curve":[[-4,-4,0],[4,4,0]],"delta":[0,0,1],"radius":0.75,"falloff":"constant"}]),
+        );
+        let p = read(&mut s);
+        for i in 0..9 {
+            assert_eq!(p[i * 10][2], 1., "diagonal vertex {i}");
+        }
+    });
+}
+
+#[test]
+fn curve_locks_first_sheet() {
+    shared_engine(|engine| {
+        let mut s = head(engine);
+        grid(engine, 13, 13, 2, 0.005);
+        s.js("const v=D.objects['Head'].data.vertices; for(let i=0;i<169;i++) v[i].co[0]+=0.001;");
+        let before = read(&mut s);
+        sculpt(
+            &mut s,
+            json!([{"op":"grab","curve":[[-0.03,0,0.002],[0,0,0.0002],[0.03,0,0.0002]],
+            "delta":[0,0,0.004],"radius":0.01,"falloff":"constant"}]),
+        );
+        let after = read(&mut s);
+        assert_eq!(bits(&before[..169]), bits(&after[..169]));
+        for i in 0..13 {
+            assert!((after[169 + 78 + i][2] - 0.006).abs() < 1e-7, "column {i}");
+        }
+    });
+}
+
+#[test]
+fn boundary_sample_does_not_claim_curve() {
+    shared_engine(|engine| {
+        let mut s = head(engine);
+        // First vertex is exactly one radius off the curve. The rest of the
+        // curve passes over the other disconnected triangle.
+        engine
+            .mesh_upload(
+                "Head",
+                &[
+                    0., 1., 0., 0., 2., 0., 1., 2., 0., 3., 0., 0., 4., 0., 0., 3., 1., 0.,
+                ],
+                &[0, 1, 2, 3, 4, 5],
+                &[3, 3],
+                true,
+            )
+            .unwrap();
+        sculpt(
+            &mut s,
+            json!([{"op":"grab","curve":[[0,0,0],[4,0,0]],"delta":[0,0,1],"radius":1,"falloff":"constant"}]),
+        );
+        let p = read(&mut s);
+        assert_eq!(p[0][2], 0.);
+        assert_eq!(p[4][2], 1.);
     });
 }
