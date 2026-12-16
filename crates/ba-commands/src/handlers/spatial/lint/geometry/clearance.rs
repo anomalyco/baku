@@ -301,9 +301,18 @@ fn transverse_edge((points, faces): Indexed<'_>, other: &Surface, eps: f64) -> O
             let Some(axis) = (q - p).try_normalize() else {
                 continue;
             };
-            let Some(side) = axis.cross(points[k] - p).try_normalize() else {
+            let (a, b) = (points[k] - p, points[l] - p);
+            let Some(side) = axis.cross(a).try_normalize() else {
                 continue;
             };
+            // Measure angles around the edge from the first incident ray.
+            let radial = side.cross(axis);
+            let angle = |r: Point| {
+                r.dot(side)
+                    .atan2(r.dot(radial))
+                    .rem_euclid(std::f64::consts::TAU)
+            };
+            let split = angle(b);
             let length = p.distance(q);
             let mut hit = None;
             // A cut along an edge of *both* sheets needs material on
@@ -325,27 +334,39 @@ fn transverse_edge((points, faces): Indexed<'_>, other: &Surface, eps: f64) -> O
                         if (p - tri[0]).dot(n).abs() > eps || (q - tri[0]).dot(n).abs() > eps {
                             continue;
                         }
-                        let (u, v) = ((points[k] - p).dot(n), (points[l] - p).dot(n));
-                        if u.min(v) >= -eps || u.max(v) <= eps {
-                            continue;
-                        }
+                        // Clip in the other triangle's own plane. A face interior
+                        // crosses only if the two incident vertices straddle it.
+                        let across = axis.cross(n);
                         let Some((lo, hi, positive, negative)) =
-                            clip_edge(tri, p, axis, side, length, eps)
+                            clip_edge(tri, p, axis, across, length, eps)
                         else {
                             continue;
                         };
+                        let (u, v) = (a.dot(n), b.dot(n));
                         if positive && negative {
-                            hit = Some(p + axis * ((lo + hi) * 0.5));
-                            return;
+                            if u.min(v) < -eps && u.max(v) > eps {
+                                hit = Some(p + axis * ((lo + hi) * 0.5));
+                                return;
+                            }
+                            continue;
                         }
-                        for &(sign, start, end) in &spans {
+                        // Two folds cross iff their rays alternate A-B-A-B.
+                        // Coincident rays are contact, not a strict alternation.
+                        let ray = if positive { across } else { -across };
+                        if (u.abs() <= eps && a.dot(ray) > 0.)
+                            || (v.abs() <= eps && b.dot(ray) > 0.)
+                        {
+                            continue;
+                        }
+                        let sector = angle(ray) < split;
+                        for &(previous, start, end) in &spans {
                             let (left, right) = (lo.max(start), hi.min(end));
-                            if sign != positive && right - left > eps {
+                            if previous != sector && right - left > eps {
                                 hit = Some(p + axis * ((left + right) * 0.5));
                                 return;
                             }
                         }
-                        spans.push((positive, lo, hi));
+                        spans.push((sector, lo, hi));
                     }
                 },
             );

@@ -491,3 +491,27 @@ fn review_readonly_sweeps_preserve_clean_and_caller_writes() {
         assert!(s.state.dirty);
     });
 }
+
+#[test]
+fn folded_sheets_cross_only_when_the_incident_rays_alternate() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(r#"
+            for (const [name,left,right] of [["A",1,1],["B",0.5,2]]) {
+                const me=D.meshes.new(name);
+                me.from_pydata([[-1,0,0],[1,0,0],[0,-1,left],[0,1,right]],[],[[0,1,2],[1,0,3]]);
+                C.scene.collection.objects.link(D.objects.new(name,me));
+            }
+        "#);
+        let r = symmetric(&mut s);
+        assert_eq!(r["state"], "INTERSECTING", "{r}");
+        assert_eq!(r["gap_mm"], 0.);
+        // Nested folds and a coincident half-sheet are only contact.
+        for z in [0.5, 1.] {
+            s.js(&format!(
+                "const m=D.objects['B'].data; m.vertices[3].co=[0,1,{z}]; m.update();"
+            ));
+            assert_eq!(symmetric(&mut s)["state"], "CONTACT");
+        }
+    });
+}
