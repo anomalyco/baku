@@ -16,7 +16,7 @@ fn parse(s: String) -> Value {
 #[test]
 fn image_qa_matches_local_cli_and_confines_every_input() {
     let s = session();
-    let root = s.0.path().join("project");
+    let root = s.0.path().canonicalize().unwrap().join("project");
     fs::create_dir(&root).unwrap();
     let a = root.join("a.png");
     let b = root.join("b.png");
@@ -163,7 +163,7 @@ fn image_qa_matches_local_cli_and_confines_every_input() {
 #[test]
 fn glb_measures_exported_triangles_and_rolls_back() {
     let s = session();
-    let root = s.0.path().join("project");
+    let root = s.0.path().canonicalize().unwrap().join("project");
     fs::create_dir(&root).unwrap();
     let reply = parse(success(s.script(
         &root,
