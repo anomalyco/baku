@@ -136,13 +136,27 @@ fn is_cell_solid(ix: i32, iy: i32, iz: i32, nx: i32, ny: i32, nz: i32) -> bool {
 }
 
 // Clamped colour field C in [0, 1] at cell (ix, iy, iz) from fixed-point cell mass.
+//
+// Wetting boundary condition: a cell inside a sticky wall reads as liquid to
+// the degree the wall is wetted, (1 + cos theta) / 2. The interface then ends
+// ON the wall instead of closing along it, so the CSF force integrates to the
+// contact-line pull: a pendant drop hangs from a tip, a meniscus climbs glass,
+// a sessile drop settles to its contact angle. With C = 0 in the wall the
+// closed interface sums to no force and every drop peels off as a ball.
 fn fetch_color(ix: i32, iy: i32, iz: i32, nx: i32, ny: i32, nz: i32, fx: u32, fy: u32) -> f32 {
   if (ix < 0 || iy < 0 || iz < 0 || ix >= nx || iy >= ny || iz >= nz) {
     return 0.0;
   }
   let fi = face_idx(u32(ix), u32(iy), u32(iz), fx, fy);
-  let m = f32(grid_fixed[fi * 8u + select(6u,7u,(PHASES && params.densities.x > 0.0))]) / P2G_MASS_SCALE;
-  return clamp(m, 0.0, 1.0);
+  let m = clamp(f32(grid_fixed[fi * 8u + select(6u,7u,(PHASES && params.densities.x > 0.0))]) / P2G_MASS_SCALE, 0.0, 1.0);
+  if ((params.bounds_flags.x & 256u) == 0u) {
+    let ci = cell_idx(u32(ix), u32(iy), u32(iz), u32(nx), u32(ny));
+    if (grid_obs_sdf[ci].w <= 0.0
+        && decode_wall_mat(grid_obs_vel[ci].w, params.adhesion_a.x, params.adhesion_a.z).sticky) {
+      return max(m, 0.5 * (1.0 + params.adhesion_a.y));
+    }
+  }
+  return m;
 }
 
 // Outward unit normal n_out = -grad(C) / |grad(C)| evaluated on the face

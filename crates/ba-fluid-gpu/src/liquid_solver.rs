@@ -1330,10 +1330,28 @@ impl GpuLiquidSolver {
     /// of primary centres after drift (`counters[6]`), floored at 1 mm/s
     /// so a fluid at rest still gets a finite CFL step
     /// and never forces the maximum substep count.
+    ///
+    /// Surface tension is an explicit force, so the step also stays under
+    /// the capillary limit: at millimetre voxels a drop at rest would
+    /// otherwise take one long step a frame and never round off.
     fn cfl_substeps(&self, frame_dt: f32) -> u32 {
         let speed = self.last_max_speed.max(1.0e-3);
         let dt_cfl = self.domain.cfl * self.dx / speed;
-        ((frame_dt / dt_cfl).ceil() as u32).max(self.domain.min_substeps)
+        let dt = self.capillary_dt().map_or(dt_cfl, |c| dt_cfl.min(c));
+        ((frame_dt / dt).ceil() as u32).max(self.domain.min_substeps)
+    }
+
+    /// Largest stable step of the explicit surface-tension force,
+    /// `sqrt(rho dx^3 / (2 pi sigma))` (Brackbill, Kothe and Zemach 1992),
+    /// over every liquid of the palette. `None` without surface tension.
+    fn capillary_dt(&self) -> Option<f32> {
+        capillary_dt(
+            self.dx,
+            self.palette
+                .recipes
+                .iter()
+                .map(|r| (r.physics.rest_density, r.physics.surface_tension)),
+        )
     }
 
     // Capillary coupling is slower than the CFL-limited velocity kick.
@@ -2369,6 +2387,16 @@ fn bitonic_steps(padded: u32) -> Vec<(u32, u32)> {
     steps
 }
 
+/// Capillary time-step limit `sqrt(rho dx^3 / (2 pi sigma))` in seconds, the
+/// smallest over `(rest_density, surface_tension)` pairs. Liquids without
+/// surface tension set no limit.
+fn capillary_dt(dx: f32, liquids: impl Iterator<Item = (f32, f32)>) -> Option<f32> {
+    liquids
+        .filter(|&(rho, sigma)| rho > 0.0 && sigma > 0.0)
+        .map(|(rho, sigma)| (rho * dx.powi(3) / (std::f32::consts::TAU * sigma)).sqrt())
+        .reduce(f32::min)
+}
+
 /// Smallest power-of-two sort width that covers `count` particles.
 fn padded_particle_count(count: u32) -> u32 {
     count.max(1).checked_next_power_of_two().unwrap_or(u32::MAX)
@@ -3269,6 +3297,22 @@ pub fn measure_mac_pressure_wave_residual(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capillary_step_follows_the_voxel_and_the_stiffest_liquid() {
+        // Blood at 0.1 mm: 57 microseconds. A room-scale voxel sets no
+        // practical limit, and a liquid without surface tension none at all.
+        let blood = (1060.0, 0.052);
+        let fine = capillary_dt(1.0e-4, [blood].into_iter()).unwrap();
+        assert!((fine - 5.7e-5).abs() < 2.0e-6, "{fine}");
+        let room = capillary_dt(0.012, [blood].into_iter()).unwrap();
+        assert!(room > 1.0 / 24.0, "{room}");
+        assert_eq!(capillary_dt(1.0e-4, [(1000.0, 0.0)].into_iter()), None);
+        // Mercury beside water: the smaller step wins.
+        let pair = capillary_dt(1.0e-3, [(1000.0, 0.072), (13534.0, 0.485)].into_iter()).unwrap();
+        let water = capillary_dt(1.0e-3, [(1000.0, 0.072)].into_iter()).unwrap();
+        assert!(pair <= water);
+    }
 
     #[test]
     fn boundary_masks_match_shader_bits() {

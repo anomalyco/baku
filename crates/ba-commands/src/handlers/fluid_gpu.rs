@@ -967,6 +967,7 @@ fn gpu_fluid_plan(
         "domain_max",
         "gravity",
         "fps",
+        "min_substeps",
         "max_substeps",
         "dry_witness",
         "memory_budget",
@@ -1159,6 +1160,9 @@ fn gpu_fluid_plan(
     }
     if let Some(value) = get(map, "fps") {
         domain.fps = number(value, "fps")?;
+    }
+    if let Some(value) = get(map, "min_substeps") {
+        domain.min_substeps = count(value, "min_substeps")?;
     }
     if let Some(value) = get(map, "max_substeps") {
         domain.max_substeps = count(value, "max_substeps")?;
