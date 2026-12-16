@@ -1,6 +1,10 @@
 override PHASES: bool = true;
 override AERATION: bool = true;
 override NUCLEATION: f32 = 0.0;
+// Drops stripped from a fast free surface by the air it moves through:
+// events per surface cell per second, and the gas Weber number where it starts.
+override AIR_SHEAR_RATE: f32 = 0.0;
+override AIR_SHEAR_WEBER: f32 = 40.0;
 // =============================================================================
 // liquid_g2p.wgsl (V3 — Centred Staggered MAC APIC/FLIP Gather, Substep-Invariant
 // Time-Rate Wall Adhesion, Per-Collider Sticky ABI, Distinct Stuck Count,
@@ -49,7 +53,7 @@ struct GpuSimParams {
 //   bit 1      stuck
 //   bit 2      spawn request ("wants" in whitewater spawn)
 //   bits 3..18 legacy 16-bit per-second hazard phase accumulator
-//   bits 19..20 spawn kind: 0 spray, 1 foam, 2 bubble
+//   bits 19..20 spawn kind: 0 spray, 1 foam, 2 bubble, 3 spray stripped by the air
 //   bit 21     spawn edge flag (obstacle/closed-domain-wall edge birth)
 const FLAG_ALIVE: u32 = 1u;
 const FLAG_STUCK: u32 = 2u;
@@ -62,6 +66,7 @@ const FLAG_EDGE_BIT: u32 = 1u << 21u;
 const KIND_SPRAY: u32 = 0u;
 const KIND_FOAM: u32 = 1u;
 const KIND_BUBBLE: u32 = 2u;
+const KIND_STRIPPED: u32 = 3u;
 
 @group(0) @binding(0) var<uniform> params: GpuSimParams;
 @group(0) @binding(1) var<storage, read_write> particles: array<GpuParticle>;
@@ -583,6 +588,17 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
     }
   }
 
+  // ---- Aerodynamic stripping [s^-1] ----
+  // A free jet has no crest and feels no impact, yet above a gas Weber
+  // number of a few tens the air tears drops off its surface. The slip is
+  // measured against the wind, on the scale of a cell.
+  var shear_rate_s = 0.0;
+  if (AERATION && AIR_SHEAR_RATE > 0.0 && params.whitewater_cfg.w > 0.0 && legacy_surface) {
+    let slip = v_new - params.force_field.xyz;
+    let weber_air = 1.2 * dot(slip, slip) * dx / max(1e-6, params.fluid_phys.w);
+    shear_rate_s = AIR_SHEAR_RATE * smoothstep(AIR_SHEAR_WEBER, 4.0 * AIR_SHEAR_WEBER, weber_air);
+  }
+
   // ---- Foam hazards [s^-1], gated by whitewater and bubble_radius_mm (foam_b.w). ----
   var trapped_rate_s = 0.0;
   var crest_rate_s = 0.0;
@@ -626,6 +642,7 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
   crest_rate_s *= share;
   vort_rate_s *= share;
   edge_rate_s *= share;
+  shear_rate_s *= share;
   // Exsolution, independent of mechanical air entrainment. Use the
   // gas-facing fraction in the direction of buoyancy; a side wall or
   // bottom with a sparse particle stencil is not a free surface.
@@ -639,7 +656,8 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
     let dissolved = 0.008*smoothstep(0.72,0.95,mass);
     gas_rate_s = share*NUCLEATION*(exposed+dissolved);
   }
-  let sum_rate_s = spray_rate_s + trapped_rate_s + crest_rate_s + vort_rate_s + edge_rate_s + gas_rate_s;
+  let ballistic_rate_s = spray_rate_s + shear_rate_s;
+  let sum_rate_s = ballistic_rate_s + trapped_rate_s + crest_rate_s + vort_rate_s + edge_rate_s + gas_rate_s;
   let total_rate_s = min(sum_rate_s, 64.0);
   var wants_spawn = false;
   var spawn_kind = KIND_SPRAY;
@@ -654,10 +672,12 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
       let pick = mark * sum_rate_s;
       if (pick >= sum_rate_s-gas_rate_s && gas_rate_s>0.0) {
         spawn_kind=select(KIND_FOAM,KIND_BUBBLE,mass>0.72);
-      } else if (pick >= spray_rate_s) {
+      } else if (pick >= ballistic_rate_s) {
         spawn_edge = pick >= sum_rate_s - gas_rate_s - edge_rate_s;
-        let entrained = !spawn_edge && pick >= spray_rate_s + crest_rate_s && mass > 0.52;
+        let entrained = !spawn_edge && pick >= ballistic_rate_s + crest_rate_s && mass > 0.52;
         spawn_kind = select(KIND_FOAM, KIND_BUBBLE, entrained);
+      } else if (pick >= spray_rate_s) {
+        spawn_kind = KIND_STRIPPED;
       }
     }
   }

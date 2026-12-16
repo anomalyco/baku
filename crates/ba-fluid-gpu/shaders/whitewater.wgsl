@@ -2,6 +2,9 @@
 // followed by the shared swept drift in collider_sdf.wgsl.
 
 override CARBONATED: bool = false;
+// Share of its slip against the air that a stripped drop gets along the
+// outward normal of the surface it leaves.
+override AIR_SHEAR_EJECT: f32 = 0.12;
 struct GpuSimParams {
   grid_dims: vec4<u32>,
   domain_min_dx: vec4<f32>,
@@ -355,9 +358,12 @@ fn spawn_whitewater(
       let strain2 = dot(p.c0_wet.xyz, p.c0_wet.xyz) + dot(p.c1_age.xyz, p.c1_age.xyz)
                   + dot(p.c2_flags.xyz, p.c2_flags.xyz);
       let we = params.fluid_phys.x * dx * dx * dx * strain2 / (16.0 * max(1e-6, params.fluid_phys.w));
-      let fine = mix(size,sqrt(size)*size,smoothstep(12.0,80.0,we));
+      // Bit pattern 3 marks a drop torn off by the air. That is primary
+      // atomisation: the whole spectrum up to the largest drop a cell holds.
+      let stripped = ((bitcast<u32>(p.c2_flags.w) >> 19u) & 3u) == 3u;
+      let fine = mix(size,sqrt(size)*size,select(smoothstep(12.0,80.0,we),0.0,stripped));
       let speed = length(p.vel_vol.xyz);
-      let max_r = max(1e-5,min(0.14*dx,params.witness_max.w));
+      let max_r = select(max(1e-5,min(0.14*dx,params.witness_max.w)),radius_limit(),stripped);
       var radius = spectrum(fine, params.extra.y,max_r);
       var lifetime = params.extra.w;
       var kind = 0.0;
@@ -379,13 +385,22 @@ fn spawn_whitewater(
           radius = bubble_spectrum(size,bubble_r);
         }
       }
-      let vel = p.vel_vol.xyz + (rand - vec3<f32>(0.5)) * (select(0.08,0.35,kind==0.0) * speed);
+      var vel = p.vel_vol.xyz + (rand - vec3<f32>(0.5)) * (select(0.08,0.35,kind==0.0) * speed);
+      let g=(p.pos_mass.xyz-params.domain_min_dx.xyz)*params.domain_max_inv_dx.w;
+      if (stripped) {
+        // It keeps the speed of the surface and leaves along the outward
+        // normal; from there the drag sorts the drops by size.
+        let slip = length(p.vel_vol.xyz - params.force_field.xyz);
+        let grad = interface_sample(g).xyz;
+        let side = rand - vec3<f32>(0.5);
+        let out = normalize(select(side, grad, dot(grad, grad) > 1e-6) + 0.35 * side);
+        vel = p.vel_vol.xyz + out * (AIR_SHEAR_EJECT * slip * (0.4 + 1.2 * size)) + side * (0.06 * speed);
+      }
       // Birth at the pre-drift parent inside its collision skin. Newborn
       // and parent then receive exactly one swept drift.
       var record:PackedDrop;
       record.birth=params.extra.x;
       if(kind==1.0){record.x=7u<<29u; record.y=7u<<29u;}
-      let g=(p.pos_mass.xyz-params.domain_min_dx.xyz)*params.domain_max_inv_dx.w;
       record=set_position(record,g,params.grid_dims.xyz);
       if(lifetime>params.gravity_dt.w){
         whitewater[slot]=set_motion(record,vel,kind,radius,radius_limit(),lifetime,params.extra.w);

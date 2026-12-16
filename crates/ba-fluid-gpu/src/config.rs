@@ -753,6 +753,42 @@ pub struct WhitewaterConfig {
     /// Radius in metres. Independent of the particle support radius.
     pub radius_min_m: f32,
     pub radius_max_m: f32,
+    /// Spray torn off a fast free surface by the air. A free jet has no
+    /// crest and no impact, so without this it sheds nothing until it lands.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub air_shear: Option<AirShearConfig>,
+}
+
+/// Aerodynamic stripping of a free surface: the atomisation of a hose jet.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AirShearConfig {
+    /// Drops per surface cell per second once fully developed (s^-1).
+    pub rate: f32,
+    /// Gas Weber number `1.2 |v - wind|² dx / surface_tension` at which
+    /// stripping starts; it is fully developed at four times this.
+    pub weber: f32,
+    /// Share of its slip against the air that a drop gets along the outward
+    /// normal. The drag (`air_drag`, by radius) then opens the cone.
+    pub eject: f32,
+}
+
+impl Default for AirShearConfig {
+    fn default() -> Self {
+        Self {
+            rate: 60.0,
+            weber: 40.0,
+            eject: 0.12,
+        }
+    }
+}
+
+impl AirShearConfig {
+    pub fn validate(&self) -> FluidResult<()> {
+        check_finite_range("whitewater.air_shear.rate", self.rate, 0.0, 512.0)?;
+        check_finite_range("whitewater.air_shear.weber", self.weber, 0.01, 1e6)?;
+        check_finite_range("whitewater.air_shear.eject", self.eject, 0.0, 2.0)
+    }
 }
 
 impl Default for WhitewaterConfig {
@@ -766,6 +802,7 @@ impl Default for WhitewaterConfig {
             lifetime_s: 1.5,
             radius_min_m: 0.00009,
             radius_max_m: 0.0011,
+            air_shear: None,
         }
     }
 }
@@ -781,6 +818,7 @@ impl WhitewaterConfig {
             lifetime_s: 2.0,
             radius_min_m: 0.00012,
             radius_max_m: 0.00125,
+            air_shear: None,
         }
     }
 
@@ -811,6 +849,9 @@ impl WhitewaterConfig {
         )?;
         check_finite_range("whitewater.air_drag", self.air_drag, 0.0, 100.0)?;
         check_finite_range("whitewater.lifetime_s", self.lifetime_s, 0.01, 600.0)?;
+        if let Some(shear) = &self.air_shear {
+            shear.validate()?;
+        }
         Ok(())
     }
 }

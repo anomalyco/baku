@@ -260,6 +260,7 @@ fn invalid_domain() -> DomainConfig {
 
 fn valid_liquid_emitter() -> LiquidEmitter {
     LiquidEmitter {
+        keyframes: Vec::new(),
         phase: None,
         id: "drop".into(),
         shape: LiquidEmitterShape::Sphere {
@@ -278,6 +279,7 @@ fn valid_liquid_emitter() -> LiquidEmitter {
 
 fn invalid_liquid_emitter() -> LiquidEmitter {
     LiquidEmitter {
+        keyframes: Vec::new(),
         shape: LiquidEmitterShape::Sphere {
             center: [f32::NAN, 0.0, 0.0],
             radius: 0.15,

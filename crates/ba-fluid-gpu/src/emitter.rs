@@ -315,9 +315,113 @@ impl LiquidEmitterShape {
     }
 }
 
+/// One state of a keyed `Jet` nozzle. A channel a key leaves out is
+/// interpolated between the keys that carry it, and stays at the emitter's
+/// own value when none does. Frames count as collider keys do: integer `f`
+/// is the end of the step that produces frame `f`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmitterKeyframe {
+    pub frame: i32,
+    /// Nozzle mouth center (m).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<[f32; 3]>,
+    /// Ejection axis; normalized after interpolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<[f32; 3]>,
+    /// Nozzle radius (m).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f32>,
+    /// Speed along the interpolated direction (m/s). An emitter keys either
+    /// this or `initial_velocity`, not both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_velocity: Option<[f32; 3]>,
+    /// Half-angle of the cone the jet opens into (rad): the rim leaves at
+    /// this angle to the axis, the centre along it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spread: Option<f32>,
+    /// Turbulence the jet carries out of the nozzle: rms lateral velocity
+    /// as a share of its speed. It is frozen into the column, so lumps,
+    /// sheets and ligaments work their way out of it downstream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turbulence: Option<f32>,
+    /// Size of the largest eddies (m); the nozzle radius when not keyed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turbulence_scale: Option<f32>,
+}
+
+/// A jet nozzle at one instant.
+#[derive(Debug, Clone, Copy)]
+struct Nozzle {
+    origin: [f32; 3],
+    axis: [f32; 3],
+    radius: f32,
+    velocity: [f32; 3],
+    spread: f32,
+    turbulence: f32,
+    eddy: f32,
+}
+
+impl Nozzle {
+    fn lerp(self, other: Self, t: f32) -> Self {
+        let mix = |a: [f32; 3], b: [f32; 3]| std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t);
+        let scalar = |a: f32, b: f32| a + (b - a) * t;
+        Self {
+            origin: mix(self.origin, other.origin),
+            axis: normalize_or(mix(self.axis, other.axis), self.axis),
+            radius: scalar(self.radius, other.radius),
+            velocity: mix(self.velocity, other.velocity),
+            spread: scalar(self.spread, other.spread),
+            turbulence: scalar(self.turbulence, other.turbulence),
+            eddy: scalar(self.eddy, other.eddy),
+        }
+    }
+}
+
+/// Smooth vector noise on a unit lattice, each component in -1..1.
+fn lattice_noise(p: [f32; 3], salt: u64) -> [f32; 3] {
+    let cell = p.map(f32::floor);
+    let t: [f32; 3] = std::array::from_fn(|k| {
+        let f = p[k] - cell[k];
+        f * f * (3. - 2. * f)
+    });
+    let mut out = [0.; 3];
+    for corner in 0..8_usize {
+        let mut weight = 1.;
+        let mut key = salt;
+        for k in 0..3 {
+            let bit = (corner >> k) & 1;
+            weight *= if bit == 1 { t[k] } else { 1. - t[k] };
+            let site = (cell[k] as i64 + bit as i64) as u64;
+            key = splitmix64(key ^ site.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        }
+        for (c, value) in out.iter_mut().enumerate() {
+            *value += weight * (2. * unit_from_bits(splitmix64(key.wrapping_add(c as u64))) - 1.);
+        }
+    }
+    out
+}
+
+/// Two octaves of [`lattice_noise`], scaled so that the first two
+/// components together have a root mean square of one.
+fn eddies(p: [f32; 3], salt: u64) -> [f32; 3] {
+    let coarse = lattice_noise(p, salt);
+    let fine = lattice_noise(p.map(|x| 2. * x + 17.3), salt ^ 0x5bd1_e995);
+    std::array::from_fn(|k| EDDY_GAIN * (coarse[k] + 0.5 * fine[k]))
+}
+
+const EDDY_GAIN: f32 = 1.84;
+
 /// A liquid (APIC/MLS-MPM) particle source.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiquidEmitter {
+    /// Keys of a moving `Jet`: origin, direction, radius and speed over
+    /// time. The plug of each frame is sheared along them, so a nozzle that
+    /// sweeps draws a curve, not a fan of straight sticks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keyframes: Vec<EmitterKeyframe>,
     /// Optional per-emitter recipe. A bare preset name is also accepted.
     #[serde(
         default,
@@ -365,6 +469,7 @@ impl LiquidEmitter {
             )));
         }
         check_range("jitter", self.jitter, 0.0, 1.0)?;
+        self.validate_keys()?;
         if let Some(end) = self.end_frame
             && end < self.start_frame
         {
@@ -374,6 +479,139 @@ impl LiquidEmitter {
             )));
         }
         Ok(())
+    }
+
+    fn validate_keys(&self) -> FluidResult<()> {
+        if self.keyframes.is_empty() {
+            return Ok(());
+        }
+        let id = &self.id;
+        if !matches!(self.shape, LiquidEmitterShape::Jet { .. }) {
+            return Err(FluidError::InvalidConfig(format!(
+                "{id}: keyframes move a jet nozzle; use shape Jet"
+            )));
+        }
+        let (mut speed, mut velocity) = (false, false);
+        for (i, k) in self.keyframes.iter().enumerate() {
+            if i > 0 && k.frame <= self.keyframes[i - 1].frame {
+                return Err(FluidError::InvalidConfig(format!(
+                    "{id}: keyframes must be strictly increasing (frame {})",
+                    k.frame
+                )));
+            }
+            if let Some(origin) = k.origin {
+                check_coord("keyframe.origin", origin)?;
+            }
+            if let Some(direction) = k.direction {
+                check_direction("keyframe.direction", direction)?;
+            }
+            if let Some(radius) = k.radius {
+                check_range("keyframe.radius", radius, MIN_EXTENT_M, MAX_EXTENT_M)?;
+            }
+            if let Some(s) = k.speed {
+                check_range("keyframe.speed", s, 0.0, MAX_SPEED_MPS)?;
+            }
+            if let Some(v) = k.initial_velocity {
+                check_coord("keyframe.initial_velocity", v)?;
+                check_range("keyframe.initial_velocity", vec_norm(v), 0.0, MAX_SPEED_MPS)?;
+            }
+            if let Some(spread) = k.spread {
+                check_range("keyframe.spread", spread, 0.0, 1.2)?;
+            }
+            if let Some(turbulence) = k.turbulence {
+                check_range("keyframe.turbulence", turbulence, 0.0, 1.0)?;
+            }
+            if let Some(scale) = k.turbulence_scale {
+                check_range(
+                    "keyframe.turbulence_scale",
+                    scale,
+                    MIN_EXTENT_M,
+                    MAX_EXTENT_M,
+                )?;
+            }
+            speed |= k.speed.is_some();
+            velocity |= k.initial_velocity.is_some();
+        }
+        if speed && velocity {
+            return Err(FluidError::InvalidConfig(format!(
+                "{id}: key either speed (along the keyed direction) or initial_velocity, not both"
+            )));
+        }
+        Ok(())
+    }
+
+    /// One keyed channel at source time `t`: linear between the keys that
+    /// carry it, held before the first and after the last.
+    fn channel<const N: usize>(
+        &self,
+        t: f64,
+        pick: impl Fn(&EmitterKeyframe) -> Option<[f32; N]>,
+    ) -> Option<[f32; N]> {
+        let mut before: Option<(f64, [f32; N])> = None;
+        for k in &self.keyframes {
+            let Some(value) = pick(k) else { continue };
+            let frame = f64::from(k.frame);
+            if frame >= t {
+                return Some(match before {
+                    Some((f0, v0)) => {
+                        let u = ((t - f0) / (frame - f0)) as f32;
+                        std::array::from_fn(|i| v0[i] + (value[i] - v0[i]) * u)
+                    }
+                    None => value,
+                });
+            }
+            before = Some((frame, value));
+        }
+        before.map(|(_, value)| value)
+    }
+
+    /// The nozzle of a jet at source time `t` (frames).
+    fn nozzle(&self, t: f64) -> Option<Nozzle> {
+        let LiquidEmitterShape::Jet {
+            origin,
+            direction,
+            radius,
+        } = self.shape
+        else {
+            return None;
+        };
+        let axis = normalize_or(
+            self.channel(t, |k| k.direction).unwrap_or(direction),
+            [0., 0., 1.],
+        );
+        let scalar = |pick: fn(&EmitterKeyframe) -> Option<f32>| {
+            self.channel(t, |k| pick(k).map(|x| [x])).map(|x| x[0])
+        };
+        let radius = scalar(|k| k.radius).unwrap_or(radius);
+        Some(Nozzle {
+            origin: self.channel(t, |k| k.origin).unwrap_or(origin),
+            axis,
+            radius,
+            spread: scalar(|k| k.spread).unwrap_or(0.),
+            turbulence: scalar(|k| k.turbulence).unwrap_or(0.),
+            eddy: scalar(|k| k.turbulence_scale).unwrap_or(radius),
+            velocity: match self.channel(t, |k| k.speed.map(|s| [s])) {
+                Some([speed]) => axis.map(|a| a * speed),
+                None => self
+                    .channel(t, |k| k.initial_velocity)
+                    .unwrap_or(self.initial_velocity),
+            },
+        })
+    }
+
+    /// This emitter as it stands at source time `t`, without its keys.
+    pub fn at(&self, t: f64) -> Self {
+        let mut still = self.clone();
+        if let (false, Some(n)) = (self.keyframes.is_empty(), self.nozzle(t)) {
+            still.shape = LiquidEmitterShape::Jet {
+                origin: n.origin,
+                direction: n.axis,
+                radius: n.radius,
+            };
+            still.initial_velocity = n.velocity;
+            still.keyframes.clear();
+        }
+        still
     }
 
     /// Whether this emitter seeds particles on `frame` (before domain clipping).
@@ -415,18 +653,33 @@ impl LiquidEmitter {
         // successive cumulative budgets rather than independently rounding
         // counts carries fractional marker debt across ticks. Rejection
         // does not turn into an unphysical catch-up burst.
+        // The plug of this tick ends at the nozzle of source time frame + 1.
+        let now = f64::from(frame) + 1.;
         if self.continuous
             && (domain.liquid.metered_inlet || domain.liquid.lip_inlet)
-            && let LiquidEmitterShape::Jet {
-                origin,
-                direction,
-                radius,
-            } = self.shape
+            && let Some(mid) = self.nozzle(now - 0.5)
         {
-            let axis = normalize_or(direction, [0., 0., 1.]);
-            let velocity = geometry.limit_velocity(self.initial_velocity);
-            let speed =
-                (velocity[0] * axis[0] + velocity[1] * axis[1] + velocity[2] * axis[2]).max(0.);
+            // A keyed nozzle is sampled along the tick: the marker a
+            // fraction `a` of the plug downstream left it `a` frames ago.
+            const SPANS: usize = 16;
+            let keyed: Vec<Nozzle> = if self.keyframes.is_empty() {
+                Vec::new()
+            } else {
+                (0..=SPANS)
+                    .filter_map(|i| self.nozzle(now - i as f64 / SPANS as f64))
+                    .collect()
+            };
+            let along = |n: &Nozzle| {
+                let v = geometry.limit_velocity(n.velocity);
+                (v[0] * n.axis[0] + v[1] * n.axis[1] + v[2] * n.axis[2]).max(0.)
+            };
+            let Nozzle {
+                origin,
+                axis,
+                radius,
+                ..
+            } = mid;
+            let speed = along(&mid);
             let length = speed * domain.frame_dt();
             let per_tick = std::f64::consts::PI * f64::from(radius).powi(2) * f64::from(length)
                 / f64::from(geometry.rest_volume);
@@ -440,6 +693,11 @@ impl LiquidEmitter {
                 mass: geometry.mass_for(self.particles_per_cell),
             };
             let (u, v) = orthonormal_basis(axis);
+            // The eddies belong to the emitter, not to the frame's seed.
+            let salt = self
+                .id
+                .bytes()
+                .fold(0x243f_6a88_85a3_08d3, |h, b| splitmix64(h ^ u64::from(b)));
             // Equal-area disk and a stratified swept interval. The source
             // origin is the upstream plane, one tick behind the visible lip;
             // with lip_inlet the session seeds after the step instead, and
@@ -453,17 +711,56 @@ impl LiquidEmitter {
                         as f32)
                         .sqrt();
                 let theta = TAU * ((i as f64 * 0.618033988749895).fract() as f32 + rotation);
-                let axial = length
-                    * ((i as f64 * 0.4142135623730951).fract() as f32
-                        + ctx.unit(0, 2) * ctx.jitter)
-                        .fract();
+                let fraction = ((i as f64 * 0.4142135623730951).fract() as f32
+                    + ctx.unit(0, 2) * ctx.jitter)
+                    .fract();
                 let (sin, cos) = theta.sin_cos();
-                let p = std::array::from_fn(|k| {
-                    origin[k] + axis[k] * axial + r * (cos * u[k] + sin * v[k])
+                if keyed.is_empty() {
+                    let axial = length * fraction;
+                    let p = std::array::from_fn(|k| {
+                        origin[k] + axis[k] * axial + r * (cos * u[k] + sin * v[k])
+                    });
+                    push_particle(&mut out, &geometry, ctx.mass, p, self.initial_velocity);
+                    continue;
+                }
+                let span = fraction * SPANS as f32;
+                let at = (span as usize).min(SPANS - 1);
+                let n = keyed[at].lerp(keyed[at + 1], span - at as f32);
+                let speed = along(&n);
+                let since = domain.frame_dt() * fraction;
+                let (u, v) = orthonormal_basis(n.axis);
+                let (a, b) = (cos * r / radius, sin * r / radius);
+                // The rim leaves at the spread angle. Turbulence is a field
+                // frozen into the column: lateral coordinates in the nozzle
+                // and the length that has left it so far.
+                let mut lateral = [a * n.spread.tan(), b * n.spread.tan(), 0.];
+                if n.turbulence > 0. {
+                    let run = speed * domain.frame_dt() * (now as f32 - fraction);
+                    let q = [a * n.radius, b * n.radius, -run].map(|x| x / n.eddy);
+                    let e = eddies(q, salt);
+                    lateral = [
+                        lateral[0] + n.turbulence * e[0],
+                        lateral[1] + n.turbulence * e[1],
+                        0.5 * n.turbulence * e[2],
+                    ];
+                }
+                let extra: [f32; 3] = std::array::from_fn(|k| {
+                    speed * (lateral[0] * u[k] + lateral[1] * v[k] + lateral[2] * n.axis[k])
                 });
-                push_particle(&mut out, &geometry, ctx.mass, p, self.initial_velocity);
+                let p = std::array::from_fn(|k| {
+                    n.origin[k]
+                        + n.radius * (a * u[k] + b * v[k])
+                        + (n.axis[k] * speed + extra[k]) * since
+                });
+                let velocity = std::array::from_fn(|k| n.velocity[k] + extra[k]);
+                push_particle(&mut out, &geometry, ctx.mass, p, velocity);
             }
             return Ok(out);
+        }
+        if !self.keyframes.is_empty() {
+            return self
+                .at(now)
+                .emit_particles(domain, frame, seed, max_to_emit);
         }
         let mesh = match &self.shape {
             LiquidEmitterShape::MeshSurface {
@@ -1506,6 +1803,7 @@ mod tests {
 
     fn emitter(shape: LiquidEmitterShape) -> LiquidEmitter {
         LiquidEmitter {
+            keyframes: Vec::new(),
             phase: None,
             id: "test-emitter".to_string(),
             shape,
@@ -2596,6 +2894,7 @@ mod metered_nozzle {
             };
             d.liquid.metered_inlet = true;
             let mut e = LiquidEmitter {
+                keyframes: Vec::new(),
                 id: "low".into(),
                 enabled: true,
                 start_frame: 0,
@@ -2625,5 +2924,215 @@ mod metered_nozzle {
             e.continuous = false;
             assert!(!e.emit_particles(&d, 0, 0, 5000).unwrap().is_empty());
         }
+    }
+
+    fn keyed() -> (DomainConfig, LiquidEmitter) {
+        let mut d = DomainConfig {
+            resolution: [80, 80, 40],
+            domain_min: [-1., -1., 0.],
+            domain_max: [1., 1., 1.],
+            fps: 24.,
+            ..Default::default()
+        };
+        d.liquid.lip_inlet = true;
+        let key = |frame: i32, yaw: f32, radius, speed| EmitterKeyframe {
+            frame,
+            origin: Some([0.1 * frame as f32 - 0.5, 0., 0.5]),
+            direction: Some([yaw.cos(), yaw.sin(), 0.]),
+            radius: Some(radius),
+            speed: Some(speed),
+            initial_velocity: None,
+            spread: None,
+            turbulence: None,
+            turbulence_scale: None,
+        };
+        let e = LiquidEmitter {
+            keyframes: vec![key(1, 0., 0.05, 6.), key(3, 1., 0.1, 12.)],
+            id: "hose".into(),
+            enabled: true,
+            start_frame: 0,
+            end_frame: None,
+            continuous: true,
+            phase: None,
+            particles_per_cell: 8,
+            jitter: 0.5,
+            initial_velocity: [0.; 3],
+            shape: LiquidEmitterShape::Jet {
+                origin: [0.; 3],
+                direction: [0., 0., 1.],
+                radius: 0.02,
+            },
+        };
+        (d, e)
+    }
+
+    #[test]
+    fn a_keyed_nozzle_shears_the_plug_of_a_frame_along_its_keys() {
+        let (d, e) = keyed();
+        let dt = 1. / 24.;
+        // The step of frame 1 covers source times 1..2: from the first key
+        // to halfway to the second.
+        let plug = e.emit_particles(&d, 1, 7, 1_000_000).unwrap();
+        let cell = f64::from(d.voxel_size()).powi(3) / 8.;
+        let expected = std::f64::consts::PI * 0.0625_f64.powi(2) * 7.5 * f64::from(dt) / cell;
+        assert!(
+            (plug.len() as f64 / expected - 1.).abs() < 0.02,
+            "{} markers, expected {expected}",
+            plug.len()
+        );
+        let (mut near, mut far) = (f32::MAX, 0_f32);
+        for p in &plug {
+            let v = [p.vel_vol[0], p.vel_vol[1], p.vel_vol[2]];
+            let speed = vec_norm(v);
+            assert!((5.999..=9.001).contains(&speed), "{speed}");
+            // The marker that left the nozzle `a` frames ago carries the
+            // state of that instant, and has travelled since.
+            let a = (9. - speed) / 3.;
+            (near, far) = (near.min(a), far.max(a));
+            let t = 0.5 - 0.5 * a;
+            let axis = normalize_or(
+                [1. + (1_f32.cos() - 1.) * t, 1_f32.sin() * t, 0.],
+                [1., 0., 0.],
+            );
+            let dir = v.map(|x| x / speed);
+            assert!(vec_norm(sub(dir, axis)) < 2e-3, "{dir:?} vs {axis:?}");
+            let rel = sub(
+                [p.pos_mass[0], p.pos_mass[1], p.pos_mass[2]],
+                [-0.3 - 0.1 * a, 0., 0.5],
+            );
+            let axial = rel[0] * dir[0] + rel[1] * dir[1] + rel[2] * dir[2];
+            assert!((axial - speed * dt * a).abs() < 2e-3, "{axial} at {a}");
+            let off = vec_norm(std::array::from_fn(|k| rel[k] - axial * dir[k]));
+            assert!(off < 0.075 - 0.025 * a + 2e-3, "{off} at {a}");
+        }
+        assert!(near < 0.01 && far > 0.99, "{near}..{far}");
+        // Past its last key the nozzle holds it.
+        for p in e.emit_particles(&d, 9, 7, 1_000_000).unwrap() {
+            let v = [p.vel_vol[0], p.vel_vol[1], p.vel_vol[2]];
+            assert!(vec_norm(sub(v, [12. * 1_f32.cos(), 12. * 1_f32.sin(), 0.])) < 1e-3);
+        }
+        assert!(matches!(
+            e.at(2.).shape,
+            LiquidEmitterShape::Jet { radius, .. } if (radius - 0.075).abs() < 1e-6
+        ));
+    }
+
+    #[test]
+    fn a_keyed_jet_opens_into_a_cone_and_carries_frozen_turbulence() {
+        let (d, mut e) = keyed();
+        let state = |spread, turbulence: Option<(f32, f32)>| EmitterKeyframe {
+            frame: 0,
+            origin: Some([-0.5, 0., 0.5]),
+            direction: Some([1., 0., 0.]),
+            radius: Some(0.1),
+            speed: Some(10.),
+            initial_velocity: None,
+            spread,
+            turbulence: turbulence.map(|t| t.0),
+            turbulence_scale: turbulence.map(|t| t.1),
+        };
+        // The rim leaves at the spread angle, the centre along the axis.
+        e.keyframes = vec![state(Some(0.2), None)];
+        let dt = 1. / 24.;
+        for p in e.emit_particles(&d, 2, 7, 1_000_000).unwrap() {
+            // Where it left the nozzle plane: back along its own velocity.
+            let since = (p.pos_mass[0] + 0.5) / 10.;
+            assert!((-1e-4..=dt + 1e-4).contains(&since), "{since}");
+            for k in 1..3 {
+                let left = p.pos_mass[k] - [0., 0., 0.5][k] - p.vel_vol[k] * since;
+                let cone = 10. * 0.2_f32.tan() * left / 0.1;
+                assert!(
+                    (p.vel_vol[k] - cone).abs() < 2e-3,
+                    "{} vs {cone}",
+                    p.vel_vol[k]
+                );
+            }
+            assert!((p.vel_vol[0] - 10.).abs() < 1e-4);
+        }
+        // Turbulence: lateral rms of the asked share of the speed, the same
+        // field from one frame to the next whatever the frame's seed.
+        e.keyframes = vec![state(None, Some((0.1, 0.03)))];
+        let lateral = |e: &LiquidEmitter, frame, seed| {
+            let plug = e.emit_particles(&d, frame, seed, 1_000_000).unwrap();
+            let sum: f64 = plug
+                .iter()
+                .map(|p| f64::from(p.vel_vol[1]).powi(2) + f64::from(p.vel_vol[2]).powi(2))
+                .sum();
+            ((sum / plug.len() as f64).sqrt(), plug)
+        };
+        let (rms, _) = lateral(&e, 2, 7);
+        assert!((rms / 1.0 - 1.).abs() < 0.2, "lateral rms {rms} m/s");
+        // A marker at the lip now and one at the far end of the next plug
+        // left the nozzle at the same instant: same eddy.
+        e.keyframes = vec![state(None, Some((0.1, 0.2)))];
+        let (rms, first) = lateral(&e, 2, 7);
+        let (_, next) = lateral(&e, 3, 99);
+        let mut pairs = 0;
+        let mut apart = 0_f64;
+        for a in first
+            .iter()
+            .filter(|p| p.pos_mass[0] + 0.5 < 0.01)
+            .take(300)
+        {
+            let twin = next
+                .iter()
+                .filter(|p| (p.pos_mass[0] + 0.5 - 10. * dt).abs() < 0.01)
+                .min_by(|p, q| {
+                    let off = |m: &&GpuParticle| {
+                        // Undo the lateral drift of a frame in the air.
+                        let y = m.pos_mass[1] - m.vel_vol[1] * dt - a.pos_mass[1];
+                        let z = m.pos_mass[2] - m.vel_vol[2] * dt - a.pos_mass[2];
+                        y * y + z * z
+                    };
+                    off(p).total_cmp(&off(q))
+                })
+                .unwrap();
+            apart += f64::from(
+                (twin.vel_vol[1] - a.vel_vol[1]).powi(2) + (twin.vel_vol[2] - a.vel_vol[2]).powi(2),
+            );
+            pairs += 1;
+        }
+        let apart = (apart / f64::from(pairs)).sqrt();
+        assert!(
+            pairs > 50 && apart < 0.3 * rms,
+            "{pairs} pairs differ by {apart} of {rms} m/s"
+        );
+    }
+
+    #[test]
+    fn nozzle_keys_are_validated() {
+        let (_, good) = keyed();
+        good.validate().unwrap();
+        let mut both = good.clone();
+        both.keyframes[1].initial_velocity = Some([1., 0., 0.]);
+        let mut order = good.clone();
+        order.keyframes[1].frame = 1;
+        let mut ball = good.clone();
+        ball.shape = LiquidEmitterShape::Sphere {
+            center: [0.; 3],
+            radius: 0.1,
+        };
+        let mut thin = good.clone();
+        thin.keyframes[0].radius = Some(0.);
+        for (bad, what) in [
+            (both, "not both"),
+            (order, "increasing"),
+            (ball, "use shape Jet"),
+            (thin, "keyframe.radius"),
+        ] {
+            let error = bad.validate().unwrap_err().to_string();
+            assert!(error.contains(what), "{error}");
+        }
+        let json = serde_json::to_value(&good).unwrap();
+        assert_eq!(json["keyframes"][1]["speed"], 12.0);
+        assert!(json["keyframes"][1].get("initial_velocity").is_none());
+        let mut plain = good;
+        plain.keyframes.clear();
+        assert!(
+            serde_json::to_value(&plain)
+                .unwrap()
+                .get("keyframes")
+                .is_none()
+        );
     }
 }

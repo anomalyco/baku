@@ -10,6 +10,7 @@ use ba_fluid_gpu::{
 
 fn source(id: &str, shape: Shape, initial_velocity: [f32; 3], jitter: f32) -> LiquidEmitter {
     LiquidEmitter {
+        keyframes: Vec::new(),
         phase: None,
         id: id.into(),
         shape,

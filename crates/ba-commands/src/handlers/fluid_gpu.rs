@@ -22,7 +22,7 @@ use ba_fluid_gpu::collider::Collider;
 use ba_fluid_gpu::config::{
     BoundaryMask, DomainConfig, GasConfig, GasPreset, LiquidPreset, SolverMode,
 };
-use ba_fluid_gpu::emitter::{GasEmitter, LiquidEmitter};
+use ba_fluid_gpu::emitter::{EmitterKeyframe, GasEmitter, LiquidEmitter};
 use ba_fluid_gpu::sequence::{Binding, Layer, MANIFEST, Output, Sequence, Sidecar};
 use ba_fluid_gpu::session::FluidSession;
 use ba_fluid_gpu::{FluidError, LiquidRecipe, MAX_GRID_RES, MIN_GRID_RES};
@@ -349,6 +349,7 @@ pub fn run_gpu_fluid_bake(
             if !shift_window(&mut emitter.start_frame, &mut emitter.end_frame, origin) {
                 emitter.enabled = false;
             }
+            shift_keys(&mut emitter.keyframes, origin)?;
         }
     }
     if gpu_fluid.get("gas_emitters").is_some_and(|v| !v.is_null()) {
@@ -878,6 +879,22 @@ fn shift_window(start_frame: &mut u32, end_frame: &mut Option<u32>, frame_start:
         *end = step(*end);
     }
     true
+}
+
+/// Move nozzle keys onto the session's clock. They share the colliders'
+/// convention: scene frame `f` is the end of the step that produces it.
+fn shift_keys(keys: &mut [EmitterKeyframe], frame_start: i64) -> Result<(), CommandError> {
+    for key in keys {
+        key.frame = (i64::from(key.frame) - frame_start + 1)
+            .try_into()
+            .map_err(|_| {
+                validation(
+                    "Emitter keyframe outside the source clock",
+                    "Use keys in the signed 32-bit frame range.",
+                )
+            })?;
+    }
+    Ok(())
 }
 
 /// `overwrite` for a script bake: the flat `ba.fluid.solve({overwrite: false})` form,
@@ -2034,6 +2051,44 @@ mod tests {
         assert_eq!(plan.liquid[1].jitter, 0.5);
         assert!(!plan.liquid[1].continuous);
         assert_eq!(plan.liquid[1].particles_per_cell, 2);
+    }
+
+    #[test]
+    fn a_jet_takes_nozzle_keys_and_whitewater_takes_air_shear() {
+        let mut hose = plan(json!({
+            "preset": "blood",
+            "whitewater": {"air_shear": {"rate": 120}},
+            "emitters": [{
+                "shape": {"type": "jet", "origin": [0, 0, 1], "direction": [1, 0, 0], "radius": 0.1},
+                "continuous": true,
+                "keyframes": [
+                    {"frame": 12, "speed": 20, "turbulence": 0.06},
+                    {"frame": 16, "origin": [-0.1, 0, 1], "direction": [1, 0, 0.2], "speed": 24, "spread": 0.01},
+                ],
+            }],
+        }))
+        .unwrap();
+        let shear = hose.domain.liquid.whitewater.air_shear.unwrap();
+        assert_eq!((shear.rate, shear.weber, shear.eject), (120.0, 40.0, 0.12));
+        let keys = &mut hose.liquid[0].keyframes;
+        assert_eq!(keys[0].turbulence, Some(0.06));
+        assert_eq!(keys[1].origin, Some([-0.1, 0.0, 1.0]));
+        // A bake of 12.. with two frames of preroll starts its clock at 10:
+        // the key of scene frame 12 is the end of the third step.
+        shift_keys(keys, 10).unwrap();
+        assert_eq!((keys[0].frame, keys[1].frame), (3, 7));
+        // The session refuses keys on anything but a jet when it takes the emitter.
+        let ball = plan(json!({
+            "emitters": [{
+                "shape": {"type": "sphere", "center": [0, 0, 1], "radius": 0.1},
+                "keyframes": [{"frame": 1, "speed": 2}],
+            }],
+        }))
+        .unwrap();
+        let error = ball.liquid[0].validate().unwrap_err().to_string();
+        assert!(error.contains("use shape Jet"), "{error}");
+        let error = validation_error(json!({"whitewater": {"air_shear": {"speed": 1}}}));
+        assert!(error.message.contains("speed"), "{error:?}");
     }
 
     #[test]

@@ -635,6 +635,7 @@ impl GpuLiquidSolver {
             } else {
                 0.
             },
+            domain.liquid.whitewater.air_shear,
         )?;
 
         let (closed_mask, open_mask) = boundary_masks(domain.boundaries);
@@ -2631,7 +2632,9 @@ fn create_pipelines(
     mixed: bool,
     foam: bool,
     nucleation_rate: f32,
+    air_shear: Option<crate::config::AirShearConfig>,
 ) -> FluidResult<LiquidPipelines> {
+    let shear = air_shear.filter(|s| s.rate > 0.0);
     let p2g_module = compile_module(ctx, "liquid_p2g", crate::shaders::LIQUID_P2G)?;
     let grid_module = compile_module(
         ctx,
@@ -2771,6 +2774,11 @@ fn create_pipelines(
                 ("PHASES", f64::from(mixed)),
                 ("AERATION", f64::from(foam)),
                 ("NUCLEATION", f64::from(nucleation_rate)),
+                ("AIR_SHEAR_RATE", shear.map_or(0.0, |s| f64::from(s.rate))),
+                (
+                    "AIR_SHEAR_WEBER",
+                    f64::from(shear.unwrap_or_default().weber),
+                ),
             ],
         )?,
         secondary: if let Some(whitewater_module) = whitewater_module {
@@ -2789,12 +2797,16 @@ fn create_pipelines(
                     &whitewater_module,
                     "gather_history",
                 )?,
-                spawn: build_pipeline(
+                spawn: specialized(
                     device,
                     "liquid-spawn-spray",
                     &whitewater_layout,
                     &whitewater_module,
                     "spawn_whitewater",
+                    &[(
+                        "AIR_SHEAR_EJECT",
+                        f64::from(shear.unwrap_or_default().eject),
+                    )],
                 )?,
                 history_clear: build_pipeline(
                     device,

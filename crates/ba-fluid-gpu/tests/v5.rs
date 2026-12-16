@@ -26,6 +26,7 @@ fn domain(dx: f32) -> DomainConfig {
 }
 fn block(id: &str, min: [f32; 3], max: [f32; 3], phase: Option<PhaseConfig>) -> LiquidEmitter {
     LiquidEmitter {
+        keyframes: Vec::new(),
         phase,
         id: id.into(),
         shape: Shape::Box { min, max },

@@ -32,7 +32,7 @@ use crate::wetting::{self, Chart, Receiver};
 use glam::Vec3;
 
 /// Maximum number of liquid emitters a session accepts.
-pub const MAX_LIQUID_EMITTERS: usize = 64;
+pub const MAX_LIQUID_EMITTERS: usize = 256;
 /// Maximum number of gas/smoke emitters a session accepts.
 pub const MAX_GAS_EMITTERS: usize = 64;
 /// Maximum number of colliders a session accepts.
@@ -352,9 +352,10 @@ impl FluidSession {
         for (i, a) in enabled_emitters.iter().enumerate() {
             for b in &enabled_emitters[i + 1..] {
                 let start = a.start_frame.max(b.start_frame);
+                let now = f64::from(start) + 1.;
                 if a.is_active(start)
                     && b.is_active(start)
-                    && crate::overlap::sources(&a.shape, &b.shape, domain)
+                    && crate::overlap::sources(&a.at(now).shape, &b.at(now).shape, domain)
                 {
                     issues.push(SceneValidationIssue {
                         code: "OVERLAPPING_EMITTERS".into(),
@@ -381,8 +382,13 @@ impl FluidSession {
             }
             for c in &self.colliders {
                 if c.enabled
-                    && !c.keyframes.is_empty()
-                    && crate::overlap::obstacle(&e.shape, c, self.frame, domain)
+                    && (!c.keyframes.is_empty() || !e.keyframes.is_empty())
+                    && crate::overlap::obstacle(
+                        &e.at(f64::from(self.frame) + 1.).shape,
+                        c,
+                        self.frame,
+                        domain,
+                    )
                 {
                     return Ok(Some(overlap_issue(e, c, self.frame)));
                 }
@@ -1152,6 +1158,7 @@ mod tests {
         })
         .unwrap();
         s.add_emitter(LiquidEmitter {
+            keyframes: Vec::new(),
             phase: None,
             id: "drop".into(),
             shape: LiquidEmitterShape::Sphere {

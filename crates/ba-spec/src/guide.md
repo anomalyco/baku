@@ -359,6 +359,13 @@ physics
     trapped_air_rate:18,crest_threshold:0.3,vorticity_threshold:30,dissolve_rate_s:0.8,
     clumping:0.55,bubble_radius_mm:0.6,tint:[1,0.94,0.88]} tunes cellular froth.
   Keep .scalars files with the liquid cache; auto materials read mix_color and foam_density.
+  A hose: one continuous Jet with lip_inlet:true and keyframes:[{frame:1,origin,direction,radius,
+    speed,spread:0.01,turbulence:0.06,turbulence_scale:0.1}]. Channels interpolate key to key and
+    the plug of each frame is sheared along them, so a nozzle that sweeps draws a curve. turbulence
+    (rms lateral share of the speed, 0.04-0.08) is frozen into the column and works lumps and
+    ligaments out of it downstream; spread is the half-angle of its cone (rad). A straight jet has no
+    crest, so add whitewater:{air_shear:{rate:120,weber:40,eject:0.12}}: the air strips drops off any
+    free surface that moves fast through it, and air_drag sorts them by radius. Up to 256 emitters.
   Narrow-Band FLIP keeps a 3–4-cell collar at ≥1M slots (default 4M, up to 10M for
   large shots); set narrow_band:true|false or surface_particles_per_cell:12. Check
   liquid.narrow_band, liquid.reserved_bytes and surface_scale (2 by default; 1 on tight budgets).

@@ -44,6 +44,7 @@ fn shot() -> FluidSession {
 
 fn slug(s: &mut FluidSession, center: Vec3, n: Vec3) {
     s.add_emitter(LiquidEmitter {
+        keyframes: Vec::new(),
         phase: None,
         id: format!("slug{}", s.liquid_emitters().len()),
         shape: LiquidEmitterShape::Sphere {

@@ -199,6 +199,7 @@ fn fault_is_matched(err: &FluidError, fault: ConfigFault) -> bool {
 
 fn valid_liquid_emitter() -> LiquidEmitter {
     LiquidEmitter {
+        keyframes: Vec::new(),
         phase: None,
         id: "probe-drop".into(),
         shape: LiquidEmitterShape::Sphere {
@@ -745,6 +746,7 @@ impl EmitterCase {
 
     fn emitter(&self) -> LiquidEmitter {
         LiquidEmitter {
+            keyframes: Vec::new(),
             phase: None,
             id: format!("emitter-{}", self.shape_index),
             shape: self.shape(),
@@ -897,6 +899,7 @@ fn p_fluid_emitter_conservation_and_determinism() {
 
         // A shape that overfills the domain hits the budget exactly.
         let giant = LiquidEmitter {
+            keyframes: Vec::new(),
             phase: None,
             id: "giant".into(),
             shape: LiquidEmitterShape::Sphere {
@@ -2191,6 +2194,7 @@ fn p_fluid_v2_physics_and_ergonomics_regressions() {
         let mut s = FluidSession::new();
         s.init_domain(valid_domain(32, SolverMode::Liquid)).unwrap();
         s.add_emitter(LiquidEmitter {
+            keyframes: Vec::new(),
             phase: None,
             id: "inside_wall_core".into(),
             shape: LiquidEmitterShape::Sphere {
@@ -2236,6 +2240,7 @@ fn p_fluid_v2_physics_and_ergonomics_regressions() {
         s.init_domain(valid_domain(32, SolverMode::Liquid)).unwrap();
         for i in 0..8 {
             s.add_emitter(LiquidEmitter {
+                keyframes: Vec::new(),
                 phase: None,
                 id: format!("overlap_{i}"),
                 shape: LiquidEmitterShape::Sphere {
@@ -2413,6 +2418,7 @@ fn moving_seal(band: bool) {
     let mut s = FluidSession::new();
     s.init_domain(cfg).unwrap();
     s.add_emitter(LiquidEmitter {
+        keyframes: Vec::new(),
         phase: None,
         id: "head".into(),
         shape: LiquidEmitterShape::Box {
@@ -2638,6 +2644,7 @@ fn p_fluid_auto_receivers_cover_both_returns_and_back_not_polished_faces() {
             })
             .unwrap();
             s.add_emitter(LiquidEmitter {
+                keyframes: Vec::new(),
                 phase: None,
                 id: format!("splash-{id}"),
                 shape: LiquidEmitterShape::Sphere {
@@ -2782,6 +2789,7 @@ fn settled_patch(jitter: f32, filtered: bool) -> f64 {
     let mut s = FluidSession::new();
     s.init_domain(d).unwrap();
     s.add_emitter(LiquidEmitter {
+        keyframes: Vec::new(),
         phase: None,
         id: "level".into(),
         shape: LiquidEmitterShape::Box {
