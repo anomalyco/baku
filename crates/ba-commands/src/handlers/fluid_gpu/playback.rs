@@ -178,6 +178,43 @@ fn flow_fields(
     Ok(())
 }
 
+/// Native point clouds retain material slots on the temporary copy. Replace
+/// the point columns (including built-in radius) rather than appending aliases.
+#[cfg(feature = "farm")]
+pub(crate) fn upload_points(data: R, mut surface: Surface) -> Result<(), String> {
+    let mesh = &mut surface.mesh;
+    if !mesh.indices.is_empty() || mesh.vertex_count() > i32::MAX as usize {
+        return Err("invalid spray point cloud".into());
+    }
+    data.exec("resize", &[Arg::Num(mesh.vertex_count() as f64)])?;
+    if mesh.positions.is_empty() {
+        return Ok(());
+    }
+    let attrs = data.ptr("attributes")?;
+    let put = |name: &str, kind: &str, values: &mut [f32]| {
+        if let Some(attr) = attrs.named(name)? {
+            attr.ptr("data")?
+                .put(if kind == "FLOAT" { "value" } else { "vector" }, values)
+        } else {
+            field(data, name, kind, values)
+        }
+    };
+    put(
+        "position",
+        "FLOAT_VECTOR",
+        mesh.positions.as_flattened_mut(),
+    )?;
+    put(
+        "velocity",
+        "FLOAT_VECTOR",
+        mesh.velocities.as_flattened_mut(),
+    )?;
+    for (name, mut values) in surface.scalars {
+        put(name, "FLOAT", &mut values)?;
+    }
+    Ok(())
+}
+
 /// The cache reader validates every index before it reaches this point. Reuse
 /// the existing Mesh ID (and hence material slots, transforms and modifiers).
 /// Blender 5.3 consumes POINT custom_normal float3s directly as vertex normals.

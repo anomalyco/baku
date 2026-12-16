@@ -348,7 +348,7 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &BlenderEng
     let root = dir.path().canonicalize().unwrap();
     let cache = root.join("take");
     fs::create_dir(&cache).unwrap();
-    for frame in 1..=2 {
+    for frame in 1..=4 {
         let mesh = FluidMesh {
             positions: vec![[frame as f32, 0., 0.], [0., 1., 0.], [0., 0., 0.]],
             normals: vec![[0., 0., 1.]; 3],
@@ -409,7 +409,7 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &BlenderEng
     ob["baku_fluid_sequence_dir"]="//take";
     const v=D.volumes.new("Mist"); s.collection.objects.link(D.objects.new("Smoke",v));
     v.filepath="//take/smoke_0001.vdb"; v.is_sequence=true;
-    v.frame_start=1; v.frame_duration=2; v.frame_offset=0;
+    v.frame_start=1; v.frame_duration=4; v.frame_offset=0;
     "#,
     );
     engine
@@ -419,18 +419,45 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &BlenderEng
     {
         std::os::unix::fs::symlink(
             cache.join("frame_0001.bfluid"),
-            cache.join("frame_0003.bfluid"),
+            cache.join("frame_0005.bfluid"),
         )
         .unwrap();
         assert!(matches!(
-            Bundle::capture(engine, &root, &[3], true),
+            Bundle::capture(engine, &root, &[5], true),
             Err(render_export::ASSET_OUTSIDE_ROOT)
         ));
     }
-    let take = Bundle::capture(engine, &root, &[1, 2], true)
+    let layers = root.join("layers");
+    fs::create_dir(&layers).unwrap();
+    ba_fluid_gpu::sequence::write_test_take(&layers).unwrap();
+    script(
+        r#"
+    for(const layer of ["liquid","spray","wetting","thin_film","shallow_water","foam"]) {
+        const data = layer === "foam" ? D.pointclouds.new("Drops") : D.meshes.new(layer);
+        const ob = D.objects.new(layer,data);
+        C.scene.collection.objects.link(ob);
+        ob["baku_fluid_layer"] = layer;
+        ob["baku_fluid_sequence_dir"] = "//layers";
+    }
+    "#,
+    );
+    engine
+        .file_save(root.join("main.blend"), false, false)
+        .unwrap();
+    let sidecar = layers.join("spray_0001.scalars");
+    let saved = fs::read(&sidecar).unwrap();
+    fs::remove_file(&sidecar).unwrap();
+    assert!(matches!(
+        Bundle::capture(engine, &root, &[1], true),
+        Err(render_export::MISSING_DATA)
+    ));
+    fs::write(sidecar, saved).unwrap();
+    let take = Bundle::capture(engine, &root, &[1, 2, 3, 4], true)
         .unwrap()
         .unwrap();
     assert!(take.external());
+    assert!(take.bytes.ends_with(b"BAFLUID1"));
+    fs::remove_dir_all(layers).unwrap();
     let incoming = root.join("worker.blend");
     fs::write(&incoming, &take.bytes).unwrap();
     fs::remove_dir_all(&cache).unwrap();
@@ -443,9 +470,30 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &BlenderEng
         ba_farm::png::validate(&png, [64, 64]).unwrap();
     }
     engine.file_open_copy(&incoming).unwrap();
+    let mut transferred = memmap2::MmapMut::map_anon(take.bytes.len()).unwrap();
+    transferred.copy_from_slice(&take.bytes);
+    drop(take);
+    let take = Bundle::parse(transferred.make_read_only().unwrap()).unwrap();
     take.eligible(engine).unwrap();
-    for frame in [2, 1] {
+    for frame in [4, 1, 3, 2] {
         let guard = take.bind(engine, frame, &root).unwrap();
+        let attributes = script(
+            r#"
+            const field = (layer,key) => D.objects[layer].data.attributes.get(key).data[0].value;
+            const film = D.objects["thin_film"].data.attributes.get("thickness");
+            return [field("liquid","foam"),field("spray","kind"),field("spray","film_radius"),
+                field("wetting","receiver"),Math.max(...Array.from(film.data, v => v.value)),
+                field("shallow_water","height"),
+                field("foam","kind"),field("foam","wall_limit")];"#,
+        );
+        let sample = if frame < 3 { 1.0 } else { 3.0 };
+        assert_eq!(attributes[0], sample / 4.);
+        assert_eq!(attributes[1], 1.0);
+        assert_eq!(attributes[2], attributes[7]);
+        assert_eq!(attributes[3], 0.0);
+        assert!((attributes[4].as_f64().unwrap() - 0.01 * sample).abs() < 1e-6);
+        assert!(attributes[5].is_number());
+        assert_eq!(attributes[6], 1.0);
         let actual = script(
             "return [D.objects['Water'].data.vertices[0].co[0],D.volumes['Mist'].filepath];",
         );
@@ -454,6 +502,12 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &BlenderEng
         assert!(std::path::Path::new(file).starts_with(&root));
         assert!(fs::metadata(file).unwrap().len() > 0);
         guard.finish().unwrap();
+        assert_eq!(
+            script(
+                "return [D.objects['foam'].data.name,D.objects['wetting'].data.vertices.length];"
+            ),
+            json!(["Drops", 0])
+        );
         assert_eq!(
             script("return [D.objects['Water'].data.name,D.volumes['Mist'].is_sequence];"),
             json!(["Proxy", true])

@@ -1282,6 +1282,97 @@ fn decode_grid(header: [u32; 4], bytes: &[u8]) -> FluidResult<Vec<[f32; 4]>> {
         .collect())
 }
 
+/// Tiny deterministic farm fixture using the real cache writers, without a GPU.
+#[cfg(feature = "test-hooks")]
+pub fn write_test_take(dir: &Path) -> FluidResult<()> {
+    use crate::{
+        DomainConfig, GpuWhitewater,
+        wetting::{Face, Receiver},
+    };
+    let mut session = FluidSession::new();
+    let mut domain = DomainConfig::default();
+    domain.liquid.whitewater.enabled = true;
+    domain.liquid.foam.enabled = true;
+    session.init_domain(domain)?;
+    session.add_obstacle(
+        serde_json::from_value(json!({
+            "id":"wall","shape":{"Box":{"center":[0.,0.,1.],"half_extents":[0.5,0.1,0.8]}},
+            "linear_velocity":[0,0,0],"angular_velocity":[0,0,0],"enabled":true,"sticky":true
+        }))
+        .unwrap(),
+    )?;
+    session.set_receivers(&[Receiver {
+        collider: "wall".into(),
+        face: Face::PositiveY,
+        resolution: [8; 2],
+    }])?;
+    session.attach_thin_film(ThinFilmConfig {
+        resolution: [8; 2],
+        ..Default::default()
+    })?;
+    session.attach_shallow_water(ShallowWaterConfig {
+        resolution: [8; 2],
+        ..Default::default()
+    })?;
+    let mut seq = Sequence::new(
+        &session,
+        1,
+        4,
+        Output {
+            stride: 2,
+            ..Default::default()
+        },
+    )?;
+    for frame in [1, 3] {
+        let x = frame as f32;
+        let mesh = FluidMesh {
+            positions: vec![[x, 0., 0.], [0., 1., 0.], [0., 0., 0.]],
+            normals: vec![[0., 0., 1.]; 3],
+            velocities: vec![[0.; 3]; 3],
+            indices: vec![0, 1, 2],
+            ..Default::default()
+        };
+        let liquid = BfluidFrame {
+            frame,
+            mesh,
+            ..Default::default()
+        };
+        let bytes = export::write_bfluid_bytes(&liquid)?;
+        let surface = Surface {
+            mesh: liquid.mesh,
+            scalars: vec![("foam_density", vec![x / 4.; 3])],
+        };
+        seq.record(dir, Layer::Liquid, frame, Some(&surface), &bytes)?;
+        let spray = BfluidFrame {
+            frame,
+            whitewater: vec![GpuWhitewater {
+                pos_life: [x, 0., 0., 1.],
+                vel_kind: [0., 1., 0., 1.],
+                meta: [0.01, 2., 0., 7.],
+            }],
+            ..Default::default()
+        };
+        let mut drops = Surface::droplets(&spray.whitewater)?;
+        drops
+            .scalars
+            .extend(DROP_FIELDS.map(|name| (name, vec![0.02])));
+        seq.record(
+            dir,
+            Layer::Spray,
+            frame,
+            Some(&drops),
+            &export::write_bfluid_bytes(&spray)?,
+        )?;
+        for layer in [Layer::Wetting, Layer::ThinFilm, Layer::ShallowWater] {
+            let cells = [[0.01 * x, 0., 0., 0.1]; 64];
+            let surface = seq.grid_surface(layer, frame, &cells)?;
+            let bytes = encode_grid(seq.header(layer, frame)?, &cells)?;
+            seq.record(dir, layer, frame, Some(&surface), &bytes)?;
+        }
+    }
+    seq.seal(dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

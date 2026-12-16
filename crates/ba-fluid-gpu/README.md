@@ -179,8 +179,9 @@ The same sequence system exports smoke and fire grids as OpenVDB (`.vdb`).
 For lightweight `render.sequence` playback, save the scene next to the take
 directory. On an existing mesh with its materials set, use
 `D.objects["Pour"]["baku_fluid_sequence_dir"] = "//take"` and
-`D.objects["Pour"]["baku_fluid_layer"] = "liquid"` (or `"spray"` on a droplet
-proxy with its instancer). Keep the index and scalar companions together.
+`D.objects["Pour"]["baku_fluid_layer"] = "liquid"`. Grid layers use `"wetting"`,
+`"thin_film"` or `"shallow_water"`; use `"spray"` for a droplet proxy or point cloud.
+Keep the index and scalar companions together.
 For volumes use a Blender Volume with e.g. `//smoke/frame_0001.vdb` and
 sequence timing enabled. The farm bundles the requested samples. Each lane
 binds temporary data for one frame and restores the scene afterward. Use
