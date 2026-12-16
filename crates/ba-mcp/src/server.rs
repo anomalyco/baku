@@ -701,7 +701,7 @@ impl McpServer {
                 .unwrap_or_default();
             let spec = unlisted_spec(command).ok_or_else(|| {
                 ProtocolError::invalid_params(
-                    "Expected texture.project, texture.extract, texture.delight, image.stats, image.diff, export.glb, scene.lint, spatial.clearance or spatial.section",
+                    "Expected mesh.sculpt_strokes, texture.project, texture.extract, texture.delight, image.stats, image.diff, export.glb, scene.lint, spatial.clearance or spatial.section",
                 )
             })?;
             let mut params = envelope

@@ -175,6 +175,10 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
             json!({"object": "Cube", "ops": [{"op": "subdivide", "cuts": 1}]}),
         );
         command(
+            "mesh.sculpt_strokes",
+            json!({"object":"Cube","strokes":[{"op":"inflate","at":[1,1,1],"radius":2,"strength":0.1}]}),
+        );
+        command(
             "render.contact_sheet",
             json!({"frames": [1], "path": path("sheet.png"), "device": "CPU"}),
         );

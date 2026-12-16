@@ -3456,6 +3456,54 @@ fn guide_sections_and_nested_results_are_discovered_without_a_scene() {
 }
 
 #[test]
+fn sculpt_uses_exec_envelope_in_both_eras() {
+    let command = "mesh.sculpt_strokes";
+    let fake = FakeClient::ok(json!({}));
+    let mut legacy = raw_registry(fake.clone());
+    initialize_legacy(&mut legacy);
+    let root = temp_dir("sculpt");
+    let mut modern = modern_registry(modern_routing(&root));
+    for tools in [legacy_list(&mut legacy), modern_list(&mut modern)] {
+        assert!(!tools.iter().any(|t| t["name"] == "mesh_sculpt_strokes"));
+    }
+    let call = |name: &str, args: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+    let help = json!({"command":command,"full":true});
+    let described =
+        text_payload(&roundtrip(&mut modern, &[modern_call(1, DESCRIBE_TOOL, help.clone())])[0]);
+    let legacy_help = text_payload(&roundtrip(&mut legacy, &[call(DESCRIBE_TOOL, help)])[0]);
+    for (spec, pooled) in [(&described, true), (&legacy_help, false)] {
+        assert_eq!(spec["via_exec"], true);
+        assert_eq!(spec["mcp_name"], "ba_exec");
+        let props = &spec["params_schema"]["properties"];
+        assert_eq!(props.get("session").is_some(), pooled);
+        assert_eq!(
+            props["params"],
+            SpecRegistry::find_command(command).unwrap().params_schema
+        );
+    }
+    let params = json!({"object":"Head","strokes":[{"op":"inflate","at":[0,0,0],"radius":1,"strength":0.1}]});
+    let calls = roundtrip(
+        &mut legacy,
+        &[
+            call(
+                "ba_exec",
+                json!({"command":command,"params":params,"session":"wrong"}),
+            ),
+            call(
+                "ba_exec",
+                json!({"command":command,"params":{"session":"wrong"}}),
+            ),
+            call("ba_exec", json!({"command":command,"params":params})),
+        ],
+    );
+    assert_eq!(calls[0]["error"]["code"], -32602);
+    assert_eq!(calls[1]["error"]["code"], -32602);
+    assert_eq!(calls[2]["result"]["isError"], false);
+    assert_eq!(fake.calls(), vec![(command.into(), params)]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn spatial_diagnostics_use_exec_without_publishing_tools() {
     let fake = FakeClient::ok(json!({}));
     let mut legacy = raw_registry(fake.clone());

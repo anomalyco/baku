@@ -1127,6 +1127,7 @@ mod vm {
                         | "texture.delight"
                         | "texture.extract"
                         | "mesh.bmesh_ops"
+                        | "mesh.sculpt_strokes"
                         | "scene.inspect"
                         | "scene.object_inspect"
                         | "scene.overlaps"

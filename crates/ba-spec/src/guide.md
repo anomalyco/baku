@@ -193,6 +193,21 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
                     list to reach. They also reach the run's result.warnings, as a
                     host-dispatched operator's (exporter, importer) do, so reading them is
                     optional: use it when the program must branch on one.
+  Replayable sculpting:
+    Save a base snapshot, then keep the ordered recipe with the shot. Restore the same base before
+    replaying. Pin coordinates and curve points are in metres, object-local by default. For world
+    viewport picks use space:"world". Edit the original mesh in object mode (shared data is shared).
+    await ba.mesh.sculpt_strokes({object:"Head",space:"world",strokes:[
+      {op:"inflate",at:[0.03,-0.08,0.04],radius:0.025,strength:0.004,mirror:"x"},
+      {op:"crease",curve:[[0.01,-0.09,0.03],[0.04,-0.08,0.035]],radius:0.009,strength:0.002}]})
+    Choose at or curve. Edge distance from the nearest sampled vertices keeps folds separate;
+    topology_aware:false deliberately crosses gaps. A mask_group scales movement by vertex weight.
+    Use metres for inflate, deflate, ridge, crease and clay; grab takes delta:[dx,dy,dz] instead.
+    Flatten, pinch and smooth take strength 0..1. For smooth, preserve_volume:true uses Taubin
+    smoothing to reduce shrinkage. Check vertices_affected, max_displacement_mm and bounds_delta.
+    CLI: ba mesh.sculpt_strokes --object Head --strokes '[{"op":"pinch","at":[0,0,0],"radius":0.03,"strength":0.4}]'
+    MCP: ba_describe {command:"mesh.sculpt_strokes",full:true}; ba_exec {command:"mesh.sculpt_strokes",params:{object,strokes}}.
+    Pass a pooled session beside params; omit session on legacy connections.
 
 Errors, jobs, config
   An error is {code, message, fix_hint, retryable, params?, details?}; details.fix is the
