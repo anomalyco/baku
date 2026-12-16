@@ -153,13 +153,28 @@ struct Stored {
 
 type CurrentGenerations = dyn Fn(&[Id]) -> std::io::Result<BTreeSet<Id>> + Send + Sync;
 
+#[cfg(unix)]
+struct StoreLock(File);
+
+#[cfg(unix)]
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // flock belongs to the open file description. A concurrent fork can
+        // retain it until exec despite O_CLOEXEC, delaying a close-only unlock.
+        let _ = self.0.unlock();
+    }
+}
+
+#[cfg(not(unix))]
+type StoreLock = File;
+
 /// This installation's identity, role, grants and pending invitations.
 pub struct Trust {
     dir: PathBuf,
     role: Role,
     key: SecretKey,
     /// The exclusive lock; released when this value is dropped.
-    _lock: File,
+    _lock: StoreLock,
     state: Stored,
     current_generations: Option<Box<CurrentGenerations>>,
 }
@@ -1061,8 +1076,8 @@ mod secure {
         Ok(())
     }
 
-    /// Take the store's exclusive lock without waiting. Held until the returned file is dropped.
-    pub fn lock(dir: &Path) -> Result<File> {
+    /// Take the store's exclusive lock without waiting. Held until the guard is dropped.
+    pub fn lock(dir: &Path) -> Result<super::StoreLock> {
         let path = dir.join(super::LOCK_FILE);
         let file = OpenOptions::new()
             .read(true)
@@ -1086,7 +1101,7 @@ mod secure {
             }
             return Err(error).with_context(|| format!("lock {}", path.display()));
         }
-        Ok(file)
+        Ok(super::StoreLock(file))
     }
 
     /// Read a private file, or `None` when it does not exist yet.
@@ -1345,6 +1360,8 @@ mod tests {
     fn refuses_a_second_writer() {
         let tmp = dir();
         let first = Trust::open(tmp.path(), Role::Home).expect("open");
+        // Model a descriptor inherited by a parallel sandbox launcher before exec.
+        let _inherited = first._lock.0.try_clone().expect("dup lock");
         let error = Trust::open(tmp.path(), Role::Home).expect_err("second writer");
         assert!(error.to_string().contains("one writer"), "{error}");
         drop(first);
