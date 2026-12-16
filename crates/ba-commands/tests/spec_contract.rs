@@ -50,6 +50,7 @@ const COMMANDS: &[&str] = &[
     "schema.search",
     "schema.describe",
     "mesh.bmesh_ops",
+    "mesh.sculpt_strokes",
     "config.get",
     "config.set",
 ];

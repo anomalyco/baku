@@ -12,6 +12,7 @@ pub(crate) mod health;
 pub mod image;
 pub mod jobs;
 pub mod mesh;
+mod mesh_sculpt;
 pub mod render;
 pub mod render_console;
 pub mod scene;

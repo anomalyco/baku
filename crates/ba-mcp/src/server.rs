@@ -28,9 +28,8 @@ pub const SERVER_VERSION: &str = env!("BA_BUILD_VERSION");
 const UNSUPPORTED_VERSION: i64 = -32022;
 const STATELESS_VERSION: &str = "2026-07-28";
 
-fn texture_spec(command: &str) -> Option<CommandSpec> {
-    command
-        .starts_with("texture.")
+fn exec_spec(command: &str) -> Option<CommandSpec> {
+    (command == "mesh.sculpt_strokes" || command.starts_with("texture."))
         .then(|| SpecRegistry::find_command(command))
         .flatten()
 }
@@ -678,7 +677,7 @@ impl McpServer {
         }
         // Compatibility spellings for Code Mode clients. The advertised
         // script_run stays unchanged. ba_exec only accepts the unlisted
-        // texture commands; it cannot bypass another tool's routing policy.
+        // commands; it cannot bypass another tool's routing policy.
         let name = if name == "ba_script" {
             "script_run"
         } else {
@@ -700,9 +699,9 @@ impl McpServer {
                 .get("command")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let spec = texture_spec(command).ok_or_else(|| {
+            let spec = exec_spec(command).ok_or_else(|| {
                 ProtocolError::invalid_params(
-                    "Expected texture.project, texture.extract or texture.delight",
+                    "Expected mesh.sculpt_strokes, texture.project, texture.extract or texture.delight",
                 )
             })?;
             let mut params = envelope
@@ -1091,9 +1090,9 @@ impl McpServer {
             } else {
                 name
             };
-            if let Some(mut spec) = texture_spec(name) {
+            if let Some(mut spec) = exec_spec(name) {
                 // Describe what tools/call actually accepts, not an unlisted
-                // texture_* tool. Address the envelope, never its inner params.
+                // standalone tool. Address the envelope, never its inner params.
                 for example in &mut spec.examples {
                     example.params = json!({"command":name,"params":example.params});
                 }
@@ -1107,6 +1106,7 @@ impl McpServer {
                     ba_spec::describe::short_value(&spec, &more(name))
                 };
                 value["mcp_name"] = json!("ba_exec");
+                value["via_exec"] = json!(true);
                 if !full && let Some(signature) = value["signature"].as_str() {
                     value["signature"] = json!(signature.replacen(name, "ba_exec", 1));
                 }
