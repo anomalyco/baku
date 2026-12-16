@@ -144,7 +144,6 @@ fn sequence(device: Device) -> Result<()> {
         device,
         state: path.to_owned(),
         exe,
-        contained: true,
         running: Default::default(),
         ready: Default::default(),
         demand: ba_supervisor::farm::demand_file(path)?,

@@ -260,3 +260,36 @@ fn farm_receipt_requires_ready_replacement_or_reports_drain() {
     assert_eq!(result["farm_restarted"], false);
     assert_eq!(result["farm_deferred"], "draining active render");
 }
+
+#[test]
+fn same_version_repair_keeps_live_generation_and_switches_current() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let versions = root.join("versions");
+    fs::create_dir(&versions)?;
+    let mut old = None;
+    for generation in 0..3 {
+        let stage = tempfile::Builder::new()
+            .prefix(".update-")
+            .tempdir_in(&versions)?;
+        let new = stage.path().join("new");
+        fs::create_dir_all(new.join("bin"))?;
+        for name in ["ba", "ba-daemon"] {
+            fs::write(new.join("bin").join(binary(name)), [generation])?;
+        }
+        activate(&root, "0.7.2", generation > 0, &new, stage.path())?;
+        drop(stage);
+        let active = root
+            .join("current/bin")
+            .join(binary("ba-daemon"))
+            .canonicalize()?;
+        assert_eq!(current(&root)?.as_deref(), Some("0.7.2"));
+        assert_eq!(fs::read(&active)?, [generation]);
+        if let Some(previous) = old {
+            assert_ne!(active, previous);
+            assert_eq!(fs::read(previous)?, [generation - 1]);
+        }
+        old = Some(active);
+    }
+    Ok(())
+}

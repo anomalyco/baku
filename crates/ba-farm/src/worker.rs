@@ -211,6 +211,10 @@ impl<R: Renderer> Worker<R> {
         }],"jobs":[]})
     }
 
+    pub fn is_paired(&self) -> bool {
+        self.trust.lock().unwrap().is_paired()
+    }
+
     pub fn home(&self) -> Option<EndpointId> {
         self.trust.lock().unwrap().home().map(|addr| addr.id)
     }
@@ -344,7 +348,9 @@ impl<R: Renderer> Worker<R> {
                 reason: Reason::NoSandbox,
             })
             .await?;
-            let _ = link.conn.closed().await;
+            // A previous home may keep heartbeating after NoSandbox.
+            // Only wait briefly for delivery before returning to backoff.
+            let _ = timeout(crate::link::BEAT, link.conn.closed()).await;
             return Ok(());
         }
         let mut previous = None;
@@ -393,7 +399,7 @@ impl<R: Renderer> Worker<R> {
                             reason: Reason::NoSandbox,
                         })
                         .await?;
-                        let _ = link.conn.closed().await;
+                        let _ = timeout(crate::link::BEAT, link.conn.closed()).await;
                         return Ok(());
                     }
                 }

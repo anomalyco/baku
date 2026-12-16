@@ -21,6 +21,7 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"BAFLUID1";
+const STAGING: &str = "fluid_staging_limit";
 const MAX_INDEX: usize = 32 << 20;
 type Span = Range<usize>;
 
@@ -190,6 +191,44 @@ fn numbered(path: &Path, frame: i32) -> Result<PathBuf> {
     Ok(path.with_file_name(format!("{prefix}{frame:0width$}.{ext}")))
 }
 
+// VDBs remain bound until frame teardown. Sequence directories, including
+// manifest and scalars, live for one upload only. Unindexed liquid is read
+// directly from the mapping. Reserve a quarter of /jobs for Blender itself.
+#[derive(Default)]
+struct Scratch {
+    volumes: u64,
+    proxy: u64,
+}
+
+impl Scratch {
+    fn include(&mut self, layer: Layer, index: Option<&Span>, sample: &Sample) -> Result<()> {
+        use ba_protocol::farm::{WORKER_FILE_BYTES, WORKER_SCRATCH_BYTES};
+        if index.is_none() && layer != Layer::Vdb {
+            return Ok(());
+        }
+        let mut bytes = 0;
+        for span in index
+            .into_iter()
+            .chain(sample.data.iter())
+            .chain(sample.scalars.iter())
+        {
+            let size = span.len() as u64;
+            ensure!(size <= WORKER_FILE_BYTES, STAGING);
+            bytes += size;
+        }
+        if layer == Layer::Vdb {
+            self.volumes += bytes;
+        } else {
+            self.proxy = self.proxy.max(bytes);
+        }
+        ensure!(
+            self.volumes + self.proxy <= WORKER_SCRATCH_BYTES * 3 / 4,
+            STAGING
+        );
+        Ok(())
+    }
+}
+
 struct Writer {
     file: File,
     root: PathBuf,
@@ -229,33 +268,49 @@ impl Writer {
             .checked_add(meta.len())
             .context(TOO_LARGE)?;
         ensure!(end <= MAX_EXPORT_BYTES, TOO_LARGE);
-        let mut input = File::open(&path)?;
-        let mut header = [0; 8];
-        input.read_exact(&mut header)?;
-        let supported = match path.extension().and_then(|s| s.to_str()) {
-            Some("bfluid") => header.starts_with(&ba_fluid_gpu::export::BFLUID_MAGIC),
-            Some("ba_mseq") => matches!(
-                &header[..4],
-                b"WT01" | b"TF01" | b"SW01" | b"TC01" | b"SC01"
-            ),
-            Some("scalars") => header.starts_with(b"BSAT"),
-            Some(ext) if ext.eq_ignore_ascii_case("vdb") => header == *b" BDV\0\0\0\0",
-            _ => path.file_name().is_some_and(|f| f == MANIFEST),
-        };
-        ensure!(supported, MISSING_DATA);
-        self.file.write_all(&header)?;
-        ensure!(
-            std::io::copy(
-                &mut Read::by_ref(&mut input).take(meta.len() - 8),
-                &mut self.file
-            )? == meta.len() - 8
-                && input.metadata()?.len() == meta.len(),
-            "fluid sample changed"
-        );
         let span = self.pos..end as usize;
         self.pos = span.end;
         self.seen.insert(path, span.clone());
         Ok(span)
+    }
+
+    /// Preflight the extents first, so an oversized take does not consume
+    /// gigabytes of spool space just to determine that it must stay local.
+    fn copy(&mut self) -> Result<()> {
+        let mut files: Vec<_> = std::mem::take(&mut self.seen).into_iter().collect();
+        files.sort_unstable_by_key(|(_, span)| span.start);
+        for (path, span) in files {
+            self.check(&path)?;
+            let meta = fs::symlink_metadata(&path)?;
+            ensure!(
+                meta.is_file() && meta.len() == span.len() as u64,
+                MISSING_DATA
+            );
+            let mut input = File::open(&path)?;
+            let mut header = [0; 8];
+            input.read_exact(&mut header)?;
+            let supported = match path.extension().and_then(|s| s.to_str()) {
+                Some("bfluid") => header.starts_with(&ba_fluid_gpu::export::BFLUID_MAGIC),
+                Some("ba_mseq") => matches!(
+                    &header[..4],
+                    b"WT01" | b"TF01" | b"SW01" | b"TC01" | b"SC01"
+                ),
+                Some("scalars") => header.starts_with(b"BSAT"),
+                Some(ext) if ext.eq_ignore_ascii_case("vdb") => header == *b" BDV\0\0\0\0",
+                _ => path.file_name().is_some_and(|f| f == MANIFEST),
+            };
+            ensure!(supported, MISSING_DATA);
+            self.file.write_all(&header)?;
+            ensure!(
+                std::io::copy(
+                    &mut Read::by_ref(&mut input).take(meta.len() - 8),
+                    &mut self.file
+                )? == meta.len() - 8
+                    && input.metadata()?.len() == meta.len(),
+                "fluid sample changed"
+            );
+        }
+        Ok(())
     }
 
     fn track(&mut self, source: Source, base: &Path, frames: &[i32]) -> Result<Track> {
@@ -399,6 +454,7 @@ impl Bundle {
         .map_err(|e| match e.to_string().as_str() {
             ASSET_OUTSIDE_ROOT => ASSET_OUTSIDE_ROOT,
             TOO_LARGE => TOO_LARGE,
+            STAGING => STAGING,
             _ => MISSING_DATA,
         })
     }
@@ -415,8 +471,7 @@ impl Bundle {
             inputs.len().saturating_mul(frames.len()) <= MAX_INDEX / 64,
             TOO_LARGE
         );
-        let mut file = tempfile::tempfile_in(scratch)?;
-        file.write_all(blend)?;
+        let file = tempfile::tempfile_in(scratch)?;
         let mut writer = Writer {
             file,
             root,
@@ -427,6 +482,14 @@ impl Bundle {
             .into_iter()
             .map(|s| writer.track(s, base, frames))
             .collect::<Result<Vec<_>>>()?;
+        if !blend.is_empty() {
+            for frame in frames {
+                let mut peak = Scratch::default();
+                for track in &tracks {
+                    peak.include(track.layer, track.index.as_ref(), &track.frames[frame])?;
+                }
+            }
+        }
         let metadata = serde_json::to_vec(&Index {
             blend: blend.len(),
             tracks,
@@ -436,6 +499,8 @@ impl Bundle {
                 && (writer.pos + metadata.len() + 12) as u64 <= MAX_EXPORT_BYTES,
             TOO_LARGE
         );
+        writer.file.write_all(blend)?;
+        writer.copy()?;
         writer.file.write_all(&metadata)?;
         writer
             .file
@@ -678,4 +743,55 @@ fn proxy_layers_are_typed() {
     assert!(proxy_layer("POINTCLOUD", Some("wetting")).is_err());
     assert!(proxy_layer("MESH", Some("vdb")).is_err());
     assert!(proxy_layer("MESH", Some("bogus")).is_err());
+}
+
+#[test]
+fn staging_limits_count_retained_volumes_and_only_one_proxy() {
+    let sample = |bytes| Sample {
+        number: 1,
+        data: Some(0..bytes),
+        scalars: None,
+    };
+    let file = ba_protocol::farm::WORKER_FILE_BYTES as usize;
+    let mut peak = Scratch::default();
+    assert!(peak.include(Layer::Vdb, None, &sample(file + 1)).is_err());
+    let index = 0..200;
+    let mut fields = sample(file);
+    fields.scalars = Some(0..file + 1);
+    assert!(peak.include(Layer::Liquid, Some(&index), &fields).is_err());
+    fields.scalars = Some(0..100);
+    for _ in 0..10 {
+        peak.include(Layer::Liquid, Some(&index), &fields).unwrap();
+    }
+    for _ in 0..4 {
+        peak.include(Layer::Vdb, None, &sample(file)).unwrap();
+    }
+    assert_eq!(
+        peak.include(Layer::Vdb, None, &sample(file))
+            .unwrap_err()
+            .to_string(),
+        STAGING
+    );
+    assert!(
+        Scratch::default()
+            .include(Layer::Liquid, None, &sample(file + 1))
+            .is_ok()
+    );
+}
+
+#[test]
+fn oversized_vdb_is_refused_before_payload_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let file = File::create(root.join("smoke.vdb")).unwrap();
+    file.set_len(ba_protocol::farm::WORKER_FILE_BYTES + 1)
+        .unwrap();
+    let source = Source {
+        name: "Mist".into(),
+        raw: "//smoke.vdb".into(),
+        layer: Layer::Vdb,
+        timing: None,
+    };
+    let result = Bundle::pack(b"BLENDER", &root, root.clone(), &root, vec![source], &[1]);
+    assert_eq!(result.err().unwrap().to_string(), STAGING);
 }

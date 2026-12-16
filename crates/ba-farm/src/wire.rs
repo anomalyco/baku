@@ -807,7 +807,11 @@ fn validate(msg: &Message) -> Result<()> {
             warning_codes,
             ..
         } => {
-            if *w == 0 || *h == 0 || *w > 65_536 || *h > 65_536 {
+            if *w == 0
+                || *h == 0
+                || *w > ba_protocol::farm::MAX_SIDE
+                || *h > ba_protocol::farm::MAX_SIDE
+            {
                 bail!("result dimensions {w}x{h} are out of range");
             }
             if u64::from(*w) * u64::from(*h) > MAX_PIXELS {

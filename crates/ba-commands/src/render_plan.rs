@@ -128,6 +128,7 @@ pub fn skip_warning(reason: &str) -> String {
         "not_cycles" => {
             "only Cycles renders are distributed; render with engine CYCLES for the farm"
         }
+        "png_settings" => "farm sequences require 8-bit RGB or RGBA PNG output",
         "multiview" => "multiview renders stay local; render one view at a time",
         "border" => "a render border stays local; disable the border to distribute the frames",
         "single_frame" => "a one-frame sequence is one unit, so it renders here",
@@ -148,6 +149,9 @@ pub fn export_warning(reason: &str) -> String {
         }
         "dirty_image" => "Save and pack edited images.",
         "scene_action" => "Scene-level animation is not portable; render locally.",
+        "fluid_staging_limit" => {
+            "A fluid file or frame exceeds worker scratch capacity. Reduce the sample size or simultaneous volume tracks."
+        }
         "too_large" => "The exact copy exceeds the 64 GiB wire envelope.",
         "exact_save_failed" | "export_open_failed" | "export_map_failed" => {
             "Check the session scratch directory and free space."

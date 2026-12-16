@@ -5,7 +5,7 @@ use crate::{durable, process::FileLock};
 use ba_protocol::platform::replace_file;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -21,6 +21,8 @@ struct File {
 #[derive(Default, Serialize, Deserialize)]
 struct Intent {
     committed: bool,
+    #[serde(default)]
+    areas: Vec<PathBuf>,
     files: Vec<File>,
 }
 
@@ -95,6 +97,13 @@ impl Intent {
             }
             sync_parent(&file.target)?;
         }
+        for area in &intent.areas {
+            match fs::remove_dir_all(area) {
+                Ok(()) => sync_parent(area)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
         durable::remove_file(path)
     }
 }
@@ -113,6 +122,24 @@ pub fn publish(
     Intent::recover(&path)?;
     let mut intent = Intent::default();
     let mut destinations = BTreeSet::new();
+    // Record the empty, exclusively created areas before the first byte is
+    // copied. Until the full rename intent is durable recovery only removes
+    // these areas; it must never interpret a partial copy as a published file.
+    let mut areas = BTreeMap::new();
+    for (_, target) in files {
+        let parent = target
+            .parent()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .canonicalize()?;
+        if let std::collections::btree_map::Entry::Vacant(entry) = areas.entry(parent) {
+            let area = tempfile::Builder::new()
+                .prefix(".baku-publish-")
+                .tempdir_in(entry.key())?;
+            intent.areas.push(area.path().to_owned());
+            entry.insert(area);
+        }
+    }
+    intent.persist(&path)?;
     let mut private = Vec::new();
     for (source, target) in files {
         if cancelled() {
@@ -129,19 +156,24 @@ pub fn publish(
                 "unsafe or conflicting render target",
             ));
         }
+        let area = areas
+            .get(&parent)
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .path();
         let backup = if target.try_exists()? {
             if !target.is_file() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
-            let saved = temporary(&parent, &target)?;
+            let saved = temporary(area, &target)?;
             let name = saved.to_path_buf();
             private.push(saved);
             Some(name)
         } else {
             None
         };
-        let staged = temporary(&parent, source)?;
+        let staged = temporary(area, source)?;
         let digest = digest(&staged)?;
+        durable::sync_dir(area)?;
         sync_parent(&target)?;
         intent.files.push(File {
             target,
@@ -153,6 +185,9 @@ pub fn publish(
     }
     intent.persist(&path)?;
     // From here recovery, rather than a destructor, owns every temporary.
+    for area in areas.into_values() {
+        let _ = area.keep();
+    }
     for p in private {
         p.keep().map_err(|e| e.error)?;
     }
@@ -174,6 +209,44 @@ pub fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crash_during_staging_recovers_only_registered_areas() {
+        const ROOT: &str = "BA_TEST_CRASH_DURING_PUBLISH";
+        if let Some(dir) = std::env::var_os(ROOT) {
+            let root = PathBuf::from(dir);
+            let files = ["one", "two"].map(|name| (root.join("source"), root.join(name)));
+            let first = std::cell::Cell::new(true);
+            publish(&root, &files, || {
+                if !first.replace(false) {
+                    std::process::exit(42);
+                }
+                false
+            })
+            .unwrap();
+            unreachable!()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("source"), b"new").unwrap();
+        fs::write(root.join("one"), b"old").unwrap();
+        fs::write(root.join(".baku-publish-unrelated"), b"mine").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("crash_during_staging_recovers_only_registered_areas")
+            .env(ROOT, root)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(42));
+        let journal = root.join("farm/finish.journal");
+        assert!(journal.is_file());
+        Intent::recover(&journal).unwrap();
+        assert_eq!(fs::read(root.join("one")).unwrap(), b"old");
+        assert_eq!(
+            fs::read(root.join(".baku-publish-unrelated")).unwrap(),
+            b"mine"
+        );
+        assert_eq!(fs::read_dir(root).unwrap().count(), 4);
+    }
 
     #[test]
     fn late_cancel_restores_previous_outputs_and_removes_only_new_files() {

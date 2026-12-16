@@ -51,7 +51,7 @@ fn main() {
         Some("--farm-home" | "--farm-worker" | "--farm-admin" | "--render-child" | "--farm-verify")
     ) {
         if let Err(error) = ba_daemon::farm::entry() {
-            eprintln!("ba-daemon: {error}");
+            eprintln!("ba-daemon: {error:#}");
             std::process::exit(1);
         }
         return;

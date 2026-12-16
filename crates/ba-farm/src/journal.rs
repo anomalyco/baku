@@ -313,6 +313,30 @@ impl Journal {
         Ok(true)
     }
 
+    /// The run's sole writer serializes sync and the final authority check.
+    /// Revoke, expiry or cancellation during sync must leave the ordinal
+    /// free for a different attempt. Blobs are shared by digest and are
+    /// reclaimed with the run, not removed by ordinal.
+    pub(crate) fn commit_checked<T>(
+        &mut self,
+        receipt: Receipt,
+        bytes: &[u8],
+        accept: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let before = self.log_len;
+        let appended = self.commit(receipt, bytes)?;
+        let result = accept();
+        if appended && result.is_err() {
+            self.failed = true;
+            self.log.set_len(before)?;
+            self.log.sync_all()?;
+            self.log_len = before;
+            self.records.remove(&receipt.ordinal);
+            self.failed = false;
+        }
+        result
+    }
+
     /// Re-read and re-hash one accepted result. A missing or altered blob is
     /// corruption, not a cache miss.
     pub fn read(&self, ordinal: u32) -> Result<Vec<u8>> {
@@ -640,6 +664,26 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .collect()
+    }
+
+    #[test]
+    fn authority_lost_during_sync_does_not_claim_ordinal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::create(dir.path(), [1; 16], [2; 16], [3; 32], [4; 32]).unwrap();
+        let old = b"obsolete";
+        assert!(
+            journal
+                .commit_checked(receipt(0, 1, old), old, || Err::<(), _>(anyhow::anyhow!(
+                    "revoked"
+                )))
+                .is_err()
+        );
+        assert!(journal.read(0).is_err());
+        let next = b"new";
+        journal.commit(receipt(0, 2, next), next).unwrap();
+        drop(journal);
+        let recovered = Journal::recover(dir.path(), [1; 16], [2; 16], [3; 32], [4; 32]).unwrap();
+        assert_eq!(recovered.read(0).unwrap(), next);
     }
 
     #[test]

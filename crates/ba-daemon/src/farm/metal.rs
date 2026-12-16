@@ -62,9 +62,7 @@ impl Lane {
         else {
             return Ok(None);
         };
-        let dir = tempfile::Builder::new()
-            .prefix("render-")
-            .tempdir_in(&launcher.state)?;
+        let dir = super::scratch::create(&launcher.state)?;
         let scene = dir.path().join("scene.blend");
         fs::write(&scene, b"baku/reference/1")?;
         let library = blender_sys::loaded_lib_path();

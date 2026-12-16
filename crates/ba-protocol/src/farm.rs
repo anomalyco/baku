@@ -44,6 +44,12 @@ pub enum Product {
     Tile,
 }
 
+/// Shared by recipe admission, result frames and the PNG decoder.
+pub const MAX_SIDE: u32 = 65_536;
+/// Cross-platform per-file ceiling and Linux scratch volume.
+pub const WORKER_FILE_BYTES: u64 = 256 << 20;
+pub const WORKER_SCRATCH_BYTES: u64 = 2 << 30;
+
 /// Effective Cycles settings, not user input. Width and height are pre-scale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,14 +66,17 @@ impl Recipe {
     pub fn dimensions(self) -> Option<[u32; 2]> {
         if !(1..=1000).contains(&self.percentage)
             || !(1..=65_536).contains(&self.samples)
-            || !(1..=65_536).contains(&self.width)
-            || !(1..=65_536).contains(&self.height)
+            || !(1..=MAX_SIDE).contains(&self.width)
+            || !(1..=MAX_SIDE).contains(&self.height)
         {
             return None;
         }
         let w = self.width.checked_mul(self.percentage)? / 100;
         let h = self.height.checked_mul(self.percentage)? / 100;
-        (w > 0 && h > 0 && w.checked_mul(h)? <= 64_000_000).then_some([w, h])
+        ((1..=MAX_SIDE).contains(&w)
+            && (1..=MAX_SIDE).contains(&h)
+            && w.checked_mul(h)? <= 64_000_000)
+            .then_some([w, h])
     }
 }
 
@@ -134,4 +143,28 @@ pub trait FarmClient {
         scene: &[u8],
         lane: &mut dyn RenderLane,
     ) -> Result<Outcome, CommandError>;
+}
+
+#[test]
+fn scaled_sides_fit_the_result_protocol() {
+    let base = Recipe {
+        product: Product::Sequence,
+        device: Device::Cpu,
+        width: 32768,
+        height: 64,
+        percentage: 200,
+        samples: 1,
+    };
+    assert_eq!(base.dimensions(), Some([MAX_SIDE, 128]));
+    for (width, height) in [(34000, 64), (64, 34000)] {
+        assert_eq!(
+            Recipe {
+                width,
+                height,
+                ..base
+            }
+            .dimensions(),
+            None
+        );
+    }
 }

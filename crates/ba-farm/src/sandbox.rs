@@ -59,7 +59,7 @@ compile_error!("ba-farm render containment is only implemented for linux, macos 
 pub const FRAME_FILE: &str = "frame.png";
 
 /// Hard cap for one returned frame, enforced on read.
-pub const MAX_OUTPUT_BYTES: u64 = 256 << 20;
+pub const MAX_OUTPUT_BYTES: u64 = ba_protocol::farm::WORKER_FILE_BYTES;
 
 /// Render working set plus bounded space for the input mapping, loaded
 /// scene and exact re-save. Input size is checked by the trusted launcher.
@@ -74,7 +74,7 @@ pub fn render_memory_limit(bytes: u64) -> u64 {
 pub const MAX_OUTPUT_PIXELS: u64 = 64_000_000;
 
 /// Size of the private, quota-limited scratch tmpfs at `/jobs`.
-pub const SCRATCH_BYTES: u64 = 2 << 30;
+pub const SCRATCH_BYTES: u64 = ba_protocol::farm::WORKER_SCRATCH_BYTES;
 
 /// CPU time limit (seconds) inherited by the child through `RLIMIT_CPU`.
 pub const CPU_TIME_LIMIT_SECS: u64 = 3_600;

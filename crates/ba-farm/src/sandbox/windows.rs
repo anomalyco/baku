@@ -1155,7 +1155,7 @@ impl Job {
 
         // Keep the copy inside the worker's disposable generation. A new
         // broker can then collect the entire tree after an abrupt exit.
-        let root = scene
+        let root = output
             .parent()
             .context("private job directory")?
             .join(format!("job-{}", hex::encode(crate::random::<8>())));
@@ -1511,6 +1511,14 @@ impl Job {
             unsafe { thr::GetExitCodeProcess(self.process, &mut code) },
             "read the killed render child exit code",
         )?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while active_processes(self.job)? != 0 {
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "render descendants still running"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         self.exit = Some(code);
         Ok(())
     }
@@ -1569,7 +1577,19 @@ impl Drop for Job {
             unsafe { f::CloseHandle(self.thread) };
             self.thread = ptr::null_mut();
         }
-        let _ = std::fs::remove_dir_all(&self.root);
+        for attempt in 0..5 {
+            match std::fs::remove_dir_all(&self.root) {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) if attempt < 4 && matches!(e.raw_os_error(), Some(5 | 32)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(25))
+                }
+                Err(e) => {
+                    eprintln!("ba: deferring job cleanup: {e}");
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -2140,11 +2160,10 @@ mod tests {
     fn job_kills_the_whole_process_tree() {
         let (_fixture, mut job) = holding_tree();
         job.kill().expect("kill the render job");
-        assert!(
-            wait_until(std::time::Duration::from_secs(10), || {
-                active_processes(job.job).unwrap_or(1) == 0
-            }),
-            "the job still holds processes after the kill"
+        assert_eq!(
+            active_processes(job.job).unwrap(),
+            0,
+            "kill must drain the entire job before returning"
         );
         assert_eq!(
             job.try_wait().expect("reap the killed child"),

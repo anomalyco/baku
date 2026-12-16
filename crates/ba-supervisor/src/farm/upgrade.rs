@@ -52,7 +52,8 @@ impl Broker {
         })
     }
 
-    /// Resolve only a sibling version of this installation. Do not follow
+    /// The canonical version directory is the immutable install generation,
+    /// including the unique suffix on same-version repairs. Do not follow
     /// arbitrary PATH, config, command-line or runtime-file targets.
     pub fn replacement(&self) -> Option<PathBuf> {
         let root = prefix(&self.exe)?;

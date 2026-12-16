@@ -139,6 +139,15 @@ pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
         profile.update(driver);
         profile.update(model);
     }
+    #[cfg(windows)]
+    if device != Device::Cpu {
+        let adapters = super::windows_gpu::adapters().unwrap_or_default();
+        return Ok(Cohort {
+            abi,
+            device,
+            profile: super::windows_gpu::profile(profile, device, &adapters),
+        });
+    }
     Ok(Cohort {
         abi,
         device,
@@ -156,7 +165,6 @@ pub(super) struct Launcher {
     pub state: PathBuf,
     pub device: Device,
     pub running: Arc<AtomicBool>,
-    pub contained: bool,
 }
 
 impl Renderer for Launcher {
@@ -181,7 +189,8 @@ impl Renderer for Launcher {
     }
 
     fn contained(&self) -> bool {
-        self.contained
+        // Device nodes can appear after login. Recheck on each connection.
+        sandbox::available(self.device)
     }
 
     fn busy(&self) -> bool {
@@ -190,7 +199,7 @@ impl Renderer for Launcher {
             return true;
         }
         let gpu = self.device != Device::Cpu;
-        !self.contained
+        !self.contained()
             || ba_supervisor::farm::local_priority(&self.demand)
             || if self.running.load(Ordering::Acquire) {
                 gpu_slot::farm_pressure(&self.config, gpu)
@@ -206,7 +215,7 @@ impl Renderer for Launcher {
         unit: Unit,
         stop: CancellationToken,
     ) -> Result<Vec<u8>, Reason> {
-        if !self.contained || self.device != recipe.device {
+        if !self.contained() || self.device != recipe.device {
             return Err(Reason::NoSandbox);
         }
         if !self.ready.load(Ordering::Acquire) {
@@ -279,9 +288,7 @@ async fn render(
     stop: CancellationToken,
     running: &AtomicBool,
 ) -> Result<Option<Vec<u8>>> {
-    let scratch = tempfile::Builder::new()
-        .prefix("render-")
-        .tempdir_in(state)?;
+    let scratch = super::scratch::create(state)?;
     let output = scratch.path().join("out");
     let input = match &scene {
         // Seatbelt requires the input and output to be private siblings.

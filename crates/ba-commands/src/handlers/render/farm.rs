@@ -79,6 +79,25 @@ fn unsupported_scene(eng: &BlenderEngine) -> Option<&'static str> {
     None
 }
 
+// The native sequence writer preserves depth and planes. Contact sheets
+// use our own RGBA8 encoder, independently of these scene settings.
+fn sequence_png(depth: Option<&str>, mode: Option<&str>) -> Result<(), &'static str> {
+    if depth != Some("8") || !matches!(mode, Some("RGB" | "RGBA")) {
+        return Err("png_settings");
+    }
+    Ok(())
+}
+
+#[test]
+fn only_8_bit_colour_sequences_can_be_distributed() {
+    for mode in ["RGB", "RGBA"] {
+        assert!(sequence_png(Some("8"), Some(mode)).is_ok());
+        assert_eq!(sequence_png(Some("16"), Some(mode)), Err("png_settings"));
+    }
+    assert_eq!(sequence_png(Some("8"), Some("BW")), Err("png_settings"));
+    assert!(sequence_png(None, Some("RGBA")).is_err());
+}
+
 /// Render one indivisible farm unit and return its PNG bytes.
 ///
 /// A [`Product::Sequence`] frame is written by Blender's own native writer through
@@ -725,6 +744,10 @@ pub(super) fn prepare_sequence(
         if let Some(reason) = unsupported_scene(eng) {
             return Err(reason);
         }
+        sequence_png(
+            rna_str(eng, "scene.render.image_settings.color_depth").as_deref(),
+            rna_str(eng, "scene.render.image_settings.color_mode").as_deref(),
+        )?;
         let device = effective_device(eng).ok_or("unknown_device")?;
         let recipe = render_plan::recipe(
             Product::Sequence,
@@ -958,4 +981,56 @@ pub(crate) fn run_sheet(
 /// Seal the scene for a worker; the one place this crate names the exporter.
 fn seal(eng: &BlenderEngine, scratch: &Path) -> Result<memmap2::Mmap, &'static str> {
     crate::render_export::seal(eng, scratch)
+}
+
+#[test]
+fn unsupported_png_settings_stay_local_before_export() {
+    struct Ready;
+    impl ba_protocol::farm::FarmClient for Ready {
+        fn available(&self, _: &str) -> bool {
+            true
+        }
+        fn local_only(&self, _: &str, _: &'static str) {}
+        fn run(
+            &self,
+            _: &RunSpec,
+            _: &[u8],
+            _: &mut dyn RenderLane,
+        ) -> Result<Outcome, CommandError> {
+            unreachable!()
+        }
+    }
+    blender_sys::shared_engine(|engine| {
+        engine.file_reset(256, 256, 1, 24).unwrap();
+        engine.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.file_format", "PNG")
+            .unwrap();
+        let ctx = CommandContext {
+            engine,
+            state: &mut crate::SessionState::new("farm-png"),
+            config: &mut ba_protocol::BaConfig {
+                farm: true,
+                ..Default::default()
+            },
+            registry: &ba_spec::SpecRegistry::load_all(),
+            registered_commands: &[],
+        };
+        render_plan::install(Some(Box::new(Ready)));
+        for (depth, mode) in [("16", "RGB"), ("8", "BW")] {
+            engine
+                .rna_set_str("scene.render.image_settings.color_depth", depth)
+                .unwrap();
+            engine
+                .rna_set_str("scene.render.image_settings.color_mode", mode)
+                .unwrap();
+            let mut report = Report::default();
+            let plan = prepare_sequence(&ctx, &[1, 2], [256, 256, 100], Some(1), None, &mut report)
+                .unwrap();
+            assert!(plan.is_none());
+            assert_eq!(report.ineligibility.unwrap()["reason"], "png_settings");
+        }
+        render_plan::install(None);
+        engine.file_reset(256, 256, 1, 24).unwrap();
+    });
 }

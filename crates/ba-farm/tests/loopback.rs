@@ -89,10 +89,22 @@ struct Lane {
     busy: AtomicBool,
     hold: AtomicBool,
     corrupt: AtomicBool,
+    unavailable: AtomicBool,
+    probe_error: AtomicBool,
 }
 
 struct Cpu(Arc<Lane>);
 impl Renderer for Cpu {
+    fn contained(&self) -> bool {
+        !self.0.unavailable.load(SeqCst)
+    }
+    async fn warmup(&self) -> Result<(), Reason> {
+        if self.0.probe_error.load(SeqCst) {
+            Err(Reason::NoSandbox)
+        } else {
+            Ok(())
+        }
+    }
     fn busy(&self) -> bool {
         self.0.busy.load(SeqCst)
     }
@@ -906,4 +918,60 @@ async fn contended_factory_probe_keeps_gpu_identity_and_resumes_credit() -> Resu
         server.shutdown().await?;
     }
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn readiness_failure_releases_connection_and_rechecks_same_lane() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (worker, lane, ticket) = rig.prepare("late", CPU).await?;
+    lane.unavailable.store(true, SeqCst);
+    let session = worker.connect(Some(&ticket.encode())).await?;
+    timeout(Duration::from_secs(5), worker.serve(session)).await??;
+    assert!(!worker.probe_failed());
+    lane.unavailable.store(false, SeqCst);
+    lane.probe_error.store(true, SeqCst);
+    let session = worker.connect(None).await?;
+    timeout(Duration::from_secs(5), worker.serve(session)).await??;
+    assert!(!worker.probe_failed());
+    lane.probe_error.store(false, SeqCst);
+    let session = worker.connect(None).await?;
+    let peer = worker.clone();
+    let task = tokio::spawn(async move { peer.serve(session).await });
+    wait(|| rig.home.ready(GENERATION, Device::Cpu)).await?;
+    Client { worker, lane, task }.stop().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn verified_remote_frame_survives_decoder_slower_than_lease() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let decoding = Arc::new(AtomicBool::new(false));
+    let first = decoding.clone();
+    let home = Home::new(
+        trust(dir.path(), "home", Role::Home)?,
+        dir.path().join("runs"),
+        vec![CPU],
+    )?
+    .with_decoder(move |data, size| {
+        if !first.swap(true, SeqCst) {
+            std::thread::sleep(ba_farm::leases::LEASE_TTL + Duration::from_secs(1));
+        }
+        ba_farm::png::canonical(data, size)
+    });
+    let server = home.listen(LAN).await?;
+    let rig = Rig {
+        home,
+        server,
+        dir,
+        upgrading: Default::default(),
+    };
+    let peer = rig.pair("slow").await?;
+    let run = rig.run()?;
+    // No local render submitted yet: the first decode is the worker's.
+    wait(|| decoding.load(SeqCst)).await?;
+    finish(run).await?;
+    let status = rig.home.snapshot();
+    assert_eq!(status["jobs"][0]["retries"], 0, "{status}");
+    peer.stop().await?;
+    rig.server.shutdown().await
 }

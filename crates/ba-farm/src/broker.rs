@@ -34,9 +34,33 @@ pub struct Cohort {
 }
 
 impl Cohort {
+    /// This reserved profile can participate only as a mixed GPU lane.
+    pub const UNKNOWN_GPU: Hash = [0xff; 32];
+
+    fn exact(self, other: Self) -> bool {
+        self == other && self.profile != Self::UNKNOWN_GPU
+    }
+
     pub fn valid(&self) -> bool {
         self.abi != [0; 32] && self.profile != [0; 32]
     }
+}
+
+#[test]
+fn unknown_adapters_cannot_match_even_each_other() {
+    let unknown = Cohort {
+        abi: [1; 32],
+        profile: Cohort::UNKNOWN_GPU,
+        device: Device::Optix,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let trust = Trust::open(&root.path().join("home"), crate::trust::Role::Home).unwrap();
+    let home = Home::new(trust, root.path().join("runs"), vec![unknown]).unwrap();
+    assert!(!home.exact(unknown, Device::Optix));
+    assert!(!home.matches(unknown, Device::Optix));
+    let mixed = home.with_mixed_gpu_profiles(true);
+    assert!(mixed.matches(unknown, Device::Optix));
+    assert!(!mixed.exact(unknown, Device::Optix));
 }
 
 const LOCAL: Owner = Owner::HOME;
@@ -75,6 +99,25 @@ struct Probe {
     metrics: Option<png::Metrics>,
 }
 
+/// Never wait on this per-run disk lock while holding the broker lock.
+/// An in-progress blocking read/write keeps the files alive after cancellation.
+struct RunJournal(Mutex<Option<Journal>>);
+
+impl RunJournal {
+    fn access<T>(&self, f: impl FnOnce(&mut Journal) -> Result<T>) -> Result<T> {
+        let mut journal = self.0.lock().expect("run journal poisoned");
+        f(journal.as_mut().expect("live journal"))
+    }
+}
+
+impl Drop for RunJournal {
+    fn drop(&mut self) {
+        if let Some(journal) = self.0.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = journal.cleanup();
+        }
+    }
+}
+
 pub(crate) struct Run {
     pub id: Id,
     pub generation: Id,
@@ -89,7 +132,7 @@ pub(crate) struct Run {
     pub hits: u64,
     pub output: u64,
     pub relay: Arc<std::sync::atomic::AtomicU64>,
-    journal: Journal,
+    journal: Arc<RunJournal>,
     receipts: VecDeque<(u32, u64)>,
     pub local_count: u32,
     probes: BTreeMap<Owner, Probe>,
@@ -342,7 +385,7 @@ impl Home {
     }
 
     pub(crate) fn exact(&self, peer: Cohort, requested: Device) -> bool {
-        peer.device == requested && self.0.cohorts.contains(&peer)
+        peer.device == requested && self.0.cohorts.iter().any(|ours| ours.exact(peer))
     }
 
     pub(crate) fn matches(&self, peer: Cohort, requested: Device) -> bool {
@@ -353,7 +396,7 @@ impl Home {
         };
         self.0.cohorts.iter().any(|home| {
             home.device == requested
-                && (*home == peer
+                && (home.exact(peer)
                     || (mixed
                         && peer.valid()
                         && home.abi == peer.abi
@@ -484,6 +527,8 @@ impl Home {
             "process_state",
             "render_running",
             "too_large",
+            "png_settings",
+            "fluid_staging_limit",
             "empty_export",
             "scene_changed",
             "exact_save_failed",
@@ -657,6 +702,8 @@ impl Home {
         let digest = sha256(&descriptor);
         let id = random();
         let mut scheduler = Scheduler::new(&spec.frames, spec.chunk_size)?;
+        let journal = Journal::create(&self.0.dir, id, generation, digest, manifest.recipe_hash())?;
+        let journal = Arc::new(RunJournal(Mutex::new(Some(journal))));
         let mut s = self.lock();
         if (self.0.upgrading)() {
             return Ok(None);
@@ -669,7 +716,6 @@ impl Home {
         let first = scheduler
             .pull(LOCAL, ready, self.now())
             .context("empty run")?;
-        let journal = Journal::create(&self.0.dir, id, generation, digest, manifest.recipe_hash())?;
         s.runs.insert(
             id,
             Run {
@@ -745,9 +791,11 @@ impl Home {
             "invalid image length"
         );
         let this = self.clone();
-        tokio::task::spawn_blocking(move || {
+        let stopped = CancellationToken::new();
+        let _cancel = stopped.clone().drop_guard();
+        let mut work = tokio::task::spawn_blocking(move || {
             let received = this.now();
-            let (dimensions, reference) = {
+            let (dimensions, journal, probe) = {
                 let s = this.lock();
                 let r = s.runs.get(&run).context("run closed")?;
                 ensure!(
@@ -756,105 +804,121 @@ impl Home {
                         && unit == r.unit(unit.ordinal),
                     "stale result"
                 );
-                let reference = if r.probing(owner) {
-                    Some(r.journal.read(0)?)
-                } else {
-                    None
-                };
+                let probe = r
+                    .probes
+                    .get(&owner)
+                    .filter(|_| r.probing(owner))
+                    .map(|p| p.slot);
                 (
                     r.spec
                         .recipe
                         .dimensions()
                         .context("invalid image dimensions")?,
-                    reference,
+                    r.journal.clone(),
+                    probe,
                 )
             };
+            let reference = probe.map(|_| journal.access(|j| j.read(0))).transpose()?;
             let digest = sha256(&bytes);
             let image = (this.0.decode)(&bytes, dimensions)?;
             let stored = sha256(&image);
             let metrics = reference
                 .map(|reference| png::compare(&reference, &image, dimensions))
                 .transpose()?;
-            let mut s = this.lock();
-            let r = s.runs.get(&run).context("run closed")?;
-            let (device, mixed) = if owner != LOCAL {
-                let id = EndpointId::from_bytes(&owner.peer)?;
-                ensure!(this.allowed(&s, id, owner, r), "grant closed");
-                let peer = s.peers[&id].cohort;
-                (peer.device, !this.exact(peer, r.spec.recipe.device))
-            } else {
-                (r.spec.recipe.device, false)
-            };
-            let r = s.runs.get_mut(&run).context("run closed")?;
-            let now = this.now();
-            ensure!(
-                !r.cancel.is_cancelled()
-                    && (this.0.check)(&r.spec.session, r.generation)
-                    && r.authority(owner)
-                        .current(owner, attempt, unit.ordinal, now),
-                "stale receipt"
-            );
-            r.journal.commit(
-                Receipt {
-                    peer: owner.peer,
-                    epoch: owner.epoch,
-                    attempt,
-                    ordinal: if metrics.is_some() {
-                        r.probes[&owner].slot
-                    } else {
-                        unit.ordinal
-                    },
-                    frame: unit.frame,
-                    sha256: stored,
-                },
-                &image,
-            )?;
-            let committed = r.authority_mut(owner).commit(
-                owner,
+            let receipt = Receipt {
+                peer: owner.peer,
+                epoch: owner.epoch,
                 attempt,
-                unit.ordinal,
-                digest,
-                elapsed_ms,
-                now,
-            )?;
-            if let Some(metrics) = metrics {
-                let probe = r.probes.get_mut(&owner).context("unknown calibration")?;
-                probe.metrics = Some(metrics);
-                if !metrics.passes(r.spec.calibration) {
-                    r.declined.insert(owner.peer);
-                    r.refusal = Some(
-                        json!({"reason":"calibration_failed","worker":hex::encode(owner.peer),
+                ordinal: probe.unwrap_or(unit.ordinal),
+                frame: unit.frame,
+                sha256: stored,
+            };
+            let accept = || {
+                let mut s = this.lock();
+                let r = s.runs.get(&run).context("run closed")?;
+                let (device, mixed) = if owner != LOCAL {
+                    let id = EndpointId::from_bytes(&owner.peer)?;
+                    ensure!(this.allowed(&s, id, owner, r), "grant closed");
+                    let peer = s.peers[&id].cohort;
+                    (peer.device, !this.exact(peer, r.spec.recipe.device))
+                } else {
+                    (r.spec.recipe.device, false)
+                };
+                let r = s.runs.get_mut(&run).context("run closed")?;
+                let now = this.now();
+                ensure!(
+                    !stopped.is_cancelled()
+                        && !r.cancel.is_cancelled()
+                        && (this.0.check)(&r.spec.session, r.generation)
+                        && r.authority(owner)
+                            .current(owner, attempt, unit.ordinal, now),
+                    "stale receipt"
+                );
+                let committed = r.authority_mut(owner).commit(
+                    owner,
+                    attempt,
+                    unit.ordinal,
+                    digest,
+                    elapsed_ms,
+                    now,
+                )?;
+                if let Some(metrics) = metrics {
+                    let probe = r.probes.get_mut(&owner).context("unknown calibration")?;
+                    probe.metrics = Some(metrics);
+                    if !metrics.passes(r.spec.calibration) {
+                        r.declined.insert(owner.peer);
+                        r.refusal = Some(
+                            json!({"reason":"calibration_failed","worker":hex::encode(owner.peer),
                         "mae_milli":metrics.mae_milli,"max":metrics.max,
                         "p99_99":metrics.p99_99,"outliers_gt32":metrics.outliers_gt32}),
-                    );
-                }
-            } else if committed {
-                r.last_committed = Some(unit.frame);
-                // A later same-backend contributor must not mask an earlier
-                // cross-backend contribution in the public device report.
-                if mixed && (r.mixed.is_none() || device != r.spec.recipe.device) {
-                    r.mixed = Some(device);
-                }
-                let end_ms = received.duration_since(r.started).as_millis() as u64;
-                r.trace
-                    .push_back(json!({"frame":unit.frame,"cycles":device.backend(),
+                        );
+                    }
+                } else if committed {
+                    r.last_committed = Some(unit.frame);
+                    // A later same-backend contributor must not mask an earlier
+                    // cross-backend contribution in the public device report.
+                    if mixed && (r.mixed.is_none() || device != r.spec.recipe.device) {
+                        r.mixed = Some(device);
+                    }
+                    let end_ms = received.duration_since(r.started).as_millis() as u64;
+                    r.trace
+                        .push_back(json!({"frame":unit.frame,"cycles":device.backend(),
                     "sha256":hex::encode(stored),"elapsed_ms":elapsed_ms,
                     "received_ms":end_ms}));
-                if r.trace.len() > 48 {
-                    r.trace.pop_front();
+                    if r.trace.len() > 48 {
+                        r.trace.pop_front();
+                    }
+                    r.receipts.push_back((unit.ordinal, elapsed_ms));
+                    if owner == LOCAL {
+                        r.local_frame = None;
+                        r.local_count += 1;
+                    } else {
+                        *r.contributors.entry(owner.peer).or_default() += 1;
+                    }
                 }
-                r.receipts.push_back((unit.ordinal, elapsed_ms));
-                if owner == LOCAL {
-                    r.local_frame = None;
-                    r.local_count += 1;
-                } else {
-                    *r.contributors.entry(owner.peer).or_default() += 1;
+                this.0.changed.notify_waiters();
+                Ok(digest)
+            };
+            journal.access(|j| j.commit_checked(receipt, &image, accept))
+        });
+        // The verifier and journal run on the blocking pool. Neither a
+        // second lane nor a slow disk should consume this attempt's TTL.
+        let mut beat = tokio::time::interval(crate::link::BEAT);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        loop {
+            tokio::select! {
+                biased;
+                result=&mut work=>return result?,
+                _=tokio::time::sleep_until(deadline)=>bail!("verification timeout"),
+                _=beat.tick()=>{
+                    if let Some(r)=self.lock().runs.get_mut(&run) {
+                        // False includes a successful commit racing its task
+                        // notification. Only the fenced writer decides acceptance.
+                        r.authority_mut(owner).renew(owner,attempt,self.now());
+                    }
                 }
             }
-            this.0.changed.notify_waiters();
-            Ok(digest)
-        })
-        .await?
+        }
     }
 }
 
@@ -951,7 +1015,7 @@ impl RunHandle {
     pub async fn next(&mut self) -> Result<Event> {
         loop {
             let changed = self.home.0.changed.notified();
-            {
+            let receipt = {
                 let mut s = self.home.lock();
                 let ready = s.peers.len() + 1;
                 let r = s.runs.get_mut(&self.id).context("run closed")?;
@@ -963,34 +1027,59 @@ impl RunHandle {
                 let now = self.home.now();
                 r.scheduler.expire(now);
                 if let Some((n, elapsed_ms)) = r.receipts.pop_front() {
-                    let png = r.journal.read(n)?;
-                    self.delivered += 1;
-                    return Ok(Event::Verified {
-                        unit: r.unit(n),
-                        png,
-                        elapsed_ms,
-                        done: self.delivered,
-                    });
+                    Some((r.journal.clone(), r.unit(n), elapsed_ms))
+                } else {
+                    if r.scheduler.complete() {
+                        return Ok(Event::Complete);
+                    }
+                    if r.scheduler.failed() {
+                        bail!("attempt limit exceeded");
+                    }
+                    if self.local.is_empty()
+                        && let Some(lease) = r.scheduler.pull(LOCAL, ready, now)
+                    {
+                        self.local = queue(lease);
+                    }
+                    if let Some((attempt, unit)) = self.local.pop_front() {
+                        ensure!(
+                            r.scheduler.current(LOCAL, attempt, unit.ordinal, now),
+                            "expired local attempt"
+                        );
+                        r.local_frame = Some(unit.frame);
+                        return Ok(Event::Render { attempt, unit });
+                    }
+                    None
                 }
-                if r.scheduler.complete() {
-                    return Ok(Event::Complete);
-                }
-                if r.scheduler.failed() {
-                    bail!("attempt limit exceeded");
-                }
-                if self.local.is_empty()
-                    && let Some(lease) = r.scheduler.pull(LOCAL, ready, now)
-                {
-                    self.local = queue(lease);
-                }
-                if let Some((attempt, unit)) = self.local.pop_front() {
-                    ensure!(
-                        r.scheduler.current(LOCAL, attempt, unit.ordinal, now),
-                        "expired local attempt"
-                    );
-                    r.local_frame = Some(unit.frame);
-                    return Ok(Event::Render { attempt, unit });
-                }
+            };
+            if let Some((journal, unit, elapsed_ms)) = receipt {
+                // Delivery is synchronous once the receipt is queued. The
+                // daemon drives this on a dedicated session thread; yield
+                // the executor slot if called from a pool thread instead.
+                let read = || journal.access(|j| j.read(unit.ordinal));
+                let png = if matches!(
+                    tokio::runtime::Handle::current().runtime_flavor(),
+                    tokio::runtime::RuntimeFlavor::MultiThread
+                ) {
+                    tokio::task::block_in_place(read)?
+                } else {
+                    read()?
+                };
+                // A cancellation or generation change may have won while
+                // the journal was being read without the broker lock.
+                let state = self.home.lock();
+                let active = state.runs.get(&self.id).context("run closed")?;
+                ensure!(!active.cancel.is_cancelled(), "cancelled");
+                ensure!(
+                    (self.home.0.check)(&active.spec.session, active.generation),
+                    "generation closed"
+                );
+                self.delivered += 1;
+                return Ok(Event::Verified {
+                    unit,
+                    png,
+                    elapsed_ms,
+                    done: self.delivered,
+                });
             }
             let _ = tokio::time::timeout(Duration::from_secs(1), changed).await;
         }
@@ -1022,7 +1111,7 @@ impl Drop for RunHandle {
             s.history.truncate(HISTORY);
             drop(s);
             self.home.0.changed.notify_waiters();
-            let _ = r.journal.cleanup();
+            drop(r);
         }
     }
 }

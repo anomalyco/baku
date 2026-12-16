@@ -44,6 +44,8 @@ image = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_System_JobObjects",
