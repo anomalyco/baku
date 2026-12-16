@@ -444,13 +444,88 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &BlenderEng
     engine
         .file_save(root.join("main.blend"), false, false)
         .unwrap();
+    // A second scene's out-of-range proxy must not block the active one.
+    script(
+        r#"
+        const unused=D.objects.new("Elsewhere",D.meshes.new("Unused"));
+        const other=D.scenes.new("Other"); other.render.engine="CYCLES"; other.collection.objects.link(unused);
+        unused["baku_fluid_sequence_dir"]="//absent";
+    "#,
+    );
+    let local = ba_commands::render_export::fluids::Local::discover(engine)
+        .unwrap()
+        .unwrap();
+    local.bind(engine, 2).unwrap().finish().unwrap();
+
+    // Instance-only objects count. The explicitly named liquid pattern
+    // must win over the neighboring, valid but unrelated layer manifest.
+    for frame in 1..=4 {
+        fs::copy(
+            cache.join(format!("frame_{frame:04}.bfluid")),
+            layers.join(format!("alternate_{frame:04}.bfluid")),
+        )
+        .unwrap();
+    }
+    script(
+        r#"
+        const group=D.collections.new("Instances");
+        const proxy=D.objects.new("Explicit",D.meshes.new("InstanceMesh"));
+        group.objects.link(proxy);
+        proxy["baku_fluid_path"]="//layers/alternate_0001.bfluid";
+        const instance=D.objects.new("Instance",null);
+        C.scene.collection.objects.link(instance);
+        instance.instance_type="COLLECTION"; instance.instance_collection=group;
+    "#,
+    );
+    let local = ba_commands::render_export::fluids::Local::discover(engine)
+        .unwrap()
+        .unwrap();
+    let bound = local.bind(engine, 2).unwrap();
+    assert_eq!(
+        script("return D.objects['Explicit'].data.vertices[0].co[0];"),
+        2.0
+    );
+    bound.finish().unwrap();
+
+    // Local playback may use a sibling take, even though it is outside
+    // the export root. Missing later samples are not opened on frame 1.
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    engine
+        .file_save(nested.join("local.blend"), false, false)
+        .unwrap();
+    script(
+        r#"
+        D.objects['Water']["baku_fluid_sequence_dir"]="//../take";
+        D.objects['Explicit']["baku_fluid_path"]="//../layers/alternate_0001.bfluid";
+        for(const name of ["liquid","spray","wetting","thin_film","shallow_water","foam"])
+            D.objects[name]["baku_fluid_sequence_dir"]="//../layers";
+    "#,
+    );
+    let local = ba_commands::render_export::fluids::Local::discover(engine)
+        .unwrap()
+        .unwrap();
+    local.bind(engine, 1).unwrap().finish().unwrap();
+    assert!(local.bind(engine, 5).is_err());
+    engine
+        .file_save(root.join("main.blend"), false, false)
+        .unwrap();
+    script(
+        r#"
+        D.objects['Water']["baku_fluid_sequence_dir"]="//take";
+        D.objects['Explicit']["baku_fluid_path"]="//layers/alternate_0001.bfluid";
+        for(const name of ["liquid","spray","wetting","thin_film","shallow_water","foam"])
+            D.objects[name]["baku_fluid_sequence_dir"]="//layers";
+        D.volumes['Mist'].filepath="//take/smoke_0001.vdb";
+    "#,
+    );
     let sidecar = layers.join("spray_0001.scalars");
     let saved = fs::read(&sidecar).unwrap();
     fs::remove_file(&sidecar).unwrap();
-    assert!(matches!(
-        Bundle::capture(engine, &root, &[1], true),
-        Err(render_export::MISSING_DATA)
-    ));
+    assert_eq!(
+        Bundle::capture(engine, &root, &[1], true).err(),
+        Some(render_export::MISSING_DATA)
+    );
     fs::write(sidecar, saved).unwrap();
     let take = Bundle::capture(engine, &root, &[1, 2, 3, 4], true)
         .unwrap()
@@ -477,6 +552,10 @@ fn sealed_fluid_take_seeks_out_of_order_and_restores_proxies(engine: &BlenderEng
     take.eligible(engine).unwrap();
     for frame in [4, 1, 3, 2] {
         let guard = take.bind(engine, frame, &root).unwrap();
+        assert_eq!(
+            script("return D.objects['Explicit'].data.vertices[0].co[0];").as_f64(),
+            Some(frame as f64)
+        );
         let attributes = script(
             r#"
             const field = (layer,key) => D.objects[layer].data.attributes.get(key).data[0].value;

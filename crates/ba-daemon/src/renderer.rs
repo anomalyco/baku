@@ -467,10 +467,19 @@ impl RenderExecutor for Local {
                 task.frames,
             )
         });
+        #[cfg(feature = "farm")]
+        let publishing = task.config.farm && matches!(task.op, Operation::Sequence);
         let result = self.send(
             Request::Execute(Box::new(task), config::session_overrides()),
             watch.as_mut(),
         );
+        // send retires and reaps a broken child before returning. Finish
+        // its transaction before the caller observes failure/cancellation.
+        #[cfg(feature = "farm")]
+        if publishing && result.is_err() && self.lane.is_none() {
+            ba_supervisor::farm::publication::recover(&ba_protocol::platform::runtime_dir())
+                .map_err(|e| failure(format!("recovering farm publication: {e}")))?;
+        }
         match result? {
             Message::Done(value, status) => {
                 self.identity = Some(status["identity"].clone());

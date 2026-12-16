@@ -4407,6 +4407,7 @@ fn frame_rate(eng: &BlenderEngine, params: &Value) -> Result<(i32, f32), Command
 /// The stage a GPU render reports as it starts its MP4 encode, which reports nothing until it
 /// returns: a renderer's stall clock stops until the next stage.
 pub const ENCODE_STAGE: &str = "encode";
+pub const PUBLISH_STAGE: &str = "publish";
 /// The stage reported when the encode returned, restarting the stall clock.
 pub const ENCODED_STAGE: &str = "encoded";
 pub const CACHE_HIT_STAGE: &str = "cache_hit";
@@ -4508,7 +4509,8 @@ fn freeze_sequence(
         json!({"driver":ba_supervisor::driver::identity().map_err(anyhow::Error::msg)?})
     };
     let cohort = (
-        "sequence-machine:v1",
+        // v1 could contain mixed-profile farm frames with calibration disabled.
+        "sequence-machine:v2",
         build,
         eng.version(),
         blender_sys::lib_patch(),
@@ -4794,8 +4796,7 @@ fn render_sequence(
     )?;
     #[cfg(feature = "farm")]
     let local_fluids = if farm.is_none() {
-        crate::render_export::fluids::Bundle::capture(eng, &ctx.state.scratch_dir, &frames, false)
-            .map_err(|e| {
+        crate::render_export::fluids::Local::discover(eng).map_err(|e| {
             invalid(
                 format!("Baku Fluid playback: {e}"),
                 "Check the saved scene and its relative sequence directory.",
@@ -4851,7 +4852,7 @@ fn render_sequence(
     let mut chunk_intervals = Vec::new();
     let mut total_frames = 0;
     let span = ProgressSpan::of(frames.len() as i32);
-    let render = |run: &[i32], stage: &Path| -> anyhow::Result<()> {
+    let mut render = |run: &[i32], stage: &Path| -> anyhow::Result<ba_frames::Provenance> {
         if super::jobs::is_cancelled() {
             return Err(cancelled_render().into());
         }
@@ -4869,16 +4870,15 @@ fn render_sequence(
                 chunk_intervals.push(intervals);
                 span.advance(run.len() as i32);
                 total_frames += run.len() as i32;
-                return Ok(());
+                return Ok(farm.provenance);
             }
         }
         #[cfg(feature = "farm")]
-        let bound = farm
-            .as_ref()
-            .map(|f| &f.scene)
-            .or(local_fluids.as_ref())
-            .map(|b| b.bind(eng, run[0], stage))
-            .transpose()?;
+        let bound = match (&farm, &local_fluids) {
+            (Some(f), _) => Some(f.scene.bind(eng, run[0], stage)?),
+            (_, Some(local)) => Some(local.bind(eng, run[0])?),
+            _ => None,
+        };
         let t0 = Instant::now();
         let (res, intervals) = console
             .chunk(run, step, || {
@@ -4924,7 +4924,7 @@ fn render_sequence(
                 std::fs::rename(src, dst)?;
             }
         }
-        Ok(())
+        Ok(ba_frames::Provenance::Exact)
     };
     let progress = |event: ba_frames::Event<'_>| -> anyhow::Result<()> {
         use super::jobs;
@@ -4963,7 +4963,7 @@ fn render_sequence(
     };
     let stats = match cache {
         Some((store, proof)) => store
-            .resolve_with_progress(
+            .resolve_with_provenance(
                 &proof,
                 &frames,
                 step,
@@ -4979,7 +4979,13 @@ fn render_sequence(
             .map(|r| r.stats)
             .collect(),
         None => ba_frames::render_once_with_progress(
-            source, size, &frames, step, chunk_size, render, progress,
+            source,
+            size,
+            &frames,
+            step,
+            chunk_size,
+            |run, stage| render(run, stage).map(|_| ()),
+            progress,
         )
         .map_err(sequence_error)?,
     };

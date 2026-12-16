@@ -327,3 +327,30 @@ fn offline_prune_respects_pins_and_counts_shared_blobs_once() -> Result<()> {
     assert_eq!(fs::read_dir(root.path().join("leases"))?.count(), 0);
     Ok(())
 }
+
+#[test]
+fn mixed_preview_delivers_pixels_without_satisfying_strict_rerun() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let out = tempfile::tempdir()?;
+    let store = Store::new(root.path());
+    let frames = [1, 2, 3];
+    store.resolve_with_provenance(
+        &frozen(),
+        &frames,
+        1,
+        3,
+        Some(out.path()),
+        |run, dir| {
+            render(run, dir)?;
+            Ok(ba_frames::Provenance::Mixed)
+        },
+        |_| Ok(()),
+    )?;
+    assert_eq!(fs::read(path(out.path(), 2))?, png(2));
+    assert!(ba_frames::delivery_sidecars(out.path())?.is_empty());
+    let (_, report) = store.resolve(&frozen(), &frames, 1, 3, Some(out.path()), render)?;
+    assert_eq!(report.hit_verified, 0);
+    assert_eq!(report.rendered, 3);
+    assert_eq!(ba_frames::delivery_sidecars(out.path())?.len(), 2);
+    Ok(())
+}

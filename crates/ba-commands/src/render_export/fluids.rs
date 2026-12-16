@@ -13,7 +13,7 @@ use blender_sys::{BlenderEngine, rna};
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{Read, Write},
     ops::Range,
@@ -90,8 +90,22 @@ fn proxy_layer(kind: &str, name: Option<&str>) -> Result<Layer, String> {
 fn sources(volumes: bool) -> Result<Vec<Source>, String> {
     let data = R::data()?;
     let mut result = Vec::new();
-    for ob in data.ptr("objects")?.items()? {
+    let mut objects = R::context()?.ptr("scene")?.ptr("objects")?.items()?;
+    let mut visited = BTreeSet::new();
+    let mut active_volumes = BTreeSet::new();
+    while let Some(ob) = objects.pop() {
+        if !visited.insert(ob.string("name")?) {
+            continue;
+        }
+        if ob.string("instance_type")? == "COLLECTION"
+            && let Some(group) = ob.opt("instance_collection")?
+        {
+            objects.extend(group.ptr("all_objects")?.items()?);
+        }
         let kind = ob.string("type")?;
+        if volumes && kind == "VOLUME" {
+            active_volumes.insert(ob.ptr("data")?.string("name")?);
+        }
         if !matches!(kind.as_str(), "MESH" | "POINTCLOUD") {
             continue;
         }
@@ -130,6 +144,9 @@ fn sources(volumes: bool) -> Result<Vec<Source>, String> {
     }
     if volumes {
         for v in data.ptr("volumes")?.items()? {
+            if !active_volumes.contains(&v.string("name")?) {
+                continue;
+            }
             let raw = v.string("filepath")?;
             if raw.to_ascii_lowercase().ends_with(".vdb") && v.opt("packed_file")?.is_none() {
                 result.push(Source {
@@ -189,6 +206,67 @@ fn numbered(path: &Path, frame: i32) -> Result<PathBuf> {
         .and_then(|v| v.to_str())
         .context("missing fluid extension")?;
     Ok(path.with_file_name(format!("{prefix}{frame:0width$}.{ext}")))
+}
+
+struct Location {
+    path: PathBuf,
+    dir: PathBuf,
+    direct: bool,
+}
+
+impl Location {
+    fn resolve(source: &Source, base: &Path) -> Result<Self> {
+        let raw = source.raw.strip_prefix("//").unwrap_or(&source.raw);
+        let path = crate::render_inputs::resolve_export_path(
+            base.join(raw).to_str().context(MISSING_DATA)?,
+            base,
+        )
+        .context(MISSING_DATA)?;
+        ensure!(path.is_absolute(), MISSING_DATA);
+        let direct = path
+            .extension()
+            .is_some_and(|e| e == "bfluid" || e == "ba_mseq" || e == "json")
+            || source.layer == Layer::Vdb;
+        let dir = if direct {
+            path.parent().context(MISSING_DATA)?
+        } else {
+            &path
+        };
+        Ok(Self {
+            dir: dir.to_owned(),
+            path,
+            direct,
+        })
+    }
+
+    fn sequence(&self, layer: Layer) -> Result<Option<Sequence>> {
+        // A sibling manifest owns frame_####.bfluid only, never another
+        // explicitly named liquid take sharing its directory.
+        if layer == Layer::Vdb
+            || (layer == Layer::Liquid
+                && self.path.extension().is_some_and(|e| e == "bfluid")
+                && numbered(&self.path, 1)? != self.dir.join(layer.file(1)))
+        {
+            return Ok(None);
+        }
+        if self.dir.join(MANIFEST).try_exists()? {
+            return Ok(Some(Sequence::open(&self.dir)?));
+        }
+        Ok(None)
+    }
+
+    fn unindexed(&self, layer: Layer, frame: i32) -> Result<PathBuf> {
+        ensure!(layer == Layer::Liquid, "layer requires sequence.json");
+        if self.direct {
+            ensure!(
+                self.path.extension().is_some_and(|e| e == "bfluid"),
+                MISSING_DATA
+            );
+            numbered(&self.path, frame)
+        } else {
+            Ok(self.dir.join(layer.file(u32::try_from(frame)?)))
+        }
+    }
 }
 
 // VDBs remain bound until frame teardown. Sequence directories, including
@@ -314,22 +392,10 @@ impl Writer {
     }
 
     fn track(&mut self, source: Source, base: &Path, frames: &[i32]) -> Result<Track> {
-        let raw = source.raw.strip_prefix("//").unwrap_or(&source.raw);
-        let path = crate::render_inputs::resolve_export_path(
-            base.join(raw).to_str().context(MISSING_DATA)?,
-            base,
-        )
-        .context(MISSING_DATA)?;
+        let location = Location::resolve(&source, base)?;
         let layer = source.layer;
-        let direct = path
-            .extension()
-            .is_some_and(|e| e == "bfluid" || e == "ba_mseq" || e == "json")
-            || layer == Layer::Vdb;
-        let dir = if direct {
-            path.parent().context(MISSING_DATA)?
-        } else {
-            &path
-        };
+        let dir = &location.dir;
+        let path = &location.path;
         self.check(dir)?;
         let mut track = Track {
             name: source.name,
@@ -337,13 +403,10 @@ impl Writer {
             index: None,
             frames: BTreeMap::new(),
         };
-        let sequence = if layer != Layer::Vdb && dir.join(MANIFEST).try_exists()? {
-            let seq = Sequence::open(dir)?;
+        let sequence = location.sequence(layer)?;
+        if sequence.is_some() {
             track.index = Some(self.add(dir.join(MANIFEST))?);
-            Some(seq)
-        } else {
-            None
-        };
+        }
         for &frame in frames {
             let mut sample = Sample {
                 number: 0,
@@ -354,7 +417,7 @@ impl Writer {
                 sample.data = match &source.timing {
                     Some(timing) => volume_frame(timing, frame)
                         .map_err(anyhow::Error::msg)?
-                        .map(|i| self.add(numbered(&path, i)?))
+                        .map(|i| self.add(numbered(path, i)?))
                         .transpose()?,
                     None => Some(self.add(path.clone())?),
                 };
@@ -379,17 +442,8 @@ impl Writer {
                         sample.scalars = Some(self.add(dir.join(file))?);
                     }
                 } else {
-                    ensure!(layer == Layer::Liquid, "layer requires sequence.json");
                     sample.number = f;
-                    let file = if direct {
-                        ensure!(
-                            path.extension().is_some_and(|e| e == "bfluid"),
-                            MISSING_DATA
-                        );
-                        numbered(&path, frame)?
-                    } else {
-                        dir.join(layer.file(f))
-                    };
+                    let file = location.unindexed(layer, frame)?;
                     sample.data = Some(self.add(file)?);
                 }
             }
@@ -400,8 +454,7 @@ impl Writer {
 }
 
 impl Bundle {
-    /// A local fallback needs the same animated meshes, but Blender already
-    /// resolves its own local volume paths.
+    /// Seal an export. Local sequence playback uses Local instead.
     pub fn capture(
         engine: &BlenderEngine,
         scratch: &Path,
@@ -604,7 +657,7 @@ impl Bundle {
                 continue;
             }
             let bytes = &self.bytes[sample.data.clone().context("missing surface")?];
-            let (surface, time, mixed, foam, current) = if let Some(index) = &track.index {
+            let proxy = if let Some(index) = &track.index {
                 fs::write(dir.join(MANIFEST), &self.bytes[index.clone()])?;
                 let seq = Sequence::open(dir)?;
                 let source = if track.layer == Layer::Spray && seq.embedded_spray() {
@@ -617,57 +670,142 @@ impl Bundle {
                 if let Some(span) = &sample.scalars {
                     fs::write(file.with_extension("scalars"), &self.bytes[span.clone()])?;
                 }
-                let f = u32::try_from(frame)?;
-                let liquid = track.layer == Layer::Liquid;
-                (
-                    seq.load(dir, track.layer, f)?,
-                    seq.sample_time(f),
-                    liquid && seq.mixed,
-                    liquid && seq.foam.is_some(),
-                    liquid && !seq.legacy_foam(),
-                )
+                Proxy::indexed(&seq, dir, track.layer, frame)?
             } else {
-                let cache = ba_fluid_gpu::export::read_bfluid_bytes(bytes)?;
-                ensure!(cache.frame == sample.number, "wrong Baku Fluid frame");
-                (
-                    Surface {
-                        mesh: cache.mesh,
-                        scalars: vec![],
-                    },
-                    0.,
-                    false,
-                    false,
-                    false,
-                )
+                Proxy::liquid(
+                    ba_fluid_gpu::export::read_bfluid_bytes(bytes)?,
+                    sample.number,
+                )?
             };
-            let ob = data
-                .ptr("objects")
-                .and_then(|c| c.named(&track.name))
-                .map_err(anyhow::Error::msg)?
-                .context("missing fluid object")?;
-            let mesh = ob.ptr("data").map_err(anyhow::Error::msg)?;
-            let collection = match ob.string("type").map_err(anyhow::Error::msg)?.as_str() {
-                "MESH" => "meshes",
-                "POINTCLOUD" if track.layer == Layer::Spray => "pointclouds",
-                _ => anyhow::bail!("invalid fluid object"),
-            };
-            let name = mesh.string("name").map_err(anyhow::Error::msg)?;
-            let copy = mesh.make("copy", &[]).map_err(anyhow::Error::msg)?;
-            if let Err(error) = ob.set_ptr("data", Some(copy)) {
-                let _ = data
-                    .ptr(collection)
-                    .and_then(|c| c.exec("remove", &[Arg::Ptr(copy)]));
-                return Err(anyhow::Error::msg(error));
-            }
-            guard.proxies.push((track.name.clone(), collection, name));
-            if collection == "pointclouds" {
-                playback::upload_points(copy, surface).map_err(anyhow::Error::msg)?;
-            } else {
-                playback::upload(engine, &track.name, surface, time, mixed, foam, current)
-                    .map_err(anyhow::Error::msg)?;
-            }
+            guard.apply(engine, data, &track.name, track.layer, proxy)?;
         }
         Ok(guard)
+    }
+}
+
+struct Proxy {
+    surface: Surface,
+    time: f32,
+    mixed: bool,
+    foam: bool,
+    current: bool,
+}
+
+impl Proxy {
+    fn indexed(seq: &Sequence, dir: &Path, layer: Layer, frame: i32) -> Result<Self> {
+        let frame = u32::try_from(frame)?;
+        let liquid = layer == Layer::Liquid;
+        Ok(Self {
+            surface: seq.load(dir, layer, frame)?,
+            time: seq.sample_time(frame),
+            mixed: liquid && seq.mixed,
+            foam: liquid && seq.foam.is_some(),
+            current: liquid && !seq.legacy_foam(),
+        })
+    }
+
+    fn liquid(cache: ba_fluid_gpu::export::BfluidFrame, number: u32) -> Result<Self> {
+        ensure!(cache.frame == number, "wrong Baku Fluid frame");
+        Ok(Self {
+            surface: Surface {
+                mesh: cache.mesh,
+                scalars: vec![],
+            },
+            time: 0.,
+            mixed: false,
+            foam: false,
+            current: false,
+        })
+    }
+}
+
+/// Local playback retains only paths and validated indices. Load a single
+/// sample directly, without export roots, staging or an aggregate byte cap.
+pub struct Local(Vec<(Source, Location, Option<Sequence>)>);
+
+impl Local {
+    pub fn discover(engine: &BlenderEngine) -> Result<Option<Self>> {
+        let inputs = {
+            let _handles = Handles::acquire().map_err(anyhow::Error::msg)?;
+            sources(false).map_err(anyhow::Error::msg)?
+        };
+        if inputs.is_empty() {
+            return Ok(None);
+        }
+        let file = PathBuf::from(engine.file_path());
+        let base = file.parent().unwrap_or(Path::new(""));
+        let mut tracks = Vec::new();
+        for source in inputs {
+            let loc = Location::resolve(&source, base)?;
+            let seq = loc.sequence(source.layer)?;
+            tracks.push((source, loc, seq));
+        }
+        Ok(Some(Self(tracks)))
+    }
+
+    pub fn bind(&self, engine: &BlenderEngine, frame: i32) -> Result<BoundFrame> {
+        let mut guard = BoundFrame::default();
+        let _handles = Handles::acquire().map_err(anyhow::Error::msg)?;
+        let data = R::data().map_err(anyhow::Error::msg)?;
+        for (source, location, seq) in &self.0 {
+            let proxy = if let Some(seq) = seq {
+                Proxy::indexed(seq, &location.dir, source.layer, frame)?
+            } else {
+                let path = location.unindexed(source.layer, frame)?;
+                Proxy::liquid(
+                    ba_fluid_gpu::export::read_bfluid_file(&path)?,
+                    u32::try_from(frame)?,
+                )?
+            };
+            guard.apply(engine, data, &source.name, source.layer, proxy)?;
+        }
+        Ok(guard)
+    }
+}
+
+impl BoundFrame {
+    fn apply(
+        &mut self,
+        engine: &BlenderEngine,
+        data: R,
+        object: &str,
+        layer: Layer,
+        proxy: Proxy,
+    ) -> Result<()> {
+        let Proxy {
+            surface,
+            time,
+            mixed,
+            foam,
+            current,
+        } = proxy;
+        let ob = data
+            .ptr("objects")
+            .and_then(|c| c.named(object))
+            .map_err(anyhow::Error::msg)?
+            .context("missing fluid object")?;
+        let mesh = ob.ptr("data").map_err(anyhow::Error::msg)?;
+        let collection = match ob.string("type").map_err(anyhow::Error::msg)?.as_str() {
+            "MESH" => "meshes",
+            "POINTCLOUD" if layer == Layer::Spray => "pointclouds",
+            _ => anyhow::bail!("invalid fluid object"),
+        };
+        let name = mesh.string("name").map_err(anyhow::Error::msg)?;
+        let copy = mesh.make("copy", &[]).map_err(anyhow::Error::msg)?;
+        if let Err(error) = ob.set_ptr("data", Some(copy)) {
+            let _ = data
+                .ptr(collection)
+                .and_then(|c| c.exec("remove", &[Arg::Ptr(copy)]));
+            return Err(anyhow::Error::msg(error));
+        }
+        self.proxies.push((object.to_owned(), collection, name));
+        if collection == "pointclouds" {
+            playback::upload_points(copy, surface).map_err(anyhow::Error::msg)?;
+        } else {
+            playback::upload(engine, object, surface, time, mixed, foam, current)
+                .map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
     }
 }
 

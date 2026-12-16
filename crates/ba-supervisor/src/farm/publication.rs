@@ -23,6 +23,8 @@ struct Intent {
     committed: bool,
     #[serde(default)]
     areas: Vec<PathBuf>,
+    #[serde(default)]
+    retired: Vec<(PathBuf, PathBuf)>,
     files: Vec<File>,
 }
 
@@ -69,6 +71,16 @@ impl Intent {
         }
         let intent: Self = serde_json::from_slice(payload)?;
         for file in intent.files.iter().rev() {
+            // Removing the whole output directory also removes its private
+            // staging area. There is then no mutation or directory to sync.
+            if !file
+                .target
+                .parent()
+                .ok_or(io::ErrorKind::InvalidData)?
+                .try_exists()?
+            {
+                continue;
+            }
             // An untouched staging name means the rename didn't happen.
             // Never undo a subsequent user edit at a former destination.
             if !intent.committed
@@ -97,6 +109,14 @@ impl Intent {
             }
             sync_parent(&file.target)?;
         }
+        if !intent.committed {
+            for (target, backup) in &intent.retired {
+                if backup.try_exists()? && !target.try_exists()? && !target.is_symlink() {
+                    replace_file(backup, target)?;
+                    sync_parent(target)?;
+                }
+            }
+        }
         for area in &intent.areas {
             match fs::remove_dir_all(area) {
                 Ok(()) => sync_parent(area)?,
@@ -108,12 +128,31 @@ impl Intent {
     }
 }
 
+/// Run after reaping a failed renderer. Another session may already be
+/// finishing its own transaction; never inspect the journal without the lock.
+pub fn recover(root: &Path) -> io::Result<()> {
+    let dir = super::private_dir(root)?;
+    let _guard = FileLock::acquire(&dir.join("finish.lock"))?;
+    Intent::recover(&dir.join("finish.journal"))
+}
+
 /// Names come exclusively from the local actor. One short publication lock
 /// also serializes overlapping sets across different logical session actors.
 /// The optional movie must be the last entry.
 pub fn publish(
     root: &Path,
     files: &[(PathBuf, PathBuf)],
+    cancelled: impl Fn() -> bool,
+) -> io::Result<()> {
+    publish_with_retirement(root, files, || Ok(Vec::new()), cancelled)
+}
+
+/// Recognize old delivery metadata under the same lock as the PNGs. Move
+/// those sidecars into the journaled staging area until commit or rollback.
+pub fn publish_with_retirement(
+    root: &Path,
+    files: &[(PathBuf, PathBuf)],
+    retire: impl FnOnce() -> io::Result<Vec<PathBuf>>,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<()> {
     let dir = super::private_dir(root)?;
@@ -183,6 +222,21 @@ pub fn publish(
         });
         private.push(staged);
     }
+    for target in retire()? {
+        let parent = target
+            .parent()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .canonicalize()?;
+        let target = parent.join(target.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+        if !destinations.insert(target.clone()) || !fs::symlink_metadata(&target)?.is_file() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let area = areas.get(&parent).ok_or(io::ErrorKind::InvalidInput)?;
+        let backup = area
+            .path()
+            .join(format!("retired-{}", intent.retired.len()));
+        intent.retired.push((target, backup));
+    }
     intent.persist(&path)?;
     // From here recovery, rather than a destructor, owns every temporary.
     for area in areas.into_values() {
@@ -192,6 +246,11 @@ pub fn publish(
         p.keep().map_err(|e| e.error)?;
     }
     let publish = (|| {
+        for (target, backup) in &intent.retired {
+            replace_file(target, backup)?;
+            sync_parent(backup)?;
+            sync_parent(target)?;
+        }
         for file in &intent.files {
             if cancelled() {
                 return Err(io::ErrorKind::Interrupted.into());
@@ -209,6 +268,53 @@ pub fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleted_destination_does_not_poison_an_unrelated_take() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let gone = root.join("gone");
+        let journal = super::super::private_dir(root)
+            .unwrap()
+            .join("finish.journal");
+        Intent {
+            files: vec![File {
+                target: gone.join("old"),
+                staged: gone.join("stage"),
+                backup: None,
+                digest: [1; 32],
+            }],
+            ..Default::default()
+        }
+        .persist(&journal)
+        .unwrap();
+        fs::write(root.join("src"), b"new").unwrap();
+        publish(root, &[(root.join("src"), root.join("fresh"))], || false).unwrap();
+        assert!(!journal.exists());
+        assert_eq!(fs::read(root.join("fresh")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn sidecars_are_retired_under_lock_and_rolled_back_with_pngs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let meta = root.join("frames.json");
+        fs::write(&meta, b"valid").unwrap();
+        fs::write(root.join("src"), b"new").unwrap();
+        let files = [(root.join("src"), root.join("png"))];
+        let recognize = || {
+            assert!(FileLock::try_acquire(&root.join("farm/finish.lock"))?.is_none());
+            Ok(vec![meta.clone()])
+        };
+        assert!(publish_with_retirement(root, &files, recognize, || !meta.exists()).is_err());
+        assert_eq!(fs::read(&meta).unwrap(), b"valid");
+        assert!(!root.join("png").exists());
+        publish_with_retirement(root, &files, recognize, || false).unwrap();
+        assert!(!meta.exists());
+        fs::write(&meta, b"next").unwrap();
+        recover(root).unwrap();
+        assert_eq!(fs::read(&meta).unwrap(), b"next");
+    }
 
     #[test]
     fn crash_during_staging_recovers_only_registered_areas() {

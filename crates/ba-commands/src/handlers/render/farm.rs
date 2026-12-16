@@ -573,6 +573,7 @@ pub(super) struct SequenceFarm {
     pub audio: Option<PathBuf>,
     batch: Option<Batch>,
     pub mixed: bool,
+    pub provenance: ba_frames::Provenance,
     pub rendered_here: bool,
 }
 
@@ -611,9 +612,17 @@ impl SequenceFarm {
         if let Some(video) = video {
             files.push((self.directory().join("video.mp4"), PathBuf::from(video)));
         }
-        ba_supervisor::farm::publication::publish(
+        jobs::stage(super::PUBLISH_STAGE);
+        ba_supervisor::farm::publication::publish_with_retirement(
             &ba_protocol::platform::runtime_dir(),
             &files,
+            || {
+                if cached {
+                    Ok(Vec::new())
+                } else {
+                    ba_frames::delivery_sidecars(dir)
+                }
+            },
             jobs::is_cancelled,
         )
         .map_err(|e| {
@@ -626,9 +635,6 @@ impl SequenceFarm {
                 )
             }
         })?;
-        if !cached {
-            ba_frames::retire_delivery(dir).map_err(super::sequence_error)?;
-        }
         Ok(())
     }
 
@@ -657,7 +663,11 @@ impl SequenceFarm {
             frames: lane.frames.clone(),
             chunk_size: chunk_size as u32,
         };
-        match render_plan::run(&spec, &self.scene.bytes, &mut lane)? {
+        let outcome = render_plan::run(&spec, &self.scene.bytes, &mut lane)?;
+        if matches!(outcome, Outcome::Mixed(_)) {
+            self.provenance = ba_frames::Provenance::Mixed;
+        }
+        match outcome {
             Outcome::Local(reason) => {
                 render_plan::local_only(&self.session, reason);
                 report.local(reason, render_plan::local_warning(reason));
@@ -809,6 +819,7 @@ pub(super) fn prepare_sequence(
         audio,
         batch: None,
         mixed: false,
+        provenance: ba_frames::Provenance::Exact,
         rendered_here: false,
     }))
 }

@@ -114,6 +114,14 @@ fn frame_map<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<i32, Str
         .collect()
 }
 
+/// Only an exact renderer can populate a Frozen proof. Mixed farm
+/// previews are verified and delivered but are not reusable evidence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Provenance {
+    Exact,
+    Mixed,
+}
+
 impl Frozen {
     pub fn new(size: [u32; 2], scene: &impl Serialize, renderer: &impl Serialize) -> Result<Self> {
         Ok(Self {
@@ -622,8 +630,34 @@ impl Store {
         chunk: usize,
         out: Option<&Path>,
         mut render: impl FnMut(&[i32], &Path) -> Result<()>,
+        notify: impl FnMut(Event<'_>) -> Result<()>,
+    ) -> Result<(Manifest, Report)> {
+        self.resolve_with_provenance(
+            proof,
+            frames,
+            step,
+            chunk,
+            out,
+            |run, stage| {
+                render(run, stage)?;
+                Ok(Provenance::Exact)
+            },
+            notify,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_with_provenance(
+        &self,
+        proof: &Frozen,
+        frames: &[i32],
+        step: i32,
+        chunk: usize,
+        out: Option<&Path>,
+        mut render: impl FnMut(&[i32], &Path) -> Result<Provenance>,
         mut notify: impl FnMut(Event<'_>) -> Result<()>,
     ) -> Result<(Manifest, Report)> {
+        let mut exact_take = true;
         ensure!(
             !frames.is_empty()
                 && step > 0
@@ -681,7 +715,8 @@ impl Store {
             for run in runs(&missing, step, chunk) {
                 let stage = Stage::new(&self.root)?;
                 report.runs.push([run[0], run[run.len() - 1], step]);
-                render(run, &stage.frames)?;
+                let exact = render(run, &stage.frames)? == Provenance::Exact;
+                exact_take &= exact;
                 if run.last() == missing.last() {
                     notify(Event::Rendered)?;
                 }
@@ -701,11 +736,13 @@ impl Store {
                                 });
                             }
                         };
-                        let blob = self.blob(&r)?;
-                        if file_hash(&blob).ok().as_ref() != Some(&r.blob) {
-                            atomic(&blob, &bytes)?;
+                        if exact {
+                            let blob = self.blob(&r)?;
+                            if file_hash(&blob).ok().as_ref() != Some(&r.blob) {
+                                atomic(&blob, &bytes)?;
+                            }
+                            json(&self.receipt(&r.key), &r)?;
                         }
-                        json(&self.receipt(&r.key), &r)?;
                         if let Some(out) = out {
                             materialize(out, &r, &bytes)?;
                         }
@@ -732,7 +769,7 @@ impl Store {
             frozen: proof.clone(),
             frames: verified.into_values().collect(),
         };
-        if let Some(dir) = out {
+        if let Some(dir) = out.filter(|_| exact_take) {
             json(&dir.join("frame-report.json"), &report)?;
             json(&dir.join("frames.json"), &manifest)?;
         }
@@ -751,24 +788,34 @@ fn materialize(dir: &Path, r: &Receipt, bytes: &[u8]) -> Result<bool> {
 
 /// Retire only our own delivery sidecars. A cold job may target a directory
 /// containing unrelated, user-authored JSON of the same name.
-fn retire<T: serde::de::DeserializeOwned>(dir: &Path, name: &str) -> Result<()> {
-    let path = dir.join(name);
-    let file = match File::open(&path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
-    if serde_json::from_reader::<_, T>(std::io::BufReader::new(file)).is_ok() {
-        fs::remove_file(path)?;
-        sync_dir(dir)?;
+pub fn delivery_sidecars(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    fn recognized<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<bool> {
+        let meta = match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            result => result?,
+        };
+        Ok(meta.is_file()
+            && serde_json::from_reader::<_, T>(std::io::BufReader::new(File::open(path)?)).is_ok())
     }
-    Ok(())
+    let mut files = Vec::new();
+    let manifest = dir.join("frames.json");
+    let report = dir.join("frame-report.json");
+    if recognized::<Manifest>(&manifest)? {
+        files.push(manifest);
+    }
+    if recognized::<Report>(&report)? {
+        files.push(report);
+    }
+    Ok(files)
 }
 
 /// Retire a previous cached delivery when an uncached take replaces it.
 pub fn retire_delivery(dir: &Path) -> Result<()> {
-    retire::<Manifest>(dir, "frames.json")?;
-    retire::<Report>(dir, "frame-report.json")
+    for path in delivery_sidecars(dir)? {
+        fs::remove_file(path)?;
+        sync_dir(dir)?;
+    }
+    Ok(())
 }
 
 fn frame_error(out: Option<&Path>, f: i32) -> String {
