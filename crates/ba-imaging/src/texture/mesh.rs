@@ -235,14 +235,17 @@ impl Mesh {
                 "mesh coordinates out of range"
             );
             let weight = idx.map(|v| b.weights.get(v).copied().unwrap_or(1.));
-            let selected = !b.uvs.is_empty()
+            // Reject singular UVs before screen-space rounding can give
+            // them area. Their world-space triangles still occlude.
+            let uv_area = (uv[1] - uv[0]).perp_dot(uv[2] - uv[0]);
+            let selected = uv_area.abs() > 1e-12
                 && weight.iter().any(|&w| w > 0.)
                 && material
                     .is_none_or(|m| b.materials.get(i).is_some_and(|s| !s.is_empty() && s == m));
             if normal != Vec3::ZERO {
                 let id = parent.len();
                 parent.push(id);
-                if selected && (uv[1] - uv[0]).perp_dot(uv[2] - uv[0]) != 0. {
+                if selected {
                     for j in 0..3 {
                         let a = idx[j];
                         let c = idx[(j + 1) % 3];

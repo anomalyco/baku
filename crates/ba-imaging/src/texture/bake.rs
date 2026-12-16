@@ -633,3 +633,25 @@ fn reconcile_seams(mesh: &Mesh, image: &mut RgbaImage, ids: &[u32]) -> Option<f6
         .sum();
     Some(sum as f64 / (pairs.len() * 3) as f64)
 }
+
+#[test]
+fn collinear_uvs_only_occlude() {
+    let data = serde_json::json!({
+        "positions":[[0,0,0],[1,0,0],[0,1,0],[0,0,1],[1,0,1],[0,1,1]],
+        "uvs":[[0,0],[1,0],[0,1],[0,0],[0.1,0.1],[1,1]],
+        "triangles":[[0,1,2],[3,4,5]]
+    });
+    let mesh = Mesh::load_with(Path::new("panel.json"), None, &|_| {
+        Ok(data.to_string().into_bytes())
+    })
+    .unwrap();
+    let bvh = Bvh::new(mesh.0.iter().map(|face| face.pos));
+    assert!(bvh.blocked(Vec3::new(0.25, 0.25, 0.), Vec3::Z, 2., 0));
+    let ids = raster(&mesh, 512, None);
+    assert!(ids.contains(&0));
+    for (i, &id) in ids.iter().enumerate().filter(|(_, id)| **id != EMPTY) {
+        assert_eq!(id, 0);
+        assert!(barycentric(&mesh.0[id as usize], uv(i % 512, i / 512, 512)).is_finite());
+    }
+    assert!(!mesh.0[1].selected);
+}

@@ -189,3 +189,14 @@ fn sparse_tiles_fill_a_long_sliver_without_a_dense_square() {
             .all(|p| p.truncate().distance(color) < 1e-4)
     );
 }
+
+#[test]
+fn cubic_alpha_overshoot_preserves_constant_gray() {
+    // The two transparent outer taps have negative weights: at x=1.5
+    // the filtered alpha is 1.125, not 1.
+    let src = RgbaImage::from_fn(4, 2, |x, _| {
+        Rgba([220, 220, 220, if x == 1 || x == 2 { 255 } else { 0 }])
+    });
+    let dst = extract(&src, [[0., 0.], [3., 0.], [3., 1.], [0., 1.]], 3).unwrap();
+    assert_eq!(dst[(1, 1)].0, [220, 220, 220, 255]);
+}

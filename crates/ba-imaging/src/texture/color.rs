@@ -44,11 +44,12 @@ pub(super) fn encode(c: Vec3) -> [u8; 3] {
     })
 }
 pub(super) fn straight(c: Vec4) -> [u8; 4] {
-    let a = c.w.clamp(0., 1.);
-    let alpha = (a * 255.).round() as u8;
-    if alpha == 0 {
+    if c.w < 0.5 / 255. {
         return [0; 4];
     }
-    let [r, g, b] = encode(c.truncate().clamp(Vec3::ZERO, Vec3::splat(a)) / a);
+    // Cubic overshoot scales both RGB and alpha. Divide by the original
+    // alpha before encode clamps linear RGB and we saturate output alpha.
+    let [r, g, b] = encode(c.truncate() / c.w);
+    let alpha = (c.w.min(1.) * 255.).round() as u8;
     [r, g, b, alpha]
 }
