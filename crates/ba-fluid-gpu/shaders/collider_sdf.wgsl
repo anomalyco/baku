@@ -542,18 +542,9 @@ fn witness(p: vec3<f32>, lane: u32) {
 fn advect_particles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
   let i = gid.x + gid.y * ng.x * 128u;
   let last = (sim.bounds_flags.y & 65536u) != 0u;
-  if (i < sim.grid_dims.w) {
-    let p = particles[i];
-    let flags = bitcast<u32>(p.c2_flags.w);
-    if ((flags & 1u) != 0u) {
-      let state = drift(p.pos_mass.xyz, p.vel_vol.xyz, params.domain_min_dx.w * 0.15, false);
-      particles[i].pos_mass = vec4<f32>(state.pos, p.pos_mass.w);
-      particles[i].vel_vol = vec4<f32>(state.vel, p.vel_vol.w);
-      particles[i].c2_flags.w = bitcast<f32>(select(0u, flags & ~4u, state.live));
-      witness(state.pos, 1u);
-      atomicMax(&counts[6], u32(length(state.vel) * 4096.0));
-    }
-  }
+  // Process the sparse spray lanes first: FXC on Intel UHD can lose the device
+  // when divergent droplet drift follows the primary speed reduction. The two
+  // pools are disjoint and share only order-independent atomic reductions.
   if (AERATION && i < u32(sim.whitewater_cfg.w)) {
     let w = spray[i];
     if (drop_live(w)) {
@@ -584,6 +575,18 @@ fn advect_particles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
       spray[i]=out;
       witness(state.pos, 2u);
       if (last && state.live) { atomicAdd(&counts[3], 1u); }
+    }
+  }
+  if (i < sim.grid_dims.w) {
+    let p = particles[i];
+    let flags = bitcast<u32>(p.c2_flags.w);
+    if ((flags & 1u) != 0u) {
+      let state = drift(p.pos_mass.xyz, p.vel_vol.xyz, params.domain_min_dx.w * 0.15, false);
+      particles[i].pos_mass = vec4<f32>(state.pos, p.pos_mass.w);
+      particles[i].vel_vol = vec4<f32>(state.vel, p.vel_vol.w);
+      particles[i].c2_flags.w = bitcast<f32>(select(0u, flags & ~4u, state.live));
+      witness(state.pos, 1u);
+      atomicMax(&counts[6], u32(length(state.vel) * 4096.0));
     }
   }
 }
