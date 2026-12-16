@@ -14,8 +14,7 @@ use hound::{SampleFormat, WavReader};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
-    io::{Cursor, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     ops::Range,
 };
 
@@ -129,48 +128,29 @@ impl Payload for Block {
     }
 }
 
-pub(crate) fn wave_length(file: &std::path::Path) -> Result<u64> {
-    let reader = WavReader::open(file)?;
-    let s = reader.spec();
-    ensure!(
-        s.sample_rate == 48_000
-            && (1..=2).contains(&s.channels)
-            && reader.duration() > 0
-            && matches!(
-                (s.sample_format, s.bits_per_sample),
-                (SampleFormat::Int, 16 | 24 | 32) | (SampleFormat::Float, 32)
-            ),
-        "expected nonempty 48 kHz mono/stereo PCM16/24/32 or float32 WAV"
-    );
-    Ok(reader.duration().into())
-}
-
 pub(crate) fn wave(project: &Project, s: &Stem) -> Result<Vec<f32>> {
-    let bytes = fs::read(project.media(&s.source)?)?;
-    ensure!(sha256(&bytes) == s.sha256, "changed WAV: {}", s.id);
-    decode_wave(&bytes)
+    crate::ingest::pinned(project, &project.media(&s.source)?, &s.sha256)
 }
 
-pub(crate) fn decode_wave(bytes: &[u8]) -> Result<Vec<f32>> {
-    Ok(decode_with_channels(Cursor::new(bytes))?.pcm)
+#[cfg(test)]
+fn decode_wave(bytes: &[u8]) -> Result<Vec<f32>> {
+    Ok(decode_with_channels(WavReader::new(std::io::Cursor::new(bytes))?)?.pcm)
 }
 
 pub(crate) struct Wave {
+    pub rate: u32,
+    pub codec: String,
     pub pcm: Vec<f32>,
     pub channels: usize,
     // Frame range outside of which every sample is digital zero.
     pub support: Range<usize>,
 }
 
-pub(crate) fn decode_with_channels(input: impl Read + Seek) -> Result<Wave> {
-    // Hound validates RIFF, fmt (including extensible), sample and channel
-    // alignment. Its reader stops immediately after the data chunk length.
-    let wav = WavReader::new(input).context("expected 48 kHz WAV")?;
+pub(crate) fn wav_header<R: Read + Seek>(
+    wav: WavReader<R>,
+) -> Result<(R, hound::WavSpec, usize, usize)> {
     let spec = wav.spec();
-    ensure!(
-        spec.sample_rate == 48000 && (1..=2).contains(&spec.channels),
-        "expected mono/stereo 48 kHz WAV"
-    );
+    crate::ingest::validate(spec.sample_rate, usize::from(spec.channels))?;
     let channels = usize::from(spec.channels);
     let frames = wav.duration() as usize;
     ensure!(frames > 0, "invalid PCM");
@@ -196,6 +176,13 @@ pub(crate) fn decode_with_channels(input: impl Read + Seek) -> Result<Wave> {
         ),
         "unsupported WAV depth; expected PCM16/24/32 or float32"
     );
+    Ok((reader, spec, frames, width))
+}
+
+pub(crate) fn decode_with_channels(wav: WavReader<impl Read + Seek>) -> Result<Wave> {
+    let (mut reader, spec, frames, width) = wav_header(wav)?;
+    let channels = usize::from(spec.channels);
+    let stride = channels * width;
     let mut pcm = vec![0.; frames * 2];
     // Keep the complete record clock, but never materialize another
     // file-sized byte buffer or fault in PCM pages for digital silence.
@@ -223,6 +210,12 @@ pub(crate) fn decode_with_channels(input: impl Read + Seek) -> Result<Wave> {
         support = 0..0;
     }
     Ok(Wave {
+        rate: spec.sample_rate,
+        codec: if spec.sample_format == SampleFormat::Float {
+            "pcm_f32le".into()
+        } else {
+            format!("pcm_s{}le", spec.bits_per_sample)
+        },
         pcm,
         channels,
         support,
@@ -397,7 +390,7 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
         };
         let block = cache::cached(&project.state, &id, || {
             for s in active {
-                // Multiple cuts of one long score share one decoded WAV.
+                // Multiple cuts of one long score share one decoded source.
                 if !media.contains_key(&s.sha256) {
                     media.insert(s.sha256.clone(), wave(project, s)?);
                 }
@@ -728,7 +721,7 @@ mod pcm_tests {
             bytes_per_sample: width,
         };
         let mut bytes = Vec::new();
-        let mut writer = WavWriter::new_with_spec_ex(Cursor::new(&mut bytes), spec)?;
+        let mut writer = WavWriter::new_with_spec_ex(std::io::Cursor::new(&mut bytes), spec)?;
         let max = ((1_i64 << (bits - 1)) - 1) as i32;
         for sample in [-max - 1, -1, 0, 1, max, 0] {
             if float {

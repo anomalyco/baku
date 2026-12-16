@@ -239,7 +239,7 @@ impl Project {
         let file = self.media(&blob.path)?;
         let duration_samples = match kind {
             MediaKind::Music | MediaKind::Dialogue | MediaKind::Sfx | MediaKind::Ambience => {
-                Some(sound::wave_length(&file)?)
+                Some(ingest::length(self, &file, &blob.sha256)?)
             }
             MediaKind::Video => Some(mp4::inspect(&file)?.audio_samples),
             _ => None,

@@ -256,6 +256,8 @@ disable Tear's `TooSlow` check: only case counts bound the search, never wall ti
   filter, ordering, signed sample offsets and rational 48 kHz boundaries.
 - **P-EDIT-13** Execute the three-stem CLI help recipe on seeded waveforms; check duck depth,
   12 ms fade, silence, decoded LUFS, true peak, sync and packet reuse after a picture retake.
+- **P-EDIT-INGEST** Mono/stereo sources at 8–192 kHz round once onto the 48 kHz clock. Renames
+  reuse SHA-pinned PCM, damaged cache entries repair byte-for-byte, and changed bytes miss.
 
 ### P-FBX native FBX binary writer (`ufbx-write` ↔ `ufbx`)
 - **P-FBX-1** Random valid polygon meshes (tris/quads/n-gons, normals, UVs, vertex colors, per-face materials, Blender Phong PBR roughness/metalness) round-trip through `ufbx-write` → `ufbx` preserving topology, coordinates, attributes and material values.

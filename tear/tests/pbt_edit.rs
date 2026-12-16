@@ -977,3 +977,91 @@ fn conform_retake() {
     .property_id("P-EDIT-15")
     .check();
 }
+
+/// P-EDIT-INGEST. A second request opens a new project handle; prove it
+/// actually reused the object (including through a rename), then damage it.
+#[tear_pbt::test(profile = "pr")]
+fn p_edit_ingest() {
+    use serde_json::json;
+    use std::time::{Duration, UNIX_EPOCH};
+    property(
+        r#gen::tuple((
+            r#gen::u32_range(8_000..=192_000),
+            r#gen::u16_range(1..=2),
+            r#gen::usize_range(1..=4096),
+        )),
+        |_, (rate, channels, frames)| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let path = root.join("input.wav");
+            let mut w = hound::WavWriter::create(
+                &path,
+                hound::WavSpec {
+                    sample_rate: rate,
+                    channels,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            for i in 0..frames {
+                for c in 0..channels {
+                    w.write_sample(((i * 19 + 997 * usize::from(c) + 101) % 32000) as i16)
+                        .unwrap();
+                }
+            }
+            w.finalize().unwrap();
+            let get = |name| {
+                ba_edit::request(
+                    root,
+                    json!({
+                        "action":"get","args":{"audio":name,"analyze":false}
+                    }),
+                )
+                .unwrap()
+            };
+            let first = get("input.wav");
+            let expected = ((frames as f64 * 48000. / f64::from(rate)).round() as u64).max(1);
+            assert_eq!(first["source_channels"], channels);
+            assert_eq!(first["source_sample_rate"], rate);
+            assert_eq!(first["samples"], expected);
+            assert_eq!(first["meter"]["frames"], expected);
+            let hash = ba_frames::file_hash(&path).unwrap();
+            let objects = root.join(".baku-edit/objects");
+            let cached = objects.join(ba_frames::key("audio:stereo48:v1", &hash).unwrap());
+            let renamed = root.join("renamed");
+            fs::rename(&path, &renamed).unwrap();
+            if rate == 48000 {
+                assert_eq!(get("renamed")["meter"], first["meter"]);
+                assert!(!objects.exists());
+            } else {
+                let bytes = fs::read(&cached).unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&cached)
+                    .unwrap()
+                    .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000))
+                    .unwrap();
+                let stamp = fs::metadata(&cached).unwrap().modified().unwrap();
+                assert_eq!(get("renamed")["meter"], first["meter"]);
+                assert_eq!(fs::metadata(&cached).unwrap().modified().unwrap(), stamp);
+                fs::write(&cached, &bytes[..bytes.len() - 1]).unwrap();
+                assert_eq!(get("renamed")["meter"], first["meter"]);
+                assert_eq!(fs::read(&cached).unwrap(), bytes);
+                let mut changed = fs::read(&renamed).unwrap();
+                *changed.last_mut().unwrap() ^= 1;
+                fs::write(&renamed, changed).unwrap();
+                get("renamed");
+                assert_eq!(fs::read_dir(objects).unwrap().count(), 2);
+            }
+        },
+    )
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-EDIT-INGEST")
+    .title("Source SHA pins the exact normalized duration and reloadable PCM")
+    .example((48000, 2, 4096))
+    .example((192000, 1, 1))
+    .example((8000, 2, 511))
+    .example((44100, 1, 1837))
+    .check();
+}

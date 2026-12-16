@@ -1,9 +1,8 @@
 //! Lower a compact conform to ordinary pinned takes, retime knots and a stem.
 //! No new playback, cache or codec path.
 use crate::{
-    Clip, PngImages, Project, Range, Shot, Source, Take, Timeline,
+    Clip, PngImages, Project, Range, Shot, Source, Take, Timeline, ingest,
     mix::{Role, Stem},
-    sound,
     time::{Rate, SAMPLE_RATE},
 };
 use anyhow::{Context, Result, ensure};
@@ -133,7 +132,7 @@ impl Audio {
     fn stem(&self, p: &Project) -> Result<Stem> {
         // Read the length from the same content that pin_stem must accept.
         let blob = p.ingest(&self.path)?;
-        let total = sound::wave_length(&p.media(&blob.path)?)?;
+        let total = ingest::length(p, &p.media(&blob.path)?, &blob.sha256)?;
         let sample = |seconds: f64| -> Result<u64> {
             ensure!(
                 seconds.is_finite() && seconds >= 0.,
@@ -145,7 +144,7 @@ impl Audio {
         let end = self.trim_end.map(sample).transpose()?.unwrap_or(total);
         ensure!(
             start < end && end <= total,
-            "trim must select a nonempty interval within the WAV"
+            "trim must select a nonempty interval within the audio"
         );
         Ok(Stem {
             id: "track".into(),
@@ -200,7 +199,7 @@ impl Conform {
                         .as_ref()
                         .and_then(|a| a.pad_to_video)
                         .unwrap_or(true),
-                "WAV shorter than picture; enable pad_to_video"
+                "audio shorter than picture; enable pad_to_video"
             );
             s.samples = s.samples.min(video);
             ensure!(

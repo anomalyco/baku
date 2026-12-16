@@ -103,13 +103,13 @@ fn help() -> Value {
         "help":"args: {op} gives one operation example; all paths are relative to project.json",
         "actions":{"init":"args: rate [p,q], canvas [w,h] or timeline",
             "summary":"project catalog; args?: scene or media ID for provenance",
-            "get":"args?: sequence, range [start,end), cursor, shot, limit; or {wav: path} for levels; or {mix:true} for all cue and master settings",
+            "get":"args?: sequence, range [start,end), cursor, shot, limit; or {audio: path} (alias: wav) for levels; or {mix:true} for all cue and master settings",
             "apply":"rev, id, args: {ops:[...]} (atomic; replay by id)",
             "undo / redo":"rev, id → new project revision",
             "snapshot.save / snapshot.restore":"rev, id, args: {name}",
             "snapshot.diff":"args: name, other? (default current)",
             "deltas":"args: after (revision), limit?",
-            "build":"rev? → verified masters/current.json; optional args.conform for PNGs + WAV (help conform)",
+            "build":"rev? → verified masters/current.json; optional args.conform for PNGs + audio (help conform)",
             "verify":"rev? → published movie, AAC and beat checks",
             "sheet":"rev? → 16-frame contact sheet, cut ±2 and beat strips",
             "index":"args?: media ID for bin asset or step for master → peaks, keyframes and atlas"},
@@ -143,8 +143,8 @@ fn operation(op: &str) -> Result<Value> {
         return Ok(json!({
             "example":{"clips":[{"images":"frames/*.png","range":[1,121],"frames_per_image":2,"hold_frames":4},{"still":"card.png","duration":24}],
                 "audio":{"path":"track.wav","trim_start":0.5,"trim_end":11,"fade_out_ms":25,"pad_to_video":true}},
-            "clips":"Project-relative PNG directory, filename glob (* ?), file or ordered path array (duplicates OK). Numeric last digits then name; range [first,end) requires every number once. hold_frames adds frames to a sequence; for still it is total duration. duration sets total frames. Top-level hold_until_audio_end extends the last frame through the trimmed WAV.",
-            "audio":"48 kHz WAV; [trim_start,trim_end) in seconds, linear fade before silence. Crops to picture; pad_to_video defaults true, false rejects a short WAV.",
+            "clips":"Project-relative PNG directory, filename glob (* ?), file or ordered path array (duplicates OK). Numeric last digits then name; range [first,end) requires every number once. hold_frames adds frames to a sequence; for still it is total duration. duration sets total frames. Top-level hold_until_audio_end extends the last frame through the trimmed audio.",
+            "audio":"WAV/MP3/M4A/AAC/FLAC/Ogg Vorbis; [trim_start,trim_end) in seconds, linear fade before silence. Crops to picture; pad_to_video defaults true, false rejects a short source.",
             "build":"ba edit conform --project reel --args @cut.json (defaults 1920x1080, 24/1). Same as build with args.conform. For changed inputs pass --rev N. build alone reuses pinned inputs."
         }));
     }
@@ -270,10 +270,11 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
             Ok(to_value(p.init(t)?)?)
         }
         "get" | "edit.get" => {
-            if args.get("wav").is_some() {
+            if args.get("wav").is_some() || args.get("audio").is_some() {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Inspection {
+                    #[serde(alias = "audio")]
                     wav: String,
                     #[serde(default = "enabled")]
                     analyze: bool,
@@ -281,14 +282,15 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
                 fn enabled() -> bool {
                     true
                 }
-                ensure!(rev.is_none(), "WAV inspection takes no revision");
+                ensure!(rev.is_none(), "audio inspection takes no revision");
                 let Inspection { wav: path, analyze } = from_value(args)?;
-                let file = std::fs::File::open(p.media(&path)?)?;
                 let crate::sound::Wave {
                     pcm,
                     channels,
                     support,
-                } = crate::sound::decode_with_channels(std::io::BufReader::new(file))?;
+                    rate,
+                    codec,
+                } = crate::ingest::inspect(&p, &p.media(&path)?)?;
                 let stats =
                     || crate::diagnostics::inspect_supported(&pcm, channels, support.clone());
                 let measure = || crate::meter::measure_supported(&pcm, support.clone());
@@ -302,6 +304,11 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
                 };
                 let meter = meter?;
                 result["wav"] = json!(path);
+                result["source_sample_rate"] = json!(rate);
+                result["source_channels"] = json!(channels);
+                result["source_codec"] = json!(codec);
+                result["sample_rate"] = json!(crate::time::SAMPLE_RATE);
+                result["channels"] = json!(2);
                 result["samples"] = json!(meter.frames);
                 result["seconds"] = json!(meter.frames as f64 / 48_000.);
                 result["meter"] = to_value(meter)?;

@@ -276,6 +276,47 @@ fn track(d: &[u8]) -> Result<Track> {
     })
 }
 
+// Symphonia 0.6 exposes media time (including encoder priming), not
+// presentation time. Apply the selected M4A track's single linear edit.
+// stts, when present, is more precise than the movie's often-ms timebase.
+pub(crate) fn audio_edit(bytes: &[u8], id: u32, rate: u32) -> Result<Option<(usize, usize)>> {
+    let moov = one(bytes, b"moov")?;
+    for (kind, track) in boxes(moov)? {
+        if kind != *b"trak" {
+            continue;
+        }
+        let header = one(track, b"tkhd")?;
+        let version = *header.first().context("empty tkhd")?;
+        ensure!(version <= 1, "bad tkhd version");
+        if be32(header, 12 + usize::from(version) * 8)? != id {
+            continue;
+        }
+        let Some(edts) = find(track, b"edts")? else {
+            return Ok(None);
+        };
+        let edits = elst(one(edts, b"elst")?)?;
+        let &[(duration, start, true)] = edits.as_slice() else {
+            bail!("unsupported M4A edit list");
+        };
+        let movie = timescale(one(moov, b"mvhd")?)?.0;
+        let media = timescale(one(one(track, b"mdia")?, b"mdhd")?)?.0;
+        ensure!(
+            movie > 0 && media > 0 && start >= 0,
+            "invalid M4A timebase or edit"
+        );
+        let frames = |ticks: u64, scale: u32| {
+            usize::try_from(
+                (u128::from(ticks) * u128::from(rate) + u128::from(scale / 2)) / u128::from(scale),
+            )
+        };
+        return Ok(Some((
+            frames(start as u64, media)?,
+            frames(duration, movie)?,
+        )));
+    }
+    bail!("missing M4A audio track")
+}
+
 fn parse(d: &[u8]) -> Result<Timing> {
     let (mut movie, mut video, mut audio) = (None, None, None);
     for (kind, p) in boxes(d)? {

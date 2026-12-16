@@ -2,7 +2,7 @@
 //! and a paged thumbnail atlas. Everything is keyed by BLAKE3 content and kind
 //! under the project's own `media/index/` tree, so a new ID over identical
 //! bytes reuses one entry while an ID or a revision is never trusted.
-use crate::{codec, color, evidence, mp4, project, sound, time::Rate};
+use crate::{codec, color, evidence, ingest, mp4, project, time::Rate};
 use anyhow::{Result, ensure};
 use ba_frames::json;
 use serde::{Deserialize, Serialize};
@@ -103,7 +103,7 @@ impl crate::Project {
                 // immutable source. Publish the source-bound index last,
                 // including when replacing a stale or swapped index.
                 fs::create_dir_all(&dir)?;
-                let evidence = Evidence::derive(&dir, &source, &asset)?;
+                let evidence = Evidence::derive(self, &dir, &source, &asset)?;
                 json(&dir.join("index.json"), &evidence)?;
                 evidence
             }
@@ -172,7 +172,7 @@ fn step(frames: u32) -> u32 {
 }
 
 impl Evidence {
-    fn derive(dir: &Path, source: &Path, asset: &Asset) -> Result<Self> {
+    fn derive(project: &crate::Project, dir: &Path, source: &Path, asset: &Asset) -> Result<Self> {
         let kind = asset.kind;
         let mut evidence = Self {
             schema: SCHEMA.to_string(),
@@ -188,7 +188,7 @@ impl Evidence {
             // Opaque by contract: a generic `.bin` is never sniffed.
             MediaKind::Reference => {}
             MediaKind::Music | MediaKind::Dialogue | MediaKind::Sfx | MediaKind::Ambience => {
-                let pcm = sound::decode_wave(&fs::read(source)?)?;
+                let pcm = ingest::pinned(project, source, &asset.blob.sha256)?;
                 evidence.duration_samples = Some(u64::try_from(pcm.len() / 2)?);
                 evidence.peak_levels = evidence::peaks(&pcm)?;
             }
