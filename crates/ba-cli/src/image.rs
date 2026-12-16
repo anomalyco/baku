@@ -1,15 +1,8 @@
 //! Local frame QA. No registry, Blender session or MCP round trip.
 use crate::{CliError, Globals, out};
-use ba_imaging::{
-    sequence::{frame_from_file_name, wildcard_match},
-    stats::{DiffFrame, Stats, StatsOptions, stats_file, stats_file_serial},
-};
+use ba_imaging::stats::{DiffFrame, Stats, StatsOptions, stats_file, stats_file_serial};
 use serde_json::Value;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    thread,
-};
+use std::{path::PathBuf, thread};
 
 const HELP: &str = "\
 ba image stats PATH|GLOB... [--box BOX] [--luma-above N] [--luma-below N] [--mask 'r>80,g<25,b<40']
@@ -182,48 +175,8 @@ fn measure(files: &[PathBuf], options: &StatsOptions) -> Result<Vec<Stats>, Stri
     })
 }
 
-/// Expand '*' and '?' one path component at a time. Use the same frame-number
-/// convention as edit intake, breaking ties by path rather than read_dir order.
 fn expand(pattern: &str) -> Result<Vec<PathBuf>, String> {
-    if !pattern.contains(['*', '?']) {
-        return Ok(vec![pattern.into()]);
-    }
-    let mut paths = vec![PathBuf::new()];
-    let mut components = Path::new(pattern).components().peekable();
-    while let Some(component) = components.next() {
-        let part = component.as_os_str().to_string_lossy();
-        if !part.contains(['*', '?']) {
-            for p in &mut paths {
-                p.push(component);
-            }
-            continue;
-        }
-        let mut next = Vec::new();
-        for base in paths {
-            let dir = if base.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                &base
-            };
-            let error = |e| format!("{}: {e}", dir.display());
-            for entry in fs::read_dir(dir).map_err(error)? {
-                let name = entry.map_err(error)?.file_name();
-                if wildcard_match(&part, &name.to_string_lossy()) {
-                    let path = base.join(name);
-                    if components.peek().is_none() || path.is_dir() {
-                        next.push(path);
-                    }
-                }
-            }
-        }
-        paths = next;
-    }
-    paths.retain(|p| p.is_file());
-    if paths.is_empty() {
-        return Err(format!("no images matched '{pattern}'"));
-    }
-    paths.sort_by_cached_key(|p| (frame_from_file_name(p), p.clone()));
-    Ok(paths)
+    ba_imaging::sequence::expand_checked(pattern, |_| Ok(()))
 }
 
 #[cfg(test)]
@@ -232,6 +185,7 @@ mod tests {
     use ::image::{Rgb, RgbImage};
     use ba_cli::args::{Invocation, parse};
     use serde_json::json;
+    use std::fs;
 
     // Exercise argv parsing, filesystem/globs, codecs and JSON as a single command.
     fn invoke(words: &[&str]) -> Result<Vec<Value>, String> {

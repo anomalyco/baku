@@ -595,8 +595,21 @@ fn finish_gltf(
 
 /// asset.export - export the current scene or selected objects to a 3D asset.
 pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    export(ctx, params, false)
+}
+
+fn export(ctx: &mut CommandContext<'_>, params: &Value, qa: bool) -> Result<Value, CommandError> {
     let started = Instant::now();
-    let (path_text, path) = required_path(params)?;
+    let (path_text, mut path) = required_path(params)?;
+    if qa {
+        path = super::command_files::Files::current().destination(&path)?;
+        if !matches!(AssetFormat::from_path(&path), Some(AssetFormat::Glb)) {
+            return Err(invalid(
+                "export.glb needs a .glb destination",
+                "Pass path ending in .glb.",
+            ));
+        }
+    }
     if path.is_dir() {
         return Err(invalid(
             format!("Asset export path is a directory: '{}'", path.display()),
@@ -632,7 +645,11 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
             "Omit export_animations (a frame range turns it on) or drop the frame range for a static export.",
         ));
     }
-    let export_animations = export_animations.or(frame_range.map(|_| true));
+    let export_animations = if qa {
+        Some(false)
+    } else {
+        export_animations.or(frame_range.map(|_| true))
+    };
 
     if !objects.is_empty() {
         let available = scene_object_names(ctx.engine);
@@ -703,7 +720,7 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         AssetFormat::Glb | AssetFormat::Gltf => gltf::export(
             ctx.engine,
             &request,
-            &json!({"export_cameras":true,"export_lights":true,"export_tangents":true}),
+            &json!({"export_cameras":true,"export_lights":true,"export_tangents":true,"export_current_frame":qa,"confine_sources":qa}),
         )
         .map_err(|e| {
             CommandError::new(ErrorCode::BlenderError, format!("glTF export failed: {e}"))
@@ -714,6 +731,34 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         _ => export_asset_via_blender(ctx.engine, &request)?,
     };
     if let Some(staging) = staging {
+        if qa {
+            let failed =
+                |e: String| CommandError::new(ErrorCode::BlenderError, format!("GLB export: {e}"));
+            #[cfg(feature = "script")]
+            if let Some(roots) = super::script::active_file_roots()
+                && std::fs::metadata(staging.file())
+                    .map_err(|e| failed(e.to_string()))?
+                    .len()
+                    > roots.max_bytes
+            {
+                return Err(invalid(
+                    "GLB exceeds config.script_max_source_bytes",
+                    "Reduce the export or raise the configured limit.",
+                ));
+            }
+            let bytes = std::fs::read(staging.file()).map_err(|e| failed(e.to_string()))?;
+            let mut qa = super::asset_gltf::glb_qa(&bytes).map_err(|e| failed(e.to_string()))?;
+            qa["path"] = json!(path);
+            let tracked = ctx
+                .state
+                .before_file_write(&path, ctx.config.file_rollback_max_bytes)?;
+            let published = staging.publish(&path);
+            if let Some(key) = tracked {
+                ctx.state.after_file_write(&key);
+            }
+            published.map_err(failed)?;
+            return Ok(qa);
+        }
         let (receipt, bytes) =
             finish_gltf(staging.file(), web.max_texture_edge, web.budget.as_ref())?;
         staging.publish(&path).map_err(|e| {
@@ -1016,6 +1061,7 @@ pub fn import_svg_operator(
 }
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("asset.export", handle_export);
+    reg.register("export.glb", |ctx, p| export(ctx, p, true));
     reg.register("asset.import", handle_import);
 }
 

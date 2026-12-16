@@ -602,6 +602,37 @@ impl Found {
 fn scan(blend: &Path, inputs: &Inputs) -> Result<Found, String> {
     scan_except(blend, inputs, &serde_json::Value::Null)
 }
+
+// Blender implicitly links these on mode changes, outside any file-load
+// operator. Trust only regular files shipped beside the loaded Blender binary,
+// never a project library with a matching basename or a redirected leaf.
+fn bundled_brush(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
+        return false;
+    };
+    if !name.starts_with("essentials_brushes-") || !name.ends_with(".blend") {
+        return false;
+    }
+    let lib = blender_sys::loaded_lib_path();
+    let Some(base) = lib.parent() else {
+        return false;
+    };
+    #[cfg(windows)]
+    let base = if base.join("5.3").is_dir() {
+        base.to_owned()
+    } else {
+        let Some(root) = base.parent() else {
+            return false;
+        };
+        root.join("lib")
+    };
+    let dir = base.join("5.3/datafiles/assets/brushes");
+    let (Ok(root), Ok(actual)) = (dir.canonicalize(), path.canonicalize()) else {
+        return false;
+    };
+    actual == root.join(name) && actual.is_file()
+}
+
 fn scan_except(
     blend: &Path,
     inputs: &Inputs,
@@ -613,7 +644,10 @@ fn scan_except(
     for library in r.items(data, "libraries")? {
         if r.pointer(library, "packed_file")?.is_none() {
             let label = format!("library {}", r.text(library, "name")?);
-            found.file(&label, library_file(&mut r, library, blend, 0)?);
+            let path = library_file(&mut r, library, blend, 0)?;
+            if !bundled_brush(&path) {
+                found.file(&label, path);
+            }
         }
     }
     for image in r.items(data, "images")? {

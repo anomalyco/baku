@@ -18,6 +18,84 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+/// Inspect the native export *before* publication. Coordinates in a GLB
+/// are already Y-up. Traverse instances, not the mesh definition table.
+pub(super) fn glb_qa(bytes: &[u8]) -> anyhow::Result<Value> {
+    use anyhow::{Context, ensure};
+    use glam::{DMat4, DVec3, Mat4};
+    let glb = gltf::Gltf::from_slice(bytes)?;
+    let data = glb.blob.as_deref().context("missing GLB binary data")?;
+    let scene = glb
+        .default_scene()
+        .or_else(|| glb.scenes().next())
+        .context("missing GLB scene")?;
+    let mut stack: Vec<_> = scene.nodes().map(|n| (n, DMat4::IDENTITY)).collect();
+    let mut seen = BTreeSet::new();
+    let (mut min, mut max) = (DVec3::INFINITY, DVec3::NEG_INFINITY);
+    let (mut objects, mut vertices, mut triangles, mut degenerate, mut non_manifold) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
+    while let Some((node, parent)) = stack.pop() {
+        ensure!(seen.insert(node.index()), "repeated GLB node");
+        let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix()).as_dmat4();
+        stack.extend(node.children().map(|child| (child, world)));
+        let Some(mesh) = node.mesh() else { continue };
+        // UV, material and normal seams split exported vertices. Match
+        // edges by exact position within a node, never across objects.
+        let mut welded = HashMap::new();
+        let mut edges = HashMap::new();
+        let before = triangles;
+        for primitive in mesh
+            .primitives()
+            .filter(|p| p.mode() == gltf::mesh::Mode::Triangles)
+        {
+            let reader = primitive.reader(|b| (b.index() == 0).then_some(data));
+            let mut points = Vec::new();
+            for xyz in reader.read_positions().context("missing GLB positions")? {
+                let local = DVec3::from_array(xyz.map(f64::from));
+                let p = world.transform_point3(local);
+                ensure!(p.is_finite(), "non-finite GLB position");
+                min = min.min(p);
+                max = max.max(p);
+                let key = xyz.map(|v| if v == 0. { 0 } else { v.to_bits() });
+                let next = welded.len();
+                points.push((local, *welded.entry(key).or_insert(next)));
+            }
+            vertices += points.len();
+            let indices: Vec<_> = match reader.read_indices() {
+                Some(indices) => indices.into_u32().map(|i| i as usize).collect(),
+                None => (0..points.len()).collect(),
+            };
+            let (faces, tail) = indices.as_chunks::<3>();
+            ensure!(tail.is_empty(), "incomplete GLB triangle");
+            triangles += faces.len();
+            for &[i, j, k] in faces {
+                let [a, b, c] = [i, j, k].map(|idx| points.get(idx).copied());
+                let (Some((a, u)), Some((b, v)), Some((c, w))) = (a, b, c) else {
+                    anyhow::bail!("invalid GLB index")
+                };
+                // Transform differences, not translated coordinates: large
+                // world offsets must not erase small faces.
+                let ab = world.transform_vector3(b - a);
+                let ac = world.transform_vector3(c - a);
+                if ab.cross(ac) == DVec3::ZERO {
+                    degenerate += 1;
+                }
+                for (x, y) in [(u, v), (v, w), (w, u)] {
+                    *edges.entry((x.min(y), x.max(y))).or_insert(0usize) += 1;
+                }
+            }
+        }
+        objects += usize::from(triangles > before);
+        non_manifold += edges.values().filter(|&&uses| uses != 2).count();
+    }
+    ensure!(triangles > 0, "no triangles in exported scene");
+    Ok(
+        json!({"objects":objects,"bytes":bytes.len(),"vertices":vertices,"triangles":triangles,
+        "bounds_yup":{"min":min.to_array(),"max":max.to_array(),"size":(max-min).to_array()},
+        "degenerate_tris":degenerate,"non_manifold_edges":non_manifold}),
+    )
+}
+
 /// The glTF exporter's export_image_quality, which Blender 5.3 uses for every JPEG and WebP it
 /// encodes (its export_jpeg_quality is declared but never read): passed to the exporter on every
 /// glTF export, the exporter's own default, and used to re-encode a JPEG max_texture_edge

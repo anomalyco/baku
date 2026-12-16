@@ -1157,6 +1157,24 @@ fn parse_scene<'a>(bytes: &'a ExactSave<'_>) -> Result<Parsed<'a>, String> {
     })
 }
 
+impl Parsed<'_> {
+    // Exact saves include zero-user curves left behind by Text -> Mesh.
+    // Loading rebuilds font layout (len_wchar, totbox and sub-blocks) even
+    // though nothing renders them. Keep live/fake-user curves and keep all
+    // IDs in snapshot and cache digests. Diagnostics must walk the same list.
+    fn worker_groups(&self) -> impl Iterator<Item = (usize, &Group)> {
+        let users = self.dna.member("ID", &["us"]);
+        self.groups.iter().enumerate().filter(move |(_, g)| {
+            !is_ui(g)
+                && !(g.code == *b"CU"
+                    && g.library.is_none()
+                    && users.is_some_and(|(off, len)| {
+                        len == 4 && read_u32(&self.blocks[g.blocks.start].data, off) == Some(0)
+                    }))
+        })
+    }
+}
+
 fn is_ui(g: &Group) -> bool {
     UI_CODES.iter().any(|c| **c == g.code)
 }
@@ -1187,7 +1205,14 @@ fn uncacheable(blocks: &[Block<'_>], dna: &Sdna) -> Option<String> {
 
 /// An exact worker reload must preserve the current frame, subframe and camera.
 pub fn worker_digest(bytes: &[u8]) -> Result<u64, String> {
-    digest_scene(bytes, &[], true).map(|scene| scene.global)
+    let save = ExactSave::from(bytes);
+    let scene = parse_scene(&save)?;
+    let mut canon = scene.canon(true);
+    let mut hash = DefaultHasher::new();
+    for (i, _) in scene.worker_groups() {
+        hash.write_u64(canon.hash_group::<Fast>(i, false));
+    }
+    Ok(hash.finish())
 }
 
 /// Digest a saved .blend (see the module docs). `cameras` are the shot camera object names.

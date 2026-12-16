@@ -1,6 +1,6 @@
 //! Explain an exact worker reload rejection using the same ordered blocks
 //! and scene routing as worker_digest (including frame and camera).
-use super::{Canon, Fast, Parsed, Sdna, id_category, is_ui, parse_scene};
+use super::{Canon, Fast, Parsed, Sdna, id_category, parse_scene};
 use blender_sys::ExactSave;
 use std::hash::{DefaultHasher, Hasher};
 
@@ -106,8 +106,8 @@ pub fn first_render_difference(
     let (a, b) = (ExactSave::from(before), ExactSave::from(after));
     let (old, new) = (parse_scene(&a)?, parse_scene(&b)?);
     let (mut left, mut right) = (old.canon(true), new.canon(true));
-    let mut source = old.groups.iter().enumerate().filter(|(_, g)| !is_ui(g));
-    let mut loaded = new.groups.iter().enumerate().filter(|(_, g)| !is_ui(g));
+    let mut source = old.worker_groups();
+    let mut loaded = new.worker_groups();
     loop {
         let (a, b) = (source.next(), loaded.next());
         let Some((_, g)) = a.or(b) else {

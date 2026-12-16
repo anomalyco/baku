@@ -357,6 +357,12 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "changelog" => Invocation::Changelog(rest),
         "search" => Invocation::Search(rest),
         "daemon" => Invocation::Daemon(rest),
+        "session" if rest.first().is_some_and(|s| s == "stop") => Invocation::Daemon(rest),
+        "session.shutdown"
+            if rest.first().is_some_and(|s| s == "--all") && globals.socket.is_none() =>
+        {
+            Invocation::Daemon(std::iter::once("stop".into()).chain(rest).collect())
+        }
         "session.list" => Invocation::SessionList(rest),
         "extension" | "ext" => Invocation::Extension(rest),
         "fluid" => Invocation::Fluid(rest),

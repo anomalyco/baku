@@ -96,7 +96,125 @@ impl View {
     }
 }
 
+// A 50 mm camera with AUTO sensor fit uses the 36 mm sensor width
+// along the longer image dimension. Solve all eight perspective inequalities
+// for the nearest distance that leaves a small margin on every side.
+fn framed(min: DVec3, max: DVec3, aspect: f64) -> Value {
+    let center = (min + max) * 0.5;
+    let half = (max - min) * 0.5;
+    let z = DVec3::new(3., -5., 3.).normalize();
+    let x = DVec3::Z.cross(z).normalize();
+    let y = z.cross(x);
+    let tan = 0.36 * 0.9;
+    let (sx, sy) = (tan * aspect.min(1.), tan / aspect.max(1.));
+    let mut distance = 1e-4_f64;
+    let mut depth = 0_f64;
+    for i in 0..8 {
+        let sign = |bit| if i & bit == 0 { -1. } else { 1. };
+        let p = half * DVec3::new(sign(1), sign(2), sign(4));
+        depth = depth.max(p.dot(z));
+        distance = distance.max(p.dot(z) + (p.dot(x).abs() / sx).max(p.dot(y).abs() / sy));
+    }
+    distance = distance.max(depth * 1.01);
+    serde_json::json!({"location":(center+z*distance).to_array(),"target":center.to_array(),
+        "clip_start":((distance-depth)*0.25).max(1e-6),"clip_end":(distance+depth)*2.})
+}
+
+pub(super) fn targets(
+    names: &[Value],
+    labels: &mut [Option<String>],
+    overlay: bool,
+    aspect: f64,
+) -> Result<Vec<Value>, CommandError> {
+    let _handles = Handles::acquire().map_err(failed)?;
+    let context = R::context().map_err(failed)?;
+    let graph = context
+        .call("evaluated_depsgraph_get", &[])
+        .map_err(failed)?;
+    let objects = context
+        .ptr("scene")
+        .and_then(|s| s.ptr("objects"))
+        .map_err(failed)?;
+    names
+        .iter()
+        .zip(labels)
+        .map(|(name, label)| {
+            let name = name.as_str().unwrap_or_default();
+            let ob = objects.named(name).map_err(failed)?.ok_or_else(|| {
+                CommandError::new(
+                    ErrorCode::NotFound,
+                    format!("No scene object named '{name}'"),
+                )
+            })?;
+            let ob = ob.call("evaluated_get", &[graph]).map_err(failed)?;
+            let world = ob.matrix("matrix_world").map_err(failed)?.as_dmat4();
+            let mesh = ob.string("type").map_err(failed)? == "MESH";
+            let (coords, triangles) = if mesh {
+                let data = ob.ptr("data").map_err(failed)?;
+                let points = data
+                    .ptr("vertices")
+                    .and_then(|v| v.floats("co", 3))
+                    .map_err(failed)?;
+                let count = if overlay {
+                    data.invoke("calc_loop_triangles").map_err(failed)?;
+                    Some(
+                        data.ptr("loop_triangles")
+                            .and_then(R::len)
+                            .map_err(failed)?,
+                    )
+                } else {
+                    None
+                };
+                (points, count)
+            } else {
+                (ob.array("bound_box").map_err(failed)?, None)
+            };
+            if coords.is_empty() || (!mesh && coords.iter().all(|v| *v == -1.)) {
+                return Err(invalid(
+                    format!("'{name}' has no bounds"),
+                    "Choose a non-empty geometry object.",
+                ));
+            }
+            let (mut min, mut max) = (DVec3::INFINITY, DVec3::NEG_INFINITY);
+            for xyz in coords.as_chunks::<3>().0 {
+                let p = world.transform_point3(DVec3::from_array(xyz.map(f64::from)));
+                if !p.is_finite() {
+                    return Err(failed(format!("invalid bounds for '{name}'")));
+                }
+                min = min.min(p);
+                max = max.max(p);
+            }
+            if overlay {
+                let size = (max - min)
+                    .to_array()
+                    .map(|n| {
+                        format!("{n:.3}")
+                            .trim_end_matches('0')
+                            .trim_end_matches('.')
+                            .to_owned()
+                    })
+                    .join("x");
+                let count = triangles.map(|n| format!(" {n} tri")).unwrap_or_default();
+                *label = Some(format!("{name}{count} {size}"));
+            }
+            Ok(framed(min, max, aspect))
+        })
+        .collect()
+}
+
 pub(super) fn validate(p: &Value) -> Result<(), CommandError> {
+    if p.get("targets").is_some() && p.get("views").is_some() {
+        return Err(invalid(
+            "targets and views are mutually exclusive",
+            "Pass one list of target names or explicit views.",
+        ));
+    }
+    if p["stats_overlay"] == true && (p.get("targets").is_none() || p["label_position"] == "none") {
+        return Err(invalid(
+            "stats_overlay requires targets and visible labels",
+            "Pass targets and use label_position above or over.",
+        ));
+    }
     if let Some(view) = p.get("view") {
         if p.get("camera").is_some() {
             return Err(invalid(
@@ -106,7 +224,7 @@ pub(super) fn validate(p: &Value) -> Result<(), CommandError> {
         }
         View::parse(view, "view")?;
     }
-    if let Some(views) = p["views"].as_array() {
+    if p["views"].is_array() || p["targets"].is_array() {
         for key in [
             "images",
             "shots",
@@ -119,12 +237,19 @@ pub(super) fn validate(p: &Value) -> Result<(), CommandError> {
             "labels_from_markers",
         ] {
             if p.get(key).is_some() {
+                let choice = if p["targets"].is_array() {
+                    "targets"
+                } else {
+                    "views"
+                };
                 return Err(invalid(
-                    format!("views cannot be combined with {key}"),
-                    format!("Remove {key}; set frame and label on each views entry."),
+                    format!("{choice} cannot be combined with {key}"),
+                    format!("Remove {key} or omit {choice}."),
                 ));
             }
         }
+    }
+    if let Some(views) = p["views"].as_array() {
         for (i, v) in views.iter().enumerate() {
             View::parse(v, &format!("views[{i}]"))?;
         }
@@ -268,6 +393,10 @@ mod tests {
             json!({"view":valid,"camera":"Cam"}),
             json!({"views":[valid],"frames":[1]}),
             json!({"views":[valid],"images":["a.png"]}),
+            json!({"targets":["Cube"],"images":["a.png"]}),
+            json!({"targets":["Cube"],"views":[valid]}),
+            json!({"targets":["Cube"],"frames":[1]}),
+            json!({"stats_overlay":true,"views":[valid]}),
         ] {
             assert_eq!(
                 validate(&params).unwrap_err().code,

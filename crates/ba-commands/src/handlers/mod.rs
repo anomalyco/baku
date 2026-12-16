@@ -5,6 +5,7 @@ pub mod asset_library;
 pub mod bake;
 #[cfg(feature = "script")]
 mod bulk;
+mod command_files;
 pub mod config;
 pub mod fluid_gpu;
 pub mod gpu;

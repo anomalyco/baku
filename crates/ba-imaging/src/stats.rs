@@ -446,7 +446,19 @@ pub fn stats_file_serial(path: &Path, options: &StatsOptions) -> Result<Stats, S
 }
 
 fn measure_file(path: &Path, options: &StatsOptions, parallel: bool) -> Result<Stats, String> {
-    match input::decode(path)? {
+    measure_image(input::decode(path)?, options, parallel)
+}
+
+pub fn stats_bytes(path: &Path, bytes: &[u8], options: &StatsOptions) -> Result<Stats, String> {
+    measure_image(input::decode_bytes(path, bytes)?, options, true)
+}
+
+fn measure_image(
+    image: image::DynamicImage,
+    options: &StatsOptions,
+    parallel: bool,
+) -> Result<Stats, String> {
+    match image {
         image::DynamicImage::ImageRgba8(img) => {
             measure::<4>(&img, img.dimensions(), options, parallel)
         }
@@ -568,11 +580,19 @@ pub struct DiffFrame(image::DynamicImage);
 
 impl DiffFrame {
     pub fn load(path: &Path) -> Result<Self, String> {
-        let img = match input::decode(path)? {
+        Ok(Self::decoded(input::decode(path)?))
+    }
+
+    pub fn from_bytes(path: &Path, bytes: &[u8]) -> Result<Self, String> {
+        Ok(Self::decoded(input::decode_bytes(path, bytes)?))
+    }
+
+    fn decoded(image: image::DynamicImage) -> Self {
+        let img = match image {
             rgba @ image::DynamicImage::ImageRgba8(_) => rgba,
             other => image::DynamicImage::ImageRgb8(other.into_rgb8()),
         };
-        Ok(Self(img))
+        Self(img)
     }
 
     pub fn compare(&self, other: &Self, crop: Crop, threshold: u8) -> Result<Diff, String> {

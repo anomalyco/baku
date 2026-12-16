@@ -95,6 +95,7 @@ pub(super) fn write(doc: &mut Doc, node: R, channels: &str) -> Result<Value> {
 
     let source = match image_index(doc, &image, channels) {
         Ok(index) => index,
+        Err(error) if doc.opt("confine_sources", false) => return Err(error),
         Err(error) => {
             doc.warnings
                 .push(format!("image texture '{name}': {error}"));
@@ -170,8 +171,8 @@ pub(super) fn combine(doc: &mut Doc, first: R, second: R, alpha: bool) -> Result
     } else {
         Channels::Roughness
     };
-    let (w, h, data) = pixel_rgba(&left, channels)?;
-    let (w2, h2, data2) = pixel_rgba(&right, Channels::Metallic)?;
+    let (w, h, data) = pixel_rgba(doc, &left, channels)?;
+    let (w2, h2, data2) = pixel_rgba(doc, &right, Channels::Metallic)?;
     let width = w.max(w2);
     let height = h.max(h2);
     let resize = |w, h, data| -> Result<image::RgbaImage> {
@@ -211,7 +212,7 @@ pub(super) fn maps(doc: &mut Doc, slots: &[(R, usize, usize)]) -> Result<Value> 
         if !names.contains(&name) {
             names.push(name);
         }
-        let (w, h, data) = pixel_rgba(&image, Channels::Orm)?;
+        let (w, h, data) = pixel_rgba(doc, &image, Channels::Orm)?;
         if size != (0, 0) && size != (w, h) {
             return Ok(Value::Null);
         }
@@ -251,7 +252,7 @@ fn image_index(doc: &mut Doc, image: &R, channels: Channels) -> Result<usize> {
         if let Some(&index) = doc.images.get(&key) {
             return Ok(index);
         }
-        let bytes = read_file(&filename).ok_or_else(|| format!("missing tile {filename}"))?;
+        let bytes = read_file(doc, &filename)?.ok_or_else(|| format!("missing tile {filename}"))?;
         let mime = sniff(&bytes).ok_or_else(|| format!("unsupported image tile {filename}"))?;
         return doc.image(&key, mime, bytes);
     }
@@ -298,7 +299,7 @@ fn gather(doc: &Doc, image: &R, channels: Channels) -> Result<(&'static str, Vec
     let file = if !from_file || image.boolean("is_dirty")? || packed {
         None
     } else {
-        read_file(&image.string("filepath")?)
+        read_file(doc, &image.string("filepath")?)?
     };
 
     if let Some(bytes) = &file {
@@ -320,7 +321,7 @@ fn gather(doc: &Doc, image: &R, channels: Channels) -> Result<(&'static str, Vec
     let decoded = file.as_deref().and_then(decode_rgba);
     let (width, height, rgba) = match decoded {
         Some(decoded) => decoded,
-        None => pixel_rgba(image, channels)?,
+        None => pixel_rgba(doc, image, channels)?,
     };
     let packed = pack(&rgba, channels);
     if (image.string("file_format")? == "JPEG" || packed_source_jpeg(image)?) && !channels.rewrite()
@@ -366,17 +367,27 @@ fn resolve(blend: &str, filepath: &str) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
-fn read_file(filepath: &str) -> Option<Vec<u8>> {
-    if filepath.is_empty() {
-        return None;
-    }
+fn source_path(filepath: &str) -> PathBuf {
     let blend = R::data()
         .ok()
         .and_then(|data| data.string("filepath").ok())
         .unwrap_or_default();
-    std::fs::read(resolve(&blend, filepath))
-        .ok()
-        .filter(|bytes| !bytes.is_empty())
+    resolve(&blend, filepath)
+}
+
+fn read_file(doc: &Doc, filepath: &str) -> Result<Option<Vec<u8>>> {
+    if filepath.is_empty() {
+        return Ok(None);
+    }
+    let path = source_path(filepath);
+    let bytes = if doc.opt("confine_sources", false) {
+        let files = crate::handlers::command_files::Files::current();
+        let path = files.path(&path, false).map_err(|e| e.message)?;
+        Some(files.read(&path).map_err(|e| e.to_string())?)
+    } else {
+        std::fs::read(path).ok()
+    };
+    Ok(bytes.filter(|b| !b.is_empty()))
 }
 
 fn sniff(bytes: &[u8]) -> Option<&'static str> {
@@ -395,8 +406,20 @@ fn decode_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 /// Pixels of a packed, generated or dirty image, as RGBA8 in the image file's encoding.
-fn pixel_rgba(image: &R, channels: Channels) -> Result<(u32, u32, Vec<u8>)> {
+fn pixel_rgba(doc: &Doc, image: &R, channels: Channels) -> Result<(u32, u32, Vec<u8>)> {
     let name = image.string("name")?;
+    // Blender can load an external buffer on first pixel access, including
+    // when channel packing bypasses read_file. Check the actual disk path first.
+    if doc.opt("confine_sources", false)
+        && image.opt("packed_file")?.is_none()
+        && !matches!(image.string("source")?.as_str(), "GENERATED" | "VIEWER")
+    {
+        let path = std::path::absolute(source_path(&image.string("filepath")?))
+            .map_err(|e| e.to_string())?;
+        crate::handlers::command_files::Files::current()
+            .path(&path, false)
+            .map_err(|e| e.message)?;
+    }
     // Reading the pixels loads the buffer, which the size and channel count describe.
     let pixels = image.pixels()?;
     let size = image.array("size")?;

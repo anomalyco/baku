@@ -200,6 +200,7 @@ dependencies = [
  "exr",
  "getrandom 0.4.4",
  "glam",
+ "gltf",
  "image",
  "libc",
  "libloading 0.8.9",

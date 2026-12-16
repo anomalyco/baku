@@ -543,3 +543,29 @@ fn an_export_writes_through_a_link_chain_and_refuses_a_dangling_link() {
         assert_eq!(entries(dir), ["a.glb", "b.glb", "dangling.glb", "real.glb"]);
     });
 }
+
+#[test]
+fn qa_counts_instances_joins_seams_and_publishes_once() {
+    with_session("qa", |s, dir| {
+        s.script(SCENE);
+        let path = dir.join("review.glb");
+        let qa = s.ok("export.glb", json!({"path":path}));
+        // Two instances, one two-material mesh, and a line-only object.
+        assert_eq!(qa["objects"], 3, "{qa}");
+        assert_eq!(qa["triangles"], 36);
+        assert_eq!(qa["non_manifold_edges"], 0);
+        assert_eq!(qa["degenerate_tris"], 0);
+        assert_eq!(
+            qa["bounds_yup"],
+            json!({"min":[-1.,-1.,-1.],"max":[7.,1.,1.],"size":[8.,2.,2.]})
+        );
+        let before = snapshot(dir);
+        // No triangle mesh: fail only after reading back the staged export.
+        s.err("export.glb", json!({"path":path,"objects":["Wire"]}));
+        assert_eq!(snapshot(dir), before);
+        ba_commands::handlers::asset_gltf::fail_publish_rename_at(0);
+        let error = s.err("export.glb", json!({"path":path,"objects":["BoxA"]}));
+        assert!(error.message.contains("injected"), "{error:?}");
+        assert_eq!(snapshot(dir), before);
+    });
+}

@@ -265,7 +265,112 @@ pub fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
     }))
 }
 
+// Resolve every directory before glob expansion, including a wildcard
+// directory, and read each match through the same authority as texture.*.
+fn measure(p: &Value, diff: bool) -> Result<Value, CommandError> {
+    use super::command_files::Files;
+    use ba_imaging::stats::{DiffFrame, StatsOptions, stats_bytes};
+    let fail = |s: String| invalid(s, "See ba describe image.stats or image.diff.");
+    let files = Files::current();
+    let crop = match &p["box"] {
+        Value::Null => Default::default(),
+        Value::String(s) => s.parse().map_err(fail)?,
+        Value::Array(v) => v
+            .iter()
+            .map(|n| n.as_f64().unwrap_or(f64::NAN).to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+            .parse()
+            .map_err(fail)?,
+        _ => return Err(fail("Invalid box".into())),
+    };
+    let options = StatsOptions {
+        crop,
+        luma_above: p["luma_above"].as_f64(),
+        luma_below: p["luma_below"].as_f64(),
+        mask: p["mask"]
+            .as_str()
+            .map(str::parse)
+            .transpose()
+            .map_err(fail)?,
+    };
+    let threshold = p["threshold"].as_f64().unwrap_or_default() as u8;
+    let batch = p.get("sequence").is_some() || p.get("paths").is_some();
+    let mut paths = Vec::new();
+    let mut add = |raw: &Value| -> Result<(), CommandError> {
+        let path = files.path(
+            Path::new(
+                raw.as_str()
+                    .ok_or_else(|| fail("Expected image path".into()))?,
+            ),
+            false,
+        )?;
+        if batch {
+            let matches = ba_imaging::sequence::expand_checked(
+                path.to_str().ok_or_else(|| fail("Invalid path".into()))?,
+                |p| files.path(p, false).map(|_| ()).map_err(|e| e.message),
+            )
+            .map_err(fail)?;
+            paths.extend(matches);
+        } else {
+            paths.push(path);
+        }
+        Ok(())
+    };
+    if diff {
+        if batch {
+            if p.get("a").is_some() || p.get("b").is_some() {
+                return Err(fail("Pass either a and b, or sequence".into()));
+            }
+            add(&p["sequence"])?;
+        } else {
+            add(&p["a"])?;
+            add(&p["b"])?;
+        }
+        if paths.len() < 2 {
+            return Err(fail("sequence needs at least two images".into()));
+        }
+    } else if let Some(list) = p["paths"].as_array() {
+        for path in list {
+            add(path)?;
+        }
+    } else {
+        add(&p["path"])?;
+    }
+    let mut out = Vec::new();
+    let mut previous: Option<DiffFrame> = None;
+    for (i, path) in paths.iter().enumerate() {
+        let data = files.read(path).map_err(|e| fail(e.to_string()))?;
+        let mut row = if diff {
+            let frame = DiffFrame::from_bytes(path, &data).map_err(fail)?;
+            let Some(last) = previous.replace(frame) else {
+                continue;
+            };
+            let result = last
+                .compare(previous.as_ref().unwrap(), crop, threshold)
+                .map_err(fail)?;
+            let mut row = json!(result);
+            row["a"] = json!(paths[i - 1]);
+            row["b"] = json!(path);
+            row
+        } else {
+            let mut row = json!(stats_bytes(path, &data, &options).map_err(fail)?);
+            row["path"] = json!(path);
+            row
+        };
+        row["space"] = json!("srgb8");
+        out.push(row);
+    }
+    if batch {
+        Ok(json!({"results":out}))
+    } else {
+        out.pop().ok_or_else(|| fail("No image".into()))
+    }
+}
+
 pub fn register(reg: &mut HandlerRegistry) {
+    reg.register("image.stats", |_, p| measure(p, false));
+    reg.register("image.diff", |_, p| measure(p, true));
     reg.register("image.save", handle_save);
 }
 

@@ -118,7 +118,13 @@ fn p_mcp_1_tools_commands_bijection() {
             .into_iter()
             .filter(|n| !matches!(
                 n.as_str(),
-                "scene.lint" | "texture.project" | "texture.extract" | "texture.delight"
+                "scene.lint"
+                    | "texture.project"
+                    | "texture.extract"
+                    | "texture.delight"
+                    | "image.stats"
+                    | "image.diff"
+                    | "export.glb"
             ))
             .collect()
     );

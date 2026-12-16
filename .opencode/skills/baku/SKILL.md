@@ -5,6 +5,13 @@ description: Drive headless Blender 5.3 with Baku (the `ba` CLI). Open a .blend 
 
 # Baku
 
+```sh
+ba script scene.js --root .
+ba render.frame --path still.png
+ba render.contact_sheet --json '{"path":"sheet.png","views":[{"location":[3,-5,2],"target":[0,0,0]}],"tile_width":480,"tile_height":320}'
+ba session stop --all
+```
+
 **Updates (CLI only):** `ba update --check` checks the signed release without writing files.
 Run `ba update` to install, `--channel stable|dev` to switch or `--force` to reinstall.
 After updating, run `ba changelog --since <prev>` for release notes, or use `ba update --notes`.
@@ -27,11 +34,11 @@ Baku keeps one warm Blender 5.3 per named session. Script it in Psychoscript (bp
 
 **Textures:** `ba texture extract photo.png --box 20,30,400,410 --tileable --delight --pbr-out mat` or `ba texture delight photo.png --pbr-out mat`.
 **UV bake:** `ba texture project model.glb --material Skin --views cameras.json --delight --pbr-out face`. With script `root` use `await ba.texture.project({mesh:"model.glb",views:"cameras.json",out:"face",pbr:true})`; also `extract` and `delight`. MCP: `ba_describe({command:"texture.project"})`.
-**Frame QA:** `ba image stats frame.png --luma-above 200 --mask 'r>80,g<25,b<40'` reports glints and red coverage. Spot freezes with `ba image diff --sequence 'frame_*.png'`; add `--box x0,y0,x1,y1` to crop either check.
+**Frame QA:** `ba image stats frame.png --luma-above 200 --mask 'r>80,g<25,b<40'` reports glints and red coverage. Spot freezes with `ba image diff --sequence 'frame_*.png'`; add `--box x0,y0,x1,y1` to crop either check. With script `root`: `await ba.image.stats({path:"frame.png"})` and `await ba.image.diff({a:"before.png",b:"after.png"})`.
 
 **Optional diagnostics, never a render gate.** `ba lint --frames 1:48 --step 2` (or `await ba.scene.lint({frames:"1:48",step:2})` inside script.run) ranks evaluated crossings, buried meshes and UV anisotropy, density, winding or missing UVs. Findings exit 0 by default. Only explicit `--fail-on error` or `--fail-on warning` makes findings exit 6. Verify intent before changing geometry: a weld or mirror may be deliberate. Default checks skip static pairs and parent attachments; use `--include-static` to inspect them. Save `--save-baseline before.json` before edits and compare with `--baseline before.json` on the same frames, or use `--allowlist '[{"a":"Glass_*","b":"Frame_?","reason":"sash"}]'`. Inspect `--crops DIR` for highlighted visible crossings and UV warnings. Pairs match either order; * matches any string, ? one character. Use closed solids for sampled depth and containment. Clipping up to 0.5 mm warns as `seam`; flush faces appear in `seams` (info). Collapse and stretch skip solid materials and uniform direct-UV swatches.
 
-**Game assets:** Bakes refresh the view layer and check UV texel-centre coverage. Save data maps with `await ba.image.save({image:im.name,path,raw:true,bit_depth:16})` (PNG 8 or 16; EXR 16 or 32). `bpy.ops.export_scene.gltf` uses the native exporter.
+**Game assets:** Bakes refresh the view layer and check UV texel-centre coverage. Save data maps with `await ba.image.save({image:im.name,path,raw:true,bit_depth:16})` (PNG 8 or 16; EXR 16 or 32). `await ba.export.glb({path:"hero.glb",objects:["Hero"]})` writes atomically and returns triangle, vertex, defect and Y-up bounds stats. For per-object views, pass `targets:["Hero"], stats_overlay:true` to `render.contact_sheet`.
 
 A round from Code Mode (in a plain shell, run the same heredoc):
 

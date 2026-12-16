@@ -42,5 +42,80 @@ pub fn specs() -> Vec<CommandSpec> {
         scene_write: crate::schema::SceneWrite::Never,
         returns_image: false,
         plane: CommandPlane::Scene,
-    }]
+    }, measurement(false), measurement(true)]
+}
+fn measurement(diff: bool) -> CommandSpec {
+    let path = json!({"type":"string","minLength":1,"description":"Image file path."});
+    let mut props = json!({
+        "box":{"description":"Inclusive top-left x0,y0,x1,y1 pixels; use norm:0,0,1,1 for normalized coordinates.","anyOf":[{"type":"string"},{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}]}
+    });
+    let (name, summary, example, choices) = if diff {
+        props["a"] = path.clone();
+        props["b"] = path.clone();
+        props["threshold"] = json!({"type":"integer","minimum":0,"maximum":255,"default":0});
+        props["sequence"] = json!({"type":"string","minLength":1,"description":"File glob; compare adjacent frames in frame-number order."});
+        (
+            "image.diff",
+            "Compare RGB frames, counting pixels whose largest channel delta exceeds threshold.",
+            json!({"a":"before.png","b":"after.png","threshold":1}),
+            json!([{"required":["a","b"]},{"required":["sequence"]}]),
+        )
+    } else {
+        props["path"] = path.clone();
+        props["paths"] = json!({"type":"array","minItems":1,"items":path,"description":"Image paths or globs, measured in order."});
+        for key in ["luma_above", "luma_below"] {
+            props[key] = json!({"type":"number","minimum":0,"maximum":255});
+        }
+        props["mask"] = json!({"type":"string","description":"Comma-separated RGB predicates, e.g. r>80,g<25,b<40."});
+        (
+            "image.stats",
+            "Measure channel and Rec.709 luma distributions, mask coverage and centroid.",
+            json!({"path":"frame.png","luma_above":200}),
+            json!([{"required":["path"]},{"required":["paths"]}]),
+        )
+    };
+    let mut fields = json!({"width":{"type":"integer"},"height":{"type":"integer"},"space":{"type":"string"},"box":{"type":"array","items":{"type":"integer"}}});
+    if diff {
+        for key in ["a", "b"] {
+            fields[key] = json!({"type":"string"});
+        }
+        for key in [
+            "mae",
+            "rmse",
+            "max_abs_diff",
+            "changed_pixels",
+            "changed_pct",
+        ] {
+            fields[key] = json!({"type":"number"});
+        }
+        fields["psnr_db"] = json!({"type":["number","null"]});
+        fields["changed_bbox"] = json!({"type":["array","null"]});
+        fields["identical"] = json!({"type":"boolean"});
+    } else {
+        fields["path"] = json!({"type":"string"});
+        for key in ["luma", "r", "g", "b", "luma_above", "luma_below", "mask"] {
+            fields[key] = json!({"type":"object"});
+        }
+    }
+    fields["results"] = json!({"type":"array","items":{"type":"object","properties":fields}});
+    CommandSpec {
+        name: name.into(),
+        category: "image".into(),
+        summary: summary.into(),
+        description: format!(
+            "{summary} Same sRGB8 measurements as ba image (alpha ignored). Single inputs return one row, paths or sequence return {{results:[...]}}. In script.run set root; MCP: ba_exec with command and params."
+        ),
+        side_effects: "Reads images; writes nothing.".into(),
+        cost_hint: "Linear in input pixels.".into(),
+        params_schema: json!({"type":"object","properties":props,"oneOf":choices,"additionalProperties":false}),
+        result_schema: json!({"type":"object","properties":fields,"additionalProperties":false}),
+        examples: vec![CommandExample {
+            params: example,
+            note: summary.into(),
+        }],
+        mutating: false,
+        scene_write: crate::schema::SceneWrite::Never,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
 }

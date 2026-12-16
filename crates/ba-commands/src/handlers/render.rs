@@ -2839,13 +2839,12 @@ pub fn handle_contact_sheet(
     let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
     let (chosen, source, cameras) = sheet_source(eng, params, scene_start, scene_end)?;
     let params = chosen.as_ref().unwrap_or(params);
-    let views = params["views"].as_array();
     let shot_plan = plan_shot_tiles(eng, params, scene_start, scene_end)?;
     let frames = match &shot_plan {
         Some(plan) => plan.tiles.iter().map(|t| t.frame).collect(),
         None => resolve_frames(params, scene_start, scene_end)?,
     };
-    let labels = match &shot_plan {
+    let mut labels = match &shot_plan {
         Some(plan) if params.get("labels").is_none_or(Value::is_null) => plan.labels(),
         _ => resolve_labels(params, &tile_frames(&frames), || timeline_markers(eng))?,
     };
@@ -2935,6 +2934,16 @@ pub fn handle_contact_sheet(
         label_scale,
         label_position,
     )?;
+    let target_views = params["targets"]
+        .as_array()
+        .map(|names| {
+            let aspect = tile_width as f64
+                * rna_f64(eng, "scene.render.pixel_aspect_x").unwrap_or(1.)
+                / (tile_height as f64 * rna_f64(eng, "scene.render.pixel_aspect_y").unwrap_or(1.));
+            views::targets(names, &mut labels, params["stats_overlay"] == true, aspect)
+        })
+        .transpose()?;
+    let views = target_views.as_ref().or_else(|| params["views"].as_array());
     let out = sheet_out_path(ctx, params)?;
 
     ensure_cycles_default_device(ctx, engine.as_deref())?;
@@ -3362,6 +3371,7 @@ const AUTO_SHEET_FRAMES: i32 = 8;
 fn explicit_sheet(params: &Value) -> bool {
     [
         "views",
+        "targets",
         "shots",
         "per_shot",
         "frames",
@@ -3400,6 +3410,12 @@ fn sheet_source(
     scene_start: i32,
     scene_end: i32,
 ) -> Result<(Option<Value>, &'static str, Vec<String>), CommandError> {
+    if let Some(targets) = params["targets"].as_array() {
+        let mut chosen = params.clone();
+        chosen["frames"] = json!(vec![current_frame(eng); targets.len()]);
+        chosen["labels"] = json!(targets);
+        return Ok((Some(chosen), "views", Vec::new()));
+    }
     if let Some(views) = params["views"].as_array() {
         let current = current_frame(eng);
         let mut chosen = params.clone();
