@@ -365,3 +365,129 @@ fn dense_pair_invalidates_on_same_frame_edits() {
         assert!((symmetric(&mut s)["gap_mm"].as_f64().unwrap() - 750.).abs() < 0.001);
     });
 }
+
+#[test]
+fn review_crossing_does_not_depend_on_either_diagonal() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        // The x axis can be an internal edge of either sheet or both.
+        for flip in 0..4 {
+            s.ok("session.reset", json!({}));
+            s.js(&format!(
+                r#"
+                const make=(name,p,flip)=>{{
+                    const me=D.meshes.new(name);
+                    me.from_pydata(p,[],flip?[[1,2,3],[3,0,1]]:[[0,1,2],[2,3,0]]);
+                    C.scene.collection.objects.link(D.objects.new(name,me));
+                }};
+                make("A",[[-2,0,0],[0,-2,0],[2,0,0],[0,2,0]],{flip}&1);
+                make("B",[[-1,0,0],[0,0,-1],[1,0,0],[0,0,1]],{flip}&2);
+            "#
+            ));
+            let r = symmetric(&mut s);
+            assert_eq!(r["state"], "INTERSECTING", "flip={flip} {r}");
+            assert_eq!(r["gap_mm"], 0.);
+        }
+        // Folding B back to the same side leaves contact, not a crossing.
+        s.js("D.objects['B'].data.vertices[1].co=[0,0,0.5]; D.objects['B'].data.update()");
+        assert_eq!(symmetric(&mut s)["state"], "CONTACT");
+    });
+}
+
+#[test]
+fn review_coincident_shells_have_common_interior_away_from_center() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        for torus in [false, true] {
+            s.ok("session.reset", json!({}));
+            s.js(if torus {r#"
+                await bpy.ops.mesh.primitive_torus_add({major_radius:2,minor_radius:0.4,major_segments:24,minor_segments:12});
+                const a=C.view_layer.objects.active; a.name="A";
+                C.scene.collection.objects.link(D.objects.new("B",a.data));
+            "#} else {r#"
+                const p=[], f=[];
+                for(const x of [-2,2]){
+                    const base=p.length;
+                    for(const z of [-1,1]) for(const [u,v] of [[-1,-1],[1,-1],[1,1],[-1,1]]) p.push([x+u,v,z]);
+                    for(const face of [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]])
+                        f.push(face.map(i=>i+base));
+                }
+                const me=D.meshes.new("Twin"); me.from_pydata(p,[],f);
+                for(const name of ["A","B"]) C.scene.collection.objects.link(D.objects.new(name,me));
+            "#});
+            let r = symmetric(&mut s);
+            assert_eq!(r["state"], "INTERSECTING", "torus={torus} {r}");
+            assert!(r["signed_distance_mm"].as_f64().unwrap() < 0., "{r}");
+            if !torus {
+                s.js("D.objects['B'].location=[0,0,2]");
+                assert_eq!(symmetric(&mut s)["state"], "CONTACT");
+            }
+        }
+    });
+}
+
+#[test]
+fn review_saddle_sections_follow_filled_sectors_in_any_face_order() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(r#"
+            const p=[[-1,0,0],[1,0,0],[0,-4,-1],[0,0,3],[0,4,-1],[0,0,1]];
+            const f=[];
+            for(let i=0;i<4;i++){
+                const a=2+i,b=2+(i+1)%4;
+                f.push([0,b,a],[1,a,b]);
+            }
+            for(let k=0;k<16;k++){
+                const faces=f.map((_,i)=>f[(i*3+k+1)%8].slice());
+                if(k>=8) for(const face of faces)face.reverse();
+                const me=D.meshes.new("S");me.from_pydata(p,[],faces);
+                C.scene.collection.objects.link(D.objects.new("S"+k,me));
+            }
+        "#);
+        for k in 0..16 {
+            let r = s.ok("spatial.section", json!({"object":format!("S{k}")}));
+            assert_eq!(r["open_chains"], 0, "{r}");
+            assert_eq!(r["area"], 2., "order={k}: {r}");
+            let loops = r["loops"].as_array().unwrap();
+            assert_eq!(loops.len(), 2, "{r}");
+            assert!(
+                loops
+                    .iter()
+                    .all(|v| v["kind"] == "outer" && v["area"] == 1.),
+                "{r}"
+            );
+        }
+    });
+}
+
+#[test]
+fn review_readonly_sweeps_preserve_clean_and_caller_writes() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        let tmp = tempfile::tempdir().unwrap();
+        s.js(r#"for (const name of ["A","B"]) {
+            await bpy.ops.mesh.primitive_cube_add({size:2});
+            const o=C.view_layer.objects.active;o.name=name;
+            if(name==="B")o.location=[0,0,3];
+        }
+        C.scene.frame_set(7);"#);
+        s.ok("session.save", json!({"path":tmp.path().join("qa.blend")}));
+        assert!(!s.state.dirty);
+        for cmd in [
+            "ba.spatial.clearance({a:'A',b:'B',frame:9})",
+            "ba.spatial.section({object:'A',frame:9})",
+            "ba.scene.lint({frames:[9,10],near_gap_mm:5})",
+            "ba.spatial.section({object:'Missing',frame:11})",
+            "ba.spatial.clearance({a:'A',b:'Missing',frame:11})",
+            "ba.scene.lint({frames:[11],objects:['Missing']})",
+        ] {
+            let result = s.js(&format!(
+                "let caught=false; try {{await {cmd};}} catch(e) {{caught=true;}} return [caught,C.scene.frame_current];"
+            ));
+            assert_eq!(result, json!([cmd.contains("Missing"), 7]), "{cmd}");
+            assert!(!s.state.dirty, "{cmd}");
+        }
+        s.js("D.objects['B'].location=[1,0,3];await ba.spatial.section({object:'B',frame:8});");
+        assert!(s.state.dirty);
+    });
+}

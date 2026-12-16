@@ -730,6 +730,13 @@ impl Sweep {
 impl Drop for Sweep {
     fn drop(&mut self) {
         let _ = self.finish();
+        // Frame seeks, mesh evaluation and restoration can all set the RNA
+        // write bit. The script boundary has already recorded caller writes.
+        // Drain only our temporary writes while the binding is still alive,
+        // including on an early error or unwind.
+        if crate::handlers::script::rna_active() {
+            blender_sys::rna::sync(false);
+        }
     }
 }
 

@@ -246,7 +246,171 @@ fn contained((points, faces): Indexed<'_>, solid: &Surface) -> Option<f64> {
     })
 }
 
+// The triangle and the edge are already coplanar. Clip the triangle
+// to the line, then intersect its interval with [0, length]. Return
+// which side(s) of the line contain triangle interior.
+fn clip_edge(
+    tri: Tri,
+    p: Point,
+    axis: Point,
+    side: Point,
+    length: f64,
+    eps: f64,
+) -> Option<(f64, f64, bool, bool)> {
+    let d = tri.map(|x| {
+        let t = (x - p).dot(side);
+        if t.abs() <= eps { 0. } else { t }
+    });
+    let t = tri.map(|x| (x - p).dot(axis));
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        let x = if d[i] == 0. {
+            t[i]
+        } else if d[i] * d[j] < 0. {
+            t[i] + (t[j] - t[i]) * d[i] / (d[i] - d[j])
+        } else {
+            continue;
+        };
+        lo = lo.min(x);
+        hi = hi.max(x);
+    }
+    lo = lo.max(0.);
+    hi = hi.min(length);
+    let positive = d.iter().any(|&x| x > 0.);
+    let negative = d.iter().any(|&x| x < 0.);
+    (hi - lo > eps && (positive || negative)).then_some((lo, hi, positive, negative))
+}
+
+// A triangle on either side of an internal edge need not straddle
+// anything individually. Look at the two incident faces as one fan.
+// Boundary edges have no mate and therefore cannot certify a crossing.
+fn transverse_edge((points, faces): Indexed<'_>, other: &Surface, eps: f64) -> Option<Point> {
+    let mut first = std::collections::HashMap::new();
+    for &[a, b, c] in faces {
+        for (i, j, k) in [(a, b, c), (b, c, a), (c, a, b)] {
+            let edge = (i.min(j), i.max(j));
+            let (p, q) = (points[i], points[j]);
+            let bounds = Bounds::of(&[p, q]);
+            if !bounds.overlaps(other.bounds) {
+                continue;
+            }
+            let Some(l) = first.insert(edge, k) else {
+                continue;
+            };
+            let Some(axis) = (q - p).try_normalize() else {
+                continue;
+            };
+            let Some(side) = axis.cross(points[k] - p).try_normalize() else {
+                continue;
+            };
+            let length = p.distance(q);
+            let mut hit = None;
+            // A cut along an edge of *both* sheets needs material on
+            // both sides over the same positive-length interval.
+            let mut spans = Vec::new();
+            Node::visit(
+                &other.nodes,
+                &other.tris,
+                &other.tris,
+                &|node| bounds.mask(node),
+                &mut |leaf| {
+                    for &tri in leaf {
+                        if hit.is_some() {
+                            return;
+                        }
+                        let Some(n) = normal(tri).try_normalize() else {
+                            continue;
+                        };
+                        if (p - tri[0]).dot(n).abs() > eps || (q - tri[0]).dot(n).abs() > eps {
+                            continue;
+                        }
+                        let (u, v) = ((points[k] - p).dot(n), (points[l] - p).dot(n));
+                        if u.min(v) >= -eps || u.max(v) <= eps {
+                            continue;
+                        }
+                        let Some((lo, hi, positive, negative)) =
+                            clip_edge(tri, p, axis, side, length, eps)
+                        else {
+                            continue;
+                        };
+                        if positive && negative {
+                            hit = Some(p + axis * ((lo + hi) * 0.5));
+                            return;
+                        }
+                        for &(sign, start, end) in &spans {
+                            let (left, right) = (lo.max(start), hi.min(end));
+                            if sign != positive && right - left > eps {
+                                hit = Some(p + axis * ((left + right) * 0.5));
+                                return;
+                            }
+                        }
+                        spans.push((positive, lo, hi));
+                    }
+                },
+            );
+            if hit.is_some() {
+                return hit;
+            }
+        }
+    }
+    None
+}
+
 impl Surface {
+    // Identical shells need not enclose their bounding-box centre (a
+    // torus, or separate islands). A face centroid itself is on the
+    // boundary, so step off it on both sides to allow reversed winding.
+    // Neither the normal nor the offset alone proves shared volume.
+    fn common_interior(&self, other: &Self, eps: f64) -> Option<f64> {
+        if !self.closed || !other.closed {
+            return None;
+        }
+        let lo = self.bounds.0.max(other.bounds.0);
+        let hi = self.bounds.1.min(other.bounds.1);
+        if !lo.cmplt(hi).all() {
+            return None;
+        }
+        let probe = |p: Point| {
+            if !p.cmpgt(lo).all() || !p.cmplt(hi).all() {
+                return None;
+            }
+            let depth = -self.signed_distance(p);
+            if depth <= eps {
+                return None;
+            }
+            let depth = depth.min(-other.signed_distance(p));
+            (depth > eps).then_some(depth)
+        };
+        if let Some(d) = probe((lo + hi) * 0.5) {
+            return Some(d);
+        }
+        for &tri in &self.tris {
+            let Some(n) = normal(tri).try_normalize() else {
+                continue;
+            };
+            let [a, b, c] = tri;
+            let center = (a + b + c) / 3.;
+            let mut step = a.distance(b).min(b.distance(c)).min(c.distance(a)) * 1e-6;
+            // Only centroids on a shared boundary need this fallback.
+            // Ordinary interior points are tested by inside_witness.
+            if !center.cmpge(lo).all()
+                || !center.cmple(hi).all()
+                || other.nearest_squared(center) > step * step
+            {
+                continue;
+            }
+            // Also cover walls thinner than the initial local offset.
+            while step > eps {
+                if let Some(d) = probe(center - n * step).or_else(|| probe(center + n * step)) {
+                    return Some(d);
+                }
+                step *= 0.125;
+            }
+        }
+        None
+    }
+
     // Test *every* component, even when the closest pair belongs to a
     // different shell. A winding of either sign counts under reflection.
     fn inside_witness(&self, solid: &Self, eps: f64) -> Option<f64> {
@@ -421,7 +585,8 @@ impl Surface {
                 None => separate,
             };
         }
-        if let Some((p, a, b)) = self.crossing(other) {
+        let crossing = self.crossing(other);
+        if let Some((p, a, b)) = crossing {
             for (tri, solid) in [(a, other), (b, self)] {
                 if !solid.closed {
                     continue;
@@ -437,24 +602,23 @@ impl Surface {
                     }
                 }
             }
-            return (0., p, p, true);
         }
-        // Coincident shells can have no strictly inside surface vertex.
-        // A common interior point certifies overlap even for inward or
-        // oppositely wound meshes. Never infer overlap from bounds alone.
-        if self.closed && other.closed {
-            let center =
-                (self.bounds.0.max(other.bounds.0) + self.bounds.1.min(other.bounds.1)) * 0.5;
-            let depth = (-self.signed_distance(center)).min(-other.signed_distance(center));
-            if depth > eps {
-                return (-depth, best.a, best.b, true);
-            }
+        if let Some(depth) = self.common_interior(other, eps) {
+            return (-depth, best.a, best.b, true);
+        }
+        if let Some((p, _, _)) = crossing {
+            return (0., p, p, true);
         }
         if let Some(depth) = self
             .inside_witness(other, eps)
             .or_else(|| other.inside_witness(self, eps))
         {
             return (-depth, best.a, best.b, true);
+        }
+        if let Some(p) =
+            transverse_edge(meshes[0], other, eps).or_else(|| transverse_edge(meshes[1], self, eps))
+        {
+            return (0., p, p, true);
         }
         separate
     }

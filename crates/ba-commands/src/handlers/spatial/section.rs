@@ -119,10 +119,11 @@ impl Plane {
                 graph[b].push(a);
             }
         }
+        split_saddles(&mut points, &mut graph);
         let mut contours = Vec::new();
         let mut position = vec![None; points.len()];
         // Odd endpoints first, then cycles. Split revisited vertices
-        // (a saddle or touching contours) into independent simple rings.
+        // of non-manifold open meshes into independent simple rings.
         for odd in [true, false] {
             for start in 0..graph.len() {
                 while !graph[start].is_empty() && (graph[start].len() % 2 == 1) == odd {
@@ -158,6 +159,62 @@ impl Plane {
         }
         Ok(contours)
     }
+}
+
+// A section can pass exactly through a saddle. Split that vertex into
+// degree-two copies, one per filled angular sector, before tracing any
+// paths. The ray pointing just above +u determines whether the first
+// sector is filled; every incident ray toggles that parity. This is
+// independent of the face order and of the orientation of the shell.
+fn split_saddles(points: &mut Vec<DVec2>, graph: &mut Vec<Vec<usize>>) {
+    for i in 0..graph.len() {
+        if graph[i].len() < 4 || !graph[i].len().is_multiple_of(2) {
+            continue;
+        }
+        let p = points[i];
+        let mut filled = false;
+        // Count crossings strictly beyond p, excluding the incident
+        // segments explicitly so roundoff cannot move one across p.
+        for (a, neighbours) in graph.iter().enumerate() {
+            if a == i {
+                continue;
+            }
+            for &b in neighbours {
+                if b > a && b != i && crosses_right(points[a], points[b], p) {
+                    filled = !filled;
+                }
+            }
+        }
+        let mut rays = std::mem::take(&mut graph[i]);
+        let angle = |v: DVec2| {
+            let t = v.y.atan2(v.x);
+            if t > 0. { t } else { t + std::f64::consts::TAU }
+        };
+        rays.sort_unstable_by(|&a, &b| {
+            let (a, b) = (points[a] - p, points[b] - p);
+            angle(a)
+                .total_cmp(&angle(b))
+                .then_with(|| a.length_squared().total_cmp(&b.length_squared()))
+        });
+        if filled {
+            // The sector straddling +u joins the last and first rays.
+            rays.rotate_right(1);
+        }
+        graph[i].extend_from_slice(&rays[..2]);
+        for pair in rays[2..].as_chunks::<2>().0 {
+            let copy = points.len();
+            for &j in pair {
+                let reverse = graph[j].iter_mut().find(|v| **v == i).unwrap();
+                *reverse = copy;
+            }
+            points.push(p);
+            graph.push(pair.to_vec());
+        }
+    }
+}
+
+fn crosses_right(a: DVec2, b: DVec2, p: DVec2) -> bool {
+    (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y)
 }
 
 struct Contour {
@@ -206,7 +263,7 @@ impl Contour {
         let mut inside = false;
         let mut a = *self.vertices.last().unwrap();
         for &b in &self.vertices {
-            if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y) {
+            if crosses_right(a, b, p) {
                 inside = !inside;
             }
             a = b;
