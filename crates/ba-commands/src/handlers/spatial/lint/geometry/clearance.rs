@@ -301,6 +301,62 @@ impl Surface {
         None
     }
 
+    /// Try a separating direction before constructing either index. The
+    /// centre line is only a hint for finding candidate triangles. Their
+    /// closest pair is globally optimal if the perpendicular planes
+    /// through the two witnesses support the complete point sets. Loose
+    /// points can only spoil the certificate, never produce witnesses.
+    pub(in crate::handlers::spatial) fn support_clearance(
+        [a, b]: [Indexed<'_>; 2],
+    ) -> Option<(f64, Point, Point, bool)> {
+        let center = |g: Indexed<'_>| {
+            let Bounds(lo, hi) = Bounds::of(g.0);
+            (lo + hi) * 0.5
+        };
+        let dir = center(b) - center(a);
+        if dir == Point::ZERO {
+            return None;
+        }
+        let fan = |(points, faces): Indexed<'_>, axis: Point| {
+            let mut index = 0;
+            let mut high = f64::NEG_INFINITY;
+            for (i, p) in points.iter().enumerate() {
+                let dot = p.dot(axis);
+                if dot > high {
+                    index = i;
+                    high = dot;
+                }
+            }
+            faces
+                .iter()
+                .filter(|f| f.contains(&index))
+                .take(12)
+                .map(|t| t.map(|i| points[i]))
+                .collect::<Vec<_>>()
+        };
+        let (left, right) = (fan(a, dir), fan(b, -dir));
+        let mut best = Best {
+            d2: f64::INFINITY,
+            a: Point::ZERO,
+            b: Point::ZERO,
+        };
+        for &x in &left {
+            for &y in &right {
+                best.triangles(x, y);
+            }
+        }
+        if !best.d2.is_finite() || best.d2 == 0. {
+            return None;
+        }
+        let n = best.b - best.a;
+        // Project relative to each witness to avoid cancellation far
+        // from the scene origin. If either support fails, use the BVH.
+        let supports =
+            |points: &[Point], p: Point, n: Point| points.iter().all(|&v| (v - p).dot(n) <= 0.);
+        (supports(a.0, best.a, n) && supports(b.0, best.b, -n))
+            .then(|| (best.d2.sqrt(), best.a, best.b, false))
+    }
+
     fn closest(&self, other: &Self, limit: f64) -> Best {
         let mut best = Best {
             d2: limit,

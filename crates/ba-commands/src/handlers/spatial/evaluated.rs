@@ -14,7 +14,7 @@ use crate::{
 use ba_protocol::CommandError;
 use glam::{DMat4, DVec3, Vec3};
 use serde_json::{Value, json};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 #[derive(Default)]
 pub(super) struct Geometry {
@@ -41,41 +41,6 @@ impl Geometry {
     fn surface(&self) -> &Surface {
         self.surface
             .get_or_init(|| Surface::new(&self.points, &self.faces))
-    }
-
-    // Before building, try to attain the root's separating bound with
-    // actual face vertices. Loose points may widen the box but cannot
-    // certify a minimum. A failure falls through to full dual traversal.
-    fn support(&self, other: &Self) -> Option<(f64, DVec3, DVec3, bool)> {
-        let extrema = |g: &Self| {
-            g.points
-                .iter()
-                .fold((DVec3::MAX, DVec3::MIN), |(lo, hi), &p| {
-                    (lo.min(p), hi.max(p))
-                })
-        };
-        let (lo, hi) = extrema(self);
-        let (l, h) = extrema(other);
-        let delta = (l - hi).max(DVec3::ZERO) - (lo - h).max(DVec3::ZERO);
-        if delta == DVec3::ZERO {
-            return None;
-        }
-        let axis = delta.abs().max_position();
-        let (a, b) = if delta[axis] > 0. {
-            (hi[axis], l[axis])
-        } else {
-            (lo[axis], h[axis])
-        };
-        let vertex = |g: &Self, x: f64| {
-            g.faces
-                .as_flattened()
-                .iter()
-                .map(|&i| g.points[i])
-                .find(|p| p[axis] == x)
-        };
-        let p = vertex(self, a)?;
-        let q = vertex(other, b)?;
-        (q - p == delta).then(|| (delta.length(), p, q, false))
     }
 
     fn single(mesh: R, world: DMat4) -> Result<Arc<Self>, String> {
@@ -285,6 +250,62 @@ pub(super) fn read<const N: usize>(
     })
 }
 
+// The same dense pair is often queried with several thresholds. Only
+// reuse a measurement after both complete geometry comparisons in
+// single(). Weak references cannot keep evicted meshes or trees alive.
+// Unit conversion and policy stay outside this scene-space cache.
+type Measurement = (f64, DVec3, DVec3, bool);
+struct LastPair {
+    a: Weak<Geometry>,
+    b: Weak<Geometry>,
+    result: Measurement,
+}
+
+fn measure(x: &Arc<Geometry>, y: &Arc<Geometry>) -> Measurement {
+    thread_local! {
+        static LAST:std::cell::RefCell<Option<LastPair>>=const {std::cell::RefCell::new(None)};
+    }
+    let a = Arc::downgrade(x);
+    let b = Arc::downgrade(y);
+    if let Some(result) = LAST.with_borrow(|last| {
+        last.as_ref()
+            .filter(|pair| pair.a.ptr_eq(&a) && pair.b.ptr_eq(&b))
+            .map(|pair| pair.result)
+    }) {
+        return result;
+    }
+    let meshes = [
+        (x.points.as_slice(), x.faces.as_slice()),
+        (y.points.as_slice(), y.faces.as_slice()),
+    ];
+    let certificate = if x.faces.len().max(y.faces.len()) >= 4096
+        && (x.surface.get().is_none() || y.surface.get().is_none())
+    {
+        Surface::support_clearance(meshes)
+    } else {
+        None
+    };
+    let result = certificate.unwrap_or_else(|| {
+        let build = |g: &Geometry| {
+            g.surface();
+        };
+        if x.faces.len().min(y.faces.len()) >= 4096
+            && x.surface.get().is_none()
+            && y.surface.get().is_none()
+        {
+            std::thread::scope(|s| {
+                let l = s.spawn(|| build(x));
+                build(y);
+                l.join().unwrap();
+            })
+        }
+        x.surface().clearance(y.surface(), meshes)
+    });
+
+    LAST.set(Some(LastPair { a, b, result }));
+    result
+}
+
 pub(super) fn clearance(
     ctx: &mut CommandContext<'_>,
     params: &Value,
@@ -301,23 +322,7 @@ pub(super) fn clearance(
     }
     // Canonical traversal also fixes witnesses for non-unique minima.
     let ([x, y], mm) = read(ctx, params, [a.min(b), a.max(b)])?;
-    let (distance, p, q, hit) = x.support(&y).unwrap_or_else(|| {
-        let build = |g: &Geometry| {
-            g.surface();
-        };
-        if x.faces.len().min(y.faces.len()) >= 4096
-            && x.surface.get().is_none()
-            && y.surface.get().is_none()
-        {
-            std::thread::scope(|s| {
-                let l = s.spawn(|| build(&x));
-                build(&y);
-                l.join().unwrap();
-            })
-        }
-        x.surface()
-            .clearance(y.surface(), [(&x.points, &x.faces), (&y.points, &y.faces)])
-    });
+    let (distance, p, q, hit) = measure(&x, &y);
     let (p, q) = if a < b { (p, q) } else { (q, p) };
     let signed = distance * mm;
     if !signed.is_finite() {

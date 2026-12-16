@@ -343,3 +343,25 @@ fn overlapping_bounds_are_not_contact_and_a_buried_island_is_not_a_gap() {
         );
     });
 }
+
+#[test]
+fn dense_pair_invalidates_on_same_frame_edits() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(r#"for(const name of ["A","B"]) {
+            await bpy.ops.mesh.primitive_uv_sphere_add({segments:64,ring_count:36,radius:1});
+            const o=C.view_layer.objects.active;
+            o.name=name;
+            if(name==="B") o.location=[0,0,2.002];
+        }"#);
+        assert_eq!(symmetric(&mut s)["state"], "NEAR_GAP");
+        assert_eq!(
+            s.ok("spatial.clearance", json!({"a":"A","b":"B","contact_mm":3}))["state"],
+            "CONTACT"
+        );
+        s.js("D.objects['B'].location=[0,0,3]");
+        assert!((symmetric(&mut s)["gap_mm"].as_f64().unwrap() - 1000.).abs() < 0.001);
+        s.js("const m=D.objects['A'].data; for(const v of m.vertices) if(v.co[2]>.999) v.co=[0,0,1.25]; m.update()");
+        assert!((symmetric(&mut s)["gap_mm"].as_f64().unwrap() - 750.).abs() < 0.001);
+    });
+}
