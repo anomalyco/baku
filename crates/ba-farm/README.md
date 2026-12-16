@@ -81,8 +81,11 @@ For `render.sequence`, `.bfluid` means **Baku Fluid**. On a mesh object set
 `baku_fluid_sequence_dir` to `//take` and `baku_fluid_layer` to `liquid`,
 `spray`, `wetting`, `thin_film` or `shallow_water`. Spray also supports native
 point clouds and carries foam, bubbles and indexed optical attributes. A `baku_fluid_path` such as `//take/frame_0001.bfluid` also
-works for numbered liquid files. Native Volume `.vdb` sequences follow
-Blender's start, offset, duration and repeat mode. Keep files beneath the
+works for numbered liquid files. A different filename pattern selects that
+take even beside an unrelated `sequence.json`. Native Volume `.vdb` sequences follow
+Blender's start, offset, duration and repeat mode. Local playback reads the
+active scene's samples, including collection instances, one frame at a time
+without packing an export. For distribution, keep files beneath the
 saved scene directory or set `BAKU_FARM_FLUID_ROOT` on home to the absolute
 project directory. Links and escaping paths are refused. Requested samples,
 the sequence index and referenced scalar companions share the scene's
@@ -117,8 +120,8 @@ in its policy. Omit it for the 64 GiB protocol envelope. Home maps private
 copies and workers stream verified leaves (up to 4 MiB) into a private spool.
 The 8 GiB `iroh-blobs` retention budget is independent: old leaves can be
 evicted while a larger scene is staged. Workers check free disk for the spool,
-cold cache and, on macOS and Windows, a private sandbox copy. Allow additional
-space for runtime files and outputs. Staging time scales with input size.
+cold cache and, on macOS and Windows, a private sandbox copy. Windows also
+counts the private runtime copy. Allow additional space for outputs. Staging time scales with input size.
 
 Check `ba status` → `farm.jobs[].ineligibility` and the render receipt's
 `farm_ineligibility` when all frames stayed home. `worker_quota` and
@@ -155,6 +158,8 @@ of at most 2 and at least 99.99% of decoded RGB or RGBA channel differences
 within 32 on the 0–255 scale. `strict` requires every sample within 32
 and the same mean bound. `off` skips this comparison on trusted fleets;
 it still checks build compatibility, device readiness and image integrity.
+Mixed-profile results never populate the exact Home frame cache, even
+when both machines use the same backend.
 `ba status` shows `farm.jobs[].calibration[]` with the mean in thousandths
 (`mae_milli`), `max`, `p99_99`, `outliers_gt32` and `accepted`. The
 extra check never counts as a second accepted frame. Drift keeps the
