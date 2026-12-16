@@ -452,13 +452,11 @@ impl FluidSession {
     }
 
     /// Add a validated analytic or triangle-mesh collider obstacle.
+    ///
+    /// Keyframed colliders are analytic-only (see [`Collider::validate`]) and
+    /// are supported in every solver mode: liquid, gas, and coupled.
     pub fn add_obstacle(&mut self, collider: Collider) -> FluidResult<()> {
         collider.validate()?;
-        if !collider.keyframes.is_empty() && self.require_domain()?.mode != SolverMode::Liquid {
-            return Err(FluidError::InvalidConfig(
-                "animated colliders require mode: liquid".into(),
-            ));
-        }
         if self.colliders.len() >= MAX_COLLIDERS {
             return Err(FluidError::InvalidConfig(format!(
                 "collider limit ({MAX_COLLIDERS}) reached"
@@ -1148,7 +1146,7 @@ fn emitter_bounds(shape: &LiquidEmitterShape) -> Option<([f32; 3], f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::collider::ColliderShape;
+    use crate::collider::{ColliderKeyframe, ColliderShape};
     use crate::emitter::{GasEmitterShape, LiquidEmitterShape};
 
     #[test]
@@ -1281,6 +1279,47 @@ mod tests {
         assert!(s.liquid_emitters().is_empty());
         assert!(s.gas_emitters().is_empty());
         assert!(s.obstacles().is_empty());
+    }
+
+    #[test]
+    fn every_mode_accepts_animated_analytic_colliders() {
+        for mode in [SolverMode::Liquid, SolverMode::Gas, SolverMode::Coupled] {
+            let mut s = FluidSession::new();
+            s.init_domain(DomainConfig {
+                mode,
+                resolution: [16, 16, 16],
+                ..DomainConfig::default()
+            })
+            .unwrap();
+            s.add_obstacle(Collider {
+                id: "moving_sphere".into(),
+                shape: ColliderShape::Sphere {
+                    center: [0.0, 0.0, 0.5],
+                    radius: 0.1,
+                },
+                linear_velocity: [0.0; 3],
+                angular_velocity: [0.0; 3],
+                keyframes: vec![
+                    ColliderKeyframe {
+                        frame: 0,
+                        translation: [0.0, 0.0, 0.0],
+                        rotation: [0.0, 0.0, 0.0, 1.0],
+                    },
+                    ColliderKeyframe {
+                        frame: 10,
+                        translation: [0.0, 0.5, 0.0],
+                        rotation: [0.0, 0.0, 0.0, 1.0],
+                    },
+                ],
+                pivot: None,
+                sticky: false,
+                friction_override: None,
+                adhesion_override: None,
+                enabled: true,
+            })
+            .unwrap_or_else(|error| panic!("{mode:?} rejected animated collider: {error}"));
+            assert_eq!(s.obstacles().len(), 1);
+        }
     }
 }
 

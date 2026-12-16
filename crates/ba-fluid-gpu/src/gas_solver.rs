@@ -48,7 +48,7 @@
 //! dispatches:
 //!
 //! ```text
-//! (collider SDF, only when colliders changed)
+//! (collider SDF: once when static colliders change, every substep when animated)
 //! gas_emit_and_forces -> gas_vorticity -> compute_divergence
 //!   -> pressure_sor_red / pressure_sor_black  x pressure_iters
 //!   -> subtract_pressure_gradient -> gas_advect_maccormack | gas_advect_forward
@@ -123,8 +123,10 @@ const GAS_HOT_TEMP_K: f32 = 315.0;
 const MAX_TEMP_K: f32 = 8_000.0;
 /// Upper bound on emitters packed into one step (guards the emitter buffer).
 const MAX_GAS_EMITTERS: usize = 2_048;
-/// Upper bound on collider primitives packed into one upload.
+/// Upper bound on collider primitives packed into one static upload.
 const MAX_GAS_COLLIDERS: usize = 4_096;
+/// Upper bound on per-substep collider primitives packed for one animated frame.
+const MAX_GAS_ANIMATED_COLLIDERS: usize = 16_384;
 
 /// Storage buffers a single compute stage must be able to bind.
 ///
@@ -352,10 +354,11 @@ struct GasPipelines {
 
 /// Uniform blocks of every pass.
 ///
-/// `gas` and the three pressure slabs hold one slot per substep (stride
-/// `uniform_stride`, aligned to the device requirement), so a frame's uniform
-/// writes never overwrite a block an already-encoded dispatch still reads. The
-/// remaining blocks are identical for every substep and own a single slot.
+/// `gas`, the three pressure slabs and `collider` hold one slot per substep
+/// (stride `uniform_stride`, aligned to the device requirement), so a frame's
+/// uniform writes never overwrite a block an already-encoded dispatch still
+/// reads. The remaining blocks are identical for every substep and own a single
+/// slot.
 struct GasUniforms {
     gas: wgpu::Buffer,
     pressure_divergence: wgpu::Buffer,
@@ -430,8 +433,8 @@ struct GasBindings {
     sor_black: Vec<[wgpu::BindGroup; 2]>,
     /// The four sparse brick passes; one uniform block serves the whole frame.
     sparse: wgpu::BindGroup,
-    /// Analytic collider voxelization.
-    collider: wgpu::BindGroup,
+    /// Analytic collider voxelization, one bind group per substep.
+    collider: Vec<wgpu::BindGroup>,
     /// Max-temperature reduction of the last substep.
     stats: wgpu::BindGroup,
     /// Scalar ping-pong polarity these bind groups were built for.
@@ -597,17 +600,26 @@ fn create_gas_bindings(device: &wgpu::Device, buffers: &GasBindingContext<'_>) -
                 buffer_binding(6, &buffers.sparse.dispatch_args),
             ],
         ),
-        collider: create_bind(
-            device,
-            "ba-fluid-gpu gas collider bind",
-            &layouts.collider,
-            &[
-                uniform_binding(0, &uniforms.collider, 0, buffers.stride),
-                buffer_binding(1, buffers.collider_prims),
-                buffer_binding(2, &grid.obs_sdf),
-                buffer_binding(3, &grid.obs_vel),
-            ],
-        ),
+        collider: (0..buffers.max_substeps)
+            .map(|substep| {
+                create_bind(
+                    device,
+                    "ba-fluid-gpu gas collider bind",
+                    &layouts.collider,
+                    &[
+                        uniform_binding(
+                            0,
+                            &uniforms.collider,
+                            u64::from(substep) * buffers.stride,
+                            buffers.stride,
+                        ),
+                        buffer_binding(1, buffers.collider_prims),
+                        buffer_binding(2, &grid.obs_sdf),
+                        buffer_binding(3, &grid.obs_vel),
+                    ],
+                )
+            })
+            .collect(),
         stats: create_bind(
             device,
             "ba-fluid-gpu gas statistics bind",
@@ -668,6 +680,13 @@ pub struct GpuGasSolver {
     collider_count: u32,
     collider_signature: u64,
     colliders_dirty: bool,
+    /// True when any enabled collider has a multi-key trajectory; the obstacle
+    /// field is then re-voxelized from its per-substep pose on every substep.
+    animated: bool,
+    /// Frozen CPU narrow-band mesh SDF/velocity kept beside animated analytic
+    /// colliders and copied back before each substep so stale analytic poses
+    /// never linger in the preserved band.
+    mesh_band: Option<[wgpu::Buffer; 2]>,
     binds: Option<GasBindings>,
     cpu_band: bool,
     vel_front: bool,
@@ -772,12 +791,13 @@ impl GpuGasSolver {
 
         let emitter_bytes = u64::try_from(size_of::<GpuGasEmitter>()).unwrap_or(64);
         let collider_bytes = u64::try_from(size_of::<GpuColliderPrim>()).unwrap_or(80);
-        // Four slots per substep (`GpuGasParams` + the three pressure blocks)
-        // and one single slot each for the sparse, collider and statistics
-        // blocks, all rounded up to the device's uniform offset alignment.
+        // Five slots per substep (`GpuGasParams`, the three pressure blocks,
+        // and the collider pose) and one single slot each for the sparse and
+        // statistics blocks, all rounded up to the device's uniform offset
+        // alignment.
         let uniform_bytes = u64::from(max_substeps)
-            .saturating_mul(4)
-            .saturating_add(3)
+            .saturating_mul(5)
+            .saturating_add(2)
             .saturating_mul(uniform_stride);
         let resident_bytes = cell_vec4_bytes * 6
             + cells_u64 * 4 * 3
@@ -870,7 +890,7 @@ impl GpuGasSolver {
             pressure_red: make_buffer("ba-fluid-gpu gas pressure red", slab_bytes, uniform),
             pressure_black: make_buffer("ba-fluid-gpu gas pressure black", slab_bytes, uniform),
             sparse: make_buffer("ba-fluid-gpu gas sparse params", uniform_stride, uniform),
-            collider: make_buffer("ba-fluid-gpu gas collider params", uniform_stride, uniform),
+            collider: make_buffer("ba-fluid-gpu gas collider params", slab_bytes, uniform),
             stats: make_buffer("ba-fluid-gpu gas stats params", uniform_stride, uniform),
         };
 
@@ -911,6 +931,8 @@ impl GpuGasSolver {
             collider_count: 0,
             collider_signature: FNV_OFFSET,
             colliders_dirty: false,
+            animated: false,
+            mesh_band: None,
             binds: None,
             cpu_band: false,
             vel_front: false,
@@ -1024,7 +1046,7 @@ impl GpuGasSolver {
                 label: Some("ba-fluid-gpu gas collider reset"),
                 layout: &self.layouts.collider,
                 entries: &[
-                    buffer_binding(0, &self.uniforms.collider),
+                    uniform_binding(0, &self.uniforms.collider, 0, self.uniform_stride),
                     buffer_binding(1, &self.collider_prims),
                     buffer_binding(2, &self.grid.obs_sdf),
                     buffer_binding(3, &self.grid.obs_vel),
@@ -1045,6 +1067,8 @@ impl GpuGasSolver {
         self.collider_count = 0;
         self.collider_signature = FNV_OFFSET;
         self.colliders_dirty = false;
+        self.animated = false;
+        self.mesh_band = None;
         self.cpu_band = false;
         self.emitter_count = 0;
         self.last_frame_index = 0;
@@ -1059,9 +1083,11 @@ impl GpuGasSolver {
     /// Disabled colliders and triangle meshes produce no [`GpuColliderPrim`];
     /// meshes are instead rasterized into the same narrow-band SDF on the CPU
     /// (see [`voxelize_triangle_meshes_cpu`]) and unioned with the analytic
-    /// primitives by the next voxelization pass. The upload itself is cheap: the
-    /// GPU work happens in the first substep of the next
-    /// [`GpuGasSolver::step_frame`].
+    /// primitives by the next voxelization pass. Colliders with more than one
+    /// keyframe are **animated**: their pose is packed per substep by
+    /// [`GpuGasSolver::step_frame`] and the obstacle field is re-voxelized
+    /// before every substep. The upload itself is cheap: the GPU work happens
+    /// in the first substep of the next [`GpuGasSolver::step_frame`].
     ///
     /// # Errors
     ///
@@ -1097,7 +1123,9 @@ impl GpuGasSolver {
         }
         self.collider_count = prims.len() as u32;
 
+        self.animated = colliders.iter().any(|c| c.enabled && c.keyframes.len() > 1);
         self.cpu_band = false;
+        self.mesh_band = None;
         if colliders
             .iter()
             .any(|c| c.enabled && matches!(c.shape, ColliderShape::TriangleMesh(_)))
@@ -1111,6 +1139,25 @@ impl GpuGasSolver {
                     .write_buffer(&self.grid.obs_sdf, 0, cast_slice(&sdf));
                 self.queue()
                     .write_buffer(&self.grid.obs_vel, 0, cast_slice(&velocity));
+                if self.animated {
+                    let usage = wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+                    let make_snapshot = |label: &str, bytes: &[u8]| {
+                        self.ctx
+                            .device
+                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                label: Some(label),
+                                contents: bytes,
+                                usage,
+                            })
+                    };
+                    self.mesh_band = Some([
+                        make_snapshot("ba-fluid-gpu gas frozen mesh SDF band", cast_slice(&sdf)),
+                        make_snapshot(
+                            "ba-fluid-gpu gas frozen mesh obstacle band",
+                            cast_slice(&velocity),
+                        ),
+                    ]);
+                }
             }
             self.cpu_band = band_valid;
         }
@@ -1160,7 +1207,23 @@ impl GpuGasSolver {
                 "frame delta {frame_dt} must be finite and > 0"
             )));
         }
-        let substeps = self.substep_count(frame_dt);
+        // A moving collider must be voxelized at least every quarter voxel, or
+        // a fast wall can jump past a cell between substeps. This mirrors the
+        // liquid solver's wall CFL; an overly fast keyframe fails with the same
+        // actionable error instead of tunnelling silently.
+        let sweep = colliders
+            .iter()
+            .map(|c| c.sweep_distance(frame_index, &self.domain))
+            .fold(0.0_f32, f32::max);
+        let wall_steps = (sweep / (0.25 * self.dx)).ceil() as u32;
+        if wall_steps > self.max_substeps {
+            return Err(FluidError::InvalidConfig(format!(
+                "collider sweep requires {wall_steps} substeps at frame {} (limit {}); increase max_substeps or slow the keyframes",
+                frame_index + 1,
+                self.max_substeps
+            )));
+        }
+        let substeps = self.substep_count(frame_dt).max(wall_steps);
         let dt = frame_dt / substeps as f32;
 
         // `counters[max_speed_fixed]` carries the per-frame max temperature; it
@@ -1174,6 +1237,7 @@ impl GpuGasSolver {
         // Every uniform write below lands before the single submission, so each
         // slot is fully specified for the one pass that reads it.
         self.write_frame_uniforms();
+        self.write_collider_uniforms(colliders, frame_index, substeps)?;
         for substep in 0..substeps {
             let desc = SubstepDesc {
                 frame: frame_index,
@@ -1297,21 +1361,94 @@ impl GpuGasSolver {
             .max(1)
     }
 
+    /// Packs obstacle primitives and writes the collider uniform slots of one
+    /// frame.
+    ///
+    /// Static sets reuse the single upload from `upload_colliders`: one uniform
+    /// slot and one voxelization on the first substep. Animated sets are sampled
+    /// at every substep endpoint (matching the liquid solver) and packed into
+    /// one contiguous buffer, with `flags.y` selecting each substep's slice so
+    /// every voxelization sees the exact pose of the pressure solve beside it.
+    fn write_collider_uniforms(
+        &mut self,
+        colliders: &[Collider],
+        frame: u32,
+        substeps: u32,
+    ) -> FluidResult<()> {
+        if !self.animated {
+            if self.colliders_dirty {
+                self.queue().write_buffer(
+                    &self.uniforms.collider,
+                    0,
+                    bytes_of(&self.collider_uniform(self.collider_count)),
+                );
+            }
+            return Ok(());
+        }
+
+        let prims = pack_animated_colliders(colliders, frame, substeps, self.domain.frame_dt())?;
+        let needed = prims.len().max(1);
+        if needed > self.collider_capacity as usize {
+            let capacity = needed.next_power_of_two();
+            self.collider_prims = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ba-fluid-gpu gas animated collider prims"),
+                size: u64::try_from(capacity * size_of::<GpuColliderPrim>()).unwrap_or(u64::MAX),
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.collider_capacity = capacity as u32;
+            // The cached bind groups still name the previous buffer.
+            self.binds = None;
+        }
+        if prims.is_empty() {
+            self.queue().write_buffer(
+                &self.collider_prims,
+                0,
+                cast_slice(&[GpuColliderPrim::default()]),
+            );
+        } else {
+            self.queue()
+                .write_buffer(&self.collider_prims, 0, cast_slice(&prims));
+        }
+
+        let per_substep = self.collider_count as usize;
+        debug_assert_eq!(prims.len(), per_substep * substeps as usize);
+        for substep in 0..substeps {
+            let base = u32::try_from(substep as usize * per_substep).unwrap_or(u32::MAX);
+            let params = GpuColliderParams {
+                grid_dims: [
+                    self.dims[0],
+                    self.dims[1],
+                    self.dims[2],
+                    self.collider_count,
+                ],
+                domain_min_dx: [
+                    self.domain.domain_min[0],
+                    self.domain.domain_min[1],
+                    self.domain.domain_min[2],
+                    self.dx,
+                ],
+                flags: [u32::from(self.cpu_band), base, 0, 0],
+            };
+            self.queue().write_buffer(
+                &self.uniforms.collider,
+                u64::from(substep) * self.uniform_stride,
+                bytes_of(&params),
+            );
+        }
+        Ok(())
+    }
+
     /// Writes the uniform blocks that are identical for every substep.
     ///
-    /// Sparse brick activity, the statistics reduction and the obstacle pass do
-    /// not depend on the substep, so one block serves the whole frame.
+    /// Sparse brick activity and the statistics reduction do not depend on the
+    /// substep, so one block serves the whole frame.
     fn write_frame_uniforms(&self) {
         let queue = self.queue();
         queue.write_buffer(&self.uniforms.sparse, 0, bytes_of(&self.sparse_uniform()));
         queue.write_buffer(&self.uniforms.stats, 0, bytes_of(&self.stats_uniform()));
-        if self.colliders_dirty {
-            queue.write_buffer(
-                &self.uniforms.collider,
-                0,
-                bytes_of(&self.collider_uniform(self.collider_count)),
-            );
-        }
     }
 
     /// Writes the uniform blocks of one substep into its own slot.
@@ -1546,17 +1683,24 @@ impl GpuGasSolver {
             let slot = usize::try_from(substep)
                 .unwrap_or(usize::MAX)
                 .min(slots.saturating_sub(1));
+            if self.animated
+                && let Some(band) = &self.mesh_band
+            {
+                encoder.copy_buffer_to_buffer(&band[0], 0, &self.grid.obs_sdf, 0, band[0].size());
+                encoder.copy_buffer_to_buffer(&band[1], 0, &self.grid.obs_vel, 0, band[1].size());
+            }
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("ba-fluid-gpu gas substep"),
                 timestamp_writes: None,
             });
 
-            // Obstacles are voxelized once per frame, before the first substep.
-            if substep == 0 && self.colliders_dirty {
+            // Static obstacles are voxelized once per frame; animated ones
+            // before every substep, using that substep's collider uniform slot.
+            if self.animated || (substep == 0 && self.colliders_dirty) {
                 pass_dispatch(
                     &mut pass,
                     &self.pipelines.collider_voxelize,
-                    &binds.collider,
+                    &binds.collider[slot],
                     self.lattice_dispatch,
                 );
             }
@@ -1947,14 +2091,27 @@ fn fnv_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
 /// so their vertex positions **and** triangle indices are hashed, and the
 /// rigid-body velocities of every collider are mixed in as well: a rotating or
 /// sliding mesh bakes a different surface velocity into `grid_obs_vel`, so a
-/// velocity-only edit must not reuse the previous voxelized band. Meshes
-/// therefore cost `O(V + T)` per frame, which is negligible next to the
-/// voxelization they trigger.
+/// velocity-only edit must not reuse the previous voxelized band. Keyframe
+/// trajectories, sticky flags and wall overrides are part of the fingerprint so
+/// editing a path or switching animated/static uploads cannot reuse stale
+/// collider state. Meshes therefore cost `O(V + T)` per frame, which is
+/// negligible next to the voxelization they trigger.
 fn collider_signature(colliders: &[Collider]) -> u64 {
     let mut hash = FNV_OFFSET;
     for collider in colliders {
         hash = fnv_bytes(hash, collider.id.as_bytes());
-        hash = fnv_bytes(hash, &[u8::from(collider.enabled)]);
+        hash = fnv_bytes(
+            hash,
+            &[u8::from(collider.enabled), u8::from(collider.sticky)],
+        );
+        for v in [collider.adhesion_override, collider.friction_override] {
+            hash = fnv_bytes(hash, &v.unwrap_or(-1.0).to_le_bytes());
+        }
+        for key in &collider.keyframes {
+            hash = fnv_bytes(hash, &key.frame.to_le_bytes());
+            hash = fnv_bytes(hash, cast_slice(&key.translation));
+            hash = fnv_bytes(hash, cast_slice(&key.rotation));
+        }
         for component in collider.linear_velocity {
             hash = fnv_bytes(hash, &component.to_le_bytes());
         }
@@ -2005,6 +2162,44 @@ fn pack_colliders(colliders: &[Collider]) -> FluidResult<Vec<GpuColliderPrim>> {
             "{} analytic colliders exceed the {MAX_GAS_COLLIDERS}-primitive capacity",
             prims.len()
         )));
+    }
+    Ok(prims)
+}
+
+/// Validates animated colliders and packs one slice of primitives per substep.
+///
+/// Each primitive is sampled at the **end** of its substep, matching the liquid
+/// solver and the pressure boundary the gas step uses alongside it. The returned
+/// vector is contiguous: substep `s` owns
+/// `[s * per_substep .. (s + 1) * per_substep]` where `per_substep` is the
+/// number of enabled analytic primitives.
+fn pack_animated_colliders(
+    colliders: &[Collider],
+    frame: u32,
+    substeps: u32,
+    frame_dt: f32,
+) -> FluidResult<Vec<GpuColliderPrim>> {
+    for collider in colliders {
+        collider.validate()?;
+    }
+    let per_substep = colliders
+        .iter()
+        .filter(|c| c.primitive_at(0.0, frame_dt).is_some())
+        .count();
+    let total = per_substep.saturating_mul(substeps as usize);
+    if total > MAX_GAS_ANIMATED_COLLIDERS {
+        return Err(FluidError::InvalidConfig(format!(
+            "animated gas colliders require {total} substep primitives (limit {MAX_GAS_ANIMATED_COLLIDERS})"
+        )));
+    }
+    let mut prims = Vec::with_capacity(total);
+    for substep in 0..substeps {
+        let end = f64::from(frame) + f64::from(substep + 1) / f64::from(substeps);
+        prims.extend(
+            colliders
+                .iter()
+                .filter_map(|c| c.primitive_at(end, frame_dt)),
+        );
     }
     Ok(prims)
 }
@@ -2422,6 +2617,7 @@ fn create_pipelines(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collider::ColliderKeyframe;
 
     fn sphere_collider(center: [f32; 3]) -> Collider {
         Collider {
@@ -2543,6 +2739,74 @@ mod tests {
             collider_signature(std::slice::from_ref(&b))
         );
         assert_ne!(collider_signature(single), collider_signature(&[]));
+    }
+
+    #[test]
+    fn collider_signature_tracks_keyframes_and_wall_material() {
+        let mut a = sphere_collider([0.0, 0.0, 0.0]);
+        a.keyframes = vec![
+            ColliderKeyframe {
+                frame: 0,
+                translation: [0.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            ColliderKeyframe {
+                frame: 10,
+                translation: [1.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+        ];
+        let base = collider_signature(std::slice::from_ref(&a));
+        let mut moved = a.clone();
+        moved.keyframes[1].translation[0] = 2.0;
+        assert_ne!(base, collider_signature(&[moved]));
+
+        let mut sticky = a.clone();
+        sticky.sticky = true;
+        assert_ne!(base, collider_signature(&[sticky]));
+
+        let mut friction = a;
+        friction.friction_override = Some(0.25);
+        assert_ne!(base, collider_signature(&[friction]));
+    }
+
+    #[test]
+    fn animated_colliders_sample_each_substep_endpoint() {
+        let mut moving = sphere_collider([0.0, 0.0, 0.0]);
+        moving.keyframes = vec![
+            ColliderKeyframe {
+                frame: 0,
+                translation: [0.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            ColliderKeyframe {
+                frame: 1,
+                translation: [1.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+        ];
+        let prims = pack_animated_colliders(std::slice::from_ref(&moving), 0, 4, 1.0)
+            .expect("valid animated collider");
+        assert_eq!(prims.len(), 4);
+        for (i, prim) in prims.iter().enumerate() {
+            let expected = (i as f32 + 1.0) / 4.0;
+            assert!(
+                (prim.translation[0] - expected).abs() < 1e-5,
+                "substep {i}: translation {}, expected {expected}",
+                prim.translation[0]
+            );
+            assert!((prim.vel_lin[0] - 1.0).abs() < 1e-5);
+            assert_eq!(prim.kind_flags[2], 1, "keyed flag must be set");
+        }
+
+        let too_many = pack_animated_colliders(
+            std::slice::from_ref(&moving),
+            0,
+            u32::try_from(MAX_GAS_ANIMATED_COLLIDERS).unwrap() + 1,
+            1.0,
+        )
+        .expect_err("substep capacity must be enforced");
+        assert!(matches!(too_many, FluidError::InvalidConfig(_)));
     }
 
     #[test]
