@@ -949,7 +949,9 @@ fn water_patch(
             {
                 errors.push("pool.depth_m conflicts with local_depth_m".into());
             }
-            if fields.get("pool").is_some_and(Value::is_object)
+            if (fields.get("pool").is_some_and(Value::is_object)
+                || fields.contains_key("bed")
+                || !cfg.bed.is_empty())
                 && let Some(depth) = fields.get("depth_m").cloned()
             {
                 fields.entry("local_depth_m").or_insert(depth);
@@ -3010,6 +3012,17 @@ mod tests {
         let cap = p.shallow_water.unwrap().capillary.unwrap();
         assert!(cap.rain.is_some());
         assert_eq!(cap.local_depth_m, Some(0.003));
+        for (params, depth) in [(json!({}), None), (json!({"depth_m":0.0015}), Some(0.0015))] {
+            let p = plan(
+                json!({"shallow_water":{"resolution":[8,8],"bed":vec![0.3;64],
+                "base_depth_m":0.0011,"capillary":params}}),
+            )
+            .unwrap();
+            assert_eq!(
+                p.shallow_water.unwrap().capillary.unwrap().local_depth_m,
+                depth
+            );
+        }
     }
 
     fn read_exr(path: &Path) -> Vec<[f32; 3]> {

@@ -240,3 +240,28 @@ fn intrinsic_mapping_requires_identity_for_swatches() {
         }
     });
 }
+
+#[test]
+fn vertex_color_is_exempt_until_the_shader_also_uses_uvs() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(r#"
+            const me=D.meshes.new("Mesh");me.from_pydata([[0,0,0],[1,0,0],[0,1,0]],[],[[0,1,2]]);
+            C.scene.collection.objects.link(D.objects.new("Wall",me));
+            me.color_attributes.new({name:"Paint",type:"BYTE_COLOR",domain:"CORNER"});
+            for(const l of me.uv_layers.new({name:"UV"}).uv)l.vector=[.25,.25];
+            const m=D.materials.new("M");m.use_nodes=true;me.materials.append(m);
+            const nt=m.node_tree, attr=nt.nodes.new("ShaderNodeAttribute");attr.attribute_name="Paint";
+            nt.links.new(attr.outputs["Color"],nt.nodes.get("Principled BSDF").inputs["Base Color"]);
+        "#);
+        assert_eq!(s.ok("scene.lint", json!({}))["findings"], json!([]));
+        s.js(r#"
+            const nt=D.materials["M"].node_tree, uv=nt.nodes.new("ShaderNodeTexCoord");
+            nt.links.new(uv.outputs["UV"],nt.nodes.get("Principled BSDF").inputs["Roughness"]);
+        "#);
+        assert_eq!(
+            s.ok("scene.lint", json!({}))["findings"][0]["kind"],
+            "uv_collapsed"
+        );
+    });
+}

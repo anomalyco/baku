@@ -214,13 +214,29 @@ impl ShallowWaterConfig {
         }
     }
 
+    // Head-filled terrain pools predate conservative runoff and used the
+    // contact solver with an unclipped surface gradient and linear drag.
+    fn head_pool(&self) -> bool {
+        self.transport.is_none()
+            && self.manning_n.is_none()
+            && self.capillary.as_ref().is_some_and(|c| {
+                c.pool.is_some()
+                    && (!c.bed.is_empty() || !self.bed.is_empty())
+                    && c.local_fill().is_none()
+                    && c.rain.is_none()
+            })
+    }
+
     pub(crate) fn staggered(&self) -> bool {
         match self.transport {
             Some(t) => t == Transport::Contact,
-            None => self
-                .capillary
-                .as_ref()
-                .is_some_and(|c| c.driver.is_some() || c.grout.is_some()),
+            None => {
+                self.head_pool()
+                    || self
+                        .capillary
+                        .as_ref()
+                        .is_some_and(|c| c.driver.is_some() || c.grout.is_some())
+            }
         }
     }
 
@@ -589,10 +605,11 @@ impl ShallowWaterSolver {
         let cap = self.config.capillary.as_ref();
         let driver = cap.is_some_and(|c| c.driver.is_some());
         let terrain = !self.config.bed.is_empty() || cap.is_some_and(|c| !c.bed.is_empty());
+        let head_pool = self.config.head_pool();
         let n = self
             .config
             .manning_n
-            .unwrap_or(if terrain { 0.013 } else { 0. });
+            .unwrap_or(if terrain && !head_pool { 0.013 } else { 0. });
         // The previous frame is only a dispatch batch estimate, never
         // the stability bound. The GPU selects dt from the live columns.
         let estimate = (frame_dt * self.signal_speed / (0.34 * dx.min(dy))).ceil() as u32;
@@ -604,7 +621,7 @@ impl ShallowWaterSolver {
                 self.nx,
                 self.ny,
                 u32::from(self.config.sponge_border),
-                u32::from(contact),
+                u32::from(contact) + u32::from(head_pool),
             ],
             origin_dx_dy: [self.config.origin_xy[0], self.config.origin_xy[1], dx, dy],
             phys: [
@@ -722,11 +739,7 @@ impl ShallowWaterSolver {
             // The wet/dry variant limits all four outflows by donor depth.
             // Rusanov on a deep lake also needs an advective CFL bound.
             if s[0] > 1e-7 {
-                let u = if self.config.staggered() {
-                    0.
-                } else {
-                    s[1].hypot(s[2]) / s[0]
-                };
+                let u = if contact { 0. } else { s[1].hypot(s[2]) / s[0] };
                 self.signal_speed = self
                     .signal_speed
                     .max(u + (self.config.gravity * s[0]).sqrt());

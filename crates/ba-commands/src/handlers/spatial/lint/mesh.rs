@@ -107,6 +107,8 @@ struct Pending {
     layers: Vec<(Option<String>, Arc<Vec<f32>>)>,
     reflected: bool,
     exemptions: Vec<Vec<bool>>,
+    material_indices: Vec<i32>,
+    textured: Vec<bool>,
 }
 
 impl Pending {
@@ -222,6 +224,12 @@ impl Pending {
             corners: Arc::clone(&local.corners),
             layers,
             exemptions,
+            material_indices: bindings.indices,
+            textured: bindings
+                .slots
+                .iter()
+                .map(|s| s.as_ref().is_some_and(|m| !m.textures.is_empty()))
+                .collect(),
             reflected: world.determinant() < 0.,
         })
     }
@@ -230,6 +238,9 @@ impl Pending {
     fn analyze(&mut self, compact: bool) {
         let out = &mut self.mesh;
         for ((name, uv), mask) in self.layers.drain(..).zip(self.exemptions.drain(..)) {
+            if !mask.is_empty() && mask.iter().all(|&skip| skip) {
+                continue;
+            }
             let corners = self.corners.as_chunks::<3>().0;
             let tex = |i: usize| {
                 corners[i].map(|j| {
@@ -240,9 +251,16 @@ impl Pending {
             let get = |i| (out.triangle(i), tex(i));
             // Specialize the unassigned fast path: no shader branch per distorted face.
             let issues = if mask.is_empty() {
-                uv::analyze(corners.len(), get, compact, |_| false)
+                uv::analyze(corners.len(), get, compact, &[], |_| false)
             } else {
-                uv::analyze(corners.len(), get, compact, |i| mask[i])
+                let groups = uv::islands(
+                    &out.faces,
+                    tex,
+                    &self.material_indices,
+                    &self.textured,
+                    &mask,
+                );
+                uv::analyze(corners.len(), get, compact, &groups, |i| mask[i])
             };
             if !issues.is_empty() {
                 out.issues.push((name, issues));
@@ -369,6 +387,7 @@ struct Shader {
     // Unknown coordinate transforms retain geometric diagnostics.
     textures: Vec<(String, Option<R>, bool)>,
     uv_procedural: bool,
+    attributes: Vec<String>,
 }
 
 #[derive(Default)]
@@ -465,7 +484,15 @@ fn required_uvs(
             Arc::default()
         };
         required.extend(shader.required.iter().cloned());
-        bindings.slots.push(Some(shader));
+        // A shared tree can read a color layer on one mesh and a UV attribute on another.
+        let mut known = true;
+        for name in &shader.attributes {
+            if mesh.ptr("color_attributes")?.named(name)?.is_none() {
+                known = false;
+                break;
+            }
+        }
+        bindings.slots.push(known.then_some(shader));
     }
     Ok((required, bindings))
 }
@@ -507,9 +534,11 @@ fn shader_uvs(tree: R) -> Result<Shader, String> {
         let kind = shader::node_kind(node);
         if kind == "ShaderNodeUVMap"
             || (kind == "ShaderNodeTexCoord" && feed.socket.string("name")? == "UV")
-            || matches!(kind.as_str(), "ShaderNodeAttribute" | "ShaderNodeGroup")
+            || kind == "ShaderNodeGroup"
         {
             shader.uv_procedural = true;
+        } else if kind == "ShaderNodeAttribute" {
+            shader.attributes.push(node.string("attribute_name")?);
         }
         if kind == "ShaderNodeTexImage"
             && let Some(image) = node.opt("image")?

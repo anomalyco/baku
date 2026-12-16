@@ -1,7 +1,7 @@
 // Finite-volume Saint-Venant solver. Columns are (h, qx, qy, b) with
 // the elevation datum removed. One writer per oriented face and per cell.
 struct ShallowWaterParams {
-  dims: vec4<u32>,          // nx, ny, sponge, contact-film mode
+  dims: vec4<u32>,          // nx, ny, sponge, transport (0 LLF, 1 contact, 2 head pool)
   origin_dx_dy: vec4<f32>,
   phys: vec4<f32>,          // gravity, maximum dt, linear drag, sponge
   film: vec4<f32>,          // yield/rho, datum, viscosity/rho, Manning g*n²
@@ -211,7 +211,8 @@ fn discharge(i:u32,j:u32,a:u32,d:f32)->vec2<f32>{
     curvature+=q[a+1u]-p[a+1u];
   }
   let velocity=(p[a+1u]+visc*curvature)/max(h,1e-6);
-  let grad=(max(right-sill,0.)-max(left-sill,0.)+0.58*(b.z-f.z))/d;
+  let slope=select(max(right-sill,0.)-max(left-sill,0.),right-left,params.dims.w==2u);
+  let grad=(slope+0.58*(b.z-f.z))/d;
   let grip=clamp(0.5*(b.w+f.w)*52.*dt,0.,1.);
   let u=mix(velocity*exp(-params.phys.z*dt)-dt*g*grad,0.5*(f[a]+b[a]),grip);
   let donor=select(q.x,p.x,u>=0.);
@@ -223,6 +224,9 @@ fn discharge(i:u32,j:u32,a:u32,d:f32)->vec2<f32>{
   let threshold=params.film.x*mix(1.,0.065,channel)*
                 (1.-smoothstep(0.0001,0.002,receiver));
   let mobile=max(0.,abs(u)-dt*threshold/max(donor,1e-6));
+  if(params.dims.w==2u){
+    return vec2<f32>(sign(u)*min(mobile*h,0.24*d*donor/dt),1.);
+  }
   return vec2<f32>(sign(u)*mobile,h);
 }
 

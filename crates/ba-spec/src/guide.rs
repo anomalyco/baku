@@ -104,6 +104,12 @@ pub fn config_keys(registry: &SpecRegistry) -> Vec<String> {
 /// give the same advice without adding tools or top-level topics.
 pub fn search_help(query: &str) -> Option<String> {
     let q = query.trim().to_ascii_lowercase();
+    if matches!(
+        q.as_str(),
+        "fluid" | "fluid solve" | "fluid.solve" | "ba.fluid.solve" | "shallow_water" | "capillary"
+    ) {
+        return Some("fluid.solve\tphysics\tGPU liquid and shallow_water sheets. See ba describe fluid.solve for parameters.".into());
+    }
     let title = if q.contains("render base differs") || q.contains("reload_digest_mismatch") {
         "  render base differs after load:"
     } else if q.split_whitespace().any(|word| word == "compositor") {

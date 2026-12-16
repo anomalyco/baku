@@ -243,6 +243,15 @@ impl CapillaryConfig {
         z
     }
 
+    // depth_m also sets the ripple dispersion scale. Its default is not a fill request.
+    // The script parser normalizes explicit pool depths (even the default) to local_depth_m.
+    pub(crate) fn local_fill(&self) -> Option<f32> {
+        self.local_depth_m.or_else(|| {
+            (self.pool.is_some() && !self.bed.is_empty() && self.depth_m != Self::default().depth_m)
+                .then_some(self.depth_m)
+        })
+    }
+
     pub(crate) fn fill(&self, p: Vec2, head: f32, bed: f32) -> f32 {
         let wet = if let Some(pool) = &self.pool {
             let d = ((p - Vec2::from(pool.center)) / Vec2::from(pool.radii)).length();
@@ -251,10 +260,7 @@ impl CapillaryConfig {
         } else {
             1.0
         };
-        let local = self
-            .local_depth_m
-            .or_else(|| (self.pool.is_some() && !self.bed.is_empty()).then_some(self.depth_m));
-        wet * local.unwrap_or_else(|| (head - bed).max(0.))
+        wet * self.local_fill().unwrap_or_else(|| (head - bed).max(0.))
     }
 }
 
@@ -840,4 +846,27 @@ pub(crate) fn surface(
 pub(crate) fn dispatch_sheet(pass: &mut wgpu::ComputePass<'_>, groups: u32) {
     let rows = groups.div_ceil(65535).max(1);
     pass.dispatch_workgroups(groups.div_ceil(rows), rows, 1);
+}
+
+#[test]
+fn pool_masks_head_unless_filled_locally() {
+    let mut cap = CapillaryConfig {
+        pool: Some(Pool {
+            center: [0.; 2],
+            radii: [1.; 2],
+        }),
+        bed: vec![-0.003, 0.04],
+        ..Default::default()
+    };
+    let head = 0.0011;
+    for &bed in &cap.bed {
+        assert_eq!(cap.fill(Vec2::ZERO, head, bed), (head - bed).max(0.));
+    }
+    for depth in [0., 0.0015, 0.002] {
+        cap.local_depth_m = Some(depth);
+        for &bed in &cap.bed {
+            assert_eq!(cap.fill(Vec2::ZERO, head, bed), depth);
+            assert_eq!(cap.fill(Vec2::ONE, head, bed), 0.);
+        }
+    }
 }

@@ -231,9 +231,35 @@ fn distance_squared(t: Tri, p: Point) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+// An open sheet has no inside. Measure the shorter overhang across the
+// opposing plane, independent of winding. Restrict the triangle to the
+// span of the actual crossing: extrema occur at vertices or clipped edges.
+fn overhang(t: Tri, d: [f64; 3], normal: Point, dir: Point, lo: f64, hi: f64) -> f64 {
+    let along = t.map(|p| p.dot(dir));
+    let mut min = 0f64;
+    let mut max = 0f64;
+    let mut include = |h: f64| {
+        min = min.min(h);
+        max = max.max(h);
+    };
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        let (x, y) = (along[i], along[j]);
+        if (lo..=hi).contains(&x) {
+            include(d[i]);
+        }
+        for end in [lo, hi] {
+            if x.min(y) < end && end < x.max(y) {
+                include(d[i] + (d[j] - d[i]) * ((end - x) / (y - x)));
+            }
+        }
+    }
+    max.min(-min) / normal.length()
+}
+
 // Slice each triangle by the other's plane, then overlap the two intervals
 // along the line common to both planes. Strict straddling excludes touch.
-fn segment(a: Tri, b: Tri) -> Option<(Point, Point)> {
+fn segment(a: Tri, b: Tri, open: Option<&mut Vec<f64>>) -> Option<(Point, Point)> {
     // Most leaf candidates do not straddle both planes. Reject them
     // before normalizing the intersection line or interpolating its ends.
     let signed = |t: Tri, origin: Point, n: Point| {
@@ -264,7 +290,17 @@ fn segment(a: Tri, b: Tri) -> Option<(Point, Point)> {
     let [b0, b1] = slice(b, db);
     let lo = if a0.dot(dir) > b0.dot(dir) { a0 } else { b0 };
     let hi = if a1.dot(dir) < b1.dot(dir) { a1 } else { b1 };
-    ((hi - lo).dot(dir) > 0.).then_some((lo, hi))
+    if (hi - lo).dot(dir) <= 0. {
+        return None;
+    }
+    if let Some(depths) = open {
+        let (start, end) = (lo.dot(dir), hi.dot(dir));
+        let depth = overhang(a, da, nb, dir, start, end).min(overhang(b, db, na, dir, start, end));
+        if depth > 0. {
+            depths.push(depth);
+        }
+    }
+    Some((lo, hi))
 }
 
 #[derive(Default)]
@@ -272,6 +308,7 @@ pub(super) struct Scratch {
     depths: Vec<f64>,
     forward: Vec<f64>,
     reverse: Vec<f64>,
+    open: Vec<f64>,
 }
 
 pub(super) struct Surface {
@@ -533,11 +570,14 @@ impl Surface {
             depths,
             forward,
             reverse,
+            open,
         } = scratch;
+        open.clear();
         depths.clear();
         let crossing = crossings > 0 && self.closed && other.closed;
         // One dense pair can dominate an otherwise small batch. Both
         // sample sets are independent of the ordered seam traversal.
+        let parallel = parallel && (self.closed || other.closed);
         let (a_in_b, b_in_a, outline, contacts) =
             if parallel && self.tris.len().min(other.tris.len()) >= 512 {
                 forward.clear();
@@ -545,7 +585,7 @@ impl Surface {
                 let result = std::thread::scope(|s| {
                     let a = s.spawn(|| self.sample_inside(other, forward, crossing));
                     let b = s.spawn(|| other.sample_inside(self, reverse, crossing));
-                    let (outline, contacts) = self.seams(other, crossings, depths);
+                    let (outline, contacts) = self.seams(other, crossings, depths, open);
                     (a.join().unwrap(), b.join().unwrap(), outline, contacts)
                 });
                 depths.append(forward);
@@ -554,11 +594,15 @@ impl Surface {
             } else {
                 let a = self.sample_inside(other, depths, crossing);
                 let b = other.sample_inside(self, depths, crossing);
-                let (outline, contacts) = self.seams(other, crossings, depths);
+                let (outline, contacts) = self.seams(other, crossings, depths, open);
                 (a, b, outline, contacts)
             };
         if crossings == 0 && !a_in_b && !b_in_a && !self.shared_face(other)? {
             depths.push(0.);
+        }
+        // Prefer inward probes whenever a closed solid yielded a measurement.
+        if depths.is_empty() {
+            std::mem::swap(depths, open);
         }
         let p95 = depths.len().saturating_sub(1) * 95 / 100;
         let (max, p95) = if depths.is_empty() {
@@ -578,7 +622,13 @@ impl Surface {
         })
     }
 
-    fn seams(&self, other: &Self, crossings: u64, depths: &mut Vec<f64>) -> (f64, Vec<Point>) {
+    fn seams(
+        &self,
+        other: &Self,
+        crossings: u64,
+        depths: &mut Vec<f64>,
+        open: &mut Vec<f64>,
+    ) -> (f64, Vec<Point>) {
         let mut outline = 0.;
         let mut contacts = Vec::with_capacity(if crossings > 0 { 48 } else { 0 });
         let mut segments = 0;
@@ -595,7 +645,8 @@ impl Surface {
                     &|node| bounds.mask(node),
                     &mut |leaf| {
                         for &b in leaf {
-                            if let Some((lo, hi)) = segment(a, b) {
+                            let fallback = (!self.closed || !other.closed).then_some(&mut *open);
+                            if let Some((lo, hi)) = segment(a, b, fallback) {
                                 outline += lo.distance(hi);
                                 // Probe just inside narrow crossings that miss the regular samples.
                                 let mid = (lo + hi) * 0.5;
@@ -611,6 +662,9 @@ impl Surface {
                                     }
                                 }
                                 for (t, solid) in [(a, other), (b, self)] {
+                                    if !solid.closed {
+                                        continue;
+                                    }
                                     for p in t {
                                         for f in [0.5, 0.125, 0.03125, 0.0078125] {
                                             if let Some(d) = solid.probe_depth(
@@ -743,10 +797,30 @@ mod tests {
             Point::new(0.5, 0., 1.),
             Point::new(0.5, 3., 0.),
         ];
-        let (lo, hi) = segment(a, b).unwrap();
+        let (lo, hi) = segment(a, b, None).unwrap();
         assert!((lo.distance(hi) - 1.5).abs() < 1e-9);
-        assert!(segment(a, a).is_none());
+        assert!(segment(a, a, None).is_none());
         assert_eq!(distance_squared(a, Point::new(2., 2., 1.)), 3.);
+    }
+
+    #[test]
+    fn open_crossings_measure_transverse_overhang_in_either_order() {
+        let surface = |tri: Tri| Surface::new(&tri, &[[0, 1, 2]]);
+        let ground = surface([-Point::X - Point::Y, Point::X - Point::Y, Point::Y]);
+        for mm in [0.1, 0.5, 5.] {
+            let sheet = surface([
+                Point::Z,
+                -Point::X * 0.25 - Point::Z * (mm / 1000.),
+                Point::X * 0.25 - Point::Z * (mm / 1000.),
+            ]);
+            for (a, b) in [(&ground, &sheet), (&sheet, &ground)] {
+                let hit = a
+                    .measure(b, 1, 1000., &mut Scratch::default(), false)
+                    .unwrap();
+                assert!((hit.max.unwrap() - mm).abs() < 1e-9);
+                assert_eq!(hit.max, hit.p95);
+            }
+        }
     }
 
     #[test]
