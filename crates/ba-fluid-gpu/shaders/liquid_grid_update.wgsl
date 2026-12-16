@@ -4,15 +4,16 @@ override PHASES: bool = true;
 // Per-Collider Sticky Wall Material ABI, & Frozen-RHS Backward-Euler Viscosity)
 //
 // Standalone WGSL 1.0 compute shader (Vulkan / Metal / DX12 portable).
-// 8 bindings (1 uniform + 7 storage, within WebGPU 8-storage limit):
+// 9 bindings (1 uniform + 8 storage, within WebGPU 8-storage limit):
 //   0: uniform GpuSimParams
-//   1: read    grid_fixed    : array<i32>       (8 lanes per face-cell)
+//   1: rw      grid_fixed    : array<i32>       (8 lanes per face-cell + optional material tail)
 //   2: rw      grid_vel      : array<vec4<f32>> (u, v, w, cell_mass) on (nx+1, ny+1, nz+1)
 //   3: rw      grid_vel_prev : array<vec4<f32>> (u0, v0, w0, valid_bits) PRE-FORCE snapshot
 //   4: read    grid_obs_sdf  : array<vec4<f32>> (nx, ny, nz) cell-centered
 //   5: read    grid_obs_vel  : array<vec4<f32>> (nx, ny, nz) cell-centered (.w = packed mat)
-//   6: rw      counters      : array<atomic<u32>>
 //   7: rw      grid_vel_rhs  : array<vec4<f32>> (u_rhs, v_rhs, w_rhs, cell_mass) FROZEN RHS
+//   8: rw      pressure_seed : array<f32>       (nx, ny, nz)
+//   9: rw      cell_sigma    : array<f32>       (nx, ny, nz) V6 mixtures only
 // =============================================================================
 
 struct GpuSimParams {
@@ -46,9 +47,9 @@ struct GpuSimParams {
 @group(0) @binding(3) var<storage, read_write> grid_vel_prev: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> grid_obs_sdf: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> grid_obs_vel: array<vec4<f32>>;
-@group(0) @binding(6) var<storage, read_write> counters: array<atomic<u32>>;
-@group(0) @binding(8) var<storage, read_write> pressure_seed: array<f32>;
 @group(0) @binding(7) var<storage, read_write> grid_vel_rhs: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read_write> pressure_seed: array<f32>;
+@group(0) @binding(9) var<storage, read_write> cell_sigma: array<f32>;
 
 const P2G_MASS_SCALE: f32 = 262144.0;
 const P2G_VEL_SCALE: f32 = 262144.0;
@@ -286,10 +287,10 @@ fn grid_normalize_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (c_valid) { vbits = vbits | 8u; }
   grid_vel_prev[fidx] = vec4<f32>(u, v, w, bitcast<f32>(vbits));
 
-  // ---- Gravity + Wind ----
+  // Wind is an air velocity for relative drag and stripping, not a body
+  // acceleration of the bulk liquid.
   let g = params.gravity_dt.xyz;
-  let wind = params.force_field.xyz;
-  let body = (g + wind) * dt;
+  let body = g * dt;
   if (u_valid) { u = u + body.x; }
   if (v_valid) { v = v + body.y; }
   if (w_valid) { w = w + body.z; }
@@ -317,12 +318,17 @@ fn grid_normalize_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
   // Face force density: F_f = sigma * kappa_f * (C_hi - C_lo) / dx  [N/m^3]
   // Convex drop (kappa > 0, C_lo = 1, C_hi = 0) => F_f < 0 (pulls INWARD!).
   // Flat profile => kappa === 0 => F_f === 0!
-  if ((PHASES && params.densities.x > 0.0)) {
+  let gfm = (params.bounds_flags.x & (1u << 10u)) != 0u;
+  if (PHASES && params.densities.x > 0.0) {
     rho = material_rho(fidx);
     sigma = dot(mass_fractions(fidx), params.tensions);
+    // Only occupied liquid cells can supply a pressure jump. Keep the
+    // mass-weighted coefficient independent of the viscosity RHS.
+    if (gfm && c_valid) {
+      cell_sigma[cell_idx(gid.x, gid.y, gid.z, nx, ny)] = sigma;
+    }
   }
   // V6 applies sigma * curvature once as the pressure boundary condition.
-  let gfm = (params.bounds_flags.x & (1u << 10u)) != 0u;
   if (!gfm && sigma > 0.0 && dt > 0.0) {
     // Capillary acceleration safety limit (keeps explicit CSF stable at any dx)
     let dv_cap = min(max_speed * 0.15, sqrt(max(sigma / (rho * dx), 0.0)) * 2.0);

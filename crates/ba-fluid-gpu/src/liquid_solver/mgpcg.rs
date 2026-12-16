@@ -10,10 +10,22 @@ struct Level {
 
 pub(super) struct Mgpcg {
     levels: Vec<Level>,
+    tail: usize,
+    args: wgpu::Buffer,
+    scheduler: wgpu::BindGroup,
+    schedule: wgpu::ComputePipeline,
+    coarse_cycle: wgpu::ComputePipeline,
+    link: wgpu::ComputePipeline,
+    source: wgpu::ComputePipeline,
+    component_mode: wgpu::ComputePipeline,
+    component_gauge: wgpu::ComputePipeline,
+    production_beta: wgpu::ComputePipeline,
+    beta_bind: wgpu::BindGroup,
     coarsen: wgpu::ComputePipeline,
     residual: wgpu::ComputePipeline,
     compatibility: wgpu::ComputePipeline,
     balance: wgpu::ComputePipeline,
+    presmooth: wgpu::ComputePipeline,
     red: wgpu::ComputePipeline,
     black: wgpu::ComputePipeline,
     restrict: wgpu::ComputePipeline,
@@ -42,18 +54,21 @@ fn hierarchy(mut dims: [u32; 3]) -> (Vec<[u32; 4]>, u32) {
     (levels, offset)
 }
 
-fn sizes(n: u32, total: u32) -> [u64; 4] {
+fn sizes(n: u32, total: u32, tiles: u32) -> [u64; 4] {
     let n = u64::from(n);
     let total = u64::from(total);
-    [8 * (total + n), 16 * (total - n), 16 * n.div_ceil(128), 48]
+    [8 * (total + n), 16 * (total - n), 64 * u64::from(tiles), 64]
 }
 
 pub(super) fn bytes(dims: [u32; 3]) -> u64 {
     let (levels, total) = hierarchy(dims);
-    sizes(dims.into_iter().product(), total)
+    let tiles = dims.map(|x| x.div_ceil(8)).into_iter().product();
+    sizes(dims.into_iter().product(), total, tiles)
         .into_iter()
         .sum::<u64>()
         + levels.len() as u64 * 48
+        + 12 * u64::from(dims.into_iter().product::<u32>())
+        + 96
 }
 
 impl Mgpcg {
@@ -66,7 +81,8 @@ impl Mgpcg {
         let device = &ctx.device;
         let (geometry, total) = hierarchy(dims);
         let n = dims.into_iter().product::<u32>();
-        let [work, graph, sums, state] = sizes(n, total);
+        let tiles = dims.map(|x| x.div_ceil(8)).into_iter().product();
+        let [work, graph, sums, state] = sizes(n, total, tiles);
         let alloc = |label: &str, size| {
             create_buffer(
                 device,
@@ -80,6 +96,14 @@ impl Mgpcg {
         let graph = alloc("Galerkin coarse rows", graph)?;
         let sums = alloc("PCG partial reductions", sums)?;
         let state = alloc("PCG scalars", state)?;
+        let links = alloc("PCG connected components", 12 * u64::from(n))?;
+        let args = create_buffer(
+            device,
+            "PCG active dispatch",
+            96,
+            wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::STORAGE,
+            ctx.summary.max_buffer_size,
+        )?;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("MGPCG"),
             entries: &[
@@ -90,12 +114,15 @@ impl Mgpcg {
                 storage_entry(4, false),
                 storage_entry(5, false),
                 storage_entry(6, false),
+                storage_entry(7, false),
+                storage_entry(8, false),
             ],
         });
         let mut levels = Vec::new();
+        let mut uniforms = Vec::new();
         for (index, &fine) in geometry.iter().enumerate() {
             let next = geometry.get(index + 1).copied().unwrap_or_default();
-            let params = [fine, next, [n, total, u32::from(mixed), n.div_ceil(128)]];
+            let params = [fine, next, [n, total, u32::from(mixed), index as u32]];
             let uniform = create_buffer(
                 device,
                 "MGPCG level",
@@ -115,28 +142,83 @@ impl Mgpcg {
                     storage_binding(4, &graph),
                     storage_binding(5, &sums),
                     storage_binding(6, &state),
+                    storage_binding(7, &grid.tiles),
+                    storage_binding(8, &links),
                 ],
             });
+            uniforms.push(uniform);
             levels.push(Level {
                 bind,
-                groups: flat_groups(fine[0] * fine[1] * fine[2], 128),
+                groups: if index < 4 {
+                    flat_groups(tiles * (512 >> (index * 3)), 128)
+                } else {
+                    flat_groups(fine[0] * fine[1] * fine[2], 128)
+                },
             });
         }
         let shader = compile_module(ctx, "mgpcg", crate::shaders::MGPCG)?;
         let pipeline = pipeline_layout(device, "MGPCG", &layout);
         let make = |entry: &str| build_pipeline(device, entry, &pipeline, &shader, entry);
+        let aux_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("PCG indirect scheduling"),
+            entries: &[
+                uniform_entry(0),
+                storage_entry(5, false),
+                storage_entry(6, false),
+                storage_entry(7, false),
+                storage_entry(9, false),
+            ],
+        });
+        let aux = pipeline_layout(device, "PCG scheduling", &aux_layout);
+        let scheduler = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("PCG indirect scheduling"),
+            layout: &aux_layout,
+            entries: &[
+                ranged_binding(0, &uniforms[0], 0, 48),
+                storage_binding(5, &sums),
+                storage_binding(6, &state),
+                storage_binding(7, &grid.tiles),
+                storage_binding(9, &args),
+            ],
+        });
+        let tail = geometry
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, d)| d[..3].iter().all(|&n| n <= 16))
+            .unwrap()
+            .0;
         Ok(Self {
             levels,
+            tail,
+            args,
+            beta_bind: scheduler.clone(),
+            scheduler,
+            schedule: build_pipeline(device, "PCG compact tiles", &aux, &shader, "schedule")?,
+            production_beta: specialized(
+                device,
+                "PCG production tolerance",
+                &aux,
+                &shader,
+                "beta",
+                &[("RELATIVE_RHO", 1e-6)],
+            )?,
+            coarse_cycle: make("coarse_cycle")?,
+            link: make("link_components")?,
+            source: make("component_source")?,
+            component_mode: make("component_mode")?,
+            component_gauge: make("component_gauge")?,
             coarsen: make("coarsen")?,
             residual: make("residual")?,
             compatibility: make("compatibility")?,
             balance: make("balance")?,
+            presmooth: make("presmooth")?,
             red: make("red")?,
             black: make("black")?,
             restrict: make("restrict_residual")?,
             prolong: make("prolong")?,
             dot_rz: make("dot_rz")?,
-            beta: make("beta")?,
+            beta: build_pipeline(device, "PCG precision tolerance", &aux, &shader, "beta")?,
             direction: make("direction")?,
             apply_matrix: make("apply_matrix")?,
             alpha: make("alpha")?,
@@ -146,47 +228,109 @@ impl Mgpcg {
         })
     }
 
-    pub(super) fn solve(&self, pass: &mut wgpu::ComputePass<'_>, iterations: u32) {
-        let mut run = |kernel: &wgpu::ComputePipeline, l: usize, (x, y, z)| {
+    pub(super) fn solve(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        iterations: u32,
+        reuse: bool,
+        components: bool,
+        diagnostic: bool,
+        timing: Option<&timing::Timing>,
+    ) {
+        let one = (1, 1, 1);
+        dispatch(
+            pass,
+            "stable pressure worklist",
+            &self.schedule,
+            &self.scheduler,
+            one,
+        );
+        let direct = |pass: &mut wgpu::ComputePass<'_>,
+                      kernel: &wgpu::ComputePipeline,
+                      l: usize,
+                      (x, y, z)| {
             pass.set_pipeline(kernel);
             pass.set_bind_group(0, &self.levels[l].bind, &[]);
             pass.dispatch_workgroups(x, y, z);
         };
-        let groups = |l: usize| self.levels[l].groups;
-        let last = self.levels.len() - 1;
-        let single = (1, 1, 1);
-        for l in 0..last {
-            run(&self.coarsen, l, groups(l + 1));
+        let active = |pass: &mut wgpu::ComputePass<'_>,
+                      kernel: &wgpu::ComputePipeline,
+                      l: usize,
+                      grid: usize| {
+            if grid < 4 && self.levels[grid].groups.0 > 2048 {
+                pass.set_pipeline(kernel);
+                pass.set_bind_group(0, &self.levels[l].bind, &[]);
+                pass.dispatch_workgroups_indirect(&self.args, 16 * grid as u64);
+            } else {
+                direct(pass, kernel, l, self.levels[grid].groups);
+            }
+        };
+        if !reuse {
+            for l in 0..self.levels.len() - 1 {
+                direct(pass, &self.coarsen, l, self.levels[l + 1].groups);
+            }
         }
-        run(&self.residual, 0, groups(0));
-        run(&self.compatibility, 0, single);
-        run(&self.balance, 0, groups(0));
+        active(pass, &self.residual, 0, 0);
+        if components {
+            direct(pass, &self.component_mode, 0, one);
+            active(pass, &self.link, 0, 0);
+            active(pass, &self.source, 0, 0);
+        } else {
+            direct(pass, &self.compatibility, 0, one);
+        }
+        active(pass, &self.balance, 0, 0);
+        if let Some(t) = timing {
+            t.stamp(pass, "mg-setup");
+        }
         for _ in 0..iterations {
-            // Reverse the smoothing order on ascent: PCG requires a
-            // symmetric preconditioner. Restriction also clears coarse z.
-            for l in 0..last {
-                run(&self.red, l, groups(l));
-                run(&self.black, l, groups(l));
-                run(&self.restrict, l, groups(l + 1));
+            for l in 0..self.tail {
+                active(pass, &self.presmooth, l, l);
+                active(pass, &self.restrict, l, l + 1);
             }
-            for _ in 0..3 {
-                run(&self.red, last, groups(last));
-                run(&self.black, last, groups(last));
+            if let Some(t) = timing {
+                t.stamp(pass, "mg-descend");
             }
-            run(&self.red, last, groups(last));
-            for l in (0..last).rev() {
-                run(&self.prolong, l, groups(l));
-                run(&self.black, l, groups(l));
-                run(&self.red, l, groups(l));
+            pass.set_pipeline(&self.coarse_cycle);
+            pass.set_bind_group(0, &self.levels[self.tail].bind, &[]);
+            pass.dispatch_workgroups_indirect(&self.args, 80);
+            if let Some(t) = timing {
+                t.stamp(pass, "mg-coarse");
             }
-            run(&self.dot_rz, 0, groups(0));
-            run(&self.beta, 0, single);
-            run(&self.direction, 0, groups(0));
-            run(&self.apply_matrix, 0, groups(0));
-            run(&self.alpha, 0, single);
-            run(&self.update, 0, groups(0));
+            for l in (0..self.tail).rev() {
+                active(pass, &self.prolong, l, l);
+                active(pass, &self.black, l, l);
+                if l > 0 {
+                    active(pass, &self.red, l, l);
+                }
+            }
+            if let Some(t) = timing {
+                t.stamp(pass, "mg-ascend");
+            }
+            active(pass, &self.dot_rz, 0, 0);
+            pass.set_pipeline(if diagnostic {
+                &self.beta
+            } else {
+                &self.production_beta
+            });
+            pass.set_bind_group(0, &self.beta_bind, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+            active(pass, &self.direction, 0, 0);
+            active(pass, &self.apply_matrix, 0, 0);
+            direct(pass, &self.alpha, 0, one);
+            active(pass, &self.update, 0, 0);
+            if let Some(t) = timing {
+                t.stamp(pass, "mg-pcg");
+            }
         }
-        run(&self.read_gauge, 0, single);
-        run(&self.pin_gauge, 0, groups(0));
+        if components {
+            pass.set_pipeline(&self.component_gauge);
+            pass.set_bind_group(0, &self.levels[0].bind, &[]);
+            pass.dispatch_workgroups_indirect(&self.args, 64);
+        } else {
+            direct(pass, &self.read_gauge, 0, one);
+        }
+        pass.set_pipeline(&self.pin_gauge);
+        pass.set_bind_group(0, &self.levels[0].bind, &[]);
+        pass.dispatch_workgroups_indirect(&self.args, 64);
     }
 }

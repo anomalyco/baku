@@ -74,10 +74,13 @@ fn foam_gather(i: u32, correcting: bool) -> vec4<f32> {
   let sheet = slope > 0.05 && s.w > 0.025 && s.w < 0.9;
   let normal = select(vec3<f32>(0.0), s.xyz / max(1e-6, slope), sheet);
   let h = 0.88;
-  // Normalized poly6 and spiky divided by rest number density:
-  // 20 neighbours per support disc/ball. Include W(0) analytically.
-  let w0 = select(105.0/32.0, 4.0, sheet) / 20.0;
+  // Include self once. 3D Poly6 W(0)=315/(64*pi*h^3); dividing
+  // by rho0 = N/(4*pi*h^3/3) gives 105/(16*N), not 105/(32*N).
+  // In 2D W(0)=4/(pi*h^2). Both kernels integrate to one.
+  let w0 = select(105.0/16.0, 4.0, sheet) / 20.0;
   let grad0 = select(60.0, 30.0, sheet) / (20.0*h);
+  let radius_scale = radius_limit() * params.domain_max_inv_dx.w / 4095.0;
+  let radius = f32(whitewater[i].z >> 20u) * radius_scale;
   var density = w0;
   var gradient = vec3<f32>(0.0);
   var grad_sq = 0.0;
@@ -120,6 +123,11 @@ fn foam_gather(i: u32, correcting: bool) -> vec4<f32> {
         let sq = ratio*ratio;
         let s_corr = 0.001 * sq*sq;
         var shift = grad*(delta_lambda[i] + delta_lambda[j] - s_corr);
+        // Sparse rims are below rest density even at contact. Bound
+        // tensile attraction at the two actual menisci instead of pulling
+        // a pair through one another until more neighbours arrive.
+        let contact = radius + f32(whitewater[j].z >> 20u) * radius_scale;
+        shift = min(shift, 0.25 * (length(diff)-contact));
         if (sheet) { shift -= void_pressure(j, dir, normal, r); }
         correction += weight*shift*dir;
       } else {

@@ -127,26 +127,46 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
 #### V6 liquid
 
 Run `cargo test --manifest-path tear/Cargo.toml --test pbt_fluid_gpu --test mbt_fluid_gpu -- v6 --test-threads=1 --nocapture`.
-These tests opt into `liquid.v6` and report a skip without a wgpu adapter.
+The V6 properties each run 32 generated cases on the same adapter, plus
+explicit regressions where specified. They skip without a wgpu adapter.
+The glass test shares its fixture with the legacy P-FLUID-GPU-15.
 
-- **P-FLUID-V6-MGPCG**: on rectangular grids including odd extents, a full
-  longitudinal wave has nonzero initial divergence and relative L2 divergence
-  below 1e-4 after 24 iterations, with either a closed tank or an open top.
-- **P-FLUID-V6-VISCOSITY**: force-free transverse shear at viscosity above
-  the explicit stability limit retains positive kinetic energy but at least
-  10% less than the same APIC transfer and projection at zero viscosity.
-- **P-FLUID-V6-APIC**: cyclic shear of both signs drives the legacy affine
-  determinant above 1e6. V6 reconstructs nonzero affine motion, keeps
-  `|det C| <= 1e6` (10 ppm readback tolerance) and avoids speed clamps.
-- **P-FLUID-V6-SPARSE**: feed identical particles to dense and paged 8³
-  meshes at matched pitch and kernel radius. Check closed topology, counts,
-  signed volume and positions and normals across all three page seams.
-- **P-FLUID-V6-FOAM**: disabled water foam has no cellular pipeline or
-  scratch to dispatch, no secondary births and the same resident bytes as
-  master-off. Check through stepping and reset with a nucleating positive control.
-- **M-FLUID-V6-REPLAY**: generated step, mesh, cancel, reset and re-init
-  histories with two timed pulses match the complete particle records of
-  a cold unmeshed bake on the same adapter, including after rejected calls.
+- **P-FLUID-V6-MGPCG**: the diagnostic longitudinal wave on odd/even rectangular
+  grids, sealed or open, has nonzero initial divergence and relative L2
+  divergence below 1e-4 after 24 requested iterations. Separately, run the
+  production projection (4–6 cycles) in a partially filled tank with a GFM
+  free surface, submerged sphere cutting wet cells and a density jump of
+  1.2–4×. Both layers must lose at least 75% of their initial vertical plug
+  speed (RMS of all three components), with no penetration or speed clamps.
+- **P-FLUID-V6-VISCOSITY**: vary viscosity, direction and phase of a force-free
+  transverse shear. Relative to the inviscid transfer, the interior mode
+  follows `1/(1 + (mu/rho) k² dt)` within 0.03 and kinetic energy drops by
+  at least 10%. Relative drift stays below 0.2% for linear momentum and
+  1% for angular momentum, including APIC spin.
+- **P-FLUID-V6-APIC**: cyclic shear of both signs exercises the legacy
+  determinant above 1e6. Bound the reconstructed V6 Frobenius norm by
+  `6/dt` and absolute determinant by `1/dt³` using the actual substep
+  (10 ppm readback tolerance). Require saturation under rank-one and
+  full-rank stress across time steps, with no primary speed clamp.
+- **P-FLUID-V6-SPARSE**: compare dense and paged 8³ meshes at matched pitch
+  and kernel radius. Move to a disjoint page set, resize and return on the
+  same allocations. Check closed topology, counts, signed volume and seam
+  positions and normals in all three axes at every extraction.
+- **P-FLUID-V6-FOAM**: foam-off water and ArterialBlood have no cellular
+  scratch, secondary births or additional residency over master-off,
+  even with aerodynamic stripping enabled for blood. Check both through
+  reset against nucleating foam-on controls.
+- **P-FLUID-V6-RAYLEIGH-PLATEAU**: perturb a stationary oblique cylinder
+  at `kR = 2π/10`. The central mass mode grows by over 25% before pinch-off.
+  Within 96 ms a gap wider than two voxels separates the reconstructed
+  surface triangles while each lobe retains over half its original mass.
+- **P-FLUID-GPU-15-V6**: vary a subvoxel pane's offset. All primary markers
+  and mesh vertices must remain on the incident side, including at impact.
+  Check film and fog reconstruction support and reopen the sealed spray cache.
+- **M-FLUID-V6-REPLAY**: generated step, inspect, cancel, reset and re-init
+  histories with two timed pulses match complete particle records from an
+  uninterrupted unmeshed bake, including after rejected calls. Sparse mesh
+  counts and volume match a second reference inspected every frame.
 
 ### P-IMG imaging (`ba-imaging`)
 - **P-IMG-1** Contact sheet: `auto_cols` and sheet dimensions follow the documented formula, every

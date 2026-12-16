@@ -20,8 +20,8 @@
 //   1) compute_divergence
 //   2) pressure_sor_red
 //   3) pressure_sor_black
-//   4) subtract_pressure_gradient
-// Liquid: assemble_tiles, size_tiles, solve_tiles, subtract_pressure_gradient.
+//   4) subtract_pressure_gradient (gas) or subtract_liquid_pressure_gradient (MAC)
+// Liquid: assemble_tiles, size_tiles, solve_tiles, subtract_liquid_pressure_gradient.
 // =============================================================================
 
 struct PressureParams {
@@ -38,6 +38,8 @@ struct PressureParams {
 @group(0) @binding(4) var<storage, read> grid_obs_sdf: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> grid_obs_vel: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read> frozen_source: array<f32>;
+// Cell-centered, frozen at normalization. Only V6 mixtures read this buffer.
+@group(0) @binding(10) var<storage, read> cell_sigma: array<f32>;
 
 // Below 1/8 of a rest cell the B-spline halo is not a pressure cell.
 // Leave the velocity valid for APIC; pressure is atmospheric on these faces.
@@ -157,7 +159,7 @@ fn pressure_weight_pair(rho_self: f32, rho_nb: f32) -> f32 {
 // Linear zero crossing of phi = iso - occupancy, measured from liquid.
 // Only the divergence multiplies this by beta; no UNORM packing of 1/theta.
 fn gfm_mobility(liquid: vec2<f32>, air_mass: f32) -> f32 {
-  let theta = clamp((liquid.x - air_iso()) / (liquid.x - air_mass), 0.01, 1.0);
+  let theta = clamp((liquid.x - air_iso()) / (liquid.x - air_mass), 0.1, 1.0);
   return pressure_weight_air(liquid.y) / theta;
 }
 
@@ -183,15 +185,35 @@ fn height_curvature(c: vec3<i32>, d: Dims, center: f32, grad: vec3<f32>, fallbac
   var w = vec3<i32>(0,0,1);
   if (a.x > max(a.y,a.z)) { w = vec3<i32>(1,0,0); }
   else if (a.y > a.z) { w = vec3<i32>(0,1,0); }
-  let u = w.zxy;
-  let v = w.yzx;
+  var u = w.zxy;
+  var v = w.yzx;
+  // Walk from liquid to air, with the same orientation for all nine sites.
+  if (dot(grad, vec3<f32>(w)) > 0.0) { w = -w; }
+  // At steep cuts an axis-aligned column one voxel off center can miss
+  // the liquid core entirely. Rotate the normal and one tangent by 45
+  // degrees using the nearest orthogonal lattice directions.
+  let gw = abs(dot(grad, vec3<f32>(w)));
+  let gu = dot(grad, vec3<f32>(u));
+  let gv = dot(grad, vec3<f32>(v));
+  var extent = 3;
+  if (max(abs(gu), abs(gv)) > 0.41421356*gw) {
+    if (abs(gu) > abs(gv)) {
+      let side = i32(sign(gu))*u;
+      u = w+side;
+      w -= side;
+    } else {
+      let side = i32(sign(gv))*v;
+      v = w+side;
+      w -= side;
+    }
+    extent = 2;
+  }
   var h = 0.0;
   var left = 0.0;
   var right = 0.0;
   var back = 0.0;
   var front = 0.0;
   var mixed = 0.0;
-  var orientation = 0.0;
   // Centre first, then four axial and four diagonal tangent sites.
   // Keep scalar accumulators: no indexed private arrays on FXC.
   for (var j = 0; j < 9; j++) {
@@ -204,15 +226,19 @@ fn height_curvature(c: vec3<i32>, d: Dims, center: f32, grad: vec3<f32>, fallbac
     if (j == 6) { q -= u+v; }
     if (j == 7) { q += u-v; }
     if (j == 8) { q += v-u; }
-    let bottom = surface_color(q-3*w,d,center);
-    let top = surface_color(q+3*w,d,center);
-    if (j == 0) { orientation = sign(bottom-top); }
-    if (j < 5 && orientation*(bottom-top) < 0.55) { return fallback; }
+    let bottom = surface_color(q-extent*w,d,center);
+    // A full column starts in saturated liquid. Reject re-entry at both
+    // half fill and the pressure halo, including on the four diagonals.
+    if (bottom < 0.95) { return fallback; }
     var column = bottom;
-    for (var t = -2; t <= 2; t++) {
-      column += surface_color(q+t*w,d,center);
+    var last = bottom;
+    for (var t = 1-extent; t <= extent; t++) {
+      let color = surface_color(q+t*w,d,center);
+      if ((last <= 0.5 && color > 0.5) || (last <= air_iso() && color > air_iso())) { return fallback; }
+      last = color;
+      column += color;
     }
-    column += top;
+    if (last > air_iso()) { return fallback; }
     if (j == 0) { h = column; }
     else if (j == 1) { right = column; }
     else if (j == 2) { left = column; }
@@ -220,10 +246,14 @@ fn height_curvature(c: vec3<i32>, d: Dims, center: f32, grad: vec3<f32>, fallbac
     else if (j == 4) { back = column; }
     else { mixed += select(-column,column,j<7); }
   }
-  let hu = 0.5*(right-left);
-  let hv = 0.5*(front-back);
-  let huu = right+left-2.0*h;
-  let hvv = front+back-2.0*h;
+  let dw = length(vec3<f32>(w));
+  let du = length(vec3<f32>(u));
+  let dv = length(vec3<f32>(v));
+  let hu = 0.5*(right-left)*dw/du;
+  let hv = 0.5*(front-back)*dw/dv;
+  let huu = (right+left-2.0*h)*dw/(du*du);
+  let hvv = (front+back-2.0*h)*dw/(dv*dv);
+  mixed *= dw/(du*dv);
   let metric = 1.0+hu*hu+hv*hv;
   return -(huu*(1.0+hv*hv)+hvv*(1.0+hu*hu)-0.5*hu*hv*mixed)/(metric*sqrt(metric));
 }
@@ -234,7 +264,10 @@ fn height_curvature(c: vec3<i32>, d: Dims, center: f32, grad: vec3<f32>, fallbac
 // is used in the RHS and in every gradient crossing this cell's interface.
 fn surface_pressure(c: vec3<i32>, mass: f32, d: Dims) -> f32 {
   if (params.flags.y != 2u) { return 0.0; }
-  let sigma = bitcast<f32>(params.flags.w);
+  var sigma = bitcast<f32>(params.flags.w);
+  if (params.solver.w > 0.0) {
+    sigma = cell_sigma[cell_idx(u32(c.x), u32(c.y), u32(c.z), d)];
+  }
   if (sigma <= 0.0) { return 0.0; }
   let x = vec3<i32>(1, 0, 0);
   let y = vec3<i32>(0, 1, 0);
@@ -610,7 +643,7 @@ fn pressure_sor_black(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(nu
 }
 
 // ---------------------------------------------------------------------------
-// 4) subtract_pressure_gradient
+// 4) Pressure gradient
 //    * MAC mode (0 or 2): dispatched over face-cells (nx+1)*(ny+1)*(nz+1).
 //      Updates u, v, w face velocities with exact (p_hi - p_lo) / dx,
 //      achieving D_mac * G_mac === L_7pt identically!
@@ -785,16 +818,15 @@ fn gas_enforce_face_bc(
   return v;
 }
 
+// Separate entry points keep the liquid-only sigma buffer out of the gas layout.
 @compute @workgroup_size(128)
-fn subtract_pressure_gradient(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+fn subtract_liquid_pressure_gradient(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let d = get_dims();
   let idx = gid.x + gid.y * (nwg.x * 128u);
 
   let dt = params.domain_dx.z;
-  let gas_rest_density = max(params.domain_dx.w, MIN_DENSITY);
   let inv_dx = params.domain_dx.y;
   let max_speed = params.solver.y;
-  let gas_scale = dt / gas_rest_density;
 
   if (is_mac(d)) {
     if (idx >= d.fcount) {
@@ -830,10 +862,16 @@ fn subtract_pressure_gradient(@builtin(global_invocation_id) gid: vec3<u32>, @bu
     }
 
     grid_vel[idx] = v;
-    return;
   }
+}
 
+@compute @workgroup_size(128)
+fn subtract_pressure_gradient(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   // Gas collocated mode (mode == 1u)
+  let d = get_dims();
+  let idx = gid.x + gid.y * (nwg.x * 128u);
+  let gas_scale = params.domain_dx.z / max(params.domain_dx.w, MIN_DENSITY);
+  let max_speed = params.solver.y;
   if (idx >= d.count) {
     return;
   }
@@ -979,7 +1017,9 @@ fn assemble_cell(q: vec3<u32>, d: Dims) {
   // Implicit density projection: drive the supported interior back toward
   // rest over a physical time scale. A dead band ignores sampling noise.
   let interior = surface + outlet == 0.0;
-  if (interior && params.flags.y != 3u) {
+  // Reproject onto the same target after viscosity: the second solve
+  // corrects the residual, it must not undo the first solve's expansion.
+  if (interior) {
     let error = mass - clamp(mass, 0.92, 1.08);
     div -= params.domain_dx.x * clamp(error * params.solver.z, -3.0, 8.0);
   }
@@ -1018,6 +1058,14 @@ fn assemble_tiles(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invoca
   assemble_cell(q, d);
   assemble_cell(q + vec3<u32>(1u, 0u, 0u), d);
   workgroupBarrier();
+  if (params.flags.y>=2u) {
+    if(all(lane==vec3<u32>(0u))){
+      let dims=(params.grid_dims.xyz+7u)/8u;
+      let id=group.x+dims.x*(group.y+dims.y*group.z);
+      atomicStore(&tiles[4u+id],atomicLoad(&any_liquid));
+    }
+    return;
+  }
   if (all(lane == vec3<u32>(0u)) && atomicLoad(&any_liquid) != 0u) {
     let colour = (group.x + group.y + group.z) & 1u;
     let slot = atomicAdd(&tiles[colour], 1u);

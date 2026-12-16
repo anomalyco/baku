@@ -429,7 +429,7 @@ pub struct LiquidConfig {
     pub surface_tension: f32,
     /// APIC/FLIP blend factor (0.0 = pure APIC, 0.95 = FLIP-dominant; 1.0 = FLIP velocity increments).
     pub flip_ratio: f32,
-    /// SOR sweeps or V6 PCG iterations per projection (0 disables projection).
+    /// SOR sweep budget. V6 maps this to at most 4–6 V-cycles; 0 disables projection.
     pub pressure_iters: u32,
     /// SOR relaxation factor `omega` in (1.0, 1.95).
     pub sor_omega: f32,
@@ -475,11 +475,12 @@ impl Default for LiquidConfig {
 }
 
 impl LiquidConfig {
-    /// Blood retains ballistic droplets independently of optional froth.
+    /// V6 gates all secondary resources on foam. The legacy arterial recipe
+    /// retains its independent spray for existing bakes.
     pub fn uses_whitewater(&self) -> bool {
         self.whitewater.enabled
             && self.whitewater.max_particles > 0
-            && (self.foam.enabled || self.preset == LiquidPreset::ArterialBlood)
+            && (self.foam.enabled || (!self.v6 && self.preset == LiquidPreset::ArterialBlood))
     }
 
     pub fn uses_foam(&self) -> bool {
@@ -1404,7 +1405,9 @@ impl DomainConfig {
                 .into_iter()
                 .map(|n| u64::from(n) + 1)
                 .fold(1u64, u64::saturating_mul);
-            grid_bytes = grid_bytes.saturating_add(faces.saturating_sub(cells).saturating_mul(80));
+            grid_bytes = grid_bytes
+                .saturating_add(faces.saturating_sub(cells).saturating_mul(80))
+                .saturating_add(crate::liquid_solver::COLLIDER_SLAB_BYTES);
         }
         let particle_bytes = if matches!(self.mode, SolverMode::Liquid | SolverMode::Coupled) {
             let cap = u64::from(self.liquid.max_particles);

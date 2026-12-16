@@ -443,7 +443,19 @@ fn resolve_pinch(p: vec3<f32>, start: vec3<f32>, radius: f32) -> vec3<f32> {
   return p;
 }
 
-fn drift(start: vec3<f32>, velocity: vec3<f32>, momentum: vec3<f32>, radius: f32, secondary: bool, dt: f32) -> Drift {
+fn ballistic_primary(flags: u32) -> bool {
+  return (sim.bounds_flags.x & (1u << 10u)) != 0u && (flags & (1u << 22u)) != 0u;
+}
+
+fn primary_radius(volume: f32, ballistic: bool) -> f32 {
+  if (!ballistic) { return 0.15 * params.domain_min_dx.w; }
+  // Volume of the unit-circumradius 80-face shell in mesher/droplets.rs.
+  // Sweep its vertices' radius, not the smaller equal-volume smooth sphere.
+  return pow(max(volume, 0.0) / 3.65871221, 1.0/3.0);
+}
+
+fn drift(start: vec3<f32>, velocity: vec3<f32>, momentum: vec3<f32>, radius: f32,
+         secondary: bool, ballistic: bool, dt: f32) -> Drift {
   let dx = params.domain_min_dx.w;
   let restitution = select(0.0, 0.28, secondary);
   var left = dt;
@@ -480,7 +492,8 @@ fn drift(start: vec3<f32>, velocity: vec3<f32>, momentum: vec3<f32>, radius: f32
   // Reconstruct local distance from pseudonormals in half-voxel segments.
   // Keyed bands move at most a quarter voxel per substep (wall CFL).
   if (params.flags.x != 0u) {
-    let steps = clamp(u32(ceil(length(v) * left / (0.5 * dx))), 1u, 64u);
+    let stride = select(0.5*dx, clamp(radius, 0.125*dx, 0.5*dx), ballistic);
+    let steps = clamp(u32(ceil(length(v) * left / stride)), 1u, select(64u, 4096u, ballistic));
     for (var j = 0u; j < steps; j++) {
       p += v * (left / f32(steps));
       let index = cell_of(p);
@@ -501,7 +514,7 @@ fn drift(start: vec3<f32>, velocity: vec3<f32>, momentum: vec3<f32>, radius: f32
 
   // MAC cell centres are half a pitch from closed walls. A full-cell
   // guard compressed resting phase layers on the first drift.
-  let margin = select(select(dx,0.5*dx,PHASES && sim.densities.x>0.0), radius, secondary);
+  let margin = select(select(dx,0.5*dx,PHASES && sim.densities.x>0.0), radius, secondary || ballistic);
   let bounded=domain_boundary(p,select(v,carried,separate),margin,restitution,sim.domain_min_dx.xyz,sim.domain_max_inv_dx.xyz,sim.bounds_flags.x);
   p=bounded.pos;
   v=bounded.vel;
@@ -570,7 +583,7 @@ fn advect_particles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
       // not just the final displacement. Survivors get the full step.
       let dt = sim.gravity_dt.w;
       let travel = dt - clamp(w.birth - sim.extra.x, 0.0, dt);
-      let state=drift(pos,drop_velocity(w),drop_velocity(w),radius+0.002*dx,true,
+      let state=drift(pos,drop_velocity(w),drop_velocity(w),radius+0.002*dx,true,false,
                       select(dt,travel,(sim.bounds_flags.x & 1024u) != 0u));
       var out=set_position(w,(state.pos-params.domain_min_dx.xyz)/dx,params.grid_dims.xyz);
       out.vxy=pack2x16float(state.vel.xy);
@@ -607,7 +620,9 @@ fn advect_particles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
         transport = bitcast<vec3<f32>>(vec3<u32>(atomicLoad(&counts[j]), atomicLoad(&counts[j+1u]),
                                                 atomicLoad(&counts[j+2u])));
       }
-      let state = drift(p.pos_mass.xyz, transport, p.vel_vol.xyz, params.domain_min_dx.w * 0.15, false, sim.gravity_dt.w);
+      let ballistic = ballistic_primary(flags);
+      let radius = primary_radius(p.vel_vol.w, ballistic);
+      let state = drift(p.pos_mass.xyz, transport, p.vel_vol.xyz, radius, false, ballistic, sim.gravity_dt.w);
       particles[i].pos_mass = vec4<f32>(state.pos, p.pos_mass.w);
       particles[i].vel_vol = vec4<f32>(state.vel, p.vel_vol.w);
       particles[i].c2_flags.w = bitcast<f32>(select(0u, flags & ~4u, state.live));
@@ -945,7 +960,7 @@ fn mesh_contacts(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
   let dx = params.domain_min_dx.w;
   var p: vec3<f32>;
   var v: vec3<f32>;
-  var radius = 0.15 * dx;
+  var radius: f32;
   if (secondary) {
     if (i >= u32(sim.whitewater_cfg.w)) { return; }
     let w = spray[i];
@@ -957,6 +972,7 @@ fn mesh_contacts(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
     if (i >= sim.grid_dims.w || (bitcast<u32>(particles[i].c2_flags.w) & 1u) == 0u) { return; }
     p = particles[i].pos_mass.xyz;
     v = particles[i].vel_vol.xyz;
+    radius = primary_radius(particles[i].vel_vol.w, ballistic_primary(bitcast<u32>(particles[i].c2_flags.w)));
   }
   let band = radius + select(0.42*dx,0.04*dx,secondary);
   if (grid_obs_sdf[cell_of(p)].w > band + dx) { return; }

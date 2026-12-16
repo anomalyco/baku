@@ -1,5 +1,7 @@
 //! Exercise the production rows and face gradient independently of Krylov convergence.
-use ba_fluid_gpu::{GpuPressureParams, GpuSimParams, gpu_context::GpuContext, shaders};
+use ba_fluid_gpu::{
+    GpuParticle, GpuPressureParams, GpuSimParams, gpu_context::GpuContext, shaders,
+};
 use bytemuck::{bytes_of, cast_slice};
 use wgpu::{Buffer, BufferUsages, util::DeviceExt as _};
 
@@ -63,6 +65,7 @@ struct Tile {
     faces: Vec<[f32; 4]>,
     sdf: Vec<[f32; 4]>,
     pressure: Vec<f32>,
+    sigma: Vec<f32>,
 }
 
 impl Tile {
@@ -78,6 +81,7 @@ impl Tile {
             faces: vec![[0.; 4]; ((nx + 1) * (ny + 1) * (nz + 1)) as usize],
             sdf: vec![CLEAR; n],
             pressure: vec![0.; n],
+            sigma: vec![0.; n],
         }
     }
 
@@ -91,6 +95,14 @@ impl Tile {
         let frozen = buffer(ctx, cast_slice(&self.faces));
         let rows = buffer(ctx, cast_slice(&vec![[0u32; 4]; self.sdf.len()]));
         let tiles = buffer(ctx, &[0; 24]);
+        let sigma = buffer(
+            ctx,
+            cast_slice(if self.params.solver[3] > 0. {
+                &self.sigma[..]
+            } else {
+                &[0f32]
+            }),
+        );
         let common = [
             (0, &uniform),
             (1, &vel),
@@ -98,6 +110,7 @@ impl Tile {
             (4, &sdf),
             (5, &wall),
             (6, &frozen),
+            (10, &sigma),
         ];
         let mut assembly = common.to_vec();
         assembly.extend([(7, &rows), (8, &tiles)]);
@@ -108,7 +121,7 @@ impl Tile {
         dispatch(
             ctx,
             &shader,
-            "subtract_pressure_gradient",
+            "subtract_liquid_pressure_gradient",
             &common,
             (self.faces.len() as u32).div_ceil(128),
         );
@@ -140,7 +153,7 @@ fn flat_subcell_surface_outlet_and_density_source() {
     }
     t.faces[1][0] = 0.5;
     t.pressure[0] = -1.;
-    t.pressure[2] = 0.04;
+    t.pressure[2] = 0.4;
     let (s, v) = t.apply(&ctx);
     // Linear crossing halfway from cell 0. No curvature on a planar profile.
     assert_eq!(s[0][..2], [DIRICHLET, 0]);
@@ -148,15 +161,18 @@ fn flat_subcell_surface_outlet_and_density_source() {
     close(f32::from_bits(s[0][3]), 2.);
     close(v[1][0], 0.);
     assert_eq!(s[1], [0; 4]);
-    // Both sides of cell 2 hit the theta=0.01 floor, with opposite normals.
-    close(f32::from_bits(s[2][2]), 0.005);
+    // Both sides of cell 2 hit the theta=0.1 floor, with opposite normals.
+    close(f32::from_bits(s[2][2]), 0.05);
     close(v[2][0], -1.);
     close(v[3][0], 1.);
     assert_eq!(s[5][..2], [255, 255]);
-    assert!(f32::from_bits(s[5][3]) < 0.);
+    close(f32::from_bits(s[5][3]), -0.34);
     assert_eq!(s[6][..2], [DIRICHLET | 255, 0]);
     close(f32::from_bits(s[6][2]), 0.5);
     t.params.flags[1] = 3;
+    close(f32::from_bits(t.apply(&ctx).0[5][3]), -0.34);
+    // A velocity field already satisfying this expansion has zero residual.
+    t.faces[6][0] = 0.085;
     close(f32::from_bits(t.apply(&ctx).0[5][3]), 0.);
     t.params.flags[1] = 0;
     let (s, v) = t.apply(&ctx);
@@ -246,18 +262,125 @@ fn laplace_pressure_balances_sphere_and_is_absent_on_second_solve() {
 }
 
 #[test]
-fn v6_grid_forces_skip_explicit_tension() {
+fn height_requires_one_crossing_and_a_full_base_even_on_diagonals() {
     let ctx = GpuContext::acquire().unwrap();
+    let mut t = Tile::new(7, 7, 7);
+    let face = |x: usize, y: usize, z: usize| x + 8 * (y + 8 * z);
+    let center = 3 + 7 * (3 + 7 * 3);
+    for y in 0..7 {
+        for x in 0..7 {
+            for z in 0..4 {
+                t.faces[face(x, y, z)][3] = if z == 3 { 0.5 } else { 1. };
+            }
+        }
+    }
+    // Shorten one column *below* the tangent plane. Only the integrated
+    // heights see this bend; the local level-set curvature stays zero.
+    t.faces[face(4, 3, 2)][3] = 0.75;
+    let rhs = |t: &Tile| f32::from_bits(t.apply(&ctx).0[center][3]);
+    let kappa = 0.25 / (1.0f32 + 0.125f32.powi(2)).powf(1.5);
+    close(rhs(&t), -2. * kappa / 0.75);
+    for (x, y, z, invalid) in [
+        (2, 2, 0, 0.7), // unsaturated base
+        (4, 4, 5, 0.2), // re-entry at the pressure threshold
+        (2, 4, 6, 1.),  // liquid at both ends
+        (4, 2, 1, 0.3), // re-entry at half fill
+    ] {
+        let i = face(x, y, z);
+        let valid = t.faces[i][3];
+        t.faces[i][3] = invalid;
+        close(rhs(&t), 0.);
+        t.faces[i][3] = valid;
+    }
+}
+
+// A single row of MAC cells, including the extra plane at each high end.
+fn normalize_row(
+    ctx: &GpuContext,
+    params: GpuSimParams,
+    fixed: &[i32],
+) -> (Vec<[f32; 4]>, Vec<f32>) {
     let shader = ctx.create_shader("grid", shaders::LIQUID_GRID_UPDATE);
+    let n = params.grid_dims[0] as usize;
+    let faces = (n + 1) * 4;
+    let uniform = buffer(ctx, bytes_of(&params));
+    let mass = buffer(ctx, cast_slice(fixed));
+    let vel = buffer(ctx, &vec![0; 16 * faces]);
+    let previous = buffer(ctx, &vec![0; 16 * faces]);
+    let sdf = buffer(ctx, cast_slice(&vec![CLEAR; n]));
+    let wall = buffer(ctx, &vec![0; 16 * n]);
+    let rhs = buffer(ctx, &vec![0; 16 * faces]);
+    let sigma = buffer(ctx, &vec![0; 4 * n]);
+    dispatch(
+        ctx,
+        &shader,
+        "grid_normalize_and_forces",
+        &[
+            (0, &uniform),
+            (1, &mass),
+            (2, &vel),
+            (3, &previous),
+            (4, &sdf),
+            (5, &wall),
+            (7, &rhs),
+            (9, &sigma),
+        ],
+        1,
+    );
+    (
+        ctx.read_buffer_typed(&rhs, faces).unwrap(),
+        ctx.read_buffer_typed(&sigma, n).unwrap(),
+    )
+}
+
+#[test]
+fn mixture_laplace_jump_uses_local_mass_weighted_tension() {
+    let ctx = GpuContext::acquire().unwrap();
+    let mut t = Tile::new(5, 1, 1);
+    t.params.solver[3] = 2.;
+    t.params.flags[3] = 0; // carrier has no surface tension
+    let params = GpuSimParams {
+        grid_dims: t.params.grid_dims,
+        domain_min_dx: [0., 0., 0., 0.5],
+        gravity_dt: [0., 0., 0., 0.25],
+        fluid_phys: [2., 0., 0., 0.],
+        densities: [2., 4., 2., 2.],
+        tensions: [0., 3., 0., 0.],
+        bounds_flags: [1 << 10, 0, 0, 0],
+        ..Default::default()
+    };
+    let mut fixed = vec![0; 12 * t.faces.len()];
+    let unit = 262144;
+    // Equal deposited volumes have a 1:2 mass ratio; the other cell
+    // contains only the denser phase. Both have kappa = 1 / dx.
+    for (i, partial) in [(1, unit / 2), (3, unit)] {
+        fixed[8 * i + 6] = unit + partial;
+        fixed[8 * i + 7] = unit;
+        fixed[8 * t.faces.len() + 4 * i + 1] = partial;
+    }
+    (t.faces, t.sigma) = normalize_row(&ctx, params, &fixed);
+    close(t.sigma[1], 2.);
+    close(t.sigma[3], 3.);
+    t.pressure[1] = 4.;
+    t.pressure[3] = 6.;
+    let (rows, vel) = t.apply(&ctx);
+    for i in [1, 3] {
+        close(
+            -f32::from_bits(rows[i][3]) * f32::from_bits(rows[i][2]),
+            t.pressure[i],
+        );
+        close(vel[i][0], 0.);
+        close(vel[i + 1][0], 0.);
+    }
+}
+
+#[test]
+fn v6_grid_forces_skip_explicit_tension_and_wind_is_not_acceleration() {
+    let ctx = GpuContext::acquire().unwrap();
     let mut fixed = [[0i32; 8]; 16];
     fixed[1][6] = 262144; // isolated full cell
     fixed[2][1] = 262144; // valid x velocity at its right face
-    let mass = buffer(&ctx, cast_slice(&fixed));
-    let vel = buffer(&ctx, &[0; 256]);
-    let previous = buffer(&ctx, &[0; 256]);
-    let sdf = buffer(&ctx, cast_slice(&[CLEAR; 3]));
-    let wall = buffer(&ctx, &[0; 48]);
-    let rhs = buffer(&ctx, &[0; 256]);
+    fixed[2][0] = 262144; // moving with the air
     let run = |flags| {
         let params = GpuSimParams {
             grid_dims: [3, 1, 1, 0],
@@ -265,36 +388,105 @@ fn v6_grid_forces_skip_explicit_tension() {
             gravity_dt: [0., 0., 0., 0.25],
             fluid_phys: [2., 0., 0., 1.],
             rheology: [1., 0., 0., 100.],
+            force_field: [1., 0., 0., 0.],
             bounds_flags: [flags, 0, 0, 0],
             ..Default::default()
         };
-        let uniform = buffer(&ctx, bytes_of(&params));
+        normalize_row(&ctx, params, cast_slice(&fixed)).0[2][0]
+    };
+    assert!(run(0) < 1.);
+    close(run(1 << 10), 1.);
+}
+
+#[test]
+fn moving_planar_ramp_is_not_an_emission_crest() {
+    let ctx = GpuContext::acquire().unwrap();
+    let shader = ctx.create_shader("G2P", shaders::LIQUID_G2P);
+    let params = GpuSimParams {
+        grid_dims: [7, 7, 7, 3],
+        domain_min_dx: [0., 0., 0., 0.01],
+        domain_max_inv_dx: [0.07, 0.07, 0.07, 100.],
+        gravity_dt: [0., 0., 0., 0.01],
+        fluid_phys: [1000., 0., 0., 0.0001],
+        rheology: [1., 0., 0., 20.],
+        force_field: [4., 0., 0., 0.],
+        whitewater_cfg: [1., 0.001, 0.45, 2.],
+        foam_a: [1000., 0.2, 0., 0.],
+        foam_b: [10., 0., 0., 1.],
+        bounds_flags: [1 << 10, 0, 1, 3],
+        ..Default::default()
+    };
+    let uniform = buffer(&ctx, bytes_of(&params));
+    let previous = buffer(&ctx, cast_slice(&[[4f32, 0., 0., f32::from_bits(7)]; 512]));
+    let sdf = buffer(&ctx, cast_slice(&[CLEAR; 343]));
+    let wall = buffer(&ctx, &[0; 16 * 343]);
+    let counters = buffer(&ctx, &[0; 144]);
+    let run = |convex| {
+        let particle = GpuParticle {
+            pos_mass: [0.035, 0.035, 0.035, 0.001],
+            vel_vol: [4., 0., 0., 0.000001],
+            c1_age: [0., 0., 0., 1.],
+            c2_flags: [0., 0., 0., f32::from_bits(1)],
+            ..Default::default()
+        };
+        let mut isolated = particle;
+        isolated.c2_flags[3] = f32::from_bits(1 | (1 << 22));
+        let mut overtaking = isolated;
+        overtaking.vel_vol[0] = 8.;
+        let particles = buffer(&ctx, cast_slice(&[particle, isolated, overtaking]));
+        // On the plane the center has a large negative color Laplacian
+        // but a constant outward normal. Bend it into a moving crest.
+        let mut grid = [[4f32, 0., 0., 0.]; 512];
+        for (i, cell) in grid.iter_mut().enumerate() {
+            let [x, y, z] = [i % 8, i / 8 % 8, i / 64];
+            let bend = if convex {
+                y.abs_diff(3) + z.abs_diff(3)
+            } else {
+                0
+            };
+            cell[3] = match x + bend {
+                0..=2 => 1.,
+                3 => 0.875,
+                4 => 0.125,
+                _ => 0.,
+            };
+        }
+        let vel = buffer(&ctx, cast_slice(&grid));
         dispatch(
             &ctx,
             &shader,
-            "grid_normalize_and_forces",
+            "g2p_advect",
             &[
                 (0, &uniform),
-                (1, &mass),
+                (1, &particles),
                 (2, &vel),
                 (3, &previous),
                 (4, &sdf),
                 (5, &wall),
-                (7, &rhs),
+                (7, &counters),
             ],
             1,
         );
-        ctx.read_buffer_typed::<[f32; 4]>(&vel, 3).unwrap()[2][0]
+        let out = ctx.read_buffer_typed::<GpuParticle>(&particles, 3).unwrap();
+        close(out[1].vel_vol[0], 4.);
+        assert!(
+            (4.0..8.0).contains(&out[2].vel_vol[0]),
+            "drag must slow a faster parcel toward the wind"
+        );
+        out[0].c2_flags[3].to_bits()
     };
-    assert!(run(0) < 0.);
-    close(run(1 << 10), 0.);
+    assert_eq!(
+        run(false),
+        1,
+        "a flat co-moving sheet accrued a birth hazard"
+    );
+    assert_ne!(run(true) & 4, 0, "a convex crest should emit");
 }
 
 #[test]
 fn rayleigh_plateau_long_wave_grows_while_short_wave_relaxes() {
     use ba_fluid_gpu::{
-        BoundaryMask, DomainConfig, GpuParticle, LiquidConfig, LiquidPreset,
-        liquid_solver::GpuLiquidSolver,
+        BoundaryMask, DomainConfig, LiquidConfig, LiquidPreset, liquid_solver::GpuLiquidSolver,
     };
     let ctx = GpuContext::acquire().unwrap();
     let dx = 0.0005f32;

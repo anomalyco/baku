@@ -82,11 +82,14 @@ fn finite_or(x: f32, fallback: f32) -> f32 {
 fn bound_affine(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, dt: f32) -> mat3x3<f32> {
   let norm2 = dot(a,a) + dot(b,b) + dot(c,c);
   if (!(norm2 < 3e38)) { return mat3x3<f32>(); }
-  let limit = min(600.0, 50.0 / max(dt,1e-9));
+  // Bound the dimensionless increment C dt, calibrated at 100 Hz.
+  let rate = 1.0 / max(dt, 1e-9);
+  let limit = 6.0 * rate;
   let s = min(1.0, limit / sqrt(max(norm2,1e-20)));
   let m = mat3x3<f32>(a*s,b*s,c*s);
   let det = abs(dot(m[0],cross(m[1],m[2])));
-  if (det > 1e6) { return m * pow(999900.0/det, 1.0/3.0); }
+  let det_limit = rate * rate * rate;
+  if (det > det_limit) { return m * pow(0.9999 * det_limit / det, 1.0/3.0); }
   return m;
 }
 
@@ -123,7 +126,7 @@ fn face_idx(x: u32, y: u32, z: u32, fx: u32, fy: u32) -> u32 {
 // sum w C (r - rbar) = 0 even on a cropped stencil. Use the same MAC offsets
 // and component masks as gather_face, not cell-centred weights for all axes.
 fn scatter_face(axis: u32, base: vec3<i32>, frac: vec3<f32>, velocity: f32,
-                row: vec3<f32>, mass: f32, dx: f32, limit: f32) {
+                row: vec3<f32>, mass: f32, dx: f32, limit: f32, clear:bool) {
   let n = vec3<i32>(params.grid_dims.xyz);
   let delta = vec3<i32>(vec3<u32>(0u, 1u, 2u) == vec3<u32>(axis));
   let wx = vec3<f32>(wq(0, frac.x), wq(1, frac.x), wq(2, frac.x));
@@ -132,6 +135,15 @@ fn scatter_face(axis: u32, base: vec3<i32>, frac: vec3<f32>, velocity: f32,
   var sum = 0.0;
   var first = vec3<f32>(0.0);
   var mask = 0u;
+  // Tensor product moments exactly reproduce the 27-tap affine origin
+  // when no obstacle cuts the support. This also handles clipped domains.
+  if(clear){
+    let totals=vec3<f32>(wx.x+wx.y+wx.z,wy.x+wy.y+wy.z,wz.x+wz.y+wz.z);
+    sum=totals.x*totals.y*totals.z;
+    let moment=vec3<f32>(wx.y+2.*wx.z,wy.y+2.*wy.z,wz.y+2.*wz.z);
+    first=(moment/max(totals,vec3<f32>(1e-6))-frac)*sum;
+    mask=0x7ffffffu;
+  } else {
   for (var k = 0u; k < 27u; k++) {
     let o = vec3<u32>(k % 3u, (k / 3u) % 3u, k / 9u);
     let hi = base + vec3<i32>(o);
@@ -142,6 +154,7 @@ fn scatter_face(axis: u32, base: vec3<i32>, frac: vec3<f32>, velocity: f32,
     sum += w;
     first += w * (vec3<f32>(o) - frac);
     mask |= 1u << k;
+  }
   }
   if (sum < 1e-6) { return; }
   let origin = frac + first / sum;
@@ -301,7 +314,17 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
   // 1) Cell-centered mass & volume scatter (solid-excluding + renormalized!)
   //    Guarantees resting wall particles dump 0.0% weight onto solid cells.
   // -------------------------------------------------------------------------
+  var clear = v6 && (params.bounds_flags.x&256u)!=0u;
+  if(v6 && !clear){
+    let q=clamp(vec3<i32>(floor(rel)),vec3<i32>(0),vec3<i32>(params.grid_dims.xyz)-1);
+    let i=u32(q.x)+params.grid_dims.x*(u32(q.y)+params.grid_dims.y*u32(q.z));
+    // SDF is 1-Lipschitz. Include the shifted MAC endpoint.
+    clear=grid_obs_sdf[i].w>4.0*dx;
+  }
   var w_cell_sum: f32 = 0.0;
+  if(clear){
+    w_cell_sum=(wxc.x+wxc.y+wxc.z)*(wyc.x+wyc.y+wyc.z)*(wzc.x+wzc.y+wzc.z);
+  }else{
   for (var oz: i32 = 0; oz < 3; oz = oz + 1) {
     let zc = base_c.z + oz;
     if (zc < 0 || zc >= nz) { continue; }
@@ -316,6 +339,7 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
       }
     }
   }
+  }
   if (w_cell_sum > 1e-6) {
     let inv_ws = 1.0 / w_cell_sum;
     for (var oz: i32 = 0; oz < 3; oz = oz + 1) {
@@ -327,7 +351,7 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
         for (var ox: i32 = 0; ox < 3; ox = ox + 1) {
           let xc = base_c.x + ox;
           if (xc < 0 || xc >= nx) { continue; }
-          if (cell_is_solid(xc, yc, zc, nx, ny, nz)) { continue; }
+          if (!clear && cell_is_solid(xc, yc, zc, nx, ny, nz)) { continue; }
           let w3 = wxc[ox] * wyc[oy] * wzc[oz] * inv_ws;
           if (!(w3 > 0.0)) { continue; }
           let fi = face_idx(u32(xc), u32(yc), u32(zc), fx_dim, fy_dim);
@@ -350,9 +374,9 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
   // -------------------------------------------------------------------------
   // 2) Staggered faces. Subtracting the weighted offset is also
   // necessary in P2G; centring only the gather still adds linear momentum.
-  scatter_face(0u, vec3<i32>(base_f.x, base_c.y, base_c.z), vec3<f32>(frac_f.x, frac_c.y, frac_c.z), vel.x, affine[0], m_norm, dx, ms);
-  scatter_face(1u, vec3<i32>(base_c.x, base_f.y, base_c.z), vec3<f32>(frac_c.x, frac_f.y, frac_c.z), vel.y, affine[1], m_norm, dx, ms);
-  scatter_face(2u, vec3<i32>(base_c.x, base_c.y, base_f.z), vec3<f32>(frac_c.x, frac_c.y, frac_f.z), vel.z, affine[2], m_norm, dx, ms);
+  scatter_face(0u, vec3<i32>(base_f.x, base_c.y, base_c.z), vec3<f32>(frac_f.x, frac_c.y, frac_c.z), vel.x, affine[0], m_norm, dx, ms,clear);
+  scatter_face(1u, vec3<i32>(base_c.x, base_f.y, base_c.z), vec3<f32>(frac_c.x, frac_f.y, frac_c.z), vel.y, affine[1], m_norm, dx, ms,clear);
+  scatter_face(2u, vec3<i32>(base_c.x, base_c.y, base_f.z), vec3<f32>(frac_c.x, frac_c.y, frac_f.z), vel.z, affine[2], m_norm, dx, ms,clear);
 }
 
 // Optional tail of the fixed-point MAC buffer: pair election

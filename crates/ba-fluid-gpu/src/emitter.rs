@@ -378,6 +378,31 @@ impl Nozzle {
             eddy: scalar(self.eddy, other.eddy),
         }
     }
+
+    /// Position on the mouth and cone/eddy contribution to the exit
+    /// velocity. `run` locates the frozen turbulence in the column.
+    fn launch(self, [a, b]: [f32; 2], speed: f32, run: f32, salt: u64) -> ([f32; 3], [f32; 3]) {
+        let (u, v) = orthonormal_basis(self.axis);
+        let point = std::array::from_fn(|k| self.origin[k] + self.radius * (a * u[k] + b * v[k]));
+        // The rim leaves at the spread angle. Turbulence is a field
+        // frozen into the column: lateral coordinates in the nozzle
+        // and the length that has left it so far.
+        let mut lateral = [a * self.spread.tan(), b * self.spread.tan(), 0.];
+        if self.turbulence > 0. {
+            let q = [a * self.radius, b * self.radius, -run].map(|x| x / self.eddy);
+            let e = eddies(q, salt);
+            lateral = [
+                lateral[0] + self.turbulence * e[0],
+                lateral[1] + self.turbulence * e[1],
+                0.5 * self.turbulence * e[2],
+            ];
+        }
+        let extra: [f32; 3] = std::array::from_fn(|k| {
+            speed * (lateral[0] * u[k] + lateral[1] * v[k] + lateral[2] * self.axis[k])
+        });
+
+        (point, extra)
+    }
 }
 
 /// Smooth vector noise on a unit lattice, each component in -1..1.
@@ -643,7 +668,30 @@ impl LiquidEmitter {
         seed: u64,
         max_to_emit: usize,
     ) -> FluidResult<Vec<GpuParticle>> {
+        self.emit_substep(domain, frame, seed, max_to_emit, 0, 1)
+    }
+
+    /// Emit the part of a V6 lip inlet born during zero-based CFL interval
+    /// `substep`, positioned at its end. Use the same seed and *frame*
+    /// budget for every interval. Splitting the frame changes neither the
+    /// birth events nor their positions on the mouth. Other sources only
+    /// support the whole frame (`0, 1`).
+    pub fn emit_substep(
+        &self,
+        domain: &DomainConfig,
+        frame: u32,
+        seed: u64,
+        max_to_emit: usize,
+        substep: u32,
+        substeps: u32,
+    ) -> FluidResult<Vec<GpuParticle>> {
         self.validate()?;
+        let stream = domain.liquid.v6 && self.at_lip(domain);
+        if substep >= substeps || (substeps > 1 && !stream) {
+            return Err(FluidError::InvalidConfig(
+                "expected a valid substep interval of a V6 lip inlet".into(),
+            ));
+        }
         let geometry = DomainGeometry::new(domain, self.particles_per_cell)?;
         if max_to_emit == 0 || !self.is_active(frame) {
             return Ok(Vec::new());
@@ -686,18 +734,90 @@ impl LiquidEmitter {
             let elapsed = f64::from(frame - self.start_frame);
             let n = (((elapsed + 1.) * per_tick).round() - (elapsed * per_tick).round()) as usize;
             let count = n.min(max_to_emit).min(geometry.capacity);
-            let mut out = Vec::with_capacity(count.min(65536));
+            if count == 0 {
+                return Ok(Vec::new());
+            }
             let ctx = SeedCtx {
                 seed,
                 jitter: self.jitter,
                 mass: geometry.mass_for(self.particles_per_cell),
             };
-            let (u, v) = orthonormal_basis(axis);
             // The eddies belong to the emitter, not to the frame's seed.
             let salt = self
                 .id
                 .bytes()
                 .fold(0x243f_6a88_85a3_08d3, |h, b| splitmix64(h ^ u64::from(b)));
+
+            let nozzle_at = |fraction: f32| {
+                if keyed.is_empty() {
+                    return mid;
+                }
+                let span = fraction * SPANS as f32;
+                let at = (span as usize).min(SPANS - 1);
+                keyed[at].lerp(keyed[at + 1], span - at as f32)
+            };
+
+            if stream {
+                let start = elapsed * per_tick;
+                // The ith marker crosses the plane when the cumulative budget
+                // passes i + 1/2. Keep the fractional debt in its crossing time
+                // too. When limited, distribute the available slots across the
+                // entire frame, with no catch-up in the next one.
+                let (debt, rate) = if count == n {
+                    (start - start.round(), per_tick)
+                } else {
+                    (0., count as f64)
+                };
+                let end = f64::from(substep + 1) / f64::from(substeps);
+                let boundary =
+                    |step| (debt + rate * f64::from(step) / f64::from(substeps)).round() as usize;
+                let first = if substep == 0 {
+                    0
+                } else {
+                    boundary(substep).min(count)
+                };
+                let last = if substep + 1 == substeps {
+                    count
+                } else {
+                    boundary(substep + 1).min(count)
+                };
+                let mut out = Vec::with_capacity((last - first).min(65536));
+
+                let pitch = geometry.rest_volume.cbrt() / (PI64.sqrt() as f32 * radius);
+                for i in first..last {
+                    // Attach a disk sample to each crossing, never to the
+                    // frame. No coherent rotation or axial phase reset.
+                    let ordinal = (start.round() as u64).wrapping_add(i as u64);
+                    let disk = ctx.inlet_disk(ordinal, salt, pitch);
+                    let birth = (i as f64 + 0.5 - debt) / rate;
+                    let n = nozzle_at((1. - birth) as f32);
+                    let speed = along(&n);
+                    // Keep the frozen field on the same physical clock
+                    // when a frame is split or sampled late in a run.
+                    let run = (f64::from(speed)
+                        * f64::from(domain.frame_dt())
+                        * (f64::from(frame) + birth)) as f32;
+                    let (point, extra) = n.launch(disk, speed, run, salt);
+                    // Only the residual flight from crossing to the end of
+                    // this interval is missing from the grid integration.
+                    let since = domain.frame_dt() * (end - birth).max(0.) as f32;
+                    let exit =
+                        geometry.limit_velocity(std::array::from_fn(|k| n.velocity[k] + extra[k]));
+                    let dv = domain.gravity.map(|g| g * since);
+                    let drift: [f32; 3] = std::array::from_fn(|k| exit[k] + 0.5 * dv[k]);
+                    // Do not start a returning marker inside the nozzle.
+                    let back = (drift[0] * n.axis[0] + drift[1] * n.axis[1] + drift[2] * n.axis[2])
+                        .min(0.);
+                    let p =
+                        std::array::from_fn(|k| point[k] + (drift[k] - back * n.axis[k]) * since);
+                    let velocity = std::array::from_fn(|k| exit[k] + dv[k]);
+                    push_particle(&mut out, &geometry, ctx.mass, p, velocity);
+                }
+                return Ok(out);
+            }
+
+            let mut out = Vec::with_capacity(count.min(65536));
+            let (u, v) = orthonormal_basis(axis);
             // Equal-area disk and a stratified swept interval. The source
             // origin is the upstream plane, one tick behind the visible lip;
             // with lip_inlet the session seeds after the step instead, and
@@ -723,35 +843,13 @@ impl LiquidEmitter {
                     push_particle(&mut out, &geometry, ctx.mass, p, self.initial_velocity);
                     continue;
                 }
-                let span = fraction * SPANS as f32;
-                let at = (span as usize).min(SPANS - 1);
-                let n = keyed[at].lerp(keyed[at + 1], span - at as f32);
+                let n = nozzle_at(fraction);
                 let speed = along(&n);
                 let since = domain.frame_dt() * fraction;
-                let (u, v) = orthonormal_basis(n.axis);
-                let (a, b) = (cos * r / radius, sin * r / radius);
-                // The rim leaves at the spread angle. Turbulence is a field
-                // frozen into the column: lateral coordinates in the nozzle
-                // and the length that has left it so far.
-                let mut lateral = [a * n.spread.tan(), b * n.spread.tan(), 0.];
-                if n.turbulence > 0. {
-                    let run = speed * domain.frame_dt() * (now as f32 - fraction);
-                    let q = [a * n.radius, b * n.radius, -run].map(|x| x / n.eddy);
-                    let e = eddies(q, salt);
-                    lateral = [
-                        lateral[0] + n.turbulence * e[0],
-                        lateral[1] + n.turbulence * e[1],
-                        0.5 * n.turbulence * e[2],
-                    ];
-                }
-                let extra: [f32; 3] = std::array::from_fn(|k| {
-                    speed * (lateral[0] * u[k] + lateral[1] * v[k] + lateral[2] * n.axis[k])
-                });
-                let p = std::array::from_fn(|k| {
-                    n.origin[k]
-                        + n.radius * (a * u[k] + b * v[k])
-                        + (n.axis[k] * speed + extra[k]) * since
-                });
+                let run = speed * domain.frame_dt() * (now as f32 - fraction);
+                let (point, extra) =
+                    n.launch([cos * r / radius, sin * r / radius], speed, run, salt);
+                let p = std::array::from_fn(|k| point[k] + (n.axis[k] * speed + extra[k]) * since);
                 let velocity = std::array::from_fn(|k| n.velocity[k] + extra[k]);
                 push_particle(&mut out, &geometry, ctx.mass, p, velocity);
             }
@@ -1436,6 +1534,34 @@ struct SeedCtx {
 impl SeedCtx {
     fn unit(&self, index: usize, channel: usize) -> f32 {
         jitter_unit(self.seed, index, channel)
+    }
+
+    /// R2 samples of the mouth in emission order. Fixed-point increments
+    /// (1/plastic constant and its square, in turns) retain the low bits
+    /// of the ordinal even on long runs. Jitter each site independently
+    /// by at most half a marker pitch, reflecting at the square boundary.
+    fn inlet_disk(&self, ordinal: u64, salt: u64, pitch: f32) -> [f32; 2] {
+        let sample = |step: u64, channel| {
+            let phase = ordinal
+                .wrapping_mul(step)
+                .wrapping_add(splitmix64(salt ^ step));
+            let jitter = jitter_unit(self.seed ^ splitmix64(ordinal), 0, channel) - 0.5;
+            let x = unit_from_bits(phase) + self.jitter * jitter * pitch.min(1.);
+            1. - 2. * (x.abs() - 1.).abs()
+        };
+        let x = sample(0xc13f_a9a9_02a6_328f, 0);
+        let y = sample(0x91e1_0da5_c79e_7b1d, 1);
+        // Concentric equal-area square-to-disk map. Unlike polar (sqrt,
+        // angle) this preserves neighbour spacing near the centre too.
+        let (radius, octant) = if x.abs() > y.abs() {
+            (x, y / x)
+        } else if y != 0. {
+            (y, 2. - x / y)
+        } else {
+            return [0.; 2];
+        };
+        let (s, c) = (std::f32::consts::FRAC_PI_4 * octant).sin_cos();
+        [radius * c, radius * s]
     }
 
     fn frac(&self, stratum: usize, count: usize, index: usize, channel: usize) -> f32 {

@@ -1,6 +1,6 @@
 //! Drive the packed secondary kernels on a known planar interface. No
 //! dependence on random primary emission, pressure or the surface mesher.
-use ba_fluid_gpu::{GpuSimParams, gpu_context::GpuContext, shaders};
+use ba_fluid_gpu::{GpuParticle, GpuSimParams, gpu_context::GpuContext, shaders};
 use half::f16;
 use wgpu::util::DeviceExt;
 
@@ -30,15 +30,33 @@ fn velocity(w: Drop) -> [f32; 3] {
 }
 
 fn solve(input: &[Drop], layered: bool, clump: f32, v6: bool) -> Vec<Drop> {
+    simulate(
+        input,
+        clump,
+        v6,
+        |z| if layered { f32::from(z < 4) } else { 0.42 },
+        None,
+    )
+}
+
+const CHORD: [f32; 3] = [0.5, 0.25, 0.];
+fn simulate(
+    input: &[Drop],
+    clump: f32,
+    v6: bool,
+    mass: impl Fn(u32) -> f32,
+    birth_gravity: Option<f32>,
+) -> Vec<Drop> {
+    let spawn = birth_gravity.is_some();
     let ctx = GpuContext::acquire().unwrap();
     let device = &ctx.device;
     let count = input.len() as u32;
     let params = GpuSimParams {
-        grid_dims: [N, N, N, 0],
+        grid_dims: [N, N, N, if spawn { count } else { 0 }],
         domain_min_dx: [0., 0., 0., DX],
-        domain_max_inv_dx: [0., 0., 0., 1. / DX],
+        domain_max_inv_dx: [0.09, 0.09, 0.09, 1. / DX],
         fluid_phys: [1000., 0., 0.001, 0.072],
-        gravity_dt: [0., 0., -9.81, DT],
+        gravity_dt: [0., 0., birth_gravity.unwrap_or(-9.81), DT],
         rheology: [0., 0., 0., 20.],
         whitewater_cfg: [0., 0., 0.45, count as f32],
         foam_b: [0., clump, 0.5, 2.],
@@ -55,7 +73,7 @@ fn solve(input: &[Drop], layered: bool, clump: f32, v6: bool) -> Vec<Drop> {
     let grid: Vec<_> = (0..(N + 1).pow(3))
         .map(|i| {
             let z = i / (N + 1).pow(2);
-            [0_f32, 0., 0., if layered { f32::from(z < 4) } else { 0.42 }]
+            [0_f32, 0., 0., mass(z)]
         })
         .collect();
     let buf = |contents: &[u8], usage| {
@@ -72,6 +90,19 @@ fn solve(input: &[Drop], layered: bool, clump: f32, v6: bool) -> Vec<Drop> {
         storage | wgpu::BufferUsages::COPY_SRC,
     );
     let mac = buf(bytemuck::cast_slice(&grid), storage);
+    let parent = GpuParticle {
+        pos_mass: [0.04, 0.04, 0.04, 0.001],
+        // Post-kick momentum differs from the advection chord.
+        vel_vol: [1., 0., 0., 1e-6],
+        c2_flags: [0., 0., 0., f32::from_bits(5)],
+        ..Default::default()
+    };
+    let parents = buf(bytemuck::cast_slice(&vec![parent; input.len()]), storage);
+    let mut scratch = vec![0u32; 24];
+    for _ in input {
+        scratch.extend(CHORD.map(f32::to_bits));
+    }
+    let counters = buf(bytemuck::cast_slice(&scratch), storage);
     let bins = buf(&vec![0; 32 * grid.len()], storage);
     let even = buf(&vec![0; 16 * input.len()], storage);
     let odd = buf(&vec![0; 16 * input.len()], storage);
@@ -104,6 +135,8 @@ fn solve(input: &[Drop], layered: bool, clump: f32, v6: bool) -> Vec<Drop> {
                         0 => &uniform,
                         1 => &drops,
                         2 => &mac,
+                        3 => &parents,
+                        4 => &counters,
                         5 => &bins,
                         6 | 7 => {
                             if (binding == 6) ^ swap {
@@ -131,7 +164,11 @@ fn solve(input: &[Drop], layered: bool, clump: f32, v6: bool) -> Vec<Drop> {
             pass.dispatch_workgroups(groups, 1, 1);
         };
         let groups = count.div_ceil(64);
-        run("step_whitewater", &[0, 1, 2, 5], false, groups);
+        if spawn {
+            run("spawn_whitewater", &[0, 1, 2, 3, 4], false, groups);
+        } else {
+            run("step_whitewater", &[0, 1, 2, 5], false, groups);
+        }
         if clump > 0. {
             run("clear_foam_bins", &[0, 5], false, N.pow(3).div_ceil(128));
             run("bin_foam", &[0, 1, 5, 7], true, groups);
@@ -176,6 +213,11 @@ fn tangent_clumping_volume_and_saturated_bin_replay() {
     let vertical = [foam(4., 4., 3.9), foam(4., 4., 4.3)];
     let thick = solve(&vertical, false, 1., true);
     assert!(velocity(thick[0])[2] > 0. && velocity(thick[1])[2] < 0.);
+    let overlap = solve(&[foam(4., 4., 4.08), foam(4.04, 4., 4.08)], true, 1., true);
+    assert!(
+        velocity(overlap[0])[0] < 0. && velocity(overlap[1])[0] > 0.,
+        "sparse neighbours must repel inside their physical contact distance"
+    );
 }
 
 #[test]
@@ -240,14 +282,68 @@ fn receding_surface_releases_foam_before_clumping_and_clears_fog() {
 #[test]
 fn wall_clamped_samples_cannot_anchor_a_floating_raft() {
     let drops = [
+        drop_at([4., 0.15, 5.1], 1, 0.0004, [0.; 3]),
+        // A true tangent crossing at the wall still supports a meniscus.
         drop_at([4., 0.15, 4.1], 1, 0.0004, [0.; 3]),
-        drop_at([4., 1.5, 4.1], 1, 0.0004, [0.; 3]),
         drop_at([4., 0.15, 2.0], 2, 0.0004, [0.; 3]),
     ];
     let result = solve(&drops, true, 1., true);
     assert_eq!((result[0][0] >> 27) & 3, 0);
     assert_eq!((result[1][0] >> 27) & 3, 1);
     assert_eq!((result[2][0] >> 27) & 3, 2);
+}
+
+#[test]
+fn spray_birth_follows_parent_chord_without_a_second_gravity_kick() {
+    let spawn = |gravity| simulate(&[[0; 6]; 64], 0., true, |_| 0., Some(gravity));
+    let births = spawn(-9.81);
+    // The seeded spray velocity includes transverse jitter. Flipping
+    // gravity in an otherwise identical run must not change that velocity.
+    assert_eq!(births, spawn(9.81));
+    for w in births {
+        let elapsed = f32::from_bits(w[5]) - 0.1;
+        assert!((0.0..DT).contains(&elapsed));
+        for a in 0..3 {
+            let birth = (w[a] & 0xfffff) as f32 * N as f32 * DX / 1048575.;
+            assert!((birth - 0.04 - CHORD[a] * elapsed).abs() < 2e-6);
+        }
+    }
+}
+
+#[test]
+fn implicit_rise_is_bounded_and_terminal_is_a_fixed_point() {
+    // At 50 microns one frame of buoyancy alone overshoots terminal
+    // speed by more than 5x. Test below, at and above the fixed point.
+    let rest = drop_at([4., 4., 2.], 2, 0.00005, [0.; 3]);
+    let r = (rest[2] >> 20) as f32 * 0.002 / 4095.;
+    let stokes = 2. / 9. * 1000. * 9.81 * r * r / 0.001;
+    let inertial = (16. / 3. * (1. - 1.2 / 1000.) * 9.81 * r).sqrt();
+    let terminal = (stokes.recip() + inertial.recip()).recip();
+    let mut steady = rest;
+    steady[4] = pair(terminal, -1.);
+    let mut fast = rest;
+    fast[4] = pair(0.1, -1.);
+    let out = solve(&[rest, steady, fast], true, 0., true);
+    let vz = |i: usize| velocity(out[i])[2];
+    assert!(vz(0) > 0. && vz(0) < terminal);
+    assert!((vz(1) - terminal).abs() < terminal * 0.001);
+    assert!((terminal..0.1).contains(&vz(2)));
+}
+
+#[test]
+fn thin_sheet_and_dry_clearance_use_real_cell_centres() {
+    let foam = |z| drop_at([4.5, 4.5, z], 1, 0.0004, [0.; 3]);
+    let drops = [foam(3.7), foam(4.99), foam(5.01)];
+    // Only one partially filled layer; no 0.42 crossing exists.
+    let after = simulate(&drops, 0., true, |z| if z == 3 { 0.25 } else { 0. }, None);
+    assert_eq!(
+        after.iter().map(|w| (w[0] >> 27) & 3).collect::<Vec<_>>(),
+        [1, 1, 0]
+    );
+    assert!(velocity(after[0])[2].abs() < 1e-4);
+    assert!(velocity(after[1])[2] < 0.);
+    let dry = simulate(&drops, 0., true, |z| if z == 3 { 0.125 } else { 0. }, None);
+    assert!(dry.iter().all(|w| (w[0] >> 27) & 3 == 0));
 }
 
 #[test]

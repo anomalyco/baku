@@ -11,38 +11,38 @@ ba fluid solve --scene blood_spray --preset blood --frames 48 \
   --out-dir ./v6-jet
 ```
 
-* **Pressure.** `pressure_iters` counts Krylov iterations per projection
-  instead of tile SOR sweeps. Each applies a geometric V-cycle with
-  red/black smoothing, summed residual restriction and constant prolongation.
-  The coarse operator includes cut-face weights and the ghost-fluid
-  diagonal. The surface crossing is estimated from interpolated occupancy;
-  the pressure jump uses the carrier surface tension. A wholly Neumann
-  tank removes the mean residual and pins the first active cell. This is
-  one global gauge, not per-component handling of disconnected sealed pockets.
-* **Viscosity.** Nonzero `viscosity_iters` projects before the variable
-  stress solve and again afterwards. The second solve omits the surface
-  jump and density source. Jacobi sweeps approximate backward Euler;
-  increase the sweep count for large viscosity or small voxels.
-* **Markers.** One simultaneous separation pass precedes transfer. Markers
-  separate using a radius derived from their volume. In thin regions,
-  a central Poly6 pair force supplies unresolved surface cohesion.
-  Markers with at most two neighbours leave grid transfer. A free marker
-  moves ballistically and can rejoin the flow. These parcels remain visible
-  as volume-matched spheres in the liquid mesh, even without whitewater.
-  They are excluded from the volume target of the continuum. RK3 moves
-  supported positions independently of the bounded APIC affine map.
-* **Foam.** With foam and clumping enabled, five compliant particle
-  iterations act tangentially at the interface or in 3D in thick foam.
-  Dense bins use seven deterministic representatives and total population.
-  Curvature, material acceleration and vorticity feed a speed-gated
-  emission rate. Each step brackets the MAC occupancy crossing along
-  the local normal within 0.8 cell widths. Foam follows that interface,
-  with cubic optical weight versus depth. Entrained bubbles rise under
-  buoyancy and drag. Released spray keeps its size, age and momentum;
-  only bursting bubbles produce short-lived mist. New spray travels for
-  the remaining fraction of its jittered birth step, including collisions.
-  `foam:false` creates no cellular buffers or pipelines. Blood can still
-  carry its independent ballistic spray; `whitewater:false` disables both.
+* **Pressure.** A positive `pressure_iters` is a work budget. V6 uses
+  at most `min(budget, clamp(ceil(budget/5),4,6))` V-cycles with a
+  relative preconditioned residual stop. The wave diagnostic accepts an
+  explicit iteration count and tighter tolerance for convergence studies.
+  A deterministic scan compacts active 8³ tiles. A single workgroup solves
+  the 16³-and-smaller tail of the hierarchy. A globally sealed domain
+  removes the mean and sets a gauge. With obstacles, connected components
+  that do not reach any air or open boundary are balanced and pinned
+  separately. Ghost-fluid crossings use θ ≥ 0.1. Pressure and gradient
+  use the same per-cell mass-weighted Laplace jump for mixtures.
+* **Viscosity.** Active 8³ face bricks solve the symmetric staggered
+  stress system with mass-preconditioned CG. `viscosity_iters` is its
+  iteration budget; increasing it matters for stiff fluids. If any
+  phase has μ dt / (ρ dx²) > 0.01 or yield stress, project both before
+  and after stress. Reuse the same coarse operator. The second solve
+  preserves the target divergence without repeating the pressure jump.
+* **Markers.** Use inverse-mass weighted Jacobi corrections and implicit
+  radial pair cohesion in under-resolved regions. Only solitary primaries
+  leave grid transfer. Their own swept collision radius follows their
+  volume. Overlapping ballistic drops coalesce in the output mesh,
+  conserving volume and momentum. Mesh budgets count complete spheres;
+  capacity flags report any clipped output. RK3 transports markers
+  separately from FLIP momentum and the affine bounds scale with dt.
+  A V6 `lip_inlet` becomes active at the corresponding CFL interval.
+* **Foam.** Five compliant iterations act tangentially on the interface
+  or in 3D within thick foam. Dense bins use seven representatives and
+  the full occupancy count. A local MAC estimate allows thin-sheet
+  recovery up to 1.5 cells. Exported film is reconciled against the actual
+  triangles of the frame when a liquid surface is extracted first.
+  V6 `foam:false` skips the secondary pool and all secondary passes on
+  every preset including arterial blood. Ballistic primary water is
+  independent of this switch. Legacy arterial blood keeps its spray.
 * **Surface.** Half-pitch extraction grows the physical 8³ page pool from
   the compacted count. The virtual directory remains dense. The initial
   256-page pool grows with a 25% margin up to the binding and scene limits;
@@ -54,10 +54,9 @@ ba fluid solve --scene blood_spray --preset blood --frames 48 \
 
 Run `cargo run --release -p ba-fluid-gpu --example compare_liquid` for
 matched warm-frame timings, or `cargo test -p ba-fluid-gpu --test v6_pressure
--- --nocapture` for relative L2 divergence of manufactured waves. A V-cycle
-costs more than a SOR sweep. Compare frame time as well as residual; the
-Krylov vectors and viscous passes still span the pressure domain even when
-only a few surface pages are active.
+-- --nocapture` for relative L2 divergence of manufactured waves. Use `BA_FLUID_TIMINGS=1` on Linux for per-stage GPU times and append
+`-- --hose` to the benchmark for the 400×210×240 continuous inlet.
+Measure wall-clock times separately: timestamp collection adds a readback.
 
 
 ## Start with a recipe or raw values

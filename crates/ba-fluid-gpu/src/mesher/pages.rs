@@ -5,6 +5,10 @@ use super::*;
 const PAGE: u64 = 512;
 const SAMPLE_BYTES: u64 = SDF_FIXED_STRIDE + 2 * SDF_SCALAR_STRIDE + SURF_VEL_STRIDE;
 const PAGE_BYTES: u64 = PAGE * SAMPLE_BYTES + 4; // includes physical -> virtual
+// Keep a bounded compaction window even when the author allows just
+// one shell. It shares MC vertex storage and the staging allocation.
+pub(super) const DROP_WINDOW: u64 = 4096;
+
 pub(super) const INITIAL_PAGES: u32 = 256;
 
 impl DomainConfig {
@@ -44,7 +48,7 @@ impl DomainConfig {
             + DISPATCH_ARGS_BYTES
             + 2 * size_of::<GpuSurfaceParams>() as u64
             + SUMMARY_BYTES
-            + 2 * (u64::from(self.meshing.max_vertices) * VERTEX_STRIDE
+            + 2 * (u64::from(self.meshing.max_vertices).max(DROP_WINDOW) * VERTEX_STRIDE
                 + u64::from(self.meshing.max_triangles) * 3 * INDEX_STRIDE);
         common.saturating_add(self.virtual_pages().saturating_add(1).saturating_mul(4))
     }

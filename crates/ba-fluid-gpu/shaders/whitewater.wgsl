@@ -172,30 +172,64 @@ fn hash32(n: u32) -> u32 {
 // along the outward normal, then invert its secant. Near the crest the
 // local derivative alone can vanish even though the interface is close.
 const FOAM_ISO: f32 = 0.42;
+const SHEET_ISO: f32 = 0.20;
 const FOAM_BAND: f32 = 0.8;
 const MIST_RADIUS: f32 = 0.00007;
 const MIST_LIFETIME: f32 = 0.065;
-fn surface_depth(g: vec3<f32>, s: vec4<f32>) -> f32 {
-  let delta = FOAM_ISO - s.w;
-  let side = sign(delta);
+// Dry-side hysteresis only. A broken gradient on the air side of a
+// moving sheet isn't proof of detachment. Find an actual MAC sample,
+// never a clamped wall ghost, within 1.5 cells in *Euclidean* distance.
+// Return its outward direction so the lock can recover even in a flat
+// empty stencil. A failed search is unambiguously ballistic.
+fn sheet_support(g: vec3<f32>) -> vec4<f32> {
+  let n = params.grid_dims.xyz;
+  let lo = vec3<u32>(max(ceil(g-2.0),vec3<f32>(0.0)));
+  let hi = min(vec3<u32>(floor(g+1.0)),n-1u);
+  let span = hi-lo+1u;
+  var supported = false;
+  var away = vec3<f32>(0.0);
+  for (var i=0u; i<span.x*span.y*span.z; i++) {
+    let q = lo + vec3<u32>(i%span.x,(i/span.x)%span.y,i/(span.x*span.y));
+    let d = g-(vec3<f32>(q)+0.5);
+    let r2 = dot(d,d);
+    if (r2 > 2.25) { continue; }
+    let idx = q.x+(n.x+1u)*(q.y+(n.y+1u)*q.z);
+    let occupancy = grid_vel[idx].w;
+    if (occupancy > 0.125) {
+      supported = true;
+      // Filter directions across ties to avoid funnelling an entire
+      // patch of returning film into a line of nearest cell centres.
+      away += d * (occupancy / max(r2,0.01));
+    }
+  }
+  if (!supported) { return vec4<f32>(0.0,0.0,0.0,1.0); }
+  return vec4<f32>(away/max(length(away),1e-6), FOAM_BAND);
+}
+
+// xyz = outward gradient (or recovery direction), w = signed cell depth.
+fn surface_depth(g: vec3<f32>, s: vec4<f32>, attached: bool) -> vec4<f32> {
   let slope = length(s.xyz);
   let normal = s.xyz / max(slope, 1e-6);
-  let probe = g - side * FOAM_BAND * normal;
-  let n = vec3<f32>(params.grid_dims.xyz);
-  // A clamped ghost sample is not an interface. Test the actual
-  // normal segment, rather than deleting an entire wall-adjacent band.
-  let mask = params.bounds_flags.x;
-  let low = (vec3<u32>(1u,4u,16u) & vec3<u32>(mask)) != vec3<u32>(0u);
-  let high = (vec3<u32>(2u,8u,32u) & vec3<u32>(mask)) != vec3<u32>(0u);
-  if (any((min(g,probe)<vec3<f32>(0.5)) & low) ||
-      any((max(g,probe)>n-vec3<f32>(0.5)) & high)) {
-    return select(1.0,-1.0,s.w>0.85);
+  let delta = FOAM_ISO - s.w;
+  if (abs(delta)<1e-5) { return vec4<f32>(s.xyz,0.0); }
+  if (slope > 1e-5) {
+    // Clamping the stencil in a wall-tangent direction is harmless:
+    // its derivative in that direction is zero. Require a real crossing.
+    let other = interface_sample(g-sign(delta)*FOAM_BAND*normal).w;
+    if (delta*(FOAM_ISO-other)<=0.0) {
+      return vec4<f32>(s.xyz, FOAM_BAND*delta/max(abs(other-s.w),1e-6));
+    }
   }
-  if (abs(delta)<1e-5) {return 0.0;}
-  if (slope<1e-5) {return side;}
-  let other = interface_sample(probe).w;
-  if (delta*(FOAM_ISO-other)>0.0) {return side;}
-  return side * FOAM_BAND * abs(delta) / max(abs(other-s.w),1e-6);
+  if (s.w > FOAM_ISO) { return vec4<f32>(s.xyz,-1.0); }
+  // A subcell sheet may never reach bulk occupancy. Use the lower
+  // contour only where the bulk crossing was absent, not on every wave.
+  if (s.w > 0.125) {
+    let depth = clamp((SHEET_ISO-s.w)/max(slope,0.30),-FOAM_BAND,FOAM_BAND);
+    return vec4<f32>(s.xyz,depth);
+  }
+  // Already-ballistic spray needs a crossing to re-enter, not hysteresis.
+  if (attached) { return sheet_support(g); }
+  return vec4<f32>(s.xyz,1.0);
 }
 fn phase_at(depth: f32) -> f32 {
   return select(select(0.0,2.0,depth<0.0),1.0,abs(depth)<=FOAM_BAND);
@@ -243,7 +277,7 @@ fn step_whitewater(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_wor
   if (foam_enabled || kind != 0.0) {
     flow = 0.5 * (grid_vel[f].xyz + vec3<f32>(grid_vel[f + 1u].x, grid_vel[f + fx].y, grid_vel[f + fxy].z));
   }
-  let surface = interface_sample(g);
+  var surface = interface_sample(g);
   var mass = surface.w;
   let vertical = -params.gravity_dt.xyz/max(length(params.gravity_dt.xyz),1e-6);
   // A poorly occupied wall cell below the waterline is still submerged.
@@ -261,7 +295,9 @@ fn step_whitewater(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_wor
   var phase = kind;
   var depth = 0.0;
   if (cellular) {
-    depth = surface_depth(g, surface);
+    let level = surface_depth(g, surface, kind != 0.0);
+    depth = level.w;
+    surface = vec4<f32>(level.xyz,surface.w);
     phase = phase_at(depth);
     if (phase == 0.0) {
       // Release before the velocity kick and before binning for PBF.
@@ -270,7 +306,7 @@ fn step_whitewater(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_wor
       mass = 0.0;
     } else if (phase == 2.0) {
       kind = 2.0;
-    } else if (kind == 0.0 && (depth < 0.0 || dot(v-flow,surface.xyz)<0.0)) {
+    } else if (kind == 0.0 && depth < FOAM_BAND && (depth < 0.0 || dot(v-flow,surface.xyz)<0.0)) {
       // Impinging spray entrains a new film. Outgoing spray can escape.
       kind = 1.0;
       radius = min(radius,bubble_max);
@@ -294,7 +330,7 @@ fn step_whitewater(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_wor
         life = foam_life;
         lifetime = age + life;
       }
-      if (cellular && dot(surface.xyz,surface.xyz) > 0.0025) {
+      if (cellular && depth >= 0.0 && depth < FOAM_BAND && dot(surface.xyz,surface.xyz) > 0.0025) {
         // Re-emit a bursting bubble as fine mist. Keep its slot, birth and
         // lifetime cap: a splash cannot replenish the pool indefinitely.
         let outward = normalize(surface.xyz);
@@ -302,7 +338,7 @@ fn step_whitewater(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_wor
                              max(1e-6,params.fluid_phys.x*radius));
         let slip = dot(v-flow,outward);
         let burst = (hash32(slot ^ bitcast<u32>(w.birth)) & 15u) == 0u;
-        if (slip > max(0.35,capillary) || (burst && depth >= 0.0 && capillary > 0.2)) {
+        if (slip > max(0.35,capillary) || (burst && capillary > 0.2)) {
           kind = 0.0;
           record = release_film(w);
           radius = min(MIST_RADIUS, max(params.extra.y,0.18*radius));
@@ -369,12 +405,16 @@ fn step_whitewater(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_wor
       let inertial = sqrt((16.0 / 3.0) * buoyancy * gmag * r);
       let terminal = 1.0 / (1.0 / max(stokes, 1e-4) + 1.0 / max(inertial, 1e-4));
       rise = clamp(terminal, 0.005, 0.5);
+      if (cellular) {
+        rise = min(0.5, (stokes*inertial)/max(stokes+inertial,1e-12));
+      }
     }
     let up = -gravity/max(length(gravity),1e-6);
     var drift = rise*up;
     if (kind == 1.0) {
       let slope = length(surface.xyz);
-      let normal = select(up,surface.xyz/max(slope,1e-5),slope>0.05);
+      let fallback = select(up,vec3<f32>(0.0),cellular);
+      let normal = select(fallback,surface.xyz/max(slope,1e-5),slope>0.05);
       let lock = select(clamp((mass-FOAM_ISO)/max(slope,0.25),-0.5,0.5),-depth,cellular);
       drift = 95.0*dx*lock*normal;
       if (CARBONATED && dot(normal,up)>0.0) {
@@ -395,12 +435,10 @@ fn step_whitewater(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_wor
       // the surface constraint and the swept drift still run every CFL step.
       let interval=params.bounds_flags.y>>17u;
       if (cellular && slope > 0.05) {
-        // One damped Newton projection towards the 0.42 isosurface.
+        // One damped Newton projection towards the local isosurface.
         // Correct only normal slip; preserve flow, tangential motion
         // and the additional lift of a deep carbonated head. The sweep
         // integrates this velocity, never teleporting across a collider.
-        // Half-step normal relaxation; the tangent motion and PBF
-        // correction remain free. Sweep once instead of teleporting.
         let project = 0.5 * dx * lock / max(dt,1e-6);
         let lift = dot(drift,normal)-95.0*dx*lock;
         v += normal*(project + lift - dot(v-flow,normal));
@@ -413,9 +451,12 @@ fn step_whitewater(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_wor
         // g + (4/3)(-g) is upward at g/3. Calibrate the quadratic
         // resistance against the radius-dependent terminal slip.
         let buoyancy = -gravity / 3.0;
-        let relative = v - flow;
-        let drag = max(5.0, length(buoyancy) / max(rise*rise, 1e-6));
-        v = flow + relative/(1.0 + dt*drag*length(relative)) + dt*buoyancy;
+        // Backward Euler: solve (1+k dt |u|)u = u_old + dt b.
+        // The positive quadratic root in cancellation-free form leaves
+        // terminal rise invariant, even when dt*b exceeds that speed.
+        let impulse = v - flow + dt*buoyancy;
+        let drag = max(5.0, length(buoyancy) / max(rise*rise, 1e-16));
+        v = flow + impulse * (2.0 / (1.0 + sqrt(1.0 + 4.0*dt*drag*length(impulse))));
       } else {
         v = mix(v, flow + drift, 1.0 - exp(-32.0 * dt));
       }
@@ -524,30 +565,34 @@ fn spawn_whitewater(
         let out = normalize(select(side, grad, dot(grad, grad) > 1e-6) + 0.35 * side);
         vel = p.vel_vol.xyz + out * (AIR_SHEAR_EJECT * slip * (0.4 + 1.2 * size)) + side * (0.06 * speed);
       }
-      // Birth at the pre-drift parent inside its collision skin. Newborn
-      // and parent then receive exactly one swept drift.
       var record:PackedDrop;
       record.birth=params.extra.x;
+      var birth_cell = g;
       if ((params.bounds_flags.x & 1024u) != 0u) {
+        // The MAC field is at the start of this substep. Classify the
+        // source there, then follow the same RK3 chord as the parent to
+        // birth. Shared drift sweeps only the remaining time. G2P already
+        // kicked the inherited momentum (including gravity) for this dt.
         if (kind != 0.0) {
-          kind = phase_at(surface_depth(g,interface_sample(g)));
+          kind = phase_at(surface_depth(g,interface_sample(g),true).w);
         }
+        let key = hash32(seed ^ hash32(slot + 731u));
+        let u = (f32(key & 65535u) + 0.5) / 65536.0;
+        let dt = params.gravity_dt.w;
+        record.birth += (1.0 - u) * dt;
+        let elapsed = clamp(record.birth - params.extra.x,0.0,dt);
+        let j = 24u + 3u*pid;
+        let chord = bitcast<vec3<f32>>(vec3<u32>(atomicLoad(&counters[j]),atomicLoad(&counters[j+1u]),
+                                                atomicLoad(&counters[j+2u])));
+        birth_cell += chord * (elapsed * params.domain_max_inv_dx.w);
         if (kind == 0.0) {
-          // Sample independent birth phase and transverse scatter. Do not
-          // offset the position here: the collider pass sweeps only the
-          // remaining fraction of this substep from the actual parent.
-          let key = hash32(seed ^ hash32(slot + 731u));
-          let u = (f32(key & 65535u) + 0.5) / 65536.0;
-          let dt = params.gravity_dt.w;
-          record.birth += (1.0 - u) * dt;
           let jitter = vec3<f32>(vec3<u32>(key>>16u,key>>24u,hash32(key)) & vec3<u32>(255u))/127.5 - 1.0;
           let axis = vel / max(length(vel),1e-6);
           vel += (jitter - dot(jitter,axis)*axis) * (0.06 * speed);
-          vel += (u * dt) * params.gravity_dt.xyz;
         }
       }
       if(kind==1.0){record.x=7u<<29u; record.y=7u<<29u;}
-      record=set_position(record,g,params.grid_dims.xyz);
+      record=set_position(record,birth_cell,params.grid_dims.xyz);
       if(lifetime>params.gravity_dt.w){
         whitewater[slot]=set_motion(record,vel,kind,radius,radius_limit(),lifetime,params.extra.w);
       }
@@ -594,7 +639,7 @@ fn splat_history(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_workg
     // The final sweep may leave the band. Never publish a frame of
     // detached foam while waiting for the next substep to classify it.
     let pos = drop_cell(w,params.grid_dims.xyz);
-    let depth = surface_depth(pos,interface_sample(pos));
+    let depth = surface_depth(pos,interface_sample(pos),true).w;
     let phase = phase_at(depth);
     optical = film_weight(depth);
     if (phase == 0.0) {

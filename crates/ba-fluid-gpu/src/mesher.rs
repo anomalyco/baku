@@ -8,7 +8,7 @@
 //! - `@binding(0)` uniform `GpuSurfaceParams`
 //! - `@binding(1)` read `array<GpuParticle>`
 //! - `@binding(2)` read-write `array<atomic<i32>>` (4 lanes per voxel)
-//! - `@binding(3)` read-write `array<f32>` (`sdf_a`)
+//! - `@binding(3)` read-write `array<f32>` (`sdf_a`, initially atomic splat budgets)
 //! - `@binding(4)` read-write `array<f32>` (`sdf_b`)
 //! - `@binding(5)` read-write `array<vec4<f32>>` (surface velocity)
 //! - `@binding(6)` read-write volume histogram and target
@@ -39,9 +39,11 @@
 //! stalls**: `clear_surface` -> `splat_particles_sdf` -> `finalize_sdf` ->
 //! `smooth_sdf_narrow_band` x `meshing.sdf_smoothing_iters` (with `sdf_a` /
 //! `sdf_b` ping-ponged) -> `classify_active_cells` -> `build_mc_dispatch` ->
-//! `dispatch_workgroups_indirect(extract_triangles)` -> Taubin passes -> 40-byte summary
+//! `dispatch_workgroups_indirect(extract_triangles)` -> Taubin passes -> 68-byte summary
 //! read-back -> exact vertex/index byte copy (second submit) ->
-//! constrained signed-volume and contact projection -> normals.
+//! constrained signed-volume and contact projection -> normals. Ballistic
+//! records share the vertex tail. If it fills, read them in bounded windows
+//! after MC, then fit disjoint spheres to the remaining mesh budget.
 //!
 //! The classifier and the triangle extractor used to be separated by a
 //! blocking counter read-back. They now share a single compute pass, and a
@@ -57,6 +59,7 @@
 //! dropped.
 
 mod droplets;
+pub(crate) mod foam;
 mod pages;
 
 use std::mem::size_of;
@@ -87,6 +90,15 @@ struct IndexedVertex {
     velocity: [f32; 4],
 }
 
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct DropRecord {
+    pos: [f32; 4],      // world centre and rest volume
+    velocity: [f32; 4], // velocity and mass
+    id: u32,
+}
+
+const DROP_STRIDE: u64 = size_of::<DropRecord>() as u64;
 const VERTEX_STRIDE: u64 = size_of::<IndexedVertex>() as u64;
 /// Bytes per 32-bit index (4).
 const INDEX_STRIDE: u64 = size_of::<u32>() as u64;
@@ -94,7 +106,7 @@ const INDEX_STRIDE: u64 = size_of::<u32>() as u64;
 const PARTICLE_STRIDE: u64 = size_of::<GpuParticle>() as u64;
 /// Bytes per [`GpuCounters`] (32).
 const COUNTERS_BYTES: u64 = size_of::<GpuCounters>() as u64;
-const SUMMARY_BYTES: u64 = COUNTERS_BYTES + 8; // plus split active parcel volume
+const SUMMARY_BYTES: u64 = COUNTERS_BYTES + 36; // volume, iso and support bounds
 /// Bytes per [`GpuDispatchArgs`] (16; the hardware reads the first 12).
 const DISPATCH_ARGS_BYTES: u64 = size_of::<GpuDispatchArgs>() as u64;
 /// Entries in the flattened Marching Cubes triangle table (256 cases x 16).
@@ -106,7 +118,7 @@ const READBACK_TIMEOUT: Duration = Duration::from_secs(30);
 /// Fixed-point accumulation bytes per voxel (`array<atomic<i32>>`, 4 lanes).
 const SDF_FIXED_STRIDE: u64 = 16;
 /// 512 subcell bins, split rest volume and calibrated iso (surface_sdf.wgsl).
-const VOLUME_BYTES: u64 = (512 + 3) * 4;
+const VOLUME_BYTES: u64 = (512 + 9) * 4;
 /// Scalar SDF bytes per voxel (`sdf_a` and `sdf_b` are 4 bytes each).
 const SDF_SCALAR_STRIDE: u64 = 4;
 /// Surface velocity bytes per voxel (`array<vec4<f32>>`).
@@ -423,9 +435,9 @@ pub struct FluidMesh {
     pub indices: Vec<u32>,
     /// Number of Marching Cubes cells that straddled the isosurface.
     pub active_cells: u32,
-    /// The GPU vertex buffer filled up; the mesh is a safe partial result.
+    /// The vertex budget was exceeded; the mesh is a safe partial result.
     pub vertex_overflow: bool,
-    /// The GPU index buffer filled up; the mesh is a safe partial result.
+    /// The triangle budget was exceeded; the mesh is a safe partial result.
     pub triangle_overflow: bool,
     /// Wall-clock extraction time (GPU passes, read-back, welding, smoothing).
     pub extract_ms: f64,
@@ -1417,7 +1429,16 @@ impl GpuMesher {
         } else {
             active_capacity * ACTIVE_CELL_STRIDE
         };
-        let vertex_bytes = max_vertices * VERTEX_STRIDE;
+        let record_floor = if paged_v6 {
+            pages::DROP_WINDOW
+        } else if config.liquid.v6 {
+            // The dense estimate includes 8 bytes per sample for active
+            // cells; at small resolutions that list aliases the SDF.
+            pages::DROP_WINDOW.min((cells / 8).max(2))
+        } else {
+            0
+        };
+        let vertex_bytes = max_vertices.max(record_floor) * VERTEX_STRIDE;
         let index_bytes = max_triangles * 3 * INDEX_STRIDE;
         let tri_table_bytes = TRI_TABLE_ENTRIES * size_of::<i32>() as u64;
         let readback_bytes = vertex_bytes + index_bytes;
@@ -1515,7 +1536,7 @@ impl GpuMesher {
         let max_triangles = max_triangles.min(1048576);
         let out_vertices = make_buffer(
             "fluid-mesher-vertices",
-            max_vertices * VERTEX_STRIDE,
+            max_vertices.max(record_floor) * VERTEX_STRIDE,
             storage_usage,
         );
         let out_indices = make_buffer(
@@ -1865,7 +1886,7 @@ impl GpuMesher {
     /// triangle extraction - is recorded into **one `CommandEncoder` and one
     /// `queue.submit()`**. The CPU never waits between classification and
     /// extraction, because the GPU sizes that dispatch itself from
-    /// `counters[2]`; one 40-byte summary read-back then decides how many mesh
+    /// `counters[2]`; one 68-byte summary read-back then decides how many mesh
     /// bytes to fetch, and a second submit copies exactly those bytes into the
     /// reused staging buffer.
     ///
@@ -2112,13 +2133,13 @@ impl GpuMesher {
             512 * 4,
             &self.counters_staging,
             COUNTERS_BYTES,
-            8,
+            SUMMARY_BYTES - COUNTERS_BYTES,
         );
         self.ctx.queue.submit(Some(encoder.finish()));
 
-        // The only counter read-back of the frame: 40 bytes carry the active
+        // The only counter read-back of the frame: 68 bytes carry the active
         // cell, vertex and triangle counts together.
-        let (extracted, rest_volume) = self.read_counters()?;
+        let (extracted, rest_volume, support) = self.read_counters()?;
         if extracted.overflow_flags & COUNTER_PAGE_OVERFLOW != 0 {
             if self.page_limit > 0 {
                 self.grow_pages(extracted.active_brick_count)?;
@@ -2175,11 +2196,15 @@ impl GpuMesher {
                     mapped_at_creation: false,
                 })
             };
+            let vertex_bytes = self
+                .out_vertices
+                .size()
+                .max(self.max_vertices * VERTEX_STRIDE);
             if self.config.liquid.v6 {
                 self.out_vertices.destroy();
                 self.out_indices.destroy();
             }
-            self.out_vertices = output("full MC vertices", self.max_vertices * VERTEX_STRIDE);
+            self.out_vertices = output("full MC vertices", vertex_bytes);
             self.out_indices = output("full MC indices", self.max_triangles * 3 * INDEX_STRIDE);
             let mut retry = self.extract_with_solids(
                 particles_buf,
@@ -2195,13 +2220,12 @@ impl GpuMesher {
         let vertex_count = u64::from(extracted.vertex_count).min(self.max_vertices);
         let triangle_count = u64::from(extracted.triangle_count).min(self.max_triangles);
 
-        if vertex_count + drop_count > self.max_vertices {
-            return Err(FluidError::BufferOverflow {
-                kind: "primary drop records",
-                needed: vertex_count + drop_count,
-                capacity: self.max_vertices,
-            });
-        }
+        // Record pressure is not mesh overflow: many parcels can become
+        // one shell. Discard the unordered prefix and replay just collection
+        // in bounded ranges after reading the MC output.
+        let replay = vertex_count * VERTEX_STRIDE + drop_count * DROP_STRIDE
+            > self.out_vertices.size()
+            || (vertex_overflow && drop_count != 0);
         if drop_count == 0 && (vertex_count == 0 || triangle_count == 0) {
             return Ok(FluidMesh {
                 active_cells,
@@ -2212,36 +2236,40 @@ impl GpuMesher {
             });
         }
 
-        let vertex_read_bytes = (vertex_count + drop_count) * VERTEX_STRIDE;
+        let packed = if replay { 0 } else { drop_count };
+        let vertex_read_bytes = vertex_count * VERTEX_STRIDE + packed * DROP_STRIDE;
         let index_read_bytes = triangle_count * 3 * INDEX_STRIDE;
         let total_read_bytes = vertex_read_bytes + index_read_bytes;
-        let staging = self.ensure_readback(total_read_bytes)?;
+        let (positions, velocities, near, indices, mut drops) = if total_read_bytes == 0 {
+            // A drop-only frame with more records than output slots.
+            Default::default()
+        } else {
+            let staging = self.ensure_readback(total_read_bytes)?;
 
-        let mut encoder = self
-            .ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("fluid-mesher-readback"),
-            });
-        encoder.copy_buffer_to_buffer(&self.out_vertices, 0, &staging, 0, vertex_read_bytes);
-        if index_read_bytes > 0 {
-            encoder.copy_buffer_to_buffer(
-                &self.out_indices,
-                0,
-                &staging,
-                vertex_read_bytes,
-                index_read_bytes,
-            );
-        }
-        self.ctx.queue.submit(Some(encoder.finish()));
+            let mut encoder =
+                self.ctx
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("fluid-mesher-readback"),
+                    });
+            encoder.copy_buffer_to_buffer(&self.out_vertices, 0, &staging, 0, vertex_read_bytes);
+            if index_read_bytes > 0 {
+                encoder.copy_buffer_to_buffer(
+                    &self.out_indices,
+                    0,
+                    &staging,
+                    vertex_read_bytes,
+                    index_read_bytes,
+                );
+            }
+            self.ctx.queue.submit(Some(encoder.finish()));
 
-        let (positions, velocities, near, indices, mut drops) =
             map_and_read(&self.ctx.device, &staging, total_read_bytes, |raw| {
                 let (vertex_data, index_data) = raw.split_at(vertex_read_bytes as usize);
                 let (vertex_data, drop_data) =
                     vertex_data.split_at((vertex_count * VERTEX_STRIDE) as usize);
-                let drops: Vec<IndexedVertex> = drop_data
-                    .as_chunks::<{ size_of::<IndexedVertex>() }>()
+                let drops: Vec<DropRecord> = drop_data
+                    .as_chunks::<{ size_of::<DropRecord>() }>()
                     .0
                     .iter()
                     .map(|r| pod_read_unaligned(r))
@@ -2281,7 +2309,11 @@ impl GpuMesher {
                         .collect();
                 }
                 (positions, velocities, near, indices, drops)
-            })?;
+            })?
+        };
+        if replay {
+            drops = self.read_drop_windows(particle_count, drop_count as usize)?;
+        }
         if !vertex_overflow && indices.len() != 3 * triangle_count as usize {
             return Err(FluidError::GpuExecution(
                 "invalid indexed MC vertex reference".into(),
@@ -2308,11 +2340,139 @@ impl GpuMesher {
         } else {
             mesh.finish_surface(rest_volume, self.dx, shapes, &near);
         }
-        // Restore particle order after the unordered GPU compaction.
-        drops.sort_unstable_by_key(|p| p.velocity[3].to_bits());
-        droplets::append(&mut mesh, &drops, cap.max_vertices, cap.max_triangles)?;
+        if self.config.liquid.v6 && !shapes.is_empty() {
+            self.keep_pane_side(&mut mesh, support, shapes);
+        }
+        droplets::append(
+            &mut mesh,
+            &drops,
+            cap.max_vertices,
+            cap.max_triangles,
+            shapes,
+        )?;
         mesh.extract_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(mesh)
+    }
+
+    /// A subvoxel slab can be thinner than the final smoothing shift.
+    /// Use a separating plane only if the entire particle + grid interior
+    /// box is on one side. Two-sided flow retains the normal contact solve.
+    fn keep_pane_side(
+        &self,
+        mesh: &mut FluidMesh,
+        support: [f32; 6],
+        shapes: &[(&ColliderShape, ColliderPose)],
+    ) {
+        let origin = Vec3::from(self.config.domain_min);
+        let dims = Vec3::new(self.nx as f32, self.ny as f32, self.nz as f32);
+        let hi = origin + Vec3::from_slice(&support) * self.dx;
+        let lo = origin + (dims - Vec3::from_slice(&support[3..])) * self.dx;
+        if !lo.cmple(hi).all() {
+            return;
+        }
+        let center = 0.5 * (hi + lo);
+        let extent = 0.5 * (hi - lo);
+        let mut changed = false;
+        for &(shape, pose) in shapes {
+            let ColliderShape::Box {
+                center: local,
+                half_extents,
+            } = shape
+            else {
+                continue;
+            };
+            let wall = pose.world(Vec3::from(*local));
+            let half = Vec3::from(*half_extents);
+            for (k, axis) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().enumerate() {
+                if half[k] >= self.dx {
+                    continue;
+                }
+                let n = pose.rotation * axis;
+                let side = (center - wall).dot(n);
+                if side.abs() - extent.dot(n.abs()) < half[k] {
+                    continue;
+                }
+                let normal = n * side.signum();
+                for p in &mut mesh.positions {
+                    let point = Vec3::from(*p);
+                    let offset = point - wall;
+                    let signed = offset.dot(normal) - half[k];
+                    if signed >= 0.0 {
+                        continue;
+                    }
+                    let q = pose.rotation.conjugate() * offset;
+                    let a = (k + 1) % 3;
+                    let b = (k + 2) % 3;
+                    if q[a].abs() <= half[a] + self.dx && q[b].abs() <= half[b] + self.dx {
+                        *p = (point + normal * (0.025 * self.dx - signed)).to_array();
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            mesh.recompute_normals();
+        }
+    }
+
+    /// The particle buffer need only have STORAGE usage. The MC output
+    /// and staging buffers are now free; each replay slot corresponds to
+    /// one particle ID, so scheduling cannot duplicate or skip a parcel.
+    fn read_drop_windows(
+        &mut self,
+        particle_count: u32,
+        count: usize,
+    ) -> FluidResult<Vec<DropRecord>> {
+        let window = (self.out_vertices.size() / DROP_STRIDE) as u32;
+        let staging = self.ensure_readback(u64::from(window.min(particle_count)) * DROP_STRIDE)?;
+        let Some((pipeline, group)) = self.collect_drops.as_ref().zip(
+            self.surface_groups
+                .as_ref()
+                .and_then(|g| g.primary_drops.as_ref()),
+        ) else {
+            return Err(FluidError::InvalidState(
+                "ballistic record pipeline missing".into(),
+            ));
+        };
+        let mut records = Vec::with_capacity(count);
+        for first in (0..particle_count).step_by(window as usize) {
+            let len = window.min(particle_count - first);
+            let mut params = self.surface_params(len);
+            params.caps[0] = 2;
+            params.band[0] = first;
+            self.ctx
+                .queue
+                .write_buffer(&self.params_buf, 0, bytes_of(&params));
+            let groups = self.check_workgroups_2d(u64::from(len), "drop record window")?;
+            let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, group, &[]);
+                pass.dispatch_workgroups(groups.0, groups.1, 1);
+            }
+            let bytes = u64::from(len) * DROP_STRIDE;
+            encoder.copy_buffer_to_buffer(&self.out_vertices, 0, &staging, 0, bytes);
+            self.ctx.queue.submit(Some(encoder.finish()));
+            map_and_read(&self.ctx.device, &staging, bytes, |raw| {
+                records.extend(
+                    raw.as_chunks::<{ size_of::<DropRecord>() }>()
+                        .0
+                        .iter()
+                        .map(|r| pod_read_unaligned::<DropRecord>(r))
+                        .filter(|p| p.pos[3] > 0.),
+                );
+            })?;
+            if records.len() == count {
+                break;
+            }
+        }
+        if records.len() != count {
+            return Err(FluidError::GpuExecution(
+                "ballistic record count changed during replay".into(),
+            ));
+        }
+        Ok(records)
     }
 
     /// Uniform block for `surface_sdf.wgsl`.
@@ -2341,7 +2501,10 @@ impl GpuMesher {
             caps: [
                 u32::from(self.config.liquid.v6),
                 self.config.meshing.sdf_smoothing_iters,
-                u32::from(self.config.meshing.anisotropic),
+                // Low bit enables PCA. Upper bits give the fixed-point
+                // velocity unit (1 m/s at the default speed limit).
+                u32::from(self.config.meshing.anisotropic)
+                    | (((self.config.max_speed / 64.).ceil() as u32) << 1),
                 (self.config.liquid.rest_density * 100.0)
                     .round()
                     .clamp(100.0, 1.0e8) as u32,
@@ -2482,17 +2645,18 @@ impl GpuMesher {
     }
 
     /// Read the eight GPU counters through the persistent staging buffer.
-    fn read_counters(&self) -> FluidResult<(GpuCounters, f64)> {
+    fn read_counters(&self) -> FluidResult<(GpuCounters, f64, [f32; 6])> {
         map_and_read(
             &self.ctx.device,
             &self.counters_staging,
             SUMMARY_BYTES,
             |raw| {
                 let (counters, rest) = raw.split_at(COUNTERS_BYTES as usize);
-                let units = pod_read_unaligned::<u64>(rest);
+                let units = pod_read_unaligned::<u64>(&rest[..8]);
                 (
                     pod_read_unaligned::<GpuCounters>(counters),
                     units as f64 * f64::from(self.dx).powi(3) / 196608.0,
+                    pod_read_unaligned(&rest[12..]),
                 )
             },
         )
@@ -2506,7 +2670,7 @@ impl GpuMesher {
             let size = required
                 .max(4)
                 .next_power_of_two()
-                .min(self.max_vertices * VERTEX_STRIDE + self.max_triangles * 3 * INDEX_STRIDE)
+                .min(self.out_vertices.size() + self.out_indices.size())
                 .min(self.ctx.device.limits().max_buffer_size);
             if self.config.liquid.v6
                 && let Some(old) = self.readback.take()

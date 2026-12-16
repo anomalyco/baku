@@ -1351,8 +1351,39 @@ fn m_fluid_v6_replay() {
     assert!(reference[1].0 > 0 && reference[3].0 > reference[2].0);
     drop(cold);
 
+    // An uninterrupted inspection every frame is the surface oracle for
+    // sparse page reuse after skipped frames, repeated reads and rewinds.
+    // Keep the particle oracle above independent of all mesh extraction.
+    let mut inspected = fresh();
+    let mut surfaces = Vec::new();
+    for (frame, expected) in reference.iter().enumerate().skip(1) {
+        inspected.step_frame().unwrap();
+        assert_eq!(
+            &snapshot(&inspected),
+            expected,
+            "frame {frame}, before mesh extraction"
+        );
+        let mesh = inspected.extract_mesh().unwrap();
+        assert_eq!(
+            &snapshot(&inspected),
+            expected,
+            "frame {frame}, after mesh extraction"
+        );
+        surfaces.push((
+            mesh.active_cells,
+            mesh.vertex_count(),
+            mesh.triangle_count(),
+            mesh.signed_volume(),
+        ));
+    }
+    assert!(surfaces[2].3 > 1.5 * surfaces[1].3);
+    drop(inspected);
+
+    let mut s = fresh();
     property(r#gen::vec(action, 3..=9), |cx, program| {
-        let mut s = fresh();
+        // Reuse the allocation, including the previous program's surface pages.
+        s.reset().unwrap();
+        prop_assert_eq!(snapshot(&s), reference[0]);
         let mut frame = 0usize;
         let mut cancelled = false;
         // Even a shrunk program compares a reused solver with a cold start.
@@ -1384,6 +1415,12 @@ fn m_fluid_v6_replay() {
                         prop_assert_eq!(s.surface_scale(), 2);
                         prop_assert_eq!(mesh.open_boundary_stats(), (0, 0));
                         prop_assert!(mesh.signed_volume() > 0.);
+                        prop_assert!(!mesh.vertex_overflow && !mesh.triangle_overflow);
+                        let (active, vertices, triangles, volume) = surfaces[frame - 1];
+                        prop_assert_eq!(mesh.active_cells, active);
+                        prop_assert_eq!(mesh.vertex_count(), vertices);
+                        prop_assert_eq!(mesh.triangle_count(), triangles);
+                        prop_assert!((mesh.signed_volume() / volume - 1.).abs() < 1e-4);
                     }
                 }
                 Cancel => {
@@ -1414,7 +1451,10 @@ fn m_fluid_v6_replay() {
     .example(vec![
         Step, Step, Cancel, Step, Inspect, Reinit, Step, Inspect,
     ])
-    .runs(4)
+    .example(vec![
+        Step, Step, Inspect, Inspect, Reset, Step, Step, Step, Inspect,
+    ])
+    .runs(32)
     .suppress_health_check(HealthCheck::TooSlow)
     .property_id("M-FLUID-V6-REPLAY")
     .seed(0xBAF6_0010)

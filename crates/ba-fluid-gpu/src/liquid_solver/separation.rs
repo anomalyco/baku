@@ -1,11 +1,14 @@
-//! V6 primary-marker passes. The grid RHS is dead before P2G: reuse it
-//! for cell heads. Per-marker links index a frozen position snapshot.
+//! V6 primary-marker passes. The fixed grid is dead before P2G: reuse it
+//! for half-cell heads. Per-marker links index a frozen position snapshot.
 //!
 //! The tail of the counters buffer carries RK3 velocity through shared
 //! collider drift without a ninth storage binding or repacking particles.
 //! Its allocation is included in the total returned by `bytes`.
 
 use super::*;
+
+// Scalar layout of Marker in separation.wgsl (including its support cache).
+const MARKER_BYTES: u64 = 40;
 
 pub(super) fn chord_bytes(domain: &DomainConfig) -> u64 {
     if domain.liquid.v6 {
@@ -17,7 +20,7 @@ pub(super) fn chord_bytes(domain: &DomainConfig) -> u64 {
 
 pub(super) fn bytes(domain: &DomainConfig) -> u64 {
     if domain.liquid.v6 {
-        24 * u64::from(domain.liquid.max_particles) + chord_bytes(domain)
+        MARKER_BYTES * u64::from(domain.liquid.max_particles) + chord_bytes(domain)
     } else {
         0
     }
@@ -27,7 +30,6 @@ pub(super) struct Separation {
     bind: Vec<wgpu::BindGroup>,
     clear: wgpu::ComputePipeline,
     bin: wgpu::ComputePipeline,
-    classify: wgpu::ComputePipeline,
     relax: wgpu::ComputePipeline,
     cells: u32,
 }
@@ -45,7 +47,7 @@ impl Separation {
         let snapshot = create_buffer(
             device,
             "liquid separation snapshot",
-            24 * u64::from(domain.liquid.max_particles),
+            MARKER_BYTES * u64::from(domain.liquid.max_particles),
             wgpu::BufferUsages::STORAGE,
             device.limits().max_buffer_size,
         )?;
@@ -72,7 +74,7 @@ impl Separation {
                             size_of::<GpuSimParams>() as u64,
                         ),
                         storage_binding(1, particles),
-                        storage_binding(2, &grid.vel_rhs),
+                        storage_binding(2, &grid.fixed),
                         storage_binding(3, &snapshot),
                         storage_binding(4, &grid.obs_sdf),
                     ],
@@ -86,7 +88,6 @@ impl Separation {
             bind,
             clear: build("clear_bins")?,
             bin: build("bin_markers")?,
-            classify: build("classify_markers")?,
             relax: build("relax_markers")?,
             cells: domain.resolution.iter().product(),
         })
@@ -103,10 +104,9 @@ impl Separation {
             "clear bins",
             &self.clear,
             bind,
-            flat_groups(self.cells, GRID_WORKGROUP_SIZE),
+            flat_groups(8 * self.cells, GRID_WORKGROUP_SIZE),
         );
         dispatch(pass, "bin markers", &self.bin, bind, groups);
-        dispatch(pass, "classify markers", &self.classify, bind, groups);
         dispatch(pass, "Jacobi separation", &self.relax, bind, groups);
     }
 }
