@@ -110,6 +110,53 @@ fn check_replay(engine: &BlenderEngine, x: i32, a: i32, falloff: &'static str) {
     }
 }
 
+// P-SCULPT-2: the sheets are one component. Their only join is 50 mm
+// from the stroke centre, well beyond the 20 mm brush.
+fn connected_fold(engine: &BlenderEngine, s: &mut Scene<'_>, offset: i32) {
+    const N: usize = 21 * 3;
+    let mut p = Vec::new();
+    let mut quads = Vec::new();
+    for z in [0., 0.002] {
+        for y in [-0.011, 0., 0.011] {
+            for x in -10..=10 {
+                let i = (p.len() / 3) as i32;
+                p.extend([x as f32 * 0.005, y, z]);
+                if x > -10 && y > -0.011 {
+                    quads.extend([i - 22, i - 21, i, i - 1]);
+                }
+            }
+        }
+    }
+    for i in [20, 41] {
+        quads.extend([i, i + 21, i + 84, i + 63]);
+    }
+    engine
+        .mesh_upload("Head", &p, &quads, &vec![4; quads.len() / 4], true)
+        .unwrap();
+    let before = read(s);
+    let end = 0.015 + f64::from(offset) * 0.001;
+    sculpt(
+        s,
+        json!([{
+            "op":"grab","curve":[[-0.02,0,0.002],[-0.015,0,0.0002],[end,0,0.0002]],
+            "radius":0.02,"delta":[0,0,0.001],"falloff":"constant"
+        }]),
+    );
+    let after = read(s);
+    let moved = bits(&before[..N])
+        .iter()
+        .zip(bits(&after[..N]))
+        .filter(|(a, b)| **a != *b)
+        .count();
+    assert_eq!(moved, 0, "opposite sheet vertices moved");
+    for i in N + 27..=N + 34 {
+        assert!(
+            (after[i][2] - before[i][2] - 0.001).abs() < 1e-7,
+            "missed upper vertex {i}"
+        );
+    }
+}
+
 #[tear_pbt::test]
 fn air_gap() {
     property(
@@ -117,6 +164,9 @@ fn air_gap() {
         |_, (x, curve)| {
             shared_engine(move |engine| {
                 let mut s = head(engine);
+                if curve {
+                    connected_fold(engine, &mut s, x);
+                }
                 let offset = x;
                 let x = x as f64 / 256.;
                 let mut stroke = json!({"op":"inflate","radius":0.02,"strength":0.001});
@@ -145,6 +195,7 @@ fn air_gap() {
         },
     )
     .suppress_health_check(HealthCheck::TooSlow)
+    .example((0, true))
     .property_id("P-SCULPT-2")
     .seed(0xba_5c_02)
     .check();

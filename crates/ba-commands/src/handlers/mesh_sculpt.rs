@@ -10,11 +10,7 @@ use blender_sys::BlenderEngine;
 use glam::{DMat4, DVec3 as V, Vec3};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    cell::{OnceCell, RefCell},
-    cmp::Reverse,
-    collections::BinaryHeap,
-};
+use std::{cell::RefCell, cmp::Reverse, collections::BinaryHeap};
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -143,7 +139,6 @@ struct Topology {
     corners: Vec<i32>,
     neighbours: Rows,
     faces: Rows,
-    components: OnceCell<Vec<usize>>,
 }
 
 impl Topology {
@@ -190,34 +185,8 @@ impl Topology {
             corners,
             neighbours,
             faces,
-            components: OnceCell::new(),
         };
         Ok(())
-    }
-
-    // A curve may cross a gap in the sampling, but must never switch sheets.
-    // Label once per topology, lazily so a pin only visits its brush neighbourhood.
-    fn components(&self) -> &[usize] {
-        self.components.get_or_init(|| {
-            let mut labels = vec![usize::MAX; self.neighbours.offsets.len() - 1];
-            let mut stack = Vec::new();
-            for root in 0..labels.len() {
-                if labels[root] != usize::MAX {
-                    continue;
-                }
-                labels[root] = root;
-                stack.push(root);
-                while let Some(i) = stack.pop() {
-                    for &j in self.neighbours.row(i) {
-                        if labels[j] == usize::MAX {
-                            labels[j] = root;
-                            stack.push(j);
-                        }
-                    }
-                }
-            }
-            labels
-        })
     }
 
     // Newell area vectors, with the query vertex as origin for precision. An isolated
@@ -395,62 +364,63 @@ impl Brush<'_> {
         best
     }
 
-    // Dijkstra from arc-length samples, not an accumulation of overlapping dabs.
-    // Positive IEEE distances sort as unsigned bits; the vertex id breaks heap ties.
+    // The first contact can be anywhere. Subsequent contacts must be near
+    // the prior seed along edges, even when the two folds share a component.
     fn footprint(&self, mesh: &Surface, dist: &mut [f64]) -> Result<Vec<(usize, f64)>, String> {
         let r = self.stroke.radius;
         let mut ids = Vec::new();
         let p = &mesh.p;
         if self.stroke.topology_aware.unwrap_or(true) {
             let mut heap = BinaryHeap::new();
-            let labels = (self.path.len() > 1).then(|| mesh.topo.components());
-            let mut component: Option<(&[usize], usize)> = None;
-            let mut seed = |q: V| {
-                let allowed = |i: usize| component.is_none_or(|(labels, root)| labels[i] == root);
-                if let Some(i) = mesh.index.nearest(p, q, r, self.sign, allowed) {
-                    if component.is_none() {
-                        component = labels.map(|labels| (labels, labels[i]));
-                    }
-                    // Seed every sampled vertex independently. Diagonal steps on a
-                    // quad grid need not have an edge inside the brush radius.
-                    if dist[i].is_infinite() {
-                        let d = p[i].distance(self.spine(p[i])).min(p[i].distance(q));
-                        if d < r {
-                            ids.push(i);
-                            dist[i] = d;
-                            heap.push(Reverse((d.to_bits(), i)));
-                        }
-                    }
+            let mut seeds = Vec::<(usize, f64)>::new();
+            let mut step_len = 0.;
+            let mut seed = |q: V, step: f64| {
+                let last = seeds.last().map(|&(i, _)| i);
+                if let Some(i) = last {
+                    // Several samples can snap to one vertex. Count arc length
+                    // since the last advance so diagonal quad steps can pass
+                    // through an intermediate corner. Cap it across misses so
+                    // a long off-surface stretch never unlocks a distant fold.
+                    step_len = (step_len + step).min(r);
+                    mesh.walk(
+                        [(i, 0.)],
+                        (r + step_len).next_up(),
+                        dist,
+                        &mut ids,
+                        &mut heap,
+                    );
+                }
+                let hit = mesh.index.nearest(p, q, r, self.sign, |i| {
+                    last.is_none() || dist[i].is_finite()
+                });
+                for i in ids.drain(..) {
+                    dist[i] = f64::INFINITY;
+                }
+                if let Some(i) = hit
+                    && last != Some(i)
+                {
+                    seeds.push((i, p[i].distance(self.spine(p[i])).min(p[i].distance(q))));
+                    step_len = 0.;
                 }
             };
-            seed(self.path[0]);
+            seed(self.path[0], 0.);
             let mut budget = 16384;
             for pair in self.path.windows(2) {
-                let steps = (pair[0].distance(pair[1]) * 4. / r).ceil() as usize;
+                let length = pair[0].distance(pair[1]);
+                let steps = (length * 4. / r).ceil() as usize;
                 if steps > budget {
                     return Err("Curve exceeds 16384 samples; shorten it or increase radius".into());
                 }
                 budget -= steps;
                 for k in 1..=steps {
-                    seed(pair[0].lerp(pair[1], k as f64 / steps as f64));
+                    seed(
+                        pair[0].lerp(pair[1], k as f64 / steps as f64),
+                        length / steps as f64,
+                    );
                 }
             }
-            while let Some(Reverse((bits, i))) = heap.pop() {
-                let d = f64::from_bits(bits);
-                if d != dist[i] {
-                    continue;
-                }
-                for &j in mesh.topo.neighbours.row(i) {
-                    let next = d + p[i].distance(p[j]);
-                    if next < r && next < dist[j] {
-                        if dist[j].is_infinite() {
-                            ids.push(j);
-                        }
-                        dist[j] = next;
-                        heap.push(Reverse((next.to_bits(), j)));
-                    }
-                }
-            }
+            // Apply the brush once, at minimum distance from any accepted seed.
+            mesh.walk(seeds, r, dist, &mut ids, &mut heap);
         } else {
             let mut region = Bounds::EMPTY;
             for &q in &self.path {
@@ -493,6 +463,40 @@ struct Edit {
 }
 
 impl Surface<'_> {
+    // Radius-limited Dijkstra. Reuse the same sparse scratch for each seed
+    // neighbourhood and the final multi-source brush. Positive IEEE distances
+    // sort as unsigned bits; vertex ids break heap ties.
+    fn walk(
+        &self,
+        seeds: impl IntoIterator<Item = (usize, f64)>,
+        limit: f64,
+        dist: &mut [f64],
+        ids: &mut Vec<usize>,
+        heap: &mut BinaryHeap<Reverse<(u64, usize)>>,
+    ) {
+        let mut offer = |i: usize, d: f64, heap: &mut BinaryHeap<_>, dist: &mut [f64]| {
+            if d < limit && d < dist[i] {
+                if dist[i].is_infinite() {
+                    ids.push(i);
+                }
+                dist[i] = d;
+                heap.push(Reverse((d.to_bits(), i)));
+            }
+        };
+        for (i, d) in seeds {
+            offer(i, d, heap, dist);
+        }
+        while let Some(Reverse((bits, i))) = heap.pop() {
+            let d = f64::from_bits(bits);
+            if d != dist[i] {
+                continue;
+            }
+            for &j in self.topo.neighbours.row(i) {
+                offer(j, d + self.p[i].distance(self.p[j]), heap, dist);
+            }
+        }
+    }
+
     // A reflection reverses polygon winding, not the object's exterior.
     fn area(&self, i: usize) -> V {
         self.topo.area(&self.p, i) * self.orientation
@@ -924,4 +928,54 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     })?;
     crate::eval::mark(ctx.state, crate::eval::Pending::Tagged);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sculpt_curve_stays_on_locally_reachable_fold() {
+        // 2 mm apart, joined at x = 50 mm. Same component, different folds.
+        let mut p = Vec::new();
+        let mut edges = Vec::new();
+        for z in [0., 0.002] {
+            for y in [-0.011, 0., 0.011] {
+                for x in -10..=10 {
+                    let i = p.len();
+                    p.push(V::new(f64::from(x) * 0.005, y, z));
+                    if x > -10 {
+                        edges.push((i - 1, i));
+                    }
+                    if y > -0.011 {
+                        edges.push((i - 21, i));
+                    }
+                }
+            }
+        }
+        for i in [20, 41, 62] {
+            edges.push((i, i + 63));
+        }
+        let topo = Topology {
+            neighbours: Rows::new(p.len(), edges.iter().flat_map(|&(a, b)| [(a, b), (b, a)]))
+                .unwrap(),
+            ..Topology::default()
+        };
+        let mut dist = vec![f64::INFINITY; p.len()];
+        let mut mesh = Surface {
+            index: Index::new(&p),
+            p,
+            topo: &topo,
+            orientation: 1.,
+        };
+        let stroke: Stroke = serde_json::from_value(json!({
+            "op":"grab","curve":[[-0.02,0,0.002],[-0.015,0,0.0002],[0.015,0,0.0002]],
+            "radius":0.02,"delta":[0,0,0.001],"falloff":"constant"
+        }))
+        .unwrap();
+        let mut changed = Vec::new();
+        mesh.apply(&stroke, None, &mut dist, &mut changed).unwrap();
+        assert_eq!(changed.iter().filter(|&&i| i < 63).count(), 0);
+        assert_eq!(mesh.p[63 + 21 + 13].z, 0.003);
+    }
 }
