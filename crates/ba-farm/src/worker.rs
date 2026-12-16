@@ -32,6 +32,8 @@ pub trait Renderer: Send + Sync + 'static {
     }
     /// A capability is not a credit until the installed backend renders a
     /// local reference under the exact same containment and admission.
+    /// Only Failed means an admitted reference rejected this backend.
+    /// LocalPriority is temporary; NoSandbox is not evidence against a GPU.
     fn warmup(&self) -> impl Future<Output = Result<(), Reason>> + Send {
         std::future::ready(Ok(()))
     }
@@ -90,6 +92,7 @@ pub struct Worker<R> {
     quota: Option<u64>,
     renderer: R,
     probe_retry: bool,
+    upgrading: Box<dyn Fn() -> bool + Send + Sync>,
     status: Mutex<Status>,
 }
 
@@ -121,6 +124,7 @@ impl<R: Renderer> Worker<R> {
             cohort,
             renderer,
             probe_retry: false,
+            upgrading: Box::new(|| false),
             cache,
             spool,
             quota: None,
@@ -149,8 +153,20 @@ impl<R: Renderer> Worker<R> {
         self
     }
 
+    /// A latched upgrade is checked under the lease fence, never as
+    /// renderer pressure (which would cancel an in-flight frame).
+    pub fn with_upgrade_check(mut self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.upgrading = Box::new(check);
+        self
+    }
+
+    pub fn upgrade_ready(&self) -> bool {
+        let status = self.status.lock().unwrap();
+        (self.upgrading)() && status.leased.is_empty()
+    }
+
     pub fn probe_failed(&self) -> bool {
-        self.status.lock().unwrap().reason == Some("no_sandbox")
+        self.status.lock().unwrap().reason == Some("backend_failed")
     }
 
     pub fn retry_probe(
@@ -163,7 +179,7 @@ impl<R: Renderer> Worker<R> {
         ensure!(
             self.probe_retry
                 && status.conn.is_none()
-                && status.reason == Some("no_sandbox")
+                && status.reason == Some("backend_failed")
                 && cohort.valid(),
             "no failed probe to retry"
         );
@@ -324,9 +340,6 @@ impl<R: Renderer> Worker<R> {
                 status.state = "unavailable";
                 status.reason = Some("no_sandbox");
             }
-            if self.probe_retry {
-                return Ok(());
-            }
             link.send(Message::Error {
                 reason: Reason::NoSandbox,
             })
@@ -338,6 +351,9 @@ impl<R: Renderer> Worker<R> {
         let mut warmed = false;
         let mut pressure = tokio::time::interval(Duration::from_millis(250));
         loop {
+            if (self.upgrading)() {
+                return Ok(());
+            }
             let mut busy = self.renderer.busy();
             if busy && warmed {
                 self.renderer.retire().await;
@@ -346,8 +362,10 @@ impl<R: Renderer> Worker<R> {
             if !busy && !warmed {
                 {
                     let mut status = self.status.lock().unwrap();
-                    status.state = "warming";
-                    status.reason = None;
+                    if previous != Some(true) {
+                        status.state = "warming";
+                        status.reason = None;
+                    }
                     status.leased.clear();
                 }
                 let probe = tokio::select! {
@@ -357,13 +375,18 @@ impl<R: Renderer> Worker<R> {
                 match probe {
                     Ok(()) => warmed = true,
                     Err(Reason::LocalPriority) => busy = true,
-                    Err(_) => {
+                    Err(reason) => {
+                        let failed = reason == Reason::Failed;
                         {
                             let mut status = self.status.lock().unwrap();
                             status.state = "unavailable";
-                            status.reason = Some("no_sandbox");
+                            status.reason = Some(if failed {
+                                "backend_failed"
+                            } else {
+                                "no_sandbox"
+                            });
                         }
-                        if self.probe_retry {
+                        if failed && self.probe_retry {
                             return Ok(());
                         }
                         link.send(Message::Error {
@@ -425,6 +448,9 @@ impl<R: Renderer> Worker<R> {
                 attempt: None,
                 ordinal: None,
             };
+            if (self.upgrading)() {
+                return Ok(());
+            }
             if self.renderer.busy() {
                 link.send(Message::Decline {
                     offer,
@@ -631,6 +657,9 @@ impl<R: Renderer> Worker<R> {
             );
             {
                 let mut s = self.status.lock().unwrap();
+                if (self.upgrading)() {
+                    return Ok(());
+                }
                 s.state = "rendering";
                 s.leased = units.iter().map(|u| u.frame).collect();
             }
@@ -648,6 +677,11 @@ impl<R: Renderer> Worker<R> {
                 let ms = start.elapsed().as_millis() as u64;
                 self.return_image(link, work, attempt, unit, png, ms)
                     .await?;
+            }
+            // All units now have durable receipts, including the last one.
+            self.status.lock().unwrap().leased.clear();
+            if (self.upgrading)() {
+                return Ok(());
             }
         }
     }

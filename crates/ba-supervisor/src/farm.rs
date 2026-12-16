@@ -18,6 +18,7 @@
 
 pub mod publication;
 pub mod service;
+pub mod upgrade;
 
 use crate::durable::{remove_file, write_atomic};
 use crate::paths::{

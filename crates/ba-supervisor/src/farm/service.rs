@@ -577,7 +577,7 @@ fn nonempty_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
-fn trusted_exe(raw: &Path) -> io::Result<PathBuf> {
+pub(super) fn trusted_exe(raw: &Path) -> io::Result<PathBuf> {
     if raw.as_os_str().is_empty() {
         return Err(user_error(
             "the daemon executable path is empty; pass the absolute path to the installed \
@@ -759,6 +759,7 @@ fn install_at(layout: &Layout, exe: &Path, role: Role) -> io::Result<()> {
         }
     }
     let exe = trusted_exe(exe)?;
+    let exe = super::upgrade::service_path(&exe).unwrap_or(exe);
     let service = render_service(layout, &exe, role)?;
     ensure_parent(&service.path, &layout.home)?;
     crate::durable::write_atomic(&service.path, &service.bytes)

@@ -1446,6 +1446,11 @@ impl Job {
         Ok(())
     }
 
+    /// Available once try_wait has reported completion.
+    pub fn exit_code(&self) -> Option<u32> {
+        self.exit
+    }
+
     /// Reports the child's exit once it happened, `true` only for a successful render.
     ///
     /// On the first successful exit the private `frame.png` is copied into the caller's output

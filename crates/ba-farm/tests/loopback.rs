@@ -110,17 +110,18 @@ impl Renderer for Cpu {
         assert_eq!(recipe, spec().recipe);
         self.0.calls.fetch_add(1, SeqCst);
         self.0.active.fetch_add(1, SeqCst);
-        let delay = if self.0.hold.load(SeqCst) {
-            WAIT
-        } else {
-            Duration::from_millis(8)
+        let delay = async {
+            while self.0.hold.load(SeqCst) {
+                sleep(Duration::from_millis(5)).await;
+            }
+            sleep(Duration::from_millis(8)).await;
         };
         let result = tokio::select! {
             _=stop.cancelled()=>{
                 self.0.stopped.fetch_add(1,SeqCst);
                 Err(Reason::Cancelled)
             }
-            _=sleep(delay)=>{
+            _=delay=>{
                 let mut bytes=pixels(unit.ordinal);
                 if self.0.corrupt.load(SeqCst) {bytes.truncate(19);}
                 Ok(bytes)
@@ -132,6 +133,7 @@ impl Renderer for Cpu {
 }
 
 struct Rig {
+    upgrading: Arc<AtomicBool>,
     home: Home,
     server: Server,
     dir: TempDir,
@@ -167,13 +169,21 @@ async fn wait(f: impl Fn() -> bool) -> Result<()> {
 impl Rig {
     async fn new() -> Result<Self> {
         let dir = tempfile::tempdir()?;
+        let upgrading = Arc::new(AtomicBool::new(false));
+        let check = upgrading.clone();
         let home = Home::new(
             trust(dir.path(), "home", Role::Home)?,
             dir.path().join("jobs"),
             vec![CPU],
-        )?;
+        )?
+        .with_upgrade_check(move || check.load(SeqCst));
         let server = home.listen(LAN).await?;
-        Ok(Self { home, server, dir })
+        Ok(Self {
+            upgrading,
+            home,
+            server,
+            dir,
+        })
     }
 
     async fn prepare(
@@ -205,7 +215,13 @@ impl Rig {
 
     async fn pair_with_limit(&self, name: &str, limit: Option<u64>) -> Result<Client> {
         let (worker, lane, invite) = self.prepare(name, CPU).await?;
-        let worker = Arc::new(Arc::into_inner(worker).unwrap().with_scene_quota(limit));
+        let check = self.upgrading.clone();
+        let worker = Arc::new(
+            Arc::into_inner(worker)
+                .unwrap()
+                .with_scene_quota(limit)
+                .with_upgrade_check(move || check.load(SeqCst)),
+        );
         let session = worker.connect(Some(&invite.encode())).await?;
         let peer = worker.clone();
         let task = tokio::spawn(async move { peer.serve(session).await });
@@ -559,6 +575,8 @@ async fn resume_reopens_the_store_but_never_reuses_an_attempt() -> Result<()> {
 /// Replay a heterogeneous preview without touching a GPU. The physical
 /// certification uses the same code with installed Cycles render children.
 struct Candidate {
+    pressure: AtomicBool,
+    reject_optix: bool,
     drift: bool,
     calls: AtomicUsize,
 }
@@ -566,7 +584,10 @@ struct Candidate {
 struct Gpu(Arc<Candidate>, Device);
 impl Renderer for Gpu {
     async fn warmup(&self) -> Result<(), Reason> {
-        if self.1 == Device::Optix {
+        if self.0.pressure.load(SeqCst) {
+            return Err(Reason::LocalPriority);
+        }
+        if self.1 == Device::Optix && self.0.reject_optix {
             return Err(Reason::Failed);
         }
         Ok(())
@@ -620,6 +641,8 @@ async fn mixed_gpu_needs_a_matching_abi_and_an_accepted_real_frame() -> Result<(
         .with_mixed_gpu_profiles(true);
         let server = home.listen(LAN).await?;
         let candidate = Arc::new(Candidate {
+            pressure: AtomicBool::new(false),
+            reject_optix: device == Device::Cuda,
             drift,
             calls: AtomicUsize::new(0),
         });
@@ -799,4 +822,88 @@ async fn large_scene_streams_to_a_verified_worker_spool() -> Result<()> {
     drop(run);
     client.stop().await?;
     rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn upgrade_drains_exactly_one_live_lease_and_fences_new_runs() -> Result<()> {
+    let rig = Rig::new().await?;
+    let client = rig.pair("old").await?;
+    client.lane.hold.store(true, SeqCst);
+    let run = rig.run()?;
+    wait(|| client.lane.active.load(SeqCst) == 1).await?;
+    let units = client.worker.snapshot()["workers"][0]["leased"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert!(units > 0);
+    rig.upgrading.store(true, SeqCst);
+    assert!(!rig.home.upgrade_ready());
+    assert!(!client.worker.upgrade_ready());
+    assert!(rig.home.start(spec(), GENERATION, scene())?.is_none());
+    client.lane.hold.store(false, SeqCst);
+    finish(run).await?;
+    wait(|| client.task.is_finished()).await?;
+    assert!(rig.home.upgrade_ready());
+    assert!(client.worker.upgrade_ready());
+    assert_eq!(client.lane.stopped.load(SeqCst), 0);
+    assert_eq!(client.lane.calls.load(SeqCst), units);
+    client.stop().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn contended_factory_probe_keeps_gpu_identity_and_resumes_credit() -> Result<()> {
+    for device in [Device::Metal, Device::Optix] {
+        let dir = tempfile::tempdir()?;
+        let cohort = Cohort { device, ..CPU };
+        let home = Home::new(
+            trust(dir.path(), "home", Role::Home)?,
+            dir.path().join("runs"),
+            vec![cohort],
+        )?;
+        let server = home.listen(LAN).await?;
+        let lane = Arc::new(Candidate {
+            pressure: AtomicBool::new(true),
+            reject_optix: false,
+            drift: false,
+            calls: AtomicUsize::new(0),
+        });
+        let worker = Arc::new(
+            Worker::bind(
+                trust(dir.path(), "peer", Role::Worker)?,
+                LAN,
+                dir.path().join("cache"),
+                cohort,
+                Gpu(lane.clone(), device),
+            )
+            .await?
+            .with_probe_retry(true),
+        );
+        let ticket = home
+            .host(worker.id(), GENERATION, server.address()?)?
+            .unwrap();
+        let session = worker.connect(Some(&ticket.encode())).await?;
+        let peer = worker.clone();
+        let task = tokio::spawn(async move { peer.serve(session).await });
+        wait(|| home.snapshot()["workers"][1]["reason"] == "local_priority").await?;
+        for status in [
+            &home.snapshot()["workers"][1],
+            &worker.snapshot()["workers"][0],
+        ] {
+            assert_eq!(status["cycles"], device.backend());
+            assert_eq!(status["state"], "yielded");
+            assert_eq!(status["reason"], "local_priority");
+        }
+        assert!(!worker.probe_failed());
+        assert!(!home.ready(GENERATION, device));
+        lane.pressure.store(false, SeqCst);
+        wait(|| home.ready(GENERATION, device)).await?;
+        assert_eq!(home.snapshot()["workers"][1]["cycles"], device.backend());
+        assert!(!worker.probe_failed());
+        task.abort();
+        let _ = task.await;
+        worker.shutdown().await?;
+        server.shutdown().await?;
+    }
+    Ok(())
 }

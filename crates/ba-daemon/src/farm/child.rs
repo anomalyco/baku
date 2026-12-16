@@ -81,6 +81,19 @@ const MAX_ORDINAL: u32 = (MAX_FRAME as u32) * 2;
 /// A recipe table index is bounded to a small u16-sized table in v1.
 const MAX_RECIPE_INDEX: u32 = 0;
 
+/// Private process status, never supplied by a peer. A failed containment
+/// proof, slot denial, timeout or lost pipe must not select a different GPU.
+pub(super) const BACKEND_UNAVAILABLE: i32 = 78;
+
+#[derive(Debug)]
+pub(super) struct BackendUnavailable;
+
+impl std::fmt::Display for BackendUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("factory probe could not initialize the requested GPU")
+    }
+}
+
 /// Read the initial task and render it. A retained Metal probe can then
 /// acknowledge more units of its one sealed offer.
 pub(super) fn serve() -> Result<()> {
@@ -127,7 +140,16 @@ pub(super) fn serve() -> Result<()> {
     };
 
     let gpu = !matches!(task.recipe.device, Device::Cpu);
-    let engine = BlenderEngine::init_default(gpu).context("cannot initialise Blender")?;
+    let backend = |error: anyhow::Error| {
+        if task.probe && gpu {
+            error.context(BackendUnavailable)
+        } else {
+            error
+        }
+    };
+    let engine = BlenderEngine::init_default(gpu)
+        .context("cannot initialise Blender")
+        .map_err(backend)?;
 
     // Baku always compiles auto-run off, but verify what this library reports
     // before opening a file: a mismatched build must not run scene scripts.
@@ -148,7 +170,7 @@ pub(super) fn serve() -> Result<()> {
         engine.rna_set_str("scene.render.engine", "CYCLES")?;
         engine.rna_set_str("scene.cycles.device", if gpu { "GPU" } else { "CPU" })?;
     }
-    ensure_backend(&engine, task.recipe)?;
+    ensure_backend(&engine, task.recipe).map_err(backend)?;
 
     #[cfg(target_os = "macos")]
     let started = super::timestamp_us();
@@ -162,7 +184,7 @@ pub(super) fn serve() -> Result<()> {
         bound.finish()?;
     }
     if gpu && !matches!(blender_sys::cycles_kernels_state(), "none" | "ready") {
-        bail!("Cycles kernels not ready");
+        return Err(backend(anyhow!("Cycles kernels not ready")));
     }
     validate_frame(&frame, dimensions)?;
     prepared.write_frame(&frame)?;

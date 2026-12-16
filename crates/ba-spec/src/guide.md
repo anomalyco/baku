@@ -329,6 +329,8 @@ farm
   At home: ba --session NAME worker host <worker-id>; paste the printed ticket into that
   prompt. The grant shares the session's whole scene. ba status shows the lanes (idle: ready);
   renders then use them with no extra parameters. ba worker revoke <id> removes access.
+  Workers prefer GPU. A CPU pin in farm-policy.json overrides AUTO; yielded means local work has priority.
+  ba update restarts idle brokers; active workers finish their lease first.
   render.sequence --farm-calibration default compares mixed profiles on the first frame:
   mean channel difference <= 2 and p99.99 <= 32 (8-bit). strict uses max <= 32 instead;
   off skips comparison for trusted fleets. See ba status → farm.jobs[].calibration.
@@ -393,7 +395,7 @@ physics
   keyed collection (output_object, default FluidGPU); save the .blend for self-contained playback.
   .bfluid = Baku Fluid, a generic binary fluid cache for water, beer, espresso, honey, blood, etc.
   For lightweight render.sequence playback, save the scene and set a proxy mesh object's
-  baku_fluid_sequence_dir to "//take" and baku_fluid_layer to "liquid" or "spray".
+  baku_fluid_sequence_dir to "//take" and baku_fluid_layer to liquid, spray, wetting, thin_film or shallow_water.
   Keep sequence.json and .scalars companions. Use Blender Volume sequences for smoke/fire (.vdb).
   Farm workers receive only referenced samples under the saved scene's folder.
   take.gpu_fluid.layers lists the sampled tracks. liquid: .bfluid mesh + velocity;

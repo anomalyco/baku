@@ -36,6 +36,11 @@ administrator also provisions a same-user login service; a private override
 of the runtime/config/state tree stays private to that invocation. A stopped
 broker preserves trust. The last revoke disables the role.
 
+Direct installs follow the atomic `current` switch on `ba update`. Home finishes
+existing runs and the worker finishes its current lease before restarting.
+The update receipt reports `farm_restarted` or a `farm_deferred` reason.
+Brokers predating this handover need a one-time restart when idle.
+
 ## What can run
 
 GPU sequences on clean builds can use different native profiles after a
@@ -73,8 +78,9 @@ warmups, image-only sheets, stills, other engines and bakes keep the existing
 local path. Missing eligible sheet cells retain their order and duplicates.
 
 For `render.sequence`, `.bfluid` means **Baku Fluid**. On a mesh object set
-`baku_fluid_sequence_dir` to `//take` and `baku_fluid_layer` to `liquid`
-or `spray`. A `baku_fluid_path` such as `//take/frame_0001.bfluid` also
+`baku_fluid_sequence_dir` to `//take` and `baku_fluid_layer` to `liquid`,
+`spray`, `wetting`, `thin_film` or `shallow_water`. Spray also supports native
+point clouds and carries foam, bubbles and indexed optical attributes. A `baku_fluid_path` such as `//take/frame_0001.bfluid` also
 works for numbered liquid files. Native Volume `.vdb` sequences follow
 Blender's start, offset, duration and repeat mode. Keep files beneath the
 saved scene directory or set `BAKU_FARM_FLUID_ROOT` on home to the absolute
@@ -134,7 +140,10 @@ Wait for `idle` on home and use `render.sequence --device GPU` or `--device AUTO
 automatically. A scene with OptiX denoising enabled uses OpenImageDenoise on
 non-OptiX backends for that render only. The saved scene keeps its original setting.
 
-Worker policy `device` can pin one backend. `GPU` tries platform GPU candidates;
+Worker policy `device` can pin one backend. Remove a `"CPU"` pin to restore
+GPU-first discovery. `gpu: "off"`, zero GPU slots or `--farm-worker --resume --cpu`
+disable GPU use. Local contention yields the same device until capacity returns.
+`GPU` tries platform GPU candidates;
 `AUTO` can also advertise a CPU lane if no GPU probe succeeds. A worker gets
 credit only after its contained reference render passes. A CPU lane never takes
 a GPU lease. Set `"mixed":false` on both ends for strict matching, or

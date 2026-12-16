@@ -278,6 +278,7 @@ pub(crate) struct Shared {
     pub handshakes: Semaphore,
     pub check: Box<CheckGrant>,
     decode: Box<Decode>,
+    upgrading: Box<dyn Fn() -> bool + Send + Sync>,
     #[cfg(feature = "test-hooks")]
     pub clock: Option<Mutex<Instant>>,
 }
@@ -309,6 +310,7 @@ impl Home {
             handshakes: Semaphore::new(MAX_PEERS),
             check: Box::new(|_, _| true),
             decode: Box::new(png::canonical),
+            upgrading: Box::new(|| false),
             #[cfg(feature = "test-hooks")]
             clock: None,
         })))
@@ -383,6 +385,20 @@ impl Home {
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
         self.0.state.lock().expect("farm authority poisoned")
+    }
+
+    /// The check must stay true once triggered. Serialize it with the run
+    /// insertion below, so a draining broker cannot race a new render.
+    pub fn with_upgrade_check(mut self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("configure before sharing")
+            .upgrading = Box::new(check);
+        self
+    }
+
+    pub fn upgrade_ready(&self) -> bool {
+        let state = self.lock();
+        (self.0.upgrading)() && state.runs.is_empty()
     }
 
     pub fn active(&self) -> bool {
@@ -571,13 +587,14 @@ impl Home {
 
     fn can_offer(&self, generation: Id, device: Device, sequence: bool) -> bool {
         let s = self.lock();
-        s.peers.iter().any(|(id, p)| {
-            p.state == "idle"
-                && (sequence || self.exact(p.cohort, device))
-                && self.matches(p.cohort, device)
-                && s.trust.allowed(*id, generation)
-                && p.conn.open()
-        })
+        !(self.0.upgrading)()
+            && s.peers.iter().any(|(id, p)| {
+                p.state == "idle"
+                    && (sequence || self.exact(p.cohort, device))
+                    && self.matches(p.cohort, device)
+                    && s.trust.allowed(*id, generation)
+                    && p.conn.open()
+            })
     }
 
     /// Space on the filesystem where the broker stages actor uploads.
@@ -641,6 +658,9 @@ impl Home {
         let id = random();
         let mut scheduler = Scheduler::new(&spec.frames, spec.chunk_size)?;
         let mut s = self.lock();
+        if (self.0.upgrading)() {
+            return Ok(None);
+        }
         ensure!(
             s.runs.len() < MAX_RUNS && !s.runs.contains_key(&id),
             "farm saturated"
