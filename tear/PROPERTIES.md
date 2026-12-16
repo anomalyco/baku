@@ -124,6 +124,12 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
   it, then reopen and seek the cache. Wet sample IDs persist and the closed
   film's back vertices remain at the authored local offset on every seek.
 
+### P-TEX texture extraction (`ba-imaging`)
+- **P-TEX-1** Perspective quads map corners and round-trip within 0.5 pixel.
+- **P-TEX-2** Tile edges match exactly. Sparse push-pull fills every hole with finite colour without inventing confidence.
+- **P-TEX-3** Delighting reduces a multiplicative gradient by over half while preserving RGB ratios.
+- **P-TEX-4** BVH visibility obeys segment bounds, receiver exclusion and monotonicity under added occluders.
+
 ### P-IMG imaging (`ba-imaging`)
 - **P-IMG-1** Contact sheet: `auto_cols` and sheet dimensions follow the documented formula, every
   tile lands in its cell (solid tiles probed by pixel), labels stay inside their tile, the pixel

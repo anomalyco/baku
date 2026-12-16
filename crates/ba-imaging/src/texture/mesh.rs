@@ -1,0 +1,207 @@
+use anyhow::{Context, Result, bail, ensure};
+use glam::{Mat4, Vec2, Vec3};
+use serde::Deserialize;
+use std::path::Path;
+
+pub(super) struct Face {
+    pub pos: [Vec3; 3],
+    pub uv: [Vec2; 3],
+    pub weight: [f32; 3],
+    pub normal: Vec3,
+    pub selected: bool,
+}
+
+pub struct Mesh(pub(super) Vec<Face>);
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Buffers {
+    positions: Vec<[f32; 3]>,
+    #[serde(default)]
+    uvs: Vec<[f32; 2]>,
+    triangles: Vec<[usize; 3]>,
+    #[serde(default)]
+    weights: Vec<f32>,
+    #[serde(default)]
+    materials: Vec<String>,
+}
+impl Mesh {
+    pub fn load(path: &Path, material: Option<&str>) -> Result<Self> {
+        let mut mesh = Self(Vec::new());
+        match path
+            .extension()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "json" => mesh.append(serde_json::from_slice(&std::fs::read(path)?)?, material)?,
+            "obj" => {
+                let (objects, mats) = tobj::load_obj(
+                    path,
+                    &tobj::LoadOptions {
+                        triangulate: true,
+                        single_index: true,
+                        ..Default::default()
+                    },
+                )?;
+                let mats = mats.unwrap_or_default();
+                for obj in objects {
+                    let m = obj.mesh;
+                    let name = m
+                        .material_id
+                        .and_then(|i| mats.get(i))
+                        .map_or(obj.name, |m| m.name.clone());
+                    mesh.append(
+                        Buffers {
+                            positions: m
+                                .positions
+                                .as_chunks::<3>()
+                                .0
+                                .iter()
+                                .map(|v| [v[0], v[1], v[2]])
+                                .collect(),
+                            uvs: m
+                                .texcoords
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|v| [v[0], v[1]])
+                                .collect(),
+                            triangles: m
+                                .indices
+                                .as_chunks::<3>()
+                                .0
+                                .iter()
+                                .map(|v| [v[0] as usize, v[1] as usize, v[2] as usize])
+                                .collect(),
+                            materials: vec![name; m.indices.len() / 3],
+                            ..Default::default()
+                        },
+                        material,
+                    )?;
+                }
+            }
+            "glb" => {
+                let glb = gltf::Gltf::open(path)?;
+                let data = glb
+                    .blob
+                    .as_deref()
+                    .context("expected embedded GLB buffers")?;
+                let scene = glb
+                    .default_scene()
+                    .or_else(|| glb.scenes().next())
+                    .context("missing scene")?;
+                let mut queue: Vec<_> = scene.nodes().map(|n| (n, Mat4::IDENTITY)).collect();
+                let mut seen = std::collections::HashSet::new();
+                while let Some((node, parent)) = queue.pop() {
+                    ensure!(seen.insert(node.index()), "repeated GLB node");
+                    let transform = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
+                    queue.extend(node.children().map(|child| (child, transform)));
+                    let Some(m) = node.mesh() else { continue };
+                    for p in m.primitives() {
+                        ensure!(
+                            p.mode() == gltf::mesh::Mode::Triangles,
+                            "only GLB triangles supported"
+                        );
+                        let reader = p.reader(|b| (b.index() == 0).then_some(data));
+                        let positions: Vec<_> = reader
+                            .read_positions()
+                            .context("missing POSITION")?
+                            .map(|v| transform.transform_point3(Vec3::from_array(v)).to_array())
+                            .collect();
+                        let uvs = reader
+                            .read_tex_coords(0)
+                            .map(|uv| uv.into_f32().map(|[u, v]| [u, 1. - v]).collect())
+                            .unwrap_or_default();
+                        let indices = if p.indices().is_some() {
+                            reader
+                                .read_indices()
+                                .context("bad GLB indices")?
+                                .into_u32()
+                                .map(|i| i as usize)
+                                .collect()
+                        } else {
+                            (0..positions.len()).collect::<Vec<_>>()
+                        };
+                        ensure!(indices.len() % 3 == 0, "incomplete triangle");
+                        let flip = transform.determinant() < 0.;
+                        let triangles = indices
+                            .as_chunks::<3>()
+                            .0
+                            .iter()
+                            .map(|v| {
+                                if flip {
+                                    [v[0], v[2], v[1]]
+                                } else {
+                                    [v[0], v[1], v[2]]
+                                }
+                            })
+                            .collect();
+                        let name = p.material().name().or(node.name()).unwrap_or("");
+                        mesh.append(
+                            Buffers {
+                                positions,
+                                uvs,
+                                triangles,
+                                materials: vec![name.to_owned(); indices.len() / 3],
+                                ..Default::default()
+                            },
+                            material,
+                        )?;
+                    }
+                }
+            }
+            _ => bail!("expected a .glb, .obj or .json mesh"),
+        }
+        ensure!(
+            mesh.0.iter().any(|f| f.selected),
+            "no selected faces with UVs"
+        );
+        Ok(mesh)
+    }
+    fn append(&mut self, b: Buffers, material: Option<&str>) -> Result<()> {
+        let n = b.positions.len();
+        ensure!(
+            b.positions.iter().flatten().all(|v| v.is_finite())
+                && b.uvs.iter().flatten().all(|v| v.is_finite()),
+            "non-finite mesh"
+        );
+        ensure!(
+            b.uvs.is_empty() || b.uvs.len() == n,
+            "expected one UV per vertex"
+        );
+        ensure!(
+            b.weights.is_empty()
+                || b.weights.len() == n && b.weights.iter().all(|v| (0.0..=1.).contains(v)),
+            "expected vertex weights in 0..1"
+        );
+        ensure!(
+            b.materials.is_empty() || b.materials.len() == b.triangles.len(),
+            "expected one material per triangle"
+        );
+        for (i, idx) in b.triangles.into_iter().enumerate() {
+            ensure!(
+                idx.iter().all(|&v| v < n),
+                "triangle index outside positions"
+            );
+            let pos = idx.map(|v| Vec3::from_array(b.positions[v]));
+            let uv = idx.map(|v| Vec2::from_array(b.uvs.get(v).copied().unwrap_or_default()));
+            let normal = (pos[1] - pos[0]).cross(pos[2] - pos[0]).normalize_or_zero();
+            let weight = idx.map(|v| b.weights.get(v).copied().unwrap_or(1.));
+            let selected = !b.uvs.is_empty()
+                && weight.iter().any(|&w| w > 0.)
+                && material.is_none_or(|m| b.materials.get(i).is_some_and(|s| s == m));
+            if normal != Vec3::ZERO {
+                self.0.push(Face {
+                    pos,
+                    uv,
+                    weight,
+                    normal,
+                    selected,
+                });
+            }
+        }
+        Ok(())
+    }
+}
