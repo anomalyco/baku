@@ -11,7 +11,11 @@ use crate::handlers::asset::rna::{Arg, R};
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::{BlenderEngine, rna};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 const RAW_FLOAT: i32 = 5;
 /// The only operators whose pixels may cross an isolated bake.
@@ -258,6 +262,7 @@ fn restore_buffers(
         if worker && (width, height) == (w, h) && old == bytes {
             continue;
         }
+        require_writable_pixels(R(image.handle), &name)?;
         transfers.push(Transfer {
             image,
             pixels: bytes,
@@ -519,13 +524,14 @@ fn covers(uv: [[f32; 2]; 3], w: u32, h: u32) -> bool {
     false
 }
 
-pub(crate) type Targets = BTreeMap<String, std::collections::BTreeSet<String>>;
+pub(crate) type Targets = BTreeMap<String, BTreeSet<String>>;
 
 #[derive(Default)]
 struct Plan {
     targets: Targets,
-    unused: std::collections::BTreeSet<String>,
+    unused: BTreeSet<String>,
     selected_to_active: bool,
+    clear: bool,
     // The viewport UVs cannot certify a render-only modifier stack.
     render_only: BTreeMap<String, String>,
 }
@@ -585,7 +591,7 @@ fn object_targets(
     let mut names = vec![None; slots.len()];
     let mut pending = BTreeMap::new();
     for (i, slot) in slots.into_iter().enumerate() {
-        if !used[i] && isolated {
+        if !used[i] && (isolated || !plan.clear) {
             continue;
         }
         let Some(mat) = slot.opt("material").map_err(invalid)? else {
@@ -607,6 +613,7 @@ fn object_targets(
         };
         let image = image.opt("original").map_err(invalid)?.unwrap_or(image);
         let name = image.string("name_full").map_err(invalid)?;
+        require_writable_pixels(image, &name)?;
         if !used[i] {
             plan.unused.insert(name);
             continue;
@@ -714,6 +721,13 @@ fn build_plan(
             .map_err(invalid)?;
         let mut out = Plan {
             selected_to_active: selected,
+            clear: args
+                .get("use_clear")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    crate::handlers::scene::rna_opt(engine, "scene.render.bake.use_clear")
+                        != Some(Value::Bool(false))
+                }),
             ..Default::default()
         };
         let layer = args["uv_layer"].as_str().unwrap_or("");
@@ -758,6 +772,23 @@ pub fn execute_worker(
     run(eng, op, args, overrides, true, Some(dir))
 }
 
+/// The fourth field of the shim's property descriptor is the read-only
+/// flag. It describes the RNA type, not per-ID restrictions: Image.pixels
+/// isn't overridable even on an editable library override.
+fn require_writable_pixels(image: R, name: &str) -> Result<(), CommandError> {
+    let pixels = prop(image.0, "pixels")? as usize;
+    let writable = crate::mirror::descriptor(image.0).is_some_and(|ty| ty["props"][pixels][3] == 0);
+    if !writable
+        || !image.boolean("is_editable").map_err(invalid)?
+        || image.opt("override_library").map_err(invalid)?.is_some()
+    {
+        return Err(invalid(format!(
+            "read-only pixels on image '{name}'; bake into a writable local image"
+        )));
+    }
+    Ok(())
+}
+
 /// Only names and owned values cross the operator boundary. In particular
 /// the evaluated mesh handles used for planning must not be reused here.
 fn preserving<T>(
@@ -777,9 +808,7 @@ fn preserving<T>(
                 )));
             }
             let image = R(im.handle);
-            if !image.boolean("is_editable").map_err(invalid)? {
-                return Err(invalid(format!("cannot restore read-only image '{name}'")));
-            }
+            require_writable_pixels(image, &name)?;
             let (_, _, len) = im.shape()?;
             let pixels = image.pixels().map_err(invalid)?;
             // RNA rejects wrong lengths and non-finite values on foreach_set.
@@ -864,7 +893,15 @@ fn check_mask(
     args: &Value,
     overrides: &Value,
     plan: &Plan,
-) -> Result<(), CommandError> {
+) -> Result<BTreeSet<String>, CommandError> {
+    // Only an image used exclusively by render-dependent objects can
+    // be optional. One hit on any of those objects keeps the image.
+    let mut unhit: BTreeSet<_> = plan
+        .targets
+        .iter()
+        .filter(|(_, objects)| objects.iter().all(|o| plan.render_only.contains_key(o)))
+        .map(|(name, _)| name.clone())
+        .collect();
     let mut probe = args.clone();
     probe["type"] = json!("NORMAL");
     probe["normal_space"] = json!("OBJECT");
@@ -906,25 +943,35 @@ fn check_mask(
             }
             crate::mirror::with_scope(|| {
                 let all = images()?;
+                let modifier = plan.render_only.get(object);
+                let mut covered = false;
                 for &name in &names {
                     let pixels = R(all[name].handle).pixels().map_err(invalid)?;
-                    if pixels.as_chunks::<4>().0.iter().all(|p| *p == MARK) {
-                        let why = if let Some(modifier) = plan.render_only.get(object) {
-                            format!(
-                                "no render UV coverage; check modifier '{modifier}' and its render visibility"
-                            )
-                        } else {
-                            "no projection rays hit; check selected sources, cage and ray distance"
-                                .into()
-                        };
-                        return Err(empty(name, object, &why));
+                    if pixels.as_chunks::<4>().0.iter().any(|p| *p != MARK) {
+                        covered = true;
+                        unhit.remove(name);
+                    } else if modifier.is_none() {
+                        return Err(empty(
+                            name,
+                            object,
+                            "no projection rays hit; check selected sources, cage and ray distance",
+                        ));
                     }
+                }
+                if !covered && let Some(modifier) = modifier {
+                    return Err(empty(
+                        names[0],
+                        object,
+                        &format!(
+                            "no render UV coverage; check modifier '{modifier}' and its render visibility"
+                        ),
+                    ));
                 }
                 Ok(())
             })
         })?;
     }
-    Ok(())
+    Ok(unhit)
 }
 
 pub(crate) fn run(
@@ -939,22 +986,16 @@ pub(crate) fn run(
         eng.depsgraph_update()
             .map_err(crate::handlers::session::map_shim_err)?;
     }
-    let plan = build_plan(eng, op, args, overrides, isolated)?;
+    let mut plan = build_plan(eng, op, args, overrides, isolated)?;
     if plan.selected_to_active || !plan.render_only.is_empty() {
-        check_mask(eng, args, overrides, &plan)?;
+        let unhit = check_mask(eng, args, overrides, &plan)?;
+        plan.unused.extend(unhit);
     }
     let targets = plan.targets;
-    // Blender clears selected textures in every slot, even those without
-    // polygons. The worker returns only used targets; protect local ones.
-    let clear = args
-        .get("use_clear")
-        .and_then(Value::as_bool)
-        .unwrap_or_else(|| {
-            crate::handlers::scene::rna_opt(eng, "scene.render.bake.use_clear")
-                != Some(Value::Bool(false))
-        });
+    // Even a candidate with no render-time faces is cleared by Blender.
+    // Preserve it on the worker too, since it belongs to the transfer set.
     let bake = || call(eng, op, args, overrides);
-    let raw = if clear && !plan.unused.is_empty() {
+    let raw = if plan.clear && !plan.unused.is_empty() {
         preserving(plan.unused.into_iter(), bake)?
     } else {
         bake()?
@@ -1152,6 +1193,81 @@ mod tests {
                 "#,
                 );
                 assert_eq!(out, json!([1, 1]));
+            });
+        }
+
+        #[test]
+        fn solidify_keeps_unused_candidate_pixels() {
+            shared_engine(|eng| {
+                eng.file_reset(64, 64, 1, 24).unwrap();
+                script(
+                    eng,
+                    &[
+                        PLANE,
+                        r#"
+                    material("Back",[0,1,0,1]);
+                    material("Spare",[0,0,1,1]);
+                    D.images["Spare"].pixels[0]=1;
+                    const mod=ob.modifiers.new("BackFace","SOLIDIFY");
+                    mod.show_viewport=false;mod.material_offset=1;
+                "#,
+                    ]
+                    .concat(),
+                );
+                let targets = plan(
+                    eng,
+                    "object.bake",
+                    &json!({"type":"EMIT"}),
+                    &Value::Null,
+                    true,
+                )
+                .unwrap();
+                assert_eq!(targets.len(), 3, "{targets:?}");
+                let result = script(
+                    eng,
+                    r#"
+                    const status=bpy.ops.object.bake({type:"EMIT",use_clear:true,margin:0});
+                    return [status,D.images["Front"].pixels[0],D.images["Back"].pixels[1],D.images["Spare"].pixels[0]];
+                "#,
+                );
+                assert_eq!(result, json!([["FINISHED"], 1, 1, 1]));
+            });
+        }
+
+        #[test]
+        fn editable_library_override_is_rejected_before_clearing_any_image() {
+            shared_engine(|eng| {
+                eng.file_reset(64, 64, 1, 24).unwrap();
+                let dir = tempfile::tempdir().unwrap();
+                let path = json!(dir.path().join("source.blend"));
+                script(
+                    eng,
+                    &format!(
+                        r#"
+                    D.images.new("Linked",8,8).use_fake_user=true;
+                    await ba.session.save({{path:{path}}});
+                "#
+                    ),
+                );
+                eng.file_reset(64, 64, 1, 24).unwrap();
+                let out=script(eng,&[PLANE,&format!("const path={path};"),r#"
+                    const ref=D.libraries.load(path,{images:["Linked"],link:true}).images[0];
+                    bpy.ops.mesh.primitive_plane_add();
+                    const m=D.materials.new("Second");m.use_nodes=true;C.active_object.data.materials.append(m);
+                    const n=m.node_tree.nodes.new("ShaderNodeTexImage");n.image=ref;m.node_tree.nodes.active=n;
+                    const override=ref.override_create({remap_local_usages:true});
+                    n.image=override;
+                    ob.select_set(true);
+                    D.images["Front"].pixels[2]=1;
+                    let error="";
+                    try {bpy.ops.object.bake({type:"EMIT",use_clear:true});}catch(e){error=String(e);}
+                    return [override.is_editable,!!override.override_library,D.images["Front"].pixels[2],error];
+                "#].concat());
+                assert_eq!(out[0], true, "{out}");
+                assert_eq!(out[1], true, "{out}");
+                assert_eq!(out[2], 1, "{out}");
+                let err = out[3].as_str().unwrap();
+                assert!(err.contains("read-only") && err.contains("Linked"), "{out}");
             });
         }
     }
