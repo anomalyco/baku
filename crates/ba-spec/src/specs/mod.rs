@@ -12,6 +12,7 @@ pub mod script;
 pub mod session;
 pub mod snapshot;
 pub mod spatial;
+pub mod texture;
 
 use crate::job_options;
 use crate::schema::CommandSpec;
@@ -36,6 +37,7 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
         "bake" => bake::specs(),
         "asset" => asset::specs(),
         "image" => image::specs(),
+        "texture" => texture::specs(),
         "schema" => schema::specs(),
         "script" => script::specs(),
         _ => return None,
@@ -68,6 +70,7 @@ pub fn all_specs() -> Vec<CommandSpec> {
     out.extend(schema::specs());
     out.extend(script::specs());
     out.extend(spatial::specs());
+    out.extend(texture::specs());
     out.into_iter()
         .map(with_render_status)
         .map(job_options::merge_into)

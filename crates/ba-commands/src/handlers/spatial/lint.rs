@@ -21,6 +21,49 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+#[cfg(feature = "script")]
+pub(crate) fn mesh_distances(
+    object: crate::handlers::asset::rna::R,
+    positions: &[[f32; 3]],
+) -> Result<Vec<f32>, String> {
+    use crate::handlers::asset::{rna::R, unit_scale_cm};
+    let mesh = object.ptr("data")?;
+    mesh.invoke("calc_loop_triangles")?;
+    let indices = mesh.ptr("loop_triangles")?.ints("vertices", 3)?;
+    if indices.is_empty() {
+        return Err("No triangles to measure".into());
+    }
+    let faces: Vec<_> = indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|t| t.map(|i| i as usize))
+        .collect();
+    let world = object.matrix("matrix_world")?.as_dmat4();
+    let points: Vec<_> = mesh
+        .ptr("vertices")?
+        .floats("co", 3)?
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|v| world.transform_point3(glam::Vec3::from(*v).as_dvec3()))
+        .collect();
+    if points.iter().any(|p| !p.is_finite()) {
+        return Err("Non-finite world coordinates".into());
+    }
+    let surface = geometry::Surface::new(&points, &faces);
+    let metres = unit_scale_cm(R::context()?.ptr("scene")?) / 100.;
+    let mut distances = vec![0.; positions.len()];
+    parallel_mut(&mut distances, 1024, |i, d| {
+        let p = glam::Vec3::from(positions[i]).as_dvec3();
+        *d = (surface.signed_distance(p) * metres) as f32;
+    });
+    if distances.iter().any(|d| !d.is_finite()) {
+        return Err("No finite surface distance".into());
+    }
+    Ok(distances)
+}
+
 fn frames(params: &Value) -> Result<Option<Vec<i64>>, CommandError> {
     let bad = || {
         validation(

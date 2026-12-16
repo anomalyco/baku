@@ -884,7 +884,7 @@ pub(crate) use vm::{KeptPixels, keep_unsaved_pixels, restore_unsaved_pixels};
 
 /// GPU bakes reached through ba.bake.physics use the same run roots as ba.fluid.
 #[cfg(feature = "script")]
-pub(crate) use vm::resolved_cache_dirs;
+pub(crate) use vm::{active_file_roots, resolved_cache_dirs};
 
 #[cfg(not(feature = "script"))]
 pub(crate) fn resolved_cache_dirs(
@@ -1120,6 +1120,9 @@ mod vm {
                         | "camera.project"
                         | "config.get"
                         | "image.save"
+                        | "texture.project"
+                        | "texture.delight"
+                        | "texture.extract"
                         | "mesh.bmesh_ops"
                         | "scene.inspect"
                         | "scene.object_inspect"
@@ -1191,6 +1194,10 @@ mod vm {
     /// The policy of the run on this thread.
     fn policy() -> Option<Arc<Policy>> {
         POLICY.with(|p| p.borrow().clone())
+    }
+
+    pub(crate) fn active_file_roots() -> Option<Arc<crate::handlers::script_fs::Roots>> {
+        policy().map(|p| Arc::clone(&p.fs))
     }
 
     /// The type and function name of an RNA call, from the type description the binding caches.
@@ -3254,6 +3261,15 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         if NOT_WRITTEN.contains(&cmd) {
             return;
         }
+        if cmd.starts_with("texture.")
+            && let Some(paths) = value["files"].as_array()
+        {
+            for path in paths.iter().filter_map(Value::as_str) {
+                if run.files.len() < MAX_FILES && !run.files.iter().any(|f| f == path) {
+                    run.files.push(path.to_owned());
+                }
+            }
+        }
         const FILES: [&str; 6] = [".png", ".jpg", ".jpeg", ".exr", ".mp4", ".blend"];
         for key in ["path", "out_path", "mp4", "video", "video_path"] {
             if let Some(path) = value.get(key).and_then(Value::as_str)
@@ -4065,6 +4081,42 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 None => return Ok(dirs),
             },
         };
+        // Resolve map writes before prepare(bake) captures the pre-run
+        // scene, including flat calls and the capillary spelling. The
+        // handler also resolves immediately before using each path.
+        if !reading {
+            let water = effective.get("shallow_water");
+            for (name, section) in [
+                (
+                    "shallow_water.textures",
+                    water.and_then(|w| w.get("textures")),
+                ),
+                (
+                    "shallow_water.capillary.textures",
+                    water.and_then(|w| w.pointer("/capillary/textures")),
+                ),
+                (
+                    "wetting.bake_uv",
+                    effective.get("wetting").and_then(|w| w.get("bake_uv")),
+                ),
+            ] {
+                let Some(raw) = section
+                    .and_then(|v| v.get("out_dir"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let raw = raw.trim();
+                let full = policy.fs.resolve("write", raw, true).map_err(|why| {
+                    CommandError::new(
+                        ErrorCode::ValidationError,
+                        format!("fluid.solve {name}.out_dir: {why}"),
+                    )
+                })?;
+                policy.fs.check_cache_dir(raw, &full)?;
+            }
+        }
+
         for (key, slot) in [
             ("vdb_dir", &mut dirs.vdb_dir),
             ("bfluid_dir", &mut dirs.bfluid_dir),
@@ -4679,8 +4731,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     }
 
     /// Run a bulk.* call's work with the session and turn its reply into the program's value.
-    /// A read-only one (bulk.mesh_read or bulk.vertex_group_weights) keeps the pre-run state unsaved and the
-    /// scene clean: it reads the mesh and changes nothing.
+    /// A read-only call keeps the pre-run state unsaved and the scene clean.
     fn host_call(
         name: &'static str,
         location: Option<(u32, u32)>,
@@ -4766,6 +4817,21 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 }),
             )
         });
+        let distance = HostFunction::new(move |args, call| {
+            let parsed = bulk_arg("bulk.mesh_distance", args.first()).map(|arg| {
+                let positions = typed(arg.get("positions"), TypedKind::F32, f32::from_le_bytes)
+                    .expect("validated positions");
+                (string_field(arg, "object"), positions)
+            });
+            host_call(
+                "bulk.mesh_distance",
+                call.location(),
+                Box::new(move |_| {
+                    let (object, positions) = parsed?;
+                    crate::handlers::bulk::mesh_distance(&object, &positions).map(Reply::Mesh)
+                }),
+            )
+        });
         let upload = HostFunction::new(move |args, call| {
             let mesh = bulk_arg("bulk.mesh_upload", args.first()).map(mesh_arrays);
             host_call(
@@ -4833,6 +4899,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         HostValue::Object(vec![
             ("mesh_upload".into(), HostValue::Function(upload)),
             ("mesh_read".into(), HostValue::Function(read)),
+            ("mesh_distance".into(), HostValue::Function(distance)),
             ("vertex_groups".into(), HostValue::Function(vertex_groups)),
             ("vertex_group_weights".into(), HostValue::Function(weights)),
         ])

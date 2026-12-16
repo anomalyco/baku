@@ -53,7 +53,7 @@ impl SpecRegistry {
     pub fn mcp_commands(&self) -> Vec<&CommandSpec> {
         self.specs
             .values()
-            .filter(|s| s.name != "scene.lint")
+            .filter(|s| s.name != "scene.lint" && s.category != "texture")
             .collect()
     }
 

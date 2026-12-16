@@ -96,6 +96,33 @@ pub fn specs() -> Vec<CommandSpec> {
             plane:CommandPlane::Scene,
         },
         CommandSpec {
+            name: "bulk.mesh_distance".into(),
+            category: "bulk".into(),
+            summary: "Nearest distances to an evaluated mesh surface in metres.".into(),
+            description: "In script.run use bulk.mesh_distance (also ba.bulk). Includes viewport modifiers at the current frame. Negative inside a consistently wound closed manifold; open meshes give unsigned distances. Requires at least one triangle.".into(),
+            side_effects: "None.".into(),
+            cost_hint: "One world-space BVH per batch; no JSON.".into(),
+            params_schema: json!({
+                "type":"object", "required":["object","positions"], "additionalProperties":false,
+                "properties":{
+                    "object":{"type":"string","description":"Mesh object name."},
+                    "positions":{"type":"Float32Array","description":"Finite world XYZ triples in Blender units."}
+                }
+            }),
+            result_schema: json!({
+                "type":"object", "required":["distances"],
+                "properties":{"distances":{"type":"Float32Array","description":"Signed metres in input order."}}
+            }),
+            examples: vec![CommandExample {
+                params: json!({"object":"Cube","positions":"new Float32Array([0,0,0, 2,0,0])"}),
+                note: "Measure two world points.".into(),
+            }],
+            mutating: false,
+            scene_write: crate::schema::SceneWrite::Never,
+            returns_image: false,
+            plane: CommandPlane::Scene,
+        },
+        CommandSpec {
             name: "bulk.vertex_groups".into(),
             category: "bulk".into(),
             summary: "Writes vertex-group weights from typed arrays, removes and clears groups.".into(),

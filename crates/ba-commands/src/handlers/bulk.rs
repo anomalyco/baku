@@ -53,6 +53,33 @@ pub(super) fn mesh_read(
     evaluated: bool,
     normals: bool,
 ) -> Result<HostValue, CommandError> {
+    with_mesh(name, evaluated, |source| {
+        snapshot(source.ptr("data")?, normals)
+    })
+}
+
+pub(super) fn mesh_distance(name: &str, positions: &[f32]) -> Result<HostValue, CommandError> {
+    let (points, remainder) = positions.as_chunks::<3>();
+    if !remainder.is_empty() || positions.iter().any(|v| !v.is_finite()) {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            "positions must contain finite XYZ triples",
+        ));
+    }
+    with_mesh(name, true, |source| {
+        let distances = super::spatial::mesh_distances(source, points)?;
+        Ok(HostValue::Object(vec![(
+            "distances".into(),
+            array(TypedKind::F32, &distances),
+        )]))
+    })
+}
+
+fn with_mesh(
+    name: &str,
+    evaluated: bool,
+    read: impl FnOnce(R) -> Result<HostValue, String>,
+) -> Result<HostValue, CommandError> {
     let failed = |message: String| {
         CommandError::new(
             ErrorCode::BlenderError,
@@ -81,5 +108,5 @@ pub(super) fn mesh_read(
     } else {
         ob
     };
-    snapshot(source.ptr("data").map_err(&failed)?, normals).map_err(failed)
+    read(source).map_err(failed)
 }

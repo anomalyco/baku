@@ -298,7 +298,7 @@ impl ToolIndex {
 /// Turn one command's spec into its modern tool: the routing fields of [`policy`], the
 /// session a creation tool returns, and clear creation/replacement wording. The registry
 /// spec itself is never mutated, so the daemon keeps its own schemas.
-fn address(spec: &mut CommandSpec, attach_only: bool) {
+pub(crate) fn address(spec: &mut CommandSpec, attach_only: bool) {
     let route = policy(&spec.name);
     if route == ToolPolicy::Local {
         return;

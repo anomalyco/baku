@@ -18,6 +18,7 @@ mod output;
 mod registry_cmds;
 mod session;
 mod tasks_cmd;
+mod texture;
 mod update;
 // The render-farm pairing verbs: CLI-side plumbing only, no farm code in this binary.
 #[cfg(feature = "farm")]
@@ -103,6 +104,7 @@ fn dispatch(argv: &[String]) -> i32 {
         Invocation::Run { cmd, args } if cmd == "gpu" => gpu_cmd::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "edit" => edit::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "image" => image::run(&globals, &args),
+        Invocation::Run { cmd, args } if cmd == "texture" => texture::run(&globals, &args),
         // The task system's words exist only while config `tasks` is on (plus the farm view of
         // `status` when config `farm` is); the config is read for them alone.
         Invocation::Run { cmd, args } if tasks_cmd::is_tasks_word(&cmd) => {

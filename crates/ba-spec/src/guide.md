@@ -177,6 +177,7 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
   const b = fs.read_bytes('frame.bin'); // little-endian xyz; reuse Int32Array topology
   bulk.mesh_upload({object:'Cloth', positions:new Float32Array(b.buffer,b.byteOffset,b.byteLength/4), face_vertices, face_sizes});
   bulk.mesh_read    {object:'Cube'} returns evaluated typed arrays; evaluated:false reads the base mesh
+  bulk.mesh_distance {object:'Cube',positions} world XYZ Float32Array to signed distances in metres
   bulk.*            typed arrays: mesh_upload, vertex_groups, vertex_group_weights;
                     mesh_upload takes Float32Array positions, Int32Array or Uint32Array face_vertices and face_sizes.
                     Optional: Int32Array material_indices per face, Float32Array uvs per corner,
@@ -420,6 +421,8 @@ physics
   See bake.physics (full) for layers, preroll, stride, materials and playback. No JS mesh arrays needed.
 
 CLI
+  Texture: ba texture extract photo.png --box 20,30,400,410 --tileable --delight --pbr-out mat (or ba texture delight photo.png --pbr-out mat).
+  Bake: ba texture project model.glb --material Skin --views cameras.json --delight --pbr-out face. Script with root: await ba.texture.project({mesh:"model.glb",views:"cameras.json",out:"face",pbr:true}); also texture.extract/delight. MCP: ba_describe {command:"texture.project"}.
   Local QA: ba image stats frame.png --box 0,0,399,299 --luma-above 200 --mask 'r>80,g<25,b<40' (inclusive pixels).
   Compare two files with ba image diff A B or find freezes with ba image diff --sequence 'frame_*.exr' (clipped sRGB8).
   ba update --check verifies signed checksums and compares versions without installing.

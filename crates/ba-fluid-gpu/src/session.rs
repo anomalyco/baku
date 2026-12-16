@@ -244,7 +244,7 @@ impl FluidSession {
                 &mut cells,
                 self.frame,
                 self.require_domain()?,
-            );
+            )?;
         }
         Ok(cells)
     }
@@ -547,7 +547,10 @@ impl FluidSession {
     /// A pure wave/film take has no FLIP sources. Keep the 3D marker
     /// pool, pressure grid, surface pages and collision sweeps completely lazy.
     pub(crate) fn sheet_only(&self) -> bool {
+        // Explicit receivers and preflighted UV bakes require the contact
+        // solver even on an emitterless take. Resolve this before allocation.
         self.liquid_emitters.is_empty()
+            && self.charts.get().is_none_or(Vec::is_empty)
             && self.liquid.is_none()
             && (self
                 .thin_film_cfg
@@ -556,7 +559,7 @@ impl FluidSession {
                 || self
                     .shallow_water_cfg
                     .as_ref()
-                    .is_some_and(|cfg| cfg.capillary.is_some()))
+                    .is_some_and(|cfg| cfg.capillary.is_some() || !cfg.bed.is_empty()))
     }
 
     /// Sample the current frame on its final welded mesh. This temporarily

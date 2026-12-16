@@ -24,6 +24,9 @@ use super::scene::{
 mod lint;
 mod pose;
 
+#[cfg(feature = "script")]
+pub(super) use lint::mesh_distances;
+
 type V3 = [f64; 3];
 type M4 = [[f64; 4]; 4];
 

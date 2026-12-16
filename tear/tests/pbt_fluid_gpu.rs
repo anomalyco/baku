@@ -2864,6 +2864,122 @@ fn p_fluid_v4_narrow_band_and_geometric_smoothing() {
 }
 
 #[tear_pbt::test]
+fn p_fluid_heightfield_mass_positivity_and_rest() {
+    use ba_fluid_gpu::{
+        capillary::{CapillaryConfig, Drop, Rain},
+        shallow_water::{ShallowWaterConfig, ShallowWaterSolver},
+    };
+    if !gpu_available() {
+        return;
+    }
+    let ctx = ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap();
+    let cases = r#gen::tuple((
+        f32_in(-0.18..=0.18),
+        r#gen::u32_range(1..=10000),
+        r#gen::u32_range(1..=4),
+    ));
+    property(cases, |_, (slope, seed, start)| {
+        let mut cfg = ShallowWaterConfig {
+            resolution: [32, 16],
+            size_xy: [0.64, 0.32],
+            origin_xy: [0.; 2],
+            base_depth_m: 0.0005,
+            surface_z: 4096.,
+            bed: (0..512)
+                .map(|i| slope * ((i % 32) as f32 - 16.) * 0.02 + 0.005 * ((i + seed) as f32).sin())
+                .collect(),
+            ..Default::default()
+        };
+        let mut lake = ShallowWaterSolver::new(ctx.clone(), cfg.clone()).unwrap();
+        for _ in 0..6 {
+            lake.step_frame(1. / 60.).unwrap();
+        }
+        prop_assert!(
+            lake.read_state()
+                .unwrap()
+                .iter()
+                .zip(&cfg.bed)
+                .all(|(s, z)| if *z >= cfg.base_depth_m {
+                    s[..3] == [0.; 3]
+                } else {
+                    s[0] > 0. && s[1].hypot(s[2]) < 1e-6 * s[0]
+                })
+        );
+        cfg.capillary = Some(CapillaryConfig {
+            local_depth_m: Some(0.001),
+            rain: Some(Rain {
+                rate_mm_hr: 50.,
+                drop_radius_m: 0.001,
+                seed: seed.into(),
+                start_frame: start,
+                end_frame: start + 2,
+            }),
+            drops: (0..6)
+                .map(|i| Drop {
+                    frame: start + i / 3,
+                    center: [0.12 * (i % 3) as f32, 0.15],
+                    radius_m: 0.005,
+                    impulse_m_s: -0.03,
+                    volume_ml: 0.7,
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let mut sw = ShallowWaterSolver::new(ctx.clone(), cfg).unwrap();
+        for frame in 1..=8u32 {
+            let step = sw.step_frame(1. / 60.).unwrap();
+            prop_assert!(step.peak_cfl <= 0.34001);
+            let elapsed = (frame + 1).saturating_sub(start);
+            let expected =
+                0.64 * 0.32 * (0.001 + 50. / 3_600_000. * f64::from(elapsed.min(3)) / 60.)
+                    + 2.1e-6 * f64::from(elapsed.min(2));
+            prop_assert!((step.total_volume_m3 / expected - 1.).abs() < 1e-4);
+            prop_assert!(sw.read_state().unwrap().iter().all(|s| s[0] >= 0.));
+        }
+    })
+    .seed(0xbaf1_0027)
+    .runs(12)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .check();
+}
+
+#[tear_pbt::test]
+fn p_fluid_uv_skin_bounds() {
+    let mut session = FluidSession::new();
+    session
+        .init_domain(valid_domain(16, SolverMode::Liquid))
+        .unwrap();
+    session.add_obstacle(serde_json::from_value(serde_json::json!({
+        "id":"skin","shape":{"TriangleMesh":{"vertices":[[0,0,0],[0.04,0,0],[0,0.04,0]],"triangles":[[0,1,2]]}},
+        "linear_velocity":[0,0,0],"angular_velocity":[0,0,0],"sticky":true,"enabled":true
+    })).unwrap()).unwrap();
+    property(
+        r#gen::tuple((r#gen::u32_range(32..=96), f32_in(0.1..=0.45))),
+        |_, (size, d)| {
+            let narrow = d + 0.15 / size as f32;
+            let uv = ba_fluid_gpu::wetting::UvBake::new(
+                &session,
+                "skin",
+                &[[[d, d], [narrow, d], [d, 0.95]]],
+                size,
+            )
+            .unwrap();
+            let cells: Vec<_> = (0..1024)
+                .map(|i| [0.001 * (i % 2) as f32, 0.01, 0., (i % 2) as f32])
+                .collect();
+            let pixels = uv.sample(&cells).unwrap();
+            prop_assert_eq!(pixels.len(), (size * size) as usize);
+            prop_assert!(pixels.iter().any(|p| p[0] > 0. && p[0] < 1.));
+            prop_assert!(pixels.iter().all(|p| (0.0..=1.).contains(&p[0])
+                && (0.0..=0.001001).contains(&p[1])
+                && (0.0..=0.010001).contains(&p[2])));
+        },
+    )
+    .seed(0xbaf1_0028)
+    .check();
+}
+
+#[tear_pbt::test]
 fn p_fluid_v4_capillary_wake_and_grout() {
     use ba_fluid_gpu::{
         LiquidRecipe,

@@ -19,6 +19,7 @@ mod font;
 mod model_image;
 pub mod sequence;
 pub mod stats;
+pub mod texture;
 pub mod texture_cap;
 mod thumbnail;
 
