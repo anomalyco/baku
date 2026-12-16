@@ -331,5 +331,26 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
         json!({"code":"return [D.cameras.length,...D.objects['Tiny'].delta_location,...D.objects['Cube'].delta_location]"}),
     );
     assert_eq!(restored["result"], json!([0, 0, 0, 0, 0, 0, 0]));
+    // Direct membership in a disabled subtree is insufficient. A second
+    // enabled path restores visibility, but cannot override camera flags.
+    let visibility = ok(
+        "script.run",
+        json!({"params":{"path":dir.join("visibility.png")},"code":r#"
+        const o=D.objects["Tiny"];
+        const parent=D.collections.new("Hidden"), child=D.collections.new("Child");
+        C.scene.collection.children.link(parent);parent.children.link(child);
+        child.objects.link(o);C.scene.collection.objects.unlink(o);parent.hide_render=true;
+        const render=async()=>{
+            try{await ba.render.contact_sheet({targets:["Tiny"],path:params.path,tile_width:64,tile_height:64});return true;}
+            catch(e){if(!e.message.includes("hidden"))throw e;return false;}
+        };
+        const disabled=await render();
+        C.scene.collection.objects.link(o);
+        const enabled=await render();
+        o.visible_camera=false;
+        return [disabled,enabled,await render()];
+    "#}),
+    );
+    assert_eq!(visibility["result"], json!([false, true, false]));
     let _ = std::fs::remove_dir_all(&dir);
 }

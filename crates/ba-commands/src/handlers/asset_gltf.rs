@@ -1356,6 +1356,27 @@ mod tests {
         assert_eq!(qa["non_manifold_edges"], 4);
     }
 
+    #[test]
+    fn qa_accepts_native_point_radius_beside_triangles() {
+        let bin: Vec<_> = [0f32, 0., 0., 1., 0., 0., 0., 1., 0., 0.1, 0.2, 0.3]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let doc = json!({
+            "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,1]}],
+            "nodes":[{"mesh":0},{"mesh":1}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]},
+                      {"primitives":[{"mode":0,"attributes":{"POSITION":0,"_RADIUS":1}}]}],
+            "buffers":[{"byteLength":bin.len()}],
+            "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":12}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+                         {"bufferView":1,"componentType":5126,"count":3,"type":"SCALAR"}]
+        });
+        let qa = glb_qa(&glb(&doc, &bin)).unwrap();
+        assert_eq!(qa["triangles"], 1);
+        assert_eq!(qa["objects"], 1);
+    }
+
     fn png(w: u32, h: u32) -> Vec<u8> {
         ba_imaging::encode_png_rgba8(
             w,

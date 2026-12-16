@@ -16,6 +16,7 @@ pub(super) struct View {
     location: [f32; 3],
     rotation: [f32; 4],
     origin: DVec3,
+    instance_sources: std::collections::HashSet<String>,
     lens: f32,
     near: f32,
     far: f32,
@@ -37,22 +38,31 @@ impl View {
                     )
                 })
         };
-        let location = vector("location")?.as_vec3().as_dvec3();
+        let location = vector("location")?;
+        let target = vector("target")?;
+        let coincident = || {
+            invalid(
+                format!("{path}.location and {path}.target coincide"),
+                format!(
+                    "Move {path}.location away from {path}.target, e.g. location:[0,-5,2], target:[0,0,0]."
+                ),
+            )
+        };
+        // Compare the caller's values before quantizing only the eye. A
+        // decimal point such as 0.1 otherwise acquires a spurious direction.
+        if location == target {
+            return Err(coincident());
+        }
+        let location = location.as_vec3().as_dvec3();
         if !location.is_finite() {
             return Err(invalid(
-                "View location outside float range",
+                format!("{path}.location outside float range"),
                 "Use smaller world coordinates.",
             ));
         }
-        let target = vector("target")?;
         // Local -Z looks forward. Project up onto the image plane. At
         // the poles use +Y (or +X) to give a top-down view a stable roll.
-        let z = (location - target).try_normalize().ok_or_else(|| {
-            invalid(
-                format!("{path}.location and {path}.target coincide"),
-                format!("Move {path}.location away from {path}.target, e.g. location:[0,-5,2], target:[0,0,0]."),
-            )
-        })?;
+        let z = (location - target).try_normalize().ok_or_else(coincident)?;
         let up = if value.get("up").is_some() {
             vector("up")?
         } else {
@@ -97,6 +107,7 @@ impl View {
         Ok(Self {
             location: location.as_vec3().to_array(),
             origin: DVec3::ZERO,
+            instance_sources: Default::default(),
             rotation: [q.w, q.x, q.y, q.z].map(|n| n as f32),
             lens,
             near,
@@ -221,7 +232,11 @@ pub(super) fn targets(
                     .join("x");
                 *label = Some(format!("{name} {triangles} tri {size}"));
             }
-            framed(min, max, aspect)
+            let mut view = framed(min, max, aspect)?;
+            if view.origin != DVec3::ZERO {
+                geometry::instance_sources(ob, &mut view.instance_sources).map_err(failed)?;
+            }
+            Ok(view)
         })
         .collect()
 }
@@ -250,6 +265,9 @@ impl TileOrigin {
         for ob in roots {
             if ob.opt("parent").map_err(failed)?.is_some()
                 || ob.string("name").map_err(failed)? == camera
+                || view
+                    .instance_sources
+                    .contains(&ob.string("name_full").map_err(failed)?)
             {
                 continue;
             }
@@ -462,6 +480,13 @@ mod tests {
             assert!(err.message.contains("views[1]"), "{err:?}");
             assert!(err.fix_hint.is_some());
         }
+        let decimal = json!([0.1, 0.2, 0.3]);
+        let error =
+            validate(&json!({"views":[valid,{"location":decimal,"target":decimal}]})).unwrap_err();
+        assert!(
+            error.message.contains("views[1].location") && error.message.contains("coincide"),
+            "{error:?}"
+        );
         for params in [
             json!({"view":valid,"camera":"Cam"}),
             json!({"views":[valid],"frames":[1]}),

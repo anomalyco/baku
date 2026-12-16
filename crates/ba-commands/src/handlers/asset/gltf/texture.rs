@@ -158,11 +158,14 @@ pub(super) fn combine(doc: &mut Doc, first: R, second: R, alpha: bool) -> Result
     // Stock names a combined image after its sources in socket order, joined by a hyphen:
     // metallic before roughness, base color before alpha.
     let (first_name, second_name) = (left.string("name")?, right.string("name")?);
-    let key = if alpha {
+    let mut key = if alpha {
         format!("{first_name}-{second_name}|{alpha}")
     } else {
         format!("{second_name}-{first_name}|{alpha}")
     };
+    for image in [&left, &right] {
+        key.push_str(&source_identity(image, &image.string("filepath")?)?);
+    }
     if let Some(&index) = doc.images.get(&key) {
         return info(doc, first, index);
     }
@@ -205,6 +208,7 @@ pub(super) fn combine(doc: &mut Doc, first: R, second: R, alpha: bool) -> Result
 pub(super) fn maps(doc: &mut Doc, slots: &[(R, usize, usize)]) -> Result<Value> {
     let mut images = vec![];
     let mut names = vec![];
+    let mut sources = String::new();
     let mut size = (0, 0);
     for &(node, src, dst) in slots {
         let image = node.ptr("image")?;
@@ -212,6 +216,7 @@ pub(super) fn maps(doc: &mut Doc, slots: &[(R, usize, usize)]) -> Result<Value> 
         if !names.contains(&name) {
             names.push(name);
         }
+        sources.push_str(&source_identity(&image, &image.string("filepath")?)?);
         let (w, h, data) = pixel_rgba(doc, &image, Channels::Orm)?;
         if size != (0, 0) && size != (w, h) {
             return Ok(Value::Null);
@@ -220,7 +225,7 @@ pub(super) fn maps(doc: &mut Doc, slots: &[(R, usize, usize)]) -> Result<Value> 
         images.push((data, src, dst));
     }
     let key = format!(
-        "{}|{:?}",
+        "{}|{:?}{sources}",
         names.join("-"),
         slots.iter().map(|v| (v.1, v.2)).collect::<Vec<_>>()
     );
@@ -248,7 +253,7 @@ fn image_index(doc: &mut Doc, image: &R, channels: Channels) -> Result<usize> {
         && image.string("source")? == "TILED"
     {
         let filename = filepath.replace("<UDIM>", &tile.to_string());
-        let key = format!("{filename}|{tile}");
+        let key = format!("{filename}|{tile}{}", source_identity(image, &filename)?);
         if let Some(&index) = doc.images.get(&key) {
             return Ok(index);
         }
@@ -268,7 +273,11 @@ fn image_index(doc: &mut Doc, image: &R, channels: Channels) -> Result<usize> {
     } else {
         &name
     };
-    let key = format!("{name}|{filepath}|{}|{colorspace}", channels.label());
+    let key = format!(
+        "{name}|{filepath}|{}|{colorspace}{}",
+        channels.label(),
+        source_identity(image, &filepath)?
+    );
     if let Some(&index) = doc.images.get(&key) {
         return Ok(index);
     }
@@ -370,7 +379,7 @@ fn resolve(blend: &str, filepath: &str) -> PathBuf {
 
 /// A linked image belongs to its library, possibly linked through
 /// another library. Resolve each // relative to that file's owner.
-fn source_path(image: &R, filepath: &str) -> Result<PathBuf> {
+fn source_owner(image: &R) -> Result<PathBuf> {
     let mut owner = image.opt("library")?;
     let mut chain = Vec::new();
     while let Some(library) = owner {
@@ -381,10 +390,22 @@ fn source_path(image: &R, filepath: &str) -> Result<PathBuf> {
         owner = library.opt("parent")?;
     }
     let mut base = PathBuf::from(R::data()?.string("filepath")?);
-    for name in chain.iter().rev().map(String::as_str).chain([filepath]) {
+    for name in chain.iter().rev().map(String::as_str) {
         base = resolve(&base.to_string_lossy(), name);
     }
     Ok(base)
+}
+
+fn source_path(image: &R, filepath: &str) -> Result<PathBuf> {
+    Ok(resolve(&source_owner(image)?.to_string_lossy(), filepath))
+}
+
+// Keep the leading name for sidecar naming. The same // path in two
+// different owning files must not share an encoded image or UDIM tile.
+fn source_identity(image: &R, filepath: &str) -> Result<String> {
+    let owner = source_owner(image)?;
+    let resolved = resolve(&owner.to_string_lossy(), filepath);
+    Ok(format!("|source:{owner:?}:{resolved:?}"))
 }
 
 fn read_file(doc: &Doc, image: &R, filepath: &str) -> Result<Option<Vec<u8>>> {
@@ -717,9 +738,11 @@ pub(super) fn unused_images(doc: &mut Doc) -> Result<()> {
         }
         let filepath = image.string("filepath")?;
         let name = image.string("name")?;
+        let identity = source_identity(&image, &filepath)?;
         if doc.images.keys().any(|k| {
-            k.split('|').next() == Some(&name)
-                || (!filepath.is_empty() && k.split('|').nth(1) == Some(&filepath))
+            k.ends_with(&identity)
+                && (k.split('|').next() == Some(&name)
+                    || (!filepath.is_empty() && k.split('|').nth(1) == Some(&filepath)))
         }) {
             continue;
         }

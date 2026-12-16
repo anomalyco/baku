@@ -25,7 +25,8 @@ impl Bounds {
                 state.undo.push(Undo::Frame(scene, frame, subframe));
                 scene.frame_set(frame, 0.)?;
             }
-            if ob.boolean("hide_render")? {
+            let layer = R::context()?.ptr("view_layer")?.ptr("layer_collection")?;
+            if !camera_visible(ob)? || !render_member(layer, ob)? {
                 return Err("object is hidden from renders".into());
             }
             let render = scene.ptr("render")?;
@@ -55,7 +56,7 @@ impl Bounds {
             return Err("collection instance nesting too deep".into());
         }
         let eval = ob.call("evaluated_get", &[graph])?;
-        if eval.boolean("hide_render")? {
+        if !camera_visible(eval)? {
             return Ok(());
         }
         let world = parent * eval.matrix("matrix_world")?.as_dmat4();
@@ -93,6 +94,56 @@ impl Bounds {
         }
         Ok(())
     }
+}
+
+fn camera_visible(ob: R) -> Result<bool, String> {
+    Ok(!ob.boolean("hide_render")? && ob.boolean("visible_camera")?)
+}
+
+// A directly linked target needs at least one render-enabled path in
+// the view layer. Instance members instead inherit the instancer's path.
+fn render_member(layer: R, ob: R) -> Result<bool, String> {
+    let collection = layer.ptr("collection")?;
+    if layer.boolean("exclude")?
+        || layer.boolean("indirect_only")?
+        || collection.boolean("hide_render")?
+    {
+        return Ok(false);
+    }
+    if collection
+        .ptr("objects")?
+        .items()?
+        .iter()
+        .any(|item| item.0 == ob.0)
+    {
+        return Ok(true);
+    }
+    for child in layer.ptr("children")?.items()? {
+        if render_member(child, ob)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+// Collection members contribute their transforms inside the instancer.
+// When the same source is also linked into the scene, moving its root
+// would apply the tile offset twice. Keep names across RNA handle scopes.
+pub(super) fn instance_sources(
+    ob: R,
+    roots: &mut std::collections::HashSet<String>,
+) -> Result<(), String> {
+    if let Some(collection) = instances(ob)? {
+        members(collection, &mut |member| {
+            let mut root = member;
+            while let Some(parent) = root.opt("parent")? {
+                root = parent;
+            }
+            roots.insert(root.string("name_full")?);
+            instance_sources(member, roots)
+        })?;
+    }
+    Ok(())
 }
 
 fn instances(ob: R) -> Result<Option<R>, String> {
@@ -144,7 +195,7 @@ impl Evaluation {
         if depth > 64 {
             return Err("collection instance nesting too deep".into());
         }
-        if !self.prepared.insert(ob.0.to_bits()) || ob.boolean("hide_render")? {
+        if !self.prepared.insert(ob.0.to_bits()) || !camera_visible(ob)? {
             return Ok(());
         }
         self.flag(ob, "hide_viewport", false)?;

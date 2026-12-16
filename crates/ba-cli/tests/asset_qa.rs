@@ -569,26 +569,30 @@ fn review_tiny_far_target_survives_camera_quantization() {
 fn review_linked_texture_uses_owning_library() {
     let s = session();
     let root = s.0.path().canonicalize().unwrap();
-    let lib = root.join("lib");
-    fs::create_dir(&lib).unwrap();
-    for (dir, r) in [(&lib, 128), (&root, 255)] {
-        image::RgbImage::from_pixel(4, 4, image::Rgb([r, 0, 0]))
-            .save(dir.join("paint.png"))
+    // Same .blend, image and material names in each library. Only the
+    // owning directory distinguishes the two relative //paint.png files.
+    for (name, red) in [("First", 128), ("Second", 64)] {
+        let lib = root.join(name);
+        fs::create_dir(&lib).unwrap();
+        let image = lib.join("paint.png");
+        image::RgbImage::from_pixel(4, 4, image::Rgb([red, 0, 0]))
+            .save(&image)
             .unwrap();
+        let blend = lib.join("source.blend");
+        success(s.script(&root,&format!(r#"
+            bpy.ops.mesh.primitive_cube_add();
+            C.object.name={};
+            const mat=D.materials.new("Paint");mat.use_nodes=true;
+            const tree=mat.node_tree;
+            const tex=tree.nodes.new("ShaderNodeTexImage");
+            tex.image=D.images.load({});
+            tree.links.new(tex.outputs["Color"],tree.nodes.get("Principled BSDF").inputs["Base Color"]);
+            C.object.data.materials.append(mat);
+            const path={};
+            await ba.session.save({{path}});bpy.ops.file.make_paths_relative();await ba.session.save({{path}});
+        "#,json!(name),json!(image),json!(blend))));
+        success(s.send(&["session.reset"], ""));
     }
-    let blend = lib.join("source.blend");
-    success(s.script(&root,&format!(r#"
-        bpy.ops.mesh.primitive_cube_add();
-        const mat=D.materials.new("Paint");mat.use_nodes=true;
-        const tree=mat.node_tree;
-        const tex=tree.nodes.new("ShaderNodeTexImage");
-        tex.image=D.images.load({});
-        tree.links.new(tex.outputs["Color"],tree.nodes.get("Principled BSDF").inputs["Base Color"]);
-        C.object.data.materials.append(mat);
-        const path={};
-        await ba.session.save({{path}});bpy.ops.file.make_paths_relative();await ba.session.save({{path}});
-        "#,json!(lib.join("paint.png")),json!(blend))));
-    success(s.send(&["session.reset"], ""));
     success(s.send(
         &[
             "session.save",
@@ -597,13 +601,44 @@ fn review_linked_texture_uses_owning_library() {
         ],
         "",
     ));
-    success(s.send(&["asset.load","--json",&json!({"path":blend,"datablocks":{"objects":["Cube"]},"link":true,"relative":true}).to_string()],""));
-    success(s.script(&root, "C.scene.collection.objects.link(D.objects['Cube']);return await ba.export.glb({path:'linked.glb'})"));
+    for name in ["First", "Second"] {
+        let request = json!({"path":root.join(name).join("source.blend"),"datablocks":{"objects":[name]},"link":true,"relative":true});
+        success(s.send(&["asset.load", "--json", &request.to_string()], ""));
+        success(s.script(
+            &root,
+            &format!("C.scene.collection.objects.link(D.objects['{name}'])"),
+        ));
+    }
+    success(s.script(&root, "return await ba.export.glb({path:'linked.glb'})"));
     let glb = fs::read(root.join("linked.glb")).unwrap();
-    let expected = fs::read(lib.join("paint.png")).unwrap();
+    for name in ["First", "Second"] {
+        let expected = fs::read(root.join(name).join("paint.png")).unwrap();
+        assert!(
+            glb.windows(expected.len()).any(|chunk| chunk == expected),
+            "{name} linked source not embedded"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires GPU replica"]
+fn rebase_scene_linked_instance_source_once() {
+    let result = sheet(
+        r#"
+        bpy.ops.mesh.primitive_cube_add({size:0.0001,location:[1,0,0]});
+        const group=D.collections.new("Source");
+        C.scene.collection.children.link(group);
+        group.objects.link(C.object);
+        const inst=D.objects.new("Instance",null); C.scene.collection.objects.link(inst);
+        inst.instance_type="COLLECTION"; inst.instance_collection=group; inst.location=[5000,5000,5000];
+    "#,
+        json!({"targets":["Instance"],"stats_overlay":true}),
+    );
     assert!(
-        glb.windows(expected.len()).any(|chunk| chunk == expected),
-        "linked source not embedded"
+        result["labels"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("Instance 12 tri")
     );
 }
 
