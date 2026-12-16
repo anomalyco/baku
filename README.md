@@ -11,6 +11,8 @@ No add-on, no arbitrary Python: agents get a confined language, exact rollback a
 
 Runs on Linux x86_64, macOS Apple silicon, and Windows x64.
 
+[Read-only session RPC](SESSION-WATCH.md): discover sessions, stream evaluated scene changes, and request previews locally or over paired iroh connections.
+
 ## Install
 
 ```sh

@@ -32,3 +32,4 @@ pub use shm::{
     MeshBuffers, ShmError, mesh_shm_path, read_mesh_shm, remove_mesh_shm, scratch_dir,
     write_mesh_shm, write_mesh_shm_to,
 };
+pub mod watch;

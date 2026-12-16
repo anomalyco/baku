@@ -11,6 +11,7 @@ use std::{cell::RefCell, path::PathBuf, time::Instant};
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum Operation {
     Frame,
+    Preview,
     Sequence,
     Sheet,
     Bake,

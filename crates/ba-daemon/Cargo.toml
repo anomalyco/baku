@@ -9,6 +9,7 @@ name = "ba-daemon"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 memmap2 = { version = "0.9", optional = true }
 ba-farm = { path = "../ba-farm", optional = true }
 anyhow = { version = "1", optional = true }

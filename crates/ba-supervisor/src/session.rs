@@ -2068,6 +2068,25 @@ fn round_ms(ms: f64) -> f64 {
     (ms * 1000.0).round() / 1000.0
 }
 
+/// Attach to an existing actor only: no wake, recovery, spawn, or user-supplied
+/// socket path. The broker never forwards the peer's request as a daemon command.
+pub fn observe(root: &Path, query: &ba_protocol::watch::Query) -> std::io::Result<Stream> {
+    let name = query.session().ok_or(std::io::ErrorKind::InvalidInput)?;
+    validate_session_id(name).map_err(std::io::Error::other)?;
+    let manager = SessionManager::new(Some(root.to_owned()), BaConfig::default());
+    let record = manager
+        .read_record(name)
+        .filter(|r| r.session_id == name)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "session not running"))?;
+    let mut stream = transport::connect(&record.socket_path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(35)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut req = query.request(None);
+    req.token = Some(record.token);
+    write_frame(&mut stream, &req)?;
+    Ok(stream)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

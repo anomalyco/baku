@@ -1,0 +1,140 @@
+//! Observers use their own low-priority mailbox. No socket, sleep, diff,
+//! serialization or backpressure on the Blender thread. Idle observers don't
+//! claim a session or prevent it parking.
+use crate::server::{ActorMsg, Shared, peer_closed};
+use ba_commands::handlers::watch::{Cursor, Snapshot};
+use ba_protocol::{
+    transport::Stream,
+    watch::{HEADER, Query},
+    write_frame, write_frame_with_limit,
+};
+use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Subscription<'a>(&'a AtomicUsize);
+impl Drop for Subscription<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+use std::{
+    io::{self, Write},
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+pub enum Sample {
+    Scene(Arc<Snapshot>),
+    Png(Vec<u8>),
+}
+pub struct Pending {
+    pub samples: Option<u8>,
+    pub reply: mpsc::Sender<Result<Sample, String>>,
+    pub gone: Arc<std::sync::atomic::AtomicBool>,
+}
+pub type Mailbox = Mutex<std::collections::VecDeque<Pending>>;
+
+pub fn serve(
+    s: &mut Stream,
+    shared: &Shared,
+    tx: &mpsc::Sender<ActorMsg>,
+    req: ba_protocol::Request,
+    root: &std::path::Path,
+) -> io::Result<()> {
+    let (_, query) = Query::parse(req, Some(&shared.session_id))?;
+    if matches!(query, Query::List {}) {
+        return write_frame_with_limit(
+            s,
+            &ba_supervisor::logical::list(root).map_err(io::Error::other)?,
+            HEADER,
+        );
+    }
+    if query.session() != Some(&shared.session_id) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let (interval, samples) = match query {
+        Query::Watch { interval_ms, .. } => (Duration::from_millis(interval_ms), None),
+        Query::Preview { samples, .. } => (Duration::ZERO, Some(samples)),
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    let count = shared.subscriptions.fetch_add(1, Ordering::Relaxed);
+    let _slot = Subscription(&shared.subscriptions);
+    if count >= 8 {
+        return Err(io::Error::other("too many observers"));
+    }
+    let mut cursor = Cursor::default();
+    let mut heartbeat = Instant::now();
+    loop {
+        if shared.stopping() || shared.parking() || peer_closed(s) {
+            return Ok(());
+        }
+        let (reply, rx) = mpsc::channel();
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let mut q = shared.observers.lock().unwrap();
+            if q.len() >= 8 {
+                return Err(io::Error::other("too many observers"));
+            }
+            q.push_back(Pending {
+                samples,
+                reply,
+                gone: gone.clone(),
+            });
+        }
+        tx.send(ActorMsg::Wake)
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        let sample = loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(result) => break result.map_err(io::Error::other)?,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(_) if shared.stopping() || peer_closed(s) => {
+                    gone.store(true, std::sync::atomic::Ordering::Release);
+                    return Ok(());
+                }
+                Err(_) if heartbeat.elapsed() >= Duration::from_secs(1) => {
+                    // Long scripts and cold GPU admission do not imply a dead actor.
+                    if let Err(e) = write_frame(s, &json!({"idle":true})) {
+                        gone.store(true, Ordering::Release);
+                        return Err(e);
+                    }
+                    heartbeat = Instant::now();
+                }
+                Err(_) => {}
+            }
+        };
+        match sample {
+            Sample::Png(png) => {
+                write_frame(s, &json!({"png_bytes":png.len()}))?;
+                return s.write_all(&png);
+            }
+            Sample::Scene(next) => {
+                if let Some(header) = cursor.advance(next.clone()).map_err(io::Error::other)? {
+                    write_frame_with_limit(s, &header, HEADER)?;
+                    for descriptor in header["meshes"].as_array().unwrap() {
+                        s.write_all(&next.meshes[descriptor["mesh_hash"].as_str().unwrap()])?;
+                    }
+                    heartbeat = Instant::now();
+                }
+            }
+        }
+        if !query.continuous() {
+            return Ok(());
+        }
+        let deadline = Instant::now() + interval;
+        while Instant::now() < deadline {
+            thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(200)),
+            );
+            if shared.stopping() || peer_closed(s) {
+                return Ok(());
+            }
+            if heartbeat.elapsed() >= Duration::from_secs(1) {
+                write_frame(s, &json!({"idle":true}))?;
+                heartbeat = Instant::now();
+            }
+        }
+    }
+}

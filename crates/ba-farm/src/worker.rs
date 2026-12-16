@@ -91,7 +91,7 @@ struct Status {
 pub struct Worker<R> {
     net: Network,
     endpoint: Endpoint,
-    trust: Mutex<Trust>,
+    trust: Arc<Mutex<Trust>>,
     cohort: Cohort,
     cache: Store,
     spool: PathBuf,
@@ -127,7 +127,7 @@ impl<R: Renderer> Worker<R> {
         Ok(Self {
             net,
             endpoint,
-            trust: Mutex::new(trust),
+            trust: Arc::new(Mutex::new(trust)),
             cohort,
             renderer,
             runtime_bytes: 0,
@@ -222,6 +222,13 @@ impl<R: Renderer> Worker<R> {
             "rtt_ms":rtt.map(|d|d.as_millis()),"rtt_us":rtt.map(|d|d.as_micros()),
             "cache_hit_bytes":s.hits,"input_bytes_sent":s.input
         }],"jobs":[]})
+    }
+
+    pub fn session_peers(&self) -> crate::watch::Peers {
+        crate::watch::Peers::worker(self.trust.clone(), self.net)
+    }
+    pub fn endpoint(&self) -> Endpoint {
+        self.endpoint.clone()
     }
 
     pub fn is_paired(&self) -> bool {

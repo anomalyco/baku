@@ -5315,6 +5315,52 @@ pub fn register(reg: &mut HandlerRegistry) {
     });
 }
 
+/// Private in-memory preview. No paths, scene scripts, compositor outputs,
+/// frame changes, render farm delegation, or disk fallback.
+pub fn watch_preview(
+    eng: &BlenderEngine,
+    config: &ba_protocol::BaConfig,
+    samples: u8,
+) -> Result<Vec<u8>, CommandError> {
+    let mut png = Vec::new();
+    super::gpu::run_command(super::gpu::settings(config, eng.gpu_enabled()), || {
+        let safe = || -> Result<bool, String> {
+            let _handles = super::asset::Handles::acquire()?;
+            let scene = super::asset::rna::R::context()?.ptr("scene")?;
+            let render = scene.ptr("render")?;
+            if render.boolean("use_freestyle")? || scene.opt("compositing_node_group")?.is_some() {
+                return Ok(false);
+            }
+            if render.boolean("use_sequencer")?
+                && let Some(editor) = scene.opt("sequence_editor")?
+            {
+                return Ok(editor.ptr("strips")?.len()? == 0);
+            }
+            Ok(true)
+        };
+        if !(1..=16).contains(&samples) || !safe().unwrap_or(false) {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                "preview unavailable for Freestyle, sequencer or compositor scenes",
+            ));
+        }
+        let engine = Some("BLENDER_WORKBENCH");
+        ensure_render_device(eng, engine)?;
+        let (data, res) = eng
+            .render_result_pixels(engine, None, 640, 360, samples.into(), 0)
+            .map_err(render_err)?;
+        png = ba_imaging::encode_png_rgba8(
+            res.width as u32,
+            res.height as u32,
+            &data,
+            ba_imaging::PngChannels::Rgba,
+        )
+        .map_err(|e| CommandError::new(ErrorCode::InternalError, e))?;
+        Ok(Value::Null)
+    })?;
+    Ok(png)
+}
+
 // --------------------------------------------------------------------------- //
 // Unit tests (pure helpers only; Blender-backed tests live in tests/rs11_render_fast.rs)
 // --------------------------------------------------------------------------- //

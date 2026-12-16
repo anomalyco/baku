@@ -62,6 +62,7 @@ mod actor;
 #[cfg(feature = "farm")]
 pub mod farm;
 mod jobs;
+mod observe;
 pub mod renderer;
 mod server;
 

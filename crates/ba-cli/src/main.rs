@@ -14,6 +14,7 @@ mod extension_cmd;
 mod fluid_cmd;
 mod gpu_cmd;
 mod image;
+mod observe;
 mod output;
 mod registry_cmds;
 mod session;
@@ -96,6 +97,7 @@ fn dispatch(argv: &[String]) -> i32 {
         Invocation::Search(list) => registry_cmds::search(&globals, &list),
         Invocation::Daemon(list) => run_daemon(&globals, &list),
         Invocation::SessionList(list) => run_session_list(&globals, &list),
+        Invocation::Observe(args) => observe::run(&globals, &args),
         Invocation::Extension(list) => extension_cmd::run(&globals, &list),
         Invocation::Fluid(list) => fluid_cmd::run(&globals, &list),
         #[cfg(feature = "farm")]

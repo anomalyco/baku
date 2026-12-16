@@ -36,6 +36,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 struct Actor {
+    observed: std::sync::Weak<handlers::watch::Snapshot>,
     engine: BlenderEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
@@ -138,6 +139,7 @@ impl Actor {
     /// `admitted` was validated as the request arrived (`server::admit`); nothing here checks it
     /// again.
     fn dispatch(&mut self, req: &Request, admitted: &Admitted) -> Response {
+        self.observed = Default::default();
         let started = Instant::now();
         let prev_ext = std::mem::replace(
             &mut self.state.extensions_project,
@@ -231,6 +233,7 @@ impl Actor {
     }
 
     fn run_job(&mut self, job: JobRecord) {
+        self.observed = Default::default();
         let job_id = job.id.clone();
         let cancel = self
             .queue
@@ -408,6 +411,7 @@ pub(crate) fn run(
     cmd_jobs::set_engine_ready(true);
 
     let mut actor = Actor {
+        observed: Default::default(),
         engine,
         handlers: HandlerRegistry::new(),
         specs: SpecRegistry::load_all(),
@@ -428,7 +432,14 @@ pub(crate) fn run(
 
     let mut handoff = None;
     let reason: &str = loop {
-        match rx.recv_timeout(Duration::from_millis(200)) {
+        // Re-check writers between samples, even when multiple observers'
+        // Wake messages were coalesced by the preceding drain.
+        let wait = if shared.observers.lock().unwrap().is_empty() {
+            Duration::from_millis(200)
+        } else {
+            Duration::ZERO
+        };
+        match rx.recv_timeout(wait) {
             Ok(msg) => handle_msg(&mut actor, &shared, msg),
             Err(RecvTimeoutError::Timeout) => actor.refresh_config(&shared),
             Err(RecvTimeoutError::Disconnected) => break "all clients closed",
@@ -448,6 +459,14 @@ pub(crate) fn run(
             break "session.shutdown";
         }
         ba_commands::render_executor::tick();
+        let pending = shared.observers.lock().unwrap().pop_front();
+        if let Some(request) = pending
+            && !request.gone.load(Ordering::Acquire)
+        {
+            let result =
+                cmd_jobs::with_request_cancel(request.gone, || actor.observe(request.samples));
+            let _ = request.reply.send(result);
+        }
         if let Some(reason) = actor.unclaimed_exit(&shared) {
             break reason;
         }
@@ -559,4 +578,40 @@ pub(crate) fn run(
         reason
     ));
     Ok(handoff)
+}
+
+impl Actor {
+    fn observe(&mut self, samples: Option<u8>) -> Result<crate::observe::Sample, String> {
+        use crate::observe::Sample;
+        use ba_commands::render_executor::{self, Operation};
+        ba_commands::eval::flush(&self.engine, &mut self.state).map_err(|e| e.to_string())?;
+        if let Some(samples) = samples {
+            let names = self.handlers.names();
+            let mut ctx = CommandContext {
+                engine: &self.engine,
+                state: &mut self.state,
+                config: &mut self.config,
+                registry: &self.specs,
+                registered_commands: &names,
+            };
+            let result = render_executor::dispatch(
+                &mut ctx,
+                Operation::Preview,
+                &json!({"samples":samples}),
+            )
+            .map_err(|e| e.to_string())?;
+            let png = base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                result["png"].as_str().ok_or("no preview")?,
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(Sample::Png(png));
+        }
+        if let Some(scene) = self.observed.upgrade() {
+            return Ok(Sample::Scene(scene));
+        }
+        let scene = Arc::new(handlers::watch::capture()?);
+        self.observed = Arc::downgrade(&scene);
+        Ok(Sample::Scene(scene))
+    }
 }

@@ -133,6 +133,7 @@ fn client_scenario(socket: &Path) {
     a_runs_edits_survive_save_and_reopen(socket);
     a_frame_read_is_evaluated_on_the_first_call(socket);
     a_program_file_runs_through_path(socket, socket.parent().expect("socket dir"));
+    scene_watch(socket, &mut stream);
     ok(&mut stream, "session.shutdown", json!({}));
 }
 
@@ -654,5 +655,83 @@ return [failure, data.uv_layers["Layout"].name, tint.domain, tint.data.length, [
     assert_eq!(
         points["result"],
         json!(["VALIDATION_ERROR", "Layout", "POINT", 4, [0, 0, 1, 1]])
+    );
+}
+
+fn scene_watch(socket: &Path, writer: &mut ba_protocol::transport::Stream) {
+    use ba_protocol::watch::{Frame, SCHEMA};
+    fn next(s: &mut ba_protocol::transport::Stream) -> Frame {
+        loop {
+            let frame = Frame::read(s).unwrap();
+            if frame.header["idle"] != true {
+                assert_eq!(frame.header["schema"], SCHEMA, "{}", frame.header);
+                return frame;
+            }
+        }
+    }
+    ok(writer, "session.reset", json!({}));
+    ok(
+        writer,
+        "script.run",
+        json!({"code":r#"
+        bpy.ops.mesh.primitive_cube_add({});
+        bpy.ops.mesh.primitive_plane_add({});
+        bpy.ops.mesh.primitive_cube_add({});
+        C.object.hide_render=true;
+        bpy.ops.mesh.primitive_cube_add({});
+        C.object.display_type='WIRE';
+    "#}),
+    );
+    ok(
+        writer,
+        "session.save",
+        json!({"path":socket.with_file_name("observe.blend")}),
+    );
+    let mut watch = connect(socket);
+    write_frame(
+        &mut watch,
+        &Request::new("session.watch", json!({"interval_ms":16})),
+    )
+    .unwrap();
+    let first = next(&mut watch);
+    assert_eq!(first.header["objects"].as_array().unwrap().len(), 2);
+    assert_eq!(first.buffers.len(), 2);
+    let cube = first.buffers.iter().find(|b| b.len() == 356).unwrap();
+    assert_eq!(cube[0..8], [8, 0, 0, 0, 12, 0, 0, 0]);
+    assert!(cube[344..].iter().all(|m| m.count_ones() == 2));
+    let mut snapshot = connect(socket);
+    write_frame(&mut snapshot, &Request::new("scene.snapshot", json!({}))).unwrap();
+    assert_eq!(next(&mut snapshot).buffers, first.buffers);
+    assert_eq!(ok(writer, "session.info", json!({}))["dirty"], false);
+
+    ok(
+        writer,
+        "script.run",
+        json!({"code":"D.objects['Cube'].location.x=3;"}),
+    );
+    let moved = next(&mut watch);
+    assert_eq!(moved.header["objects"][0]["matrix_world"][12], 3.);
+    assert!(moved.buffers.is_empty());
+    ok(
+        writer,
+        "script.run",
+        json!({"code":"D.objects['Cube'].data.vertices[0].co.x=-2;"}),
+    );
+    let changed = next(&mut watch);
+    assert_eq!(changed.buffers.len(), 1);
+    assert_ne!(changed.buffers[0], *cube);
+    ok(
+        writer,
+        "script.run",
+        json!({"code":"D.objects['Cube'].hide_render=true;"}),
+    );
+    let hidden = next(&mut watch);
+    assert_eq!(hidden.header["removed"], json!(["Cube"]));
+    assert!(hidden.buffers.is_empty());
+    drop(watch);
+    ok(
+        writer,
+        "script.run",
+        json!({"code":"D.objects['Cube'].hide_render=false;"}),
     );
 }

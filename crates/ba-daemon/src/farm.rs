@@ -10,6 +10,7 @@ mod metal;
 #[cfg(all(test, target_os = "linux", feature = "script"))]
 mod physical;
 mod scratch;
+mod watch;
 #[cfg(any(windows, test))]
 mod windows_gpu;
 
@@ -63,6 +64,7 @@ pub(crate) fn install(root: &Path, session: &str) {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Policy {
+    peer_names: std::collections::BTreeMap<String, String>,
     relay: bool,
     mdns: bool,
     mixed: Option<bool>,
@@ -316,7 +318,12 @@ impl std::fmt::Display for Permanent {
     }
 }
 
-async fn listen(home: &Home, network: Network, port_file: &Path) -> Result<ba_farm::home::Server> {
+async fn listen(
+    home: &Home,
+    network: Network,
+    port_file: &Path,
+    reads: watch::Service,
+) -> Result<ba_farm::home::Server> {
     let port = match fs::read_to_string(port_file) {
         Ok(text) => text
             .trim()
@@ -325,7 +332,8 @@ async fn listen(home: &Home, network: Network, port_file: &Path) -> Result<ba_fa
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(e.into()),
     };
-    let server = match home.listen_on(network, port).await {
+    let register = |r| reads.clone().register(r);
+    let server = match home.listen_with(network, port, register).await {
         Ok(server) => server,
         Err(e)
             if port != 0
@@ -336,7 +344,7 @@ async fn listen(home: &Home, network: Network, port_file: &Path) -> Result<ba_fa
                         .is_some_and(|err| err.kind() == std::io::ErrorKind::AddrInUse)
                 }) =>
         {
-            home.listen(network).await?
+            home.listen_with(network, 0, register).await?
         }
         Err(e) => return Err(e).with_context(|| format!("binding farm home UDP port {port}")),
     };
@@ -375,7 +383,16 @@ impl Broker {
                 matches!(farm::generation(&root,name),Ok(Some(g)) if g==generation))
             .with_upgrade_check(move || upgrade.pending())
             .with_decoder(launcher::decode);
-        let server = listen(&home, self.policy.network(), &self.state.join("home.port")).await?;
+        let reads =
+            watch::Service::new(self.root.clone(), ba_farm::watch::Peers::home(home.clone()));
+        let server = listen(
+            &home,
+            self.policy.network(),
+            &self.state.join("home.port"),
+            reads.clone(),
+        )
+        .await?;
+        reads.proxy(server.endpoint(), self.policy.peer_names)?;
         let sessions = ipc::Listener::bind(farm::session_path(&self.root), cap)?;
         sessions.sessions(self.root.clone(), home.clone());
         self.upgrade.running.publish(&self.root, false)?;
@@ -475,6 +492,13 @@ impl Broker {
             .with_scene_quota(self.policy.max_scene_bytes)
             .with_probe_retry(devices.len() > 0),
         );
+        let reads = watch::Service::new(self.root.clone(), worker.session_peers());
+        let endpoint = worker.endpoint();
+        let _router = reads
+            .clone()
+            .register(ba_farm::iroh::protocol::Router::builder(endpoint.clone()))
+            .spawn();
+        reads.proxy(endpoint, self.policy.peer_names.clone())?;
         self.upgrade.running.publish(&self.root, false)?;
         respond_ready(self.activate)?;
         let mut draining = false;
@@ -681,7 +705,11 @@ fn run(role: Role, activate: bool, cpu: bool, upgrade: Arc<Upgrade>) -> Result<b
         Role::Home => rt.block_on(broker.home(trust, session_cap)),
         Role::Worker => rt.block_on(broker.worker(trust)),
     };
-    for path in [farm::admin_path(&root), farm::session_path(&root)] {
+    for path in [
+        farm::admin_path(&root),
+        farm::session_path(&root),
+        farm::watch_path(&root),
+    ] {
         let _ = transport::remove_endpoint(&path);
         let _ = fs::remove_file(ipc::cap_path(&path));
     }
@@ -886,14 +914,29 @@ async fn occupied_home_port_is_replaced_only_without_existing_routes() -> Result
         vec![cohort],
     )?;
     fs::write(&port_file, port.to_string())?;
-    let server = listen(&home, net, &port_file).await?;
+    let server = listen(
+        &home,
+        net,
+        &port_file,
+        watch::Service::new(dir.path().into(), ba_farm::watch::Peers::home(home.clone())),
+    )
+    .await?;
     assert_ne!(server.port()?, port);
     assert_eq!(fs::read_to_string(&port_file)?, server.port()?.to_string());
     let worker = Trust::open(&dir.path().join("worker"), Role::Worker)?;
     home.host(worker.id(), [1; 16], server.address()?)?;
     server.shutdown().await?;
     fs::write(&port_file, port.to_string())?;
-    assert!(listen(&home, net, &port_file).await.is_err());
+    assert!(
+        listen(
+            &home,
+            net,
+            &port_file,
+            watch::Service::new(dir.path().into(), ba_farm::watch::Peers::home(home.clone()))
+        )
+        .await
+        .is_err()
+    );
     assert_eq!(fs::read_to_string(port_file)?, port.to_string());
     Ok(())
 }

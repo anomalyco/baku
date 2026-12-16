@@ -61,6 +61,8 @@ pub(crate) enum ActorMsg {
 
 /// State shared between the accept loop, connection threads and the actor.
 pub(crate) struct Shared {
+    pub observers: crate::observe::Mailbox,
+    pub subscriptions: AtomicUsize,
     pub queue: Arc<crate::jobs::JobQueue>,
     pub shutdown: AtomicBool,
     pub connections: AtomicUsize,
@@ -122,6 +124,8 @@ impl Shared {
             queue,
             shutdown: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
+            observers: Default::default(),
+            subscriptions: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
             actor_wake: std::sync::OnceLock::new(),
             park_closed: Mutex::new(false),
@@ -533,7 +537,7 @@ pub(crate) fn accept_loop(
 /// Whether the client end of `stream` hung up (a read would return end of file); a pipelined
 /// next request (data waiting) is not a hangup. Both branches peek without consuming a frame.
 #[cfg(unix)]
-fn peer_closed(stream: &Stream) -> bool {
+pub(crate) fn peer_closed(stream: &Stream) -> bool {
     use std::os::fd::AsRawFd;
     let mut byte = 0u8;
     let n = unsafe {
@@ -551,7 +555,7 @@ fn peer_closed(stream: &Stream) -> bool {
 /// hangup (0 bytes) without taking a pipelined request. The socket is switched to non-blocking
 /// for the peek, so a silent client does not stall the wait, and back afterwards.
 #[cfg(windows)]
-fn peer_closed(stream: &Stream) -> bool {
+pub(crate) fn peer_closed(stream: &Stream) -> bool {
     use std::os::windows::io::AsRawSocket;
 
     use windows_sys::Win32::Networking::WinSock::{MSG_PEEK, recv};
@@ -567,7 +571,7 @@ fn peer_closed(stream: &Stream) -> bool {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn peer_closed(_stream: &Stream) -> bool {
+pub(crate) fn peer_closed(_stream: &Stream) -> bool {
     false
 }
 
@@ -646,6 +650,15 @@ fn connection_loop(
                 break;
             }
             continue;
+        }
+
+        if handlers::watch::scene_write(&req.cmd) == Some(ba_spec::schema::SceneWrite::Never) {
+            if let Err(e) =
+                crate::observe::serve(&mut writer, &shared, &tx, req, &opts.runtime_root)
+            {
+                let _ = write_frame(&mut writer, &json!({"error":e.to_string()}));
+            }
+            break;
         }
 
         // Old parameter names become canonical before anything reads them; each one used is

@@ -31,6 +31,9 @@ pub struct Server {
 }
 
 impl Server {
+    pub fn endpoint(&self) -> iroh::Endpoint {
+        self.router.endpoint().clone()
+    }
     /// Persist the original ephemeral port so previously issued direct hints
     /// continue to work after a login restart without publishing to DNS.
     pub fn port(&self) -> Result<u16> {
@@ -119,6 +122,15 @@ impl Home {
     }
 
     pub async fn listen_on(&self, network: Network, port: u16) -> Result<Server> {
+        self.listen_with(network, port, |router| router).await
+    }
+
+    pub async fn listen_with(
+        &self,
+        network: Network,
+        port: u16,
+        register: impl FnOnce(iroh::protocol::RouterBuilder) -> iroh::protocol::RouterBuilder,
+    ) -> Result<Server> {
         let key = self.lock().trust.key();
         let ep = network.bind_on(key, port).await?;
         let handler = Handler {
@@ -126,7 +138,7 @@ impl Home {
             network,
             endpoint: ep.clone(),
         };
-        let router = Router::builder(ep).accept(ALPN, handler).spawn();
+        let router = register(Router::builder(ep).accept(ALPN, handler)).spawn();
         Ok(Server { router, network })
     }
 

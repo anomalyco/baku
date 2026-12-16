@@ -32,6 +32,7 @@ mod spec_defaults;
 #[cfg(feature = "script")]
 pub(crate) mod texts;
 pub mod texture;
+pub mod watch;
 pub(crate) mod wireframe;
 
 use crate::HandlerRegistry;

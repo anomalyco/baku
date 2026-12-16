@@ -78,6 +78,7 @@ pub enum Invocation {
     Daemon(Vec<String>),
     /// "ba session.list": the logical view (live and pending) of this runtime root.
     SessionList(Vec<String>),
+    Observe(Vec<String>),
     /// "ba extension <install|list|describe|verify|remove>": generic extension host CLI.
     Extension(Vec<String>),
     /// "ba fluid <presets|solve|bench>": the standalone pure-Rust + WGSL GPU fluid CLI,
@@ -364,6 +365,16 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "changelog" => Invocation::Changelog(rest),
         "search" => Invocation::Search(rest),
         "daemon" => Invocation::Daemon(rest),
+        "session"
+            if rest
+                .first()
+                .is_some_and(|s| matches!(s.as_str(), "list" | "watch" | "preview")) =>
+        {
+            Invocation::Observe(rest)
+        }
+        "session.list" if rest.iter().any(|a| a == "--peer") => {
+            Invocation::Observe(std::iter::once("list".into()).chain(rest).collect())
+        }
         "session" if rest.first().is_some_and(|s| s == "stop") => Invocation::Daemon(rest),
         "session.shutdown" if rest.first().is_some_and(|s| s == "--all") => {
             Invocation::Daemon(std::iter::once("stop".into()).chain(rest).collect())
@@ -439,6 +450,13 @@ fn misplaced_flag(flag: &str, after: &[String]) -> CliError {
 /// Usage of the CLI's own subcommands for --help. Registry commands (including
 /// "ba job list --help") print their describe text instead, so they return None.
 pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str> {
+    if command == "session"
+        && first.is_some_and(|s| matches!(s.as_str(), "list" | "watch" | "preview"))
+    {
+        return Some(
+            "ba session list [--peer PEER] [--json]\nba session watch [--peer PEER] SESSION [--interval-ms 100] [--once] [--format binary|json]\nba session preview --peer PEER SESSION --out LOCAL.png [--samples 4]\n",
+        );
+    }
     let bare = first.is_none_or(|arg| arg.starts_with('-'));
     Some(match command {
         "changelog" => concat!(

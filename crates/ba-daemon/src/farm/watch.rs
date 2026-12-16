@@ -1,0 +1,313 @@
+//! One read-only RPC vocabulary, never a tunnel to the daemon or broker admin.
+//! QUIC carries a single typed query, then only the response flows back.
+use super::ipc;
+use anyhow::{Context, Result, ensure};
+use ba_farm::{
+    iroh::{
+        Endpoint, EndpointId,
+        endpoint::Connection,
+        protocol::{AcceptError, ProtocolHandler, RouterBuilder},
+    },
+    watch::Peers,
+};
+use ba_protocol::{
+    transport::{self, Stream},
+    watch::{ALPN, HEADER, Query},
+    write_frame_with_limit,
+};
+use ba_supervisor::{farm, logical, session};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, io::Read, path::PathBuf, sync::Arc, time::Duration};
+use tokio::{runtime::Handle, sync::Semaphore, time::timeout};
+
+const OPEN: Duration = Duration::from_secs(10);
+const LIMIT: usize = 4096;
+
+#[derive(Clone)]
+pub(super) struct Service {
+    root: PathBuf,
+    peers: Peers,
+    incoming: Arc<Semaphore>,
+}
+
+impl std::fmt::Debug for Service {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Session reads")
+    }
+}
+
+impl Service {
+    pub fn new(root: PathBuf, peers: Peers) -> Self {
+        Self {
+            root,
+            peers,
+            incoming: Arc::new(Semaphore::new(4)),
+        }
+    }
+    pub fn register(self, r: RouterBuilder) -> RouterBuilder {
+        r.accept(ALPN, self)
+    }
+
+    fn allowed(&self, peer: EndpointId, name: &str) -> bool {
+        if ba_supervisor::paths::validate_session_id(name).is_err() {
+            return false;
+        }
+        let generation = if self.peers.is_home() {
+            farm::generation(&self.root, name).ok().flatten()
+        } else {
+            None
+        };
+        self.peers.allowed(peer, generation)
+    }
+
+    fn list(&self, peer: Option<EndpointId>) -> Result<Value> {
+        let mut view = logical::list(&self.root).map_err(anyhow::Error::msg)?;
+        if let Some(id) = peer {
+            let entries = view["entries"].as_array_mut().context("invalid view")?;
+            entries.retain(|e| e["session"].as_str().is_some_and(|n| self.allowed(id, n)));
+            let names: Vec<_> = entries.iter().map(|e| e["session"].clone()).collect();
+            view["sessions"] = Value::Array(names);
+            // Quarantine diagnostics may contain private local paths.
+            view.as_object_mut().unwrap().remove("quarantined");
+        }
+        Ok(view)
+    }
+
+    /// This is a separate capability from broker administration. It works
+    /// for local subscriptions even when there is no current route to a peer.
+    pub fn proxy(self, endpoint: Endpoint, names: BTreeMap<String, String>) -> Result<()> {
+        let listener = ipc::Listener::bind(farm::watch_path(&self.root), ba_farm::random())?;
+        let slots = Arc::new(Semaphore::new(8));
+        let rt = Handle::current();
+        let names = Arc::new(names);
+        std::thread::spawn(move || {
+            loop {
+                let Ok(mut stream) = listener.accept() else {
+                    continue;
+                };
+                let Ok(slot) = slots.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let (service, ep, rt, names) =
+                    (self.clone(), endpoint.clone(), rt.clone(), names.clone());
+                std::thread::spawn(move || {
+                    let _slot = slot;
+                    if service.client(&mut stream, ep, &rt, &names).is_err() {
+                        let _ = ba_protocol::write_frame(
+                            &mut stream,
+                            &json!({"error":"session unavailable or peer denied"}),
+                        );
+                    }
+                });
+            }
+        });
+        Ok(())
+    }
+
+    fn client(
+        &self,
+        stream: &mut Stream,
+        ep: Endpoint,
+        rt: &Handle,
+        names: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let req = ba_protocol::read_frame_with_limit(stream, LIMIT)?.context("closed")?;
+        let (peer, q) = Query::parse(req, None)?;
+        let Some(peer) = peer else {
+            if q.session().is_none() {
+                write_frame_with_limit(stream, &self.list(None)?, HEADER)?;
+            } else {
+                let mut source = session::observe(&self.root, &q)?;
+                std::io::copy(&mut source, stream)?;
+            }
+            return Ok(());
+        };
+        let peer = match names.get(&peer) {
+            Some(id) => {
+                ensure!(id.len() == 64, "expected full peer key");
+                id
+            }
+            None => &peer,
+        };
+        let addr = self.peers.resolve(peer)?;
+        let id = addr.id;
+        let request = serde_json::to_vec(&q)?;
+        ensure!(request.len() <= LIMIT, "oversize request");
+        let (conn, recv) = rt.block_on(async {
+            timeout(OPEN, async {
+                let conn = ep.connect(addr, ALPN).await?;
+                ensure!(
+                    conn.remote_id() == id && conn.alpn() == ALPN && self.peers.admitted(id),
+                    "peer denied"
+                );
+                let (mut send, recv) = conn.open_bi().await?;
+                send.write_all(&request).await?;
+                send.finish()?;
+                Ok::<_, anyhow::Error>((conn, recv))
+            })
+            .await?
+        })?;
+        // Validate untrusted lengths here too: a native local consumer may
+        // rely on the broker's bounds. Never buffer a whole scene in the proxy.
+        let mut source = RemoteReader {
+            recv,
+            rt,
+            client: stream,
+            peers: &self.peers,
+            id,
+        };
+        let mut writer = &*stream;
+        while let Some(header) =
+            ba_protocol::read_frame_with_limit::<_, Value>(&mut source, HEADER)?
+        {
+            let lengths = ba_protocol::watch::Frame::lengths(&header)?;
+            write_frame_with_limit(&mut writer, &header, HEADER)?;
+            for n in lengths {
+                let copied = std::io::copy(&mut source.by_ref().take(n as u64), &mut writer)?;
+                ensure!(copied == n as u64, "truncated payload");
+            }
+            if header.get("error").is_some() || (!q.continuous() && header["idle"] != true) {
+                break;
+            }
+        }
+        conn.close(0u32.into(), b"done");
+        Ok(())
+    }
+
+    async fn serve(&self, conn: &Connection, id: EndpointId) -> Result<()> {
+        let (mut send, mut recv) = timeout(OPEN, conn.accept_bi()).await??;
+        let bytes = timeout(OPEN, recv.read_to_end(LIMIT)).await??;
+        let query: Query = serde_json::from_slice(&bytes)?;
+        ensure!(query.valid() && self.peers.admitted(id), "denied");
+        if let Some(name) = query.session() {
+            ensure!(self.allowed(id, name), "denied");
+            let source = Arc::new(session::observe(&self.root, &query)?);
+            // A stopped QUIC stream interrupts the blocking local read too.
+            let mut buffer = vec![0; 65536];
+            loop {
+                let socket = source.clone();
+                let read = tokio::task::spawn_blocking(move || {
+                    let n = socket.as_ref().read(&mut buffer)?;
+                    Ok::<_, std::io::Error>((buffer, n))
+                });
+                let (bytes, n) = tokio::select! {
+                    result=read=>result??,
+                    _=send.stopped()=>{
+                        transport::interrupt(&source,std::net::Shutdown::Both);
+                        return Ok(())
+                    }
+                };
+                if n == 0 {
+                    break;
+                }
+                ensure!(self.allowed(id, name), "revoked");
+                timeout(OPEN, send.write_all(&bytes[..n])).await??;
+                buffer = bytes;
+            }
+        } else {
+            let svc = self.clone();
+            let view = tokio::task::spawn_blocking(move || svc.list(Some(id))).await??;
+            let mut bytes = vec![];
+            write_frame_with_limit(&mut bytes, &view, HEADER)?;
+            ensure!(self.peers.admitted(id), "revoked");
+            timeout(OPEN, send.write_all(&bytes)).await??;
+        }
+        send.finish()?;
+        timeout(OPEN, send.stopped()).await??;
+        Ok(())
+    }
+}
+
+/// Runs only on the bounded local client threads. QUIC reads are cancel-safe.
+struct RemoteReader<'a> {
+    recv: ba_farm::iroh::endpoint::RecvStream,
+    rt: &'a Handle,
+    client: &'a Stream,
+    peers: &'a Peers,
+    id: EndpointId,
+}
+
+impl Read for RemoteReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(40)
+            && !crate::server::peer_closed(self.client)
+            && self.peers.admitted(self.id)
+        {
+            let result = self
+                .rt
+                .block_on(async { timeout(Duration::from_millis(250), self.recv.read(buf)).await });
+            if let Ok(n) = result
+                && self.peers.admitted(self.id)
+            {
+                return Ok(n.map_err(std::io::Error::other)?.unwrap_or(0));
+            }
+        }
+        Err(std::io::ErrorKind::ConnectionAborted.into())
+    }
+}
+
+impl ProtocolHandler for Service {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let id = conn.remote_id();
+        if !self.peers.admitted(id) {
+            conn.close(2u32.into(), b"denied");
+            return Ok(());
+        }
+        let Ok(_slot) = self.incoming.try_acquire() else {
+            conn.close(3u32.into(), b"busy");
+            return Ok(());
+        };
+        if self.serve(&conn, id).await.is_err() {
+            conn.close(2u32.into(), b"denied");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ba_farm::{
+        endpoint::Network,
+        iroh::{SecretKey, protocol::Router},
+        trust::{Role, Trust},
+    };
+    use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn only_completed_pairings_can_read_over_quic() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let trust = Trust::open(&dir.path().join("trust"), Role::Worker)?;
+        let net = Network {
+            loopback: true,
+            ..Default::default()
+        };
+        let server = net.bind(trust.key()).await?;
+        let addr = net.address(&server)?;
+        let client = net.bind(SecretKey::from_bytes(&ba_farm::random())).await?;
+        let trust = Arc::new(Mutex::new(trust));
+        let service = Service::new(dir.path().into(), Peers::worker(trust.clone(), net));
+        let router = service.register(Router::builder(server)).spawn();
+        let list = || async {
+            let conn = client.connect(addr.clone(), ALPN).await?;
+            let (mut tx, mut rx) = conn.open_bi().await?;
+            tx.write_all(&serde_json::to_vec(&Query::List {})?).await?;
+            tx.finish()?;
+            let bytes = rx.read_to_end(HEADER).await?;
+            let view: Value = ba_protocol::read_frame(&mut &bytes[..])?.context("denied")?;
+            Ok::<_, anyhow::Error>(view)
+        };
+        assert!(timeout(OPEN, list()).await?.is_err());
+        let id = client.id();
+        trust.lock().unwrap().pin(net.address(&client)?)?;
+        assert!(timeout(OPEN, list()).await?.is_err());
+        trust.lock().unwrap().paired(id)?;
+        assert_eq!(timeout(OPEN, list()).await??["sessions"], json!([]));
+        assert!(trust.lock().unwrap().revoke(&id.to_string())?);
+        assert!(timeout(OPEN, list()).await?.is_err());
+        router.shutdown().await?;
+        client.close().await;
+        Ok(())
+    }
+}

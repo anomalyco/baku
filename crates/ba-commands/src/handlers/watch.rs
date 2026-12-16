@@ -1,0 +1,202 @@
+//! Only owned, evaluated data crosses the actor boundary. Never retain RNA
+//! handles between requests or switch frames, visibility or modifier settings.
+use super::asset::{Handles, rna::R};
+use ba_protocol::watch::{CHUNK, SCHEMA, TOTAL};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+/// These transport-only reads are not registered commands. Only Never
+/// operations can be routed to the observation mailbox.
+pub fn scene_write(method: &str) -> Option<ba_spec::schema::SceneWrite> {
+    ba_protocol::watch::method(method).then_some(ba_spec::schema::SceneWrite::Never)
+}
+
+#[derive(Default)]
+pub struct Snapshot {
+    pub scene: Value,
+    pub objects: BTreeMap<String, Value>,
+    pub meshes: BTreeMap<String, Vec<u8>>,
+}
+
+fn geometry(mesh: R) -> Result<Vec<u8>, String> {
+    let vertices = mesh.ptr("vertices")?;
+    let v = vertices.len()?;
+    let loops = mesh.ptr("loops")?;
+    if v > CHUNK / 24 || loops.len()? > CHUNK / 4 {
+        return Err("mesh too large".into());
+    }
+    mesh.invoke("calc_loop_triangles")?;
+    let triangles = mesh.ptr("loop_triangles")?;
+    let t = triangles.len()?;
+    if t > CHUNK / 13 || 8 + 24 * v + 13 * t > CHUNK {
+        return Err("mesh too large".into());
+    }
+    let mut bytes = Vec::with_capacity(8 + 24 * v + 13 * t);
+    for n in [v, t] {
+        bytes.extend((n as u32).to_le_bytes());
+    }
+    for attr in ["co", "normal"] {
+        for f in vertices.floats(attr, 3)? {
+            bytes.extend(f.to_le_bytes());
+        }
+    }
+    // A side is real iff the two loop corners are consecutive within
+    // their polygon (including the wrap). A separate face may share a
+    // diagonal's vertex pair, so a global edge-set lookup is insufficient.
+    let corners = triangles.ints("loops", 3)?;
+    let indices = loops.ints("vertex_index", 1)?;
+    let polygons = mesh.ptr("polygons")?;
+    let starts = polygons.ints("loop_start", 1)?;
+    let counts = polygons.ints("loop_total", 1)?;
+    let faces = triangles.ints("polygon_index", 1)?;
+    for &corner in &corners {
+        let i = *indices.get(corner as usize).ok_or("invalid corner")? as u32;
+        if i as usize >= v {
+            return Err("invalid index".into());
+        }
+        bytes.extend(i.to_le_bytes());
+    }
+    for (tri, face) in corners.as_chunks::<3>().0.iter().zip(faces) {
+        let start = *starts.get(face as usize).ok_or("invalid polygon")?;
+        let count = counts[face as usize];
+        let mut mask = 0u8;
+        for i in 0..3 {
+            let (a, b) = (tri[i], tri[(i + 1) % 3]);
+            if (a - b).abs() == 1 || (a.min(b) == start && a.max(b) == start + count - 1) {
+                mask |= 1 << i;
+            }
+        }
+        bytes.push(mask);
+    }
+    Ok(bytes)
+}
+
+pub fn capture() -> Result<Snapshot, String> {
+    let _handles = Handles::acquire()?;
+    let context = R::context()?;
+    let scene = context.ptr("scene")?;
+    let graph = context.call("evaluated_depsgraph_get", &[])?;
+    let mut out = Snapshot::default();
+    let camera = if let Some(cam) = scene.opt("camera")? {
+        let eval = cam.call("evaluated_get", &[graph])?;
+        let world = eval.matrix("matrix_world")?;
+        let r = scene.ptr("render")?;
+        let aspect = r.num("resolution_x")? * r.num("pixel_aspect_x")?
+            / (r.num("resolution_y")? * r.num("pixel_aspect_y")?);
+        json!({"name":cam.string("name")?,"lens_mm":eval.ptr("data")?.num("lens")?,
+            "aspect":aspect,"location":world.w_axis.truncate().to_array(),"matrix_world":world.to_cols_array()})
+    } else {
+        Value::Null
+    };
+    out.scene = json!({"camera":camera,"frame":scene.int("frame_current")?,"blend_path":R::data()?.string("filepath")?});
+    // A shared evaluated datablock needs just one extraction within this
+    // handle scope. Never cache by original ID: modifiers can differ.
+    let mut by_handle = BTreeMap::<u64, String>::new();
+    let mut total = 0;
+    let objects = scene.ptr("objects")?;
+    if objects.len()? > 32768 {
+        return Err("too many objects".into());
+    }
+    for ob in objects.items()? {
+        if ob.string("type")? != "MESH"
+            || ob.boolean("hide_viewport")?
+            || ob.boolean("hide_render")?
+            || matches!(ob.string("display_type")?.as_str(), "WIRE" | "BOUNDS")
+            || !ob.call_bool("visible_get")?
+        {
+            continue;
+        }
+        let eval = ob.call("evaluated_get", &[graph])?;
+        let mesh = eval.ptr("data")?;
+        let hash = if let Some(hash) = by_handle.get(&mesh.0.to_bits()) {
+            hash.clone()
+        } else {
+            let bytes = geometry(mesh)?;
+            let hash = blake3::hash(&bytes).to_hex().to_string();
+            if !out.meshes.contains_key(&hash) {
+                total += bytes.len();
+                if total > TOTAL {
+                    return Err("scene too large".into());
+                }
+                out.meshes.insert(hash.clone(), bytes);
+            }
+            by_handle.insert(mesh.0.to_bits(), hash.clone());
+            hash
+        };
+        let rgba = match eval.opt("active_material")? {
+            Some(mat) => mat.array("diffuse_color")?,
+            None => eval.array("color")?,
+        };
+        let name = ob.string("name")?;
+        out.objects.insert(
+            name.clone(),
+            json!({"name":name,"visible":true,
+            "matrix_world":eval.matrix("matrix_world")?.to_cols_array(),"mesh_hash":hash,
+            "material_rgba":rgba,"poly_count":mesh.ptr("polygons")?.len()?}),
+        );
+    }
+    Ok(out)
+}
+
+/// Per-subscription metadata, never shared between consumers. Stop at the
+/// history budget rather than forgetting and resending previously sent hashes.
+#[derive(Default)]
+pub struct Cursor {
+    revision: u64,
+    previous: Option<Arc<Snapshot>>,
+    seen: BTreeSet<String>,
+}
+
+impl Cursor {
+    pub fn advance(&mut self, next: Arc<Snapshot>) -> Result<Option<Value>, String> {
+        let prev = self.previous.as_deref();
+        if prev.is_some_and(|old| std::ptr::eq(old, next.as_ref())) {
+            return Ok(None);
+        }
+        let mut changed = vec![];
+        for (name, obj) in &next.objects {
+            if let Some(old) = prev.and_then(|s| s.objects.get(name)) {
+                if obj == old {
+                    continue;
+                }
+                let mut patch = json!({"name":name});
+                for (key, val) in obj.as_object().ok_or("invalid object")? {
+                    if old[key] != *val {
+                        patch[key] = val.clone();
+                    }
+                }
+                changed.push(patch);
+            } else {
+                changed.push(obj.clone());
+            }
+        }
+        let removed: Vec<_> = prev
+            .into_iter()
+            .flat_map(|s| s.objects.keys())
+            .filter(|n| !next.objects.contains_key(*n))
+            .collect();
+        if changed.is_empty() && removed.is_empty() && prev.is_some_and(|p| p.scene == next.scene) {
+            self.previous = Some(next);
+            return Ok(None);
+        }
+        let mut meshes = vec![];
+        for (hash, data) in &next.meshes {
+            if self.seen.insert(hash.clone()) {
+                if self.seen.len() > 65536 {
+                    return Err("subscription history full".into());
+                }
+                meshes.push(json!({"mesh_hash":hash,"bytes":data.len()}));
+            }
+        }
+        self.revision += 1;
+        let mut header = json!({"schema":SCHEMA,"revision":self.revision,"objects":changed,"removed":removed,"meshes":meshes});
+        for (k, v) in next.scene.as_object().ok_or("invalid scene")? {
+            if prev.is_none_or(|p| p.scene[k] != *v) {
+                header[k] = v.clone();
+            }
+        }
+        self.previous = Some(next);
+        Ok(Some(header))
+    }
+}

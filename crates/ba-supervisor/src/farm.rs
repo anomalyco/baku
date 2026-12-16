@@ -78,7 +78,7 @@ pub fn private_dir(root: &Path) -> io::Result<PathBuf> {
 /// Create the private socket parent, including the short-name fallback.
 pub fn prepare_endpoints(root: &Path) -> io::Result<PathBuf> {
     let dir = private_dir(root)?;
-    for endpoint in [admin_path(root), session_path(root)] {
+    for endpoint in [admin_path(root), session_path(root), watch_path(root)] {
         crate::check_socket_path(&endpoint, root).map_err(io::Error::other)?;
         if let Some(parent) = endpoint.parent()
             && parent != dir
@@ -91,6 +91,11 @@ pub fn prepare_endpoints(root: &Path) -> io::Result<PathBuf> {
 
 fn private_dir_path(root: &Path) -> PathBuf {
     root.join("farm")
+}
+
+/// Dedicated read-only broker socket. Its capability cannot authorize admin calls.
+pub fn watch_path(root: &Path) -> PathBuf {
+    private_socket_path(root, "watch")
 }
 
 /// The broker's admin socket: a short path inside [`private_dir`]. Shortened under `<root>/s`

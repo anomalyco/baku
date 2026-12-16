@@ -459,7 +459,7 @@ impl RenderExecutor for Local {
     fn execute(&mut self, task: Task) -> Result<Outcome, CommandError> {
         let mut watch = matches!(
             task.op,
-            Operation::Frame | Operation::Sequence | Operation::Sheet
+            Operation::Frame | Operation::Preview | Operation::Sequence | Operation::Sheet
         )
         .then(|| {
             Watch::new(
@@ -636,7 +636,7 @@ impl Replica {
     /// Freestyle style scripts must never inherit the previous one's permission.
     fn render(&mut self, task: Task) -> Result<Message, CommandError> {
         let op = task.op;
-        let trusted = task.freestyle_scripts_trusted;
+        let trusted = task.freestyle_scripts_trusted && !matches!(op, Operation::Preview);
         let render_op = !matches!(op, Operation::Bake | Operation::BakeImage);
         let result = if !render_op {
             // A bake renders no Freestyle strokes and runs no style module.
@@ -720,6 +720,17 @@ impl Replica {
         }
         self.config = task.config;
         let cmd = match task.op {
+            Operation::Preview => {
+                let samples = task.params["samples"]
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .unwrap_or_default();
+                let png = render::watch_preview(&self.engine, &self.config, samples)?;
+                return Ok(Message::Done(
+                    json!({"png":base64::Engine::encode(&base64::engine::general_purpose::STANDARD,png)}),
+                    self.status(),
+                ));
+            }
             Operation::Frame => "render.frame",
             Operation::Sequence => "render.sequence",
             Operation::Sheet => "render.contact_sheet",

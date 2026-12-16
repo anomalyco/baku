@@ -18,6 +18,7 @@ name = "ba"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 semver = "1"
 ba-imaging = { path = "../ba-imaging" }
 ba-edit = { path = "../ba-edit" }

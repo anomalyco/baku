@@ -471,3 +471,5 @@ length projection, swept segment checks and repeatable output on one device.
 - **M-EDIT-5**: after retimes, repeats, swaps and history changes, every exported event and the printed stem match the independent cut and gain model.
 - **P-EXT-7**: named lookup, selector resolution, inventory and search agree for every default/ID exclusion combination.
 - **M-EXT-3**: project installs/removals shadow and reveal the embedded package across policy changes; stale default selectors never bypass a project pin.
+
+- `P-SCENE-WATCH` (`tests/pbt_scene_watch.rs`): reconstruct visible scene state through adds, transforms, deformations, removals and visibility changes; each distinct mesh appears on the wire once per subscription.

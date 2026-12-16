@@ -18,6 +18,7 @@ pub mod store;
 mod transfer;
 pub use transfer::{MAX_IMAGE, MAX_SCENE};
 pub mod trust;
+pub mod watch;
 pub mod wire;
 pub mod worker;
 
