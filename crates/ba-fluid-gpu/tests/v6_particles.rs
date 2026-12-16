@@ -164,6 +164,26 @@ fn jacobi_across_bin_boundary_preserves_mass_momentum_and_phase() {
 }
 
 #[test]
+fn separation_skips_empty_search_box_for_out_of_domain_marker() {
+    let mut d = domain();
+    d.boundaries = ba_fluid_gpu::BoundaryMask::all_closed();
+    let p = marker(8., 8., 21.);
+    let mut s = solver(d, &[p]);
+    // Separation runs before the closed top clamps the appended marker.
+    let stats = s.step_frame(0, 0., &[]).unwrap();
+    let out = s.read_particles().unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].c2_flags[3].to_bits(), ISOLATED | PHASE | 1);
+    assert_eq!(out[0].pos_mass[..2], p.pos_mass[..2]);
+    assert!((1. - DX..1.).contains(&out[0].pos_mass[2]));
+    assert!(
+        stats.step_ms < 1000.,
+        "empty search took {} ms",
+        stats.step_ms
+    );
+}
+
+#[test]
 fn isolated_marker_is_ballistic_without_wake_then_recouples() {
     let mut d = domain();
     d.gravity[2] = -10.;

@@ -161,14 +161,17 @@ fn support(i: u32) -> u32 {
   if(resolved && n==0u){
     let a=max(vec3<i32>(floor(scaled-2.00001)),vec3<i32>(0));
     let b=min(vec3<i32>(floor(scaled+2.00001)),hi);
-    let span=vec3<u32>(b-a+1);
-    for(var k=0u;k<span.x*span.y*span.z && n==0u;k++){
-      let c=a+vec3<i32>(vec3<u32>(k%span.x,(k/span.x)%span.y,k/(span.x*span.y)));
-      var j=first(c);
-      while(j!=END){
-        let r=x-position(j);
-        if(j!=i && dot(r,r)<=1.0){n=1u;break;}
-        j=markers[j].next;
+    // An appended marker can lie wholly outside the grid until drift.
+    if (all(a <= b)) {
+      let span=vec3<u32>(b-a+1);
+      for(var k=0u;k<span.x*span.y*span.z && n==0u;k++){
+        let c=a+vec3<i32>(vec3<u32>(k%span.x,(k/span.x)%span.y,k/(span.x*span.y)));
+        var j=first(c);
+        while(j!=END){
+          let r=x-position(j);
+          if(j!=i && dot(r,r)<=1.0){n=1u;break;}
+          j=markers[j].next;
+        }
       }
     }
   }
