@@ -70,7 +70,7 @@ pub fn coerce_params_with_stdin(
             Some((key, value)) => (key.to_string(), Some(value.to_string())),
             None => (body.to_string(), None),
         };
-        let key = if spec.name == "scene.lint" {
+        let key = if spec.name == "scene.lint" || spec.category == "spatial" {
             key.replace('-', "_")
         } else if spec.name == "render.sequence" && key == "farm-calibration" {
             "farm_calibration".to_owned()

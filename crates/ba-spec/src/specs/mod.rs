@@ -20,6 +20,14 @@ use crate::schema::CommandSpec;
 /// Fast single-command lookup that constructs only the matching module's specs
 /// instead of allocating all 35 command schemas on every CLI invocation.
 pub fn find_spec(name: &str) -> Option<CommandSpec> {
+    // Read-only diagnostics need no camera, scene or job schemas on
+    // the hot CLI and ba_exec paths.
+    match name {
+        "spatial.clearance" => return Some(spatial::clearance_spec()),
+        "spatial.section" => return Some(spatial::section_spec()),
+        "scene.lint" => return Some(spatial::lint_spec()),
+        _ => {}
+    }
     let prefix = name.split('.').next()?;
     let candidates: Vec<CommandSpec> = match prefix {
         "session" => session::specs(),

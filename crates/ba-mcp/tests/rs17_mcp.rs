@@ -3444,3 +3444,55 @@ fn guide_sections_and_nested_results_are_discovered_without_a_scene() {
     assert!(text_payload(&replies[3])["result_schema"]["properties"]["stats"]["properties"]["mean_luma"].is_object());
     assert_eq!(replies[4]["result"]["isError"], true);
 }
+
+#[test]
+fn spatial_diagnostics_use_exec_without_publishing_tools() {
+    let fake = FakeClient::ok(json!({}));
+    let mut legacy = raw_registry(fake.clone());
+    initialize_legacy(&mut legacy);
+    let root = temp_dir("spatial");
+    let mut modern = modern_registry(modern_routing(&root));
+    for (command, params) in [
+        ("spatial.clearance", json!({"a":"A","b":"B"})),
+        ("spatial.section", json!({"object":"A"})),
+        ("scene.lint", json!({"near_gap_mm":5})),
+    ] {
+        let envelope = json!({"command":command,"params":params});
+        let mut routed = envelope.clone();
+        routed["session"] = json!("shot");
+        let call = |id, name: &str, arguments: Value| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        let responses = roundtrip(
+            &mut legacy,
+            &[
+                call(1, DESCRIBE_TOOL, json!({"command":command})),
+                call(2, "ba_exec", routed),
+                call(3, "ba_exec", envelope),
+            ],
+        );
+        let short = text_payload(&responses[0]);
+        assert_eq!(short["mcp_name"], "ba_exec");
+        assert_eq!(short["via_exec"], true);
+        assert_eq!(responses[1]["error"]["code"], -32602);
+        assert_eq!(responses[2]["result"]["isError"], false);
+        assert_eq!(fake.calls().last(), Some(&(command.to_string(), params)));
+        let responses = roundtrip(
+            &mut modern,
+            &[modern_call(
+                4,
+                DESCRIBE_TOOL,
+                json!({"command":command,"full":true}),
+            )],
+        );
+        let full = text_payload(&responses[0]);
+        assert_eq!(full["via_exec"], true);
+        let schema = &full["params_schema"];
+        assert!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("session"))
+        );
+        assert!(schema["properties"]["params"]["properties"]["session"].is_null());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -192,6 +192,8 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
         // Like scene.overlaps, check the current pose here: seeking also advances
         // this fixture’s unbaked cloth cache. Tear P-LINT-1 covers frame restoration.
         command("scene.lint", json!({}));
+        command("spatial.clearance", json!({"a":"Cube","b":"Skin"}));
+        command("spatial.section", json!({"object":"Cube"}));
         command("scene.validate", json!({}));
         command("schema.describe", json!({"id": "ShaderNodeBsdfPrincipled"}));
         command("schema.search", json!({"query": "Principled"}));

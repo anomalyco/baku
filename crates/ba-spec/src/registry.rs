@@ -49,11 +49,18 @@ impl SpecRegistry {
         self.specs.values().collect()
     }
 
-    /// CLI/daemon diagnostics need no dedicated tool: agents can call them via script.run.
+    /// The same allowlist controls discovery and dispatch. New commands
+    /// default to their own tools with the ordinary routing policy.
+    pub fn via_exec(name: &str) -> bool {
+        name.starts_with("texture.")
+            || matches!(name, "scene.lint" | "spatial.clearance" | "spatial.section")
+    }
+
+    /// Commands with dedicated tools, excluding the ba_exec diagnostics.
     pub fn mcp_commands(&self) -> Vec<&CommandSpec> {
         self.specs
             .values()
-            .filter(|s| s.name != "scene.lint" && s.category != "texture")
+            .filter(|s| !Self::via_exec(&s.name))
             .collect()
     }
 

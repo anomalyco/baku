@@ -61,11 +61,17 @@ The loop
      Read once: scene.inspect (type_filter, name_prefix, limit, include_bounds) or
      scene.object_inspect {name}. Before Cycles, aim for a <1 s check on key objects:
      camera.project {objects,exact:true,occlusion:true} for coverage, cropping and occluders;
+     spatial.clearance {a:"Foot",b:"Floor"} for exact world-space closest points and gap_mm
+     (INTERSECTING, CONTACT through 0.5 mm, NEAR_GAP through 5 mm, DISJOINT beyond);
+     spatial.section {object:"Pipe",axis:"z",value:1} for loops, holes, area and perimeter.
+     Use plane:{origin:[0,0,0],normal:[1,0,1]} instead of axis/value for a tilted cut.
+     For these and scene.lint, use ba_describe and ba_exec {command,params} in MCP.
      scene.overlaps {objects,exact:true} for intersections; render.frame with preset:"wireframe"
      or "workbench". Fix defects first. camera.fit computes framing. For a reference, use
      camera.fit {points} then camera.fit {reference:target,render}; check the image, not just rms_px.
      Aim: cam.rotation_euler = Vector(point).sub(cam.location).to_track_quat('-Z', 'Y').to_euler()
      Optional: ba lint --frames 1:48 --step 2 (script.run: await ba.scene.lint({frames:"1:48",step:2})).
+     Add --near-gap-mm 5 (near_gap_mm:5) to warn on floating props, including stationary pairs.
      Advisory JSON only; no render depends on it. Verify artistic contacts and mirrored islands.
      Before editing, add --save-baseline before.json; afterwards use --baseline before.json with
      the same frames to isolate new/deeper contacts and new/worse UV findings. --include-static
