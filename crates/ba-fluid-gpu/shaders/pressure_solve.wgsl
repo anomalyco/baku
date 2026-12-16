@@ -172,6 +172,62 @@ fn mixed_derivative(c: vec3<i32>, a: vec3<i32>, b: vec3<i32>, d: Dims, center: f
                - (surface_color(c - a + b, d, center) - surface_color(c - a - b, d, center)));
 }
 
+// Integrate each column of a 3x3 tangent stencil along the dominant
+// normal. A height function recovers both the azimuthal and axial terms
+// of a corrugated cylinder: the two oppose each other for kR < 1.
+// A thin sheet, a corner or a second interface can invalidate the column;
+// keep the local level-set curvature when the axial samples don't bracket
+// one consistently oriented transition. All lengths here are in cells.
+fn height_curvature(c: vec3<i32>, d: Dims, center: f32, grad: vec3<f32>, fallback: f32) -> f32 {
+  let a = abs(grad);
+  var w = vec3<i32>(0,0,1);
+  if (a.x > max(a.y,a.z)) { w = vec3<i32>(1,0,0); }
+  else if (a.y > a.z) { w = vec3<i32>(0,1,0); }
+  let u = w.zxy;
+  let v = w.yzx;
+  var h = 0.0;
+  var left = 0.0;
+  var right = 0.0;
+  var back = 0.0;
+  var front = 0.0;
+  var mixed = 0.0;
+  var orientation = 0.0;
+  // Centre first, then four axial and four diagonal tangent sites.
+  // Keep scalar accumulators: no indexed private arrays on FXC.
+  for (var j = 0; j < 9; j++) {
+    var q = c;
+    if (j == 1) { q += u; }
+    if (j == 2) { q -= u; }
+    if (j == 3) { q += v; }
+    if (j == 4) { q -= v; }
+    if (j == 5) { q += u+v; }
+    if (j == 6) { q -= u+v; }
+    if (j == 7) { q += u-v; }
+    if (j == 8) { q += v-u; }
+    let bottom = surface_color(q-3*w,d,center);
+    let top = surface_color(q+3*w,d,center);
+    if (j == 0) { orientation = sign(bottom-top); }
+    if (j < 5 && orientation*(bottom-top) < 0.55) { return fallback; }
+    var column = bottom;
+    for (var t = -2; t <= 2; t++) {
+      column += surface_color(q+t*w,d,center);
+    }
+    column += top;
+    if (j == 0) { h = column; }
+    else if (j == 1) { right = column; }
+    else if (j == 2) { left = column; }
+    else if (j == 3) { front = column; }
+    else if (j == 4) { back = column; }
+    else { mixed += select(-column,column,j<7); }
+  }
+  let hu = 0.5*(right-left);
+  let hv = 0.5*(front-back);
+  let huu = right+left-2.0*h;
+  let hvv = front+back-2.0*h;
+  let metric = 1.0+hu*hu+hv*hv;
+  return -(huu*(1.0+hv*hv)+hvv*(1.0+hu*hu)-0.5*hu*hv*mixed)/(metric*sqrt(metric));
+}
+
 // Liquid-side curvature of the frozen color field C. For outward n=-grad C/|grad C|,
 // div(n) = (n^T H(C) n - trace H(C)) / |grad C|. Use grid units until
 // the final clamp; a convex drop has positive pressure. The identical sample
@@ -204,6 +260,7 @@ fn surface_pressure(c: vec3<i32>, mass: f32, d: Dims) -> f32 {
     let normal_second = (dot(g * g, h) + 2.0 * dot(g * g.yzx, cross_terms)) / g2;
     k = (normal_second - trace) * inverseSqrt(g2);
   }
+  k = height_curvature(c,d,center,g,k);
   return sigma * params.domain_dx.y * clamp(k, -1.0, 1.0);
 }
 

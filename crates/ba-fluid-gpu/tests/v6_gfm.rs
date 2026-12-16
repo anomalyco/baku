@@ -289,3 +289,90 @@ fn v6_grid_forces_skip_explicit_tension() {
     assert!(run(0) < 0.);
     close(run(1 << 10), 0.);
 }
+
+#[test]
+fn rayleigh_plateau_long_wave_grows_while_short_wave_relaxes() {
+    use ba_fluid_gpu::{
+        BoundaryMask, DomainConfig, GpuParticle, LiquidConfig, LiquidPreset,
+        liquid_solver::GpuLiquidSolver,
+    };
+    let ctx = GpuContext::acquire().unwrap();
+    let dx = 0.0005f32;
+    let liquid = LiquidConfig {
+        v6: true,
+        max_particles: 50000,
+        pressure_iters: 12,
+        viscosity_iters: 3,
+        flip_ratio: 0.82,
+        enable_morton_sort: false,
+        ..LiquidConfig::from_preset(LiquidPreset::Water)
+    };
+    let mut d = DomainConfig {
+        resolution: [108, 16, 16],
+        domain_min: [0.; 3],
+        domain_max: [108. * dx, 16. * dx, 16. * dx],
+        gravity: [0.; 3],
+        fps: 1000.,
+        min_substeps: 2,
+        boundaries: BoundaryMask::all_closed(),
+        liquid,
+        ..Default::default()
+    };
+    d.meshing.enabled = false;
+    d.liquid.whitewater.enabled = false;
+    let mut solver = GpuLiquidSolver::new(ctx, d).unwrap();
+    for period in [36., 18.] {
+        solver.reset().unwrap();
+        let k = std::f32::consts::TAU / period;
+        let mut seed = Vec::new();
+        // Equal-volume material discs, then an 8% radial perturbation.
+        // Multiply volumes by the Jacobian to keep density uniform.
+        for i in 0..216 {
+            let x = (i as f32 + 0.5) / 2.;
+            let f = 1. + 0.08 * (x * k).cos();
+            let vol = (dx * 0.5).powi(3) * f * f;
+            for j in -8..8 {
+                for l in -8..8 {
+                    let y = (j as f32 + 0.5) * 0.5;
+                    let z = (l as f32 + 0.5) * 0.5;
+                    if y * y + z * z > 16. {
+                        continue;
+                    }
+                    seed.push(GpuParticle {
+                        pos_mass: [x * dx, (8. + y * f) * dx, (8. + z * f) * dx, 1000. * vol],
+                        vel_vol: [0., 0., 0., vol],
+                        c2_flags: [0., 0., 0., f32::from_bits(1)],
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        // First axial Fourier coefficient of material volume. Measure the
+        // central 36 cells, separated from both end caps by one wavelength.
+        let amplitude = |particles: &[GpuParticle]| {
+            let mut signal = 0.;
+            let mut weight = 0.;
+            for p in particles {
+                let x = p.pos_mass[0] / dx;
+                if (36.0..=72.0).contains(&x) {
+                    signal += p.vel_vol[3] * (x * k).cos();
+                    weight += p.vel_vol[3];
+                }
+            }
+            signal / weight
+        };
+        let before = amplitude(&seed);
+        solver.append_particles(&seed).unwrap();
+        // t = 3.04 sqrt(rho R^3/sigma), R = 4 dx.
+        for frame in 0..32 {
+            solver.step_frame(frame, frame as f32 / 1000., &[]).unwrap();
+        }
+        let after = amplitude(&solver.read_particles().unwrap());
+        eprintln!("kR={} amplitude {before} -> {after}", k * 4.);
+        if k * 4. < 1. {
+            assert!(after > 1.25 * before);
+        } else {
+            assert!(after.abs() < 0.85 * before);
+        }
+    }
+}
