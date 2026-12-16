@@ -3,11 +3,13 @@
 //! Runs on any real `wgpu` backend (Linux Vulkan RTX 5090, macOS Metal M4/M5, Windows DX12/Vulkan).
 
 use ba_fluid_gpu::bench_scene::{fireball_explosion_smoke, vertical_wall_adhesion_probe};
+use ba_fluid_gpu::collider::TriangleMeshData;
 use ba_fluid_gpu::config::{DomainConfig, LiquidConfig, LiquidPreset, MeshingConfig, SolverMode};
 use ba_fluid_gpu::export::{
     BfluidFrame, read_bfluid_bytes, to_blender_mesh_payload, write_bfluid_bytes, write_obj_file,
     write_ply_file,
 };
+use ba_fluid_gpu::gas_solver::{GasBrickData, GasVolumeFrame};
 use ba_fluid_gpu::gpu_context::{GpuContext, is_gpu_initialized};
 use ba_fluid_gpu::mesher::GpuMesher;
 use ba_fluid_gpu::session::FluidSession;
@@ -15,6 +17,58 @@ use ba_fluid_gpu::shaders;
 use ba_fluid_gpu::types::GpuParticle;
 use ba_fluid_gpu::vdb_writer::write_vdb_bytes;
 use wgpu::util::DeviceExt as _;
+
+/// GPU float noise tolerance for cells a collider must mask solid (observed 0).
+const SOLID_DENSITY_TOL: f32 = 1e-6;
+/// Small positive density floor proving smoke remains in a cell (observed >= 0.036).
+const POSITIVE_DENSITY_EPS: f32 = 1e-4;
+
+/// Density of the gas voxel containing `point` (zero outside active bricks).
+fn gas_density_at(vol: &GasVolumeFrame, point: [f32; 3]) -> f32 {
+    let cell_axis = |axis: usize| -> u32 {
+        let raw = ((point[axis] - vol.domain_min[axis]) / vol.voxel_size).floor();
+        let last = vol.resolution[axis].saturating_sub(1) as f32;
+        raw.clamp(0.0, last) as u32
+    };
+    let cell = [cell_axis(0), cell_axis(1), cell_axis(2)];
+    let brick = [cell[0] / 8, cell[1] / 8, cell[2] / 8];
+    let local = [cell[0] % 8, cell[1] % 8, cell[2] % 8];
+    vol.brick(brick).map_or(0.0, |b| {
+        b.density[GasBrickData::voxel_index(local[0], local[1], local[2])]
+    })
+}
+
+/// Closed cube mesh centered at `center` with half extent `h`.
+fn cube_mesh(center: [f32; 3], h: f32) -> TriangleMeshData {
+    let vertices = vec![
+        [center[0] - h, center[1] - h, center[2] - h],
+        [center[0] + h, center[1] - h, center[2] - h],
+        [center[0] + h, center[1] + h, center[2] - h],
+        [center[0] - h, center[1] + h, center[2] - h],
+        [center[0] - h, center[1] - h, center[2] + h],
+        [center[0] + h, center[1] - h, center[2] + h],
+        [center[0] + h, center[1] + h, center[2] + h],
+        [center[0] - h, center[1] + h, center[2] + h],
+    ];
+    let triangles = vec![
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [3, 7, 6],
+        [3, 6, 2],
+        [0, 4, 7],
+        [0, 7, 3],
+        [1, 6, 5],
+        [1, 2, 6],
+    ];
+    TriangleMeshData {
+        vertices,
+        triangles,
+    }
+}
 
 #[test]
 fn all_standalone_wgsl_shaders_compile_on_real_gpu() {
@@ -432,21 +486,6 @@ fn gas_fireball_explosion_and_vdb_export_on_real_gpu() {
 #[test]
 fn gas_animated_collider_blocks_gas_at_current_pose_on_real_gpu() {
     use ba_fluid_gpu::collider::{Collider, ColliderKeyframe, ColliderShape};
-    use ba_fluid_gpu::gas_solver::{GasBrickData, GasVolumeFrame};
-
-    let sample = |vol: &GasVolumeFrame, point: [f32; 3]| -> f32 {
-        let cell_axis = |axis: usize| -> u32 {
-            let raw = ((point[axis] - vol.domain_min[axis]) / vol.voxel_size).floor();
-            let last = vol.resolution[axis].saturating_sub(1) as f32;
-            raw.clamp(0.0, last) as u32
-        };
-        let cell = [cell_axis(0), cell_axis(1), cell_axis(2)];
-        let brick = [cell[0] / 8, cell[1] / 8, cell[2] / 8];
-        let local = [cell[0] % 8, cell[1] % 8, cell[2] % 8];
-        vol.brick(brick).map_or(0.0, |b| {
-            b.density[GasBrickData::voxel_index(local[0], local[1], local[2])]
-        })
-    };
 
     let run = |animated: bool| -> (f32, f32, f32) {
         let (mut domain, emitters, colliders) = fireball_explosion_smoke([48, 48, 48]);
@@ -500,8 +539,8 @@ fn gas_animated_collider_blocks_gas_at_current_pose_on_real_gpu() {
         }
         let vol = session.extract_gas_frame(1e-3).unwrap();
         (
-            sample(&vol, [0.0, 0.0, 0.44]),
-            sample(&vol, [0.275, 0.0, 0.44]),
+            gas_density_at(&vol, [0.0, 0.0, 0.44]),
+            gas_density_at(&vol, [0.275, 0.0, 0.44]),
             vol.total_density as f32,
         )
     };
@@ -511,21 +550,21 @@ fn gas_animated_collider_blocks_gas_at_current_pose_on_real_gpu() {
     eprintln!(
         "[gas_animated_collider] blocked core={blocked_core:.4} ring={blocked_ring:.4} total={blocked_total:.3} | control core={control_core:.4} ring={control_ring:.4} total={control_total:.3}"
     );
-    assert_eq!(
-        blocked_core, 0.0,
-        "voxel at the sphere's current pose must be solid"
+    assert!(
+        blocked_core <= SOLID_DENSITY_TOL,
+        "voxel at the sphere's current pose must be solid (density {blocked_core:.3e})"
     );
     assert!(
-        control_core > 0.0,
-        "control fireball must have smoke at the tested core cell"
+        control_core > POSITIVE_DENSITY_EPS,
+        "control fireball must have smoke at the tested core cell (density {control_core:.3e})"
     );
     assert!(
-        blocked_ring > 0.0,
-        "gas outside the moving sphere must remain around it"
+        blocked_ring > POSITIVE_DENSITY_EPS,
+        "gas outside the moving sphere must remain around it (density {blocked_ring:.3e})"
     );
     assert!(
-        control_ring > 0.0,
-        "control fireball must have smoke at the ring cell"
+        control_ring > POSITIVE_DENSITY_EPS,
+        "control fireball must have smoke at the ring cell (density {control_ring:.3e})"
     );
 }
 
@@ -537,53 +576,7 @@ fn gas_animated_collider_blocks_gas_at_current_pose_on_real_gpu() {
 /// analytic pose solid and the former cell stays empty forever.
 #[test]
 fn gas_animated_collider_mixed_with_static_mesh_band_on_real_gpu() {
-    use ba_fluid_gpu::collider::{Collider, ColliderKeyframe, ColliderShape, TriangleMeshData};
-    use ba_fluid_gpu::gas_solver::{GasBrickData, GasVolumeFrame};
-
-    let sample = |vol: &GasVolumeFrame, point: [f32; 3]| -> f32 {
-        let cell_axis = |axis: usize| -> u32 {
-            let raw = ((point[axis] - vol.domain_min[axis]) / vol.voxel_size).floor();
-            let last = vol.resolution[axis].saturating_sub(1) as f32;
-            raw.clamp(0.0, last) as u32
-        };
-        let cell = [cell_axis(0), cell_axis(1), cell_axis(2)];
-        let brick = [cell[0] / 8, cell[1] / 8, cell[2] / 8];
-        let local = [cell[0] % 8, cell[1] % 8, cell[2] % 8];
-        vol.brick(brick).map_or(0.0, |b| {
-            b.density[GasBrickData::voxel_index(local[0], local[1], local[2])]
-        })
-    };
-
-    let cube = |center: [f32; 3], h: f32| -> TriangleMeshData {
-        let vertices = vec![
-            [center[0] - h, center[1] - h, center[2] - h],
-            [center[0] + h, center[1] - h, center[2] - h],
-            [center[0] + h, center[1] + h, center[2] - h],
-            [center[0] - h, center[1] + h, center[2] - h],
-            [center[0] - h, center[1] - h, center[2] + h],
-            [center[0] + h, center[1] - h, center[2] + h],
-            [center[0] + h, center[1] + h, center[2] + h],
-            [center[0] - h, center[1] + h, center[2] + h],
-        ];
-        let triangles = vec![
-            [0, 2, 1],
-            [0, 3, 2],
-            [4, 5, 6],
-            [4, 6, 7],
-            [0, 1, 5],
-            [0, 5, 4],
-            [3, 7, 6],
-            [3, 6, 2],
-            [0, 4, 7],
-            [0, 7, 3],
-            [1, 6, 5],
-            [1, 2, 6],
-        ];
-        TriangleMeshData {
-            vertices,
-            triangles,
-        }
-    };
+    use ba_fluid_gpu::collider::{Collider, ColliderKeyframe, ColliderShape};
 
     let (mut domain, emitters, _) = fireball_explosion_smoke([48, 48, 48]);
     domain.max_substeps = 16;
@@ -595,7 +588,7 @@ fn gas_animated_collider_mixed_with_static_mesh_band_on_real_gpu() {
     session
         .add_obstacle(Collider {
             id: "static_mesh".into(),
-            shape: ColliderShape::TriangleMesh(cube([0.6, 0.6, 1.6], 0.12)),
+            shape: ColliderShape::TriangleMesh(cube_mesh([0.6, 0.6, 1.6], 0.12)),
             linear_velocity: [0.0; 3],
             angular_velocity: [0.0; 3],
             keyframes: Vec::new(),
@@ -644,16 +637,16 @@ fn gas_animated_collider_mixed_with_static_mesh_band_on_real_gpu() {
         session.step_frame().unwrap();
     }
     let vol = session.extract_gas_frame(1e-3).unwrap();
-    let destination = sample(&vol, [-0.2, 0.0, 0.44]);
-    let former = sample(&vol, [0.2, 0.0, 0.44]);
+    let destination = gas_density_at(&vol, [-0.2, 0.0, 0.44]);
+    let former = gas_density_at(&vol, [0.2, 0.0, 0.44]);
     eprintln!("[gas_mixed_collider] destination={destination:.4} former={former:.4}");
-    assert_eq!(
-        destination, 0.0,
-        "cell under the moving sphere's final pose must be solid"
+    assert!(
+        destination <= SOLID_DENSITY_TOL,
+        "cell under the moving sphere's final pose must be solid (density {destination:.3e})"
     );
     assert!(
-        former > 0.0,
-        "cell under the sphere's former pose must be free again and refilled"
+        former > POSITIVE_DENSITY_EPS,
+        "cell under the sphere's former pose must be free again and refilled (density {former:.3e})"
     );
 }
 

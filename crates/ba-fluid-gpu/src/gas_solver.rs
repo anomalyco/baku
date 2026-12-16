@@ -687,6 +687,9 @@ pub struct GpuGasSolver {
     /// colliders and copied back before each substep so stale analytic poses
     /// never linger in the preserved band.
     mesh_band: Option<[wgpu::Buffer; 2]>,
+    /// Fixed solver allocations in bytes, excluding the optional animated mesh
+    /// snapshot band (which is added per budget check).
+    resident_bytes: u64,
     binds: Option<GasBindings>,
     cpu_band: bool,
     vel_front: bool,
@@ -696,6 +699,51 @@ pub struct GpuGasSolver {
     last_active_bricks: u32,
     last_max_temp_k: f32,
     last_step_ms: f64,
+}
+
+/// Bytes a collider-primitive buffer holding `capacity` primitives occupies.
+fn collider_capacity_bytes(capacity: usize) -> u64 {
+    u64::try_from(capacity)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(u64::try_from(size_of::<GpuColliderPrim>()).unwrap_or(80))
+}
+
+/// Fixed solver allocations in bytes, excluding the optional animated mesh band.
+fn gas_base_resident_bytes(
+    cell_vec4_bytes: u64,
+    cells_u64: u64,
+    total_bricks_u64: u64,
+    max_active_bricks: u32,
+    uniform_bytes: u64,
+    emitter_bytes: u64,
+    collider_bytes: u64,
+) -> u64 {
+    cell_vec4_bytes
+        .saturating_mul(6)
+        .saturating_add(cells_u64.saturating_mul(4).saturating_mul(3))
+        .saturating_add(total_bricks_u64.saturating_mul(8))
+        .saturating_add(u64::from(max_active_bricks).saturating_mul(4))
+        .saturating_add(u64::try_from(size_of::<GpuCounters>()).unwrap_or(32))
+        .saturating_add(16)
+        .saturating_add(uniform_bytes)
+        .saturating_add(emitter_bytes)
+        .saturating_add(collider_bytes)
+}
+
+/// Rejects an allocation request larger than `budget_bytes`.
+fn ensure_vram_budget(
+    requested_bytes: u64,
+    budget_bytes: u64,
+    context: impl Into<String>,
+) -> FluidResult<()> {
+    if requested_bytes > budget_bytes {
+        return Err(FluidError::MemoryBudgetExceeded {
+            requested_bytes,
+            budget_bytes,
+            context: context.into(),
+        });
+    }
+    Ok(())
 }
 
 impl GpuGasSolver {
@@ -790,7 +838,7 @@ impl GpuGasSolver {
         }
 
         let emitter_bytes = u64::try_from(size_of::<GpuGasEmitter>()).unwrap_or(64);
-        let collider_bytes = u64::try_from(size_of::<GpuColliderPrim>()).unwrap_or(80);
+        let collider_bytes = collider_capacity_bytes(1);
         // Five slots per substep (`GpuGasParams`, the three pressure blocks,
         // and the collider pose) and one single slot each for the sparse and
         // statistics blocks, all rounded up to the device's uniform offset
@@ -799,23 +847,20 @@ impl GpuGasSolver {
             .saturating_mul(5)
             .saturating_add(2)
             .saturating_mul(uniform_stride);
-        let resident_bytes = cell_vec4_bytes * 6
-            + cells_u64 * 4 * 3
-            + total_bricks_u64 * 8
-            + u64::from(max_active_bricks) * 4
-            + u64::try_from(size_of::<GpuCounters>()).unwrap_or(32)
-            + 16
-            + uniform_bytes
-            + emitter_bytes
-            + collider_bytes;
-        let budget = domain.memory_budget.max_vram_bytes;
-        if resident_bytes > budget {
-            return Err(FluidError::MemoryBudgetExceeded {
-                requested_bytes: resident_bytes,
-                budget_bytes: budget,
-                context: format!("gas solver grid {dims:?} ({cells} cells)"),
-            });
-        }
+        let resident_bytes = gas_base_resident_bytes(
+            cell_vec4_bytes,
+            cells_u64,
+            total_bricks_u64,
+            max_active_bricks,
+            uniform_bytes,
+            emitter_bytes,
+            collider_bytes,
+        );
+        ensure_vram_budget(
+            resident_bytes,
+            domain.memory_budget.max_vram_bytes,
+            format!("gas solver grid {dims:?} ({cells} cells)"),
+        )?;
 
         let device = &ctx.device;
         let storage = wgpu::BufferUsages::STORAGE
@@ -933,6 +978,7 @@ impl GpuGasSolver {
             colliders_dirty: false,
             animated: false,
             mesh_band: None,
+            resident_bytes,
             binds: None,
             cpu_band: false,
             vel_front: false,
@@ -1078,6 +1124,43 @@ impl GpuGasSolver {
         Ok(())
     }
 
+    /// Bytes occupied by the frozen CPU mesh snapshot buffers, when present.
+    fn mesh_band_bytes(&self) -> u64 {
+        self.mesh_band
+            .as_ref()
+            .map_or(0, |band| band[0].size().saturating_add(band[1].size()))
+    }
+
+    /// Capacity and extra resident bytes required to hold `needed` primitives.
+    fn collider_growth(&self, needed: usize) -> (usize, u64) {
+        if needed <= self.collider_capacity as usize {
+            return (self.collider_capacity as usize, 0);
+        }
+        let capacity = needed.next_power_of_two();
+        let additional_bytes =
+            collider_capacity_bytes(capacity).saturating_sub(self.collider_prims.size());
+        (capacity, additional_bytes)
+    }
+
+    /// Replaces `collider_prims` with the budget-approved larger allocation.
+    fn grow_collider_prims(&mut self, capacity: usize, additional_bytes: u64) {
+        if additional_bytes == 0 {
+            return;
+        }
+        self.collider_prims = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ba-fluid-gpu gas collider prims"),
+            size: collider_capacity_bytes(capacity),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.collider_capacity = u32::try_from(capacity).unwrap_or(u32::MAX);
+        self.resident_bytes = self.resident_bytes.saturating_add(additional_bytes);
+        // The cached bind groups still name the previous buffer.
+        self.binds = None;
+    }
+
     /// Uploads (or removes) the obstacle set.
     ///
     /// Disabled colliders and triangle meshes produce no [`GpuColliderPrim`];
@@ -1094,23 +1177,49 @@ impl GpuGasSolver {
     /// * [`FluidError::InvalidGeometry`] from [`Collider::validate`].
     /// * [`FluidError::InvalidConfig`] when more analytic primitives are
     ///   supplied than the solver's primitive capacity.
+    /// * [`FluidError::MemoryBudgetExceeded`] when growing the collider
+    ///   primitive buffer or allocating the animated mesh snapshot band would
+    ///   exceed `domain.memory_budget.max_vram_bytes`.
     pub fn upload_colliders(&mut self, colliders: &[Collider]) -> FluidResult<()> {
         let prims = pack_colliders(colliders)?;
+        let animated = colliders.iter().any(|c| c.enabled && c.keyframes.len() > 1);
+        let mesh_band = if colliders
+            .iter()
+            .any(|c| c.enabled && matches!(c.shape, ColliderShape::TriangleMesh(_)))
+        {
+            let (sdf, velocity, any_mesh) = voxelize_triangle_meshes_cpu(&self.domain, colliders);
+            let band_valid = any_mesh
+                && sdf.len() == self.cells as usize
+                && velocity.len() == self.cells as usize;
+            band_valid.then_some((sdf, velocity))
+        } else {
+            None
+        };
+
         let needed = prims.len().max(1);
-        if needed > self.collider_capacity as usize {
-            let capacity = needed.next_power_of_two();
-            self.collider_prims = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ba-fluid-gpu gas collider prims"),
-                size: u64::try_from(capacity * size_of::<GpuColliderPrim>()).unwrap_or(u64::MAX),
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.collider_capacity = capacity as u32;
-            // The cached bind groups still name the previous buffer.
-            self.binds = None;
-        }
+        let (capacity, collider_growth_bytes) = self.collider_growth(needed);
+        let snapshot_bytes = if animated && mesh_band.is_some() {
+            self.grid.obs_sdf.size().saturating_mul(2)
+        } else {
+            0
+        };
+        let requested_bytes = self
+            .resident_bytes
+            .saturating_add(collider_growth_bytes)
+            .saturating_add(snapshot_bytes);
+        let context = if snapshot_bytes > 0 {
+            format!("gas animated colliders ({needed} primitives) with triangle SDF band")
+        } else {
+            format!("gas collider primitives ({needed} primitives)")
+        };
+        ensure_vram_budget(
+            requested_bytes,
+            self.domain.memory_budget.max_vram_bytes,
+            context,
+        )?;
+
+        self.mesh_band = None;
+        self.grow_collider_prims(capacity, collider_growth_bytes);
         if prims.is_empty() {
             self.queue().write_buffer(
                 &self.collider_prims,
@@ -1122,44 +1231,33 @@ impl GpuGasSolver {
                 .write_buffer(&self.collider_prims, 0, cast_slice(&prims));
         }
         self.collider_count = prims.len() as u32;
-
-        self.animated = colliders.iter().any(|c| c.enabled && c.keyframes.len() > 1);
+        self.animated = animated;
         self.cpu_band = false;
-        self.mesh_band = None;
-        if colliders
-            .iter()
-            .any(|c| c.enabled && matches!(c.shape, ColliderShape::TriangleMesh(_)))
-        {
-            let (sdf, velocity, any_mesh) = voxelize_triangle_meshes_cpu(&self.domain, colliders);
-            let band_valid = any_mesh
-                && sdf.len() == self.cells as usize
-                && velocity.len() == self.cells as usize;
-            if band_valid {
-                self.queue()
-                    .write_buffer(&self.grid.obs_sdf, 0, cast_slice(&sdf));
-                self.queue()
-                    .write_buffer(&self.grid.obs_vel, 0, cast_slice(&velocity));
-                if self.animated {
-                    let usage = wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
-                    let make_snapshot = |label: &str, bytes: &[u8]| {
-                        self.ctx
-                            .device
-                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                                label: Some(label),
-                                contents: bytes,
-                                usage,
-                            })
-                    };
-                    self.mesh_band = Some([
-                        make_snapshot("ba-fluid-gpu gas frozen mesh SDF band", cast_slice(&sdf)),
-                        make_snapshot(
-                            "ba-fluid-gpu gas frozen mesh obstacle band",
-                            cast_slice(&velocity),
-                        ),
-                    ]);
-                }
+        if let Some((sdf, velocity)) = mesh_band {
+            self.queue()
+                .write_buffer(&self.grid.obs_sdf, 0, cast_slice(&sdf));
+            self.queue()
+                .write_buffer(&self.grid.obs_vel, 0, cast_slice(&velocity));
+            if animated {
+                let usage = wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+                let make_snapshot = |label: &str, bytes: &[u8]| {
+                    self.ctx
+                        .device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some(label),
+                            contents: bytes,
+                            usage,
+                        })
+                };
+                self.mesh_band = Some([
+                    make_snapshot("ba-fluid-gpu gas frozen mesh SDF band", cast_slice(&sdf)),
+                    make_snapshot(
+                        "ba-fluid-gpu gas frozen mesh obstacle band",
+                        cast_slice(&velocity),
+                    ),
+                ]);
             }
-            self.cpu_band = band_valid;
+            self.cpu_band = true;
         }
         self.collider_signature = collider_signature(colliders);
         self.colliders_dirty = true;
@@ -1178,8 +1276,15 @@ impl GpuGasSolver {
     /// # Errors
     ///
     /// * [`FluidError::InvalidConfig`] for a non-finite `time_s`, a degenerate
-    ///   frame delta, an invalid emitter or more emitters than supported.
-    /// * [`FluidError::InvalidGeometry`] from [`Collider::validate`].
+    ///   frame delta, an invalid emitter, more emitters than supported, or more
+    ///   animated collider substep primitives than supported.
+    /// * [`FluidError::InvalidGeometry`] from [`Collider::validate`] when the
+    ///   collider set changes.
+    /// * [`FluidError::MemoryBudgetExceeded`] when animated colliders need
+    ///   more primitive storage or mesh snapshot memory than
+    ///   `domain.memory_budget.max_vram_bytes` allows.
+    /// * [`FluidError::InvalidState`] if the packed animated collider slices
+    ///   do not evenly cover the substeps.
     /// * [`FluidError::GpuExecution`] if a device poll or read-back fails.
     pub fn step_frame(
         &mut self,
@@ -1369,6 +1474,13 @@ impl GpuGasSolver {
     /// at every substep endpoint (matching the liquid solver) and packed into
     /// one contiguous buffer, with `flags.y` selecting each substep's slice so
     /// every voxelization sees the exact pose of the pressure solve beside it.
+    ///
+    /// # Errors
+    ///
+    /// * [`FluidError::InvalidConfig`] when the packed substep primitive count
+    ///   exceeds [`MAX_GAS_ANIMATED_COLLIDERS`].
+    /// * [`FluidError::MemoryBudgetExceeded`] when growing collider primitive
+    ///   storage would exceed `domain.memory_budget.max_vram_bytes`.
     fn write_collider_uniforms(
         &mut self,
         colliders: &[Collider],
@@ -1387,20 +1499,35 @@ impl GpuGasSolver {
         }
 
         let prims = pack_animated_colliders(colliders, frame, substeps, self.domain.frame_dt())?;
+        let substep_count = usize::try_from(substeps).unwrap_or(usize::MAX);
+        let per_substep = prims.len().checked_div(substep_count).unwrap_or(0);
+        if per_substep.saturating_mul(substep_count) != prims.len() {
+            return Err(FluidError::InvalidState(format!(
+                "animated gas colliders packed {} primitives for {substeps} substeps",
+                prims.len()
+            )));
+        }
+        let per_substep_u32 = u32::try_from(per_substep).map_err(|_| {
+            FluidError::InvalidConfig(format!(
+                "animated gas collider count {per_substep} exceeds a 32-bit uniform field"
+            ))
+        })?;
         let needed = prims.len().max(1);
-        if needed > self.collider_capacity as usize {
-            let capacity = needed.next_power_of_two();
-            self.collider_prims = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ba-fluid-gpu gas animated collider prims"),
-                size: u64::try_from(capacity * size_of::<GpuColliderPrim>()).unwrap_or(u64::MAX),
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.collider_capacity = capacity as u32;
-            // The cached bind groups still name the previous buffer.
-            self.binds = None;
+        let (capacity, collider_growth_bytes) = self.collider_growth(needed);
+        if collider_growth_bytes > 0 {
+            let requested_bytes = self
+                .resident_bytes
+                .saturating_add(self.mesh_band_bytes())
+                .saturating_add(collider_growth_bytes);
+            ensure_vram_budget(
+                requested_bytes,
+                self.domain.memory_budget.max_vram_bytes,
+                format!(
+                    "animated gas colliders ({} substep primitives over {substeps} substeps)",
+                    prims.len()
+                ),
+            )?;
+            self.grow_collider_prims(capacity, collider_growth_bytes);
         }
         if prims.is_empty() {
             self.queue().write_buffer(
@@ -1413,17 +1540,14 @@ impl GpuGasSolver {
                 .write_buffer(&self.collider_prims, 0, cast_slice(&prims));
         }
 
-        let per_substep = self.collider_count as usize;
-        debug_assert_eq!(prims.len(), per_substep * substeps as usize);
         for substep in 0..substeps {
-            let base = u32::try_from(substep as usize * per_substep).unwrap_or(u32::MAX);
+            let base = u32::try_from(substep as usize * per_substep).map_err(|_| {
+                FluidError::InvalidConfig(format!(
+                    "animated gas collider slice offset exceeds u32 at substep {substep}"
+                ))
+            })?;
             let params = GpuColliderParams {
-                grid_dims: [
-                    self.dims[0],
-                    self.dims[1],
-                    self.dims[2],
-                    self.collider_count,
-                ],
+                grid_dims: [self.dims[0], self.dims[1], self.dims[2], per_substep_u32],
                 domain_min_dx: [
                     self.domain.domain_min[0],
                     self.domain.domain_min[1],
@@ -2166,25 +2290,23 @@ fn pack_colliders(colliders: &[Collider]) -> FluidResult<Vec<GpuColliderPrim>> {
     Ok(prims)
 }
 
-/// Validates animated colliders and packs one slice of primitives per substep.
+/// Packs one slice of primitives per substep for an animated collider set.
 ///
-/// Each primitive is sampled at the **end** of its substep, matching the liquid
-/// solver and the pressure boundary the gas step uses alongside it. The returned
-/// vector is contiguous: substep `s` owns
-/// `[s * per_substep .. (s + 1) * per_substep]` where `per_substep` is the
-/// number of enabled analytic primitives.
+/// Upload-time validation ([`pack_colliders`]) owns [`Collider::validate`], so
+/// this per-frame path only samples the keyed poses. Each primitive is sampled
+/// at the **end** of its substep, matching the liquid solver and the pressure
+/// boundary the gas step uses alongside it. The returned vector is contiguous:
+/// substep `s` owns `[s * per_substep .. (s + 1) * per_substep]` where
+/// `per_substep` is the number of enabled analytic primitives.
 fn pack_animated_colliders(
     colliders: &[Collider],
     frame: u32,
     substeps: u32,
     frame_dt: f32,
 ) -> FluidResult<Vec<GpuColliderPrim>> {
-    for collider in colliders {
-        collider.validate()?;
-    }
     let per_substep = colliders
         .iter()
-        .filter(|c| c.primitive_at(0.0, frame_dt).is_some())
+        .filter(|c| c.enabled && c.shape.is_analytic())
         .count();
     let total = per_substep.saturating_mul(substeps as usize);
     if total > MAX_GAS_ANIMATED_COLLIDERS {
@@ -2195,11 +2317,18 @@ fn pack_animated_colliders(
     let mut prims = Vec::with_capacity(total);
     for substep in 0..substeps {
         let end = f64::from(frame) + f64::from(substep + 1) / f64::from(substeps);
+        let start = prims.len();
         prims.extend(
             colliders
                 .iter()
                 .filter_map(|c| c.primitive_at(end, frame_dt)),
         );
+        let packed = prims.len() - start;
+        if packed != per_substep {
+            return Err(FluidError::InvalidState(format!(
+                "animated gas colliders packed {packed} primitives at substep {substep}, expected {per_substep}"
+            )));
+        }
     }
     Ok(prims)
 }
@@ -2799,6 +2928,13 @@ mod tests {
             assert_eq!(prim.kind_flags[2], 1, "keyed flag must be set");
         }
 
+        let mut disabled = moving.clone();
+        disabled.enabled = false;
+        let prims = pack_animated_colliders(&[moving.clone(), disabled], 0, 4, 1.0)
+            .expect("disabled colliders emit no primitives");
+        assert_eq!(prims.len(), 4);
+        assert!(prims.iter().all(|prim| prim.kind_flags[2] == 1));
+
         let too_many = pack_animated_colliders(
             std::slice::from_ref(&moving),
             0,
@@ -2807,6 +2943,44 @@ mod tests {
         )
         .expect_err("substep capacity must be enforced");
         assert!(matches!(too_many, FluidError::InvalidConfig(_)));
+    }
+
+    #[test]
+    fn gas_memory_budget_accounts_for_animated_colliders_and_mesh_band() {
+        let one_prim = collider_capacity_bytes(1);
+        let animated_prims = collider_capacity_bytes(MAX_GAS_ANIMATED_COLLIDERS);
+        assert_eq!(
+            animated_prims,
+            u64::try_from(MAX_GAS_ANIMATED_COLLIDERS).unwrap()
+                * u64::try_from(size_of::<GpuColliderPrim>()).unwrap()
+        );
+        let static_resident = gas_base_resident_bytes(16 * 1024, 1024, 8, 8, 256, 64, one_prim);
+        let animated_resident =
+            gas_base_resident_bytes(16 * 1024, 1024, 8, 8, 256, 64, animated_prims);
+        assert_eq!(
+            animated_resident - static_resident,
+            animated_prims - one_prim,
+            "static baseline must reserve one primitive, not the animated capacity"
+        );
+
+        let mesh_band = 2 * 64 * 64 * 64 * 16;
+        let requested = animated_resident + mesh_band;
+        let budget = requested - 1;
+        ensure_vram_budget(requested - 1, budget, "animated colliders").expect("fits exactly");
+        let error = ensure_vram_budget(requested, budget, "animated colliders with triangle SDF")
+            .expect_err("mesh band must be charged against the budget");
+        match error {
+            FluidError::MemoryBudgetExceeded {
+                requested_bytes,
+                budget_bytes,
+                context,
+            } => {
+                assert_eq!(requested_bytes, requested);
+                assert_eq!(budget_bytes, budget);
+                assert!(context.contains("triangle SDF"));
+            }
+            other => panic!("expected MemoryBudgetExceeded, got {other:?}"),
+        }
     }
 
     #[test]
