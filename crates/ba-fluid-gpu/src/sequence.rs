@@ -1434,6 +1434,50 @@ mod tests {
     }
 
     #[test]
+    fn explicit_pool_depth_uses_cell_momenta_before_and_after_bed_transfer() {
+        use crate::capillary::{CapillaryConfig, Pool};
+        let cfg = ShallowWaterConfig {
+            resolution: [8, 8],
+            bed: vec![0.1; 64],
+            capillary: Some(CapillaryConfig {
+                pool: Some(Pool {
+                    center: [0.; 2],
+                    radii: [1.; 2],
+                }),
+                depth_m: 0.0015,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut transferred = cfg.clone();
+        transferred.capillary.as_mut().unwrap().bed = std::mem::take(&mut transferred.bed);
+        for cfg in [cfg, transferred] {
+            let mut session = fixture();
+            session.attach_shallow_water(cfg.clone()).unwrap();
+            let layer = Layer::ShallowWater;
+            let seq = Sequence::new(
+                &session,
+                1,
+                1,
+                Output {
+                    layers: Some(vec![layer]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(seq.header(layer, 1).unwrap()[0].to_le_bytes(), *b"SC02");
+            let mut cells = [[0.; 4]; 128];
+            cells[..64].fill([0.0015, 0.0015, 0., 0.]);
+            cells[1][1] = -0.0015;
+            assert_eq!(cfg.velocity(&cells, 1), [-1., 0.]);
+            assert_eq!(
+                cfg.surface(&cells).mesh.velocities,
+                seq.grid_surface(layer, 1, &cells).unwrap().mesh.velocities
+            );
+        }
+    }
+
+    #[test]
     fn legacy_sc01_decodes_face_discharge_not_centered_momentum() {
         let mut s = fixture();
         s.attach_shallow_water(ShallowWaterConfig {

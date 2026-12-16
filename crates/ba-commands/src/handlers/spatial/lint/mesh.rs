@@ -338,20 +338,28 @@ fn animated(ob: R) -> Result<bool, String> {
     Ok(false)
 }
 
+// Two instances of the same group can bind different vector sources.
+fn socket_path(socket: R, groups: &[R]) -> (u64, Vec<u64>) {
+    (
+        socket.0.to_bits(),
+        groups.iter().map(|g| g.0.to_bits()).collect(),
+    )
+}
+
 // The empty name denotes the default UV. Track sockets, not just nodes:
 // Generated and UV may both come from the same Texture Coordinate node.
-fn vector_sources(vector: R, required: &mut BTreeSet<String>) -> Result<(), String> {
+fn vector_sources(vector: R, groups: &[R], required: &mut BTreeSet<String>) -> Result<(), String> {
     if !shader::is_linked(vector) {
         required.insert(String::new());
         return Ok(());
     }
-    let mut pending = vec![vector];
+    let mut pending = vec![(vector, groups.to_vec())];
     let mut seen = HashSet::new();
-    while let Some(input) = pending.pop() {
-        let Some(feed) = shader::trace_back(input) else {
+    while let Some((input, mut groups)) = pending.pop() {
+        let Some(feed) = shader::trace_in(input, &mut groups) else {
             continue;
         };
-        if !seen.insert(feed.socket.0.to_bits()) {
+        if !seen.insert(socket_path(feed.socket, &groups)) {
             continue;
         }
         match shader::node_kind(feed.node).as_str() {
@@ -366,7 +374,8 @@ fn vector_sources(vector: R, required: &mut BTreeSet<String>) -> Result<(), Stri
             _ => pending.extend(
                 shader::sockets(feed.node, "inputs")
                     .into_iter()
-                    .filter(|&s| shader::is_linked(s) && shader::sock_type(s) != "SHADER"),
+                    .filter(|&s| shader::is_linked(s) && shader::sock_type(s) != "SHADER")
+                    .map(|s| (s, groups.clone())),
             ),
         }
     }
@@ -521,20 +530,21 @@ fn shader_uvs(tree: R) -> Result<Shader, String> {
                 && n.boolean("is_active_output").unwrap_or(false)
         })
         .flat_map(|n| shader::sockets(n, "inputs"))
+        .map(|s| (s, Vec::new()))
         .collect();
     let mut seen = std::collections::HashSet::new();
-    while let Some(socket) = pending.pop() {
-        let Some(feed) = shader::trace_back(socket) else {
+    while let Some((socket, mut groups)) = pending.pop() {
+        let Some(feed) = shader::trace_in(socket, &mut groups) else {
             continue;
         };
         let node = feed.node;
-        if !seen.insert(feed.socket.0.to_bits()) || node.boolean("mute").unwrap_or(false) {
+        if !seen.insert(socket_path(feed.socket, &groups)) || node.boolean("mute").unwrap_or(false)
+        {
             continue;
         }
         let kind = shader::node_kind(node);
         if kind == "ShaderNodeUVMap"
             || (kind == "ShaderNodeTexCoord" && feed.socket.string("name")? == "UV")
-            || kind == "ShaderNodeGroup"
         {
             shader.uv_procedural = true;
         } else if kind == "ShaderNodeAttribute" {
@@ -545,9 +555,9 @@ fn shader_uvs(tree: R) -> Result<Shader, String> {
             && let Some(v) = shader::input(node, "Vector")
         {
             let mut names = BTreeSet::new();
-            vector_sources(v, &mut names)?;
+            vector_sources(v, &groups, &mut names)?;
             let direct = !shader::is_linked(v)
-                || shader::trace_back(v).is_some_and(|f| {
+                || shader::trace_in(v, &mut groups.clone()).is_some_and(|f| {
                     matches!(
                         shader::node_kind(f.node).as_str(),
                         "ShaderNodeUVMap" | "ShaderNodeTexCoord"
@@ -569,7 +579,11 @@ fn shader_uvs(tree: R) -> Result<Shader, String> {
                 continue;
             }
         }
-        pending.extend(shader::sockets(node, "inputs"));
+        pending.extend(
+            shader::sockets(node, "inputs")
+                .into_iter()
+                .map(|s| (s, groups.clone())),
+        );
     }
     Ok(shader)
 }

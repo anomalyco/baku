@@ -220,10 +220,8 @@ impl ShallowWaterConfig {
         self.transport.is_none()
             && self.manning_n.is_none()
             && self.capillary.as_ref().is_some_and(|c| {
-                c.pool.is_some()
-                    && (!c.bed.is_empty() || !self.bed.is_empty())
-                    && c.local_fill().is_none()
-                    && c.rain.is_none()
+                let has_bed = !c.bed.is_empty() || !self.bed.is_empty();
+                c.pool.is_some() && has_bed && c.local_fill(has_bed).is_none() && c.rain.is_none()
             })
     }
 

@@ -1,6 +1,7 @@
 //! The shim reports crossing counts and bounds, not segments or distances.
 //! Index the same evaluated triangles lazily for those measurements.
 mod clearance;
+mod open;
 use glam::{DVec3 as Point, DVec4};
 
 pub(super) type Tri = [Point; 3];
@@ -232,35 +233,9 @@ fn distance_squared(t: Tri, p: Point) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
-// An open sheet has no inside. Measure the shorter overhang across the
-// opposing plane, independent of winding. Restrict the triangle to the
-// span of the actual crossing: extrema occur at vertices or clipped edges.
-fn overhang(t: Tri, d: [f64; 3], normal: Point, dir: Point, lo: f64, hi: f64) -> f64 {
-    let along = t.map(|p| p.dot(dir));
-    let mut min = 0f64;
-    let mut max = 0f64;
-    let mut include = |h: f64| {
-        min = min.min(h);
-        max = max.max(h);
-    };
-    for i in 0..3 {
-        let j = (i + 1) % 3;
-        let (x, y) = (along[i], along[j]);
-        if (lo..=hi).contains(&x) {
-            include(d[i]);
-        }
-        for end in [lo, hi] {
-            if x.min(y) < end && end < x.max(y) {
-                include(d[i] + (d[j] - d[i]) * ((end - x) / (y - x)));
-            }
-        }
-    }
-    max.min(-min) / normal.length()
-}
-
 // Slice each triangle by the other's plane, then overlap the two intervals
 // along the line common to both planes. Strict straddling excludes touch.
-fn segment(a: Tri, b: Tri, open: Option<&mut Vec<f64>>) -> Option<(Point, Point)> {
+fn segment(a: Tri, b: Tri) -> Option<(Point, Point)> {
     // Most leaf candidates do not straddle both planes. Reject them
     // before normalizing the intersection line or interpolating its ends.
     let signed = |t: Tri, origin: Point, n: Point| {
@@ -294,13 +269,6 @@ fn segment(a: Tri, b: Tri, open: Option<&mut Vec<f64>>) -> Option<(Point, Point)
     if (hi - lo).dot(dir) <= 0. {
         return None;
     }
-    if let Some(depths) = open {
-        let (start, end) = (lo.dot(dir), hi.dot(dir));
-        let depth = overhang(a, da, nb, dir, start, end).min(overhang(b, db, na, dir, start, end));
-        if depth > 0. {
-            depths.push(depth);
-        }
-    }
     Some((lo, hi))
 }
 
@@ -309,7 +277,7 @@ pub(super) struct Scratch {
     depths: Vec<f64>,
     forward: Vec<f64>,
     reverse: Vec<f64>,
-    open: Vec<f64>,
+    open: open::Crossings,
 }
 
 pub(in crate::handlers::spatial) struct Surface {
@@ -573,7 +541,8 @@ impl Surface {
             reverse,
             open,
         } = scratch;
-        open.clear();
+        open.depths.clear();
+        open.limit = (super::SEAM_MM + 8. * f32::EPSILON as f64) / mm;
         depths.clear();
         let crossing = crossings > 0 && self.closed && other.closed;
         // One dense pair can dominate an otherwise small batch. Both
@@ -603,7 +572,7 @@ impl Surface {
         }
         // Prefer inward probes whenever a closed solid yielded a measurement.
         if depths.is_empty() {
-            std::mem::swap(depths, open);
+            std::mem::swap(depths, &mut open.depths);
         }
         let p95 = depths.len().saturating_sub(1) * 95 / 100;
         let (max, p95) = if depths.is_empty() {
@@ -628,7 +597,7 @@ impl Surface {
         other: &Self,
         crossings: u64,
         depths: &mut Vec<f64>,
-        open: &mut Vec<f64>,
+        open: &mut open::Crossings,
     ) -> (f64, Vec<Point>) {
         let mut outline = 0.;
         let mut contacts = Vec::with_capacity(if crossings > 0 { 48 } else { 0 });
@@ -646,8 +615,10 @@ impl Surface {
                     &|node| bounds.mask(node),
                     &mut |leaf| {
                         for &b in leaf {
-                            let fallback = (!self.closed || !other.closed).then_some(&mut *open);
-                            if let Some((lo, hi)) = segment(a, b, fallback) {
+                            if let Some((lo, hi)) = segment(a, b) {
+                                if !self.closed || !other.closed {
+                                    open.measure((self, a), (other, b), lo, hi);
+                                }
                                 outline += lo.distance(hi);
                                 // Probe just inside narrow crossings that miss the regular samples.
                                 let mid = (lo + hi) * 0.5;
@@ -798,10 +769,18 @@ mod tests {
             Point::new(0.5, 0., 1.),
             Point::new(0.5, 3., 0.),
         ];
-        let (lo, hi) = segment(a, b, None).unwrap();
+        let (lo, hi) = segment(a, b).unwrap();
         assert!((lo.distance(hi) - 1.5).abs() < 1e-9);
-        assert!(segment(a, a, None).is_none());
+        assert!(segment(a, a).is_none());
         assert_eq!(distance_squared(a, Point::new(2., 2., 1.)), 3.);
+        let faces = [[0, 1, 2]];
+        let hit = Surface::new(&a, &faces)
+            .clearance(&Surface::new(&b, &faces), [(&a, &faces), (&b, &faces)]);
+        assert!(hit.3);
+        assert_eq!(
+            (hit.0, hit.1, hit.2),
+            (0., (lo + hi) * 0.5, (lo + hi) * 0.5)
+        );
     }
 
     #[test]
@@ -820,6 +799,60 @@ mod tests {
                     .unwrap();
                 assert!((hit.max.unwrap() - mm).abs() < 1e-9);
                 assert_eq!(hit.max, hit.p95);
+            }
+        }
+    }
+
+    #[test]
+    fn tapered_sheets_compare_depth_at_the_same_cross_section() {
+        let sheet = |x: f64, axis: Point| {
+            Surface::new(
+                &[
+                    Point::X * x + axis * 0.0008,
+                    Point::X * x - axis * 0.0008,
+                    -Point::X * x,
+                ],
+                &[[0, 1, 2]],
+            )
+        };
+        let a = sheet(1., Point::Y * 100.);
+        let b = sheet(-1., Point::Y * 100. + Point::Z);
+        let m = a
+            .measure(&b, 1, 1000., &mut Scratch::default(), false)
+            .unwrap();
+        assert!((m.max.unwrap() - 0.4).abs() < 0.0001, "{:?}", m.max);
+    }
+
+    #[test]
+    fn internal_edges_do_not_end_open_crossings() {
+        let ground = Surface::new(
+            &[
+                Point::X * 3. - Point::Y,
+                -Point::X * 3. - Point::Y,
+                Point::Y,
+            ],
+            &[[0, 1, 2]],
+        );
+        for depth in [0.005, 0.5] {
+            let rows = [-depth, -0.0002, -0.0001, 0.0001, 0.0002, depth];
+            let points: Vec<_> = rows
+                .into_iter()
+                .flat_map(|z| [-1., 1.].map(|x| Point::new(x, 0., z)))
+                .collect();
+            let faces: Vec<_> = (0..points.len() - 2)
+                .step_by(2)
+                .flat_map(|i| [[i, i + 1, i + 2], [i + 1, i + 3, i + 2]])
+                .collect();
+            let sheet = Surface::new(&points, &faces);
+            for (a, b) in [(&ground, &sheet), (&sheet, &ground)] {
+                let m = a
+                    .measure(b, 2, 1000., &mut Scratch::default(), false)
+                    .unwrap();
+                assert!(
+                    (m.max.unwrap() - depth * 1000.).abs() < 1e-9,
+                    "{depth}: {:?}",
+                    m.max
+                );
             }
         }
     }

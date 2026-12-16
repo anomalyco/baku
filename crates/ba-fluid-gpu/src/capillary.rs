@@ -245,9 +245,9 @@ impl CapillaryConfig {
 
     // depth_m also sets the ripple dispersion scale. Its default is not a fill request.
     // The script parser normalizes explicit pool depths (even the default) to local_depth_m.
-    pub(crate) fn local_fill(&self) -> Option<f32> {
+    pub(crate) fn local_fill(&self, has_bed: bool) -> Option<f32> {
         self.local_depth_m.or_else(|| {
-            (self.pool.is_some() && !self.bed.is_empty() && self.depth_m != Self::default().depth_m)
+            (self.pool.is_some() && has_bed && self.depth_m != Self::default().depth_m)
                 .then_some(self.depth_m)
         })
     }
@@ -260,7 +260,9 @@ impl CapillaryConfig {
         } else {
             1.0
         };
-        wet * self.local_fill().unwrap_or_else(|| (head - bed).max(0.))
+        wet * self
+            .local_fill(!self.bed.is_empty())
+            .unwrap_or_else(|| (head - bed).max(0.))
     }
 }
 
