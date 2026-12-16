@@ -32,7 +32,14 @@ fn tag_failure() {
                     echo 0
                 }
                 export -f gh
-                exec bash .github/release/plan.sh
+                # Stable releases require notes for the computed version.
+                # Keep the synthetic changelog outside the checkout.
+                root=$PWD
+                cd "$fixture" || exit 1
+                cp "$root/Cargo.toml" .
+                mkdir -p changelog
+                echo "Test release" > "changelog/10.3.$((PATCH + 1)).md"
+                exec bash "$root/.github/release/plan.sh"
             "#,
                     ])
                     .env_clear()
@@ -47,6 +54,7 @@ fn tag_failure() {
                         ("GITHUB_REPOSITORY", "test/baku"),
                         ("GITHUB_RUN_NUMBER", "3"),
                     ])
+                    .env("fixture", dir.path())
                     .env("GITHUB_OUTPUT", &output)
                     .env("PATCH", patch.to_string())
                     .env("FAIL", if fail { status } else { 0 }.to_string())
