@@ -150,6 +150,35 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
   Status creates no farm directory and ignores a leftover snapshot. Enabling the policy
   reaches the same instrumented client and makes the snapshot visible.
 
+### P-FARM seams (`tests/pbt_farm_seams.rs`)
+
+`tear/check.sh` discovers both seam targets through Cargo. `tear/check.sh --farm-seams`
+runs a focused stress pass: 500 generated cases per property and 100 histories of 20 steps
+each (`FARM_CASES` and `MBT_RUNS` override the counts). No physical GPU is needed.
+
+- **P-FARM-10** Exit a child without destructors during staging or between renames. Inspect
+  the interrupted prefix, then replay through `publish` before retrying. For the gap with
+  no callback, finish the last rename and replay with and without the checksummed commit
+  marker. After recovery every destination equals the old take (including absent frames)
+  or the committed take byte for byte; no journal or `.baku-publish-*` area remains.
+- **P-FARM-11** On Unix, race reads against atomic `current` switches. A stable same
+  generation needs no restart. A version change or same-version repair blocks admission,
+  keeps a live lease renewable and accepts its result before handover. Check the locked
+  broker receipt during drain and again at replacement readiness.
+- **P-FARM-12** Check both scaled sides against 65,536 and area against 64 million pixels
+  at 1–1000%. Only 8-bit RGB/RGBA sequences reach the client. Capture and reparse
+  `BAFLUID1`, delete the sources and bind liquid, spray, wetting, thin film, shallow
+  water, scalars and VDB at different frames. Sparse extents (1 B–3 GiB) with bad headers
+  distinguish refusal before copy from payload validation. Check the per-file cap and
+  six retained volumes plus one proxy exceeding the per-frame scratch allowance.
+- **P-FARM-13** A persisted pending route permits another dial but grants no authority.
+  Check acknowledgement, restart, revoke, fresh join and pruning of expired tickets on
+  reopen. On Unix, newly created keys are 0600; altered bytes, group/other permissions
+  and symlinks fail closed. Restoring the original key restores the original identity.
+- **P-FARM-14** A GPU warmup returning `LocalPriority` over loopback yields credit without
+  reporting backend failure. Check the same GPU after resumption. Repeated mid-lease
+  yields fence stale attempts; a fresh claim and the home lane finish every frame once.
+
 ### P-CFG config (`ba-protocol::config`)
 - **P-CFG-1** `save_to` then `load_file` round-trips every config.
 - **P-CFG-2** Env override > file > default for every key in `ENV_OVERRIDES`; an invalid env value
@@ -277,8 +306,15 @@ The test-only hooks are a dev dependency of this workspace. Real QUIC runs separ
   to that peer for this run, even after reconnect. A pipe rendezvous kills a real test renderer
   mid-lease (SIGKILL on Unix, TerminateProcess on Windows) and checks that only unfinished
   work is retried.
+- **M-FARM-5** (`tests/mbt_farm_seams.rs`) Interleave publication, writer death,
+  recovery and retry with a pending join across restart, revoke/rejoin, GPU yield and
+  re-lease, and a generation switch before or after the job finishes. Every 20-step
+  history checks the pairing model, worker backend and credit, live attempt, drain
+  readiness and recovered bytes. Reap abandoned job scratch and require no remaining
+  receipt directories. Unix uses real install links; Windows injects the upgrade
+  signal at the broker boundary.
 
-Run both with `cargo test --manifest-path tear/Cargo.toml --locked --test pbt_farm --test mbt_farm`.
+Run all four farm targets with `cargo test --manifest-path tear/Cargo.toml --locked --test "pbt_farm*" --test "mbt_farm*"`.
 The farm properties have fixed default seeds; `PBT_SEED` and Tear's printed replay token
 override them. Trials doing durable writes use bounded case/operation counts instead of the
 pure-code speed check, so storage latency does not determine correctness.
