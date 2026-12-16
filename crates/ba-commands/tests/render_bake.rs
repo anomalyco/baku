@@ -523,3 +523,108 @@ fn exact_worker_digest_includes_scene_routing() {
         }
     });
 }
+
+#[test]
+fn clearing_respects_clamped_indices_and_preserves_unused_images() {
+    shared_engine(|engine| {
+        engine.file_reset(64, 64, 1, 24).unwrap();
+        let mut state = SessionState::new("bake-clamp");
+        let mut config = BaConfig::default();
+        let out = run(
+            engine,
+            &mut state,
+            &mut config,
+            r#"
+            C.scene.render.engine="CYCLES";C.scene.cycles.samples=1;
+            bpy.ops.mesh.primitive_plane_add();
+            const ob=C.active_object;
+            for(const name of ["Unused","Last"]){
+                const m=D.materials.new(name);m.use_nodes=true;ob.data.materials.append(m);
+                const n=m.node_tree.nodes.new("ShaderNodeTexImage");
+                n.image=D.images.new(name,8,8,{float_buffer:true});
+                n.image.pixels[0]=.125;m.node_tree.nodes.active=n;
+            }
+            ob.data.polygons[0].material_index=9;
+            const result=bpy.ops.object.bake({type:"NORMAL",use_clear:true});
+            return [result,D.images["Unused"].pixels[0],D.images["Last"].pixels[2]];
+        "#,
+        );
+        assert_eq!(out["result"][0], json!(["FINISHED"]));
+        assert_eq!(out["result"][1], 0.125, "{out}");
+        assert!(out["result"][2].as_f64().unwrap() > 0.99, "{out}");
+    });
+}
+
+#[test]
+fn missed_projection_is_not_a_valid_black_bake() {
+    shared_engine(|engine| {
+        engine.file_reset(64, 64, 1, 24).unwrap();
+        let mut state = SessionState::new("projection-mask");
+        let mut config = BaConfig::default();
+        let result = run(
+            engine,
+            &mut state,
+            &mut config,
+            r#"
+            C.scene.render.engine="CYCLES"; C.scene.cycles.samples=1;
+            bpy.ops.mesh.primitive_plane_add({location:[0,0,-.1]});
+            const source=C.active_object;source.name="High";
+            bpy.ops.mesh.primitive_plane_add();
+            const ob=C.active_object;ob.name="Low";source.select_set(true);
+            const m=D.materials.new("M");m.use_nodes=true;ob.data.materials.append(m);
+            const n=m.node_tree.nodes.new("ShaderNodeTexImage");
+            n.image=D.images.new("Projected",8,8,{float_buffer:true,alpha:true});
+            m.node_tree.nodes.active=n;
+            return bpy.ops.object.bake({type:"EMIT",use_clear:true,use_selected_to_active:true,max_ray_distance:1});
+        "#,
+        );
+        assert_eq!(result["result"], json!(["FINISHED"]));
+        for pass in ["EMIT", "NORMAL"] {
+            let err=HandlerRegistry::new().dispatch("script.run",&json!({"params":{"pass":pass},"code":r#"
+                D.objects["High"].location=[4,0,-.1];
+                return bpy.ops.object.bake({type:params.pass,use_clear:true,use_selected_to_active:true,max_ray_distance:1});
+            "#}),engine,&mut state,&mut config,&SpecRegistry::load_all()).unwrap_err();
+            assert!(
+                err.message.contains("0 texels")
+                    && err.message.contains("Projected")
+                    && err.message.contains("Low"),
+                "{err:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn render_only_uv_warp_uses_render_coverage() {
+    shared_engine(|engine| {
+        engine.file_reset(64, 64, 1, 24).unwrap();
+        let mut state = SessionState::new("render-uv-warp");
+        let mut config = BaConfig::default();
+        let err = HandlerRegistry::new()
+            .dispatch(
+                "script.run",
+                &json!({"code":r#"
+            C.scene.render.engine="CYCLES";C.scene.cycles.samples=1;
+            bpy.ops.mesh.primitive_plane_add();
+            const ob=C.active_object;
+            const m=D.materials.new("M");m.use_nodes=true;ob.data.materials.append(m);
+            const n=m.node_tree.nodes.new("ShaderNodeTexImage");
+            n.image=D.images.new("Warped",8,8,{float_buffer:true});m.node_tree.nodes.active=n;
+            const warp=ob.modifiers.new("RenderWarp","UV_WARP");
+            warp.offset=[4,4];warp.show_viewport=false;warp.show_render=true;
+            return bpy.ops.object.bake({type:"NORMAL",use_clear:true});
+        "#}),
+                engine,
+                &mut state,
+                &mut config,
+                &SpecRegistry::load_all(),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("0 texels")
+                && err.message.contains("RenderWarp")
+                && err.message.contains("Warped"),
+            "{err:?}"
+        );
+    });
+}

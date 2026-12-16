@@ -399,14 +399,19 @@ impl Surface {
         (!grazed).then_some(winding)
     }
 
+    #[cfg(test)]
     fn depth(&self, p: Point) -> Option<f64> {
+        self.probe_depth(p, false)
+    }
+
+    fn probe_depth(&self, p: Point, crossing: bool) -> Option<f64> {
         if !self.closed || !p.cmpge(self.bounds.0).all() || !p.cmple(self.bounds.1).all() {
             return None;
         }
-        self.depth_inside_bounds(p)
+        self.depth_inside_bounds(p, crossing)
     }
 
-    fn depth_inside_bounds(&self, p: Point) -> Option<f64> {
+    fn depth_inside_bounds(&self, p: Point, crossing: bool) -> Option<f64> {
         let winding = [
             Point::new(1., 0.61982371, 0.37139531),
             Point::new(0.27182818, 1., 0.73205081),
@@ -420,10 +425,12 @@ impl Surface {
         let mut d = f64::INFINITY;
         Node::nearest(&self.nodes, &self.tris, &self.tris, p, &mut d);
         let eps = (self.bounds.1 - self.bounds.0).max_element() * 1e-8;
-        (d > eps * eps).then(|| d.sqrt())
+        // Only a confirmed crossing can use sub-epsilon inward samples.
+        // A failed winding or nearest probe is unknown, never a zero.
+        (d.is_finite() && d > if crossing { 0. } else { eps * eps }).then(|| d.sqrt())
     }
 
-    fn sample_inside(&self, other: &Self, depths: &mut Vec<f64>) -> bool {
+    fn sample_inside(&self, other: &Self, depths: &mut Vec<f64>, crossing: bool) -> bool {
         if !other.closed {
             return false;
         }
@@ -444,7 +451,7 @@ impl Surface {
                 p.x.to_bits() ^ p.y.to_bits().rotate_left(21) ^ p.z.to_bits().rotate_left(42);
             let slot = &mut recent[(hash.wrapping_mul(0x9e3779b97f4a7c15) >> 57) as usize];
             if slot.0 != p {
-                *slot = (p, other.depth_inside_bounds(p));
+                *slot = (p, other.depth_inside_bounds(p, crossing));
             }
             slot.1
         };
@@ -453,7 +460,7 @@ impl Surface {
                 depths.extend(probe(a));
                 depths.extend(probe((a + b) * 0.5));
             }
-            depths.extend(other.depth((t[0] + t[1] + t[2]) / 3.));
+            depths.extend(other.probe_depth((t[0] + t[1] + t[2]) / 3., crossing));
         }
         depths.len() > start
     }
@@ -506,6 +513,7 @@ impl Surface {
             reverse,
         } = scratch;
         depths.clear();
+        let crossing = crossings > 0 && self.closed && other.closed;
         // One dense pair can dominate an otherwise small batch. Both
         // sample sets are independent of the ordered seam traversal.
         let (a_in_b, b_in_a, outline, contacts) =
@@ -513,8 +521,8 @@ impl Surface {
                 forward.clear();
                 reverse.clear();
                 let result = std::thread::scope(|s| {
-                    let a = s.spawn(|| self.sample_inside(other, forward));
-                    let b = s.spawn(|| other.sample_inside(self, reverse));
+                    let a = s.spawn(|| self.sample_inside(other, forward, crossing));
+                    let b = s.spawn(|| other.sample_inside(self, reverse, crossing));
                     let (outline, contacts) = self.seams(other, crossings, depths);
                     (a.join().unwrap(), b.join().unwrap(), outline, contacts)
                 });
@@ -522,16 +530,12 @@ impl Surface {
                 depths.append(reverse);
                 result
             } else {
-                let a = self.sample_inside(other, depths);
-                let b = other.sample_inside(self, depths);
+                let a = self.sample_inside(other, depths, crossing);
+                let b = other.sample_inside(self, depths, crossing);
                 let (outline, contacts) = self.seams(other, crossings, depths);
                 (a, b, outline, contacts)
             };
-        if crossings == 0 && !a_in_b && !b_in_a {
-            if !self.shared_face(other)? {
-                depths.push(0.);
-            }
-        } else if crossings > 0 && self.closed && other.closed && depths.is_empty() {
+        if crossings == 0 && !a_in_b && !b_in_a && !self.shared_face(other)? {
             depths.push(0.);
         }
         let p95 = depths.len().saturating_sub(1) * 95 / 100;
@@ -587,7 +591,10 @@ impl Surface {
                                 for (t, solid) in [(a, other), (b, self)] {
                                     for p in t {
                                         for f in [0.5, 0.125, 0.03125, 0.0078125] {
-                                            if let Some(d) = solid.depth(mid.lerp(p, f)) {
+                                            if let Some(d) = solid.probe_depth(
+                                                mid.lerp(p, f),
+                                                self.closed && other.closed,
+                                            ) {
                                                 depths.push(d);
                                                 break;
                                             }
@@ -644,6 +651,33 @@ mod tests {
                 faces.push(t.map(|i| base + i));
             }
         }
+    }
+
+    #[test]
+    fn closed_crossings_require_measured_depth() {
+        let cube = |lo, hi, inward| {
+            let (mut points, mut faces) = (vec![], vec![]);
+            shell(lo, hi, inward, &mut points, &mut faces);
+            Surface::new(&points, &faces)
+        };
+        // A reversed solid still crosses but cannot provide positive winding.
+        let reversed = cube(-Point::ONE, Point::ONE, true);
+        let other = cube(Point::splat(-0.5), Point::splat(1.5), true);
+        let hit = reversed
+            .measure(&other, 4, 1000., &mut Scratch::default(), false)
+            .unwrap();
+        assert_eq!(hit.max, None);
+        // The inside samples are real, but below the relative surface epsilon.
+        let a = cube(Point::splat(-1.), Point::new(0., 1., 1.), false);
+        let b = cube(
+            Point::new(-1e-9, -0.5, -0.5),
+            Point::new(1., 0.5, 0.5),
+            false,
+        );
+        let hit = a
+            .measure(&b, 4, 1000., &mut Scratch::default(), false)
+            .unwrap();
+        assert!(hit.max.is_some_and(|d| d > 0. && d < 0.5), "{:?}", hit.max);
     }
 
     #[test]

@@ -65,7 +65,6 @@ struct Image {
     pixels: u32,
     size: u32,
     dirty: bool,
-    live: bool,
     tiled: bool,
 }
 
@@ -124,8 +123,6 @@ fn images() -> Result<BTreeMap<String, Image>, CommandError> {
                     size,
                     dirty: value(handle, dirty)?.num != 0.0,
                     tiled: source == TILED,
-                    live: source == "GENERATED"
-                        || (source == "FILE" && R(handle).boolean("has_data").map_err(invalid)?),
                 },
             )
             .is_some()
@@ -172,7 +169,12 @@ fn capture(dir: &Path, include: impl Fn(&str, &Image) -> bool) -> Result<(), Com
             bytemuck::cast_slice(&pixels),
         )
         .map_err(invalid)?;
-        index.push((name, width, height));
+        index.push((
+            name,
+            width,
+            height,
+            R(image.handle).boolean("is_float").map_err(invalid)?,
+        ));
     }
     fs::write(
         dir.join("images.json"),
@@ -196,7 +198,7 @@ fn restore_buffers(
     worker: bool,
     expected: Option<&Targets>,
 ) -> Result<(), CommandError> {
-    let index: Vec<(String, u32, u32)> =
+    let index: Vec<(String, u32, u32, bool)> =
         serde_json::from_slice(&fs::read(dir.join("images.json")).map_err(invalid)?)
             .map_err(invalid)?;
     if let Some(expected) = expected
@@ -211,7 +213,7 @@ fn restore_buffers(
     }
     let mut targets = images()?;
     let mut transfers = Vec::new();
-    for (i, (name, w, h)) in index.into_iter().enumerate() {
+    for (i, (name, w, h, float)) in index.into_iter().enumerate() {
         let image = targets
             .remove(&name)
             .ok_or_else(|| invalid(format!("missing {name}")))?;
@@ -233,6 +235,13 @@ fn restore_buffers(
             return Err(invalid(format!("invalid pixel buffer: {name}")));
         }
         let (width, height, len) = image.shape()?;
+        // filepath_raw can name a byte file while the resident ImBuf
+        // is still float. Never convert that buffer through a byte worker.
+        if R(image.handle).boolean("is_float").map_err(invalid)? != float {
+            return Err(invalid(format!(
+                "image '{name}' changed buffer precision (float vs byte); reload the image or use a matching file format before baking"
+            )));
+        }
         if !worker && (w, h) != (width, height) {
             return Err(invalid(format!("size changed: {name}")));
         }
@@ -246,6 +255,9 @@ fn restore_buffers(
         }
         let mut old = vec![0; len as usize * 4];
         image.transfer(false, &mut old, len)?;
+        if worker && (width, height) == (w, h) && old == bytes {
+            continue;
+        }
         transfers.push(Transfer {
             image,
             pixels: bytes,
@@ -293,16 +305,8 @@ pub fn capture_scoped(dir: &Path) -> Result<(), CommandError> {
     crate::mirror::with_scope(|| capture(dir, |_, im| im.dirty))
 }
 
-pub fn capture_bake_inputs(dir: &Path) -> Result<(), CommandError> {
-    stage_bake(dir, &Value::Null)
-}
-
-pub(crate) fn stage_bake(dir: &Path, targets: &Value) -> Result<(), CommandError> {
-    crate::mirror::with_scope(|| {
-        capture(dir, |name, im| {
-            im.dirty || im.live || targets.get(name).is_some()
-        })
-    })
+pub fn capture_bake_inputs(dir: &Path, targets: &Value) -> Result<(), CommandError> {
+    crate::mirror::with_scope(|| capture(dir, |name, im| im.dirty || targets.get(name).is_some()))
 }
 
 pub fn restore_worker(dir: &Path) -> Result<(), CommandError> {
@@ -517,6 +521,19 @@ fn covers(uv: [[f32; 2]; 3], w: u32, h: u32) -> bool {
 
 pub(crate) type Targets = BTreeMap<String, std::collections::BTreeSet<String>>;
 
+#[derive(Default)]
+struct Plan {
+    targets: Targets,
+    unused: std::collections::BTreeSet<String>,
+    selected_to_active: bool,
+    // The viewport UVs cannot certify a render-only modifier stack.
+    render_only: BTreeMap<String, String>,
+}
+
+fn slot_index(index: i32, count: usize) -> usize {
+    (index.max(0) as usize).min(count.saturating_sub(1))
+}
+
 /// Union slots sharing a target on this object only. A covered atlas
 /// island on a different object must not satisfy this object's check.
 fn object_targets(
@@ -524,12 +541,23 @@ fn object_targets(
     op: Op,
     layer: &str,
     isolated: bool,
-    targets: &mut Targets,
+    plan: &mut Plan,
 ) -> Result<(), CommandError> {
     if ob.string("type").map_err(invalid)? != "MESH" {
         return Ok(());
     }
     let object = ob.string("name").map_err(invalid)?;
+    if op == Op::Bake {
+        for m in ob.ptr("modifiers").and_then(R::items).map_err(invalid)? {
+            if m.boolean("show_render").map_err(invalid)?
+                != m.boolean("show_viewport").map_err(invalid)?
+            {
+                plan.render_only
+                    .insert(object.clone(), m.string("name").map_err(invalid)?);
+                break;
+            }
+        }
+    }
     let mesh = ob.ptr("data").map_err(invalid)?;
     mesh.invoke("calc_loop_triangles").map_err(invalid)?;
     let triangles = mesh.ptr("loop_triangles").map_err(invalid)?;
@@ -537,17 +565,23 @@ fn object_targets(
         .ptr("material_slots")
         .and_then(R::items)
         .map_err(invalid)?;
-    let indices = triangles.ints("material_index", 1).map_err(invalid)?;
+    if slots.is_empty() {
+        return Ok(());
+    }
+    let indices: Vec<_> = triangles
+        .ints("material_index", 1)
+        .map_err(invalid)?
+        .into_iter()
+        .map(|i| slot_index(i, slots.len()))
+        .collect();
     let mut used = vec![false; slots.len()];
     for &i in &indices {
-        if let Some(v) = used.get_mut(i as usize) {
-            *v = true;
-        }
+        used[i] = true;
     }
     let mut names = vec![None; slots.len()];
     let mut pending = BTreeMap::new();
     for (i, slot) in slots.into_iter().enumerate() {
-        if !used[i] {
+        if !used[i] && isolated {
             continue;
         }
         let Some(mat) = slot.opt("material").map_err(invalid)? else {
@@ -569,6 +603,10 @@ fn object_targets(
         };
         let image = image.opt("original").map_err(invalid)?.unwrap_or(image);
         let name = image.string("name_full").map_err(invalid)?;
+        if !used[i] {
+            plan.unused.insert(name);
+            continue;
+        }
         if image.string("source").map_err(invalid)? == TILED {
             if !isolated {
                 continue;
@@ -581,14 +619,14 @@ fn object_targets(
         let [w, h] = size[..] else {
             return Err(invalid("missing image dimensions"));
         };
-        targets
+        plan.targets
             .entry(name.clone())
             .or_default()
             .insert(object.clone());
         pending.insert(name.clone(), (w as u32, h as u32));
         names[i] = Some(name);
     }
-    if pending.is_empty() {
+    if pending.is_empty() || plan.render_only.contains_key(&object) {
         return Ok(());
     }
     let layers = mesh.ptr("uv_layers").map_err(invalid)?;
@@ -605,7 +643,7 @@ fn object_targets(
             .map_err(invalid)?;
         let corners = triangles.ints("loops", 3).map_err(invalid)?;
         for (&i, tri) in indices.iter().zip(corners.as_chunks::<3>().0) {
-            let Some(Some(name)) = names.get(i as usize) else {
+            let Some(Some(name)) = names.get(i) else {
                 continue;
             };
             if let Some(&(w, h)) = pending.get(name)
@@ -644,11 +682,21 @@ pub(crate) fn plan(
     overrides: &Value,
     isolated: bool,
 ) -> Result<Targets, CommandError> {
+    Ok(build_plan(engine, op, args, overrides, isolated)?.targets)
+}
+
+fn build_plan(
+    engine: &BlenderEngine,
+    op: &str,
+    args: &Value,
+    overrides: &Value,
+    isolated: bool,
+) -> Result<Plan, CommandError> {
     let op = Op::parse(op)?;
     crate::mirror::with_scope(|| {
         let selected = if op == Op::Bake {
             let Some(selected) = settings(engine, args, isolated)? else {
-                return Ok(Targets::new());
+                return Ok(Plan::default());
             };
             selected
         } else {
@@ -660,12 +708,16 @@ pub(crate) fn plan(
         let graph = R::context()
             .and_then(|c| c.call("evaluated_depsgraph_get", &[]))
             .map_err(invalid)?;
-        let mut out = Targets::new();
+        let mut out = Plan {
+            selected_to_active: selected,
+            ..Default::default()
+        };
         let layer = args["uv_layer"].as_str().unwrap_or("");
         for ob in baked_objects(selected, overrides)? {
             let evaluated = R(ob).call("evaluated_get", &[graph]).map_err(invalid)?;
             object_targets(evaluated, op, layer, isolated, &mut out)?;
         }
+        out.unused.retain(|name| !out.targets.contains_key(name));
         Ok(out)
     })
 }
@@ -702,6 +754,128 @@ pub fn execute_worker(
     run(eng, op, args, overrides, true, Some(dir))
 }
 
+/// Only names and owned values cross the operator boundary. In particular
+/// the evaluated mesh handles used for planning must not be reused here.
+fn preserving<T>(
+    names: impl Iterator<Item = String>,
+    run: impl FnOnce() -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
+    let mut saved = crate::mirror::with_scope(|| {
+        let all = images()?;
+        names
+            .map(|name| {
+                let im = all
+                    .get(&name)
+                    .ok_or_else(|| invalid(format!("missing {name}")))?;
+                if im.tiled {
+                    return Err(invalid(format!(
+                        "cannot protect unused tiled image '{name}' during clear; disable use_clear"
+                    )));
+                }
+                let pixels = R(im.handle).pixels().map_err(invalid)?;
+                Ok((name, pixels))
+            })
+            .collect::<Result<Vec<_>, CommandError>>()
+    })?;
+    let result = run();
+    crate::mirror::with_scope(|| {
+        let all = images()?;
+        for (name, pixels) in &mut saved {
+            let im = all
+                .get(name)
+                .ok_or_else(|| invalid(format!("missing {name}")))?;
+            R(im.handle).set_pixels(pixels).map_err(invalid)?;
+        }
+        Ok(())
+    })?;
+    result
+}
+
+fn call(
+    eng: &BlenderEngine,
+    op: &str,
+    args: &Value,
+    overrides: &Value,
+) -> Result<Value, CommandError> {
+    let raw = eng
+        .op_call_json(op, &args.to_string(), Some(&overrides.to_string()))
+        .map_err(crate::handlers::session::map_shim_err)?;
+    serde_json::from_str(&raw).map_err(invalid)
+}
+
+/// With clear and margin off, Blender writes only its actual bake mask:
+/// a missed projection invalidates the low-poly pixel. Probe an object-space
+/// normal (independent of the shader) against opaque magenta, which
+/// cannot encode a unit normal. Restore the real input before the requested
+/// bake. Ordinary bakes use the cheaper geometric test alone.
+fn check_mask(
+    eng: &BlenderEngine,
+    args: &Value,
+    overrides: &Value,
+    plan: &Plan,
+) -> Result<(), CommandError> {
+    let mut probe = args.clone();
+    probe["type"] = json!("NORMAL");
+    probe["normal_space"] = json!("OBJECT");
+    probe["use_clear"] = json!(false);
+    probe["margin"] = json!(0);
+    let mut by_object = BTreeMap::<&String, Vec<&String>>::new();
+    for (name, objects) in &plan.targets {
+        for object in objects {
+            if plan.selected_to_active || plan.render_only.contains_key(object) {
+                by_object.entry(object).or_default().push(name);
+            }
+        }
+    }
+    const MARK: [f32; 4] = [1., 0., 1., 1.];
+    for (object, names) in by_object {
+        let single = json!({"active_object":object,"selected_objects":[object]});
+        let context = if plan.selected_to_active {
+            overrides
+        } else {
+            &single
+        };
+        preserving(names.iter().copied().cloned(), || {
+            crate::mirror::with_scope(|| {
+                let all = images()?;
+                for &name in &names {
+                    let im = &all[name];
+                    let (_, _, len) = im.shape()?;
+                    R(im.handle)
+                        .set_pixels(&mut MARK.repeat(len as usize / 4))
+                        .map_err(invalid)?;
+                }
+                Ok(())
+            })?;
+            let status = call(eng, "object.bake", &probe, context)?;
+            if !finished(&status) {
+                return Err(invalid(format!(
+                    "cannot verify bake coverage for '{object}': {status}"
+                )));
+            }
+            crate::mirror::with_scope(|| {
+                let all = images()?;
+                for &name in &names {
+                    let pixels = R(all[name].handle).pixels().map_err(invalid)?;
+                    if pixels.as_chunks::<4>().0.iter().all(|p| *p == MARK) {
+                        let why = if let Some(modifier) = plan.render_only.get(object) {
+                            format!(
+                                "no render UV coverage; check modifier '{modifier}' and its render visibility"
+                            )
+                        } else {
+                            "no projection rays hit; check selected sources, cage and ray distance"
+                                .into()
+                        };
+                        return Err(empty(name, object, &why));
+                    }
+                }
+                Ok(())
+            })
+        })?;
+    }
+    Ok(())
+}
+
 pub(crate) fn run(
     eng: &BlenderEngine,
     op: &str,
@@ -714,11 +888,26 @@ pub(crate) fn run(
         eng.depsgraph_update()
             .map_err(crate::handlers::session::map_shim_err)?;
     }
-    let targets = plan(eng, op, args, overrides, isolated)?;
-    let raw = eng
-        .op_call_json(op, &args.to_string(), Some(&overrides.to_string()))
-        .map_err(crate::handlers::session::map_shim_err)?;
-    let raw = serde_json::from_str(&raw).map_err(invalid)?;
+    let plan = build_plan(eng, op, args, overrides, isolated)?;
+    if plan.selected_to_active || !plan.render_only.is_empty() {
+        check_mask(eng, args, overrides, &plan)?;
+    }
+    let targets = plan.targets;
+    // Blender clears selected textures in every slot, even those without
+    // polygons. The worker returns only used targets; protect local ones.
+    let clear = args
+        .get("use_clear")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| {
+            crate::handlers::scene::rna_opt(eng, "scene.render.bake.use_clear")
+                != Some(Value::Bool(false))
+        });
+    let bake = || call(eng, op, args, overrides);
+    let raw = if clear && !plan.unused.is_empty() {
+        preserving(plan.unused.into_iter(), bake)?
+    } else {
+        bake()?
+    };
     if finished(&raw) {
         if targets.is_empty() && isolated {
             return Err(invalid(
@@ -750,7 +939,6 @@ mod tests {
                     size: 0,
                     dirty: true,
                     tiled: false,
-                    live: true,
                 },
                 pixels: vec![9],
                 size: (3, 3),

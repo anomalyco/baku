@@ -488,4 +488,76 @@ fn nonclearing_bake_stages_clean_file_pixels_after_repath() {
     "#}),
     );
     assert_eq!(result["result"], json!([1, true, ["FINISHED"], 1, 0]));
+    // Reloading the worker as a byte image would round the resident
+    // float EXR before projecting even one texel. Refuse before mutation.
+    call(&client, "session.reset", json!({}));
+    let result = call(
+        &client,
+        "script.run",
+        json!({"params":{"exr":root.join("hdr.exr"),"png":root.join("green.png")},"code":r#"
+        C.scene.render.engine="CYCLES"; C.scene.cycles.samples=1;
+        const src=D.images.new("Src",16,16,{float_buffer:true});
+        src.pixels[1020]=2.125;
+        await ba.image.save({image:"Src",path:params.exr,raw:true});
+        const im=D.images.load(params.exr);
+        const old=im.pixels[1020];im.filepath_raw=params.png;
+        bpy.ops.mesh.primitive_plane_add();
+        const ob=C.active_object;
+        for(const loop of ob.data.uv_layers.active.uv)loop.vector=[loop.vector[0]*.5,loop.vector[1]*.5];
+        const m=D.materials.new("M");m.use_nodes=true;ob.data.materials.append(m);
+        const n=m.node_tree.nodes.new("ShaderNodeTexImage");n.image=im;m.node_tree.nodes.active=n;
+        try{bpy.ops.object.bake({type:"NORMAL",use_clear:false,margin:0});}
+        catch(e){return [old,im.pixels[1020],String(e)];}
+        return null;
+    "#}),
+    );
+    assert_eq!(result["result"][0], 2.125, "{result}");
+    assert_eq!(result["result"][1], 2.125, "{result}");
+    assert!(
+        result["result"][2]
+            .as_str()
+            .unwrap()
+            .contains("buffer precision"),
+        "{result}"
+    );
+}
+
+#[test]
+#[ignore = "requires an isolated GPU worker"]
+fn isolated_projection_distinguishes_valid_black_from_no_hits() {
+    let root = common::root("projection-mask");
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    let manager = manager(&root, &root.join("slots").join("gpu-slot"));
+    let _guard = Guard {
+        root,
+        manager: manager.clone(),
+        pids: Arc::default(),
+    };
+    let client = manager.ensure_running(SESSION).unwrap();
+    call(&client, "session.reset", json!({}));
+    let result = call(
+        &client,
+        "script.run",
+        json!({"code":r#"
+        C.scene.render.engine="CYCLES"; C.scene.cycles.samples=1;
+        bpy.ops.mesh.primitive_plane_add({location:[0,0,-.1]});
+        const source=C.active_object;
+        bpy.ops.mesh.primitive_plane_add();
+        const ob=C.active_object;ob.name="Low";source.select_set(true);
+        const m=D.materials.new("M");m.use_nodes=true;ob.data.materials.append(m);
+        const n=m.node_tree.nodes.new("ShaderNodeTexImage");
+        n.image=D.images.new("Map",8,8,{alpha:false});m.node_tree.nodes.active=n;
+        const bake=()=>bpy.ops.object.bake({type:"EMIT",use_clear:true,use_selected_to_active:true,max_ray_distance:1});
+        const hit=bake();
+        source.location=[4,0,-.1];
+        try {bake();} catch(e){return [hit,String(e)];}
+        return null;
+    "#}),
+    );
+    assert_eq!(result["result"][0], json!(["FINISHED"]), "{result}");
+    let error = result["result"][1].as_str().unwrap();
+    assert!(
+        error.contains("0 texels") && error.contains("Map") && error.contains("Low"),
+        "{error}"
+    );
 }

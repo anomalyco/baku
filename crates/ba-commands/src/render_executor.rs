@@ -244,7 +244,7 @@ fn dispatch_timed(
                 CommandError::new(ErrorCode::InternalError, format!("stage render scene: {e}"))
             })?;
             if bake {
-                crate::render_bake::stage_bake(&pixels, &params["targets"])?;
+                crate::render_bake::capture_bake_inputs(&pixels, &params["targets"])?;
             } else {
                 crate::render_bake::capture_scoped(&pixels)?;
             }

@@ -470,6 +470,21 @@ fn required_uvs(
     Ok((required, bindings))
 }
 
+// Coordinates are atlas coordinates only for the identity transform.
+fn identity_mapping(node: R) -> Result<bool, String> {
+    let mapping = node.ptr("texture_mapping")?;
+    Ok(mapping.string("vector_type")? == "POINT"
+        && mapping.string("mapping")? == "FLAT"
+        && mapping.array("scale")? == [1.; 3]
+        && mapping.array("translation")? == [0.; 3]
+        && mapping.array("rotation")? == [0.; 3]
+        && !mapping.boolean("use_min")?
+        && !mapping.boolean("use_max")?
+        && mapping.string("mapping_x")? == "X"
+        && mapping.string("mapping_y")? == "Y"
+        && mapping.string("mapping_z")? == "Z")
+}
+
 fn shader_uvs(tree: R) -> Result<Shader, String> {
     let mut shader = Shader::default();
     let mut pending: Vec<_> = shader::sockets(tree, "nodes")
@@ -512,6 +527,7 @@ fn shader_uvs(tree: R) -> Result<Shader, String> {
             let interpolation = node.string("interpolation")?;
             let can_sample = direct
                 && node.string("projection")? == "FLAT"
+                && identity_mapping(node)?
                 && matches!(interpolation.as_str(), "Closest" | "Linear");
             for name in names {
                 let atlas = can_sample.then_some(image);

@@ -124,6 +124,7 @@ fn bake_transfer_includes_clean_buffers_and_preserves_samples() {
         let mut s=Scene::new(engine);
         let dir=tempfile::tempdir().unwrap();
         let before=s.js(&format!(r#"
+            D.images.new("Unrelated",2,2);
             const a=D.images.new("Clean",{width},2,{{float_buffer:true}});
             const b=D.images.new("Map",2,2,{{float_buffer:true}});
             if ({resize}) b.scale({width},2);
@@ -131,7 +132,8 @@ fn bake_transfer_includes_clean_buffers_and_preserves_samples() {
             return [a.is_dirty,a.pixels[0],b.pixels.length,b.pixels[0]];
         "#));
         assert_eq!(before[0],false);
-        ba_commands::render_bake::capture_bake_inputs(dir.path()).unwrap();
+        ba_commands::render_bake::capture_bake_inputs(dir.path(),&json!({"Clean":["Sheet"]})).unwrap();
+        assert!(!std::fs::read_to_string(dir.path().join("images.json")).unwrap().contains("Unrelated"));
         s.js("D.images['Clean'].pixels[0]=0.75; D.images['Map'].scale(2,2); D.images['Map'].pixels[0]=42;");
         ba_commands::render_bake::restore_worker(dir.path()).unwrap();
         let after=s.js("const b=D.images['Map']; return [D.images['Clean'].pixels[0],b.pixels.length,b.pixels[0]];");
@@ -209,5 +211,32 @@ fn millimetre_scene_rounding_does_not_promote_a_half_mm_joint() {
             s.ok("scene.lint", json!({"include_static":true}))["findings"][0]["kind"],
             "clipping"
         );
+    });
+}
+
+#[test]
+fn intrinsic_mapping_requires_identity_for_swatches() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(r#"
+            const me=D.meshes.new("Mesh");me.from_pydata([[0,0,0],[1,0,0],[0,1,0]],[],[[0,1,2]]);
+            C.scene.collection.objects.link(D.objects.new("Wall",me));
+            const uv=me.uv_layers.new({name:"UV"}).uv;
+            for(const l of uv)l.vector=[.25,.25];
+            const m=D.materials.new("Paint");m.use_nodes=true;me.materials.append(m);
+            const nt=m.node_tree,t=nt.nodes.new("ShaderNodeTexImage");t.name="Texture";
+            t.image=D.images.new("Palette",16,16,{float_buffer:true});
+            t.image.pixels[4*(4*16+12)]=1;
+            nt.links.new(t.outputs["Color"],nt.nodes.get("Principled BSDF").inputs["Base Color"]);
+        "#);
+        assert_eq!(s.ok("scene.lint", json!({}))["errors"], 0);
+        for change in ["translation=[.5,0,0]", "scale=[3,1,1]", "rotation=[0,0,1]"] {
+            s.js(&format!("const m=D.materials['Paint'].node_tree.nodes['Texture'].texture_mapping; m.translation=[0,0,0];m.scale=[1,1,1];m.{change};"));
+            assert_eq!(
+                s.ok("scene.lint", json!({}))["findings"][0]["kind"],
+                "uv_collapsed",
+                "{change}"
+            );
+        }
     });
 }
