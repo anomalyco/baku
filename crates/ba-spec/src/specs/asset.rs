@@ -460,7 +460,7 @@ pub fn glb() -> CommandSpec {
         name: "export.glb".into(),
         category: "export".into(),
         summary: "Atomically export a native GLB and measure its triangle meshes.".into(),
-        description: "Current frame, Y-up. Counts triangle mesh nodes, emitted POSITION vertices (including seam splits), zero-area triangles and geometric edges with incidence other than two (including boundaries, welded by exact local position per node). Bounds use world transforms in the exported scene. In script.run set root; MCP: ba_exec with command and params.".into(),
+        description: "Current frame, Y-up. Counts triangle mesh nodes, emitted POSITION vertices (including seam splits), zero-area triangles and geometric edges with incidence other than two (including boundaries, welded by exact deformed position per node). Bounds use world transforms in the exported scene. In script.run set root; MCP: ba_exec with command and params.".into(),
         side_effects: "Publishes one .glb after successful QA. Participates in script rollback and snapshot restore.".into(),
         cost_hint: "Linear in exported geometry and embedded assets.".into(),
         params_schema: json!({"type":"object","properties":{
@@ -473,6 +473,7 @@ pub fn glb() -> CommandSpec {
             "path":{"type":"string"},"bytes":{"type":"integer"},"objects":{"type":"integer"},
             "vertices":{"type":"integer"},"triangles":{"type":"integer"},
             "degenerate_tris":{"type":"integer"},"non_manifold_edges":{"type":"integer"},
+            "warnings":{"type":"array","items":{"type":"string"}},
             "bounds_yup":{"type":"object","properties":{"min":vec3,"max":vec3,"size":vec3},"required":["min","max","size"]}
         },"required":["path","bytes","objects","vertices","triangles","bounds_yup","degenerate_tris","non_manifold_edges"],"additionalProperties":false}),
         examples: vec![CommandExample{params:json!({"path":"hero.glb","objects":["Hero"]}),note:"Export a single mesh and inspect its topology.".into()}],

@@ -252,7 +252,8 @@ fn image_index(doc: &mut Doc, image: &R, channels: Channels) -> Result<usize> {
         if let Some(&index) = doc.images.get(&key) {
             return Ok(index);
         }
-        let bytes = read_file(doc, &filename)?.ok_or_else(|| format!("missing tile {filename}"))?;
+        let bytes =
+            read_file(doc, image, &filename)?.ok_or_else(|| format!("missing tile {filename}"))?;
         let mime = sniff(&bytes).ok_or_else(|| format!("unsupported image tile {filename}"))?;
         return doc.image(&key, mime, bytes);
     }
@@ -299,7 +300,7 @@ fn gather(doc: &Doc, image: &R, channels: Channels) -> Result<(&'static str, Vec
     let file = if !from_file || image.boolean("is_dirty")? || packed {
         None
     } else {
-        read_file(doc, &image.string("filepath")?)?
+        read_file(doc, image, &image.string("filepath")?)?
     };
 
     if let Some(bytes) = &file {
@@ -367,19 +368,30 @@ fn resolve(blend: &str, filepath: &str) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
-fn source_path(filepath: &str) -> PathBuf {
-    let blend = R::data()
-        .ok()
-        .and_then(|data| data.string("filepath").ok())
-        .unwrap_or_default();
-    resolve(&blend, filepath)
+/// A linked image belongs to its library, possibly linked through
+/// another library. Resolve each // relative to that file's owner.
+fn source_path(image: &R, filepath: &str) -> Result<PathBuf> {
+    let mut owner = image.opt("library")?;
+    let mut chain = Vec::new();
+    while let Some(library) = owner {
+        if chain.len() >= 64 {
+            return Err("library chain too deep".into());
+        }
+        chain.push(library.string("filepath")?);
+        owner = library.opt("parent")?;
+    }
+    let mut base = PathBuf::from(R::data()?.string("filepath")?);
+    for name in chain.iter().rev().map(String::as_str).chain([filepath]) {
+        base = resolve(&base.to_string_lossy(), name);
+    }
+    Ok(base)
 }
 
-fn read_file(doc: &Doc, filepath: &str) -> Result<Option<Vec<u8>>> {
+fn read_file(doc: &Doc, image: &R, filepath: &str) -> Result<Option<Vec<u8>>> {
     if filepath.is_empty() {
         return Ok(None);
     }
-    let path = source_path(filepath);
+    let path = source_path(image, filepath)?;
     let bytes = if doc.opt("confine_sources", false) {
         let files = crate::handlers::command_files::Files::current();
         let path = files.path(&path, false).map_err(|e| e.message)?;
@@ -414,7 +426,7 @@ fn pixel_rgba(doc: &Doc, image: &R, channels: Channels) -> Result<(u32, u32, Vec
         && image.opt("packed_file")?.is_none()
         && !matches!(image.string("source")?.as_str(), "GENERATED" | "VIEWER")
     {
-        let path = std::path::absolute(source_path(&image.string("filepath")?))
+        let path = std::path::absolute(source_path(image, &image.string("filepath")?)?)
             .map_err(|e| e.to_string())?;
         crate::handlers::command_files::Files::current()
             .path(&path, false)

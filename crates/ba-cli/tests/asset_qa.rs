@@ -350,7 +350,7 @@ fn orphan_text_curve_reloads() {
 #[ignore = "requires GPU replica"]
 fn weight_paint_brush_reloads() {
     sheet(
-        "bpy.ops.mesh.primitive_cube_add();bpy.ops.object.mode_set({mode:'WEIGHT_PAINT'});if(D.libraries.length===0) throw Error('missing library');",
+        "bpy.ops.mesh.primitive_cube_add();const g=C.object.vertex_groups.new({name:'Weights'});bpy.ops.object.mode_set({mode:'WEIGHT_PAINT'});g.add([0,1],0.75,'REPLACE');if(g.weight(1)!==0.75) throw Error('weight missing');if(D.libraries.length===0) throw Error('missing library');",
         json!({"views":[{"location":[2,-5,3],"target":[0,0,0]}]}),
     );
 }
@@ -367,4 +367,267 @@ fn targets_frame_distant_meshes_without_cameras() {
         json!(["Cube 12 tri 2x2x2", "Cube.001 12 tri 4x2x6"]),
         "{result}"
     );
+}
+
+#[test]
+fn review_relative_images_use_caller_and_describe_the_exec_route() {
+    let s = session();
+    let root = s.0.path().join("caller");
+    fs::create_dir(&root).unwrap();
+    for (name, color) in [("01.png", 40), ("02.png", 70)] {
+        image::RgbImage::from_pixel(2, 3, image::Rgb([color; 3]))
+            .save(root.join(name))
+            .unwrap();
+    }
+    let cli = |args: &[&str]| success(s.command().current_dir(&root).args(args).output().unwrap());
+    assert_eq!(
+        cli(&["image.stats", "--path", "01.png"]),
+        cli(&["image", "stats", "01.png"])
+    );
+    assert_eq!(
+        cli(&["image.diff", "--a", "01.png", "--b", "02.png"]),
+        cli(&["image", "diff", "01.png", "02.png"])
+    );
+    assert_eq!(
+        parse(cli(&["image.diff", "--sequence", "*.png"]))["results"][0]["a"],
+        "01.png"
+    );
+    let abs = root.join("01.png");
+    let batch = parse(cli(&[
+        "image.stats",
+        "--json",
+        &json!({"paths":["./02.png",abs,"*.png"]}).to_string(),
+    ]));
+    let names = batch["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["path"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(json!(names), json!(["./02.png", abs, "01.png", "02.png"]));
+    for name in ["image.stats", "image.diff", "export.glb", "texture.project"] {
+        for args in [
+            vec!["describe", name, "--json"],
+            vec!["describe", name, "--full", "--json"],
+        ] {
+            assert_eq!(parse(cli(&args))["mcp_name"], "ba_exec", "{name}");
+        }
+    }
+}
+
+#[test]
+fn review_stop_all_refuses_socket() {
+    let s = session();
+    for args in [
+        vec!["session", "stop", "--all"],
+        vec!["session.shutdown", "--all"],
+    ] {
+        let reply = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+            .env("BAKU_RUNTIME_DIR", s.0.path())
+            .env("BAKU_STATE_DIR", s.0.path())
+            .args(["--socket", "unused"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            !reply.status.success() && format!("{reply:?}").contains("--socket"),
+            "{reply:?}"
+        );
+    }
+    success(s.send(&["session.ping"], ""));
+}
+
+#[test]
+fn review_clean_export_and_directory_rollback() {
+    let s = session();
+    let root = s.0.path().canonicalize().unwrap();
+    success(s.script(&root, "bpy.ops.mesh.primitive_cube_add()"));
+    success(s.send(
+        &[
+            "session.save",
+            "--path",
+            root.join("clean.blend").to_str().unwrap(),
+        ],
+        "",
+    ));
+    let clean = || {
+        assert_eq!(
+            parse(success(s.send(&["session.info"], "")))["dirty"],
+            false
+        )
+    };
+    clean();
+    success(s.script(&root, "return await ba.export.glb({path:'clean.glb'})"));
+    clean();
+    let abort = s.script(
+        &root,
+        "await ba.export.glb({path:'nested/review/asset.glb'});throw Error('rollback dirs')",
+    );
+    assert!(!abort.status.success() && format!("{abort:?}").contains("rollback dirs"));
+    assert!(!root.join("nested").exists());
+    let failure=s.script(&root,"bpy.ops.object.empty_add();try{await ba.export.glb({path:'failed/sub/asset.glb',objects:[C.object.name]})}catch(e){return e.message}return null");
+    assert!(parse(success(failure))["result"].is_string());
+    assert!(!root.join("failed").exists());
+}
+
+#[test]
+fn review_glb_morph_and_lights() {
+    let s = session();
+    let root = s.0.path();
+    let result = parse(success(s.script(
+        root,
+        r#"
+        bpy.ops.mesh.primitive_cube_add();
+        const o=C.object; o.shape_key_add({name:"Basis",from_mix:false});
+        const key=o.shape_key_add({name:"Move",from_mix:false});
+        for (const p of key.data) p.co=[p.co[0]+4,p.co[1],p.co[2]];
+        key.value=0.5;
+        bpy.ops.object.light_add({type:"POINT"});
+        bpy.ops.object.light_add({type:"AREA"});
+        return await ba.export.glb({path:"lit.glb"});"#,
+    )));
+    let qa = &result["result"];
+    assert_eq!(qa["bounds_yup"]["min"], json!([1, -1, -1]), "{qa}");
+    assert!(
+        qa["warnings"].as_array().is_some_and(|a| !a.is_empty()),
+        "{qa}"
+    );
+}
+#[test]
+fn review_glb_skin_uses_world_joints_once() {
+    let s = session();
+    let result = parse(success(s.script(
+        s.0.path(),
+        r#"
+        bpy.ops.object.armature_add({location:[3,0,0]});
+        const rig=C.object;
+        bpy.ops.mesh.primitive_cube_add({location:[5,0,0]});
+        const ob=C.object;
+        ob.vertex_groups.new({name:rig.pose.bones[0].name}).add([0,1,2,3,4,5,6,7],1,"REPLACE");
+        ob.modifiers.new("Skin","ARMATURE").object=rig;
+        rig.pose.bones[0].location=[2,0,0];
+        C.view_layer.update();
+        return await ba.export.glb({path:"skin.glb"});"#,
+    )));
+    let qa = &result["result"];
+    assert_eq!(qa["bounds_yup"]["min"], json!([6, -1, -1]), "{qa}");
+    assert_eq!(qa["bounds_yup"]["max"], json!([8, 1, 1]), "{qa}");
+}
+
+#[test]
+fn review_rotated_collinear_and_welded_edges() {
+    let s = session();
+    let result=parse(success(s.script(s.0.path(),r#"
+        const mesh=D.meshes.new("Edges");
+        mesh.from_pydata([[0.0001,0,0],[1,0,0],[2,0,0],[0,2,0],[0,2,0],[1,2,0],[0,3,0]],[],[[0,1,2],[3,4,5],[3,5,6]]);
+        const o=D.objects.new("Edges",mesh); C.scene.collection.objects.link(o);
+        o.rotation_euler=[0,0,Math.PI/6];
+        return await ba.export.glb({path:"edges.glb"});"#)));
+    let qa = &result["result"];
+    assert_eq!(qa["degenerate_tris"], 2, "{qa}");
+    assert_eq!(qa["non_manifold_edges"], 5, "{qa}");
+}
+
+#[test]
+#[ignore = "requires GPU replica"]
+fn review_target_settings_and_instances() {
+    let result = sheet(
+        r#"
+        bpy.ops.mesh.primitive_cube_add();
+        const o=C.object;
+        const m=o.modifiers.new("Sub","SUBSURF"); m.levels=2; m.render_levels=1;
+        const a=o.modifiers.new("Array","ARRAY"); a.show_viewport=false; a.count=2;
+        const b=o.modifiers.new("Skip","ARRAY"); b.show_render=false; b.count=3;
+        const group=D.collections.new("Source");
+        const copy=o.copy(); copy.modifiers.clear(); group.objects.link(copy);
+        const inst=D.objects.new("Instance",null); C.scene.collection.objects.link(inst);
+        inst.instance_type="COLLECTION";inst.instance_collection=group;inst.location=[40,0,0];
+        "#,
+        json!({"targets":["Cube","Instance"],"stats_overlay":true}),
+    );
+    assert_eq!(
+        result["labels"],
+        json!(["Cube 24 tri 4x2x2", "Instance 12 tri 2x2x2"]),
+        "{result}"
+    );
+}
+
+#[test]
+#[ignore = "requires GPU replica"]
+fn review_tiny_far_target_survives_camera_quantization() {
+    let result = sheet(
+        "bpy.ops.mesh.primitive_cube_add({size:0.0001,location:[5000,5000,5000]});",
+        json!({"targets":["Cube"],"stats_overlay":true}),
+    );
+    assert!(
+        result["labels"][0].as_str().unwrap().contains("1.000e-4"),
+        "{result}"
+    );
+}
+
+#[test]
+fn review_linked_texture_uses_owning_library() {
+    let s = session();
+    let root = s.0.path().canonicalize().unwrap();
+    let lib = root.join("lib");
+    fs::create_dir(&lib).unwrap();
+    for (dir, r) in [(&lib, 128), (&root, 255)] {
+        image::RgbImage::from_pixel(4, 4, image::Rgb([r, 0, 0]))
+            .save(dir.join("paint.png"))
+            .unwrap();
+    }
+    let blend = lib.join("source.blend");
+    success(s.script(&root,&format!(r#"
+        bpy.ops.mesh.primitive_cube_add();
+        const mat=D.materials.new("Paint");mat.use_nodes=true;
+        const tree=mat.node_tree;
+        const tex=tree.nodes.new("ShaderNodeTexImage");
+        tex.image=D.images.load({});
+        tree.links.new(tex.outputs["Color"],tree.nodes.get("Principled BSDF").inputs["Base Color"]);
+        C.object.data.materials.append(mat);
+        const path={};
+        await ba.session.save({{path}});bpy.ops.file.make_paths_relative();await ba.session.save({{path}});
+        "#,json!(lib.join("paint.png")),json!(blend))));
+    success(s.send(&["session.reset"], ""));
+    success(s.send(
+        &[
+            "session.save",
+            "--path",
+            root.join("main.blend").to_str().unwrap(),
+        ],
+        "",
+    ));
+    success(s.send(&["asset.load","--json",&json!({"path":blend,"datablocks":{"objects":["Cube"]},"link":true,"relative":true}).to_string()],""));
+    success(s.script(&root, "C.scene.collection.objects.link(D.objects['Cube']);return await ba.export.glb({path:'linked.glb'})"));
+    let glb = fs::read(root.join("linked.glb")).unwrap();
+    let expected = fs::read(lib.join("paint.png")).unwrap();
+    assert!(
+        glb.windows(expected.len()).any(|chunk| chunk == expected),
+        "linked source not embedded"
+    );
+}
+
+#[test]
+#[ignore = "requires GPU replica"]
+fn geometry_nodes_instance_bounds() {
+    let result = sheet(
+        r#"
+        bpy.ops.mesh.primitive_cube_add();
+        const m=C.object.modifiers.new("GN","NODES");
+        const ng=D.node_groups.new("Inst","GeometryNodeTree");
+        ng.interface.new_socket("Geometry",{in_out:"OUTPUT",socket_type:"NodeSocketGeometry"});
+        m.node_group=ng;
+        const cube=ng.nodes.new("GeometryNodeMeshCube");
+        cube.inputs.get("Size").default_value=[2,2,2];
+        const pt=ng.nodes.new("GeometryNodePoints");
+        pt.inputs.get("Count").default_value=1;
+        pt.inputs.get("Position").default_value=[40,0,0];
+        const inst=ng.nodes.new("GeometryNodeInstanceOnPoints");
+        ng.links.new(pt.outputs.get("Points"),inst.inputs.get("Points"));
+        ng.links.new(cube.outputs.get("Mesh"),inst.inputs.get("Instance"));
+        ng.links.new(inst.outputs.get("Instances"),ng.nodes.new("NodeGroupOutput").inputs.get("Geometry"));
+    "#,
+        json!({"targets":["Cube"],"stats_overlay":true}),
+    );
+    assert_eq!(result["labels"], json!(["Cube 12 tri 2x2x2"]));
 }

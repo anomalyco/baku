@@ -1,5 +1,6 @@
 //! Ad hoc perspectives. Use one camera per call (including a whole sheet),
 //! on the renderer replica for GPU work. Never edit a user's camera.
+mod geometry;
 use super::{CameraOverride, invalid};
 use crate::handlers::asset::{
     Handles,
@@ -14,6 +15,7 @@ use serde_json::Value;
 pub(super) struct View {
     location: [f32; 3],
     rotation: [f32; 4],
+    origin: DVec3,
     lens: f32,
     near: f32,
     far: f32,
@@ -22,10 +24,10 @@ pub(super) struct View {
 impl View {
     pub(super) fn parse(value: &Value, path: &str) -> Result<Self, CommandError> {
         let vector = |key: &str| {
-            serde_json::from_value::<[f32; 3]>(value[key].clone())
+            serde_json::from_value::<[f64; 3]>(value[key].clone())
                 .ok()
                 .filter(|v| v.iter().all(|n| n.is_finite()))
-                .map(|v| DVec3::from_array(v.map(f64::from)))
+                .map(DVec3::from_array)
                 .ok_or_else(|| {
                     invalid(
                         format!("{path}.{key} must be a finite XYZ vector"),
@@ -35,7 +37,13 @@ impl View {
                     )
                 })
         };
-        let location = vector("location")?;
+        let location = vector("location")?.as_vec3().as_dvec3();
+        if !location.is_finite() {
+            return Err(invalid(
+                "View location outside float range",
+                "Use smaller world coordinates.",
+            ));
+        }
         let target = vector("target")?;
         // Local -Z looks forward. Project up onto the image plane. At
         // the poles use +Y (or +X) to give a top-down view a stable roll.
@@ -88,6 +96,7 @@ impl View {
         }
         Ok(Self {
             location: location.as_vec3().to_array(),
+            origin: DVec3::ZERO,
             rotation: [q.w, q.x, q.y, q.z].map(|n| n as f32),
             lens,
             near,
@@ -99,9 +108,16 @@ impl View {
 // A 50 mm camera with AUTO sensor fit uses the 36 mm sensor width
 // along the longer image dimension. Solve all eight perspective inequalities
 // for the nearest distance that leaves a small margin on every side.
-fn framed(min: DVec3, max: DVec3, aspect: f64) -> Value {
+fn framed(min: DVec3, max: DVec3, aspect: f64) -> Result<View, CommandError> {
     let center = (min + max) * 0.5;
     let half = (max - min) * 0.5;
+    let origin = if center.abs().max_element() * f64::from(f32::EPSILON) > half.max_element() * 0.02
+    {
+        center.as_vec3().as_dvec3()
+    } else {
+        DVec3::ZERO
+    };
+    let center = center - origin;
     let z = DVec3::new(3., -5., 3.).normalize();
     let x = DVec3::Z.cross(z).normalize();
     let y = z.cross(x);
@@ -109,15 +125,52 @@ fn framed(min: DVec3, max: DVec3, aspect: f64) -> Value {
     let (sx, sy) = (tan * aspect.min(1.), tan / aspect.max(1.));
     let mut distance = 1e-4_f64;
     let mut depth = 0_f64;
-    for i in 0..8 {
-        let sign = |bit| if i & bit == 0 { -1. } else { 1. };
-        let p = half * DVec3::new(sign(1), sign(2), sign(4));
+    let corners: [DVec3; 8] = std::array::from_fn(|i| {
+        let sign = |bit: usize| if i & bit == 0 { -1. } else { 1. };
+        half * DVec3::new(sign(1), sign(2), sign(4))
+    });
+    for p in corners {
         depth = depth.max(p.dot(z));
         distance = distance.max(p.dot(z) + (p.dot(x).abs() / sx).max(p.dot(y).abs() / sy));
     }
     distance = distance.max(depth * 1.01);
-    serde_json::json!({"location":(center+z*distance).to_array(),"target":center.to_array(),
-        "clip_start":((distance-depth)*0.25).max(1e-6),"clip_end":(distance+depth)*2.})
+    // Camera locations are stored as f32. Refit using the representable
+    // eye and actual optical axis, not the unrounded requested position.
+    for _ in 0..64 {
+        let eye = (center + z * distance).as_vec3().as_dvec3();
+        let offset = eye - center;
+        if let Some(back) = offset.try_normalize() {
+            let right = DVec3::Z.cross(back).try_normalize().unwrap_or(DVec3::X);
+            let up = back.cross(right);
+            let mut nearest = f64::INFINITY;
+            let mut farthest = 0_f64;
+            let mut fill = 0_f64;
+            for p in corners {
+                let d = (offset - p).dot(back);
+                nearest = nearest.min(d);
+                farthest = farthest.max(d);
+                fill = fill.max((p.dot(right).abs() / sx).max(p.dot(up).abs() / sy) / d);
+            }
+            if nearest > 4e-6 && fill <= 1.001 {
+                let lens = if fill > 0. {
+                    (50. / fill).clamp(50., 5000.)
+                } else {
+                    50.
+                };
+                let mut view = View::parse(
+                    &serde_json::json!({
+                        "location":eye.to_array(),"target":center.to_array(),
+                        "lens":lens,"clip_start":nearest*0.25,"clip_end":farthest*2.
+                    }),
+                    "targets",
+                )?;
+                view.origin = origin;
+                return Ok(view);
+            }
+        }
+        distance = (distance * 1.15).max(center.abs().max_element() * f64::from(f32::EPSILON));
+    }
+    Err(failed("target outside camera precision".into()))
 }
 
 pub(super) fn targets(
@@ -125,16 +178,12 @@ pub(super) fn targets(
     labels: &mut [Option<String>],
     overlay: bool,
     aspect: f64,
-) -> Result<Vec<Value>, CommandError> {
+    simplify: i32,
+) -> Result<Vec<View>, CommandError> {
     let _handles = Handles::acquire().map_err(failed)?;
     let context = R::context().map_err(failed)?;
-    let graph = context
-        .call("evaluated_depsgraph_get", &[])
-        .map_err(failed)?;
-    let objects = context
-        .ptr("scene")
-        .and_then(|s| s.ptr("objects"))
-        .map_err(failed)?;
+    let scene = context.ptr("scene").map_err(failed)?;
+    let objects = scene.ptr("objects").map_err(failed)?;
     names
         .iter()
         .zip(labels)
@@ -146,60 +195,84 @@ pub(super) fn targets(
                     format!("No scene object named '{name}'"),
                 )
             })?;
-            let ob = ob.call("evaluated_get", &[graph]).map_err(failed)?;
-            let world = ob.matrix("matrix_world").map_err(failed)?.as_dmat4();
-            let mesh = ob.string("type").map_err(failed)? == "MESH";
-            let (coords, triangles) = if mesh {
-                let data = ob.ptr("data").map_err(failed)?;
-                let points = data
-                    .ptr("vertices")
-                    .and_then(|v| v.floats("co", 3))
-                    .map_err(failed)?;
-                let count = if overlay {
-                    data.invoke("calc_loop_triangles").map_err(failed)?;
-                    Some(
-                        data.ptr("loop_triangles")
-                            .and_then(R::len)
-                            .map_err(failed)?,
-                    )
-                } else {
-                    None
-                };
-                (points, count)
-            } else {
-                (ob.array("bound_box").map_err(failed)?, None)
-            };
-            if coords.is_empty() || (!mesh && coords.iter().all(|v| *v == -1.)) {
-                return Err(invalid(
-                    format!("'{name}' has no bounds"),
-                    "Choose a non-empty geometry object.",
-                ));
-            }
-            let (mut min, mut max) = (DVec3::INFINITY, DVec3::NEG_INFINITY);
-            for xyz in coords.as_chunks::<3>().0 {
-                let p = world.transform_point3(DVec3::from_array(xyz.map(f64::from)));
-                if !p.is_finite() {
-                    return Err(failed(format!("invalid bounds for '{name}'")));
-                }
-                min = min.min(p);
-                max = max.max(p);
-            }
+            let geometry::Bounds {
+                min,
+                max,
+                triangles,
+            } = geometry::Bounds::measure(scene, ob, simplify).map_err(|why| {
+                invalid(
+                    format!("Cannot frame '{name}': {why}"),
+                    "Choose a render-visible geometry object.",
+                )
+            })?;
             if overlay {
                 let size = (max - min)
                     .to_array()
                     .map(|n| {
-                        format!("{n:.3}")
-                            .trim_end_matches('0')
-                            .trim_end_matches('.')
-                            .to_owned()
+                        if n > 0. && n < 0.001 {
+                            format!("{:.3e}", n)
+                        } else {
+                            format!("{n:.3}")
+                                .trim_end_matches('0')
+                                .trim_end_matches('.')
+                                .to_owned()
+                        }
                     })
                     .join("x");
-                let count = triangles.map(|n| format!(" {n} tri")).unwrap_or_default();
-                *label = Some(format!("{name}{count} {size}"));
+                *label = Some(format!("{name} {triangles} tri {size}"));
             }
-            Ok(framed(min, max, aspect))
+            framed(min, max, aspect)
         })
         .collect()
+}
+
+/// Even a representable camera cannot recover detail once the GPU's f32
+/// object-to-world step rounds all the corners to a single world position.
+/// For those tiles only, offset scene roots and the eye by the same amount.
+/// Children inherit the shift. Restore before the next tile, including on error.
+#[derive(Default)]
+pub(super) struct TileOrigin(Vec<(R, Vec<f32>)>);
+
+impl TileOrigin {
+    pub(super) fn apply(camera: &ViewCamera<'_>, view: &View) -> Result<Self, CommandError> {
+        let mut guard = Self::default();
+        if view.origin == DVec3::ZERO {
+            return Ok(guard);
+        }
+        let camera = camera
+            .object
+            .expect("temporary camera")
+            .string("name")
+            .map_err(failed)?;
+        let roots = R::context()
+            .and_then(|ctx| ctx.ptr("scene")?.ptr("objects")?.items())
+            .map_err(failed)?;
+        for ob in roots {
+            if ob.opt("parent").map_err(failed)?.is_some()
+                || ob.string("name").map_err(failed)? == camera
+            {
+                continue;
+            }
+            let previous = ob.array("delta_location").map_err(failed)?;
+            let delta = (glam::Vec3::from_slice(&previous).as_dvec3() - view.origin)
+                .as_vec3()
+                .to_array();
+            guard.0.push((ob, previous));
+            ob.write("delta_location", Arg::Array(&delta))
+                .map_err(failed)?;
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for TileOrigin {
+    fn drop(&mut self) {
+        for (ob, value) in self.0.drain(..).rev() {
+            if let Err(e) = ob.write("delta_location", Arg::Array(&value)) {
+                eprintln!("[baku] restoring tile origin: {e}");
+            }
+        }
+    }
 }
 
 pub(super) fn validate(p: &Value) -> Result<(), CommandError> {

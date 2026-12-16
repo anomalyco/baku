@@ -110,7 +110,7 @@ pub fn first_render_difference(
     let mut loaded = new.worker_groups();
     loop {
         let (a, b) = (source.next(), loaded.next());
-        let Some((_, g)) = a.or(b) else {
+        let Some((_, g, _)) = a.or(b) else {
             return Ok(None);
         };
         let mut diff = RenderDifference {
@@ -120,7 +120,7 @@ pub fn first_render_difference(
             section: "datablock order".into(),
             block: 0,
         };
-        let (Some((i, l)), Some((j, r))) = (a, b) else {
+        let (Some((i, l, lh)), Some((j, r, rh))) = (a, b) else {
             diff.change = if a.is_none() { "added" } else { "removed" };
             diff.section = "ID".into();
             return Ok(Some(diff));
@@ -147,7 +147,7 @@ pub fn first_render_difference(
             }
             return Ok(Some(diff));
         }
-        if left.hash_group::<Fast>(i, false) == right.hash_group::<Fast>(j, false) {
+        if lh == rh {
             continue;
         }
         let (x, y) = (left.trace(i), right.trace(j));

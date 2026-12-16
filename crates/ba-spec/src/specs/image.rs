@@ -58,7 +58,18 @@ fn measurement(diff: bool) -> CommandSpec {
             "image.diff",
             "Compare RGB frames, counting pixels whose largest channel delta exceeds threshold.",
             json!({"a":"before.png","b":"after.png","threshold":1}),
-            json!([{"required":["a","b"]},{"required":["sequence"]}]),
+            {
+                let mut pair = props.clone();
+                pair.as_object_mut().unwrap().remove("sequence");
+                let mut series = props.clone();
+                for key in ["a", "b"] {
+                    series.as_object_mut().unwrap().remove(key);
+                }
+                json!([
+                    {"required":["a","b"],"properties":pair,"additionalProperties":false},
+                    {"required":["sequence"],"properties":series,"additionalProperties":false}
+                ])
+            },
         )
     } else {
         props["path"] = path.clone();
@@ -97,7 +108,15 @@ fn measurement(diff: bool) -> CommandSpec {
             fields[key] = json!({"type":"object"});
         }
     }
-    fields["results"] = json!({"type":"array","items":{"type":"object","properties":fields}});
+    let required: Vec<_> = fields
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "luma_above" | "luma_below" | "mask"))
+        .cloned()
+        .collect();
+    let row = json!({"type":"object","properties":fields,"required":required,"additionalProperties":false});
+    let batch = json!({"type":"object","properties":{"results":{"type":"array","minItems":1,"items":row}},"required":["results"],"additionalProperties":false});
     CommandSpec {
         name: name.into(),
         category: "image".into(),
@@ -108,7 +127,7 @@ fn measurement(diff: bool) -> CommandSpec {
         side_effects: "Reads images; writes nothing.".into(),
         cost_hint: "Linear in input pixels.".into(),
         params_schema: json!({"type":"object","properties":props,"oneOf":choices,"additionalProperties":false}),
-        result_schema: json!({"type":"object","properties":fields,"additionalProperties":false}),
+        result_schema: json!({"type":"object","oneOf":[row,batch]}),
         examples: vec![CommandExample {
             params: example,
             note: summary.into(),

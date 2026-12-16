@@ -18,11 +18,114 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use anyhow::{Context, ensure};
+use glam::{DMat4, DVec3, Mat4};
+
+// Resolve the entire hierarchy before measuring any mesh: a joint can be
+// in a different root or later sibling than the mesh referencing its skin.
+fn joint_matrices(
+    node: &gltf::Node<'_>,
+    worlds: &[Option<DMat4>],
+    data: &[u8],
+) -> anyhow::Result<Vec<DMat4>> {
+    let Some(skin) = node.skin() else {
+        return Ok(Vec::new());
+    };
+    let reader = skin.reader(|b| (b.index() == 0).then_some(data));
+    let inverses = reader.read_inverse_bind_matrices().map(|ms| {
+        ms.map(|m| Mat4::from_cols_array_2d(&m).as_dmat4())
+            .collect::<Vec<_>>()
+    });
+    skin.joints()
+        .enumerate()
+        .map(|(i, joint)| {
+            let world = worlds[joint.index()].context("GLB joint outside the scene")?;
+            let inverse = match &inverses {
+                None => DMat4::IDENTITY,
+                Some(ms) => *ms.get(i).context("missing GLB inverse bind matrix")?,
+            };
+            Ok(world * inverse)
+        })
+        .collect()
+}
+
+// Apply morphs before linear blend skinning. Joint world * inverse bind
+// already includes the placement; a skinned mesh must not inherit its node
+// transform again. Keep a common translation separate for accurate edge math.
+fn deformed(
+    primitive: &gltf::Primitive<'_>,
+    data: &[u8],
+    weights: &[f32],
+    joints: &[DMat4],
+    world: DMat4,
+) -> anyhow::Result<Vec<DVec3>> {
+    let reader = primitive.reader(|b| (b.index() == 0).then_some(data));
+    let mut points: Vec<_> = reader
+        .read_positions()
+        .context("missing GLB positions")?
+        .map(|xyz| DVec3::from_array(xyz.map(f64::from)))
+        .collect();
+    for (i, (positions, _, _)) in reader.read_morph_targets().enumerate() {
+        let Some(deltas) = positions else { continue };
+        let weight = f64::from(weights.get(i).copied().unwrap_or_default());
+        ensure!(deltas.len() == points.len(), "invalid morph position count");
+        for (p, delta) in points.iter_mut().zip(deltas) {
+            *p += DVec3::from_array(delta.map(f64::from)) * weight;
+        }
+    }
+    if joints.is_empty() {
+        for p in &mut points {
+            *p = world.transform_vector3(*p);
+        }
+        return Ok(points);
+    }
+    let mut blended = vec![(DVec3::ZERO, 0.); points.len()];
+    for set in 0.. {
+        let Some(ids) = reader.read_joints(set) else {
+            break;
+        };
+        let influences = reader
+            .read_weights(set)
+            .context("missing GLB skin weights")?
+            .into_f32();
+        for ((p, (sum, total)), (ids, weights)) in points
+            .iter()
+            .zip(&mut blended)
+            .zip(ids.into_u16().zip(influences))
+        {
+            for (id, w) in ids.into_iter().zip(weights) {
+                if w == 0. {
+                    continue;
+                }
+                let joint = joints
+                    .get(usize::from(id))
+                    .context("invalid GLB joint index")?;
+                *sum += joint.transform_point3(*p) * f64::from(w);
+                *total += f64::from(w);
+            }
+        }
+    }
+    for (p, (sum, total)) in points.iter_mut().zip(blended) {
+        ensure!(total > 0., "unweighted GLB skin vertex");
+        *p = sum / total;
+    }
+    Ok(points)
+}
+
+fn degenerate_face(a: DVec3, b: DVec3, c: DVec3) -> bool {
+    let (ab, ac, bc) = (b - a, c - a, c - b);
+    // Relative area survives unit changes and catches roundoff in rotated
+    // collinear edges as well as triangles collapsed by a singular transform.
+    let scale = ab
+        .length_squared()
+        .max(ac.length_squared())
+        .max(bc.length_squared());
+    ab.cross(ac).length() <= 64. * f64::EPSILON * scale
+}
+
 /// Inspect the native export *before* publication. Coordinates in a GLB
 /// are already Y-up. Traverse instances, not the mesh definition table.
 pub(super) fn glb_qa(bytes: &[u8]) -> anyhow::Result<Value> {
-    use anyhow::{Context, ensure};
-    use glam::{DMat4, DVec3, Mat4};
     let glb = gltf::Gltf::from_slice(bytes)?;
     let data = glb.blob.as_deref().context("missing GLB binary data")?;
     let scene = glb
@@ -30,15 +133,30 @@ pub(super) fn glb_qa(bytes: &[u8]) -> anyhow::Result<Value> {
         .or_else(|| glb.scenes().next())
         .context("missing GLB scene")?;
     let mut stack: Vec<_> = scene.nodes().map(|n| (n, DMat4::IDENTITY)).collect();
-    let mut seen = BTreeSet::new();
+    let mut worlds = vec![None; glb.nodes().len()];
     let (mut min, mut max) = (DVec3::INFINITY, DVec3::NEG_INFINITY);
     let (mut objects, mut vertices, mut triangles, mut degenerate, mut non_manifold) =
         (0usize, 0usize, 0usize, 0usize, 0usize);
     while let Some((node, parent)) = stack.pop() {
-        ensure!(seen.insert(node.index()), "repeated GLB node");
+        ensure!(worlds[node.index()].is_none(), "repeated GLB node");
         let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix()).as_dmat4();
         stack.extend(node.children().map(|child| (child, world)));
-        let Some(mesh) = node.mesh() else { continue };
+        worlds[node.index()] = Some(world);
+    }
+    for node in glb.nodes() {
+        let (Some(world), Some(mesh)) = (worlds[node.index()], node.mesh()) else {
+            continue;
+        };
+        let joints = joint_matrices(&node, &worlds, data)?;
+        let weights = node
+            .weights()
+            .or_else(|| mesh.weights())
+            .unwrap_or_default();
+        let origin = if joints.is_empty() {
+            world.w_axis.truncate()
+        } else {
+            DVec3::ZERO
+        };
         // UV, material and normal seams split exported vertices. Match
         // edges by exact position within a node, never across objects.
         let mut welded = HashMap::new();
@@ -49,14 +167,16 @@ pub(super) fn glb_qa(bytes: &[u8]) -> anyhow::Result<Value> {
             .filter(|p| p.mode() == gltf::mesh::Mode::Triangles)
         {
             let reader = primitive.reader(|b| (b.index() == 0).then_some(data));
-            let mut points = Vec::new();
-            for xyz in reader.read_positions().context("missing GLB positions")? {
-                let local = DVec3::from_array(xyz.map(f64::from));
-                let p = world.transform_point3(local);
+            let positions = deformed(&primitive, data, weights, &joints, world)?;
+            let mut points = Vec::with_capacity(positions.len());
+            for local in positions {
+                let p = origin + local;
                 ensure!(p.is_finite(), "non-finite GLB position");
                 min = min.min(p);
                 max = max.max(p);
-                let key = xyz.map(|v| if v == 0. { 0 } else { v.to_bits() });
+                let key = local
+                    .to_array()
+                    .map(|v| if v == 0. { 0 } else { v.to_bits() });
                 let next = welded.len();
                 points.push((local, *welded.entry(key).or_insert(next)));
             }
@@ -73,15 +193,17 @@ pub(super) fn glb_qa(bytes: &[u8]) -> anyhow::Result<Value> {
                 let (Some((a, u)), Some((b, v)), Some((c, w))) = (a, b, c) else {
                     anyhow::bail!("invalid GLB index")
                 };
-                // Transform differences, not translated coordinates: large
-                // world offsets must not erase small faces.
-                let ab = world.transform_vector3(b - a);
-                let ac = world.transform_vector3(c - a);
-                if ab.cross(ac) == DVec3::ZERO {
+                if degenerate_face(a, b, c) {
                     degenerate += 1;
                 }
-                for (x, y) in [(u, v), (v, w), (w, u)] {
-                    *edges.entry((x.min(y), x.max(y))).or_insert(0usize) += 1;
+                // A collapsed face can traverse the same edge twice.
+                // Count each face once per non-self edge.
+                let mut sides = [(u, v), (v, w), (w, u)].map(|(x, y)| (x.min(y), x.max(y)));
+                sides.sort_unstable();
+                for (i, &side) in sides.iter().enumerate() {
+                    if side.0 != side.1 && (i == 0 || sides[i - 1] != side) {
+                        *edges.entry(side).or_insert(0usize) += 1;
+                    }
                 }
             }
         }
@@ -1201,6 +1323,37 @@ mod tests {
         out.extend_from_slice(&CHUNK_BIN.to_le_bytes());
         out.extend_from_slice(&bin);
         out
+    }
+
+    #[test]
+    fn qa_accepts_webp_and_uv_transform_and_detects_transform_collapse() {
+        let mut bin: Vec<_> = [0f32, 0., 0., 1., 0., 0., 0., 1., 0.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let start = bin.len();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut bin)
+            .encode(&[200, 100, 0], 1, 1, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let doc = json!({
+            "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,1]}],
+            "nodes":[{"mesh":0,"scale":[1.,0.,1.]},{"mesh":0,"scale":[1e-9,1e-9,1e-9]}],
+            "extensionsRequired":["EXT_texture_webp","KHR_texture_transform"],
+            "extensionsUsed":["EXT_texture_webp","KHR_texture_transform"],
+            "images":[{"bufferView":1,"mimeType":"image/webp"}],
+            "textures":[{"extensions":{"EXT_texture_webp":{"source":0}}}],
+            "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0,"extensions":{"KHR_texture_transform":{"offset":[0.25,0.25]}}}}}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],
+            "buffers":[{"byteLength":bin.len()}],
+            "bufferViews":[{"buffer":0,"byteLength":start},{"buffer":0,"byteOffset":start,"byteLength":bin.len()-start}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}]
+        });
+        let qa = glb_qa(&glb(&doc, &bin)).unwrap();
+        assert_eq!(qa["triangles"], 2);
+        assert_eq!(qa["degenerate_tris"], 1);
+        // One surviving geometric edge in the flattened face plus three
+        // distinct boundaries in a tiny but well-conditioned triangle.
+        assert_eq!(qa["non_manifold_edges"], 4);
     }
 
     fn png(w: u32, h: u32) -> Vec<u8> {

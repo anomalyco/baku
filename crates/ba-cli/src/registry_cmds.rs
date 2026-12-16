@@ -396,7 +396,7 @@ pub fn spec_value(spec: &CommandSpec) -> Value {
         return value;
     }
     if let Value::Object(object) = &mut value {
-        object.insert("mcp_name".to_string(), Value::String(spec.mcp_tool_name()));
+        object.insert("mcp_name".to_string(), Value::String(spec.mcp_endpoint()));
     }
     value
 }

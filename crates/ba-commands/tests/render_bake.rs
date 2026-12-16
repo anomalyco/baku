@@ -628,3 +628,49 @@ fn render_only_uv_warp_uses_render_coverage() {
         );
     });
 }
+
+#[test]
+fn replica_detects_authored_curve_changes_with_real_or_fake_users() {
+    shared_engine(|engine| {
+        for fake in [false, true] {
+            engine.file_reset(64, 64, 1, 24).unwrap();
+            let mut state = SessionState::new("curve-digest");
+            let mut cfg = BaConfig::default();
+            run(
+                engine,
+                &mut state,
+                &mut cfg,
+                if fake {
+                    "const cu=D.curves.new('Guard','FONT'); cu.use_fake_user=true;cu.body='Before';"
+                } else {
+                    "bpy.ops.object.text_add();C.object.data.name='Guard';C.object.data.body='Before';"
+                },
+            );
+            let save = || {
+                engine
+                    .file_save_exact_bytes(std::env::temp_dir().join("curve-guard.blend"))
+                    .unwrap()
+            };
+            let before = save();
+            run(
+                engine,
+                &mut state,
+                &mut cfg,
+                "D.curves['Guard'].body='After';",
+            );
+            let after = save();
+            use ba_commands::blend_digest::{first_render_difference, worker_digest};
+            assert_ne!(
+                worker_digest(&before).unwrap(),
+                worker_digest(&after).unwrap()
+            );
+            assert_eq!(
+                first_render_difference(&before, &after)
+                    .unwrap()
+                    .unwrap()
+                    .name,
+                "Guard"
+            );
+        }
+    });
+}

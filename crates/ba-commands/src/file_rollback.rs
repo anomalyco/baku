@@ -511,7 +511,7 @@ fn drop_sibling_if_redundant(path: &Path, sibling: &Path) -> bool {
 }
 
 /// The directories `create_dir_all(dir)` would make, outermost first.
-fn missing_dirs(dir: Option<&Path>) -> Vec<PathBuf> {
+pub(crate) fn missing_dirs(dir: Option<&Path>) -> Vec<PathBuf> {
     let mut missing = Vec::new();
     let mut at = dir;
     while let Some(d) = at {

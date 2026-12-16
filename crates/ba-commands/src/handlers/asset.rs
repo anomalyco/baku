@@ -690,96 +690,127 @@ fn export(ctx: &mut CommandContext<'_>, params: &Value, qa: bool) -> Result<Valu
             "Export to .glb or .gltf, or omit gltf_compression.",
         ));
     }
-    // Only now, with the request fully validated, may the output directory be created.
-    ensure_export_parent(&path)?;
-    // Every glTF export is written beside the destination first: measured, its textures capped
-    // and its budget checked there, then published; nothing is left behind otherwise.
-    let staging = match gltf {
-        true => Some(Staging::new(&path).map_err(|e| {
-            CommandError::new(ErrorCode::BlenderError, format!("Could not export: {e}"))
-                .with_hint("Check that the destination's directory is writable.")
-        })?),
-        false => None,
+    // Capture the preimage before mkdir so script rollback also knows
+    // which parents it owns. A caught error needs immediate cleanup.
+    let missing = if qa {
+        crate::file_rollback::missing_dirs(path.parent())
+    } else {
+        Vec::new()
     };
-    let export_path = match &staging {
-        Some(staging) => staging.file().to_string_lossy().into_owned(),
-        None => path_text.clone(),
+    let tracked = if qa {
+        ctx.state
+            .before_file_write(&path, ctx.config.file_rollback_max_bytes)?
+    } else {
+        None
     };
-    let request = ExportRequest {
-        path: export_path,
-        format,
-        objects,
-        selected_only,
-        apply_modifiers,
-        export_animations,
-        frame_range,
-        compression,
-        use_custom_props,
-    };
-    let mut result = match format {
-        AssetFormat::Glb | AssetFormat::Gltf => gltf::export(
-            ctx.engine,
-            &request,
-            &json!({"export_cameras":true,"export_lights":true,"export_tangents":true,"export_current_frame":qa,"confine_sources":qa}),
-        )
-        .map_err(|e| {
-            CommandError::new(ErrorCode::BlenderError, format!("glTF export failed: {e}"))
-        })?,
-        AssetFormat::Fbx => fbx::export(ctx.engine, &request).map_err(|e| {
-            CommandError::new(ErrorCode::BlenderError, format!("FBX export failed: {e}"))
-        })?,
-        _ => export_asset_via_blender(ctx.engine, &request)?,
-    };
-    if let Some(staging) = staging {
-        if qa {
-            let failed =
-                |e: String| CommandError::new(ErrorCode::BlenderError, format!("GLB export: {e}"));
-            #[cfg(feature = "script")]
-            if let Some(roots) = super::script::active_file_roots()
-                && std::fs::metadata(staging.file())
-                    .map_err(|e| failed(e.to_string()))?
-                    .len()
-                    > roots.max_bytes
-            {
-                return Err(invalid(
-                    "GLB exceeds config.script_max_source_bytes",
-                    "Reduce the export or raise the configured limit.",
-                ));
-            }
-            let bytes = std::fs::read(staging.file()).map_err(|e| failed(e.to_string()))?;
-            let mut qa = super::asset_gltf::glb_qa(&bytes).map_err(|e| failed(e.to_string()))?;
-            qa["path"] = json!(path);
-            let tracked = ctx
-                .state
-                .before_file_write(&path, ctx.config.file_rollback_max_bytes)?;
-            let published = staging.publish(&path);
-            if let Some(key) = tracked {
-                ctx.state.after_file_write(&key);
-            }
-            published.map_err(failed)?;
-            return Ok(qa);
+    let outcome = (|| {
+        ensure_export_parent(&path)?;
+        if qa && super::command_files::Files::current().destination(&path)? != path {
+            return Err(invalid(
+                "Export destination changed while creating its directory",
+                "Retry with a stable output path.",
+            ));
         }
-        let (receipt, bytes) =
-            finish_gltf(staging.file(), web.max_texture_edge, web.budget.as_ref())?;
-        staging.publish(&path).map_err(|e| {
-            CommandError::new(ErrorCode::BlenderError, format!("Could not export: {e}"))
-                .with_hint("Check that the destination's directory is writable.")
-        })?;
+        // Every glTF export is written beside the destination first: measured, its textures capped
+        // and its budget checked there, then published; nothing is left behind otherwise.
+        let staging = match gltf {
+            true => Some(Staging::new(&path).map_err(|e| {
+                CommandError::new(ErrorCode::BlenderError, format!("Could not export: {e}"))
+                    .with_hint("Check that the destination's directory is writable.")
+            })?),
+            false => None,
+        };
+        let export_path = match &staging {
+            Some(staging) => staging.file().to_string_lossy().into_owned(),
+            None => path_text.clone(),
+        };
+        let request = ExportRequest {
+            path: export_path,
+            format,
+            objects,
+            selected_only,
+            apply_modifiers,
+            export_animations,
+            frame_range,
+            compression,
+            use_custom_props,
+        };
+        let mut result = match format {
+            AssetFormat::Glb | AssetFormat::Gltf => {
+                let settings = json!({
+                    "export_cameras":true, "export_lights":true, "export_tangents":true,
+                    "export_current_frame":qa, "export_rest_position_armature":!qa,
+                    // Small all-zero shape keys may otherwise omit both
+                    // bufferView and sparse, which strict GLB readers reject.
+                    "export_try_sparse_sk":!qa, "confine_sources":qa
+                });
+                gltf::export(ctx.engine, &request, &settings).map_err(|e| {
+                    CommandError::new(ErrorCode::BlenderError, format!("glTF export failed: {e}"))
+                })?
+            }
+            AssetFormat::Fbx => fbx::export(ctx.engine, &request).map_err(|e| {
+                CommandError::new(ErrorCode::BlenderError, format!("FBX export failed: {e}"))
+            })?,
+            _ => export_asset_via_blender(ctx.engine, &request)?,
+        };
+        if let Some(staging) = staging {
+            if qa {
+                let failed = |e: String| {
+                    CommandError::new(ErrorCode::BlenderError, format!("GLB export: {e}"))
+                };
+                #[cfg(feature = "script")]
+                if let Some(roots) = super::script::active_file_roots()
+                    && std::fs::metadata(staging.file())
+                        .map_err(|e| failed(e.to_string()))?
+                        .len()
+                        > roots.max_bytes
+                {
+                    return Err(invalid(
+                        "GLB exceeds config.script_max_source_bytes",
+                        "Reduce the export or raise the configured limit.",
+                    ));
+                }
+                let bytes = std::fs::read(staging.file()).map_err(|e| failed(e.to_string()))?;
+                let mut qa =
+                    super::asset_gltf::glb_qa(&bytes).map_err(|e| failed(e.to_string()))?;
+                qa["path"] = json!(path);
+                if let Some(warnings) = result.get_mut("warnings") {
+                    qa["warnings"] = warnings.take();
+                }
+                staging.publish(&path).map_err(failed)?;
+                return Ok(qa);
+            }
+            let (receipt, bytes) =
+                finish_gltf(staging.file(), web.max_texture_edge, web.budget.as_ref())?;
+            staging.publish(&path).map_err(|e| {
+                CommandError::new(ErrorCode::BlenderError, format!("Could not export: {e}"))
+                    .with_hint("Check that the destination's directory is writable.")
+            })?;
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("bytes".to_string(), json!(bytes));
+                obj.insert("gltf".to_string(), receipt);
+            }
+        }
         if let Some(obj) = result.as_object_mut() {
-            obj.insert("bytes".to_string(), json!(bytes));
-            obj.insert("gltf".to_string(), receipt);
+            obj.insert("path".to_string(), json!(path_text));
+            obj.insert("format".to_string(), json!(format.name()));
+            obj.insert("apply_modifiers".to_string(), json!(apply_modifiers));
+            obj.insert(
+                "elapsed_ms".to_string(),
+                json!((started.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0),
+            );
+        }
+        Ok(result)
+    })();
+    if outcome.is_err() {
+        for dir in missing.iter().rev() {
+            let _ = std::fs::remove_dir(dir);
         }
     }
-    if let Some(obj) = result.as_object_mut() {
-        obj.insert("path".to_string(), json!(path_text));
-        obj.insert("format".to_string(), json!(format.name()));
-        obj.insert("apply_modifiers".to_string(), json!(apply_modifiers));
-        obj.insert(
-            "elapsed_ms".to_string(),
-            json!((started.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0),
-        );
+    if let Some(key) = tracked {
+        ctx.state.after_file_write(&key);
     }
-    Ok(result)
+    outcome
 }
 
 /// Native implementation of Blender's import_anim.bvh keyword interface.

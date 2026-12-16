@@ -13,8 +13,10 @@ fn transformed_card() {
         r#gen::i32_range(1..=20),
         r#gen::i32_range(1..=20),
         r#gen::bool(),
+        r#gen::i32_range(1..=5),
+        r#gen::i32_range(-5..=5),
     ));
-    property(cases, |_, (x, w, h, closed)| {
+    property(cases, |_, (x, w, h, closed, scale, shift)| {
         shared_engine(move |engine| {
             let mut s = Scene::new(engine);
             let root = tempfile::tempdir().unwrap();
@@ -22,13 +24,18 @@ fn transformed_card() {
                 "script.run",
                 json!({
                     "root":root.path(),
-                    "params":{"x":x,"w":w,"h":h,"closed":closed},
+                    "params":{"x":x,"w":w,"h":h,"closed":closed,"scale":scale,"shift":shift},
                     "code":r#"
                     const m=D.meshes.new("Card");
                     const f=params.closed ? [[0,2,1],[0,1,3],[1,2,3],[2,0,3]] : [[0,1,2]];
                     m.from_pydata([[0,0,0],[params.w,0,0],[0,params.h,0],[0,0,1]],[],f);
                     const o=D.objects.new("Card",m); C.scene.collection.objects.link(o);
                     o.location=[params.x,1,3];
+                    o.scale=[-params.scale,1,1];
+                    o.shape_key_add({name:"Basis",from_mix:false});
+                    const key=o.shape_key_add({name:"Offset",from_mix:false});
+                    for (const p of key.data) p.co=[p.co[0],p.co[1],p.co[2]+2*params.shift];
+                    key.value=0.5;
                     return await ba.export.glb({path:"card.glb"});
                 "#}),
             );
@@ -40,7 +47,7 @@ fn transformed_card() {
             let z = i32::from(closed);
             assert_eq!(
                 qa["bounds_yup"],
-                json!({"min":[x,3,-1-h],"max":[x+w,3+z,-1],"size":[w,z,h]})
+                json!({"min":[x-w*scale,3+shift,-1-h],"max":[x,3+shift+z,-1],"size":[w*scale,z,h]})
             );
             assert_eq!(
                 qa["bytes"],
@@ -49,7 +56,7 @@ fn transformed_card() {
         })
     })
     .property_id("P-GLB-QA")
-    .title("Y-up bounds and edge incidence for translated open and closed meshes")
+    .title("Y-up bounds and edge incidence for morphed, reflected open and closed meshes")
     .check();
 }
 
@@ -77,12 +84,23 @@ fn one_changed_pixel() {
                     "code":r#"
                     const s=await ba.image.stats({path:"b.png",mask:"r>0"});
                     const d=await ba.image.diff({a:"a.png",b:"b.png",threshold:params.threshold});
-                    return [s.mask.bbox,s.r.max,d.changed_pixels,d.identical,d.max_abs_diff];
+                    const stats=await ba.image.stats({paths:["b.png","a.png"]});
+                    const pairs=await ba.image.diff({sequence:"*.png",threshold:params.threshold});
+                    return [s.mask.bbox,s.r.max,d.changed_pixels,d.identical,d.max_abs_diff,
+                        stats.results.map(v=>v.r.max),pairs.results.map(v=>v.changed_pixels)];
                 "#}),
             );
             assert_eq!(
                 out["result"],
-                json!([[x, y, x, y], delta, u8::from(above), false, delta])
+                json!([
+                    [x, y, x, y],
+                    delta,
+                    u8::from(above),
+                    false,
+                    delta,
+                    [delta, 0],
+                    [u8::from(above)]
+                ])
             );
         })
     })

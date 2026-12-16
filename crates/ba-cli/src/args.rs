@@ -341,6 +341,13 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         });
     }
 
+    if globals.socket.is_some()
+        && rest.iter().any(|v| v == "--all")
+        && (command == "session.shutdown"
+            || (command == "session" && rest.first().is_some_and(|v| v == "stop")))
+    {
+        return Err(CliError::parse("cannot combine --socket and --all"));
+    }
     let invocation = match command.as_str() {
         "commands" => Invocation::Commands(rest),
         "describe" => Invocation::Describe(rest),
@@ -358,9 +365,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "search" => Invocation::Search(rest),
         "daemon" => Invocation::Daemon(rest),
         "session" if rest.first().is_some_and(|s| s == "stop") => Invocation::Daemon(rest),
-        "session.shutdown"
-            if rest.first().is_some_and(|s| s == "--all") && globals.socket.is_none() =>
-        {
+        "session.shutdown" if rest.first().is_some_and(|s| s == "--all") => {
             Invocation::Daemon(std::iter::once("stop".into()).chain(rest).collect())
         }
         "session.list" => Invocation::SessionList(rest),

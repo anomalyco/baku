@@ -2940,10 +2940,29 @@ pub fn handle_contact_sheet(
             let aspect = tile_width as f64
                 * rna_f64(eng, "scene.render.pixel_aspect_x").unwrap_or(1.)
                 / (tile_height as f64 * rna_f64(eng, "scene.render.pixel_aspect_y").unwrap_or(1.));
-            views::targets(names, &mut labels, params["stats_overlay"] == true, aspect)
+            views::targets(
+                names,
+                &mut labels,
+                params["stats_overlay"] == true,
+                aspect,
+                simplify,
+            )
         })
         .transpose()?;
-    let views = target_views.as_ref().or_else(|| params["views"].as_array());
+    let views = match target_views {
+        Some(v) => Some(v),
+        None => params["views"]
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| View::parse(v, &format!("views[{i}]")))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?,
+    };
+    let views = views.as_deref();
     let out = sheet_out_path(ctx, params)?;
 
     ensure_cycles_default_device(ctx, engine.as_deref())?;
@@ -3058,9 +3077,14 @@ pub fn handle_contact_sheet(
             )
         };
         let mut render = |index: usize, batch: &[i32]| -> Result<(), CommandError> {
-            if let (Some(camera), Some(views)) = (&view_camera, views) {
-                camera.aim(&View::parse(&views[index], &format!("views[{index}]"))?)?;
-            }
+            let _origin = if let (Some(camera), Some(views)) = (&view_camera, views) {
+                let view = &views[index];
+                let origin = views::TileOrigin::apply(camera, view)?;
+                camera.aim(view)?;
+                Some(origin)
+            } else {
+                None
+            };
             let _through = cameras
                 .get(index)
                 .map(|name| CameraOverride::through(eng, name))

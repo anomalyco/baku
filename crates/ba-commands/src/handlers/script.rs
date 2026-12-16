@@ -4710,6 +4710,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                         } else {
                             rna::sync(true);
                         }
+                    } else {
+                        // note_rna_writes above accounted for all caller changes.
+                        // Discard internal evaluation/restore flags even on error.
+                        rna::sync(false);
                     }
                     result
                 })
