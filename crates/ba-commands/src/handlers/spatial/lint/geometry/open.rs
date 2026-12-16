@@ -35,8 +35,28 @@ impl Crossings {
     ) {
         let length = lo.distance(hi);
         let dir = (hi - lo) / length;
+        let pair = [(a, ta, tb), (b, tb, ta)];
+        // The crossing triangles alone give a lower bound. Once it proves
+        // clipping, no walk over neighbouring triangles can make it a seam.
+        let mut depth = self.reach(pair, lo, dir, length, false);
+        if depth <= self.limit {
+            depth = self.reach(pair, lo, dir, length, true);
+        }
+        if depth > 0. {
+            self.depths.push(depth);
+        }
+    }
+
+    fn reach(
+        &mut self,
+        pair: [(&Surface, Tri, Tri); 2],
+        lo: Point,
+        dir: Point,
+        length: f64,
+        extend: bool,
+    ) -> f64 {
         self.sides.iter_mut().for_each(Vec::clear);
-        for (index, (surface, t, opposite)) in [(a, ta, tb), (b, tb, ta)].into_iter().enumerate() {
+        for (index, (surface, t, opposite)) in pair.into_iter().enumerate() {
             let n = normal(opposite).normalize();
             let x = |p: Point| (p - lo).dot(dir);
             let h = |p: Point| (p - opposite[0]).dot(n);
@@ -66,7 +86,8 @@ impl Crossings {
                 // A diagonal may already be deep inside this interval but
                 // still connect to a vertex in the seam band. Stop only
                 // once both endpoints are beyond it on the same side.
-                if (sign * h(p)).min(sign * h(q)) <= self.limit
+                if extend
+                    && (sign * h(p)).min(sign * h(q)) <= self.limit
                     && let Some(r) = surface.across(p, q, prev)
                     && sign * h(r) > edge.at(x(r))
                 {
@@ -77,10 +98,7 @@ impl Crossings {
                 }
             }
         }
-        let depth = matched_depth(&mut self.sides);
-        if depth > 0. {
-            self.depths.push(depth);
-        }
+        matched_depth(&mut self.sides)
     }
 }
 
