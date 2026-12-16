@@ -722,7 +722,15 @@ impl GpuLiquidSolver {
             None
         };
         let mgpcg = (domain.liquid.v6 && domain.liquid.pressure_iters > 0)
-            .then(|| mgpcg::Mgpcg::new(&ctx, &grid, dims, palette.mixed()))
+            .then(|| {
+                mgpcg::Mgpcg::new(
+                    &ctx,
+                    &grid,
+                    dims,
+                    palette.mixed(),
+                    domain.liquid.pressure_iters,
+                )
+            })
             .transpose()?;
         let separation = domain
             .liquid
@@ -1810,7 +1818,7 @@ impl GpuLiquidSolver {
 
     /// Execute the production cut-cell projection. The wave regression
     /// drives this exact path and measures the result independently.
-    fn project(&self, pass: &mut wgpu::ComputePass<'_>, stage: usize, diagnostic: bool) {
+    fn project(&self, pass: &mut wgpu::ComputePass<'_>, stage: usize) {
         let [tx, ty, tz] = self.tile_dims;
         let faces = (self.face_groups.0, self.face_groups.1, 1);
         if self.liquid.pressure_iters > 0 {
@@ -1825,21 +1833,13 @@ impl GpuLiquidSolver {
                 t.stamp(pass, "assembly");
             }
             if let Some(mg) = &self.mgpcg {
-                let iters = if diagnostic {
-                    self.liquid.pressure_iters
-                } else {
-                    self.liquid
-                        .pressure_iters
-                        .div_ceil(5)
-                        .clamp(4, 6)
-                        .min(self.liquid.pressure_iters)
-                };
+                let budget = self.liquid.pressure_iters;
+                let iters = budget.div_ceil(4).clamp(4, 6).min(budget);
                 mg.solve(
                     pass,
                     iters,
                     stage == 1,
                     self.collider_count > 0 || self.cpu_band,
-                    diagnostic,
                     self.timing.as_ref(),
                 );
             } else {
@@ -2040,7 +2040,7 @@ impl GpuLiquidSolver {
             }
             if let Some(viscous) = &self.viscous {
                 if dual {
-                    self.project(&mut pass, 0, false);
+                    self.project(&mut pass, 0);
                 }
                 viscous.encode(&mut pass, sim_index);
             } else {
@@ -2072,7 +2072,7 @@ impl GpuLiquidSolver {
             if let Some(t) = &self.timing {
                 t.stamp(&mut pass, "stress");
             }
-            self.project(&mut pass, usize::from(dual), false);
+            self.project(&mut pass, usize::from(dual));
             if let Some(band) = &self.band {
                 band.advect(&mut pass, substep + 1 == substeps);
             }
@@ -3538,7 +3538,7 @@ fn measure_wave(
     let mut encoder = ctx.device.create_command_encoder(&Default::default());
     {
         let mut pass = encoder.begin_compute_pass(&Default::default());
-        solver.project(&mut pass, 0, true);
+        solver.project(&mut pass, 0);
     }
     ctx.queue.submit(Some(encoder.finish()));
     let projected = ctx.read_buffer_typed::<[f32; 4]>(&solver.grid.vel, len)?;
@@ -3796,7 +3796,7 @@ mod sealed_links {
             let mut encoder = ctx.device.create_command_encoder(&Default::default());
             {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
-                solver.project(&mut pass, 0, true);
+                solver.project(&mut pass, 0);
             }
             ctx.queue.submit([encoder.finish()]);
             ctx.read_buffer_typed::<f32>(&solver.grid.pressure, 23 * 8 * 8)
@@ -3847,7 +3847,7 @@ mod sealed_links {
             let mut encoder = ctx.device.create_command_encoder(&Default::default());
             {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
-                solver.project(&mut pass, 0, true);
+                solver.project(&mut pass, 0);
             }
             ctx.queue.submit([encoder.finish()]);
             let pressure = ctx

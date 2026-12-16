@@ -12,9 +12,12 @@ ba fluid solve --scene blood_spray --preset blood --frames 48 \
 ```
 
 * **Pressure.** A positive `pressure_iters` is a work budget. V6 uses
-  at most `min(budget, clamp(ceil(budget/5),4,6))` V-cycles with a
-  relative preconditioned residual stop. The wave diagnostic accepts an
-  explicit iteration count and tighter tolerance for convergence studies.
+  at most `min(budget, clamp(ceil(budget/4),4,6))` V-cycles with a
+  relative preconditioned residual stop. The wave regression runs the
+  same capped solve. Budgets above 16 and mixtures use adjoint linear
+  transfers, rediscretized face conductances and two smoothing pairs.
+  Smaller single-phase budgets use constant transfers and a Galerkin
+  coarse operator for lower latency.
   A deterministic scan compacts active 8³ tiles. A single workgroup solves
   the 16³-and-smaller tail of the hierarchy. A globally sealed domain
   removes the mean and sets a gauge. With obstacles, connected components

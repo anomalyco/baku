@@ -1,6 +1,8 @@
-// Cell-centred geometric V-cycle PCG. P is constant on each clipped 2^3
-// aggregate, R=P^T (sum, not average). Each coarse row is P^T A P; do
-// not average away a free-surface diagonal or invent a link across a wall.
+// Symmetric V-cycles. The economical cycle uses constant prolongation,
+// sum restriction and Galerkin coarsening. Higher pressure budgets use
+// cell-centred linear interpolation and its transpose, two RB pairs,
+// and rediscretized conductances. Both solve the same fine-grid system.
+override LINEAR_TRANSFER: bool = false;
 struct Level {
   fine: vec4<u32>,   // dimensions and scalar offset into the hierarchy
   next: vec4<u32>,
@@ -127,6 +129,33 @@ fn neighbors(a:Row,q:vec3<u32>,i:u32,offset:u32)->f32 {
   if (q.z+1u<d.z) { v+=a.hi.z*value(i+t.z,offset); }
   return v;
 }
+// Tensor linear interpolation at a cell centre. Extend outermost
+// coarse values constantly; use the exact transpose on restriction.
+fn interp(q:vec3<u32>,d:vec3<u32>,off:u32)->f32 {
+  let lo=q/2u;
+  let hi=clamp(vec3<i32>(lo)+vec3<i32>(q&vec3<u32>(1u))*2-1,vec3<i32>(0),vec3<i32>(d)-1);
+  let a=lo*strides(d);
+  let b=vec3<u32>(hi)*strides(d);
+  let k=off+a.x;
+  let j=off+b.x;
+  let x0=3.0*work[k+a.y+a.z]+work[j+a.y+a.z];
+  let x1=3.0*work[k+b.y+a.z]+work[j+b.y+a.z];
+  let x2=3.0*work[k+a.y+b.z]+work[j+a.y+b.z];
+  let x3=3.0*work[k+b.y+b.z]+work[j+b.y+b.z];
+  return (3.0*(3.0*x0+x1)+3.0*x2+x3)/64.0;
+}
+fn weight(q:vec3<u32>,parent:vec3<u32>,d:vec3<u32>)->f32 {
+  let h=vec3<i32>(q/2u);
+  let other=clamp(h+vec3<i32>(q&vec3<u32>(1u))*2-1,vec3<i32>(0),vec3<i32>(d)-1);
+  let w=select(vec3<f32>(0.),vec3<f32>(.75),vec3<u32>(h)==parent)
+      +select(vec3<f32>(0.),vec3<f32>(.25),vec3<u32>(other)==parent);
+  return w.x*w.y*w.z;
+}
+fn tap(parent:vec3<u32>,j:u32)->vec3<u32>{
+  let yz=vec2<u32>(j>>1u,j>>3u)&vec2<u32>(3u);
+  let x=2u*(j&1u)+((yz.x+yz.y+1u)&1u);
+  return parent*2u+vec3<u32>(x,yz)-1u;
+}
 fn child(q:vec3<u32>,j:u32)->vec3<u32> {
   return 2u*q+(vec3<u32>(j,j>>1u,j>>2u)&vec3<u32>(1u));
 }
@@ -149,6 +178,7 @@ fn coarsen(@builtin(global_invocation_id) g:vec3<u32>,@builtin(num_workgroups) n
       return;
     }
   }
+  var boundary=0.0;
   var diag=0.0;
   var edges=vec3<f32>(0.0);
   for (var j=0u;j<8u;j++) {
@@ -156,6 +186,9 @@ fn coarsen(@builtin(global_invocation_id) g:vec3<u32>,@builtin(num_workgroups) n
     if (any(q>=d)) {continue;}
     let i=index(q,d);
     let a=row(i,q);
+    if(LINEAR_TRANSFER){
+      boundary+=max(0.0,a.diag-dot(a.lo+a.hi,vec3<f32>(1.0)));
+    }
     diag+=a.diag;
     // Each internal edge occurs in two rows. Air has a zero row and
     // therefore contributes to the diagonal only, even inside a parent.
@@ -165,6 +198,13 @@ fn coarsen(@builtin(global_invocation_id) g:vec3<u32>,@builtin(num_workgroups) n
       if ((q[axis]&1u)==0u) {diag-=2.0*a.hi[axis];}
       else { edges[axis]+=a.hi[axis]; }
     }
+  }
+  // Summed face conductance scales inversely with centre distance.
+  // An atmospheric face one fine dx out is only 1.5 dx from the
+  // aggregate centre, so scale its diagonal by 2/3 rather than 1/2.
+  if(LINEAR_TRANSFER) {
+    edges*=0.5;
+    diag=0.5*diag+boundary/6.0;
   }
   graph[level.next.w-level.cfg.x+k]=vec4<f32>(edges,max(0.0,diag));
 }
@@ -214,7 +254,7 @@ fn residual(@builtin(global_invocation_id) g:vec3<u32>,@builtin(num_workgroups) 
     atomicStore(&components[3u*i+2u],0u);
     work[i]=v.x;
     work[level.cfg.y+i]=0.0;
-    work[2u*level.cfg.y+i]=0.0;
+    work[2u*level.cfg.y+i]=v.x;
   }
   partial(v,thread,lane);
 }
@@ -259,10 +299,16 @@ fn component_source(@builtin(global_invocation_id) g:vec3<u32>,@builtin(num_work
   atomicStore(&components[3u*i],label);
   if(label==0u){return;}
   let slot=3u*(label-1u);
+  // Centre the reduction on the root to preserve an exactly uniform
+  // (incompatible) source, even in a large tank. The count's high bit
+  // records whether this component needs a correction at all.
+  let delta=work[i]-work[label-1u];
   atomicAdd(&components[slot+1u],1u);
+  if(delta==0.0){return;}
+  atomicOr(&components[slot+1u],0x80000000u);
   var bits=atomicLoad(&components[slot+2u]);
   loop {
-    let next=bitcast<u32>(bitcast<f32>(bits)+work[i]);
+    let next=bitcast<u32>(bitcast<f32>(bits)+delta);
     let r=atomicCompareExchangeWeak(&components[slot+2u],bits,next);
     if(r.exchanged){break;}
     bits=r.old_value;
@@ -291,13 +337,25 @@ fn balance(@builtin(global_invocation_id) g:vec3<u32>,@builtin(num_workgroups) n
   let label=atomicLoad(&components[3u*i]);
   if(label==0u){return;}
   let slot=3u*(label-1u);
-  let mean=bitcast<f32>(atomicLoad(&components[slot+2u]))/f32(atomicLoad(&components[slot+1u]));
+  let n=atomicLoad(&components[slot+1u])&0x7fffffffu;
+  let mean=bitcast<f32>(atomicLoad(&components[slot+2u]))/f32(n);
+  // Read the frozen residual, including at the root. Writing a separate
+  // vector here would require a ninth binding; d is dead until direction.
+  let r=work[i]-work[2u*level.cfg.y+label-1u];
   // Solve the compatible correction on the subspace orthogonal to the
   // pinned DOF. Both the RHS and the search direction are zero there.
-  work[i]=select(work[i]-mean,0.0,label==i+1u);
+  work[i]=select(r-mean,0.0,label==i+1u);
 }
 fn pinned(i:u32)->bool {
   return state[3].y!=0.0 && atomicLoad(&components[3u*i])==i+1u;
+}
+fn constrained(i:u32)->bool {
+  if(state[3].y==0.0){return false;}
+  let label=atomicLoad(&components[3u*i]);
+  if(label==0u){return false;}
+  // A coarse aggregate can straddle two sealed chambers. Do not
+  // transfer a pressure correction into an already balanced chamber.
+  return label==i+1u || (atomicLoad(&components[3u*(label-1u)+1u])&0x80000000u)==0u;
 }
 fn relax(i:u32,colour:u32) {
   let d=level.fine.xyz;
@@ -358,15 +416,19 @@ fn restrict_residual(@builtin(global_invocation_id) g:vec3<u32>,@builtin(num_wor
   let parent=point(k,level.next.xyz);
   let d=level.fine.xyz;
   let off=level.cfg.y+level.fine.w;
-  // Black equations are satisfied after RB. On red, the original
-  // RHS cancels the diagonal term, leaving only the four black sums.
+  // Black equations are satisfied after RB. Restrict the red sites
+  // in either the 2³ aggregate or the 4³ linear interpolation support.
   var r=0.0;
-  for (var j=0u;j<4u;j++) {
-    let q=child(parent,(j<<1u)|((j^(j>>1u))&1u));
+  for (var j=0u;j<select(4u,32u,LINEAR_TRANSFER);j++) {
+    let q=select(child(parent,(j<<1u)|((j^(j>>1u))&1u)),tap(parent,j),LINEAR_TRANSFER);
     if (any(q>=d)) {continue;}
     let i=index(q,d);
     let a=row(i,q);
-    if (a.diag>0.0) { r+=neighbors(a,q,i,off); }
+    if(a.diag<=0.0){continue;}
+    let ax=neighbors(a,q,i,off);
+    if(LINEAR_TRANSFER){
+      r+=weight(q,parent,level.next.xyz)*(work[level.fine.w+i]+ax-a.diag*work[off+i]);
+    }else{r+=ax;}
   }
   work[level.next.w+k]=r;
   work[level.cfg.y+level.next.w+k]=0.0;
@@ -378,7 +440,9 @@ fn prolong(@builtin(global_invocation_id) g:vec3<u32>,@builtin(num_workgroups) n
   let q=point(i,level.fine.xyz);
   if (((q.x+q.y+q.z)&1u)==0u && row(i,q).diag>0.0) {
     let j=index(q/2u,level.next.xyz);
-    work[level.cfg.y+level.fine.w+i]+=work[level.cfg.y+level.next.w+j];
+    let off=level.cfg.y+level.next.w;
+    if(LINEAR_TRANSFER){work[level.cfg.y+level.fine.w+i]+=interp(q,level.next.xyz,off);}
+    else{work[level.cfg.y+level.fine.w+i]+=work[off+j];}
   }
 }
 @compute @workgroup_size(128)
@@ -424,7 +488,7 @@ fn direction(@builtin(global_invocation_id) g:vec3<u32>,@builtin(num_workgroups)
   let i=current(flat(g,ng));
   if (i<level.cfg.x && stencil[i].z!=0u) {
     let p=2u*level.cfg.y+i;
-    work[p]=select((work[level.cfg.y+i]-state[2].y)+state[1].x*work[p],0.0,pinned(i));
+    work[p]=select((work[level.cfg.y+i]-state[2].y)+state[1].x*work[p],0.0,constrained(i));
   }
 }
 @compute @workgroup_size(128)
@@ -524,76 +588,105 @@ fn smooth_shared(d:vec3<u32>,off:u32,lane:u32,parity:u32) {
   workgroupBarrier();
 }
 
+fn initialize_shared(d:vec3<u32>,off:u32,lane:u32) {
+  // z starts at zero, so the first red sweep is just D^-1 r.
+  // Save red sites only: the first black sweep on ascent overwrites
+  // every black value without reading it.
+  for(var i=lane;i<count(d);i+=256u){
+    let diag=graph[off-level.cfg.x+i].w;
+    let q=point(i,d);
+    let red_site=((q.x+q.y+q.z)&1u)==0u;
+    let z=select(0.0,work[off+i]/max(diag,1e-30),diag>0.0 && red_site);
+    correction[i]=z;
+    if(red_site && diag>0.0){work[level.cfg.y+off+i]=z;}
+  }
+  workgroupBarrier();
+  smooth_shared(d,off,lane,1u);
+}
+
+fn descend_shared(d:vec3<u32>,off:u32,lane:u32) {
+  if(LINEAR_TRANSFER){
+    smooth_shared(d,off,lane,0u);
+    smooth_shared(d,off,lane,1u);
+    for(var i=lane;i<count(d);i+=256u){work[level.cfg.y+off+i]=correction[i];}
+  }
+  let next=(d+1u)/2u;
+  let end=off+count(d);
+  for(var k=lane;k<count(next);k+=256u){
+    var r=0.0;
+    let parent=point(k,next);
+    if(graph[end-level.cfg.x+k].w<=0.0){work[end+k]=0.0;continue;}
+    for(var j=0u;j<select(4u,32u,LINEAR_TRANSFER);j++){
+      let q=select(child(parent,(j<<1u)|((j^(j>>1u))&1u)),tap(parent,j),LINEAR_TRANSFER);
+      if(any(q>=d)){continue;}
+      let i=index(q,d);
+      let a=coarse_row(i,d,off);
+      if(a.diag<=0.0){continue;}
+      let ax=shared_neighbors(i,d,a);
+      if(LINEAR_TRANSFER){
+        r+=weight(q,parent,next)*(work[off+i]+ax-a.diag*correction[i]);
+      }else{r+=ax;}
+    }
+    work[end+k]=r;
+  }
+  workgroupBarrier();
+  storageBarrier();
+}
+
+fn ascend_shared(d:vec3<u32>,off:u32,parent:vec3<u32>,poff:u32,lane:u32) {
+  for(var i=lane;i<count(parent);i+=256u){work[level.cfg.y+poff+i]=correction[i];}
+  storageBarrier();
+  workgroupBarrier();
+  for(var i=lane;i<count(d);i+=256u){
+    correction[i]=0.0;
+    if(graph[off-level.cfg.x+i].w<=0.0){continue;}
+    let q=point(i,d);
+    if(((q.x+q.y+q.z)&1u)!=0u){continue;}
+    let p=index(q/2u,parent);
+    let base=level.cfg.y+poff;
+    var coarse=work[base+p];
+    if(LINEAR_TRANSFER){coarse=interp(q,parent,base);}
+    correction[i]=work[level.cfg.y+off+i]+coarse;
+  }
+  workgroupBarrier();
+  smooth_shared(d,off,lane,1u);
+  smooth_shared(d,off,lane,0u);
+  if(LINEAR_TRANSFER){
+    smooth_shared(d,off,lane,1u);
+    smooth_shared(d,off,lane,0u);
+  }
+}
+
+// Express the maximum two transfers explicitly. FXC cannot prove that
+// the loop counter controlling group barriers remains uniform after a
+// lane-dependent inner loop stores its red checkpoint.
 @compute @workgroup_size(256)
-fn coarse_cycle(@builtin(local_invocation_index) lane:u32){
+fn coarse_cycle(@builtin(local_invocation_index) lane:u32) {
   let d0=level.fine.xyz;
   let d1=(d0+1u)/2u;
-  let n0=count(d0);
-
+  let d2=(d1+1u)/2u;
   let o0=level.fine.w;
-  let o1=o0+n0;
-  let depth=select(0u,1u,any(d0>vec3<u32>(4u)))+u32(any(d1>vec3<u32>(4u)));
-  var d=d0;
-  var off=o0;
-  for(var l=0u;l<=depth;l++){
-    // z starts at zero, so the first red sweep is just D^-1 r.
-    // Save red sites only: the first black sweep on ascent overwrites
-    // every black value without reading it.
-    for(var i=lane;i<count(d);i+=256u){
-      let diag=graph[off-level.cfg.x+i].w;
-      let q=point(i,d);
-      let red_site=((q.x+q.y+q.z)&1u)==0u;
-      let z=select(0.0,work[off+i]/max(diag,1e-30),diag>0.0 && red_site);
-      correction[i]=z;
-      if(l<depth && red_site && diag>0.0){work[level.cfg.y+off+i]=z;}
-    }
-    workgroupBarrier();
-    smooth_shared(d,off,lane,1u);
-    if(l==depth){break;}
-    let next=(d+1u)/2u;
-    let end=off+count(d);
-    for(var k=lane;k<count(next);k+=256u){
-      var r=0.0;
-      let parent=point(k,next);
-      if(graph[end-level.cfg.x+k].w<=0.0){work[end+k]=0.0;continue;}
-      for(var j=0u;j<4u;j++){
-        let q=child(parent,(j<<1u)|((j^(j>>1u))&1u));
-        if(any(q>=d)){continue;}
-        let i=index(q,d);
-        let a=coarse_row(i,d,off);
-        if(a.diag>0.0){r+=shared_neighbors(i,d,a);}
-      }
-      work[end+k]=r;
-    }
-    workgroupBarrier();
-    storageBarrier();
-    d=next;
-    off=end;
+  let o1=o0+count(d0);
+  let o2=o1+count(d1);
+  let first=any(d0>vec3<u32>(4u));
+  let second=any(d1>vec3<u32>(4u));
+  initialize_shared(d0,o0,lane);
+  if(first) {
+    descend_shared(d0,o0,lane);
+    initialize_shared(d1,o1,lane);
   }
+  if(second) {
+    descend_shared(d1,o1,lane);
+    initialize_shared(d2,o2,lane);
+  }
+  let d=select(select(d0,d1,first),d2,second);
+  let off=select(select(o0,o1,first),o2,second);
   for(var it=0u;it<2u;it++){
     smooth_shared(d,off,lane,0u);
     smooth_shared(d,off,lane,1u);
   }
   smooth_shared(d,off,lane,0u);
-  for(var l=depth;l>0u;l--){
-    let parent=d;
-    let poff=off;
-    for(var i=lane;i<count(parent);i+=256u){work[level.cfg.y+poff+i]=correction[i];}
-    storageBarrier();
-    workgroupBarrier();
-    d=select(d0,d1,l==2u);
-    off=select(o0,o1,l==2u);
-    for(var i=lane;i<count(d);i+=256u){
-      correction[i]=0.0;
-      if(graph[off-level.cfg.x+i].w<=0.0){continue;}
-      let q=point(i,d);
-      if(((q.x+q.y+q.z)&1u)!=0u){continue;}
-      let p=index(q/2u,parent);
-      correction[i]=work[level.cfg.y+off+i]+work[level.cfg.y+poff+p];
-    }
-    workgroupBarrier();
-    smooth_shared(d,off,lane,1u);
-    smooth_shared(d,off,lane,0u);
-  }
-  for(var i=lane;i<n0;i+=256u){ work[level.cfg.y+o0+i]=correction[i]; }
+  if(second){ascend_shared(d1,o1,d2,o2,lane);}
+  if(first){ascend_shared(d0,o0,d1,o1,lane);}
+  for(var i=lane;i<count(d0);i+=256u){work[level.cfg.y+o0+i]=correction[i];}
 }

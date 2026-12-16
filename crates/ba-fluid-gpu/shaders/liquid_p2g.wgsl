@@ -202,6 +202,12 @@ fn clear_grid(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
     let j = material_offset(idx);
     for (var k = 0u; k < 4u; k++) { atomicStore(&grid_fixed[j+k], 0); }
   }
+  // Consecutive lanes clear adjacent words. Separation reuses even
+  // the unused eighth slot, so clear the whole fixed-grid allocation.
+  if ((params.bounds_flags.x & (1u<<10u)) != 0u) {
+    for(var k=0u;k<8u;k++){atomicStore(&grid_fixed[idx+k*count],0);}
+    return;
+  }
   let b = idx * 8u;
   atomicStore(&grid_fixed[b + 0u], 0);
   atomicStore(&grid_fixed[b + 1u], 0);

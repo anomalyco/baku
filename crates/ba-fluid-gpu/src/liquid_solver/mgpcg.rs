@@ -19,7 +19,7 @@ pub(super) struct Mgpcg {
     source: wgpu::ComputePipeline,
     component_mode: wgpu::ComputePipeline,
     component_gauge: wgpu::ComputePipeline,
-    production_beta: wgpu::ComputePipeline,
+    linear: bool,
     beta_bind: wgpu::BindGroup,
     coarsen: wgpu::ComputePipeline,
     residual: wgpu::ComputePipeline,
@@ -77,6 +77,7 @@ impl Mgpcg {
         grid: &GridBuffers,
         dims: [u32; 3],
         mixed: bool,
+        budget: u32,
     ) -> FluidResult<Self> {
         let device = &ctx.device;
         let (geometry, total) = hierarchy(dims);
@@ -158,7 +159,18 @@ impl Mgpcg {
         }
         let shader = compile_module(ctx, "mgpcg", crate::shaders::MGPCG)?;
         let pipeline = pipeline_layout(device, "MGPCG", &layout);
-        let make = |entry: &str| build_pipeline(device, entry, &pipeline, &shader, entry);
+        // Density jumps need the stronger transfer even at a low budget.
+        let linear = mixed || budget > 16;
+        let make = |entry: &str| {
+            specialized(
+                device,
+                entry,
+                &pipeline,
+                &shader,
+                entry,
+                &[("LINEAR_TRANSFER", f64::from(linear))],
+            )
+        };
         let aux_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("PCG indirect scheduling"),
             entries: &[
@@ -195,14 +207,7 @@ impl Mgpcg {
             beta_bind: scheduler.clone(),
             scheduler,
             schedule: build_pipeline(device, "PCG compact tiles", &aux, &shader, "schedule")?,
-            production_beta: specialized(
-                device,
-                "PCG production tolerance",
-                &aux,
-                &shader,
-                "beta",
-                &[("RELATIVE_RHO", 1e-6)],
-            )?,
+            linear,
             coarse_cycle: make("coarse_cycle")?,
             link: make("link_components")?,
             source: make("component_source")?,
@@ -218,7 +223,14 @@ impl Mgpcg {
             restrict: make("restrict_residual")?,
             prolong: make("prolong")?,
             dot_rz: make("dot_rz")?,
-            beta: build_pipeline(device, "PCG precision tolerance", &aux, &shader, "beta")?,
+            beta: specialized(
+                device,
+                "PCG relative tolerance",
+                &aux,
+                &shader,
+                "beta",
+                &[("RELATIVE_RHO", if linear { 1e-12 } else { 1e-6 })],
+            )?,
             direction: make("direction")?,
             apply_matrix: make("apply_matrix")?,
             alpha: make("alpha")?,
@@ -234,7 +246,6 @@ impl Mgpcg {
         iterations: u32,
         reuse: bool,
         components: bool,
-        diagnostic: bool,
         timing: Option<&timing::Timing>,
     ) {
         let one = (1, 1, 1);
@@ -285,6 +296,10 @@ impl Mgpcg {
         for _ in 0..iterations {
             for l in 0..self.tail {
                 active(pass, &self.presmooth, l, l);
+                if self.linear {
+                    active(pass, &self.red, l, l);
+                    active(pass, &self.black, l, l);
+                }
                 active(pass, &self.restrict, l, l + 1);
             }
             if let Some(t) = timing {
@@ -298,6 +313,10 @@ impl Mgpcg {
             }
             for l in (0..self.tail).rev() {
                 active(pass, &self.prolong, l, l);
+                if self.linear {
+                    active(pass, &self.black, l, l);
+                    active(pass, &self.red, l, l);
+                }
                 active(pass, &self.black, l, l);
                 if l > 0 {
                     active(pass, &self.red, l, l);
@@ -307,11 +326,7 @@ impl Mgpcg {
                 t.stamp(pass, "mg-ascend");
             }
             active(pass, &self.dot_rz, 0, 0);
-            pass.set_pipeline(if diagnostic {
-                &self.beta
-            } else {
-                &self.production_beta
-            });
+            pass.set_pipeline(&self.beta);
             pass.set_bind_group(0, &self.beta_bind, &[]);
             pass.dispatch_workgroups(1, 1, 1);
             active(pass, &self.direction, 0, 0);
