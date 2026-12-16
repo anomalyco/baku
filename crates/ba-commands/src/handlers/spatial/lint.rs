@@ -2,8 +2,8 @@
 //! measurement, policy, baseline comparison and top-N selection.
 mod atlas;
 mod baseline;
-mod geometry;
-mod mesh;
+pub(super) mod geometry;
+pub(super) mod mesh;
 mod output;
 mod uv;
 mod visibility;
@@ -277,6 +277,7 @@ impl Scan {
             // Such a row cannot pass the static filter in findings(). Its
             // baseline entry has already been emitted above.
             if !shown
+                && key.kind != "near_gap"
                 && self.samples.len() == 1
                 && key.objects.len() == 2
                 && !key.objects.iter().any(|n| self.moving.contains(n))
@@ -329,6 +330,69 @@ impl Scan {
         Ok(())
     }
 
+    fn exempt(&self, a: &Mesh, b: &Mesh) -> bool {
+        self.allowed
+            .get(&a.name)
+            .is_some_and(|names| names.contains(&b.name))
+            || self.patterns.iter().any(|(left, right)| {
+                use ba_imaging::sequence::wildcard_match as matches;
+                (matches(left, &a.name) && matches(right, &b.name))
+                    || (matches(left, &b.name) && matches(right, &a.name))
+            })
+    }
+
+    // Opt-in sweep. Leave the native overlap batch (including its static
+    // cache and baseline order) entirely independent of the gap threshold.
+    fn gaps(&self, meshes: &[Arc<Mesh>], frame: i64, mm: f64, limit: f64, hits: &mut Vec<Hit>) {
+        let radius = limit / mm;
+        let mut order: Vec<_> = (0..meshes.len()).collect();
+        order.sort_unstable_by(|&i, &j| meshes[i].bounds.0.x.total_cmp(&meshes[j].bounds.0.x));
+        for (k, &i) in order.iter().enumerate() {
+            for &j in &order[k + 1..] {
+                if meshes[j].bounds.0.x - meshes[i].bounds.1.x > radius {
+                    break;
+                }
+                let (a, b) = (&meshes[i.min(j)], &meshes[i.max(j)]);
+                let delta = (a.bounds.0 - b.bounds.1)
+                    .max(b.bounds.0 - a.bounds.1)
+                    .max(glam::DVec3::ZERO);
+                if delta.length_squared() > radius * radius || self.exempt(a, b) {
+                    continue;
+                }
+                let Some((d, p, q)) = a.surface().near_gap(
+                    b.surface(),
+                    [(&a.points, &a.faces), (&b.points, &b.faces)],
+                    SEAM_MM / mm,
+                    radius,
+                ) else {
+                    continue;
+                };
+                let gap = d * mm;
+                if gap <= SEAM_MM || gap > limit || !gap.is_finite() {
+                    continue;
+                }
+                hits.push(Hit {
+                    key: Key {
+                        frame,
+                        objects: vec![a.name.clone(), b.name.clone()],
+                        kind: "near_gap".into(),
+                        triangle: None,
+                        layer: None,
+                    },
+                    samples: 1,
+                    value: gap,
+                    error: false,
+                    bounds: Bounds::of(&[p, q]),
+                    probes: vec![p, q],
+                    details: json!({
+                        "a":a.name, "b":b.name, "gap_mm":gap,
+                        "closest_a":p.to_array(), "closest_b":q.to_array()
+                    }),
+                });
+            }
+        }
+    }
+
     fn contacts(
         &mut self,
         engine: &blender_sys::BlenderEngine,
@@ -360,15 +424,7 @@ impl Scan {
                 let (a, b) = (&meshes[ids.0], &meshes[ids.1]);
                 if (skip_fixed && !a.animated && !b.animated)
                     || !a.bounds.overlaps(b.bounds)
-                    || self
-                        .allowed
-                        .get(&a.name)
-                        .is_some_and(|names| names.contains(&b.name))
-                    || self.patterns.iter().any(|(left, right)| {
-                        use ba_imaging::sequence::wildcard_match as matches;
-                        (matches(left, &a.name) && matches(right, &b.name))
-                            || (matches(left, &b.name) && matches(right, &a.name))
-                    })
+                    || self.exempt(a, b)
                     || ancestors.as_ref().is_some_and(|chains| {
                         chains[ids.0].contains(&b.name.as_str())
                             || chains[ids.1].contains(&a.name.as_str())
@@ -473,7 +529,10 @@ impl Scan {
                 targets.push(vec![m.name.clone()]);
             }
         }
-        let hits = self.contacts(ctx.engine, hierarchy, &meshes, frame.frame, mm)?;
+        let mut hits = self.contacts(ctx.engine, hierarchy, &meshes, frame.frame, mm)?;
+        if let Some(limit) = params["near_gap_mm"].as_f64().filter(|&v| v > SEAM_MM) {
+            self.gaps(&meshes, frame.frame, mm, limit, &mut hits);
+        }
         // The whole-object buffer is needed only for missing maps and
         // admitting static pairs. Local UV and contact visibility uses rays.
         let mut visible = HashSet::new();
@@ -600,6 +659,7 @@ impl Scan {
             let moving = objects.iter().any(|n| self.moving.contains(n));
             let constant = track.contact_frames == self.samples.len() && !track.changed;
             if pair
+                && kind != "near_gap"
                 && !moving
                 && constant
                 && (!track.visible || (!self.include_static && self.old.is_none()))
@@ -640,6 +700,8 @@ impl Scan {
     }
 }
 
+const SEAM_MM: f64 = 0.5;
+
 fn pair(
     a: &Mesh,
     b: &Mesh,
@@ -664,7 +726,7 @@ fn pair(
         "containment"
     } else if m
         .max
-        .is_some_and(|depth| depth <= 0.5 + 8. * f32::EPSILON as f64)
+        .is_some_and(|depth| depth <= SEAM_MM + 8. * f32::EPSILON as f64)
     {
         "seam"
     } else {

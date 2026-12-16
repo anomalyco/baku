@@ -157,6 +157,102 @@ fn surface_filter_props() -> serde_json::Map<String, Value> {
     }
 }
 
+pub(super) fn clearance_spec() -> CommandSpec {
+    CommandSpec {
+        name: "spatial.clearance".into(),
+        category: "spatial".into(),
+        summary: "Measure the closest points of two evaluated meshes and classify the gap.".into(),
+        description: "World points in scene units, distances in millimetres. Crossing or containment gives zero gap. A negative signed distance denotes penetration; for complex solids it measures a witnessed interior depth, not minimum translation. Use closed solids for containment.".into(),
+        side_effects: "Restores the playhead; seeking can update simulation caches.".into(),
+        cost_hint: "BVH pair search on evaluated triangles.".into(),
+        params_schema: json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{
+            "a":{"type":"string","minLength":1},"b":{"type":"string","minLength":1},
+            "contact_mm":{"type":"number","minimum":0,"default":0.5,"description":"Inclusive contact threshold."},
+            "near_gap_mm":{"type":"number","minimum":0,"default":5,"description":"Inclusive near-gap threshold, at least contact_mm."},
+            "frame":{"type":"integer","minimum":-1048574,"maximum":1048574}
+        }}),
+        result_schema: json!({"type":"object","required":["a","b","state","gap_mm","signed_distance_mm","closest_a","closest_b"],"properties":{
+            "a":{"type":"string"},"b":{"type":"string"},"state":{"type":"string","enum":["INTERSECTING","CONTACT","NEAR_GAP","DISJOINT"]},
+            "gap_mm":{"type":"number","minimum":0},"signed_distance_mm":{"type":"number"},
+            "closest_a":vec3("World point on a."),"closest_b":vec3("World point on b.")
+        }}),
+        examples: vec![CommandExample{params:json!({"a":"Foot","b":"Floor"}),note:"Check whether the foot floats.".into()}],
+        mutating: false,
+        scene_write: crate::schema::SceneWrite::Never,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
+pub(super) fn section_spec() -> CommandSpec {
+    CommandSpec {
+        name: "spatial.section".into(),
+        category: "spatial".into(),
+        summary: "Slice an evaluated mesh into planar contours, with holes, area and perimeter.".into(),
+        description: "Specify axis and value (default z=0) or a world plane. Plane coordinates are dot(point−origin, u or v), in scene units. Areas are squared scene units; holes are negative. On-plane vertices belong to the nonnegative side. Open chains do not contribute area.".into(),
+        side_effects: "Restores the playhead; seeking can update simulation caches.".into(),
+        cost_hint: "Linear triangle scan plus contour assembly.".into(),
+        params_schema: json!({"type":"object","additionalProperties":false,"required":["object"],"properties":{
+            "object":{"type":"string","minLength":1},"axis":{"type":"string","enum":["x","y","z"],"default":"z"},
+            "value":{"type":"number","default":0},"frame":{"type":"integer","minimum":-1048574,"maximum":1048574},
+            "plane":{"type":"object","required":["origin","normal"],"additionalProperties":false,"properties":{"origin":vec3("World point."),"normal":vec3("Nonzero plane normal.")}}
+        }}),
+        result_schema: json!({"type":"object","required":["object","plane","area","perimeter","loops","open_chains","bounds_2d"],"properties":{
+            "object":{"type":"string"},"plane":{"type":"object","properties":{"origin":vec3(""),"normal":vec3(""),"u":vec3(""),"v":vec3("")}},
+            "area":{"type":"number"},"perimeter":{"type":"number"},"open_chains":{"type":"integer"},
+            "bounds_2d":rect("[u_min,v_min,u_max,v_max], null for an empty cut."),
+            "loops":{"type":"array","items":{"type":"object","properties":{
+                "kind":{"type":"string","enum":["outer","hole","open"]},"closed":{"type":"boolean"},
+                "area":{"type":"number"},"perimeter":{"type":"number"},"bounds_2d":rect("Contour extents."),
+                "vertices":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2}}
+            }}}
+        }}),
+        examples: vec![CommandExample{params:json!({"object":"Pipe","axis":"z","value":1}),note:"Measure the pipe wall section.".into()}],
+        mutating: false,
+        scene_write: crate::schema::SceneWrite::Never,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
+pub(super) fn lint_spec() -> CommandSpec {
+    CommandSpec {
+        name: "scene.lint".into(),
+        category: "scene".into(),
+        summary: "Rank crossings, buried objects, optional near gaps and UV distortion, optionally against a baseline.".into(),
+        description: "Evaluated meshes. Closed solids for parity and sampled max/p95 inward distance. Clipping through 0.5 mm warns as seam; flush faces appear separately in seams (info). Baseline comparison includes static edits. Density is linear UV scale relative to the mesh median. See ba lint --help.".into(),
+        side_effects: "Optional baseline and crop files. Restores the playhead; seeking can update unbaked simulation caches.".into(),
+        cost_hint: "Mesh analysis per sampled frame; optional renders for visible findings.".into(),
+        params_schema: json!({
+            "type":"object","additionalProperties":false,"properties":{
+                "objects":names("Limit to these meshes. Defaults to renderable meshes."),
+                "camera":{"type":"string","minLength":1,"description":"Camera for visibility and crops; defaults to shot or active camera."},
+                "frames":{"type":["array","integer","string"],"items":{"type":"integer"},"minItems":1,"maxItems":10000,"description":"Inclusive start:end, one frame, or explicit frame array."},
+                "step":{"type":"integer","minimum":1,"maximum":1048574,"description":"Stride for a start:end range."},
+                "include_static":{"type":"boolean","description":"Include static pairs and parent attachments."},
+                "near_gap_mm":{"type":"number","minimum":0,"description":"Warn on gaps above 0.5 mm up to this distance, including stationary props. Zero or omitted disables the check."},
+                "allowlist":{"type":"array","items":{"type":"object","required":["a","b","reason"],"additionalProperties":false,"properties":{"a":{"type":"string","minLength":1},"b":{"type":"string","minLength":1},"reason":{"type":"string","minLength":1}}},"description":"Intentional pairs in either order, with reasons. * matches any string; ? matches one character."},
+                "baseline":{"type":"string","minLength":1,"description":"Compare with this earlier snapshot."},
+                "save_baseline":{"type":"string","minLength":1,"description":"Save all measurements before ranking."},
+                "top":{"type":"integer","minimum":0,"maximum":1000,"default":20,"description":"Maximum returned findings."},
+                "fail_on":{"type":"string","enum":["error","warning"],"description":"Opt in to ok=false at this severity. Findings are advisory by default."},
+                "crops":{"type":"string","minLength":1,"description":"Directory for highlighted camera PNGs."}
+            }
+        }),
+        result_schema: json!({"type":"object","required":["ok","frames","errors","warnings","findings"],"properties":{
+            "ok":{"type":"boolean"},"frames":{"type":"array","items":{"type":"integer"}},
+            "errors":{"type":"integer"},"warnings":{"type":"integer"},
+            "seams":{"type":"array","items":{"type":"object"}},
+            "findings":{"type":"array","items":{"type":"object"}}
+        }}),
+        examples: vec![CommandExample{params:json!({"frames":"1:48","step":2}),note:"Check a shot every other frame.".into()}],
+        mutating: false,
+        scene_write: crate::schema::SceneWrite::Never,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     let mut raycast_props = surface_filter_props();
     raycast_props.insert("origin".into(), vec3("World-space ray origin."));
@@ -176,6 +272,8 @@ pub fn specs() -> Vec<CommandSpec> {
     drop_props.insert("max_distance".into(), json!({"type": "number", "exclusiveMinimum": 0.0, "description": "Only land on surfaces at most this far below the object's lowest point."}));
 
     vec![
+        clearance_spec(),
+        section_spec(),
         CommandSpec {
             name: "camera.project".into(),
             category: "camera".into(),
@@ -396,37 +494,7 @@ pub fn specs() -> Vec<CommandSpec> {
             returns_image: false,
             plane: CommandPlane::Scene,
         },
-        CommandSpec {
-            name: "scene.lint".into(),
-            category: "scene".into(),
-            summary: "Rank animated mesh crossings, buried objects and UV distortion, optionally against a baseline.".into(),
-            description: "Evaluated meshes. Closed solids for parity and sampled max/p95 inward distance. Clipping through 0.5 mm warns as seam; flush faces appear separately in seams (info). Baseline comparison includes static edits. Density is linear UV scale relative to the mesh median. See ba lint --help.".into(),
-            side_effects: "Optional baseline and crop files. Restores the playhead; seeking can update unbaked simulation caches.".into(),
-            cost_hint: "Mesh analysis per sampled frame; optional renders for visible findings.".into(),
-            params_schema: json!({
-                "type":"object","additionalProperties":false,"properties":{
-                    "objects":names("Limit to these meshes. Defaults to renderable meshes."),
-                    "camera":{"type":"string","minLength":1,"description":"Camera for visibility and crops; defaults to shot or active camera."},
-                    "frames":{"type":["array","integer","string"],"items":{"type":"integer"},"minItems":1,"maxItems":10000,"description":"Inclusive start:end, one frame, or explicit frame array."},
-                    "step":{"type":"integer","minimum":1,"maximum":1048574,"description":"Stride for a start:end range."},
-                    "include_static":{"type":"boolean","description":"Include static pairs and parent attachments."},
-                    "allowlist":{"type":"array","items":{"type":"object","required":["a","b","reason"],"additionalProperties":false,"properties":{"a":{"type":"string","minLength":1},"b":{"type":"string","minLength":1},"reason":{"type":"string","minLength":1}}},"description":"Intentional pairs in either order, with reasons. * matches any string; ? matches one character."},
-                    "baseline":{"type":"string","minLength":1,"description":"Compare with this earlier snapshot."},
-                    "save_baseline":{"type":"string","minLength":1,"description":"Save all measurements before ranking."},
-                    "top":{"type":"integer","minimum":0,"maximum":1000,"default":20,"description":"Maximum returned findings."},
-                    "fail_on":{"type":"string","enum":["error","warning"],"description":"Opt in to ok=false at this severity. Findings are advisory by default."},
-                    "crops":{"type":"string","minLength":1,"description":"Directory for highlighted camera PNGs."}
-                }
-            }),
-            result_schema: json!({"type":"object","required":["ok","frames","errors","warnings","findings"],"properties":{
-                "ok":{"type":"boolean"},"frames":{"type":"array","items":{"type":"integer"}},
-                "errors":{"type":"integer"},"warnings":{"type":"integer"},
-                "seams":{"type":"array","items":{"type":"object"}},
-                "findings":{"type":"array","items":{"type":"object"}}
-            }}),
-            examples: vec![CommandExample{params:json!({"frames":"1:48","step":2}),note:"Check a shot every other frame.".into()}],
-            mutating:false, scene_write:crate::schema::SceneWrite::Never, returns_image:false, plane:CommandPlane::Scene,
-        },
+        lint_spec(),
         CommandSpec {
             name: "scene.overlaps".into(),
             category: "scene".into(),

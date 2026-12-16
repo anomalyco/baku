@@ -1,5 +1,6 @@
 //! The shim reports crossing counts and bounds, not segments or distances.
 //! Index the same evaluated triangles lazily for those measurements.
+mod clearance;
 use glam::{DVec3 as Point, DVec4};
 
 pub(super) type Tri = [Point; 3];
@@ -311,7 +312,7 @@ pub(super) struct Scratch {
     open: Vec<f64>,
 }
 
-pub(super) struct Surface {
+pub(in crate::handlers::spatial) struct Surface {
     bounds: Bounds,
     nodes: Vec<Node>,
     tris: Vec<Tri>,
@@ -558,7 +559,7 @@ impl Surface {
         contact
     }
 
-    pub fn measure(
+    pub(super) fn measure(
         &self,
         other: &Self,
         crossings: u64,

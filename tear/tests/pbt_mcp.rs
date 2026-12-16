@@ -119,6 +119,9 @@ fn p_mcp_1_tools_commands_bijection() {
             .filter(|n| !matches!(
                 n.as_str(),
                 "scene.lint"
+                    | "mesh.sculpt_strokes"
+                    | "spatial.clearance"
+                    | "spatial.section"
                     | "texture.project"
                     | "texture.extract"
                     | "texture.delight"

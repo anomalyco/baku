@@ -18,7 +18,7 @@ pub(super) struct Mesh {
     pub signature: Option<blake3::Hash>,
     pub missing: bool,
     pub issues: Vec<(Option<String>, Vec<uv::Issue>)>,
-    points: Vec<DVec3>,
+    pub(super) points: Vec<DVec3>,
     pub faces: Arc<Vec<[usize; 3]>>,
     quad_first: Vec<bool>,
     surface: OnceLock<Surface>,
@@ -630,7 +630,7 @@ struct Source {
     cached: Option<(Stamp, Arc<Mesh>)>,
 }
 
-pub(super) struct Sweep {
+pub(in crate::handlers::spatial) struct Sweep {
     scene: R,
     original: (i32, f32),
     camera: Option<R>,
@@ -679,7 +679,7 @@ impl Sweep {
         Ok(())
     }
 
-    pub fn read(
+    pub(super) fn read(
         &mut self,
         comparing: bool,
         compact: bool,
@@ -759,6 +759,13 @@ impl Sweep {
 impl Drop for Sweep {
     fn drop(&mut self) {
         let _ = self.finish();
+        // Frame seeks, mesh evaluation and restoration can all set the RNA
+        // write bit. The script boundary has already recorded caller writes.
+        // Drain only our temporary writes while the binding is still alive,
+        // including on an early error or unwind.
+        if crate::handlers::script::rna_active() {
+            blender_sys::rna::sync(false);
+        }
     }
 }
 
@@ -766,9 +773,9 @@ pub(super) fn failed(e: String) -> CommandError {
     CommandError::new(ErrorCode::BlenderError, format!("Lint: {e}"))
 }
 
-pub(super) fn with_sweep(
-    scan: impl FnOnce(&mut Sweep) -> Result<(), CommandError>,
-) -> Result<(), CommandError> {
+pub(in crate::handlers::spatial) fn with_sweep<T>(
+    scan: impl FnOnce(&mut Sweep) -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
     let _handles = Handles::acquire().map_err(failed)?;
     let scene = R::context().and_then(|c| c.ptr("scene")).map_err(failed)?;
     let mut sweep = Sweep {

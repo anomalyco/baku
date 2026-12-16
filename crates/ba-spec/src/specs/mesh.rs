@@ -355,5 +355,72 @@ pub fn specs() -> Vec<CommandSpec> {
             returns_image: false,
             plane: CommandPlane::Scene
         },
+        sculpt_strokes(),
     ]
+}
+
+fn sculpt_strokes() -> CommandSpec {
+    let stroke = json!({
+        "type":"object", "additionalProperties":false, "required":["op","radius"],
+        "oneOf":[{"required":["at"]},{"required":["curve"]}],
+        "anyOf":[
+            {"properties":{"op":{"const":"grab"}},"required":["delta"]},
+            {"properties":{"op":{"enum":["inflate","deflate","crease","ridge","clay"]}},"required":["strength"]},
+            {"properties":{"op":{"enum":["flatten","pinch","smooth"]},"strength":{"type":"number","minimum":0,"maximum":1}},"required":["strength"]}
+        ],
+        "properties":{
+            "op":{"type":"string","enum":["inflate","deflate","crease","ridge","flatten","pinch","grab","smooth","clay"]},
+            "at":vec3("Pin in the chosen space, in metres. Use at or curve, never both."),
+            "curve":{"type":"array","items":vec3("Polyline point in metres."),"minItems":2,"maxItems":1024},
+            "radius":{"type":"number","exclusiveMinimum":0,"description":"Brush radius in metres."},
+            "strength":{"type":"number","minimum":0,"description":"Required except for grab. Metres for inflate, deflate, crease, ridge and clay; 0..1 for flatten, pinch and smooth."},
+            "delta":vec3("Grab translation in metres. Required for grab."),
+            "falloff":{"type":"string","enum":["smooth","sphere","sharp","constant"],"default":"smooth"},
+            "mirror":{"type":"string","enum":["none","x","y","z"],"default":"none","description":"Reflect across the chosen coordinate plane, including grab direction."},
+            "topology_aware":{"type":"boolean","default":true,"description":"Follow edges from nearest vertices. False uses straight-line distance across gaps."},
+            "mask_group":{"type":"string","minLength":1,"description":"Vertex group weights multiply influence. Unassigned vertices are locked."},
+            "preserve_volume":{"type":"boolean","default":false,"description":"For smooth, follow the umbrella pass with Taubin's negative pass to counter shrinkage."}
+        }
+    });
+    CommandSpec {
+        name: "mesh.sculpt_strokes".into(),
+        category: "mesh".into(),
+        summary: "Sculpt mesh coordinates with ordered pin or polyline brushes.".into(),
+        description: "Replay on the same base mesh. Each stroke sees previous edits. Normals follow face winding. Crease and ridge add a tangent pinch; flatten and clay use the local tangent plane and its offset. MCP: ba_exec with {command:'mesh.sculpt_strokes',params:{...}}.".into(),
+        side_effects: "Writes only base mesh coordinates, shared by all users of that mesh.".into(),
+        cost_hint: "One mesh read/write plus local brush neighbourhoods.".into(),
+        params_schema: json!({
+            "type":"object","additionalProperties":false,"required":["object","strokes"],
+            "properties":{
+                "object":{"type":"string","minLength":1,"description":"Mesh object in object mode."},
+                "space":{"type":"string","enum":["object","world"],"default":"object"},
+                "strokes":{"type":"array","items":stroke,"minItems":1,"maxItems":128,"description":"Ordered brush recipe. Use one at or curve per stroke."},
+                "recalc_normals":{"type":"boolean","default":true,"description":"Refresh mesh geometry and derived normals after writing positions."}
+            }
+        }),
+        result_schema: json!({
+            "type":"object","required":["object","strokes_applied","vertices_affected","max_displacement_mm","bounds_delta"],
+            "properties":{
+                "object":{"type":"string"},
+                "strokes_applied":{"type":"integer"},
+                "vertices_affected":{"type":"integer","description":"Distinct vertices changed after f32 rounding."},
+                "max_displacement_mm":{"type":"number","minimum":0},
+                "bounds_delta":{"type":"object","required":["min","max"],"properties":{
+                    "min":vec3("Change in minimum corner, in metres in the chosen space."),
+                    "max":vec3("Change in maximum corner, in metres in the chosen space.")
+                }}
+            }
+        }),
+        examples: vec![CommandExample {
+            params: json!({"object":"Head","strokes":[
+                {"op":"inflate","at":[0.03,-0.08,0.04],"radius":0.025,"strength":0.004,"mirror":"x"},
+                {"op":"crease","curve":[[0.01,-0.09,0.03],[0.04,-0.08,0.035]],"radius":0.009,"strength":0.002}
+            ]}),
+            note: "Raise both cheeks and draw one fold.".into(),
+        }],
+        mutating: true,
+        scene_write: crate::schema::SceneWrite::Always,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
 }

@@ -61,11 +61,17 @@ The loop
      Read once: scene.inspect (type_filter, name_prefix, limit, include_bounds) or
      scene.object_inspect {name}. Before Cycles, aim for a <1 s check on key objects:
      camera.project {objects,exact:true,occlusion:true} for coverage, cropping and occluders;
+     spatial.clearance {a:"Foot",b:"Floor"} for exact world-space closest points and gap_mm
+     (INTERSECTING, CONTACT through 0.5 mm, NEAR_GAP through 5 mm, DISJOINT beyond);
+     spatial.section {object:"Pipe",axis:"z",value:1} for loops, holes, area and perimeter.
+     Use plane:{origin:[0,0,0],normal:[1,0,1]} instead of axis/value for a tilted cut.
+     For these and scene.lint, use ba_describe and ba_exec {command,params} in MCP.
      scene.overlaps {objects,exact:true} for intersections; render.frame with preset:"wireframe"
      or "workbench". Fix defects first. camera.fit computes framing. For a reference, use
      camera.fit {points} then camera.fit {reference:target,render}; check the image, not just rms_px.
      Aim: cam.rotation_euler = Vector(point).sub(cam.location).to_track_quat('-Z', 'Y').to_euler()
      Optional: ba lint --frames 1:48 --step 2 (script.run: await ba.scene.lint({frames:"1:48",step:2})).
+     Add --near-gap-mm 5 (near_gap_mm:5) to warn on floating props, including stationary pairs.
      Advisory JSON only; no render depends on it. Verify artistic contacts and mirrored islands.
      Before editing, add --save-baseline before.json; afterwards use --baseline before.json with
      the same frames to isolate new/deeper contacts and new/worse UV findings. --include-static
@@ -187,6 +193,21 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
                     list to reach. They also reach the run's result.warnings, as a
                     host-dispatched operator's (exporter, importer) do, so reading them is
                     optional: use it when the program must branch on one.
+  Replayable sculpting:
+    Save a base snapshot, then keep the ordered recipe with the shot. Restore the same base before
+    replaying. Pin coordinates and curve points are in metres, object-local by default. For world
+    viewport picks use space:"world". Edit the original mesh in object mode (shared data is shared).
+    await ba.mesh.sculpt_strokes({object:"Head",space:"world",strokes:[
+      {op:"inflate",at:[0.03,-0.08,0.04],radius:0.025,strength:0.004,mirror:"x"},
+      {op:"crease",curve:[[0.01,-0.09,0.03],[0.04,-0.08,0.035]],radius:0.009,strength:0.002}]})
+    Choose at or curve. Edge distance from the nearest sampled vertices keeps folds separate;
+    topology_aware:false deliberately crosses gaps. A mask_group scales movement by vertex weight.
+    Use metres for inflate, deflate, ridge, crease and clay; grab takes delta:[dx,dy,dz] instead.
+    Flatten, pinch and smooth take strength 0..1. For smooth, preserve_volume:true uses Taubin
+    smoothing to reduce shrinkage. Check vertices_affected, max_displacement_mm and bounds_delta.
+    CLI: ba mesh.sculpt_strokes --object Head --strokes '[{"op":"pinch","at":[0,0,0],"radius":0.03,"strength":0.4}]'
+    MCP: ba_describe {command:"mesh.sculpt_strokes",full:true}; ba_exec {command:"mesh.sculpt_strokes",params:{object,strokes}}.
+    Pass a pooled session beside params; omit session on legacy connections.
 
 Errors, jobs, config
   An error is {code, message, fix_hint, retryable, params?, details?}; details.fix is the

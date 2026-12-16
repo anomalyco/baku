@@ -1,5 +1,5 @@
 ba lint [--frames 1:48] [--step 2] [--include-static] [--top 20] [--fail-on error|warning]
-        [--objects '["Hand","Torso"]'] [--camera Cam] [--crops DIR]
+        [--near-gap-mm MM] [--objects '["Hand","Torso"]'] [--camera Cam] [--crops DIR]
         [--save-baseline FILE] [--baseline FILE]
         [--allowlist '[{"a":"Glass_*","b":"Frame_?","reason":"sash"}]']
 
@@ -10,6 +10,8 @@ Crossings use the exact triangle BVH; depth_mm (max/p95) samples both surfaces
 inside closed solids. Outline length is in mm. Measured clipping up to 0.5 mm is a seam warning;
 flush faces appear separately in seams (info, never fail). Allowlist pairs match either
 order; * matches any string and ? one character (case-sensitive).
+--near-gap-mm MM also warns on gaps above 0.5 mm through MM (disabled by default).
+Includes stationary props; closest_a and closest_b are world points in scene units.
 Static kitbashing and parent attachments are skipped unless --include-static.
 Save a baseline before editing, then repeat with --baseline to include static edits
 and report only new or worse findings per frame. Use identical frame selections.

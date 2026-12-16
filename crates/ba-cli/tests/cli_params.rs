@@ -541,3 +541,35 @@ fn a_command_parameter_before_the_command_names_its_place() {
     assert_eq!(error.code, "PARSE_ERROR");
     assert!(error.details.is_none(), "{error:?}");
 }
+
+#[test]
+fn sculpt_recipe_accepts_pin_or_curve() {
+    let strokes = r#"[{"op":"grab","at":[0,1,0],"delta":[0,0,0.02],"radius":0.1},{"op":"pinch","curve":[[0,1,0],[0,2,0]],"radius":0.03,"strength":0.4}]"#;
+    let params = run(
+        "mesh.sculpt_strokes",
+        &["--object", "Head", "--space", "world", "--strokes", strokes],
+    )
+    .unwrap();
+    assert_eq!(
+        params["strokes"],
+        serde_json::from_str::<Value>(strokes).unwrap()
+    );
+    for stroke in [
+        json!({"op":"grab","at":[0,0,0],"radius":1}),
+        json!({"op":"smooth","at":[0,0,0],"radius":1,"strength":1.1}),
+        json!({"op":"inflate","at":[0,0,0],"curve":[[0,0,0],[0,1,0]],"radius":1,"strength":0.1}),
+    ] {
+        rejected(
+            run(
+                "mesh.sculpt_strokes",
+                &[
+                    "--object",
+                    "Head",
+                    "--strokes",
+                    &json!([stroke]).to_string(),
+                ],
+            ),
+            None,
+        );
+    }
+}

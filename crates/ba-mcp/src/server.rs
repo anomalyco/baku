@@ -701,7 +701,7 @@ impl McpServer {
                 .unwrap_or_default();
             let spec = unlisted_spec(command).ok_or_else(|| {
                 ProtocolError::invalid_params(
-                    "Expected texture.project, texture.extract, texture.delight, image.stats, image.diff or export.glb",
+                    "Expected mesh.sculpt_strokes, texture.project, texture.extract, texture.delight, image.stats, image.diff, export.glb, scene.lint, spatial.clearance or spatial.section",
                 )
             })?;
             let mut params = envelope
@@ -1106,6 +1106,7 @@ impl McpServer {
                     ba_spec::describe::short_value(&spec, &more(name))
                 };
                 value["mcp_name"] = json!("ba_exec");
+                value["via_exec"] = json!(true);
                 if !full && let Some(signature) = value["signature"].as_str() {
                     value["signature"] = json!(signature.replacen(name, "ba_exec", 1));
                 }
