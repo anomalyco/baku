@@ -9,12 +9,18 @@ Agents write [Psychoscript](https://github.com/anomalyco/psychoscript). Blender 
 
 No add-on, no arbitrary Python: agents get a confined language, exact rollback and snapshots in a headless Blender that stays warm.
 
-Runs on Linux x86_64 and macOS on Apple silicon. For Windows x64, see the [source build](tools/windows.md).
+Runs on Linux x86_64, macOS Apple silicon, and Windows x64.
 
 ## Install
 
 ```sh
 curl -fsSL https://anoma.ly/release/baku/cli/stable/install | sh
+```
+
+Windows x64 (PowerShell):
+
+```powershell
+irm https://anoma.ly/release/baku/cli/stable/install-ps1 | iex
 ```
 
 In a sandbox where `~/.baku` isn't writable, run `ba` with `BAKU_RUNTIME_DIR=/tmp/baku`.
@@ -27,8 +33,10 @@ Paste this to your agent:
 Set up Baku, a headless Blender for agents
 (https://github.com/anomalyco/baku):
 1. Install it:
-   curl -fsSL https://anoma.ly/release/baku/cli/stable/install | sh
-2. Add the skill: copy ~/.local/share/baku/current/skills/baku into your
+   Linux/macOS: curl -fsSL https://anoma.ly/release/baku/cli/stable/install | sh
+   Windows (PowerShell): irm https://anoma.ly/release/baku/cli/stable/install-ps1 | iex
+2. Add the skill: copy ~/.local/share/baku/current/skills/baku (Windows:
+   %LOCALAPPDATA%\baku\current\skills\baku) into your
    skills folder. Check that "baku" is listed. If it's missing, refresh
    the skill list or ask the user to do so.
 3. Connect it: use the ba CLI, or add the MCP server "baku" with

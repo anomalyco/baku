@@ -1,5 +1,13 @@
 # Windows x64
 
+To install a signed release (PowerShell):
+
+```powershell
+irm https://anoma.ly/release/baku/cli/stable/install-ps1 | iex
+```
+
+## Build from source
+
 Use 64-bit PowerShell 5.1 or 7, Git with Git LFS, stable Rust (`x86_64-pc-windows-msvc`),
 and VS 2022 Build Tools with Desktop development with C++, Windows SDK and CMake tools
 (includes Ninja). The scripts import `vcvars64.bat` automatically. Use a short local
