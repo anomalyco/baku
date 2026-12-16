@@ -160,7 +160,7 @@ pub struct Manifest {
     pub frames: Vec<Receipt>,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     pub requested: usize,
     pub hit_verified: usize,

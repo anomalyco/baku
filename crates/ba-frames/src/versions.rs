@@ -13,6 +13,10 @@ pub struct Versions {
 }
 
 impl Versions {
+    pub fn unchanged(&self, path: &Path, expected: &str) -> bool {
+        token(path, path, expected).is_some_and(|v| self.previous.contains(&v))
+    }
+
     /// Check that a previously verified input did not change during a
     /// private copy. An unknown version requires hashing the copy.
     pub fn copy(&self, source: &Path, stage: &Path, expected: &str) -> Result<bool> {
@@ -52,21 +56,25 @@ impl Versions {
         &self,
         path: &Path,
         expected: &str,
-        check: impl FnOnce() -> Result<()>,
+        check: impl Fn() -> Result<()>,
     ) -> Result<()> {
-        let Some(before) = token(path, path, expected) else {
-            return check();
-        };
-        if !self.previous.contains(&before) {
-            check()?;
-            ensure!(
-                Some(before) == token(path, path, expected),
-                "changed during verification: {}",
-                path.display()
-            );
+        // Several frames may restore the same missing blob in parallel.
+        // Revalidate an atomic replacement instead of recording the old
+        // version against the new bytes. Bound retries under active writes.
+        for _ in 0..4 {
+            let Some(before) = token(path, path, expected) else {
+                return check();
+            };
+            if !self.previous.contains(&before) {
+                check()?;
+                if Some(before) != token(path, path, expected) {
+                    continue;
+                }
+            }
+            self.checked.lock().unwrap().insert(before);
+            return Ok(());
         }
-        self.checked.lock().unwrap().insert(before);
-        Ok(())
+        anyhow::bail!("changed during verification: {}", path.display())
     }
 }
 
@@ -104,4 +112,37 @@ fn token(path: &Path, name: &Path, expected: &str) -> Option<Token> {
 #[cfg(not(unix))]
 fn token(_: &Path, _: &Path, _: &str) -> Option<Token> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, fs};
+
+    #[test]
+    fn concurrent_restore_never_memoizes_unchecked_bytes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("frame");
+        fs::write(&file, b"original")?;
+        let versions = Versions::default();
+        let digest = crate::file_hash(&file)?;
+        let once = Cell::new(false);
+        versions.verify(&file, &digest, || {
+            ensure!(crate::file_hash(&file)? == digest, "changed");
+            if !once.replace(true) {
+                crate::atomic(&file, b"original")?;
+            }
+            Ok(())
+        })?;
+        let warm = Versions::restore(&versions.snapshot())?;
+        crate::atomic(&file, b"modified")?;
+        assert!(
+            warm.verify(&file, &digest, || {
+                ensure!(crate::file_hash(&file)? == digest, "changed");
+                Ok(())
+            })
+            .is_err()
+        );
+        Ok(())
+    }
 }

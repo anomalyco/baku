@@ -95,6 +95,11 @@ pub struct Sheet {
 #[derive(Serialize, Deserialize)]
 struct Dependencies(Vec<(String, String)>);
 
+enum Reuse {
+    Current(Build),
+    Staged(Build, Dependencies),
+}
+
 impl cache::Payload for Dependencies {
     fn pack(&self) -> Result<Vec<u8>> {
         Ok(serde_json::to_vec(self)?)
@@ -235,11 +240,11 @@ impl Project {
             .unwrap_or_default();
         let cut = Cut::resolve(self, &t, &mut render, false, &versions)?;
         let pictures = cut.fingerprint()?;
-        let (mut build, deps) = match previous
-            .context("no prior generation")
-            .and_then(|prior| self.reuse(prior, &t, &pictures, stage.path(), &versions))
-        {
-            Ok(hit) => hit,
+        let (mut build, deps) = match previous.context("no prior generation").and_then(|prior| {
+            self.reuse(prior, &t, &pictures, &cut.sources, stage.path(), &versions)
+        }) {
+            Ok(Reuse::Current(build)) => return Ok(build),
+            Ok(Reuse::Staged(build, deps)) => (build, deps),
             // Missing, old-version or changed artifacts must go through the
             // normal repair, mux, full decode and calibration path.
             Err(_) => {
@@ -418,15 +423,39 @@ impl Project {
         prior: (Build, PathBuf, String),
         t: &Timeline,
         pictures: &str,
+        sources: &BTreeMap<String, Report>,
         stage: &Path,
         versions: &Versions,
-    ) -> Result<(Build, Dependencies)> {
+    ) -> Result<Reuse> {
         let (mut b, dir, proof) = prior;
         let id = verified_key(&proof, pictures)?;
         let deps =
             cache::cached::<Dependencies>(&self.state, &id, || bail!("unverified generation"))?
                 .value;
         self.check_dependencies(t, &b, &deps, versions)?;
+        // Once a warm generation already describes this exact no-op,
+        // avoid another full movie copy and fsync. Check the publication
+        // pointer under the same revision lock used for a new generation.
+        if !b.aac_encoded
+            && b.remixed.is_empty()
+            && &b.sources == sources
+            && b.movies.iter().all(|m| {
+                m.segments.iter().all(|s| !s.encoded)
+                    && versions.unchanged(&dir.join(&m.file), &m.blake3)
+            })
+        {
+            self.promote(t, || {
+                let current: Current = project::load(&self.root.join("masters/current.json"))?;
+                ensure!(
+                    current.generation == b.generation
+                        && current.proof == proof
+                        && current.revision == t.revision,
+                    "superseded build"
+                );
+                Ok(())
+            })?;
+            return Ok(Reuse::Current(b));
+        }
         for m in &mut b.movies {
             let path = stage.join(&m.file);
             // Use a private copy (a CoW clone on APFS), never a hard link.
@@ -454,7 +483,7 @@ impl Project {
         }
         b.aac_encoded = false;
         b.remixed.clear();
-        Ok((b, deps))
+        Ok(Reuse::Staged(b, deps))
     }
 
     fn published(&self, rev: Option<u64>) -> Result<(Timeline, Build, PathBuf)> {
