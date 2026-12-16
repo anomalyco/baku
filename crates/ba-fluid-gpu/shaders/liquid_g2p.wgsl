@@ -784,10 +784,13 @@ fn exchange_pairs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wo
   let random = f32(hash_u32(ia ^ ib*7919u ^ tick*81371u)&65535u)/65536.0;
   let units = min(min(na[src]/sa,nb[dst]/sb),u32(n*(1.0-exp(-rate*params.gravity_dt.w*4.0))+random));
   if (units==0u) {return;}
-  var ca=na;
-  var cb=nb;
-  ca[src]-=units*sa; ca[dst]+=units*sa;
-  cb[dst]-=units*sb; cb[src]+=units*sb;
+  // FXC cannot write dynamically indexed vector lanes. Debit and credit
+  // the same integer lots with one-hot masks instead.
+  let lanes = vec4<u32>(0u,1u,2u,3u);
+  let source = vec4<u32>(lanes==vec4<u32>(src));
+  let dest = vec4<u32>(lanes==vec4<u32>(dst));
+  let ca = na-source*(units*sa)+dest*(units*sa);
+  let cb = nb-dest*(units*sb)+source*(units*sb);
   // Each transferred species carries its donor velocity.
   let impulse = (pa.vel_vol.xyz*params.densities[src]-pb.vel_vol.xyz*params.densities[dst])
                 *(va*f32(units*sa)/1023.0);

@@ -386,7 +386,14 @@ fn seed_band(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(num_workgrou
           let p=params.origin.xyz+g*params.origin.w;
           child.pos_mass=vec4<f32>(p,0.);
           for(var a=0u;a<3u;a++){
-            child.vel_vol[a]=sample_face(g-vec3<f32>(0.5)+0.5*vec3<f32>(axis(a)),a);
+            // FXC cannot address a dynamic vector lane here. Keep the same
+            // sample expression on every axis to preserve Metal rounding.
+            let v=sample_face(g-vec3<f32>(0.5)+0.5*vec3<f32>(axis(a)),a);
+            switch a {
+              case 0u: { child.vel_vol.x=v; }
+              case 1u: { child.vel_vol.y=v; }
+              default: { child.vel_vol.z=v; }
+            }
           }
           child.c2_flags.w=bitcast<f32>(1u);
           particles[live+base+k]=parcel(child,units,n,k);
