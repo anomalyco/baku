@@ -67,7 +67,16 @@ impl Rain {
         };
         for _ in 0..n {
             let center = Vec2::from(grid.origin) + extent * Vec2::new(uniform(), uniform());
-            grid.splat(target, center, r, volume / n as f32, -0.05)?;
+            let represented = volume / n as f32;
+            // A fractional drop has only the corresponding fraction of the
+            // nominal momentum. Never inject a finite kick at vanishing rain.
+            grid.splat(
+                target,
+                center,
+                r,
+                represented,
+                -0.05 * (represented / sphere).min(1.),
+            )?;
         }
         Ok(())
     }
@@ -118,16 +127,6 @@ impl Default for CapillaryConfig {
     }
 }
 impl CapillaryConfig {
-    pub(crate) fn validate(&self, res: [u32; 2]) -> FluidResult<()> {
-        let mut errors = vec![];
-        self.issues(res, &mut errors);
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(FluidError::InvalidConfig(errors.join("; ")))
-        }
-    }
-
     pub(crate) fn issues(&self, res: [u32; 2], errors: &mut Vec<String>) {
         let mut check = |ok: bool, why: &str| {
             if !ok {
@@ -415,6 +414,7 @@ impl Sheet {
             make("capillary A", 16 * count),
             make("capillary B", 16 * count),
         ];
+        let carry = make("sub-ULP precipitation", 4 * count);
         let laplacian = make("capillary Laplacian", 4 * count);
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("capillary parameters"),
@@ -441,6 +441,7 @@ impl Sheet {
                 storage(4, false),
                 storage(5, true),
                 storage(6, false),
+                storage(7, false),
             ],
         });
         let mut groups = vec![];
@@ -464,6 +465,7 @@ impl Sheet {
                         entry(4, &laplacian),
                         entry(5, &bed),
                         entry(6, &force),
+                        entry(7, &carry),
                     ],
                 }));
             }

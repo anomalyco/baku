@@ -269,7 +269,7 @@ pub(crate) fn triangles(charts: &[Chart], domain: &DomainConfig) -> Vec<GpuChart
 pub(crate) use skin::Film;
 
 /// Advance every skin film to `frame` and replace the contact samples the
-/// GPU keeps for them by [thickness, runoff rate, 0, wet mask].
+/// GPU keeps for them by [thickness, runoff speed, 0, wet mask].
 pub(crate) fn advance_skins(
     charts: &[Chart],
     film: &mut Film,
@@ -288,7 +288,7 @@ pub(crate) fn advance_skins(
         offset += chart.cells();
     }
     if !skins.is_empty() && cells.len() >= offset {
-        film.advance(&skins, cells, frame, domain.frame_dt());
+        film.advance(&skins, cells, frame, domain.frame_dt(), &domain.liquid);
     }
 }
 

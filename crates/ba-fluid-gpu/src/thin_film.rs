@@ -144,9 +144,12 @@ impl ThinFilmConfig {
         )
     }
 
-    pub fn validate(&self) -> FluidResult<()> {
+    pub fn issues(&self) -> Vec<String> {
+        let mut errors = vec![];
         if let Some(cfg) = &self.capillary {
-            cfg.validate(self.resolution)?;
+            let mut nested = Vec::new();
+            cfg.issues(self.resolution, &mut nested);
+            errors.extend(nested.into_iter().map(|e| format!("thin_film.{e}")));
             let u = glam::Vec3::from(self.tangent_u).normalize();
             let v = glam::Vec3::from(self.tangent_v).normalize();
             if !u.is_finite()
@@ -154,54 +157,43 @@ impl ThinFilmConfig {
                 || u.dot(v).abs() > 1e-4
                 || !glam::Vec3::from(self.origin).is_finite()
             {
-                return Err(FluidError::InvalidConfig(
-                    "capillary film needs a finite origin and orthogonal chart axes".into(),
-                ));
+                errors.push("thin_film needs a finite origin and orthogonal chart axes".into());
             }
         }
         for (i, &r) in self.resolution.iter().enumerate() {
             if !(8..=4096).contains(&r) {
-                return Err(FluidError::InvalidConfig(format!(
-                    "thin_film.resolution[{i}]={r} must be in 8..=4096"
-                )));
+                errors.push(format!("thin_film.resolution[{i}]={r} must be in 8..=4096"));
             }
         }
-        if !self.width_m.is_finite() || self.width_m <= 1e-4 {
-            return Err(FluidError::InvalidConfig(
-                "thin_film.width_m must be > 1e-4".into(),
-            ));
+        for (key, x, min) in [
+            ("width_m", self.width_m, 1e-4),
+            ("height_m", self.height_m, 1e-4),
+            ("density", self.density, 0.),
+            ("viscosity", self.viscosity, 1e-6),
+        ] {
+            if !x.is_finite() || x <= min {
+                errors.push(format!("thin_film.{key} must be > {min}"));
+            }
         }
-        if !self.height_m.is_finite() || self.height_m <= 1e-4 {
-            return Err(FluidError::InvalidConfig(
-                "thin_film.height_m must be > 1e-4".into(),
-            ));
+        if !self.surface_tension.is_finite() || self.surface_tension < 0. {
+            errors.push("thin_film.surface_tension must be finite and nonnegative".into());
         }
-        if !self.density.is_finite() || self.density <= 0.0 {
-            return Err(FluidError::InvalidConfig(
-                "thin_film.density must be > 0".into(),
-            ));
+        if !(0.0..=0.95).contains(&self.heterogeneity) {
+            errors.push("thin_film.heterogeneity must be in [0, 0.95]".into());
         }
-        if !self.viscosity.is_finite() || self.viscosity <= 1e-6 {
-            return Err(FluidError::InvalidConfig(
-                "thin_film.viscosity must be > 1e-6".into(),
-            ));
+        if !(1..=256).contains(&self.substeps_per_frame) {
+            errors.push("thin_film.substeps_per_frame must be in 1..=256".into());
         }
-        if !self.surface_tension.is_finite() || self.surface_tension < 0.0 {
-            return Err(FluidError::InvalidConfig(
-                "thin_film.surface_tension must be >= 0".into(),
-            ));
+        errors
+    }
+
+    pub fn validate(&self) -> FluidResult<()> {
+        let errors = self.issues();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(FluidError::InvalidConfig(errors.join("; ")))
         }
-        if !self.heterogeneity.is_finite() || !(0.0..=0.95).contains(&self.heterogeneity) {
-            return Err(FluidError::InvalidConfig(
-                "thin_film.heterogeneity must be in [0, 0.95]".into(),
-            ));
-        }
-        if self.substeps_per_frame == 0 || self.substeps_per_frame > 256 {
-            return Err(FluidError::InvalidConfig(
-                "thin_film.substeps_per_frame must be in 1..=256".into(),
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -283,7 +275,7 @@ impl ThinFilmSolver {
             [&state_a, &state_b],
         )?;
         if let Some(cap) = &config.capillary
-            && cap.pool.is_some()
+            && (cap.pool.is_some() || cap.local_depth_m.is_some())
         {
             let fields: Vec<[f32; 4]> = (0..total_cells as usize)
                 .map(|i| {
@@ -756,6 +748,29 @@ fn normalize3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn local_depth_initializes_a_sheet_without_a_pool() {
+        if !crate::gpu_context::gpu_available() {
+            return;
+        }
+        let cfg = ThinFilmConfig {
+            resolution: [16, 16],
+            capillary: Some(crate::capillary::CapillaryConfig {
+                local_depth_m: Some(0.00035),
+                bed: vec![0.6; 256],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let film = ThinFilmSolver::new(GpuContext::acquire().unwrap(), cfg).unwrap();
+        assert!(
+            film.read_state()
+                .unwrap()
+                .iter()
+                .all(|s| s[0] == 0.00035 && s[3] > 0.)
+        );
+    }
     use super::*;
 
     #[test]

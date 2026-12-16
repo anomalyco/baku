@@ -18,6 +18,8 @@ struct Sheet {
 @group(0) @binding(5) var<storage,read> bed: array<f32>;
 @group(0) @binding(6) var<storage,read_write> forcing: array<vec4<f32>>;
 
+@group(0) @binding(7) var<storage,read_write> residual: array<f32>;
+
 fn neighbours(i:u32) -> vec4<u32> {
   let n=params.dims.x;
   let x=i%n;
@@ -55,7 +57,14 @@ fn drive_sheet(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(num_workgr
   var impulse=0.0;
   if(params.kick.x>0.0) {
     let deposit=forcing[i].xy;
-    bulk[i].x+=deposit.x;
+    // Retain additions below the local ULP; transfer only representable
+    // thickness. A pending negative correction never drains a dry column.
+    let old_depth=bulk[i].x;
+    let incoming=deposit.x+residual[i];
+    let next_depth=max(old_depth+incoming,0.);
+    let added=next_depth-old_depth;
+    residual[i]=select(incoming-added,incoming,next_depth==old_depth);
+    bulk[i].x=next_depth;
     if(deposit.x>0.0 && params.dims.z!=0u){bulk[i].w=1.0;}
     impulse=deposit.y;
   }

@@ -2883,8 +2883,8 @@ fn p_fluid_heightfield_mass_positivity_and_rest() {
             resolution: [32, 16],
             size_xy: [0.64, 0.32],
             origin_xy: [0.; 2],
-            base_depth_m: 0.08,
-            surface_z: 0.08,
+            base_depth_m: 0.0005,
+            surface_z: 4096.,
             bed: (0..512)
                 .map(|i| slope * ((i % 32) as f32 - 16.) * 0.02 + 0.005 * ((i + seed) as f32).sin())
                 .collect(),
@@ -2898,7 +2898,12 @@ fn p_fluid_heightfield_mass_positivity_and_rest() {
             lake.read_state()
                 .unwrap()
                 .iter()
-                .all(|s| s[1].hypot(s[2]) < 1e-6 * s[0])
+                .zip(&cfg.bed)
+                .all(|(s, z)| if *z >= cfg.base_depth_m {
+                    s[..3] == [0.; 3]
+                } else {
+                    s[0] > 0. && s[1].hypot(s[2]) < 1e-6 * s[0]
+                })
         );
         cfg.capillary = Some(CapillaryConfig {
             local_depth_m: Some(0.001),
@@ -2923,6 +2928,7 @@ fn p_fluid_heightfield_mass_positivity_and_rest() {
         let mut sw = ShallowWaterSolver::new(ctx.clone(), cfg).unwrap();
         for frame in 1..=8u32 {
             let step = sw.step_frame(1. / 60.).unwrap();
+            prop_assert!(step.peak_cfl <= 0.34001);
             let elapsed = (frame + 1).saturating_sub(start);
             let expected =
                 0.64 * 0.32 * (0.001 + 50. / 3_600_000. * f64::from(elapsed.min(3)) / 60.)
@@ -2950,10 +2956,11 @@ fn p_fluid_uv_skin_bounds() {
     property(
         r#gen::tuple((r#gen::u32_range(32..=96), f32_in(0.1..=0.45))),
         |_, (size, d)| {
+            let narrow = d + 0.15 / size as f32;
             let uv = ba_fluid_gpu::wetting::UvBake::new(
                 &session,
                 "skin",
-                &[[[d, d], [0.95, d], [d, 0.95]]],
+                &[[[d, d], [narrow, d], [d, 0.95]]],
                 size,
             )
             .unwrap();

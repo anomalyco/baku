@@ -4044,6 +4044,42 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 None => return Ok(dirs),
             },
         };
+        // Resolve map writes before prepare(bake) captures the pre-run
+        // scene, including flat calls and the capillary spelling. The
+        // handler also resolves immediately before using each path.
+        if !reading {
+            let water = effective.get("shallow_water");
+            for (name, section) in [
+                (
+                    "shallow_water.textures",
+                    water.and_then(|w| w.get("textures")),
+                ),
+                (
+                    "shallow_water.capillary.textures",
+                    water.and_then(|w| w.pointer("/capillary/textures")),
+                ),
+                (
+                    "wetting.bake_uv",
+                    effective.get("wetting").and_then(|w| w.get("bake_uv")),
+                ),
+            ] {
+                let Some(raw) = section
+                    .and_then(|v| v.get("out_dir"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let raw = raw.trim();
+                let full = policy.fs.resolve("write", raw, true).map_err(|why| {
+                    CommandError::new(
+                        ErrorCode::ValidationError,
+                        format!("fluid.solve {name}.out_dir: {why}"),
+                    )
+                })?;
+                policy.fs.check_cache_dir(raw, &full)?;
+            }
+        }
+
         for (key, slot) in [
             ("vdb_dir", &mut dirs.vdb_dir),
             ("bfluid_dir", &mut dirs.bfluid_dir),

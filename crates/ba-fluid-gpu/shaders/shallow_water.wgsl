@@ -1,185 +1,177 @@
-// =============================================================================
-// shallow_water.wgsl (V2 — 2D GPU Conservative Shallow-Water Wave & Wake Solver)
-//
-// Standalone WGSL 1.0 compute shader (Vulkan / Metal / DX12 portable).
-// Solves conservative 2D Saint-Venant equations with well-balanced Local
-// Lax-Friedrichs (Rusanov) finite-volume flux for lakes, swamps, and pools:
-//   dH/dt + div(q) = S_H
-//   dq/dt + div(q (x) q / H + 0.5 * g * H^2 * I) = -g * H * grad(b) - drag * q + I_hit
-//
-// State vec4<f32>: (H = water depth >= 0, qx = H*ux, qy = H*uy, bathy_b)
-// Free-surface height: eta = H + bathy_b
-//
-// Entry points (@workgroup_size(128)):
-//   1) sw_step_flux    - conservative Rusanov finite-volume update state_a -> state_b
-//   2) sw_apply_impact - adds localized splash/wake cavity + rim + radial momentum
-// =============================================================================
-
+// Finite-volume Saint-Venant solver. Columns are (h, qx, qy, b) with
+// the elevation datum removed. One writer per oriented face and per cell.
 struct ShallowWaterParams {
-  dims: vec4<u32>,          // nx, ny, flags (bit0=sponge_border), pad
-  origin_dx_dy: vec4<f32>,  // origin_x, origin_y, dx, dy
-  phys: vec4<f32>,          // gravity, dt, drag_rate, sponge_strength
-  impact_pos: vec4<f32>,    // impact_x, impact_y, radius, depth_delta
-  impact_mom: vec4<f32>,    // mom_x, mom_y, radial_speed, active_flag
+  dims: vec4<u32>,          // nx, ny, sponge, contact-film mode
+  origin_dx_dy: vec4<f32>,
+  phys: vec4<f32>,          // gravity, maximum dt, linear drag, sponge
+  film: vec4<f32>,          // yield/rho, datum, viscosity/rho, Manning g*n²
 };
-
+struct Clock {
+  fastest: atomic<u32>,
+  remaining: f32,
+  dt: f32,
+  peak_cfl: f32,
+  steps: u32,
+};
+struct Faces { x: vec4<f32>, y: vec4<f32> };
 @group(0) @binding(0) var<uniform> params: ShallowWaterParams;
-@group(0) @binding(1) var<storage, read_write> state_a: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> state_b: array<vec4<f32>>;
-
+@group(0) @binding(1) var<storage,read_write> state_a: array<vec4<f32>>;
+@group(0) @binding(2) var<storage,read_write> state_b: array<vec4<f32>>;
+@group(0) @binding(3) var<storage,read> forcing: array<vec4<f32>>;
+@group(0) @binding(4) var<storage,read_write> faces: array<Faces>;
+@group(0) @binding(5) var<storage,read_write> drain: array<f32>;
+@group(0) @binding(6) var<storage,read_write> clock: Clock;
 const H_DRY: f32 = 1e-7;
-const MAX_VEL: f32 = 25.0;
 
-fn idx2(x: u32, y: u32, nx: u32) -> u32 {
-  return x + y * nx;
+fn velocity(s:vec4<f32>)->vec2<f32>{
+  return select(vec2<f32>(0.),s.yz/max(s.x,H_DRY),s.x>H_DRY);
 }
 
-struct SwFlux {
-  fh: f32,
-  fqx: f32,
-  fqy: f32,
-};
-
-// Audusse hydrostatic reconstruction at the higher bed. Retain the
-// original velocities, not the original momenta, in the cut columns.
-// The side pressure correction is g/2*(h_cell²-h_side²); the h_cell²
-// terms cancel between opposite faces. Factor the remaining difference
-// of squares so resting water has exactly zero pressure residual.
-fn rusanov_flux(l:vec4<f32>, r:vec4<f32>, g:f32, axis:u32, side:f32) -> SwFlux {
-  let sill=max(l.w,r.w);
-  let hl=max(l.x+(l.w-sill),0.);
-  let hr=max(r.x+(r.w-sill),0.);
-  let vl=clamp(l.yz/max(l.x,H_DRY),vec2<f32>(-MAX_VEL),vec2<f32>(MAX_VEL));
-  let vr=clamp(r.yz/max(r.x,H_DRY),vec2<f32>(-MAX_VEL),vec2<f32>(MAX_VEL));
-  let ul=vl[axis];
-  let ur=vr[axis];
-  let speed=max(abs(ul)+sqrt(g*hl),abs(ur)+sqrt(g*hr));
-  let a=0.5*hl*(ul+speed);
-  let b=0.5*hr*(ur-speed);
-  let pressure=side*0.25*g*(hr-hl)*(hr+hl);
-  let normal=select(vec2<f32>(1.,0.),vec2<f32>(0.,1.),axis==1u);
-  // The frame CFL estimate predates rain/impact injection. Limit the
-  // shared flux to <1/4 of the donor column per face even on that step.
-  let mass=a+b;
-  let budget=0.249*params.origin_dx_dy[axis+2u]/params.phys.y;
-  let limited=clamp(mass,-budget*r.x,budget*l.x);
-  let scale=select(1.,abs(limited)/max(abs(mass),1e-30),limited!=mass);
-  let q=(a*vl+b*vr)*scale+normal*pressure;
-  return SwFlux(limited,q.x,q.y);
-}
+// Reduce after deposition and before EVERY step. Positive float bits sort
+// as unsigned integers. Only one global atomic per workgroup.
+var<workgroup> local_max: atomic<u32>;
 @compute @workgroup_size(128)
-fn sw_step_flux(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-  let nx = params.dims.x;
-  let ny = params.dims.y;
-  let total = nx * ny;
-  let id = gid.x + gid.y * (nwg.x * 128u);
-  if (id >= total) { return; }
-
-  let x = id % nx;
-  let y = id / nx;
-  let dx = max(params.origin_dx_dy.z, 1e-6);
-  let dy = max(params.origin_dx_dy.w, 1e-6);
-  let g = params.phys.x;
-  let dt = max(params.phys.y, 0.0);
-  let drag = max(params.phys.z, 0.0);
-
-  let sC = state_a[id];
-  // Reflective ghost states at outer boundary (conserves total lake volume)
-  let sL = select(vec4<f32>(sC.x, -sC.y, sC.z, sC.w), state_a[idx2(x - 1u, y, nx)], x > 0u);
-  let sR = select(vec4<f32>(sC.x, -sC.y, sC.z, sC.w), state_a[idx2(x + 1u, y, nx)], x + 1u < nx);
-  let sD = select(vec4<f32>(sC.x, sC.y, -sC.z, sC.w), state_a[idx2(x, y - 1u, nx)], y > 0u);
-  let sU = select(vec4<f32>(sC.x, sC.y, -sC.z, sC.w), state_a[idx2(x, y + 1u, nx)], y + 1u < ny);
-
-  let fxL = rusanov_flux(sL, sC, g, 0u, -1.);
-  let fxR = rusanov_flux(sC, sR, g, 0u, 1.);
-  let fyD = rusanov_flux(sD, sC, g, 1u, -1.);
-  let fyU = rusanov_flux(sC, sU, g, 1u, 1.);
-
-  let h_new = max(sC.x - dt * ((fxR.fh - fxL.fh) / dx + (fyU.fh - fyD.fh) / dy), 0.0);
-
-  var qx_new = sC.y - dt * ((fxR.fqx - fxL.fqx) / dx + (fyU.fqx - fyD.fqx) / dy);
-  var qy_new = sC.z - dt * ((fxR.fqy - fxL.fqy) / dx + (fyU.fqy - fyD.fqy) / dy);
-
-  // Viscous / bottom friction + optional absorbing sponge border
-  var damp = drag;
-  if ((params.dims.z & 1u) != 0u) {
-    let margin = 6u;
-    let d_edge = min(min(x, nx - 1u - x), min(y, ny - 1u - y));
-    if (d_edge < margin) {
-      let t = f32(margin - d_edge) / f32(margin);
-      damp = damp + params.phys.w * t * t;
-    }
+fn sw_measure(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(local_invocation_index) lane:u32){
+  let i=gid.x;
+  if(i<arrayLength(&state_a)){
+    let s=state_a[i];
+    var v=velocity(s);
+    // Local inertia has no advective characteristic.
+    if(params.dims.w!=0u){v=vec2<f32>(0.);}
+    let speed=length(v)+sqrt(params.phys.x*s.x);
+    atomicMax(&local_max,bitcast<u32>(speed));
   }
-  let decay = exp(-damp * dt);
-  qx_new = qx_new * decay;
-  qy_new = qy_new * decay;
-
-  // Semi-implicit Manning drag: freeze |u*| and solve for q^(n+1).
-  let cf=params.impact_mom.x;
-  if (cf>0. && h_new>H_DRY) {
-    let speed=length(vec2<f32>(qx_new,qy_new))/h_new;
-    let resistance=1.+dt*cf*speed/pow(h_new,4./3.);
-    qx_new/=resistance;
-    qy_new/=resistance;
-  }
-  if (h_new <= H_DRY) {
-    qx_new = 0.0;
-    qy_new = 0.0;
-  }
-
-  state_b[id] = vec4<f32>(h_new, qx_new, qy_new, sC.w);
+  workgroupBarrier();
+  if(lane==0u){atomicMax(&clock.fastest,atomicLoad(&local_max));}
 }
 
-// -----------------------------------------------------------------------------
-// 2) sw_apply_impact: Zero-net-volume cavity+rim wave impulse + wake momentum
-// -----------------------------------------------------------------------------
+@compute @workgroup_size(1)
+fn sw_tick(){
+  let speed=bitcast<f32>(atomicExchange(&clock.fastest,0u));
+  let pitch=min(params.origin_dx_dy.z,params.origin_dx_dy.w);
+  let dt=min(clock.remaining,min(params.phys.y,0.34*pitch/max(speed,1e-12)));
+  clock.dt=dt;
+  clock.remaining=max(0.,clock.remaining-dt);
+  if(dt>0.){
+    clock.peak_cfl=max(clock.peak_cfl,speed*dt/pitch);
+    clock.steps+=1u;
+  }
+}
+
+// Scalar minmod: a continuous incline exists only where bed differences
+// agree. A curb discontinuity remains a hydrostatic sill.
+fn minmod(a:f32,b:f32)->f32{
+  return select(0.,sign(a)*min(abs(a),abs(b)),a*b>0.);
+}
+
+// LLF flux at the shared face. xyz = mass and advective momenta, w =
+// side-dependent pressure residual. On a smooth wetted grade, reconstruct
+// the common part of bed and eta continuously through the face. Integrate
+// its tangential gravity source on the two half-cells. At rest this part
+// vanishes, including across a dry bank. Apply Audusse reconstruction to
+// the remaining step, with g/2 h_cell² cancelled between opposite faces.
+fn face(i:u32, axis:u32, k:u32, x:u32, n:u32, d:f32)->vec4<f32>{
+  let l=state_a[i];
+  if(x+1u==n){
+    let v=velocity(l)[axis];
+    return vec4<f32>(0.,0.,0.,l.x*v*(v+abs(v)+sqrt(params.phys.x*l.x)));
+  }
+  let r=state_a[i+k];
+  let dz=r.w-l.w;
+  var incline=0.;
+  if(min(l.x,r.x)>H_DRY){
+    incline=minmod(dz,(r.x-l.x)+dz);
+    if(x>0u){incline=minmod(incline,l.w-state_a[i-k].w);}
+    if(x+2u<n){incline=minmod(incline,state_a[i+2u*k].w-r.w);}
+  }
+  let step_z=dz-incline;
+  let hl=max(l.x-max(0.,step_z),0.);
+  let hr=max(r.x+min(0.,step_z),0.);
+  let vl=velocity(l);
+  let vr=velocity(r);
+  let g=params.phys.x;
+  let speed=max(abs(vl[axis])+sqrt(g*hl),abs(vr[axis])+sqrt(g*hr));
+  let a=0.5*hl*(vl[axis]+speed);
+  let b=0.5*hr*(vr[axis]-speed);
+  let grade=incline/d;
+  let pressure=0.25*g*(hl+hr)*((hr-hl)+incline*inverseSqrt(1.+grade*grade));
+  return vec4<f32>(a+b,a*vl+b*vr,pressure);
+}
+
 @compute @workgroup_size(128)
-fn sw_apply_impact(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-  if (params.impact_mom.w < 0.5) { return; }
-
-  let nx = params.dims.x;
-  let ny = params.dims.y;
-  let total = nx * ny;
-  let id = gid.x + gid.y * (nwg.x * 128u);
-  if (id >= total) { return; }
-
-  let x = id % nx;
-  let y = id / nx;
-  let dx = max(params.origin_dx_dy.z, 1e-6);
-  let dy = max(params.origin_dx_dy.w, 1e-6);
-  let wx = params.origin_dx_dy.x + (f32(x) + 0.5) * dx;
-  let wy = params.origin_dx_dy.y + (f32(y) + 0.5) * dy;
-
-  let r = max(params.impact_pos.z, dx);
-  let rx = wx - params.impact_pos.x;
-  let ry = wy - params.impact_pos.y;
-  let d2 = (rx * rx + ry * ry) / (r * r);
-  if (d2 > 9.0) { return; }
-
-  // Mexican-hat profile (integral over R^2 == 0 -> exact zero-net-volume cavity + raised rim!)
-  let e = exp(-d2);
-  let hat = (1.0 - d2) * e;
-  var st = state_a[id];
-  st.x = max(st.x - params.impact_pos.w * hat, 0.0);
-
-  let dist = max(sqrt(rx * rx + ry * ry), 1e-5);
-  let rad_u = (rx / dist) * params.impact_mom.z * e;
-  let rad_v = (ry / dist) * params.impact_mom.z * e;
-  st.y = st.y + st.x * (params.impact_mom.x * e + rad_u);
-  st.z = st.z + st.x * (params.impact_mom.y * e + rad_v);
-  state_a[id] = st;
+fn sw_faces(@builtin(global_invocation_id) gid:vec3<u32>){
+  let i=gid.x;
+  if(i>=arrayLength(&state_a)){return;}
+  let nx=params.dims.x;
+  faces[i].x=face(i,0u,1u,i%nx,nx,params.origin_dx_dy.z);
+  faces[i].y=face(i,1u,nx,i/nx,params.dims.y,params.origin_dx_dy.w);
 }
-// Optional resolved film mode. s.yz are shared +x/+y face discharges.
-// The pressure head h+b is well balanced over a non-flat floor; there is
-// no Rusanov diffusion of h across a pinned contact line or a dry sill.
-@group(0) @binding(3) var<storage,read> forcing:array<vec4<f32>>;
-@group(0) @binding(4) var<storage,read_write> predicted:array<vec2<f32>>;
+
+// Compute the donor draining time from ALL outgoing faces. A cell
+// may spend its entire budget on one face. Both neighbours use the same
+// factor, so even an under-resolved front cannot create or lose mass.
+@compute @workgroup_size(128)
+fn sw_drain(@builtin(global_invocation_id) gid:vec3<u32>){
+  let i=gid.x;
+  if(i>=arrayLength(&state_a)){return;}
+  let n=params.dims.x;
+  var outward=max(vec2<f32>(faces[i].x.x,faces[i].y.x),vec2<f32>(0.));
+  if(i%n>0u){outward.x+=max(-faces[i-1u].x.x,0.);}
+  if(i>=n){outward.y+=max(-faces[i-n].y.x,0.);}
+  let loss=clock.dt*dot(outward,1./params.origin_dx_dy.zw);
+  drain[i]=select(1.,state_a[i].x/max(loss,1e-30),loss>state_a[i].x);
+}
+
+fn limited(f:vec4<f32>,i:u32,k:u32)->vec4<f32>{
+  var donor=i;
+  if(f.x<0.){donor=i+k;}
+  return vec4<f32>(f.xyz*drain[donor],f.w);
+}
+fn wall(h:f32,v:f32)->vec4<f32>{
+  return vec4<f32>(0.,0.,0.,h*v*(abs(v)+sqrt(params.phys.x*h)-v));
+}
+
+@compute @workgroup_size(128)
+fn sw_step_flux(@builtin(global_invocation_id) gid:vec3<u32>){
+  let i=gid.x;
+  if(i>=arrayLength(&state_a)){return;}
+  let nx=params.dims.x;
+  let ny=params.dims.y;
+  let x=i%nx;
+  let y=i/nx;
+  let c=state_a[i];
+  let dt=clock.dt;
+  if(dt==0.){state_b[i]=c;return;}
+  let pitch=params.origin_dx_dy.zw;
+  let r=limited(faces[i].x,i,1u);
+  let u=limited(faces[i].y,i,nx);
+  let v=velocity(c);
+  var l=wall(c.x,v.x);
+  var b=wall(c.x,v.y);
+  if(x>0u){l=limited(faces[i-1u].x,i-1u,1u);}
+  if(y>0u){b=limited(faces[i-nx].y,i-nx,nx);}
+  let delta=dt*((r.xyz-l.xyz)/pitch.x+(u.xyz-b.xyz)/pitch.y);
+  let h=max(c.x-delta.x,0.);
+  var q=c.yz-delta.yz-dt*vec2<f32>(l.w+r.w,b.w+u.w)/pitch;
+  var damp=params.phys.z;
+  if(params.dims.z!=0u){
+    let edge=min(min(x,nx-1u-x),min(y,ny-1u-y));
+    let t=max(0.,1.-f32(edge)/6.);
+    damp+=params.phys.w*t*t;
+  }
+  q*=exp(-damp*dt);
+  if(h<=H_DRY){q=vec2<f32>(0.);}
+  else if(params.film.w>0.){
+    q/=1.+dt*params.film.w*length(q/h)/pow(h,4./3.);
+  }
+  state_b[i]=vec4<f32>(h,q,c.w);
+}
 
 fn discharge(i:u32,j:u32,a:u32,d:f32)->f32{
   let p=state_a[i];
   let q=state_a[j];
   if(max(p.x,q.x)<1e-9){return 0.;}
-  let dt=params.phys.y;
+  let dt=clock.dt;
   let g=params.phys.x;
   let left=p.w+p.x;
   let right=q.w+q.x;
@@ -197,7 +189,7 @@ fn discharge(i:u32,j:u32,a:u32,d:f32)->f32{
   let u0=p[a+1u]/max(h,1e-6);
   let courant=(abs(u0)+sqrt(g*h))*dt/d;
   let shear=0.06*d*(f.w*length(f.xy)+b.w*length(b.xy));
-  let visc=min(0.22,(params.impact_pos.z+shear)*dt/(d*d)+0.17*courant);
+  let visc=min(0.22,(params.film.z+shear)*dt/(d*d)+0.17*courant);
   var curvature=0.;
   if(select(i%params.dims.x>0u,i>=k,a==1u)){curvature+=state_a[i-k][a+1u]-p[a+1u];}
   if(select(j%params.dims.x+1u<params.dims.x,j+k<arrayLength(&state_a),a==1u)){
@@ -210,36 +202,64 @@ fn discharge(i:u32,j:u32,a:u32,d:f32)->f32{
   let donor=select(q.x,p.x,u>=0.);
   let receiver=select(p.x,q.x,u>=0.);
   if(donor<=0.){return 0.;}
-  let channel=smoothstep(0.0001,0.0015,params.impact_pos.y-max(p.w,q.w));
+  let channel=smoothstep(0.0001,0.0015,params.film.y-max(p.w,q.w));
   // Bingham contact yield: rough dry plateaus pin first. Recessed,
   // pre-wet channels have lower advancing resistance and greater depth.
-  let threshold=params.impact_pos.x*mix(1.,0.065,channel)*
+  let threshold=params.film.x*mix(1.,0.065,channel)*
                 (1.-smoothstep(0.0001,0.002,receiver));
   let mobile=max(0.,abs(u)-dt*threshold/max(donor,1e-6));
-  let drag=1.+dt*params.impact_mom.x*mobile/pow(h,4./3.);
-  let flux=mobile*h/drag;
-  return sign(u)*min(flux,0.24*d*donor/dt);
+  let flux=sign(u)*mobile*h;
+  return flux;
 }
+
 @compute @workgroup_size(128)
 fn sw_predict_film(@builtin(global_invocation_id) gid:vec3<u32>){
   let i=gid.x;
   let nx=params.dims.x;
-  if(i>=nx*params.dims.y){return;}
+  if(i>=arrayLength(&state_a)){return;}
   var f=vec2<f32>(0.);
-  if(i%nx+1u<nx){f.x=discharge(i,i+1u,0u,params.origin_dx_dy.z);}
-  if(i/nx+1u<params.dims.y){f.y=discharge(i,i+nx,1u,params.origin_dx_dy.w);}
-  predicted[i]=f;
+  if(clock.dt>0.){
+    if(i%nx+1u<nx){f.x=discharge(i,i+1u,0u,params.origin_dx_dy.z);}
+    if(i/nx+1u<params.dims.y){f.y=discharge(i,i+nx,1u,params.origin_dx_dy.w);}
+  }
+  if(params.film.w>0.){
+    let h=max(state_a[i].x,H_DRY);
+    f/=1.+clock.dt*params.film.w*length(f/h)/pow(h,4./3.);
+  }
+  faces[i].x=vec4<f32>(f.x,0.,0.,0.);
+  faces[i].y=vec4<f32>(f.y,0.,0.,0.);
 }
 @compute @workgroup_size(128)
 fn sw_integrate_film(@builtin(global_invocation_id) gid:vec3<u32>){
   let i=gid.x;
   let nx=params.dims.x;
-  if(i>=nx*params.dims.y){return;}
-  var inward=vec2<f32>(0.);
-  if(i%nx>0u){inward.x=predicted[i-1u].x;}
-  if(i>=nx){inward.y=predicted[i-nx].y;}
+  if(i>=arrayLength(&state_a)){return;}
   let old=state_a[i];
-  let f=predicted[i];
-  let dh=dot(inward-f,vec2<f32>(params.phys.y)/params.origin_dx_dy.zw);
+  if(clock.dt==0.){state_b[i]=old;return;}
+  var inward=vec2<f32>(0.);
+  if(i%nx>0u){inward.x=limited(faces[i-1u].x,i-1u,1u).x;}
+  if(i>=nx){inward.y=limited(faces[i-nx].y,i-nx,nx).x;}
+  let f=vec2<f32>(limited(faces[i].x,i,1u).x,limited(faces[i].y,i,nx).x);
+  let dh=dot(inward-f,vec2<f32>(clock.dt)/params.origin_dx_dy.zw);
   state_b[i]=vec4<f32>(max(old.x+dh,0.),f,old.w);
+}
+
+// Host normalization uses the actual clipped cavity volume in f64. The
+// donor scratch temporarily carries the exact post-impact thicknesses.
+// For this dispatch only, film = centre.xy, radius, radial speed and
+// phys.xy is the wake velocity.
+@compute @workgroup_size(128)
+fn sw_apply_impact(@builtin(global_invocation_id) gid:vec3<u32>){
+  let i=gid.x;
+  if(i>=arrayLength(&state_a)){return;}
+  let nx=params.dims.x;
+  let xy=vec2<f32>(f32(i%nx),f32(i/nx))+vec2<f32>(0.5);
+  let d=params.origin_dx_dy.xy+xy*params.origin_dx_dy.zw-params.film.xy;
+  let r2=dot(d,d)/(params.film.z*params.film.z);
+  let impulse=select(0.,exp(-r2),r2<=9.);
+  let v=params.phys.xy+params.film.w*d/max(length(d),1e-5);
+  let old=state_a[i];
+  let h=drain[i];
+  let retained=min(1.,h/max(old.x,1e-30));
+  state_a[i]=vec4<f32>(h,old.yz*retained+h*impulse*v,old.w);
 }

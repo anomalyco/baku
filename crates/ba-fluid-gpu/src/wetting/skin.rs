@@ -17,8 +17,6 @@ pub(super) const EDGE_PER_PITCH: f32 = 1.5;
 const MAX_TRIANGLES: usize = 6_000_000;
 const ISO: f32 = 0.05;
 const EMPTY: u32 = u32::MAX;
-/// rho / (3 mu) of the runoff law in collider_sdf.wgsl.
-const RUNOFF: f32 = 1060.0 / (3.0 * 0.045);
 const MAX_FILM: f32 = 0.0025;
 
 // Both triangles of an edge must cut it at the same point.
@@ -343,12 +341,14 @@ struct Part {
     wet: Vec<f32>,
     /// Film a full contact leaves behind: lanes that persist down a wall.
     depth: Vec<f32>,
-    /// Downhill speed per unit h², divided by the distance travelled.
-    rate: Vec<f32>,
+    pull: Vec<f32>,
+    reach: Vec<f32>,
+    speed: Vec<f32>,
     start: Vec<u32>,
-    /// Downhill neighbour and the share of this vertex's outflow it receives,
-    /// already scaled by the ratio of the two vertex areas.
-    down: Vec<(u32, f32)>,
+    // Downhill neighbour, volume fraction, area-adjusted thickness ratio.
+    down: Vec<(u32, f32, f32)>,
+    incoming: Vec<f32>,
+    proposal: Vec<f32>,
     delta: Vec<f32>,
 }
 
@@ -360,7 +360,11 @@ impl Part {
             h: vec![0.; n],
             wet: vec![0.; n],
             depth: Vec::with_capacity(n),
-            rate: Vec::with_capacity(n),
+            pull: Vec::with_capacity(n),
+            reach: Vec::with_capacity(n),
+            speed: vec![0.; n],
+            incoming: vec![0.; n],
+            proposal: vec![0.; n],
             start: Vec::with_capacity(n + 1),
             down: Vec::new(),
             delta: vec![0.; n],
@@ -385,7 +389,8 @@ impl Part {
     fn set_gravity(&mut self, m: &TriangleMeshData, t: &Topology, gravity: Vec3) {
         self.gravity = gravity;
         self.down.clear();
-        self.rate.clear();
+        self.pull.clear();
+        self.reach.clear();
         self.start.clear();
         self.start.push(0);
         for (i, &vertex) in m.vertices.iter().enumerate() {
@@ -402,60 +407,89 @@ impl Part {
                     let along = e.normalize_or_zero().dot(slope / pull).max(0.);
                     let w = along * along;
                     if w > 1e-4 {
-                        self.down.push((j, w));
+                        self.down.push((j, w, 0.));
                         total += w;
-                        reach += w * e.length();
+                        reach += w * along * e.length();
                     }
                 }
             }
-            for (j, w) in &mut self.down[first..] {
-                *w *= t.areas[i] / (total * t.areas[*j as usize].max(1e-12));
+            for (j, share, ratio) in &mut self.down[first..] {
+                *share /= total;
+                *ratio = *share * t.areas[i] / t.areas[*j as usize].max(f32::MIN_POSITIVE);
             }
-            self.rate.push(if total > 0. {
-                pull * RUNOFF * total / reach.max(1e-6)
+            self.pull.push(if total > 0. { pull } else { 0. });
+            self.reach.push(if total > 0. {
+                (reach / total).max(1e-9)
             } else {
-                0.
+                1.
             });
             self.start.push(self.down.len() as u32);
         }
     }
 
-    /// `cells` arrive holding the recent contact in x; they leave as
-    /// [thickness, outgoing depth per second, 0, wet mask].
-    fn step(&mut self, cells: &[[f32; 4]], dt: f32) {
-        let n = self.h.len();
-        let mut courant = 0.0_f32;
-        for i in 0..n {
-            let contact = cells[i][0].clamp(0., 1.);
-            if contact > 0. {
-                self.h[i] = self.h[i].max(contact * self.depth[i]);
-            }
-            courant = courant.max(self.rate[i] * self.h[i] * self.h[i] * dt);
+    /// Lubrication speed is rho |g_t| h² / (3 mu). Only the Courant
+    /// number divides by the mean projected distance to downstream nodes.
+    fn step(&mut self, cells: &[[f32; 4]], dt: f32, fluid: &crate::LiquidConfig) {
+        let mobility = fluid.rest_density / (3. * fluid.viscosity.max(1e-9));
+        self.speed.fill(0.);
+        let mut courant = 0.0f32;
+        for (i, cell) in cells.iter().enumerate() {
+            let h = self.h[i].max(cell[0].clamp(0., 1.) * self.depth[i]);
+            self.h[i] = h;
+            courant = courant.max(mobility * self.pull[i] * h * h * dt / self.reach[i]);
         }
-        let steps = ((courant / 0.3).ceil() as usize).clamp(1, 16);
+        // Limit realized travel rather than deleting overflow at high
+        // Courant numbers. One face transfer has exactly two endpoints.
+        let steps = ((courant / 0.3).ceil() as usize).clamp(1, 128);
         let sub = dt / steps as f32;
         for _ in 0..steps {
+            self.incoming.fill(0.);
+            for (i, &h) in self.h.iter().enumerate() {
+                let out = h * (mobility * self.pull[i] * h * h * sub / self.reach[i]).min(0.3);
+                self.proposal[i] = out;
+                if out > 0. {
+                    for &(j, _, ratio) in
+                        &self.down[self.start[i] as usize..self.start[i + 1] as usize]
+                    {
+                        self.incoming[j as usize] += out * ratio;
+                    }
+                }
+            }
+            // Each receiver publishes a common acceptance fraction. Rejected
+            // volume stays at its donor; accepted volume is area weighted.
+            for (take, &h) in self.incoming.iter_mut().zip(&self.h) {
+                *take = if *take > 0. {
+                    ((MAX_FILM - h) / *take).clamp(0., 1.)
+                } else {
+                    0.
+                };
+            }
             self.delta.fill(0.);
-            for i in 0..n {
-                let h = self.h[i];
-                if h < 1e-7 || self.rate[i] == 0. {
+            for (i, &out) in self.proposal.iter().enumerate() {
+                if out <= 0. {
                     continue;
                 }
-                let out = h * (self.rate[i] * h * h * sub).min(0.3);
-                self.delta[i] -= out;
-                for &(j, w) in &self.down[self.start[i] as usize..self.start[i + 1] as usize] {
-                    self.delta[j as usize] += out * w;
+                let mut sent = 0.;
+                for &(j, share, ratio) in
+                    &self.down[self.start[i] as usize..self.start[i + 1] as usize]
+                {
+                    let moved = out * self.incoming[j as usize];
+                    sent += moved * share;
+                    self.delta[j as usize] += moved * ratio;
                 }
+                self.delta[i] -= sent;
+                self.speed[i] += sent / self.h[i] * self.reach[i] / dt;
             }
             for (h, d) in self.h.iter_mut().zip(&self.delta) {
-                *h = (*h + d).clamp(0., MAX_FILM);
+                *h += d;
             }
         }
+
         let (dry, fade) = ((-0.35 * dt).exp(), (-0.08 * dt).exp());
-        for i in 0..n {
+        for (i, cell) in cells.iter().enumerate() {
             self.h[i] *= dry;
             self.wet[i] = (self.wet[i] * fade)
-                .max(cells[i][0].clamp(0., 1.))
+                .max(cell[0].clamp(0., 1.))
                 .max(smoothstep(0.00005, 0.0008, self.h[i]));
         }
     }
@@ -477,6 +511,7 @@ impl Film {
         cells: &mut [[f32; 4]],
         frame: u32,
         dt: f32,
+        fluid: &crate::LiquidConfig,
     ) {
         let stale = self.parts.len() != skins.len()
             || frame < self.frame
@@ -503,11 +538,11 @@ impl Film {
             }
             let cells = &mut cells[*offset..*offset + part.h.len()];
             if elapsed > 0. {
-                part.step(cells, elapsed);
+                part.step(cells, elapsed, fluid);
             }
             for (i, cell) in cells.iter_mut().enumerate() {
                 let h = part.h[i];
-                *cell = [h, part.rate[i] * h * h * h, 0., part.wet[i]];
+                *cell = [h, part.speed[i], 0., part.wet[i]];
             }
         }
     }
@@ -827,6 +862,38 @@ mod tests {
     }
 
     #[test]
+    fn lubrication_speed_is_material_not_mesh_dependent() {
+        let fluid = crate::LiquidConfig::from_preset(crate::LiquidPreset::Water);
+        for pitch in [0.04, 0.02, 0.01] {
+            let m = refine(&wall(), &domain(), pitch).unwrap().mesh;
+            let t = Topology::new(&m, &[]);
+            let mut part = Part::new(&m, &t, Vec3::NEG_Z * 9.81, 2);
+            let cells = vec![[0.; 4]; m.vertices.len()];
+            for factor in [1., 2.] {
+                let mut recipe = fluid;
+                recipe.viscosity *= factor;
+                part.h.fill(0.0002);
+                part.step(&cells, 1e-5, &recipe);
+                let expected =
+                    recipe.rest_density * 9.81 * 0.0002f32.powi(2) / (3. * recipe.viscosity);
+                for (i, v) in m.vertices.iter().enumerate() {
+                    if v[2] > 0.2 {
+                        assert!((part.speed[i] / expected - 1.).abs() < 1e-5);
+                    }
+                }
+            }
+            part.h.fill(MAX_FILM);
+            part.step(&cells, 0.01, &fluid);
+            assert!(part.speed.iter().all(|u| *u == 0.));
+            assert!(
+                part.h
+                    .iter()
+                    .all(|h| (*h - MAX_FILM * (-0.0035f32).exp()).abs() < 1e-8)
+            );
+        }
+    }
+
+    #[test]
     fn film_runs_down_a_wall_across_triangle_edges_and_keeps_its_volume() {
         let m = refine(&wall(), &domain(), 0.01).unwrap().mesh;
         let t = Topology::new(&m, &[]);
@@ -847,11 +914,12 @@ mod tests {
                 cell[0] = 1.;
             }
         }
-        part.step(&cells, 1e-6);
+        let recipe = domain().liquid;
+        part.step(&cells, 1e-6, &recipe);
         let (v0, z0) = (volume(&part), height(&part));
         cells.fill([0.; 4]);
         for _ in 0..24 {
-            part.step(&cells, 1. / 24.);
+            part.step(&cells, 1. / 24., &recipe);
         }
         let kept = volume(&part) / (v0 * (-0.35_f32).exp());
         assert!((0.97..=1.0001).contains(&kept), "volume ratio {kept}");
