@@ -524,6 +524,32 @@ impl MapBatch {
         }
     }
 
+    fn restore(
+        mut saved: tempfile::TempPath,
+        path: &Path,
+        replace_installed: bool,
+    ) -> std::io::Result<()> {
+        // The backup is now the sole copy. Disarm cleanup *before* the
+        // rename, including when the OS refuses to change file attributes.
+        saved.disable_cleanup(true);
+        let result = if replace_installed {
+            saved.persist(path)
+        } else {
+            saved.persist_noclobber(path)
+        };
+        result.map_err(|e| {
+            std::io::Error::new(
+                e.error.kind(),
+                format!(
+                    "Could not restore {}: {}; previous map retained at {}",
+                    path.display(),
+                    e.error,
+                    e.path.display()
+                ),
+            )
+        })
+    }
+
     fn install(&mut self, overwrite: bool) -> std::io::Result<()> {
         for (file, path) in self.staged.drain(..) {
             let backup = if check_map(&path, overwrite)? {
@@ -538,7 +564,7 @@ impl MapBatch {
             // after a successful preflight and must not be unlinked.
             if let Err(e) = file.persist_noclobber(&path) {
                 if let Some(saved) = backup {
-                    saved.persist(&path).map_err(|err| err.error)?;
+                    Self::restore(saved, &path, false)?;
                 }
                 return Err(e.error);
             }
@@ -555,10 +581,7 @@ impl Drop for MapBatch {
     fn drop(&mut self) {
         for (path, backup) in self.installed.drain(..).rev() {
             if let Some(saved) = backup {
-                if let Err(e) = saved.persist(path) {
-                    // Keep the prior bytes if an external change prevented restoration.
-                    let _ = e.path.keep();
-                }
+                let _ = Self::restore(saved, &path, true);
             } else {
                 let _ = std::fs::remove_file(path);
             }
@@ -2829,6 +2852,36 @@ mod tests {
                 .iter()
                 .any(|v| v == "NamedWater.shallow_water")
         );
+    }
+
+    #[test]
+    fn failed_map_restore_retains_backup_and_concurrent_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("depth.png");
+        let saved = tempfile::NamedTempFile::new_in(dir.path())
+            .unwrap()
+            .into_temp_path();
+        let original = saved.to_path_buf();
+        std::fs::write(&original, b"previous").unwrap();
+        // Another writer won the name between backup and installation.
+        std::fs::write(&dest, b"concurrent").unwrap();
+        let e = MapBatch::restore(saved, &dest, false).unwrap_err();
+        assert!(e.to_string().contains(&original.display().to_string()));
+        assert_eq!(std::fs::read(&original).unwrap(), b"previous");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"concurrent");
+
+        // A later rollback can also be obstructed by a directory.
+        let previous = tempfile::NamedTempFile::new_in(dir.path())
+            .unwrap()
+            .into_temp_path();
+        let original = previous.to_path_buf();
+        std::fs::write(&original, b"other").unwrap();
+        let mut batch = MapBatch::default();
+        batch
+            .installed
+            .push((dir.path().to_owned(), Some(previous)));
+        drop(batch);
+        assert_eq!(std::fs::read(original).unwrap(), b"other");
     }
 
     #[test]

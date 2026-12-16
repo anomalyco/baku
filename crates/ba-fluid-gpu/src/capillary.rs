@@ -271,8 +271,8 @@ struct Uniforms {
     kick: [f32; 4],
 }
 
-// Each dispatch sees its own immutable pose within a single submission.
-// WebGPU allows at most 256-byte uniform alignment; both solvers cap at 256 steps.
+// Fixed-step thin films precompute up to 256 poses; adaptive shallow
+// water needs only one end pose and samples the GPU clock at each step.
 const POSE_STRIDE: u32 = 256;
 
 struct Waves {
@@ -384,6 +384,16 @@ impl Sheet {
         grid: Grid,
         bulk: [&wgpu::Buffer; 2],
     ) -> FluidResult<Self> {
+        Self::with_clock(ctx, cfg, grid, bulk, None)
+    }
+
+    pub fn with_clock(
+        ctx: &GpuContext,
+        cfg: Option<&CapillaryConfig>,
+        grid: Grid,
+        bulk: [&wgpu::Buffer; 2],
+        clock: Option<&wgpu::Buffer>,
+    ) -> FluidResult<Self> {
         let device = &ctx.device;
         let [x, y] = grid.dims;
         let count = if cfg.is_some() { u64::from(x * y) } else { 1 };
@@ -442,6 +452,7 @@ impl Sheet {
                 storage(5, true),
                 storage(6, false),
                 storage(7, false),
+                storage(8, true),
             ],
         });
         let mut groups = vec![];
@@ -466,6 +477,9 @@ impl Sheet {
                         entry(5, &bed),
                         entry(6, &force),
                         entry(7, &carry),
+                        // Fixed-step films ignore the clock; bind an existing
+                        // read-only resource rather than allocating a dummy.
+                        entry(8, clock.unwrap_or(&bed)),
                     ],
                 }));
             }
@@ -623,11 +637,12 @@ impl Sheet {
             p.motion = [velocity.x, velocity.y, 1., velocity.z];
         }
         w.frame = frame;
-        let mut records = vec![[0u8; POSE_STRIDE as usize]; drives as usize];
+        let poses = if w.chart.film { drives } else { 1 };
+        let mut records = vec![[0u8; POSE_STRIDE as usize]; poses as usize];
         for (i, record) in records.iter_mut().enumerate() {
             // Keyframe interpolation is linear with constant angular velocity
             // between consecutive integer frames. Time runs back from the end.
-            p.time[2] = (drives - 1 - i as u32) as f32 * p.time[1];
+            p.time[2] = (poses - 1 - i as u32) as f32 * p.time[1];
             record[..size_of::<Uniforms>()].copy_from_slice(bytes_of(p));
             p.kick[0] = 0.;
         }
@@ -640,6 +655,7 @@ impl Sheet {
             if step != 0 && w.params.motion[2] == 0. {
                 return;
             }
+            let step = if w.chart.film { step } else { 0 };
             pass.set_pipeline(&w.drive);
             pass.set_bind_group(
                 0,
@@ -656,8 +672,10 @@ impl Sheet {
                     return;
                 }
                 0
-            } else {
+            } else if w.chart.film {
                 step
+            } else {
+                0
             };
             for _ in 0..w.params.dims[3] {
                 pass.set_pipeline(&w.lap);

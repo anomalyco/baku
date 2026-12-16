@@ -260,6 +260,7 @@ pub struct ShallowWaterStats {
 pub struct ShallowWaterSolver {
     sheet: crate::capillary::Sheet,
     predict: wgpu::ComputePipeline,
+    contact_flux: wgpu::ComputePipeline,
     integrate: wgpu::ComputePipeline,
     ctx: Arc<GpuContext>,
     config: ShallowWaterConfig,
@@ -334,15 +335,16 @@ impl ShallowWaterSolver {
             u: [1., 0., 0.],
             v: [0., 1., 0.],
         };
-        let sheet = crate::capillary::Sheet::new(
+        let clock = make("adaptive SWE clock", size_of::<StepClock>() as u64, storage);
+        let sheet = crate::capillary::Sheet::with_clock(
             &ctx,
             config.capillary.as_ref(),
             grid,
             [&state_a, &state_b],
+            Some(&clock),
         )?;
         let flux = make("shared shallow-water faces", bytes * 2, storage);
         let drain_buffer = make("donor draining fractions", bytes / 4, storage);
-        let clock = make("adaptive SWE clock", size_of::<StepClock>() as u64, storage);
         let mut init_state = Vec::with_capacity(total_cells as usize);
         let mut deepest = 0.0f32;
         for i in 0..total_cells as usize {
@@ -424,6 +426,7 @@ impl ShallowWaterSolver {
         };
         let step_pipe = make_pipe("sw_step_flux");
         let predict = make_pipe("sw_predict_film");
+        let contact_flux = make_pipe("sw_contact_flux");
         let integrate = make_pipe("sw_integrate_film");
         let impact = make_pipe("sw_apply_impact");
         let measure = make_pipe("sw_measure");
@@ -463,6 +466,7 @@ impl ShallowWaterSolver {
             snapshot: init_state,
             sheet,
             predict,
+            contact_flux,
             integrate,
             ctx,
             config,
@@ -633,35 +637,43 @@ impl ShallowWaterSolver {
             let mut enc = self.ctx.device.create_command_encoder(&Default::default());
             {
                 let mut pass = enc.begin_compute_pass(&Default::default());
+                if first {
+                    // Apply the frame's drops before measuring the live speed.
+                    self.sheet.drive(&mut pass, self.front_is_a, wg, 0);
+                }
                 for step in 0..count {
-                    if first {
-                        self.sheet.drive(&mut pass, self.front_is_a, wg, step);
-                    }
                     let bg = if self.front_is_a {
                         &self.bg_ab
                     } else {
                         &self.bg_ba
                     };
                     pass.set_bind_group(0, bg, &[]);
-                    for (pipe, groups) in [
-                        (&self.measure, wg),
-                        (&self.tick, 1),
-                        (if contact { &self.predict } else { &self.faces }, wg),
-                        (&self.drain, wg),
-                        (
-                            if contact {
-                                &self.integrate
-                            } else {
-                                &self.step_pipe
-                            },
-                            wg,
-                        ),
-                    ] {
-                        pass.set_pipeline(pipe);
-                        pass.dispatch_workgroups(groups, 1, 1);
+                    pass.set_pipeline(&self.measure);
+                    pass.dispatch_workgroups(wg, 1, 1);
+                    pass.set_pipeline(&self.tick);
+                    pass.dispatch_workgroups(1, 1, 1);
+                    if driver {
+                        self.sheet.drive(&mut pass, self.front_is_a, wg, step);
+                        pass.set_bind_group(0, bg, &[]);
                     }
+                    if contact {
+                        pass.set_pipeline(&self.predict);
+                        pass.dispatch_workgroups(wg, 1, 1);
+                        pass.set_pipeline(&self.contact_flux);
+                    } else {
+                        pass.set_pipeline(&self.faces);
+                    }
+                    pass.dispatch_workgroups(wg, 1, 1);
+                    pass.set_pipeline(&self.drain);
+                    pass.dispatch_workgroups(wg, 1, 1);
+                    pass.set_pipeline(if contact {
+                        &self.integrate
+                    } else {
+                        &self.step_pipe
+                    });
+                    pass.dispatch_workgroups(wg, 1, 1);
                     self.front_is_a = !self.front_is_a;
-                    if driver && first {
+                    if driver {
                         self.sheet.advance(&mut pass, self.front_is_a, wg, step);
                     }
                 }
@@ -778,9 +790,6 @@ impl ShallowWaterConfig {
         self.decode_surface(state, self.staggered())
     }
     pub(crate) fn decode_surface(&self, state: &[[f32; 4]], staggered: bool) -> Surface {
-        let started = Instant::now();
-        let (dx, dy) = self.cell_size();
-        let [nx, ny] = self.resolution.map(|n| n as usize);
         if self.capillary.is_some() || state.iter().any(|s| s[0] <= 1e-7) {
             let patch = crate::thin_film::ThinFilmConfig {
                 origin: [
@@ -822,6 +831,15 @@ impl ShallowWaterConfig {
             }
             return surface;
         }
+        self.regular_grid(state)
+    }
+
+    /// Before v9 even a partially dry SW01 sample included every quad.
+    /// Keep reconstructing those counts rather than bypassing validation.
+    pub(crate) fn regular_grid(&self, state: &[[f32; 4]]) -> Surface {
+        let started = Instant::now();
+        let (dx, dy) = self.cell_size();
+        let [nx, ny] = self.resolution.map(|n| n as usize);
         let mut heights = Vec::with_capacity(nx * ny);
         let mut foam = Vec::with_capacity(nx * ny);
 
@@ -966,24 +984,43 @@ mod tests {
         }
         let ctx = GpuContext::acquire().unwrap();
         for slope in [0.03f32, 0.30] {
-            let mut cfg = street();
-            cfg.manning_n = Some(0.);
-            cfg.drag_rate = 0.;
-            cfg.substeps_per_frame = 1;
-            cfg.bed = (0..128 * 16)
-                .map(|i| -((i % 128) as f32) * 0.02 * slope)
-                .collect();
-            cfg.capillary = Some(CapillaryConfig {
-                local_depth_m: Some(0.0005),
-                ..Default::default()
-            });
-            let mut sw = ShallowWaterSolver::new(ctx.clone(), cfg).unwrap();
-            sw.step_frame(0.001).unwrap();
-            let cell = sw.read_state().unwrap()[128 * 8 + 32];
-            let acceleration = cell[1] / cell[0] / 0.001;
-            let expected = 9.81 * slope / (1. + slope * slope).sqrt();
-            eprintln!("grade {slope}: {acceleration} vs {expected}");
-            assert!((acceleration / expected - 1.).abs() < 0.001);
+            let mut axial = 0.;
+            for diagonal in [false, true] {
+                let mut cfg = street();
+                cfg.manning_n = Some(0.);
+                cfg.drag_rate = 0.;
+                cfg.substeps_per_frame = 1;
+                let (sx, sy) = if diagonal {
+                    let g = slope * std::f32::consts::FRAC_1_SQRT_2;
+                    (g, g)
+                } else {
+                    (slope, 0.)
+                };
+                cfg.bed = (0..128 * 16)
+                    .map(|i| -0.02 * ((i % 128) as f32 * sx + (i / 128) as f32 * sy))
+                    .collect();
+                cfg.capillary = Some(CapillaryConfig {
+                    local_depth_m: Some(0.0005),
+                    ..Default::default()
+                });
+                let mut sw = ShallowWaterSolver::new(ctx.clone(), cfg).unwrap();
+                sw.step_frame(0.001).unwrap();
+                let s = sw.read_state().unwrap()[128 * 8 + 32];
+                let ax = s[1] / s[0] / 0.001;
+                let ay = s[2] / s[0] / 0.001;
+                let horizontal = ax.hypot(ay);
+                let tangent = horizontal.hypot(sx * ax + sy * ay);
+                eprintln!("grade {slope} diagonal={diagonal}: xy={horizontal} tangent={tangent}");
+                assert!((horizontal / (9.81 * slope / (1. + slope * slope)) - 1.).abs() < 0.001);
+                assert!(
+                    (tangent / (9.81 * slope / (1. + slope * slope).sqrt()) - 1.).abs() < 0.001
+                );
+                if diagonal {
+                    assert!((horizontal - axial).abs() < 1e-4 && (ax - ay).abs() < 1e-4);
+                } else {
+                    axial = horizontal;
+                }
+            }
         }
         let mut cfg = street();
         cfg.bed.clear();
@@ -1036,6 +1073,117 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn contact_manning_mirrors_wet_dry_faces() {
+        if !crate::gpu_context::gpu_available() {
+            return;
+        }
+        let ctx = GpuContext::acquire().unwrap();
+        // Nonzero transverse motion at the front distinguishes a face
+        // interpolation from pairing a positive x and y discharge by index.
+        let run = |reverse: bool| {
+            let cfg = ShallowWaterConfig {
+                resolution: [32, 16],
+                size_xy: [0.32, 0.16],
+                base_depth_m: 0.001,
+                transport: Some(Transport::Contact),
+                substeps_per_frame: 1,
+                manning_n: Some(0.03),
+                drag_rate: 0.,
+                capillary: Some(crate::capillary::CapillaryConfig {
+                    yield_pa: 0.,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut sw = ShallowWaterSolver::new(ctx.clone(), cfg).unwrap();
+            for (i, s) in sw.snapshot.iter_mut().enumerate() {
+                if (i % 32 < 16) == reverse {
+                    s[0] = 0.;
+                } else {
+                    s[2] = 0.0001;
+                }
+            }
+            ctx.queue
+                .write_buffer(&sw.state_a, 0, cast_slice(&sw.snapshot));
+            sw.step_frame(0.01).unwrap();
+            sw.read_state().unwrap()
+        };
+        let (a, b) = (run(false), run(true));
+        assert!(a[8 * 32 + 15][1] > 0.);
+        for y in 0..16 {
+            for x in 0..32 {
+                let i = y * 32 + x;
+                let j = y * 32 + 31 - x;
+                assert_eq!(a[i][0], b[j][0]);
+                assert_eq!(a[i][2], b[j][2]);
+                if x < 31 {
+                    assert_eq!(a[i][1], -b[j - 1][1]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_blade_sweep_uses_the_live_bulk_clock() {
+        use crate::capillary::{CapillaryConfig, Drop};
+        if !crate::gpu_context::gpu_available() {
+            return;
+        }
+        let ctx = GpuContext::acquire().unwrap();
+        let blade=serde_json::from_value(serde_json::json!({
+            "id":"blade","shape":{"Box":{"center":[0.16,0.16,0.01],"half_extents":[0.025,0.05,0.01]}},
+            "keyframes":[{"frame":0},{"frame":1,"translation":[0.18,0,0]}],
+            "linear_velocity":[0,0,0],"angular_velocity":[0,0,0],"sticky":false,"enabled":true
+        })).unwrap();
+        // The remote impact shrinks the actual dt below both nominal
+        // intervals. Grouping those identical steps differently must not
+        // change the blade path or the independently integrated ripples.
+        let run = |batch| {
+            let cfg = ShallowWaterConfig {
+                resolution: [64, 32],
+                origin_xy: [0.; 2],
+                size_xy: [0.64, 0.32],
+                base_depth_m: 0.001,
+                surface_z: 0.001,
+                substeps_per_frame: batch,
+                capillary: Some(CapillaryConfig {
+                    driver: Some("blade".into()),
+                    yield_pa: 0.,
+                    depth_m: 0.001,
+                    sigma_n_m: 0.,
+                    drops: vec![Drop {
+                        frame: 1,
+                        center: [0.54, 0.16],
+                        radius_m: 0.02,
+                        volume_ml: 1000.,
+                        impulse_m_s: 0.,
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut sw = ShallowWaterSolver::new(ctx.clone(), cfg).unwrap();
+            let stats = sw
+                .step_with_colliders(0.02, std::slice::from_ref(&blade))
+                .unwrap();
+            assert!(stats.substeps > batch + 2);
+            let bulk = sw.read_state().unwrap();
+            let waves = sw.wave_state().unwrap();
+            assert!(bulk[16 * 64 + 32][1] > 0.);
+            assert!(waves[16 * 64 + 32][0].abs() > 1e-7);
+            (stats.substeps, bulk, waves)
+        };
+        let a = run(1);
+        let b = run(2);
+        assert_eq!(a.0, b.0);
+        for (x, y) in a.1.iter().chain(&a.2).zip(b.1.iter().chain(&b.2)) {
+            assert!(
+                x.iter().zip(y).all(|(l, r)| (l - r).abs() < 1e-7),
+                "{x:?} vs {y:?}"
+            );
+        }
+    }
 
     fn street() -> ShallowWaterConfig {
         ShallowWaterConfig {

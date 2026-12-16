@@ -432,21 +432,37 @@ impl Part {
     fn step(&mut self, cells: &[[f32; 4]], dt: f32, fluid: &crate::LiquidConfig) {
         let mobility = fluid.rest_density / (3. * fluid.viscosity.max(1e-9));
         self.speed.fill(0.);
-        let mut courant = 0.0f32;
         for (i, cell) in cells.iter().enumerate() {
-            let h = self.h[i].max(cell[0].clamp(0., 1.) * self.depth[i]);
-            self.h[i] = h;
-            courant = courant.max(mobility * self.pull[i] * h * h * dt / self.reach[i]);
+            self.h[i] = self.h[i].max(cell[0].clamp(0., 1.) * self.depth[i]);
         }
-        // Limit realized travel rather than deleting overflow at high
-        // Courant numbers. One face transfer has exactly two endpoints.
-        let steps = ((courant / 0.3).ceil() as usize).clamp(1, 128);
-        let sub = dt / steps as f32;
-        for _ in 0..steps {
+        // The fastest moving front can change after any accepted transfer.
+        // Recompute its CFL interval instead of clipping the travelled
+        // distance to a fixed number of edges per frame. Saturated sinks
+        // cannot accept volume and must not force tiny idle steps.
+        let mut remaining = f64::from(dt);
+        while remaining > 0. {
+            let mut fastest = 0.0_f32;
+            for (i, &h) in self.h.iter().enumerate() {
+                let rate = mobility * self.pull[i] * h * h / self.reach[i];
+                self.proposal[i] = rate;
+                if rate > fastest
+                    && self.down[self.start[i] as usize..self.start[i + 1] as usize]
+                        .iter()
+                        .any(|&(j, _, _)| self.h[j as usize] < MAX_FILM)
+                {
+                    fastest = rate;
+                }
+            }
+            if fastest == 0. {
+                break;
+            }
+            let sub = remaining.min(0.3 / f64::from(fastest));
+            remaining -= sub;
             self.incoming.fill(0.);
             for (i, &h) in self.h.iter().enumerate() {
-                let out = h * (mobility * self.pull[i] * h * h * sub / self.reach[i]).min(0.3);
+                let out = h * self.proposal[i] * sub as f32;
                 self.proposal[i] = out;
+
                 if out > 0. {
                     for &(j, _, ratio) in
                         &self.down[self.start[i] as usize..self.start[i + 1] as usize]
@@ -859,6 +875,41 @@ mod tests {
         let m = refine(&ground, &domain(), 0.05).unwrap().mesh;
         assert!((area(&m) - 4.).abs() < 1e-3);
         assert!(m.triangles.len() < 20_000);
+    }
+
+    #[test]
+    fn fine_runoff_travels_the_whole_frame() {
+        // Translationally uniform ring stencil: every downward edge
+        // advances exactly 0.5 mm even on the triangulation diagonals.
+        let mut m = TriangleMeshData {
+            vertices: vec![],
+            triangles: vec![],
+        };
+        for row in 0..640u32 {
+            for (x, y) in [(0., 0.), (0.001, 0.), (0.001, 0.001), (0., 0.001)] {
+                m.vertices.push([x, y, -(row as f32) * 0.0005]);
+            }
+            if row > 0 {
+                for k in 0..4 {
+                    let i = 4 * (row - 1) + k;
+                    let j = 4 * (row - 1) + (k + 1) % 4;
+                    m.triangles.extend([[i, j, i + 4], [j, j + 4, i + 4]]);
+                }
+            }
+        }
+        let topology = Topology::new(&m, &[]);
+        let mut film = Part::new(&m, &topology, Vec3::NEG_Z * 9.81, 17);
+        film.h.fill(0.0005);
+        let water = crate::LiquidConfig::from_preset(crate::LiquidPreset::Water);
+        let cells = vec![[0.; 4]; m.vertices.len()];
+        film.step(&cells, 1. / 24., &water);
+        let middle = 4 * 320;
+        eprintln!(
+            "0.5 mm film: reach={} speed={}",
+            film.reach[middle], film.speed[middle]
+        );
+        assert!((film.reach[middle] - 0.0005).abs() < 1e-7);
+        assert!((film.speed[middle] - 0.8175).abs() < 1e-3);
     }
 
     #[test]

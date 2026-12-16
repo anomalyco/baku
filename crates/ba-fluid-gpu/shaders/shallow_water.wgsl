@@ -93,8 +93,23 @@ fn face(i:u32, axis:u32, k:u32, x:u32, n:u32, d:f32)->vec4<f32>{
   let speed=max(abs(vl[axis])+sqrt(g*hl),abs(vr[axis])+sqrt(g*hr));
   let a=0.5*hl*(vl[axis]+speed);
   let b=0.5*hr*(vr[axis]-speed);
-  let grade=incline/d;
-  let pressure=0.25*g*(hl+hr)*((hr-hl)+incline*inverseSqrt(1.+grade*grade));
+  // Project gravity onto the full bed tangent plane. Transverse
+  // differences are centred on the face, one-sided at grid boundaries.
+  var projected=incline;
+  if(incline!=0.){
+    let nx=params.dims.x;
+    let stride=select(nx,1u,axis==1u);
+    let coord=select(i/nx,i%nx,axis==1u);
+    let width=select(params.dims.y,nx,axis==1u);
+    let lo=select(i,i-stride,coord>0u);
+    let hi=select(i,i+stride,coord+1u<width);
+    let span=select(1.,2.,coord>0u && coord+1u<width);
+    let across=0.5*((state_a[hi].w-state_a[lo].w)+(state_a[hi+k].w-state_a[lo+k].w));
+    let gradient=vec2<f32>(dz/d,across/(span*params.origin_dx_dy[3u-axis]));
+    projected=incline/(1.+dot(gradient,gradient));
+  }
+  let pressure=0.25*g*(hl+hr)*((hr-hl)+projected);
+
   return vec4<f32>(a+b,a*vl+b*vr,pressure);
 }
 
@@ -167,10 +182,10 @@ fn sw_step_flux(@builtin(global_invocation_id) gid:vec3<u32>){
   state_b[i]=vec4<f32>(h,q,c.w);
 }
 
-fn discharge(i:u32,j:u32,a:u32,d:f32)->f32{
+fn discharge(i:u32,j:u32,a:u32,d:f32)->vec2<f32>{
   let p=state_a[i];
   let q=state_a[j];
-  if(max(p.x,q.x)<1e-9){return 0.;}
+  if(max(p.x,q.x)<1e-9){return vec2<f32>(0.);}
   let dt=clock.dt;
   let g=params.phys.x;
   let left=p.w+p.x;
@@ -180,7 +195,7 @@ fn discharge(i:u32,j:u32,a:u32,d:f32)->f32{
   // converting flux through a cell average and back through the deeper
   // donor amplifies steep slopes and excites a grid-scale checkerboard.
   let h=0.5*(max(left-sill,0.)+max(right-sill,0.));
-  if(h<1e-8){return 0.;}
+  if(h<1e-8){return vec2<f32>(0.);}
   let f=forcing[i];
   let b=forcing[j];
   // Dissipate the two-cell momentum mode without diffusing depth
@@ -201,34 +216,65 @@ fn discharge(i:u32,j:u32,a:u32,d:f32)->f32{
   let u=mix(velocity*exp(-params.phys.z*dt)-dt*g*grad,0.5*(f[a]+b[a]),grip);
   let donor=select(q.x,p.x,u>=0.);
   let receiver=select(p.x,q.x,u>=0.);
-  if(donor<=0.){return 0.;}
+  if(donor<=0.){return vec2<f32>(0.);}
   let channel=smoothstep(0.0001,0.0015,params.film.y-max(p.w,q.w));
   // Bingham contact yield: rough dry plateaus pin first. Recessed,
   // pre-wet channels have lower advancing resistance and greater depth.
   let threshold=params.film.x*mix(1.,0.065,channel)*
                 (1.-smoothstep(0.0001,0.002,receiver));
   let mobile=max(0.,abs(u)-dt*threshold/max(donor,1e-6));
-  let flux=sign(u)*mobile*h;
-  return flux;
+  return vec2<f32>(sign(u)*mobile,h);
 }
 
+// A prediction stores normal velocities and hydrostatically reconstructed
+// depths for the east and north faces. For friction we also need the four
+// transverse predictions around each face, so finish in a separate pass.
 @compute @workgroup_size(128)
 fn sw_predict_film(@builtin(global_invocation_id) gid:vec3<u32>){
   let i=gid.x;
   let nx=params.dims.x;
   if(i>=arrayLength(&state_a)){return;}
-  var f=vec2<f32>(0.);
+  var x=vec2<f32>(0.);
+  var y=vec2<f32>(0.);
   if(clock.dt>0.){
-    if(i%nx+1u<nx){f.x=discharge(i,i+1u,0u,params.origin_dx_dy.z);}
-    if(i/nx+1u<params.dims.y){f.y=discharge(i,i+nx,1u,params.origin_dx_dy.w);}
+    if(i%nx+1u<nx){x=discharge(i,i+1u,0u,params.origin_dx_dy.z);}
+    if(i/nx+1u<params.dims.y){y=discharge(i,i+nx,1u,params.origin_dx_dy.w);}
   }
+  state_b[i]=vec4<f32>(x.x,y.x,x.y,y.y);
+}
+
+fn contact_flux(i:u32,j:u32,axis:u32)->f32{
+  let h=state_b[i][axis+2u];
+  let normal=state_b[i][axis];
+  if(h<=0. || normal==0.){return 0.;}
+  var q=h*normal;
   if(params.film.w>0.){
-    let h=max(state_a[i].x,H_DRY);
-    f/=1.+clock.dt*params.film.w*length(f/h)/pow(h,4./3.);
+    let n=params.dims.x;
+    let k=select(n,1u,axis==1u);
+    let cross_axis=1u-axis;
+    let upper=state_b[i][cross_axis]+state_b[j][cross_axis];
+    var lower=0.;
+    if(select(i>=n,i%n>0u,axis==1u)){
+      lower=state_b[i-k][cross_axis]+state_b[j-k][cross_axis];
+    }
+    let speed=length(vec2<f32>(normal,0.25*(upper+lower)));
+    q/=1.+clock.dt*params.film.w*speed/pow(h,4./3.);
   }
+  return q;
+}
+
+@compute @workgroup_size(128)
+fn sw_contact_flux(@builtin(global_invocation_id) gid:vec3<u32>){
+  let i=gid.x;
+  if(i>=arrayLength(&state_a)){return;}
+  let nx=params.dims.x;
+  var f=vec2<f32>(0.);
+  if(i%nx+1u<nx){f.x=contact_flux(i,i+1u,0u);}
+  if(i/nx+1u<params.dims.y){f.y=contact_flux(i,i+nx,1u);}
   faces[i].x=vec4<f32>(f.x,0.,0.,0.);
   faces[i].y=vec4<f32>(f.y,0.,0.,0.);
 }
+
 @compute @workgroup_size(128)
 fn sw_integrate_film(@builtin(global_invocation_id) gid:vec3<u32>){
   let i=gid.x;

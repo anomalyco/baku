@@ -20,6 +20,15 @@ struct Sheet {
 
 @group(0) @binding(7) var<storage,read_write> residual: array<f32>;
 
+// Read-only view of the SWE StepClock after sw_tick. The frame's end
+// pose is fixed; remaining is precisely the time back from that pose.
+struct BulkClock { fastest:u32, remaining:f32, dt:f32, peak_cfl:f32, steps:u32 };
+@group(0) @binding(8) var<storage,read> bulk_clock: BulkClock;
+
+fn adaptive_driver()->bool{
+  return params.dims.z==0u && params.motion.z>0.;
+}
+
 fn neighbours(i:u32) -> vec4<u32> {
   let n=params.dims.x;
   let x=i%n;
@@ -55,7 +64,9 @@ fn drive_sheet(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(num_workgr
   let loc=vec2<u32>(i%params.dims.x,i/params.dims.x);
   let p=params.grid.xy+(vec2<f32>(loc)+vec2<f32>(0.5))*params.grid.zw;
   var impulse=0.0;
-  if(params.kick.x>0.0) {
+  // The pre-clock pass deposits once, before measuring the CFL. Each
+  // subsequent sweep sees the actual interval selected by the solver.
+  if(params.kick.x>0.0 && (!adaptive_driver() || bulk_clock.steps==0u)) {
     let deposit=forcing[i].xy;
     // Retain additions below the local ULP; transfer only representable
     // thickness. A pending negative correction never drains a dry column.
@@ -71,10 +82,10 @@ fn drive_sheet(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(num_workgr
   // A keyed box sweeps a finite footprint, not an infinite line. Force
   // is nonzero only where the lower face intersects this column of fluid.
   var drive=vec4<f32>(0.);
-  if(params.motion.z>0.0 && bulk[i].x>0.) {
+  if(params.motion.z>0.0 && bulk[i].x>0. && (!adaptive_driver() || bulk_clock.dt>0.)) {
     let pitch=max(params.grid.z,params.grid.w);
-    let dt=params.time.y;
-    let t=params.time.z;
+    let dt=select(params.time.y,bulk_clock.dt,adaptive_driver());
+    let t=select(params.time.z,bulk_clock.remaining,adaptive_driver());
     let mid=t+0.5*dt;
     let q=p-params.body.xy+mid*params.motion.xy;
     let velocity=params.motion.xy+params.tool.w*vec2<f32>(-q.y,q.x);
@@ -113,7 +124,9 @@ fn step_sheet(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(num_workgro
   let j=neighbours(i);
   let bend=laplacian(lap[i],vec4<f32>(lap[j.x],lap[j.y],lap[j.z],lap[j.w]));
   let h=min(depth,params.physics.z);
-  let dt=params.time.x;
+  let dt=select(params.time.x,bulk_clock.dt/f32(params.dims.w),adaptive_driver());
+  // Batched dispatches beyond the end of the frame still ping-pong.
+  if(dt==0.){wave_out[i]=old;return;}
   // The short-wave viscous term damps sub-texel chatter preferentially.
   // Bound its contribution by the explicit diffusion stability interval.
   let v_lap=laplacian(old.y,vec4<f32>(wave_in[j.x].y,wave_in[j.y].y,wave_in[j.z].y,wave_in[j.w].y));

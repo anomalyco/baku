@@ -961,11 +961,14 @@ impl Sequence {
                 1.0 / self.fps,
             )?,
             Layer::ThinFilm => self.thin_film.as_ref().unwrap().surface(cells, 1e-6, 1.0),
-            Layer::ShallowWater => self
-                .shallow_water
-                .as_ref()
-                .unwrap()
-                .decode_surface(cells, tag == u32::from_le_bytes(*b"SC01")),
+            Layer::ShallowWater => {
+                let water = self.shallow_water.as_ref().unwrap();
+                if self.version < 9 && tag == u32::from_le_bytes(*b"SW01") {
+                    water.regular_grid(cells)
+                } else {
+                    water.decode_surface(cells, tag == u32::from_le_bytes(*b"SC01"))
+                }
+            }
             _ => unreachable!(),
         };
         export::validate_mesh(&surface.mesh)?;
@@ -1390,6 +1393,46 @@ pub fn write_test_take(dir: &Path) -> FluidResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_sw01_dry_cells_load_with_the_original_topology() {
+        let layer = Layer::ShallowWater;
+        let mut seq = Sequence::new(
+            &fixture(),
+            1,
+            1,
+            Output {
+                layers: Some(vec![layer]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut cells = [[0.; 4]; 64];
+        cells[27][0] = 0.01;
+        let current = seq.grid_surface(layer, 1, &cells).unwrap();
+        assert_ne!(current.mesh.vertex_count(), 64);
+        seq.version = 8;
+        let header = seq.header(layer, 1).unwrap();
+        assert_eq!(header[0].to_le_bytes(), *b"SW01");
+        let dir = tempfile::tempdir().unwrap();
+        let surface = seq.grid_surface(layer, 1, &cells).unwrap();
+        seq.record(
+            dir.path(),
+            layer,
+            1,
+            Some(&surface),
+            &encode_grid(header, &cells).unwrap(),
+        )
+        .unwrap();
+        seq.seal(dir.path()).unwrap();
+        let saved = Sequence::open(dir.path())
+            .unwrap()
+            .load(dir.path(), layer, 1)
+            .unwrap();
+        assert_eq!(saved.mesh.vertex_count(), 64);
+        assert_eq!(saved.mesh.triangle_count(), 98);
+        assert_eq!(saved.mesh.positions[27][2], 0.01);
+    }
+
     #[test]
     fn legacy_sc01_decodes_face_discharge_not_centered_momentum() {
         let mut s = fixture();
