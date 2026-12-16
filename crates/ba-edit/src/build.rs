@@ -9,7 +9,7 @@ use crate::{
     sound, *,
 };
 use anyhow::{Context, Result, bail, ensure};
-use ba_frames::{Report, file_hash, json, key};
+use ba_frames::{Report, Versions, file_hash, json, key};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -104,8 +104,21 @@ impl cache::Payload for Dependencies {
     }
 }
 
+impl cache::Payload for Versions {
+    fn pack(&self) -> Result<Vec<u8>> {
+        Ok(self.snapshot())
+    }
+    fn unpack(data: &[u8]) -> Result<Self> {
+        Self::restore(data)
+    }
+}
+
+fn versions_key(proof: &str) -> Result<String> {
+    key("validated-files:v1", &(codec::identity()?, proof))
+}
+
 fn verified_key(proof: &str, pictures: &str) -> Result<String> {
-    key("verified-build:v1", &(codec::identity()?, proof, pictures))
+    key("verified-build:v2", &(codec::identity()?, proof, pictures))
 }
 
 fn decode_movie(
@@ -210,14 +223,38 @@ impl Project {
         // can be replaced without ever writing through a reader's open file.
         let generation = key("generation:v1", &(&root, stage.path().file_name()))?;
         codec::identity()?;
-        let cut = Cut::compile(self, &t, &mut render)?;
+        let previous = self.read_proof(&head, &t).ok();
+        let versions = previous
+            .as_ref()
+            .and_then(|(_, _, proof)| {
+                let id = versions_key(proof).ok()?;
+                cache::cached::<Versions>(&self.state, &id, || bail!("no validation set"))
+                    .ok()
+                    .map(|hit| hit.value)
+            })
+            .unwrap_or_default();
+        let cut = Cut::resolve(self, &t, &mut render, false, &versions)?;
         let pictures = cut.fingerprint()?;
-        let (mut build, deps) = match self.reuse(&head, &t, &pictures, stage.path()) {
+        let (mut build, deps) = match previous
+            .context("no prior generation")
+            .and_then(|prior| self.reuse(prior, &t, &pictures, stage.path(), &versions))
+        {
             Ok(hit) => hit,
             // Missing, old-version or changed artifacts must go through the
             // normal repair, mux, full decode and calibration path.
-            Err(_) => self.compile_movies(&head, &t, &cut, stage.path())?,
+            Err(_) => {
+                let (b, deps) = self.compile_movies(&head, &t, &cut, stage.path())?;
+                self.check_dependencies(&t, &b, &deps, &versions)?;
+                (b, deps)
+            }
         };
+        for m in &build.movies {
+            versions.published(
+                &stage.path().join(&m.file),
+                &masters.join(&generation).join(&m.file),
+                &m.blake3,
+            );
+        }
         build.sources = cut.sources;
         build.generation = generation.clone();
         let proof = stage.path().join("proof.json");
@@ -229,6 +266,7 @@ impl Project {
         };
         let id = verified_key(&current.proof, &pictures)?;
         cache::cached(&self.state, &id, || Ok(deps))?;
+        cache::cached(&self.state, &versions_key(&current.proof)?, || Ok(versions))?;
         self.promote(&t, || {
             fs::rename(stage.path(), masters.join(&generation))?;
             ba_frames::sync_dir(&masters)?;
@@ -348,19 +386,14 @@ impl Project {
         Ok((b, dir, current.proof))
     }
 
-    fn reuse(
+    fn check_dependencies(
         &self,
-        head: &Summary,
         t: &Timeline,
-        pictures: &str,
-        stage: &Path,
-    ) -> Result<(Build, Dependencies)> {
-        let (mut b, dir, proof) = self.read_proof(head, t)?;
-        let id = verified_key(&proof, pictures)?;
-        let deps =
-            cache::cached::<Dependencies>(&self.state, &id, || bail!("unverified generation"))?
-                .value;
-        sound::check_inputs(self, t, usize::try_from(t.samples()?)?)?;
+        b: &Build,
+        deps: &Dependencies,
+        versions: &Versions,
+    ) -> Result<()> {
+        sound::check_inputs(self, t, usize::try_from(t.samples()?)?, versions)?;
         let objects: Vec<_> = deps
             .0
             .iter()
@@ -373,21 +406,48 @@ impl Project {
             .collect();
         parallel::map(objects.len(), parallel::workers(0), |i| {
             let (id, digest) = objects[i];
-            cache::check(&self.state, id, digest)
+            let path = self.state.join("objects").join(id);
+            versions.verify(&path, digest, || cache::check(&self.state, id, digest))
         })?;
+
+        Ok(())
+    }
+
+    fn reuse(
+        &self,
+        prior: (Build, PathBuf, String),
+        t: &Timeline,
+        pictures: &str,
+        stage: &Path,
+        versions: &Versions,
+    ) -> Result<(Build, Dependencies)> {
+        let (mut b, dir, proof) = prior;
+        let id = verified_key(&proof, pictures)?;
+        let deps =
+            cache::cached::<Dependencies>(&self.state, &id, || bail!("unverified generation"))?
+                .value;
+        self.check_dependencies(t, &b, &deps, versions)?;
         for m in &mut b.movies {
             let path = stage.join(&m.file);
-            // Hash the private copy, not a pathname checked before copying.
-            // No links: edits to an older generation cannot change this one.
-            let mut file = fs::File::create(&path)?;
-            std::io::copy(&mut fs::File::open(dir.join(&m.file))?, &mut file)?;
+            // Use a private copy (a CoW clone on APFS), never a hard link.
+            // Require a stable source version across the copy, or validate
+            // the actual staged bytes against both digests.
+            let known = versions.copy(&dir.join(&m.file), &path, &m.blake3)?;
+            let file = fs::File::options().write(true).open(&path)?;
             file.sync_all()?;
-            let (b3, sha, bytes) = blob::digest(&path)?;
             ensure!(
-                bytes == m.bytes && b3 == m.blake3 && sha == m.sha256,
-                "changed master: {}",
+                file.metadata()?.len() == m.bytes,
+                "short master: {}",
                 m.file
             );
+            if !known {
+                let (b3, sha, bytes) = blob::digest(&path)?;
+                ensure!(
+                    bytes == m.bytes && b3 == m.blake3 && sha == m.sha256,
+                    "changed master: {}",
+                    m.file
+                );
+            }
             for s in &mut m.segments {
                 s.encoded = false;
             }

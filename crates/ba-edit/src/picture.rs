@@ -61,19 +61,12 @@ impl Profile {
 }
 
 impl<'a> Cut<'a> {
-    pub fn compile(
-        project: &'a Project,
-        t: &'a Timeline,
-        render: &mut Renderer<'_>,
-    ) -> Result<Self> {
-        Self::resolve(project, t, render, false)
-    }
-
     pub(crate) fn resolve(
         project: &'a Project,
         t: &'a Timeline,
         render: &mut Renderer<'_>,
         handles: bool,
+        versions: &ba_frames::Versions,
     ) -> Result<Self> {
         let spans = t.spans()?;
         let mut images = BTreeMap::new();
@@ -127,11 +120,33 @@ impl<'a> Cut<'a> {
                 _ => unreachable!(),
             };
             let (ready, report) = if let Some(reel) = &reel {
-                project.store.resolve_pinned(
+                project.store.resolve_pinned_with(
                     frozen,
                     &times,
-                    |f| &reel.frames[&f].receipt,
-                    |f| Ok(fs::read(project.check_blob(&reel.frames[&f].blob)?)?),
+                    |f| {
+                        let frame = &reel.frames[&f];
+                        // A valid derivative must not conceal damage to a
+                        // durable original, even when no pixels are needed.
+                        if !handles {
+                            let blob = &frame.blob;
+                            versions.verify(
+                                &project.root.join(&blob.path),
+                                &blob.blake3,
+                                || project.check_blob(blob).map(drop),
+                            )?;
+                        }
+                        Ok(&frame.receipt)
+                    },
+                    |f| {
+                        let blob = &reel.frames[&f].blob;
+                        let path = if handles {
+                            project.check_blob(blob)?
+                        } else {
+                            project.root.join(&blob.path)
+                        };
+                        Ok(fs::read(path)?)
+                    },
+                    versions,
                 )?
             } else {
                 project
@@ -354,6 +369,8 @@ impl Cell<'_> {
                     sha256(&data) == r.blob,
                     "source frame changed during encode"
                 );
+                // The frame store already checked the complete zlib stream
+                // at import/restore. Keep png's SIMD row filters for drawing.
                 let decoded = image::load_from_memory_with_format(&data, image::ImageFormat::Png)?;
                 if !r.alpha {
                     return Ok(decoded.into_rgb8());

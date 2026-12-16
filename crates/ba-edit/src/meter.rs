@@ -41,22 +41,32 @@ pub struct Meter {
 
 /// Measure a 48 kHz stereo interleaved buffer; bad input is an error, never a guess.
 pub fn measure(pcm: &[f32]) -> Result<Meter> {
+    measure_supported(pcm, 0..pcm.len() / CHANNELS)
+}
+
+// Whole 100 ms hops of digital silence outside every 400 ms BS.1770
+// block touching the cue cannot pass the absolute gate. Keep a further
+// 100 ms for filter decay and preserve the original gating grid.
+pub(crate) fn measure_supported(pcm: &[f32], support: std::ops::Range<usize>) -> Result<Meter> {
     if pcm.is_empty() || !pcm.len().is_multiple_of(CHANNELS) {
         bail!("input must be a non-empty multiple of {CHANNELS} samples");
     }
     let (mut peak, mut frame, mut sum) = (0.0f32, 0usize, 0.0f64);
-    for (index, &sample) in pcm.iter().enumerate() {
+    let lo = (support.start / 4800).saturating_sub(5) * 4800;
+    let hi = ((support.end.div_ceil(4800) + 5) * 4800).min(pcm.len() / CHANNELS);
+    let active = &pcm[lo * CHANNELS..hi * CHANNELS];
+    for (index, &sample) in active.iter().enumerate() {
         if !sample.is_finite() {
             bail!("non-finite sample at interleaved index {index}");
         }
         if sample.abs() > peak {
-            (peak, frame) = (sample.abs(), index / CHANNELS);
+            (peak, frame) = (sample.abs(), lo + index / CHANNELS);
         }
         sum += f64::from(sample) * f64::from(sample);
     }
     let mut analyser = EbuR128::new(CHANNELS as u32, SAMPLE_RATE, Mode::I | Mode::TRUE_PEAK)
         .context("ebur128 analyser")?;
-    analyser.add_frames_f32(pcm).context("ebur128 input")?;
+    analyser.add_frames_f32(active).context("ebur128 input")?;
     let gated = analyser.loudness_global().context("ebur128 loudness")?;
     // End-of-edit silence drains the interpolation FIR. Sample count, RMS
     // and integrated gating above describe only the presentation, never

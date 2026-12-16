@@ -283,22 +283,22 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
                 }
                 ensure!(rev.is_none(), "WAV inspection takes no revision");
                 let Inspection { wav: path, analyze } = from_value(args)?;
-                let bytes = std::fs::read(p.media(&path)?)?;
-                let (pcm, channels) = crate::sound::decode_with_channels(&bytes)?;
+                let file = std::fs::File::open(p.media(&path)?)?;
+                let crate::sound::Wave {
+                    pcm,
+                    channels,
+                    support,
+                } = crate::sound::decode_with_channels(std::io::BufReader::new(file))?;
+                let stats =
+                    || crate::diagnostics::inspect_supported(&pcm, channels, support.clone());
+                let measure = || crate::meter::measure_supported(&pcm, support.clone());
                 let (meter, mut result) = if analyze && pcm.len() >= 96_000 {
                     std::thread::scope(|scope| {
-                        let stats = scope.spawn(|| crate::diagnostics::inspect(&pcm, channels));
-                        (crate::meter::measure(&pcm), stats.join().unwrap())
+                        let stats = scope.spawn(stats);
+                        (measure(), stats.join().unwrap())
                     })
                 } else {
-                    (
-                        crate::meter::measure(&pcm),
-                        if analyze {
-                            crate::diagnostics::inspect(&pcm, channels)
-                        } else {
-                            empty()
-                        },
-                    )
+                    (measure(), if analyze { stats() } else { empty() })
                 };
                 let meter = meter?;
                 result["wav"] = json!(path);

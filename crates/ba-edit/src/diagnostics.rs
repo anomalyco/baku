@@ -1,8 +1,12 @@
 //! Advisory WAV inspection. Average channel powers, never the waveforms:
 //! an anti-phase stereo tone must not disappear from the spectrum.
-use rustfft::{Fft, FftDirection, algorithm::Radix4, num_complex::Complex64};
+use realfft::{RealFftPlanner, RealToComplex};
 use serde_json::{Value, json};
 use std::f64::consts::TAU;
+use std::{
+    ops::Range,
+    sync::{Arc, LazyLock},
+};
 
 const FFT: usize = 32768;
 const WINDOW: usize = FFT / 2;
@@ -16,12 +20,15 @@ fn db(power: f64) -> Option<f64> {
 // Full four-term Blackman-Harris windows suppress the sidelobes of
 // steady tones. Taper both ends, shortening the window for short WAVs;
 // distribute the starts evenly so the final window ends at the cut.
-fn welch(pcm: &[f32], means: &[f64]) -> Vec<f64> {
+fn welch(pcm: &[f32], means: &[f64], support: &Range<usize>) -> Vec<f64> {
     let frames = pcm.len() / 2;
     let len = frames.min(WINDOW);
-    let fft = Radix4::new(FFT, FftDirection::Forward);
-    let mut data = vec![Complex64::default(); FFT];
-    let mut scratch = vec![Complex64::default(); fft.get_inplace_scratch_len()];
+    static PLAN: LazyLock<Arc<dyn RealToComplex<f32>>> =
+        LazyLock::new(|| RealFftPlanner::new().plan_fft_forward(FFT));
+    let fft = &*PLAN;
+    let mut data = fft.make_input_vec();
+    let mut spectrum = fft.make_output_vec();
+    let mut scratch = fft.make_scratch_vec();
     let window: Vec<_> = (0..len)
         .map(|i| {
             let phase = TAU * (i as f64 + 0.5) / len as f64;
@@ -33,35 +40,37 @@ fn welch(pcm: &[f32], means: &[f64]) -> Vec<f64> {
     let span = frames - len;
     let steps = span.div_ceil(HOP);
     let norm = window.iter().map(|v| v * v).sum::<f64>() * ((steps + 1) * means.len()) as f64;
-    // An aligned cue may be a few seconds in a long padded file. After
-    // DC removal its empty windows are identical, but not necessarily zero.
-    // Reuse their spectrum and keep the original accumulation order.
-    let mut padding: [Option<Vec<f64>>; 2] = [None, None];
-    for step in 0..=steps {
-        let start = span * step / steps.max(1);
-        let silent = pcm[2 * start..2 * (start + len)].iter().all(|&v| v == 0.);
-        for (c, mean) in means.iter().enumerate() {
-            if silent {
-                if *mean == 0. {
-                    continue;
-                }
-                if let Some(spectrum) = &padding[c] {
-                    for (p, x) in power.iter_mut().zip(spectrum) {
-                        *p += x;
-                    }
-                    continue;
-                }
+    // Aggregate all identical DC-corrected silent windows into one
+    // transform per channel, retaining their weight in the full record.
+    let mut padding = 0usize;
+    for step in 0..=steps + 1 {
+        let start = span * step.min(steps) / steps.max(1);
+        let silent = step > steps;
+        if !silent && (start + len <= support.start || start >= support.end) {
+            padding += 1;
+            continue;
+        }
+        if silent && padding == 0 {
+            break;
+        }
+        for (c, &mean) in means.iter().enumerate() {
+            if silent && mean == 0. {
+                continue;
             }
-            data.fill(Complex64::default());
+            data[len..].fill(0.);
             for (i, &w) in window.iter().enumerate() {
-                data[i].re = (f64::from(pcm[2 * (start + i) + c]) - mean) * w;
+                let sample = if silent {
+                    0.
+                } else {
+                    f64::from(pcm[2 * (start + i) + c])
+                };
+                data[i] = ((sample - mean) * w) as f32;
             }
-            fft.process_with_scratch(&mut data, &mut scratch);
-            if silent {
-                padding[c] = Some(data[..power.len()].iter().map(|x| x.norm_sqr()).collect());
-            }
-            for (p, x) in power.iter_mut().zip(&data) {
-                *p += x.norm_sqr();
+            fft.process_with_scratch(&mut data, &mut spectrum, &mut scratch)
+                .expect("fixed FFT dimensions");
+            let weight = if silent { padding as f64 } else { 1. };
+            for (p, x) in power.iter_mut().zip(&spectrum) {
+                *p += weight * (f64::from(x.re).powi(2) + f64::from(x.im).powi(2));
             }
         }
     }
@@ -130,7 +139,11 @@ fn peaks(power: &[f64], support: usize) -> Vec<Value> {
         .collect()
 }
 
-pub(crate) fn inspect(pcm: &[f32], channels: usize) -> Value {
+#[cfg(test)]
+fn inspect(pcm: &[f32], channels: usize) -> Value {
+    inspect_supported(pcm, channels, 0..pcm.len() / 2)
+}
+pub(crate) fn inspect_supported(pcm: &[f32], channels: usize, support: Range<usize>) -> Value {
     let mut clipped_samples = 0u64;
     let mut clipped_runs = 0u64;
     let mut dc = 0f64;
@@ -138,7 +151,11 @@ pub(crate) fn inspect(pcm: &[f32], channels: usize) -> Value {
     for (c, channel_mean) in means[..channels].iter_mut().enumerate() {
         let mut sum = 0.;
         let mut run = false;
-        for &x in pcm.iter().skip(c).step_by(2) {
+        for &x in pcm[2 * support.start..2 * support.end]
+            .iter()
+            .skip(c)
+            .step_by(2)
+        {
             sum += f64::from(x);
             let hot = x.abs() >= 0.999;
             clipped_samples += u64::from(hot);
@@ -153,14 +170,21 @@ pub(crate) fn inspect(pcm: &[f32], channels: usize) -> Value {
     }
     let mut levels: Vec<_> = pcm
         .chunks(4800)
-        .filter(|chunk| pcm.len() < 4800 || chunk.len() >= 2400)
-        .map(|chunk| chunk.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / chunk.len() as f64)
+        .enumerate()
+        .filter(|(_, chunk)| pcm.len() < 4800 || chunk.len() >= 2400)
+        .map(|(i, chunk)| {
+            if i * 2400 >= support.end || (i + 1) * 2400 <= support.start {
+                0.
+            } else {
+                chunk.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / chunk.len() as f64
+            }
+        })
         .collect();
     levels.sort_unstable_by(f64::total_cmp);
     let percentile = |p: usize| db(levels[(levels.len() * p).div_ceil(100) - 1]);
     let floor = percentile(10);
     let snr = percentile(90).zip(floor).map(|(high, low)| high - low);
-    let power = welch(pcm, &means[..channels]);
+    let power = welch(pcm, &means[..channels], &support);
     let mut bands = [0.; 6];
     for (k, p) in power.iter().enumerate() {
         let hz = k as f64 * HZ;

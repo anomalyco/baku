@@ -20,4 +20,9 @@ libc.workspace = true
 ebur128 = "0.1.11"
 hound = "3.5"
 font8x8 = "0.3"
-rustfft = { version = "6.4.1", default-features = false }
+flate2.workspace = true
+realfft = "3.5.1"
+wide = "1.8"
+
+[dev-dependencies]
+rustfft = "6.4.1"

@@ -1,7 +1,6 @@
 //! Open picture-clock take bundles. The source index preserves handles and edit decisions.
-use crate::{Profile, Project, Timeline, color, mix, parallel, picture::Cut, sound};
-use anyhow::{Result, bail, ensure};
-use exr::prelude::{Encoding, Image, SpecificChannels, Vec2, WritableImage, f16};
+use crate::{Profile, Project, Timeline, mix, parallel, picture::Cut, plate::write_plate, sound};
+use anyhow::{Context, Result, bail, ensure};
 use hound::{SampleFormat, WavSpec, WavWriter};
 use serde_json::{Value, json};
 use std::{
@@ -10,25 +9,6 @@ use std::{
     io::{Seek, SeekFrom, Write},
     path::Path,
 };
-
-fn write_plate(path: &Path, img: &image::RgbImage) -> Result<()> {
-    static LUT: std::sync::LazyLock<[f16; 256]> = std::sync::LazyLock::new(|| {
-        std::array::from_fn(|i| f16::from_f64(color::srgb_eotf(i as u8)))
-    });
-    let lut = &*LUT;
-    let channels = SpecificChannels::rgba(|Vec2(x, y): Vec2<usize>| {
-        let [r, g, b] = img.get_pixel(x as u32, y as u32).0.map(|v| lut[v as usize]);
-        (r, g, b, f16::ONE)
-    });
-    Image::from_encoded_channels(
-        (img.width() as usize, img.height() as usize),
-        Encoding::SMALL_LOSSLESS,
-        channels,
-    )
-    .write()
-    .to_file(path)?;
-    Ok(())
-}
 
 fn write_take(
     dir: &Path,
@@ -180,28 +160,31 @@ fn stems(project: &Project, t: &Timeline, dir: &Path, ids: &[String]) -> Result<
             let mut file = fs::OpenOptions::new().write(true).open(path)?;
             file.seek(SeekFrom::Start(header.len() as u64 + 6 * from as u64))?;
             let mut print = |out: &mut dyn Write| -> Result<()> {
-                let mut data = Vec::with_capacity(sound::BLOCK * 6);
+                let mut data = vec![0; sound::BLOCK * 6];
                 for pos in (from..to).step_by(sound::BLOCK) {
-                    data.clear();
                     let block = mix::Window {
                         start: pos as u64,
                         len: sound::BLOCK.min(to - pos),
                         end: n as u64,
                         keys: &bus,
                     };
+                    let bytes = &mut data[..block.len * 6];
+                    let mut frames = bytes.as_chunks_mut::<6>().0.iter_mut();
                     block.channel(s, &waves[&s.sha256], &mut state, |_, pair| {
-                        for v in pair {
+                        let frame = frames.next().context("long PCM24 tap")?;
+                        for (dst, v) in frame.as_chunks_mut::<3>().0.iter_mut().zip(pair) {
                             ensure!(
                                 v.abs() <= 1.,
                                 "stem {} exceeds PCM24 full scale before mastering",
                                 s.id
                             );
                             let sample = ((v * 8388608.).round() as i32).min(8388607);
-                            data.extend_from_slice(&sample.to_le_bytes()[..3]);
+                            dst.copy_from_slice(&sample.to_le_bytes()[..3]);
                         }
                         Ok(())
                     })?;
-                    out.write_all(&data)?;
+                    ensure!(frames.len() == 0, "short PCM24 tap");
+                    out.write_all(bytes)?;
                 }
                 Ok(())
             };
@@ -209,7 +192,7 @@ fn stems(project: &Project, t: &Timeline, dir: &Path, ids: &[String]) -> Result<
             // prints only, with the picture boundary and dry sidechains pinned.
             if !s.fx.is_empty() && from == lo && to == hi && to - from <= 480_000 {
                 let id =
-                    ba_frames::key("export-pcm24:v1", &(s, n, s.duck.as_ref().map(|_| &keys)))?;
+                    ba_frames::key("export-pcm24:v2", &(s, n, s.duck.as_ref().map(|_| &keys)))?;
                 let pcm = crate::cache::cached(&project.state, &id, || {
                     let mut data = Vec::with_capacity((to - from) * 6);
                     print(&mut data)?;
@@ -307,6 +290,7 @@ fn compose(p: &Project, t: &Timeline, dir: &Path) -> Result<()> {
             bail!("render missing scene frames {frames:?} to the shared store first")
         },
         true,
+        &ba_frames::Versions::default(),
     )?;
     let (files, events, audio) = std::thread::scope(|scope| -> Result<_> {
         let sound = scope.spawn(|| stems(p, t, dir, &[]));
@@ -396,12 +380,17 @@ fn picture(t: &Timeline, dir: &Path, cut: &Cut<'_>) -> Result<(Vec<String>, Vec<
             }
         }
     }
+    let lanes = (workers / (plates.len() + joins.len()).max(1)).max(1);
     parallel::map(plates.len() + joins.len(), workers, |i| {
         if let Some((path, shot, source)) = plates.get(i) {
-            write_plate(path, &cut.source_image(shot, *source)?)
+            write_plate(path, &cut.source_image(shot, *source)?, lanes)
         } else {
             let (path, span, frame) = &joins[i - plates.len()];
-            write_plate(path, &cut.image(*span, *frame, Profile::Sdr.video(t))?)
+            write_plate(
+                path,
+                &cut.image(*span, *frame, Profile::Sdr.video(t))?,
+                lanes,
+            )
         }
     })?;
     Ok((files, events))

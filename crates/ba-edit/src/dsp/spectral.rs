@@ -1,22 +1,34 @@
 //! Stereo-linked log-spectral amplitude estimator. The input clock leads the
 //! presentation clock by the overlap plus the unconsumed portion of a hop.
 //! Both clocks advance only in integer samples, even for non-hop-sized reads.
-use rustfft::{Fft, FftDirection, algorithm::Radix4, num_complex::Complex64};
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex32};
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, f64::consts::PI, sync::LazyLock};
+use std::sync::Arc;
+use std::{cell::RefCell, f32::consts::PI, sync::LazyLock};
+
+use wide::f32x4 as Lanes;
+
+// Materialize vector constants at compile time. Runtime scalar splats
+// inside the bin loop otherwise lower to memset_pattern16 on Apple ARM.
+macro_rules! v {
+    ($n:expr) => {
+        const { Lanes::splat($n) }
+    };
+}
 
 const N: usize = 2048;
 const HOP: usize = N / 4;
 pub(crate) const LOOKAHEAD: usize = N - 1;
 const OVERLAP: usize = N - HOP;
 const BINS: usize = N / 2 + 1;
-const EPS: f64 = 1e-24;
+const GROUPS: usize = BINS.div_ceil(4);
+const EPS: f32 = 1e-24;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Spectral {
-    input: Vec<[u64; 2]>,
-    sum: Vec<[u64; 2]>,
-    pending: Vec<[u64; 2]>,
+    input: Vec<[u32; 2]>,
+    sum: Vec<[u32; 2]>,
+    pending: Vec<[u32; 2]>,
     bins: Vec<Bin>,
     hops: usize,
     #[serde(default)]
@@ -28,25 +40,32 @@ pub(super) struct Spectral {
 struct Bin {
     first: Minimum,
     second: Minimum,
-    noise: u64,
-    prior: u64,
+    noise: [u32; 4],
+    prior: [u32; 4],
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Minimum {
-    smoothed: u64,
-    current: u64,
-    previous: u64,
+    smoothed: [u32; 4],
+    current: [u32; 4],
+    previous: [u32; 4],
+}
+
+fn load(bits: [u32; 4]) -> Lanes {
+    Lanes::from_array(bits.map(f32::from_bits))
+}
+fn bits(v: Lanes) -> [u32; 4] {
+    v.to_array().map(f32::to_bits)
 }
 
 impl Minimum {
-    fn update(&mut self, power: f64, age: usize) -> f64 {
+    fn update(&mut self, power: Lanes, age: usize) -> Lanes {
         let smooth = if age == 0 {
             power
         } else {
-            0.8 * f64::from_bits(self.smoothed) + 0.2 * power
+            v!(0.8) * load(self.smoothed) + v!(0.2) * power
         };
-        self.smoothed = smooth.to_bits();
+        self.smoothed = bits(smooth);
         if age.is_multiple_of(384) {
             self.previous = if age == 0 {
                 self.smoothed
@@ -55,90 +74,100 @@ impl Minimum {
             };
             self.current = self.smoothed;
         }
-        self.current = self.current.min(self.smoothed);
-        smooth / f64::from_bits(self.current.min(self.previous)).max(EPS)
+        let current = load(self.current).fast_min(smooth);
+        self.current = bits(current);
+        smooth / current.fast_min(load(self.previous)).fast_max(v!(EPS))
     }
 }
 
-// Exponential integral E1(x): convergent series near zero and the
-// Abramowitz & Stegun 5.1.56 rational approximation for x >= 1.
-fn e1(x: f64) -> f64 {
-    if x < 1. {
-        let mut sum = -std::f64::consts::EULER_GAMMA - x.ln();
-        let mut term = 1.;
-        for i in 1..=5 {
-            term *= -x / i as f64;
-            sum -= term / i as f64;
-        }
-        // For x <= .005, E1 > 4 and term 6 is at most
-        // .005^6 / (6 * 6!) < 4e-18. Each remaining addend is
-        // smaller than half an ulp, so none changes the legacy sum.
-        if x <= 0.005 {
-            return sum;
-        }
-        for i in 6..=10 {
-            term *= -x / i as f64;
-            sum -= term / i as f64;
-        }
-        sum
-    } else {
-        let p = (((x + 8.5733287401) * x + 18.059016973) * x + 8.6347608925) * x + 0.2677737343;
-        let q = (((x + 9.5733223454) * x + 25.6329561486) * x + 21.0996530827) * x + 3.9584969228;
-        (-x).exp() * p / (x * q)
+// exp(E1(x)/2). Factor out the singular term so the common small-x
+// case needs neither a log nor an exp. The polynomial is the Taylor
+// expansion of exp(sum (-1)^(k+1) x^k / (2 k k!)).
+fn lsa(x: Lanes) -> Lanes {
+    let small = x.simd_lt(Lanes::ONE);
+    let small_gain = {
+        let x = x.fast_min(Lanes::ONE);
+
+        let tail = v!(-1. / 4800.)
+            + x * (v!(-1. / 8100.) + x * (v!(0.00004586325) - x * v!(0.000007071405)));
+        let p =
+            Lanes::ONE + x * (v!(0.5) + x * x * (v!(-1. / 72.) + x * (v!(1. / 288.) + x * tail)));
+        v!(0.749306) * p / x.sqrt()
+    };
+    if small.all() {
+        return small_gain;
     }
+    let mut out = small_gain.to_array();
+    for (v, x) in out.iter_mut().zip(x.to_array()) {
+        if x >= 15. {
+            *v = 1.;
+        } else if x >= 1. {
+            // Abramowitz & Stegun 5.1.56. Beyond 15 the correction
+            // rounds to zero at single precision.
+            let p = (((x + 8.573329) * x + 18.059017) * x + 8.634761) * x + 0.26777375;
+            let q = (((x + 9.573322) * x + 25.632956) * x + 21.099653) * x + 3.958497;
+            *v = (0.5 * (-x).exp() * p / (x * q)).exp();
+        }
+    }
+    Lanes::from_array(out)
 }
 
 impl Bin {
-    fn gain(&mut self, power: f64, background: f64, age: usize, floor: f64) -> f64 {
+    fn gain(&mut self, power: Lanes, background: Lanes, age: usize, floor: f32) -> Lanes {
         // IMCRA variant: second minima exclude probable signal bins from
         // the frequency smoother. Freeze adaptation on a transient.
         let contrast = self.second.update(background, age);
-        let presence = ((contrast - 1.6) / 2.).clamp(0., 1.);
-        let mut noise = f64::from_bits(self.noise);
+        let presence = ((contrast - v!(1.6)) * v!(0.5))
+            .fast_max(Lanes::ZERO)
+            .fast_min(Lanes::ONE);
+        let mut noise = load(self.noise);
         if age == 0 {
             noise = background;
         } else {
-            let speed = if age < 20 { 0.2 } else { 0.035 };
-            let weight = speed * (1. - presence);
+            let speed = if age < 20 { v!(0.2) } else { v!(0.035) };
+            let weight = speed * (Lanes::ONE - presence);
             noise += weight * (power - noise);
         }
-        self.noise = noise.max(EPS).to_bits();
-        let post = (power / (1.7 * noise).max(EPS)).clamp(1e-10, 1e10);
-        let prior = (0.97 * f64::from_bits(self.prior) + 0.03 * (post - 1.).max(0.)).max(1e-5);
-        let w = prior / (1. + prior);
-        let gain = (w * (0.5 * e1(w * post)).exp()).min(1.);
-        self.prior = (gain * gain * post).to_bits();
-        gain.max(floor)
+        self.noise = bits(noise.fast_max(v!(EPS)));
+        let post = (power / (v!(1.7) * noise).fast_max(v!(EPS)))
+            .fast_max(v!(1e-10))
+            .fast_min(v!(1e10));
+        let prior = (v!(0.97) * load(self.prior)
+            + v!(0.03) * (post - Lanes::ONE).fast_max(Lanes::ZERO))
+        .fast_max(v!(1e-5));
+        let w = prior / (Lanes::ONE + prior);
+        let gain = (w * lsa(w * post)).fast_min(Lanes::ONE);
+        self.prior = bits(gain * gain * post);
+        gain.fast_max(Lanes::splat(floor))
     }
 }
 
-// Keep the original scalar radix order and f64 window. A different FFT
-// factorization changes rounding in the decision-directed feedback path.
 struct Plans {
-    forward: Radix4<f64>,
-    inverse: Radix4<f64>,
-    window: [f64; N],
-    scale: f64,
+    forward: Arc<dyn RealToComplex<f32>>,
+    inverse: Arc<dyn ComplexToReal<f32>>,
+    window: [f32; N],
+    scale: f32,
 }
 static PLANS: LazyLock<Plans> = LazyLock::new(|| {
     let window = std::array::from_fn(|i| {
-        ((i as f64 + 0.5) * PI / N as f64).sin() * std::f64::consts::FRAC_1_SQRT_2
+        ((i as f32 + 0.5) * PI / N as f32).sin() * std::f32::consts::FRAC_1_SQRT_2
     });
+    let mut planner = RealFftPlanner::new();
     Plans {
-        forward: Radix4::new(N, FftDirection::Forward),
-        inverse: Radix4::new(N, FftDirection::Inverse),
+        forward: planner.plan_fft_forward(N),
+        inverse: planner.plan_fft_inverse(N),
         scale: scale(&window),
         window,
     }
 });
-fn scale(support: &[f64]) -> f64 {
-    0.5 * (N as f64 / 4.) / support.iter().map(|w| w * w).sum::<f64>()
+fn scale(support: &[f32]) -> f32 {
+    0.5 * (N as f32 / 4.) / support.iter().map(|w| w * w).sum::<f32>()
 }
 
 struct Workspace {
-    time: Vec<Complex64>,
-    scratch: Vec<Complex64>,
-    channels: [Vec<Complex64>; 2],
+    time: Vec<f32>,
+    scratch: Vec<Complex32>,
+    channels: [Vec<Complex32>; 2],
 }
 thread_local! {
     static WORK: RefCell<Workspace> = RefCell::new(Workspace::new());
@@ -148,12 +177,12 @@ impl Workspace {
     fn new() -> Self {
         let len = PLANS
             .forward
-            .get_outofplace_scratch_len()
-            .max(PLANS.inverse.get_outofplace_scratch_len());
+            .get_scratch_len()
+            .max(PLANS.inverse.get_scratch_len());
         Self {
-            time: vec![Complex64::default(); N],
-            scratch: vec![Complex64::default(); len],
-            channels: std::array::from_fn(|_| vec![Complex64::default(); N]),
+            time: vec![0.; N],
+            scratch: vec![Complex32::default(); len],
+            channels: std::array::from_fn(|_| vec![Complex32::default(); BINS]),
         }
     }
 }
@@ -173,27 +202,27 @@ impl Spectral {
         };
         let mut output = Vec::with_capacity(len);
         for x in self.pending.drain(..len.min(self.pending.len())) {
-            output.push(x.map(f64::from_bits));
+            output.push(x.map(|v| f64::from(f32::from_bits(v))));
         }
         if output.len() == len {
             return output;
         }
-        self.bins.resize(BINS, Bin::default());
+        self.bins.resize(GROUPS, Bin::default());
         self.input.resize(N, [0; 2]);
         self.sum.resize(N, [0; 2]);
         WORK.with_borrow_mut(|work| {
             while output.len() < len {
                 self.input.copy_within(HOP.., 0);
                 for x in &mut self.input[OVERLAP..] {
-                    *x = read(offset).map(f64::to_bits);
+                    *x = read(offset).map(|v| (v as f32).to_bits());
                     offset += 1;
                 }
-                self.transform(work, strength, floor);
+                self.transform(work, strength as f32, floor as f32);
                 self.hops += 1;
                 if self.hops > OVERLAP / HOP {
                     for &x in &self.sum[..HOP] {
                         if output.len() < len {
-                            output.push(x.map(f64::from_bits));
+                            output.push(x.map(|v| f64::from(f32::from_bits(v))));
                         } else {
                             self.pending.push(x);
                         }
@@ -206,7 +235,7 @@ impl Spectral {
         output
     }
 
-    fn transform(&mut self, work: &mut Workspace, strength: f64, floor: f64) {
+    fn transform(&mut self, work: &mut Workspace, strength: f32, floor: f32) {
         let Plans {
             forward,
             inverse,
@@ -231,14 +260,16 @@ impl Spectral {
         let count = if mono { 1 } else { 2 };
         for (c, data) in channels[..count].iter_mut().enumerate() {
             for (i, v) in time.iter_mut().enumerate() {
-                *v = Complex64::new(f64::from_bits(self.input[i][c]) * window[i], 0.);
+                *v = f32::from_bits(self.input[i][c]) * window[i];
             }
-            forward.process_outofplace_with_scratch(time, data, scratch);
+            forward
+                .process_with_scratch(time, data, scratch)
+                .expect("fixed FFT dimensions");
         }
         let lead = if self.active < 3 {
             self.input
                 .iter()
-                .take_while(|pair| pair.iter().all(|&x| f64::from_bits(x).abs() < 1e-15))
+                .take_while(|pair| pair.iter().all(|&x| f32::from_bits(x).abs() < 1e-15))
                 .count()
         } else {
             0
@@ -250,33 +281,35 @@ impl Spectral {
         } else {
             scale(&window[lead.min(OVERLAP)..])
         };
-        let power: [f64; BINS] = std::array::from_fn(|k| {
+        let power: [f32; BINS] = std::array::from_fn(|k| {
             scale * (channels[0][k].norm_sqr() + channels[count - 1][k].norm_sqr())
         });
         let gains = self.mask(&power, lead, floor);
-        // One smoothed mask serves both channels and both mirror bins.
-        let mask: [f64; BINS] = std::array::from_fn(|k| {
+        // One smoothed mask serves both channels.
+        let mask: [f32; BINS] = std::array::from_fn(|k| {
             let gain = gains[k].max(smooth(&gains, k));
             1. - strength * (1. - gain)
         });
         for (c, data) in channels[..count].iter_mut().enumerate() {
-            for (i, v) in data.iter_mut().enumerate() {
-                *v *= mask[i.min(N - i)];
+            for (v, gain) in data.iter_mut().zip(&mask) {
+                *v *= *gain;
             }
-            inverse.process_outofplace_with_scratch(data, time, scratch);
+            inverse
+                .process_with_scratch(data, time, scratch)
+                .expect("fixed FFT dimensions");
             for (i, v) in time.iter().enumerate() {
-                let add = v.re * window[i] / N as f64;
+                let add = v * window[i] / N as f32;
                 let pair = &mut self.sum[i];
-                pair[c] = (f64::from_bits(pair[c]) + add).to_bits();
+                pair[c] = (f32::from_bits(pair[c]) + add).to_bits();
                 if mono {
-                    pair[1] = (f64::from_bits(pair[1]) + add).to_bits();
+                    pair[1] = (f32::from_bits(pair[1]) + add).to_bits();
                 }
             }
         }
     }
 
-    fn mask(&mut self, power: &[f64; BINS], lead: usize, floor: f64) -> [f64; BINS] {
-        let total = power.iter().sum::<f64>();
+    fn mask(&mut self, power: &[f32; BINS], lead: usize, floor: f32) -> [f32; BINS] {
+        let total = power.iter().sum::<f32>();
         if total < EPS {
             self.active = 0;
             return [1.; BINS];
@@ -285,45 +318,60 @@ impl Spectral {
             // Bootstrap only on diffuse audio. A partial hop, isolated
             // transient or tonal attack is not a noise profile. Flatness is
             // geometric/arithmetical mean power; use crest for flat impulses.
-            let mean = total / BINS as f64;
+            let mean = total / BINS as f32;
             let flatness =
-                (power.iter().map(|&p| p.max(EPS).ln()).sum::<f64>() / BINS as f64).exp() / mean;
-            let mut peak = 0f64;
+                (power.iter().map(|&p| p.max(EPS).ln()).sum::<f32>() / BINS as f32).exp() / mean;
+            let mut peak = 0f32;
             let mut energy = 0.;
             for pair in &self.input[lead..] {
-                let p = pair.iter().map(|&v| f64::from_bits(v).powi(2)).sum::<f64>();
+                let p = pair.iter().map(|&v| f32::from_bits(v).powi(2)).sum::<f32>();
                 peak = peak.max(p);
                 energy += p;
             }
-            if lead > OVERLAP || flatness < 0.12 || peak * (N - lead) as f64 > 64. * energy {
+            if lead > OVERLAP || flatness < 0.12 || peak * (N - lead) as f32 > 64. * energy {
                 return [1.; BINS];
             }
             self.bins.fill(Bin::default());
         }
         let age = self.active;
         self.active += 1;
-        // Two zero guard cells avoid rechecking both edges for each bin.
-        let mut quiet = [(0., 0u8); BINS + 2];
-        for (k, b) in self.bins.iter_mut().enumerate() {
-            if b.first.update(smooth(power, k), age) < 3. {
-                quiet[k + 1] = (power[k], 1);
-            }
+        // Four adjacent bins share the hop clock, never their estimator
+        // history. Replicate edges for smoothing; exclude padding from the
+        // quiet-neighbour average, including the final partial vector.
+        const LEN: usize = 4 * GROUPS + 2;
+        let mut padded = [0.; LEN];
+        padded[1..=BINS].copy_from_slice(power);
+        padded[0] = power[0];
+        padded[BINS + 1] = power[BINS - 1];
+        let mut quiet = [0.; LEN];
+        let mut counts = [0.; LEN];
+        let four = |a: &[f32; LEN], k: usize| Lanes::from_array(a[k..k + 4].try_into().unwrap());
+        let smooth = |k| {
+            v!(0.25) * (four(&padded, k) + v!(2.) * four(&padded, k + 1) + four(&padded, k + 2))
+        };
+        for (i, b) in self.bins.iter_mut().enumerate() {
+            let k = 4 * i;
+            let mask = b.first.update(smooth(k), age).simd_lt(v!(3.));
+            quiet[k + 1..k + 5].copy_from_slice(&(mask & four(&padded, k + 1)).to_array());
+            counts[k + 1..k + 5].copy_from_slice(&(mask & Lanes::ONE).to_array());
         }
-        let mut gains = [0.; BINS];
-        for (k, b) in self.bins.iter_mut().enumerate() {
-            let [left, center, right] = [quiet[k], quiet[k + 1], quiet[k + 2]];
-            let count = left.1 + center.1 + right.1;
-            let background = if count > 0 {
-                (left.0 + center.0 + right.0) / f64::from(count)
-            } else {
-                smooth(power, k)
-            };
-            gains[k] = b.gain(power[k], background, age, floor);
+        quiet[BINS + 1] = 0.;
+        counts[BINS + 1] = 0.;
+        let mut gains = [0.; 4 * GROUPS];
+        for (i, b) in self.bins.iter_mut().enumerate() {
+            let k = 4 * i;
+            let sum = |a| four(a, k) + four(a, k + 1) + four(a, k + 2);
+            let count = sum(&counts);
+            let background = count
+                .simd_gt(Lanes::ZERO)
+                .select(sum(&quiet) / count.fast_max(Lanes::ONE), smooth(k));
+            let gain = b.gain(four(&padded, k + 1), background, age, floor);
+            gains[k..k + 4].copy_from_slice(&gain.to_array());
         }
-        gains
+        gains[..BINS].try_into().unwrap()
     }
 }
 
-fn smooth(values: &[f64; BINS], k: usize) -> f64 {
+fn smooth(values: &[f32; BINS], k: usize) -> f32 {
     0.25 * (values[k.saturating_sub(1)] + 2. * values[k] + values[(k + 1).min(BINS - 1)])
 }

@@ -12,6 +12,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
+mod versions;
+pub use versions::Versions;
 mod prune;
 mod stage;
 use stage::Stage;
@@ -186,6 +188,7 @@ pub fn runs(frames: &[i32], step: i32, limit: usize) -> impl Iterator<Item = &[i
 // chunks and insist on stream end, even if the display decoder sees pixels.
 struct RasterStream {
     z: flate2::Decompress,
+    buffer: Vec<u8>,
     expected: u64,
     finished: bool,
 }
@@ -234,6 +237,8 @@ impl RasterStream {
         };
         Ok(Self {
             z: flate2::Decompress::new(true),
+            // Reuse a bounded inflate buffer across all the IDAT chunks.
+            buffer: vec![0; expected.min(128 * 1024) as usize],
             expected,
             finished: false,
         })
@@ -241,7 +246,6 @@ impl RasterStream {
 
     fn feed(&mut self, mut input: &[u8], last: bool) -> Result<()> {
         use flate2::{FlushDecompress, Status};
-        let mut buf = [0; 16384];
         while !input.is_empty() || (last && !self.finished) {
             ensure!(!self.finished, "trailing PNG image data");
             let before = (self.z.total_in(), self.z.total_out());
@@ -252,7 +256,7 @@ impl RasterStream {
             };
             let status = self
                 .z
-                .decompress(input, &mut buf, flush)
+                .decompress(input, &mut self.buffer, flush)
                 .context("bad PNG zlib stream")?;
             input = &input[(self.z.total_in() - before.0) as usize..];
             ensure!(
@@ -478,6 +482,25 @@ impl Store {
         pinned: impl Fn(i32) -> &'a Receipt + Sync,
         restore: impl Fn(i32) -> Result<Vec<u8>> + Sync,
     ) -> Result<(Manifest, Report)> {
+        self.resolve_pinned_with(
+            proof,
+            frames,
+            |f| Ok(pinned(f)),
+            restore,
+            &Versions::default(),
+        )
+    }
+
+    /// Build-only memoization. The reel page still independently pins
+    /// every field of the receipt, including the compressed byte digest.
+    pub fn resolve_pinned_with<'a>(
+        &self,
+        proof: &Frozen,
+        frames: &[i32],
+        pinned: impl Fn(i32) -> Result<&'a Receipt> + Sync,
+        restore: impl Fn(i32) -> Result<Vec<u8>> + Sync,
+        versions: &Versions,
+    ) -> Result<(Manifest, Report)> {
         ensure!(
             !frames.is_empty() && frames.windows(2).all(|p| p[0] < p[1]),
             "expected ordered unique frames"
@@ -505,37 +528,49 @@ impl Store {
             proof.size,
             frames,
             |f| {
-                let r = pinned(f);
+                let r = pinned(f)?;
                 ensure!(
                     r.frame == f && r.key == proof.frame_key(f)?,
                     "wrong pinned frame {f}"
                 );
                 let path = self.receipt(&r.key);
                 let blob = self.blob(r)?;
-                if let Ok(data) = fs::read(&path)
-                    && let Ok(found) = serde_json::from_slice::<Receipt>(&data)
-                {
-                    if found == *r {
-                        if let Ok(bytes) = read_png(&blob)
-                            && bytes.len() as u64 == r.bytes
-                            && sha256(&bytes) == r.blob
-                        {
-                            return Ok((found, None));
-                        }
-                    } else if let Ok((other, _)) = self.hit(proof, f, &path) {
-                        // A shared render can use different PNG compression.
-                        // Its pixels still have to match the editorial pin.
-                        ensure!(other.pixels == r.pixels, "pixel drift at frame {f}");
-                        return Ok((other, None));
+                let pin = key("sealed-receipt:v1", r)?;
+                let check_receipt = || {
+                    versions.verify(&path, &pin, || {
+                        let found: Receipt = serde_json::from_slice(&fs::read(&path)?)?;
+                        ensure!(found == *r, "different receipt");
+                        Ok(())
+                    })
+                };
+                let check_blob = || {
+                    versions.verify(&blob, &r.blob, || {
+                        let bytes = read_png(&blob)?;
+                        ensure!(
+                            bytes.len() as u64 == r.bytes && sha256(&bytes) == r.blob,
+                            "changed PNG"
+                        );
+                        Ok(())
+                    })
+                };
+                if check_receipt().is_ok() {
+                    if check_blob().is_ok() {
+                        return Ok((r.clone(), None));
                     }
+                } else if let Ok((other, _)) = self.hit(proof, f, &path) {
+                    // A shared render can use different PNG compression.
+                    ensure!(other.pixels == r.pixels, "pixel drift at frame {f}");
+                    return Ok((other, None));
                 }
                 let rejected = path.exists();
                 let bytes = restore(f)?;
                 ensure!(verify(proof, f, &bytes)? == *r, "changed pinned frame {f}");
-                if file_hash(&blob).ok().as_ref() != Some(&r.blob) {
+                if check_blob().is_err() {
                     replace(&blob, &bytes)?;
+                    check_blob()?;
                 }
                 replace(&path, &serde_json::to_vec_pretty(r)?)?;
+                check_receipt()?;
                 Ok((r.clone(), Some(rejected)))
             },
             |f, (r, miss)| {

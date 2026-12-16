@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Cursor,
+    io::{Cursor, Read, Seek, SeekFrom},
+    ops::Range,
 };
 
 pub(crate) const BLOCK: usize = 24_000;
@@ -151,36 +152,125 @@ pub(crate) fn wave(project: &Project, s: &Stem) -> Result<Vec<f32>> {
 }
 
 pub(crate) fn decode_wave(bytes: &[u8]) -> Result<Vec<f32>> {
-    Ok(decode_with_channels(bytes)?.0)
+    Ok(decode_with_channels(Cursor::new(bytes))?.pcm)
 }
 
-pub(crate) fn decode_with_channels(bytes: &[u8]) -> Result<(Vec<f32>, usize)> {
-    let mut wav = WavReader::new(Cursor::new(bytes)).context("expected 48 kHz WAV")?;
+pub(crate) struct Wave {
+    pub pcm: Vec<f32>,
+    pub channels: usize,
+    // Frame range outside of which every sample is digital zero.
+    pub support: Range<usize>,
+}
+
+pub(crate) fn decode_with_channels(input: impl Read + Seek) -> Result<Wave> {
+    // Hound validates RIFF, fmt (including extensible), sample and channel
+    // alignment. Its reader stops immediately after the data chunk length.
+    let wav = WavReader::new(input).context("expected 48 kHz WAV")?;
     let spec = wav.spec();
     ensure!(
         spec.sample_rate == 48000 && (1..=2).contains(&spec.channels),
         "expected mono/stereo 48 kHz WAV"
     );
-    let pcm = match (spec.sample_format, spec.bits_per_sample) {
-        (SampleFormat::Float, 32) => wav.samples::<f32>().collect::<hound::Result<Vec<f32>>>()?,
-        (SampleFormat::Int, bits @ (16 | 24 | 32)) => {
-            let norm = (1_u32 << (bits - 1)) as f32;
-            wav.samples::<i32>()
-                .map(|s| s.map(|v| v as f32 / norm))
-                .collect::<hound::Result<_>>()?
-        }
-        _ => bail!("unsupported WAV depth; expected PCM16/24/32 or float32"),
-    };
+    let channels = usize::from(spec.channels);
+    let frames = wav.duration() as usize;
+    ensure!(frames > 0, "invalid PCM");
+    let mut reader = wav.into_inner();
+    let start = reader.seek(SeekFrom::Current(-4))? + 4;
+    let mut size = [0; 4];
+    reader.read_exact(&mut size)?;
+    let len = u32::from_le_bytes(size) as usize;
     ensure!(
-        !pcm.is_empty() && pcm.iter().all(|v| v.is_finite()),
-        "invalid PCM"
+        reader.seek(SeekFrom::End(0))? >= start + len as u64,
+        "truncated WAV data"
     );
-    let stereo = if spec.channels == 1 {
-        pcm.into_iter().flat_map(|x| [x, x]).collect()
-    } else {
-        pcm
-    };
-    Ok((stereo, usize::from(spec.channels)))
+    reader.seek(SeekFrom::Start(start))?;
+    let stride = len / frames;
+    let width = stride / channels;
+    ensure!(
+        matches!(
+            (spec.sample_format, spec.bits_per_sample, width),
+            (SampleFormat::Float, 32, 4)
+                | (SampleFormat::Int, 16, 2)
+                | (SampleFormat::Int, 24, 3 | 4)
+                | (SampleFormat::Int, 32, 4)
+        ),
+        "unsupported WAV depth; expected PCM16/24/32 or float32"
+    );
+    let mut pcm = vec![0.; frames * 2];
+    // Keep the complete record clock, but never materialize another
+    // file-sized byte buffer or fault in PCM pages for digital silence.
+    let mut buf = vec![0; stride * 8192];
+    let mut support = frames..0;
+    for start in (0..frames).step_by(8192) {
+        let end = (start + 8192).min(frames);
+        let src = &mut buf[..(end - start) * stride];
+        reader.read_exact(src)?;
+        if src.iter().fold(0u8, |acc, b| acc | b) == 0 {
+            continue;
+        }
+        support.start = support.start.min(start);
+        support.end = end;
+        decode_chunk(
+            src,
+            &mut pcm[2 * start..2 * end],
+            channels,
+            spec.sample_format,
+            spec.bits_per_sample,
+            width,
+        )?;
+    }
+    if support.is_empty() {
+        support = 0..0;
+    }
+    Ok(Wave {
+        pcm,
+        channels,
+        support,
+    })
+}
+
+fn decode_chunk(
+    src: &[u8],
+    dest: &mut [f32],
+    channels: usize,
+    format: SampleFormat,
+    bits: u16,
+    width: usize,
+) -> Result<()> {
+    fn convert<const N: usize>(
+        src: &[u8],
+        dest: &mut [f32],
+        channels: usize,
+        decode: impl Fn([u8; N]) -> f32,
+    ) {
+        let samples = src.as_chunks::<N>().0;
+        if channels == 2 {
+            for (out, &s) in dest.iter_mut().zip(samples) {
+                *out = decode(s);
+            }
+        } else {
+            for (out, &s) in dest.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
+                *out = [decode(s); 2];
+            }
+        }
+    }
+    let i24 = |[a, b, c]: [u8; 3]| i32::from_le_bytes([0, a, b, c]) as f32 / 2147483648.;
+    match (format, bits, width) {
+        (SampleFormat::Float, 32, 4) => {
+            convert(src, dest, channels, f32::from_le_bytes);
+            ensure!(dest.iter().all(|v| v.is_finite()), "invalid PCM");
+        }
+        (SampleFormat::Int, 16, 2) => convert(src, dest, channels, |s| {
+            i16::from_le_bytes(s) as f32 / 32768.
+        }),
+        (SampleFormat::Int, 24, 3) => convert(src, dest, channels, i24),
+        (SampleFormat::Int, 24, 4) => convert(src, dest, channels, |[a, b, c, _]| i24([a, b, c])),
+        (SampleFormat::Int, 32, 4) => convert(src, dest, channels, |s| {
+            i32::from_le_bytes(s) as f32 / 2147483648.
+        }),
+        _ => bail!("unsupported WAV depth; expected PCM16/24/32 or float32"),
+    }
+    Ok(())
 }
 
 // Cache the calibration-independent print. Keep the end checkpoint with
@@ -193,7 +283,7 @@ fn master_inserts(
     fx: &[crate::dsp::Fx],
     artifacts: &mut Vec<(String, String)>,
 ) -> Result<()> {
-    let recipe = key("master-inserts:v1", &(blocks, fx))?;
+    let recipe = key("master-inserts:v2", &(blocks, fx))?;
     let mut chain = crate::dsp::Chain::default();
     let frames = pcm.as_chunks_mut::<2>().0;
     for (i, start) in (0..frames.len()).step_by(BLOCK).enumerate() {
@@ -230,19 +320,26 @@ fn master_inserts(
     Ok(())
 }
 
-pub(crate) fn check_inputs(project: &Project, t: &Timeline, n: usize) -> Result<()> {
+pub(crate) fn check_inputs(
+    project: &Project,
+    t: &Timeline,
+    n: usize,
+    versions: &ba_frames::Versions,
+) -> Result<()> {
     let mut checked = BTreeSet::new();
-    for s in t.stems.iter().filter(|s| mix::active(s, 0, n)) {
-        if !checked.insert((&s.source, &s.sha256)) {
-            continue;
-        }
-        ensure!(
-            file_hash(&project.media(&s.source)?)? == s.sha256,
-            "changed stem: {}",
-            s.id
-        );
-    }
-
+    let stems: Vec<_> = t
+        .stems
+        .iter()
+        .filter(|s| mix::active(s, 0, n) && checked.insert((&s.source, &s.sha256)))
+        .collect();
+    crate::parallel::map(stems.len(), crate::parallel::workers(0), |i| {
+        let s = stems[i];
+        let path = project.media(&s.source)?;
+        versions.verify(&path, &s.sha256, || {
+            ensure!(file_hash(&path)? == s.sha256, "changed stem: {}", s.id);
+            Ok(())
+        })
+    })?;
     Ok(())
 }
 
@@ -257,7 +354,7 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
     let mut depth = 0f32;
     let mut duck_events = 0;
     let mut artifacts = Vec::new();
-    check_inputs(project, t, n)?;
+    check_inputs(project, t, n, &ba_frames::Versions::default())?;
     for start in (0..n).step_by(BLOCK) {
         let len = BLOCK.min(n - start);
         let start = start as u64;
@@ -276,7 +373,7 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
                 .any(|s| s.fx.iter().any(crate::dsp::Fx::looks_ahead))
                 .then(|| n.min(start as usize + len + crate::dsp::LOOKAHEAD));
             key(
-                "pcm48.stereo:fx2",
+                "pcm48.stereo:fx3",
                 &(
                     start,
                     len,
@@ -366,7 +463,7 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
         let domain = if t.mastering.fx.is_empty() {
             "master48:v1"
         } else {
-            "master48:fx2"
+            "master48:fx3"
         };
         let recipe = key(domain, &(&blocks, &t.mastering, calibration))?;
         for (i, samples) in pcm.chunks(2 * BLOCK).enumerate() {
@@ -405,7 +502,7 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
         key("aac-lc.192k:v1", &print_key)?
     } else {
         key(
-            "aac-lc.192k:fx2",
+            "aac-lc.192k:fx3",
             &(print_key, &t.mastering, calibration, inserts),
         )?
     };
@@ -607,6 +704,110 @@ mod tests {
         let extended = render(&p, &t, Calibration::default())?;
         assert_ne!(short.proof.pcm_keys[0], extended.proof.pcm_keys[0]);
         assert!(extended.pcm[48000] > 0.1);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pcm_tests {
+    use super::*;
+    use hound::{WavSpec, WavSpecEx, WavWriter};
+
+    fn encoded(bits: u16, width: u16, channels: u16, float: bool) -> Result<Vec<u8>> {
+        let spec = WavSpecEx {
+            spec: WavSpec {
+                channels,
+                sample_rate: 48_000,
+                bits_per_sample: bits,
+                sample_format: if float {
+                    SampleFormat::Float
+                } else {
+                    SampleFormat::Int
+                },
+            },
+            bytes_per_sample: width,
+        };
+        let mut bytes = Vec::new();
+        let mut writer = WavWriter::new_with_spec_ex(Cursor::new(&mut bytes), spec)?;
+        let max = ((1_i64 << (bits - 1)) - 1) as i32;
+        for sample in [-max - 1, -1, 0, 1, max, 0] {
+            if float {
+                writer.write_sample(sample as f32 / max as f32)?;
+            } else {
+                writer.write_sample(sample)?;
+            }
+        }
+        writer.finalize()?;
+        Ok(bytes)
+    }
+
+    #[test]
+    fn bulk_decode_matches_hound_and_stops_at_data_end() -> Result<()> {
+        for (bits, width, float) in [
+            (16, 2, false),
+            (24, 3, false),
+            (24, 4, false),
+            (32, 4, false),
+            (32, 4, true),
+        ] {
+            for channels in [1, 2] {
+                let mut bytes = encoded(bits, width, channels, float)?;
+                assert!(decode_wave(&bytes[..bytes.len() - 1]).is_err());
+                bytes.extend_from_slice(b"JUNK\x04\0\0\0test");
+                let mut wav = WavReader::new(&bytes[..])?;
+                let samples: Vec<_> = if float {
+                    wav.samples::<f32>().collect::<hound::Result<_>>()?
+                } else {
+                    wav.samples::<i32>()
+                        .map(|v| v.map(|v| v as f32 / (1u32 << (bits - 1)) as f32))
+                        .collect::<hound::Result<_>>()?
+                };
+                let expected = if channels == 1 {
+                    samples.into_iter().flat_map(|x| [x, x]).collect()
+                } else {
+                    samples
+                };
+                assert_eq!(decode_wave(&bytes)?, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_decode_rejects_partial_frames_and_nonfinite_samples() -> Result<()> {
+        let mut wav = encoded(32, 4, 2, true)?;
+        let n = wav.len();
+        wav[n - 4..].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(decode_wave(&wav).is_err());
+        wav[n - 4..].copy_from_slice(&0f32.to_le_bytes());
+        for len in [0u32, 20, 22, 28] {
+            wav[n - 28..n - 24].copy_from_slice(&len.to_le_bytes());
+            assert!(decode_wave(&wav).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_analysis_preserves_meter_and_global_timing() -> Result<()> {
+        let mut pcm = vec![0.; 480_000];
+        for i in 130_000..174_000 {
+            pcm[i * 2] = (i as f32 * 0.053).sin() * 0.25;
+        }
+        let support = 130_000..174_000;
+        let full = crate::meter::measure(&pcm)?;
+        let sparse = crate::meter::measure_supported(&pcm, support.clone())?;
+        assert_eq!(sparse.peak_sample, full.peak_sample);
+        assert_eq!(sparse.rms_dbfs, full.rms_dbfs);
+        assert_eq!(sparse.true_peak_dbtp, full.true_peak_dbtp);
+        assert!((sparse.lufs.unwrap() - full.lufs.unwrap()).abs() < 1e-9);
+        let inspect = |range| crate::diagnostics::inspect_supported(&pcm, 2, range);
+        let (a, b) = (inspect(0..pcm.len() / 2), inspect(support));
+        assert_eq!(a["warnings"], b["warnings"]);
+        for (band, value) in a["bands_dbfs"].as_object().unwrap() {
+            assert!(
+                (value.as_f64().unwrap() - b["bands_dbfs"][band].as_f64().unwrap()).abs() < 1e-6
+            );
+        }
         Ok(())
     }
 }

@@ -272,16 +272,19 @@ dependencies = [
  "blake3",
  "ebur128",
  "exr",
+ "flate2",
  "font8x8",
  "hound",
  "image",
  "libc",
  "libloading 0.9.1",
+ "realfft",
  "rustfft",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "wide",
 ]
 
 [[package]]
@@ -4024,6 +4027,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "realfft"
+version = "3.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "538895ccf2006b473aafbe8d72770e21038961ab67aae34f3c577485fc703a7d"
+dependencies = [
+ "rustfft",
+]
+
+[[package]]
 name = "redb"
 version = "4.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5738,6 +5750,15 @@ dependencies = [
  "raw-window-handle",
  "static_assertions",
  "web-sys",
+]
+
+[[package]]
+name = "wide"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbd369bff78f02972ae98b7c4f78e737b626266f55d779fb1e40e91babb72a09"
+dependencies = [
+ "bytemuck",
 ]
 
 [[package]]

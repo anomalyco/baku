@@ -27,6 +27,7 @@ pub mod mp4;
 pub mod paint;
 mod parallel;
 mod picture;
+mod plate;
 mod project;
 mod reel;
 mod request;

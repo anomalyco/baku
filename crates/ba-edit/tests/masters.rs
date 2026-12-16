@@ -484,3 +484,52 @@ fn warm_build_rechecks_master_proof_and_sealed_png_bytes() -> Result<()> {
     p.verify(None)?;
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the bundled FFmpeg SDK"]
+fn warm_build_rejects_same_length_edits_with_restored_mtime() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    RgbImage::from_pixel(96, 64, Rgb([45, 153, 67])).save(root.join("still.png"))?;
+    let p = Project::open(root)?;
+    p.init(serde_json::from_value(json!({
+        "schema":"baku.edit/1","rate":[24,1],"canvas":[96,64],
+        "shots":{"s":{"pick":"a","takes":{"a":{"available":[0,1],"source":{"kind":"png","images":"still.png"}}}}},
+        "clips":[{"id":"c","shot":"s","at":[0,24],"ramp":[[0,0],[24,0]]}]
+    }))?)?;
+    p.build(None)?;
+    let warm = p.build(None)?;
+    let change = |file: &std::path::Path| -> Result<Vec<u8>> {
+        let old = fs::read(file)?;
+        let stamp = file.metadata()?.modified()?;
+        let mut edited = old.clone();
+        edited[old.len() / 2] ^= 1;
+        fs::write(file, edited)?;
+        fs::File::options()
+            .write(true)
+            .open(file)?
+            .set_modified(stamp)?;
+        assert_eq!(file.metadata()?.modified()?, stamp);
+        Ok(old)
+    };
+    let master = |b: &ba_edit::Build| root.join("masters").join(&b.generation).join("sdr.mp4");
+    let old = change(&master(&warm))?;
+    let rebuilt = p.build(None)?;
+    assert_eq!(fs::read(master(&rebuilt))?, old);
+    let obj = root
+        .join(".baku-edit/objects")
+        .join(&warm.movies[0].segments[0].recipe);
+    let old = change(&obj)?;
+    assert!(p.build(None)?.movies[0].segments[0].encoded);
+    assert_eq!(fs::read(obj)?, old);
+    let first =
+        |dir: &str| -> Result<_> { Ok(fs::read_dir(root.join(dir))?.next().unwrap()?.path()) };
+    let png = first(".baku-edit/source/blobs")?;
+    let old = change(&png)?;
+    assert_eq!(p.build(None)?.sources["s"].rejected, 1);
+    assert_eq!(fs::read(png)?, old);
+    let source = first("media/blobs")?;
+    change(&source)?;
+    assert!(p.build(None).is_err());
+    Ok(())
+}

@@ -16,7 +16,7 @@ anyhow.workspace = true
 tempfile.workspace = true
 image.workspace = true
 crc32fast = "1"
-flate2 = "1"
+flate2.workspace = true
 
 # sha2 0.10 gates ARMv8 SHA instructions behind this feature. Full-length
 # aligned WAVs and verified plate caches can each span many GiB.
