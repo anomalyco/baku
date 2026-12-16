@@ -214,12 +214,4 @@ if (preferred) {
   $('.downloads .primary').classList.remove('primary');
   $(`[data-href="downloads.${preferred}.href"]`).classList.add('primary');
 }
-fetch('/release/baku/cli/stable.json')
-  .then((r) => (r.ok ? r.json() : null))
-  .then((j) => {
-    const v = j?.release?.version;
-    const el = $('.download-version');
-    if (v && el) el.textContent = `Baku v${v}`;
-  })
-  .catch(() => {});
 if (cls.contains('gl')) startGL();
