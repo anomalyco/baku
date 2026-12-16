@@ -27,7 +27,7 @@ struct ShallowWaterParams {
 @group(0) @binding(1) var<storage, read_write> state_a: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> state_b: array<vec4<f32>>;
 
-const H_DRY: f32 = 1e-4;
+const H_DRY: f32 = 1e-7;
 const MAX_VEL: f32 = 25.0;
 
 fn idx2(x: u32, y: u32, nx: u32) -> u32 {
@@ -40,51 +40,33 @@ struct SwFlux {
   fqy: f32,
 };
 
-// Conservative Local Lax-Friedrichs (Rusanov) numerical flux across face L | R
-// along axis (0 = X, 1 = Y). Identical evaluation by both adjacent cells!
-fn rusanov_flux(sL: vec4<f32>, sR: vec4<f32>, g: f32, axis: u32) -> SwFlux {
-  let hL = max(sL.x, 0.0);
-  let hR = max(sR.x, 0.0);
-  let uL = select(0.0, clamp(sL.y / max(hL, H_DRY), -MAX_VEL, MAX_VEL), hL > H_DRY);
-  let vL = select(0.0, clamp(sL.z / max(hL, H_DRY), -MAX_VEL, MAX_VEL), hL > H_DRY);
-  let uR = select(0.0, clamp(sR.y / max(hR, H_DRY), -MAX_VEL, MAX_VEL), hR > H_DRY);
-  let vR = select(0.0, clamp(sR.z / max(hR, H_DRY), -MAX_VEL, MAX_VEL), hR > H_DRY);
-
-  let qxL = hL * uL; let qyL = hL * vL;
-  let qxR = hR * uR; let qyR = hR * vR;
-
-  let cL = sqrt(g * hL);
-  let cR = sqrt(g * hR);
-
-  var fl_h = 0.0; var fl_qx = 0.0; var fl_qy = 0.0;
-  var fr_h = 0.0; var fr_qx = 0.0; var fr_qy = 0.0;
-  var smax = 0.0;
-
-  if (axis == 0u) {
-    fl_h = qxL;
-    fl_qx = qxL * uL + 0.5 * g * hL * hL;
-    fl_qy = qxL * vL;
-    fr_h = qxR;
-    fr_qx = qxR * uR + 0.5 * g * hR * hR;
-    fr_qy = qxR * vR;
-    smax = max(abs(uL) + cL, abs(uR) + cR);
-  } else {
-    fl_h = qyL;
-    fl_qx = qyL * uL;
-    fl_qy = qyL * vL + 0.5 * g * hL * hL;
-    fr_h = qyR;
-    fr_qx = qyR * uR;
-    fr_qy = qyR * vR + 0.5 * g * hR * hR;
-    smax = max(abs(vL) + cL, abs(vR) + cR);
-  }
-
-  var f: SwFlux;
-  f.fh  = 0.5 * (fl_h  + fr_h)  - 0.5 * smax * (hR  - hL);
-  f.fqx = 0.5 * (fl_qx + fr_qx) - 0.5 * smax * (qxR - qxL);
-  f.fqy = 0.5 * (fl_qy + fr_qy) - 0.5 * smax * (qyR - qyL);
-  return f;
+// Audusse hydrostatic reconstruction at the higher bed. Retain the
+// original velocities, not the original momenta, in the cut columns.
+// The side pressure correction is g/2*(h_cell²-h_side²); the h_cell²
+// terms cancel between opposite faces. Factor the remaining difference
+// of squares so resting water has exactly zero pressure residual.
+fn rusanov_flux(l:vec4<f32>, r:vec4<f32>, g:f32, axis:u32, side:f32) -> SwFlux {
+  let sill=max(l.w,r.w);
+  let hl=max(l.x+(l.w-sill),0.);
+  let hr=max(r.x+(r.w-sill),0.);
+  let vl=clamp(l.yz/max(l.x,H_DRY),vec2<f32>(-MAX_VEL),vec2<f32>(MAX_VEL));
+  let vr=clamp(r.yz/max(r.x,H_DRY),vec2<f32>(-MAX_VEL),vec2<f32>(MAX_VEL));
+  let ul=vl[axis];
+  let ur=vr[axis];
+  let speed=max(abs(ul)+sqrt(g*hl),abs(ur)+sqrt(g*hr));
+  let a=0.5*hl*(ul+speed);
+  let b=0.5*hr*(ur-speed);
+  let pressure=side*0.25*g*(hr-hl)*(hr+hl);
+  let normal=select(vec2<f32>(1.,0.),vec2<f32>(0.,1.),axis==1u);
+  // The frame CFL estimate predates rain/impact injection. Limit the
+  // shared flux to <1/4 of the donor column per face even on that step.
+  let mass=a+b;
+  let budget=0.249*params.origin_dx_dy[axis+2u]/params.phys.y;
+  let limited=clamp(mass,-budget*r.x,budget*l.x);
+  let scale=select(1.,abs(limited)/max(abs(mass),1e-30),limited!=mass);
+  let q=(a*vl+b*vr)*scale+normal*pressure;
+  return SwFlux(limited,q.x,q.y);
 }
-
 @compute @workgroup_size(128)
 fn sw_step_flux(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let nx = params.dims.x;
@@ -97,7 +79,7 @@ fn sw_step_flux(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_work
   let y = id / nx;
   let dx = max(params.origin_dx_dy.z, 1e-6);
   let dy = max(params.origin_dx_dy.w, 1e-6);
-  let g = max(params.phys.x, 0.1);
+  let g = params.phys.x;
   let dt = max(params.phys.y, 0.0);
   let drag = max(params.phys.z, 0.0);
 
@@ -108,19 +90,15 @@ fn sw_step_flux(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_work
   let sD = select(vec4<f32>(sC.x, sC.y, -sC.z, sC.w), state_a[idx2(x, y - 1u, nx)], y > 0u);
   let sU = select(vec4<f32>(sC.x, sC.y, -sC.z, sC.w), state_a[idx2(x, y + 1u, nx)], y + 1u < ny);
 
-  let fxL = rusanov_flux(sL, sC, g, 0u);
-  let fxR = rusanov_flux(sC, sR, g, 0u);
-  let fyD = rusanov_flux(sD, sC, g, 1u);
-  let fyU = rusanov_flux(sC, sU, g, 1u);
+  let fxL = rusanov_flux(sL, sC, g, 0u, -1.);
+  let fxR = rusanov_flux(sC, sR, g, 0u, 1.);
+  let fyD = rusanov_flux(sD, sC, g, 1u, -1.);
+  let fyU = rusanov_flux(sC, sU, g, 1u, 1.);
 
   let h_new = max(sC.x - dt * ((fxR.fh - fxL.fh) / dx + (fyU.fh - fyD.fh) / dy), 0.0);
 
-  // Bathymetry slope source: -g * H * grad(b)
-  let db_dx = (sR.w - sL.w) / (2.0 * dx);
-  let db_dy = (sU.w - sD.w) / (2.0 * dy);
-
-  var qx_new = sC.y - dt * ((fxR.fqx - fxL.fqx) / dx + (fyU.fqx - fyD.fqx) / dy + g * sC.x * db_dx);
-  var qy_new = sC.z - dt * ((fxR.fqy - fxL.fqy) / dx + (fyU.fqy - fyD.fqy) / dy + g * sC.x * db_dy);
+  var qx_new = sC.y - dt * ((fxR.fqx - fxL.fqx) / dx + (fyU.fqx - fyD.fqx) / dy);
+  var qy_new = sC.z - dt * ((fxR.fqy - fxL.fqy) / dx + (fyU.fqy - fyD.fqy) / dy);
 
   // Viscous / bottom friction + optional absorbing sponge border
   var damp = drag;
@@ -136,6 +114,14 @@ fn sw_step_flux(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_work
   qx_new = qx_new * decay;
   qy_new = qy_new * decay;
 
+  // Semi-implicit Manning drag: freeze |u*| and solve for q^(n+1).
+  let cf=params.impact_mom.x;
+  if (cf>0. && h_new>H_DRY) {
+    let speed=length(vec2<f32>(qx_new,qy_new))/h_new;
+    let resistance=1.+dt*cf*speed/pow(h_new,4./3.);
+    qx_new/=resistance;
+    qy_new/=resistance;
+  }
   if (h_new <= H_DRY) {
     qx_new = 0.0;
     qy_new = 0.0;
@@ -218,7 +204,7 @@ fn discharge(i:u32,j:u32,a:u32,d:f32)->f32{
     curvature+=q[a+1u]-p[a+1u];
   }
   let velocity=(p[a+1u]+visc*curvature)/max(h,1e-6);
-  let grad=(right-left+0.58*(b.z-f.z))/d;
+  let grad=(max(right-sill,0.)-max(left-sill,0.)+0.58*(b.z-f.z))/d;
   let grip=clamp(0.5*(b.w+f.w)*52.*dt,0.,1.);
   let u=mix(velocity*exp(-params.phys.z*dt)-dt*g*grad,0.5*(f[a]+b[a]),grip);
   let donor=select(q.x,p.x,u>=0.);
@@ -230,7 +216,8 @@ fn discharge(i:u32,j:u32,a:u32,d:f32)->f32{
   let threshold=params.impact_pos.x*mix(1.,0.065,channel)*
                 (1.-smoothstep(0.0001,0.002,receiver));
   let mobile=max(0.,abs(u)-dt*threshold/max(donor,1e-6));
-  let flux=mobile*h;
+  let drag=1.+dt*params.impact_mom.x*mobile/pow(h,4./3.);
+  let flux=mobile*h/drag;
   return sign(u)*min(flux,0.24*d*donor/dt);
 }
 @compute @workgroup_size(128)

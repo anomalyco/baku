@@ -66,13 +66,14 @@ fn clip(tri: [Vec3; 3], lo: Vec3, hi: Vec3) -> Vec<Vec3> {
 /// A refined copy and one shading normal per vertex of it.
 pub(super) struct Refined {
     pub mesh: TriangleMeshData,
+    pub source_faces: Vec<u32>,
     pub normals: Vec<[f32; 3]>,
 }
 
 // Faces meeting at more than this angle keep a crease, as auto smooth does.
 const CREASE_COS: f32 = 0.766; // 40°
 
-type Corner = (u32, Vec3);
+type Corner = (u32, Vec3, u32);
 
 /// Clip to the domain, weld coincident vertices and split every edge longer
 /// than `edge`. An edge has one midpoint for both of its triangles, so the
@@ -84,7 +85,8 @@ pub(super) fn refine(m: &TriangleMeshData, d: &DomainConfig, edge: f32) -> Optio
     let mut verts: Vec<Vec3> = Vec::new();
     let mut ids: HashMap<[i64; 3], u32> = HashMap::new();
     let mut faces: Vec<[u32; 3]> = Vec::new();
-    for t in &m.triangles {
+    let mut source_faces = Vec::new();
+    for (face, t) in m.triangles.iter().enumerate() {
         let poly = clip(t.map(|i| Vec3::from(m.vertices[i as usize])), lo, hi);
         for i in 2..poly.len() {
             let t = [poly[0], poly[i - 1], poly[i]].map(|p| {
@@ -97,6 +99,7 @@ pub(super) fn refine(m: &TriangleMeshData, d: &DomainConfig, edge: f32) -> Optio
             let [a, b, c] = t.map(|i| verts[i as usize]);
             if (b - a).cross(c - a).length_squared() > 1e-20 {
                 faces.push(t);
+                source_faces.push(face as u32);
             }
         }
     }
@@ -126,7 +129,7 @@ pub(super) fn refine(m: &TriangleMeshData, d: &DomainConfig, edge: f32) -> Optio
                     .map(|&g| weighted[g])
                     .filter(|n| n.normalize().dot(flat) > CREASE_COS)
                     .sum::<Vec3>();
-                (i, sum.try_normalize().unwrap_or(flat))
+                (i, sum.try_normalize().unwrap_or(flat), source_faces[f])
             })
         })
         .collect::<Vec<[Corner; 3]>>();
@@ -150,7 +153,7 @@ pub(super) fn refine(m: &TriangleMeshData, d: &DomainConfig, edge: f32) -> Optio
                     let normal = (t[k].1 + t[(k + 1) % 3].1)
                         .try_normalize()
                         .unwrap_or(t[k].1);
-                    m[k] = Some((id, normal));
+                    m[k] = Some((id, normal, t[k].2));
                 }
             }
             match m {
@@ -207,6 +210,7 @@ pub(super) fn refine(m: &TriangleMeshData, d: &DomainConfig, edge: f32) -> Optio
         }
     }
     Some(Refined {
+        source_faces: tris.iter().map(|t| t[0].2).collect(),
         normals: normals
             .into_iter()
             .map(|n| n.try_normalize().unwrap_or(Vec3::Z).to_array())
@@ -417,7 +421,7 @@ impl Part {
     }
 
     /// `cells` arrive holding the recent contact in x; they leave as
-    /// [thickness, 0, 0, wet mask], the layout of every other receiver.
+    /// [thickness, outgoing depth per second, 0, wet mask].
     fn step(&mut self, cells: &[[f32; 4]], dt: f32) {
         let n = self.h.len();
         let mut courant = 0.0_f32;
@@ -501,8 +505,9 @@ impl Film {
             if elapsed > 0. {
                 part.step(cells, elapsed);
             }
-            for (cell, (h, wet)) in cells.iter_mut().zip(part.h.iter().zip(&part.wet)) {
-                *cell = [*h, 0., 0., *wet];
+            for (i, cell) in cells.iter_mut().enumerate() {
+                let h = part.h[i];
+                *cell = [h, part.rate[i] * h * h * h, 0., part.wet[i]];
             }
         }
     }

@@ -8,8 +8,7 @@ struct Sheet {
   body: vec4<f32>,             // centre in chart coordinates, cos and sin
   tool: vec4<f32>,             // half extents, bottom relative to bed, omega
   motion: vec4<f32>,           // linear velocity.xy, enabled, vertical velocity
-  impact: vec4<f32>,           // centre, radius, peak deposited thickness
-  kick: vec4<f32>,             // initial vertical velocity, twice kinematic viscosity
+  kick: vec4<f32>,             // deposits pending, twice kinematic viscosity
 };
 @group(0) @binding(0) var<uniform> params: Sheet;
 @group(0) @binding(1) var<storage,read_write> bulk: array<vec4<f32>>;
@@ -54,18 +53,11 @@ fn drive_sheet(@builtin(global_invocation_id) gid:vec3<u32>, @builtin(num_workgr
   let loc=vec2<u32>(i%params.dims.x,i/params.dims.x);
   let p=params.grid.xy+(vec2<f32>(loc)+vec2<f32>(0.5))*params.grid.zw;
   var impulse=0.0;
-  if(params.impact.z>0.0) {
-    let q=(p-params.impact.xy)/params.impact.z;
-    let d=dot(q,q);
-    if (d<9.0) {
-      let kernel=exp(-d);
-      let volume=kernel*params.impact.w;
-      if(volume>0.0) {
-        bulk[i].x+=volume;
-        if(params.dims.z!=0u){bulk[i].w=1.0;}
-      }
-      impulse+=params.kick.x*(1.0-d)*kernel;
-    }
+  if(params.kick.x>0.0) {
+    let deposit=forcing[i].xy;
+    bulk[i].x+=deposit.x;
+    if(deposit.x>0.0 && params.dims.z!=0u){bulk[i].w=1.0;}
+    impulse=deposit.y;
   }
   // A keyed box sweeps a finite footprint, not an infinite line. Force
   // is nonzero only where the lower face intersects this column of fluid.

@@ -250,8 +250,385 @@ enum Playback {
     None,
 }
 
+// Raw data maps bypass scene display transforms. A single frame uses depth.png
+// etc.; a range uses 000001.depth.png etc. PNG decodes as (code-bias)*scale.
+// EXR is always signed float32 SI. The JSON sidecar is written last.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum DataFormat {
+    #[default]
+    Png,
+    Exr,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DataMaps {
+    out_dir: PathBuf,
+    #[serde(default)]
+    format: DataFormat,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BakeUv {
+    resolution: u32,
+    out_dir: PathBuf,
+    #[serde(default)]
+    format: DataFormat,
+    #[serde(default)]
+    collider: Option<String>,
+    #[serde(default)]
+    object: Option<String>,
+    /// Optional loop UVs for headless callers, in collider triangle order.
+    #[serde(default)]
+    corner_uvs: Option<Vec<[[f32; 2]; 3]>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WettingOutput {
+    bake_uv: BakeUv,
+}
+
+impl BakeUv {
+    fn bind(&self, session: &FluidSession) -> Result<ba_fluid_gpu::wetting::UvBake, CommandError> {
+        use ba_fluid_gpu::collider::ColliderShape;
+        let fail = |message: String| {
+            validation(
+                format!("wetting.bake_uv: {message}"),
+                "Name one sticky mesh collider and its matching UV-mapped object or pass corner_uvs.",
+            )
+        };
+        let mut selected = session.obstacles().iter().filter(|c| {
+            c.sticky
+                && c.enabled
+                && matches!(c.shape, ColliderShape::TriangleMesh(_))
+                && self.collider.as_ref().is_none_or(|id| *id == c.id)
+        });
+        let Some(c) = selected.next() else {
+            return Err(fail("missing receiver".into()));
+        };
+        if selected.next().is_some() {
+            return Err(fail("ambiguous receiver".into()));
+        }
+        let ColliderShape::TriangleMesh(mesh) = &c.shape else {
+            unreachable!()
+        };
+        let read_uvs = || -> Result<Vec<[[f32; 2]; 3]>, String> {
+            use super::asset::{Handles, rna::R};
+            let _handles = Handles::acquire()?;
+            let name = self.object.as_ref().unwrap_or(&c.id);
+            let obj = R::data()?
+                .ptr("objects")?
+                .named(name)?
+                .ok_or_else(|| format!("missing object '{name}'"))?;
+            let data = obj.ptr("data")?;
+            let uv = data
+                .ptr("uv_layers")?
+                .ptr("active")?
+                .ptr("uv")?
+                .floats("vector", 2)?;
+            let tris = data.ptr("loop_triangles")?;
+            let indices = tris.ints("vertices", 3)?;
+            let loops = tris.ints("loops", 3)?;
+            if indices.len() != loops.len()
+                || !indices
+                    .iter()
+                    .map(|i| *i as u32)
+                    .eq(mesh.triangles.iter().flatten().copied())
+            {
+                return Err("object and collider triangle indices differ".into());
+            }
+            let mut corners = Vec::with_capacity(mesh.triangles.len());
+            for tri in loops.as_chunks::<3>().0 {
+                let mut face = [[0.; 2]; 3];
+                for (dest, &index) in face.iter_mut().zip(tri) {
+                    *dest = *uv
+                        .as_chunks::<2>()
+                        .0
+                        .get(index as usize)
+                        .ok_or("UV layer is missing a corner")?;
+                }
+                corners.push(face);
+            }
+            Ok(corners)
+        };
+        let owned;
+        let corners = match &self.corner_uvs {
+            Some(uv) => uv,
+            None => {
+                owned = read_uvs().map_err(fail)?;
+                &owned
+            }
+        };
+        ba_fluid_gpu::wetting::UvBake::new(session, &c.id, corners, self.resolution)
+            .map_err(fluid_error)
+    }
+}
+
+struct MapWriter<'a> {
+    dir: &'a Path,
+    format: DataFormat,
+    frame: Option<u32>,
+    overwrite: bool,
+}
+impl MapWriter<'_> {
+    fn publish(
+        &self,
+        name: &str,
+        write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        std::fs::create_dir_all(self.dir)?;
+        let path = self.dir.join(match self.frame {
+            Some(f) => format!("{f:06}.{name}"),
+            None => name.to_owned(),
+        });
+        let mut file = tempfile::NamedTempFile::new_in(self.dir)?;
+        write(file.as_file_mut())?;
+        if self.overwrite {
+            file.persist(path)
+        } else {
+            file.persist_noclobber(path)
+        }
+        .map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    fn map<const CHANNELS: usize>(
+        &self,
+        name: &str,
+        size: [u32; 2],
+        pixels: &[[f32; 3]],
+        signed: bool,
+    ) -> std::io::Result<Value> {
+        use std::io::{BufWriter, Write};
+        let [w, h] = size;
+        let rgb = CHANNELS != 1;
+        if self.format == DataFormat::Exr {
+            use exr::prelude::{Encoding, Image, SpecificChannels, WritableImage};
+            let data = SpecificChannels::rgb(|p: exr::math::Vec2<usize>| {
+                let [r, g, b] = pixels[p.1 * w as usize + p.0];
+                (r, g, b)
+            });
+            let image = Image::from_encoded_channels(
+                (w as usize, h as usize),
+                Encoding::UNCOMPRESSED,
+                data,
+            );
+            self.publish(&format!("{name}.exr"), |file| {
+                let mut out = BufWriter::new(file);
+                image
+                    .write()
+                    .to_buffered(&mut out)
+                    .map_err(std::io::Error::other)?;
+                out.flush()
+            })?;
+            return Ok(json!({"type":"float32","scale":[1,1,1],"bias":0}));
+        }
+        let bias = if signed { 32768. } else { 0. };
+        let mut peak = [0f32; 3];
+        for p in pixels {
+            for i in 0..CHANNELS {
+                peak[i] = peak[i].max(p[i].abs());
+            }
+        }
+        // A mask is always UNORM, even when no pixel is fully wet.
+        if matches!(name, "wetness" | "wetting") {
+            peak[0] = 1.;
+        }
+        if signed {
+            peak[0] = peak[0].max(peak[1]);
+            peak[1] = peak[0];
+        }
+        let scale = peak.map(|p| if p > 0. { p / (65535. - bias) } else { 1. });
+        let mut codes = Vec::<u16>::with_capacity(pixels.len() * if rgb { 3 } else { 1 });
+        for p in pixels {
+            for i in 0..CHANNELS {
+                codes.push((p[i] / scale[i] + bias + 0.5) as u16);
+            }
+            if CHANNELS == 2 {
+                codes.push(0);
+            }
+        }
+        self.publish(&format!("{name}.png"), |file| {
+            use image::{
+                ExtendedColorType as Color, ImageEncoder,
+                codecs::png::{CompressionType, FilterType, PngEncoder},
+            };
+            let mut out = BufWriter::new(file);
+            PngEncoder::new_with_quality(
+                &mut out,
+                CompressionType::Uncompressed,
+                FilterType::NoFilter,
+            )
+            .write_image(
+                bytemuck::cast_slice(&codes),
+                w,
+                h,
+                if rgb { Color::Rgb16 } else { Color::L16 },
+            )
+            .map_err(std::io::Error::other)?;
+            out.flush()
+        })?;
+        Ok(json!({"type":"uint16","scale":scale,"bias":bias}))
+    }
+
+    fn water(
+        &self,
+        cfg: &ba_fluid_gpu::shallow_water::ShallowWaterConfig,
+        state: &[[f32; 4]],
+    ) -> std::io::Result<()> {
+        let size = cfg.resolution;
+        let mut pixels = Vec::with_capacity(state.len());
+        pixels.extend(state.iter().map(|s| [s[0], 0., 0.]));
+        let depth = self.map::<1>("depth", size, &pixels, false)?;
+        for p in &mut pixels {
+            p[0] = (p[0] * 3500.).clamp(0., 1.);
+        }
+        let wetness = self.map::<1>("wetness", size, &pixels, false)?;
+        for (i, p) in pixels.iter_mut().enumerate() {
+            let [u, v] = cfg.velocity(state, i);
+            *p = [u, v, 0.];
+        }
+        let flow = self.map::<2>("flow", size, &pixels, true)?;
+        self.publish("maps.json",|f|Ok(serde_json::to_writer(f,&json!({
+            "resolution":size,"origin_xy":cfg.origin_xy,"size_xy":cfg.size_xy,"row_zero":"min_y",
+            "color_space":"raw","decode":"(code - bias) * scale",
+            "depth":depth,"wetness":wetness,"flow":flow,
+            "channels":{"depth":"R m","wetness":"R coverage","flow":"RG xy m/s"}
+        }))?))
+    }
+
+    fn skin(&self, n: u32, pixels: &[[f32; 3]]) -> std::io::Result<()> {
+        let wetting = self.map::<3>("wetting", [n, n], pixels, false)?;
+        self.publish("wetting.json",|f|Ok(serde_json::to_writer(f,&json!({
+            "resolution":[n,n],"color_space":"raw","row_zero":"max_v","gutter_px":8,
+            "channels":["wet_mask","thickness_m","runoff_m_s"],"wetting":wetting,"decode":"(code - bias) * scale"
+        }))?))
+    }
+}
+
+fn map_dir(blend: &str, dir: &Path) -> Result<PathBuf, CommandError> {
+    let request = json!({"sequence_dir":dir});
+    if let Some(path) = super::script::resolved_cache_dirs(&request)?.sequence_dir {
+        return Ok(path);
+    }
+    directory(blend, request.as_object().unwrap(), "sequence_dir")?
+        .ok_or_else(|| validation("Missing texture out_dir", "Choose a nonempty destination."))
+}
+
+// Fast path: deserialize the whole section once. On malformed inputs,
+// isolate individual bad fields and still range-check the remaining ones.
+fn checked_patch<T: serde::Serialize + DeserializeOwned>(
+    base: T,
+    values: &Map<String, Value>,
+    path: &str,
+    errors: &mut Vec<String>,
+) -> T {
+    let defaults = json!(base);
+    let merged = with_defaults(defaults.clone(), &Value::Object(values.clone()));
+    if let Ok(result) = T::deserialize(&merged) {
+        return result;
+    }
+    let mut repaired = defaults.clone();
+    for key in values.keys() {
+        let mut one = defaults.clone();
+        one[key] = merged[key].clone();
+        match serde_json::from_value::<T>(one) {
+            Ok(_) => repaired[key] = merged[key].clone(),
+            Err(e) => errors.push(format!("{path}.{key}: {e}")),
+        }
+    }
+    serde_json::from_value(repaired).unwrap_or(base)
+}
+
+fn water_patch(
+    value: Option<&Value>,
+    preset: Option<ba_fluid_gpu::shallow_water::ShallowWaterConfig>,
+    inherited: ba_fluid_gpu::capillary::CapillaryConfig,
+    textures: &mut Option<Value>,
+    errors: &mut Vec<String>,
+) -> Option<ba_fluid_gpu::shallow_water::ShallowWaterConfig> {
+    let mut fields = match value {
+        None => return preset,
+        Some(Value::Bool(false)) => return None,
+        Some(Value::Bool(true)) => return Some(preset.unwrap_or_default()),
+        Some(Value::Object(obj)) => obj.clone(),
+        _ => {
+            errors.push("shallow_water must be a boolean or object".into());
+            return None;
+        }
+    };
+    let mut cfg = preset.unwrap_or_default();
+    if let Some(maps) = fields.remove("textures") {
+        *textures = Some(maps);
+    }
+    let mut cap = fields.remove("capillary");
+    for name in ["rain", "local_depth_m"] {
+        if let Some(item) = fields.remove(name) {
+            let entry = cap.get_or_insert_with(|| json!({}));
+            if !entry.is_object() || entry.get(name).is_some() {
+                errors.push(format!("shallow_water.{name} conflicts with capillary"));
+            } else {
+                entry[name] = item;
+            }
+        }
+    }
+    cfg = checked_patch(cfg, &fields, "shallow_water", errors);
+    if let Some(mut cap) = cap {
+        if let Some(fields) = cap.as_object_mut() {
+            if let Some(maps) = fields.remove("textures")
+                && textures.replace(maps).is_some()
+            {
+                errors.push("specify textures once".into());
+            }
+            if let Some(depth) = fields
+                .get_mut("pool")
+                .and_then(Value::as_object_mut)
+                .and_then(|p| p.remove("depth_m"))
+                && fields.insert("local_depth_m".into(), depth).is_some()
+            {
+                errors.push("pool.depth_m conflicts with local_depth_m".into());
+            }
+            if fields.get("pool").is_some_and(Value::is_object)
+                && let Some(depth) = fields.get("depth_m").cloned()
+            {
+                fields.entry("local_depth_m").or_insert(depth);
+            }
+            // Preserve all parse errors on a hand-authored schedule, even
+            // when malformed entries would stop serde at the first drop.
+            if let Some(Value::Array(drops)) = fields.get_mut("drops") {
+                let mut index = 0;
+                drops.retain(|drop| {
+                    let result = ba_fluid_gpu::capillary::Drop::deserialize(drop);
+                    if let Err(e) = &result {
+                        errors.push(format!("capillary.drops[{index}]: {e}"));
+                    }
+                    index += 1;
+                    result.is_ok()
+                });
+            }
+            cfg.capillary = Some(checked_patch(inherited, fields, "capillary", errors));
+        } else if cap.is_null() {
+            cfg.capillary = None;
+        } else {
+            errors.push("shallow_water.capillary must be an object".into());
+        }
+    }
+    errors.extend(cfg.issues());
+    Some(cfg)
+}
+
+fn config_errors(errors: Vec<String>) -> CommandError {
+    validation(errors.join("; "), "Correct all listed fields and retry.")
+        .with_details(json!({"source":"ba-fluid-gpu","errors":errors}))
+}
+
 /// One fully configured GPU fluid bake, ready for a lazy `FluidSession`.
 struct GpuFluidPlan {
+    textures: Option<DataMaps>,
+    bake_uv: Option<BakeUv>,
     domain: DomainConfig,
     liquid: Vec<LiquidEmitter>,
     gas: Vec<GasEmitter>,
@@ -295,6 +672,8 @@ pub fn run_gpu_fluid_bake(
     let blend_file = engine.file_path();
     let plan = gpu_fluid_plan(&blend_file, gpu_fluid, dirs)?;
     let GpuFluidPlan {
+        textures,
+        bake_uv,
         mut domain,
         mut liquid,
         mut gas,
@@ -399,6 +778,7 @@ pub fn run_gpu_fluid_bake(
     if let Some(faces) = receivers {
         session.set_receivers(&faces).map_err(fluid_error)?;
     } else if mode != SolverMode::Gas
+        && bake_uv.is_none()
         && output
             .layers
             .as_ref()
@@ -409,30 +789,38 @@ pub fn run_gpu_fluid_bake(
     if let Some(film_cfg) = thin_film {
         session.attach_thin_film(film_cfg).map_err(fluid_error)?;
     }
+    let map_config = textures.as_ref().and(shallow_water.as_ref()).cloned();
     if let Some(sw_cfg) = shallow_water {
         session.attach_shallow_water(sw_cfg).map_err(fluid_error)?;
     }
-    if !allow_overlap
-        && let Some(issue) = session
-            .validate_scene()
-            .map_err(fluid_error)?
-            .issues
-            .first()
-    {
-        return Err(validation(
-            format!("[{}] {}", issue.code, issue.message),
-            &issue.fix_hint,
-        ));
+    if !allow_overlap {
+        let issues = session.validate_scene().map_err(fluid_error)?.issues;
+        if let Some(first) = issues.first() {
+            let messages: Vec<_> = issues
+                .iter()
+                .map(|issue| format!("[{}] {}", issue.code, issue.message))
+                .collect();
+            return Err(config_errors(messages).with_hint(&first.fix_hint));
+        }
     }
     let liquid_emitters = session.liquid_emitters().len();
     let gas_emitters = session.gas_emitters().len();
     let collider_count = session.obstacles().len();
 
+    let uv = bake_uv.as_ref().map(|b| b.bind(&session)).transpose()?;
+    let maps_only = (textures.is_some() || bake_uv.is_some())
+        && bfluid_dir.is_none()
+        && vdb_dir.is_none()
+        && playback.is_none_or(|p| p == Playback::None);
     let mut sequence =
         Sequence::new(&session, first_frame, frame_end as u32, output).map_err(fluid_error)?;
     sequence.auto_material = Some(auto_material);
     if vdb_dir.is_none() {
         sequence.layers.remove(&Layer::Vdb);
+    }
+    // A data-only bake avoids contouring and uploading a mesh every frame.
+    if maps_only {
+        sequence.layers.clear();
     }
     let layers: Vec<_> = sequence.layers.keys().copied().collect();
     let has_mesh = layers.iter().any(|&layer| layer != Layer::Vdb);
@@ -489,6 +877,12 @@ pub fn run_gpu_fluid_bake(
         && let Some(dir) = root
         && dir.join(MANIFEST).exists()
     {
+        if textures.is_some() || bake_uv.is_some() {
+            return Err(validation(
+                "Cached sequences do not track raw texture outputs",
+                "Use a new directory or set overwrite: true.",
+            ));
+        }
         let existing = Sequence::open(dir).map_err(fluid_error)?;
         if existing.recipe != sequence.recipe
             || existing.auto_material != sequence.auto_material
@@ -605,9 +999,34 @@ pub fn run_gpu_fluid_bake(
             peak_bricks = peak_bricks.max(gas.active_bricks);
             max_temp_k = max_temp_k.max(gas.max_temp_k);
         }
+        // Advance the welded film on the solver clock even on skipped frames.
+        let wet_cells = uv
+            .as_ref()
+            .map(|_| session.wetting_state())
+            .transpose()
+            .map_err(fluid_error)?;
         let Some(frame) = sequence.frame_at(step) else {
             continue;
         };
+        let writer = |dir, format| MapWriter {
+            dir,
+            format,
+            frame: (frame_count > 1).then_some(frame),
+            overwrite,
+        };
+        if let (Some(maps), Some(cfg)) = (&textures, &map_config) {
+            let state = session.shallow_water_state().map_err(fluid_error)?;
+            writer(&maps.out_dir, maps.format)
+                .water(cfg, &state)
+                .map_err(|e| fluid_error(e.into()))?;
+        }
+        if let (Some(bake), Some(uv), Some(cells)) = (&bake_uv, &uv, &wet_cells) {
+            let pixels = uv.sample(cells).map_err(fluid_error)?;
+            writer(&bake.out_dir, bake.format)
+                .skin(bake.resolution, &pixels)
+                .map_err(|e| fluid_error(e.into()))?;
+        }
+
         for &layer in &layers {
             let dir = if layer == Layer::Vdb {
                 vdb_dir.as_deref()
@@ -798,6 +1217,14 @@ pub fn run_gpu_fluid_bake(
         "spray_samples": spray_samples,
         "oldest_spray_s": oldest_drop,
     });
+    if let Some(maps) = textures {
+        details["textures"] =
+            json!({"out_dir":maps.out_dir,"frames":frame_count.div_ceil(sequence.output.stride)});
+    }
+    if let Some(bake) = bake_uv {
+        details["bake_uv"] =
+            json!({"out_dir":bake.out_dir,"frames":frame_count.div_ceil(sequence.output.stride)});
+    }
     details["optics"] = json!(sequence.optics);
     details["surface_scale"] = json!(surface_scale);
     details["requested_surface_scale"] = json!(requested_scale);
@@ -977,6 +1404,7 @@ fn gpu_fluid_plan(
         "colliders",
         "thin_film",
         "shallow_water",
+        "wetting",
         "output_object",
         "vdb_dir",
         "bfluid_dir",
@@ -994,24 +1422,11 @@ fn gpu_fluid_plan(
         "receivers",
         "overwrite",
     ];
-    if let Some(field) = map
+    let mut errors = map
         .keys()
-        .find(|key| !KEYS.contains(&key.as_str()) && !LiquidRecipe::is_field(key))
-    {
-        return Err(validation(
-            format!("Unknown gpu_fluid.{field}"),
-            format!(
-                "Use one of: {}. Set the frame range outside gpu_fluid.",
-                [
-                    KEYS,
-                    LiquidRecipe::PHYSICAL_FIELDS,
-                    LiquidRecipe::OPTICAL_FIELDS
-                ]
-                .concat()
-                .join(", ")
-            ),
-        ));
-    }
+        .filter(|k| !KEYS.contains(&k.as_str()) && !LiquidRecipe::is_field(k))
+        .map(|k| format!("Unknown gpu_fluid.{k}"))
+        .collect::<Vec<_>>();
     if get(map, "scenario").is_some() && get(map, "scene").is_some() {
         return Err(validation(
             "Conflicting gpu_fluid.scenario and gpu_fluid.scene",
@@ -1205,19 +1620,60 @@ fn gpu_fluid_plan(
         cfg.yield_stress = physics.yield_stress;
         cfg.contact_angle_deg = physics.adhesion.contact_angle_deg;
     }
-    if get(map, "shallow_water")
-        .and_then(|v| v.get("capillary"))
-        .is_some_and(Value::is_object)
-    {
-        shallow_water.get_or_insert_default().capillary = Some(cap);
+    let mut raw_maps = None;
+    shallow_water = water_patch(
+        get(map, "shallow_water"),
+        shallow_water,
+        cap,
+        &mut raw_maps,
+        &mut errors,
+    );
+    let mut textures = raw_maps.and_then(|v| {
+        serde_json::from_value::<DataMaps>(v)
+            .map_err(|e| errors.push(format!("shallow_water.textures: {e}")))
+            .ok()
+    });
+    let mut bake_uv = option::<WettingOutput>(map, "wetting")
+        .unwrap_or_else(|e| {
+            errors.push(e.message);
+            None
+        })
+        .map(|w| w.bake_uv);
+    if let Some(bake) = &mut bake_uv {
+        if !(8..=4096).contains(&bake.resolution) {
+            errors.push("wetting.bake_uv.resolution must be in 8..=4096".into());
+        }
+        if mode == SolverMode::Gas || get(map, "receivers").is_some_and(Value::is_array) {
+            errors.push("wetting.bake_uv requires automatic liquid receivers".into());
+        }
+        match map_dir(blend_file, &bake.out_dir) {
+            Ok(path) => bake.out_dir = path,
+            Err(e) => errors.push(e.message),
+        }
     }
-    thin_film = configure_patch(map, "thin_film", thin_film)?;
-    shallow_water = configure_patch(map, "shallow_water", shallow_water)?;
+    if let Some(maps) = &mut textures {
+        match map_dir(blend_file, &maps.out_dir) {
+            Ok(path) => maps.out_dir = path,
+            Err(e) => errors.push(e.message),
+        }
+    }
+    thin_film = configure_patch(map, "thin_film", thin_film).unwrap_or_else(|e| {
+        errors.push(e.message);
+        None
+    });
+    if let Some(film) = &thin_film
+        && let Err(e) = film.validate()
+    {
+        errors.push(e.to_string());
+    }
     if mode == SolverMode::Gas && (thin_film.is_some() || shallow_water.is_some()) {
-        return Err(validation(
-            "2D surfaces require a liquid domain",
-            "Use mode: \"liquid\" or \"coupled\".",
-        ));
+        errors.push("2D surfaces require a liquid or coupled domain".into());
+    }
+    if !errors.is_empty() {
+        if let Err(e) = domain.validate() {
+            errors.push(e.to_string());
+        }
+        return Err(config_errors(errors));
     }
 
     // Only an explicit `gpu_fluid.output_object` names the object the surface replaces.
@@ -1225,6 +1681,8 @@ fn gpu_fluid_plan(
     // meshes: without `output_object` the surface goes to its own dedicated object.
     let output_object = output_name(map, "output_object")?;
     finish_plan(
+        textures,
+        bake_uv,
         domain,
         liquid,
         gas,
@@ -1331,6 +1789,8 @@ fn cache_dirs(
 // The parsed parts of one bake plan, assembled at its single call site.
 #[allow(clippy::too_many_arguments)]
 fn finish_plan(
+    textures: Option<DataMaps>,
+    bake_uv: Option<BakeUv>,
     domain: DomainConfig,
     liquid: Vec<LiquidEmitter>,
     gas: Vec<GasEmitter>,
@@ -1396,7 +1856,8 @@ fn finish_plan(
         ..Output::default()
     };
     let playback = option(map, "playback")?;
-    if (sidecar.is_some() || playback == Some(Playback::None))
+    if (sidecar.is_some()
+        || (playback == Some(Playback::None) && textures.is_none() && bake_uv.is_none()))
         && bfluid_dir.is_none()
         && domain.mode != SolverMode::Gas
     {
@@ -1424,6 +1885,8 @@ fn finish_plan(
     }
     domain.validate().map_err(fluid_error)?;
     Ok(GpuFluidPlan {
+        textures,
+        bake_uv,
         domain,
         liquid,
         gas,
@@ -1928,6 +2391,260 @@ mod tests {
     use super::*;
     use ba_fluid_gpu::collider::ColliderShape;
     use ba_fluid_gpu::emitter::{GasEmitterShape, LiquidEmitterShape};
+
+    #[test]
+    #[ignore = "native Blender RNA + GPU: run in an isolated process"]
+    fn heightfield_live_uv_and_maps() {
+        use crate::handlers::asset::{Handles, rna::R};
+        let engine = blender_sys::BlenderEngine::init_default(false).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = CommandContext {
+            engine: &engine,
+            state: &mut crate::SessionState::new("uv-bake"),
+            config: &mut ba_protocol::BaConfig::default(),
+            registry: &ba_spec::SpecRegistry::load_all(),
+            registered_commands: &[],
+        };
+        let (vertices, triangles) = {
+            let _handles = Handles::acquire().unwrap();
+            let data = R::data()
+                .unwrap()
+                .ptr("objects")
+                .unwrap()
+                .named("Cube")
+                .unwrap()
+                .unwrap()
+                .ptr("data")
+                .unwrap();
+            let points = data.ptr("vertices").unwrap().floats("co", 3).unwrap();
+            let vertices = points
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|[x, y, z]| [x * 0.1, y * 0.1, z * 0.1 + 0.5])
+                .collect::<Vec<_>>();
+            let indices = data
+                .ptr("loop_triangles")
+                .unwrap()
+                .ints("vertices", 3)
+                .unwrap();
+            (vertices, indices.as_chunks::<3>().0.to_vec())
+        };
+        let params = json!({"frames":8,"preset":"water","resolution":[40,40,40],"fps":60,
+            "domain_min":[-0.5,-0.5,0.0],"domain_max":[0.5,0.5,1.0],"max_particles":20000,
+            "colliders":[{"id":"Cube","sticky":true,"shape":{"type":"mesh","vertices":vertices,"triangles":triangles}}],
+            "emitters":[{"shape":{"type":"sphere","center":[0,0,0.74],"radius":0.05},"initial_velocity":[0,0,-3],"start_frame":1}],
+            "wetting":{"bake_uv":{"resolution":128,"out_dir":dir.path(),"format":"exr"}},
+            "shallow_water":{"resolution":[32,16],"bed":vec![0.1;512],"capillary":{"local_depth_m":0.004},
+                "textures":{"out_dir":dir.path()}}
+        });
+        let result = run_gpu_fluid_script(&mut context, &params, &CacheDirs::default()).unwrap();
+        assert_eq!(result["gpu_fluid"]["textures"]["frames"], 8);
+        let pixels = read_exr(&dir.path().join("000008.wetting.exr"));
+        assert!(pixels.iter().any(|[mask, h, _]| *mask > 0. && *h > 0.));
+        assert!(dir.path().join("000008.depth.png").exists());
+    }
+
+    #[test]
+    fn heightfield_plan_reports_independent_errors() {
+        let err = validation_error(json!({"typo":1,"shallow_water":{
+            "bed":[0.],"resolution":[3,5],"gravity":-1,"drag_rate":"bad",
+            "rain":{"start_frame":0,"end_frame":0,"drop_radius_m":-1,"rate_mm_hr":-2,"seed":1},
+            "capillary":{"pool":{"center":[0,0],"radii":[-1,1]},"viscosity":-1},
+            "textures":{"out_dir":"foo","format":"jpeg"}
+        }}));
+        let details = err.details.unwrap();
+        for key in [
+            "typo",
+            "resolution[0]",
+            "resolution[1]",
+            "bed",
+            "gravity",
+            "drag_rate",
+            "rain.start_frame",
+            "rain.rate_mm_hr",
+            "rain.drop_radius_m",
+            "pool.radii",
+            "viscosity",
+            "textures",
+        ] {
+            assert!(
+                details["errors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.as_str().unwrap().contains(key)),
+                "{key}: {details}"
+            );
+        }
+        let p=plan(json!({"shallow_water":{"resolution":[8,8],"bed":vec![0.3;64],
+            "capillary":{"pool":{"center":[0,0],"radii":[1000,0.001],"depth_m":0.003}},
+            "rain":{"rate_mm_hr":10,"drop_radius_m":0.002,"seed":9,"start_frame":1,"end_frame":9}
+        }})).unwrap();
+        let cap = p.shallow_water.unwrap().capillary.unwrap();
+        assert!(cap.rain.is_some());
+        assert_eq!(cap.local_depth_m, Some(0.003));
+    }
+
+    fn read_exr(path: &Path) -> Vec<[f32; 3]> {
+        exr::prelude::read_first_rgba_layer_from_file(
+            path,
+            |size, _| vec![vec![[0.; 3]; size.width()]; size.height()],
+            |rows, p, (r, g, b, _): (f32, f32, f32, f32)| rows[p.y()][p.x()] = [r, g, b],
+        )
+        .unwrap()
+        .layer_data
+        .channel_data
+        .pixels
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    #[test]
+    fn heightfield_raw_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ba_fluid_gpu::shallow_water::ShallowWaterConfig {
+            resolution: [2, 1],
+            ..Default::default()
+        };
+        let state = [[0.000125, 0.00025, -0.0000625, 0.], [0.001, 0., -0.002, 0.]];
+        for format in [DataFormat::Png, DataFormat::Exr] {
+            MapWriter {
+                dir: dir.path(),
+                format,
+                frame: None,
+                overwrite: false,
+            }
+            .water(&cfg, &state)
+            .unwrap();
+            let meta: Value =
+                serde_json::from_slice(&std::fs::read(dir.path().join("maps.json")).unwrap())
+                    .unwrap();
+            assert_eq!(meta["color_space"], "raw");
+            if format == DataFormat::Png {
+                let depth = image::open(dir.path().join("depth.png")).unwrap();
+                assert_eq!(depth.as_luma16().unwrap().as_raw(), &[8192, 65535]);
+                let wet = image::open(dir.path().join("wetness.png")).unwrap();
+                assert_eq!(wet.as_luma16().unwrap().as_raw(), &[28672, 65535]);
+                let flow = image::open(dir.path().join("flow.png")).unwrap();
+                assert_eq!(
+                    flow.as_rgb16().unwrap().as_raw(),
+                    &[65535, 24576, 0, 32768, 1, 0]
+                );
+                assert_eq!(meta["flow"]["scale"][0], json!(2.0f32 / 32767.));
+            } else {
+                assert_eq!(
+                    read_exr(&dir.path().join("depth.exr")),
+                    [[0.000125, 0., 0.], [0.001, 0., 0.]]
+                );
+                assert_eq!(
+                    read_exr(&dir.path().join("wetness.exr")),
+                    [[0.000125f32 * 3500., 0., 0.], [1., 0., 0.]]
+                );
+                assert_eq!(
+                    read_exr(&dir.path().join("flow.exr")),
+                    [[2., -0.5, 0.], [0., -2., 0.]]
+                );
+            }
+            std::fs::remove_file(dir.path().join("maps.json")).unwrap();
+        }
+    }
+
+    #[test]
+    fn heightfield_uv_weld_and_gutter() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan=plan(json!({"colliders":[{"id":"road","sticky":true,"shape":{"type":"mesh",
+            "vertices":[[0,0,1],[0.02,0,1],[0,0.02,1],[0.02,0,1],[0.02,0.02,1],[0,0.02,1]],
+            "triangles":[[0,1,2],[3,4,5]]}}],
+            "wetting":{"bake_uv":{"out_dir":dir.path(),"resolution":64,
+                "corner_uvs":[[[0.25,0.25],[0.75,0.25],[0.25,0.75]],[[0.75,0.25],[0.75,0.75],[0.25,0.75]]]}}
+        })).unwrap();
+        let mut session = FluidSession::new();
+        session.init_domain(plan.domain).unwrap();
+        session
+            .add_obstacle(plan.colliders.into_iter().next().unwrap())
+            .unwrap();
+        let bake = plan.bake_uv.unwrap().bind(&session).unwrap();
+        let texels = bake.sample(&[[0.001, 0.003, 0., 0.5]; 512]).unwrap();
+        assert_eq!(texels[32 * 64 + 7], [0.; 3]);
+        for x in 8..56 {
+            assert!((texels[32 * 64 + x][0] - 0.5).abs() < 1e-6);
+        }
+        MapWriter {
+            dir: dir.path(),
+            format: DataFormat::Exr,
+            frame: None,
+            overwrite: false,
+        }
+        .skin(64, &texels)
+        .unwrap();
+        assert_eq!(read_exr(&dir.path().join("wetting.exr")), texels);
+    }
+
+    #[test]
+    #[ignore = "48-frame GPU and local disk wall-time benchmark"]
+    fn heightfield_street_benchmark() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = Instant::now();
+        let bed: Vec<_> = (0..1024 * 148)
+            .map(|i| {
+                0.30 - 0.03 * (i % 1024) as f32 * 0.01 - if i % 1024 >= 1000 { 0.015 } else { 0. }
+            })
+            .collect();
+        let plan = plan(json!({"fps":24,"preset":"water","shallow_water":{
+            "resolution":[1024,148],"size_xy":[10.24,1.48],"origin_xy":[0,0],
+            "bed":bed,"base_depth_m":0.001,"surface_z":0.001,"sponge_border":false,
+            "capillary":{"pool":{"center":[5.12,0.74],"radii":[12,3],"depth_m":0.001}},
+            "rain":{"rate_mm_hr":60,"drop_radius_m":0.002,"seed":21,"start_frame":1,"end_frame":48},
+            "textures":{"out_dir":dir.path(),"format":"png"}
+        }}))
+        .unwrap();
+        let mut s = FluidSession::new();
+        s.init_domain(plan.domain).unwrap();
+        let cfg = plan.shallow_water.unwrap();
+        s.attach_shallow_water(cfg.clone()).unwrap();
+        let seq = Sequence::new(&s, 1, 48, plan.output).unwrap();
+        let maps = plan.textures.unwrap();
+        let mut worst_drift = 0.0_f64;
+        let mut export = std::time::Duration::ZERO;
+        for step in 0..seq.steps().unwrap() {
+            let tel = s.step_frame().unwrap().shallow_water.unwrap();
+            let expected = 10.24 * 1.48 * (0.001 + 60. / 3_600_000. * f64::from(step + 1) / 24.);
+            worst_drift = worst_drift.max((tel.total_volume_m3 / expected - 1.).abs());
+            assert!(worst_drift < 1e-4, "{tel:?} expected {expected}");
+            let t = Instant::now();
+            let state = s.shallow_water_state().unwrap();
+            MapWriter {
+                dir: &maps.out_dir,
+                format: maps.format,
+                frame: seq.frame_at(step),
+                overwrite: false,
+            }
+            .water(&cfg, &state)
+            .unwrap();
+            export += t.elapsed();
+        }
+        let elapsed = start.elapsed();
+        let state = s.shallow_water_state().unwrap();
+        let gutter = state
+            .as_chunks::<1024>()
+            .0
+            .iter()
+            .flat_map(|row| &row[1000..])
+            .map(|s| f64::from(s[0]))
+            .sum::<f64>()
+            / (24. * 148.);
+        eprintln!("mean gutter {gutter} m; peak relative volume error {worst_drift:e}");
+        assert!(gutter > 0.00125);
+        eprintln!(
+            "street 48f: {:?} total {elapsed:?} export+readback {:.3} ms/frame",
+            s.adapter_summary(),
+            export.as_secs_f64() * 1000. / 48.
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 48 * 4);
+        assert!(elapsed.as_secs_f64() < 1.);
+    }
 
     fn plan(params: Value) -> Result<GpuFluidPlan, CommandError> {
         gpu_fluid_plan("", &params, &CacheDirs::default())

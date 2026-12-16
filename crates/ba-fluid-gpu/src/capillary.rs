@@ -1,6 +1,6 @@
 //! Independent gravity-capillary ripple sheet on a moving or pinned film.
 //! The wave state is optical displacement, never a second volume source.
-//! Only an explicit drop with nonzero volume deposits into the mobile layer.
+//! Only rain and explicit drop volume deposit into the mobile layer.
 use crate::{
     FluidError, FluidResult,
     collider::{Collider, ColliderShape},
@@ -36,6 +36,42 @@ pub struct Drop {
     #[serde(default)]
     pub volume_ml: f32,
 }
+/// Inclusive solver frames including preroll; SI drop radius.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rain {
+    pub rate_mm_hr: f32,
+    pub drop_radius_m: f32,
+    pub seed: u64,
+    pub start_frame: u32,
+    pub end_frame: u32,
+}
+impl Rain {
+    fn deposit(&self, grid: Grid, frame: u32, dt: f32, target: &mut [[f32; 4]]) -> FluidResult<()> {
+        let (dx, dy) = grid.pitch;
+        let extent = Vec2::new(dx * grid.dims[0] as f32, dy * grid.dims[1] as f32);
+        let volume = self.rate_mm_hr * dt / 3_600_000. * extent.x * extent.y;
+        // Super-drops bound the work for mist. Preserve the integrated
+        // frame volume even for clipped impacts and very light rain.
+        let r = self.drop_radius_m;
+        let sphere = 4. * std::f32::consts::PI / 3. * r.powi(3);
+        let samples = (extent.x * extent.y / r.max(dx.max(dy)).powi(2)).ceil() as usize;
+        let n = ((volume / sphere).ceil() as usize).clamp(2, samples.clamp(2, 16384));
+        let mut seed = self.seed ^ (u64::from(frame) << 32);
+        let mut uniform = || {
+            seed = seed.wrapping_add(0x9e3779b97f4a7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            ((z ^ (z >> 31)) >> 40) as f32 / 16777216.
+        };
+        for _ in 0..n {
+            let center = Vec2::from(grid.origin) + extent * Vec2::new(uniform(), uniform());
+            grid.splat(target, center, r, volume / n as f32, -0.05)?;
+        }
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CapillaryConfig {
@@ -45,6 +81,11 @@ pub struct CapillaryConfig {
     /// Additional signed bed heights in metres, one per cell (row major).
     pub bed: Vec<f32>,
     pub drops: Vec<Drop>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rain: Option<Rain>,
+    /// Initial thickness relative to the local bed. Zero starts dry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_depth_m: Option<f32>,
     /// Id of a keyed, upright box in the solver (XY chart).
     pub driver: Option<String>,
     pub sigma_n_m: f32,
@@ -63,6 +104,8 @@ impl Default for CapillaryConfig {
             grout: None,
             bed: vec![],
             drops: vec![],
+            rain: None,
+            local_depth_m: None,
             driver: None,
             sigma_n_m: 0.058,
             density_kg_m3: 1060.,
@@ -76,64 +119,119 @@ impl Default for CapillaryConfig {
 }
 impl CapillaryConfig {
     pub(crate) fn validate(&self, res: [u32; 2]) -> FluidResult<()> {
-        let check = |ok: bool, why: &str| {
-            if ok {
-                Ok(())
-            } else {
-                Err(FluidError::InvalidConfig(format!("capillary.{why}")))
+        let mut errors = vec![];
+        self.issues(res, &mut errors);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(FluidError::InvalidConfig(errors.join("; ")))
+        }
+    }
+
+    pub(crate) fn issues(&self, res: [u32; 2], errors: &mut Vec<String>) {
+        let mut check = |ok: bool, why: &str| {
+            if !ok {
+                errors.push(format!("capillary.{why}"));
             }
         };
         check(
             res.into_iter().all(|n| n <= 1024),
             "resolution must be at most 1024 per axis",
-        )?;
+        );
         check(
-            (self.bed.is_empty() || self.bed.len() == (res[0] * res[1]) as usize)
-                && self.bed.iter().all(|h| h.abs() <= 1.),
-            "bed needs one finite height in -1..1 m per cell",
-        )?;
+            self.bed.is_empty()
+                || (self.bed.len() as u64 == u64::from(res[0]) * u64::from(res[1])
+                    && self.bed.iter().all(|h| h.is_finite())),
+            "bed needs one finite height per cell",
+        );
         if let Some(p) = &self.pool {
             check(
-                Vec2::from(p.center).is_finite()
-                    && p.radii.into_iter().all(|r| (0.0001..=100.).contains(&r)),
-                "pool requires finite center and positive radii",
-            )?;
+                Vec2::from(p.center).is_finite(),
+                "pool.center must be finite",
+            );
+            check(
+                p.radii.into_iter().all(|r| (0.0001..=1000.).contains(&r)),
+                "pool.radii must be in 0.0001..=1000 m",
+            );
         }
         if let Some(g) = &self.grout {
             check(
                 g.spacing
                     .into_iter()
-                    .all(|s| s.is_finite() && s > g.width_m)
-                    && Vec2::from(g.offset).is_finite()
-                    && (0.0001..=1.).contains(&g.width_m)
-                    && (0.0..=0.25).contains(&g.depth_m),
-                "grout requires positive width below spacing and depth 0..0.25 m",
-            )?;
+                    .all(|s| s.is_finite() && s > g.width_m),
+                "grout.spacing must exceed width",
+            );
+            check(
+                Vec2::from(g.offset).is_finite(),
+                "grout.offset must be finite",
+            );
+            check(
+                (0.0001..=1.).contains(&g.width_m),
+                "grout.width_m must be in 0.0001..=1",
+            );
+            check(
+                (0.0..=0.25).contains(&g.depth_m),
+                "grout.depth_m must be in 0..=0.25",
+            );
         }
         let mut last = 0;
-        for drop in &self.drops {
+        for (i, drop) in self.drops.iter().enumerate() {
             check(
-                drop.frame > last
-                    && Vec2::from(drop.center).is_finite()
-                    && (0.0001..=10.).contains(&drop.radius_m)
-                    && drop.impulse_m_s.abs() <= 5.
-                    && (0.0..=10000.).contains(&drop.volume_ml),
-                "drops need increasing positive frames and finite, bounded sizes and impulses",
-            )?;
+                drop.frame > 0 && drop.frame >= last,
+                &format!("drops[{i}].frame must be positive and nondecreasing"),
+            );
+            check(
+                Vec2::from(drop.center).is_finite(),
+                &format!("drops[{i}].center must be finite"),
+            );
+            check(
+                (0.0001..=10.).contains(&drop.radius_m),
+                &format!("drops[{i}].radius_m must be in 0.0001..=10"),
+            );
+            check(
+                drop.impulse_m_s.abs() <= 5.,
+                &format!("drops[{i}].impulse_m_s must be in -5..=5"),
+            );
+            check(
+                (0.0..=10000.).contains(&drop.volume_ml),
+                &format!("drops[{i}].volume_ml must be in 0..=10000"),
+            );
             last = drop.frame;
         }
+        if let Some(r) = &self.rain {
+            check(
+                r.rate_mm_hr.is_finite() && r.rate_mm_hr > 0.,
+                "rain.rate_mm_hr must be finite and positive",
+            );
+            check(
+                (0.00001..=10.).contains(&r.drop_radius_m),
+                "rain.drop_radius_m must be in 0.00001..=10",
+            );
+            check(r.start_frame > 0, "rain.start_frame must be positive");
+            check(
+                r.end_frame >= r.start_frame,
+                "rain.end_frame precedes start_frame",
+            );
+        }
         check(
-            (0.0..=2.).contains(&self.sigma_n_m)
-                && (1.0..=10000.).contains(&self.density_kg_m3)
-                && (0.00001..=0.1).contains(&self.depth_m)
-                && (0.0..=1000.).contains(&self.damping_s)
-                && (0.0..=1000.).contains(&self.viscosity)
-                && (0.0..=10000.).contains(&self.yield_pa)
-                && (0.0..=100.).contains(&self.wake_gain),
-            "physical parameters are out of range",
-        )
+            self.local_depth_m.is_none_or(|h| h.is_finite() && h >= 0.),
+            "local_depth_m must be finite and nonnegative",
+        );
+        for (name, x, lo, hi) in [
+            ("sigma_n_m", self.sigma_n_m, 0., 2.),
+            ("density_kg_m3", self.density_kg_m3, 1., 10000.),
+            ("depth_m", self.depth_m, 0.00001, 0.1),
+            ("damping_s", self.damping_s, 0., 1000.),
+            ("viscosity", self.viscosity, 0., 1000.),
+            ("yield_pa", self.yield_pa, 0., 10000.),
+            ("wake_gain", self.wake_gain, 0., 100.),
+        ] {
+            check(
+                (lo..=hi).contains(&x),
+                &format!("{name} must be in {lo}..={hi}"),
+            );
+        }
     }
-
     pub(crate) fn bed_z(&self, p: Vec2, i: usize) -> f32 {
         let mut z = self.bed.get(i).copied().unwrap_or(0.);
         if let Some(g) = &self.grout {
@@ -154,7 +252,10 @@ impl CapillaryConfig {
         } else {
             1.0
         };
-        wet * (head - bed).max(0.)
+        let local = self
+            .local_depth_m
+            .or_else(|| (self.pool.is_some() && !self.bed.is_empty()).then_some(self.depth_m));
+        wet * local.unwrap_or_else(|| (head - bed).max(0.))
     }
 }
 
@@ -168,7 +269,6 @@ struct Uniforms {
     body: [f32; 4],
     tool: [f32; 4],
     motion: [f32; 4],
-    impact: [f32; 4],
     kick: [f32; 4],
 }
 
@@ -228,6 +328,49 @@ pub(crate) struct Grid {
 }
 
 impl Grid {
+    // Accumulate only inside each footprint. Normalize the clipped Gaussian;
+    // kicks without an explicit volume add exactly zero mass.
+    fn splat(
+        self,
+        target: &mut [[f32; 4]],
+        center: Vec2,
+        radius: f32,
+        volume: f32,
+        impulse: f32,
+    ) -> FluidResult<()> {
+        let (dx, dy) = self.pitch;
+        let r = radius.max(dx.max(dy));
+        let extent = |axis: usize, pitch: f32| {
+            let c = center[axis] - self.origin[axis];
+            (((c - 3. * r) / pitch).floor() as u32)
+                ..(((c + 3. * r) / pitch).ceil() as u32).min(self.dims[axis])
+        };
+        let visit = |sample: &mut dyn FnMut(usize, f32, f32)| {
+            for y in extent(1, dy) {
+                for x in extent(0, dx) {
+                    let i = (y * self.dims[0] + x) as usize;
+                    let d = ((self.position(i) - center) / r).length_squared();
+                    if d < 9. {
+                        sample(i, d, (-d).exp());
+                    }
+                }
+            }
+        };
+        let mut sum = 0.0f64;
+        visit(&mut |_, _, w| sum += f64::from(w));
+        if sum == 0. {
+            return Err(FluidError::InvalidConfig(
+                "capillary drop outside grid".into(),
+            ));
+        }
+        let scale = volume / (sum as f32 * dx * dy);
+        visit(&mut |i, d, w| {
+            target[i][0] += scale * w;
+            target[i][1] += impulse * (1. - d) * w;
+        });
+        Ok(())
+    }
+
     pub fn position(self, i: usize) -> Vec2 {
         let nx = self.dims[0] as usize;
         Vec2::from(self.origin)
@@ -393,7 +536,7 @@ impl Sheet {
             return Ok(());
         };
         let p = &mut w.params;
-        let [ox, oy, dx, dy] = p.grid;
+        let [_, _, dx, dy] = p.grid;
         // Highest eigenvalue of -Lap and the dispersive fourth-order
         // term determine the stability interval, independently of bulk CFL.
         let k = 4. * (dx.recip().powi(2) + dy.recip().powi(2));
@@ -411,38 +554,33 @@ impl Sheet {
         p.dims[3] = steps.div_ceil(drives);
         p.time[1] = dt / drives as f32;
         p.time[0] = p.time[1] / p.dims[3] as f32;
-        p.impact = [0.; 4];
         p.kick = [0., 2. * cfg.viscosity / cfg.density_kg_m3, 0., 0.];
         let frame = w.frame + 1;
-        if let Ok(i) = cfg.drops.binary_search_by_key(&frame, |d| d.frame) {
-            let drop = &cfg.drops[i];
-            let [x, y] = drop.center;
-            let r = drop.radius_m.max(dx.max(dy));
-            // Normalize the sampled Gaussian, including clipped edge
-            // impacts. A kick without an explicit volume adds no liquid.
-            let range = |origin: f32, step: f32, c: f32, n: u32| {
-                (((c - 3. * r - origin) / step).floor() as u32)
-                    ..(((c + 3. * r - origin) / step).ceil() as u32).min(n)
-            };
-            let mut sum = 0.0f64;
-            for j in range(oy, dy, y, p.dims[1]) {
-                for i in range(ox, dx, x, p.dims[0]) {
-                    let d = Vec2::new(
-                        ox + (i as f32 + 0.5) * dx - x,
-                        oy + (j as f32 + 0.5) * dy - y,
-                    ) / r;
-                    if d.length_squared() < 9. {
-                        sum += f64::from((-d.length_squared()).exp());
-                    }
-                }
+        let start = cfg.drops.partition_point(|d| d.frame < frame);
+        let end = cfg.drops.partition_point(|d| d.frame <= frame);
+        let rain = cfg
+            .rain
+            .as_ref()
+            .filter(|r| (r.start_frame..=r.end_frame).contains(&frame));
+        if start < end || rain.is_some() {
+            let mut deposits = vec![[0.; 4]; (p.dims[0] * p.dims[1]) as usize];
+            for drop in &cfg.drops[start..end] {
+                w.chart.splat(
+                    &mut deposits,
+                    drop.center.into(),
+                    drop.radius_m,
+                    drop.volume_ml * 1e-6,
+                    drop.impulse_m_s,
+                )?;
             }
-            if sum == 0. {
-                return Err(FluidError::InvalidConfig(format!(
-                    "capillary drop outside grid at step {frame}"
-                )));
+            if let Some(rain) = rain {
+                rain.deposit(w.chart, frame, dt, &mut deposits)?;
             }
-            p.impact = [x, y, r, drop.volume_ml * 1e-6 / (sum as f32 * dx * dy)];
-            p.kick[0] = drop.impulse_m_s;
+            // drive_sheet consumes this once before reusing the same
+            // storage for moving-body forces on subsequent substeps.
+            ctx.queue
+                .write_buffer(&self.force, 0, cast_slice(&deposits));
+            p.kick[0] = 1.;
         }
         if let Some(id) = &cfg.driver {
             let mut matches = colliders.iter().filter(|c| c.enabled && c.id == *id);
@@ -489,7 +627,7 @@ impl Sheet {
             // between consecutive integer frames. Time runs back from the end.
             p.time[2] = (drives - 1 - i as u32) as f32 * p.time[1];
             record[..size_of::<Uniforms>()].copy_from_slice(bytes_of(p));
-            p.impact = [0.; 4];
+            p.kick[0] = 0.;
         }
         ctx.queue.write_buffer(&w.uniform, 0, cast_slice(&records));
         Ok(())
@@ -553,10 +691,11 @@ pub(crate) fn surface(
     fields: &[[f32; 4]],
     cutoff: f32,
     scale: f32,
-    base: Option<f32>,
+    water: Option<(f32, bool)>,
 ) -> crate::sequence::Surface {
     let started = std::time::Instant::now();
     let [nx, ny] = patch.resolution.map(|n| n as usize);
+    let base = water.map(|(depth, _)| depth);
     let (bulk, ripples) = fields.split_at(nx * ny);
     let mobile: Vec<_> = bulk
         .iter()
@@ -564,6 +703,9 @@ pub(crate) fn surface(
         .map(|(i, &[h, q, r, mask])| {
             if base.is_none() {
                 return [h, q, r, mask];
+            }
+            if matches!(water, Some((_, false))) {
+                return [h, q, r, (h * 3500.).clamp(0., 1.)];
             }
             let left = if i.is_multiple_of(nx) {
                 0.

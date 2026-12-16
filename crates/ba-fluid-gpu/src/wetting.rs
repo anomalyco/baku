@@ -11,9 +11,11 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
 mod atlas;
 mod skin;
+mod uv;
 use atlas::Layout;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
+pub use uv::UvBake;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Face {
@@ -73,6 +75,8 @@ pub(crate) struct Chart {
     normals: Vec<[f32; 3]>,
     #[serde(skip)]
     topology: OnceLock<Arc<skin::Topology>>,
+    #[serde(skip)]
+    source_faces: Vec<u32>,
 }
 
 impl Chart {
@@ -84,6 +88,7 @@ impl Chart {
             resolution: [8; 2],
             normals: Vec::new(),
             topology: OnceLock::new(),
+            source_faces: vec![],
         }
     }
 
@@ -264,7 +269,7 @@ pub(crate) fn triangles(charts: &[Chart], domain: &DomainConfig) -> Vec<GpuChart
 pub(crate) use skin::Film;
 
 /// Advance every skin film to `frame` and replace the contact samples the
-/// GPU keeps for them by [thickness, 0, 0, wet mask].
+/// GPU keeps for them by [thickness, runoff rate, 0, wet mask].
 pub(crate) fn advance_skins(
     charts: &[Chart],
     film: &mut Film,

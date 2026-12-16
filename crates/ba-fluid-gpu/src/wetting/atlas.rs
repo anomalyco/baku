@@ -268,6 +268,7 @@ fn skins(domain: &DomainConfig, colliders: &[Collider], scale: f32) -> Vec<Chart
                 },
             );
             chart.normals = refined.normals;
+            chart.source_faces = refined.source_faces;
             chart.resolution = skin_resolution(chart.mesh()?.vertices.len());
             Some(chart)
         })

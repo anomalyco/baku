@@ -4,6 +4,10 @@
 //! (Rusanov) fluxes for horizontal lakes, swamps, and pools so impacts and moving
 //! bodies generate real traveling gravity waves (`c = sqrt(g * H)`) and wakes instead
 //! of flat still planes.
+//!
+//! Terrain: Audusse et al. (2004), doi:10.1137/S1064827503431090,
+//! first-order hydrostatic reconstruction with an LLF flux. Manning drag
+//! is integrated semi-implicitly (FullSWOF, arXiv:1401.4125, §2.2).
 
 use std::mem::size_of;
 use std::sync::Arc;
@@ -38,6 +42,9 @@ pub struct ShallowWaterConfig {
     /// Enable the wet/dry pressure and independent capillary mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capillary: Option<crate::capillary::CapillaryConfig>,
+    /// Signed row-major offsets from surface_z - base_depth_m, metres.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bed: Vec<f32>,
     pub resolution: [u32; 2],
     pub origin_xy: [f32; 2],
     pub size_xy: [f32; 2],
@@ -45,6 +52,10 @@ pub struct ShallowWaterConfig {
     pub surface_z: f32,
     pub gravity: f32,
     pub drag_rate: f32,
+    /// Manning roughness (s/m^(1/3)); defaults to 0.013 on authored terrain,
+    /// zero on legacy flat lakes. Set to zero for a frictionless bed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manning_n: Option<f32>,
     pub sponge_border: bool,
     pub sponge_strength: f32,
     pub substeps_per_frame: u32,
@@ -60,6 +71,8 @@ impl ShallowWaterConfig {
     pub fn lake_splash() -> Self {
         Self {
             capillary: None,
+            bed: vec![],
+            manning_n: None,
             resolution: [512, 512],
             origin_xy: [-4.0, -4.0],
             size_xy: [8.0, 8.0],
@@ -76,6 +89,8 @@ impl ShallowWaterConfig {
     pub fn swamp_plunge() -> Self {
         Self {
             capillary: None,
+            bed: vec![],
+            manning_n: None,
             resolution: [512, 512],
             origin_xy: [-4.0, -4.0],
             size_xy: [8.0, 8.0],
@@ -97,50 +112,102 @@ impl ShallowWaterConfig {
         )
     }
 
-    pub fn validate(&self) -> FluidResult<()> {
-        if let Some(cfg) = &self.capillary {
-            cfg.validate(self.resolution)?;
-        }
-        for (i, &r) in self.resolution.iter().enumerate() {
-            if !(8..=2048).contains(&r) {
-                return Err(FluidError::InvalidConfig(format!(
-                    "shallow_water.resolution[{i}]={r} must be in 8..=2048"
-                )));
+    /// Collect all independent range and shape violations before touching a GPU.
+    pub fn issues(&self) -> Vec<String> {
+        let mut errors = vec![];
+        let mut check = |ok: bool, why: &str| {
+            if !ok {
+                errors.push(format!("shallow_water.{why}"));
             }
+        };
+        for i in 0..2 {
+            check(
+                (8..=2048).contains(&self.resolution[i]),
+                &format!("resolution[{i}] must be in 8..=2048"),
+            );
+            check(
+                self.size_xy[i].is_finite() && self.size_xy[i] > 1e-3,
+                &format!("size_xy[{i}] must exceed 1e-3"),
+            );
+            check(
+                self.origin_xy[i].is_finite(),
+                &format!("origin_xy[{i}] must be finite"),
+            );
         }
-        if !self.size_xy[0].is_finite()
-            || self.size_xy[0] <= 1e-3
-            || !self.size_xy[1].is_finite()
-            || self.size_xy[1] <= 1e-3
-        {
-            return Err(FluidError::InvalidConfig(
-                "shallow_water.size_xy must be > 1e-3".into(),
-            ));
+        check(
+            self.manning_n.is_none_or(|n| (0.0..=1.).contains(&n)),
+            "manning_n must be in 0..=1",
+        );
+        check(self.surface_z.is_finite(), "surface_z must be finite");
+        check(
+            (0.0..=10000.).contains(&self.drag_rate),
+            "drag_rate must be in 0..=10000",
+        );
+        check(
+            self.sponge_strength.is_finite() && self.sponge_strength >= 0.,
+            "sponge_strength must be finite and nonnegative",
+        );
+        check(
+            self.base_depth_m.is_finite() && self.base_depth_m >= 0.,
+            "base_depth_m must be finite and nonnegative",
+        );
+        check(
+            self.gravity.is_finite() && self.gravity > 0.,
+            "gravity must be positive",
+        );
+        check(
+            (1..=128).contains(&self.substeps_per_frame),
+            "substeps_per_frame must be in 1..=128",
+        );
+        let [x, y] = self.resolution;
+        check(
+            self.bed.is_empty()
+                || (self.bed.len() as u64 == u64::from(x) * u64::from(y)
+                    && self.bed.iter().all(|h| h.is_finite())),
+            "bed needs one finite height per cell",
+        );
+        if let Some(c) = &self.capillary {
+            check(
+                self.bed.is_empty() || c.bed.is_empty(),
+                "bed conflicts with capillary.bed",
+            );
+            c.issues(self.resolution, &mut errors);
         }
-        if !self.origin_xy.into_iter().all(f32::is_finite)
-            || !self.surface_z.is_finite()
-            || !(0.0..=10000.).contains(&self.drag_rate)
-        {
-            return Err(FluidError::InvalidConfig(
-                "invalid shallow_water origin, elevation or drag".into(),
-            ));
+        errors
+    }
+
+    pub fn validate(&self) -> FluidResult<()> {
+        let errors = self.issues();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(FluidError::InvalidConfig(errors.join("; ")))
         }
-        if !self.base_depth_m.is_finite() || self.base_depth_m <= 1e-3 {
-            return Err(FluidError::InvalidConfig(
-                "shallow_water.base_depth_m must be > 1e-3".into(),
-            ));
+    }
+
+    fn staggered(&self) -> bool {
+        self.capillary.as_ref().is_some_and(|c| {
+            c.driver.is_some() || c.grout.is_some() || (c.bed.is_empty() && self.bed.is_empty())
+        })
+    }
+
+    /// Cell-centred velocity (m/s), including staggered film discharges.
+    pub fn velocity(&self, state: &[[f32; 4]], i: usize) -> [f32; 2] {
+        let [h, mut x, mut y, _] = state[i];
+        if h <= 1e-7 {
+            return [0.; 2];
         }
-        if !self.gravity.is_finite() || self.gravity <= 0.0 {
-            return Err(FluidError::InvalidConfig(
-                "shallow_water.gravity must be > 0".into(),
-            ));
+        if self.staggered() {
+            let nx = self.resolution[0] as usize;
+            x = 0.5
+                * (x + if i.is_multiple_of(nx) {
+                    0.
+                } else {
+                    state[i - 1][1]
+                });
+            y = 0.5 * (y + if i < nx { 0. } else { state[i - nx][2] });
         }
-        if self.substeps_per_frame == 0 || self.substeps_per_frame > 128 {
-            return Err(FluidError::InvalidConfig(
-                "shallow_water.substeps_per_frame must be in 1..=128".into(),
-            ));
-        }
-        Ok(())
+        [x / h, y / h]
     }
 }
 
@@ -171,11 +238,19 @@ pub struct ShallowWaterSolver {
     impact_pipe: wgpu::ComputePipeline,
     front_is_a: bool,
     signal_speed: f32,
+    // The CFL readback already contains the exact frame requested by
+    // texture and mesh exporters. Any GPU mutation invalidates it.
+    snapshot: Option<Vec<[f32; 4]>>,
 }
 
 impl ShallowWaterSolver {
-    pub fn new(ctx: Arc<GpuContext>, config: ShallowWaterConfig) -> FluidResult<Self> {
+    pub fn new(ctx: Arc<GpuContext>, mut config: ShallowWaterConfig) -> FluidResult<Self> {
         config.validate()?;
+        if let Some(c) = &mut config.capillary
+            && !config.bed.is_empty()
+        {
+            c.bed = std::mem::take(&mut config.bed);
+        }
         let [nx, ny] = config.resolution;
         let total_cells = nx
             .checked_mul(ny)
@@ -223,20 +298,22 @@ impl ShallowWaterSolver {
         )?;
         let flux = make(
             "shallow-film discharge",
-            if config.capillary.is_some() {
-                bytes / 2
-            } else {
-                16
-            },
+            if config.staggered() { bytes / 2 } else { 16 },
             storage,
         );
-        let mut init_state = vec![[config.base_depth_m, 0., 0., bathy]; total_cells as usize];
-        if let Some(cap) = &config.capillary {
-            for (i, col) in init_state.iter_mut().enumerate() {
+        let mut init_state = Vec::with_capacity(total_cells as usize);
+        let mut deepest = 0.0f32;
+        for i in 0..total_cells as usize {
+            let (h, z) = if let Some(cap) = &config.capillary {
                 let p = grid.position(i);
                 let z = cap.bed_z(p, i);
-                *col = [cap.fill(p, config.base_depth_m, z), 0., 0., z + bathy];
-            }
+                (cap.fill(p, config.base_depth_m, z), z)
+            } else {
+                let z = config.bed.get(i).copied().unwrap_or(0.);
+                ((config.base_depth_m - z).max(0.), z)
+            };
+            deepest = deepest.max(h);
+            init_state.push([h, 0., 0., z + bathy]);
         }
         ctx.queue.write_buffer(&state_a, 0, cast_slice(&init_state));
         ctx.queue.write_buffer(&state_b, 0, cast_slice(&init_state));
@@ -329,7 +406,8 @@ impl ShallowWaterSolver {
         let bg_ba = make_bg(&state_b, &state_a);
 
         Ok(Self {
-            signal_speed: (config.gravity * config.base_depth_m).sqrt(),
+            signal_speed: (config.gravity * deepest).sqrt(),
+            snapshot: None,
             sheet,
             predict,
             integrate,
@@ -360,6 +438,7 @@ impl ShallowWaterSolver {
         radial_speed: f32,
     ) {
         let (dx, dy) = self.config.cell_size();
+        self.snapshot = None;
         let c = (self.config.gravity * (self.config.base_depth_m + depth_delta_m.abs())).sqrt();
         self.signal_speed = self
             .signal_speed
@@ -444,7 +523,19 @@ impl ShallowWaterSolver {
                     0.,
                 ]
             }),
-            impact_mom: [0.0; 4],
+            impact_mom: {
+                let terrain = !self.config.bed.is_empty()
+                    || self
+                        .config
+                        .capillary
+                        .as_ref()
+                        .is_some_and(|c| !c.bed.is_empty());
+                let n = self
+                    .config
+                    .manning_n
+                    .unwrap_or(if terrain { 0.013 } else { 0. });
+                [self.config.gravity * n * n, 0., 0., 0.]
+            },
         };
         self.ctx
             .queue
@@ -461,7 +552,7 @@ impl ShallowWaterSolver {
                 } else {
                     &self.bg_ba
                 };
-                if self.config.capillary.is_some() {
+                if self.config.staggered() {
                     pass.set_pipeline(&self.predict);
                     pass.set_bind_group(0, bg, &[]);
                     pass.dispatch_workgroups(wg, 1, 1);
@@ -477,11 +568,12 @@ impl ShallowWaterSolver {
         }
         self.ctx.queue.submit(Some(enc.finish()));
 
+        self.snapshot = None;
         let state = self.read_state()?;
         let area = f64::from(dx) * f64::from(dy);
         let mut total_vol = 0.0f64;
         let mut max_amp = 0.0f32;
-        self.signal_speed = (self.config.gravity * self.config.base_depth_m).sqrt();
+        self.signal_speed = 0.;
         for s in &state {
             if !s.iter().all(|x| x.is_finite()) {
                 return Err(FluidError::GpuExecution(
@@ -490,8 +582,12 @@ impl ShallowWaterSolver {
             }
             // The wet/dry variant limits all four outflows by donor depth.
             // Rusanov on a deep lake also needs an advective CFL bound.
-            if self.config.capillary.is_none() && s[0] > 1e-5 {
-                let u = s[1].abs().max(s[2].abs()) / s[0];
+            if s[0] > 1e-7 {
+                let u = if self.config.staggered() {
+                    0.
+                } else {
+                    s[1].abs().max(s[2].abs()) / s[0]
+                };
                 self.signal_speed = self
                     .signal_speed
                     .max(u + (self.config.gravity * s[0]).sqrt());
@@ -502,6 +598,7 @@ impl ShallowWaterSolver {
             }
         }
 
+        self.snapshot = Some(state);
         Ok(ShallowWaterStats {
             total_volume_m3: total_vol,
             max_wave_amplitude_m: max_amp,
@@ -510,6 +607,9 @@ impl ShallowWaterSolver {
     }
 
     pub fn read_state(&self) -> FluidResult<Vec<[f32; 4]>> {
+        if let Some(state) = &self.snapshot {
+            return Ok(state.clone());
+        }
         let front = if self.front_is_a {
             &self.state_a
         } else {
@@ -557,7 +657,13 @@ impl ShallowWaterConfig {
                 resolution: self.resolution,
                 ..Default::default()
             };
-            return crate::capillary::surface(&patch, state, 1e-5, 1., Some(self.base_depth_m));
+            return crate::capillary::surface(
+                &patch,
+                state,
+                1e-5,
+                1.,
+                Some((self.base_depth_m, self.staggered())),
+            );
         }
         let mut heights = Vec::with_capacity(nx * ny);
         let mut foam = Vec::with_capacity(nx * ny);
@@ -583,7 +689,7 @@ impl ShallowWaterConfig {
                 // water. A crest 10% of the local rest depth is full white.
                 let height = z - self.surface_z;
                 heights.push(height);
-                foam.push((height / (0.1 * self.base_depth_m)).clamp(0.0, 1.0));
+                foam.push((height / (0.1 * self.base_depth_m.max(1e-6))).clamp(0.0, 1.0));
 
                 let dz_dx = (eta(x as isize + 1, y as isize) - eta(x as isize - 1, y as isize))
                     / (2.0 * dx);
@@ -628,6 +734,124 @@ impl ShallowWaterConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn street() -> ShallowWaterConfig {
+        ShallowWaterConfig {
+            resolution: [128, 16],
+            size_xy: [2.56, 0.32],
+            origin_xy: [0.; 2],
+            bed: (0..128 * 16)
+                .map(|i| {
+                    let x = i % 128;
+                    0.3 - 0.03 * 0.02 * x as f32 - if x >= 116 { 0.025 } else { 0. }
+                })
+                .collect(),
+            base_depth_m: 0.008,
+            surface_z: 0.008,
+            sponge_border: false,
+            drag_rate: 0.2,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn heightfield_lake_and_gutter() {
+        if !crate::gpu_context::gpu_available() {
+            return;
+        }
+        let ctx = GpuContext::acquire().unwrap();
+        eprintln!("heightfield adapter {:?}", ctx.summary);
+        let mut cfg = street();
+        cfg.bed = (0..128 * 16)
+            .map(|i| 0.007 * (i as f32 * 0.57).sin())
+            .collect();
+        let mut lake = ShallowWaterSolver::new(ctx.clone(), cfg).unwrap();
+        for _ in 0..48 {
+            lake.step_frame(1. / 48.).unwrap();
+        }
+        let speed = lake
+            .read_state()
+            .unwrap()
+            .iter()
+            .map(|p| p[1].hypot(p[2]) / p[0])
+            .fold(0., f32::max);
+        eprintln!("lake peak velocity {speed} m/s");
+        assert!(speed < 1e-6);
+        let mut cfg = street();
+        cfg.capillary = Some(crate::capillary::CapillaryConfig {
+            depth_m: 0.008,
+            pool: Some(crate::capillary::Pool {
+                center: [1.28, 0.16],
+                radii: [200., 200.],
+            }),
+            ..Default::default()
+        });
+        let mut sw = ShallowWaterSolver::new(ctx, cfg).unwrap();
+        let initial = 0.008 * 2.56 * 0.32;
+        let mut gutter = 0.;
+        for _ in 0..48 {
+            let stats = sw.step_frame(1. / 24.).unwrap();
+            assert!((stats.total_volume_m3 / initial - 1.).abs() < 2e-5);
+            let cells = sw.read_state().unwrap();
+            assert!(cells.iter().all(|s| s[0] >= 0.));
+            gutter = cells
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 128 >= 116)
+                .map(|(_, s)| s[0])
+                .sum::<f32>()
+                / (16. * 12.);
+        }
+        eprintln!("gutter depth {gutter} m");
+        assert!(gutter > 0.016);
+        assert!(sw.read_state().unwrap()[64][1] > 0.);
+    }
+
+    #[test]
+    fn heightfield_rain_and_simultaneous_drops() {
+        use crate::capillary::{CapillaryConfig, Drop, Rain};
+        if !crate::gpu_context::gpu_available() {
+            return;
+        }
+        let ctx = GpuContext::acquire().unwrap();
+        let run = |seed| {
+            let mut cfg = street();
+            cfg.capillary = Some(CapillaryConfig {
+                local_depth_m: Some(0.),
+                drops: [0., 2.56]
+                    .map(|x| Drop {
+                        frame: 1,
+                        center: [x, 0.16],
+                        radius_m: 0.012,
+                        impulse_m_s: -0.01,
+                        volume_ml: 2.,
+                    })
+                    .to_vec(),
+                rain: Some(Rain {
+                    rate_mm_hr: 90.,
+                    drop_radius_m: 0.001,
+                    seed,
+                    start_frame: 2,
+                    end_frame: 3,
+                }),
+                ..Default::default()
+            });
+            let mut sw = ShallowWaterSolver::new(ctx.clone(), cfg).unwrap();
+            for frame in 1..=4 {
+                let stats = sw.step_frame(1. / 24.).unwrap();
+                let expected =
+                    4e-6 + 90. / 3_600_000. * 2.56 * 0.32 / 24. * f64::from((frame - 1).min(2));
+                assert!(
+                    (stats.total_volume_m3 / expected - 1.).abs() < 2e-5,
+                    "{stats:?} vs {expected}"
+                );
+            }
+            sw.read_state().unwrap()
+        };
+        let a = run(17);
+        assert_eq!(a, run(17));
+        assert_ne!(a, run(18));
+    }
 
     #[test]
     fn blade_wake_is_independent_of_frame_grouping() {
