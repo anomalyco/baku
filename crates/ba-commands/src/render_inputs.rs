@@ -473,6 +473,7 @@ impl Inputs {
 
     /// `Image.reload` re-reads the image now, so its files are loaded again.
     /// Other RNA functions and bulk writes leave the stamps alone.
+    #[cfg(feature = "script")]
     pub(crate) fn reloaded(&mut self, h: f64, func: u32) {
         let Some(ty) = crate::mirror::descriptor(h) else {
             return;
