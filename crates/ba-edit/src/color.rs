@@ -89,12 +89,14 @@ fn encode_sdr(w: usize, h: usize, rgb: &[u8]) -> [Vec<u8>; 3] {
     // the top-left, top-right, bottom-left, bottom-right reduction
     // order; reassociating the chroma sum can change a code value.
     use wide::f32x4 as V;
-    let quantize = |v: V| {
-        (v + V::splat(0.5))
-            .fast_trunc_int()
-            .to_array()
-            .map(|i| i as u8)
-    };
+    // A runtime splat here calls memset_pattern16 inside the
+    // pixel loop on Apple Silicon. Keep coefficients in registers.
+    macro_rules! v {
+        ($x:expr) => {
+            const { V::splat($x) }
+        };
+    }
+    let quantize = |v: V| (v + v!(0.5)).fast_trunc_int().to_array().map(|i| i as u8);
     let table = &l.oetf_709;
     for by in 0..ch {
         let row = by * 2 * w;
@@ -113,8 +115,8 @@ fn encode_sdr(w: usize, h: usize, rgb: &[u8]) -> [Vec<u8>; 3] {
                         }))
                     };
                     let (r, g, b) = (load(0), load(1), load(2));
-                    let yy = V::splat(KR_709) * r + V::splat(KG_709) * g + V::splat(KB_709) * b;
-                    *code = quantize(V::splat(16.) + V::splat(219.) * yy);
+                    let yy = v!(KR_709) * r + v!(KG_709) * g + v!(KB_709) * b;
+                    *code = quantize(v!(16.) + v!(219.) * yy);
                     sr += r - yy;
                     sb += b - yy;
                 }
@@ -122,8 +124,8 @@ fn encode_sdr(w: usize, h: usize, rgb: &[u8]) -> [Vec<u8>; 3] {
                 out[2 * bx..2 * bx + 8].copy_from_slice(&packed);
             }
             let i = by * cw + bx;
-            cb[i..i + 4].copy_from_slice(&quantize(V::splat(128.) + V::splat(0.25 * CB_SDR) * sb));
-            cr[i..i + 4].copy_from_slice(&quantize(V::splat(128.) + V::splat(0.25 * CR_SDR) * sr));
+            cb[i..i + 4].copy_from_slice(&quantize(v!(128.) + v!(0.25 * CB_SDR) * sb));
+            cr[i..i + 4].copy_from_slice(&quantize(v!(128.) + v!(0.25 * CR_SDR) * sr));
         }
         for bx in cw / 4 * 4..cw {
             let (mut sb, mut sr) = (0.0f32, 0.0f32);
