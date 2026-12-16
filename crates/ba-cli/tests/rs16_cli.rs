@@ -1397,7 +1397,47 @@ impl Drop for StubDaemons {
 }
 
 /// Every process executing a file from the test's runtime dir (the compiled stub lives there).
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+fn runtime_processes(runtime: &Path) -> Vec<u32> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(runtime) = std::fs::canonicalize(runtime) else {
+        return Vec::new();
+    };
+    // Stubs can be reparented. Match the kernel's executable path, not argv or the parent.
+    let mut pids = vec![0_i32; 1024];
+    loop {
+        let bytes = std::mem::size_of_val(pids.as_slice());
+        // SAFETY: the buffer has room for exactly `bytes` bytes of pid_t values.
+        let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes as i32) };
+        assert!(
+            count > 0,
+            "list processes: {}",
+            std::io::Error::last_os_error()
+        );
+        if (count as usize) < pids.len() {
+            pids.truncate(count as usize);
+            break;
+        }
+        pids.resize(pids.len() * 2, 0);
+    }
+    let mut path = [0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    pids.into_iter()
+        .filter_map(|pid| {
+            // SAFETY: the path buffer is writable for the supplied length. A process
+            // may have disappeared or be inaccessible since the snapshot.
+            let len =
+                unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+            if len <= 0 {
+                return None;
+            }
+            let exe = Path::new(std::ffi::OsStr::from_bytes(&path[..len as usize]));
+            exe.starts_with(&runtime).then_some(pid as u32)
+        })
+        .collect()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 fn runtime_processes(runtime: &Path) -> Vec<u32> {
     let Ok(runtime) = std::fs::canonicalize(runtime) else {
         return Vec::new();
