@@ -383,6 +383,13 @@ impl LiquidEmitter {
             && (self.continuous || frame == self.start_frame)
     }
 
+    /// Seeded after the step of its frame when the domain asks for a lip inlet.
+    pub fn at_lip(&self, domain: &DomainConfig) -> bool {
+        domain.liquid.lip_inlet
+            && self.continuous
+            && matches!(self.shape, LiquidEmitterShape::Jet { .. })
+    }
+
     /// Seed particles for `frame` into `domain`, returning at most `max_to_emit` particles.
     ///
     /// Sampling is a stratified jittered lattice over the shape's natural parametrization:
@@ -409,7 +416,7 @@ impl LiquidEmitter {
         // counts carries fractional marker debt across ticks. Rejection
         // does not turn into an unphysical catch-up burst.
         if self.continuous
-            && domain.liquid.metered_inlet
+            && (domain.liquid.metered_inlet || domain.liquid.lip_inlet)
             && let LiquidEmitterShape::Jet {
                 origin,
                 direction,
@@ -434,7 +441,9 @@ impl LiquidEmitter {
             };
             let (u, v) = orthonormal_basis(axis);
             // Equal-area disk and a stratified swept interval. The source
-            // origin is the upstream plane, one tick behind the visible lip.
+            // origin is the upstream plane, one tick behind the visible lip;
+            // with lip_inlet the session seeds after the step instead, and
+            // the origin is the lip.
             // A Kronecker lattice admits a non-cubic number of markers.
             let rotation = ctx.unit(0, 1) * ctx.jitter;
             for i in 0..count {

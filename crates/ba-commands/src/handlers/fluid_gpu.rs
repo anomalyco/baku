@@ -776,6 +776,15 @@ pub fn run_gpu_fluid_bake(
     details["optics"] = json!(sequence.optics);
     details["surface_scale"] = json!(surface_scale);
     details["requested_surface_scale"] = json!(requested_scale);
+    if surface_scale < requested_scale
+        && let Some(warnings) = details["warnings"].as_array_mut()
+    {
+        warnings.push(json!({
+            "code": "SURFACE_SCALE_FALLBACK",
+            "message": format!("meshing.surface_scale {requested_scale} did not fit the memory budget: the surface was built at scale {surface_scale} ({surface_mm} mm)"),
+            "fix_hint": "Lower the resolution or raise memory_budget.max_vram_bytes.",
+        }));
+    }
 
     Ok(json!({
         "count": 1,

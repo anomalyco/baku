@@ -455,6 +455,11 @@ pub struct LiquidConfig {
     /// Meter continuous jets by the positive nozzle-relative normal flux.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub metered_inlet: bool,
+    /// Seed continuous jets after the step of each frame, metered, with a
+    /// plug one frame of travel long: every sampled frame shows the column
+    /// leaving the jet origin, and nothing is ever seeded behind it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lip_inlet: bool,
 }
 
 /// Default capacity, independent of the number emitted or actually resident.
@@ -505,6 +510,7 @@ impl LiquidConfig {
                 foam: FoamConfig::from_preset(preset),
                 mixing_rate: 0.0,
                 metered_inlet: false,
+                lip_inlet: false,
             },
             LiquidPreset::ArterialBlood => Self {
                 preset,
@@ -532,6 +538,7 @@ impl LiquidConfig {
                 foam: FoamConfig::from_preset(preset),
                 mixing_rate: 0.0,
                 metered_inlet: false,
+                lip_inlet: false,
             },
             LiquidPreset::ThickBlood => Self {
                 preset,
@@ -554,6 +561,7 @@ impl LiquidConfig {
                 foam: FoamConfig::from_preset(preset),
                 mixing_rate: 0.0,
                 metered_inlet: false,
+                lip_inlet: false,
             },
             LiquidPreset::Ooze => Self {
                 preset,
@@ -579,6 +587,7 @@ impl LiquidConfig {
                 foam: FoamConfig::from_preset(preset),
                 mixing_rate: 0.0,
                 metered_inlet: false,
+                lip_inlet: false,
             },
             LiquidPreset::Honey => Self {
                 preset,
@@ -604,6 +613,7 @@ impl LiquidConfig {
                 foam: FoamConfig::from_preset(preset),
                 mixing_rate: 0.0,
                 metered_inlet: false,
+                lip_inlet: false,
             },
             LiquidPreset::Slime => Self {
                 preset,

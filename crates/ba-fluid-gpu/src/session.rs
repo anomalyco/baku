@@ -668,49 +668,63 @@ impl FluidSession {
                     )
                 })
                 .collect();
-            for (ei, emitter) in self.liquid_emitters.iter().enumerate() {
-                if remaining == 0 {
-                    break;
+            // A lip inlet is seeded after the step: its plug is sampled where
+            // it is born, so the column leaves the origin in every frame.
+            let mut stats = None;
+            for after_step in [false, true] {
+                if after_step {
+                    // No cancellation check between the emitter append above and the liquid
+                    // step: a frame is all-or-nothing, so once particles have been
+                    // appended the step must run to completion to avoid committing a partial
+                    // particle set (and desyncing a Coupled liquid/gas frame).
+                    stats = Some(solver.step_frame(frame_idx, time_s, &self.colliders)?);
+                    remaining = max_particles.saturating_sub(solver.particle_count() as usize);
                 }
-                // Mix frame_idx for continuous emitters so nozzles never repeat static bands
-                let frame_mix = if emitter.continuous {
-                    (u64::from(frame_idx)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-                } else {
-                    0
-                };
-                let seed = domain
-                    .seed
-                    .wrapping_add((ei as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                    .wrapping_add(frame_mix);
-                let mut batch = emitter.emit_particles(&domain, frame_idx, seed, remaining)?;
-                // Never spawn liquid particles inside solid colliders!
-                if !active_colliders.is_empty() && !batch.is_empty() {
-                    batch.retain(|p| {
-                        let pos = Vec3::new(p.pos_mass[0], p.pos_mass[1], p.pos_mass[2]);
-                        active_colliders.iter().all(|(shape, pose, bounds)| {
-                            if let Some((lo, hi)) = bounds {
-                                let local = pose.local(pos);
-                                if local.cmplt(*lo - skin).any() || local.cmpgt(*hi + skin).any() {
-                                    return true;
-                                }
-                            }
-                            pose.evaluate(shape, pos).1 >= skin
-                        })
-                    });
-                }
-                if !batch.is_empty() {
-                    if emitter.phase.is_some() {
-                        solver.palette.bind(ei, &mut batch);
+                for (ei, emitter) in self.liquid_emitters.iter().enumerate() {
+                    if remaining == 0 {
+                        break;
                     }
-                    let new_total = solver.append_particles(&batch)?;
-                    remaining = max_particles.saturating_sub(new_total as usize);
+                    if emitter.at_lip(&domain) != after_step {
+                        continue;
+                    }
+                    // Mix frame_idx for continuous emitters so nozzles never repeat static bands
+                    let frame_mix = if emitter.continuous {
+                        (u64::from(frame_idx)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                    } else {
+                        0
+                    };
+                    let seed = domain
+                        .seed
+                        .wrapping_add((ei as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                        .wrapping_add(frame_mix);
+                    let mut batch = emitter.emit_particles(&domain, frame_idx, seed, remaining)?;
+                    // Never spawn liquid particles inside solid colliders!
+                    if !active_colliders.is_empty() && !batch.is_empty() {
+                        batch.retain(|p| {
+                            let pos = Vec3::new(p.pos_mass[0], p.pos_mass[1], p.pos_mass[2]);
+                            active_colliders.iter().all(|(shape, pose, bounds)| {
+                                if let Some((lo, hi)) = bounds {
+                                    let local = pose.local(pos);
+                                    if local.cmplt(*lo - skin).any()
+                                        || local.cmpgt(*hi + skin).any()
+                                    {
+                                        return true;
+                                    }
+                                }
+                                pose.evaluate(shape, pos).1 >= skin
+                            })
+                        });
+                    }
+                    if !batch.is_empty() {
+                        if emitter.phase.is_some() {
+                            solver.palette.bind(ei, &mut batch);
+                        }
+                        let new_total = solver.append_particles(&batch)?;
+                        remaining = max_particles.saturating_sub(new_total as usize);
+                    }
                 }
             }
-            // No cancellation check between the emitter append above and the liquid
-            // step below: a frame is all-or-nothing, so once particles have been
-            // appended the step must run to completion to avoid committing a partial
-            // particle set (and desyncing a Coupled liquid/gas frame).
-            let stats = solver.step_frame(frame_idx, time_s, &self.colliders)?;
+            let stats = stats.expect("the second pass steps the solver");
             liquid_tel = Some(LiquidTelemetry {
                 band: stats.band,
                 resident_bytes: stats.resident_bytes,
