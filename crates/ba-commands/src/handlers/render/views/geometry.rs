@@ -126,6 +126,13 @@ fn render_member(layer: R, ob: R) -> Result<bool, String> {
     Ok(false)
 }
 
+pub(super) fn root_name(mut ob: R) -> Result<String, String> {
+    while let Some(parent) = ob.opt("parent")? {
+        ob = parent;
+    }
+    ob.string("name_full")
+}
+
 // Collection members contribute their transforms inside the instancer.
 // When the same source is also linked into the scene, moving its root
 // would apply the tile offset twice. Keep names across RNA handle scopes.
@@ -135,11 +142,7 @@ pub(super) fn instance_sources(
 ) -> Result<(), String> {
     if let Some(collection) = instances(ob)? {
         members(collection, &mut |member| {
-            let mut root = member;
-            while let Some(parent) = root.opt("parent")? {
-                root = parent;
-            }
-            roots.insert(root.string("name_full")?);
+            roots.insert(root_name(member)?);
             instance_sources(member, roots)
         })?;
     }

@@ -17,6 +17,7 @@ pub(super) struct View {
     rotation: [f32; 4],
     origin: DVec3,
     instance_sources: std::collections::HashSet<String>,
+    shared_instancer: Option<String>,
     lens: f32,
     near: f32,
     far: f32,
@@ -108,6 +109,7 @@ impl View {
             location: location.as_vec3().to_array(),
             origin: DVec3::ZERO,
             instance_sources: Default::default(),
+            shared_instancer: None,
             rotation: [q.w, q.x, q.y, q.z].map(|n| n as f32),
             lens,
             near,
@@ -235,6 +237,13 @@ pub(super) fn targets(
             let mut view = framed(min, max, aspect)?;
             if view.origin != DVec3::ZERO {
                 geometry::instance_sources(ob, &mut view.instance_sources).map_err(failed)?;
+                if !view.instance_sources.is_empty()
+                    && view
+                        .instance_sources
+                        .contains(&geometry::root_name(ob).map_err(failed)?)
+                {
+                    view.shared_instancer = Some(ob.string("name_full").map_err(failed)?);
+                }
             }
             Ok(view)
         })
@@ -263,16 +272,30 @@ impl TileOrigin {
             .and_then(|ctx| ctx.ptr("scene")?.ptr("objects")?.items())
             .map_err(failed)?;
         for ob in roots {
-            if ob.opt("parent").map_err(failed)?.is_some()
-                || ob.string("name").map_err(failed)? == camera
-                || view
-                    .instance_sources
-                    .contains(&ob.string("name_full").map_err(failed)?)
-            {
-                continue;
-            }
+            let name = ob.string("name_full").map_err(failed)?;
+            let offset = if let Some(parent) = ob.opt("parent").map_err(failed)? {
+                if view.shared_instancer.as_ref() != Some(&name) {
+                    continue;
+                }
+                // The shared root must stay fixed for the source. Apply the
+                // world shift once, in the instancer's delta_location space.
+                let basis = parent.matrix("matrix_world").map_err(failed)?.as_dmat4()
+                    * ob.matrix("matrix_parent_inverse")
+                        .map_err(failed)?
+                        .as_dmat4();
+                let shift = basis.inverse().transform_vector3(view.origin);
+                if !shift.is_finite() {
+                    return Err(failed("singular instancer parent transform".into()));
+                }
+                shift
+            } else {
+                if name == camera || view.instance_sources.contains(&name) {
+                    continue;
+                }
+                view.origin
+            };
             let previous = ob.array("delta_location").map_err(failed)?;
-            let delta = (glam::Vec3::from_slice(&previous).as_dvec3() - view.origin)
+            let delta = (glam::Vec3::from_slice(&previous).as_dvec3() - offset)
                 .as_vec3()
                 .to_array();
             guard.0.push((ob, previous));

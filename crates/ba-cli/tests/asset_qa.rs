@@ -623,15 +623,33 @@ fn review_linked_texture_uses_owning_library() {
 #[test]
 #[ignore = "requires GPU replica"]
 fn rebase_scene_linked_instance_source_once() {
-    let result = sheet(
+    instance_sheet("");
+}
+
+#[test]
+#[ignore = "requires GPU replica"]
+fn rebase_instancer_with_shared_source_parent() {
+    instance_sheet(
         r#"
+        const root=D.objects.new("Shared",null); C.scene.collection.objects.link(root);
+        root.scale=[2,2,2];
+        D.objects["Cube"].parent=root;
+        inst.parent=root;
+    "#,
+    );
+}
+
+fn instance_sheet(parenting: &str) {
+    let setup = r#"
         bpy.ops.mesh.primitive_cube_add({size:0.0001,location:[1,0,0]});
         const group=D.collections.new("Source");
         C.scene.collection.children.link(group);
         group.objects.link(C.object);
         const inst=D.objects.new("Instance",null); C.scene.collection.objects.link(inst);
         inst.instance_type="COLLECTION"; inst.instance_collection=group; inst.location=[5000,5000,5000];
-    "#,
+    "#;
+    let result = sheet(
+        &format!("{setup}{parenting}"),
         json!({"targets":["Instance"],"stats_overlay":true}),
     );
     assert!(
