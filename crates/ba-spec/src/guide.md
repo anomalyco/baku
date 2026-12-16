@@ -175,6 +175,7 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
   const b = fs.read_bytes('frame.bin'); // little-endian xyz; reuse Int32Array topology
   bulk.mesh_upload({object:'Cloth', positions:new Float32Array(b.buffer,b.byteOffset,b.byteLength/4), face_vertices, face_sizes});
   bulk.mesh_read    {object:'Cube'} returns evaluated typed arrays; evaluated:false reads the base mesh
+  bulk.mesh_distance {object:'Cube',positions} world XYZ Float32Array to signed distances in metres
   bulk.*            typed arrays: mesh_upload, vertex_groups, vertex_group_weights;
                     mesh_upload takes Float32Array positions, Int32Array or Uint32Array face_vertices and face_sizes.
                     Optional: Int32Array material_indices per face, Float32Array uvs per corner,

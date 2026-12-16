@@ -330,19 +330,41 @@ impl Surface {
         self.depth_inside_bounds(p)
     }
 
-    fn depth_inside_bounds(&self, p: Point) -> Option<f64> {
-        let winding = [
+    fn winding_at(&self, p: Point) -> Option<i64> {
+        [
             Point::new(1., 0.61982371, 0.37139531),
             Point::new(0.27182818, 1., 0.73205081),
             Point::new(0.41421356, 0.14159265, 1.),
         ]
         .into_iter()
-        .find_map(|dir| self.winding(p, dir))?;
-        if winding <= 0 {
-            return None;
-        }
+        .find_map(|dir| self.winding(p, dir))
+    }
+
+    fn nearest_squared(&self, p: Point) -> f64 {
         let mut d = f64::INFINITY;
         Node::nearest(&self.nodes, &self.tris, &self.tris, p, &mut d);
+        d
+    }
+
+    pub fn signed_distance(&self, p: Point) -> f64 {
+        let d = self.nearest_squared(p).sqrt();
+        // Either orientation encloses volume, including under a mirrored transform.
+        if d > 0.
+            && self.closed
+            && self.bounds.overlaps(Bounds(p, p))
+            && self.winding_at(p).is_some_and(|w| w != 0)
+        {
+            -d
+        } else {
+            d
+        }
+    }
+
+    fn depth_inside_bounds(&self, p: Point) -> Option<f64> {
+        if self.winding_at(p)? <= 0 {
+            return None;
+        }
+        let d = self.nearest_squared(p);
         let eps = (self.bounds.1 - self.bounds.0).max_element() * 1e-8;
         (d > eps * eps).then(|| d.sqrt())
     }

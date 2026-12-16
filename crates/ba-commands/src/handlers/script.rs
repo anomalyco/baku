@@ -4658,8 +4658,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     }
 
     /// Run a bulk.* call's work with the session and turn its reply into the program's value.
-    /// A read-only one (bulk.mesh_read or bulk.vertex_group_weights) keeps the pre-run state unsaved and the
-    /// scene clean: it reads the mesh and changes nothing.
+    /// A read-only call keeps the pre-run state unsaved and the scene clean.
     fn host_call(
         name: &'static str,
         location: Option<(u32, u32)>,
@@ -4745,6 +4744,21 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 }),
             )
         });
+        let distance = HostFunction::new(move |args, call| {
+            let parsed = bulk_arg("bulk.mesh_distance", args.first()).map(|arg| {
+                let positions = typed(arg.get("positions"), TypedKind::F32, f32::from_le_bytes)
+                    .expect("validated positions");
+                (string_field(arg, "object"), positions)
+            });
+            host_call(
+                "bulk.mesh_distance",
+                call.location(),
+                Box::new(move |_| {
+                    let (object, positions) = parsed?;
+                    crate::handlers::bulk::mesh_distance(&object, &positions).map(Reply::Mesh)
+                }),
+            )
+        });
         let upload = HostFunction::new(move |args, call| {
             let mesh = bulk_arg("bulk.mesh_upload", args.first()).map(mesh_arrays);
             host_call(
@@ -4812,6 +4826,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         HostValue::Object(vec![
             ("mesh_upload".into(), HostValue::Function(upload)),
             ("mesh_read".into(), HostValue::Function(read)),
+            ("mesh_distance".into(), HostValue::Function(distance)),
             ("vertex_groups".into(), HostValue::Function(vertex_groups)),
             ("vertex_group_weights".into(), HostValue::Function(weights)),
         ])

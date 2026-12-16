@@ -213,6 +213,11 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
             "bulk.mesh_read({object: 'Skin'});".into(),
         ));
         cases.push((
+            "bulk.mesh_distance",
+            Value::Null,
+            "bulk.mesh_distance({object: 'Cube', positions: new Float32Array([0, 0, 0])});".into(),
+        ));
+        cases.push((
             "bulk.vertex_groups",
             Value::Null,
             "bulk.vertex_groups({object: 'Skin', groups: [{name: 'spine', weights: new Float32Array(3)}]});".into(),
