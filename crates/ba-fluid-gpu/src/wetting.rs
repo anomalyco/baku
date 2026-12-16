@@ -276,7 +276,7 @@ pub(crate) fn advance_skins(
     cells: &mut [[f32; 4]],
     frame: u32,
     domain: &DomainConfig,
-) {
+) -> FluidResult<()> {
     let mut offset = 0;
     let mut skins = Vec::new();
     for chart in charts {
@@ -288,8 +288,9 @@ pub(crate) fn advance_skins(
         offset += chart.cells();
     }
     if !skins.is_empty() && cells.len() >= offset {
-        film.advance(&skins, cells, frame, domain.frame_dt(), &domain.liquid);
+        film.advance(&skins, cells, frame, domain.frame_dt(), &domain.liquid)?;
     }
+    Ok(())
 }
 
 pub(crate) fn descriptors(

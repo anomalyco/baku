@@ -244,7 +244,7 @@ impl FluidSession {
                 &mut cells,
                 self.frame,
                 self.require_domain()?,
-            );
+            )?;
         }
         Ok(cells)
     }

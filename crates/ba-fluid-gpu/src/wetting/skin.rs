@@ -2,7 +2,7 @@
 //! state per vertex of a refined copy replaces a texel chart per triangle,
 //! so contact, runoff and the contact line cross every edge of the input.
 use crate::{
-    DomainConfig,
+    DomainConfig, FluidError, FluidResult,
     collider::{ColliderPose, TriangleMeshData},
     sequence::Surface,
 };
@@ -18,6 +18,7 @@ const MAX_TRIANGLES: usize = 6_000_000;
 const ISO: f32 = 0.05;
 const EMPTY: u32 = u32::MAX;
 const MAX_FILM: f32 = 0.0025;
+const MAX_RUNOFF_STEPS: u32 = 4096;
 
 // Both triangles of an edge must cut it at the same point.
 fn cut(a: Vec3, b: Vec3, axis: usize, limit: f32) -> Vec3 {
@@ -429,8 +430,14 @@ impl Part {
 
     /// Lubrication speed is rho |g_t| h² / (3 mu). Only the Courant
     /// number divides by the mean projected distance to downstream nodes.
-    fn step(&mut self, cells: &[[f32; 4]], dt: f32, fluid: &crate::LiquidConfig) {
-        let mobility = fluid.rest_density / (3. * fluid.viscosity.max(1e-9));
+    fn step(
+        &mut self,
+        cells: &[[f32; 4]],
+        dt: f32,
+        fluid: &crate::LiquidConfig,
+    ) -> FluidResult<()> {
+        // An inviscid bulk still has a viscous wall film (Pa s).
+        let mobility = fluid.rest_density / (3. * fluid.viscosity.max(5e-4));
         self.speed.fill(0.);
         for (i, cell) in cells.iter().enumerate() {
             self.h[i] = self.h[i].max(cell[0].clamp(0., 1.) * self.depth[i]);
@@ -440,6 +447,7 @@ impl Part {
         // distance to a fixed number of edges per frame. Saturated sinks
         // cannot accept volume and must not force tiny idle steps.
         let mut remaining = f64::from(dt);
+        let mut steps = 0;
         while remaining > 0. {
             let mut fastest = 0.0_f32;
             for (i, &h) in self.h.iter().enumerate() {
@@ -457,7 +465,17 @@ impl Part {
                 break;
             }
             let sub = remaining.min(0.3 / f64::from(fastest));
-            remaining -= sub;
+            let next = remaining - sub;
+            if !next.is_finite() || next >= remaining {
+                return Err(FluidError::InvalidConfig("wetting runoff CFL cannot make time progress; check clipped edges and fluid parameters".into()));
+            }
+            if steps == MAX_RUNOFF_STEPS {
+                return Err(FluidError::InvalidConfig(format!(
+                    "wetting runoff exceeded {MAX_RUNOFF_STEPS} CFL steps; increase fps or coarsen the receiver"
+                )));
+            }
+            steps += 1;
+            remaining = next;
             self.incoming.fill(0.);
             for (i, &h) in self.h.iter().enumerate() {
                 let out = h * self.proposal[i] * sub as f32;
@@ -508,6 +526,7 @@ impl Part {
                 .max(cell[0].clamp(0., 1.))
                 .max(smoothstep(0.00005, 0.0008, self.h[i]));
         }
+        Ok(())
     }
 }
 
@@ -528,7 +547,7 @@ impl Film {
         frame: u32,
         dt: f32,
         fluid: &crate::LiquidConfig,
-    ) {
+    ) -> FluidResult<()> {
         let stale = self.parts.len() != skins.len()
             || frame < self.frame
             || self
@@ -547,20 +566,25 @@ impl Film {
                 .collect();
         }
         let elapsed = (frame - self.frame) as f32 * dt;
-        self.frame = frame;
         for (part, (offset, mesh, topology, gravity)) in self.parts.iter_mut().zip(skins) {
             if part.gravity != *gravity {
                 part.set_gravity(mesh, topology, *gravity);
             }
             let cells = &mut cells[*offset..*offset + part.h.len()];
-            if elapsed > 0. {
-                part.step(cells, elapsed, fluid);
+            if elapsed > 0.
+                && let Err(error) = part.step(cells, elapsed, fluid)
+            {
+                // Never expose partially advanced skins on a repeat read.
+                self.parts.clear();
+                return Err(error);
             }
             for (i, cell) in cells.iter_mut().enumerate() {
                 let h = part.h[i];
                 *cell = [h, part.speed[i], 0., part.wet[i]];
             }
         }
+        self.frame = frame;
+        Ok(())
     }
 }
 
@@ -878,6 +902,36 @@ mod tests {
     }
 
     #[test]
+    fn inviscid_bulk_has_finite_wall_speed_and_runoff_fails_closed() {
+        let mesh = wall();
+        let topology = Topology::new(&mesh, &[]);
+        let mut part = Part::new(&mesh, &topology, Vec3::NEG_Z * 9.81, 17);
+        // Periodic uniform film: one equal-area downstream neighbour per
+        // node. No draining boundary can empty the fixture before the guard.
+        part.start = (0..=4).collect();
+        part.down = (0..4).map(|i| ((i + 1) % 4, 1., 1.)).collect();
+        part.h.fill(0.0005);
+        part.pull.fill(9.81);
+        part.reach.fill(0.0005);
+        let mut fluid = crate::LiquidConfig::from_preset(crate::LiquidPreset::Water);
+        fluid.viscosity = 0.;
+        let cells = [[0.; 4]; 4];
+        part.step(&cells, 1. / 24., &fluid).unwrap();
+        assert!((part.speed[0] - 1.635).abs() < 1e-3);
+
+        fluid.rest_density = 1e5;
+        part.pull.fill(1e4);
+        part.reach.fill(50e-6);
+        let err = part.step(&cells, 1. / 24., &fluid).unwrap_err();
+        assert!(err.to_string().contains("4096"), "{err}");
+        // Even the first CFL interval is below the ULP of elapsed time.
+        part.h.fill(0.002);
+        part.reach.fill(1e-9);
+        let err = part.step(&cells, 4., &fluid).unwrap_err();
+        assert!(err.to_string().contains("progress"), "{err}");
+    }
+
+    #[test]
     fn fine_runoff_travels_the_whole_frame() {
         // Translationally uniform ring stencil: every downward edge
         // advances exactly 0.5 mm even on the triangulation diagonals.
@@ -902,7 +956,7 @@ mod tests {
         film.h.fill(0.0005);
         let water = crate::LiquidConfig::from_preset(crate::LiquidPreset::Water);
         let cells = vec![[0.; 4]; m.vertices.len()];
-        film.step(&cells, 1. / 24., &water);
+        film.step(&cells, 1. / 24., &water).unwrap();
         let middle = 4 * 320;
         eprintln!(
             "0.5 mm film: reach={} speed={}",
@@ -924,7 +978,7 @@ mod tests {
                 let mut recipe = fluid;
                 recipe.viscosity *= factor;
                 part.h.fill(0.0002);
-                part.step(&cells, 1e-5, &recipe);
+                part.step(&cells, 1e-5, &recipe).unwrap();
                 let expected =
                     recipe.rest_density * 9.81 * 0.0002f32.powi(2) / (3. * recipe.viscosity);
                 for (i, v) in m.vertices.iter().enumerate() {
@@ -934,7 +988,7 @@ mod tests {
                 }
             }
             part.h.fill(MAX_FILM);
-            part.step(&cells, 0.01, &fluid);
+            part.step(&cells, 0.01, &fluid).unwrap();
             assert!(part.speed.iter().all(|u| *u == 0.));
             assert!(
                 part.h
@@ -966,11 +1020,11 @@ mod tests {
             }
         }
         let recipe = domain().liquid;
-        part.step(&cells, 1e-6, &recipe);
+        part.step(&cells, 1e-6, &recipe).unwrap();
         let (v0, z0) = (volume(&part), height(&part));
         cells.fill([0.; 4]);
         for _ in 0..24 {
-            part.step(&cells, 1. / 24., &recipe);
+            part.step(&cells, 1. / 24., &recipe).unwrap();
         }
         let kept = volume(&part) / (v0 * (-0.35_f32).exp());
         assert!((0.97..=1.0001).contains(&kept), "volume ratio {kept}");
