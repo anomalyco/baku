@@ -219,10 +219,10 @@ impl ShallowWaterConfig {
     fn head_pool(&self) -> bool {
         self.transport.is_none()
             && self.manning_n.is_none()
-            && self.capillary.as_ref().is_some_and(|c| {
-                let has_bed = !c.bed.is_empty() || !self.bed.is_empty();
-                c.pool.is_some() && has_bed && c.local_fill(has_bed).is_none() && c.rain.is_none()
-            })
+            && self
+                .capillary
+                .as_ref()
+                .is_some_and(|c| c.head_filled_pool(&self.bed) && c.rain.is_none())
     }
 
     pub(crate) fn staggered(&self) -> bool {
