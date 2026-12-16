@@ -362,6 +362,14 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("script.run", "root"),
     ("session.open", "path"),
     ("session.save", "path"),
+    ("texture.delight", "image"),
+    ("texture.delight", "out"),
+    ("texture.extract", "image"),
+    ("texture.extract", "out"),
+    ("texture.project", "mesh"),
+    ("texture.project", "mask"),
+    ("texture.project", "views"),
+    ("texture.project", "out"),
 ];
 
 /// Expand one path the way Blender reads it: a leading `~` or `~/` against the home directory,

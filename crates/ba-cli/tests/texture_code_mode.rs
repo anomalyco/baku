@@ -1,0 +1,177 @@
+//! Real daemon, script VM and stdio MCP: path policy and journalling must
+//! survive crossing each API boundary, including references nested in files.
+use image::{Rgba, RgbaImage};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Output, Stdio},
+};
+
+struct Session(tempfile::TempDir);
+impl Session {
+    fn command(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_ba"));
+        c.env("BAKU_RUNTIME_DIR", self.0.path())
+            .env("BAKU_STATE_DIR", self.0.path())
+            .env("BAKU_CONFIG", self.0.path().join("config.json"))
+            .env("BAKU_GPU", "0")
+            .args(["--session", "tex"]);
+        c
+    }
+    fn send(&self, args: &[&str], input: &str) -> Output {
+        let mut child = self
+            .command()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+    fn script(&self, root: &Path, code: &str) -> Output {
+        self.send(&["script", "-", "--root", root.to_str().unwrap()], code)
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.command().args(["daemon", "stop"]).output();
+    }
+}
+fn success(output: Output) -> String {
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+#[test]
+fn texture_code_mode() {
+    let session = Session(tempfile::tempdir().unwrap());
+    let root = session.0.path().join("project");
+    fs::create_dir(&root).unwrap();
+    RgbaImage::from_pixel(12, 12, Rgba([150, 90, 50, 255]))
+        .save(root.join("photo.png"))
+        .unwrap();
+    fs::copy(root.join("photo.png"), session.0.path().join("private.png")).unwrap();
+    fs::write(root.join("mesh.json"),json!({"positions":[[-1,-1,0],[1,-1,0],[0,1,0]],"uvs":[[0,0],[1,0],[0.5,1]],"triangles":[[0,1,2]]}).to_string()).unwrap();
+    let view = |image: &str| {
+        json!([{"image":image,"eye":[0,0,2],"target":[0,0,0],"up":[0,1,0],"ortho_width":2}])
+            .to_string()
+    };
+    fs::write(root.join("views.json"), view("photo.png")).unwrap();
+    fs::write(root.join("bad.json"), view("../private.png")).unwrap();
+    assert!(success(session.send(&["describe", "texture.project"], "")).contains("views"));
+    success(session.send(&["session.reset"], ""));
+    let script = r#"
+const clean=await ba.texture.delight({image:"photo.png",out:"clean",pbr:true});
+const tile=await ba.texture.extract({image:"clean/albedo.png",out:"tile",box:[0,0,11,11],tileable:true,size:16});
+const bake=await ba.texture.project({mesh:"mesh.json",views:"views.json",size:512,out:"atlas"});
+return [clean.maps.length,tile.size[0],bake.coverage_pct];"#;
+    let receipt: Value = serde_json::from_str(&success(session.script(&root, script))).unwrap();
+    assert_eq!(receipt["result"][0], 5, "{receipt}");
+    assert_eq!(receipt["result"][1], 16);
+    assert!(receipt["result"][2].as_f64().unwrap() > 99.);
+    assert_eq!(receipt["files"].as_array().unwrap().len(), 8);
+    assert!(root.join("atlas/coverage.png").is_file());
+    let direct = success(session.send(
+        &[
+            "texture.delight",
+            "--image",
+            root.join("photo.png").to_str().unwrap(),
+            "--out",
+            root.join("direct").to_str().unwrap(),
+        ],
+        "",
+    ));
+    assert!(direct.contains("albedo.png"));
+    assert_eq!(
+        fs::read(root.join("direct/albedo.png")).unwrap(),
+        fs::read(root.join("clean/albedo.png")).unwrap()
+    );
+    fs::write(session.0.path().join("private.mtl"), "newmtl card\n").unwrap();
+    fs::write(root.join("card.obj"),"mtllib ../private.mtl\nv -1 -1 0\nv 1 -1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0.5 1\nusemtl card\nf 1/1 2/2 3/3\n").unwrap();
+    for code in [
+        r#"await ba.texture.project({mesh:"card.obj",views:"views.json",size:512,out:"dest"})"#,
+        r#"await ba.texture.delight({image:"../private.png",out:"dest"})"#,
+        r#"await ba.texture.extract({image:"photo.png",out:"../escape",size:16,box:[0,0,11,11]})"#,
+        r#"await ba.texture.project({mesh:"mesh.json",views:"bad.json",size:512,out:"dest"})"#,
+        r#"await ba.texture.delight({image:"photo.png",out:".baku/extensions/dest"})"#,
+    ] {
+        let output = session.script(&root, code);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(!session.0.path().join("escape").exists());
+        assert!(!root.join("dest").exists());
+    }
+    #[cfg(unix)]
+    {
+        let link = root.join("link");
+        fs::create_dir(&link).unwrap();
+        std::os::unix::fs::symlink(
+            session.0.path().join("private.png"),
+            link.join("normal.png"),
+        )
+        .unwrap();
+        let output = session.script(
+            &root,
+            r#"await ba.texture.delight({image:"photo.png",out:"link",pbr:true})"#,
+        );
+        assert!(!output.status.success());
+        assert!(!link.join("albedo.png").exists());
+    }
+    fs::create_dir(root.join("undo")).unwrap();
+    let old = root.join("undo/albedo.png");
+    fs::write(&old, b"original").unwrap();
+    let thrown=session.script(&root,r#"await ba.texture.delight({image:"photo.png",out:"undo",pbr:true});throw Error("abort pack");"#);
+    assert!(
+        !thrown.status.success() && format!("{thrown:?}").contains("abort pack"),
+        "{thrown:?}"
+    );
+    assert_eq!(fs::read(old).unwrap(), b"original");
+    assert!(!root.join("undo/normal.png").exists());
+
+    let mut lines = vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"texture-test","version":"1"}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    ];
+    for (name, arguments) in [
+        (
+            "ba_describe",
+            json!({"command":"texture.project","full":true}),
+        ),
+        (
+            "ba_script",
+            json!({"root":root,"code":"return await ba.texture.delight({image:'photo.png',out:'via-script'})"}),
+        ),
+        (
+            "ba_exec",
+            json!({"command":"texture.extract","params":{"image":root.join("photo.png"),"out":root.join("via-exec"),"size":16,"box":[0,0,11,11]}}),
+        ),
+    ] {
+        lines.push(json!({"jsonrpc":"2.0","id":lines.len(),"method":"tools/call","params":{"name":name,"arguments":arguments}}));
+    }
+    let input = lines.iter().map(|v| format!("{v}\n")).collect::<String>();
+    let replies = success(session.send(&["mcp"], &input));
+    let values = replies
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    for id in 2..=4 {
+        let response = values
+            .iter()
+            .find(|v| v["id"] == id)
+            .unwrap_or_else(|| panic!("{replies}"));
+        assert!(
+            response["error"].is_null() && response["result"]["isError"] != true,
+            "{response}"
+        );
+    }
+    assert!(replies.contains("ortho_width"));
+    assert!(root.join("via-script/albedo.png").is_file());
+    assert!(root.join("via-exec/albedo.png").is_file());
+}

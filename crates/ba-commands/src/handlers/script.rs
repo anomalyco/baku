@@ -884,7 +884,7 @@ pub(crate) use vm::{KeptPixels, keep_unsaved_pixels, restore_unsaved_pixels};
 
 /// GPU bakes reached through ba.bake.physics use the same run roots as ba.fluid.
 #[cfg(feature = "script")]
-pub(crate) use vm::resolved_cache_dirs;
+pub(crate) use vm::{active_file_roots, resolved_cache_dirs};
 
 #[cfg(not(feature = "script"))]
 pub(crate) fn resolved_cache_dirs(
@@ -1120,6 +1120,9 @@ mod vm {
                         | "camera.project"
                         | "config.get"
                         | "image.save"
+                        | "texture.project"
+                        | "texture.delight"
+                        | "texture.extract"
                         | "mesh.bmesh_ops"
                         | "scene.inspect"
                         | "scene.object_inspect"
@@ -1191,6 +1194,10 @@ mod vm {
     /// The policy of the run on this thread.
     fn policy() -> Option<Arc<Policy>> {
         POLICY.with(|p| p.borrow().clone())
+    }
+
+    pub(crate) fn active_file_roots() -> Option<Arc<crate::handlers::script_fs::Roots>> {
+        policy().map(|p| Arc::clone(&p.fs))
     }
 
     /// The type and function name of an RNA call, from the type description the binding caches.
@@ -3232,6 +3239,15 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         ];
         if NOT_WRITTEN.contains(&cmd) {
             return;
+        }
+        if cmd.starts_with("texture.")
+            && let Some(paths) = value["files"].as_array()
+        {
+            for path in paths.iter().filter_map(Value::as_str) {
+                if run.files.len() < MAX_FILES && !run.files.iter().any(|f| f == path) {
+                    run.files.push(path.to_owned());
+                }
+            }
         }
         const FILES: [&str; 6] = [".png", ".jpg", ".jpeg", ".exr", ".mp4", ".blend"];
         for key in ["path", "out_path", "mp4", "video", "video_path"] {

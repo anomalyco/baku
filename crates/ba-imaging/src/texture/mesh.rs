@@ -27,6 +27,13 @@ struct Buffers {
 }
 impl Mesh {
     pub fn load(path: &Path, material: Option<&str>) -> Result<Self> {
+        Self::load_with(path, material, &|p| Ok(std::fs::read(p)?))
+    }
+    pub fn load_with(
+        path: &Path,
+        material: Option<&str>,
+        read: &super::Reader<'_>,
+    ) -> Result<Self> {
         let mut mesh = Self(Vec::new());
         match path
             .extension()
@@ -35,17 +42,30 @@ impl Mesh {
             .to_ascii_lowercase()
             .as_str()
         {
-            "json" => mesh.append(serde_json::from_slice(&std::fs::read(path)?)?, material)?,
+            "json" => mesh.append(serde_json::from_slice(&read(path)?)?, material)?,
             "obj" => {
-                let (objects, mats) = tobj::load_obj(
-                    path,
+                let data = read(path)?;
+                let dir = path.parent().unwrap_or(Path::new("."));
+                let denied = std::cell::RefCell::new(None);
+                let (objects, mats) = tobj::load_obj_buf(
+                    &mut data.as_slice(),
                     &tobj::LoadOptions {
                         triangulate: true,
                         single_index: true,
                         ..Default::default()
                     },
+                    |mtl| match read(&dir.join(mtl)) {
+                        Ok(data) => tobj::load_mtl_buf(&mut data.as_slice()),
+                        Err(error) => {
+                            *denied.borrow_mut() = Some(error);
+                            Err(tobj::LoadError::OpenFileFailed)
+                        }
+                    },
                 )?;
-                let mats = mats.unwrap_or_default();
+                if let Some(e) = denied.into_inner() {
+                    return Err(e);
+                }
+                let mats = mats?;
                 for obj in objects {
                     let m = obj.mesh;
                     let name = m
@@ -83,7 +103,7 @@ impl Mesh {
                 }
             }
             "glb" => {
-                let glb = gltf::Gltf::open(path)?;
+                let glb = gltf::Gltf::from_slice(&read(path)?)?;
                 let data = glb
                     .blob
                     .as_deref()

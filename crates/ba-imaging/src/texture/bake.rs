@@ -1,4 +1,4 @@
-use super::{Bvh, Lighting, Mesh, delight, load, mesh::Face, pyramid::Blend};
+use super::{Bvh, Lighting, Mesh, delight, mesh::Face, pyramid::Blend};
 use anyhow::{Context, Result, ensure};
 use glam::{Vec2, Vec3, Vec4};
 use image::{GrayImage, RgbaImage};
@@ -32,12 +32,18 @@ struct View {
     ortho: bool,
 }
 impl View {
-    fn open(c: Camera, dir: &Path, mesh: &Mesh, lighting: Option<Lighting>) -> Result<Self> {
+    fn open(
+        c: Camera,
+        dir: &Path,
+        mesh: &Mesh,
+        lighting: Option<Lighting>,
+        read: &super::Reader<'_>,
+    ) -> Result<Self> {
         let path = dir.join(c.image);
-        let mut img = load(&path).with_context(|| path.display().to_string())?;
+        let mut img = super::decode(&read(&path)?).with_context(|| path.display().to_string())?;
         let dims = Vec2::new(img.width() as f32, img.height() as f32);
         if let Some(mask) = c.mask {
-            let mask = image::open(dir.join(mask))?.into_luma8();
+            let mask = image::load_from_memory(&read(&dir.join(mask))?)?.into_luma8();
             ensure!(
                 mask.dimensions() == img.dimensions(),
                 "photo mask dimensions must match"
@@ -241,24 +247,37 @@ pub fn project(
     lighting: Option<Lighting>,
     gutter: u32,
 ) -> Result<Projection> {
+    project_with(mesh, manifest, size, mask, lighting, gutter, &|p| {
+        Ok(std::fs::read(p)?)
+    })
+}
+pub fn project_with(
+    mesh: &Mesh,
+    manifest: &Path,
+    size: u32,
+    mask: Option<&Path>,
+    lighting: Option<Lighting>,
+    gutter: u32,
+    read: &super::Reader<'_>,
+) -> Result<Projection> {
     ensure!(
         (512..=4096).contains(&size) && gutter <= 16,
         "size must be 512..4096, gutter 0..16"
     );
     let n = size as usize;
     let mask = mask
-        .map(|p| image::open(p).map(|m| m.into_luma8()))
+        .map(|p| -> Result<_> { Ok(image::load_from_memory(&read(p)?)?.into_luma8()) })
         .transpose()?;
     ensure!(
         mask.as_ref().is_none_or(|m| m.dimensions() == (size, size)),
         "UV mask must match target resolution"
     );
-    let cameras: Vec<Camera> = serde_json::from_slice(&std::fs::read(manifest)?)?;
+    let cameras: Vec<Camera> = serde_json::from_slice(&read(manifest)?)?;
     ensure!(!cameras.is_empty(), "empty view list");
     let dir = manifest.parent().unwrap_or(Path::new("."));
     let views = cameras
         .into_iter()
-        .map(|c| View::open(c, dir, mesh, lighting))
+        .map(|c| View::open(c, dir, mesh, lighting, read))
         .collect::<Result<Vec<_>>>()?;
     let (ids, bvh) = rayon::join(
         || raster(mesh, n, mask.as_ref()),

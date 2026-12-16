@@ -21,6 +21,9 @@ Or "auto_bbox":true for orthographic fit to nontransparent bounds. Supply photo 
 Writes albedo.png (sRGB; project alpha = bake footprint, RGB extends into gutters), project coverage.png
 (measured confidence, zero for fills), --pbr estimated normal (+Y), roughness, height and cavity PNGs (non-color).
 JSON reports observed fraction of selected texels, split UV edge MAE (0..255; null without pairs), and ms.
+Code Mode (script.run with root): await ba.texture.delight({image:"photo.png",out:"mat",pbr:true});
+See ba describe texture.project, texture.delight or texture.extract for dotted command parameters.
+MCP: script_run (alias ba_script), or ba_exec {command:"texture.delight",params:{image:"/src/in.png",out:"/dst"}}.
 "#;
 
 pub fn run(globals: &Globals, args: &[String]) -> i32 {

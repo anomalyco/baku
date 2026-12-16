@@ -116,7 +116,10 @@ fn p_mcp_1_tools_commands_bijection() {
         commands,
         reg.names()
             .into_iter()
-            .filter(|n| n != "scene.lint")
+            .filter(|n| !matches!(
+                n.as_str(),
+                "scene.lint" | "texture.project" | "texture.extract" | "texture.delight"
+            ))
             .collect()
     );
 }

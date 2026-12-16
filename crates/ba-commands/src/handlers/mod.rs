@@ -29,6 +29,7 @@ pub mod spatial;
 mod spec_defaults;
 #[cfg(feature = "script")]
 pub(crate) mod texts;
+pub mod texture;
 pub(crate) mod wireframe;
 
 use crate::HandlerRegistry;
@@ -68,4 +69,5 @@ pub fn register_all(reg: &mut HandlerRegistry) {
     config::register(reg);
     jobs::register(reg);
     spatial::register(reg);
+    texture::register(reg);
 }
