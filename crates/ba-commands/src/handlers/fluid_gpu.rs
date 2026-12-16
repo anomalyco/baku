@@ -115,7 +115,7 @@ pub fn shader_preset_json(name: &str) -> Result<Value, CommandError> {
 /// run with a root writes its cache under it). A caller with no resolved directories
 /// passes [`CacheDirs::default`] and the request's own paths are expanded instead.
 pub fn run_gpu_fluid_script(
-    ctx: &CommandContext<'_>,
+    ctx: &mut CommandContext<'_>,
     params: &Value,
     dirs: &CacheDirs,
 ) -> Result<Value, CommandError> {
@@ -281,7 +281,7 @@ struct GpuFluidPlan {
 /// exactly as it is and reported as skipped, and the scene is never touched before the
 /// whole range has simulated and its cache files have been written.
 pub fn run_gpu_fluid_bake(
-    ctx: &CommandContext<'_>,
+    ctx: &mut CommandContext<'_>,
     objects: &[String],
     frame_start: i64,
     frame_end: i64,
@@ -436,6 +436,24 @@ pub fn run_gpu_fluid_bake(
     }
     let layers: Vec<_> = sequence.layers.keys().copied().collect();
     let has_mesh = layers.iter().any(|&layer| layer != Layer::Vdb);
+    // Explicit cache-only output suppresses both mesh and volume publication.
+    // Coupled bakes keep the liquid's object name for the surface.
+    let volume = vdb_dir
+        .as_deref()
+        .filter(|_| layers.contains(&Layer::Vdb) && playback != Some(Playback::None));
+    let bind_volume = |ctx: &mut CommandContext<'_>, seq: &Sequence| {
+        volume
+            .map(|dir| {
+                let name = if mode == SolverMode::Coupled {
+                    format!("{output_object}.gas")
+                } else {
+                    output_object.clone()
+                };
+                playback::volume(ctx, dir, seq, &name)?;
+                Ok::<_, CommandError>(name)
+            })
+            .transpose()
+    };
     let playback = if !has_mesh {
         Playback::None
     } else if let Some(playback) = playback {
@@ -485,6 +503,7 @@ pub fn run_gpu_fluid_bake(
         existing
             .verify(dir, vdb_dir.as_deref())
             .map_err(fluid_error)?;
+        let volume_object = bind_volume(ctx, &existing)?;
         let layers = existing.summary();
         return Ok(json!({
             "count": 0, "baked": [], "skipped": [{
@@ -496,7 +515,7 @@ pub fn run_gpu_fluid_bake(
             "gpu_fluid": {
                 "mode": mode, "output_object": output_object, "overwrite": false,
                 "manifest": dir.join(MANIFEST), "layers": layers,
-                "vdb": vdb_dir.as_ref().map(|dir| json!({"dir":dir, "frames":layers["vdb"]["frames"]})),
+                "vdb": vdb_dir.as_ref().map(|dir| json!({"dir":dir,"object":volume_object, "frames":layers["vdb"]["frames"]})),
                 "bfluid": bfluid_dir.as_ref().map(|dir| json!({"dir":dir, "frames":layers["liquid"]["frames"]})),
             },
             "elapsed_ms": 0.0,
@@ -687,6 +706,7 @@ pub fn run_gpu_fluid_bake(
         )?,
         _ => vec![],
     };
+    let volume_object = bind_volume(ctx, &sequence)?;
     let publish_ms = round_ms(publish_start.elapsed().as_secs_f64() * 1000.0);
     let mut layers = sequence.summary();
     if mesh_dir.is_none() {
@@ -746,6 +766,7 @@ pub fn run_gpu_fluid_bake(
         },
         "vdb": vdb_dir.as_ref().filter(|_| sequence.layers.contains_key(&Layer::Vdb)).map(|dir| json!({
             "dir": dir.display().to_string(),
+            "object": volume_object,
             "frames": layers["vdb"]["frames"],
             "bytes": layers["vdb"]["bytes"],
             "include_velocity": include_velocity,

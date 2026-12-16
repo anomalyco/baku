@@ -163,18 +163,25 @@ fn eligible_rooted(
         return Err(RENDER_RUNNING);
     }
     let blend = PathBuf::from(engine.file_path());
-    scoped(|| inspect(&blend, root, volumes))?;
+    let mut unused_ocean_paths = scoped(|| inspect(&blend, root, volumes))?;
     if root.is_none() {
         // Follow the typed checks with the shim's live BPath walk. It skips
         // packed data, expands owner-relative paths and catches path fields
         // a new Blender version might add before this adapter knows them.
         let paths = engine.external_paths_json().map_err(|_| LOCAL_ONLY)?;
         let paths: Vec<String> = serde_json::from_str(&paths).map_err(|_| LOCAL_ONLY)?;
-        if paths
-            .iter()
-            .any(|path| volumes.is_empty() || !path.to_ascii_lowercase().ends_with(".vdb"))
-        {
-            return Err(ASSET_OUTSIDE_ROOT);
+        for path in paths {
+            // BPath lists the unused bake destination even when Ocean runs
+            // procedurally. Consume exactly one occurrence per proven modifier;
+            // another reference to the same path still fails closed.
+            if let Some(i) = unused_ocean_paths
+                .iter()
+                .position(|p| p == Path::new(&path))
+            {
+                unused_ocean_paths.swap_remove(i);
+            } else if volumes.is_empty() || !path.to_ascii_lowercase().ends_with(".vdb") {
+                return Err(ASSET_OUTSIDE_ROOT);
+            }
         }
     }
     Ok(())
@@ -263,7 +270,11 @@ fn scoped<T>(f: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &'static 
     crate::mirror::with_scope(|| Ok(f())).map_err(|_| LOCAL_ONLY)?
 }
 
-fn inspect(blend: &Path, root: Option<&Path>, volumes: &[&str]) -> Result<(), &'static str> {
+fn inspect(
+    blend: &Path,
+    root: Option<&Path>,
+    volumes: &[&str],
+) -> Result<Vec<PathBuf>, &'static str> {
     let data = rna::root(0).map_err(|_| LOCAL_ONLY)?;
     let mut r = Rna::default();
     if r.has_override(data).closed()? {
@@ -273,10 +284,10 @@ fn inspect(blend: &Path, root: Option<&Path>, volumes: &[&str]) -> Result<(), &'
     check_libraries(&mut r, data, blend, root)?;
     check_images(&mut r, data, blend, root)?;
     check_media(&mut r, data, blend, root, volumes)?;
-    check_objects(&mut r, data)?;
+    let unused_ocean_paths = check_objects(&mut r, data, blend)?;
     check_scenes(&mut r, data, blend, root)?;
     check_node_trees(&mut r, data, blend, root)?;
-    Ok(())
+    Ok(unused_ocean_paths)
 }
 
 /// Drivers and overrides stand behind every ID, including shape keys, data
@@ -425,6 +436,32 @@ fn packed(r: &mut Rna, owner: f64) -> Result<Packed, &'static str> {
     } else {
         Packed::Present
     })
+}
+
+/// Home-side advisory for mixed farms. Keep other backends eligible and
+/// never depend on a remote worker returning its console or an asset path.
+pub fn metal_texture_warnings() -> Vec<String> {
+    use crate::handlers::asset::{Handles, rna::R};
+    fn inspect() -> Result<Vec<String>, String> {
+        let _handles = Handles::acquire()?;
+        let mut warnings = Vec::new();
+        for image in R::data()?.ptr("images")?.items()? {
+            if image.string("source")? == "VIEWER" {
+                continue;
+            }
+            let Ok(size) = image.array("size") else {
+                continue;
+            };
+            if let [width, height] = size[..]
+                && width.max(height) > 16384.0
+            {
+                let name = image.string("name_full")?;
+                warnings.push(format!("{name} ({width}x{height}) exceeds Metal 16384 px texture limit; resize to <=16384 px for Mac GPU workers"));
+            }
+        }
+        Ok(warnings)
+    }
+    inspect().unwrap_or_default()
 }
 
 fn check_images(
@@ -582,7 +619,8 @@ fn object_mode_exportable(mode: &str) -> bool {
     matches!(mode, "OBJECT" | "POSE")
 }
 
-fn check_objects(r: &mut Rna, data: f64) -> Result<(), &'static str> {
+fn check_objects(r: &mut Rna, data: f64, blend: &Path) -> Result<Vec<PathBuf>, &'static str> {
+    let mut unused_ocean_paths = Vec::new();
     for object in r.items(data, "objects").closed()? {
         let mode = r
             .optional_text(object, "mode")
@@ -596,6 +634,13 @@ fn check_objects(r: &mut Rna, data: f64) -> Result<(), &'static str> {
         }
         for modifier in r.optional_items(object, "modifiers").closed()? {
             let kind = r.text(modifier, "type").closed()?;
+            if kind == "OCEAN" && r.procedural_ocean(modifier).closed()? {
+                let path = r.text(modifier, "filepath").closed()?;
+                if let Some(path) = crate::render_inputs::resolve_export_path(&path, blend) {
+                    unused_ocean_paths.push(path);
+                }
+                continue;
+            }
             if crate::eligibility::is_simulation_modifier(&kind) {
                 return Err(SIMULATION);
             }
@@ -611,7 +656,7 @@ fn check_objects(r: &mut Rna, data: f64) -> Result<(), &'static str> {
             return Err(SIMULATION);
         }
     }
-    Ok(())
+    Ok(unused_ocean_paths)
 }
 
 fn check_scenes(

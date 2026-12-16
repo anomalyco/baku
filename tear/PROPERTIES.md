@@ -121,6 +121,18 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
 - **P-IMG-3** Stats: values in their documented ranges, exact for solid images, `is_blank` agrees
   with its documented rule.
 
+### P-RENDER worker inputs and Metal (`tests/pbt_scene.rs`)
+- **P-RENDER-1** An operator-imported numbered VDB can become a sequence and dispatch
+  without reopening. Changing a sibling invalidates even a warm renderer.
+- **P-RENDER-2** With a wgpu adapter, a gas bake binds a Volume at the requested start
+  and offset. Its second frame dispatches immediately; deleting it blocks dispatch.
+- **P-RENDER-3** A keyed procedural Ocean in GENERATE or DISPLACE mode passes worker
+  verification and farm export; adding live cloth blocks both.
+- **P-RENDER-4** Only a single Cycles Metal cold-kernel error on Metal retries once.
+  The second outcome is final, including a permanent fault or another cold miss.
+- **P-RENDER-5** Packed and referenced images exceeding 16384 pixels on either axis produce a farm
+  warning naming the image, dimensions and remedy. Exactly 16384 is valid.
+
 ### P-FARM render farm (`tests/pbt_farm.rs`)
 - **P-FARM-1** Control frames and bulk headers round-trip through the real Writer/Reader and
   header codec with the assigned epoch and sequence; truncated, badly versioned, unknown-tag or

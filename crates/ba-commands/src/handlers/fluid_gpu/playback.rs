@@ -300,6 +300,77 @@ pub(crate) fn upload(
     Ok(object)
 }
 
+/// Publish a baked gas track as a native Blender Volume. The filename
+/// padding comes from the writer; Blender indexes from 1, not frame_start.
+pub(super) fn volume(
+    ctx: &mut crate::CommandContext<'_>,
+    dir: &Path,
+    seq: &Sequence,
+    name: &str,
+) -> Result<(), CommandError> {
+    let _handles = Handles::acquire().map_err(error)?;
+    let anchor = std::path::absolute(dir.join(Layer::Vdb.file(seq.frame_start)))
+        .map_err(|e| error(e.to_string()))?;
+    let uid = (|| -> Result<i64, String> {
+        let data = R::data()?;
+        let objects = data.ptr("objects")?;
+        let scene = R::context()?.ptr("scene")?;
+        let volume = if let Some(ob) = objects.named(name)? {
+            if ob.string("type")? != "VOLUME"
+                || ob.opt("library")?.is_some()
+                || ob.ptr("data")?.opt("library")?.is_some()
+                || ob.ptr("data")?.int("users")? != 1
+                || scene.ptr("objects")?.named(name)?.is_none()
+            {
+                return Err(format!(
+                    "object '{name}' is in use; choose a new output_object"
+                ));
+            }
+            ob.ptr("data")?
+        } else {
+            let volume = data.ptr("volumes")?.make("new", &[Arg::Str(name)])?;
+            let ob = objects.make("new", &[Arg::Str(name), Arg::Ptr(volume)])?;
+            scene
+                .ptr("collection")?
+                .ptr("objects")?
+                .exec("link", &[Arg::Ptr(ob)])?;
+            volume
+        };
+        let start = i32::try_from(seq.frame_start).map_err(|e| e.to_string())?;
+        let duration =
+            i32::try_from(seq.frame_end - seq.frame_start + 1).map_err(|e| e.to_string())?;
+        volume.set_str("filepath", anchor.to_str().ok_or("invalid VDB path")?)?;
+        volume.set_bool("is_sequence", true)?;
+        volume.set_int("frame_start", start)?;
+        volume.set_int("frame_duration", duration)?;
+        volume.set_int("frame_offset", start - 1)?;
+        volume.set_str("sequence_mode", "EXTEND")?;
+        if seq.output.stride > 1 {
+            // Hold each sparse sample until the next written frame.
+            for i in 0..duration {
+                volume.set_int(
+                    "frame_offset",
+                    start - 1 - (i as u32 % seq.output.stride) as i32,
+                )?;
+                rna::keyframe_insert(
+                    volume.0,
+                    "frame_offset",
+                    -1,
+                    Some(f64::from(start) + f64::from(i)),
+                )
+                .map_err(|e| e.message)?;
+            }
+        }
+        Ok(i64::from(volume.int("session_uid")?))
+    })()
+    .map_err(error)?;
+    if crate::render_executor::enabled() {
+        ctx.state.inputs.volume_loaded(uid, anchor);
+        ctx.state.inputs.refresh(ctx.engine)?;
+    }
+    Ok(())
+}
+
 pub(super) fn last(
     engine: &BlenderEngine,
     seq: &Sequence,

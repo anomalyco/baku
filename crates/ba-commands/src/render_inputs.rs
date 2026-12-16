@@ -28,9 +28,9 @@ pub struct Inputs {
     /// Ordinary inputs by path: images sharing one file cost one stamp.
     /// A path without a load-time stamp is unverified.
     files: BTreeMap<PathBuf, State>,
-    /// A numbered still may become a sequence on the very next script line.
-    /// Its sibling receipts belong to that Image.session_uid, not to the
-    /// global file table: they never authorize another image or filepath.
+    /// A numbered image or volume can become a sequence on the next script line.
+    /// Its sibling receipts belong to that Image or Volume session_uid, not to the
+    /// global file table: they never authorize another ID or filepath.
     sequences: BTreeMap<i64, Sequence>,
     /// The id that names each path, so an error points at the scene.
     labels: BTreeMap<PathBuf, String>,
@@ -88,13 +88,15 @@ impl Frame {
 #[derive(Debug, Clone)]
 struct Sequence {
     anchor: PathBuf,
+    directory: PathBuf,
     frames: std::sync::Arc<BTreeMap<PathBuf, Option<Frame>>>,
-    /// Only set while the image uses SEQUENCE. A still reads just its anchor.
+    /// Only set during sequence playback. A still reads just its anchor.
     active: Option<(String, i64)>,
 }
 
 impl Sequence {
     fn capture(anchor: PathBuf) -> Option<Self> {
+        let directory = anchor.parent()?.canonicalize().ok()?;
         let paths = expand_path(&anchor, 1, true)?;
         let frames = paths
             .into_iter()
@@ -105,6 +107,7 @@ impl Sequence {
             .collect();
         Some(Self {
             anchor,
+            directory,
             frames: std::sync::Arc::new(frames),
             active: None,
         })
@@ -114,6 +117,19 @@ impl Sequence {
         let Some((label, duration)) = &self.active else {
             return Ok(());
         };
+        if self
+            .anchor
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .as_ref()
+            != Some(&self.directory)
+        {
+            return Err(input_error(
+                label,
+                &self.anchor,
+                "sequence directory changed",
+            ));
+        }
         // A warm worker can skip the RNA scan. Check membership here too;
         // Blender often reports duration 1 even for a longer sequence.
         let paths = expand_path(&self.anchor, *duration, true)
@@ -223,22 +239,25 @@ pub(crate) struct InputSnapshot {
 
 #[cfg(feature = "script")]
 impl InputSnapshot {
-    fn image_ids() -> Result<BTreeMap<String, i64>, CommandError> {
+    fn sequence_ids() -> Result<BTreeMap<String, i64>, CommandError> {
         let data = rna::root(0).map_err(|e| invalid(e.message))?;
         let mut r = Rna::default();
         let mut ids = BTreeMap::new();
-        for image in r.items(data, "images").map_err(invalid)? {
-            ids.insert(
-                r.text(image, "name_full").map_err(invalid)?,
-                r.int(image, "session_uid").map_err(invalid)?,
-            );
+        for collection in ["images", "volumes"] {
+            for id in r.items(data, collection).map_err(invalid)? {
+                let name = r.text(id, "name_full").map_err(invalid)?;
+                ids.insert(
+                    format!("{collection}:{name}"),
+                    r.int(id, "session_uid").map_err(invalid)?,
+                );
+            }
         }
         Ok(ids)
     }
 
     pub(crate) fn restore(mut self) -> Result<Inputs, CommandError> {
         let mut original = std::mem::take(&mut self.inputs.sequences);
-        for (name, uid) in Self::image_ids()? {
+        for (name, uid) in Self::sequence_ids()? {
             if let Some(old) = self.names.get(&name)
                 && let Some(sequence) = original.remove(old)
             {
@@ -257,7 +276,7 @@ impl Inputs {
         }
         Ok(Some(InputSnapshot {
             inputs: self.clone(),
-            names: InputSnapshot::image_ids()?,
+            names: InputSnapshot::sequence_ids()?,
         }))
     }
 
@@ -292,6 +311,37 @@ impl Inputs {
         };
         self.rescan(eng, Boundary::ScriptLoad(image))
     }
+    /// A volume import returns operator status rather than an RNA handle.
+    /// Only the new IDs are load boundaries. Never adopt unrelated path edits.
+    #[cfg(feature = "script")]
+    pub(crate) fn volumes(eng: &BlenderEngine) -> Result<BTreeMap<i64, PathBuf>, CommandError> {
+        let data = rna::root(0).map_err(|e| invalid(e.message))?;
+        let mut r = Rna::default();
+        let mut volumes = BTreeMap::new();
+        for id in r.items(data, "volumes").map_err(invalid)? {
+            let raw = r.text(id, "filepath").map_err(invalid)?;
+            if let Some(path) = resolve(&raw, Path::new(&eng.file_path())) {
+                volumes.insert(r.int(id, "session_uid").map_err(invalid)?, path);
+            }
+        }
+        Ok(volumes)
+    }
+
+    pub(crate) fn volume_loaded(&mut self, uid: i64, anchor: PathBuf) {
+        let anchor = normalize(anchor);
+        self.files.insert(anchor.clone(), load(&anchor));
+        self.sequences.remove(&uid);
+        if anchor.is_absolute()
+            && anchor
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("vdb"))
+            && !anchor.to_string_lossy().contains('#')
+            && let Some(sequence) = Sequence::capture(anchor)
+        {
+            self.sequences.insert(uid, sequence);
+        }
+    }
+
     pub fn refresh(&mut self, eng: &BlenderEngine) -> Result<(), CommandError> {
         self.rescan(eng, Boundary::Refresh)
     }
@@ -648,6 +698,27 @@ fn scan(blend: &Path, inputs: &Inputs) -> Result<Found, String> {
             } else {
                 0
             };
+            if collection == "volumes" {
+                let uid = r.int(id, "session_uid")?;
+                let path = file(&raw, &base)?;
+                if let Some(receipt) = inputs.sequences.get(&uid) {
+                    if receipt.anchor != path {
+                        found.unknown(label);
+                        continue;
+                    }
+                    found.file(&label, path.clone());
+                    found.numbered.push(NumberedImage {
+                        uid,
+                        anchor: path,
+                        // Duration is a timeline span, not a file count: strided
+                        // gas bakes hold a sample across multiple frames. The
+                        // directory walk verifies all actual members, including
+                        // additions and removals on a warm lane.
+                        active: sequence.then_some((label, 1)),
+                    });
+                    continue;
+                }
+            }
             found.series(&label, &raw, &base, frames, &BTreeSet::new());
         }
     }
@@ -661,6 +732,7 @@ fn scan(blend: &Path, inputs: &Inputs) -> Result<Found, String> {
             // A packed library does not make a live simulation portable.
             let base = origin(&mut r, object, blend)?.unwrap_or_else(|| blend.to_owned());
             match kind.as_str() {
+                "OCEAN" if r.procedural_ocean(modifier)? => {}
                 "MESH_CACHE" => {
                     let raw = r.text(modifier, "filepath")?;
                     if !raw.is_empty() {

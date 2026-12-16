@@ -112,6 +112,55 @@ fn cancelled_render() -> CommandError {
     CommandError::new(ErrorCode::JobCancelled, "The render was cancelled")
 }
 
+/// The shim returns either the device message or Blender's "Error: ...\n"
+/// report. Do not match substrings: a second report may be a permanent error.
+fn cold_metal_kernel(message: &str) -> bool {
+    let line = message.trim();
+    let line = line.strip_prefix("Error: ").unwrap_or(line);
+    line.strip_prefix("Metal kernel ")
+        .and_then(|s| s.strip_suffix(" was not compiled for this scene"))
+        .is_some_and(|name| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+}
+
+/// Retry inside the current render lane, before publishing any output. The
+/// second attempt is final, even if the device reports another cold kernel.
+pub fn retry_cold_metal<T>(
+    metal: bool,
+    mut render: impl FnMut() -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
+    match render() {
+        Err(e)
+            if metal
+                && e.code == ErrorCode::BlenderError
+                && cold_metal_kernel(&e.message)
+                && !super::jobs::is_cancelled() =>
+        {
+            eprintln!(
+                "[baku] {}; retrying Cycles Metal render once",
+                e.message.trim()
+            );
+            render()
+        }
+        result => result,
+    }
+}
+
+fn local_metal(eng: &BlenderEngine, engine: Option<&str>) -> bool {
+    if !cfg!(target_os = "macos") || !eng.gpu_enabled() {
+        return false;
+    }
+    let state = cycles_device_state(eng);
+    state.compute_type == "METAL"
+        && state.scene_device == "GPU"
+        && state.devices_enabled > 0
+        && engine.map_or_else(
+            || rna_str(eng, "scene.render.engine").as_deref() == Some("CYCLES"),
+            |e| e == "CYCLES",
+        )
+}
+
 /// Map a render failure, adding an actionable hint for the common "no camera" case.
 fn render_err(e: ShimError) -> CommandError {
     if super::jobs::is_cancelled() {
@@ -1244,13 +1293,15 @@ fn render_frame_raw(
         png_compression,
         write_still: 1,
     };
-    let mut res = BaRenderResult::default();
-    let rc = unsafe { blender_sys::ba_render_frame(&opts, &mut res) };
-    if rc != blender_sys::BA_OK {
-        return Err(render_err(last_shim_error(rc)));
-    }
-    check_freestyle_script_error()?;
-    Ok(res)
+    retry_cold_metal(local_metal(eng, engine), || {
+        let mut res = BaRenderResult::default();
+        let rc = unsafe { blender_sys::ba_render_frame(&opts, &mut res) };
+        if rc != blender_sys::BA_OK {
+            return Err(render_err(last_shim_error(rc)));
+        }
+        check_freestyle_script_error()?;
+        Ok(res)
+    })
 }
 
 /// Both cold renders and repairs receive a nonempty, already chunked list
@@ -1907,14 +1958,23 @@ fn render_frame_rgba(
     // RNA. Only the TARGA fallback that actually writes a file sets the output format.
 
     let temp = TempFile(unique_path(temp_dir, "ba-render"));
+    let metal = local_metal(eng, engine);
     let pixels = (percentage == 100).then(|| {
-        eng.render_result_pixels(engine, Some(frame), width, height, samples, simplify_subdiv)
+        retry_cold_metal(metal, || {
+            eng.render_result_pixels(engine, Some(frame), width, height, samples, simplify_subdiv)
+                .map_err(render_err)
+        })
     });
     check_freestyle_script_error()?;
     // The pixel path's failure falls back to a file render, unless the command was cancelled:
     // that would render the frame again.
     if pixels.as_ref().is_some_and(Result::is_err) && super::jobs::is_cancelled() {
         return Err(cancelled_render());
+    }
+    // A failed Metal render has already had its one eligible retry. A file
+    // fallback here would give the same failing kernel another two attempts.
+    if metal && let Some(Err(error)) = pixels {
+        return Err(error);
     }
     if let Some(Ok((rgba, res))) = pixels
         && res.width > 0
@@ -1980,16 +2040,18 @@ fn render_tiles(
     samples: i32,
     simplify_subdiv: i32,
 ) -> Result<(Vec<RgbaImage>, Vec<f64>), CommandError> {
-    render_tiles_cb(
-        eng,
-        engine,
-        frames,
-        width,
-        height,
-        samples,
-        simplify_subdiv,
-        on_timed_frame,
-    )
+    retry_cold_metal(local_metal(eng, engine), || {
+        render_tiles_cb(
+            eng,
+            engine,
+            frames,
+            width,
+            height,
+            samples,
+            simplify_subdiv,
+            on_timed_frame,
+        )
+    })
 }
 
 /// [`render_tiles`] with the frame callback chosen by the caller.
@@ -4882,14 +4944,16 @@ fn render_sequence(
         let t0 = Instant::now();
         let (res, intervals) = console
             .chunk(run, step, || {
-                render_sequence_run(
-                    eng,
-                    run,
-                    step,
-                    [width, height, percentage, samples],
-                    stage,
-                    on_timed_frame,
-                )
+                retry_cold_metal(local_metal(eng, None), || {
+                    render_sequence_run(
+                        eng,
+                        run,
+                        step,
+                        [width, height, percentage, samples],
+                        stage,
+                        on_timed_frame,
+                    )
+                })
             })
             .map_err(|mut error| {
                 // Native write failures should identify the public frame, not a

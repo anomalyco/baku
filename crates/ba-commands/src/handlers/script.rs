@@ -4090,7 +4090,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// preset lookup and a bake that only wrote caches leave at zero.
     fn uploaded_frames(result: &Result<Value, CommandError>) -> bool {
         result.as_ref().is_ok_and(|value| {
-            value.get("collection").is_some_and(Value::is_string)
+            value
+                .pointer("/gpu_fluid/vdb/object")
+                .is_some_and(Value::is_string)
+                || value.get("collection").is_some_and(Value::is_string)
                 || value
                     .pointer("/gpu_fluid/collection")
                     .is_some_and(Value::is_string)
@@ -7042,8 +7045,52 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         let result = with_session(|ctx, stats| {
             note_rna_writes(ctx);
             let started = Instant::now();
+            let volume_import = canonical == "object.volume_import";
+            let roots = policy()
+                .filter(|p| volume_import && (p.fs.root.is_some() || !p.fs.modules.is_empty()));
+            let mut op_args = op_args;
+            if let Some(p) = &roots
+                && let Some(file) = op_args.get_mut("filepath")
+                && let Some(raw) = file.as_str()
+            {
+                let resolved = crate::expand_path(raw, &ctx.engine.file_path())?;
+                let path =
+                    p.fs.resolve("read", &resolved, false)
+                        .map_err(|e| CommandError::new(ErrorCode::ValidationError, e))?;
+                *file = json!(path);
+            }
+            let before = (volume_import && crate::render_executor::enabled())
+                .then(|| crate::render_inputs::Inputs::volumes(ctx.engine))
+                .transpose()?;
             let result = op_call(ctx, &op, op_args, override_);
             if result.is_ok()
+                && let Some(before) = before
+            {
+                for (uid, path) in crate::render_inputs::Inputs::volumes(ctx.engine)? {
+                    if before.contains_key(&uid) {
+                        continue;
+                    }
+                    // All numbered siblings are regular files in this same directory;
+                    // Frame::read refuses symlinks. Apply the program's read roots
+                    // before enumerating or hashing any file.
+                    if let Some(policy) = &roots {
+                        if !path.is_absolute()
+                            || crate::file_rollback::file_identity(&path).is_none()
+                        {
+                            return Err(CommandError::new(
+                                ErrorCode::ValidationError,
+                                "Expected a regular VDB under a script read root",
+                            ));
+                        }
+                        policy
+                            .fs
+                            .resolve("read", &path.to_string_lossy(), false)
+                            .map_err(|e| CommandError::new(ErrorCode::ValidationError, e))?;
+                    }
+                    ctx.state.inputs.volume_loaded(uid, path);
+                }
+                ctx.state.inputs.refresh(ctx.engine)?;
+            } else if result.is_ok()
                 && crate::render_executor::enabled()
                 && (op.ends_with(".open") || op.contains("import"))
             {

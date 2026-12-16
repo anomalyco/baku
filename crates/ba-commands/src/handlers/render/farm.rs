@@ -467,7 +467,9 @@ impl RenderLane for FarmLane<'_> {
             .map_err(|e| {
                 CommandError::new(ErrorCode::InvalidState, format!("Farm fluid input: {e}"))
             })?;
-        let rendered = render_farm_unit(self.eng, self.recipe, unit, &dir);
+        let rendered = super::retry_cold_metal(self.recipe.device == Device::Metal, || {
+            render_farm_unit(self.eng, self.recipe, unit, &dir)
+        });
         if let Some(bound) = bound {
             bound.finish()?;
         }
@@ -782,6 +784,9 @@ pub(super) fn prepare_sequence(
         }
     };
     crate::render_flush::prepare(eng)?;
+    report
+        .warnings
+        .extend(crate::render_export::metal_texture_warnings());
     let scene = match Bundle::capture(eng, &ctx.state.scratch_dir, frames, true) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Ok(None),
@@ -917,6 +922,9 @@ pub(crate) fn run_sheet(
         stay_local(&session, "small", report);
         return Ok(None);
     }
+    report
+        .warnings
+        .extend(crate::render_export::metal_texture_warnings());
     let scene = match seal(eng, &ctx.state.scratch_dir) {
         Ok(bytes) => bytes,
         Err(reason) => {
@@ -994,8 +1002,8 @@ fn seal(eng: &BlenderEngine, scratch: &Path) -> Result<memmap2::Mmap, &'static s
     crate::render_export::seal(eng, scratch)
 }
 
-#[test]
-fn unsupported_png_settings_stay_local_before_export() {
+#[cfg(test)]
+fn with_farm_plan(test: impl FnOnce(&CommandContext<'_>) + Send + 'static) {
     struct Ready;
     impl ba_protocol::farm::FarmClient for Ready {
         fn available(&self, _: &str) -> bool {
@@ -1011,7 +1019,7 @@ fn unsupported_png_settings_stay_local_before_export() {
             unreachable!()
         }
     }
-    blender_sys::shared_engine(|engine| {
+    blender_sys::shared_engine(move |engine| {
         engine.file_reset(256, 256, 1, 24).unwrap();
         engine.rna_set_str("scene.render.engine", "CYCLES").unwrap();
         engine
@@ -1028,6 +1036,16 @@ fn unsupported_png_settings_stay_local_before_export() {
             registered_commands: &[],
         };
         render_plan::install(Some(Box::new(Ready)));
+        test(&ctx);
+        render_plan::install(None);
+        engine.file_reset(256, 256, 1, 24).unwrap();
+    });
+}
+
+#[test]
+fn unsupported_png_settings_stay_local_before_export() {
+    with_farm_plan(|ctx| {
+        let engine = ctx.engine;
         for (depth, mode) in [("16", "RGB"), ("8", "BW")] {
             engine
                 .rna_set_str("scene.render.image_settings.color_depth", depth)
@@ -1036,12 +1054,31 @@ fn unsupported_png_settings_stay_local_before_export() {
                 .rna_set_str("scene.render.image_settings.color_mode", mode)
                 .unwrap();
             let mut report = Report::default();
-            let plan = prepare_sequence(&ctx, &[1, 2], [256, 256, 100], Some(1), None, &mut report)
+            let plan = prepare_sequence(ctx, &[1, 2], [256, 256, 100], Some(1), None, &mut report)
                 .unwrap();
             assert!(plan.is_none());
             assert_eq!(report.ineligibility.unwrap()["reason"], "png_settings");
         }
-        render_plan::install(None);
-        engine.file_reset(256, 256, 1, 24).unwrap();
+    });
+}
+
+#[test]
+fn farm_plan_names_oversized_texture_before_worker_dispatch() {
+    use crate::handlers::asset::{
+        Handles,
+        rna::{Arg, R},
+    };
+    with_farm_plan(|ctx| {
+        {
+            let _scope = Handles::acquire().unwrap();
+            let images = R::data().unwrap().ptr("images").unwrap();
+            images
+                .make("new", &[Arg::Str("Earth"), Arg::Num(24000.), Arg::Num(2.)])
+                .unwrap();
+        }
+        let mut report = Report::default();
+        let _plan =
+            prepare_sequence(ctx, &[1, 2], [256, 256, 100], Some(1), None, &mut report).unwrap();
+        assert!(report.warnings.iter().any(|warning|warning.contains("Earth (24000x2) exceeds Metal 16384 px texture limit; resize to <=16384 px for Mac GPU workers")), "{:?}",report.warnings);
     });
 }

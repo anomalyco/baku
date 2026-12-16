@@ -226,6 +226,17 @@ impl Rna {
             _ => Err(format!("RNA property {name} is not a pointer")),
         }
     }
+    /// Ocean's time-driven FFT has no persistent simulation buffers unless
+    /// Blender is actually reading the disk bake. The cache directory alone
+    /// is not evidence of a bake (it has a default even on new modifiers).
+    pub(crate) fn procedural_ocean(&mut self, modifier: f64) -> Result<bool, String> {
+        Ok(!self.flag(modifier, "is_cached")?
+            && matches!(
+                self.text(modifier, "geometry_mode")?.as_str(),
+                "GENERATE" | "DISPLACE"
+            ))
+    }
+
     /// Unlike parking an entire session, a render can use an up-to-date
     /// baked point cache. Never infer a bake from its storage location.
     pub(crate) fn cache_is_portable(&mut self, cache: f64) -> Result<bool, String> {

@@ -1267,3 +1267,66 @@ fn compositor_group_survives_replica_reload() {
     );
     assert!(root.join("seq/frame_0002.png").is_file());
 }
+
+/// B7/B8: real Cycles renderer, no save/open boundary. Render the second
+/// frame of a gas bake, then its operator import alongside a keyed Ocean.
+#[test]
+#[ignore = "needs a Cycles GPU and a wgpu adapter"]
+fn same_session_volume_and_ocean() {
+    let root = common::root("volume-ocean");
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    let root = root.canonicalize().unwrap();
+    let manager = manager(&root, &root.join("slots/gpu-slot"));
+    let _guard = Guard {
+        root: root.clone(),
+        manager: manager.clone(),
+        pids: Arc::default(),
+    };
+    let client = manager.ensure_running("volume-ocean").unwrap();
+    let baked = call(
+        &client,
+        "script.run",
+        json!({"root":root,"code":r#"
+        C.scene.render.engine="CYCLES";
+        C.scene.cycles.use_denoising=false;
+        ba.fluid.solve({mode:"gas",resolution:[16,16,16],allow_coarse:true,
+            frame_start:1,frames:2,sequence_dir:"smoke",
+            gas_emitters:[{shape:{type:"sphere",center:[0,0,1],radius:0.35}}]});
+        return D.objects.get("FluidGPU").data.frame_duration;
+    "#}),
+    );
+    assert_eq!(baked["result"], 2);
+    for label in ["baked", "imported"] {
+        let path = root.join(format!("{label}.png"));
+        let result = call(
+            &client,
+            "render.frame",
+            json!({"engine":"CYCLES","device":"GPU","frame":2,
+            "width":64,"height":48,"percentage":100,"samples":1,"path":path}),
+        );
+        eprintln!(
+            "{label}: device {} worker {}",
+            result["device"],
+            worker(&client)
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(result["device"], "METAL");
+        let shot = Shot::read(&path);
+        assert_eq!((shot.width, shot.height), (64, 48));
+        if label == "baked" {
+            call(
+                &client,
+                "script.run",
+                json!({"root":root,"params":{"file":root.join("smoke/frame_0001.vdb")},"code":r#"
+                D.objects.remove(D.objects.get("FluidGPU"),{do_unlink:true});
+                bpy.ops.object.volume_import({filepath:params.file});
+                const v=C.object.data; v.is_sequence=true; v.frame_duration=2;
+                const sea=D.objects.new("Sea",D.meshes.new("Water")); C.scene.collection.objects.link(sea);
+                const m=sea.modifiers.new("Waves","OCEAN"); m.geometry_mode="GENERATE"; m.resolution=3;
+                m.time=1; m.keyframe_insert("time",{frame:1});
+                m.time=2; m.keyframe_insert("time",{frame:2});
+            "#}),
+            );
+        }
+    }
+}
