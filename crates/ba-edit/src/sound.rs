@@ -389,11 +389,26 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
             )?
         };
         let block = cache::cached(&project.state, &id, || {
+            // Decode each new source once, only on a block miss. Keep
+            // concurrent file-sized decoder scratch bounded.
+            let mut seen = BTreeSet::new();
+            let missing: Vec<_> = active
+                .iter()
+                .copied()
+                .filter(|s| !media.contains_key(&s.sha256) && seen.insert(&s.sha256))
+                .collect();
+            if !missing.is_empty() {
+                let width = if missing.len() == 1 {
+                    1
+                } else {
+                    crate::parallel::workers(0).min(4)
+                };
+                media.extend(crate::parallel::map(missing.len(), width, |i| {
+                    let s = missing[i];
+                    Ok((s.sha256.clone(), wave(project, s)?))
+                })?);
+            }
             for s in active {
-                // Multiple cuts of one long score share one decoded source.
-                if !media.contains_key(&s.sha256) {
-                    media.insert(s.sha256.clone(), wave(project, s)?);
-                }
                 ensure!(
                     s.source_in + s.samples <= media[&s.sha256].len() as u64 / 2,
                     "not enough source samples for {}",

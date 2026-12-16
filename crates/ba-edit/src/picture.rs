@@ -295,11 +295,31 @@ impl<'a> Cut<'a> {
             let (s, recipe, pixels) = &jobs[i];
             let count = (s.at[1] - s.at[0]) as usize;
             let video = cache::cached(&self.project.state, recipe, || {
-                codec::picture_holds(v, count, |i| {
+                let draw = |i: usize| {
                     if i > 0 && pixels[i] == pixels[i - 1] {
                         return Ok(None);
                     }
-                    self.image(*s, s.at[0] + i as u32, v).map(Some)
+                    let image = self.image(*s, s.at[0] + i as u32, v)?;
+                    codec::planes(v, &image).map(Some)
+                };
+                if count < 3 || u64::from(w) * u64::from(h) < 256 * 256 || limit == 1 {
+                    return codec::picture_planes(v, count, draw);
+                }
+                // The consumer alone owns the codec and its AVFrame. One
+                // queued frame per GOP bounds memory and preserves holds.
+                std::thread::scope(|scope| {
+                    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                    let producer = std::thread::Builder::new().spawn_scoped(scope, move || {
+                        for i in 0..count {
+                            if tx.send(draw(i)).is_err() {
+                                break;
+                            }
+                        }
+                    })?;
+                    let result = codec::picture_planes(v, count, |_| rx.recv()?);
+                    drop(rx); // also wake a blocked producer on codec failure
+                    producer.join().unwrap();
+                    result
                 })
             })?;
             ensure!(video.value.units.len() == count, "segment length mismatch");

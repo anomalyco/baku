@@ -2,7 +2,7 @@
 use crate::{CliError, Globals, out};
 use ba_imaging::{
     sequence::{frame_from_file_name, wildcard_match},
-    stats::{Stats, StatsOptions, diff, load_rgb8, stats_file},
+    stats::{DiffFrame, Stats, StatsOptions, stats_file, stats_file_serial},
 };
 use serde_json::Value;
 use std::{
@@ -120,31 +120,53 @@ fn execute(args: &[String], mut emit: impl FnMut(Value)) -> Result<(), String> {
     if files.len() < 2 {
         return Err("--sequence needs at least two frames".into());
     }
-    // Decode each frame once and retain only its predecessor.
-    let mut last = load_rgb8(&files[0])?;
-    for pair in files.windows(2) {
-        let next = load_rgb8(&pair[1])?;
-        let result = diff(&last, &next, options.crop, threshold)
-            .map_err(|e| format!("{} vs {}: {e}", pair[0].display(), pair[1].display()))?;
-        let mut value = serde_json::to_value(result).map_err(|e| e.to_string())?;
-        value["a"] = pair[0].to_string_lossy().as_ref().into();
-        value["b"] = pair[1].to_string_lossy().as_ref().into();
-        value["space"] = "srgb8".into();
-        emit(value);
-        last = next;
-    }
-    Ok(())
+    // One ordered rendezvous per lane. A failed comparison drops
+    // the receivers before joining, even if later frames are ready.
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8)
+        .min(files.len());
+    thread::scope(|scope| {
+        let mut lanes = Vec::new();
+        for i in 0..workers {
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            let paths = &files[i..];
+            scope.spawn(move || {
+                for path in paths.iter().step_by(workers) {
+                    if tx.send(DiffFrame::load(path)).is_err() {
+                        break;
+                    }
+                }
+            });
+            lanes.push(rx);
+        }
+        let read = |i: usize| lanes[i % workers].recv().map_err(|e| e.to_string())?;
+        let mut last = read(0)?;
+        for (i, pair) in files.windows(2).enumerate() {
+            let next = read(i + 1)?;
+            let result = last
+                .compare(&next, options.crop, threshold)
+                .map_err(|e| format!("{} vs {}: {e}", pair[0].display(), pair[1].display()))?;
+            let mut value = serde_json::to_value(result).map_err(|e| e.to_string())?;
+            value["a"] = pair[0].to_string_lossy().as_ref().into();
+            value["b"] = pair[1].to_string_lossy().as_ref().into();
+            value["space"] = "srgb8".into();
+            emit(value);
+            last = next;
+        }
+        Ok(())
+    })
 }
 
 fn measure(files: &[PathBuf], options: &StatsOptions) -> Result<Vec<Stats>, String> {
     let batch = |paths: &[PathBuf]| {
         paths
             .iter()
-            .map(|p| stats_file(p, options))
+            .map(|p| stats_file_serial(p, options))
             .collect::<Result<Vec<_>, String>>()
     };
     if files.len() == 1 {
-        return batch(files);
+        return Ok(vec![stats_file(&files[0], options)?]);
     }
     let workers = thread::available_parallelism().map_or(1, usize::from);
     thread::scope(|scope| {

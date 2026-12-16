@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
+mod png8;
 mod versions;
 pub use versions::Versions;
 mod prune;
@@ -197,12 +198,13 @@ pub fn runs(frames: &[i32], step: i32, limit: usize) -> impl Iterator<Item = &[i
 struct RasterStream {
     z: flate2::Decompress,
     buffer: Vec<u8>,
+    retain: bool,
     expected: u64,
     finished: bool,
 }
 
 impl RasterStream {
-    fn new([w, h]: [u32; 2], depth: u8, color: u8, interlace: u8) -> Result<Self> {
+    fn new([w, h]: [u32; 2], depth: u8, color: u8, interlace: u8, decode: bool) -> Result<Self> {
         let channels = match color {
             0 => 1,
             2 => 3,
@@ -243,10 +245,20 @@ impl RasterStream {
             .map(|(x, y, dx, dy)| pass(x, y, dx, dy))
             .sum()
         };
+        let retain = decode
+            && depth == 8
+            && interlace == 0
+            && matches!(color, 2 | 6)
+            && expected <= 64 << 20;
         Ok(Self {
             z: flate2::Decompress::new(true),
             // Reuse a bounded inflate buffer across all the IDAT chunks.
-            buffer: vec![0; expected.min(128 * 1024) as usize],
+            buffer: if retain {
+                Vec::with_capacity(expected as usize + 1)
+            } else {
+                vec![0; expected.min(128 * 1024) as usize]
+            },
+            retain,
             expected,
             finished: false,
         })
@@ -262,10 +274,12 @@ impl RasterStream {
             } else {
                 FlushDecompress::None
             };
-            let status = self
-                .z
-                .decompress(input, &mut self.buffer, flush)
-                .context("bad PNG zlib stream")?;
+            let status = if self.retain {
+                self.z.decompress_vec(input, &mut self.buffer, flush)
+            } else {
+                self.z.decompress(input, &mut self.buffer, flush)
+            }
+            .context("bad PNG zlib stream")?;
             input = &input[(self.z.total_in() - before.0) as usize..];
             ensure!(
                 self.z.total_out() <= self.expected,
@@ -287,13 +301,19 @@ impl RasterStream {
 
 // A decoder can stop after the last IDAT scanline. Check all chunks including
 // CRCs and IEND so that a truncated, partially flushed PNG cannot be accepted.
-fn check_png(data: &[u8], size: [u32; 2], mut color: impl FnMut(&[u8])) -> Result<()> {
+fn check_png(
+    data: &[u8],
+    size: [u32; 2],
+    decode: bool,
+    mut color: impl FnMut(&[u8]),
+) -> Result<Option<image::DynamicImage>> {
     ensure!(
         data.starts_with(b"\x89PNG\r\n\x1a\n"),
         "empty or invalid PNG"
     );
     let mut chunks = &data[8..];
     let mut raster: Option<RasterStream> = None;
+    let mut after_data = false;
     loop {
         ensure!(chunks.len() >= 12, "truncated PNG: missing IEND");
         let n = u32::from_be_bytes(chunks[..4].try_into()?) as usize;
@@ -303,6 +323,11 @@ fn check_png(data: &[u8], size: [u32; 2], mut color: impl FnMut(&[u8])) -> Resul
             crc32fast::hash(&chunk[4..8 + n]) == u32::from_be_bytes(chunk[8 + n..].try_into()?),
             "PNG CRC mismatch"
         );
+        if raster.as_ref().is_some_and(|r| r.z.total_in() != 0)
+            && !matches!(&chunk[4..8], b"IDAT" | b"IEND")
+        {
+            after_data = true;
+        }
         match &chunk[4..8] {
             b"IHDR" => {
                 ensure!(
@@ -314,7 +339,9 @@ fn check_png(data: &[u8], size: [u32; 2], mut color: impl FnMut(&[u8])) -> Resul
                     size[1]
                 );
                 ensure!(raster.is_none(), "duplicate PNG header");
-                raster = Some(RasterStream::new(size, chunk[16], chunk[17], chunk[20])?);
+                raster = Some(RasterStream::new(
+                    size, chunk[16], chunk[17], chunk[20], decode,
+                )?);
                 color(&chunk[8..18]);
             }
             b"IDAT" => raster
@@ -325,11 +352,13 @@ fn check_png(data: &[u8], size: [u32; 2], mut color: impl FnMut(&[u8])) -> Resul
             b"acTL" => bail!("animated PNG is not a single source frame"),
             b"IEND" => {
                 ensure!(n == 0 && chunks.len() == 12, "invalid PNG end");
-                raster
-                    .as_mut()
-                    .context("missing PNG header")?
-                    .feed(&[], true)?;
-                return Ok(());
+                let mut raster = raster.context("missing PNG header")?;
+                raster.feed(&[], true)?;
+                return if raster.retain && !after_data {
+                    Ok(png8::decode(data, raster.buffer))
+                } else {
+                    Ok(None)
+                };
             }
             _ => {}
         }
@@ -356,8 +385,10 @@ fn stats(decoded: image::DynamicImage) -> Result<ImageStats> {
 pub fn verify(proof: &Frozen, frame: i32, data: &[u8]) -> Result<Receipt> {
     let mut pixels = Sha256::new();
     pixels.update(b"pixels:v1");
-    check_png(data, proof.size, |bytes| pixels.update(bytes))?;
-    let decoded = image::load_from_memory_with_format(data, image::ImageFormat::Png)?;
+    let decoded = match check_png(data, proof.size, true, |bytes| pixels.update(bytes))? {
+        Some(img) => img,
+        None => image::load_from_memory_with_format(data, image::ImageFormat::Png)?,
+    };
     let alpha = decoded.color().has_alpha();
     pixels.update(decoded.as_bytes());
     let stats = stats(decoded)?;
@@ -404,12 +435,14 @@ pub enum Event<'a> {
 // whole take or holding its decoded pixels in memory.
 fn parallel<T: Send>(
     size: [u32; 2],
+    budget: usize,
     frames: &[i32],
     op: impl Fn(i32) -> Result<T> + Sync,
     mut accept: impl FnMut(i32, T) -> Result<()>,
 ) -> Result<()> {
     let pixels = u64::from(size[0]) * u64::from(size[1]);
-    let width = (((16 << 20) / pixels.max(1)).clamp(1, 4) as usize).min(frames.len());
+    let width = (((budget as u64 * (4 << 20)) / pixels.max(1)).clamp(1, budget as u64) as usize)
+        .min(frames.len());
     if width <= 1 {
         for &f in frames {
             accept(f, op(f)?)?;
@@ -534,6 +567,15 @@ impl Store {
         };
         parallel(
             proof.size,
+            // A cold sealed reel verifies independent images. For
+            // repeat builds the same four metadata lanes are sufficient.
+            if versions.has_previous() {
+                4
+            } else {
+                std::thread::available_parallelism()
+                    .map_or(1, usize::from)
+                    .min(16)
+            },
             frames,
             |f| {
                 let r = pinned(f)?;
@@ -677,6 +719,7 @@ impl Store {
         let mut missing = Vec::new();
         parallel(
             proof.size,
+            4,
             frames,
             |f| -> Result<_> {
                 let path = self.receipt(&proof.frame_key(f)?);
@@ -723,6 +766,7 @@ impl Store {
                 report.rendered += run.len();
                 parallel(
                     proof.size,
+                    4,
                     run,
                     |f| -> Result<Option<Receipt>> {
                         let data = read_png(&path(&stage.frames, f))
@@ -861,6 +905,7 @@ pub fn render_once_with_progress(
     let mut result = Vec::with_capacity(frames.len());
     parallel(
         size.unwrap_or([4096, 4096]),
+        4,
         frames,
         |f| {
             let inspect = || -> Result<ImageStats> {
@@ -875,7 +920,7 @@ pub fn render_once_with_progress(
                         ]
                     }
                 };
-                check_png(&bytes, expected, |_| {})?;
+                check_png(&bytes, expected, false, |_| {})?;
                 stats(image::load_from_memory_with_format(
                     &bytes,
                     image::ImageFormat::Png,

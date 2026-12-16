@@ -220,13 +220,13 @@ impl Spectral {
                 self.transform(work, strength as f32, floor as f32);
                 self.hops += 1;
                 if self.hops > OVERLAP / HOP {
-                    for &x in &self.sum[..HOP] {
-                        if output.len() < len {
-                            output.push(x.map(|v| f64::from(f32::from_bits(v))));
-                        } else {
-                            self.pending.push(x);
-                        }
-                    }
+                    let take = (len - output.len()).min(HOP);
+                    output.extend(
+                        self.sum[..take]
+                            .iter()
+                            .map(|x| x.map(|v| f64::from(f32::from_bits(v)))),
+                    );
+                    self.pending.extend_from_slice(&self.sum[take..HOP]);
                 }
                 self.sum.copy_within(HOP.., 0);
                 self.sum[OVERLAP..].fill([0; 2]);
@@ -250,17 +250,28 @@ impl Spectral {
         } = work;
         // Only an entirely empty analysis window is a zero transform.
         // Still drain the preceding overlap and advance both clocks.
-        if self.input.iter().all(|&pair| pair == [0; 2]) {
+        let input: &[[u32; 2]; N] = self.input.as_slice().try_into().unwrap();
+        let time: &mut [f32; N] = time.as_mut_slice().try_into().unwrap();
+        if input.iter().all(|&pair| pair == [0; 2]) {
             self.active = 0;
             return;
         }
         // Mono sources are expanded to stereo at import. A shared
         // transform is exact only when the *entire* support agrees.
-        let mono = self.input.iter().all(|p| p[0] == p[1]);
+        let mono = input.iter().all(|p| p[0] == p[1]);
         let count = if mono { 1 } else { 2 };
         for (c, data) in channels[..count].iter_mut().enumerate() {
-            for (i, v) in time.iter_mut().enumerate() {
-                *v = f32::from_bits(self.input[i][c]) * window[i];
+            // Compile two fixed-stride deinterleaves; a variable
+            // channel offset otherwise blocks vectorization on ARM.
+            let mut windowed = |c: usize| {
+                for i in 0..N {
+                    time[i] = f32::from_bits(input[i][c]) * window[i];
+                }
+            };
+            if c == 0 {
+                windowed(0)
+            } else {
+                windowed(1)
             }
             forward
                 .process_with_scratch(time, data, scratch)
@@ -281,15 +292,24 @@ impl Spectral {
         } else {
             scale(&window[lead.min(OVERLAP)..])
         };
-        let power: [f32; BINS] = std::array::from_fn(|k| {
-            scale * (channels[0][k].norm_sqr() + channels[count - 1][k].norm_sqr())
-        });
+        let left: &[Complex32; BINS] = channels[0].as_slice().try_into().unwrap();
+        let right: &[Complex32; BINS] = channels[count - 1].as_slice().try_into().unwrap();
+        let power: [f32; BINS] =
+            std::array::from_fn(|k| scale * (left[k].norm_sqr() + right[k].norm_sqr()));
         let gains = self.mask(&power, lead, floor);
         // One smoothed mask serves both channels.
-        let mask: [f32; BINS] = std::array::from_fn(|k| {
+        let mut mask = [0.; BINS];
+        let edge = |k: usize| {
             let gain = gains[k].max(smooth(&gains, k));
             1. - strength * (1. - gain)
-        });
+        };
+        mask[0] = edge(0);
+        mask[BINS - 1] = edge(BINS - 1);
+        for i in 1..BINS - 1 {
+            let smoothed = 0.25 * (gains[i - 1] + 2. * gains[i] + gains[i + 1]);
+            mask[i] = 1. - strength * (1. - gains[i].max(smoothed));
+        }
+        let sum: &mut [[u32; 2]; N] = self.sum.as_mut_slice().try_into().unwrap();
         for (c, data) in channels[..count].iter_mut().enumerate() {
             for (v, gain) in data.iter_mut().zip(&mask) {
                 *v *= *gain;
@@ -297,19 +317,30 @@ impl Spectral {
             inverse
                 .process_with_scratch(data, time, scratch)
                 .expect("fixed FFT dimensions");
-            for (i, v) in time.iter().enumerate() {
-                let add = v * window[i] / N as f32;
-                let pair = &mut self.sum[i];
-                pair[c] = (f32::from_bits(pair[c]) + add).to_bits();
-                if mono {
-                    pair[1] = (f32::from_bits(pair[1]) + add).to_bits();
+            let mut overlap_add = |ch: usize| {
+                for i in 0..N {
+                    let add = time[i] * window[i] / N as f32;
+                    sum[i][ch] = (f32::from_bits(sum[i][ch]) + add).to_bits();
                 }
+            };
+            if c == 0 {
+                overlap_add(0);
+            }
+            if c == 1 || mono {
+                overlap_add(1);
             }
         }
     }
 
     fn mask(&mut self, power: &[f32; BINS], lead: usize, floor: f32) -> [f32; BINS] {
-        let total = power.iter().sum::<f32>();
+        // Once bootstrapped, a single non-negligible bin proves the
+        // nonnegative sum clears EPS. Keep the original ordered sum
+        // for quiet hops and the bootstrap flatness calculation.
+        let total = if self.active != 0 && power.iter().any(|&p| p >= EPS) {
+            EPS
+        } else {
+            power.iter().sum::<f32>()
+        };
         if total < EPS {
             self.active = 0;
             return [1.; BINS];

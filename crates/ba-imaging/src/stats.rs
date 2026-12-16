@@ -47,14 +47,14 @@ pub fn compute_image_stats(path: &Path) -> Result<ImageStats, String> {
     // Decide before converting: to_rgb8() would composite the alpha away (transparent
     // film becomes black RGB), losing both the visibility and the silhouette.
     if img.color().has_alpha() {
-        let rgba = img.to_rgba8();
+        let rgba = img.into_rgba8();
         return Ok(compute_image_stats_from_rgba8(
             rgba.width(),
             rgba.height(),
             rgba.as_raw(),
         ));
     }
-    Ok(compute_image_stats_from_rgb8(&img.to_rgb8()))
+    Ok(compute_image_stats_from_rgb8(&img.into_rgb8()))
 }
 
 /// Measure top-down RGBA8 pixels as written to a PNG of the requested color mode.
@@ -344,6 +344,16 @@ impl Hits {
         *y1 = (*y1).max(y);
     }
 
+    fn merge(&mut self, other: Self) {
+        self.count += other.count;
+        self.sum_x += other.sum_x;
+        self.sum_y += other.sum_y;
+        if let Some([x0, y0, x1, y1]) = other.bbox {
+            let b = self.bbox.get_or_insert([x0, y0, x1, y1]);
+            *b = [b[0].min(x0), b[1].min(y0), b[2].max(x1), b[3].max(y1)];
+        }
+    }
+
     fn finish(self, n: u64) -> Coverage {
         let k = self.count as f64;
         Coverage {
@@ -396,23 +406,67 @@ fn distribution(hist: &[u64; 256], n: u64) -> Distribution {
     }
 }
 
+// Split large standalone measurements into horizontal strips. The CLI
+// already schedules independent files for a batch; avoid nested workers.
+fn strips<T: Send>(bounds: [u32; 4], parallel: bool, f: impl Fn([u32; 4]) -> T + Sync) -> Vec<T> {
+    let [x0, y0, x1, y1] = bounds;
+    let jobs = if parallel && area(bounds) >= 512 * 1024 {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8)
+            .min((y1 - y0 + 1) as usize)
+    } else {
+        1
+    };
+    if jobs == 1 {
+        return vec![f(bounds)];
+    }
+    std::thread::scope(|scope| {
+        let row = |i: usize| y0 + ((y1 - y0 + 1) as u64 * i as u64 / jobs as u64) as u32;
+        let mut handles = Vec::new();
+        let work = &f;
+        for i in 1..jobs {
+            let strip = [x0, row(i), x1, row(i + 1) - 1];
+            handles.push(scope.spawn(move || work(strip)));
+        }
+        let mut parts = vec![f([x0, y0, x1, row(1) - 1])];
+        parts.extend(handles.into_iter().map(|h| h.join().unwrap()));
+        parts
+    })
+}
+
 /// Measure an image file. Scan RGBA renders in place to avoid a full-frame RGB copy.
 pub fn stats_file(path: &Path, options: &StatsOptions) -> Result<Stats, String> {
+    measure_file(path, options, true)
+}
+
+/// Like stats_file, with strip workers disabled for file-parallel batches.
+pub fn stats_file_serial(path: &Path, options: &StatsOptions) -> Result<Stats, String> {
+    measure_file(path, options, false)
+}
+
+fn measure_file(path: &Path, options: &StatsOptions, parallel: bool) -> Result<Stats, String> {
     match input::decode(path)? {
-        image::DynamicImage::ImageRgba8(img) => measure::<4>(&img, img.dimensions(), options),
-        other => stats(&other.into_rgb8(), options),
+        image::DynamicImage::ImageRgba8(img) => {
+            measure::<4>(&img, img.dimensions(), options, parallel)
+        }
+        other => {
+            let img = other.into_rgb8();
+            measure::<3>(&img, img.dimensions(), options, parallel)
+        }
     }
 }
 
 /// Four histograms and all requested spatial measurements in one pass.
 pub fn stats(img: &RgbImage, options: &StatsOptions) -> Result<Stats, String> {
-    measure::<3>(img, img.dimensions(), options)
+    measure::<3>(img, img.dimensions(), options, true)
 }
 
 fn measure<const C: usize>(
     data: &[u8],
     (width, height): (u32, u32),
     options: &StatsOptions,
+    parallel: bool,
 ) -> Result<Stats, String> {
     let bounds = options.crop.resolve(width, height)?;
     let n = area(bounds);
@@ -426,26 +480,70 @@ fn measure<const C: usize>(
     }
     let above = options.luma_above.unwrap_or(255.) as u8;
     let below = options.luma_below.unwrap_or(0.).ceil() as u8;
+    let parts = strips(bounds, parallel, |bounds| {
+        let [mut light, mut dark, mut masked] = [Hits::default(), Hits::default(), Hits::default()];
+        let mut hist = [[0u64; 256]; 4];
+        let mut odd = [[0u64; 256]; 4];
+        let spatial = above < 255 || below > 0 || options.mask.is_some();
+        let luma = |p: [u8; C]| {
+            ((2126 * u32::from(p[0]) + 7152 * u32::from(p[1]) + 722 * u32::from(p[2]) + 5000)
+                / 10000) as u8
+        };
+        let add = |bins: &mut [[u64; 256]; 4], p: [u8; C], l: u8| {
+            bins[0][l as usize] += 1;
+            bins[1][p[0] as usize] += 1;
+            bins[2][p[1] as usize] += 1;
+            bins[3][p[2] as usize] += 1;
+        };
+        for (dy, row) in rows::<C>(data, width, bounds).enumerate() {
+            let y = bounds[1] + dy as u32;
+            // Four independent lumas per group and two histogram banks
+            // break the increment dependency on long flat runs.
+            let tail = if spatial {
+                row
+            } else {
+                let (groups, tail) = row.as_chunks::<4>();
+                for group in groups {
+                    let levels = group.map(luma);
+                    add(&mut hist, group[0], levels[0]);
+                    add(&mut odd, group[1], levels[1]);
+                    add(&mut hist, group[2], levels[2]);
+                    add(&mut odd, group[3], levels[3]);
+                }
+                tail
+            };
+            for (dx, p) in tail.iter().enumerate() {
+                let [r, g, b] = [p[0], p[1], p[2]];
+                let x = bounds[0] + dx as u32;
+                let l = luma(*p);
+                add(&mut hist, *p, l);
+                if l > above {
+                    light.add(x, y);
+                }
+                if l < below {
+                    dark.add(x, y);
+                }
+                if options.mask.as_ref().is_some_and(|m| m.matches([r, g, b])) {
+                    masked.add(x, y);
+                }
+            }
+        }
+        if !spatial {
+            for (x, y) in hist.as_flattened_mut().iter_mut().zip(odd.as_flattened()) {
+                *x += y;
+            }
+        }
+        (hist, light, dark, masked)
+    });
     let [mut light, mut dark, mut masked] = [Hits::default(), Hits::default(), Hits::default()];
     let mut hist = [[0u64; 256]; 4];
-    for (dy, row) in rows::<C>(data, width, bounds).enumerate() {
-        let y = bounds[1] + dy as u32;
-        for (dx, p) in row.iter().enumerate() {
-            let [r, g, b] = [p[0], p[1], p[2]];
-            let x = bounds[0] + dx as u32;
-            let l = ((2126 * r as u32 + 7152 * g as u32 + 722 * b as u32 + 5000) / 10000) as u8;
-            hist[0][l as usize] += 1;
-            hist[1][r as usize] += 1;
-            hist[2][g as usize] += 1;
-            hist[3][b as usize] += 1;
-            if l > above {
-                light.add(x, y);
-            }
-            if l < below {
-                dark.add(x, y);
-            }
-            if options.mask.as_ref().is_some_and(|m| m.matches([r, g, b])) {
-                masked.add(x, y);
+    for (h, a, b, c) in parts {
+        light.merge(a);
+        dark.merge(b);
+        masked.merge(c);
+        for (dst, src) in hist.iter_mut().zip(h) {
+            for (x, y) in dst.iter_mut().zip(src) {
+                *x += y;
             }
         }
     }
@@ -464,38 +562,111 @@ fn measure<const C: usize>(
     })
 }
 
+/// An owned frame for consecutive comparisons. Keep RGBA8 in its
+/// native layout: comparisons ignore alpha without stripping it.
+pub struct DiffFrame(image::DynamicImage);
+
+impl DiffFrame {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let img = match input::decode(path)? {
+            rgba @ image::DynamicImage::ImageRgba8(_) => rgba,
+            other => image::DynamicImage::ImageRgb8(other.into_rgb8()),
+        };
+        Ok(Self(img))
+    }
+
+    pub fn compare(&self, other: &Self, crop: Crop, threshold: u8) -> Result<Diff, String> {
+        use image::DynamicImage::{ImageRgb8 as Rgb, ImageRgba8 as Rgba};
+        match (&self.0, &other.0) {
+            (Rgb(a), Rgb(b)) => diff(a, b, crop, threshold),
+            (Rgb(a), Rgba(b)) => {
+                delta::<3, 4>(a, a.dimensions(), b, b.dimensions(), crop, threshold)
+            }
+            (Rgba(a), Rgb(b)) => {
+                delta::<4, 3>(a, a.dimensions(), b, b.dimensions(), crop, threshold)
+            }
+            (Rgba(a), Rgba(b)) => {
+                delta::<4, 4>(a, a.dimensions(), b, b.dimensions(), crop, threshold)
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
 /// Errors use all RGB samples. Only the changed region uses the threshold:
 /// a pixel changes if any absolute channel delta strictly exceeds it.
 pub fn diff(a: &RgbImage, b: &RgbImage, crop: Crop, threshold: u8) -> Result<Diff, String> {
-    let (width, height) = a.dimensions();
-    if a.dimensions() != b.dimensions() {
+    delta::<3, 3>(a, a.dimensions(), b, b.dimensions(), crop, threshold)
+}
+
+fn delta<const A: usize, const B: usize>(
+    a: &[u8],
+    (width, height): (u32, u32),
+    b: &[u8],
+    (w, h): (u32, u32),
+    crop: Crop,
+    threshold: u8,
+) -> Result<Diff, String> {
+    if (width, height) != (w, h) {
         return Err(format!(
-            "image dimensions differ: {width}x{height} vs {}x{}",
-            b.width(),
-            b.height()
+            "image dimensions differ: {width}x{height} vs {w}x{h}"
         ));
     }
     let bounds = crop.resolve(width, height)?;
     let n = area(bounds);
     let mut hits = Hits::default();
     let (mut sum, mut squared, mut max_abs_diff) = (0u64, 0u64, 0u8);
-    for (dy, (left, right)) in rows::<3>(a, width, bounds)
-        .zip(rows::<3>(b, width, bounds))
-        .enumerate()
-    {
-        for (dx, (p, q)) in left.iter().zip(right).enumerate() {
-            let mut peak = 0;
-            for c in 0..3 {
-                let d = p[c].abs_diff(q[c]);
-                peak = peak.max(d);
-                sum += u64::from(d);
-                squared += u64::from(d).pow(2);
+    for (abs, sq, max, changes) in strips(bounds, true, |bounds| {
+        let mut hits = Hits::default();
+        let (mut sum, mut squared, mut max_abs_diff) = (0u64, 0u64, 0u8);
+        for (dy, (left, right)) in rows::<A>(a, width, bounds)
+            .zip(rows::<B>(b, width, bounds))
+            .enumerate()
+        {
+            // Independent lane reductions let LLVM vectorize absolute
+            // deltas and squares. Bound every u32 partial below overflow.
+            let mut first = usize::MAX;
+            let mut last = 0;
+            for (j, (p, q)) in left.chunks(4096).zip(right.chunks(4096)).enumerate() {
+                let (mut subtotal, mut energy, mut count) = (0u32, 0u32, 0u32);
+                let mut peak = 0;
+                for (i, (p, q)) in p.iter().zip(q).enumerate() {
+                    let d = [
+                        p[0].abs_diff(q[0]),
+                        p[1].abs_diff(q[1]),
+                        p[2].abs_diff(q[2]),
+                    ];
+                    let m = d[0].max(d[1]).max(d[2]);
+                    for x in d {
+                        subtotal += u32::from(x);
+                        energy += u32::from(x).pow(2);
+                    }
+                    peak = peak.max(m);
+                    if m > threshold {
+                        count += 1;
+                        first = first.min(j * 4096 + i);
+                        last = j * 4096 + i;
+                    }
+                }
+                sum += u64::from(subtotal);
+                squared += u64::from(energy);
+                max_abs_diff = max_abs_diff.max(peak);
+                hits.count += u64::from(count);
             }
-            max_abs_diff = max_abs_diff.max(peak);
-            if peak > threshold {
-                hits.add(bounds[0] + dx as u32, bounds[1] + dy as u32);
+            if first != usize::MAX {
+                let y = bounds[1] + dy as u32;
+                hits.merge(Hits {
+                    bbox: Some([bounds[0] + first as u32, y, bounds[0] + last as u32, y]),
+                    ..Default::default()
+                });
             }
         }
+        (sum, squared, max_abs_diff, hits)
+    }) {
+        sum += abs;
+        squared += sq;
+        max_abs_diff = max_abs_diff.max(max);
+        hits.merge(changes);
     }
     let changed = hits.finish(n);
     let samples = 3. * n as f64;
@@ -701,4 +872,38 @@ mod review_tests {
         assert_eq!(stats(&img, &StatsOptions::default()).unwrap().g.mean, 94.);
         assert!(diff(&img, &img, Crop::default(), 0).unwrap().identical);
     }
+}
+
+#[test]
+fn mixed_alpha_strips_preserve_rgb_histograms_and_threshold_boundaries() {
+    let rgb = RgbImage::from_fn(4103, 137, |x, y| {
+        image::Rgb([x as u8, y as u8, (x * y) as u8])
+    });
+    let mut rgba = image::RgbaImage::from_fn(4103, 137, |x, y| {
+        let [r, g, b] = rgb.get_pixel(x, y).0;
+        image::Rgba([r, g, b, (x + y) as u8])
+    });
+    let opt = StatsOptions {
+        luma_above: Some(120.3),
+        luma_below: Some(90.),
+        mask: Some("r>=14,b<120".parse().unwrap()),
+        ..Default::default()
+    };
+    assert_eq!(
+        measure::<4>(&rgba, rgba.dimensions(), &opt, true).unwrap(),
+        measure::<3>(&rgb, rgb.dimensions(), &opt, false).unwrap()
+    );
+    for (x, y) in [(1, 2), (4096, 127), (4102, 136)] {
+        rgba.get_pixel_mut(x, y).0[1] += 3;
+    }
+    let a = DiffFrame(rgb.into());
+    let b = DiffFrame(rgba.into());
+    let d = a.compare(&b, Crop::default(), 2).unwrap();
+    assert_eq!(d.changed_pixels, 3);
+    assert_eq!(d.changed_bbox, Some([1, 2, 4102, 136]));
+    assert_eq!(d.max_abs_diff, 3);
+    let quiet = b.compare(&a, Crop::default(), 3).unwrap();
+    assert_eq!(quiet.changed_pixels, 0);
+    assert_eq!(quiet.rmse, d.rmse);
+    assert_eq!(quiet.mae, d.mae);
 }

@@ -262,8 +262,30 @@ impl Project {
             active: "main".into(),
             ..Default::default()
         };
-        for s in &mut t.stems {
-            self.pin_stem(&mut index, s, 0)?;
+        // Only independent, newly named assets may be prepared out of
+        // order. References and generated-name collisions observe the
+        // original left-to-right catalog (including suffix assignment).
+        let mut ids = std::collections::BTreeSet::new();
+        if t.stems.len() > 1
+            && t.stems
+                .iter()
+                .all(|s| s.media.is_none() && ids.insert(&s.id))
+        {
+            let pinned =
+                crate::parallel::map(t.stems.len(), crate::parallel::workers(0).min(8), |i| {
+                    let mut stem = t.stems[i].clone();
+                    let mut local = Catalog::default();
+                    self.pin_stem(&mut local, &mut stem, 0)?;
+                    Ok((stem, local.media))
+                })?;
+            for (slot, (stem, media)) in t.stems.iter_mut().zip(pinned) {
+                *slot = stem;
+                index.media.extend(media);
+            }
+        } else {
+            for s in &mut t.stems {
+                self.pin_stem(&mut index, s, 0)?;
+            }
         }
         let mut shots = std::mem::take(&mut t.shots);
         for shot in shots.values_mut() {

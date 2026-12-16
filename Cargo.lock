@@ -384,6 +384,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "image",
+ "png",
  "serde",
  "serde_json",
  "sha2 0.10.9",

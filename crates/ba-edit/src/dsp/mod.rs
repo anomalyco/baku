@@ -542,7 +542,14 @@ impl Chain {
             "incompatible insert checkpoint"
         );
         let (pre, post) = self.stages.split_at_mut(before.len());
-        let source = |i| read(i).map_or([0.; 2], |x| tick(&before, pre, x));
+        let source = |i| {
+            let Some(x) = read(i) else { return [0.; 2] };
+            if before.is_empty() {
+                x
+            } else {
+                tick(&before, pre, x)
+            }
+        };
         let mut output: Vec<_> = if let Some(&Fx::Denoise {
             strength, floor_db, ..
         }) = fx.get(split)
@@ -556,8 +563,12 @@ impl Chain {
         } else {
             (0..len).map(source).collect()
         };
-        for x in &mut output {
-            *x = tick(&after, post, *x);
+        if !after.is_empty() {
+            for x in &mut output {
+                *x = tick(&after, post, *x);
+            }
+        }
+        for x in &output {
             ensure!(
                 x.iter().all(|v| v.abs() <= f64::from(f32::MAX)),
                 "fx overflow"

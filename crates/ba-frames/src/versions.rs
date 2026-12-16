@@ -13,6 +13,10 @@ pub struct Versions {
 }
 
 impl Versions {
+    pub(crate) fn has_previous(&self) -> bool {
+        !self.previous.is_empty()
+    }
+
     pub fn unchanged(&self, path: &Path, expected: &str) -> bool {
         token(path, path, expected).is_some_and(|v| self.previous.contains(&v))
     }

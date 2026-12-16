@@ -85,8 +85,47 @@ fn encode_sdr(w: usize, h: usize, rgb: &[u8]) -> [Vec<u8>; 3] {
     let l = LUTS.get_or_init(Luts::new);
     let (cw, ch) = (w / 2, h / 2);
     let (mut y, mut cb, mut cr) = (vec![0u8; w * h], vec![0u8; cw * ch], vec![0u8; cw * ch]);
+    // Four 2x2 cells at a time. Keep both the BT.709 rounding and
+    // the top-left, top-right, bottom-left, bottom-right reduction
+    // order; reassociating the chroma sum can change a code value.
+    use wide::f32x4 as V;
+    let quantize = |v: V| {
+        (v + V::splat(0.5))
+            .fast_trunc_int()
+            .to_array()
+            .map(|i| i as u8)
+    };
+    let table = &l.oetf_709;
     for by in 0..ch {
-        for bx in 0..cw {
+        let row = by * 2 * w;
+        let (top, bottom) = y[row..row + 2 * w].split_at_mut(w);
+        for bx in (0..cw / 4 * 4).step_by(4) {
+            let mut sb = V::ZERO;
+            let mut sr = V::ZERO;
+            for (dy, out) in [&mut *top, &mut *bottom].into_iter().enumerate() {
+                let start = 3 * (row + dy * w + 2 * bx);
+                let cells = rgb[start..start + 24].as_chunks::<6>().0;
+                let mut codes = [[0; 4]; 2];
+                for (dx, code) in codes.iter_mut().enumerate() {
+                    let load = |c: usize| {
+                        V::from_array(std::array::from_fn(|i| {
+                            table[cells[i][dx * 3 + c] as usize]
+                        }))
+                    };
+                    let (r, g, b) = (load(0), load(1), load(2));
+                    let yy = V::splat(KR_709) * r + V::splat(KG_709) * g + V::splat(KB_709) * b;
+                    *code = quantize(V::splat(16.) + V::splat(219.) * yy);
+                    sr += r - yy;
+                    sb += b - yy;
+                }
+                let packed: [u8; 8] = std::array::from_fn(|i| codes[i % 2][i / 2]);
+                out[2 * bx..2 * bx + 8].copy_from_slice(&packed);
+            }
+            let i = by * cw + bx;
+            cb[i..i + 4].copy_from_slice(&quantize(V::splat(128.) + V::splat(0.25 * CB_SDR) * sb));
+            cr[i..i + 4].copy_from_slice(&quantize(V::splat(128.) + V::splat(0.25 * CR_SDR) * sr));
+        }
+        for bx in cw / 4 * 4..cw {
             let (mut sb, mut sr) = (0.0f32, 0.0f32);
             for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
                 let (row, col) = (by * 2 + dy, bx * 2 + dx);
@@ -350,6 +389,28 @@ mod tests {
             .flat_map(|(a, b)| (0..3usize).map(move |c| (a.0[c] as i32 - b.0[c] as i32).abs()))
             .max()
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn sdr_vector_cells_match_scalar_tail() {
+        let mut state = 7_u32;
+        let img = RgbImage::from_fn(34, 128, |_, _| {
+            image::Rgb(std::array::from_fn(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            }))
+        });
+        let [y, cb, cr] = to_yuv(&img, false).unwrap();
+        for j in 0..64 {
+            for i in 0..17 {
+                let cell = RgbImage::from_fn(2, 2, |x, z| *img.get_pixel(2 * i + x, 2 * j + z));
+                let [a, b, c] = to_yuv(&cell, false).unwrap();
+                let k = (j * 17 + i) as usize;
+                let p = (j * 68 + i * 2) as usize;
+                assert_eq!(a, [y[p], y[p + 1], y[p + 34], y[p + 35]]);
+                assert_eq!((b[0], c[0]), (cb[k], cr[k]));
+            }
+        }
     }
 
     #[test]
