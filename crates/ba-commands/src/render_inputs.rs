@@ -372,6 +372,26 @@ impl Inputs {
         self.verify()
     }
 
+    /// Only the explicitly staged, resident FILE target is supplied by
+    /// memory instead of its path. Rescan on a private copy so another
+    /// consumer of the same path still needs its original receipt and no
+    /// subsequent render inherits the exception.
+    pub(crate) fn verify_bake(
+        &self,
+        engine: &BlenderEngine,
+        targets: &serde_json::Value,
+    ) -> Result<(), CommandError> {
+        if self.verify_render().is_ok() {
+            return Ok(());
+        }
+        let blend = PathBuf::from(engine.file_path());
+        let found =
+            crate::mirror::with_scope(|| scan_except(&blend, self, targets).map_err(invalid))?;
+        let mut inputs = self.clone();
+        inputs.adopt(blend, found, Boundary::Refresh);
+        inputs.verify_render()
+    }
+
     fn adopt(&mut self, blend: PathBuf, mut found: Found, boundary: Boundary) {
         let mut sequences = BTreeMap::new();
         for image in found.numbered {
@@ -580,18 +600,67 @@ impl Found {
 /// absent by design is not an RNA read failure: only explicitly optional
 /// properties use the optional accessors. Never adopt a partial scan.
 fn scan(blend: &Path, inputs: &Inputs) -> Result<Found, String> {
+    scan_except(blend, inputs, &serde_json::Value::Null)
+}
+
+// Blender implicitly links these on mode changes, outside any file-load
+// operator. Trust only regular files shipped beside the loaded Blender binary,
+// never a project library with a matching basename or a redirected leaf.
+fn bundled_brush(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
+        return false;
+    };
+    if !name.starts_with("essentials_brushes-") || !name.ends_with(".blend") {
+        return false;
+    }
+    let lib = blender_sys::loaded_lib_path();
+    let Some(base) = lib.parent() else {
+        return false;
+    };
+    #[cfg(windows)]
+    let base = if base.join("5.3").is_dir() {
+        base.to_owned()
+    } else {
+        let Some(root) = base.parent() else {
+            return false;
+        };
+        root.join("lib")
+    };
+    let dir = base.join("5.3/datafiles/assets/brushes");
+    let (Ok(root), Ok(actual)) = (dir.canonicalize(), path.canonicalize()) else {
+        return false;
+    };
+    let lexical = normalize(path.to_owned());
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+        && (lexical == normalize(dir.join(name)) || lexical == root.join(name))
+        && actual == root.join(name)
+        && actual.is_file()
+}
+
+fn scan_except(
+    blend: &Path,
+    inputs: &Inputs,
+    targets: &serde_json::Value,
+) -> Result<Found, String> {
     let data = rna::root(0).map_err(|e| e.message)?;
     let mut r = Rna::default();
     let mut found = Found::default();
     for library in r.items(data, "libraries")? {
         if r.pointer(library, "packed_file")?.is_none() {
             let label = format!("library {}", r.text(library, "name")?);
-            found.file(&label, library_file(&mut r, library, blend, 0)?);
+            let path = library_file(&mut r, library, blend, 0)?;
+            if !bundled_brush(&path) {
+                found.file(&label, path);
+            }
         }
     }
     for image in r.items(data, "images")? {
-        let label = format!("image {}", r.text(image, "name_full")?);
+        let name = r.text(image, "name_full")?;
+        let label = format!("image {name}");
         let source = r.text(image, "source")?;
+        if source == "FILE" && targets.get(&name).is_some() && r.flag(image, "has_data")? {
+            continue;
+        }
         if matches!(source.as_str(), "GENERATED" | "VIEWER") {
             continue;
         }
@@ -1095,6 +1164,25 @@ fn normalize(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn a_project_alias_of_a_bundled_brush_is_not_trusted() {
+        let lib = blender_sys::loaded_lib_path();
+        let brushes = lib.parent().unwrap().join("5.3/datafiles/assets/brushes");
+        let name = "essentials_brushes-mesh_weight.blend";
+        let real = brushes.join(name);
+        assert!(bundled_brush(&real), "{real:?}");
+        let root = tempfile::tempdir().unwrap();
+        for (src, dst) in [
+            (&real, root.path().join(name)),
+            (&brushes, root.path().join("brushes")),
+        ] {
+            std::os::unix::fs::symlink(src, &dst).unwrap();
+            let alias = if src == &brushes { dst.join(name) } else { dst };
+            assert!(!bundled_brush(&alias), "{alias:?}");
+        }
+    }
 
     #[test]
     fn missing_or_unreadable_cache_fields_are_not_empty_collections() {

@@ -122,7 +122,9 @@ fn font_file() -> Option<PathBuf> {
 /// changing or deleting any of them refuses the render until the session rebases.
 fn relative_linked_and_own_images_are_verified(eng: &BlenderEngine) {
     let dir = fresh_dir("linked");
-    let lib = dir.join("lib").join("crate.blend");
+    // A user library with the same basename as an Essentials brush must
+    // still be stamped and reject a change on disk.
+    let lib = dir.join("lib").join("essentials_brushes-mesh_weight.blend");
     let lib_tex = dir.join("lib").join("textures").join("crate.png");
     let scene = dir.join("scene.blend");
     let scene_tex = dir.join("textures").join("scene.png");
@@ -242,7 +244,12 @@ fn relative_linked_and_own_images_are_verified(eng: &BlenderEngine) {
     std::fs::write(&lib, b"library changed on disk").expect("overwrite library");
     let error = expect_invalid(&inputs, "a changed library");
     assert!(error.message.contains("library"), "{error:?}");
-    assert!(error.message.contains("crate"), "{error:?}");
+    assert!(
+        error
+            .message
+            .contains("essentials_brushes-mesh_weight.blend"),
+        "{error:?}"
+    );
     assert!(error.message.contains("changed size"), "{error:?}");
 
     let _ = std::fs::remove_dir_all(&dir);

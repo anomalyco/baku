@@ -298,7 +298,7 @@ impl ToolIndex {
 /// Turn one command's spec into its modern tool: the routing fields of [`policy`], the
 /// session a creation tool returns, and clear creation/replacement wording. The registry
 /// spec itself is never mutated, so the daemon keeps its own schemas.
-fn address(spec: &mut CommandSpec, attach_only: bool) {
+pub(crate) fn address(spec: &mut CommandSpec, attach_only: bool) {
     let route = policy(&spec.name);
     if route == ToolPolicy::Local {
         return;
@@ -490,8 +490,9 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
         // Full ba_describe documents custom perspectives and opt-in policies.
         // The open schema accepts them without growing every tools/list.
         let advanced: &[&str] = match spec.name.as_str() {
+            "image.save" => &["raw", "bit_depth"],
             "render.frame" => &["view", "strict_warnings"],
-            "render.contact_sheet" => &["views"],
+            "render.contact_sheet" => &["views", "targets", "stats_overlay"],
             "render.sequence" => &["strict_warnings", "farm_calibration"],
             "session.open" => &["no_default_extensions", "disable_extension"],
             "script.run" => &["rollback", "no_default_extensions", "disable_extension"],

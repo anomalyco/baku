@@ -244,6 +244,14 @@ directory. On an existing mesh with its materials set, use
 `D.objects["Pour"]["baku_fluid_layer"] = "liquid"`. Grid layers use `"wetting"`,
 `"thin_film"` or `"shallow_water"`; use `"spray"` for a droplet proxy or point cloud.
 Keep the index and scalar companions together.
+To put several solver clocks on one scene timeline, set each affected proxy's
+`baku_fluid_frames` string to a JSON array. For example,
+`D.objects["Pour"]["baku_fluid_frames"] = JSON.stringify([13,17,21,21,25])`
+uses solver frames 13, 17, 21, 21 and 25 on scene frames 1–5. Each entry is
+a positive solver frame before the take's stride is applied. Holds and reverse
+are allowed. Use the same map for all layers of a take. Supply an entry for
+every rendered scene frame, including hidden intervals. Without a map, the
+solver frame is the scene frame. This applies to local and farm playback.
 For volumes use a Blender Volume with e.g. `//smoke/frame_0001.vdb` and
 sequence timing enabled. The farm bundles the requested samples. Each lane
 binds temporary data for one frame and restores the scene afterward. Use

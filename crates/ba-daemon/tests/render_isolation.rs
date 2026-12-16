@@ -396,3 +396,168 @@ fn a_live_cloth_cache_never_renders_an_empty_replica() {
     assert_eq!(info["gpu"]["worker_pid"], pid);
     assert!(info["gpu"]["mirror"]["changed_ids"].is_null());
 }
+
+#[test]
+#[ignore = "requires an isolated GPU worker"]
+fn unsaved_bake_updates_the_same_live_buffer() {
+    let root = common::root("live-bake");
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    let manager = manager(&root, &root.join("slots").join("gpu-slot"));
+    let _guard = Guard {
+        root,
+        manager: manager.clone(),
+        pids: Arc::default(),
+    };
+    let client = manager.ensure_running(SESSION).unwrap();
+    for scale in [false, true] {
+        call(&client, "session.reset", json!({}));
+        let result = call(
+            &client,
+            "script.run",
+            json!({"params":{"scale":scale},"code":r#"
+            const sc=C.scene; sc.render.engine='CYCLES'; sc.cycles.samples=1;
+            const me=D.meshes.new("Panel");
+            me.from_pydata([[0,0,0],[1,0,0],[1,1,0],[0,1,0]],[],[[0,1,2,3]]);
+            const uv=me.uv_layers.new({name:"UV"});
+            for(let i=0;i<4;i++)uv.uv[i].vector=[[0,0],[1,0],[1,1],[0,1]][i];
+            const ob=D.objects.new("Wall",me);
+            C.scene.collection.objects.link(ob);
+            const m=D.materials.new('Ink'); m.use_nodes=true; me.materials.append(m);
+            const n=m.node_tree.nodes.new('ShaderNodeTexImage');
+            const image=D.images.new('Baked',16,16,{float_buffer:true,alpha:true});
+            n.image=image;m.node_tree.nodes.active=n;
+            const emit=m.node_tree.nodes.get("Principled BSDF");
+            emit.inputs["Emission Strength"].default_value=1;
+            emit.inputs["Emission Color"].default_value=[1,0,0,1];
+            const before=image.is_dirty;
+            if(params.scale) image.scale(32,32);
+            const ctx={active_object:"Wall",selected_objects:["Wall"]};
+            const a=bpy.ops.object.bake({type:'EMIT'},ctx);
+            const p=Array.from(image.pixels).slice(0,4);
+            emit.inputs["Emission Color"].default_value=[0,1,0,1];
+            const b=bpy.ops.object.bake({type:'EMIT'},ctx);
+            return [before,a,p,b,Array.from(image.pixels).slice(0,4)];
+        "#}),
+        );
+        assert_eq!(
+            result["result"],
+            json!([
+                false,
+                ["FINISHED"],
+                [1, 0, 0, 1],
+                ["FINISHED"],
+                [0, 1, 0, 1]
+            ])
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires an isolated GPU worker"]
+fn nonclearing_bake_stages_clean_file_pixels_after_repath() {
+    let root = common::root("repath");
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    let manager = manager(&root, &root.join("slots").join("gpu-slot"));
+    let _guard = Guard {
+        root: root.clone(),
+        manager: manager.clone(),
+        pids: Arc::default(),
+    };
+    let client = manager.ensure_running(SESSION).unwrap();
+    call(&client, "session.reset", json!({}));
+    let result = call(
+        &client,
+        "script.run",
+        json!({"params":{"red":root.join("red.png"),"green":root.join("green.png")},"code":r#"
+        C.scene.render.engine="CYCLES";C.scene.cycles.samples=1;
+        const src=D.images.new("Src",16,16,{float_buffer:true});
+        for(const [path,r] of [[params.red,1],[params.green,0]]){
+            const px=[]; for(let i=0;i<256;i++)px.push(r,1-r,0,1);
+            src.pixels=px; await ba.image.save({image:"Src",path,raw:true});
+        }
+        const im=D.images.load(params.red);
+        const red=im.pixels[0]; im.filepath_raw=params.green;
+        bpy.ops.mesh.primitive_plane_add();
+        const ob=C.active_object;
+        for(const loop of ob.data.uv_layers.active.uv)loop.vector=[loop.vector[0]*.5,loop.vector[1]*.5];
+        const m=D.materials.new("M");m.use_nodes=true;ob.data.materials.append(m);
+        const n=m.node_tree.nodes.new("ShaderNodeTexImage");n.image=im;m.node_tree.nodes.active=n;
+        const clean=!im.is_dirty;
+        const status=bpy.ops.object.bake({type:"NORMAL",use_clear:false,margin:0});
+        return [red,clean,status,im.pixels[1020],im.pixels[1021]];
+    "#}),
+    );
+    assert_eq!(result["result"], json!([1, true, ["FINISHED"], 1, 0]));
+    // Reloading the worker as a byte image would round the resident
+    // float EXR before projecting even one texel. Refuse before mutation.
+    call(&client, "session.reset", json!({}));
+    let result = call(
+        &client,
+        "script.run",
+        json!({"params":{"exr":root.join("hdr.exr"),"png":root.join("green.png")},"code":r#"
+        C.scene.render.engine="CYCLES"; C.scene.cycles.samples=1;
+        const src=D.images.new("Src",16,16,{float_buffer:true});
+        src.pixels[1020]=2.125;
+        await ba.image.save({image:"Src",path:params.exr,raw:true});
+        const im=D.images.load(params.exr);
+        const old=im.pixels[1020];im.filepath_raw=params.png;
+        bpy.ops.mesh.primitive_plane_add();
+        const ob=C.active_object;
+        for(const loop of ob.data.uv_layers.active.uv)loop.vector=[loop.vector[0]*.5,loop.vector[1]*.5];
+        const m=D.materials.new("M");m.use_nodes=true;ob.data.materials.append(m);
+        const n=m.node_tree.nodes.new("ShaderNodeTexImage");n.image=im;m.node_tree.nodes.active=n;
+        try{bpy.ops.object.bake({type:"NORMAL",use_clear:false,margin:0});}
+        catch(e){return [old,im.pixels[1020],String(e)];}
+        return null;
+    "#}),
+    );
+    assert_eq!(result["result"][0], 2.125, "{result}");
+    assert_eq!(result["result"][1], 2.125, "{result}");
+    assert!(
+        result["result"][2]
+            .as_str()
+            .unwrap()
+            .contains("buffer precision"),
+        "{result}"
+    );
+}
+
+#[test]
+#[ignore = "requires an isolated GPU worker"]
+fn isolated_projection_distinguishes_valid_black_from_no_hits() {
+    let root = common::root("projection-mask");
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    let manager = manager(&root, &root.join("slots").join("gpu-slot"));
+    let _guard = Guard {
+        root,
+        manager: manager.clone(),
+        pids: Arc::default(),
+    };
+    let client = manager.ensure_running(SESSION).unwrap();
+    call(&client, "session.reset", json!({}));
+    let result = call(
+        &client,
+        "script.run",
+        json!({"code":r#"
+        C.scene.render.engine="CYCLES"; C.scene.cycles.samples=1;
+        bpy.ops.mesh.primitive_plane_add({location:[0,0,-.1]});
+        const source=C.active_object;
+        bpy.ops.mesh.primitive_plane_add();
+        const ob=C.active_object;ob.name="Low";source.select_set(true);
+        const m=D.materials.new("M");m.use_nodes=true;ob.data.materials.append(m);
+        const n=m.node_tree.nodes.new("ShaderNodeTexImage");
+        n.image=D.images.new("Map",8,8,{alpha:false});m.node_tree.nodes.active=n;
+        const bake=()=>bpy.ops.object.bake({type:"EMIT",use_clear:true,use_selected_to_active:true,max_ray_distance:1});
+        const hit=bake();
+        source.location=[4,0,-.1];
+        try {bake();} catch(e){return [hit,String(e)];}
+        return null;
+    "#}),
+    );
+    assert_eq!(result["result"][0], json!(["FINISHED"]), "{result}");
+    let error = result["result"][1].as_str().unwrap();
+    assert!(
+        error.contains("0 texels") && error.contains("Map") && error.contains("Low"),
+        "{error}"
+    );
+}

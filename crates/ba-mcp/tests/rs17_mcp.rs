@@ -1802,6 +1802,26 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
                 );
                 continue;
             }
+            if spec.name == "render.contact_sheet"
+                && matches!(key.as_str(), "targets" | "stats_overlay")
+            {
+                assert!(props.get(&key).is_none());
+                let args = json!({"targets":["Cube"],"stats_overlay":true});
+                for contract in [&schema, &spec.params_schema] {
+                    assert!(ba_spec::validate_params(&args, contract).is_empty());
+                }
+                continue;
+            }
+            if spec.name == "image.save" && matches!(key.as_str(), "raw" | "bit_depth") {
+                // Full describe owns the optional raw encoding controls. Both
+                // schemas must accept a data map without growing tools/list.
+                assert!(props.get(&key).is_none());
+                assert_ne!(schema["additionalProperties"], false);
+                let args = json!({"image":"Map","path":"/tmp/map.png","raw":true,"bit_depth":16});
+                assert!(validate_params(&args, &schema).is_empty());
+                assert!(validate_params(&args, &spec.params_schema).is_empty());
+                continue;
+            }
             if spec.name == "script.run" && key == "typescript" {
                 // The default depends on the entry extension; the full
                 // schema documents it, and tools/list stays open to it.
@@ -3433,4 +3453,104 @@ fn guide_sections_and_nested_results_are_discovered_without_a_scene() {
     );
     assert!(text_payload(&replies[3])["result_schema"]["properties"]["stats"]["properties"]["mean_luma"].is_object());
     assert_eq!(replies[4]["result"]["isError"], true);
+}
+
+#[test]
+fn sculpt_uses_exec_envelope_in_both_eras() {
+    let command = "mesh.sculpt_strokes";
+    let fake = FakeClient::ok(json!({}));
+    let mut legacy = raw_registry(fake.clone());
+    initialize_legacy(&mut legacy);
+    let root = temp_dir("sculpt");
+    let mut modern = modern_registry(modern_routing(&root));
+    for tools in [legacy_list(&mut legacy), modern_list(&mut modern)] {
+        assert!(!tools.iter().any(|t| t["name"] == "mesh_sculpt_strokes"));
+    }
+    let call = |name: &str, args: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+    let help = json!({"command":command,"full":true});
+    let described =
+        text_payload(&roundtrip(&mut modern, &[modern_call(1, DESCRIBE_TOOL, help.clone())])[0]);
+    let legacy_help = text_payload(&roundtrip(&mut legacy, &[call(DESCRIBE_TOOL, help)])[0]);
+    for (spec, pooled) in [(&described, true), (&legacy_help, false)] {
+        assert_eq!(spec["via_exec"], true);
+        assert_eq!(spec["mcp_name"], "ba_exec");
+        let props = &spec["params_schema"]["properties"];
+        assert_eq!(props.get("session").is_some(), pooled);
+        assert_eq!(
+            props["params"],
+            SpecRegistry::find_command(command).unwrap().params_schema
+        );
+    }
+    let params = json!({"object":"Head","strokes":[{"op":"inflate","at":[0,0,0],"radius":1,"strength":0.1}]});
+    let calls = roundtrip(
+        &mut legacy,
+        &[
+            call(
+                "ba_exec",
+                json!({"command":command,"params":params,"session":"wrong"}),
+            ),
+            call(
+                "ba_exec",
+                json!({"command":command,"params":{"session":"wrong"}}),
+            ),
+            call("ba_exec", json!({"command":command,"params":params})),
+        ],
+    );
+    assert_eq!(calls[0]["error"]["code"], -32602);
+    assert_eq!(calls[1]["error"]["code"], -32602);
+    assert_eq!(calls[2]["result"]["isError"], false);
+    assert_eq!(fake.calls(), vec![(command.into(), params)]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn spatial_diagnostics_use_exec_without_publishing_tools() {
+    let fake = FakeClient::ok(json!({}));
+    let mut legacy = raw_registry(fake.clone());
+    initialize_legacy(&mut legacy);
+    let root = temp_dir("spatial");
+    let mut modern = modern_registry(modern_routing(&root));
+    for (command, params) in [
+        ("spatial.clearance", json!({"a":"A","b":"B"})),
+        ("spatial.section", json!({"object":"A"})),
+        ("scene.lint", json!({"near_gap_mm":5})),
+    ] {
+        let envelope = json!({"command":command,"params":params});
+        let mut routed = envelope.clone();
+        routed["session"] = json!("shot");
+        let call = |id, name: &str, arguments: Value| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        let responses = roundtrip(
+            &mut legacy,
+            &[
+                call(1, DESCRIBE_TOOL, json!({"command":command})),
+                call(2, "ba_exec", routed),
+                call(3, "ba_exec", envelope),
+            ],
+        );
+        let short = text_payload(&responses[0]);
+        assert_eq!(short["mcp_name"], "ba_exec");
+        assert_eq!(short["via_exec"], true);
+        assert_eq!(responses[1]["error"]["code"], -32602);
+        assert_eq!(responses[2]["result"]["isError"], false);
+        assert_eq!(fake.calls().last(), Some(&(command.to_string(), params)));
+        let responses = roundtrip(
+            &mut modern,
+            &[modern_call(
+                4,
+                DESCRIBE_TOOL,
+                json!({"command":command,"full":true}),
+            )],
+        );
+        let full = text_payload(&responses[0]);
+        assert_eq!(full["via_exec"], true);
+        let schema = &full["params_schema"];
+        assert!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("session"))
+        );
+        assert!(schema["properties"]["params"]["properties"]["session"].is_null());
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }

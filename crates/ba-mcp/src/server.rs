@@ -28,6 +28,12 @@ pub const SERVER_VERSION: &str = env!("BA_BUILD_VERSION");
 const UNSUPPORTED_VERSION: i64 = -32022;
 const STATELESS_VERSION: &str = "2026-07-28";
 
+fn unlisted_spec(command: &str) -> Option<CommandSpec> {
+    SpecRegistry::via_exec(command)
+        .then(|| SpecRegistry::find_command(command))
+        .flatten()
+}
+
 fn supported_versions() -> Vec<&'static str> {
     std::iter::once(STATELESS_VERSION)
         .chain(SUPPORTED_PROTOCOL_VERSIONS.iter().rev().copied())
@@ -669,17 +675,68 @@ impl McpServer {
             let arguments = args.cloned().unwrap_or_else(|| json!({}));
             return Ok(crate::edit::call(project, &arguments));
         }
-        let entry = self.tools.resolve(name).ok_or_else(|| {
-            let error = self.unknown_command(name);
-            ProtocolError::invalid_params(format!("Unknown tool: {name}"))
-                .with_data(error_value(&error, None))
-        })?;
-        let spec = entry.spec.clone();
+        // Compatibility spellings for Code Mode clients. The advertised
+        // script_run stays unchanged. ba_exec only accepts the unlisted
+        // commands; it cannot bypass another tool's routing policy.
+        let name = if name == "ba_script" {
+            "script_run"
+        } else {
+            name
+        };
+        let (spec, arguments) = if name == "ba_exec" {
+            let envelope = args
+                .and_then(Value::as_object)
+                .ok_or_else(|| ProtocolError::invalid_params("Expected {command, params}"))?;
+            if envelope
+                .keys()
+                .any(|k| !matches!(k.as_str(), "command" | "params" | "session"))
+            {
+                return Err(ProtocolError::invalid_params(
+                    "Expected command, params and optional session",
+                ));
+            }
+            let command = envelope
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let spec = unlisted_spec(command).ok_or_else(|| {
+                ProtocolError::invalid_params(
+                    "Expected mesh.sculpt_strokes, texture.project, texture.extract, texture.delight, image.stats, image.diff, export.glb, scene.lint, spatial.clearance or spatial.section",
+                )
+            })?;
+            let mut params = envelope
+                .get("params")
+                .and_then(Value::as_object)
+                .cloned()
+                .ok_or_else(|| ProtocolError::invalid_params("ba_exec requires a params object"))?;
+            if params.contains_key("session") {
+                return Err(ProtocolError::invalid_params(
+                    "Pass session beside command and params",
+                ));
+            }
+            if !self.stateless() && envelope.contains_key("session") {
+                return Err(ProtocolError::invalid_params(
+                    "Legacy ba_exec uses the selected session; omit session",
+                ));
+            }
+            if let Some(session) = envelope.get("session") {
+                params.insert("session".into(), session.clone());
+            }
+            (spec, Value::Object(params))
+        } else {
+            let entry = self.registry.resolve(name).ok_or_else(|| {
+                let error = self.unknown_command(name);
+                ProtocolError::invalid_params(format!("Unknown tool: {name}"))
+                    .with_data(error_value(&error, None))
+            })?;
+            (
+                entry.spec.clone(),
+                args.cloned().unwrap_or_else(|| json!({})),
+            )
+        };
         let command = spec.name.clone();
-
-        let arguments = args.cloned().unwrap_or_else(|| json!({}));
         if self.stateless() {
-            let original = &self.registry.resolve(name).expect("same registry").spec;
+            let original = &spec;
             let options = self.routing.as_ref().expect("modern router");
             let token = object["_meta"].get("progressToken");
             let mut progress = progress_forwarder(token, self.progress.as_mut());
@@ -1028,6 +1085,33 @@ impl McpServer {
         // Command (x.y) or tool (x_y) names, the server's own tools, script.run's functions
         // (bulk.*), and names with a client's "ba_" server prefix (ba_scene_inspect).
         let lookup = |name: &str| {
+            let name = if name == "ba_script" {
+                "script_run"
+            } else {
+                name
+            };
+            if let Some(mut spec) = unlisted_spec(name) {
+                // Describe what tools/call actually accepts, not an unlisted
+                // dedicated tool. Address the envelope, never its inner params.
+                for example in &mut spec.examples {
+                    example.params = json!({"command":name,"params":example.params});
+                }
+                spec.params_schema = json!({"type":"object","required":["command","params"],"additionalProperties":false,"properties":{"command":{"type":"string","enum":[name]},"params":spec.params_schema}});
+                if self.stateless() {
+                    crate::tools::address(&mut spec, false)
+                }
+                let mut value = if full {
+                    describe_value(&spec)
+                } else {
+                    ba_spec::describe::short_value(&spec, &more(name))
+                };
+                value["mcp_name"] = json!("ba_exec");
+                value["via_exec"] = json!(true);
+                if !full && let Some(signature) = value["signature"].as_str() {
+                    value["signature"] = json!(signature.replacen(name, "ba_exec", 1));
+                }
+                return Some(value);
+            }
             self.tools
                 .resolve(name)
                 .map(|entry| {

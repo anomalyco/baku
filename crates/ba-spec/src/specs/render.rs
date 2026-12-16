@@ -438,6 +438,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "detail": crate::detail_param("render timings, the tile layout, sheet statistics, the shot report and the rest of the cache report; the path, preview, the cells.json sidecar, source, size, grid, frames, cache counts and warnings stay."),
+                    "targets":{"type":"array","minItems":1,"maxItems":512,"items":{"type":"string","minLength":1},"description":"One temporary perspective per named scene object, framed on its evaluated world bounds at the current frame. Alternative to views, images, shots or frame selection."},
+                    "stats_overlay":{"type":"boolean","default":false,"description":"With targets, label each tile with mesh triangle count and XYZ world bounds size."},
                     "views": {
                         "type":"array","minItems":1,"maxItems":512,"items":view_schema(true),
                         "description":"Inspect custom 3D viewpoints in order without editing the scene or creating cameras yourself. Each entry: {location:[x,y,z],target:[x,y,z],lens?,up?,clip_start?,clip_end?,label?,frame?}. Defaults: current frame, 50 mm, label above each tile. Replaces shots, frames, labels and images."

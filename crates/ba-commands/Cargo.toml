@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 exr.workspace = true
+png = "0.18"
 memmap2 = { version = "0.9", optional = true }
 ba-frames = { path = "../ba-frames" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
@@ -30,6 +31,7 @@ bytemuck = "1"
 libloading = "0.8"
 tempfile = "3"
 glam = "0.30"
+gltf = { version = "1.4", default-features = false, features = ["utils", "KHR_lights_punctual", "KHR_texture_transform", "allow_empty_texture", "extras"] }
 ufbx-write = { path = "../ufbx-write" }
 meshopt-pure = "1.3.0"
 quick-xml = "0.42"

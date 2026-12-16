@@ -33,7 +33,8 @@ pub const MANIFEST: &str = "sequence.json";
 // V5 adds a checked adjacent liquid scalar sidecar and mixing/foam settings.
 // V7 stores filtered optical support separately from physical radii.
 // V8 halves the sparse scattering pitch and carries per-phase SSS.
-const VERSION: u32 = 8;
+// V9 distinguishes cell momenta (SC02) from legacy face discharges (SC01).
+const VERSION: u32 = 9;
 const DROP_FIELDS: [&str; 3] = ["film_radius", "fog_radius", "wall_limit"];
 const SCALAR_MAGIC: [u8; 4] = *b"BSAT";
 const SCALAR_VERSION: u32 = 1;
@@ -515,6 +516,13 @@ impl Sequence {
         let palette = crate::phase::Palette::new(domain, session.liquid_emitters())?;
         let mixed = palette.mixed();
         let foam = domain.liquid.uses_foam().then_some(domain.liquid.foam);
+        if output
+            .layers
+            .as_ref()
+            .is_some_and(|layers| layers.contains(&Layer::Wetting))
+        {
+            session.receiver_charts()?;
+        }
         let receivers = if session.sheet_only() {
             &[][..]
         } else {
@@ -924,6 +932,8 @@ impl Sequence {
         let tag = if second {
             if layer == Layer::ThinFilm {
                 *b"TC01"
+            } else if self.version >= 9 && !self.shallow_water.as_ref().unwrap().staggered() {
+                *b"SC02"
             } else {
                 *b"SC01"
             }
@@ -939,7 +949,7 @@ impl Sequence {
     }
 
     fn grid_surface(&self, layer: Layer, frame: u32, cells: &[[f32; 4]]) -> FluidResult<Surface> {
-        let [_, _, x, y] = self.header(layer, 0)?;
+        let [tag, _, x, y] = self.header(layer, 0)?;
         if cells.len() != x as usize * y as usize || !export::all_finite(cells.as_flattened()) {
             return Err(invalid("bad grid cell count or non-finite fluid state"));
         }
@@ -951,7 +961,14 @@ impl Sequence {
                 1.0 / self.fps,
             )?,
             Layer::ThinFilm => self.thin_film.as_ref().unwrap().surface(cells, 1e-6, 1.0),
-            Layer::ShallowWater => self.shallow_water.as_ref().unwrap().surface(cells),
+            Layer::ShallowWater => {
+                let water = self.shallow_water.as_ref().unwrap();
+                if self.version < 9 && tag == u32::from_le_bytes(*b"SW01") {
+                    water.regular_grid(cells)
+                } else {
+                    water.decode_surface(cells, tag == u32::from_le_bytes(*b"SC01"))
+                }
+            }
             _ => unreachable!(),
         };
         export::validate_mesh(&surface.mesh)?;
@@ -959,7 +976,7 @@ impl Sequence {
     }
 
     fn validate(&self) -> FluidResult<()> {
-        if !matches!(self.version, 1 | 3 | 4 | 5 | 6 | 7 | VERSION) || self.layers.is_empty() {
+        if !matches!(self.version, 1 | 3 | 4 | 5 | 6 | 7 | 8 | VERSION) || self.layers.is_empty() {
             return Err(invalid("unknown or empty fluid sequence"));
         }
         if let Some(cfg) = &self.foam {
@@ -1376,6 +1393,85 @@ pub fn write_test_take(dir: &Path) -> FluidResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_sw01_dry_cells_load_with_the_original_topology() {
+        let layer = Layer::ShallowWater;
+        let mut seq = Sequence::new(
+            &fixture(),
+            1,
+            1,
+            Output {
+                layers: Some(vec![layer]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut cells = [[0.; 4]; 64];
+        cells[27][0] = 0.01;
+        let current = seq.grid_surface(layer, 1, &cells).unwrap();
+        assert_ne!(current.mesh.vertex_count(), 64);
+        seq.version = 8;
+        let header = seq.header(layer, 1).unwrap();
+        assert_eq!(header[0].to_le_bytes(), *b"SW01");
+        let dir = tempfile::tempdir().unwrap();
+        let surface = seq.grid_surface(layer, 1, &cells).unwrap();
+        seq.record(
+            dir.path(),
+            layer,
+            1,
+            Some(&surface),
+            &encode_grid(header, &cells).unwrap(),
+        )
+        .unwrap();
+        seq.seal(dir.path()).unwrap();
+        let saved = Sequence::open(dir.path())
+            .unwrap()
+            .load(dir.path(), layer, 1)
+            .unwrap();
+        assert_eq!(saved.mesh.vertex_count(), 64);
+        assert_eq!(saved.mesh.triangle_count(), 98);
+        assert_eq!(saved.mesh.positions[27][2], 0.01);
+    }
+
+    #[test]
+    fn legacy_sc01_decodes_face_discharge_not_centered_momentum() {
+        let mut s = fixture();
+        s.attach_shallow_water(ShallowWaterConfig {
+            resolution: [8, 8],
+            capillary: Some(Default::default()),
+            ..Default::default()
+        })
+        .unwrap();
+        let layer = Layer::ShallowWater;
+        let mut seq = Sequence::new(
+            &s,
+            1,
+            1,
+            Output {
+                layers: Some(vec![layer]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut cells = vec![[0.; 4]; 128];
+        for (i, col) in cells[..64].iter_mut().enumerate() {
+            *col = [0.002, if i % 2 == 0 { 0.002 } else { -0.002 }, 0., 0.];
+        }
+        let modern = seq.header(layer, 1).unwrap();
+        assert_eq!(modern[0].to_le_bytes(), *b"SC02");
+        let current = seq.grid_surface(layer, 1, &cells).unwrap();
+        seq.version = 8;
+        let legacy = seq.header(layer, 1).unwrap();
+        assert_eq!(legacy[0].to_le_bytes(), *b"SC01");
+        let bytes = encode_grid(legacy, &cells).unwrap();
+        assert!(decode_grid(modern, &bytes).is_err());
+        let saved = seq
+            .grid_surface(layer, 1, &decode_grid(legacy, &bytes).unwrap())
+            .unwrap();
+        assert!(current.mesh.velocities.iter().any(|v| v[0].abs() > 0.9));
+        assert!(saved.mesh.velocities.iter().all(|v| v[0].abs() <= 0.50001));
+    }
+
     use super::*;
     use crate::DomainConfig;
     use std::collections::HashMap;

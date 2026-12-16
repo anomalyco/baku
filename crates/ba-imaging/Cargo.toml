@@ -7,6 +7,14 @@ license.workspace = true
 [dependencies]
 image = { workspace = true }
 exr.workspace = true
+glam = "0.30"
+rayon = "1.11"
+png = "0.18"
+flate2.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
+tobj = { version = "4", default-features = false }
 serde = { workspace = true }
 
 [features]

@@ -1,8 +1,9 @@
 //! Opt-in scene diagnostics. Renderers never call lint; escalation runs after
 //! measurement, policy, baseline comparison and top-N selection.
+mod atlas;
 mod baseline;
-mod geometry;
-mod mesh;
+pub(super) mod geometry;
+pub(super) mod mesh;
 mod output;
 mod uv;
 mod visibility;
@@ -19,6 +20,49 @@ use mesh::Mesh;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+
+#[cfg(feature = "script")]
+pub(crate) fn mesh_distances(
+    object: crate::handlers::asset::rna::R,
+    positions: &[[f32; 3]],
+) -> Result<Vec<f32>, String> {
+    use crate::handlers::asset::{rna::R, unit_scale_cm};
+    let mesh = object.ptr("data")?;
+    mesh.invoke("calc_loop_triangles")?;
+    let indices = mesh.ptr("loop_triangles")?.ints("vertices", 3)?;
+    if indices.is_empty() {
+        return Err("No triangles to measure".into());
+    }
+    let faces: Vec<_> = indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|t| t.map(|i| i as usize))
+        .collect();
+    let world = object.matrix("matrix_world")?.as_dmat4();
+    let points: Vec<_> = mesh
+        .ptr("vertices")?
+        .floats("co", 3)?
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|v| world.transform_point3(glam::Vec3::from(*v).as_dvec3()))
+        .collect();
+    if points.iter().any(|p| !p.is_finite()) {
+        return Err("Non-finite world coordinates".into());
+    }
+    let surface = geometry::Surface::new(&points, &faces);
+    let metres = unit_scale_cm(R::context()?.ptr("scene")?) / 100.;
+    let mut distances = vec![0.; positions.len()];
+    parallel_mut(&mut distances, 1024, |i, d| {
+        let p = glam::Vec3::from(positions[i]).as_dvec3();
+        *d = (surface.signed_distance(p) * metres) as f32;
+    });
+    if distances.iter().any(|d| !d.is_finite()) {
+        return Err("No finite surface distance".into());
+    }
+    Ok(distances)
+}
 
 fn frames(params: &Value) -> Result<Option<Vec<i64>>, CommandError> {
     let bad = || {
@@ -124,6 +168,7 @@ struct Scan {
     signatures: HashMap<String, blake3::Hash>,
     moving: HashSet<String>,
     allowed: HashMap<String, HashSet<String>>,
+    patterns: Vec<(String, String)>,
     contacts: HashMap<(usize, usize), (u64, Option<Hit>)>,
     include_static: bool,
     samples: Vec<i64>,
@@ -141,10 +186,19 @@ impl Scan {
         error: bool,
         triangle: Option<(&Mesh, usize)>,
     ) -> Result<Option<(f64, bool)>, CommandError> {
+        // Severity changes belong to the same physical contact.
+        let seam = key.kind == "seam";
+        if seam {
+            "clipping".clone_into(&mut key.kind);
+        }
         if let Some(save) = &mut self.save {
             save.push(key, value, error)?;
         }
-        Ok(self.old.as_ref().and_then(|old| old.get(key, triangle)))
+        let before = self.old.as_ref().and_then(|old| old.get(key, triangle));
+        if seam {
+            "seam".clone_into(&mut key.kind);
+        }
+        Ok(before)
     }
 
     fn observe(
@@ -223,6 +277,7 @@ impl Scan {
             // Such a row cannot pass the static filter in findings(). Its
             // baseline entry has already been emitted above.
             if !shown
+                && key.kind != "near_gap"
                 && self.samples.len() == 1
                 && key.objects.len() == 2
                 && !key.objects.iter().any(|n| self.moving.contains(n))
@@ -275,6 +330,69 @@ impl Scan {
         Ok(())
     }
 
+    fn exempt(&self, a: &Mesh, b: &Mesh) -> bool {
+        self.allowed
+            .get(&a.name)
+            .is_some_and(|names| names.contains(&b.name))
+            || self.patterns.iter().any(|(left, right)| {
+                use ba_imaging::sequence::wildcard_match as matches;
+                (matches(left, &a.name) && matches(right, &b.name))
+                    || (matches(left, &b.name) && matches(right, &a.name))
+            })
+    }
+
+    // Opt-in sweep. Leave the native overlap batch (including its static
+    // cache and baseline order) entirely independent of the gap threshold.
+    fn gaps(&self, meshes: &[Arc<Mesh>], frame: i64, mm: f64, limit: f64, hits: &mut Vec<Hit>) {
+        let radius = limit / mm;
+        let mut order: Vec<_> = (0..meshes.len()).collect();
+        order.sort_unstable_by(|&i, &j| meshes[i].bounds.0.x.total_cmp(&meshes[j].bounds.0.x));
+        for (k, &i) in order.iter().enumerate() {
+            for &j in &order[k + 1..] {
+                if meshes[j].bounds.0.x - meshes[i].bounds.1.x > radius {
+                    break;
+                }
+                let (a, b) = (&meshes[i.min(j)], &meshes[i.max(j)]);
+                let delta = (a.bounds.0 - b.bounds.1)
+                    .max(b.bounds.0 - a.bounds.1)
+                    .max(glam::DVec3::ZERO);
+                if delta.length_squared() > radius * radius || self.exempt(a, b) {
+                    continue;
+                }
+                let Some((d, p, q)) = a.surface().near_gap(
+                    b.surface(),
+                    [(&a.points, &a.faces), (&b.points, &b.faces)],
+                    SEAM_MM / mm,
+                    radius,
+                ) else {
+                    continue;
+                };
+                let gap = d * mm;
+                if gap <= SEAM_MM || gap > limit || !gap.is_finite() {
+                    continue;
+                }
+                hits.push(Hit {
+                    key: Key {
+                        frame,
+                        objects: vec![a.name.clone(), b.name.clone()],
+                        kind: "near_gap".into(),
+                        triangle: None,
+                        layer: None,
+                    },
+                    samples: 1,
+                    value: gap,
+                    error: false,
+                    bounds: Bounds::of(&[p, q]),
+                    probes: vec![p, q],
+                    details: json!({
+                        "a":a.name, "b":b.name, "gap_mm":gap,
+                        "closest_a":p.to_array(), "closest_b":q.to_array()
+                    }),
+                });
+            }
+        }
+    }
+
     fn contacts(
         &mut self,
         engine: &blender_sys::BlenderEngine,
@@ -306,10 +424,7 @@ impl Scan {
                 let (a, b) = (&meshes[ids.0], &meshes[ids.1]);
                 if (skip_fixed && !a.animated && !b.animated)
                     || !a.bounds.overlaps(b.bounds)
-                    || self
-                        .allowed
-                        .get(&a.name)
-                        .is_some_and(|names| names.contains(&b.name))
+                    || self.exempt(a, b)
                     || ancestors.as_ref().is_some_and(|chains| {
                         chains[ids.0].contains(&b.name.as_str())
                             || chains[ids.1].contains(&a.name.as_str())
@@ -414,7 +529,10 @@ impl Scan {
                 targets.push(vec![m.name.clone()]);
             }
         }
-        let hits = self.contacts(ctx.engine, hierarchy, &meshes, frame.frame, mm)?;
+        let mut hits = self.contacts(ctx.engine, hierarchy, &meshes, frame.frame, mm)?;
+        if let Some(limit) = params["near_gap_mm"].as_f64().filter(|&v| v > SEAM_MM) {
+            self.gaps(&meshes, frame.frame, mm, limit, &mut hits);
+        }
         // The whole-object buffer is needed only for missing maps and
         // admitting static pairs. Local UV and contact visibility uses rays.
         let mut visible = HashSet::new();
@@ -541,6 +659,7 @@ impl Scan {
             let moving = objects.iter().any(|n| self.moving.contains(n));
             let constant = track.contact_frames == self.samples.len() && !track.changed;
             if pair
+                && kind != "near_gap"
                 && !moving
                 && constant
                 && (!track.visible || (!self.include_static && self.old.is_none()))
@@ -550,7 +669,13 @@ impl Scan {
             let mut row = hit.details;
             row["kind"] = json!(kind);
             row["objects"] = json!(objects);
-            row["severity"] = json!(if hit.error { "error" } else { "warning" });
+            row["severity"] = json!(if hit.error {
+                "error"
+            } else if kind == "seam" && hit.value == 0. {
+                "info"
+            } else {
+                "warning"
+            });
             row["frame"] = json!(hit.key.frame);
             row["first_frame"] = json!(track.frames.first());
             row["last_frame"] = json!(track.frames.last());
@@ -575,6 +700,8 @@ impl Scan {
     }
 }
 
+const SEAM_MM: f64 = 0.5;
+
 fn pair(
     a: &Mesh,
     b: &Mesh,
@@ -597,6 +724,11 @@ fn pair(
     };
     let kind = if crossings == 0 && (m.a_in_b != m.b_in_a) {
         "containment"
+    } else if m
+        .max
+        .is_some_and(|depth| depth <= SEAM_MM + 8. * f32::EPSILON as f64)
+    {
+        "seam"
     } else {
         "clipping"
     };
@@ -611,7 +743,7 @@ fn pair(
         },
         probes: m.contacts,
         value: m.max.unwrap_or(0.),
-        error: true,
+        error: kind != "seam",
         bounds,
         details: json!({"intersecting_tris":crossings,"depth_mm":{"max":m.max,"p95":m.p95},"outline_mm":m.outline_mm,"a_in_b":m.a_in_b,"b_in_a":m.b_in_a}),
     })
@@ -629,7 +761,10 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     for pair in params["allowlist"].as_array().into_iter().flatten() {
         let a = pair["a"].as_str().unwrap_or_default();
         let b = pair["b"].as_str().unwrap_or_default();
-        if a == b
+        let pattern = a.contains(['*', '?']) || b.contains(['*', '?']);
+        if a.is_empty()
+            || b.is_empty()
+            || (!pattern && a == b)
             || pair["reason"]
                 .as_str()
                 .unwrap_or_default()
@@ -637,8 +772,12 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
                 .is_empty()
         {
             return Err(validation(
-                "Allowlist entries require two distinct names and a reason",
+                "Allowlist entries require two distinct names or glob patterns and a reason",
             ));
+        }
+        if pattern {
+            scan.patterns.push((a.into(), b.into()));
+            continue;
         }
         scan.allowed
             .entry(a.min(b).into())
@@ -732,7 +871,12 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     })?;
     let snapshot = scan.save.take();
     let frames = scan.samples.clone();
-    let mut findings = scan.findings();
+    // Flush joints are useful for review, but never count as defects,
+    // consume the findings budget or trip --fail-on warning.
+    let (mut seams, mut findings): (Vec<_>, Vec<_>) = scan
+        .findings()
+        .into_iter()
+        .partition(|row| row["severity"] == "info");
     let errors = findings.iter().filter(|r| r["severity"] == "error").count();
     let warnings = findings.len() - errors;
     let ok = match params["fail_on"].as_str() {
@@ -740,12 +884,19 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         Some("warning") => findings.is_empty(),
         _ => true,
     };
-    findings.truncate(params["top"].as_u64().unwrap_or(20) as usize);
+    let top = params["top"].as_u64().unwrap_or(20) as usize;
+    findings.truncate(top);
+    seams.truncate(top);
     if let Some(dir) = params["crops"].as_str() {
         output::crops(ctx, dir, &mut findings)?;
     }
     if let (Some(entries), Some(path)) = (snapshot, params["save_baseline"].as_str()) {
         output::publish(ctx, path.as_ref(), entries.finish()?)?;
     }
-    Ok(json!({"ok":ok,"errors":errors,"warnings":warnings,"frames":frames,"findings":findings}))
+    let mut result =
+        json!({"ok":ok,"errors":errors,"warnings":warnings,"frames":frames,"findings":findings});
+    if !seams.is_empty() {
+        result["seams"] = Value::Array(seams);
+    }
+    Ok(result)
 }

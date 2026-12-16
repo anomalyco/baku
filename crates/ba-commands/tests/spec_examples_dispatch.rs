@@ -24,6 +24,9 @@ const SIDE_EFFECTING: &[&str] = &[
     "asset.load",
     "bake.physics",
     "image.save",
+    "image.stats",
+    "image.diff",
+    "export.glb",
     "job.cancel",
     "job.list",
     "job.status",
@@ -78,6 +81,21 @@ fn documented_examples_are_not_rejected_as_invalid_params() {
         "examples must run in a GPU-free session"
     );
 
+    // Run the texture examples with real files rather than excluding the
+    // entire command family because the guide's assets are not installed.
+    let photo = dir.join("photo.png");
+    image::RgbImage::from_pixel(512, 512, image::Rgb([120, 70, 30]))
+        .save(&photo)
+        .unwrap();
+    let mesh = dir.join("mesh.json");
+    fs::write(&mesh,json!({"positions":[[-1,-1,0],[1,-1,0],[0,1,0]],"uvs":[[0,0],[1,0],[0.5,1]],"triangles":[[0,1,2]]}).to_string()).unwrap();
+    let views = dir.join("cameras.json");
+    fs::write(
+        &views,
+        json!([{"image":"photo.png","eye":[0,0,2],"target":[0,0,0],"up":[0,1,0],"ortho_width":2}])
+            .to_string(),
+    )
+    .unwrap();
     let mut checked = 0usize;
     let mut skipped = 0usize;
     let mut failures = Vec::new();
@@ -88,6 +106,26 @@ fn documented_examples_are_not_rejected_as_invalid_params() {
                 continue;
             }
             checked += 1;
+            if spec.category == "texture" {
+                let mut p = example.params.clone();
+                p["out"] = json!(dir.join(&spec.name));
+                if spec.name == "texture.project" {
+                    p["mesh"] = json!(mesh);
+                    p["views"] = json!(views);
+                    p["size"] = json!(512);
+                    p.as_object_mut().unwrap().remove("material");
+                } else {
+                    p["image"] = json!(photo);
+                    if spec.name == "texture.extract" {
+                        p["size"] = json!(32);
+                    }
+                }
+                let out = handlers
+                    .dispatch(&spec.name, &p, &engine, &mut state, &mut cfg, &specs)
+                    .unwrap();
+                assert!(!out["files"].as_array().unwrap().is_empty());
+                continue;
+            }
             if let Err(error) = handlers.dispatch(
                 &spec.name,
                 &example.params,

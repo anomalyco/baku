@@ -57,12 +57,13 @@ pub(super) fn analyze(
     len: usize,
     get: impl Fn(usize) -> (Tri, [DVec2; 3]) + Sync,
     compact: bool,
+    exempt: impl Fn(usize) -> bool + Sync,
 ) -> Vec<Issue> {
     let mut blocks = vec![Metrics::default(); len.div_ceil(4)];
     super::parallel_mut(&mut blocks, 4096, |i, slot| {
         *slot = metrics(std::array::from_fn(|j| {
             let index = 4 * i + j;
-            if index < len {
+            if index < len && !exempt(index) {
                 get(index)
             } else {
                 Default::default()
@@ -198,7 +199,7 @@ mod tests {
                 let mut u = uv;
                 t.rotate_left(i);
                 u.rotate_left(i);
-                let severity = analyze(1, |_| (t, u), true)
+                let severity = analyze(1, |_| (t, u), true, |_| false)
                     .first()
                     .map(|issue| issue.error);
                 assert_eq!(severity, expected);
@@ -216,6 +217,7 @@ mod tests {
                 (tri, [DVec2::ZERO, DVec2::X * s, DVec2::Y * s])
             },
             false,
+            |_| false,
         )
         .into_iter()
         .map(|i| (i.kind, i.triangle, i.error))
@@ -247,13 +249,13 @@ mod tests {
                 [DVec2::ZERO, DVec2::X * scales[i], DVec2::Y * scales[i]],
             )
         };
-        let all = analyze(scales.len(), get, false);
+        let all = analyze(scales.len(), get, false, |_| false);
         let flags: Vec<_> = all.iter().map(|i| (i.triangle, i.error)).collect();
         assert_eq!(
             flags,
             [(8, false), (9, false), (10, true), (11, true), (12, true)]
         );
-        let peaks = analyze(scales.len(), get, true);
+        let peaks = analyze(scales.len(), get, true, |_| false);
         let winners: Vec<_> = peaks.iter().map(|i| (i.triangle, i.samples)).collect();
         assert_eq!(winners, [(10, 4), (12, 1)]);
     }

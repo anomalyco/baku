@@ -21,8 +21,13 @@ use super::scene::{
     round_vec3, shim_err,
 };
 
+mod evaluated;
 mod lint;
 mod pose;
+mod section;
+
+#[cfg(feature = "script")]
+pub(super) use lint::mesh_distances;
 
 type V3 = [f64; 3];
 type M4 = [[f64; 4]; 4];
@@ -3177,6 +3182,8 @@ pub fn register(reg: &mut HandlerRegistry) {
     reg.register("camera.project", handle_project);
     reg.register("camera.fit", handle_fit);
     reg.register("scene.lint", lint::handle);
+    reg.register("spatial.clearance", evaluated::clearance);
+    reg.register("spatial.section", section::handle);
     reg.register("scene.overlaps", handle_overlaps);
 }
 

@@ -61,15 +61,23 @@ The loop
      Read once: scene.inspect (type_filter, name_prefix, limit, include_bounds) or
      scene.object_inspect {name}. Before Cycles, aim for a <1 s check on key objects:
      camera.project {objects,exact:true,occlusion:true} for coverage, cropping and occluders;
+     spatial.clearance {a:"Foot",b:"Floor"} for exact world-space closest points and gap_mm
+     (INTERSECTING, CONTACT through 0.5 mm, NEAR_GAP through 5 mm, DISJOINT beyond);
+     spatial.section {object:"Pipe",axis:"z",value:1} for loops, holes, area and perimeter.
+     Use plane:{origin:[0,0,0],normal:[1,0,1]} instead of axis/value for a tilted cut.
+     For these and scene.lint, use ba_describe and ba_exec {command,params} in MCP.
      scene.overlaps {objects,exact:true} for intersections; render.frame with preset:"wireframe"
      or "workbench". Fix defects first. camera.fit computes framing. For a reference, use
      camera.fit {points} then camera.fit {reference:target,render}; check the image, not just rms_px.
      Aim: cam.rotation_euler = Vector(point).sub(cam.location).to_track_quat('-Z', 'Y').to_euler()
      Optional: ba lint --frames 1:48 --step 2 (script.run: await ba.scene.lint({frames:"1:48",step:2})).
+     Add --near-gap-mm 5 (near_gap_mm:5) to warn on floating props, including stationary pairs.
      Advisory JSON only; no render depends on it. Verify artistic contacts and mirrored islands.
      Before editing, add --save-baseline before.json; afterwards use --baseline before.json with
      the same frames to isolate new/deeper contacts and new/worse UV findings. --include-static
      includes kitbashing and parent attachments. --crops DIR highlights visible ambiguous cases.
+     --allowlist pairs accept * and ? in either order (give a reason). Measured clipping up to
+     0.5 mm warns as seam; flush faces appear in seams (info). Collapse/stretch skip solid materials and uniform direct-UV swatches.
      See ba lint --help. Only explicit --fail-on error|warning makes findings exit 6.
   3. Keep Psychoscript ES modules as source. Use snapshot.save before risky edits, snapshot.diff
      and snapshot.restore {name} or {steps:-1}. Keep hero assets separate from per-shot .blends
@@ -175,6 +183,7 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
   const b = fs.read_bytes('frame.bin'); // little-endian xyz; reuse Int32Array topology
   bulk.mesh_upload({object:'Cloth', positions:new Float32Array(b.buffer,b.byteOffset,b.byteLength/4), face_vertices, face_sizes});
   bulk.mesh_read    {object:'Cube'} returns evaluated typed arrays; evaluated:false reads the base mesh
+  bulk.mesh_distance {object:'Cube',positions} world XYZ Float32Array to signed distances in metres
   bulk.*            typed arrays: mesh_upload, vertex_groups, vertex_group_weights;
                     mesh_upload takes Float32Array positions, Int32Array or Uint32Array face_vertices and face_sizes.
                     Optional: Int32Array material_indices per face, Float32Array uvs per corner,
@@ -184,6 +193,21 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
                     list to reach. They also reach the run's result.warnings, as a
                     host-dispatched operator's (exporter, importer) do, so reading them is
                     optional: use it when the program must branch on one.
+  Replayable sculpting:
+    Save a base snapshot, then keep the ordered recipe with the shot. Restore the same base before
+    replaying. Pin coordinates and curve points are in metres, object-local by default. For world
+    viewport picks use space:"world". Edit the original mesh in object mode (shared data is shared).
+    await ba.mesh.sculpt_strokes({object:"Head",space:"world",strokes:[
+      {op:"inflate",at:[0.03,-0.08,0.04],radius:0.025,strength:0.004,mirror:"x"},
+      {op:"crease",curve:[[0.01,-0.09,0.03],[0.04,-0.08,0.035]],radius:0.009,strength:0.002}]})
+    Choose at or curve. Edge distance from the nearest sampled vertices keeps folds separate;
+    topology_aware:false deliberately crosses gaps. A mask_group scales movement by vertex weight.
+    Use metres for inflate, deflate, ridge, crease and clay; grab takes delta:[dx,dy,dz] instead.
+    Flatten, pinch and smooth take strength 0..1. For smooth, preserve_volume:true uses Taubin
+    smoothing to reduce shrinkage. Check vertices_affected, max_displacement_mm and bounds_delta.
+    CLI: ba mesh.sculpt_strokes --object Head --strokes '[{"op":"pinch","at":[0,0,0],"radius":0.03,"strength":0.4}]'
+    MCP: ba_describe {command:"mesh.sculpt_strokes",full:true}; ba_exec {command:"mesh.sculpt_strokes",params:{object,strokes}}.
+    Pass a pooled session beside params; omit session on legacy connections.
 
 Errors, jobs, config
   An error is {code, message, fix_hint, retryable, params?, details?}; details.fix is the
@@ -405,6 +429,8 @@ physics
   .bfluid = Baku Fluid, a generic binary fluid cache for water, beer, espresso, honey, blood, etc.
   For lightweight render.sequence playback, save the scene and set a proxy mesh object's
   baku_fluid_sequence_dir to "//take" and baku_fluid_layer to liquid, spray, wetting, thin_film or shallow_water.
+  Optional on each proxy: baku_fluid_frames = JSON.stringify([1,4,7,8,9]) maps scene frames 1..5 to
+  positive solver frames before stride. Set it on all layers and cover the rendered range, even while hidden.
   Keep sequence.json and .scalars companions. Use Blender Volume sequences for smoke/fire (.vdb).
   Farm workers receive only referenced samples under the saved scene's folder.
   take.gpu_fluid.layers lists the sampled tracks. liquid: .bfluid mesh + velocity;
@@ -418,6 +444,8 @@ physics
   See bake.physics (full) for layers, preroll, stride, materials and playback. No JS mesh arrays needed.
 
 CLI
+  Texture: ba texture extract photo.png --box 20,30,400,410 --tileable --delight --pbr-out mat (or ba texture delight photo.png --pbr-out mat).
+  Bake: ba texture project model.glb --material Skin --views cameras.json --delight --pbr-out face. Script with root: await ba.texture.project({mesh:"model.glb",views:"cameras.json",out:"face",pbr:true}); also texture.extract/delight. MCP: ba_describe {command:"texture.project"}.
   Local QA: ba image stats frame.png --box 0,0,399,299 --luma-above 200 --mask 'r>80,g<25,b<40' (inclusive pixels).
   Compare two files with ba image diff A B or find freezes with ba image diff --sequence 'frame_*.exr' (clipped sRGB8).
   ba update --check verifies signed checksums and compares versions without installing.
@@ -503,6 +531,9 @@ MCP primer
   append with fs.write(p,(fs.exists(p)?fs.read(p):'')+text).
   Pixels: const px=new Float32Array(im.pixels.length); im.pixels.foreach_get(px), not Array.from.
   Save with await ba.image.save({image:im.name,path}), not im.save().
+  Data maps: add raw:true to bypass the view transform. PNG bit_depth:8 (default) or 16;
+  EXR 16 (half) or 32 (default). Bakes refresh the view layer and check UV texel-centre coverage.
+  bpy.ops.export_scene.gltf uses the native exporter.
   Binary glTF: .glb path, omit format. To append:
   const got=D.libraries.load(path,{objects:[name]}); C.scene.collection.objects.link(got.objects[0]);
   Turn 1: Search extensions first; reuse matches. ba_describe {topic:"extensions",query} → ba.extensions.use

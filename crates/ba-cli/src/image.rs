@@ -1,15 +1,95 @@
 //! Local frame QA. No registry, Blender session or MCP round trip.
 use crate::{CliError, Globals, out};
-use ba_imaging::{
-    sequence::{frame_from_file_name, wildcard_match},
-    stats::{DiffFrame, Stats, StatsOptions, stats_file, stats_file_serial},
-};
+use ba_imaging::stats::{DiffFrame, Stats, StatsOptions, stats_file, stats_file_serial};
 use serde_json::Value;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    thread,
-};
+use std::{path::PathBuf, thread};
+
+/// The daemon may have been launched in a different directory. Keep the
+/// caller's spelling for receipts, including dots in single-file arguments.
+pub struct CallerPaths {
+    cwd: PathBuf,
+    relative_sequence: bool,
+    exact_batch: Vec<Option<String>>,
+    singles: Vec<(&'static str, String)>,
+}
+
+impl CallerPaths {
+    pub fn resolve(command: &str, params: &mut Value) -> Option<Self> {
+        if !matches!(command, "image.stats" | "image.diff") {
+            return None;
+        }
+        let cwd = std::env::current_dir().ok()?;
+        let mut singles = Vec::new();
+        let absolute = |v: &mut Value| -> Option<String> {
+            let raw = v.as_str()?;
+            if raw.is_empty() || raw.starts_with('~') || std::path::Path::new(raw).is_absolute() {
+                return None;
+            }
+            let path = cwd.join(raw);
+            let original = raw.to_owned();
+            *v = Value::String(path.to_str()?.to_owned());
+            Some(original)
+        };
+        for key in ["path", "a", "b"] {
+            if let Some(raw) = params.get_mut(key).and_then(absolute) {
+                singles.push((key, raw));
+            }
+        }
+        let relative_batch = params.get_mut("sequence").and_then(absolute).is_some();
+        let mut exact_batch = Vec::new();
+        if let Some(paths) = params.get_mut("paths").and_then(Value::as_array_mut) {
+            // Expand caller-relative globs here so that mixed absolute and
+            // relative batches retain their spelling and input order.
+            let mut expanded = Vec::new();
+            for p in paths.iter() {
+                let raw = p.as_str()?;
+                let matches = if raw.starts_with('~') || raw.starts_with("//") {
+                    None
+                } else {
+                    expand(raw).ok()
+                };
+                for path in matches.unwrap_or_else(|| vec![PathBuf::from(raw)]) {
+                    let mut value = Value::String(path.to_string_lossy().into_owned());
+                    exact_batch.push(absolute(&mut value));
+                    expanded.push(value);
+                }
+            }
+            *paths = expanded;
+        }
+        Some(Self {
+            cwd,
+            singles,
+            relative_sequence: relative_batch,
+            exact_batch,
+        })
+    }
+
+    pub fn restore(&self, value: &mut Value) {
+        for (key, raw) in &self.singles {
+            if let Some(path) = value.get_mut(*key) {
+                *path = Value::String(raw.clone());
+            }
+        }
+        if let Some(rows) = value.get_mut("results").and_then(Value::as_array_mut) {
+            let exact = self.exact_batch.len() == rows.len();
+            for (i, row) in rows.iter_mut().enumerate() {
+                if exact && let Some(raw) = &self.exact_batch[i] {
+                    row["path"] = Value::String(raw.clone());
+                }
+                if !self.relative_sequence {
+                    continue;
+                }
+                for key in ["a", "b"] {
+                    if let Some(raw) = row[key].as_str()
+                        && let Ok(rel) = std::path::Path::new(raw).strip_prefix(&self.cwd)
+                    {
+                        row[key] = Value::String(rel.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+    }
+}
 
 const HELP: &str = "\
 ba image stats PATH|GLOB... [--box BOX] [--luma-above N] [--luma-below N] [--mask 'r>80,g<25,b<40']
@@ -182,48 +262,8 @@ fn measure(files: &[PathBuf], options: &StatsOptions) -> Result<Vec<Stats>, Stri
     })
 }
 
-/// Expand '*' and '?' one path component at a time. Use the same frame-number
-/// convention as edit intake, breaking ties by path rather than read_dir order.
 fn expand(pattern: &str) -> Result<Vec<PathBuf>, String> {
-    if !pattern.contains(['*', '?']) {
-        return Ok(vec![pattern.into()]);
-    }
-    let mut paths = vec![PathBuf::new()];
-    let mut components = Path::new(pattern).components().peekable();
-    while let Some(component) = components.next() {
-        let part = component.as_os_str().to_string_lossy();
-        if !part.contains(['*', '?']) {
-            for p in &mut paths {
-                p.push(component);
-            }
-            continue;
-        }
-        let mut next = Vec::new();
-        for base in paths {
-            let dir = if base.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                &base
-            };
-            let error = |e| format!("{}: {e}", dir.display());
-            for entry in fs::read_dir(dir).map_err(error)? {
-                let name = entry.map_err(error)?.file_name();
-                if wildcard_match(&part, &name.to_string_lossy()) {
-                    let path = base.join(name);
-                    if components.peek().is_none() || path.is_dir() {
-                        next.push(path);
-                    }
-                }
-            }
-        }
-        paths = next;
-    }
-    paths.retain(|p| p.is_file());
-    if paths.is_empty() {
-        return Err(format!("no images matched '{pattern}'"));
-    }
-    paths.sort_by_cached_key(|p| (frame_from_file_name(p), p.clone()));
-    Ok(paths)
+    ba_imaging::sequence::expand_checked(pattern, |_| Ok(()))
 }
 
 #[cfg(test)]
@@ -232,6 +272,7 @@ mod tests {
     use ::image::{Rgb, RgbImage};
     use ba_cli::args::{Invocation, parse};
     use serde_json::json;
+    use std::fs;
 
     // Exercise argv parsing, filesystem/globs, codecs and JSON as a single command.
     fn invoke(words: &[&str]) -> Result<Vec<Value>, String> {

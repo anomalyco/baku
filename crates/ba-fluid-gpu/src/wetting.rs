@@ -11,9 +11,11 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
 mod atlas;
 mod skin;
+mod uv;
 use atlas::Layout;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
+pub use uv::UvBake;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Face {
@@ -73,6 +75,8 @@ pub(crate) struct Chart {
     normals: Vec<[f32; 3]>,
     #[serde(skip)]
     topology: OnceLock<Arc<skin::Topology>>,
+    #[serde(skip)]
+    source_faces: Vec<u32>,
 }
 
 impl Chart {
@@ -84,6 +88,7 @@ impl Chart {
             resolution: [8; 2],
             normals: Vec::new(),
             topology: OnceLock::new(),
+            source_faces: vec![],
         }
     }
 
@@ -264,14 +269,14 @@ pub(crate) fn triangles(charts: &[Chart], domain: &DomainConfig) -> Vec<GpuChart
 pub(crate) use skin::Film;
 
 /// Advance every skin film to `frame` and replace the contact samples the
-/// GPU keeps for them by [thickness, 0, 0, wet mask].
+/// GPU keeps for them by [thickness, runoff speed, 0, wet mask].
 pub(crate) fn advance_skins(
     charts: &[Chart],
     film: &mut Film,
     cells: &mut [[f32; 4]],
     frame: u32,
     domain: &DomainConfig,
-) {
+) -> FluidResult<()> {
     let mut offset = 0;
     let mut skins = Vec::new();
     for chart in charts {
@@ -283,8 +288,9 @@ pub(crate) fn advance_skins(
         offset += chart.cells();
     }
     if !skins.is_empty() && cells.len() >= offset {
-        film.advance(&skins, cells, frame, domain.frame_dt());
+        film.advance(&skins, cells, frame, domain.frame_dt(), &domain.liquid)?;
     }
+    Ok(())
 }
 
 pub(crate) fn descriptors(

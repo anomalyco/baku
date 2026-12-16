@@ -50,6 +50,9 @@ use crate::error::{FluidError, FluidResult};
 use crate::types::GpuColliderPrim;
 use glam::{Quat, Vec3};
 
+mod birth;
+pub(crate) use birth::Clearance;
+
 /// Far-field signed distance written to every cell outside the narrow band.
 ///
 /// Identical to `SDF_FAR` in `shaders/collider_sdf.wgsl` so a CPU-built mesh

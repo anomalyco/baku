@@ -15,7 +15,8 @@ use super::{Doc, R, Result};
 const MAX_STEPS: usize = 64;
 const MAX_DEPTH: usize = 16;
 
-/// Writes one material into the document, cached by material name.
+/// Material names are unique only within one library. Include the
+/// datablock handle in the per-document cache, not in the emitted name.
 pub(super) fn write(doc: &mut Doc, mat: R) -> Result<usize> {
     let name = mat.string("name")?;
     let name = if let Some(tile) = doc.tile {
@@ -31,17 +32,18 @@ pub(super) fn write(doc: &mut Doc, mat: R) -> Result<usize> {
             )
         })
     });
+    let id = format!("{name}|{}", mat.0.to_bits());
     let key = if has_images {
-        format!("{name}|{:?}|{}", doc.uv_names, doc.active_uv)
+        format!("{id}|{:?}|{}", doc.uv_names, doc.active_uv)
     } else {
-        name.clone()
+        id.clone()
     };
     if let Some(&index) = doc.materials.get(&key) {
         return Ok(index);
     }
     doc.material_start = *doc
         .material_offsets
-        .entry(name.clone())
+        .entry(id)
         .or_insert_with(|| doc.root["textures"].as_array().map_or(0, Vec::len));
     doc.material_tree = mat.opt("node_tree")?;
     let mut value = gather(doc, mat, &name)?;

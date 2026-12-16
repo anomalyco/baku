@@ -50,9 +50,7 @@ fn peer() {
     };
     let bytes = std::fs::read(task.scratch.join(".render.blend")).unwrap();
     assert_eq!(
-        ba_commands::blend_digest::digest_blend(&bytes, &[])
-            .unwrap()
-            .global,
+        ba_commands::blend_digest::worker_digest(&bytes).unwrap(),
         digest
     );
     // A cached frame precedes the remaining write. The private plan

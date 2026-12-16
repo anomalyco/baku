@@ -656,6 +656,39 @@ fn snapshot_bytes() {
     .check();
 }
 
+/// Solidifying a mirrored plane gives a box with an analytic world-space distance.
+#[tear_pbt::test(profile = "pr")]
+fn mesh_distance() {
+    property(r#gen::i32_range(-40..=40), |_, x| {
+        shared_engine(move |engine| {
+            let mut s = Scene::new(engine);
+            let mut result = s.ok("script.run", json!({"params":{"x":x},"code":r#"
+                C.scene.unit_settings.system="METRIC";
+                C.scene.unit_settings.scale_length=0.5;
+                bpy.ops.mesh.primitive_plane_add({size:2,location:[7,0,0]});
+                const ob=C.active_object;
+                ob.scale=[-2,3,1];
+                const positions=new Float32Array([99,7,0,-0.5, 9,0,0, 12,0,5, 7+params.x/8,0,0]).subarray(1);
+                const read=()=>bulk.mesh_distance({object:ob.name,positions}).distances;
+                const open=read();
+                const m=ob.modifiers.new("Box","SOLIDIFY");
+                m.offset=0; m.thickness=2;
+                const box=read();
+                if (!(box instanceof Float32Array)) throw Error("Expected Float32Array");
+                return [open[0],...box];
+            "#}));
+            let got: Vec<f64> = serde_json::from_value(result["result"].take()).unwrap();
+            let d = (f64::from(x.abs()) / 8. - 2.).max(-1.) * 0.5;
+            assert_eq!(got, [0.25, -0.25, 0., 2.5, d]);
+        });
+    })
+    .example(0)
+    .example(16)
+    .property_id("P-SCR-12")
+    .seed(0x0510_0183)
+    .check();
+}
+
 /// P-LINT-1: compare the complete finding set with independently injected faults.
 /// The baseline records the weld even though the default report hides it.
 #[tear_pbt::test(profile = "pr")]

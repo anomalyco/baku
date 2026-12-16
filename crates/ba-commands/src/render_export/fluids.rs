@@ -56,6 +56,33 @@ struct Source {
     raw: String,
     layer: Layer,
     timing: Option<Timing>,
+    frames: Option<Vec<i32>>,
+}
+
+impl Source {
+    // One sample number per scene exposure, starting at scene frame one.
+    // Map before consulting the cache's stride, both locally and when sealing.
+    fn sample_frame(&self, frame: i32) -> Result<i32> {
+        let Some(frames) = &self.frames else {
+            return Ok(frame);
+        };
+        let index = usize::try_from(frame).ok().and_then(|n| n.checked_sub(1));
+        index.and_then(|i| frames.get(i).copied()).with_context(|| {
+            format!(
+                "{}: scene frame {frame} outside baku_fluid_frames",
+                self.name
+            )
+        })
+    }
+}
+
+fn frame_map(raw: &str) -> Result<Vec<i32>, String> {
+    let frames: Vec<i32> = serde_json::from_str(raw)
+        .map_err(|_| "baku_fluid_frames must be a JSON array of positive frame numbers")?;
+    if frames.is_empty() || frames.iter().any(|&n| n < 1) {
+        return Err("baku_fluid_frames needs positive frame numbers".into());
+    }
+    Ok(frames)
 }
 
 struct Timing {
@@ -140,6 +167,10 @@ fn sources(volumes: bool) -> Result<Vec<Source>, String> {
             raw,
             layer,
             timing: None,
+            frames: prop(ob, "baku_fluid_frames")
+                .as_deref()
+                .map(frame_map)
+                .transpose()?,
         });
     }
     if volumes {
@@ -153,6 +184,7 @@ fn sources(volumes: bool) -> Result<Vec<Source>, String> {
                     name: v.string("name")?,
                     raw,
                     layer: Layer::Vdb,
+                    frames: None,
                     timing: if v.boolean("is_sequence")? {
                         Some(Timing {
                             duration: v.int("frame_duration")?.into(),
@@ -398,7 +430,7 @@ impl Writer {
         let path = &location.path;
         self.check(dir)?;
         let mut track = Track {
-            name: source.name,
+            name: source.name.clone(),
             layer,
             index: None,
             frames: BTreeMap::new(),
@@ -422,7 +454,8 @@ impl Writer {
                     None => Some(self.add(path.clone())?),
                 };
             } else {
-                let f = u32::try_from(frame)?;
+                let mapped = source.sample_frame(frame)?;
+                let f = u32::try_from(mapped)?;
                 if let Some(seq) = &sequence {
                     ensure!((seq.frame_start..=seq.frame_end).contains(&f), MISSING_DATA);
                     let src = if layer == Layer::Spray && seq.embedded_spray() {
@@ -443,7 +476,7 @@ impl Writer {
                     }
                 } else {
                     sample.number = f;
-                    let file = location.unindexed(layer, frame)?;
+                    let file = location.unindexed(layer, mapped)?;
                     sample.data = Some(self.add(file)?);
                 }
             }
@@ -670,7 +703,9 @@ impl Bundle {
                 if let Some(span) = &sample.scalars {
                     fs::write(file.with_extension("scalars"), &self.bytes[span.clone()])?;
                 }
-                Proxy::indexed(&seq, dir, track.layer, frame)?
+                // The packed sample has already been retimed and stride-resolved
+                // at home. The worker only has that sample's bytes.
+                Proxy::indexed(&seq, dir, track.layer, i32::try_from(sample.number)?)?
             } else {
                 Proxy::liquid(
                     ba_fluid_gpu::export::read_bfluid_bytes(bytes)?,
@@ -748,6 +783,7 @@ impl Local {
         let _handles = Handles::acquire().map_err(anyhow::Error::msg)?;
         let data = R::data().map_err(anyhow::Error::msg)?;
         for (source, location, seq) in &self.0 {
+            let frame = source.sample_frame(frame)?;
             let proxy = if let Some(seq) = seq {
                 Proxy::indexed(seq, &location.dir, source.layer, frame)?
             } else {
@@ -863,6 +899,24 @@ impl Drop for BoundFrame {
 }
 
 #[test]
+fn solver_frames_are_positive_and_explicit() {
+    for invalid in ["null", "[]", "[0]", "[1,-1]", "[1.5]", "[2147483648]"] {
+        assert!(frame_map(invalid).is_err(), "{invalid}");
+    }
+    let track = Source {
+        name: "Pour".into(),
+        raw: "//take".into(),
+        layer: Layer::Liquid,
+        timing: None,
+        frames: Some(frame_map("[7,7,2]").unwrap()),
+    };
+    for frame in [i32::MIN, -1, 0, 4] {
+        assert!(track.sample_frame(frame).is_err());
+    }
+    assert_eq!(track.sample_frame(3).unwrap(), 2);
+}
+
+#[test]
 fn proxy_layers_are_typed() {
     for layer in [
         Layer::Liquid,
@@ -929,6 +983,7 @@ fn oversized_vdb_is_refused_before_payload_copy() {
         raw: "//smoke.vdb".into(),
         layer: Layer::Vdb,
         timing: None,
+        frames: None,
     };
     let result = Bundle::pack(b"BLENDER", &root, root.clone(), &root, vec![source], &[1]);
     assert_eq!(result.err().unwrap().to_string(), STAGING);

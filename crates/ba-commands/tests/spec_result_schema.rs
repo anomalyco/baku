@@ -38,7 +38,13 @@ const SIDE_EFFECTING: &[&str] = &[
     "asset.library",
     "asset.load",
     "bake.physics",
+    "texture.delight",
+    "texture.extract",
+    "texture.project",
     "image.save",
+    "image.stats",
+    "image.diff",
+    "export.glb",
     "job.cancel",
     "job.list",
     "job.status",
@@ -365,6 +371,26 @@ return 1;
             &specs,
         )
         .expect("export the import fixture");
+
+    // Exercise the file-based QA commands against real temporary inputs.
+    let frame = dir.join("frame.png");
+    image::RgbImage::new(4, 4).save(&frame).unwrap();
+    for (cmd, params) in [
+        ("image.stats", json!({"path":frame})),
+        ("image.diff", json!({"a":frame,"b":frame})),
+        (
+            "export.glb",
+            json!({"path":dir.join("qa.glb"),"objects":["ImportTri"]}),
+        ),
+    ] {
+        let spec = specs.get(cmd).unwrap();
+        let result = run_example(
+            spec, &params, &engine, &mut state, &mut cfg, &handlers, &specs,
+        )
+        .unwrap();
+        let errors = schema_errors(spec, &result);
+        assert!(errors.is_empty(), "{cmd}: {errors:?}");
+    }
     reset_scene(&engine);
     let spec = specs.get("asset.import").expect("asset.import spec");
     let imported = handlers

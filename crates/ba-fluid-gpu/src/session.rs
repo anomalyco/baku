@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use crate::collider::{Collider, ColliderShape};
+use crate::collider::{Clearance, Collider};
 use crate::config::{DomainConfig, SolverMode};
 use crate::emitter::LiquidEmitterShape;
 use crate::emitter::{GasEmitter, LiquidEmitter};
@@ -109,6 +109,8 @@ pub struct FluidSession {
     liquid_emitters: Vec<LiquidEmitter>,
     gas_emitters: Vec<GasEmitter>,
     colliders: Vec<Collider>,
+    // One per collider: what the birth test builds once, not on every frame.
+    clearance: Vec<Clearance>,
     // Resolve after the complete obstacle rig has been authored. Sequence
     // preflight (CPU-only) and GPU initialization share the same allocation.
     charts: OnceLock<Vec<Chart>>,
@@ -147,6 +149,7 @@ impl FluidSession {
             liquid_emitters: Vec::new(),
             gas_emitters: Vec::new(),
             colliders: Vec::new(),
+            clearance: Vec::new(),
             charts: OnceLock::new(),
             skin_film: Mutex::default(),
             explicit_receivers: false,
@@ -248,7 +251,7 @@ impl FluidSession {
                 &mut cells,
                 self.frame,
                 self.require_domain()?,
-            );
+            )?;
         }
         Ok(cells)
     }
@@ -465,6 +468,7 @@ impl FluidSession {
             self.charts.take();
         }
         self.colliders.push(collider);
+        self.clearance.push(Clearance::default());
         self.colliders_dirty = true;
         Ok(())
     }
@@ -476,6 +480,7 @@ impl FluidSession {
 
     pub fn clear_obstacles(&mut self) {
         self.colliders.clear();
+        self.clearance.clear();
         self.charts.take();
         self.explicit_receivers = false;
         if let Some(solver) = self.liquid.as_mut() {
@@ -551,7 +556,10 @@ impl FluidSession {
     /// A pure wave/film take has no FLIP sources. Keep the 3D marker
     /// pool, pressure grid, surface pages and collision sweeps completely lazy.
     pub(crate) fn sheet_only(&self) -> bool {
+        // Explicit receivers and preflighted UV bakes require the contact
+        // solver even on an emitterless take. Resolve this before allocation.
         self.liquid_emitters.is_empty()
+            && self.charts.get().is_none_or(Vec::is_empty)
             && self.liquid.is_none()
             && (self
                 .thin_film_cfg
@@ -560,7 +568,7 @@ impl FluidSession {
                 || self
                     .shallow_water_cfg
                     .as_ref()
-                    .is_some_and(|cfg| cfg.capillary.is_some()))
+                    .is_some_and(|cfg| cfg.capillary.is_some() || !cfg.bed.is_empty()))
     }
 
     /// Sample the current frame on its final welded mesh. This temporarily
@@ -658,23 +666,13 @@ impl FluidSession {
             let active_colliders: Vec<_> = self
                 .colliders
                 .iter()
-                .filter(|c| c.enabled)
-                .map(|c| {
-                    // The exact distance to a mesh visits every triangle. A
-                    // nozzle is rarely inside the box around one.
-                    let bounds = match &c.shape {
-                        ColliderShape::TriangleMesh(mesh) => {
-                            let far = Vec3::splat(f32::INFINITY);
-                            Some(mesh.vertices.iter().fold((far, -far), |(lo, hi), v| {
-                                (lo.min(Vec3::from(*v)), hi.max(Vec3::from(*v)))
-                            }))
-                        }
-                        _ => None,
-                    };
+                .zip(&self.clearance)
+                .filter(|(c, _)| c.enabled)
+                .map(|(c, clearance)| {
                     (
                         &c.shape,
                         c.pose(f64::from(frame_idx), domain.frame_dt()),
-                        bounds,
+                        clearance,
                     )
                 })
                 .collect();
@@ -718,11 +716,20 @@ impl FluidSession {
                                     )?;
                                     let end = f64::from(frame_idx)
                                         + f64::from(step + 1) / f64::from(steps);
-                                    for c in self.colliders.iter().filter(|c| c.enabled) {
+                                    for (c, clearance) in self
+                                        .colliders
+                                        .iter()
+                                        .zip(&self.clearance)
+                                        .filter(|(c, _)| c.enabled)
+                                    {
                                         let pose = c.pose(end, domain.frame_dt());
                                         batch.retain(|p| {
-                                            pose.evaluate(&c.shape, Vec3::from_slice(&p.pos_mass)).1
-                                                >= skin
+                                            clearance.clear(
+                                                &c.shape,
+                                                &pose,
+                                                Vec3::from_slice(&p.pos_mass),
+                                                skin,
+                                            )
                                         });
                                     }
                                     if emitter.phase.is_some() {
@@ -761,16 +768,8 @@ impl FluidSession {
                     if !active_colliders.is_empty() && !batch.is_empty() {
                         batch.retain(|p| {
                             let pos = Vec3::new(p.pos_mass[0], p.pos_mass[1], p.pos_mass[2]);
-                            active_colliders.iter().all(|(shape, pose, bounds)| {
-                                if let Some((lo, hi)) = bounds {
-                                    let local = pose.local(pos);
-                                    if local.cmplt(*lo - skin).any()
-                                        || local.cmpgt(*hi + skin).any()
-                                    {
-                                        return true;
-                                    }
-                                }
-                                pose.evaluate(shape, pos).1 >= skin
+                            active_colliders.iter().all(|(shape, pose, clearance)| {
+                                clearance.clear(shape, pose, pos, skin)
                             })
                         });
                     }

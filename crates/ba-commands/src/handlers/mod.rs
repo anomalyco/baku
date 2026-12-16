@@ -5,6 +5,7 @@ pub mod asset_library;
 pub mod bake;
 #[cfg(feature = "script")]
 mod bulk;
+mod command_files;
 pub mod config;
 pub mod fluid_gpu;
 pub mod gpu;
@@ -12,6 +13,7 @@ pub(crate) mod health;
 pub mod image;
 pub mod jobs;
 pub mod mesh;
+mod mesh_sculpt;
 pub mod render;
 pub mod render_console;
 pub mod scene;
@@ -29,6 +31,7 @@ pub mod spatial;
 mod spec_defaults;
 #[cfg(feature = "script")]
 pub(crate) mod texts;
+pub mod texture;
 pub(crate) mod wireframe;
 
 use crate::HandlerRegistry;
@@ -68,4 +71,5 @@ pub fn register_all(reg: &mut HandlerRegistry) {
     config::register(reg);
     jobs::register(reg);
     spatial::register(reg);
+    texture::register(reg);
 }

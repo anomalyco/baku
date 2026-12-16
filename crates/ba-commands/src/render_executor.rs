@@ -180,7 +180,15 @@ fn dispatch_timed(
         state.mirror.invalidate();
         state.inputs.refresh(ctx.engine)?;
     }
-    let verified = state.inputs.verify_render();
+    let bake = matches!(op, Operation::Bake | Operation::BakeImage);
+    let verify = |inputs: &crate::render_inputs::Inputs| {
+        if bake {
+            inputs.verify_bake(ctx.engine, &params["targets"])
+        } else {
+            inputs.verify_render()
+        }
+    };
+    let verified = verify(&state.inputs);
     phases.inputs = since(started);
     if let Err(error) = verified {
         state.mirror.invalidate();
@@ -208,7 +216,10 @@ fn dispatch_timed(
             frames,
             freestyle_scripts_trusted: ctx.state.freestyle_scripts_trusted,
         };
-        if same && let Some(delta) = ctx.state.mirror.delta() {
+        if same
+            && !bake
+            && let Some(delta) = ctx.state.mirror.delta()
+        {
             let started = Instant::now();
             let outcome = executor.execute(task(Scene::Patch(delta)));
             phases.patch = Some(since(started));
@@ -227,14 +238,17 @@ fn dispatch_timed(
                 .engine
                 .file_save_exact_bytes(&path)
                 .map_err(crate::handlers::session::map_shim_err)?;
-            let digest = crate::blend_digest::digest_blend(&bytes, &[])
-                .map_err(|e| CommandError::new(ErrorCode::InvalidState, e))?
-                .global;
+            let digest = crate::blend_digest::worker_digest(&bytes)
+                .map_err(|e| CommandError::new(ErrorCode::InvalidState, e))?;
             std::fs::write(&path, bytes).map_err(|e| {
                 CommandError::new(ErrorCode::InternalError, format!("stage render scene: {e}"))
             })?;
-            crate::render_bake::capture_scoped(&pixels)?;
-            ctx.state.inputs.verify_render()?;
+            if bake {
+                crate::render_bake::capture_bake_inputs(&pixels, &params["targets"])?;
+            } else {
+                crate::render_bake::capture_scoped(&pixels)?;
+            }
+            verify(&ctx.state.inputs)?;
             phases.stage = Some(since(started));
             let started = Instant::now();
             let outcome = executor.execute(task(Scene::Exact {
@@ -293,19 +307,27 @@ pub fn bake(
             ));
         }
     };
-    crate::render_bake::validate_op(ctx.engine, name, args, overrides)?;
+    let targets = crate::render_bake::plan(ctx.engine, name, args, overrides, true)?;
+    let dir = ctx.state.scratch_dir.join(".baked-pixels");
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| CommandError::new(ErrorCode::InternalError, e.to_string()))?;
+    }
     ctx.state.mirror.invalidate();
     let raw = dispatch(
         ctx,
         op,
-        &serde_json::json!({"args":args,"overrides":overrides}),
-    )?;
+        &serde_json::json!({"args":args,"overrides":overrides,"targets":targets}),
+    );
     ctx.state.mirror.invalidate();
-    if raw["ok"] == true && raw["polled"] == true {
-        let dir = ctx.state.scratch_dir.join(".baked-pixels");
-        let result = crate::render_bake::restore(&dir);
+    let result = raw.and_then(|raw| {
+        if crate::render_bake::finished(&raw) {
+            crate::render_bake::restore_baked(&dir, &targets)?;
+        }
+        Ok(raw)
+    });
+    if dir.exists() {
         cleanup(std::fs::remove_dir_all(&dir));
-        result?;
     }
-    Ok(raw)
+    result
 }
