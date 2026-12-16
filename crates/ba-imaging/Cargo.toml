@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 image = { workspace = true }
+exr.workspace = true
 serde = { workspace = true }
 
 [features]

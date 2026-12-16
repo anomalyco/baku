@@ -1,0 +1,332 @@
+//! Local frame QA. No registry, Blender session or MCP round trip.
+use crate::{CliError, Globals, out};
+use ba_imaging::{
+    sequence::{frame_from_file_name, wildcard_match},
+    stats::{Stats, StatsOptions, diff, load_rgb8, stats_file},
+};
+use serde_json::Value;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    thread,
+};
+
+const HELP: &str = "\
+ba image stats PATH|GLOB... [--box BOX] [--luma-above N] [--luma-below N] [--mask 'r>80,g<25,b<40']
+ba image diff (A B | --sequence 'frame_*.png') [--box BOX] [--threshold N]
+BOX: x0,y0,x1,y1 inclusive, clamped pixels from top left; decimals or norm: use 0..1.
+JSON lines: RGB8 (EXR linear → clipped sRGB8), alpha ignored; rounded Rec.709 luma, nearest-rank percentiles.
+0..255: strict luma bounds; changed if any RGB delta > N (default 0); identical is exact, infinite PSNR is null.
+";
+
+pub fn run(globals: &Globals, args: &[String]) -> i32 {
+    if args.is_empty()
+        || args
+            .iter()
+            .take_while(|a| *a != "--")
+            .any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
+        out::print_text(HELP);
+        return 0;
+    }
+    match execute(args, |v| out::print_json(&v, globals.pretty)) {
+        Ok(()) => 0,
+        Err(message) => {
+            let error = CliError::validation(message).with_hint("See ba image --help.");
+            out::print_error(&error, globals.pretty);
+            error.exit
+        }
+    }
+}
+
+fn execute(args: &[String], mut emit: impl FnMut(Value)) -> Result<(), String> {
+    let mut args = args.iter().map(String::as_str);
+    let action = match args.next() {
+        Some(cmd @ ("stats" | "diff")) => cmd,
+        _ => return Err("expected image stats or image diff".into()),
+    };
+    let mut options = StatsOptions::default();
+    let mut threshold = 0;
+    let mut sequence = None;
+    let mut paths = Vec::new();
+    let mut flags = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            paths.extend(args);
+            break;
+        }
+        if !arg.starts_with('-') {
+            paths.push(arg);
+            continue;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        if flags.contains(&flag) {
+            return Err(format!("duplicate {flag}"));
+        }
+        flags.push(flag);
+        let value = inline
+            .or_else(|| args.next())
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .ok_or_else(|| format!("expected a value for {flag}"))?;
+        match (action, flag) {
+            (_, "--box") => options.crop = value.parse()?,
+            ("stats", "--luma-above" | "--luma-below") => {
+                let n = value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| (0.0..=255.).contains(v))
+                    .ok_or_else(|| format!("{flag} expects a number in 0..255"))?;
+                if flag == "--luma-above" {
+                    options.luma_above = Some(n);
+                } else {
+                    options.luma_below = Some(n);
+                }
+            }
+            ("stats", "--mask") => options.mask = Some(value.parse()?),
+            ("diff", "--threshold") => {
+                threshold = value
+                    .parse::<u8>()
+                    .map_err(|_| "--threshold expects an integer in 0..255")?
+            }
+            ("diff", "--sequence") => sequence = Some(value),
+            _ => return Err(format!("unknown image {action} option: {flag}")),
+        }
+    }
+
+    if action == "stats" {
+        if paths.is_empty() {
+            return Err("stats needs at least one path or glob".into());
+        }
+        let mut files = Vec::new();
+        for path in paths {
+            files.extend(expand(path)?);
+        }
+        for (path, result) in files.iter().zip(measure(&files, &options)?) {
+            let mut value = serde_json::to_value(result).map_err(|e| e.to_string())?;
+            value["path"] = path.to_string_lossy().as_ref().into();
+            value["space"] = "srgb8".into();
+            emit(value);
+        }
+        return Ok(());
+    }
+
+    let files = match (sequence, paths.as_slice()) {
+        (None, [a, b]) => vec![PathBuf::from(a), PathBuf::from(b)],
+        (Some(glob), []) => expand(glob)?,
+        _ => return Err("diff needs two paths or --sequence 'frame_*.png'".into()),
+    };
+    if files.len() < 2 {
+        return Err("--sequence needs at least two frames".into());
+    }
+    // Decode each frame once and retain only its predecessor.
+    let mut last = load_rgb8(&files[0])?;
+    for pair in files.windows(2) {
+        let next = load_rgb8(&pair[1])?;
+        let result = diff(&last, &next, options.crop, threshold)
+            .map_err(|e| format!("{} vs {}: {e}", pair[0].display(), pair[1].display()))?;
+        let mut value = serde_json::to_value(result).map_err(|e| e.to_string())?;
+        value["a"] = pair[0].to_string_lossy().as_ref().into();
+        value["b"] = pair[1].to_string_lossy().as_ref().into();
+        value["space"] = "srgb8".into();
+        emit(value);
+        last = next;
+    }
+    Ok(())
+}
+
+fn measure(files: &[PathBuf], options: &StatsOptions) -> Result<Vec<Stats>, String> {
+    let batch = |paths: &[PathBuf]| {
+        paths
+            .iter()
+            .map(|p| stats_file(p, options))
+            .collect::<Result<Vec<_>, String>>()
+    };
+    if files.len() == 1 {
+        return batch(files);
+    }
+    let workers = thread::available_parallelism().map_or(1, usize::from);
+    thread::scope(|scope| {
+        let handles: Vec<_> = files
+            .chunks(files.len().div_ceil(workers))
+            .map(|paths| scope.spawn(move || batch(paths)))
+            .collect();
+        let mut results = Vec::with_capacity(files.len());
+        for handle in handles {
+            results.extend(handle.join().map_err(|_| "image worker panicked")??);
+        }
+        Ok(results)
+    })
+}
+
+/// Expand '*' and '?' one path component at a time. Use the same frame-number
+/// convention as edit intake, breaking ties by path rather than read_dir order.
+fn expand(pattern: &str) -> Result<Vec<PathBuf>, String> {
+    if !pattern.contains(['*', '?']) {
+        return Ok(vec![pattern.into()]);
+    }
+    let mut paths = vec![PathBuf::new()];
+    let mut components = Path::new(pattern).components().peekable();
+    while let Some(component) = components.next() {
+        let part = component.as_os_str().to_string_lossy();
+        if !part.contains(['*', '?']) {
+            for p in &mut paths {
+                p.push(component);
+            }
+            continue;
+        }
+        let mut next = Vec::new();
+        for base in paths {
+            let dir = if base.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                &base
+            };
+            let error = |e| format!("{}: {e}", dir.display());
+            for entry in fs::read_dir(dir).map_err(error)? {
+                let name = entry.map_err(error)?.file_name();
+                if wildcard_match(&part, &name.to_string_lossy()) {
+                    let path = base.join(name);
+                    if components.peek().is_none() || path.is_dir() {
+                        next.push(path);
+                    }
+                }
+            }
+        }
+        paths = next;
+    }
+    paths.retain(|p| p.is_file());
+    if paths.is_empty() {
+        return Err(format!("no images matched '{pattern}'"));
+    }
+    paths.sort_by_cached_key(|p| (frame_from_file_name(p), p.clone()));
+    Ok(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::image::{Rgb, RgbImage};
+    use ba_cli::args::{Invocation, parse};
+    use serde_json::json;
+
+    // Exercise argv parsing, filesystem/globs, codecs and JSON as a single command.
+    fn invoke(words: &[&str]) -> Result<Vec<Value>, String> {
+        let argv = std::iter::once("image")
+            .chain(words.iter().copied())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let Invocation::Run { cmd, args } = parse(&argv).unwrap().invocation else {
+            panic!("not a local command")
+        };
+        assert_eq!(cmd, "image");
+        let mut lines = vec![];
+        execute(&args, |v| lines.push(v))?;
+        Ok(lines)
+    }
+
+    #[test]
+    fn ordered_batch_and_sequence_find_freeze_then_spike() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        let pattern = path("shot_*.png");
+        let mut img = RgbImage::new(4, 2);
+        for n in [2, 1] {
+            img.save(path(&format!("shot_{n}.png"))).unwrap();
+        }
+        img.put_pixel(2, 1, Rgb([255; 3]));
+        img.put_pixel(3, 1, Rgb([91, 20, 0]));
+        img.save(path("shot_10.png")).unwrap();
+        let lines = invoke(&[
+            "stats",
+            &pattern,
+            "--box",
+            "2,1,3,1",
+            "--luma-above=200.5",
+            "--mask",
+            "r>80,g<25,b<40",
+        ])
+        .unwrap();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[1]["path"], path("shot_2.png"));
+        assert_eq!(lines[2]["box"], json!([2, 1, 3, 1]));
+        assert_eq!(lines[2]["luma_above"]["centroid"], json!([2., 1.]));
+        assert_eq!(lines[2]["mask"]["bbox"], json!([3, 1, 3, 1]));
+        assert!(lines[2].get("luma_below").is_none());
+        let pairs = invoke(&["diff", "--sequence", &pattern, "--threshold", "100"]).unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0]["identical"], true);
+        assert_eq!(pairs[0]["psnr_db"], Value::Null);
+        assert_eq!(pairs[1]["identical"], false);
+        assert_eq!(pairs[1]["changed_bbox"], json!([2, 1, 2, 1]));
+        assert_eq!(pairs[1]["changed_pct"], 12.5);
+        let single = invoke(&[
+            "diff",
+            &path("shot_2.png"),
+            &path("shot_10.png"),
+            "--threshold=100",
+        ])
+        .unwrap();
+        assert_eq!(single[0], pairs[1]);
+    }
+
+    #[test]
+    fn directory_glob_skips_files_and_measures_transparent_rgb_in_place() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("take");
+        fs::create_dir(&dir).unwrap();
+        fs::write(root.path().join("notes.txt"), "shot notes").unwrap();
+        let img = ::image::RgbaImage::from_pixel(2, 1, ::image::Rgba([255, 0, 0, 0]));
+        img.save(dir.join("f1.png")).unwrap();
+        let pattern = root.path().join("*").join("f?.png");
+        let output = invoke(&["stats", pattern.to_str().unwrap(), "--mask", "r=255"]).unwrap();
+        assert_eq!(output[0]["mask"]["pixels"], 2);
+        assert_eq!(output[0]["luma"]["min"], 54);
+    }
+
+    #[test]
+    fn mixed_inputs_and_bad_arguments() {
+        assert_eq!(HELP.lines().count(), 5);
+        let dir = tempfile::tempdir().unwrap();
+        let img = RgbImage::from_pixel(3, 3, Rgb([127; 3]));
+        let files = ["a.jpg", "b.webp", "c.png"].map(|name| {
+            let p = dir.path().join(name);
+            img.save(&p).unwrap();
+            p.to_str().unwrap().to_owned()
+        });
+        let [a, b, c] = files.each_ref().map(String::as_str);
+        let lines = invoke(&["stats", a, b, c, "--luma-below", "128"]).unwrap();
+        for (line, path) in lines.iter().zip(&files) {
+            assert_eq!(line["path"], *path);
+            assert_eq!(line["luma_below"]["pixels"], 9);
+        }
+        for args in [
+            &["stats"][..],
+            &["diff", a],
+            &["diff", a, b, c],
+            &["diff", a, b, "--sequence", c],
+            &["diff", "--sequence", c],
+            &["diff", a, b, "--threshold", "256"],
+            &["stats", a, "--luma-above", "NaN"],
+            &["stats", a, "--mask", "r!1"],
+            &["stats", b, "--threshold", "1"],
+            &["stats", a, "--box", "1,2,3"],
+            &["stats", a, "--box"],
+            &["diff", a, b, "--threshold", "0", "--threshold", "1"],
+        ] {
+            assert!(invoke(args).is_err(), "{args:?}");
+        }
+        for name in ["absent.png", "missing*.png", "broken.png"] {
+            let path = dir.path().join(name);
+            if name == "broken.png" {
+                fs::write(&path, b"not png").unwrap();
+            }
+            assert!(
+                invoke(&["stats", path.to_str().unwrap()])
+                    .unwrap_err()
+                    .contains(name)
+            );
+        }
+    }
+}

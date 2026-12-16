@@ -418,6 +418,8 @@ physics
   See bake.physics (full) for layers, preroll, stride, materials and playback. No JS mesh arrays needed.
 
 CLI
+  Local QA: ba image stats frame.png --box 0,0,399,299 --luma-above 200 --mask 'r>80,g<25,b<40' (inclusive pixels).
+  Compare two files with ba image diff A B or find freezes with ba image diff --sequence 'frame_*.exr' (clipped sRGB8).
   ba update --check verifies signed checksums and compares versions without installing.
   ba update installs the latest on BAKU_CHANNEL or the installed channel (otherwise stable).
   After updating, run ba changelog --since <prev> for release notes, or use ba update --notes.

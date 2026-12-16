@@ -156,6 +156,7 @@ dependencies = [
  "ba-edit",
  "ba-ext",
  "ba-fluid-gpu",
+ "ba-imaging",
  "ba-mcp",
  "ba-protocol",
  "ba-spec",
@@ -371,6 +372,7 @@ dependencies = [
 name = "ba-imaging"
 version = "0.4.30"
 dependencies = [
+ "exr",
  "image",
  "serde",
 ]

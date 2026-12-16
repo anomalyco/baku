@@ -1,6 +1,6 @@
 //! Luminance statistics for rendered images (RS-02).
 //!
-//! Statistics are computed over 8-bit sRGB values normalised to 0..1, matching
+//! The original render checks operate on 8-bit sRGB values normalised to 0..1, matching
 //! the pure-Rust skeleton contract. Grayscale images are expanded to RGB first.
 //! RGBA images are measured over black: each pixel's luma is premultiplied by its
 //! alpha, so a transparent film reads as dark, and alpha itself counts towards
@@ -256,6 +256,265 @@ pub fn compute_image_stats_from_rgba8(width: u32, height: u32, rgba: &[u8]) -> I
     }
 }
 
+mod input;
+pub use input::{Crop, Mask, load_rgb8};
+
+/// Display-referred RGB8 statistics. Unlike render blank detection these
+/// measure stored color, ignoring alpha. Luma is Rec.709 rounded to a byte.
+#[derive(Default, Debug)]
+pub struct StatsOptions {
+    pub crop: Crop,
+    pub luma_above: Option<f64>,
+    pub luma_below: Option<f64>,
+    pub mask: Option<Mask>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Distribution {
+    pub min: u8,
+    pub p10: u8,
+    pub p50: u8,
+    pub p90: u8,
+    pub p99: u8,
+    pub max: u8,
+    pub mean: f64,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Coverage {
+    pub pixels: u64,
+    pub pct: f64,
+    /// Absolute pixel coordinates, null (like bbox) if there are no hits.
+    pub centroid: Option<[f64; 2]>,
+    pub bbox: Option<[u32; 4]>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Stats {
+    pub width: u32,
+    pub height: u32,
+    #[serde(rename = "box")]
+    pub bounds: [u32; 4],
+    pub luma: Distribution,
+    pub r: Distribution,
+    pub g: Distribution,
+    pub b: Distribution,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub luma_above: Option<Coverage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub luma_below: Option<Coverage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mask: Option<Coverage>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Diff {
+    pub width: u32,
+    pub height: u32,
+    #[serde(rename = "box")]
+    pub bounds: [u32; 4],
+    pub mae: f64,
+    pub rmse: f64,
+    /// Peak 255; infinity (exact match) is null in JSON.
+    pub psnr_db: Option<f64>,
+    pub max_abs_diff: u8,
+    pub changed_pixels: u64,
+    pub changed_pct: f64,
+    pub changed_bbox: Option<[u32; 4]>,
+    pub identical: bool,
+}
+
+#[derive(Default)]
+struct Hits {
+    count: u64,
+    sum_x: u64,
+    sum_y: u64,
+    bbox: Option<[u32; 4]>,
+}
+
+impl Hits {
+    fn add(&mut self, x: u32, y: u32) {
+        self.count += 1;
+        self.sum_x += u64::from(x);
+        self.sum_y += u64::from(y);
+        let [x0, y0, x1, y1] = self.bbox.get_or_insert([x, y, x, y]);
+        *x0 = (*x0).min(x);
+        *y0 = (*y0).min(y);
+        *x1 = (*x1).max(x);
+        *y1 = (*y1).max(y);
+    }
+
+    fn finish(self, n: u64) -> Coverage {
+        let k = self.count as f64;
+        Coverage {
+            pixels: self.count,
+            pct: 100. * k / n as f64,
+            centroid: self
+                .bbox
+                .map(|_| [self.sum_x as f64 / k, self.sum_y as f64 / k]),
+            bbox: self.bbox,
+        }
+    }
+}
+
+fn area([x0, y0, x1, y1]: [u32; 4]) -> u64 {
+    u64::from(x1 - x0 + 1) * u64::from(y1 - y0 + 1)
+}
+
+fn rows<const C: usize>(
+    data: &[u8],
+    width: u32,
+    [x0, y0, x1, y1]: [u32; 4],
+) -> impl Iterator<Item = &[[u8; C]]> {
+    let width = width as usize;
+    let pixels = data.as_chunks::<C>().0;
+    (y0..=y1).map(move |y| {
+        let offset = y as usize * width;
+        &pixels[offset + x0 as usize..=offset + x1 as usize]
+    })
+}
+
+fn distribution(hist: &[u64; 256], n: u64) -> Distribution {
+    let mut sum = 0;
+    let mut cumulative = [0; 256];
+    let mut seen = 0;
+    for (i, &count) in hist.iter().enumerate() {
+        sum += count * i as u64;
+        seen += count;
+        cumulative[i] = seen;
+    }
+    // Nearest rank: the first sample covering at least p percent of the crop.
+    let rank = |p: u64| cumulative.partition_point(|&v| v < (n * p).div_ceil(100).max(1)) as u8;
+    Distribution {
+        min: rank(0),
+        p10: rank(10),
+        p50: rank(50),
+        p90: rank(90),
+        p99: rank(99),
+        max: rank(100),
+        mean: sum as f64 / n as f64,
+    }
+}
+
+/// Measure an image file. Scan RGBA renders in place to avoid a full-frame RGB copy.
+pub fn stats_file(path: &Path, options: &StatsOptions) -> Result<Stats, String> {
+    match input::decode(path)? {
+        image::DynamicImage::ImageRgba8(img) => measure::<4>(&img, img.dimensions(), options),
+        other => stats(&other.into_rgb8(), options),
+    }
+}
+
+/// Four histograms and all requested spatial measurements in one pass.
+pub fn stats(img: &RgbImage, options: &StatsOptions) -> Result<Stats, String> {
+    measure::<3>(img, img.dimensions(), options)
+}
+
+fn measure<const C: usize>(
+    data: &[u8],
+    (width, height): (u32, u32),
+    options: &StatsOptions,
+) -> Result<Stats, String> {
+    let bounds = options.crop.resolve(width, height)?;
+    let n = area(bounds);
+    for t in [options.luma_above, options.luma_below]
+        .into_iter()
+        .flatten()
+    {
+        if !(0.0..=255.0).contains(&t) {
+            return Err("luma threshold must be in 0..255".into());
+        }
+    }
+    let above = options.luma_above.unwrap_or(255.) as u8;
+    let below = options.luma_below.unwrap_or(0.).ceil() as u8;
+    let [mut light, mut dark, mut masked] = [Hits::default(), Hits::default(), Hits::default()];
+    let mut hist = [[0u64; 256]; 4];
+    for (dy, row) in rows::<C>(data, width, bounds).enumerate() {
+        let y = bounds[1] + dy as u32;
+        for (dx, p) in row.iter().enumerate() {
+            let [r, g, b] = [p[0], p[1], p[2]];
+            let x = bounds[0] + dx as u32;
+            let l = ((2126 * r as u32 + 7152 * g as u32 + 722 * b as u32 + 5000) / 10000) as u8;
+            hist[0][l as usize] += 1;
+            hist[1][r as usize] += 1;
+            hist[2][g as usize] += 1;
+            hist[3][b as usize] += 1;
+            if l > above {
+                light.add(x, y);
+            }
+            if l < below {
+                dark.add(x, y);
+            }
+            if options.mask.as_ref().is_some_and(|m| m.matches([r, g, b])) {
+                masked.add(x, y);
+            }
+        }
+    }
+    let [luma, r, g, b] = hist.each_ref().map(|h| distribution(h, n));
+    Ok(Stats {
+        width,
+        height,
+        bounds,
+        luma,
+        r,
+        g,
+        b,
+        luma_above: options.luma_above.map(|_| light.finish(n)),
+        luma_below: options.luma_below.map(|_| dark.finish(n)),
+        mask: options.mask.as_ref().map(|_| masked.finish(n)),
+    })
+}
+
+/// Errors use all RGB samples. Only the changed region uses the threshold:
+/// a pixel changes if any absolute channel delta strictly exceeds it.
+pub fn diff(a: &RgbImage, b: &RgbImage, crop: Crop, threshold: u8) -> Result<Diff, String> {
+    let (width, height) = a.dimensions();
+    if a.dimensions() != b.dimensions() {
+        return Err(format!(
+            "image dimensions differ: {width}x{height} vs {}x{}",
+            b.width(),
+            b.height()
+        ));
+    }
+    let bounds = crop.resolve(width, height)?;
+    let n = area(bounds);
+    let mut hits = Hits::default();
+    let (mut sum, mut squared, mut max_abs_diff) = (0u64, 0u64, 0u8);
+    for (dy, (left, right)) in rows::<3>(a, width, bounds)
+        .zip(rows::<3>(b, width, bounds))
+        .enumerate()
+    {
+        for (dx, (p, q)) in left.iter().zip(right).enumerate() {
+            let mut peak = 0;
+            for c in 0..3 {
+                let d = p[c].abs_diff(q[c]);
+                peak = peak.max(d);
+                sum += u64::from(d);
+                squared += u64::from(d).pow(2);
+            }
+            max_abs_diff = max_abs_diff.max(peak);
+            if peak > threshold {
+                hits.add(bounds[0] + dx as u32, bounds[1] + dy as u32);
+            }
+        }
+    }
+    let changed = hits.finish(n);
+    let samples = 3. * n as f64;
+    let rmse = (squared as f64 / samples).sqrt();
+    Ok(Diff {
+        width,
+        height,
+        bounds,
+        mae: sum as f64 / samples,
+        rmse,
+        psnr_db: (rmse != 0.).then(|| 20. * (255. / rmse).log10()),
+        max_abs_diff,
+        changed_pixels: changed.pixels,
+        changed_pct: changed.pct,
+        changed_bbox: changed.bbox,
+        identical: max_abs_diff == 0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,5 +573,132 @@ mod tests {
             [255, 255, 255, 255],
         ]);
         assert!(!s.is_blank, "opaque varied RGB: {s:?}");
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use image::Rgb;
+
+    #[test]
+    fn inclusive_crop_tracks_glints_and_subject_in_absolute_coordinates() {
+        let mut img = RgbImage::new(6, 4);
+        for (x, y) in [(0, 0), (2, 1), (5, 3)] {
+            img.put_pixel(x, y, Rgb([255; 3]));
+        }
+        img.put_pixel(3, 2, Rgb([81, 24, 39]));
+        img.put_pixel(4, 2, Rgb([80, 24, 39]));
+        img.put_pixel(4, 3, Rgb([200; 3]));
+        let result = stats(
+            &img,
+            &StatsOptions {
+                crop: "2,1,100,99".parse().unwrap(),
+                luma_above: Some(200.),
+                luma_below: Some(0.5),
+                mask: Some("r>80,g<25,b<40".parse().unwrap()),
+            },
+        )
+        .unwrap();
+        assert_eq!(result.bounds, [2, 1, 5, 3]);
+        assert_eq!(
+            result.luma_above.unwrap(),
+            Coverage {
+                pixels: 2,
+                pct: 200. / 12.,
+                centroid: Some([3.5, 2.]),
+                bbox: Some([2, 1, 5, 3]),
+            }
+        );
+        assert_eq!(result.luma_below.unwrap().pixels, 7);
+        assert_eq!(
+            result.mask.unwrap(),
+            Coverage {
+                pixels: 1,
+                pct: 100. / 12.,
+                centroid: Some([3., 2.]),
+                bbox: Some([3, 2, 3, 2]),
+            }
+        );
+        assert_eq!(
+            (result.r.min, result.r.p50, result.r.p90, result.r.max),
+            (0, 0, 255, 255)
+        );
+    }
+
+    #[test]
+    fn crop_units_empty_masks_and_invalid_inputs() {
+        for (s, bounds) in [
+            ("0,0,1,1", [0, 0, 1, 1]),
+            ("norm:0,0,1,1", [0, 0, 4, 2]),
+            ("0.5,0,1,0.5", [2, 0, 4, 1]),
+            ("px:-4,-5,0,0", [0; 4]),
+        ] {
+            assert_eq!(s.parse::<Crop>().unwrap().resolve(5, 3).unwrap(), bounds);
+        }
+        for s in ["0,0,1", "2,0,1,2", "norm:0,0,2,1", "0,0,NaN,1", "0,0,1,1,1"] {
+            assert!(s.parse::<Crop>().is_err());
+        }
+        for s in ["", "r>80,", "a>1", "r>>0", "r>256", "b<NaN", "g=-1"] {
+            assert!(s.parse::<Mask>().is_err());
+        }
+        let img = RgbImage::new(2, 1);
+        let mut opt = StatsOptions {
+            mask: Some("r>=0,r<0".parse().unwrap()),
+            ..Default::default()
+        };
+        let hit = stats(&img, &opt).unwrap().mask.unwrap();
+        assert_eq!(
+            hit,
+            Coverage {
+                pixels: 0,
+                pct: 0.,
+                centroid: None,
+                bbox: None
+            }
+        );
+        opt.luma_below = Some(f64::NAN);
+        assert!(stats(&img, &opt).is_err());
+        assert!(stats(&RgbImage::new(0, 0), &StatsOptions::default()).is_err());
+    }
+
+    #[test]
+    fn threshold_only_affects_changed_region() {
+        let a = RgbImage::new(3, 1);
+        let mut b = a.clone();
+        b.put_pixel(0, 0, Rgb([255; 3]));
+        b.put_pixel(1, 0, Rgb([3, 4, 0]));
+        b.put_pixel(2, 0, Rgb([0, 0, 4]));
+        let crop = "1,0,2,0".parse().unwrap();
+        let d = diff(&a, &b, crop, 3).unwrap();
+        assert_eq!(d.mae, 11. / 6.);
+        assert_eq!(d.rmse, (41_f64 / 6.).sqrt());
+        assert!((d.psnr_db.unwrap() - 10. * (255_f64.powi(2) * 6. / 41.).log10()).abs() < 1e-12);
+        assert_eq!((d.changed_pixels, d.changed_bbox), (2, Some([1, 0, 2, 0])));
+        let quiet = diff(&a, &b, crop, 4).unwrap();
+        assert_eq!((quiet.changed_pixels, quiet.changed_bbox), (0, None));
+        assert!(!quiet.identical);
+        assert_eq!(quiet.rmse, d.rmse);
+        assert!(diff(&a, &RgbImage::new(1, 1), crop, 0).is_err());
+    }
+
+    #[test]
+    fn exr_linear_rgb_is_transferred_and_clipped_before_comparison() {
+        let path =
+            std::env::temp_dir().join(format!("ba-imaging-review-{}.exr", std::process::id()));
+        exr::prelude::write_rgb_file(&path, 2, 1, |x, _| {
+            if x == 0 {
+                (-0.5f32, 0.5f32, 1.5f32)
+            } else {
+                (0.003, 0., 1.)
+            }
+        })
+        .unwrap();
+        let decoded = load_rgb8(&path);
+        std::fs::remove_file(&path).unwrap();
+        let img = decoded.unwrap();
+        assert_eq!(img.as_raw(), &[0, 188, 255, 10, 0, 255]);
+        assert_eq!(stats(&img, &StatsOptions::default()).unwrap().g.mean, 94.);
+        assert!(diff(&img, &img, Crop::default(), 0).unwrap().identical);
     }
 }

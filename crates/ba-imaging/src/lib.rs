@@ -18,7 +18,7 @@ mod contact_sheet;
 mod font;
 mod model_image;
 pub mod sequence;
-mod stats;
+pub mod stats;
 pub mod texture_cap;
 mod thumbnail;
 

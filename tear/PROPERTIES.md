@@ -120,6 +120,8 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
   aspect kept to one pixel, never upscaled.
 - **P-IMG-3** Stats: values in their documented ranges, exact for solid images, `is_blank` agrees
   with its documented rule.
+- **P-IMG-STATS** Random crops: RGB and luma percentiles are ordered and match sorted samples; above, below and equal counts conserve pixels, and mask counts match a direct scan.
+- **P-IMG-DIFF** Random cropped pairs: error is symmetric, self-error is zero, and RGB error, changed counts, percentages and bounds match direct comparison at each threshold.
 
 ### P-FARM render farm (`tests/pbt_farm.rs`)
 - **P-FARM-1** Control frames and bulk headers round-trip through the real Writer/Reader and

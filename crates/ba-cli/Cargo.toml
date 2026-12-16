@@ -19,6 +19,7 @@ path = "src/main.rs"
 
 [dependencies]
 semver = "1"
+ba-imaging = { path = "../ba-imaging" }
 ba-edit = { path = "../ba-edit" }
 ba-ext = { path = "../ba-ext" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }

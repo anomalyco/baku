@@ -837,3 +837,174 @@ fn p_img_3_stats_ranges_and_blank() {
     .example((2, 2, vec![[9, 9, 9]; 4]))
     .check();
 }
+
+#[derive(Clone, Debug)]
+struct ReviewCase {
+    a: RgbImage,
+    b: RgbImage,
+    bounds: [u32; 4],
+    threshold: u8,
+    mask: [u8; 3],
+}
+
+fn review_case() -> Gen<ReviewCase> {
+    r#gen::tuple((r#gen::u32_range(1..=12), r#gen::u32_range(1..=12))).flat_map(|(w, h)| {
+        let n = (w * h) as usize;
+        r#gen::tuple((
+            r#gen::vec(rgb_gen(), n),
+            r#gen::vec(rgb_gen(), n),
+            r#gen::tuple((
+                r#gen::u32_range(0..=w),
+                r#gen::u32_range(0..=h),
+                r#gen::u32_range(0..=w),
+                r#gen::u32_range(0..=h),
+            )),
+            r#gen::u8_range(0..=255),
+            rgb_gen(),
+        ))
+        .map(move |(a, b, (x, y, u, v), threshold, mask)| {
+            let image = |pixels: Vec<[u8; 3]>| {
+                RgbImage::from_fn(w, h, |x, y| Rgb(pixels[(y * w + x) as usize]))
+            };
+            ReviewCase {
+                a: image(a),
+                b: image(b),
+                bounds: [x.min(u), y.min(v), x.max(u), y.max(v)],
+                threshold,
+                mask,
+            }
+        })
+    })
+}
+
+impl ReviewCase {
+    fn crop(&self) -> ba_imaging::stats::Crop {
+        let [x, y, u, v] = self.bounds;
+        format!("{x},{y},{u},{v}").parse().unwrap()
+    }
+
+    fn points(&self) -> impl Iterator<Item = (u32, u32)> {
+        let [x, y, u, v] = self.bounds;
+        let (w, h) = self.a.dimensions();
+        (y.min(h - 1)..=v.min(h - 1))
+            .flat_map(move |j| (x.min(w - 1)..=u.min(w - 1)).map(move |i| (i, j)))
+    }
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn p_img_stats() {
+    use ba_imaging::stats::{StatsOptions, stats};
+    property(review_case(), |cx, case| {
+        let [r, g, b] = case.mask;
+        let t = case.threshold;
+        let result = stats(
+            &case.a,
+            &StatsOptions {
+                crop: case.crop(),
+                luma_above: Some(t as f64),
+                luma_below: Some(t as f64),
+                mask: Some(format!("r>{r},g<{g},b<{b}").parse().unwrap()),
+            },
+        )
+        .unwrap();
+        let mut samples = [vec![], vec![], vec![], vec![]];
+        let mut matched = 0;
+        for (x, y) in case.points() {
+            let [red, green, blue] = case.a.get_pixel(x, y).0;
+            let luma = (0.2126 * red as f64 + 0.7152 * green as f64 + 0.0722 * blue as f64 + 1e-10)
+                .round() as u8;
+            for (channel, value) in samples.iter_mut().zip([luma, red, green, blue]) {
+                channel.push(value);
+            }
+            matched += u64::from(red > r && green < g && blue < b);
+        }
+        let n = samples[0].len();
+        let above = result.luma_above.unwrap().pixels;
+        let below = result.luma_below.unwrap().pixels;
+        let count = |f: fn(u8, u8) -> bool| samples[0].iter().filter(|&&l| f(l, t)).count() as u64;
+        assert_eq!(above, count(|l, t| l > t));
+        assert_eq!(below, count(|l, t| l < t));
+        assert_eq!(above + below + count(|l, t| l == t), n as u64);
+        assert_eq!(result.mask.unwrap().pixels, matched);
+        for (mut values, d) in samples
+            .into_iter()
+            .zip([result.luma, result.r, result.g, result.b])
+        {
+            values.sort_unstable();
+            let actual = [d.min, d.p10, d.p50, d.p90, d.p99, d.max];
+            assert!(actual.is_sorted());
+            assert_eq!(
+                actual,
+                [0, 10, 50, 90, 99, 100].map(|p| values[(n * p).div_ceil(100).saturating_sub(1)])
+            );
+            assert_eq!(
+                d.mean,
+                values.iter().map(|&v| v as f64).sum::<f64>() / n as f64
+            );
+        }
+        cx.collect(if matched == 0 { "empty mask" } else { "hits" });
+    })
+    .property_id("P-IMG-STATS")
+    .title("crop histograms match sorted pixels and masks and luma conserve coverage")
+    .check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn p_img_diff() {
+    use ba_imaging::stats::diff;
+    property(review_case(), |cx, case| {
+        let (a, b, crop, t) = (&case.a, &case.b, case.crop(), case.threshold);
+        let d = diff(a, b, crop, t).unwrap();
+        assert_eq!(d, diff(b, a, crop, t).unwrap());
+        let zero = diff(a, a, crop, t).unwrap();
+        assert!(zero.identical && zero.psnr_db.is_none());
+        assert_eq!(
+            (
+                zero.mae,
+                zero.rmse,
+                zero.max_abs_diff,
+                zero.changed_pixels,
+                zero.changed_bbox
+            ),
+            (0., 0., 0, 0, None)
+        );
+        let mut changed = Vec::new();
+        let mut deltas = Vec::new();
+        for (x, y) in case.points() {
+            let rgb = [0, 1, 2].map(|c| (a[(x, y)][c] as i32 - b[(x, y)][c] as i32).unsigned_abs());
+            if rgb.iter().any(|&v| v > t as u32) {
+                changed.push((x, y));
+            }
+            deltas.extend(rgb);
+        }
+        let n = deltas.len() as f64;
+        assert_eq!(d.mae, deltas.iter().sum::<u32>() as f64 / n);
+        assert_eq!(
+            d.rmse,
+            (deltas.iter().map(|v| v * v).sum::<u32>() as f64 / n).sqrt()
+        );
+        assert_eq!(d.max_abs_diff, *deltas.iter().max().unwrap() as u8);
+        assert_eq!(d.identical, deltas.iter().all(|&v| v == 0));
+        assert_eq!(d.changed_pixels, changed.len() as u64);
+        assert_eq!(d.changed_pct, 100. * changed.len() as f64 / (n / 3.));
+        let xs = changed.iter().map(|p| p.0);
+        let ys = changed.iter().map(|p| p.1);
+        assert_eq!(
+            d.changed_bbox,
+            xs.clone().min().map(|x| [
+                x,
+                ys.clone().min().unwrap(),
+                xs.max().unwrap(),
+                ys.max().unwrap()
+            ])
+        );
+        cx.collect(if changed.is_empty() {
+            "below threshold"
+        } else {
+            "changes"
+        });
+    })
+    .property_id("P-IMG-DIFF")
+    .title("RGB error is symmetric, self error is zero and the changed region is exact")
+    .check();
+}
