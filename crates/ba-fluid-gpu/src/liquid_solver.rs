@@ -1,5 +1,5 @@
 //! Hybrid APIC/FLIP liquid solver: MLS-MPM P2G, fixed-point grid, implicit
-//! viscosity, Red-Black SOR pressure projection, G2P advection with wall
+//! viscosity, tile SOR or V-cycle PCG pressure projection, G2P advection with wall
 //! adhesion, whitewater emission and Morton sorting.
 //!
 //! [`GpuLiquidSolver`] binds the standalone WGSL programs directly. The
@@ -48,7 +48,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod band;
+mod cellular;
+mod mgpcg;
 mod optics;
+mod separation;
+mod viscous;
 pub use band::BandStats;
 use bytemuck::{bytes_of, cast_slice};
 
@@ -266,6 +270,10 @@ pub struct GpuLiquidSolver {
     pub(crate) palette: crate::phase::Palette,
     optics: Option<optics::Optics>,
     band: Option<band::Band>,
+    mgpcg: Option<mgpcg::Mgpcg>,
+    separation: Option<separation::Separation>,
+    cellular: Option<cellular::Cellular>,
+    viscous: Option<viscous::Viscous>,
     ctx: Arc<GpuContext>,
     domain: DomainConfig,
     liquid: LiquidConfig,
@@ -327,7 +335,37 @@ pub struct GpuLiquidSolver {
     drop_time: f32,
 }
 
+pub(crate) fn v6_bytes(domain: &DomainConfig) -> u64 {
+    if !domain.liquid.v6
+        || domain.mode == SolverMode::Gas
+        || domain
+            .resolution
+            .iter()
+            .any(|&d| !(crate::MIN_GRID_RES..=crate::MAX_GRID_RES).contains(&d))
+    {
+        return 0;
+    }
+    let mut bytes = separation::bytes(domain);
+    if domain.liquid.uses_foam() {
+        bytes += cellular::bytes(domain);
+    }
+    if domain.liquid.viscosity_iters > 0 {
+        bytes += viscous::bytes(domain);
+    }
+    if domain.liquid.pressure_iters > 0 {
+        bytes += mgpcg::bytes(domain.resolution);
+    }
+    bytes
+}
+
 impl GpuLiquidSolver {
+    /// Resident scratch bytes for cellular foam. Zero skips pipeline construction and execution.
+    pub fn cellular_foam_bytes(&self) -> u64 {
+        self.cellular
+            .as_ref()
+            .map_or(0, |_| cellular::bytes(&self.domain))
+    }
+
     /// Creates the liquid solver and every GPU resource it needs.
     ///
     /// # Errors
@@ -522,7 +560,9 @@ impl GpuLiquidSolver {
             )));
         }
 
+        let extra = v6_bytes(&domain);
         let resident_bytes = face_fixed_bytes
+            .saturating_add(extra)
             .saturating_add(if narrow {
                 band::bytes(cells_u64, u64::from(max_particles))
             } else {
@@ -621,7 +661,7 @@ impl GpuLiquidSolver {
         };
         let counters = make(
             "ba-fluid liquid counters",
-            size_of::<GpuCounters>() as u64 + band::STATS_BYTES,
+            size_of::<GpuCounters>() as u64 + band::STATS_BYTES + separation::chord_bytes(&domain),
             storage,
         )?;
         let collider_prims = make("ba-fluid liquid collider prims", collider_bytes, storage)?;
@@ -669,7 +709,40 @@ impl GpuLiquidSolver {
         } else {
             None
         };
-        let resident_bytes = live + band.as_ref().map_or(0, |b| b.allocated_bytes);
+        let mgpcg = (domain.liquid.v6 && domain.liquid.pressure_iters > 0)
+            .then(|| mgpcg::Mgpcg::new(&ctx, &grid, dims, palette.mixed()))
+            .transpose()?;
+        let separation = domain
+            .liquid
+            .v6
+            .then(|| {
+                separation::Separation::new(
+                    &ctx,
+                    &grid,
+                    &particles,
+                    &uniforms,
+                    uniform_stride,
+                    &domain,
+                )
+            })
+            .transpose()?;
+        let cellular = (domain.liquid.v6 && domain.liquid.uses_foam())
+            .then(|| {
+                cellular::Cellular::new(
+                    &ctx,
+                    &grid,
+                    &whitewater,
+                    &uniforms,
+                    uniform_stride,
+                    &domain,
+                )
+            })
+            .transpose()?;
+        let viscous = (domain.liquid.v6 && domain.liquid.viscosity_iters > 0)
+            .then(|| viscous::Viscous::new(&ctx, &grid, &uniforms, uniform_stride, &domain))
+            .transpose()?;
+        let resident_bytes = live + extra - separation::chord_bytes(&domain)
+            + band.as_ref().map_or(0, |b| b.allocated_bytes);
         let mut solver = Self {
             optics: if palette.mixed() || domain.liquid.uses_foam() {
                 Some(optics::Optics::new(&ctx)?)
@@ -678,6 +751,10 @@ impl GpuLiquidSolver {
             },
             palette,
             band,
+            mgpcg,
+            separation,
+            viscous,
+            cellular,
             ctx,
             liquid: domain.liquid,
             domain,
@@ -1507,6 +1584,7 @@ impl GpuLiquidSolver {
             ],
             bounds_flags: [
                 self.closed_mask
+                    | (u32::from(self.liquid.v6) << 10)
                     | (u32::from(self.last_stats.whitewater_rejected > 0) << 9)
                     | if self.collider_count == 0 && !self.cpu_band {
                         1 << 8
@@ -1576,9 +1654,13 @@ impl GpuLiquidSolver {
             ],
             flags: [
                 self.open_mask,
-                parity,
-                u32::from(self.pressure_initialized),
-                self.local_iterations(),
+                if self.liquid.v6 { parity + 2 } else { parity },
+                u32::from(self.pressure_initialized && (!self.liquid.v6 || parity == 0)),
+                if self.liquid.v6 {
+                    self.liquid.surface_tension.to_bits()
+                } else {
+                    self.local_iterations()
+                },
             ],
         }
     }
@@ -1677,7 +1759,7 @@ impl GpuLiquidSolver {
 
     /// Execute the production cut-cell projection. The wave regression
     /// drives this exact path and measures the result independently.
-    fn project(&self, pass: &mut wgpu::ComputePass<'_>) {
+    fn project(&self, pass: &mut wgpu::ComputePass<'_>, stage: usize) {
         let [tx, ty, tz] = self.tile_dims;
         let faces = (self.face_groups.0, self.face_groups.1, 1);
         if self.liquid.pressure_iters > 0 {
@@ -1685,7 +1767,7 @@ impl GpuLiquidSolver {
                 pass,
                 "liquid-assemble-tiles",
                 &self.pipelines.assemble_tiles,
-                &self.binds.pressure[0],
+                &self.binds.pressure[stage],
                 (tx, ty, tz),
             );
             dispatch(
@@ -1695,18 +1777,22 @@ impl GpuLiquidSolver {
                 &self.binds.size_tiles,
                 (1, 1, 1),
             );
-            pass.set_pipeline(&self.pipelines.solve_tiles);
-            for _ in 0..self.liquid.pressure_iters / self.local_iterations() {
-                for colour in 0..2 {
-                    pass.set_bind_group(0, &self.binds.pressure[colour], &[]);
-                    pass.dispatch_workgroups_indirect(&self.grid.tile_args, colour as u64 * 16);
+            if let Some(mg) = &self.mgpcg {
+                mg.solve(pass, self.liquid.pressure_iters);
+            } else {
+                pass.set_pipeline(&self.pipelines.solve_tiles);
+                for _ in 0..self.liquid.pressure_iters / self.local_iterations() {
+                    for colour in 0..2 {
+                        pass.set_bind_group(0, &self.binds.pressure[colour], &[]);
+                        pass.dispatch_workgroups_indirect(&self.grid.tile_args, colour as u64 * 16);
+                    }
                 }
             }
             dispatch(
                 pass,
                 "liquid-pressure-gradient",
                 &self.pipelines.subtract_gradient,
-                &self.binds.pressure[0],
+                &self.binds.pressure[stage],
                 faces,
             );
         }
@@ -1787,6 +1873,9 @@ impl GpuLiquidSolver {
             let sim_index = usize::try_from(substep)
                 .unwrap_or(usize::MAX)
                 .min(self.binds.p2g.len().saturating_sub(1));
+            if let Some(separation) = &self.separation {
+                separation.encode(&mut pass, sim_index, self.particle_count);
+            }
             dispatch(
                 &mut pass,
                 "liquid-clear-grid",
@@ -1817,7 +1906,7 @@ impl GpuLiquidSolver {
             );
 
             if self.palette.mixed() {
-                if self.liquid.viscosity_iters > 0 {
+                if self.viscous.is_none() && self.liquid.viscosity_iters > 0 {
                     dispatch(
                         &mut pass,
                         "freeze rheology",
@@ -1848,32 +1937,36 @@ impl GpuLiquidSolver {
                     );
                 }
             }
-            // True Red-Black PAIRS for frozen-RHS backward-Euler implicit viscosity.
-            let red_slot = (grid_index + 1).min(self.binds.grid.len().saturating_sub(1));
-            let black_slot = (grid_index + 2).min(self.binds.grid.len().saturating_sub(1));
-            let red_black = (
-                self.face_dims[0].div_ceil(128),
-                self.face_dims[1],
-                self.face_dims[2],
-            );
-            for _ in 0..self.liquid.viscosity_iters {
-                dispatch(
-                    &mut pass,
-                    "liquid-grid-viscosity-red",
-                    &self.pipelines.grid_viscosity,
-                    &self.binds.grid[red_slot],
-                    red_black,
+            if let Some(viscous) = &self.viscous {
+                self.project(&mut pass, 0);
+                viscous.encode(&mut pass, sim_index);
+            } else {
+                // True Red-Black PAIRS for frozen-RHS backward-Euler implicit viscosity.
+                let red_slot = (grid_index + 1).min(self.binds.grid.len().saturating_sub(1));
+                let black_slot = (grid_index + 2).min(self.binds.grid.len().saturating_sub(1));
+                let red_black = (
+                    self.face_dims[0].div_ceil(128),
+                    self.face_dims[1],
+                    self.face_dims[2],
                 );
-                dispatch(
-                    &mut pass,
-                    "liquid-grid-viscosity-black",
-                    &self.pipelines.grid_viscosity,
-                    &self.binds.grid[black_slot],
-                    red_black,
-                );
+                for _ in 0..self.liquid.viscosity_iters {
+                    dispatch(
+                        &mut pass,
+                        "liquid-grid-viscosity-red",
+                        &self.pipelines.grid_viscosity,
+                        &self.binds.grid[red_slot],
+                        red_black,
+                    );
+                    dispatch(
+                        &mut pass,
+                        "liquid-grid-viscosity-black",
+                        &self.pipelines.grid_viscosity,
+                        &self.binds.grid[black_slot],
+                        red_black,
+                    );
+                }
             }
-
-            self.project(&mut pass);
+            self.project(&mut pass, usize::from(self.viscous.is_some()));
             if let Some(band) = &self.band {
                 band.advect(&mut pass, substep + 1 == substeps);
             }
@@ -1902,7 +1995,7 @@ impl GpuLiquidSolver {
                 );
             }
             if let Some(secondary) = &self.pipelines.secondary {
-                if self.cluster_interval(substep, substeps) != 0 {
+                if self.cellular.is_none() && self.cluster_interval(substep, substeps) != 0 {
                     let bind = &self.binds.whitewater[sim_index];
                     dispatch(
                         &mut pass,
@@ -1926,6 +2019,11 @@ impl GpuLiquidSolver {
                     &self.binds.whitewater[sim_index],
                     whitewater,
                 );
+                if let Some(cellular) = &self.cellular
+                    && self.cluster_interval(substep, substeps) != 0
+                {
+                    cellular.encode(&mut pass, sim_index);
+                }
                 dispatch(
                     &mut pass,
                     "liquid-spawn-spray",
@@ -3231,12 +3329,40 @@ pub fn measure_mac_pressure_wave_residual(
     wave_period_cells: u32,
     sor_iters: u32,
 ) -> FluidResult<(f64, f64)> {
+    measure_wave(ctx, res, wave_period_cells, sor_iters, false, false)
+}
+
+/// Measure a MAC pressure mode using the production V-cycle PCG solve.
+/// A closed tank has no atmospheric Dirichlet row.
+pub fn measure_mgpcg_wave_residual(
+    ctx: Arc<GpuContext>,
+    res: [u32; 3],
+    period: u32,
+    iters: u32,
+    closed: bool,
+) -> FluidResult<(f64, f64)> {
+    measure_wave(ctx, res, period, iters, true, closed)
+}
+
+fn measure_wave(
+    ctx: Arc<GpuContext>,
+    res: [u32; 3],
+    wave_period_cells: u32,
+    sor_iters: u32,
+    v6: bool,
+    closed: bool,
+) -> FluidResult<(f64, f64)> {
     let domain = DomainConfig {
         resolution: res,
         domain_min: [0.0; 3],
         domain_max: res.map(|n| n as f32),
-        boundaries: BoundaryMask::open_top(),
+        boundaries: if closed {
+            BoundaryMask::all_closed()
+        } else {
+            BoundaryMask::open_top()
+        },
         liquid: LiquidConfig {
+            v6,
             pressure_iters: sor_iters,
             max_particles: 1,
             whitewater: crate::WhitewaterConfig {
@@ -3287,7 +3413,7 @@ pub fn measure_mac_pressure_wave_residual(
     let mut encoder = ctx.device.create_command_encoder(&Default::default());
     {
         let mut pass = encoder.begin_compute_pass(&Default::default());
-        solver.project(&mut pass);
+        solver.project(&mut pass, 0);
     }
     ctx.queue.submit(Some(encoder.finish()));
     let projected = ctx.read_buffer_typed::<[f32; 4]>(&solver.grid.vel, len)?;
@@ -3415,6 +3541,134 @@ mod tests {
 #[cfg(test)]
 mod sealed_links {
     use super::*;
+
+    #[test]
+    fn spray_birth_phase_controls_one_swept_drift() {
+        let ctx = GpuContext::acquire().unwrap();
+        let mut domain = DomainConfig {
+            resolution: [8; 3],
+            domain_min: [0.; 3],
+            domain_max: [0.08; 3],
+            gravity: [0.; 3],
+            fps: 100.,
+            ..Default::default()
+        };
+        domain.liquid.v6 = true;
+        domain.liquid.whitewater.enabled = true;
+        domain.liquid.whitewater.max_particles = 64;
+        domain.liquid.foam.enabled = true;
+        domain.liquid.max_particles = 64;
+        let mut s = GpuLiquidSolver::new(ctx.clone(), domain).unwrap();
+        // Force coincident foam requests in dry air. These should be
+        // born as mist, with independent substep phases and directions.
+        let p = GpuParticle {
+            pos_mass: [0.04, 0.04, 0.04, 0.001],
+            vel_vol: [1., 0., 0., 1e-6],
+            c2_flags: [0., 0., 0., f32::from_bits(5 | (1 << 19))],
+            ..Default::default()
+        };
+        s.append_particles(&[p; 64]).unwrap();
+        let dt = 0.01;
+        s.write_sim_uniforms(1, 0, 0., dt);
+        s.write_collider_uniforms(&[], 0, 1, 0.).unwrap();
+        let run = || {
+            // Drift consumes the one-shot request bit. Replay from identical parents.
+            ctx.queue
+                .write_buffer(&s.particles, 0, cast_slice(&[p; 64]));
+            let mut encoder = ctx.device.create_command_encoder(&Default::default());
+            encoder.clear_buffer(&s.whitewater, 0, None);
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                dispatch(
+                    &mut pass,
+                    "birth",
+                    &s.pipelines.secondary.as_ref().unwrap().spawn,
+                    &s.binds.whitewater[0],
+                    (1, 1, 1),
+                );
+                dispatch(
+                    &mut pass,
+                    "sweep",
+                    &s.pipelines.advect,
+                    &s.binds.collider[0],
+                    (1, 1, 1),
+                );
+            }
+            ctx.queue.submit([encoder.finish()]);
+            ctx.read_buffer_typed::<PackedDrop>(&s.whitewater, 64)
+                .unwrap()
+        };
+        let records = run();
+        assert_eq!(records, run(), "slot and substep must replay");
+        let mut bins = [0; 8];
+        let mut transverse = 0.;
+        for (i, raw) in records.into_iter().enumerate() {
+            let w = s.unpack_drop(i, raw).unwrap().drop;
+            assert_eq!(w.vel_kind[3], 0.);
+            let born = w.meta[2];
+            assert!(born > 0. && born < dt);
+            bins[(born * 8. / dt) as usize] += 1;
+            transverse += w.vel_kind[1].abs();
+            for a in 0..3 {
+                let expected = p.pos_mass[a] + (dt - born) * w.vel_kind[a];
+                assert!((w.pos_life[a] - expected).abs() < 2e-6);
+            }
+        }
+        assert!(bins.iter().all(|&n| n > 0), "{bins:?}");
+        assert!(transverse > 1.);
+    }
+
+    #[test]
+    fn closed_tank_removes_uniform_compression_and_pins_the_gauge() {
+        let ctx = GpuContext::acquire().unwrap();
+        let mut domain = DomainConfig {
+            resolution: [8; 3],
+            domain_min: [0.; 3],
+            domain_max: [0.08; 3],
+            boundaries: BoundaryMask::all_closed(),
+            ..Default::default()
+        };
+        domain.liquid.v6 = true;
+        domain.liquid.max_particles = 1;
+        domain.liquid.whitewater.enabled = false;
+        domain.liquid.pressure_iters = 16;
+        let mut solver = GpuLiquidSolver::new(ctx.clone(), domain).unwrap();
+        solver.pressure_initialized = true;
+        // Uniform excess mass requests a source everywhere, impossible with
+        // sealed walls. Add one internal face impulse to force a nonzero solve.
+        let mut state = vec![[0_f32, 0., 0., 1.5]; 9 * 9 * 9];
+        state[4 + 9 * (4 + 9 * 4)][0] = 0.25;
+        let mut control: Vec<f32> = Vec::new();
+        for mass in [1.0, 1.5] {
+            for face in &mut state {
+                face[3] = mass;
+            }
+            ctx.queue
+                .write_buffer(&solver.grid.vel, 0, cast_slice(&state));
+            ctx.queue
+                .write_buffer(&solver.grid.vel_rhs, 0, cast_slice(&state));
+            ctx.queue
+                .write_buffer(&solver.grid.pressure, 0, cast_slice(&[50_f32; 512]));
+            solver.write_pressure_uniforms(0.001);
+            let mut encoder = ctx.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                solver.project(&mut pass, 0);
+            }
+            ctx.queue.submit([encoder.finish()]);
+            let pressure = ctx
+                .read_buffer_typed::<f32>(&solver.grid.pressure, 512)
+                .unwrap();
+            assert_eq!(pressure[0], 0.);
+            assert!(pressure.iter().any(|p| p.abs() > 10.));
+            if !control.is_empty() {
+                for (&p, &q) in pressure.iter().zip(&control) {
+                    assert!((p - q).abs() < 0.1, "{p} vs {q}");
+                }
+            }
+            control = pressure;
+        }
+    }
 
     #[test]
     fn sealed_face_blocks_pressure_gradient() {

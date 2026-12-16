@@ -30,6 +30,12 @@ fn header() -> u32 {
   return select(0u, 1u + params.band.z + params.band.w, params.band.z != 0u);
 }
 
+// V6 keeps a full virtual address in the spare scalar field and the
+// corresponding case in lane 3 of the dead splat. No 24-bit grid limit.
+fn edge_base(i: u32) -> u32 {
+  return header() + i * select(3u, 4u, params.caps.w == 2u);
+}
+
 fn cell_index(x: u32, y: u32, z: u32) -> u32 {
   if (params.band.z == 0u) { return x + params.grid_dims.x * (y + params.grid_dims.y * z); }
   let page = edge_slots[1u + x / 8u + params.band.x * (y / 8u + params.band.y * (z / 8u))];
@@ -95,7 +101,7 @@ fn emit_vertex(a: vec3<u32>, axis: u32) {
   let blend = select(select(t, 0.0, abs(vb.w) < 1e-4), 1.0, abs(va.w) < 1e-4);
   let near = select(0.0, 1.0, min(va.w, vb.w) < 0.0);
   let vi = atomicAdd(&counters[0], 1u);
-  edge_slots[header() + lo * 3u + axis] = vi;
+  edge_slots[edge_base(lo) + axis] = vi;
   if (vi >= params.caps.x) { atomicOr(&counters[5], 2u); return; }
   // Normals are rebuilt once after constrained filtering, never six
   // trilinear gradient probes per duplicate triangle corner.
@@ -119,7 +125,10 @@ fn classify_active_cells(@builtin(global_invocation_id) gid: vec3<u32>, @builtin
   } else {
     let live = edge_slots[0];
     if (live > params.band.w) {
-      if (linear == 0u) { atomicOr(&counters[5], 8u); }
+      if (linear == 0u) {
+        atomicStore(&counters[4], live);
+        atomicOr(&counters[5], 8u);
+      }
       return;
     }
     let slot = linear / 512u;
@@ -148,7 +157,10 @@ fn classify_active_cells(@builtin(global_invocation_id) gid: vec3<u32>, @builtin
   let s = atomicAdd(&counters[2], 1u);
   if (s < params.grid_dims.w) {
     let ci = x + nx * (y + ny * z);
-    if (params.caps.w!=0u) {
+    if (params.caps.w == 2u) {
+      active_cells[s] = ci;
+      edge_slots[edge_base(linear) + 3u] = mask;
+    } else if (params.caps.w == 1u) {
       active_cells[s] = ci | (mask<<24u);
     } else {
       active_cells[2u*s] = ci;
@@ -173,7 +185,12 @@ fn extract_triangles(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   var ci: u32;
   var mask: u32;
-  if (params.caps.w!=0u) {
+  if (params.caps.w == 2u) {
+    ci = active_cells[idx];
+    let dims = params.grid_dims.xyz;
+    let slot = cell_index(ci % dims.x, (ci / dims.x) % dims.y, ci / (dims.x * dims.y));
+    mask = edge_slots[edge_base(slot) + 3u];
+  } else if (params.caps.w == 1u) {
     let packed=active_cells[idx];
     ci=packed&0xffffffu;
     mask=packed>>24u;
@@ -212,7 +229,7 @@ fn extract_triangles(@builtin(global_invocation_id) gid: vec3<u32>) {
       let e = edge_canonical(u32(tri_table[row + 3u * t + j]));
       let p = vec3<u32>(x, y, z) + corner_offset(e.x);
       // The classic table points into the negative field. Reverse once.
-      out_indices[3u * (base + t) + 2u - j] = edge_slots[header() + cell_index(p.x, p.y, p.z) * 3u + e.z];
+      out_indices[3u * (base + t) + 2u - j] = edge_slots[edge_base(cell_index(p.x, p.y, p.z)) + e.z];
     }
   }
 }

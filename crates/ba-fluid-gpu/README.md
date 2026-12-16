@@ -1,5 +1,59 @@
 # GPU liquids
 
+## Opt-in V6 liquid path
+
+Set `"v6":true` in the recipe (`domain.liquid.v6 = true` in Rust). Omitting
+the field keeps the previous presets and their serialized defaults. For example:
+
+```sh
+ba fluid solve --scene blood_spray --preset blood --frames 48 \
+  --recipe '{"v6":true,"pressure_iters":16,"foam":false,"meshing":{"surface_scale":2}}' \
+  --out-dir ./v6-jet
+```
+
+* **Pressure.** `pressure_iters` counts Krylov iterations per projection
+  instead of tile SOR sweeps. Each applies a geometric V-cycle with
+  red/black smoothing, summed residual restriction and constant prolongation.
+  The coarse operator includes cut-face weights and the ghost-fluid
+  diagonal. The surface crossing is estimated from interpolated occupancy;
+  the pressure jump uses the carrier surface tension. A wholly Neumann
+  tank removes the mean residual and pins the first active cell. This is
+  one global gauge, not per-component handling of disconnected sealed pockets.
+* **Viscosity.** Nonzero `viscosity_iters` projects before the variable
+  stress solve and again afterwards. The second solve omits the surface
+  jump and density source. Jacobi sweeps approximate backward Euler;
+  increase the sweep count for large viscosity or small voxels.
+* **Markers.** One simultaneous separation pass precedes transfer. Markers
+  with at most two neighbours inside a cell radius travel ballistically
+  until supported again. Their mass stays on the particles, outside grid
+  deposition and surface reconstruction. RK3 moves supported positions;
+  the APIC affine map is bounded separately from momentum.
+* **Foam.** With foam and clumping enabled, five compliant particle
+  iterations act tangentially at the interface or in 3D in thick foam.
+  Dense bins use seven deterministic representatives and total population.
+  Each substep checks signed normal distance and a two-sided crossing
+  against the MAC occupancy surface. Detached films lose their optical
+  history and become short-lived ballistic mist. Spray births are spread
+  deterministically over the substep, including the collision sweep.
+  `foam:false` creates no cellular buffers or pipelines. Blood can still
+  carry its independent ballistic spray; `whitewater:false` disables both.
+* **Surface.** Half-pitch extraction grows the physical 8³ page pool from
+  the compacted count. The virtual directory remains dense. The initial
+  256-page pool grows with a 25% margin up to the binding and scene limits;
+  exhaustion is an explicit error. Reconstruction uses centroid-weighted covariance,
+  a particle-centred coverage floor for supported thin sheets,
+  volume-normalized ellipsoids and narrow-band morphological
+  closing with smoothing. `liquid_live_bytes()` reports allocated buffer
+  lengths; `liquid_buffer_bytes()` includes the planned high-water limit.
+
+Run `cargo run --release -p ba-fluid-gpu --example compare_liquid` for
+matched warm-frame timings, or `cargo test -p ba-fluid-gpu --test v6_pressure
+-- --nocapture` for relative L2 divergence of manufactured waves. A V-cycle
+costs more than a SOR sweep. Compare frame time as well as residual; the
+Krylov vectors and viscous passes still span the pressure domain even when
+only a few surface pages are active.
+
+
 ## Start with a recipe or raw values
 
 `ba fluid presets` and `ba.fluid.presets()` return the physical configuration, surface settings and optics for each recipe. Available: `water`, `blood` (`arterial_blood`), `thick_blood`, `slime`, `goo` (`ooze`), `honey`, `oil`, `milk`, `mercury`, `custom`. Staging a scene and choosing a liquid are independent.

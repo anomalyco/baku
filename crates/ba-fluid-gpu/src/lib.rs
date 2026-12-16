@@ -46,6 +46,7 @@ mod film_surface;
 pub mod gas_solver;
 pub mod gpu_context;
 pub mod liquid_solver;
+pub use liquid_solver::measure_mgpcg_wave_residual;
 pub mod materials;
 pub mod mc_tables;
 pub mod mesher;
@@ -96,7 +97,21 @@ pub mod shaders {
     pub type ShaderEntryPoints = (&'static str, &'static [&'static str]);
 
     /// Number of standalone WGSL shaders shipped with the crate.
-    pub const SHADER_COUNT: usize = 20;
+    pub const SHADER_COUNT: usize = 24;
+
+    pub const SEPARATION: &str = include_str!("../shaders/separation.wgsl");
+    pub const MGPCG: &str = include_str!("../shaders/mgpcg.wgsl");
+    pub const VISCOUS: &str = concat!(
+        include_str!("../shaders/aperture.wgsl"),
+        include_str!("../shaders/viscous.wgsl")
+    );
+    pub const CELLULAR: &str = concat!(
+        include_str!("../shaders/packed_drop.wgsl"),
+        "\n",
+        include_str!("../shaders/whitewater.wgsl"),
+        "\n",
+        include_str!("../shaders/cellular.wgsl")
+    );
 
     /// Conservative grid interior and surface marker resampling.
     pub const NARROW_BAND: &str = include_str!("../shaders/narrow_band.wgsl");
@@ -176,6 +191,10 @@ pub mod shaders {
 
     /// Every standalone shader as `(name, WGSL source)`, in pipeline order.
     pub static ALL_SHADERS: [ShaderSource; SHADER_COUNT] = [
+        ("separation", SEPARATION),
+        ("mgpcg", MGPCG),
+        ("viscous", VISCOUS),
+        ("cellular", CELLULAR),
         ("narrow_band", NARROW_BAND),
         ("liquid_p2g", LIQUID_P2G),
         ("liquid_grid_update", LIQUID_GRID_UPDATE),
@@ -201,6 +220,47 @@ pub mod shaders {
     /// Compute entry point names of every standalone shader, in the same order
     /// as [`ALL_SHADERS`].
     pub static SHADER_ENTRY_POINTS: [ShaderEntryPoints; SHADER_COUNT] = [
+        (
+            "separation",
+            &[
+                "clear_bins",
+                "bin_markers",
+                "classify_markers",
+                "relax_markers",
+            ],
+        ),
+        (
+            "mgpcg",
+            &[
+                "coarsen",
+                "residual",
+                "compatibility",
+                "balance",
+                "red",
+                "black",
+                "restrict_residual",
+                "prolong",
+                "dot_rz",
+                "beta",
+                "direction",
+                "apply_matrix",
+                "alpha",
+                "update",
+                "read_gauge",
+                "pin_gauge",
+            ],
+        ),
+        ("viscous", &["freeze", "jacobi"]),
+        (
+            "cellular",
+            &[
+                "clear_foam_bins",
+                "bin_foam",
+                "foam_lambda",
+                "foam_correct",
+                "foam_finish",
+            ],
+        ),
         (
             "narrow_band",
             &[
@@ -301,6 +361,8 @@ pub mod shaders {
                 "finalize_sdf",
                 "smooth_sdf_narrow_band",
                 "smooth_page",
+                "dilate_sdf",
+                "erode_sdf",
                 "volume_histogram",
                 "match_volume",
                 "apply_volume_and_solids",
@@ -507,7 +569,7 @@ mod tests {
 
     #[test]
     fn shader_table_is_complete() {
-        assert_eq!(shaders::SHADER_COUNT, 20);
+        assert_eq!(shaders::SHADER_COUNT, 24);
         assert_eq!(shaders::all_shaders().len(), shaders::SHADER_COUNT);
         assert_eq!(shaders::SHADER_ENTRY_POINTS.len(), shaders::SHADER_COUNT);
         for &(name, source) in shaders::all_shaders() {

@@ -55,6 +55,8 @@ struct GpuSimParams {
 //   bits 3..18 legacy 16-bit per-second hazard phase accumulator
 //   bits 19..20 spawn kind: 0 spray, 1 foam, 2 bubble, 3 spray stripped by the air
 //   bit 21     spawn edge flag (obstacle/closed-domain-wall edge birth)
+//   bit 22     live but isolated primary (V6)
+const FLAG_ISOLATED: u32 = 1u << 22u;
 const FLAG_ALIVE: u32 = 1u;
 const FLAG_STUCK: u32 = 2u;
 const FLAG_SPAWN: u32 = 4u;
@@ -362,6 +364,61 @@ fn gather_face(axis: u32, base: vec3<i32>, frac: vec3<f32>, old: f32, inv_dx: f3
   return Fit(u / weight, prev / weight, row * inv_dx);
 }
 
+// Scale the entire matrix, including rank-deficient shear. Unlike clamping
+// entries, a scalar preserves the rotation axis and commutes with a change
+// of basis. Limit the norm first so the determinant cannot overflow.
+fn bound_affine(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, dt: f32) -> mat3x3<f32> {
+  let norm2 = dot(a,a) + dot(b,b) + dot(c,c);
+  if (!(norm2 < 3e38)) { return mat3x3<f32>(); }
+  let limit = min(600.0, 50.0 / max(dt,1e-9));
+  let s = min(1.0, limit / sqrt(max(norm2,1e-20)));
+  let m = mat3x3<f32>(a*s,b*s,c*s);
+  let det = abs(dot(m[0],cross(m[1],m[2])));
+  if (det > 1e6) { return m * pow(999900.0/det, 1.0/3.0); }
+  return m;
+}
+
+// Sample the same projected MAC B-spline field used for the PIC intercept,
+// without refitting affine moments at the two intermediate RK stages.
+fn trace_face(axis: u32, x: vec3<f32>, fallback: f32) -> f32 {
+  let lane = vec3<u32>(0u,1u,2u) == vec3<u32>(axis);
+  let dims = vec3<f32>(params.grid_dims.xyz);
+  let gp = select(x - vec3<f32>(0.5), clamp(x,vec3<f32>(0.0),dims), lane);
+  let hi = dims + vec3<f32>(lane) - vec3<f32>(3.0);
+  let base = clamp(floor(gp - vec3<f32>(0.5)),vec3<f32>(0.0),hi);
+  let frac = gp - base;
+  let wx = bspline_weights(frac.x);
+  let wy = bspline_weights(frac.y);
+  let wz = bspline_weights(frac.z);
+  var weight = 0.0;
+  var value = 0.0;
+  for (var k = 0u; k < 27u; k++) {
+    let o = vec3<u32>(k % 3u, (k / 3u) % 3u, k / 9u);
+    let w = wx[o.x] * wy[o.y] * wz[o.z];
+    if (w < 1e-9) { continue; }
+    let f = vec3<i32>(base) + vec3<i32>(o);
+    let i = face_index_clamped(f.x, f.y, f.z);
+    if ((bitcast<u32>(grid_vel_prev[i].w) & (1u << axis)) == 0u) { continue; }
+    let u = grid_vel[i][axis];
+    if (!finite_f32(u)) { continue; }
+    weight += w;
+    value += w*u;
+  }
+  if (weight < 1e-5) { return fallback; }
+  return value / weight;
+}
+
+fn trace_velocity(x: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+  return vec3<f32>(trace_face(0u,x,fallback.x), trace_face(1u,x,fallback.y),
+                   trace_face(2u,x,fallback.z));
+}
+
+fn rk3_chord(x: vec3<f32>, k1: vec3<f32>, h: f32) -> vec3<f32> {
+  let k2 = trace_velocity(x + (0.5*h)*k1, k1);
+  let k3 = trace_velocity(x + h*(2.0*k2 - k1), k2);
+  return (k1 + 4.0*k2 + k3) / 6.0;
+}
+
 @compute @workgroup_size(128)
 fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
   let pid = gid.x + gid.y * ng.x * 128u;
@@ -383,6 +440,8 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
     return;
   }
   var flags = flags_in;
+  let v6 = (params.bounds_flags.x & (1u << 10u)) != 0u;
+  let isolated = v6 && (flags_in & FLAG_ISOLATED) != 0u;
 
   let dx = max(params.domain_min_dx.w, 1.0e-9);
   let inv_dx = grid_inv_dx();
@@ -413,14 +472,20 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
   let w = gather_face(2u, vec3<i32>(base_c.x, base_c.y, base_f.z), vec3<f32>(frac_c.x, frac_c.y, frac_f.z), vel.z, inv_dx);
   let v_pic = vec3<f32>(u.pic, v.pic, w.pic);
   let v_prev = vec3<f32>(u.prev, v.prev, w.prev);
-  let c_row0 = u.row;
-  let c_row1 = v.row;
-  let c_row2 = w.row;
+  var affine = mat3x3<f32>(u.row,v.row,w.row);
+  if (v6) {
+    affine = bound_affine(u.row,v.row,w.row,dt);
+    if (isolated) { affine = mat3x3<f32>(); }
+  }
+  let c_row0 = affine[0];
+  let c_row1 = affine[1];
+  let c_row2 = affine[2];
 
   // ---- APIC / FLIP Blend ----
   let flip = clamp(params.rheology.z, 0.0, 1.0);
   let v_flip = vel + (v_pic - v_prev);
   var v_new = mix(v_pic, v_flip, flip);
+  if (isolated) { v_new = vel + (params.gravity_dt.xyz + params.force_field.xyz)*dt; }
   if (!finite_v3(v_new)) {
     v_new = vec3<f32>(0.0);
   }
@@ -433,6 +498,8 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
       v_new *= max_speed / spd;
     }
   }
+
+  let pre_contact = v_new;
 
   // Surface/interface fields are shared by the legacy spray test and the foam
   // births below. Cell mass is 1 in liquid and near 0 in air.
@@ -572,6 +639,7 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
   var phase = select(phase_prev, hash_u32(pid + params.bounds_flags.z * 2891336453u) & 65535u, p.c1_age.w == 0.0);
   // Mask the legacy accumulator explicitly along with spawn/metadata bits.
   flags &= FLAG_ALIVE | FLAG_STUCK;
+  if (isolated) { flags |= FLAG_ISOLATED; }
 
   let speed = length(v_new);
 
@@ -662,7 +730,7 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
   var wants_spawn = false;
   var spawn_kind = KIND_SPRAY;
   var spawn_edge = false;
-  if (AERATION && total_rate_s > 0.0) {
+  if (AERATION && !isolated && total_rate_s > 0.0) {
     phase += u32(clamp(round(total_rate_s * dt * 65536.0), 0.0, 4.0e9));
     if (phase >= 65536u && sum_rate_s > 0.0) {
       wants_spawn = true;
@@ -691,7 +759,8 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
   }
   flags = select(flags & ~FLAG_STUCK, flags | FLAG_STUCK, stuck);
 
-  let c_lim = vec3<f32>(200.0);
+  // Keep the V5 per-component bound only on the legacy path.
+  let c_lim = vec3<f32>(select(200.0,600.0,v6));
   p.pos_mass = vec4<f32>(pos, p.pos_mass.w);
   p.vel_vol = vec4<f32>(v_new, p.vel_vol.w);
   p.c0_wet = vec4<f32>(clamp(c_row0, -c_lim, c_lim), clamp(wetness, 0.0, 1.0));
@@ -700,10 +769,20 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
   if ((PHASES && params.densities.x > 0.0) && particles[pid].c1_age.w < 0.0) {
     p.c1_age.w = particles[pid].c1_age.w;
   }
+  // G2P determines momentum. Only the position follows the RK3 chord,
+  // with the particle-local wall slip/adhesion correction applied once.
+  var transport = v_new;
+  if (v6 && !isolated) {
+    let chord = rk3_chord(rel, v_pic, dt*inv_dx) + (v_new - pre_contact);
+    if (finite_v3(chord)) {
+      transport = chord * min(1.0, max_speed / max(length(chord),1e-9));
+    }
+  }
+
   // No rigid sweep, birth records or exchange pairs need the old
   // position in a bare single-phase domain. Avoid a second 80-byte pass.
   if (!AERATION && !PHASES && (params.bounds_flags.x&256u)!=0u) {
-    let b=domain_boundary(pos+v_new*dt,v_new,dx,0.0,params.domain_min_dx.xyz,
+    let b=domain_boundary(pos+transport*dt,v_new,dx,0.0,params.domain_min_dx.xyz,
                           params.domain_max_inv_dx.xyz,params.bounds_flags.x);
     p.pos_mass=vec4<f32>(b.pos,p.pos_mass.w);
     var velocity=b.vel;
@@ -718,6 +797,12 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
       atomicAdd(&counters[1],1u);
     }
     atomicMax(&counters[6],u32(length(velocity)*4096.0));
+  } else if (v6) {
+    // 8 summary + 16 band words precede the shared-drift scratch.
+    let j = 24u + 3u*pid;
+    atomicStore(&counters[j], bitcast<u32>(transport.x));
+    atomicStore(&counters[j+1u], bitcast<u32>(transport.y));
+    atomicStore(&counters[j+2u], bitcast<u32>(transport.z));
   }
   particles[pid] = p;
 }

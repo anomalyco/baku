@@ -168,6 +168,46 @@ fn hash32(n: u32) -> u32 {
   return h ^ (h >> 16u);
 }
 
+// Signed normal distance in MAC cells to the same occupancy isosurface
+// used for surface locking. A density tail in air is not a free surface:
+// require an actual crossing along the normal within the band as well as
+// the local first-order distance bound. Positive phi points into air.
+const FOAM_ISO: f32 = 0.42;
+const FOAM_BAND: f32 = 0.35;
+const MIST_RADIUS: f32 = 0.00007;
+const MIST_LIFETIME: f32 = 0.065;
+fn liquid_phase(g: vec3<f32>, s: vec4<f32>) -> f32 {
+  let slope = max(length(s.xyz), 1e-5);
+  let phi = (FOAM_ISO - s.w) / slope;
+  // A clamped MAC sample continues the last cell through a closed wall.
+  // It cannot support a free film: the two-sided normal stencil must fit
+  // inside the cell-centre lattice. Keep genuinely submerged gas.
+  let mask = params.bounds_flags.x;
+  let guard = 0.5 + FOAM_BAND;
+  let hi = vec3<f32>(params.grid_dims.xyz) - g;
+  let low_closed = (vec3<u32>(1u,4u,16u) & vec3<u32>(mask)) != vec3<u32>(0u);
+  let high_closed = (vec3<u32>(2u,8u,32u) & vec3<u32>(mask)) != vec3<u32>(0u);
+  if (any((g < vec3<f32>(guard)) & low_closed) || any((hi < vec3<f32>(guard)) & high_closed)) {
+    return select(0.0, 2.0, s.w > 0.85 && phi < -FOAM_BAND);
+  }
+  let outside = select(2.0, 0.0, phi > 0.0);
+  if (abs(phi) > FOAM_BAND) { return outside; }
+  let probe = g - sign(phi) * FOAM_BAND * s.xyz / slope;
+  if (phi * (FOAM_ISO - interface_sample(probe).w) > 0.0) { return outside; }
+  return 1.0;
+}
+
+fn release_film(w: PackedDrop, age: f32) -> PackedDrop {
+  // Keep identity and momentum. Neither the 7-bit carried density nor
+  // the 6-bit optical fade is a property of free-flying mist.
+  var out = w;
+  out.x &= POS_MASK;
+  out.y &= 0x1fffffffu;
+  let radius = min(MIST_RADIUS, 0.35 * drop_radius(w, radius_limit()));
+  let lifetime = min(drop_lifetime(w, params.extra.w), age + MIST_LIFETIME);
+  return set_motion(out, drop_velocity(w), 0.0, radius, radius_limit(), lifetime, params.extra.w);
+}
+
 // Kick and retire before allocating any births. A tracked record remains in
 // the same slot through spray -> entrained bubble -> surface foam transitions.
 @compute @workgroup_size(64)
@@ -179,6 +219,7 @@ fn step_whitewater(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_wor
   let w = whitewater[slot];
   if (!drop_live(w)) { return; }
   let foam_enabled = params.foam_b.w > 0.0;
+  let cellular = foam_enabled && (params.bounds_flags.x & 1024u) != 0u;
   let clump = clamp(params.foam_b.y, 0.0, 1.0);
   let old_kind = drop_kind(w);
   var lifetime = drop_lifetime(w,params.extra.w);
@@ -192,7 +233,10 @@ fn step_whitewater(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_wor
   let fx = n.x + 1u;
   let fxy = fx * (n.y + 1u);
   let f = c.x + c.y * fx + c.z * fxy;
-  let grid = grid_vel[f];
+  var flow = vec3<f32>(0.0);
+  if (foam_enabled || kind != 0.0) {
+    flow = 0.5 * (grid_vel[f].xyz + vec3<f32>(grid_vel[f + 1u].x, grid_vel[f + fx].y, grid_vel[f + fxy].z));
+  }
   let surface = interface_sample(g);
   var mass = surface.w;
   let vertical = -params.gravity_dt.xyz/max(length(params.gravity_dt.xyz),1e-6);
@@ -207,6 +251,22 @@ fn step_whitewater(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_wor
   let dx = params.domain_min_dx.w;
   let bubble_max = clamp(params.foam_b.w*0.001,1e-5,max(1e-5,min(0.36*dx,params.witness_max.w)));
   let foam_life = clamp(1.0 / max(params.foam_b.z, 1e-5), 0.05, 30.0);
+  var record = w;
+  var phase = kind;
+  if (cellular && kind != 0.0) {
+    phase = liquid_phase(g, surface);
+    if (phase == 0.0) {
+      // Release before the velocity kick and before binning for PBF.
+      record = release_film(w, age);
+      radius = drop_radius(record, radius_limit());
+      lifetime = drop_lifetime(record, params.extra.w);
+      life = lifetime - age;
+      kind = 0.0;
+      mass = 0.0;
+    } else if (phase == 2.0) {
+      kind = 2.0;
+    }
+  }
   if (foam_enabled) {
     if (kind == 0.0 && mass > 0.68 && age > 0.04) {
       // Re-entry after a short separation interval. Dissolve most impacts;
@@ -217,7 +277,7 @@ fn step_whitewater(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_wor
       } else {
         life = 0.0;
       }
-    } else if (kind == 2.0 && mass < 0.53) {
+    } else if (kind == 2.0 && select(mass < 0.53, phase == 1.0, cellular)) {
       // Bubble reaches the free surface and becomes surface foam.
       kind = 1.0;
       // Whitewater lifetime is a hard upper bound for every kind.
@@ -225,8 +285,24 @@ fn step_whitewater(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_wor
         life = foam_life;
         lifetime = age + life;
       }
-      radius = min(bubble_max, radius * (1.0 + 0.12 * clump));
-    } else if (kind == 1.0 && mass < 0.025) {
+      if (cellular && dot(surface.xyz,surface.xyz) > 0.0025) {
+        // Re-emit a bursting bubble as fine mist. Keep its slot, birth and
+        // lifetime cap: a splash cannot replenish the pool indefinitely.
+        let outward = normalize(surface.xyz);
+        let capillary = sqrt(max(0.0,params.fluid_phys.w) /
+                             max(1e-6,params.fluid_phys.x*radius));
+        let slip = dot(v-flow,outward);
+        let burst = (hash32(slot ^ bitcast<u32>(w.birth)) & 15u) == 0u;
+        if (slip > max(0.35,capillary) || (burst && capillary > 0.2)) {
+          kind = 0.0;
+          record = release_film(w, age);
+          radius = min(drop_radius(record, radius_limit()), max(params.extra.y,0.18*radius));
+          lifetime = min(lifetime, drop_lifetime(record,params.extra.w));
+          v += outward*min(1.5,capillary);
+        }
+      }
+      if (kind == 1.0) { radius = min(bubble_max, radius * (1.0 + 0.12 * clump)); }
+    } else if (!cellular && kind == 1.0 && mass < 0.025) {
       // A detached film has no raft to support it. Check below the
       // interface before releasing it as a ballistic droplet, including
       // slow parcels that would otherwise hang in air and scatter light.
@@ -235,7 +311,7 @@ fn step_whitewater(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_wor
         radius *= 0.68;
       }
     }
-    if (kind == 1.0 && mass > 0.99) { kind = 2.0; }
+    if (!cellular && kind == 1.0 && mass > 0.99) { kind = 2.0; }
   } else if (mass > 0.68 && age > 0.04) {
     life = 0.0;
   }
@@ -247,11 +323,29 @@ fn step_whitewater(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_wor
     // Quadratic sphere drag in the wind frame. The implicit denominator
     // prevents reversal at high speed or very small radii.
     let wind = params.force_field.xyz;
-    let relative = v + dt * params.gravity_dt.xyz - wind;
-    let k = 1.2 * params.whitewater_cfg.z / (params.fluid_phys.x * max(radius, 1e-5));
-    v = wind + relative / (1.0 + k * dt * length(relative));
+    if (cellular) {
+      let wet = smoothstep(0.42,0.86,mass);
+      let carrier = mix(wind,flow,wet);
+      let slip = v - carrier + (1.0-wet)*dt*params.gravity_dt.xyz;
+      // Above a gas Weber number of 12, track a representative stable
+      // fragment in the same slot instead of allocating daughter drops.
+      let load = 1.2 * (1.0-wet) * dot(slip,slip);
+      if (load > 0.0 && params.fluid_phys.w > 0.0) {
+        radius = min(radius,max(params.extra.y,6.0*params.fluid_phys.w/load));
+      }
+      // Inertial + low-Re mist drag (air viscosity in Pa s). Blend into
+      // liquid resistance on re-entry without applying gravity twice.
+      let r = max(radius,1e-5);
+      let air = params.whitewater_cfg.z * (1.2*length(slip) + 4.5*1.81e-5/r)
+              / (params.fluid_phys.x*r);
+      let resistance = mix(air,32.0+5.0*length(slip),wet);
+      v = carrier + slip/(1.0+dt*resistance);
+    } else {
+      let relative = v + dt * params.gravity_dt.xyz - wind;
+      let k = 1.2 * params.whitewater_cfg.z / (params.fluid_phys.x * max(radius, 1e-5));
+      v = wind + relative / (1.0 + k * dt * length(relative));
+    }
   } else {
-    let flow = 0.5 * (grid.xyz + vec3<f32>(grid_vel[f + 1u].x, grid_vel[f + fx].y, grid_vel[f + fxy].z));
     let gravity = params.gravity_dt.xyz;
     var rise = 0.0;
     if (foam_enabled && kind == 2.0) {
@@ -272,7 +366,7 @@ fn step_whitewater(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_wor
     if (kind == 1.0) {
       let slope = length(surface.xyz);
       let normal = select(up,surface.xyz/max(slope,1e-5),slope>0.05);
-      let lock = clamp((mass-0.42)/max(slope,0.25),-0.5,0.5);
+      let lock = clamp((select(mass,surface.w,cellular)-FOAM_ISO)/max(slope,0.25),-0.5,0.5);
       drift = 95.0*dx*lock*normal;
       if (CARBONATED && dot(normal,up)>0.0) {
         // Repulsive pressure in packed rafts balances the interface
@@ -282,18 +376,41 @@ fn step_whitewater(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_wor
         let lift=packed*smoothstep(0.12,0.8,support);
         drift+=up*dx*(62.0*lift);
       }
-      v = mix(v, flow + drift, 1.0 - exp(-105.0 * dt));
+      if (cellular) {
+        let slip = v - flow - drift;
+        v = flow + drift + slip/(1.0 + dt*(105.0 + 5.0*length(slip)));
+      } else {
+        v = mix(v, flow + drift, 1.0 - exp(-105.0 * dt));
+      }
       // Integrate the slower tangent relaxation on its own clock. Both
       // the surface constraint and the swept drift still run every CFL step.
       let interval=params.bounds_flags.y>>17u;
-      if (interval!=0u) {
+      if (cellular && slope > 0.05) {
+        // One damped Newton projection towards the 0.42 isosurface.
+        // Correct only normal slip; preserve flow, tangential motion
+        // and the additional lift of a deep carbonated head. The sweep
+        // integrates this velocity, never teleporting across a collider.
+        let project = (1.0-exp(-95.0*dt))*dx*lock/max(dt,1e-6);
+        let lift = dot(drift,normal)-95.0*dx*lock;
+        v += normal*(project + lift - dot(v-flow,normal));
+      }
+      if (!cellular && interval!=0u) {
         v += (1.0-exp(-105.0*dt*f32(interval)))*30.0*dx*clump*raft(c,g,radius/dx,normal);
       }
     } else {
-      v = mix(v, flow + drift, 1.0 - exp(-32.0 * dt));
+      if (cellular) {
+        // Ramp buoyancy down across the interface. Relax toward terminal
+        // rise in the moving liquid frame with implicit quadratic drag.
+        let carrier = flow + drift*smoothstep(0.42,0.86,mass);
+        let relative = v - carrier;
+        let resistance = 32.0 + 5.0*length(relative);
+        v = carrier + relative/(1.0 + dt*resistance);
+      } else {
+        v = mix(v, flow + drift, 1.0 - exp(-32.0 * dt));
+      }
     }
   }
-  whitewater[slot]=set_motion(w,v,kind,radius,radius_limit(),lifetime,params.extra.w);
+  whitewater[slot]=set_motion(record,v,kind,radius,radius_limit(),lifetime,params.extra.w);
 }
 
 // Deterministic 64-slot free lists. A ballot using portable shared words
@@ -400,6 +517,28 @@ fn spawn_whitewater(
       // and parent then receive exactly one swept drift.
       var record:PackedDrop;
       record.birth=params.extra.x;
+      if ((params.bounds_flags.x & 1024u) != 0u) {
+        if (kind != 0.0) {
+          kind = liquid_phase(g, interface_sample(g));
+          if (kind == 0.0) {
+            radius = min(MIST_RADIUS, 0.35 * radius);
+            lifetime = min(lifetime, MIST_LIFETIME);
+          }
+        }
+        if (kind == 0.0) {
+          // Sample independent birth phase and transverse scatter. Do not
+          // offset the position here: the collider pass sweeps only the
+          // remaining fraction of this substep from the actual parent.
+          let key = hash32(seed ^ hash32(slot + 731u));
+          let u = (f32(key & 65535u) + 0.5) / 65536.0;
+          let dt = params.gravity_dt.w;
+          record.birth += (1.0 - u) * dt;
+          let jitter = vec3<f32>(vec3<u32>(key>>16u,key>>24u,hash32(key)) & vec3<u32>(255u))/127.5 - 1.0;
+          let axis = vel / max(length(vel),1e-6);
+          vel += (jitter - dot(jitter,axis)*axis) * (0.06 * speed);
+          vel += (u * dt) * params.gravity_dt.xyz;
+        }
+      }
       if(kind==1.0){record.x=7u<<29u; record.y=7u<<29u;}
       record=set_position(record,g,params.grid_dims.xyz);
       if(lifetime>params.gravity_dt.w){
@@ -443,6 +582,21 @@ fn splat_history(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(num_workg
   if (!drop_live(w)){return;}
   let frame_dt=params.gravity_dt.w*f32(1u+(params.bounds_flags.y&65535u));
   let age=params.extra.x-w.birth+params.gravity_dt.w;
+  if ((params.bounds_flags.x & 1024u) != 0u && drop_kind(w) != 0.0) {
+    // The final sweep may leave the band. Never publish a frame of
+    // detached foam while waiting for the next substep to classify it.
+    let pos = drop_cell(w,params.grid_dims.xyz);
+    let phase = liquid_phase(pos,interface_sample(pos));
+    if (phase == 0.0) {
+      whitewater[i] = release_film(w,age);
+      return;
+    }
+    if (phase == 2.0) {
+      whitewater[i].x = (w.x & POS_MASK) | (2u << 27u);
+      whitewater[i].y = w.y & 0x1fffffffu;
+      return;
+    }
+  }
   let fade=drop_fade(age,drop_lifetime(w,params.extra.w),frame_dt);
   var bits=u32(round(63.0*mix(drop_fraction(w),select(0.0,1.0,drop_kind(w)==1.0),0.35)));
   if (drop_kind(w)!=1.0 && bits<=1u) {bits=0u;}

@@ -1,8 +1,7 @@
 //! P-FLUID-GPU: properties of the pure-Rust + standalone-WGSL fluid host layer.
 //!
-//! These properties exercise every GPU-free entry point of `ba-fluid-gpu` and only
-//! acquire a real `wgpu` device inside `p_fluid_gpu_physics_invariants` (and only when
-//! an adapter exists). The configuration, emitter, collider, `.bfluid` and OpenVDB
+//! GPU properties acquire a real `wgpu` device only when an adapter exists.
+//! The configuration, emitter, collider, `.bfluid` and OpenVDB
 //! paths are pure host code, so they must prove the lazy-initialisation guarantee: a
 //! clean process never creates a `wgpu` instance or device while validating configs,
 //! seeding emitters, round-tripping frames or writing `.vdb` bytes.
@@ -3554,4 +3553,317 @@ fn rigid_mesh_contact_frame() {
     })
     .property_id("P-FLUID-MESH-TWIST")
     .check();
+}
+
+mod v6 {
+    use super::*;
+    use ba_fluid_gpu::{
+        gpu_context::GpuContext, liquid_solver::GpuLiquidSolver, measure_mgpcg_wave_residual,
+        mesher::GpuMesher,
+    };
+    use glam::{DMat3, DVec3, Vec3};
+    use std::sync::Arc;
+
+    fn gpu() -> Option<Arc<GpuContext>> {
+        if !gpu_available() {
+            eprintln!("[P-FLUID-V6] no wgpu adapter; skipping GPU property");
+            return None;
+        }
+        Some(GpuContext::acquire().unwrap())
+    }
+
+    fn domain() -> DomainConfig {
+        let mut d = valid_domain(16, SolverMode::Liquid);
+        d.liquid.v6 = true;
+        d.domain_min = [0.; 3];
+        d.domain_max = [0.16; 3];
+        d.fps = 200.;
+        d.gravity = [0.; 3];
+        d.liquid.flip_ratio = 0.;
+        d.liquid.enable_morton_sort = false;
+        d.liquid.surface_tension = 0.;
+        d.liquid.viscosity = 0.;
+        d.liquid.viscosity_iters = 0;
+        d.liquid.whitewater.enabled = false;
+        d
+    }
+
+    fn block(d: &DomainConfig) -> Vec<GpuParticle> {
+        let mut source = valid_liquid_emitter();
+        source.shape = LiquidEmitterShape::Box {
+            min: [0.04; 3],
+            max: [0.12; 3],
+        };
+        source.jitter = 0.;
+        source.particles_per_cell = 4;
+        source.initial_velocity = [0.; 3];
+        source.emit_particles(d, 0, 42, 4096).unwrap()
+    }
+
+    // Whole periods keep the normal velocity zero at both end walls, so
+    // the same nonzero longitudinal mode is compatible with either gauge.
+    #[tear_pbt::test(profile = "pr")]
+    fn mgpcg_wave_residual() {
+        let Some(ctx) = gpu() else { return };
+        let waves = r#gen::tuple((
+            r#gen::u32_range(12..=23),
+            r#gen::u32_range(11..=19),
+            r#gen::u32_range(13..=21),
+            r#gen::bool(),
+        ));
+        property(waves, |cx, (period, y, z, closed)| {
+            cx.collect(if closed { "Neumann" } else { "open top" });
+            let (initial, residual) =
+                measure_mgpcg_wave_residual(ctx.clone(), [period, y, z], period, 24, closed)
+                    .unwrap();
+            prop_assert!(initial.is_finite() && initial > 0.);
+            prop_assert!(
+                residual >= 0. && residual / initial < 1e-4,
+                "L2 divergence {initial} -> {residual}, closed={closed}"
+            );
+        })
+        .example((17, 15, 19, true))
+        .example((20, 17, 13, false))
+        .runs(4)
+        .suppress_health_check(HealthCheck::TooSlow)
+        .property_id("P-FLUID-V6-MGPCG")
+        .seed(0xBAF6_0001)
+        .check();
+    }
+
+    fn energy(particles: &[GpuParticle]) -> f64 {
+        particles
+            .iter()
+            .map(|p| {
+                let [u, v, w, _] = p.vel_vol;
+                0.5 * f64::from(p.pos_mass[3])
+                    * DVec3::from([u, v, w].map(f64::from)).length_squared()
+            })
+            .sum()
+    }
+
+    // The zero-viscosity twin accounts for the APIC transfer's own
+    // dissipation. mu dt / (rho dx²) = 0.5..1.5 exceeds the explicit CFL.
+    #[tear_pbt::test(profile = "pr")]
+    fn implicit_shear_dissipation() {
+        let Some(ctx) = gpu() else { return };
+        property(
+            r#gen::tuple((f32_in(10.0..=30.), r#gen::usize_range(0..=2))),
+            |_, (mu, axis)| {
+                let mut d = domain();
+                d.liquid.viscosity_iters = 12;
+                let mut seed = block(&d);
+                for p in &mut seed {
+                    let y = p.pos_mass[(axis + 1) % 3];
+                    p.vel_vol[axis] = (std::f32::consts::TAU * y / 0.04).sin();
+                }
+                let after = |mut cfg: DomainConfig, viscosity| {
+                    cfg.liquid.viscosity = viscosity;
+                    let mut solver = GpuLiquidSolver::new(ctx.clone(), cfg).unwrap();
+                    solver.append_particles(&seed).unwrap();
+                    let stats = solver.step_frame(0, 0., &[]).unwrap();
+                    prop_assert_eq!(stats.primary_speed_clamps, 0);
+                    prop_assert_eq!(stats.particle_count as usize, seed.len());
+                    energy(&solver.read_particles().unwrap())
+                };
+                let initial = energy(&seed);
+                let control = after(d.clone(), 0.);
+                let viscous = after(d, mu);
+                prop_assert!(control > 0.01 * initial && control <= initial);
+                prop_assert!(
+                    viscous > 0. && viscous < 0.9 * control,
+                    "initial={initial}, inviscid={control}, mu={mu}: {viscous}"
+                );
+            },
+        )
+        .runs(4)
+        .suppress_health_check(HealthCheck::TooSlow)
+        .property_id("P-FLUID-V6-VISCOSITY")
+        .seed(0xBAF6_0002)
+        .check();
+    }
+
+    fn determinant(p: &GpuParticle) -> f64 {
+        let row = |[x, y, z, _]: [f32; 4]| DVec3::from([x, y, z].map(f64::from));
+        // det(C) = det(C^T); the fourth lanes are metadata.
+        DMat3::from_cols(row(p.c0_wet), row(p.c1_age), row(p.c2_flags)).determinant()
+    }
+
+    #[tear_pbt::test(profile = "pr")]
+    fn apic_determinant() {
+        let Some(ctx) = gpu() else { return };
+        property(
+            r#gen::tuple((f32_in(145.0..=185.), r#gen::bool())),
+            |_, (rate, reverse)| {
+                let mut d = domain();
+                d.fps = 1000.;
+                d.liquid.pressure_iters = 0;
+                let mut seed = block(&d);
+                // Full-rank, trace-free cyclic shear. No uploaded C: the
+                // offending gradient must actually be reconstructed on GPU.
+                for p in &mut seed {
+                    let [x, y, z, _] = p.pos_mass;
+                    p.vel_vol[0] = rate * (y - 0.08);
+                    p.vel_vol[1] = rate * (z - 0.08);
+                    p.vel_vol[2] = if reverse { -rate } else { rate } * (x - 0.08);
+                }
+                let mut legacy = d.clone();
+                legacy.liquid.v6 = false;
+                let mut control = GpuLiquidSolver::new(ctx.clone(), legacy).unwrap();
+                control.append_particles(&seed).unwrap();
+                control.step_frame(0, 0., &[]).unwrap();
+                prop_assert!(
+                    control
+                        .read_particles()
+                        .unwrap()
+                        .iter()
+                        .any(|p| determinant(p).abs() > 1e6)
+                );
+                let mut solver = GpuLiquidSolver::new(ctx.clone(), d.clone()).unwrap();
+                solver.append_particles(&seed).unwrap();
+                for frame in 0..4 {
+                    let stats = solver
+                        .step_frame(frame, frame as f32 * d.frame_dt(), &[])
+                        .unwrap();
+                    prop_assert_eq!(stats.primary_speed_clamps, 0);
+                    let live = solver.read_particles().unwrap();
+                    prop_assert_eq!(live.len(), seed.len());
+                    for p in &live {
+                        prop_assert!(p.pos_mass.iter().chain(&p.vel_vol).all(|v| v.is_finite()));
+                        let det = determinant(p);
+                        prop_assert!(det.abs() <= 1_000_010., "frame {frame}: det(C)={det}");
+                    }
+                    if frame == 0 {
+                        prop_assert!(live.iter().any(|p| determinant(p).abs() > 1e3));
+                    }
+                }
+            },
+        )
+        .example((165., true))
+        .example((165., false))
+        .runs(3)
+        .suppress_health_check(HealthCheck::TooSlow)
+        .property_id("P-FLUID-V6-APIC")
+        .seed(0xBAF6_0003)
+        .check();
+    }
+
+    #[tear_pbt::test(profile = "pr")]
+    fn sparse_surface_parity() {
+        let Some(ctx) = gpu() else { return };
+        property(
+            r#gen::tuple((f32_in(-0.004..=0.004), r#gen::u32_range(1..=3))),
+            |_, (shift, smooth)| {
+                let mut sparse = domain();
+                sparse.resolution = [21, 19, 17];
+                sparse.domain_max = [0.21, 0.19, 0.17];
+                sparse.meshing.surface_scale = 2;
+                sparse.meshing.sdf_smoothing_iters = smooth;
+                // Match pitch and the half-pitch kernel's saturated 3-voxel
+                // support. Seed on the fine grid to stay below both mass caps.
+                let mut dense = sparse.clone();
+                dense.resolution = sparse.resolution.map(|n| 2 * n);
+                dense.meshing.surface_scale = 1;
+                dense.meshing.particle_radius_voxels = 3.;
+                let dx = dense.voxel_size();
+                let mut source = valid_liquid_emitter();
+                source.shape = LiquidEmitterShape::Sphere {
+                    center: [0.08 + shift, 0.08 - shift, 0.08],
+                    radius: 0.032,
+                };
+                source.particles_per_cell = 2;
+                let seed = source.emit_particles(&dense, 0, 42, 4096).unwrap();
+                let mut solver = GpuLiquidSolver::new(ctx.clone(), sparse.clone()).unwrap();
+                let n = solver.append_particles(&seed).unwrap();
+                let extract = |d: DomainConfig| {
+                    let scale = d.meshing.surface_scale;
+                    let mut mesher = GpuMesher::new(ctx.clone(), d).unwrap();
+                    prop_assert_eq!(mesher.config().meshing.surface_scale, scale);
+                    let mesh = mesher.extract(solver.particle_buffer(), n).unwrap();
+                    prop_assert!(!mesh.vertex_overflow && !mesh.triangle_overflow);
+                    prop_assert!(mesh.triangle_count() > 100 && mesh.signed_volume() > 0.);
+                    prop_assert_eq!(mesh.open_boundary_stats(), (0, 0));
+                    mesh
+                };
+                let reference = extract(dense);
+                let tiled = extract(sparse);
+                prop_assert_eq!(tiled.active_cells, reference.active_cells);
+                prop_assert_eq!(tiled.triangle_count(), reference.triangle_count());
+                prop_assert_eq!(tiled.vertex_count(), reference.vertex_count());
+                prop_assert!((tiled.signed_volume() / reference.signed_volume() - 1.).abs() < 1e-4);
+                // Atomic MC emission can reorder vertices. Check local geometry
+                // and normal direction at each crossed page seam, independent of IDs.
+                let mut crossed = [false; 3];
+                for (&pos, &normal) in reference.positions.iter().zip(&reference.normals) {
+                    let seam = pos.map(|x| (x / dx - 16.).abs() < 0.5);
+                    if !seam.contains(&true) {
+                        continue;
+                    }
+                    for i in 0..3 {
+                        crossed[i] |= seam[i];
+                    }
+                    prop_assert!(
+                        tiled.positions.iter().zip(&tiled.normals).any(|(&q, &n)| {
+                            Vec3::from(pos).distance_squared(Vec3::from(q)) < (0.01 * dx).powi(2)
+                                && Vec3::from(normal).dot(Vec3::from(n)) > 0.999
+                        }),
+                        "missing seam sample {pos:?}, normal {normal:?}"
+                    );
+                }
+                prop_assert_eq!(crossed, [true; 3]);
+            },
+        )
+        .runs(4)
+        .suppress_health_check(HealthCheck::TooSlow)
+        .property_id("P-FLUID-V6-SPARSE")
+        .seed(0xBAF6_0004)
+        .check();
+    }
+
+    #[tear_pbt::test(profile = "pr")]
+    fn foam_off() {
+        let Some(ctx) = gpu() else { return };
+        property(r#gen::u32_range(1024..=8192), |_, cap| {
+            let mut d = domain();
+            d.gravity[2] = -9.81;
+            d.liquid.whitewater.max_particles = cap;
+            d.liquid.foam.nucleation_rate = 300.;
+            d.liquid.foam.clumping = 1.;
+            let seed = block(&d);
+            let run = |whitewater, foam| {
+                let mut cfg = d.clone();
+                cfg.liquid.whitewater.enabled = whitewater;
+                cfg.liquid.foam.enabled = foam;
+                let mut solver = GpuLiquidSolver::new(ctx.clone(), cfg).unwrap();
+                let bytes = solver.cellular_foam_bytes();
+                let enabled = whitewater && foam;
+                prop_assert_eq!(bytes > 0, enabled);
+                solver.append_particles(&seed).unwrap();
+                let mut spawned = 0;
+                for frame in 0..3 {
+                    let stats = solver
+                        .step_frame(frame, frame as f32 * d.frame_dt(), &[])
+                        .unwrap();
+                    prop_assert_eq!(stats.particle_count as usize, seed.len());
+                    prop_assert_eq!(solver.cellular_foam_bytes(), bytes);
+                    spawned += stats.whitewater_count;
+                }
+                prop_assert_eq!(spawned > 0, enabled);
+                prop_assert_eq!(!solver.read_whitewater().unwrap().is_empty(), enabled);
+                let resident = solver.last_stats().resident_bytes;
+                solver.reset().unwrap();
+                prop_assert_eq!(solver.cellular_foam_bytes(), bytes);
+                prop_assert!(solver.read_whitewater().unwrap().is_empty());
+                resident
+            };
+            let bare = run(false, true);
+            prop_assert_eq!(run(true, false), bare);
+            prop_assert!(run(true, true) > bare);
+        })
+        .runs(3)
+        .suppress_health_check(HealthCheck::TooSlow)
+        .property_id("P-FLUID-V6-FOAM")
+        .seed(0xBAF6_0005)
+        .check();
+    }
 }

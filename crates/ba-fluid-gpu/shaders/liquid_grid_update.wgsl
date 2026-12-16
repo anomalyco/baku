@@ -321,7 +321,9 @@ fn grid_normalize_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
     rho = material_rho(fidx);
     sigma = dot(mass_fractions(fidx), params.tensions);
   }
-  if (sigma > 0.0 && dt > 0.0) {
+  // V6 applies sigma * curvature once as the pressure boundary condition.
+  let gfm = (params.bounds_flags.x & (1u << 10u)) != 0u;
+  if (!gfm && sigma > 0.0 && dt > 0.0) {
     // Capillary acceleration safety limit (keeps explicit CSF stable at any dx)
     let dv_cap = min(max_speed * 0.15, sqrt(max(sigma / (rho * dx), 0.0)) * 2.0);
     if (u_valid && ix > 0 && ix < inx) {

@@ -1270,3 +1270,153 @@ fn m_fluid_keyed_skin_replay() {
         }
     }).runs(3).suppress_health_check(HealthCheck::TooSlow).property_id("M-FLUID-KEYED-SKIN").check();
 }
+
+/// M-FLUID-V6-REPLAY: compare out-of-order inspections of a reused solver
+/// with a cold uninterrupted bake that never binds a mesher. The second
+/// source changes both the pressure support and the set of 8³ surface pages.
+#[tear_pbt::test(profile = "pr")]
+fn m_fluid_v6_replay() {
+    if !gpu_available() {
+        eprintln!("[M-FLUID-V6-REPLAY] no wgpu adapter; skipping GPU history");
+        return;
+    }
+    let _ctx = ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap();
+    let mut d = valid_domain(SolverMode::Liquid);
+    d.liquid.v6 = true;
+    d.domain_min = [0.; 3];
+    d.domain_max = [0.16; 3];
+    d.fps = 120.;
+    d.liquid.viscosity = 4.;
+    d.liquid.viscosity_iters = 8;
+    d.liquid.pressure_iters = 16;
+    d.liquid.foam.enabled = false;
+    d.liquid.whitewater.enabled = true;
+    d.meshing.surface_scale = 2;
+    let fresh = || {
+        let mut s = FluidSession::new();
+        s.init_domain(d.clone()).unwrap();
+        for (frame, x, speed) in [(0, 0.043, 0.55), (2, 0.117, -0.55)] {
+            let mut e = valid_liquid_emitter();
+            e.id = format!("pulse-{frame}");
+            e.shape = LiquidEmitterShape::Sphere {
+                center: [x, 0.08, 0.09],
+                radius: 0.026,
+            };
+            e.initial_velocity = [speed, 0., 0.];
+            e.start_frame = frame;
+            e.end_frame = Some(frame);
+            e.particles_per_cell = 8;
+            s.add_emitter(e).unwrap();
+        }
+        s
+    };
+
+    let snapshot = |s: &FluidSession| {
+        let live = s.read_particles().unwrap();
+        let mut hash = blake3::Hasher::new();
+        for p in &live {
+            for lane in [p.pos_mass, p.vel_vol, p.c0_wet, p.c1_age, p.c2_flags]
+                .into_iter()
+                .flatten()
+            {
+                hash.update(&lane.to_le_bytes());
+            }
+        }
+        (live.len(), hash.finalize())
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        Step,
+        Inspect,
+        Reset,
+        Cancel,
+        Reinit,
+    }
+    use Op::*;
+    let action = r#gen::frequency([
+        (5, r#gen::constant(Step)),
+        (3, r#gen::constant(Inspect)),
+        (1, r#gen::constant(Reset)),
+        (1, r#gen::constant(Cancel)),
+        (1, r#gen::constant(Reinit)),
+    ]);
+
+    let mut cold = fresh();
+    let mut reference = vec![snapshot(&cold)];
+    for _ in 0..10 {
+        cold.step_frame().unwrap();
+        reference.push(snapshot(&cold));
+    }
+    assert!(reference[1].0 > 0 && reference[3].0 > reference[2].0);
+    drop(cold);
+
+    property(r#gen::vec(action, 3..=9), |cx, program| {
+        let mut s = fresh();
+        let mut frame = 0usize;
+        let mut cancelled = false;
+        // Even a shrunk program compares a reused solver with a cold start.
+        for op in [Step]
+            .into_iter()
+            .chain(program)
+            .chain([Reset, Inspect, Step, Inspect])
+        {
+            cx.collect(&format!("{op:?}"));
+            match op {
+                Step if cancelled => {
+                    prop_assert!(matches!(s.step_frame(), Err(FluidError::Cancelled)))
+                }
+                Inspect if cancelled => {
+                    prop_assert!(matches!(s.extract_mesh(), Err(FluidError::Cancelled)))
+                }
+                Step => {
+                    let t = s.step_frame().unwrap().liquid.unwrap();
+                    frame += 1;
+                    prop_assert_eq!(t.primary_speed_clamps, 0);
+                    prop_assert_eq!(t.particle_count as usize, reference[frame].0);
+                    prop_assert_eq!(t.whitewater_count, 0);
+                }
+                Inspect => {
+                    let mesh = s.extract_mesh().unwrap();
+                    verify_mesh(&mesh, &d).unwrap();
+                    prop_assert_eq!(mesh.is_empty(), frame == 0);
+                    if frame > 0 {
+                        prop_assert_eq!(s.surface_scale(), 2);
+                        prop_assert_eq!(mesh.open_boundary_stats(), (0, 0));
+                        prop_assert!(mesh.signed_volume() > 0.);
+                    }
+                }
+                Cancel => {
+                    s.cancel();
+                    cancelled = true;
+                }
+                Reset | Reinit => {
+                    if matches!(op, Reset) {
+                        s.reset().unwrap();
+                    } else {
+                        s.init_domain(d.clone()).unwrap();
+                    }
+                    frame = 0;
+                    cancelled = false;
+                    prop_assert!(s.last_telemetry().is_none());
+                }
+            }
+            prop_assert_eq!(s.current_frame() as usize, frame);
+            prop_assert_eq!(s.is_cancelled(), cancelled);
+            prop_assert_eq!(s.liquid_emitters().len(), 2);
+            prop_assert!(s.read_whitewater().unwrap().is_empty());
+            prop_assert_eq!(snapshot(&s), reference[frame]);
+        }
+    })
+    .example(vec![
+        Inspect, Step, Step, Inspect, Reset, Step, Step, Step, Inspect,
+    ])
+    .example(vec![
+        Step, Step, Cancel, Step, Inspect, Reinit, Step, Inspect,
+    ])
+    .runs(4)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("M-FLUID-V6-REPLAY")
+    .seed(0xBAF6_0010)
+    .check();
+}

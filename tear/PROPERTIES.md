@@ -124,6 +124,30 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
   it, then reopen and seek the cache. Wet sample IDs persist and the closed
   film's back vertices remain at the authored local offset on every seek.
 
+#### V6 liquid
+
+Run `cargo test --manifest-path tear/Cargo.toml --test pbt_fluid_gpu --test mbt_fluid_gpu -- v6 --test-threads=1 --nocapture`.
+These tests opt into `liquid.v6` and report a skip without a wgpu adapter.
+
+- **P-FLUID-V6-MGPCG**: on rectangular grids including odd extents, a full
+  longitudinal wave has nonzero initial divergence and relative L2 divergence
+  below 1e-4 after 24 iterations, with either a closed tank or an open top.
+- **P-FLUID-V6-VISCOSITY**: force-free transverse shear at viscosity above
+  the explicit stability limit retains positive kinetic energy but at least
+  10% less than the same APIC transfer and projection at zero viscosity.
+- **P-FLUID-V6-APIC**: cyclic shear of both signs drives the legacy affine
+  determinant above 1e6. V6 reconstructs nonzero affine motion, keeps
+  `|det C| <= 1e6` (10 ppm readback tolerance) and avoids speed clamps.
+- **P-FLUID-V6-SPARSE**: feed identical particles to dense and paged 8³
+  meshes at matched pitch and kernel radius. Check closed topology, counts,
+  signed volume and positions and normals across all three page seams.
+- **P-FLUID-V6-FOAM**: disabled water foam has no cellular pipeline or
+  scratch to dispatch, no secondary births and the same resident bytes as
+  master-off. Check through stepping and reset with a nucleating positive control.
+- **M-FLUID-V6-REPLAY**: generated step, mesh, cancel, reset and re-init
+  histories with two timed pulses match the complete particle records of
+  a cold unmeshed bake on the same adapter, including after rejected calls.
+
 ### P-IMG imaging (`ba-imaging`)
 - **P-IMG-1** Contact sheet: `auto_cols` and sheet dimensions follow the documented formula, every
   tile lands in its cell (solid tiles probed by pixel), labels stay inside their tile, the pixel

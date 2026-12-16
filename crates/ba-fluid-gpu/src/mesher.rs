@@ -21,7 +21,7 @@
 //! - `@binding(1)` read `array<f32>` (final SDF)
 //! - `@binding(2)` read `array<vec4<f32>>` (surface velocity)
 //! - `@binding(3)` read `array<i32>` (256 x 16 triangle table)
-//! - `@binding(4)` read-write `array<vec2<u32>>` (active cells)
+//! - `@binding(4)` read-write `array<u32>` (one or two words per active cell)
 //! - `@binding(5)` read-write `array<IndexedVertex>`
 //! - `@binding(6)` read-write `array<u32>` (indices)
 //! - `@binding(7)` read-write `array<atomic<u32>>` (8 counters)
@@ -32,7 +32,9 @@
 //! `shaders/mc_filter.wgsl` reuses the MC bindings (0, 5–8) to smooth the
 //! indexed surface before readback. The edge table becomes ring scratch.
 //!
-//! Host pipeline per [`GpuMesher::extract`] call, recorded into **one
+//! V6 grows the half-pitch physical page pool when the compaction count
+//! exceeds the previous high-water mark, then replays the extraction.
+//! Steady-state pipeline per [`GpuMesher::extract`] call, recorded into **one
 //! `CommandEncoder` and one `queue.submit()` with zero mid-pipeline CPU
 //! stalls**: `clear_surface` -> `splat_particles_sdf` -> `finalize_sdf` ->
 //! `smooth_sdf_narrow_band` x `meshing.sdf_smoothing_iters` (with `sdf_a` /
@@ -53,6 +55,8 @@
 //! being rejected: resolutions such as 208^3 .. 512^3 mesh cleanly on every
 //! backend. Every dispatch is bounds-checked, so work is never silently
 //! dropped.
+
+mod pages;
 
 use std::mem::size_of;
 use std::sync::Arc;
@@ -115,6 +119,8 @@ const COUNTER_ACTIVE_OVERFLOW: u32 = 1;
 const COUNTER_VERTEX_OVERFLOW: u32 = 2;
 /// Counter bit set by `extract_triangles` when the index buffer is full.
 const COUNTER_TRIANGLE_OVERFLOW: u32 = 4;
+/// Incomplete compaction. Counter 4 carries the exact number of pages needed.
+const COUNTER_PAGE_OVERFLOW: u32 = 8;
 
 /// Private one-thread kernel that sizes the Marching Cubes dispatch on the GPU.
 ///
@@ -1300,6 +1306,8 @@ pub struct GpuMesher {
     /// Marching Cubes group over `sdf_b` (odd smoothing iteration count).
     mc_field_b: Option<wgpu::BindGroup>,
     band: [u32; 4],
+    page_limit: u32,
+    closing: Option<[wgpu::ComputePipeline; 2]>,
     mark_band: wgpu::ComputePipeline,
     mark_interior: wgpu::ComputePipeline,
     splat_interior: wgpu::ComputePipeline,
@@ -1338,6 +1346,7 @@ impl GpuMesher {
                 .max_storage_buffer_binding_size
                 .min(limits.max_buffer_size),
         );
+        let paged_v6 = config.liquid.v6 && scale == 2;
         config.meshing.surface_scale = scale;
         let [nx, ny, nz] = config.resolution.map(|n| n * scale);
         if nx < 2 || ny < 2 || nz < 2 {
@@ -1358,13 +1367,17 @@ impl GpuMesher {
         // At 2x store only 8³ pages touched by compact kernels plus one MC
         // apron. Reserve a bounded pool; report exhaustion, never silently
         // publish a cropped surface or fall back to a coarser solve.
+        let allowed = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        let page_pool = paged_v6.then(|| config.page_pool(allowed)).transpose()?;
         let (band, cells, active_capacity, header_bytes) = if scale == 2 {
             let [bx, by, bz] = [nx, ny, nz].map(|n| n.div_ceil(8));
             let total = bx * by * bz;
-            // Never silently shrink a planned pool. The exact binding and
-            // scene budget were checked above; allocation checks below
-            // still reject a device that cannot support either pitch.
-            let cap = config.surface_pages() as u32;
+            let cap = page_pool.map_or_else(
+                || config.surface_pages() as u32,
+                |(limit, _)| limit.min(pages::INITIAL_PAGES),
+            );
             let pool = (u64::from(cap) + 1) * 512;
             (
                 [bx, by, total, cap],
@@ -1393,8 +1406,10 @@ impl GpuMesher {
         let surf_vel_bytes = cells * SURF_VEL_STRIDE;
         // The inactive ping-pong SDF is dead by MC classification. Reuse
         // it when a logical cell address + case mask fit in one word.
-        let packed = u64::from(nx) * u64::from(ny) * u64::from(nz) <= 1 << 24;
-        let active_bytes = if packed {
+        // V6 can always reuse it: the fourth word per edge triplet is
+        // free to store the mask, leaving all 32 bits for the address.
+        let reuse_field = paged_v6 || u64::from(nx) * u64::from(ny) * u64::from(nz) <= 1 << 24;
+        let active_bytes = if reuse_field {
             0
         } else {
             active_capacity * ACTIVE_CELL_STRIDE
@@ -1482,7 +1497,7 @@ impl GpuMesher {
             tri_table_bytes,
             storage_usage,
         );
-        let active_cells = if packed {
+        let active_cells = if reuse_field {
             if config.meshing.sdf_smoothing_iters.is_multiple_of(2) {
                 sdf_b.clone()
             } else {
@@ -1691,6 +1706,8 @@ impl GpuMesher {
         let mark_interior = field_pass("mark_interior");
         let splat_interior = field_pass("splat_interior");
         let compact_band = field_pass("compact_surface_band");
+        let closing = (config.liquid.v6 && config.meshing.sdf_smoothing_iters > 0)
+            .then(|| [field_pass("dilate_sdf"), field_pass("erode_sdf")]);
         let histogram_pipeline = field_pass("volume_histogram");
         let match_pipeline = field_pass("match_volume");
         let cap_pipeline = field_pass("apply_volume_and_solids");
@@ -1766,7 +1783,9 @@ impl GpuMesher {
             mark_band,
             mark_interior,
             splat_interior,
-            reserved_bytes: total_bytes,
+            page_limit: page_pool.map_or(0, |(limit, _)| limit),
+            reserved_bytes: page_pool.map_or(total_bytes, |(_, peak)| peak),
+            closing,
             compact_band,
             clear_pipeline,
             accumulate_moments_pipeline,
@@ -1989,6 +2008,28 @@ impl GpuMesher {
                         "curvature tiles",
                     )?
                 };
+                // The two unit-radius steps on each side of curvature
+                // flow preserve ping-pong parity and use the same field pair.
+                let morph = |pass: &mut wgpu::ComputePass<'_>,
+                             pipeline: &wgpu::ComputePipeline,
+                             reversed: bool| {
+                    pass.set_pipeline(pipeline);
+                    for reverse in [reversed, !reversed] {
+                        pass.set_bind_group(
+                            0,
+                            if reverse {
+                                &surface_groups.reverse
+                            } else {
+                                &surface_groups.forward
+                            },
+                            &[],
+                        );
+                        pass.dispatch_workgroups(cell_groups.0, cell_groups.1, 1);
+                    }
+                };
+                if let Some([dilate, _]) = &self.closing {
+                    morph(&mut pass, dilate, false);
+                }
                 pass.set_pipeline(&self.smooth_pipeline);
                 for iteration in 0..smooth_iters {
                     let group = if iteration.is_multiple_of(2) {
@@ -1998,6 +2039,9 @@ impl GpuMesher {
                     };
                     pass.set_bind_group(0, group, &[]);
                     pass.dispatch_workgroups(smoothing.0, smoothing.1, 1);
+                }
+                if let Some([_, erode]) = &self.closing {
+                    morph(&mut pass, erode, !smooth_iters.is_multiple_of(2));
                 }
             }
 
@@ -2055,7 +2099,19 @@ impl GpuMesher {
         // The only counter read-back of the frame: 40 bytes carry the active
         // cell, vertex and triangle counts together.
         let (extracted, rest_volume) = self.read_counters()?;
-        if extracted.overflow_flags & 8 != 0 {
+        if extracted.overflow_flags & COUNTER_PAGE_OVERFLOW != 0 {
+            if self.page_limit > 0 {
+                self.grow_pages(extracted.active_brick_count)?;
+                let mut retry = self.extract_with_solids(
+                    particles_buf,
+                    particle_count,
+                    solids,
+                    interior_groups.map(|_| &interior),
+                    shapes,
+                )?;
+                retry.extract_ms = started.elapsed().as_secs_f64() * 1000.;
+                return Ok(retry);
+            }
             return Err(FluidError::InvalidConfig(format!(
                 "surface band exceeded {} pages: tighten domain bounds or raise the particle/memory budget",
                 self.band[3]
@@ -2097,6 +2153,10 @@ impl GpuMesher {
                     mapped_at_creation: false,
                 })
             };
+            if self.config.liquid.v6 {
+                self.out_vertices.destroy();
+                self.out_indices.destroy();
+            }
             self.out_vertices = output("full MC vertices", self.max_vertices * VERTEX_STRIDE);
             self.out_indices = output("full MC indices", self.max_triangles * 3 * INDEX_STRIDE);
             let mut retry = self.extract_with_solids(
@@ -2237,8 +2297,8 @@ impl GpuMesher {
                 1.0,
             ],
             caps: [
-                u32::try_from(self.max_vertices).unwrap_or(u32::MAX),
-                u32::try_from(self.max_triangles).unwrap_or(u32::MAX),
+                u32::from(self.config.liquid.v6),
+                self.config.meshing.sdf_smoothing_iters,
                 u32::from(self.config.meshing.anisotropic),
                 (self.config.liquid.rest_density * 100.0)
                     .round()
@@ -2268,7 +2328,11 @@ impl GpuMesher {
                 u32::try_from(self.max_vertices).unwrap_or(u32::MAX),
                 u32::try_from(self.max_triangles).unwrap_or(u32::MAX),
                 u32::try_from(self.cells).unwrap_or(u32::MAX),
-                u32::from(self.active_cells == self.sdf_a || self.active_cells == self.sdf_b),
+                if self.page_limit > 0 {
+                    2
+                } else {
+                    u32::from(self.active_cells == self.sdf_a || self.active_cells == self.sdf_b)
+                },
             ],
         }
     }
@@ -2388,6 +2452,11 @@ impl GpuMesher {
                 .next_power_of_two()
                 .min(self.max_vertices * VERTEX_STRIDE + self.max_triangles * 3 * INDEX_STRIDE)
                 .min(self.ctx.device.limits().max_buffer_size);
+            if self.config.liquid.v6
+                && let Some(old) = self.readback.take()
+            {
+                old.destroy();
+            }
             let buffer = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("fluid-mesher-readback"),
                 size,

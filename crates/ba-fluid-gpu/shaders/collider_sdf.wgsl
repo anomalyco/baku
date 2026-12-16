@@ -443,13 +443,16 @@ fn resolve_pinch(p: vec3<f32>, start: vec3<f32>, radius: f32) -> vec3<f32> {
   return p;
 }
 
-fn drift(start: vec3<f32>, velocity: vec3<f32>, radius: f32, secondary: bool) -> Drift {
-  let dt = sim.gravity_dt.w;
+fn drift(start: vec3<f32>, velocity: vec3<f32>, momentum: vec3<f32>, radius: f32, secondary: bool, dt: f32) -> Drift {
   let dx = params.domain_min_dx.w;
   let restitution = select(0.0, 0.28, secondary);
   var left = dt;
   var p = start;
   var v = velocity;
+  // Sweep the RK3 chord, applying actual contact constraints independently
+  // to the carried FLIP momentum. A free flight returns momentum unchanged.
+  let separate = !secondary && (sim.bounds_flags.x & (1u << 10u)) != 0u;
+  var carried = momentum;
   // A centre sample differs by <= sqrt(3)/2 dx from the analytic
   // distance. Add both displacements to reject only unreachable solids.
   let reach = length(v) * dt + bitcast<f32>(params.flags.z) + radius + dx;
@@ -464,6 +467,11 @@ fn drift(start: vec3<f32>, velocity: vec3<f32>, radius: f32, secondary: bool) ->
       let vt = rel - hit.normal * vn;
       let slide = exp(-8.0 * hit.friction * dt);
       v -= hit.normal * ((1.0 + restitution) * min(vn, 0.0)) + vt * (1.0 - slide);
+      if (separate) {
+        let u = carried - hit.wall;
+        let un = dot(u, hit.normal);
+        carried -= hit.normal * min(un, 0.0) + (u - un * hit.normal) * (1.0 - slide);
+      }
       if (bounce == 3) { left = 0.0; }
     }
   }
@@ -484,6 +492,7 @@ fn drift(start: vec3<f32>, velocity: vec3<f32>, radius: f32, secondary: bool) ->
       if (gap < 0.0) {
         p -= n * gap;
         v -= n * ((1.0 + restitution) * min(dot(v - grid_obs_vel[index].xyz, n), 0.0));
+        if (separate) { carried -= n * min(dot(carried - grid_obs_vel[index].xyz, n), 0.0); }
       }
     }
   } else {
@@ -493,7 +502,7 @@ fn drift(start: vec3<f32>, velocity: vec3<f32>, radius: f32, secondary: bool) ->
   // MAC cell centres are half a pitch from closed walls. A full-cell
   // guard compressed resting phase layers on the first drift.
   let margin = select(select(dx,0.5*dx,PHASES && sim.densities.x>0.0), radius, secondary);
-  let bounded=domain_boundary(p,v,margin,restitution,sim.domain_min_dx.xyz,sim.domain_max_inv_dx.xyz,sim.bounds_flags.x);
+  let bounded=domain_boundary(p,select(v,carried,separate),margin,restitution,sim.domain_min_dx.xyz,sim.domain_max_inv_dx.xyz,sim.bounds_flags.x);
   p=bounded.pos;
   v=bounded.vel;
   let live=bounded.live;
@@ -556,7 +565,13 @@ fn advect_particles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
       let dx = params.domain_min_dx.w;
       let pos=params.domain_min_dx.xyz+dx*drop_cell(w,params.grid_dims.xyz);
       let radius=drop_radius(w,max(1e-5,min(0.36*dx,sim.witness_max.w)));
-      let state=drift(pos,drop_velocity(w),radius+0.002*dx,true);
+      // A V6 spray record can be born part-way through this step.
+      // Shorten the entire swept interval (including moving-wall hits),
+      // not just the final displacement. Survivors get the full step.
+      let dt = sim.gravity_dt.w;
+      let travel = dt - clamp(w.birth - sim.extra.x, 0.0, dt);
+      let state=drift(pos,drop_velocity(w),drop_velocity(w),radius+0.002*dx,true,
+                      select(dt,travel,(sim.bounds_flags.x & 1024u) != 0u));
       var out=set_position(w,(state.pos-params.domain_min_dx.xyz)/dx,params.grid_dims.xyz);
       out.vxy=pack2x16float(state.vel.xy);
       out.vz_time=select(0u,(w.vz_time&0xffff0000u)|(pack2x16float(vec2<f32>(state.vel.z,0.0))&65535u),state.live);
@@ -586,7 +601,13 @@ fn advect_particles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
     let p = particles[i];
     let flags = bitcast<u32>(p.c2_flags.w);
     if ((flags & 1u) != 0u) {
-      let state = drift(p.pos_mass.xyz, p.vel_vol.xyz, params.domain_min_dx.w * 0.15, false);
+      var transport = p.vel_vol.xyz;
+      if ((sim.bounds_flags.x & (1u << 10u)) != 0u) {
+        let j = 24u + 3u*i;
+        transport = bitcast<vec3<f32>>(vec3<u32>(atomicLoad(&counts[j]), atomicLoad(&counts[j+1u]),
+                                                atomicLoad(&counts[j+2u])));
+      }
+      let state = drift(p.pos_mass.xyz, transport, p.vel_vol.xyz, params.domain_min_dx.w * 0.15, false, sim.gravity_dt.w);
       particles[i].pos_mass = vec4<f32>(state.pos, p.pos_mass.w);
       particles[i].vel_vol = vec4<f32>(state.vel, p.vel_vol.w);
       particles[i].c2_flags.w = bitcast<f32>(select(0u, flags & ~4u, state.live));

@@ -76,6 +76,20 @@ fn finite_or(x: f32, fallback: f32) -> f32 {
   return fallback;
 }
 
+// Scale the entire matrix, including rank-deficient shear. Unlike clamping
+// entries, a scalar preserves the rotation axis and commutes with a change
+// of basis. Limit the norm first so the determinant cannot overflow.
+fn bound_affine(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, dt: f32) -> mat3x3<f32> {
+  let norm2 = dot(a,a) + dot(b,b) + dot(c,c);
+  if (!(norm2 < 3e38)) { return mat3x3<f32>(); }
+  let limit = min(600.0, 50.0 / max(dt,1e-9));
+  let s = min(1.0, limit / sqrt(max(norm2,1e-20)));
+  let m = mat3x3<f32>(a*s,b*s,c*s);
+  let det = abs(dot(m[0],cross(m[1],m[2])));
+  if (det > 1e6) { return m * pow(999900.0/det, 1.0/3.0); }
+  return m;
+}
+
 fn wq(o: i32, f: f32) -> f32 {
   let d = f - f32(o);
   let a = abs(d);
@@ -200,7 +214,9 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
   }
 
   let p = particles[pid];
-  if ((bitcast<u32>(p.c2_flags.w) & 1u) == 0u) {
+  let flags = bitcast<u32>(p.c2_flags.w);
+  let v6 = (params.bounds_flags.x & (1u << 10u)) != 0u;
+  if ((flags & 1u) == 0u || (v6 && (flags & (1u << 22u)) != 0u)) {
     return;
   }
 
@@ -239,6 +255,9 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
   let c1 = vec3<f32>(finite_or(p.c1_age.x, 0.0), finite_or(p.c1_age.y, 0.0), finite_or(p.c1_age.z, 0.0));
   let c2 = vec3<f32>(finite_or(p.c2_flags.x, 0.0), finite_or(p.c2_flags.y, 0.0), finite_or(p.c2_flags.z, 0.0));
 
+  var affine = mat3x3<f32>(c0,c1,c2);
+  if (v6) { affine = bound_affine(c0,c1,c2,params.gravity_dt.w); }
+
   let rest_rho = max(finite_or(params.fluid_phys.x, 1.0), 1.0e-6);
   let cell_vol = max(dx * dx * dx, 1.0e-15);
   let cell_rest_mass = max(rest_rho * cell_vol, 1.0e-12);
@@ -266,14 +285,9 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
   let base_c = vec3<i32>(base_cf);
   let frac_c = gp_c - base_cf;
 
-  var wxc: array<f32, 3>;
-  var wyc: array<f32, 3>;
-  var wzc: array<f32, 3>;
-  for (var i: i32 = 0; i < 3; i = i + 1) {
-    wxc[i] = wq(i, frac_c.x);
-    wyc[i] = wq(i, frac_c.y);
-    wzc[i] = wq(i, frac_c.z);
-  }
+  let wxc = vec3<f32>(wq(0, frac_c.x), wq(1, frac_c.x), wq(2, frac_c.x));
+  let wyc = vec3<f32>(wq(0, frac_c.y), wq(1, frac_c.y), wq(2, frac_c.y));
+  let wzc = vec3<f32>(wq(0, frac_c.z), wq(1, frac_c.z), wq(2, frac_c.z));
 
   // --- Face-centered B-spline coordinates: face (i) is at i ---
   let dims_f = vec3<f32>(f32(nx + 1), f32(ny + 1), f32(nz + 1));
@@ -336,9 +350,9 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
   // -------------------------------------------------------------------------
   // 2) Staggered faces. Subtracting the weighted offset is also
   // necessary in P2G; centring only the gather still adds linear momentum.
-  scatter_face(0u, vec3<i32>(base_f.x, base_c.y, base_c.z), vec3<f32>(frac_f.x, frac_c.y, frac_c.z), vel.x, c0, m_norm, dx, ms);
-  scatter_face(1u, vec3<i32>(base_c.x, base_f.y, base_c.z), vec3<f32>(frac_c.x, frac_f.y, frac_c.z), vel.y, c1, m_norm, dx, ms);
-  scatter_face(2u, vec3<i32>(base_c.x, base_c.y, base_f.z), vec3<f32>(frac_c.x, frac_c.y, frac_f.z), vel.z, c2, m_norm, dx, ms);
+  scatter_face(0u, vec3<i32>(base_f.x, base_c.y, base_c.z), vec3<f32>(frac_f.x, frac_c.y, frac_c.z), vel.x, affine[0], m_norm, dx, ms);
+  scatter_face(1u, vec3<i32>(base_c.x, base_f.y, base_c.z), vec3<f32>(frac_c.x, frac_f.y, frac_c.z), vel.y, affine[1], m_norm, dx, ms);
+  scatter_face(2u, vec3<i32>(base_c.x, base_c.y, base_f.z), vec3<f32>(frac_c.x, frac_c.y, frac_f.z), vel.z, affine[2], m_norm, dx, ms);
 }
 
 // Optional tail of the fixed-point MAC buffer: pair election
