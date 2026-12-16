@@ -490,6 +490,7 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
         // Full ba_describe documents custom perspectives and opt-in policies.
         // The open schema accepts them without growing every tools/list.
         let advanced: &[&str] = match spec.name.as_str() {
+            "image.save" => &["raw", "bit_depth"],
             "render.frame" => &["view", "strict_warnings"],
             "render.contact_sheet" => &["views"],
             "render.sequence" => &["strict_warnings", "farm_calibration"],

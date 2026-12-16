@@ -1,4 +1,4 @@
-//! Exact .blend copies do not contain dirty pixel buffers. Transfer those
+//! Exact .blend copies do not contain live pixel buffers. Transfer those
 //! separately, by ID, using the same raw float representation as rollback.
 //! Both ends run on their Blender main thread, never across an RNA scope.
 //!
@@ -68,6 +68,7 @@ struct Image {
     pixels: u32,
     size: u32,
     dirty: bool,
+    generated: bool,
     tiled: bool,
 }
 
@@ -103,7 +104,7 @@ fn images() -> Result<BTreeMap<String, Image>, CommandError> {
     let mut out = BTreeMap::new();
     for handle in handles {
         let key = text(handle, name)?;
-        let tiled = text(handle, source)? == TILED;
+        let source = text(handle, source)?;
         if out
             .insert(
                 key,
@@ -112,7 +113,8 @@ fn images() -> Result<BTreeMap<String, Image>, CommandError> {
                     pixels,
                     size,
                     dirty: value(handle, dirty)?.num != 0.0,
-                    tiled,
+                    tiled: source == TILED,
+                    generated: source == "GENERATED",
                 },
             )
             .is_some()
@@ -123,11 +125,20 @@ fn images() -> Result<BTreeMap<String, Image>, CommandError> {
     Ok(out)
 }
 
-fn capture(dir: &Path) -> Result<(), CommandError> {
+/// Process one float buffer at a time. When publishing a capture, the
+/// manifest is the commit point; verify exactly the bytes being sent.
+fn visit_pixels(
+    dir: Option<&Path>,
+    include: impl Fn(&str, &Image) -> bool,
+    mut visit: impl FnMut(&str, &[f32]) -> Result<(), CommandError>,
+) -> Result<(), CommandError> {
     // Plan every buffer before writing anything, so a refused or unreadable
     // image leaves the previous capture (and the author's pixels) untouched.
     let mut planned = Vec::new();
-    for (name, image) in images()?.into_iter().filter(|(_, image)| image.dirty) {
+    for (name, image) in images()?
+        .into_iter()
+        .filter(|(name, image)| include(name, image))
+    {
         if image.tiled {
             return Err(invalid(format!(
                 "image '{name}' is dirty and tiled; a UDIM's tiles cannot cross an isolated bake"
@@ -140,32 +151,62 @@ fn capture(dir: &Path) -> Result<(), CommandError> {
         let (width, height, len) = image.shape()?;
         planned.push((name, image, width, height, len));
     }
-    fs::create_dir_all(dir).map_err(invalid)?;
-    let manifest = dir.join("images.json");
-    // A capture that fails while writing must not leave an older manifest
-    // pointing at half of its blobs.
-    if manifest.exists() {
-        fs::remove_file(&manifest).map_err(invalid)?;
+    if let Some(dir) = dir {
+        fs::create_dir_all(dir).map_err(invalid)?;
+        let manifest = dir.join("images.json");
+        if manifest.exists() {
+            fs::remove_file(manifest).map_err(invalid)?;
+        }
     }
     let mut index = Vec::new();
+    let mut pixels = Vec::<f32>::new();
     for (name, image, width, height, len) in planned {
-        let bytes = usize::try_from(len)
-            .ok()
-            .and_then(|len| len.checked_mul(4))
-            .ok_or_else(|| invalid("image buffer does not fit in memory"))?;
-        let mut bytes = vec![0; bytes];
-        image.transfer(false, &mut bytes, len)?;
-        fs::write(dir.join(index.len().to_string()), bytes).map_err(invalid)?;
-        index.push((name, width, height));
+        pixels.resize(len as usize, 0.);
+        image.transfer(false, bytemuck::cast_slice_mut(&mut pixels), len)?;
+        visit(&name, &pixels)?;
+        if let Some(dir) = dir {
+            fs::write(
+                dir.join(index.len().to_string()),
+                bytemuck::cast_slice(&pixels),
+            )
+            .map_err(invalid)?;
+            index.push((name, width, height));
+        }
     }
-    fs::write(manifest, serde_json::to_vec(&index).map_err(invalid)?).map_err(invalid)
+    if let Some(dir) = dir {
+        fs::write(
+            dir.join("images.json"),
+            serde_json::to_vec(&index).map_err(invalid)?,
+        )
+        .map_err(invalid)?;
+    }
+    Ok(())
 }
 
 /// Check all destinations before changing any of the author's buffers.
 pub fn restore(dir: &Path) -> Result<(), CommandError> {
+    restore_buffers(dir, false, None)
+}
+
+pub(crate) fn restore_baked(dir: &Path, expected: &Targets) -> Result<(), CommandError> {
+    crate::mirror::with_scope(|| restore_buffers(dir, false, Some(expected)))
+}
+
+fn restore_buffers(
+    dir: &Path,
+    worker: bool,
+    expected: Option<&Targets>,
+) -> Result<(), CommandError> {
     let index: Vec<(String, u32, u32)> =
         serde_json::from_slice(&fs::read(dir.join("images.json")).map_err(invalid)?)
             .map_err(invalid)?;
+    if let Some(expected) = expected
+        && (expected.is_empty() || !expected.keys().eq(index.iter().map(|v| &v.0)))
+    {
+        return Err(invalid(format!(
+            "Incomplete bake transfer; expected image/object pairs {expected:?}"
+        )));
+    }
     if index.is_empty() {
         return Ok(());
     }
@@ -182,9 +223,29 @@ pub fn restore(dir: &Path) -> Result<(), CommandError> {
             .with_hint("Capture again from a scene whose recipe image is not tiled.")
             .with_details(json!({"image": name})));
         }
-        let (width, height, len) = image.shape()?;
         let bytes = fs::read(dir.join(i.to_string())).map_err(invalid)?;
-        if (w, h) != (width, height) || bytes.len() != len as usize * 4 {
+        if w == 0
+            || h == 0
+            || w.checked_mul(h)
+                .and_then(|n| n.checked_mul(4))
+                .map(|n| n as usize * 4)
+                != Some(bytes.len())
+        {
+            return Err(invalid(format!("invalid pixel buffer: {name}")));
+        }
+        // Image.scale changes the live ImBuf, not the dimensions regenerated
+        // on opening the .blend. Resize only the disposable worker's copy.
+        if worker {
+            let (old_w, old_h, _) = image.shape()?;
+            if (w, h) != (old_w, old_h) {
+                use crate::handlers::asset::rna::{Arg, R};
+                R(image.handle)
+                    .exec("scale", &[Arg::Num(w.into()), Arg::Num(h.into())])
+                    .map_err(invalid)?;
+            }
+        }
+        let (width, height, len) = image.shape()?;
+        if (w, h) != (width, height) {
             return Err(invalid(format!("size changed: {name}")));
         }
         transfers.push((image, bytes, len));
@@ -197,7 +258,17 @@ pub fn restore(dir: &Path) -> Result<(), CommandError> {
 }
 
 pub fn capture_scoped(dir: &Path) -> Result<(), CommandError> {
-    crate::mirror::with_scope(|| capture(dir))
+    crate::mirror::with_scope(|| visit_pixels(Some(dir), |_, im| im.dirty, |_, _| Ok(())))
+}
+
+pub fn capture_bake_inputs(dir: &Path) -> Result<(), CommandError> {
+    crate::mirror::with_scope(|| {
+        visit_pixels(Some(dir), |_, im| im.dirty || im.generated, |_, _| Ok(()))
+    })
+}
+
+pub fn restore_worker(dir: &Path) -> Result<(), CommandError> {
+    crate::mirror::with_scope(|| restore_buffers(dir, true, None))
 }
 
 /// A saved scene alone cannot attest to a live pixel buffer.
@@ -351,15 +422,12 @@ fn active_image_node(op: Op, tree: f64) -> Result<Option<f64>, CommandError> {
     Ok(candidate)
 }
 
-struct TiledTarget {
-    image: String,
-    object: String,
-    material: String,
-}
+/// Image identity is name_full on both sides, never a handle from an earlier
+/// scope. Several slots or objects can share a single bake destination.
+pub(crate) type Targets = BTreeMap<String, String>;
 
-/// The first image the bake would write that is a UDIM. Both operators write the
-/// active image of each material of the objects they bake.
-fn tiled_target(op: Op, objects: &[f64]) -> Result<Option<TiledTarget>, CommandError> {
+fn targets(op: Op, objects: &[f64], isolated: bool) -> Result<Targets, CommandError> {
+    let mut targets = Targets::new();
     for &object in objects {
         let object_name = text(object, prop(object, "name")?)?;
         for slot in items(object, "material_slots")? {
@@ -378,58 +446,75 @@ fn tiled_target(op: Op, objects: &[f64]) -> Result<Option<TiledTarget>, CommandE
             let Some(image) = pointer(node, "image")? else {
                 continue;
             };
-            if text(image, prop(image, "source")?)? != TILED {
-                continue;
+            let name = text(image, prop(image, "name_full")?)?;
+            if text(image, prop(image, "source")?)? == TILED {
+                if !isolated {
+                    continue;
+                }
+                return Err(invalid(format!(
+                    "bake would write the tiled image '{name}' of object '{object_name}'"
+                )).with_hint(
+                    "A UDIM's tiles cannot cross an isolated bake; save the UDIM, or run the bake in the session that owns its pixels.",
+                ).with_details(json!({
+                    "image": name, "object": object_name, "material": text(material,prop(material,"name")?)?,
+                })));
             }
-            return Ok(Some(TiledTarget {
-                image: text(image, prop(image, "name")?)?,
-                object: object_name,
-                material: text(material, prop(material, "name")?)?,
-            }));
+            targets.entry(name).or_insert_with(|| object_name.clone());
         }
     }
-    Ok(None)
+    Ok(targets)
 }
 
-/// What every isolated bake needs, for the current context and the effective
-/// settings of `object.bake`.
-///
-/// Call this before dispatch. For `object.bake_image`, or when the operator will
-/// run with a `context_override`, call [`validate_op`] with both, so the checked
-/// targets are the ones Blender will write.
 pub fn validate(engine: &BlenderEngine, args: &Value) -> Result<(), CommandError> {
     validate_op(engine, "object.bake", args, &Value::Null)
 }
 
-/// The same check for a named operator and the context_override the shim will
-/// apply. The worker calls this again before it runs the operator.
 pub fn validate_op(
     engine: &BlenderEngine,
     op: &str,
     args: &Value,
     overrides: &Value,
 ) -> Result<(), CommandError> {
+    plan(engine, op, args, overrides, true).map(drop)
+}
+
+pub(crate) fn plan(
+    engine: &BlenderEngine,
+    op: &str,
+    args: &Value,
+    overrides: &Value,
+    isolated: bool,
+) -> Result<Targets, CommandError> {
     let op = Op::parse(op)?;
     crate::mirror::with_scope(|| {
-        let selected_to_active = op == Op::Bake && settings(engine, args)?;
-        check_dirty_images()?;
-        let objects = baked_objects(selected_to_active, overrides)?;
-        if let Some(target) = tiled_target(op, &objects)? {
-            return Err(invalid(format!(
-                "bake would write the tiled image '{}' of object '{}'",
-                target.image, target.object
-            ))
-            .with_hint(
-                "A UDIM's tiles cannot cross an isolated bake; save the UDIM, or run the bake in the session that owns its pixels.",
-            )
-            .with_details(json!({
-                "image": target.image,
-                "object": target.object,
-                "material": target.material,
-            })));
+        let selected = if op == Op::Bake {
+            match settings(engine, args) {
+                Ok(selected) => selected,
+                // A local bake may legitimately write vertex colours or external files.
+                Err(_) if !isolated => return Ok(Targets::new()),
+                Err(e) => return Err(e),
+            }
+        } else {
+            false
+        };
+        if isolated {
+            check_dirty_images()?;
         }
-        Ok(())
+        targets(op, &baked_objects(selected, overrides)?, isolated)
     })
+}
+
+pub fn finished(raw: &Value) -> bool {
+    raw["ok"] == true
+        && raw["polled"] == true
+        && raw["status"]
+            .as_array()
+            .is_some_and(|s| s.iter().any(|v| v == "FINISHED"))
+}
+
+fn empty(image: &str, object: &str, reason: &str) -> CommandError {
+    invalid(format!("bake wrote 0 texels to image '{image}' on object '{object}' ({reason}). Check UV coverage in [0,1], the selected active Image Texture node and bake pass."))
+        .with_details(json!({"image":image,"object":object,"reason":reason}))
 }
 
 pub fn execute(
@@ -438,9 +523,71 @@ pub fn execute(
     args: &Value,
     overrides: &Value,
 ) -> Result<Value, CommandError> {
-    validate_op(eng, op, args, overrides)?;
+    run(eng, op, args, overrides, true, None)
+}
+
+pub fn execute_worker(
+    eng: &BlenderEngine,
+    op: &str,
+    args: &Value,
+    overrides: &Value,
+    dir: &Path,
+) -> Result<Value, CommandError> {
+    run(eng, op, args, overrides, true, Some(dir))
+}
+
+pub(crate) fn run(
+    eng: &BlenderEngine,
+    op: &str,
+    args: &Value,
+    overrides: &Value,
+    isolated: bool,
+    output: Option<&Path>,
+) -> Result<Value, CommandError> {
+    if isolated {
+        eng.depsgraph_update()
+            .map_err(crate::handlers::session::map_shim_err)?;
+    }
+    let targets = plan(eng, op, args, overrides, isolated)?;
+    let clear = args
+        .get("use_clear")
+        .cloned()
+        .or_else(|| crate::handlers::scene::rna_opt(eng, "scene.render.bake.use_clear"))
+        == Some(Value::Bool(true));
+    // is_dirty is not a write receipt: a dirty input stays dirty on a no-op.
+    let mut before = BTreeMap::new();
+    let selected = |name: &str, _: &Image| targets.contains_key(name);
+    crate::mirror::with_scope(|| {
+        visit_pixels(None, selected, |name, pixels| {
+            before.insert(name.to_owned(), blake3::hash(bytemuck::cast_slice(pixels)));
+            Ok(())
+        })
+    })?;
     let raw = eng
         .op_call_json(op, &args.to_string(), Some(&overrides.to_string()))
         .map_err(crate::handlers::session::map_shim_err)?;
-    serde_json::from_str(&raw).map_err(invalid)
+    let raw = serde_json::from_str(&raw).map_err(invalid)?;
+    if finished(&raw) {
+        if targets.is_empty() && isolated {
+            return Err(invalid(
+                "bake wrote 0 texels: no active image target. Select the target Image Texture node on each baked material.",
+            ));
+        }
+        crate::mirror::with_scope(|| {
+            visit_pixels(output, selected, |name, pixels| {
+                let object = &targets[name];
+                if before.remove(name) == Some(blake3::hash(bytemuck::cast_slice(pixels))) {
+                    return Err(empty(name, object, "unchanged pixels"));
+                }
+                if clear && pixels.iter().all(|&v| v == 0.) {
+                    return Err(empty(name, object, "only cleared pixels"));
+                }
+                Ok(())
+            })
+        })?;
+        if let Some((name, _)) = before.first_key_value() {
+            return Err(empty(name, &targets[name], "missing buffer"));
+        }
+    }
+    Ok(raw)
 }

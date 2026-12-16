@@ -459,6 +459,14 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
         "gpu" => {
             "Usage: ba gpu status | ba [--session NAME] gpu run -- PROGRAM [ARG...]\nRun an external GPU workload in the host queue. Baku renders and fluid solves already queue.\n"
         }
+        "fluid.solve" | "ba.fluid.solve" => concat!(
+            "ba fluid solve --scene blood --frames 24 --out-dir /tmp/fluid\n",
+            "  Standalone GPU simulation; prints JSON. Choose --preset, --recipe JSON, --res,\n",
+            "  --format bfluid|ply|obj|vdb or --no-mesh. See ba fluid presets and ba fluid --help.\n",
+            "script.run: await ba.fluid.solve({scene:\"blood\",frames:24})\n",
+            "  Runs in the session and can publish the surface into the scene. For collider,\n",
+            "  wetting and cache options see ba describe bake.physics --full.\n"
+        ),
         "fluid" => concat!(
             "Usage: ba fluid <presets|solve|bench> [OPTIONS]\n\n",
             "Run the standalone pure-Rust + WGSL GPU fluid solver: no Blender daemon, no Python.\n",

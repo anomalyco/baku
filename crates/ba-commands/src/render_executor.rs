@@ -208,7 +208,10 @@ fn dispatch_timed(
             frames,
             freestyle_scripts_trusted: ctx.state.freestyle_scripts_trusted,
         };
-        if same && let Some(delta) = ctx.state.mirror.delta() {
+        if same
+            && !matches!(op, Operation::Bake | Operation::BakeImage)
+            && let Some(delta) = ctx.state.mirror.delta()
+        {
             let started = Instant::now();
             let outcome = executor.execute(task(Scene::Patch(delta)));
             phases.patch = Some(since(started));
@@ -233,7 +236,11 @@ fn dispatch_timed(
             std::fs::write(&path, bytes).map_err(|e| {
                 CommandError::new(ErrorCode::InternalError, format!("stage render scene: {e}"))
             })?;
-            crate::render_bake::capture_scoped(&pixels)?;
+            if matches!(op, Operation::Bake | Operation::BakeImage) {
+                crate::render_bake::capture_bake_inputs(&pixels)?;
+            } else {
+                crate::render_bake::capture_scoped(&pixels)?;
+            }
             ctx.state.inputs.verify_render()?;
             phases.stage = Some(since(started));
             let started = Instant::now();
@@ -293,19 +300,27 @@ pub fn bake(
             ));
         }
     };
-    crate::render_bake::validate_op(ctx.engine, name, args, overrides)?;
+    let targets = crate::render_bake::plan(ctx.engine, name, args, overrides, true)?;
+    let dir = ctx.state.scratch_dir.join(".baked-pixels");
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| CommandError::new(ErrorCode::InternalError, e.to_string()))?;
+    }
     ctx.state.mirror.invalidate();
     let raw = dispatch(
         ctx,
         op,
         &serde_json::json!({"args":args,"overrides":overrides}),
-    )?;
+    );
     ctx.state.mirror.invalidate();
-    if raw["ok"] == true && raw["polled"] == true {
-        let dir = ctx.state.scratch_dir.join(".baked-pixels");
-        let result = crate::render_bake::restore(&dir);
+    let result = raw.and_then(|raw| {
+        if crate::render_bake::finished(&raw) {
+            crate::render_bake::restore_baked(&dir, &targets)?;
+        }
+        Ok(raw)
+    });
+    if dir.exists() {
         cleanup(std::fs::remove_dir_all(&dir));
-        result?;
     }
-    Ok(raw)
+    result
 }

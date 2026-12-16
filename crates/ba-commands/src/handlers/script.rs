@@ -6122,6 +6122,13 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 }
             }
         }
+        let baking = matches!(canonical.as_str(), "object.bake" | "object.bake_image");
+        if baking {
+            // Newly linked objects must be visible to both poll and override resolution.
+            ctx.engine
+                .depsgraph_update()
+                .map_err(crate::handlers::session::map_shim_err)?;
+        }
         // The poll is taken with the context the call will run in: with a context_override the C
         // shim applies it and polls (its outcome says `polled`), and without one this poll is the
         // one the operator will see.
@@ -6278,6 +6285,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 ));
             }
             crate::render_executor::bake(ctx, &canonical, &args, &override_value)?
+        } else if baking {
+            crate::handlers::gpu::acquire()?;
+            crate::render_bake::run(ctx.engine, &canonical, &args, &override_value, false, None)?
         } else {
             if renders_on_gpu(&canonical) {
                 crate::handlers::gpu::acquire()?;

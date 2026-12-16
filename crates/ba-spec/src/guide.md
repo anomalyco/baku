@@ -70,6 +70,8 @@ The loop
      Before editing, add --save-baseline before.json; afterwards use --baseline before.json with
      the same frames to isolate new/deeper contacts and new/worse UV findings. --include-static
      includes kitbashing and parent attachments. --crops DIR highlights visible ambiguous cases.
+     --allowlist pairs accept * and ? in either order (give a reason). Measured clipping up to
+     0.5 mm warns as seam; flush faces appear in seams (info). Collapse/stretch skip solid materials and uniform direct-UV swatches.
      See ba lint --help. Only explicit --fail-on error|warning makes findings exit 6.
   3. Keep Psychoscript ES modules as source. Use snapshot.save before risky edits, snapshot.diff
      and snapshot.restore {name} or {steps:-1}. Keep hero assets separate from per-shot .blends
@@ -503,6 +505,9 @@ MCP primer
   append with fs.write(p,(fs.exists(p)?fs.read(p):'')+text).
   Pixels: const px=new Float32Array(im.pixels.length); im.pixels.foreach_get(px), not Array.from.
   Save with await ba.image.save({image:im.name,path}), not im.save().
+  Data maps: add raw:true to bypass the view transform. PNG bit_depth:8 (default) or 16;
+  EXR 16 (half) or 32 (default). Bakes refresh the view layer and check target pixels.
+  bpy.ops.export_scene.gltf uses the native exporter.
   Binary glTF: .glb path, omit format. To append:
   const got=D.libraries.load(path,{objects:[name]}); C.scene.collection.objects.link(got.objects[0]);
   Turn 1: Search extensions first; reuse matches. ba_describe {topic:"extensions",query} → ba.extensions.use

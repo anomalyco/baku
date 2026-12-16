@@ -16,6 +16,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "type": "object",
             "properties": {
                 "image": {"type": "string", "minLength": 1, "description": "Image name in bpy.data.images."},
+                "raw": {"type":"boolean","description":"Write Image.pixels directly, without view transform, gamma, exposure, dithering or alpha conversion. PNG clamps and rounds to nearest; EXR retains HDR."},
+                "bit_depth": {"type":"integer","enum":[8,16,32],"description":"Only with raw: true. PNG: 8 (default) or 16. EXR: 16 half or 32 float (default)."},
                 "path": {"type": "string", "minLength": 1, "description": "Destination file; its extension picks the format: .png, .exr, .jpg/.jpeg, .webp, .tif/.tiff."}
             },
             "required": ["image", "path"],

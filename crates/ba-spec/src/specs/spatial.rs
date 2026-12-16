@@ -400,7 +400,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "scene.lint".into(),
             category: "scene".into(),
             summary: "Rank animated mesh crossings, buried objects and UV distortion, optionally against a baseline.".into(),
-            description: "Evaluated meshes. Closed solids for parity and sampled max/p95 inward distance. Exact surface crossings exclude touching and coplanar faces. Baseline comparison includes static edits. Density is linear UV scale relative to the mesh median. See ba lint --help.".into(),
+            description: "Evaluated meshes. Closed solids for parity and sampled max/p95 inward distance. Clipping through 0.5 mm warns as seam; flush faces appear separately in seams (info). Baseline comparison includes static edits. Density is linear UV scale relative to the mesh median. See ba lint --help.".into(),
             side_effects: "Optional baseline and crop files. Restores the playhead; seeking can update unbaked simulation caches.".into(),
             cost_hint: "Mesh analysis per sampled frame; optional renders for visible findings.".into(),
             params_schema: json!({
@@ -410,7 +410,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "frames":{"type":["array","integer","string"],"items":{"type":"integer"},"minItems":1,"maxItems":10000,"description":"Inclusive start:end, one frame, or explicit frame array."},
                     "step":{"type":"integer","minimum":1,"maximum":1048574,"description":"Stride for a start:end range."},
                     "include_static":{"type":"boolean","description":"Include static pairs and parent attachments."},
-                    "allowlist":{"type":"array","items":{"type":"object","required":["a","b","reason"],"additionalProperties":false,"properties":{"a":{"type":"string","minLength":1},"b":{"type":"string","minLength":1},"reason":{"type":"string","minLength":1}}},"description":"Intentional pairs in either order, with reasons."},
+                    "allowlist":{"type":"array","items":{"type":"object","required":["a","b","reason"],"additionalProperties":false,"properties":{"a":{"type":"string","minLength":1},"b":{"type":"string","minLength":1},"reason":{"type":"string","minLength":1}}},"description":"Intentional pairs in either order, with reasons. * matches any string; ? matches one character."},
                     "baseline":{"type":"string","minLength":1,"description":"Compare with this earlier snapshot."},
                     "save_baseline":{"type":"string","minLength":1,"description":"Save all measurements before ranking."},
                     "top":{"type":"integer","minimum":0,"maximum":1000,"default":20,"description":"Maximum returned findings."},
@@ -421,6 +421,7 @@ pub fn specs() -> Vec<CommandSpec> {
             result_schema: json!({"type":"object","required":["ok","frames","errors","warnings","findings"],"properties":{
                 "ok":{"type":"boolean"},"frames":{"type":"array","items":{"type":"integer"}},
                 "errors":{"type":"integer"},"warnings":{"type":"integer"},
+                "seams":{"type":"array","items":{"type":"object"}},
                 "findings":{"type":"array","items":{"type":"object"}}
             }}),
             examples: vec![CommandExample{params:json!({"frames":"1:48","step":2}),note:"Check a shot every other frame.".into()}],

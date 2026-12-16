@@ -705,7 +705,7 @@ impl Replica {
                     return Err(reload_mismatch(digest, got, difference));
                 }
                 self.state.shot_tiles = Default::default();
-                ba_commands::render_bake::restore_scoped(&dir.join(".render-pixels"))?;
+                ba_commands::render_bake::restore_worker(&dir.join(".render-pixels"))?;
                 (revision, None)
             }
             Scene::Patch(mut delta) => {
@@ -734,16 +734,14 @@ impl Replica {
                 };
                 let raw = gpu::run_command(gpu::settings(&self.config, true), || {
                     gpu::acquire()?;
-                    ba_commands::render_bake::execute(
+                    ba_commands::render_bake::execute_worker(
                         &self.engine,
                         op,
                         &task.params["args"],
                         &task.params["overrides"],
+                        &dir.join(".baked-pixels"),
                     )
                 })?;
-                if raw["ok"] == true && raw["polled"] == true {
-                    ba_commands::render_bake::capture_scoped(&dir.join(".baked-pixels"))?;
-                }
                 return Ok(Message::Done(raw, self.status()));
             }
         };

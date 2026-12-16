@@ -1,18 +1,21 @@
 ba lint [--frames 1:48] [--step 2] [--include-static] [--top 20] [--fail-on error|warning]
         [--objects '["Hand","Torso"]'] [--camera Cam] [--crops DIR]
         [--save-baseline FILE] [--baseline FILE]
-        [--allowlist '[{"a":"Belt","b":"Coat","reason":"sewn together"}]']
+        [--allowlist '[{"a":"Glass_*","b":"Frame_?","reason":"sash"}]']
 
 Check the current session's evaluated meshes (scene.lint). Default: current frame.
 --frames accepts inclusive START:END, a single frame or a JSON array of explicit frames.
 Sweeps restore the playhead. Bake simulations first: seeking can update live caches.
 Crossings use the exact triangle BVH; depth_mm (max/p95) samples both surfaces
-inside closed solids. Outline length is in mm. Touching faces don't count.
+inside closed solids. Outline length is in mm. Measured clipping up to 0.5 mm is a seam warning;
+flush faces appear separately in seams (info, never fail). Allowlist pairs match either
+order; * matches any string and ? one character (case-sensitive).
 Static kitbashing and parent attachments are skipped unless --include-static.
 Save a baseline before editing, then repeat with --baseline to include static edits
 and report only new or worse findings per frame. Use identical frame selections.
 Active UVs: anisotropy >1.5/2.5 and density deviation >sqrt(2)/2 warn/error.
 Negative UV winding warns (mirrors may be deliberate); collapsed or missing
-image-texture UVs are errors. --crops writes highlighted PNGs for visible, ambiguous hits.
+image-texture UVs are errors. Collapse and stretch ignore solid materials and
+uniform atlas patches with direct UV coordinates. --crops writes highlighted PNGs for visible, ambiguous hits.
 Advisory by default: findings exit 0 and never block renders. Only explicit
 --fail-on error or --fail-on warning exits 6, counting findings before --top.

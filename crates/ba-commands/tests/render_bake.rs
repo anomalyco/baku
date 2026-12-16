@@ -241,3 +241,85 @@ fn assert_eq_udim(error: &ba_protocol::CommandError) {
     assert_eq!(error.code, ErrorCode::InvalidState);
     assert!(error.message.contains("UDIM"), "{}", error.message);
 }
+
+#[test]
+fn clear_without_uv_coverage_names_the_image_and_object() {
+    shared_engine(|engine| {
+        engine.file_reset(64, 64, 1, 24).unwrap();
+        let mut state = SessionState::new("test-empty-bake");
+        let mut config = BaConfig::default();
+        let code = r#"
+        C.scene.render.engine="CYCLES"; C.scene.cycles.samples=1;
+        bpy.ops.mesh.primitive_plane_add();
+        const ob=C.active_object; ob.name="Wall";
+        const uv=ob.data.uv_layers.active.uv;
+        for(let i=0;i<4;i++)uv[i].vector=[2,2];
+        const m=D.materials.new("M"); m.use_nodes=true; ob.data.materials.append(m);
+        const n=m.node_tree.nodes.new("ShaderNodeTexImage");
+        const img=D.images.new("Lightmap",8,8,{float_buffer:true,alpha:true});
+        img.pixels[0]=1; n.image=img; m.node_tree.nodes.active=n;
+        return bpy.ops.object.bake({type:"EMIT",use_clear:true});
+        "#;
+        let err = HandlerRegistry::new()
+            .dispatch(
+                "script.run",
+                &json!({"code":code}),
+                engine,
+                &mut state,
+                &mut config,
+                &SpecRegistry::load_all(),
+            )
+            .unwrap_err();
+        for s in ["bake wrote 0 texels", "Wall", "Lightmap"] {
+            assert!(err.message.contains(s), "{err:?}");
+        }
+    });
+}
+
+#[test]
+fn multires_bake_image_requires_new_texels_even_on_a_dirty_target() {
+    shared_engine(|engine| {
+        engine.file_reset(64, 64, 1, 24).unwrap();
+        let mut state = SessionState::new("test-multires-texels");
+        let mut config = BaConfig::default();
+        let out = run(
+            engine,
+            &mut state,
+            &mut config,
+            r#"
+            const sc=C.scene;
+            sc.render.engine="CYCLES"; sc.cycles.samples=1;
+            sc.render.bake.use_multires=true;
+            bpy.ops.mesh.primitive_cube_add();
+            const ob=C.active_object;
+            const mod=ob.modifiers.new("Sub","MULTIRES");
+            bpy.ops.object.multires_subdivide({modifier:"Sub"});
+            mod.levels=0;
+            const m=D.materials.new("Ink"); m.use_nodes=true; ob.data.materials.append(m);
+            const n=m.node_tree.nodes.new("ShaderNodeTexImage");
+            n.image=D.images.new("Map",16,16,{float_buffer:true,alpha:true});
+            m.node_tree.nodes.active=n;
+            const status=bpy.ops.object.bake_image();
+            return [status,n.image.is_dirty];
+        "#,
+        );
+        assert_eq!(out["result"], json!([["FINISHED"], true]));
+        let err = HandlerRegistry::new()
+            .dispatch(
+                "script.run",
+                &json!({"code":r#"
+            C.scene.render.bake.use_clear=false;
+            for(const loop of C.active_object.data.uv_layers.active.uv) loop.vector=[2,2];
+            return bpy.ops.object.bake_image();
+        "#}),
+                engine,
+                &mut state,
+                &mut config,
+                &SpecRegistry::load_all(),
+            )
+            .unwrap_err();
+        for s in ["bake wrote 0 texels", "Cube", "Map", "unchanged pixels"] {
+            assert!(err.message.contains(s), "{err:?}");
+        }
+    });
+}

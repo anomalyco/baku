@@ -1802,6 +1802,16 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
                 );
                 continue;
             }
+            if spec.name == "image.save" && matches!(key.as_str(), "raw" | "bit_depth") {
+                // Full describe owns the optional raw encoding controls. Both
+                // schemas must accept a data map without growing tools/list.
+                assert!(props.get(&key).is_none());
+                assert_ne!(schema["additionalProperties"], false);
+                let args = json!({"image":"Map","path":"/tmp/map.png","raw":true,"bit_depth":16});
+                assert!(validate_params(&args, &schema).is_empty());
+                assert!(validate_params(&args, &spec.params_schema).is_empty());
+                continue;
+            }
             if spec.name == "script.run" && key == "typescript" {
                 // The default depends on the entry extension; the full
                 // schema documents it, and tools/list stays open to it.

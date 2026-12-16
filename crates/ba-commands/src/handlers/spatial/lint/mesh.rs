@@ -105,6 +105,7 @@ struct Pending {
     corners: Arc<Vec<i32>>,
     layers: Vec<(Option<String>, Arc<Vec<f32>>)>,
     reflected: bool,
+    bindings: Bindings,
 }
 
 impl Pending {
@@ -149,7 +150,12 @@ impl Pending {
             missing: false,
             issues: vec![],
         };
-        let required = required_uvs(evaluated, mesh, materials)?;
+        let (required, mut bindings) = required_uvs(evaluated, mesh, materials)?;
+        if !bindings.slots.is_empty()
+            && let Some((layer, _)) = &local.active
+        {
+            bindings.active = layer.string("name")?;
+        }
         out.missing = required.contains("") && local.active.is_none();
         let mut layers = Vec::with_capacity(usize::from(local.active.is_some()) + required.len());
         if let Some((_, uv)) = &local.active {
@@ -178,6 +184,7 @@ impl Pending {
             mesh: out,
             corners: Arc::clone(&local.corners),
             layers,
+            bindings,
             reflected: world.determinant() < 0.,
         })
     }
@@ -187,17 +194,21 @@ impl Pending {
         let out = &mut self.mesh;
         for (name, uv) in self.layers.drain(..) {
             let corners = self.corners.as_chunks::<3>().0;
-            let issues = uv::analyze(
-                corners.len(),
-                |i| {
-                    let tex = corners[i].map(|j| {
-                        let k = j as usize * 2;
-                        DVec2::new(uv[k] as f64, uv[k + 1] as f64)
-                    });
-                    (out.triangle(i), tex)
-                },
-                compact,
-            );
+            let tex = |i: usize| {
+                corners[i].map(|j| {
+                    let k = j as usize * 2;
+                    DVec2::new(uv[k] as f64, uv[k + 1] as f64)
+                })
+            };
+            let get = |i| (out.triangle(i), tex(i));
+            // Specialize the unassigned fast path: no shader branch per distorted face.
+            let issues = if self.bindings.slots.is_empty() {
+                uv::analyze(corners.len(), get, compact, |_| false)
+            } else {
+                uv::analyze(corners.len(), get, compact, |i| {
+                    self.bindings.exempt(i, name.as_deref(), tex(i))
+                })
+            };
             if !issues.is_empty() {
                 out.issues.push((name, issues));
             }
@@ -309,38 +320,154 @@ fn vector_sources(vector: R, required: &mut BTreeSet<String>) -> Result<(), Stri
     Ok(())
 }
 
-// Material overrides are per object. Memoize only the traversal of the
-// very same evaluated shader tree, and only for this pose.
-type Materials = HashMap<u64, BTreeSet<String>>;
-
-fn required_uvs(ob: R, mesh: R, materials: &mut Materials) -> Result<BTreeSet<String>, String> {
-    let mut required = BTreeSet::new();
-    let slots = ob.ptr("material_slots")?;
-    if slots.len()? == 0 {
-        return Ok(required);
-    }
-    let used = mesh.ptr("polygons")?.ints("material_index", 1)?;
-    for (i, slot) in slots.items()?.into_iter().enumerate() {
-        if !used.contains(&(i as i32)) {
-            continue;
-        }
-        let Some(mat) = slot.opt("material")? else {
-            continue;
-        };
-        let Some(tree) = mat.opt("node_tree")? else {
-            continue;
-        };
-        let names = match materials.entry(tree.0.to_bits()) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => e.insert(shader_uvs(tree)?),
-        };
-        required.extend(names.iter().cloned());
-    }
-    Ok(required)
+/// Per-pose cache. Keep RNA on the caller thread and share one readback
+/// across instances, material slots and image nodes.
+#[derive(Default)]
+struct Materials {
+    trees: HashMap<u64, Arc<Shader>>,
+    images: HashMap<u64, Option<Arc<Atlas>>>,
 }
 
-fn shader_uvs(tree: R) -> Result<BTreeSet<String>, String> {
+struct Atlas {
+    width: usize,
+    height: usize,
+    pixels: Vec<f32>,
+}
+
+impl Atlas {
+    fn read(image: R) -> Option<Self> {
+        if !matches!(image.string("source").ok()?.as_str(), "FILE" | "GENERATED") {
+            return None;
+        }
+        let size = image.array("size").ok()?;
+        let [w, h] = size[..] else { return None };
+        let (width, height) = (w as usize, h as usize);
+        let pixels = image.pixels().ok()?;
+        if pixels.is_empty() || width.checked_mul(height)?.checked_mul(4)? != pixels.len() {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    // Only exempt a proven flat patch. Check the entire UV box, including
+    // interior pixels and the bilinear footprint, not just three corners.
+    fn uniform(&self, uv: [DVec2; 3], nearest: bool) -> bool {
+        let range = |axis: usize, n: usize| {
+            let [a, b, c] = uv.map(|v| v[axis] * n as f64);
+            let (lo, hi) = (a.min(b).min(c), a.max(b).max(c));
+            let (lo, hi) = if nearest {
+                (lo.floor(), hi.floor())
+            } else {
+                ((lo - 0.5).floor(), (hi - 0.5).ceil())
+            };
+            (lo >= 0. && hi < n as f64).then_some(lo as usize..=hi as usize)
+        };
+        let (Some(x), Some(y)) = (range(0, self.width), range(1, self.height)) else {
+            return false;
+        };
+        let first = (*y.start() * self.width + *x.start()) * 4;
+        let color = &self.pixels[first..first + 4];
+        for row in y {
+            let start = (row * self.width + *x.start()) * 4;
+            let end = (row * self.width + *x.end() + 1) * 4;
+            if !self.pixels[start..end]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p == color)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct Shader {
+    required: BTreeSet<String>,
+    // None means the shader uses this UV through an unknown transform,
+    // projection or unavailable image. Keep geometric diagnostics then.
+    textures: Vec<(String, Option<Arc<Atlas>>, bool)>,
+}
+
+#[derive(Default)]
+struct Bindings {
+    indices: Vec<i32>,
+    slots: Vec<Option<Arc<Shader>>>,
+    active: String,
+}
+
+impl Bindings {
+    fn exempt(&self, i: usize, layer: Option<&str>, uv: [DVec2; 3]) -> bool {
+        let index = self.indices.get(i).copied().unwrap_or(0) as usize;
+        // No material assignment: keep inspecting the authored UVs.
+        let Some(Some(shader)) = self.slots.get(index) else {
+            return false;
+        };
+        shader.textures.iter().all(|(name, atlas, nearest)| {
+            let used = if name.is_empty() || name == &self.active {
+                None
+            } else {
+                Some(name.as_str())
+            };
+            used != layer || atlas.as_ref().is_some_and(|a| a.uniform(uv, *nearest))
+        })
+    }
+}
+
+fn required_uvs(
+    ob: R,
+    mesh: R,
+    materials: &mut Materials,
+) -> Result<(BTreeSet<String>, Bindings), String> {
     let mut required = BTreeSet::new();
+    let mut bindings = Bindings::default();
+    let slots = ob.ptr("material_slots")?;
+    if slots.len()? == 0 {
+        return Ok((required, bindings));
+    }
+    let slots = slots.items()?;
+    // Every triangle of a single-slot mesh shares one binding.
+    let indices = if slots.len() == 1 {
+        Vec::new()
+    } else {
+        mesh.ptr("loop_triangles")?.ints("material_index", 1)?
+    };
+    let mut used = vec![slots.len() == 1; slots.len()];
+    for &i in &indices {
+        if let Some(v) = used.get_mut(i as usize) {
+            *v = true;
+        }
+    }
+    bindings.indices = indices;
+    for (i, slot) in slots.into_iter().enumerate() {
+        let Some(mat) = slot.opt("material")?.filter(|_| used[i]) else {
+            bindings.slots.push(None);
+            continue;
+        };
+        let shader = if let Some(tree) = mat.opt("node_tree")? {
+            match materials.trees.entry(tree.0.to_bits()) {
+                std::collections::hash_map::Entry::Occupied(e) => Arc::clone(e.get()),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    Arc::clone(e.insert(Arc::new(shader_uvs(tree, &mut materials.images)?)))
+                }
+            }
+        } else {
+            Arc::default()
+        };
+        required.extend(shader.required.iter().cloned());
+        bindings.slots.push(Some(shader));
+    }
+    Ok((required, bindings))
+}
+
+fn shader_uvs(tree: R, images: &mut HashMap<u64, Option<Arc<Atlas>>>) -> Result<Shader, String> {
+    let mut shader = Shader::default();
     let mut pending: Vec<_> = shader::sockets(tree, "nodes")
         .into_iter()
         .filter(|&n| {
@@ -359,14 +486,40 @@ fn shader_uvs(tree: R) -> Result<BTreeSet<String>, String> {
             continue;
         }
         if shader::node_kind(node) == "ShaderNodeTexImage"
-            && node.opt("image")?.is_some()
+            && let Some(image) = node.opt("image")?
             && let Some(v) = shader::input(node, "Vector")
         {
-            vector_sources(v, &mut required)?;
+            let mut names = BTreeSet::new();
+            vector_sources(v, &mut names)?;
+            let direct = !shader::is_linked(v)
+                || shader::trace_back(v).is_some_and(|f| {
+                    matches!(
+                        shader::node_kind(f.node).as_str(),
+                        "ShaderNodeUVMap" | "ShaderNodeTexCoord"
+                    )
+                });
+            let interpolation = node.string("interpolation")?;
+            let can_sample = direct
+                && node.string("projection")? == "FLAT"
+                && matches!(interpolation.as_str(), "Closest" | "Linear");
+            for name in names {
+                let atlas = if can_sample {
+                    images
+                        .entry(image.0.to_bits())
+                        .or_insert_with(|| Atlas::read(image).map(Arc::new))
+                        .clone()
+                } else {
+                    None
+                };
+                shader.required.insert(name.clone());
+                shader
+                    .textures
+                    .push((name, atlas, interpolation == "Closest"));
+            }
         }
         pending.extend(shader::sockets(node, "inputs"));
     }
-    Ok(required)
+    Ok(shader)
 }
 
 // The mesh digest can be reused without copying its buffers only if there
@@ -483,7 +636,7 @@ impl Sweep {
         let mut meshes = Vec::with_capacity(self.sources.len());
         let mut pending = Vec::with_capacity(self.sources.len());
         let mut local: Option<Local> = None;
-        let mut materials = Materials::new();
+        let mut materials = Materials::default();
         for (id, src) in self.sources.iter().enumerate() {
             let evaluated = src.object.call("evaluated_get", &[graph])?;
             if evaluated.boolean("hide_render")? || !evaluated.boolean("visible_camera")? {

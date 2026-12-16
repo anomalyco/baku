@@ -396,3 +396,58 @@ fn a_live_cloth_cache_never_renders_an_empty_replica() {
     assert_eq!(info["gpu"]["worker_pid"], pid);
     assert!(info["gpu"]["mirror"]["changed_ids"].is_null());
 }
+
+#[test]
+#[ignore = "requires an isolated GPU worker"]
+fn unsaved_bake_updates_the_same_live_buffer() {
+    let root = common::root("live-bake");
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    let manager = manager(&root, &root.join("slots").join("gpu-slot"));
+    let _guard = Guard {
+        root,
+        manager: manager.clone(),
+        pids: Arc::default(),
+    };
+    let client = manager.ensure_running(SESSION).unwrap();
+    for scale in [false, true] {
+        call(&client, "session.reset", json!({}));
+        let result = call(
+            &client,
+            "script.run",
+            json!({"params":{"scale":scale},"code":r#"
+            const sc=C.scene; sc.render.engine='CYCLES'; sc.cycles.samples=1;
+            const me=D.meshes.new("Panel");
+            me.from_pydata([[0,0,0],[1,0,0],[1,1,0],[0,1,0]],[],[[0,1,2,3]]);
+            const uv=me.uv_layers.new({name:"UV"});
+            for(let i=0;i<4;i++)uv.uv[i].vector=[[0,0],[1,0],[1,1],[0,1]][i];
+            const ob=D.objects.new("Wall",me);
+            C.scene.collection.objects.link(ob);
+            const m=D.materials.new('Ink'); m.use_nodes=true; me.materials.append(m);
+            const n=m.node_tree.nodes.new('ShaderNodeTexImage');
+            const image=D.images.new('Baked',16,16,{float_buffer:true,alpha:true});
+            n.image=image;m.node_tree.nodes.active=n;
+            const emit=m.node_tree.nodes.get("Principled BSDF");
+            emit.inputs["Emission Strength"].default_value=1;
+            emit.inputs["Emission Color"].default_value=[1,0,0,1];
+            const before=image.is_dirty;
+            if(params.scale) image.scale(32,32);
+            const ctx={active_object:"Wall",selected_objects:["Wall"]};
+            const a=bpy.ops.object.bake({type:'EMIT'},ctx);
+            const p=Array.from(image.pixels).slice(0,4);
+            emit.inputs["Emission Color"].default_value=[0,1,0,1];
+            const b=bpy.ops.object.bake({type:'EMIT'},ctx);
+            return [before,a,p,b,Array.from(image.pixels).slice(0,4)];
+        "#}),
+        );
+        assert_eq!(
+            result["result"],
+            json!([
+                false,
+                ["FINISHED"],
+                [1, 0, 0, 1],
+                ["FINISHED"],
+                [0, 1, 0, 1]
+            ])
+        );
+    }
+}

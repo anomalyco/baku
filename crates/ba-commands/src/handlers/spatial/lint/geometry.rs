@@ -16,6 +16,13 @@ impl Bounds {
             })
     }
 
+    fn mask(self, node: &Node) -> u32 {
+        let axis = |k: usize| {
+            node.lo[k].cmple(DVec4::splat(self.1[k])) & node.hi[k].cmpge(DVec4::splat(self.0[k]))
+        };
+        (axis(0) & axis(1) & axis(2)).bitmask()
+    }
+
     pub fn overlaps(self, other: Self) -> bool {
         self.0.cmple(other.1).all() && self.1.cmpge(other.0).all()
     }
@@ -77,8 +84,18 @@ impl Node {
                 let bb = Bounds::of(b.as_flattened());
                 ranges[0] = (first, a.len());
                 ranges[1] = (first + a.len(), b.len());
-                Self::build(an, a, first, ab, false);
-                Self::build(bn, b, first + a.len(), bb, false);
+                let next = first + a.len();
+                // The four subtrees occupy disjoint ranges. Split large
+                // jobs once more without changing traversal or peak ties.
+                if parallel && a.len() >= 16384 {
+                    std::thread::scope(|s| {
+                        s.spawn(|| Self::build(an, a, first, ab, false));
+                        Self::build(bn, b, next, bb, false);
+                    });
+                } else {
+                    Self::build(an, a, first, ab, false);
+                    Self::build(bn, b, next, bb, false);
+                }
                 [ab, bb]
             };
         let parallel = left.len() >= 32768 && parallel;
@@ -165,6 +182,27 @@ fn normal([a, b, c]: Tri) -> Point {
     (b - a).cross(c - a)
 }
 
+/// Strict separating-axis test in the common plane. One triangle
+/// entirely on or outside any edge excludes positive-area overlap.
+fn coplanar_overlap(a: Tri, b: Tri) -> bool {
+    let n = normal(a);
+    let m = normal(b);
+    if n == Point::ZERO || m == Point::ZERO {
+        return false;
+    }
+    let tol = 32. * f64::EPSILON * n.length() * (a[1] - a[0]).length().max((a[2] - a[0]).length());
+    if b.iter().any(|p| (*p - a[0]).dot(n).abs() > tol) {
+        return false;
+    }
+    let overlaps = |t: Tri, other: Tri, normal: Point| {
+        edges(t).iter().all(|&(p, q)| {
+            let inward = normal.cross(q - p);
+            other.iter().any(|r| (*r - p).dot(inward) > 0.)
+        })
+    };
+    overlaps(a, b, n) && overlaps(b, a, m)
+}
+
 fn distance_squared(t: Tri, p: Point) -> f64 {
     let n = normal(t);
     if n.length_squared() > 0.
@@ -234,21 +272,50 @@ pub(super) struct Surface {
     closed: bool,
 }
 
+/// Bucket by the smaller vertex first. The other endpoint only needs
+/// sorting within one vertex's fan (usually a handful of neighbours).
+/// Keep the packed sort for small meshes and very sparse point clouds.
+fn closed(points: usize, faces: &[[usize; 3]]) -> bool {
+    let edges = || {
+        faces
+            .iter()
+            .flat_map(|&[a, b, c]| [(a, b), (b, c), (c, a)].map(|(u, v)| (u.min(v), u.max(v))))
+    };
+    if faces.len() < 4096 || points > 3 * faces.len() {
+        let mut keys: Vec<_> = edges()
+            .map(|(u, v)| ((u as u64) << 32) | v as u64)
+            .collect();
+        keys.sort_unstable();
+        return keys.chunk_by(|a, b| a == b).all(|group| group.len() == 2);
+    }
+    let mut ends = vec![0usize; points + 1];
+    for (u, _) in edges() {
+        ends[u] += 1;
+    }
+    let mut total = 0;
+    for end in &mut ends {
+        if !end.is_multiple_of(2) {
+            return false;
+        }
+        total += *end;
+        *end = total;
+    }
+    let mut neighbours = vec![0u32; total];
+    for (u, v) in edges() {
+        ends[u] -= 1;
+        neighbours[ends[u]] = v as u32;
+    }
+    ends.windows(2).all(|w| {
+        let fan = &mut neighbours[w[0]..w[1]];
+        fan.sort_unstable();
+        fan.chunk_by(|a, b| a == b).all(|group| group.len() == 2)
+    })
+}
+
 impl Surface {
     pub fn new(points: &[Point], faces: &[[usize; 3]]) -> Self {
         let mut tris: Vec<_> = faces.iter().map(|face| face.map(|i| points[i])).collect();
-        // Blender indices are non-negative i32s. Pack each undirected edge
-        // into one word and check exact multiplicity without a hash table.
-        let closed = || {
-            let mut edges = Vec::with_capacity(3 * faces.len());
-            for &[a, b, c] in faces {
-                for (u, v) in [(a, b), (b, c), (c, a)] {
-                    edges.push(((u.min(v) as u64) << 32) | u.max(v) as u64);
-                }
-            }
-            edges.sort_unstable();
-            edges.chunk_by(|a, b| a == b).all(|group| group.len() == 2)
-        };
+        let closed = || closed(points.len(), faces);
         let mut nodes = vec![Node::default(); Node::capacity(tris.len())];
         let mut build = || {
             let bounds = Bounds::of(tris.as_flattened());
@@ -382,6 +449,32 @@ impl Surface {
         depths.len() > start
     }
 
+    /// A shared face needs overlapping interiors, not merely coincident
+    /// bounding boxes or a shared edge. Query the other BVH only after
+    /// both penetration tests and the native crossing test came up empty.
+    fn touches_face(&self, other: &Self) -> bool {
+        if self.tris.len() > other.tris.len() {
+            return other.touches_face(self);
+        }
+        self.tris.iter().any(|&a| {
+            let bounds = Bounds::of(&a);
+            if !bounds.overlaps(other.bounds) {
+                return false;
+            }
+            let mut hit = false;
+            Node::visit(
+                &other.nodes,
+                &other.tris,
+                &other.tris,
+                &|node| bounds.mask(node),
+                &mut |leaf| {
+                    hit = hit || leaf.iter().any(|&b| coplanar_overlap(a, b));
+                },
+            );
+            hit
+        })
+    }
+
     pub fn measure(
         &self,
         other: &Self,
@@ -418,7 +511,10 @@ impl Surface {
                 (a, b, outline, contacts)
             };
         if crossings == 0 && !a_in_b && !b_in_a {
-            return None;
+            if !self.touches_face(other) {
+                return None;
+            }
+            depths.push(0.);
         }
         let p95 = depths.len().saturating_sub(1) * 95 / 100;
         let (max, p95) = if depths.is_empty() {
@@ -445,13 +541,6 @@ impl Surface {
         if crossings > 0 {
             for &a in &self.tris {
                 let bounds = Bounds::of(&a);
-                let overlaps = |node: &Node| {
-                    let axis = |k: usize| {
-                        node.lo[k].cmple(DVec4::splat(bounds.1[k]))
-                            & node.hi[k].cmpge(DVec4::splat(bounds.0[k]))
-                    };
-                    (axis(0) & axis(1) & axis(2)).bitmask()
-                };
                 if !bounds.overlaps(other.bounds) {
                     continue;
                 }
@@ -459,7 +548,7 @@ impl Surface {
                     &other.nodes,
                     &other.tris,
                     &other.tris,
-                    &overlaps,
+                    &|node| bounds.mask(node),
                     &mut |leaf| {
                         for &b in leaf {
                             if let Some((lo, hi)) = segment(a, b) {
@@ -607,5 +696,24 @@ mod tests {
             assert_eq!(surface.depth(center + Point::Y * 0.25), Some(0.75));
             assert_eq!(surface.depth(center + Point::X * 2.), None);
         }
+    }
+
+    #[test]
+    fn dense_fans_require_exact_edge_multiplicity() {
+        // A bipyramid has two high-valence poles and a ring of short fans.
+        let ring = 2048;
+        let mut faces = Vec::new();
+        for i in 0..ring {
+            let j = (i + 1) % ring;
+            faces.extend([[0, i + 2, j + 2], [1, j + 2, i + 2]]);
+        }
+        assert!(closed(ring + 2, &faces));
+        // A second copy of a face twice keeps every degree even, but
+        // three edges now have multiplicity four instead of two.
+        faces.extend([faces[0]; 2]);
+        assert!(!closed(ring + 2, &faces));
+        faces.truncate(4096);
+        faces[0][0] = 1;
+        assert!(!closed(ring + 2, &faces));
     }
 }
