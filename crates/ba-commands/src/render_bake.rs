@@ -549,8 +549,10 @@ fn object_targets(
     let object = ob.string("name").map_err(invalid)?;
     if op == Op::Bake {
         for m in ob.ptr("modifiers").and_then(R::items).map_err(invalid)? {
-            if m.boolean("show_render").map_err(invalid)?
-                != m.boolean("show_viewport").map_err(invalid)?
+            let render = m.boolean("show_render").map_err(invalid)?;
+            // Geometry Nodes can branch on Is Viewport even with identical flags.
+            if render != m.boolean("show_viewport").map_err(invalid)?
+                || (render && m.string("type").map_err(invalid)? == "NODES")
             {
                 plan.render_only
                     .insert(object.clone(), m.string("name").map_err(invalid)?);
@@ -574,7 +576,9 @@ fn object_targets(
         .into_iter()
         .map(|i| slot_index(i, slots.len()))
         .collect();
-    let mut used = vec![false; slots.len()];
+    // Render-only faces (e.g. Solidify's material offset) need not
+    // reference the same slots as the viewport triangles.
+    let mut used = vec![plan.render_only.contains_key(&object); slots.len()];
     for &i in &indices {
         used[i] = true;
     }
@@ -762,31 +766,45 @@ fn preserving<T>(
 ) -> Result<T, CommandError> {
     let mut saved = crate::mirror::with_scope(|| {
         let all = images()?;
-        names
-            .map(|name| {
-                let im = all
-                    .get(&name)
-                    .ok_or_else(|| invalid(format!("missing {name}")))?;
-                if im.tiled {
-                    return Err(invalid(format!(
-                        "cannot protect unused tiled image '{name}' during clear; disable use_clear"
-                    )));
-                }
-                let pixels = R(im.handle).pixels().map_err(invalid)?;
-                Ok((name, pixels))
-            })
-            .collect::<Result<Vec<_>, CommandError>>()
+        let mut buffers = Vec::new();
+        for name in names {
+            let im = all
+                .get(&name)
+                .ok_or_else(|| invalid(format!("missing {name}")))?;
+            if im.tiled {
+                return Err(invalid(format!(
+                    "cannot protect unused tiled image '{name}' during clear; disable use_clear"
+                )));
+            }
+            let image = R(im.handle);
+            if !image.boolean("is_editable").map_err(invalid)? {
+                return Err(invalid(format!("cannot restore read-only image '{name}'")));
+            }
+            let (_, _, len) = im.shape()?;
+            let pixels = image.pixels().map_err(invalid)?;
+            // RNA rejects wrong lengths and non-finite values on foreach_set.
+            if pixels.len() != len as usize || !pixels.iter().all(|v| v.is_finite()) {
+                return Err(invalid(format!(
+                    "cannot restore pixel buffer of image '{name}'"
+                )));
+            }
+            buffers.push((name, pixels));
+        }
+        Ok(buffers)
     })?;
     let result = run();
     crate::mirror::with_scope(|| {
         let all = images()?;
+        let mut restored = Ok(());
         for (name, pixels) in &mut saved {
-            let im = all
+            let attempt = all
                 .get(name)
-                .ok_or_else(|| invalid(format!("missing {name}")))?;
-            R(im.handle).set_pixels(pixels).map_err(invalid)?;
+                .ok_or_else(|| invalid(format!("missing {name}")))
+                .and_then(|im| R(im.handle).set_pixels(pixels).map_err(invalid));
+            // Preserve the first error, but never short-circuit subsequent writes.
+            restored = restored.and(attempt);
         }
-        Ok(())
+        restored
     })?;
     result
 }
@@ -801,6 +819,39 @@ fn call(
         .op_call_json(op, &args.to_string(), Some(&overrides.to_string()))
         .map_err(crate::handlers::session::map_shim_err)?;
     serde_json::from_str(&raw).map_err(invalid)
+}
+
+/// Repeated axes can encode a valid normal as MARK. Pin both the
+/// operator arguments and their scene defaults for the probe only.
+fn normal_probe(
+    eng: &BlenderEngine,
+    probe: &mut Value,
+    context: &Value,
+) -> Result<Value, CommandError> {
+    let mut saved = Vec::new();
+    let result = (|| {
+        for (key, axis) in [
+            ("normal_r", "POS_X"),
+            ("normal_g", "POS_Y"),
+            ("normal_b", "POS_Z"),
+        ] {
+            probe[key] = json!(axis);
+            let path = format!("scene.render.bake.{key}");
+            let previous =
+                crate::handlers::scene::rna_opt(eng, &path).ok_or_else(|| invalid(&path))?;
+            let old = previous.as_str().ok_or_else(|| invalid(&path))?;
+            if old != axis {
+                eng.rna_set_str(&path, axis).map_err(invalid)?;
+                saved.push((path, old.to_owned()));
+            }
+        }
+        call(eng, "object.bake", probe, context)
+    })();
+    let mut restored = Ok(());
+    for (path, old) in saved {
+        restored = restored.and(eng.rna_set_str(&path, &old).map_err(invalid));
+    }
+    restored.and(result)
 }
 
 /// With clear and margin off, Blender writes only its actual bake mask:
@@ -847,7 +898,7 @@ fn check_mask(
                 }
                 Ok(())
             })?;
-            let status = call(eng, "object.bake", &probe, context)?;
+            let status = normal_probe(eng, &mut probe, context)?;
             if !finished(&status) {
                 return Err(invalid(format!(
                     "cannot verify bake coverage for '{object}': {status}"
@@ -956,5 +1007,152 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(destinations, before);
+    }
+
+    #[cfg(feature = "script")]
+    mod regressions {
+        use super::*;
+        use crate::{HandlerRegistry, SessionState};
+        use ba_protocol::BaConfig;
+        use ba_spec::SpecRegistry;
+        use blender_sys::shared_engine;
+
+        fn script(eng: &BlenderEngine, code: &str) -> Value {
+            HandlerRegistry::new()
+                .dispatch(
+                    "script.run",
+                    &json!({"code":code}),
+                    eng,
+                    &mut SessionState::new("bake-mask-regression"),
+                    &mut BaConfig::default(),
+                    &SpecRegistry::load_all(),
+                )
+                .unwrap_or_else(|e| panic!("{e:?}"))["result"]
+                .take()
+        }
+
+        const PLANE: &str = r#"
+            C.scene.render.engine="CYCLES"; C.scene.cycles.samples=1;
+            bpy.ops.mesh.primitive_plane_add();
+            const ob=C.active_object;
+            function material(name, color) {
+                const m=D.materials.new(name); m.use_nodes=true; ob.data.materials.append(m);
+                const nodes=m.node_tree.nodes, em=nodes.get("Principled BSDF");
+                em.inputs["Emission Color"].default_value=color;
+                em.inputs["Emission Strength"].default_value=1;
+                const n=nodes.new("ShaderNodeTexImage");
+                n.image=D.images.new(name,8,8,{alpha:true});
+                nodes.active=n;
+            }
+            material("Front",[1,0,0,1]);
+        "#;
+
+        #[test]
+        fn inherited_magenta_swizzle_is_only_used_by_the_requested_bake() {
+            shared_engine(|eng| {
+                eng.file_reset(64, 64, 1, 24).unwrap();
+                let out=script(eng,&[PLANE,r#"
+                    const settings=C.scene.render.bake;
+                    settings.normal_r="POS_Z";settings.normal_g="NEG_Z";settings.normal_b="POS_Z";
+                    bpy.ops.mesh.primitive_plane_add({location:[0,0,-.1]});
+                    const high=C.active_object;
+                    ob.select_set(true);C.view_layer.objects.active=ob;
+                    const bake=()=>bpy.ops.object.bake({type:"NORMAL",normal_space:"OBJECT",use_selected_to_active:true,max_ray_distance:1,margin:0});
+                    const status=bake();
+                    const px=Array.from(D.images["Front"].pixels).slice(0,4);
+                    high.location=[4,0,-.1];
+                    try{bake();}catch(e){return [status,px,settings.normal_r,settings.normal_g,settings.normal_b,String(e).includes("0 texels")];}
+                    return null;
+                "#].concat());
+                assert_eq!(
+                    out,
+                    json!([["FINISHED"], [1, 0, 1, 1], "POS_Z", "NEG_Z", "POS_Z", true])
+                );
+            });
+        }
+
+        #[test]
+        fn missing_buffers_do_not_prevent_restoring_the_rest() {
+            shared_engine(|eng| {
+                eng.file_reset(64, 64, 1, 24).unwrap();
+                script(
+                    eng,
+                    "for(const name of ['A','B','C'])D.images.new(name,1,1,{float_buffer:true}).pixels[0]=.25;",
+                );
+                let err=preserving(["A","B","C"].into_iter().map(String::from),||{
+                    script(eng,"D.images.remove(D.images['A']);D.images.remove(D.images['B']);D.images['C'].pixels[0]=1;");
+                    Ok(())
+                }).unwrap_err();
+                assert!(err.message.contains("missing A"), "{err:?}");
+                assert_eq!(script(eng, "return D.images['C'].pixels[0];"), 0.25);
+            });
+        }
+
+        #[test]
+        fn geometry_nodes_can_change_uvs_only_in_render() {
+            shared_engine(|eng| {
+                eng.file_reset(64, 64, 1, 24).unwrap();
+                let out=script(eng,&[PLANE,r#"
+                    const tree=D.node_groups.new("UVs","GeometryNodeTree");
+                    for(const side of ["INPUT","OUTPUT"])tree.interface.new_socket("Geometry",{in_out:side,socket_type:"NodeSocketGeometry"});
+                    const nodes=tree.nodes,input=nodes.new("NodeGroupInput"),out=nodes.new("NodeGroupOutput");
+                    const sw=nodes.new("GeometryNodeSwitch");sw.input_type="GEOMETRY";
+                    const store=nodes.new("GeometryNodeStoreNamedAttribute");store.domain="CORNER";store.data_type="FLOAT2";
+                    store.inputs["Name"].default_value=ob.data.uv_layers.active.name;
+                    tree.links.new(input.outputs[0],store.inputs["Geometry"]);
+                    tree.links.new(nodes.new("GeometryNodeIsViewport").outputs[0],sw.inputs["Switch"]);
+                    tree.links.new(input.outputs[0],sw.inputs["True"]);
+                    tree.links.new(store.outputs[0],sw.inputs["False"]);
+                    tree.links.new(sw.outputs[0],out.inputs[0]);
+                    ob.modifiers.new("ConditionalUV","NODES").node_group=tree;
+                    try{bpy.ops.object.bake({type:"EMIT"});}catch(e){return String(e);}
+                    return "unexpected success";
+                "#].concat());
+                assert!(
+                    out.as_str()
+                        .is_some_and(|s| s.contains("0 texels") && s.contains("ConditionalUV")),
+                    "{out}"
+                );
+            });
+        }
+
+        #[test]
+        fn render_only_solidify_stages_and_keeps_the_back_material() {
+            shared_engine(|eng| {
+                eng.file_reset(64, 64, 1, 24).unwrap();
+                script(
+                    eng,
+                    &[
+                        PLANE,
+                        r#"
+                    material("Back",[0,1,0,1]);
+                    const mod=ob.modifiers.new("BackFace","SOLIDIFY");
+                    mod.show_viewport=false;mod.show_render=true;mod.material_offset=1;
+                "#,
+                    ]
+                    .concat(),
+                );
+                let targets = plan(
+                    eng,
+                    "object.bake",
+                    &json!({"type":"EMIT"}),
+                    &Value::Null,
+                    true,
+                )
+                .unwrap();
+                assert!(
+                    targets.contains_key("Front") && targets.contains_key("Back"),
+                    "{targets:?}"
+                );
+                let out = script(
+                    eng,
+                    r#"
+                    bpy.ops.object.bake({type:"EMIT",use_clear:true,margin:0});
+                    return [D.images["Front"].pixels[0],D.images["Back"].pixels[1]];
+                "#,
+                );
+                assert_eq!(out, json!([1, 1]));
+            });
+        }
     }
 }
