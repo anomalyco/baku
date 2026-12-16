@@ -64,7 +64,7 @@ fn jacobi_across_bin_boundary_preserves_mass_momentum_and_phase() {
     for (i, p) in out.iter().enumerate() {
         let sign = if i % 2 == 0 { -1. } else { 1. };
         assert!(
-            (p.pos_mass[0] / DX - (8. + sign * 0.25 * 1.0985)).abs() < 2e-5,
+            (p.pos_mass[0] / DX - (8. + sign * 0.125 * 1.0985)).abs() < 2e-5,
             "{p:?}"
         );
         assert_eq!(p.pos_mass[1..], initial[i].pos_mass[1..]);
@@ -213,4 +213,18 @@ fn coincident_bin_spans_workgroups_and_replays_exactly() {
     for (a, b) in first.iter().zip(replay) {
         assert_eq!(a.pos_mass, b.pos_mass);
     }
+}
+
+#[test]
+fn underresolved_pair_pulls_together_without_accelerating_its_center() {
+    let mut d = domain();
+    d.liquid.surface_tension = 0.072;
+    let mut pair = [marker(7.7, 8., 8.), marker(8.3, 8., 8.)];
+    pair[0].pos_mass[3] *= 0.5;
+    pair[0].vel_vol[3] *= 0.5;
+    let mut s = solver(d, &pair);
+    s.step_frame(0, 0., &[]).unwrap();
+    let p = s.read_particles().unwrap();
+    assert!(p[0].vel_vol[0] > 0. && p[1].vel_vol[0] < 0.);
+    assert!((p[0].vel_vol[0] + 2. * p[1].vel_vol[0]).abs() < 1e-6);
 }

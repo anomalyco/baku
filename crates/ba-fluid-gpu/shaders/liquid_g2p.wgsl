@@ -701,6 +701,30 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
 
     // 4) Obstacle + closed-domain-wall relative shear/impact edge births.
     edge_rate_s = max(edge_wall_rate_raw_s, edge_obs_rate_raw_s) * near_air_gate;
+    if (v6) {
+      // Combine the three Whitewater Source channels by maximum: a
+      // rotating impact crest must not count three times. Rates in SI.
+      let grad = vec3<f32>(
+        liquid_mass(c-vec3<i32>(1,0,0))-liquid_mass(c+vec3<i32>(1,0,0)),
+        liquid_mass(c-vec3<i32>(0,1,0))-liquid_mass(c+vec3<i32>(0,1,0)),
+        liquid_mass(c-vec3<i32>(0,0,1))-liquid_mass(c+vec3<i32>(0,0,1)));
+      let facing = dot(grad,v_new) >= 0.70710678*max(1e-6,length(grad)*speed);
+      let bend = select(0.0,clamp((curvature_dx*inv_dx-8.0)/2.0,0.0,1.0),facing);
+      let accel = select(0.0,clamp((impact/max(dt,1e-6)-30.0)/30.0,0.0,1.0),params.bounds_flags.z>0u);
+      let curl = clamp((vorticity-20.0)/20.0,0.0,1.0);
+      let mechanical = max(bend,max(accel,curl))*clamp((speed-2.0)/2.0,0.0,1.0);
+      let production = trapped_air_rate*mechanical*near_air_gate;
+      // Keep the relative-energy channel for plunging entrainment below
+      // the speed gate (standing hydraulic jumps and opposing currents).
+      let impact_rate = max(trapped_rate_s, production);
+      let dominant = max(impact_rate, max(crest_rate_s, vort_rate_s));
+      // Split a single hazard between mechanisms, retaining the wet
+      // impact / exposed crest classification without summing peaks.
+      let scale = dominant / max(impact_rate + crest_rate_s + vort_rate_s, 1e-6);
+      trapped_rate_s = impact_rate * scale;
+      crest_rate_s *= scale;
+      vort_rate_s *= scale;
+    }
   }
 
   // Rates are per occupied cell; splitting its particles must not
@@ -726,7 +750,7 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
   }
   let ballistic_rate_s = spray_rate_s + shear_rate_s;
   let sum_rate_s = ballistic_rate_s + trapped_rate_s + crest_rate_s + vort_rate_s + edge_rate_s + gas_rate_s;
-  let total_rate_s = min(sum_rate_s, 64.0);
+  let total_rate_s = min(sum_rate_s, select(64.0,1.0/max(dt,1e-6),v6 && foam_enabled));
   var wants_spawn = false;
   var spawn_kind = KIND_SPRAY;
   var spawn_edge = false;

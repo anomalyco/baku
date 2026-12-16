@@ -38,7 +38,7 @@ const MAX_SPLAT_EXTENT_VOXELS: f32 = 3.0;
 // there flattens the determinant and, after rescaling, erases anisotropy.
 const V6_MAX_AXIS: f32 = 4.5;
 const SHEET_SEARCH: f32 = 3.4;
-const SHEET_RECENTER: f32 = 0.65;
+const SHEET_RECENTER: f32 = 0.5;
 const SHEET_MIN_AXIS: f32 = 1.6;
 const SHEET_RADIUS: f32 = 1.55;
 const MIN_KERNEL_RADIUS_VOXELS: f32 = 0.6;
@@ -824,6 +824,11 @@ fn tile_mixed(i:u32,u:u32,v:u32)->f32{
   return 0.25*(distance_tile[i+u+v]-distance_tile[i+u-v]-distance_tile[i-u+v]+distance_tile[i-u-v]);
 }
 
+fn slip(a:vec4<f32>,i:u32)->f32 {
+  let b=surf_vel[i];
+  return select(0.0,length(a.xyz-b.xyz),b.w>1e-3);
+}
+
 fn filter_sample(idx:u32,local:u32) {
   let nx=params.grid_dims.x;
   let ny=params.grid_dims.y;
@@ -928,7 +933,15 @@ fn filter_sample(idx:u32,local:u32) {
   let ramp = clamp((NARROW_BAND_HALF_WIDTH - band) / (NARROW_BAND_HALF_WIDTH - NARROW_BAND_TAPER_START), 0.0, 1.0);
   let taper = ramp * ramp * (3.0 - 2.0 * ramp);
 
-  var result = c + correction * smooth_weight * taper;
+  // Protect shearing tips in the material frame. Constant translation
+  // is not deformation; only compare velocities on occupied samples.
+  var strength = smooth_weight;
+  if (params.caps.x != 0u && cv4.w > 1e-3) {
+    let shear = max(max(slip(cv4,i_xm),slip(cv4,i_xp)),
+        max(max(slip(cv4,i_ym),slip(cv4,i_yp)),max(slip(cv4,i_zm),slip(cv4,i_zp))));
+    strength *= 1.0 - smoothstep(0.5,1.0,shear);
+  }
+  var result = c + correction * strength * taper;
   if (!(abs(result) <= FINITE_LIMIT)) { result = c; }
   sdf_b[idx] = result;
 }
@@ -1071,4 +1084,29 @@ fn apply_volume_and_solids(@builtin(global_invocation_id) gid: vec3<u32>, @built
   let capped = select(field_value, max(field_value, (0.035 - d) * 0.70), d <= 0.035);
   sdf_a[idx] = select(capped, max(capped, 0.05), border);
   if (d < 3.0) { surf_vel[idx].w = -max(surf_vel[idx].w, 1e-8); }
+}
+
+// Excluding a ballistic primary from the continuum must not remove its
+// water. After MC and smoothing, append compact position/volume and
+// velocity records to the unused tail of the indexed vertex buffer.
+// The host tessellates these after volume matching; no grid snapping,
+// extra particle readback or optional secondary pool is involved.
+@group(0) @binding(2) var<storage, read_write> drop_counts: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read_write> drop_records: array<vec4<f32>>;
+
+@compute @workgroup_size(128)
+fn collect_primary_drops(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
+  let i = gid.x + gid.y * ng.x * 128u;
+  if (i >= params.grid_dims.w) { return; }
+  let p = particles[i];
+  let mask = 1u | (1u << 22u);
+  if ((bitcast<u32>(p.c2_flags.w) & mask) != mask) { return; }
+  if (!(p.vel_vol.w > 0.0) || !all(abs(p.pos_mass.xyz) < vec3<f32>(FINITE_LIMIT))) { return; }
+  let slot = atomicLoad(&drop_counts[0]) + atomicAdd(&drop_counts[3], 1u);
+  if (slot >= arrayLength(&drop_records) / 2u) {
+    atomicOr(&drop_counts[5], 2u);
+    return;
+  }
+  drop_records[2u * slot] = vec4<f32>(p.pos_mass.xyz, p.vel_vol.w);
+  drop_records[2u * slot + 1u] = vec4<f32>(sanitize_vel(p.vel_vol.xyz), bitcast<f32>(0x40000000u | i));
 }

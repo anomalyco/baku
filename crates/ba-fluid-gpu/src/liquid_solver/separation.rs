@@ -17,7 +17,7 @@ pub(super) fn chord_bytes(domain: &DomainConfig) -> u64 {
 
 pub(super) fn bytes(domain: &DomainConfig) -> u64 {
     if domain.liquid.v6 {
-        16 * u64::from(domain.liquid.max_particles) + chord_bytes(domain)
+        24 * u64::from(domain.liquid.max_particles) + chord_bytes(domain)
     } else {
         0
     }
@@ -45,7 +45,7 @@ impl Separation {
         let snapshot = create_buffer(
             device,
             "liquid separation snapshot",
-            16 * u64::from(domain.liquid.max_particles),
+            24 * u64::from(domain.liquid.max_particles),
             wgpu::BufferUsages::STORAGE,
             device.limits().max_buffer_size,
         )?;

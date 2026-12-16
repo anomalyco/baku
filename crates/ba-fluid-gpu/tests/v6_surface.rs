@@ -283,3 +283,46 @@ fn thinning_crown_keeps_a_single_connected_rim_between_grid_planes() {
         assert!(top > 59., "lost the thinning lip at phase {phase}: {top}");
     }
 }
+
+#[test]
+fn ballistic_water_retains_volume_position_and_motion_without_whitewater() {
+    let ctx = GpuContext::acquire().unwrap();
+    let mut d = domain([32; 3]);
+    d.liquid.whitewater.enabled = false;
+    let mut mesher = GpuMesher::new(ctx.clone(), d.clone()).unwrap();
+    let mut p = particle(&d, Vec3::new(20.33, 26.02, 31.71));
+    p.c2_flags[3] = f32::from_bits(1 | (1 << 22));
+    p.vel_vol[..3].copy_from_slice(&[2., -0.2, 1.5]);
+    let mesh = mesher.extract(&upload(&ctx, &[p]), 1).unwrap();
+    assert_eq!(mesh.open_boundary_stats(), (0, 0));
+    assert!((mesh.signed_volume() / f64::from(p.vel_vol[3]) - 1.).abs() < 1e-4);
+    let center = Vec3::from_slice(&p.pos_mass);
+    let mut centroid = Vec3::ZERO;
+    for ((&point, &normal), &v) in mesh
+        .positions
+        .iter()
+        .zip(&mesh.normals)
+        .zip(&mesh.velocities)
+    {
+        let point = Vec3::from(point);
+        centroid += point;
+        assert!((point - center).normalize().dot(Vec3::from(normal)) > 0.999);
+        assert_eq!(v, p.vel_vol[..3]);
+    }
+    assert!((centroid / mesh.vertex_count() as f32 - center).length() < H * 1e-4);
+    let mut mixed = ball(&d, Vec3::splat(45.), 7);
+    let bulk = mesher
+        .extract(&upload(&ctx, &mixed), mixed.len() as u32)
+        .unwrap();
+    mixed.push(p);
+    let both = mesher
+        .extract(&upload(&ctx, &mixed), mixed.len() as u32)
+        .unwrap();
+    assert_eq!(
+        both.vertex_count(),
+        bulk.vertex_count() + mesh.vertex_count()
+    );
+    assert!(
+        ((both.signed_volume() - bulk.signed_volume()) / mesh.signed_volume() - 1.).abs() < 0.01
+    );
+}

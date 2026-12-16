@@ -56,6 +56,7 @@
 //! backend. Every dispatch is bounds-checked, so work is never silently
 //! dropped.
 
+mod droplets;
 mod pages;
 
 use std::mem::size_of;
@@ -1260,6 +1261,7 @@ struct CachedSurfaceGroups {
     forward: wgpu::BindGroup,
     /// `sdf_b` -> `sdf_a` direction (odd smoothing iterations).
     reverse: wgpu::BindGroup,
+    primary_drops: Option<wgpu::BindGroup>,
 }
 
 /// GPU Marching Cubes surface extractor bound to one [`DomainConfig`].
@@ -1308,6 +1310,7 @@ pub struct GpuMesher {
     band: [u32; 4],
     page_limit: u32,
     closing: Option<[wgpu::ComputePipeline; 2]>,
+    collect_drops: Option<wgpu::ComputePipeline>,
     mark_band: wgpu::ComputePipeline,
     mark_interior: wgpu::ComputePipeline,
     splat_interior: wgpu::ComputePipeline,
@@ -1708,6 +1711,16 @@ impl GpuMesher {
         let compact_band = field_pass("compact_surface_band");
         let closing = (config.liquid.v6 && config.meshing.sdf_smoothing_iters > 0)
             .then(|| [field_pass("dilate_sdf"), field_pass("erode_sdf")]);
+        let collect_drops = config.liquid.v6.then(|| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("ballistic primary water"),
+                layout: None,
+                module: &surface_module,
+                entry_point: Some("collect_primary_drops"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        });
         let histogram_pipeline = field_pass("volume_histogram");
         let match_pipeline = field_pass("match_volume");
         let cap_pipeline = field_pass("apply_volume_and_solids");
@@ -1786,6 +1799,7 @@ impl GpuMesher {
             page_limit: page_pool.map_or(0, |(limit, _)| limit),
             reserved_bytes: page_pool.map_or(total_bytes, |(_, peak)| peak),
             closing,
+            collect_drops,
             compact_band,
             clear_pipeline,
             accumulate_moments_pipeline,
@@ -2085,6 +2099,12 @@ impl GpuMesher {
                     }
                 }
             }
+            if let (Some(kernel), Some(bind)) = (&self.collect_drops, &surface_groups.primary_drops)
+            {
+                pass.set_pipeline(kernel);
+                pass.set_bind_group(0, bind, &[]);
+                pass.dispatch_workgroups(splat_groups.0, splat_groups.1, 1);
+            }
         }
         encoder.copy_buffer_to_buffer(&self.counters, 0, &self.counters_staging, 0, COUNTERS_BYTES);
         encoder.copy_buffer_to_buffer(
@@ -2126,7 +2146,8 @@ impl GpuMesher {
         }
         let active_limit = u32::try_from(self.active_capacity).unwrap_or(u32::MAX);
         let active_cells = extracted.active_cell_count.min(active_limit);
-        if active_cells == 0 {
+        let drop_count = u64::from(extracted.whitewater_count);
+        if active_cells == 0 && drop_count == 0 {
             return Ok(FluidMesh {
                 active_cells: 0,
                 extract_ms: started.elapsed().as_secs_f64() * 1000.0,
@@ -2137,10 +2158,11 @@ impl GpuMesher {
         let vertex_overflow = extracted.overflow_flags & COUNTER_VERTEX_OVERFLOW != 0;
         let triangle_overflow = extracted.overflow_flags & COUNTER_TRIANGLE_OVERFLOW != 0;
 
-        let cap = &self.config.meshing;
+        let cap = self.config.meshing;
         if (vertex_overflow && self.max_vertices < u64::from(cap.max_vertices))
             || (triangle_overflow && self.max_triangles < u64::from(cap.max_triangles))
         {
+            self.surface_groups = None;
             self.mc_field_a = None;
             self.mc_field_b = None;
             self.max_vertices = u64::from(cap.max_vertices);
@@ -2173,7 +2195,14 @@ impl GpuMesher {
         let vertex_count = u64::from(extracted.vertex_count).min(self.max_vertices);
         let triangle_count = u64::from(extracted.triangle_count).min(self.max_triangles);
 
-        if vertex_count == 0 || triangle_count == 0 {
+        if vertex_count + drop_count > self.max_vertices {
+            return Err(FluidError::BufferOverflow {
+                kind: "primary drop records",
+                needed: vertex_count + drop_count,
+                capacity: self.max_vertices,
+            });
+        }
+        if drop_count == 0 && (vertex_count == 0 || triangle_count == 0) {
             return Ok(FluidMesh {
                 active_cells,
                 vertex_overflow,
@@ -2183,7 +2212,7 @@ impl GpuMesher {
             });
         }
 
-        let vertex_read_bytes = vertex_count * VERTEX_STRIDE;
+        let vertex_read_bytes = (vertex_count + drop_count) * VERTEX_STRIDE;
         let index_read_bytes = triangle_count * 3 * INDEX_STRIDE;
         let total_read_bytes = vertex_read_bytes + index_read_bytes;
         let staging = self.ensure_readback(total_read_bytes)?;
@@ -2195,18 +2224,28 @@ impl GpuMesher {
                 label: Some("fluid-mesher-readback"),
             });
         encoder.copy_buffer_to_buffer(&self.out_vertices, 0, &staging, 0, vertex_read_bytes);
-        encoder.copy_buffer_to_buffer(
-            &self.out_indices,
-            0,
-            &staging,
-            vertex_read_bytes,
-            index_read_bytes,
-        );
+        if index_read_bytes > 0 {
+            encoder.copy_buffer_to_buffer(
+                &self.out_indices,
+                0,
+                &staging,
+                vertex_read_bytes,
+                index_read_bytes,
+            );
+        }
         self.ctx.queue.submit(Some(encoder.finish()));
 
-        let (positions, velocities, near, indices) =
+        let (positions, velocities, near, indices, mut drops) =
             map_and_read(&self.ctx.device, &staging, total_read_bytes, |raw| {
                 let (vertex_data, index_data) = raw.split_at(vertex_read_bytes as usize);
+                let (vertex_data, drop_data) =
+                    vertex_data.split_at((vertex_count * VERTEX_STRIDE) as usize);
+                let drops: Vec<IndexedVertex> = drop_data
+                    .as_chunks::<{ size_of::<IndexedVertex>() }>()
+                    .0
+                    .iter()
+                    .map(|r| pod_read_unaligned(r))
+                    .collect();
                 let mut positions = Vec::with_capacity(vertex_count as usize);
                 let mut velocities = Vec::with_capacity(vertex_count as usize);
                 let mut near = if shapes.is_empty() {
@@ -2241,7 +2280,7 @@ impl GpuMesher {
                         .copied()
                         .collect();
                 }
-                (positions, velocities, near, indices)
+                (positions, velocities, near, indices, drops)
             })?;
         if !vertex_overflow && indices.len() != 3 * triangle_count as usize {
             return Err(FluidError::GpuExecution(
@@ -2269,6 +2308,9 @@ impl GpuMesher {
         } else {
             mesh.finish_surface(rest_volume, self.dx, shapes, &near);
         }
+        // Restore particle order after the unordered GPU compaction.
+        drops.sort_unstable_by_key(|p| p.velocity[3].to_bits());
+        droplets::append(&mut mesh, &drops, cap.max_vertices, cap.max_triangles)?;
         mesh.extract_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(mesh)
     }
@@ -2358,6 +2400,20 @@ impl GpuMesher {
                 interior: interior.clone(),
                 forward: self.build_surface_bind_group(particles, solids, interior, false),
                 reverse: self.build_surface_bind_group(particles, solids, interior, true),
+                primary_drops: self.collect_drops.as_ref().map(|pipe| {
+                    self.ctx
+                        .device
+                        .create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("ballistic records after MC"),
+                            layout: &pipe.get_bind_group_layout(0),
+                            entries: &[
+                                buffer_entry(0, &self.params_buf),
+                                buffer_entry(1, particles),
+                                buffer_entry(2, &self.counters),
+                                buffer_entry(5, &self.out_vertices),
+                            ],
+                        })
+                }),
             });
         }
         if self.mc_field_a.is_none() && self.active_cells != self.sdf_a {

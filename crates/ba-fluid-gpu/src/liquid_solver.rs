@@ -3560,7 +3560,7 @@ mod sealed_links {
         domain.liquid.max_particles = 64;
         let mut s = GpuLiquidSolver::new(ctx.clone(), domain).unwrap();
         // Force coincident foam requests in dry air. These should be
-        // born as mist, with independent substep phases and directions.
+        // born as spray, with independent substep phases and directions.
         let p = GpuParticle {
             pos_mass: [0.04, 0.04, 0.04, 0.001],
             vel_vol: [1., 0., 0., 1e-6],

@@ -214,13 +214,20 @@ fn receding_surface_releases_foam_before_clumping_and_clears_fog() {
     }
     let released = solve(&drops, true, 1., true);
     assert_eq!(released, solve(&drops, true, 0., true));
-    for w in released {
+    for (w, original) in released.into_iter().zip(drops) {
         assert_eq!((w[0] >> 27) & 3, 0);
         assert_eq!(w[0] >> 20, 0, "carried foam density or film");
         assert_eq!(w[1] >> 29, 0);
-        assert!(w[2] >> 20 < 150, "mist must be fine");
-        let lifetime = f16::from_bits((w[4] >> 16) as u16).to_f32();
-        assert!((0.1..0.18).contains(&lifetime));
+        assert_eq!(
+            w[2] >> 20,
+            original[2] >> 20,
+            "release must preserve drop volume"
+        );
+        assert_eq!(
+            w[4] >> 16,
+            original[4] >> 16,
+            "spray is not short-lived mist"
+        );
         let [x, y, z] = velocity(w);
         assert_eq!([x, y], [0.; 2]);
         assert!(
@@ -241,4 +248,27 @@ fn wall_clamped_samples_cannot_anchor_a_floating_raft() {
     assert_eq!((result[0][0] >> 27) & 3, 0);
     assert_eq!((result[1][0] >> 27) & 3, 1);
     assert_eq!((result[2][0] >> 27) & 3, 2);
+}
+
+#[test]
+fn buoyant_gas_and_returning_spray_feed_a_persistent_surface_film() {
+    let drops = [
+        drop_at([3., 4., 3.], 2, 0.00035, [0.; 3]),
+        drop_at([3., 4., 3.82], 2, 0.00035, [0.; 3]),
+        drop_at([5., 4., 4.3], 0, 0.00035, [0., 0., -1.]),
+        drop_at([5., 4., 4.3], 0, 0.00035, [0., 0., 1.]),
+        drop_at([5., 4., 4.08], 1, 0.00035, [0.; 3]),
+    ];
+    let after = solve(&drops, true, 1., true);
+    assert_eq!(
+        after.iter().map(|w| (w[0] >> 27) & 3).collect::<Vec<_>>(),
+        [2, 1, 1, 0, 1]
+    );
+    assert!(velocity(after[0])[2] > 0.);
+    assert!(velocity(after[1])[2] > 0.);
+    assert!(velocity(after[2])[2] < 0.);
+    assert!(velocity(after[3])[2] > 0.);
+    for w in after {
+        assert!(w[4] >> 16 > 0);
+    }
 }

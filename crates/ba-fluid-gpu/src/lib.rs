@@ -351,6 +351,7 @@ pub mod shaders {
             "surface_sdf",
             &[
                 "mark_surface_band",
+                "collect_primary_drops",
                 "mark_interior",
                 "splat_interior",
                 "compact_surface_band",

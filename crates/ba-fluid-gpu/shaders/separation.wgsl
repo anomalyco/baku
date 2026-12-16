@@ -18,8 +18,8 @@ struct Particle {
   c1_age: vec4<f32>, c2_flags: vec4<f32>,
 };
 struct Marker {
-  pos: vec3<f32>,
-  next: u32,
+  x: f32, y: f32, z: f32, next: u32,
+  vol: f32, coverage: f32,
 };
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read_write> particles: array<Particle>;
@@ -30,8 +30,12 @@ struct Marker {
 const V6 = 1u << 10u;
 const ISOLATED = 1u << 22u;
 const END = 0xffffffffu;
-// Two markers per axis at rest. Express all distances in grid units.
-const SPACING = 1.0985 * 0.5;
+// For normalized Poly6, integral_{z>0} z W(r,h) dV = 315 h / 2560.
+// Differentiating the missing-neighbour surface energy with both
+// endpoints contributing yields a central force coefficient 480/pi.
+// Distances and volumes below are normalized by h=dx and h^3.
+const PAIR_COEFF = 152.788745;
+const FORCE_SCALE = 16777216.0;
 
 fn cell(x: vec3<f32>) -> vec3<i32> {
   return vec3<i32>(clamp(floor(x),vec3<f32>(0.0),vec3<f32>(params.grid_dims.xyz)-vec3<f32>(1.0)));
@@ -64,29 +68,40 @@ fn bin_markers(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
   if ((bitcast<u32>(particles[i].c2_flags.w) & 1u) == 0u) { return; }
   let x = (particles[i].pos_mass.xyz - params.domain_min_dx.xyz) * params.domain_max_inv_dx.w;
   let next = atomicExchange(&heads[index(cell(x))], i);
-  markers[i] = Marker(x, next);
+  let inv = params.domain_max_inv_dx.w;
+  let vol = clamp(particles[i].vel_vol.w*inv*inv*inv, 1e-6, 1.0);
+  markers[i] = Marker(x.x, x.y, x.z, next, vol, 0.0);
 }
 
 // No particle other than the owner reads flags until the next dispatch.
-// Neighbour count saturates at three; no fixed particle cap per bin.
+// Self contributes to the Poly6 density, but not the neighbour count.
 @compute @workgroup_size(128)
 fn classify_markers(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
   let i = gid.x + gid.y * ng.x * 128u;
   if ((params.bounds_flags.x & V6) == 0u || i >= params.grid_dims.w) { return; }
   let flags = bitcast<u32>(particles[i].c2_flags.w);
   if ((flags & 1u) == 0u) { return; }
-  let x = markers[i].pos;
+  let x = vec3<f32>(markers[i].x,markers[i].y,markers[i].z);
   let home = cell(x);
   var n = 0u;
-  for (var k = 0u; k < 27u && n < 3u; k++) {
+  var covered = 0u;
+  for (var k = 0u; k < 27u; k++) {
     var j = first(home, k);
-    while (j != END && n < 3u) {
-      let other = markers[j];
-      let r = x - other.pos;
-      if (i != j && dot(r,r) <= 1.0) { n++; }
-      j = other.next;
+    while (j != END) {
+      let r = x - vec3<f32>(markers[j].x,markers[j].y,markers[j].z);
+      let r2 = dot(r,r);
+      if (i != j && r2 <= 1.0) { n++; }
+      let t = max(1.0-r2,0.0);
+      covered = min(65536u, covered + u32(round(t*t*t*markers[j].vol*65536.0)));
+      j = markers[j].next;
     }
   }
+  var coverage = 1.56668147 * f32(covered) / 65536.0;
+  // Shut the pair link at BOTH ends if either is in the wall band.
+  if ((params.bounds_flags.x & 256u) == 0u && obstacle[index(home)].w < 1.3*params.domain_min_dx.w) {
+    coverage = 1.0;
+  }
+  markers[i].coverage = coverage;
   particles[i].c2_flags.w = bitcast<f32>(select(flags | ISOLATED, flags & ~ISOLATED, n >= 3u));
 }
 
@@ -102,8 +117,9 @@ fn tie_direction(i: u32, j: u32) -> vec3<f32> {
 fn relax_markers(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
   let i = gid.x + gid.y * ng.x * 128u;
   if ((params.bounds_flags.x & V6) == 0u || i >= params.grid_dims.w) { return; }
-  if ((bitcast<u32>(particles[i].c2_flags.w) & (1u | ISOLATED)) != 1u) { return; }
-  let x = markers[i].pos;
+  let flags = bitcast<u32>(particles[i].c2_flags.w);
+  if ((flags & 1u) == 0u) { return; }
+  let x = vec3<f32>(markers[i].x,markers[i].y,markers[i].z);
   let home = cell(x);
   // Conservative centre-distance bound: the Jacobi shift cannot cross
   // even an unresolved wall. Leave the contact band to swept drift.
@@ -114,22 +130,44 @@ fn relax_markers(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
   // is unspecified, but neither reduction depends on that order.
   var sum = vec3<i32>(0);
   var overlaps = 0u;
+  var impulse = vec3<i32>();
+  let vi = markers[i].vol;
+  let qi = markers[i].coverage;
   for (var k = 0u; k < 27u; k++) {
     var j = first(home, k);
     while (j != END) {
-      let other = markers[j];
-      let r = x - other.pos;
+      let r = x - vec3<f32>(markers[j].x,markers[j].y,markers[j].z);
       let r2 = dot(r,r);
-      if (j != i && r2 < SPACING*SPACING && (bitcast<u32>(particles[j].c2_flags.w) & ISOLATED) == 0u) {
-        let d = sqrt(r2);
-        var dir = r / max(d, 1e-6);
-        if (d < 1e-6) { dir = tie_direction(i,j); }
-        sum += vec3<i32>(round(dir * ((SPACING - d) * 32768.0)));
-        overlaps++;
+      if (j != i && r2 < 1.0) {
+        let vj = markers[j].vol;
+        // GFM supplies the resolved Laplace pressure. Where the support
+        // thins below a half-space the grid loses the two opposing sides
+        // of the sheet. Supply missing cohesion in particle space. Weight
+        // symmetrically before dividing by mass, even for unequal parcels.
+        let unresolved = 1.0 - smoothstep(0.25, 0.65, max(qi, markers[j].coverage));
+        let t = 1.0 - r2;
+        let force = -vi * vj * unresolved * t*t * r;
+        impulse += vec3<i32>(round(force * FORCE_SCALE));
+
+        // 1.0985 times the particle radius, not half a pressure cell.
+        // The equivalent sample spacing of a parcel is cbrt(V).
+        let spacing = 0.54925 * pow(0.5 * (vi + vj), 1.0 / 3.0);
+        if (r2 < spacing*spacing && ((bitcast<u32>(particles[j].c2_flags.w) | flags) & ISOLATED) == 0u) {
+          let d = sqrt(r2);
+          var dir = r / max(d, 1e-6);
+          if (d < 1e-6) { dir = tie_direction(i,j); }
+          sum += vec3<i32>(round(dir * ((spacing - d) * 32768.0)));
+          overlaps++;
+        }
       }
-      j = other.next;
+      j = markers[j].next;
     }
   }
+  let sigma = params.fluid_phys.w;
+  let dv = vec3<f32>(impulse) * (PAIR_COEFF*sigma*params.gravity_dt.w*dx /
+           (max(1e-18,particles[i].pos_mass.w)*FORCE_SCALE));
+  let v = particles[i].vel_vol;
+  particles[i].vel_vol = vec4<f32>(v.xyz + dv, v.w);
   if (overlaps == 0u) { return; }
   let shift = vec3<f32>(sum) * (dx / (65536.0 * f32(overlaps)));
   let p = particles[i].pos_mass;

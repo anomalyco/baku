@@ -24,17 +24,23 @@ ba fluid solve --scene blood_spray --preset blood --frames 48 \
   jump and density source. Jacobi sweeps approximate backward Euler;
   increase the sweep count for large viscosity or small voxels.
 * **Markers.** One simultaneous separation pass precedes transfer. Markers
-  with at most two neighbours inside a cell radius travel ballistically
-  until supported again. Their mass stays on the particles, outside grid
-  deposition and surface reconstruction. RK3 moves supported positions;
-  the APIC affine map is bounded separately from momentum.
+  separate using a radius derived from their volume. In thin regions,
+  a central Poly6 pair force supplies unresolved surface cohesion.
+  Markers with at most two neighbours leave grid transfer. A free marker
+  moves ballistically and can rejoin the flow. These parcels remain visible
+  as volume-matched spheres in the liquid mesh, even without whitewater.
+  They are excluded from the volume target of the continuum. RK3 moves
+  supported positions independently of the bounded APIC affine map.
 * **Foam.** With foam and clumping enabled, five compliant particle
   iterations act tangentially at the interface or in 3D in thick foam.
   Dense bins use seven deterministic representatives and total population.
-  Each substep checks signed normal distance and a two-sided crossing
-  against the MAC occupancy surface. Detached films lose their optical
-  history and become short-lived ballistic mist. Spray births are spread
-  deterministically over the substep, including the collision sweep.
+  Curvature, material acceleration and vorticity feed a speed-gated
+  emission rate. Each step brackets the MAC occupancy crossing along
+  the local normal within 0.8 cell widths. Foam follows that interface,
+  with cubic optical weight versus depth. Entrained bubbles rise under
+  buoyancy and drag. Released spray keeps its size, age and momentum;
+  only bursting bubbles produce short-lived mist. New spray travels for
+  the remaining fraction of its jittered birth step, including collisions.
   `foam:false` creates no cellular buffers or pipelines. Blood can still
   carry its independent ballistic spray; `whitewater:false` disables both.
 * **Surface.** Half-pitch extraction grows the physical 8³ page pool from
