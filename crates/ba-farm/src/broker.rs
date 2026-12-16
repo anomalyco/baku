@@ -302,6 +302,7 @@ pub(crate) struct State {
     pub trust: Trust,
     pub peers: BTreeMap<EndpointId, Peer>,
     pub handshakes: BTreeSet<EndpointId>,
+    uploads: usize,
     pub runs: BTreeMap<Id, Run>,
     pub order: VecDeque<Id>,
     pub history: VecDeque<Value>,
@@ -329,6 +330,16 @@ pub(crate) struct Shared {
 #[derive(Clone)]
 pub struct Home(pub(crate) Arc<Shared>);
 
+/// Hold the drain fence through registration or the fallback reply.
+pub struct Upload<'a>(&'a Home);
+
+impl Drop for Upload<'_> {
+    fn drop(&mut self) {
+        self.0.lock().uploads -= 1;
+        self.0.0.changed.notify_waiters();
+    }
+}
+
 impl Home {
     pub fn new(trust: Trust, dir: PathBuf, cohorts: Vec<Cohort>) -> Result<Self> {
         ensure!(
@@ -340,6 +351,7 @@ impl Home {
                 trust,
                 peers: BTreeMap::new(),
                 handshakes: BTreeSet::new(),
+                uploads: 0,
                 runs: BTreeMap::new(),
                 order: VecDeque::new(),
                 history: VecDeque::new(),
@@ -384,7 +396,7 @@ impl Home {
         self
     }
 
-    pub(crate) fn exact(&self, peer: Cohort, requested: Device) -> bool {
+    pub fn exact(&self, peer: Cohort, requested: Device) -> bool {
         peer.device == requested && self.0.cohorts.iter().any(|ours| ours.exact(peer))
     }
 
@@ -439,9 +451,18 @@ impl Home {
         self
     }
 
+    pub fn reserve_upload(&self) -> Option<Upload<'_>> {
+        let mut state = self.lock();
+        if (self.0.upgrading)() {
+            return None;
+        }
+        state.uploads += 1;
+        Some(Upload(self))
+    }
+
     pub fn upgrade_ready(&self) -> bool {
         let state = self.lock();
-        (self.0.upgrading)() && state.runs.is_empty()
+        (self.0.upgrading)() && state.uploads == 0 && state.runs.is_empty()
     }
 
     pub fn active(&self) -> bool {
@@ -453,7 +474,11 @@ impl Home {
     pub async fn drain(&self) {
         loop {
             let changed = self.0.changed.notified();
-            if self.lock().runs.is_empty() {
+            let drained = {
+                let s = self.lock();
+                s.uploads == 0 && s.runs.is_empty()
+            };
+            if drained {
                 break;
             }
             changed.await;

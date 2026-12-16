@@ -90,6 +90,7 @@ struct Lane {
     hold: AtomicBool,
     corrupt: AtomicBool,
     unavailable: AtomicBool,
+    disk_full: AtomicBool,
     probe_error: AtomicBool,
 }
 
@@ -99,7 +100,9 @@ impl Renderer for Cpu {
         !self.0.unavailable.load(SeqCst)
     }
     async fn warmup(&self) -> Result<(), Reason> {
-        if self.0.probe_error.load(SeqCst) {
+        if self.0.disk_full.load(SeqCst) {
+            Err(Reason::CacheFull)
+        } else if self.0.probe_error.load(SeqCst) {
             Err(Reason::NoSandbox)
         } else {
             Ok(())
@@ -973,5 +976,42 @@ async fn verified_remote_frame_survives_decoder_slower_than_lease() -> Result<()
     let status = rig.home.snapshot();
     assert_eq!(status["jobs"][0]["retries"], 0, "{status}");
     peer.stop().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn accepted_upload_fences_upgrade_through_fallback() -> Result<()> {
+    let rig = Rig::new().await?;
+    let upload = rig.home.reserve_upload().unwrap();
+    rig.upgrading.store(true, SeqCst);
+    assert!(rig.home.reserve_upload().is_none());
+    assert!(!rig.home.upgrade_ready());
+    assert!(
+        timeout(Duration::from_millis(20), rig.home.drain())
+            .await
+            .is_err()
+    );
+    assert!(
+        rig.home
+            .start_stream(spec(), GENERATION, 1, &[0][..])?
+            .is_none()
+    );
+    drop(upload);
+    rig.home.drain().await;
+    assert!(rig.home.upgrade_ready());
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn runtime_copy_refusal_is_neither_backend_failure_nor_contention() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (worker, lane, ticket) = rig.prepare("full", CPU).await?;
+    lane.disk_full.store(true, SeqCst);
+    let session = worker.connect(Some(&ticket.encode())).await?;
+    timeout(Duration::from_secs(5), worker.serve(session)).await??;
+    assert!(!worker.probe_failed());
+    assert_eq!(worker.snapshot()["workers"][0]["reason"], "cache_full");
+    assert!(!rig.home.ready(GENERATION, Device::Cpu));
+    worker.shutdown().await?;
     rig.server.shutdown().await
 }

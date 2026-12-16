@@ -131,6 +131,55 @@ impl Journal {
         Ok(journal)
     }
 
+    /// Called once under the broker's exclusive startup lock. A run ID is
+    /// never resumed by a new Home. Require its own locked, checksummed
+    /// header and validate the complete directory layout before unlinking.
+    pub fn sweep_abandoned(root: &Path) -> Result<()> {
+        require_real_dir(root, "journal root")?;
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(hex) = name.to_str().and_then(|n| n.strip_prefix("run-")) else {
+                continue;
+            };
+            let mut run = [0; 16];
+            if hex::decode_to_slice(hex, &mut run).is_err()
+                || name != std::ffi::OsStr::new(&run_name(&run))
+            {
+                continue;
+            }
+            if let Err(e) = Self::reclaim(entry.path(), run) {
+                eprintln!("ba-farm: leaving {}: {e:#}", entry.path().display());
+            }
+        }
+        Ok(())
+    }
+
+    fn reclaim(dir: PathBuf, run: Id) -> Result<()> {
+        require_real_dir(&dir, "journal run directory")?;
+        let mut log = locked_log(&dir)?;
+        let mut prefix = [0; 4];
+        log.read_exact(&mut prefix)?;
+        let len = u32::from_be_bytes(prefix);
+        ensure!(
+            (1..=MAX_RECORD_PAYLOAD).contains(&len),
+            "invalid journal header"
+        );
+        let mut bytes = prefix.to_vec();
+        bytes.resize(4 + len as usize, 0);
+        log.read_exact(&mut bytes[4..])?;
+        let mut digest = [0; 32];
+        log.read_exact(&mut digest)?;
+        ensure!(
+            sha256(&bytes) == digest
+                && matches!(postcard::from_bytes::<Record>(&bytes[4..])?,
+            Record::Header{version:VERSION,run:id,..} if id==run),
+            "wrong journal header"
+        );
+        let blobs = dir.join(BLOBS_NAME);
+        Self::remove_layout(dir, blobs, log)
+    }
+
     /// Reopen an existing generation and verify every record, checksum and
     /// stored blob. An incomplete trailing append (a crash before its sync and
     /// acknowledgement) is discarded; any other damage fails closed.
@@ -150,19 +199,7 @@ impl Journal {
         let dir = dir.join(run_name(&run));
         require_real_dir(&dir, "journal run directory")?;
         let blobs = dir.join(BLOBS_NAME);
-        require_real_dir(&blobs, "journal blob directory")?;
-        let log_path = dir.join(LOG_NAME);
-        let metadata = fs::symlink_metadata(&log_path).context("checking the journal log")?;
-        ensure!(
-            metadata.file_type().is_file(),
-            "the journal log is not a regular file"
-        );
-        let mut log = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&log_path)
-            .context("opening the journal log")?;
-        log.try_lock().context("the journal already has a writer")?;
+        let mut log = locked_log(&dir)?;
 
         let mut data = Vec::new();
         (&mut log)
@@ -362,9 +399,10 @@ impl Journal {
             log_len: _,
             failed: _,
         } = self;
-        // Windows cannot unlink an open file; the lock is released here too.
-        drop(log);
+        Self::remove_layout(dir, blobs, log)
+    }
 
+    fn remove_layout(dir: PathBuf, blobs: PathBuf, log: File) -> Result<()> {
         let mut blob_names = Vec::new();
         for entry in fs::read_dir(&blobs).context("listing the journal blob directory")? {
             let entry = entry.context("reading the journal blob directory")?;
@@ -394,6 +432,7 @@ impl Journal {
             remove_file_if_present(&path)?;
         }
         fs::remove_dir(&blobs).context("removing the journal blob directory")?;
+        drop(log);
         remove_file_if_present(&dir.join(LOG_NAME))?;
         fs::remove_dir(&dir).context("removing the journal run directory")?;
         if let Some(parent) = dir.parent() {
@@ -510,6 +549,22 @@ fn require_real_dir(path: &Path, what: &str) -> Result<()> {
         "the {what} is not a real directory"
     );
     Ok(())
+}
+
+fn locked_log(dir: &Path) -> Result<File> {
+    require_real_dir(&dir.join(BLOBS_NAME), "journal blob directory")?;
+    let path = dir.join(LOG_NAME);
+    ensure!(
+        fs::symlink_metadata(&path)?.file_type().is_file(),
+        "the journal log is not a regular file"
+    );
+    let log = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .context("opening the journal log")?;
+    log.try_lock().context("the journal already has a writer")?;
+    Ok(log)
 }
 
 fn open_new(path: &Path) -> Result<File> {
@@ -843,6 +898,24 @@ mod tests {
         assert!(!orphan.exists());
         assert!(!temp.exists());
         assert_eq!(fs::read_dir(&blob_dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn startup_reclaims_only_inactive_recognized_png_journals() {
+        let (_temp, root) = root();
+        let (run, generation, manifest, recipe) = parts();
+        let mut journal = Journal::create(&root, run, generation, manifest, recipe).unwrap();
+        journal.commit(receipt(0, 1, b"png"), b"png").unwrap();
+        Journal::sweep_abandoned(&root).unwrap();
+        assert_eq!(journal.read(0).unwrap(), b"png");
+        drop(journal);
+        let dir = run_dir(&root, run);
+        fs::write(dir.join("mine"), b"keep").unwrap();
+        Journal::sweep_abandoned(&root).unwrap();
+        assert_eq!(blobs(&root, run).len(), 1);
+        fs::remove_file(dir.join("mine")).unwrap();
+        Journal::sweep_abandoned(&root).unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]

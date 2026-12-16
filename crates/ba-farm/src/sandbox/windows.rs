@@ -816,6 +816,45 @@ fn child_environment(root: &Path) -> Result<Vec<u16>> {
     Ok(block)
 }
 
+/// Both trees copied for every cold job. Measure the installed generation
+/// once, using the same reparse-point policy as copy_tree.
+pub fn runtime_bytes(bin: &Path) -> Result<u64> {
+    fn tree(dir: &Path) -> Result<u64> {
+        ensure!(!is_reparse(attributes(dir)?), "invalid runtime directory");
+        std::fs::read_dir(dir)?.try_fold(0u64, |total, entry| {
+            let path = entry?.path();
+            let attr = attributes(&path)?;
+            ensure!(!is_reparse(attr), "invalid runtime entry");
+            let size = if attr & files::FILE_ATTRIBUTE_DIRECTORY != 0 {
+                tree(&path)?
+            } else {
+                std::fs::metadata(path)?.len()
+            };
+            total.checked_add(size).context("oversized runtime")
+        })
+    }
+    let blender = bin
+        .parent()
+        .context("missing runtime root")?
+        .join(LIB_DIR)
+        .join(BLENDER_VERSION);
+    tree(bin)?
+        .checked_add(tree(&blender)?)
+        .context("oversized runtime")
+}
+
+#[test]
+fn runtime_measurement_includes_nested_blender_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join(BIN_DIR);
+    let data = dir.path().join(LIB_DIR).join(BLENDER_VERSION).join("data");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(bin.join("baku.dll"), [1; 10]).unwrap();
+    std::fs::write(data.join("resource"), [2; 23]).unwrap();
+    assert_eq!(runtime_bytes(&bin).unwrap(), 33);
+}
+
 fn copy_tree(source: &Path, destination: &Path, buffer: &mut [u8]) -> Result<()> {
     let entries =
         std::fs::read_dir(source).with_context(|| format!("read {}", source.display()))?;

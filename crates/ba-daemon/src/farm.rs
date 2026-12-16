@@ -133,6 +133,32 @@ impl Policy {
         Ok(devices)
     }
 
+    fn home_cohorts(
+        &self,
+        cfg: &BaConfig,
+        certify: impl Fn(Device, bool) -> Result<ba_farm::broker::Cohort>,
+    ) -> Result<Vec<ba_farm::broker::Cohort>> {
+        let mut cohorts = vec![certify(Device::Cpu, self.mixed(Device::Cpu))?];
+        for device in self
+            .devices(cfg)
+            .context(Permanent("invalid farm device policy"))?
+            .into_iter()
+            .rev()
+        {
+            if device != Device::Cpu {
+                match certify(device, self.mixed(device)) {
+                    Ok(cohort) => cohorts.push(cohort),
+                    Err(e) if self.device.is_none() => eprintln!(
+                        "ba-daemon: skipping uncertified Home {}: {e:#}",
+                        device.backend()
+                    ),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(cohorts)
+    }
+
     fn network(&self) -> Network {
         Network {
             relay: self.relay,
@@ -140,6 +166,23 @@ impl Policy {
             loopback: self.loopback,
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn single_card(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_))) && entries.next().is_none())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_detection_requires_exactly_one_card() {
+    let root = tempfile::tempdir().unwrap();
+    assert!(!single_card(root.path()));
+    fs::create_dir(root.path().join("card0")).unwrap();
+    assert!(single_card(root.path()));
+    fs::create_dir(root.path().join("card1")).unwrap();
+    assert!(!single_card(root.path()));
 }
 
 fn platform_gpus() -> Vec<Device> {
@@ -150,8 +193,7 @@ fn platform_gpus() -> Vec<Device> {
     // of availability: each worker must pass its own exact-device probe.
     #[cfg(target_os = "linux")]
     let gpu = if Path::new("/dev/nvidia0").exists()
-        && fs::read_dir("/proc/driver/nvidia/gpus")
-            .is_ok_and(|mut entries| entries.nth(1).is_none())
+        && single_card(Path::new("/proc/driver/nvidia/gpus"))
     {
         &[Device::Optix, Device::Cuda][..]
     } else {
@@ -322,23 +364,10 @@ impl Broker {
         let trust = trust
             .with_current_generations(move |ids| farm::current_generations(&inventory_root, ids));
         let root = self.root.clone();
-        let mut cohorts = vec![launcher::cohort(
-            Device::Cpu,
-            self.policy.mixed(Device::Cpu),
-        )?];
-        for device in self
-            .policy
-            .devices(&self.config)
-            .context(Permanent("invalid farm device policy"))?
-            .into_iter()
-            .rev()
-        {
-            if device != Device::Cpu {
-                cohorts.push(launcher::cohort(device, self.policy.mixed(device))?);
-            }
-        }
+        let cohorts = self.policy.home_cohorts(&self.config, launcher::cohort)?;
         let journal = self.state.join("runs");
         fs::create_dir_all(&journal)?;
+        ba_farm::journal::Journal::sweep_abandoned(&journal)?;
         let home=Home::new(trust,journal,cohorts)?
             .with_mixed_profiles(self.policy.mixed(Device::Cpu))
             .with_mixed_gpu_profiles(self.policy.mixed(Device::Optix))
@@ -426,6 +455,12 @@ impl Broker {
         };
         #[cfg(target_os = "macos")]
         let intervals = launcher.pool.history.clone();
+        #[cfg(windows)]
+        let runtime_bytes = ba_farm::sandbox::windows::runtime_bytes(
+            blender_sys::loaded_lib_path().parent().context("runtime")?,
+        )?;
+        #[cfg(not(windows))]
+        let runtime_bytes = 0;
         let mut worker = Arc::new(
             Worker::bind(
                 trust,
@@ -436,6 +471,7 @@ impl Broker {
             )
             .await?
             .with_upgrade_check(move || upgrade.pending())
+            .with_runtime_bytes(runtime_bytes)
             .with_scene_quota(self.policy.max_scene_bytes)
             .with_probe_retry(devices.len() > 0),
         );
@@ -677,6 +713,36 @@ fn wait_for_predecessor() -> Result<()> {
     Ok(())
 }
 
+/// The scheduled process never opens the trust store. Wait for the
+/// broker (including detached listeners) to exit before starting a new
+/// generation. Only the first child inherits activation arguments.
+#[cfg(windows)]
+fn supervise(mode: &str, activate: bool, cpu: bool) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    wait_for_predecessor()?;
+    let running = farm::upgrade::Broker::running()?;
+    let original = std::env::current_exe()?.canonicalize()?;
+    let code = farm::service::supervise(|first| {
+        let exe = if first {
+            original.clone()
+        } else {
+            running.replacement().unwrap_or_else(|| original.clone())
+        };
+        let mut command = std::process::Command::new(exe);
+        command
+            .args([mode, "--supervised", "--resume"])
+            .creation_flags(0x0800_0000);
+        if first && activate {
+            command.arg("--activate");
+        }
+        if cpu {
+            command.arg("--cpu");
+        }
+        Ok(command.status()?.code())
+    })?;
+    std::process::exit(code)
+}
+
 #[cold]
 #[inline(never)]
 pub fn entry() -> Result<()> {
@@ -692,6 +758,11 @@ pub fn entry() -> Result<()> {
         [mode] if mode == "--farm-verify" => launcher::verify(),
         [mode, rest @ ..] if mode == "--farm-admin" => admin::run(rest),
         [mode, rest @ ..] if mode == "--farm-home" || mode == "--farm-worker" => {
+            #[cfg(windows)]
+            let (rest, supervised) = match rest {
+                [flag, args @ ..] if flag == "--supervised" => (args, true),
+                _ => (rest, false),
+            };
             let (rest, cpu) = match rest {
                 [args @ .., flag] if flag == "--cpu" && mode == "--farm-worker" => (args, true),
                 _ => (rest, false),
@@ -708,7 +779,9 @@ pub fn entry() -> Result<()> {
                 Role::Worker
             };
             #[cfg(windows)]
-            wait_for_predecessor()?;
+            if !supervised {
+                return supervise(mode, activate, cpu);
+            }
             let upgrade = Arc::new(Upgrade {
                 running: farm::upgrade::Broker::running()?,
                 target: OnceLock::new(),
@@ -727,23 +800,18 @@ pub fn entry() -> Result<()> {
                 }
             };
             if restart {
-                let target = upgrade.target.get().context("missing replacement")?;
-                let mut cmd = std::process::Command::new(target);
-                cmd.args([mode, "--resume"]);
-                if cpu {
-                    cmd.arg("--cpu");
-                }
+                #[cfg(windows)]
+                std::process::exit(farm::service::EXIT_REPLACE);
                 #[cfg(unix)]
                 {
+                    let target = upgrade.target.get().context("missing replacement")?;
+                    let mut cmd = std::process::Command::new(target);
+                    cmd.args([mode, "--resume"]);
+                    if cpu {
+                        cmd.arg("--cpu");
+                    }
                     use std::os::unix::process::CommandExt;
                     return Err(cmd.exec().into());
-                }
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    cmd.env("BAKU_FARM_PREDECESSOR", std::process::id().to_string())
-                        .creation_flags(0x0800_0000)
-                        .spawn()?;
                 }
             }
             Ok(())
@@ -828,4 +896,29 @@ async fn occupied_home_port_is_replaced_only_without_existing_routes() -> Result
     assert!(listen(&home, net, &port_file).await.is_err());
     assert_eq!(fs::read_to_string(port_file)?, port.to_string());
     Ok(())
+}
+
+#[test]
+fn inherited_multi_gpu_failure_keeps_home_cpu_but_respects_pins() {
+    let certify = |device, _| {
+        ensure!(device == Device::Cpu, "uncertified multi-card profile");
+        Ok(ba_farm::broker::Cohort {
+            device,
+            abi: [1; 32],
+            profile: [2; 32],
+        })
+    };
+    let cfg = BaConfig {
+        cycles_device: "OPTIX".into(),
+        ..Default::default()
+    };
+    let home = Policy::default().home_cohorts(&cfg, certify).unwrap();
+    assert_eq!(home.len(), 1);
+    assert_eq!(home[0].device, Device::Cpu);
+    let pinned = Policy {
+        device: Some("CUDA".into()),
+        ..Default::default()
+    };
+    assert!(pinned.home_cohorts(&cfg, certify).is_err());
+    assert_eq!(pinned.devices(&cfg).unwrap(), [Device::Cuda]);
 }

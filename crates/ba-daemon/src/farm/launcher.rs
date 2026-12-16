@@ -177,7 +177,7 @@ impl Renderer for Launcher {
     }
     async fn warmup(&self) -> Result<(), Reason> {
         if self.ready.load(Ordering::Acquire) {
-            return Ok(());
+            return self.residency_credit();
         }
         let task = child::Task::probe(self.device);
         let stop = CancellationToken::new();
@@ -204,7 +204,7 @@ impl Renderer for Launcher {
             || if self.running.load(Ordering::Acquire) {
                 gpu_slot::farm_pressure(&self.config, gpu)
             } else {
-                gpu_slot::farm_busy(&self.config, gpu)
+                gpu_slot::farm_busy(&self.config, gpu) || self.residency_credit().is_err()
             }
     }
 
@@ -237,6 +237,19 @@ impl Renderer for Launcher {
 }
 
 impl Launcher {
+    fn residency_credit(&self) -> Result<(), Reason> {
+        if !matches!(self.device, Device::Cpu | Device::Metal)
+            && !Permit::has_idle_capacity(
+                self.config.max_gpu_sessions,
+                &ba_supervisor::gpu_slot_prefix(&self.config),
+            )
+            .unwrap_or(false)
+        {
+            return Err(Reason::LocalPriority);
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "macos")]
     pub fn busy_during_render(&self) -> bool {
         ba_supervisor::farm::local_priority(&self.demand)
@@ -270,6 +283,7 @@ impl Launcher {
             match result {
                 Ok(Some(png)) => Ok(png),
                 Ok(None) => Err(Reason::LocalPriority),
+                Err(e) if disk_full(&e) => Err(Reason::CacheFull),
                 Err(e) if e.is::<child::BackendUnavailable>() => Err(Reason::Failed),
                 Err(_) => Err(failure),
             }
@@ -277,6 +291,24 @@ impl Launcher {
         .await
         .map_err(|_| failure)?
     }
+}
+
+fn disk_full(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| {
+        e.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            e.kind() == std::io::ErrorKind::StorageFull
+                || (cfg!(windows) && matches!(e.raw_os_error(), Some(39 | 112)))
+        })
+    })
+}
+
+#[test]
+fn staging_disk_full_survives_context() {
+    assert!(disk_full(
+        &anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::StorageFull))
+            .context("copy DLL")
+    ));
+    assert!(!disk_full(&anyhow::anyhow!("render failed")));
 }
 
 async fn render(
@@ -323,6 +355,9 @@ async fn render(
         else {
             return Ok(None);
         };
+        // Staging now owns this permit. Do not count ourselves as local
+        // pressure while the private runtime is being copied.
+        running.store(true, Ordering::Release);
         Some(p)
     } else {
         None
@@ -569,4 +604,33 @@ pub(super) fn verify() -> Result<()> {
         .lock()
         .write_all(&ba_farm::png::canonical(&bytes, dims)?)?;
     Ok(())
+}
+
+#[tokio::test]
+async fn cached_warmup_withholds_credit_until_residency_returns() {
+    let root = tempfile::tempdir().unwrap();
+    let prefix = root.path().join("gpu");
+    let lane = Launcher {
+        #[cfg(target_os = "macos")]
+        pool: Default::default(),
+        config: BaConfig {
+            max_gpu_sessions: 1,
+            gpu_slot_prefix: Some(prefix.clone()),
+            ..Default::default()
+        },
+        device: Device::Cuda,
+        state: root.path().into(),
+        exe: PathBuf::new(),
+        running: Default::default(),
+        ready: AtomicBool::new(true),
+        demand: ba_supervisor::farm::demand_file(root.path()).unwrap(),
+    };
+    let held = Permit::try_acquire_idle_capacity(1, &prefix)
+        .unwrap()
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(lane.warmup().await, Err(Reason::LocalPriority));
+    }
+    drop(held);
+    assert_eq!(lane.warmup().await, Ok(()));
 }

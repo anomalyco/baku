@@ -608,6 +608,11 @@ impl Scheduler {
     }
 
     fn slice(&self, owner: Owner, remaining: usize, lanes: usize) -> u32 {
+        // Home waits synchronously for each Pixels reply. A fast sequence
+        // never hits the renewal timer, so give each reply its own deadline.
+        if owner.is_home() {
+            return 1;
+        }
         let cap = self
             .chunk_size
             .min(MAX_SLICE)
@@ -1006,6 +1011,19 @@ mod tests {
         s.release(a);
         let tail = s.pull(a, 20, t).expect("tail slice");
         assert_eq!(tail.units.len(), 1);
+    }
+
+    #[test]
+    fn fast_home_frames_never_share_a_lease_deadline() {
+        let mut now = Instant::now();
+        let mut s = sched(200, 10);
+        warm(&mut s, Owner::HOME, 2000, now);
+        for _ in 0..10 {
+            let lease = s.pull(Owner::HOME, 1, now).unwrap();
+            assert_eq!(lease.units.len(), 1);
+            now += Duration::from_secs(2);
+            commit_all(&mut s, Owner::HOME, &lease, 2000, now);
+        }
     }
 
     #[test]

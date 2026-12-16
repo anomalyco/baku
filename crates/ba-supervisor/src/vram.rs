@@ -191,8 +191,39 @@ pub struct GpuMemory {
 
 /// Memory of the first GPU, or None when the [`backend`] cannot measure it.
 pub fn query_gpu_memory() -> Option<GpuMemory> {
+    memory_on(nvml()?, 0)
+}
+
+// Cycles can use all NVIDIA adapters. Once NVML identifies a multi-card
+// machine, never grant headroom on the strength of a partial reading.
+#[cfg(feature = "farm")]
+pub(crate) fn farm_free_mib() -> Option<u64> {
     let nvml = nvml()?;
-    let handle = device(nvml, 0)?;
+    let mut count = 0;
+    // SAFETY: writable count, initialized NVML library.
+    if unsafe { (nvml.device_count)(&mut count) } != NVML_SUCCESS {
+        return None;
+    }
+    adapter_floor(count, |i| memory_on(nvml, i).map(|m| m.free_mib))
+}
+
+#[cfg(any(feature = "farm", test))]
+fn adapter_floor(count: u32, read: impl Fn(u32) -> Option<u64>) -> Option<u64> {
+    if count <= 1 {
+        return (count == 1).then(|| read(0)).flatten();
+    }
+    (0..count).map(|i| read(i).unwrap_or(0)).min()
+}
+
+#[test]
+fn farm_headroom_is_limited_by_the_lowest_adapter() {
+    assert_eq!(adapter_floor(2, |i| Some([8192, 50][i as usize])), Some(50));
+    assert_eq!(adapter_floor(2, |i| (i == 0).then_some(8192)), Some(0));
+    assert_eq!(adapter_floor(0, |_| unreachable!()), None);
+}
+
+fn memory_on(nvml: &Nvml, index: u32) -> Option<GpuMemory> {
+    let handle = device(nvml, index)?;
     let mut memory = Memory::default();
     if unsafe { (nvml.memory_info)(handle, &mut memory) } != NVML_SUCCESS {
         return None;

@@ -365,7 +365,7 @@ impl Home {
                 msg=link.recv()=>msg?.1,
             };
             if let Message::Error {
-                reason: Reason::NoSandbox,
+                reason: reason @ (Reason::NoSandbox | Reason::CacheFull),
             } = message
             {
                 let mut s = self.lock();
@@ -375,7 +375,11 @@ impl Home {
                     .filter(|p| p.owner == owner)
                     .context("fenced")?;
                 p.state = "unavailable";
-                p.reason = Some("no_sandbox");
+                p.reason = Some(if reason == Reason::CacheFull {
+                    "cache_full"
+                } else {
+                    "no_sandbox"
+                });
                 return Ok(());
             }
             let Message::Ready {

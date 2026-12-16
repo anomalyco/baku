@@ -48,6 +48,38 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 /// service is restarted.
 pub const EXIT_STOPPED: i32 = 0;
 
+/// Private signal from a drained Windows broker to its task supervisor.
+#[cfg(any(windows, test))]
+pub const EXIT_REPLACE: i32 = 75;
+
+#[cfg(any(windows, test))]
+pub fn supervise(
+    mut wait: impl FnMut(bool) -> std::io::Result<Option<i32>>,
+) -> std::io::Result<i32> {
+    let mut first = true;
+    loop {
+        match wait(first)? {
+            Some(EXIT_REPLACE) => first = false,
+            code => return Ok(code.unwrap_or(1)),
+        }
+    }
+}
+
+#[test]
+fn task_waits_for_each_replacement_and_propagates_its_status() {
+    for last in [0, 1, 42] {
+        let mut exits = [EXIT_REPLACE, EXIT_REPLACE, last].into_iter();
+        let code = supervise(|first| {
+            assert_eq!(first, exits.len() == 3);
+            Ok(exits.next())
+        })
+        .unwrap();
+        assert_eq!(code, last);
+        assert_eq!(exits.len(), 0);
+    }
+    assert!(supervise(|_| Err(std::io::ErrorKind::NotFound.into())).is_err());
+}
+
 /// The systemd unit and Windows XML file stem. launchd uses a reverse-DNS label instead.
 const UNIT_STEM: &str = "baku-farm";
 const LAUNCHD_LABEL: &str = "dev.baku.farm";
