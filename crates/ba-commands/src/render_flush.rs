@@ -26,7 +26,9 @@ fn call(h: f64, name: &str) -> Result<rna::Value, CommandError> {
 
 fn check_mode(object: f64) -> Result<(), CommandError> {
     let mode = text(object, "mode")?;
-    if matches!(mode.as_str(), "OBJECT" | "POSE" | "EDIT") {
+    // Weight painting edits deform weights on the mesh itself; the
+    // active brush is UI state, not a separate unsaved geometry buffer.
+    if matches!(mode.as_str(), "OBJECT" | "POSE" | "EDIT" | "WEIGHT_PAINT") {
         return Ok(());
     }
     let name = text(object, "name")?;

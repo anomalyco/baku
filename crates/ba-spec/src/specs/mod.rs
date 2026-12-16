@@ -40,6 +40,7 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
         "render" => render::specs(),
         "bake" => bake::specs(),
         "asset" => asset::specs(),
+        "export" => vec![asset::glb()],
         "image" => image::specs(),
         "texture" => texture::specs(),
         "schema" => schema::specs(),
@@ -70,6 +71,7 @@ pub fn all_specs() -> Vec<CommandSpec> {
     out.extend(render::specs());
     out.extend(bake::specs());
     out.extend(asset::specs());
+    out.push(asset::glb());
     out.extend(image::specs());
     out.extend(schema::specs());
     out.extend(script::specs());

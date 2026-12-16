@@ -602,6 +602,41 @@ impl Found {
 fn scan(blend: &Path, inputs: &Inputs) -> Result<Found, String> {
     scan_except(blend, inputs, &serde_json::Value::Null)
 }
+
+// Blender implicitly links these on mode changes, outside any file-load
+// operator. Trust only regular files shipped beside the loaded Blender binary,
+// never a project library with a matching basename or a redirected leaf.
+fn bundled_brush(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
+        return false;
+    };
+    if !name.starts_with("essentials_brushes-") || !name.ends_with(".blend") {
+        return false;
+    }
+    let lib = blender_sys::loaded_lib_path();
+    let Some(base) = lib.parent() else {
+        return false;
+    };
+    #[cfg(windows)]
+    let base = if base.join("5.3").is_dir() {
+        base.to_owned()
+    } else {
+        let Some(root) = base.parent() else {
+            return false;
+        };
+        root.join("lib")
+    };
+    let dir = base.join("5.3/datafiles/assets/brushes");
+    let (Ok(root), Ok(actual)) = (dir.canonicalize(), path.canonicalize()) else {
+        return false;
+    };
+    let lexical = normalize(path.to_owned());
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+        && (lexical == normalize(dir.join(name)) || lexical == root.join(name))
+        && actual == root.join(name)
+        && actual.is_file()
+}
+
 fn scan_except(
     blend: &Path,
     inputs: &Inputs,
@@ -613,7 +648,10 @@ fn scan_except(
     for library in r.items(data, "libraries")? {
         if r.pointer(library, "packed_file")?.is_none() {
             let label = format!("library {}", r.text(library, "name")?);
-            found.file(&label, library_file(&mut r, library, blend, 0)?);
+            let path = library_file(&mut r, library, blend, 0)?;
+            if !bundled_brush(&path) {
+                found.file(&label, path);
+            }
         }
     }
     for image in r.items(data, "images")? {
@@ -1126,6 +1164,25 @@ fn normalize(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn a_project_alias_of_a_bundled_brush_is_not_trusted() {
+        let lib = blender_sys::loaded_lib_path();
+        let brushes = lib.parent().unwrap().join("5.3/datafiles/assets/brushes");
+        let name = "essentials_brushes-mesh_weight.blend";
+        let real = brushes.join(name);
+        assert!(bundled_brush(&real), "{real:?}");
+        let root = tempfile::tempdir().unwrap();
+        for (src, dst) in [
+            (&real, root.path().join(name)),
+            (&brushes, root.path().join("brushes")),
+        ] {
+            std::os::unix::fs::symlink(src, &dst).unwrap();
+            let alias = if src == &brushes { dst.join(name) } else { dst };
+            assert!(!bundled_brush(&alias), "{alias:?}");
+        }
+    }
 
     #[test]
     fn missing_or_unreadable_cache_fields_are_not_empty_collections() {

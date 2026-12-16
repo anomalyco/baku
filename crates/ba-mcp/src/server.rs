@@ -28,12 +28,10 @@ pub const SERVER_VERSION: &str = env!("BA_BUILD_VERSION");
 const UNSUPPORTED_VERSION: i64 = -32022;
 const STATELESS_VERSION: &str = "2026-07-28";
 
-fn exec_spec(command: &str) -> Option<CommandSpec> {
-    if SpecRegistry::via_exec(command) {
-        SpecRegistry::find_command(command)
-    } else {
-        None
-    }
+fn unlisted_spec(command: &str) -> Option<CommandSpec> {
+    SpecRegistry::via_exec(command)
+        .then(|| SpecRegistry::find_command(command))
+        .flatten()
 }
 
 fn supported_versions() -> Vec<&'static str> {
@@ -679,7 +677,7 @@ impl McpServer {
         }
         // Compatibility spellings for Code Mode clients. The advertised
         // script_run stays unchanged. ba_exec only accepts the unlisted
-        // diagnostics and textures; it cannot bypass another tool's routing policy.
+        // commands; it cannot bypass another tool's routing policy.
         let name = if name == "ba_script" {
             "script_run"
         } else {
@@ -701,9 +699,9 @@ impl McpServer {
                 .get("command")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let spec = exec_spec(command).ok_or_else(|| {
+            let spec = unlisted_spec(command).ok_or_else(|| {
                 ProtocolError::invalid_params(
-                    "Expected texture.project, texture.extract, texture.delight, scene.lint, spatial.clearance or spatial.section",
+                    "Expected texture.project, texture.extract, texture.delight, image.stats, image.diff, export.glb, scene.lint, spatial.clearance or spatial.section",
                 )
             })?;
             let mut params = envelope
@@ -1092,7 +1090,7 @@ impl McpServer {
             } else {
                 name
             };
-            if let Some(mut spec) = exec_spec(name) {
+            if let Some(mut spec) = unlisted_spec(name) {
                 // Describe what tools/call actually accepts, not an unlisted
                 // dedicated tool. Address the envelope, never its inner params.
                 for example in &mut spec.examples {

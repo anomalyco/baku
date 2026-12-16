@@ -1120,6 +1120,9 @@ mod vm {
                         | "camera.project"
                         | "config.get"
                         | "image.save"
+                        | "image.stats"
+                        | "image.diff"
+                        | "export.glb"
                         | "texture.project"
                         | "texture.delight"
                         | "texture.extract"
@@ -3249,7 +3252,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         }
         // A call whose path is an input or internal scratch, not a file it wrote for the
         // caller: session.open reads a .blend, snapshot.save writes one in the scratch dir.
-        const NOT_WRITTEN: [&str; 7] = [
+        const NOT_WRITTEN: [&str; 9] = [
+            "image.stats",
+            "image.diff",
             "session.open",
             "snapshot.save",
             "snapshot.restore",
@@ -3270,7 +3275,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 }
             }
         }
-        const FILES: [&str; 6] = [".png", ".jpg", ".jpeg", ".exr", ".mp4", ".blend"];
+        const FILES: [&str; 7] = [".glb", ".png", ".jpg", ".jpeg", ".exr", ".mp4", ".blend"];
         for key in ["path", "out_path", "mp4", "video", "video_path"] {
             if let Some(path) = value.get(key).and_then(Value::as_str)
                 && FILES
@@ -4705,6 +4710,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                         } else {
                             rna::sync(true);
                         }
+                    } else {
+                        // note_rna_writes above accounted for all caller changes.
+                        // Discard internal evaluation/restore flags even on error.
+                        rna::sync(false);
                     }
                     result
                 })

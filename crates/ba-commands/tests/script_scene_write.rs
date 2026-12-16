@@ -227,6 +227,9 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
             .to_string(),
         )
         .unwrap();
+        command("image.stats", json!({"path":"panel.png"}));
+        command("image.diff", json!({"a":"panel.png","b":"panel.png"}));
+        command("export.glb", json!({"objects":["Cube"],"path":"qa.glb"}));
         command(
             "texture.delight",
             json!({"image":"panel.png","out":"delight"}),

@@ -49,14 +49,24 @@ impl SpecRegistry {
         self.specs.values().collect()
     }
 
-    /// The same allowlist controls discovery and dispatch. New commands
-    /// default to their own tools with the ordinary routing policy.
+    /// Commands routed through ba_exec instead of dedicated MCP tools.
+    /// Use an explicit allowlist: future commands need their own review.
     pub fn via_exec(name: &str) -> bool {
-        name.starts_with("texture.")
-            || matches!(name, "scene.lint" | "spatial.clearance" | "spatial.section")
+        matches!(
+            name,
+            "texture.extract"
+                | "texture.project"
+                | "texture.delight"
+                | "image.stats"
+                | "image.diff"
+                | "export.glb"
+                | "spatial.clearance"
+                | "spatial.section"
+                | "scene.lint"
+        )
     }
 
-    /// Commands with dedicated tools, excluding the ba_exec diagnostics.
+    /// CLI/daemon diagnostics need no dedicated tool: agents can call them via script.run.
     pub fn mcp_commands(&self) -> Vec<&CommandSpec> {
         self.specs
             .values()

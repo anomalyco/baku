@@ -1,5 +1,6 @@
 //! CPU texture tools. The engine only receives bytes, never filesystem authority.
 //! Capture the active script roots on the actor thread before doing any work.
+use super::command_files::Files;
 use crate::{CommandContext, HandlerRegistry, file_rollback};
 use ba_imaging::texture::{self, Lighting, Mesh};
 use ba_protocol::{CommandError, ErrorCode};
@@ -20,65 +21,7 @@ fn invalid(message: impl ToString) -> CommandError {
         .with_hint("Check ba describe texture.project, texture.extract or texture.delight. In a script, set root and keep output paths inside it.")
 }
 
-struct Files {
-    #[cfg(feature = "script")]
-    roots: Option<std::sync::Arc<super::script_fs::Roots>>,
-}
-
 impl Files {
-    fn current() -> Self {
-        Self {
-            #[cfg(feature = "script")]
-            roots: super::script::active_file_roots(),
-        }
-    }
-    fn path(&self, path: &Path, write: bool) -> Result<PathBuf, CommandError> {
-        #[cfg(feature = "script")]
-        if let Some(roots) = &self.roots {
-            let raw = path.to_str().ok_or_else(|| invalid("invalid path"))?;
-            let full = roots.resolve("texture", raw, write).map_err(invalid)?;
-            if !write {
-                return Ok(full);
-            }
-            // A dangling link is invisible to canonicalize. Resolve its leaf
-            // explicitly and run root/store policy against the actual target.
-            let target = file_rollback::resolve_link(&full).map_err(invalid)?;
-            let target = roots
-                .resolve(
-                    "texture",
-                    target
-                        .to_str()
-                        .ok_or_else(|| invalid("invalid link target"))?,
-                    true,
-                )
-                .map_err(invalid)?;
-            roots.check_cache_dir(raw, &full)?;
-            roots.check_cache_dir(raw, &target)?;
-            return Ok(target);
-        }
-        let absolute = std::path::absolute(path).map_err(invalid)?;
-        if write {
-            file_rollback::resolve_link(&absolute).map_err(invalid)
-        } else {
-            Ok(absolute)
-        }
-    }
-    fn read(&self, path: &Path) -> anyhow::Result<Vec<u8>> {
-        #[cfg(feature = "script")]
-        if let Some(roots) = &self.roots {
-            return roots
-                .read_bytes(
-                    path.to_str()
-                        .ok_or_else(|| anyhow::anyhow!("invalid path"))?,
-                    0,
-                    None,
-                    u64::MAX,
-                    u64::MAX,
-                )
-                .map_err(|e| anyhow::anyhow!("{}", e.message));
-        }
-        Ok(std::fs::read(path)?)
-    }
     fn destinations(
         &self,
         dir: &Path,
@@ -95,14 +38,8 @@ impl Files {
                     "{name} exceeds config.script_max_source_bytes"
                 )));
             }
-            let dest = self.path(&dir.join(name), true)?;
+            let dest = self.destination(&dir.join(name))?;
             let key = file_rollback::file_key(&dest).map_err(invalid)?;
-            if dest.is_dir() || (dest.exists() && !dest.is_file()) {
-                return Err(invalid(format!("{} is not a regular file", dest.display())));
-            }
-            if file_rollback::file_identity(&dest).is_some_and(|(_, _, n)| n > 1) {
-                return Err(invalid("texture destination has multiple hard links"));
-            }
             // Conservative case folding also catches absent aliases on
             // case-insensitive filesystems.
             if !paths.insert(key.to_string_lossy().to_lowercase()) {

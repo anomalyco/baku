@@ -124,6 +124,9 @@ fn p_mcp_1_tools_commands_bijection() {
                     | "texture.project"
                     | "texture.extract"
                     | "texture.delight"
+                    | "image.stats"
+                    | "image.diff"
+                    | "export.glb"
             ))
             .collect()
     );

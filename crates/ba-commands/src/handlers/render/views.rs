@@ -1,5 +1,6 @@
 //! Ad hoc perspectives. Use one camera per call (including a whole sheet),
 //! on the renderer replica for GPU work. Never edit a user's camera.
+mod geometry;
 use super::{CameraOverride, invalid};
 use crate::handlers::asset::{
     Handles,
@@ -14,6 +15,9 @@ use serde_json::Value;
 pub(super) struct View {
     location: [f32; 3],
     rotation: [f32; 4],
+    origin: DVec3,
+    instance_sources: std::collections::HashSet<String>,
+    shared_instancer: Option<String>,
     lens: f32,
     near: f32,
     far: f32,
@@ -22,10 +26,10 @@ pub(super) struct View {
 impl View {
     pub(super) fn parse(value: &Value, path: &str) -> Result<Self, CommandError> {
         let vector = |key: &str| {
-            serde_json::from_value::<[f32; 3]>(value[key].clone())
+            serde_json::from_value::<[f64; 3]>(value[key].clone())
                 .ok()
                 .filter(|v| v.iter().all(|n| n.is_finite()))
-                .map(|v| DVec3::from_array(v.map(f64::from)))
+                .map(DVec3::from_array)
                 .ok_or_else(|| {
                     invalid(
                         format!("{path}.{key} must be a finite XYZ vector"),
@@ -37,14 +41,29 @@ impl View {
         };
         let location = vector("location")?;
         let target = vector("target")?;
-        // Local -Z looks forward. Project up onto the image plane. At
-        // the poles use +Y (or +X) to give a top-down view a stable roll.
-        let z = (location - target).try_normalize().ok_or_else(|| {
+        let coincident = || {
             invalid(
                 format!("{path}.location and {path}.target coincide"),
-                format!("Move {path}.location away from {path}.target, e.g. location:[0,-5,2], target:[0,0,0]."),
+                format!(
+                    "Move {path}.location away from {path}.target, e.g. location:[0,-5,2], target:[0,0,0]."
+                ),
             )
-        })?;
+        };
+        // Compare the caller's values before quantizing only the eye. A
+        // decimal point such as 0.1 otherwise acquires a spurious direction.
+        if location == target {
+            return Err(coincident());
+        }
+        let location = location.as_vec3().as_dvec3();
+        if !location.is_finite() {
+            return Err(invalid(
+                format!("{path}.location outside float range"),
+                "Use smaller world coordinates.",
+            ));
+        }
+        // Local -Z looks forward. Project up onto the image plane. At
+        // the poles use +Y (or +X) to give a top-down view a stable roll.
+        let z = (location - target).try_normalize().ok_or_else(coincident)?;
         let up = if value.get("up").is_some() {
             vector("up")?
         } else {
@@ -88,6 +107,9 @@ impl View {
         }
         Ok(Self {
             location: location.as_vec3().to_array(),
+            origin: DVec3::ZERO,
+            instance_sources: Default::default(),
+            shared_instancer: None,
             rotation: [q.w, q.x, q.y, q.z].map(|n| n as f32),
             lens,
             near,
@@ -96,7 +118,217 @@ impl View {
     }
 }
 
+// A 50 mm camera with AUTO sensor fit uses the 36 mm sensor width
+// along the longer image dimension. Solve all eight perspective inequalities
+// for the nearest distance that leaves a small margin on every side.
+fn framed(min: DVec3, max: DVec3, aspect: f64) -> Result<View, CommandError> {
+    let center = (min + max) * 0.5;
+    let half = (max - min) * 0.5;
+    let origin = if center.abs().max_element() * f64::from(f32::EPSILON) > half.max_element() * 0.02
+    {
+        center.as_vec3().as_dvec3()
+    } else {
+        DVec3::ZERO
+    };
+    let center = center - origin;
+    let z = DVec3::new(3., -5., 3.).normalize();
+    let x = DVec3::Z.cross(z).normalize();
+    let y = z.cross(x);
+    let tan = 0.36 * 0.9;
+    let (sx, sy) = (tan * aspect.min(1.), tan / aspect.max(1.));
+    let mut distance = 1e-4_f64;
+    let mut depth = 0_f64;
+    let corners: [DVec3; 8] = std::array::from_fn(|i| {
+        let sign = |bit: usize| if i & bit == 0 { -1. } else { 1. };
+        half * DVec3::new(sign(1), sign(2), sign(4))
+    });
+    for p in corners {
+        depth = depth.max(p.dot(z));
+        distance = distance.max(p.dot(z) + (p.dot(x).abs() / sx).max(p.dot(y).abs() / sy));
+    }
+    distance = distance.max(depth * 1.01);
+    // Camera locations are stored as f32. Refit using the representable
+    // eye and actual optical axis, not the unrounded requested position.
+    for _ in 0..64 {
+        let eye = (center + z * distance).as_vec3().as_dvec3();
+        let offset = eye - center;
+        if let Some(back) = offset.try_normalize() {
+            let right = DVec3::Z.cross(back).try_normalize().unwrap_or(DVec3::X);
+            let up = back.cross(right);
+            let mut nearest = f64::INFINITY;
+            let mut farthest = 0_f64;
+            let mut fill = 0_f64;
+            for p in corners {
+                let d = (offset - p).dot(back);
+                nearest = nearest.min(d);
+                farthest = farthest.max(d);
+                fill = fill.max((p.dot(right).abs() / sx).max(p.dot(up).abs() / sy) / d);
+            }
+            if nearest > 4e-6 && fill <= 1.001 {
+                let lens = if fill > 0. {
+                    (50. / fill).clamp(50., 5000.)
+                } else {
+                    50.
+                };
+                let mut view = View::parse(
+                    &serde_json::json!({
+                        "location":eye.to_array(),"target":center.to_array(),
+                        "lens":lens,"clip_start":nearest*0.25,"clip_end":farthest*2.
+                    }),
+                    "targets",
+                )?;
+                view.origin = origin;
+                return Ok(view);
+            }
+        }
+        distance = (distance * 1.15).max(center.abs().max_element() * f64::from(f32::EPSILON));
+    }
+    Err(failed("target outside camera precision".into()))
+}
+
+pub(super) fn targets(
+    names: &[Value],
+    labels: &mut [Option<String>],
+    overlay: bool,
+    aspect: f64,
+    simplify: i32,
+) -> Result<Vec<View>, CommandError> {
+    let _handles = Handles::acquire().map_err(failed)?;
+    let context = R::context().map_err(failed)?;
+    let scene = context.ptr("scene").map_err(failed)?;
+    let objects = scene.ptr("objects").map_err(failed)?;
+    names
+        .iter()
+        .zip(labels)
+        .map(|(name, label)| {
+            let name = name.as_str().unwrap_or_default();
+            let ob = objects.named(name).map_err(failed)?.ok_or_else(|| {
+                CommandError::new(
+                    ErrorCode::NotFound,
+                    format!("No scene object named '{name}'"),
+                )
+            })?;
+            let geometry::Bounds {
+                min,
+                max,
+                triangles,
+            } = geometry::Bounds::measure(scene, ob, simplify).map_err(|why| {
+                invalid(
+                    format!("Cannot frame '{name}': {why}"),
+                    "Choose a render-visible geometry object.",
+                )
+            })?;
+            if overlay {
+                let size = (max - min)
+                    .to_array()
+                    .map(|n| {
+                        if n > 0. && n < 0.001 {
+                            format!("{:.3e}", n)
+                        } else {
+                            format!("{n:.3}")
+                                .trim_end_matches('0')
+                                .trim_end_matches('.')
+                                .to_owned()
+                        }
+                    })
+                    .join("x");
+                *label = Some(format!("{name} {triangles} tri {size}"));
+            }
+            let mut view = framed(min, max, aspect)?;
+            if view.origin != DVec3::ZERO {
+                geometry::instance_sources(ob, &mut view.instance_sources).map_err(failed)?;
+                if !view.instance_sources.is_empty()
+                    && view
+                        .instance_sources
+                        .contains(&geometry::root_name(ob).map_err(failed)?)
+                {
+                    view.shared_instancer = Some(ob.string("name_full").map_err(failed)?);
+                }
+            }
+            Ok(view)
+        })
+        .collect()
+}
+
+/// Even a representable camera cannot recover detail once the GPU's f32
+/// object-to-world step rounds all the corners to a single world position.
+/// For those tiles only, offset scene roots and the eye by the same amount.
+/// Children inherit the shift. Restore before the next tile, including on error.
+#[derive(Default)]
+pub(super) struct TileOrigin(Vec<(R, Vec<f32>)>);
+
+impl TileOrigin {
+    pub(super) fn apply(camera: &ViewCamera<'_>, view: &View) -> Result<Self, CommandError> {
+        let mut guard = Self::default();
+        if view.origin == DVec3::ZERO {
+            return Ok(guard);
+        }
+        let camera = camera
+            .object
+            .expect("temporary camera")
+            .string("name")
+            .map_err(failed)?;
+        let roots = R::context()
+            .and_then(|ctx| ctx.ptr("scene")?.ptr("objects")?.items())
+            .map_err(failed)?;
+        for ob in roots {
+            let name = ob.string("name_full").map_err(failed)?;
+            let offset = if let Some(parent) = ob.opt("parent").map_err(failed)? {
+                if view.shared_instancer.as_ref() != Some(&name) {
+                    continue;
+                }
+                // The shared root must stay fixed for the source. Apply the
+                // world shift once, in the instancer's delta_location space.
+                let basis = parent.matrix("matrix_world").map_err(failed)?.as_dmat4()
+                    * ob.matrix("matrix_parent_inverse")
+                        .map_err(failed)?
+                        .as_dmat4();
+                let shift = basis.inverse().transform_vector3(view.origin);
+                if !shift.is_finite() {
+                    return Err(failed("singular instancer parent transform".into()));
+                }
+                shift
+            } else {
+                if name == camera || view.instance_sources.contains(&name) {
+                    continue;
+                }
+                view.origin
+            };
+            let previous = ob.array("delta_location").map_err(failed)?;
+            let delta = (glam::Vec3::from_slice(&previous).as_dvec3() - offset)
+                .as_vec3()
+                .to_array();
+            guard.0.push((ob, previous));
+            ob.write("delta_location", Arg::Array(&delta))
+                .map_err(failed)?;
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for TileOrigin {
+    fn drop(&mut self) {
+        for (ob, value) in self.0.drain(..).rev() {
+            if let Err(e) = ob.write("delta_location", Arg::Array(&value)) {
+                eprintln!("[baku] restoring tile origin: {e}");
+            }
+        }
+    }
+}
+
 pub(super) fn validate(p: &Value) -> Result<(), CommandError> {
+    if p.get("targets").is_some() && p.get("views").is_some() {
+        return Err(invalid(
+            "targets and views are mutually exclusive",
+            "Pass one list of target names or explicit views.",
+        ));
+    }
+    if p["stats_overlay"] == true && (p.get("targets").is_none() || p["label_position"] == "none") {
+        return Err(invalid(
+            "stats_overlay requires targets and visible labels",
+            "Pass targets and use label_position above or over.",
+        ));
+    }
     if let Some(view) = p.get("view") {
         if p.get("camera").is_some() {
             return Err(invalid(
@@ -106,7 +338,7 @@ pub(super) fn validate(p: &Value) -> Result<(), CommandError> {
         }
         View::parse(view, "view")?;
     }
-    if let Some(views) = p["views"].as_array() {
+    if p["views"].is_array() || p["targets"].is_array() {
         for key in [
             "images",
             "shots",
@@ -119,12 +351,19 @@ pub(super) fn validate(p: &Value) -> Result<(), CommandError> {
             "labels_from_markers",
         ] {
             if p.get(key).is_some() {
+                let choice = if p["targets"].is_array() {
+                    "targets"
+                } else {
+                    "views"
+                };
                 return Err(invalid(
-                    format!("views cannot be combined with {key}"),
-                    format!("Remove {key}; set frame and label on each views entry."),
+                    format!("{choice} cannot be combined with {key}"),
+                    format!("Remove {key} or omit {choice}."),
                 ));
             }
         }
+    }
+    if let Some(views) = p["views"].as_array() {
         for (i, v) in views.iter().enumerate() {
             View::parse(v, &format!("views[{i}]"))?;
         }
@@ -264,10 +503,21 @@ mod tests {
             assert!(err.message.contains("views[1]"), "{err:?}");
             assert!(err.fix_hint.is_some());
         }
+        let decimal = json!([0.1, 0.2, 0.3]);
+        let error =
+            validate(&json!({"views":[valid,{"location":decimal,"target":decimal}]})).unwrap_err();
+        assert!(
+            error.message.contains("views[1].location") && error.message.contains("coincide"),
+            "{error:?}"
+        );
         for params in [
             json!({"view":valid,"camera":"Cam"}),
             json!({"views":[valid],"frames":[1]}),
             json!({"views":[valid],"images":["a.png"]}),
+            json!({"targets":["Cube"],"images":["a.png"]}),
+            json!({"targets":["Cube"],"views":[valid]}),
+            json!({"targets":["Cube"],"frames":[1]}),
+            json!({"stats_overlay":true,"views":[valid]}),
         ] {
             assert_eq!(
                 validate(&params).unwrap_err().code,

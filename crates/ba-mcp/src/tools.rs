@@ -492,7 +492,7 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
         let advanced: &[&str] = match spec.name.as_str() {
             "image.save" => &["raw", "bit_depth"],
             "render.frame" => &["view", "strict_warnings"],
-            "render.contact_sheet" => &["views"],
+            "render.contact_sheet" => &["views", "targets", "stats_overlay"],
             "render.sequence" => &["strict_warnings", "farm_calibration"],
             "session.open" => &["no_default_extensions", "disable_extension"],
             "script.run" => &["rollback", "no_default_extensions", "disable_extension"],
