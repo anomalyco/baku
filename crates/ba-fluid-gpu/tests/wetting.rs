@@ -220,3 +220,113 @@ fn wet_curved_surfaces_do_not_turn_into_flat_proxy_quads() {
     }
     assert!(touched.into_iter().all(|v| v));
 }
+
+fn uv_sphere(center: Vec3, radius: f32, segments: u32, rings: u32) -> TriangleMeshData {
+    let mut vertices = vec![(center + Vec3::Z * radius).to_array()];
+    for r in 1..rings {
+        let (sin, cos) = (std::f32::consts::PI * r as f32 / rings as f32).sin_cos();
+        for s in 0..segments {
+            let (y, x) = (std::f32::consts::TAU * s as f32 / segments as f32).sin_cos();
+            vertices.push((center + radius * Vec3::new(sin * x, sin * y, cos)).to_array());
+        }
+    }
+    vertices.push((center - Vec3::Z * radius).to_array());
+    let last = vertices.len() as u32 - 1;
+    let ring = |r: u32, s: u32| 1 + (r - 1) * segments + s % segments;
+    let mut triangles = Vec::new();
+    for s in 0..segments {
+        triangles.push([0, ring(1, s), ring(1, s + 1)]);
+        for r in 1..rings - 1 {
+            triangles.push([ring(r, s), ring(r + 1, s), ring(r + 1, s + 1)]);
+            triangles.push([ring(r, s), ring(r + 1, s + 1), ring(r, s + 1)]);
+        }
+        triangles.push([last, ring(rings - 1, s + 1), ring(rings - 1, s)]);
+    }
+    TriangleMeshData {
+        vertices,
+        triangles,
+    }
+}
+
+#[test]
+fn a_sticky_mesh_is_one_film_across_its_triangles() {
+    let mut s = shot();
+    let center = Vec3::new(0., 0., 0.5);
+    let ball = uv_sphere(center, 0.14, 12, 6);
+    let coarse = ball.triangles.len();
+    s.add_obstacle(body("ball", ColliderShape::TriangleMesh(ball)))
+        .unwrap();
+    slug(&mut s, center + 0.23 * Vec3::Y, -Vec3::Y);
+    // One receiver for the whole mesh, not one per triangle.
+    let film = surface(&mut s, 6, 1);
+    let mut wet = Vec::new();
+    for (i, pair) in film.mesh.positions.as_chunks::<2>().0.iter().enumerate() {
+        let back = Vec3::from(pair[1]) - center;
+        // On the faceted ball: between the inscribed and the true sphere.
+        assert!(
+            (0.1300..0.1402).contains(&back.length()),
+            "{}",
+            back.length()
+        );
+        assert!(Vec3::from(pair[0]).distance(center) >= back.length());
+        if film.scalars[1].1[2 * i] > 0.9 {
+            wet.push(back.normalize());
+        }
+    }
+    eprintln!("wet samples on a {coarse}-triangle ball: {}", wet.len());
+    assert!(wet.len() > 150);
+    // The stain sits where the slug struck and spans many input triangles:
+    // 12 segments are 30° wide.
+    assert!(wet.iter().all(|n| n.y > 0.2));
+    let azimuth = wet.iter().map(|n| n.x.atan2(n.y).to_degrees());
+    let (lo, hi) = azimuth.fold((f32::MAX, f32::MIN), |(lo, hi), a| (lo.min(a), hi.max(a)));
+    assert!(hi - lo > 45., "{lo}..{hi}");
+    // One connected shell holds the stain, never a shell per input triangle.
+    let mut root = (0..film.mesh.positions.len()).collect::<Vec<_>>();
+    fn find(root: &mut [usize], mut i: usize) -> usize {
+        while root[i] != i {
+            root[i] = root[root[i]];
+            i = root[i];
+        }
+        i
+    }
+    for tri in film.mesh.indices.as_chunks::<3>().0 {
+        let a = find(&mut root, tri[0] as usize);
+        for &i in &tri[1..] {
+            let b = find(&mut root, i as usize);
+            root[b] = a;
+        }
+    }
+    let mut size = std::collections::HashMap::new();
+    for i in 0..root.len() {
+        *size.entry(find(&mut root, i)).or_insert(0) += 1;
+    }
+    let largest = *size.values().max().unwrap();
+    assert!(
+        largest * 5 > root.len() * 4,
+        "{largest} of {} in {} shells",
+        root.len(),
+        size.len()
+    );
+}
+
+#[test]
+fn a_large_mesh_round_trips_packed_and_a_small_one_as_lists() {
+    let small = uv_sphere(Vec3::ZERO, 1., 8, 4);
+    let text = serde_json::to_string(&small).unwrap();
+    assert!(text.starts_with(r#"{"vertices":[["#));
+    assert_eq!(
+        serde_json::from_str::<TriangleMeshData>(&text).unwrap(),
+        small
+    );
+    let large = uv_sphere(Vec3::ZERO, 1., 128, 64);
+    let text = serde_json::to_string(&large).unwrap();
+    assert!(text.starts_with(r#"{"vertices":""#));
+    assert!(text.len() < 56 * large.vertices.len());
+    assert_eq!(
+        serde_json::from_str::<TriangleMeshData>(&text).unwrap(),
+        large
+    );
+    let bad = text.replacen("\":\"", "\":\"A", 1);
+    assert!(serde_json::from_str::<TriangleMeshData>(&bad).is_err());
+}

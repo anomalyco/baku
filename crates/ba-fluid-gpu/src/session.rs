@@ -11,11 +11,11 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use crate::collider::Collider;
+use crate::collider::{Collider, ColliderShape};
 use crate::config::{DomainConfig, SolverMode};
 use crate::emitter::LiquidEmitterShape;
 use crate::emitter::{GasEmitter, LiquidEmitter};
@@ -36,7 +36,7 @@ pub const MAX_LIQUID_EMITTERS: usize = 64;
 /// Maximum number of gas/smoke emitters a session accepts.
 pub const MAX_GAS_EMITTERS: usize = 64;
 /// Maximum number of colliders a session accepts.
-pub const MAX_COLLIDERS: usize = 64;
+pub const MAX_COLLIDERS: usize = 256;
 
 /// Per-frame telemetry for the liquid solver.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -112,6 +112,8 @@ pub struct FluidSession {
     // Resolve after the complete obstacle rig has been authored. Sequence
     // preflight (CPU-only) and GPU initialization share the same allocation.
     charts: OnceLock<Vec<Chart>>,
+    // Film on sticky meshes: found on the GPU, advanced along mesh edges here.
+    skin_film: Mutex<wetting::Film>,
     explicit_receivers: bool,
     colliders_dirty: bool,
     frame: u32,
@@ -144,6 +146,7 @@ impl FluidSession {
             gas_emitters: Vec::new(),
             colliders: Vec::new(),
             charts: OnceLock::new(),
+            skin_film: Mutex::default(),
             explicit_receivers: false,
             colliders_dirty: true,
             frame: 0,
@@ -225,10 +228,25 @@ impl FluidSession {
         if self.charts.get().is_none_or(Vec::is_empty) {
             return Ok(vec![]);
         }
-        self.liquid
+        let mut cells = self
+            .liquid
             .as_ref()
             .ok_or_else(|| FluidError::InvalidState("wetting requires a liquid step".into()))?
-            .wetting_state()
+            .wetting_state()?;
+        if let Some(charts) = self.charts.get() {
+            let mut film = self
+                .skin_film
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            wetting::advance_skins(
+                charts,
+                &mut film,
+                &mut cells,
+                self.frame,
+                self.require_domain()?,
+            );
+        }
+        Ok(cells)
     }
 
     /// Attach a lazy 2D GPU conservative thin-film rivulet patch (vertical wall/glass/skin).
@@ -631,7 +649,24 @@ impl FluidSession {
                 .colliders
                 .iter()
                 .filter(|c| c.enabled)
-                .map(|c| (&c.shape, c.pose(f64::from(frame_idx), domain.frame_dt())))
+                .map(|c| {
+                    // The exact distance to a mesh visits every triangle. A
+                    // nozzle is rarely inside the box around one.
+                    let bounds = match &c.shape {
+                        ColliderShape::TriangleMesh(mesh) => {
+                            let far = Vec3::splat(f32::INFINITY);
+                            Some(mesh.vertices.iter().fold((far, -far), |(lo, hi), v| {
+                                (lo.min(Vec3::from(*v)), hi.max(Vec3::from(*v)))
+                            }))
+                        }
+                        _ => None,
+                    };
+                    (
+                        &c.shape,
+                        c.pose(f64::from(frame_idx), domain.frame_dt()),
+                        bounds,
+                    )
+                })
                 .collect();
             for (ei, emitter) in self.liquid_emitters.iter().enumerate() {
                 if remaining == 0 {
@@ -651,10 +686,16 @@ impl FluidSession {
                 // Never spawn liquid particles inside solid colliders!
                 if !active_colliders.is_empty() && !batch.is_empty() {
                     batch.retain(|p| {
-                        let pos = [p.pos_mass[0], p.pos_mass[1], p.pos_mass[2]];
-                        active_colliders
-                            .iter()
-                            .all(|(shape, pose)| pose.evaluate(shape, Vec3::from(pos)).1 >= skin)
+                        let pos = Vec3::new(p.pos_mass[0], p.pos_mass[1], p.pos_mass[2]);
+                        active_colliders.iter().all(|(shape, pose, bounds)| {
+                            if let Some((lo, hi)) = bounds {
+                                let local = pose.local(pos);
+                                if local.cmplt(*lo - skin).any() || local.cmpgt(*hi + skin).any() {
+                                    return true;
+                                }
+                            }
+                            pose.evaluate(shape, pos).1 >= skin
+                        })
                     });
                 }
                 if !batch.is_empty() {

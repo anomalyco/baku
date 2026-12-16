@@ -79,7 +79,7 @@ const GRID_WORKGROUP_SIZE: u32 = 128;
 const SORT_INTERVAL_FRAMES: u32 = 4;
 
 /// Upper bound on analytic collider primitives packed into one upload.
-const MAX_LIQUID_COLLIDERS: usize = 4_096;
+const MAX_LIQUID_COLLIDERS: usize = 16_384;
 
 /// Storage buffers a single compute stage must be able to bind.
 ///
@@ -352,7 +352,9 @@ impl GpuLiquidSolver {
     ) -> FluidResult<Self> {
         domain.validate()?;
         let texels = wetting::validate(charts)?.max(1) as u64;
-        let chart_bytes = charts.len().max(1) as u64 * size_of::<GpuChart>() as u64;
+        let skin_triangles = wetting::triangles(charts, &domain);
+        let chart_bytes =
+            (charts.len() + skin_triangles.len()).max(1) as u64 * size_of::<GpuChart>() as u64;
         if matches!(domain.mode, SolverMode::Gas) {
             return Err(FluidError::InvalidConfig(
                 "liquid solver requires SolverMode::Liquid or SolverMode::Coupled".to_string(),
@@ -718,6 +720,13 @@ impl GpuLiquidSolver {
             drop_time: 0.,
         };
         solver.reset()?;
+        if !skin_triangles.is_empty() {
+            solver.queue().write_buffer(
+                &solver.grid.wet_charts,
+                (charts.len() * size_of::<GpuChart>()) as u64,
+                cast_slice(&skin_triangles),
+            );
+        }
         Ok(solver)
     }
 

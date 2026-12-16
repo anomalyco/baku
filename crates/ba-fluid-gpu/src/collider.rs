@@ -194,9 +194,54 @@ fn check_vec3(name: &str, v: [f32; 3], max_magnitude: f32) -> FluidResult<()> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TriangleMeshData {
     /// World-space vertex positions.
+    #[serde(with = "packed")]
     pub vertices: Vec<[f32; 3]>,
     /// Index triples into [`TriangleMeshData::vertices`].
+    #[serde(with = "packed")]
     pub triangles: Vec<[u32; 3]>,
+}
+
+/// Long triple lists are written as base64 of their little-endian bytes: a
+/// refined wetting skin must fit in a sequence manifest. Both forms are read.
+pub(crate) mod packed {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    const ABOVE: usize = 4096;
+
+    pub fn serialize<T: bytemuck::Pod + Serialize, S: Serializer>(
+        list: &[[T; 3]],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if list.len() > ABOVE && cfg!(target_endian = "little") {
+            serializer.serialize_str(&STANDARD.encode(bytemuck::cast_slice::<_, u8>(list)))
+        } else {
+            list.serialize(serializer)
+        }
+    }
+
+    pub fn deserialize<'de, T, D>(deserializer: D) -> Result<Vec<[T; 3]>, D::Error>
+    where
+        T: bytemuck::Pod + Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Form<T> {
+            Packed(String),
+            List(Vec<[T; 3]>),
+        }
+        match Form::deserialize(deserializer)? {
+            Form::List(list) => Ok(list),
+            Form::Packed(text) => {
+                let bytes = STANDARD.decode(text).map_err(D::Error::custom)?;
+                if !bytes.len().is_multiple_of(size_of::<[T; 3]>()) {
+                    return Err(D::Error::custom("packed list has a partial element"));
+                }
+                Ok(bytemuck::pod_collect_to_vec(&bytes))
+            }
+        }
+    }
 }
 
 impl TriangleMeshData {

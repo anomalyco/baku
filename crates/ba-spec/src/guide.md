@@ -381,7 +381,9 @@ physics
   Set sticky:true on each surface that should catch wet blood or water trails, including
   the inner shaft walls and the back wall. receivers:"auto" is the liquid default: all six
   box faces, domain planes, outward mesh triangles and analytic curved surfaces. The
-  wetting layer follows the solid's motion. It needs no thin_film solver. Use receivers:[]
+  wetting layer follows the solid's motion. It needs no thin_film solver. A sticky mesh is
+  static and carries one film on its own welded surface: pass the evaluated render mesh,
+  and key people that move as analytic compounds (up to 256 colliders). Use receivers:[]
   to disable it, or an explicit list like [{collider:"L",face:"+y",resolution:[80,160]}]
   to replace auto selection. Pose keys use source frames, metres from rest and
   optional unit rotation:[x,y,z,w] about pivot; preroll and stride preserve the source clock.

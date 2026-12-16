@@ -518,7 +518,7 @@ fn drift(start: vec3<f32>, velocity: vec3<f32>, radius: f32, secondary: bool) ->
       }
     }
   }
-  if (params.flags.x != 0u && (params.flags.w >> 16u) < (params.flags.w & 65535u)) {
+  if (params.flags.x != 0u && (params.flags.w & 65535u) != 0u) {
     let band = radius + select(0.42 * dx, 0.04 * dx, secondary);
     if (grid_obs_sdf[cell_of(p)].w <= band + dx) { deposit_mesh(p, band, secondary); }
   }
@@ -592,7 +592,10 @@ fn advect_particles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
 }
 
 // Optional bind-space receivers. Each primitive directly addresses its
-// own chart range. Mesh triangles follow the analytic charts in BVH order.
+// own chart range. A sticky mesh owns one sample per vertex (a skin); its
+// triangles follow every sample-owning chart as a preorder BVH and reuse
+// this layout: span.zw and flow.x hold the three vertex samples, origin,
+// u and v the first vertex and the two edges leaving it.
 struct WetChart {
   span: vec4<u32>, // primitive, first texel, width, height
   origin: vec4<f32>, // .w triangle apex as fraction of the base
@@ -600,7 +603,7 @@ struct WetChart {
   v: vec4<f32>,      // local V and reciprocal pitch
   flow: vec4<f32>,   // projected gravity, frame dt, pressure dx
   lo: vec4<f32>,     // mesh subtree bounds and skip link
-  hi: vec4<f32>,     // .w 0 flat, 1 cylindrical, 2 disk
+  hi: vec4<f32>,     // .w 0 flat, 1 cylindrical, 2 disk, 3 skin
 }
 @group(0) @binding(8) var<storage, read> charts: array<WetChart>;
 @group(0) @binding(9) var<storage, read_write> hits: array<atomic<u32>>;
@@ -679,8 +682,10 @@ fn deposit(i: u32, prim: GpuColliderPrim, point: vec3<f32>, normal: vec3<f32>,
   }
 }
 
+// A contact marks the three vertices of the skin triangle under it. The
+// film lives on the welded mesh, so nothing stops at a triangle edge.
 fn deposit_mesh(p: vec3<f32>, reach: f32, secondary: bool) {
-  let end = params.flags.w & 65535u;
+  let end = arrayLength(&charts);
   var k = params.flags.w >> 16u;
   while (k < end) {
     let c = charts[k];
@@ -689,18 +694,36 @@ fn deposit_mesh(p: vec3<f32>, reach: f32, secondary: bool) {
       continue;
     }
     k++;
+    let e1 = c.u.xyz;
+    let e2 = c.v.xyz;
+    let normal = cross(e1, e2);
+    let area = length(normal);
+    if (area < 1e-12) { continue; }
     let d = p - c.origin.xyz;
-    let gap = dot(d, cross(c.u.xyz, c.v.xyz));
+    let gap = dot(d, normal) / area;
     if (gap < -0.01 * c.flow.w || gap > reach) { continue; }
-    // Duffy map: [0,1]² -> (a, b, apex). Invert before depositing so
-    // neither contact nor downhill runs can spill beyond this triangle.
-    let xy = vec2<f32>(dot(d,c.u.xyz)*c.u.w, dot(d,c.v.xyz)*c.v.w);
-    let t = xy.y / f32(c.span.w);
-    let u = (xy.x - t*c.origin.w*f32(c.span.z)) / max(1.0 - t, 1e-6);
-    splat(c, vec2<f32>(u, xy.y), vec2<f32>(0.0), secondary);
+    let d00 = dot(e1, e1);
+    let d01 = dot(e1, e2);
+    let d11 = dot(e2, e2);
+    let d20 = dot(d, e1);
+    let d21 = dot(d, e2);
+    let inv = 1.0 / max(d00 * d11 - d01 * d01, 1e-24);
+    let b = (d11 * d20 - d01 * d21) * inv;
+    let g = (d00 * d21 - d01 * d20) * inv;
+    // The neighbour across an edge takes a contact just outside this one.
+    if (min(1.0 - b - g, min(b, g)) < -0.08) { continue; }
+    let q = d - normal * (gap / area);
+    // Never smaller than the triangle: a drop always finds a vertex.
+    let r = max(c.flow.w * select(0.52, 0.20, secondary), sqrt(max(d00, d11)));
+    let far = vec3<f32>(dot(q, q), dot(q - e1, q - e1), dot(q - e2, q - e2)) / (r * r);
+    let ids = vec3<u32>(c.span.z, c.span.w, bitcast<u32>(c.flow.x));
+    for (var j = 0u; j < 3u; j++) {
+      let falloff = 1.0 - smoothstep(0.035, 1.0, far[j]);
+      let weight = u32(round(falloff * select(255.0, 88.0, secondary)));
+      if (weight > 0u) { atomicMax(&hits[ids[j]], weight); }
+    }
   }
 }
-
 // For viscous runoff v = rho h² g_t/(3 mu), the characteristic
 // speed of the flux h*v is 3*v. Limit the Courant sum to 0.9 at
 // that speed, otherwise the finer grids develop a checkerboard.
@@ -738,6 +761,15 @@ fn advance_wetting(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (charts[mid].span.y <= i) { lo = mid; } else { hi = mid; }
   }
   let c = charts[lo];
+  if (c.hi.w == 3.0) {
+    // A skin has no neighbours here. Keep the recent contact for the
+    // host, which advances the film along the mesh edges.
+    let touch = f32(atomicExchange(&hits[i], 0u)) / 255.0;
+    let before = previous_film[i];
+    next_film[i] = vec4<f32>(max(before.x * exp(-30.0 * c.flow.z), touch), 0.0, 0.0,
+                             max(before.w * exp(-0.08 * c.flow.z), touch));
+    return;
+  }
   let index = i - c.span.y;
   let xy = vec2<u32>(index % c.span.z, index / c.span.z);
   let dt = c.flow.z;

@@ -358,6 +358,7 @@ dependencies = [
 name = "ba-fluid-gpu"
 version = "0.4.30"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "bytemuck",
  "glam",

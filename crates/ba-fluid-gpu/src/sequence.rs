@@ -1024,7 +1024,8 @@ impl Sequence {
     }
 
     pub fn open(dir: &Path) -> FluidResult<Self> {
-        let bytes = read(dir, MANIFEST, 64 << 20)?;
+        // A wetting skin carries its refined mesh.
+        let bytes = read(dir, MANIFEST, 256 << 20)?;
         let index: Index<Sequence> =
             serde_json::from_slice(&bytes).map_err(|e| invalid(format!("{MANIFEST}: {e}")))?;
         if digest(&encode(&index.sequence)?) != index.blake3 {
