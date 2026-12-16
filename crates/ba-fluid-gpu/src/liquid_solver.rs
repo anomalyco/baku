@@ -192,6 +192,7 @@ struct LiquidPipelines {
     morton_reorder: wgpu::ComputePipeline,
     collider_voxelize: wgpu::ComputePipeline,
     advect: wgpu::ComputePipeline,
+    mesh_contacts: Option<wgpu::ComputePipeline>,
     wetting: wgpu::ComputePipeline,
 }
 
@@ -772,9 +773,9 @@ impl GpuLiquidSolver {
         self.last_stats
     }
 
-    /// Grow the primitive binding once for the bind-space BVHs. Specialize
-    /// only the two collision kernels, leaving static scenes on the original
-    /// pipeline and avoiding an extra storage binding on baseline devices.
+    /// Grow the primitive binding once for the bind-space BVHs. Compile
+    /// the contact pass only for keyed meshes. The existing layout fits
+    /// the eight storage bindings guaranteed on baseline devices.
     fn upload_meshes(
         &mut self,
         colliders: &[Collider],
@@ -816,26 +817,13 @@ impl GpuLiquidSolver {
             if self.collider_prims.size() == MAX_LIQUID_COLLIDERS as u64 * stride {
                 let module = compile_module(&self.ctx, "keyed mesh", crate::shaders::COLLIDER_SDF)?;
                 let pl = pipeline_layout(device, "moving mesh", &layout);
-                self.pipelines.collider_voxelize = specialized(
+                self.pipelines.mesh_contacts = Some(build_pipeline(
                     device,
-                    "mesh voxelize",
+                    "mesh contacts",
                     &pl,
                     &module,
-                    "voxelize_colliders",
-                    &[("KEYED_MESH", 1.), ("MESH_GRID", 1.)],
-                )?;
-                self.pipelines.advect = specialized(
-                    device,
-                    "mesh drift",
-                    &pl,
-                    &module,
-                    "advect_particles",
-                    &[
-                        ("KEYED_MESH", 1.),
-                        ("PHASES", f64::from(self.palette.mixed())),
-                        ("AERATION", f64::from(self.whitewater_capacity > 0)),
-                    ],
-                )?;
+                    "mesh_contacts",
+                )?);
             }
             self.binds.collider = collider_bindings(
                 device,
@@ -1650,7 +1638,7 @@ impl GpuLiquidSolver {
                     self.dx,
                 ],
                 flags: [
-                    u32::from(self.cpu_band),
+                    u32::from(self.cpu_band) | (u32::from(!self.mesh_roots.is_empty()) << 1),
                     base,
                     (sweep / steps as f32).to_bits(),
                     wetting::split(&self.charts),
@@ -1943,6 +1931,21 @@ impl GpuLiquidSolver {
                         self.particle_count.max(self.whitewater_capacity),
                         GRID_WORKGROUP_SIZE,
                     ),
+                );
+            }
+            if !self.mesh_roots.is_empty()
+                && let Some(kernel) = &self.pipelines.mesh_contacts
+            {
+                let (x, y, _) = flat_groups(
+                    self.particle_count.max(self.whitewater_capacity),
+                    GRID_WORKGROUP_SIZE,
+                );
+                dispatch(
+                    &mut pass,
+                    "moving mesh contacts",
+                    kernel,
+                    &self.binds.collider[sim_index],
+                    (x, y, 1 + u32::from(self.whitewater_capacity > 0)),
                 );
             }
             // The final drift has finished. Grid scratch is dead until
@@ -2975,6 +2978,7 @@ fn create_pipelines(
             &collider_module,
             "voxelize_colliders",
         )?,
+        mesh_contacts: None,
         advect: specialized(
             device,
             "liquid-shared-drift",

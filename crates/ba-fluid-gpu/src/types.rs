@@ -241,7 +241,7 @@ pub struct GpuColliderParams {
     pub grid_dims: [u32; 4],
     /// `min_x, min_y, min_z, dx`.
     pub domain_min_dx: [f32; 4],
-    /// `preserve_base_sdf, primitive_offset, sweep_distance_bits, chart_count`.
+    /// `band_bits (frozen=1, keyed=2), primitive_offset, sweep_distance_bits, chart_count`.
     pub flags: [u32; 4],
 }
 

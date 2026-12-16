@@ -133,8 +133,8 @@ pub mod shaders {
     /// `gas_emit_and_forces`, `gas_vorticity`, `gas_advect_forward`,
     /// `gas_advect_maccormack`.
     pub const GAS_ADVECT: &str = include_str!("../shaders/gas_advect.wgsl");
-    /// Analytic obstacle SDF union and moving-collider velocity voxelisation:
-    /// `voxelize_colliders`, `advect_particles`, `advance_wetting`.
+    /// Rigid obstacle SDF union and moving-collider velocity voxelisation:
+    /// `voxelize_colliders`, `advect_particles`, `mesh_contacts`, `advance_wetting`.
     pub const COLLIDER_SDF: &str = concat!(
         include_str!("../shaders/domain_boundary.wgsl"),
         include_str!("../shaders/packed_drop.wgsl"),
@@ -262,7 +262,12 @@ pub mod shaders {
         ),
         (
             "collider_sdf",
-            &["voxelize_colliders", "advect_particles", "advance_wetting"],
+            &[
+                "voxelize_colliders",
+                "advect_particles",
+                "mesh_contacts",
+                "advance_wetting",
+            ],
         ),
         (
             "sparse_bricks",
