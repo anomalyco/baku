@@ -142,11 +142,9 @@ fn classify_active_cells(@builtin(global_invocation_id) gid: vec3<u32>, @builtin
   }
   if (mask == 0u || mask == 255u) { return; }
 
-  let delta = select(mask, ~mask, (mask & 1u) != 0u);
-  if ((delta & 2u) != 0u) { emit_vertex(p, 0u); }
-  if ((delta & 8u) != 0u) { emit_vertex(p, 1u); }
-  if ((delta & 16u) != 0u) { emit_vertex(p, 2u); }
-
+  // Reserve the cell before divergent edge emissions. With FXC on Intel UHD,
+  // issuing this atomic after the per-edge atomics can reset the DX12 device.
+  // Both lists are consumed only after the classification dispatch completes.
   let s = atomicAdd(&counters[2], 1u);
   if (s < params.grid_dims.w) {
     let ci = x + nx * (y + ny * z);
@@ -159,6 +157,11 @@ fn classify_active_cells(@builtin(global_invocation_id) gid: vec3<u32>, @builtin
   } else {
     atomicOr(&counters[5], 1u);
   }
+
+  let delta = select(mask, ~mask, (mask & 1u) != 0u);
+  if ((delta & 2u) != 0u) { emit_vertex(p, 0u); }
+  if ((delta & 8u) != 0u) { emit_vertex(p, 1u); }
+  if ((delta & 16u) != 0u) { emit_vertex(p, 2u); }
 }
 
 @compute @workgroup_size(128)
