@@ -52,10 +52,11 @@ fn seams_and_holes() {
             }
             let mut samples = vec![Vec4::ZERO; (w * h) as usize];
             let at = (seed % (w * h)) as usize;
-            samples[at] = Vec4::new(0.2, 0.4, 0.8, 1.);
+            let support = if seed % 2 == 0 { 1e-27 } else { 1. };
+            samples[at] = Vec4::new(0.2, 0.4, 0.8, support);
             for (i, c) in inpaint(w as usize, samples).unwrap().iter().enumerate() {
                 assert!(c.is_finite() && c.truncate().distance(Vec3::new(0.2, 0.4, 0.8)) < 1e-4);
-                assert_eq!(c.w, if i == at { 1. } else { 0. });
+                assert_eq!(c.w, if i == at { support } else { 0. });
             }
         },
     )
@@ -65,18 +66,27 @@ fn seams_and_holes() {
 }
 #[tear_pbt::test(profile = "pr")]
 fn illumination() {
+    let linear = |v: u8| {
+        let s = f64::from(v) / 255.;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let srgb = |v: f64| ((1.055 * v.powf(1. / 2.4) - 0.055) * 255.).round() as u8;
     property(r#gen::u32_range(50..=124), |_, slope| {
         let mut img = RgbaImage::from_fn(128, 32, |x, _| {
-            let r = 60 + x * slope / 127;
-            Rgba([r as u8, (r * 3 / 4) as u8, (r / 2) as u8, 255])
+            let r = 0.12 + f64::from(x * slope) / (127. * 200.);
+            Rgba([srgb(r), srgb(0.58 * r), srgb(0.28 * r), 255])
         });
-        let range = |img: &RgbaImage| f32::from(img[(127, 16)][0]) - f32::from(img[(0, 16)][0]);
+        let range = |a: &RgbaImage| linear(a[(127, 16)][0]) - linear(a[(0, 16)][0]);
         let before = range(&img);
         delight(&mut img, Lighting::default());
-        assert!(range(&img).abs() < before * 0.45);
+        assert!(range(&img).abs() < 0.45 * before);
         for p in img.pixels() {
-            assert!((p[0] as f32 / p[2] as f32 - 2.).abs() < 0.1);
-            assert!((p[1] as f32 / p[0] as f32 - 0.75).abs() < 0.04);
+            assert!((linear(p[1]) / linear(p[0]) - 0.58).abs() < 0.04);
+            assert!((linear(p[2]) / linear(p[0]) - 0.28).abs() < 0.03);
         }
     })
     .property_id("P-TEX-3")
@@ -110,5 +120,99 @@ fn visibility() {
     )
     .property_id("P-TEX-4")
     .title("segment visibility is monotone under adding blockers")
+    .check();
+}
+
+// Independent f64 plane intersection plus oriented edge half-space tests.
+fn brute(tri: [Vec3; 3], origin: Vec3, dir: Vec3, limit: f32) -> bool {
+    let [a, b, c] = tri.map(|v| v.as_dvec3());
+    let n = (b - a).cross(c - a);
+    let t = (a - origin.as_dvec3()).dot(n) / dir.as_dvec3().dot(n);
+    let hit = origin.as_dvec3() + dir.as_dvec3() * t;
+    t > 0.
+        && t < f64::from(limit)
+        && [(a, b), (b, c), (c, a)]
+            .iter()
+            .all(|&(u, v)| (v - u).cross(hit - u).dot(n) >= 0.)
+}
+#[tear_pbt::test(profile = "pr")]
+fn differential() {
+    property(r#gen::u32_range(1..=1_000_000), |_, seed| {
+        let mut state = seed;
+        let mut rand = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as f32 / 8388608. - 1.
+        };
+        let mut point = || Vec3::new(rand(), rand(), rand());
+        let tris: Vec<_> = (0..48)
+            .map(|_| {
+                let c = point();
+                [c, c + point() * 0.5, c + point() * 0.5]
+            })
+            .collect();
+        let bvh = Bvh::new(tris.iter().copied());
+        for i in 0..24 {
+            let origin = point();
+            let dir = point().normalize_or_zero();
+            let limit = 1.5;
+            let expected = tris
+                .iter()
+                .enumerate()
+                .any(|(id, &t)| id != i && brute(t, origin, dir, limit));
+            assert_eq!(bvh.blocked(origin, dir, limit, i), expected);
+        }
+    })
+    .property_id("P-TEX-5")
+    .title("BVH4 agrees with brute-force f64 ray segments")
+    .check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn cut_continuity() {
+    property(r#gen::u32_range(64..=144), |_, w| {
+        let mut image = RgbaImage::from_fn(w, w, |x, y| {
+            Rgba([(64 + 128 * x / w) as u8, (64 + 128 * y / w) as u8, 90, 255])
+        });
+        tile(&mut image);
+        // Include the interior splice, not just duplicated endpoints.
+        for i in 0..w {
+            assert_eq!(image[(i, 0)], image[(i, w - 1)]);
+            assert_eq!(image[(0, i)], image[(w - 1, i)]);
+            for j in 1..w {
+                assert!(image[(j, i)][0].abs_diff(image[(j - 1, i)][0]) < 40);
+                assert!(image[(i, j)][1].abs_diff(image[(i, j - 1)][1]) < 40);
+            }
+        }
+    })
+    .property_id("P-TEX-6")
+    .title("periodic cuts have no interior step on a ramp")
+    .check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn tangent_normals() {
+    property(r#gen::u32_range(2..=12), |_, step| {
+        let img = RgbaImage::from_fn(8, 8, |x, y| {
+            Rgba([
+                80 + (step * y) as u8,
+                70 + (step * y) as u8,
+                80,
+                if x == 0 { 0 } else { 255 },
+            ])
+        });
+        let maps = ba_imaging::texture::png_maps(&img, None, true, false).unwrap();
+        let normal = image::load_from_memory(&maps.iter().find(|m| m.0 == "normal.png").unwrap().1)
+            .unwrap()
+            .into_rgb8();
+        for p in normal.pixels() {
+            let n = Vec3::from_array(p.0.map(|v| v as f32 / 127.5 - 1.));
+            assert!((n.length() - 1.).abs() < 0.01);
+        }
+        assert!(normal[(4, 4)][1] > 128);
+        assert_eq!(normal[(1, 4)][0], 128);
+        assert_eq!(normal[(0, 4)].0, [128, 128, 255]);
+    })
+    .property_id("P-TEX-7")
+    .title("unit tangent normals with upward +Y and neutral alpha boundaries")
     .check();
 }

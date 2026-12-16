@@ -135,6 +135,60 @@ return [clean.maps.length,tile.size[0],bake.coverage_pct];"#;
     assert_eq!(fs::read(old).unwrap(), b"original");
     assert!(!root.join("undo/normal.png").exists());
 
+    // Force an error after the first replacement: the second preimage
+    // cannot fit in the rollback store. A script may catch that failure.
+    let pack = root.join("partial");
+    fs::create_dir(&pack).unwrap();
+    fs::write(pack.join("albedo.png"), b"old").unwrap();
+    fs::write(pack.join("normal.png"), b"oversize").unwrap();
+    success(session.send(&["config.set", "--file_rollback_max_bytes", "4"], ""));
+    for atomic in [true, false] {
+        let probe = json!({"atomic":atomic,"root":root,"code":r#"
+            try { await ba.texture.delight({image:"photo.png",out:"partial",pbr:true}); }
+            catch(e) { return [e.message,fs.read("partial/albedo.png")]; }
+            return null;"#});
+        let reply = success(session.send(&["script.run", "--json", &probe.to_string()], ""));
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["result"][1], "old", "{reply}");
+        assert!(
+            reply["result"][0]
+                .as_str()
+                .unwrap()
+                .contains("file_rollback_max_bytes"),
+            "{reply}"
+        );
+        assert_eq!(fs::read(pack.join("normal.png")).unwrap(), b"oversize");
+    }
+    success(session.send(&["config.set", "--file_rollback_max_bytes", "67108864"], ""));
+    let floats = json!({"mesh":root.join("mesh.json"),"views":root.join("views.json"),"out":root.join("floats"),"size":512.0,"gutter":0.0});
+    let reply = success(session.send(&["texture.project", "--json", &floats.to_string()], ""));
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["size"], json!([512, 512]));
+    let atlas = image::open(root.join("floats/albedo.png"))
+        .unwrap()
+        .into_rgba8();
+    assert!(atlas.pixels().all(|p| p[3] != 0 || p.0 == [0; 4]));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        for kind in ["dangling", "hard", "alias", "directory"] {
+            let dir = root.join(kind);
+            fs::create_dir(&dir).unwrap();
+            let leaf = dir.join("normal.png");
+            match kind {
+                "dangling" => symlink(session.0.path().join("escaped.png"), &leaf).unwrap(),
+                "hard" => fs::hard_link(session.0.path().join("private.png"), &leaf).unwrap(),
+                "alias" => symlink("albedo.png", &leaf).unwrap(),
+                _ => fs::create_dir(&leaf).unwrap(),
+            }
+            let code =
+                format!(r#"await ba.texture.delight({{image:"photo.png",out:"{kind}",pbr:true}})"#);
+            let failed = session.script(&root, &code);
+            assert!(!failed.status.success(), "{kind}: {failed:?}");
+            assert!(!dir.join("albedo.png").exists());
+            assert!(!session.0.path().join("escaped.png").exists());
+        }
+    }
     let mut lines = vec![
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"texture-test","version":"1"}}}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
@@ -155,6 +209,7 @@ return [clean.maps.length,tile.size[0],bake.coverage_pct];"#;
     ] {
         lines.push(json!({"jsonrpc":"2.0","id":lines.len(),"method":"tools/call","params":{"name":name,"arguments":arguments}}));
     }
+    lines.push(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ba_exec","arguments":{"session":"other","command":"texture.delight","params":{"image":root.join("photo.png"),"out":root.join("legacy-refused")}}}}));
     let input = lines.iter().map(|v| format!("{v}\n")).collect::<String>();
     let replies = success(session.send(&["mcp"], &input));
     let values = replies
@@ -171,7 +226,14 @@ return [clean.maps.length,tile.size[0],bake.coverage_pct];"#;
             "{response}"
         );
     }
+    let invalid = values.iter().find(|v| v["id"] == 5).unwrap();
+    assert_eq!(invalid["error"]["code"], -32602, "{invalid}");
+    assert!(!root.join("legacy-refused").exists());
     assert!(replies.contains("ortho_width"));
+    let described = &values.iter().find(|v| v["id"] == 2).unwrap()["result"]["structuredContent"];
+    assert_eq!(described["mcp_name"], "ba_exec", "{described}");
+    assert!(described["params_schema"]["properties"]["params"]["properties"]["views"].is_object());
+    assert!(described["params_schema"]["properties"]["session"].is_null());
     assert!(root.join("via-script/albedo.png").is_file());
     assert!(root.join("via-exec/albedo.png").is_file());
 }

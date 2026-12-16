@@ -715,6 +715,11 @@ impl McpServer {
                     "Pass session beside command and params",
                 ));
             }
+            if !self.stateless() && envelope.contains_key("session") {
+                return Err(ProtocolError::invalid_params(
+                    "Legacy ba_exec uses the selected session; omit session",
+                ));
+            }
             if let Some(session) = envelope.get("session") {
                 params.insert("session".into(), session.clone());
             }
@@ -1087,14 +1092,25 @@ impl McpServer {
                 name
             };
             if let Some(mut spec) = texture_spec(name) {
+                // Describe what tools/call actually accepts, not an unlisted
+                // texture_* tool. Address the envelope, never its inner params.
+                for example in &mut spec.examples {
+                    example.params = json!({"command":name,"params":example.params});
+                }
+                spec.params_schema = json!({"type":"object","required":["command","params"],"additionalProperties":false,"properties":{"command":{"type":"string","enum":[name]},"params":spec.params_schema}});
                 if self.stateless() {
                     crate::tools::address(&mut spec, false)
                 }
-                return Some(if full {
+                let mut value = if full {
                     describe_value(&spec)
                 } else {
-                    ba_spec::describe::short_value(&spec, &more(&spec.name))
-                });
+                    ba_spec::describe::short_value(&spec, &more(name))
+                };
+                value["mcp_name"] = json!("ba_exec");
+                if !full && let Some(signature) = value["signature"].as_str() {
+                    value["signature"] = json!(signature.replacen(name, "ba_exec", 1));
+                }
+                return Some(value);
             }
             self.tools
                 .resolve(name)

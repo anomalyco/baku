@@ -73,12 +73,16 @@ fn spec(op: &str) -> CommandSpec {
         results["coverage_pct"] = json!({"type":"number"});
         results["seam_mae"] = json!({"type":["number","null"]});
     }
+    let mut params_schema = json!({"type":"object","properties":props,"required":required,"additionalProperties":false});
+    if op == "extract" {
+        params_schema["oneOf"] = json!([{"required":["box"]},{"required":["quad"]}]);
+    }
     CommandSpec{
         name:format!("texture.{op}"),category:"texture".into(),summary:summary.into(),
         description:format!("{description} In script.run, pass root for file access; module paths are read-only. Via MCP use ba_exec with command and params or call await ba.texture.{op}(params) in script_run."),
         side_effects:"Writes albedo.png, projection coverage.png and any requested micro maps. File overwrites participate in script rollback and snapshot restore.".into(),
         cost_hint:"CPU work scales with output pixels, views and geometry.".into(),
-        params_schema:json!({"type":"object","properties":props,"required":required,"additionalProperties":false}),
+        params_schema,
         result_schema:json!({"type":"object","properties":results,"required":["operation","output","size","maps","files","elapsed_ms"],"additionalProperties":false}),
         examples:vec![CommandExample{params:example,note:summary.into()}],
         mutating:false,scene_write:SceneWrite::Never,returns_image:false,plane:CommandPlane::Scene

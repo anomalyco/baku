@@ -156,9 +156,62 @@ fn execute(args: &[String]) -> Result<Value> {
         img
     };
     receipt["size"] = json!(image.dimensions());
-    receipt["maps"] = json!(texture::save(dir, &image, coverage.as_ref(), pbr, tile)?);
+    let maps = texture::png_maps(&image, coverage.as_ref(), pbr, tile)?;
+    publish(dir, &maps, ba_protocol::platform::replace_file)?;
+    receipt["maps"] = json!(maps.iter().map(|(name, _)| name).collect::<Vec<_>>());
     receipt["wall_ms"] = json!(start.elapsed().as_secs_f64() * 1000.);
     Ok(receipt)
+}
+
+// Standalone commands have no session journal. Stage the entire new pack
+// and its preimages on the destination volume before replacing any leaf.
+fn publish(
+    dir: &Path,
+    maps: &[(&str, Vec<u8>)],
+    mut replace: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    use std::fs;
+    fs::create_dir_all(dir)?;
+    let stage = tempfile::tempdir_in(dir)?;
+    let mut entries = Vec::with_capacity(maps.len());
+    for (name, data) in maps {
+        let dest = dir.join(name);
+        let tmp = stage.path().join(name);
+        fs::write(&tmp, data)?;
+        let backup = match fs::symlink_metadata(&dest) {
+            Ok(meta) => {
+                ensure!(meta.is_file(), "{} is not a regular file", dest.display());
+                let old = stage.path().join(format!("{name}.old"));
+                fs::copy(&dest, &old)?;
+                Some(old)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        entries.push((tmp, dest, backup));
+    }
+    for (i, (tmp, dest, _)) in entries.iter().enumerate() {
+        if let Err(error) = replace(tmp, dest) {
+            let mut failures = Vec::new();
+            for (_, target, backup) in entries[..i].iter().rev() {
+                let restored = match backup {
+                    Some(old) => ba_protocol::platform::replace_file(old, target),
+                    None => fs::remove_file(target),
+                };
+                if let Err(e) = restored {
+                    failures.push(format!("{}: {e}", target.display()));
+                }
+            }
+            if !failures.is_empty() {
+                bail!(
+                    "{error}; rollback incomplete: {failures:?}; backups in {}",
+                    stage.keep().display()
+                )
+            }
+            return Err(error.into());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -166,6 +219,28 @@ mod tests {
     use super::*;
     use image::{GrayImage, Luma, Rgba, RgbaImage};
     use std::fs;
+
+    #[test]
+    fn standalone_mid_pack_error_restores_replaced_and_new_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        std::fs::write(dir.join("albedo.png"), b"before")?;
+        let maps = [
+            ("albedo.png", vec![1]),
+            ("normal.png", vec![2]),
+            ("height.png", vec![3]),
+        ];
+        let failed = publish(dir, &maps, |src, dest| {
+            if dest.ends_with("height.png") {
+                return Err(std::io::Error::other("injected write failure"));
+            }
+            ba_protocol::platform::replace_file(src, dest)
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read(dir.join("albedo.png"))?, b"before");
+        assert_eq!(std::fs::read_dir(dir)?.count(), 1);
+        Ok(())
+    }
 
     #[test]
     fn unselected_faces_cast_shadows_without_receiving_paint() -> Result<()> {

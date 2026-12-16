@@ -127,8 +127,11 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
 ### P-TEX texture extraction (`ba-imaging`)
 - **P-TEX-1** Perspective quads map corners and round-trip within 0.5 pixel.
 - **P-TEX-2** Tile edges match exactly. Sparse push-pull fills every hole with finite colour without inventing confidence.
-- **P-TEX-3** Delighting reduces a multiplicative gradient by over half while preserving RGB ratios.
+- **P-TEX-3** Delighting reduces a multiplicative gradient by over half while preserving linear-light RGB ratios.
 - **P-TEX-4** BVH visibility obeys segment bounds, receiver exclusion and monotonicity under added occluders.
+- **P-TEX-5** Random BVH4 segments agree with a brute-force f64 plane and oriented half-space oracle.
+- **P-TEX-6** Periodic quilts preserve ramp continuity at the cut and both borders.
+- **P-TEX-7** Tangent normals have unit length within quantization, upward +Y and neutral transparent boundaries.
 
 ### P-IMG imaging (`ba-imaging`)
 - **P-IMG-1** Contact sheet: `auto_cols` and sheet dimensions follow the documented formula, every

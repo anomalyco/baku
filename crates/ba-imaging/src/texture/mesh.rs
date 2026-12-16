@@ -9,6 +9,7 @@ pub(super) struct Face {
     pub weight: [f32; 3],
     pub normal: Vec3,
     pub selected: bool,
+    pub chart: usize,
 }
 
 pub struct Mesh(pub(super) Vec<Face>);
@@ -34,6 +35,10 @@ impl Mesh {
         material: Option<&str>,
         read: &super::Reader<'_>,
     ) -> Result<Self> {
+        ensure!(
+            material.is_none_or(|m| !m.is_empty()),
+            "material name cannot be empty"
+        );
         let mut mesh = Self(Vec::new());
         match path
             .extension()
@@ -51,8 +56,9 @@ impl Mesh {
                     &mut data.as_slice(),
                     &tobj::LoadOptions {
                         triangulate: true,
+                        ignore_lines: true,
+                        ignore_points: true,
                         single_index: true,
-                        ..Default::default()
                     },
                     |mtl| match read(&dir.join(mtl)) {
                         Ok(data) => tobj::load_mtl_buf(&mut data.as_slice()),
@@ -71,7 +77,8 @@ impl Mesh {
                     let name = m
                         .material_id
                         .and_then(|i| mats.get(i))
-                        .map_or(obj.name, |m| m.name.clone());
+                        .map(|m| m.name.clone())
+                        .unwrap_or_default();
                     mesh.append(
                         Buffers {
                             positions: m
@@ -158,7 +165,7 @@ impl Mesh {
                                 }
                             })
                             .collect();
-                        let name = p.material().name().or(node.name()).unwrap_or("");
+                        let name = p.material().name().unwrap_or("");
                         mesh.append(
                             Buffers {
                                 positions,
@@ -200,6 +207,19 @@ impl Mesh {
             b.materials.is_empty() || b.materials.len() == b.triangles.len(),
             "expected one material per triangle"
         );
+        // A chart requires a shared mesh edge with matching UVs, not
+        // just nearby raster pixels. OBJ single-index and glTF already
+        // split vertices at UV discontinuities. Never join separate primitives.
+        let start = self.0.len();
+        let mut parent = Vec::new();
+        let mut edges = std::collections::HashMap::new();
+        fn root(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i]
+            }
+            i
+        }
         for (i, idx) in b.triangles.into_iter().enumerate() {
             ensure!(
                 idx.iter().all(|&v| v < n),
@@ -208,12 +228,36 @@ impl Mesh {
             let pos = idx.map(|v| Vec3::from_array(b.positions[v]));
             let uv = idx.map(|v| Vec2::from_array(b.uvs.get(v).copied().unwrap_or_default()));
             let normal = (pos[1] - pos[0]).cross(pos[2] - pos[0]).normalize_or_zero();
+            ensure!(
+                normal.is_finite()
+                    && pos.iter().all(|v| v.abs().max_element() < 1e17)
+                    && uv.iter().all(|v| v.abs().max_element() < 1e12),
+                "mesh coordinates out of range"
+            );
             let weight = idx.map(|v| b.weights.get(v).copied().unwrap_or(1.));
             let selected = !b.uvs.is_empty()
                 && weight.iter().any(|&w| w > 0.)
-                && material.is_none_or(|m| b.materials.get(i).is_some_and(|s| s == m));
+                && material
+                    .is_none_or(|m| b.materials.get(i).is_some_and(|s| !s.is_empty() && s == m));
             if normal != Vec3::ZERO {
+                let id = parent.len();
+                parent.push(id);
+                if selected && (uv[1] - uv[0]).perp_dot(uv[2] - uv[0]) != 0. {
+                    for j in 0..3 {
+                        let a = idx[j];
+                        let c = idx[(j + 1) % 3];
+                        let key = (a.min(c), a.max(c));
+                        if let Some(&other) = edges.get(&key) {
+                            let l = root(&mut parent, id);
+                            let r = root(&mut parent, other);
+                            parent[l.max(r)] = l.min(r);
+                        } else {
+                            edges.insert(key, id);
+                        }
+                    }
+                }
                 self.0.push(Face {
+                    chart: 0,
                     pos,
                     uv,
                     weight,
@@ -221,6 +265,9 @@ impl Mesh {
                     selected,
                 });
             }
+        }
+        for (id, t) in self.0[start..].iter_mut().enumerate() {
+            t.chart = start + root(&mut parent, id);
         }
         Ok(())
     }

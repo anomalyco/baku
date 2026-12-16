@@ -2,6 +2,7 @@
 //! RGB inputs and albedo are sRGB; masks, tangent normals and scalars are data.
 mod bake;
 mod bvh;
+mod color;
 mod extract;
 mod lighting;
 mod mesh;
@@ -17,7 +18,6 @@ pub use pyramid::inpaint;
 use anyhow::{Result, ensure};
 use image::RgbaImage;
 use rayon::prelude::*;
-use std::io::BufWriter;
 use std::path::Path;
 
 pub fn load(path: &Path) -> Result<RgbaImage> {
@@ -33,13 +33,17 @@ pub fn load(path: &Path) -> Result<RgbaImage> {
 /// the caller's reader. Never reopen a validated manifest by name.
 pub type Reader<'a> = dyn Fn(&Path) -> Result<Vec<u8>> + 'a;
 
-pub fn decode(bytes: &[u8]) -> Result<RgbaImage> {
+pub(super) fn dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
     let (w, h) = reader.into_dimensions()?;
     ensure!(
         w > 0 && h > 0 && u64::from(w) * u64::from(h) <= 67_108_864,
         "expected 1..64 Mi pixels"
     );
+    Ok((w, h))
+}
+pub fn decode(bytes: &[u8]) -> Result<RgbaImage> {
+    dimensions(bytes)?;
     Ok(image::load_from_memory(bytes)?.into_rgba8())
 }
 
@@ -61,23 +65,6 @@ fn write(
     writer.write_image_data(bytes)?;
     writer.finish()?;
     Ok(())
-}
-
-/// Write the pack, returning the names of exactly the maps generated this run.
-pub fn save(
-    dir: &Path,
-    image: &RgbaImage,
-    coverage: Option<&image::GrayImage>,
-    pbr: bool,
-    periodic: bool,
-) -> Result<Vec<&'static str>> {
-    std::fs::create_dir_all(dir)?;
-    let (w, h) = image.dimensions();
-    encode_maps(image, coverage, pbr, periodic, |name, color, data| {
-        let dest = BufWriter::new(std::fs::File::create(dir.join(name))?);
-        write(dest, w, h, color, data)?;
-        Ok(name)
-    })
 }
 
 /// Encode in parallel without touching the filesystem, for journalled command writes.
@@ -105,17 +92,18 @@ fn encode_maps<T: Send>(
     ensure!(w > 0 && h > 0, "empty image");
     let maps = pbr.then(|| lighting::detail(image, periodic));
     use png::ColorType::{Grayscale, Rgb, Rgba};
-    let mut outputs = vec![("albedo.png", Rgba, image.as_raw())];
+    let n = w as usize * h as usize;
+    let mut outputs = vec![("albedo.png", Rgba, &image.as_raw()[..4 * n])];
     if let Some(c) = coverage {
         ensure!(c.dimensions() == (w, h), "coverage size mismatch");
-        outputs.push(("coverage.png", Grayscale, c.as_raw()));
+        outputs.push(("coverage.png", Grayscale, &c.as_raw()[..n]));
     }
     if let Some(m) = &maps {
         outputs.extend([
-            ("normal.png", Rgb, &m.normal),
-            ("height.png", Grayscale, &m.height),
-            ("roughness.png", Grayscale, &m.roughness),
-            ("cavity.png", Grayscale, &m.cavity),
+            ("normal.png", Rgb, m.normal.as_slice()),
+            ("height.png", Grayscale, m.height.as_slice()),
+            ("roughness.png", Grayscale, m.roughness.as_slice()),
+            ("cavity.png", Grayscale, m.cavity.as_slice()),
         ]);
     }
     outputs
@@ -123,3 +111,6 @@ fn encode_maps<T: Send>(
         .map(|&(name, c, bytes)| emit(name, c, bytes))
         .collect()
 }
+
+#[cfg(test)]
+mod tests;

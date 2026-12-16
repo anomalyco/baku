@@ -37,16 +37,24 @@ impl Files {
         if let Some(roots) = &self.roots {
             let raw = path.to_str().ok_or_else(|| invalid("invalid path"))?;
             let full = roots.resolve("texture", raw, write).map_err(invalid)?;
-            if write {
-                roots.check_cache_dir(raw, &full)?;
-                // A command may not modify an alias outside the script root.
-                if full.is_file()
-                    && file_rollback::file_identity(&full).is_some_and(|(_, _, n)| n > 1)
-                {
-                    return Err(invalid("texture destination has multiple hard links"));
-                }
+            if !write {
+                return Ok(full);
             }
-            return Ok(full);
+            // A dangling link is invisible to canonicalize. Resolve its leaf
+            // explicitly and run root/store policy against the actual target.
+            let target = file_rollback::resolve_link(&full).map_err(invalid)?;
+            let target = roots
+                .resolve(
+                    "texture",
+                    target
+                        .to_str()
+                        .ok_or_else(|| invalid("invalid link target"))?,
+                    true,
+                )
+                .map_err(invalid)?;
+            roots.check_cache_dir(raw, &full)?;
+            roots.check_cache_dir(raw, &target)?;
+            return Ok(target);
         }
         let absolute = std::path::absolute(path).map_err(invalid)?;
         if write {
@@ -70,6 +78,39 @@ impl Files {
                 .map_err(|e| anyhow::anyhow!("{}", e.message));
         }
         Ok(std::fs::read(path)?)
+    }
+    fn destinations(
+        &self,
+        dir: &Path,
+        maps: &[(&str, Vec<u8>)],
+    ) -> Result<Vec<PathBuf>, CommandError> {
+        let mut paths = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(maps.len());
+        for (name, _data) in maps {
+            #[cfg(feature = "script")]
+            if let Some(roots) = &self.roots
+                && _data.len() as u64 > roots.max_bytes
+            {
+                return Err(invalid(format!(
+                    "{name} exceeds config.script_max_source_bytes"
+                )));
+            }
+            let dest = self.path(&dir.join(name), true)?;
+            let key = file_rollback::file_key(&dest).map_err(invalid)?;
+            if dest.is_dir() || (dest.exists() && !dest.is_file()) {
+                return Err(invalid(format!("{} is not a regular file", dest.display())));
+            }
+            if file_rollback::file_identity(&dest).is_some_and(|(_, _, n)| n > 1) {
+                return Err(invalid("texture destination has multiple hard links"));
+            }
+            // Conservative case folding also catches absent aliases on
+            // case-insensitive filesystems.
+            if !paths.insert(key.to_string_lossy().to_lowercase()) {
+                return Err(invalid("aliased texture outputs"));
+            }
+            out.push(dest);
+        }
+        Ok(out)
     }
     fn publish(
         &self,
@@ -101,7 +142,12 @@ impl Files {
                     .ok_or_else(|| invalid("missing output directory"))?,
             )
             .map_err(invalid)?;
-            std::fs::write(path, data).map_err(invalid)?;
+            use std::io::Write;
+            let mut tmp =
+                tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(invalid)?;
+            tmp.write_all(data).map_err(invalid)?;
+            let staging = tmp.into_temp_path();
+            ba_protocol::platform::replace_file(&staging, path).map_err(invalid)?;
             Ok(path.to_owned())
         })();
         if let Some(key) = tracked {
@@ -140,10 +186,10 @@ fn run(ctx: &mut CommandContext<'_>, p: &Value, op: &str) -> Result<Value, Comma
         let bake = texture::project_with(
             &mesh,
             &path("views", false)?,
-            p["size"].as_u64().unwrap_or(2048) as u32,
+            integer(p, "size", 2048)?,
             mask.as_deref(),
             lighting,
-            p["gutter"].as_u64().unwrap_or(12) as u32,
+            integer(p, "gutter", 12)?,
             &read,
         )
         .map_err(|e| invalid(format!("{e:#}")))?;
@@ -170,8 +216,7 @@ fn run(ctx: &mut CommandContext<'_>, p: &Value, op: &str) -> Result<Value, Comma
                 }
                 _ => return Err(invalid("supply exactly one box or quad")),
             };
-            img = texture::extract(&img, quad, p["size"].as_u64().unwrap_or(1024) as u32)
-                .map_err(invalid)?;
+            img = texture::extract(&img, quad, integer(p, "size", 1024)?).map_err(invalid)?;
         }
         if let Some(settings) = lighting {
             texture::delight(&mut img, settings)
@@ -184,17 +229,62 @@ fn run(ctx: &mut CommandContext<'_>, p: &Value, op: &str) -> Result<Value, Comma
     let maps =
         texture::png_maps(&img, coverage.as_ref(), p["pbr"] == true, tile).map_err(invalid)?;
     // Check every leaf before writing the first map, including existing links.
-    let destinations = maps
-        .iter()
-        .map(|(name, _)| files.path(&out.join(name), true))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut written = Vec::new();
-    for (dest, (_, bytes)) in destinations.iter().zip(&maps) {
-        written.push(files.publish(ctx, dest, bytes)?);
-    }
+    let destinations = files.destinations(&out, &maps)?;
+    let written = transaction(ctx, |ctx| {
+        destinations
+            .iter()
+            .zip(&maps)
+            .map(|(dest, (_, bytes))| files.publish(ctx, dest, bytes))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
     result["files"] = json!(written);
     result["maps"] = json!(maps.iter().map(|(name, _)| name).collect::<Vec<_>>());
     result["size"] = json!(img.dimensions());
     result["elapsed_ms"] = json!(start.elapsed().as_secs_f64() * 1000.);
     Ok(result)
+}
+
+// The validator accepts integral JSON floats as well as integer literals.
+fn integer(p: &Value, key: &str, default: u32) -> Result<u32, CommandError> {
+    let Some(value) = p.get(key) else {
+        return Ok(default);
+    };
+    let n = value
+        .as_f64()
+        .filter(|n| (0.0..=u32::MAX as f64).contains(n) && n.fract() == 0.)
+        .ok_or_else(|| invalid(format!("expected an integer for {key}")))?;
+    Ok(n as u32)
+}
+
+// Even a caught exception or an atomic:false script must leave a coherent pack.
+// A nested point preserves the outer script's original preimages.
+fn transaction<T>(
+    ctx: &mut CommandContext<'_>,
+    write: impl FnOnce(&mut CommandContext<'_>) -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
+    let point = ctx.state.files.next_seq();
+    let outer = ctx.state.file_run.replace(point);
+    let result = write(ctx).map_err(|error| {
+        match ctx
+            .state
+            .plan_files(point, ctx.config.file_rollback_max_bytes, true, false)
+        {
+            Ok(plan) => {
+                let report = ctx.state.apply_files(plan);
+                if report.not_restored.is_empty() && report.changed_outside.is_empty() {
+                    error
+                } else {
+                    CommandError::new(
+                        ErrorCode::InvalidState,
+                        format!("{}; pack rollback incomplete", error.message),
+                    )
+                    .with_details(report.to_json())
+                }
+            }
+            Err(e) => e,
+        }
+    });
+    ctx.state.file_run = outer;
+    ctx.state.forget_files();
+    result
 }

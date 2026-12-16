@@ -1,3 +1,4 @@
+use super::color;
 use anyhow::{Result, ensure};
 use glam::{DMat3, DVec2, Vec4};
 use image::RgbaImage;
@@ -71,16 +72,10 @@ pub fn extract(src: &RgbaImage, quad: [[f64; 2]; 4], size: u32) -> Result<RgbaIm
                     let sy = (v as u32 + j as u32).saturating_sub(1).min(h - 1);
                     for (i, &weight) in wx.iter().enumerate() {
                         let sx = (u as u32 + i as u32).saturating_sub(1).min(w - 1);
-                        let rgba = Vec4::from_array(src.get_pixel(sx, sy).0.map(f32::from));
-                        c += (rgba.truncate() * rgba.w).extend(rgba.w) * (weight * wy);
+                        c += color::premul(&src.get_pixel(sx, sy).0) * (weight * wy);
                     }
                 }
-                p.copy_from_slice(
-                    &(c.truncate() / c.w.max(0.001))
-                        .extend(c.w)
-                        .to_array()
-                        .map(|t| t.round() as u8),
-                );
+                *p = color::straight(c);
             }
         });
     Ok(out)
@@ -104,10 +99,11 @@ pub fn tile(img: &mut RgbaImage) {
         let coords = |x, y| if vertical { (y, x) } else { (x, y) };
         let pixel = |x, y| {
             let (u, v) = coords(x, y);
-            Vec4::from_array(before.get_pixel(u, v).0.map(f32::from))
+            color::premul(&before.get_pixel(u, v).0)
         };
         let mut cuts = vec![0; lines as usize * overlap as usize];
         let mut cost = vec![0.; overlap as usize];
+        let anchor = overlap / 2;
         for y in 0..lines {
             let last = cost.clone();
             for x in 0..overlap {
@@ -115,8 +111,11 @@ pub fn tile(img: &mut RgbaImage) {
                     .min_by(|&a, &b| f32::total_cmp(&last[a as usize], &last[b as usize]))
                     .unwrap();
                 cuts[(y * overlap + x) as usize] = prev;
-                cost[x as usize] =
-                    last[prev as usize] + pixel(x, y).distance_squared(pixel(x + period, y));
+                cost[x as usize] = if (y == 0 || y + 1 == lines) && x != anchor {
+                    f32::INFINITY
+                } else {
+                    last[prev as usize] + pixel(x, y).distance_squared(pixel(x + period, y))
+                };
             }
         }
         let mut cut = cost
@@ -131,30 +130,32 @@ pub fn tile(img: &mut RgbaImage) {
             cut = cuts[(y * overlap + cut) as usize];
         }
         let width = img.width() as usize;
-        img.par_chunks_mut(width * 4)
+        let len = width * img.height() as usize * 4;
+        img.as_mut()[..len]
+            .par_chunks_mut(width * 4)
             .enumerate()
             .for_each(|(v, row)| {
                 for (u, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let (x, y) = coords(u as u32, v as u32);
                     let cut = seam[y as usize];
-                    let t = (x as f32 / (n - 1) as f32 * period as f32 + period as f32 * 0.5)
+                    let t = ((x % (n - 1)) as f32 / (n - 1) as f32 * period as f32
+                        + period as f32 * 0.5)
                         % period as f32;
                     let sample = |i: u32| {
                         if i >= overlap {
                             return pixel(i, y);
                         }
-                        let blend = (0.5 + (i as f32 - cut as f32) / 6.).clamp(0., 1.);
+                        // Never cross-fade outside the overlap. Move a cut
+                        // at the boundary inwards to retain a full ramp.
+                        let radius = (overlap as f32 * 0.5).min(4.);
+                        let pivot = (cut as f32).clamp(radius, overlap as f32 - radius);
+                        let blend = ((i as f32 - (pivot - radius)) / (2. * radius)).clamp(0., 1.);
                         pixel(i + period, y).lerp(pixel(i, y), blend)
                     };
                     let i = t.floor() as u32;
                     let color = sample(i).lerp(sample((i + 1) % period), t.fract());
-                    *p = color.to_array().map(|c| c.round() as u8);
+                    *p = color::straight(color);
                 }
             });
-    }
-    if img.width() > 1 {
-        for y in 0..img.height() {
-            img.put_pixel(img.width() - 1, y, *img.get_pixel(0, y));
-        }
     }
 }

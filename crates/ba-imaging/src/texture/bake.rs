@@ -23,6 +23,7 @@ pub struct Camera {
 
 struct View {
     img: RgbaImage,
+    depth: Vec<f32>,
     eye: Vec3,
     forward: Vec3,
     right: Vec3,
@@ -38,12 +39,19 @@ impl View {
         mesh: &Mesh,
         lighting: Option<Lighting>,
         read: &super::Reader<'_>,
+        remaining: &mut u64,
     ) -> Result<Self> {
         let path = dir.join(c.image);
-        let mut img = super::decode(&read(&path)?).with_context(|| path.display().to_string())?;
+        let bytes = read(&path)?;
+        let (w, h) = super::dimensions(&bytes).with_context(|| path.display().to_string())?;
+        *remaining = remaining
+            .checked_sub(w as u64 * h as u64 * 8)
+            .context("aggregate photo and depth buffers exceed 512 MiB")?;
+        let mut img = super::decode(&bytes)?;
+        drop(bytes);
         let dims = Vec2::new(img.width() as f32, img.height() as f32);
         if let Some(mask) = c.mask {
-            let mask = image::load_from_memory(&read(&dir.join(mask))?)?.into_luma8();
+            let mask = decode_mask(&read(&dir.join(mask))?, img.dimensions())?;
             ensure!(
                 mask.dimensions() == img.dimensions(),
                 "photo mask dimensions must match"
@@ -62,7 +70,11 @@ impl View {
         let mut center = c.center.map(Vec2::from_array).unwrap_or(dims * 0.5);
         let ortho = c.focal.is_none();
         ensure!(
-            right != Vec3::ZERO
+            eye.is_finite()
+                && eye.abs().max_element() < 1e17
+                && forward.is_normalized()
+                && down.is_normalized()
+                && right.is_normalized()
                 && center.is_finite()
                 && !(c.focal.is_some() && c.ortho_width.is_some()),
             "invalid camera basis or intrinsics"
@@ -94,15 +106,27 @@ impl View {
                     b = b.max(q + 1.);
                 }
             }
+            ensure!(
+                hi.is_finite()
+                    && lo.is_finite()
+                    && (hi - lo).min_element() > 0.
+                    && (b - a).min_element() > 0.,
+                "degenerate auto bounds"
+            );
             scale = Vec2::splat(((b - a) / (hi - lo)).min_element());
             center = (a + b - (hi + lo) * scale) * 0.5;
         }
         ensure!(
-            scale.is_finite() && scale.min_element() > 0. && center.is_finite(),
+            scale.is_finite()
+                && scale.min_element() >= 1e-15
+                && scale.max_element() < 1e18
+                && center.is_finite()
+                && center.abs().max_element() < 1e18,
             "invalid image extent or focal length"
         );
-        Ok(Self {
+        let mut view = Self {
             img,
+            depth: Vec::new(),
             eye,
             forward,
             right,
@@ -110,50 +134,140 @@ impl View {
             scale,
             center,
             ortho,
-        })
+        };
+        view.raster_depth(mesh)?;
+        Ok(view)
     }
 
-    fn sample(&self, p: Vec3, normal: Vec3, id: usize, bvh: &Bvh) -> Vec4 {
+    // Camera-space depth at source pixel centers. A texel ray alone
+    // doesn't say which side of a silhouette its four filter taps see.
+    fn raster_depth(&mut self, mesh: &Mesh) -> Result<()> {
+        let w = self.img.width() as usize;
+        let h = self.img.height() as usize;
+        self.depth = vec![f32::INFINITY; w * h];
+        for t in &mesh.0 {
+            let points = t.pos.map(|p| {
+                let d = p - self.eye;
+                Vec3::new(d.dot(self.right), d.dot(self.down), d.dot(self.forward))
+            });
+            ensure!(
+                points.iter().all(|p| p.is_finite()),
+                "non-finite camera-space position"
+            );
+            // Clip straddling faces to the eye plane before perspective division.
+            let mut poly = [Vec3::ZERO; 4];
+            let mut len = 0;
+            let near = 1e-10;
+            for i in 0..3 {
+                let (a, b) = (points[i], points[(i + 1) % 3]);
+                if a.z >= near {
+                    poly[len] = a;
+                    len += 1;
+                }
+                if (a.z < near) != (b.z < near) {
+                    let hit = a.lerp(b, (near - a.z) / (b.z - a.z));
+                    poly[len] = Vec3::new(hit.x, hit.y, near);
+                    len += 1;
+                }
+            }
+            for k in 2..len {
+                let tri = [poly[0], poly[k - 1], poly[k]];
+                let screen = tri.map(|v| {
+                    self.center + v.truncate() * self.scale / if self.ortho { 1. } else { v.z }
+                });
+                ensure!(
+                    screen.iter().all(|v| v.is_finite()),
+                    "invalid projected extent"
+                );
+                let depth =
+                    Vec3::from_array(tri.map(|p| if self.ortho { p.z } else { p.z.recip() }));
+                scan(screen, w, h, |x, y, b| {
+                    let z = b.dot(depth);
+                    let z = if self.ortho { z } else { z.recip() };
+                    if z > 0. {
+                        let at = &mut self.depth[y * w + x];
+                        *at = at.min(z);
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn sample(&self, p: Vec3, face: &Face, id: usize, bvh: &Bvh) -> Vec4 {
+        let normal = face.normal;
         let delta = p - self.eye;
         let z = delta.dot(self.forward);
-        if z <= 0. {
+        if !z.is_finite() || z <= 0. {
             return Vec4::ZERO;
         }
         let (dir, limit, denom) = if self.ortho {
             (-self.forward, z, 1.)
         } else {
             let length = delta.length();
+            if !length.is_finite() || length == 0. {
+                return Vec4::ZERO;
+            }
             (-delta / length, length, z)
         };
         let cosine = normal.dot(dir);
-        if cosine <= 0. {
+        if !cosine.is_finite() || cosine <= 0. {
             return Vec4::ZERO;
         }
         let uv = self.center
             + Vec2::new(delta.dot(self.right), delta.dot(self.down)) * self.scale / denom;
+        if !uv.is_finite() {
+            return Vec4::ZERO;
+        }
         let edge = uv
             .min(Vec2::new(self.img.width() as f32, self.img.height() as f32) - uv)
             .min_element();
-        if edge <= 0. || bvh.blocked(p, dir, limit, id) {
+        if edge <= 0. {
+            return Vec4::ZERO;
+        }
+        // Bound interpolation/rounding error along the receiver normal.
+        // A fixed world-space epsilon either leaks thin shells or self-hits.
+        let [a, b, c] = face.pos.map(Vec3::abs);
+        let bias = normal.abs().dot(a.max(b).max(c)) * 8. * f32::EPSILON;
+        let origin = p + normal * bias;
+        if bvh.blocked(origin, dir, limit, id) {
             return Vec4::ZERO;
         }
         let q = (uv - 0.5).max(Vec2::ZERO);
         let x = q.x as u32;
         let y = q.y as u32;
+        let slopes = Vec2::new(self.right.dot(normal), self.down.dot(normal)) / self.scale;
+        let forward = self.forward.dot(normal);
+        let base = if self.ortho {
+            forward
+        } else {
+            delta.dot(normal) / z
+        };
         let fetch = |i: u32, j: u32| {
-            let rgba = Vec4::from_array(
-                self.img
-                    .get_pixel(i.min(self.img.width() - 1), j.min(self.img.height() - 1))
-                    .0
-                    .map(f32::from),
-            ) / 255.;
-            let c = rgba.truncate();
-            (c * c * rgba.w).extend(rgba.w)
+            let i = i.min(self.img.width() - 1);
+            let j = j.min(self.img.height() - 1);
+            let d = self.depth[(j * self.img.width() + i) as usize];
+            if !d.is_finite() {
+                return Vec4::ZERO;
+            }
+            // Compare with the receiver's tangent plane at this tap, not
+            // with the center depth (incorrect on sloped surfaces).
+            let shift = Vec2::new(i as f32 + 0.5 - uv.x, j as f32 + 0.5 - uv.y);
+            let residual = (d - z) * base + shift.dot(slopes) * if self.ortho { 1. } else { d };
+            let tolerance =
+                32. * f32::EPSILON * z.max(d) + bias + 0.01 * denom / self.scale.min_element();
+            if !residual.is_finite() || residual.abs() > tolerance {
+                return Vec4::ZERO;
+            }
+            super::color::premul(&self.img.get_pixel(i, j).0)
         };
         let row = |j| fetch(x, j).lerp(fetch(x + 1, j), q.x.fract());
-        let color = row(y).lerp(row(y + 1), q.y.fract());
-        let weight = cosine.powi(4) * (edge / 12.).min(1.) * color.w;
-        (color.truncate() / color.w.max(1e-8)).extend(weight)
+        let c = row(y).lerp(row(y + 1), q.y.fract());
+        if c.w <= 0. {
+            return Vec4::ZERO;
+        }
+        let weight = cosine.powi(4) * (edge / 12.).min(1.) * c.w;
+        (c.truncate() / c.w).extend(weight)
     }
 }
 
@@ -174,26 +288,51 @@ fn barycentric(t: &Face, p: Vec2) -> Vec3 {
     Vec3::new(1. - u - v, u, v)
 }
 
+// Intersect scanlines with the three edges. Work scales with covered spans,
+// not a triangle's bounding rectangle, even for a thin diagonal sliver.
+fn scan(points: [Vec2; 3], width: usize, height: usize, mut visit: impl FnMut(usize, usize, Vec3)) {
+    let [a, b, c] = points.map(|v| v.as_dvec2());
+    let det = (b - a).perp_dot(c - a);
+    if !det.is_finite() || det.abs() < 1e-14 {
+        return;
+    }
+    let lo = a.min(b).min(c);
+    let hi = a.max(b).max(c);
+    for y in (lo.y - 0.5).ceil() as usize..height.min((hi.y + 0.5).floor() as usize) {
+        let row = y as f64 + 0.5;
+        let (mut left, mut right) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (p, q) in [(a, b), (b, c), (c, a)] {
+            if p.y != q.y && row >= p.y.min(q.y) && row <= p.y.max(q.y) {
+                let x = p.x + (row - p.y) * (q.x - p.x) / (q.y - p.y);
+                left = left.min(x);
+                right = right.max(x);
+            }
+        }
+        let first = (left - 0.500001).ceil() as usize;
+        let last = width.min((right + 0.500001).floor() as usize);
+        for x in first..last {
+            let d = glam::DVec2::new(x as f64 + 0.5, row) - a;
+            let u = d.perp_dot(c - a) / det;
+            let v = (b - a).perp_dot(d) / det;
+            let bary = Vec3::new((1. - u - v) as f32, u as f32, v as f32);
+            if bary.min_element() >= -1e-6 {
+                visit(x, y, bary.max(Vec3::ZERO))
+            }
+        }
+    }
+}
+
 fn raster(mesh: &Mesh, n: usize, mask: Option<&GrayImage>) -> Vec<u32> {
     let mut ids = vec![EMPTY; n * n];
     for (id, t) in mesh.0.iter().enumerate().filter(|(_, f)| f.selected) {
-        let [a, b, c] = t.uv.map(|uv| Vec2::new(uv.x, 1. - uv.y) * n as f32);
-        if (b - a).perp_dot(c - a).abs() < 1e-10 {
-            continue;
-        }
-        let lo = a.min(b).min(c).max(Vec2::ZERO);
-        let hi = a.max(b).max(c).min(Vec2::splat(n as f32)).ceil();
-        for y in lo.y as usize..hi.y as usize {
-            for x in lo.x as usize..hi.x as usize {
-                if mask.is_some_and(|m| m.get_pixel(x as u32, y as u32)[0] == 0) {
-                    continue;
-                }
-                let b = barycentric(t, uv(x, y, n));
-                if b.min_element() >= -1e-5 && b.dot(Vec3::from_array(t.weight)) > 0. {
-                    ids[y * n + x] = id as u32;
-                }
+        let screen = t.uv.map(|uv| Vec2::new(uv.x, 1. - uv.y) * n as f32);
+        scan(screen, n, n, |x, y, b| {
+            if mask.is_none_or(|m| m.as_raw()[y * n + x] > 0)
+                && b.dot(Vec3::from_array(t.weight)) > 0.
+            {
+                ids[y * n + x] = id as u32;
             }
-        }
+        })
     }
     ids
 }
@@ -215,28 +354,36 @@ fn neighbors(i: usize, n: usize) -> [usize; 4] {
 
 // Each connected region gets its own pyramid. Neither a blurred weight nor
 // extrapolated colour can cross a masked strip or an empty atlas gap.
-fn islands(ids: &[u32], n: usize) -> Vec<Vec<usize>> {
+fn islands<'a>(ids: &'a [u32], mesh: &'a Mesh, n: usize) -> impl Iterator<Item = Vec<usize>> + 'a {
     let mut seen = vec![false; ids.len()];
-    let mut result = Vec::new();
-    for i in 0..ids.len() {
+    (0..ids.len()).filter_map(move |i| {
         if seen[i] || ids[i] == EMPTY {
-            continue;
+            return None;
         }
         seen[i] = true;
         let mut region = vec![i];
         let mut k = 0;
         while k < region.len() {
             for j in neighbors(region[k], n) {
-                if !seen[j] && ids[j] != EMPTY {
+                if !seen[j]
+                    && ids[j] != EMPTY
+                    && mesh.0[ids[i] as usize].chart == mesh.0[ids[j] as usize].chart
+                {
                     region.push(j);
                     seen[j] = true
                 }
             }
             k += 1;
         }
-        result.push(region);
-    }
-    result
+        Some(region)
+    })
+}
+fn decode_mask(bytes: &[u8], expected: (u32, u32)) -> Result<GrayImage> {
+    ensure!(
+        super::dimensions(bytes)? == expected,
+        "mask dimensions must match"
+    );
+    Ok(image::load_from_memory(bytes)?.into_luma8())
 }
 
 pub fn project(
@@ -266,7 +413,7 @@ pub fn project_with(
     );
     let n = size as usize;
     let mask = mask
-        .map(|p| -> Result<_> { Ok(image::load_from_memory(&read(p)?)?.into_luma8()) })
+        .map(|p| decode_mask(&read(p)?, (size, size)))
         .transpose()?;
     ensure!(
         mask.as_ref().is_none_or(|m| m.dimensions() == (size, size)),
@@ -275,9 +422,10 @@ pub fn project_with(
     let cameras: Vec<Camera> = serde_json::from_slice(&read(manifest)?)?;
     ensure!(!cameras.is_empty(), "empty view list");
     let dir = manifest.parent().unwrap_or(Path::new("."));
+    let mut remaining = 512 * 1024 * 1024;
     let views = cameras
         .into_iter()
-        .map(|c| View::open(c, dir, mesh, lighting, read))
+        .map(|c| View::open(c, dir, mesh, lighting, read, &mut remaining))
         .collect::<Result<Vec<_>>>()?;
     let (ids, bvh) = rayon::join(
         || raster(mesh, n, mask.as_ref()),
@@ -287,7 +435,7 @@ pub fn project_with(
     let mut coverage = GrayImage::new(size, size);
     let mut observed = 0;
     let mut eligible = 0;
-    for region in islands(&ids, n) {
+    for region in islands(&ids, mesh, n) {
         eligible += region.len();
         let (mut left, mut top, mut right, mut bottom) = (n, n, 0, 0);
         for &i in &region {
@@ -298,53 +446,67 @@ pub fn project_with(
         }
         let w = right - left + 1;
         let h = bottom - top + 1;
-        let mut local = vec![EMPTY; w * h];
         let index = |i: usize| (i / n - top) * w + (i % n - left);
-        for &i in &region {
-            local[index(i)] = ids[i]
-        }
-        let mut blend = Blend::new();
-        for view in &views {
-            let samples = local
-                .par_iter()
-                .enumerate()
-                .map(|(k, &id)| {
-                    if id == EMPTY {
-                        return Vec4::ZERO;
-                    }
-                    let x = k % w + left;
-                    let y = k / w + top;
-                    let t = &mesh.0[id as usize];
-                    let b = barycentric(t, uv(x, y, n));
-                    let point = t.pos[0] * b.x + t.pos[1] * b.y + t.pos[2] * b.z;
-                    let mut v = view.sample(point, t.normal, id as usize, &bvh);
-                    v.w *= b.dot(Vec3::from_array(t.weight))
-                        * mask
-                            .as_ref()
-                            .map_or(1., |m| m.as_raw()[y * n + x] as f32 / 255.);
-                    v
-                })
-                .collect();
-            blend.add(w, samples);
-        }
-        let pixels = blend.finish();
+        let sample = |i: usize, view: &View| {
+            let id = ids[i] as usize;
+            let t = &mesh.0[id];
+            let b = barycentric(t, uv(i % n, i / n, n));
+            let point = t.pos[0] * b.x + t.pos[1] * b.y + t.pos[2] * b.z;
+            let mut v = view.sample(point, t, id, &bvh);
+            v.w *= b.dot(Vec3::from_array(t.weight)).clamp(0., 1.)
+                * mask.as_ref().map_or(1., |m| m.as_raw()[i] as f32 / 255.);
+            v
+        };
+        let sparse = w * h > region.len() * 6;
+        let pixels = if sparse {
+            let mut blend = super::pyramid::SparseBlend::new(&region, n);
+            for view in &views {
+                blend.add(
+                    region
+                        .par_iter()
+                        .with_min_len(256)
+                        .map(|&i| sample(i, view))
+                        .collect(),
+                );
+            }
+            blend.finish()
+        } else {
+            let mut local = vec![usize::MAX; w * h];
+            for &i in &region {
+                local[index(i)] = i
+            }
+            let mut blend = Blend::new();
+            for view in &views {
+                blend.add(
+                    w,
+                    local
+                        .par_iter()
+                        .with_min_len(256)
+                        .map(|&i| {
+                            if i == usize::MAX {
+                                Vec4::ZERO
+                            } else {
+                                sample(i, view)
+                            }
+                        })
+                        .collect(),
+                );
+            }
+            blend.finish()
+        };
         if !pixels.iter().any(|v| v.w > 0.) {
             continue;
         }
-        for i in region {
-            let v = pixels[index(i)];
+        for (k, i) in region.into_iter().enumerate() {
+            let v = pixels[if sparse { k } else { index(i) }];
             observed += usize::from(v.w > 0.);
             coverage.as_mut()[i] = if v.w > 0. {
                 (v.w * 255.).round().max(1.) as u8
             } else {
                 0
             };
-            albedo.as_mut()[i * 4..i * 4 + 4].copy_from_slice(
-                &v.truncate()
-                    .extend(1.)
-                    .to_array()
-                    .map(|c| (c.max(0.).sqrt() * 255.).round() as u8),
-            );
+            let [r, g, b] = super::color::encode(v.truncate());
+            albedo.as_mut()[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
         }
     }
     ensure!(
@@ -381,8 +543,8 @@ pub fn project_with(
 // Compare paired split edges in object space, not arbitrary atlas boundaries.
 fn reconcile_seams(mesh: &Mesh, image: &mut RgbaImage, ids: &[u32]) -> Option<f64> {
     let mut edges = std::collections::HashMap::new();
-    let mut sum = 0.;
-    let mut count = 0;
+    let mut pairs = Vec::new();
+    let canonical = |v: f32| if v == 0. { 0 } else { v.to_bits() };
     let n = image.width() as f32;
     let offset = |p: [Vec2; 2], opposite: Vec2, f: f32, depth: f32| {
         let edge = p[1] - p[0];
@@ -393,7 +555,7 @@ fn reconcile_seams(mesh: &Mesh, image: &mut RgbaImage, ids: &[u32]) -> Option<f6
     for (id, t) in mesh.0.iter().enumerate().filter(|(_, t)| t.selected) {
         for i in 0..3 {
             let j = (i + 1) % 3;
-            let mut key = [t.pos[i], t.pos[j]].map(|v| v.to_array().map(f32::to_bits));
+            let mut key = [t.pos[i], t.pos[j]].map(|v| v.to_array().map(canonical));
             let mut pair = [t.uv[i], t.uv[j]];
             if key[0] > key[1] {
                 key.swap(0, 1);
@@ -425,7 +587,7 @@ fn reconcile_seams(mesh: &Mesh, image: &mut RgbaImage, ids: &[u32]) -> Option<f6
                 let adjacent = &mesh.0[owner as usize];
                 adjacent.normal.dot(mesh.0[face].normal) > 0.9
                     && (0..3).any(|k| {
-                        let xyz = adjacent.pos[k].to_array().map(f32::to_bits);
+                        let xyz = adjacent.pos[k].to_array().map(canonical);
                         (0..2).any(|j| xyz == key[j] && adjacent.uv[k] == edge[j])
                     })
             };
@@ -446,18 +608,28 @@ fn reconcile_seams(mesh: &Mesh, image: &mut RgbaImage, ids: &[u32]) -> Option<f6
                     } else {
                         0.
                     };
-                    for channel in 0..3 {
-                        let delta = data[b][channel] as f32 - data[a][channel] as f32;
-                        data[a][channel] = (data[a][channel] as f32 + delta * mix).round() as u8;
-                        data[b][channel] = (data[b][channel] as f32 - delta * mix).round() as u8;
-                        if depth == 0 {
-                            sum += data[a][channel].abs_diff(data[b][channel]) as f64;
-                            count += 1;
-                        }
+                    let left = super::color::rgb(&data[a]);
+                    let right = super::color::rgb(&data[b]);
+                    data[a][..3].copy_from_slice(&super::color::encode(left.lerp(right, mix)));
+                    data[b][..3].copy_from_slice(&super::color::encode(right.lerp(left, mix)));
+                    if depth == 0 {
+                        pairs.push((a, b))
                     }
                 }
             }
         }
     }
-    (count > 0).then(|| sum / count as f64)
+    if pairs.is_empty() {
+        return None;
+    }
+    let pixels = image.as_raw().as_chunks::<4>().0;
+    let sum: u64 = pairs
+        .iter()
+        .map(|&(a, b)| {
+            (0..3)
+                .map(|i| pixels[a][i].abs_diff(pixels[b][i]) as u64)
+                .sum::<u64>()
+        })
+        .sum();
+    Some(sum as f64 / (pairs.len() * 3) as f64)
 }

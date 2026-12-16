@@ -1,3 +1,4 @@
+use super::color;
 use glam::{Vec2, Vec3, Vec4};
 use image::RgbaImage;
 use rayon::prelude::*;
@@ -15,8 +16,10 @@ impl Default for Lighting {
         }
     }
 }
-fn luma(p: &[u8]) -> f32 {
-    p[0] as f32 * 0.2126 + p[1] as f32 * 0.7152 + p[2] as f32 * 0.0722
+const LUMA: Vec3 = Vec3::new(0.2126, 0.7152, 0.0722);
+const BLACK: f32 = 0.0006;
+fn log_luma(v: f32) -> f32 {
+    (v + BLACK).ln() + 1.6
 }
 
 const STEP: usize = 8;
@@ -54,7 +57,7 @@ fn guided(grid: &[Vec4], width: usize, r: usize) -> Vec<Vec4> {
         let n = s.z.max(0.001);
         let m = s.x / n;
         let var = (s.y / n - m * m).max(0.);
-        let a = var / (var + 0.09);
+        let a = var / (var + 0.4);
         Vec4::new(a, m * (1. - a), 1., 0.) * s.z
     });
     windows(&ab, width, r, |v| v / v.z.max(0.001))
@@ -81,14 +84,15 @@ pub fn delight(img: &mut RgbaImage, opts: Lighting) {
                         .as_chunks::<4>()
                         .0
                     {
-                        let alpha = p[3] as f32 / 255.;
-                        c += Vec4::new(p[0] as f32, p[1] as f32, p[2] as f32, 1.) * alpha;
+                        c += color::premul(p);
                     }
                 }
                 sum += c;
-                let v = (c.truncate().dot(Vec3::new(0.2126, 0.7152, 0.0722)) / c.w.max(0.01) + 2.)
-                    .ln()
-                    - 4.8;
+                let v = log_luma(if c.w > 0. {
+                    c.truncate().dot(LUMA) / c.w
+                } else {
+                    0.
+                });
                 *cell = Vec4::new(v, v * v, 1., 0.) * (c.w / (STEP * STEP) as f32);
             }
             sum
@@ -98,11 +102,11 @@ pub fn delight(img: &mut RgbaImage, opts: Lighting) {
         return;
     }
     let mean = total.truncate() / total.w;
-    let target = (mean.dot(Vec3::new(0.2126, 0.7152, 0.0722)) + 2.).ln() - 4.8;
+    let target = log_luma(mean.dot(LUMA));
     // Only estimate a neutral illuminant when the observed mean is near gray.
     let gray = (mean.x + mean.y + mean.z) / 3.;
-    let cast = (1. - (mean.max_element() - mean.min_element()) / (gray + 1.) * 3.).max(0.);
-    let balance = Vec3::ONE.lerp((gray + 1.) / (mean + 1.), cast * opts.strength);
+    let cast = (1. - (mean.max_element() - mean.min_element()) / (gray + BLACK) * 1.6).max(0.);
+    let balance = Vec3::ONE.lerp((gray + BLACK) / (mean + BLACK), cast * opts.strength);
     let radius = (cols.min(rows) / 16).max(1);
     let (mut coeff, large) = rayon::join(
         || guided(&grid, cols, (radius / 3).max(1)),
@@ -116,37 +120,40 @@ pub fn delight(img: &mut RgbaImage, opts: Lighting) {
         (p as usize, (p as usize + 1).min(n - 1), p.fract())
     };
     let xs = (0..w).map(|x| axis(x, cols)).collect::<Vec<_>>();
-    img.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-        let (j, k, t) = axis(y, rows);
-        let interp = |x: usize| {
-            coeff[j * cols + x]
-                .lerp(coeff[k * cols + x], t)
-                .truncate()
-                .truncate()
-        };
-        let line = (0..cols).map(interp).collect::<Vec<Vec2>>();
-        for (p, &(a, b, s)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&xs) {
-            if p[3] == 0 {
-                continue;
+    img.as_mut()[..w * h * 4]
+        .par_chunks_mut(w * 4)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let (j, k, t) = axis(y, rows);
+            let interp = |x: usize| {
+                coeff[j * cols + x]
+                    .lerp(coeff[k * cols + x], t)
+                    .truncate()
+                    .truncate()
+            };
+            let line = (0..cols).map(interp).collect::<Vec<Vec2>>();
+            for (p, &(a, b, s)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&xs) {
+                if p[3] == 0 {
+                    continue;
+                }
+                let ab = line[a].lerp(line[b], s);
+                let c = color::rgb(p);
+                let l = c.dot(LUMA);
+                let log = log_luma(l);
+                let illumination = ab.x * log + ab.y;
+                // Large guide slopes indicate a material boundary. Keep that
+                // contrast instead of treating it as a change of illuminant.
+                let confidence = 1. - 0.8 * ab.x.clamp(0., 1.);
+                let highlight = ((l - 0.515) / 0.485).clamp(0., 1.)
+                    * ((log - illumination) * 1.5).clamp(0., 1.)
+                    * opts.specular_suppress;
+                let gain = ((target - illumination) * confidence * opts.strength - highlight * 0.9)
+                    .clamp(-2.5, 2.5)
+                    .exp();
+                let rgb = c.lerp(Vec3::splat(l), highlight * 0.4) * balance * gain;
+                p[..3].copy_from_slice(&color::encode(rgb));
             }
-            let ab = line[a].lerp(line[b], s);
-            let l = luma(p);
-            let log = (l + 2.).ln() - 4.8;
-            let illumination = ab.x * log + ab.y;
-            // Large guide slopes indicate a material boundary. Keep that
-            // contrast instead of treating it as a change of illuminant.
-            let confidence = 1. - 0.8 * ab.x.clamp(0., 1.);
-            let highlight = ((l - 190.) / 65.).clamp(0., 1.)
-                * ((log - illumination) * 3.).clamp(0., 1.)
-                * opts.specular_suppress;
-            let gain = ((target - illumination) * confidence * opts.strength - highlight * 0.42)
-                .clamp(-1.2, 1.2)
-                .exp();
-            let c = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
-            let rgb = c.lerp(Vec3::splat(l), highlight * 0.4) * balance * gain;
-            p[..3].copy_from_slice(&rgb.to_array().map(|v| (v + 0.5) as u8));
-        }
-    });
+        });
 }
 
 pub(super) struct Maps {
@@ -175,8 +182,8 @@ pub(super) fn detail(img: &RgbaImage, periodic: bool) -> Maps {
     };
     let mut lum = vec![0.; w * h];
     lum.par_iter_mut()
-        .zip(img.par_chunks_exact(4))
-        .for_each(|(v, p)| *v = luma(p));
+        .zip(img.as_raw()[..w * h * 4].par_chunks_exact(4))
+        .for_each(|(v, p)| *v = color::rgb(p).dot(LUMA) * 255.);
     let xs = (0..w).map(|x| neighbors(x, w)).collect::<Vec<_>>();
     (
         m.normal.par_chunks_mut(w * 3),
@@ -189,8 +196,16 @@ pub(super) fn detail(img: &RgbaImage, periodic: bool) -> Maps {
         .for_each(|(y, (normal, height, rough, cavity))| {
             let (u, d) = neighbors(y, h);
             for (x, &(l, r)) in xs.iter().enumerate() {
-                let [a, b, c, e] = [y * w + l, y * w + r, u * w + x, d * w + x].map(|i| lum[i]);
-                let v = lum[y * w + x];
+                let center = y * w + x;
+                let v = lum[center];
+                let alpha = |i: usize| img.as_raw()[4 * i + 3];
+                let [a, b, c, e] = [y * w + l, y * w + r, u * w + x, d * w + x].map(|i| {
+                    if alpha(center) == 0 || alpha(i) == 0 {
+                        v
+                    } else {
+                        lum[i]
+                    }
+                });
                 let delta = v - (a + b + c + e) * 0.25;
                 // Reject step edges: a painted line is not a deep groove.
                 let slope = |x: f32, y: f32| {

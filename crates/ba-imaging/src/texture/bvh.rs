@@ -3,14 +3,16 @@ use glam::{Vec3, Vec4};
 #[derive(Clone, Copy)]
 struct Face {
     a: Vec3,
-    e: Vec3,
-    f: Vec3,
+    b: Vec3,
+    c: Vec3,
     id: usize,
 }
 impl Face {
     fn hit(self, o: Vec3, d: Vec3, limit: f32) -> bool {
-        let p = d.cross(self.f);
-        let det = self.e.dot(p);
+        let e = self.b - self.a;
+        let f = self.c - self.a;
+        let p = d.cross(f);
+        let det = e.dot(p);
         if det == 0. {
             return false;
         }
@@ -19,12 +21,12 @@ impl Face {
         if !(0.0..=1.).contains(&u) {
             return false;
         }
-        let q = t.cross(self.e);
+        let q = t.cross(e);
         let v = d.dot(q) / det;
         if v < 0. || u + v > 1. {
             return false;
         }
-        let distance = self.f.dot(q) / det;
+        let distance = f.dot(q) / det;
         distance > 0. && distance < limit
     }
 }
@@ -50,12 +52,7 @@ impl Bvh {
             faces: triangles
                 .into_iter()
                 .enumerate()
-                .map(|(id, [a, b, c])| Face {
-                    a,
-                    e: b - a,
-                    f: c - a,
-                    id,
-                })
+                .map(|(id, [a, b, c])| Face { a, b, c, id })
                 .collect(),
         };
         if !b.faces.is_empty() {
@@ -71,15 +68,15 @@ impl Bvh {
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = -lo;
         for t in faces.iter() {
-            lo = lo.min(t.a).min(t.a + t.e).min(t.a + t.f);
-            hi = hi.max(t.a).max(t.a + t.e).max(t.a + t.f);
+            lo = lo.min(t.a).min(t.b).min(t.c);
+            hi = hi.max(t.a).max(t.b).max(t.c);
         }
         if len <= 6 {
             self.nodes[index].start = start;
             self.nodes[index].len = len;
         } else {
             let dim = (hi - lo).max_position();
-            let key = |t: &Face| t.a[dim] * 3. + t.e[dim] + t.f[dim];
+            let key = |t: &Face| t.a[dim] + t.b[dim] + t.c[dim];
             let cmp = |a: &Face, b: &Face| key(a).total_cmp(&key(b));
             faces.select_nth_unstable_by(len / 2, cmp);
             faces[..len / 2].select_nth_unstable_by(len / 4, cmp);
@@ -90,8 +87,8 @@ impl Bvh {
                 let node = &mut self.nodes[index];
                 node.children[i] = child;
                 for axis in 0..3 {
-                    node.lo[axis][i] = min[axis];
-                    node.hi[axis][i] = max[axis];
+                    node.lo[axis][i] = min[axis].next_down();
+                    node.hi[axis][i] = max[axis].next_up();
                 }
             }
         }
