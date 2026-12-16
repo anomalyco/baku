@@ -1059,3 +1059,124 @@ fn shared_slots() {
     .seed(0x0510_0150)
     .check();
 }
+
+/// Unknown adapters cannot authorize an exact-only sheet, even when
+/// both ends report the same backend and the same unknown profile.
+#[tear_pbt::test(profile = "pr")]
+fn unknown_gpu_is_sequence_only() {
+    use ba_farm::{
+        broker::Cohort,
+        home::testing::Driver,
+        trust::{Role, Trust},
+    };
+    use farm_fixture::{COHORT, GENERATION, address, peer, sequence};
+    property(
+        r#gen::tuple((
+            r#gen::bool(),
+            r#gen::constant_from(vec![
+                Device::Optix,
+                Device::Cuda,
+                Device::Hip,
+                Device::Oneapi,
+            ]),
+        )),
+        |_, (mixed, device)| {
+            let dir = tempfile::tempdir().unwrap();
+            let trust = Trust::fixture(&dir.path().join("home"), Role::Home, [8; 32]).unwrap();
+            let gpu = Cohort {
+                device,
+                profile: Cohort::UNKNOWN_GPU,
+                ..COHORT
+            };
+            let mut driver = Driver::new(trust, dir.path().join("journal"), gpu).unwrap();
+            driver.home = driver.home.with_mixed_gpu_profiles(mixed);
+            let mut worker = peer(1, gpu);
+            let ticket = driver
+                .home
+                .host(worker.id, GENERATION, address(driver.home.id()))
+                .unwrap()
+                .unwrap();
+            prop_assert_eq!(
+                driver.connect(&mut worker, Some(&ticket.encode())).unwrap(),
+                mixed
+            );
+            for product in [Product::Tile, Product::Sequence] {
+                let mut spec = sequence(vec![1, 2, 3]);
+                spec.recipe.device = device;
+                spec.recipe.product = product;
+                let run = driver.home.start(spec, GENERATION, vec![1u8; 8]).unwrap();
+                prop_assert_eq!(run.is_some(), mixed && product == Product::Sequence);
+            }
+        },
+    )
+    .example((true, Device::Optix))
+    .example((false, Device::Hip))
+    .runs(8)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-FARM-11")
+    .seed(0x0510_0212)
+    .check();
+}
+
+/// A lost acknowledgement may leave a known route, but only a successful
+/// handshake permits skipping interactive pairing across restarts.
+#[tear_pbt::test(profile = "pr")]
+fn pending_join_across_restarts() {
+    use ba_farm::trust::{Role, Trust};
+    use farm_fixture::{COHORT, address, peer};
+    property(
+        r#gen::tuple((r#gen::u8_range(1..=32), r#gen::u8_range(0..=4))),
+        |_, (lane, restarts)| {
+            let dir = tempfile::tempdir().unwrap();
+            let open =
+                || Trust::fixture(&dir.path().join("worker"), Role::Worker, [10; 32]).unwrap();
+            let home = address(peer(lane, COHORT).id);
+            let mut worker = open();
+            worker.pin(home.clone()).unwrap();
+            for _ in 0..=restarts {
+                drop(worker);
+                worker = open();
+                prop_assert!(!worker.is_paired());
+                prop_assert_eq!(worker.home(), Some(home.clone()));
+            }
+            worker.paired(home.id).unwrap();
+            drop(worker);
+            prop_assert!(open().is_paired());
+        },
+    )
+    .runs(8)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-FARM-12")
+    .seed(0x0510_0213)
+    .check();
+}
+
+/// A valid render plan must also fit in a wire Result after scaling.
+#[tear_pbt::test(profile = "pr")]
+fn scaled_output_fits_the_result_envelope() {
+    property(
+        r#gen::tuple((
+            r#gen::u32_range(1..=65536),
+            r#gen::u32_range(1..=1000),
+            r#gen::bool(),
+        )),
+        |_, (side, percentage, portrait)| {
+            let (width, height) = if portrait { (32, side) } else { (side, 32) };
+            let recipe = Recipe {
+                width,
+                height,
+                percentage,
+                ..farm_fixture::sequence(vec![1, 2]).recipe
+            };
+            let scaled = [width, height].map(|v| u64::from(v) * u64::from(percentage) / 100);
+            let fits = scaled.iter().all(|v| (1..=65536).contains(v))
+                && scaled[0] * scaled[1] <= 64_000_000;
+            prop_assert_eq!(recipe.dimensions().is_some(), fits);
+        },
+    )
+    .example((32768, 200, false))
+    .example((32769, 200, true))
+    .property_id("P-FARM-13")
+    .seed(0x0510_0214)
+    .check();
+}

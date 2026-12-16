@@ -467,10 +467,19 @@ impl RenderExecutor for Local {
                 task.frames,
             )
         });
+        #[cfg(feature = "farm")]
+        let publishing = task.config.farm && matches!(task.op, Operation::Sequence);
         let result = self.send(
             Request::Execute(Box::new(task), config::session_overrides()),
             watch.as_mut(),
         );
+        // send retires and reaps a broken child before returning. Finish
+        // its transaction before the caller observes failure/cancellation.
+        #[cfg(feature = "farm")]
+        if publishing && result.is_err() && self.lane.is_none() {
+            ba_supervisor::farm::publication::recover(&ba_protocol::platform::runtime_dir())
+                .map_err(|e| failure(format!("recovering farm publication: {e}")))?;
+        }
         match result? {
             Message::Done(value, status) => {
                 self.identity = Some(status["identity"].clone());
@@ -683,9 +692,7 @@ impl Replica {
                     .engine
                     .file_save_exact_bytes(dir.join(".render.blend"))
                     .map_err(failure)?;
-                let got = ba_commands::blend_digest::digest_blend(&loaded, &[])
-                    .map_err(failure)?
-                    .global;
+                let got = ba_commands::blend_digest::worker_digest(&loaded).map_err(failure)?;
                 if got != digest {
                     // Only pay for the per-ID comparison on a real refusal.
                     let difference = std::fs::read(dir.join(".render.blend"))
@@ -696,7 +703,7 @@ impl Replica {
                     return Err(reload_mismatch(digest, got, difference));
                 }
                 self.state.shot_tiles = Default::default();
-                ba_commands::render_bake::restore_scoped(&dir.join(".render-pixels"))?;
+                ba_commands::render_bake::restore_worker(&dir.join(".render-pixels"))?;
                 (revision, None)
             }
             Scene::Patch(mut delta) => {
@@ -725,16 +732,14 @@ impl Replica {
                 };
                 let raw = gpu::run_command(gpu::settings(&self.config, true), || {
                     gpu::acquire()?;
-                    ba_commands::render_bake::execute(
+                    ba_commands::render_bake::execute_worker(
                         &self.engine,
                         op,
                         &task.params["args"],
                         &task.params["overrides"],
+                        &dir.join(".baked-pixels"),
                     )
                 })?;
-                if raw["ok"] == true && raw["polled"] == true {
-                    ba_commands::render_bake::capture_scoped(&dir.join(".baked-pixels"))?;
-                }
                 return Ok(Message::Done(raw, self.status()));
             }
         };

@@ -1,5 +1,7 @@
 //! The shim reports crossing counts and bounds, not segments or distances.
 //! Index the same evaluated triangles lazily for those measurements.
+mod clearance;
+mod open;
 use glam::{DVec3 as Point, DVec4};
 
 pub(super) type Tri = [Point; 3];
@@ -14,6 +16,13 @@ impl Bounds {
             .fold(Self(Point::MAX, Point::MIN), |Self(lo, hi), &p| {
                 Self(lo.min(p), hi.max(p))
             })
+    }
+
+    fn mask(self, node: &Node) -> u32 {
+        let axis = |k: usize| {
+            node.lo[k].cmple(DVec4::splat(self.1[k])) & node.hi[k].cmpge(DVec4::splat(self.0[k]))
+        };
+        (axis(0) & axis(1) & axis(2)).bitmask()
     }
 
     pub fn overlaps(self, other: Self) -> bool {
@@ -77,8 +86,18 @@ impl Node {
                 let bb = Bounds::of(b.as_flattened());
                 ranges[0] = (first, a.len());
                 ranges[1] = (first + a.len(), b.len());
-                Self::build(an, a, first, ab, false);
-                Self::build(bn, b, first + a.len(), bb, false);
+                let next = first + a.len();
+                // The four subtrees occupy disjoint ranges. Split large
+                // jobs once more without changing traversal or peak ties.
+                if parallel && a.len() >= 16384 {
+                    std::thread::scope(|s| {
+                        s.spawn(|| Self::build(an, a, first, ab, false));
+                        Self::build(bn, b, next, bb, false);
+                    });
+                } else {
+                    Self::build(an, a, first, ab, false);
+                    Self::build(bn, b, next, bb, false);
+                }
                 [ab, bb]
             };
         let parallel = left.len() >= 32768 && parallel;
@@ -165,6 +184,36 @@ fn normal([a, b, c]: Tri) -> Point {
     (b - a).cross(c - a)
 }
 
+/// Strict separating-axis test in the common plane. One triangle
+/// entirely on or outside any edge excludes positive-area overlap.
+fn coplanar_overlap(a: Tri, b: Tri) -> bool {
+    let extent = edges(a)
+        .into_iter()
+        .chain(edges(b))
+        .map(|(p, q)| p.distance(q))
+        .fold(0., f64::max);
+    let tol = 8. * f32::EPSILON as f64 * extent;
+    let Some(n) = normal(a).try_normalize() else {
+        return false;
+    };
+    let Some(m) = normal(b).try_normalize() else {
+        return false;
+    };
+    if b.iter().any(|p| (*p - a[0]).dot(n).abs() > tol)
+        || a.iter().any(|p| (*p - b[0]).dot(m).abs() > tol)
+    {
+        return false;
+    }
+    let overlaps = |t: Tri, other: Tri, normal: Point| {
+        edges(t).iter().all(|&(p, q)| {
+            let inward = normal.cross(q - p);
+            let margin = tol * inward.length();
+            other.iter().any(|r| (*r - p).dot(inward) > margin)
+        })
+    };
+    overlaps(a, b, n) && overlaps(b, a, m)
+}
+
 fn distance_squared(t: Tri, p: Point) -> f64 {
     let n = normal(t);
     if n.length_squared() > 0.
@@ -217,7 +266,10 @@ fn segment(a: Tri, b: Tri) -> Option<(Point, Point)> {
     let [b0, b1] = slice(b, db);
     let lo = if a0.dot(dir) > b0.dot(dir) { a0 } else { b0 };
     let hi = if a1.dot(dir) < b1.dot(dir) { a1 } else { b1 };
-    ((hi - lo).dot(dir) > 0.).then_some((lo, hi))
+    if (hi - lo).dot(dir) <= 0. {
+        return None;
+    }
+    Some((lo, hi))
 }
 
 #[derive(Default)]
@@ -225,30 +277,60 @@ pub(super) struct Scratch {
     depths: Vec<f64>,
     forward: Vec<f64>,
     reverse: Vec<f64>,
+    open: open::Crossings,
 }
 
-pub(super) struct Surface {
+pub(in crate::handlers::spatial) struct Surface {
     bounds: Bounds,
     nodes: Vec<Node>,
     tris: Vec<Tri>,
     closed: bool,
 }
 
+/// Bucket by the smaller vertex first. The other endpoint only needs
+/// sorting within one vertex's fan (usually a handful of neighbours).
+/// Keep the packed sort for small meshes and very sparse point clouds.
+fn closed(points: usize, faces: &[[usize; 3]]) -> bool {
+    let edges = || {
+        faces
+            .iter()
+            .flat_map(|&[a, b, c]| [(a, b), (b, c), (c, a)].map(|(u, v)| (u.min(v), u.max(v))))
+    };
+    if faces.len() < 4096 || points > 3 * faces.len() {
+        let mut keys: Vec<_> = edges()
+            .map(|(u, v)| ((u as u64) << 32) | v as u64)
+            .collect();
+        keys.sort_unstable();
+        return keys.chunk_by(|a, b| a == b).all(|group| group.len() == 2);
+    }
+    let mut ends = vec![0usize; points + 1];
+    for (u, _) in edges() {
+        ends[u] += 1;
+    }
+    let mut total = 0;
+    for end in &mut ends {
+        if !end.is_multiple_of(2) {
+            return false;
+        }
+        total += *end;
+        *end = total;
+    }
+    let mut neighbours = vec![0u32; total];
+    for (u, v) in edges() {
+        ends[u] -= 1;
+        neighbours[ends[u]] = v as u32;
+    }
+    ends.windows(2).all(|w| {
+        let fan = &mut neighbours[w[0]..w[1]];
+        fan.sort_unstable();
+        fan.chunk_by(|a, b| a == b).all(|group| group.len() == 2)
+    })
+}
+
 impl Surface {
     pub fn new(points: &[Point], faces: &[[usize; 3]]) -> Self {
         let mut tris: Vec<_> = faces.iter().map(|face| face.map(|i| points[i])).collect();
-        // Blender indices are non-negative i32s. Pack each undirected edge
-        // into one word and check exact multiplicity without a hash table.
-        let closed = || {
-            let mut edges = Vec::with_capacity(3 * faces.len());
-            for &[a, b, c] in faces {
-                for (u, v) in [(a, b), (b, c), (c, a)] {
-                    edges.push(((u.min(v) as u64) << 32) | u.max(v) as u64);
-                }
-            }
-            edges.sort_unstable();
-            edges.chunk_by(|a, b| a == b).all(|group| group.len() == 2)
-        };
+        let closed = || closed(points.len(), faces);
         let mut nodes = vec![Node::default(); Node::capacity(tris.len())];
         let mut build = || {
             let bounds = Bounds::of(tris.as_flattened());
@@ -323,31 +405,60 @@ impl Surface {
         (!grazed).then_some(winding)
     }
 
+    #[cfg(test)]
     fn depth(&self, p: Point) -> Option<f64> {
+        self.probe_depth(p, false)
+    }
+
+    fn probe_depth(&self, p: Point, crossing: bool) -> Option<f64> {
         if !self.closed || !p.cmpge(self.bounds.0).all() || !p.cmple(self.bounds.1).all() {
             return None;
         }
-        self.depth_inside_bounds(p)
+        self.depth_inside_bounds(p, crossing)
     }
 
-    fn depth_inside_bounds(&self, p: Point) -> Option<f64> {
-        let winding = [
+    fn winding_at(&self, p: Point) -> Option<i64> {
+        [
             Point::new(1., 0.61982371, 0.37139531),
             Point::new(0.27182818, 1., 0.73205081),
             Point::new(0.41421356, 0.14159265, 1.),
         ]
         .into_iter()
-        .find_map(|dir| self.winding(p, dir))?;
-        if winding <= 0 {
-            return None;
-        }
-        let mut d = f64::INFINITY;
-        Node::nearest(&self.nodes, &self.tris, &self.tris, p, &mut d);
-        let eps = (self.bounds.1 - self.bounds.0).max_element() * 1e-8;
-        (d > eps * eps).then(|| d.sqrt())
+        .find_map(|dir| self.winding(p, dir))
     }
 
-    fn sample_inside(&self, other: &Self, depths: &mut Vec<f64>) -> bool {
+    fn nearest_squared(&self, p: Point) -> f64 {
+        let mut d = f64::INFINITY;
+        Node::nearest(&self.nodes, &self.tris, &self.tris, p, &mut d);
+        d
+    }
+
+    pub fn signed_distance(&self, p: Point) -> f64 {
+        let d = self.nearest_squared(p).sqrt();
+        // Either orientation encloses volume, including under a mirrored transform.
+        if d > 0.
+            && self.closed
+            && self.bounds.overlaps(Bounds(p, p))
+            && self.winding_at(p).is_some_and(|w| w != 0)
+        {
+            -d
+        } else {
+            d
+        }
+    }
+
+    fn depth_inside_bounds(&self, p: Point, crossing: bool) -> Option<f64> {
+        if self.winding_at(p)? <= 0 {
+            return None;
+        }
+        let d = self.nearest_squared(p);
+        let eps = (self.bounds.1 - self.bounds.0).max_element() * 1e-8;
+        // Only a confirmed crossing can use sub-epsilon inward samples.
+        // A failed winding or nearest probe is unknown, never a zero.
+        (d.is_finite() && d > if crossing { 0. } else { eps * eps }).then(|| d.sqrt())
+    }
+
+    fn sample_inside(&self, other: &Self, depths: &mut Vec<f64>, crossing: bool) -> bool {
         if !other.closed {
             return false;
         }
@@ -368,7 +479,7 @@ impl Surface {
                 p.x.to_bits() ^ p.y.to_bits().rotate_left(21) ^ p.z.to_bits().rotate_left(42);
             let slot = &mut recent[(hash.wrapping_mul(0x9e3779b97f4a7c15) >> 57) as usize];
             if slot.0 != p {
-                *slot = (p, other.depth_inside_bounds(p));
+                *slot = (p, other.depth_inside_bounds(p, crossing));
             }
             slot.1
         };
@@ -377,12 +488,46 @@ impl Surface {
                 depths.extend(probe(a));
                 depths.extend(probe((a + b) * 0.5));
             }
-            depths.extend(other.depth((t[0] + t[1] + t[2]) / 3.));
+            depths.extend(other.probe_depth((t[0] + t[1] + t[2]) / 3., crossing));
         }
         depths.len() > start
     }
 
-    pub fn measure(
+    /// On consistently oriented closed meshes, opposite normals bound
+    /// adjacent interiors; equal normals put both solids on the same side.
+    fn shared_face(&self, other: &Self) -> Option<bool> {
+        if self.tris.len() > other.tris.len() {
+            return other.shared_face(self);
+        }
+        let mut contact = None;
+        for &a in &self.tris {
+            let bounds = Bounds::of(&a);
+            if !bounds.overlaps(other.bounds) {
+                continue;
+            }
+            Node::visit(
+                &other.nodes,
+                &other.tris,
+                &other.tris,
+                &|node| bounds.mask(node),
+                &mut |leaf| {
+                    for &b in leaf {
+                        if coplanar_overlap(a, b) {
+                            let volume =
+                                self.closed && other.closed && normal(a).dot(normal(b)) > 0.;
+                            contact = Some(volume || contact == Some(true));
+                        }
+                    }
+                },
+            );
+            if contact == Some(true) {
+                break;
+            }
+        }
+        contact
+    }
+
+    pub(super) fn measure(
         &self,
         other: &Self,
         crossings: u64,
@@ -394,31 +539,40 @@ impl Surface {
             depths,
             forward,
             reverse,
+            open,
         } = scratch;
+        open.depths.clear();
+        open.limit = (super::SEAM_MM + 8. * f32::EPSILON as f64) / mm;
         depths.clear();
+        let crossing = crossings > 0 && self.closed && other.closed;
         // One dense pair can dominate an otherwise small batch. Both
         // sample sets are independent of the ordered seam traversal.
+        let parallel = parallel && (self.closed || other.closed);
         let (a_in_b, b_in_a, outline, contacts) =
             if parallel && self.tris.len().min(other.tris.len()) >= 512 {
                 forward.clear();
                 reverse.clear();
                 let result = std::thread::scope(|s| {
-                    let a = s.spawn(|| self.sample_inside(other, forward));
-                    let b = s.spawn(|| other.sample_inside(self, reverse));
-                    let (outline, contacts) = self.seams(other, crossings, depths);
+                    let a = s.spawn(|| self.sample_inside(other, forward, crossing));
+                    let b = s.spawn(|| other.sample_inside(self, reverse, crossing));
+                    let (outline, contacts) = self.seams(other, crossings, depths, open);
                     (a.join().unwrap(), b.join().unwrap(), outline, contacts)
                 });
                 depths.append(forward);
                 depths.append(reverse);
                 result
             } else {
-                let a = self.sample_inside(other, depths);
-                let b = other.sample_inside(self, depths);
-                let (outline, contacts) = self.seams(other, crossings, depths);
+                let a = self.sample_inside(other, depths, crossing);
+                let b = other.sample_inside(self, depths, crossing);
+                let (outline, contacts) = self.seams(other, crossings, depths, open);
                 (a, b, outline, contacts)
             };
-        if crossings == 0 && !a_in_b && !b_in_a {
-            return None;
+        if crossings == 0 && !a_in_b && !b_in_a && !self.shared_face(other)? {
+            depths.push(0.);
+        }
+        // Prefer inward probes whenever a closed solid yielded a measurement.
+        if depths.is_empty() {
+            std::mem::swap(depths, &mut open.depths);
         }
         let p95 = depths.len().saturating_sub(1) * 95 / 100;
         let (max, p95) = if depths.is_empty() {
@@ -438,20 +592,19 @@ impl Surface {
         })
     }
 
-    fn seams(&self, other: &Self, crossings: u64, depths: &mut Vec<f64>) -> (f64, Vec<Point>) {
+    fn seams(
+        &self,
+        other: &Self,
+        crossings: u64,
+        depths: &mut Vec<f64>,
+        open: &mut open::Crossings,
+    ) -> (f64, Vec<Point>) {
         let mut outline = 0.;
         let mut contacts = Vec::with_capacity(if crossings > 0 { 48 } else { 0 });
         let mut segments = 0;
         if crossings > 0 {
             for &a in &self.tris {
                 let bounds = Bounds::of(&a);
-                let overlaps = |node: &Node| {
-                    let axis = |k: usize| {
-                        node.lo[k].cmple(DVec4::splat(bounds.1[k]))
-                            & node.hi[k].cmpge(DVec4::splat(bounds.0[k]))
-                    };
-                    (axis(0) & axis(1) & axis(2)).bitmask()
-                };
                 if !bounds.overlaps(other.bounds) {
                     continue;
                 }
@@ -459,10 +612,13 @@ impl Surface {
                     &other.nodes,
                     &other.tris,
                     &other.tris,
-                    &overlaps,
+                    &|node| bounds.mask(node),
                     &mut |leaf| {
                         for &b in leaf {
                             if let Some((lo, hi)) = segment(a, b) {
+                                if !self.closed || !other.closed {
+                                    open.measure((self, a), (other, b), lo, hi);
+                                }
                                 outline += lo.distance(hi);
                                 // Probe just inside narrow crossings that miss the regular samples.
                                 let mid = (lo + hi) * 0.5;
@@ -478,9 +634,15 @@ impl Surface {
                                     }
                                 }
                                 for (t, solid) in [(a, other), (b, self)] {
+                                    if !solid.closed {
+                                        continue;
+                                    }
                                     for p in t {
                                         for f in [0.5, 0.125, 0.03125, 0.0078125] {
-                                            if let Some(d) = solid.depth(mid.lerp(p, f)) {
+                                            if let Some(d) = solid.probe_depth(
+                                                mid.lerp(p, f),
+                                                self.closed && other.closed,
+                                            ) {
                                                 depths.push(d);
                                                 break;
                                             }
@@ -540,6 +702,33 @@ mod tests {
     }
 
     #[test]
+    fn closed_crossings_require_measured_depth() {
+        let cube = |lo, hi, inward| {
+            let (mut points, mut faces) = (vec![], vec![]);
+            shell(lo, hi, inward, &mut points, &mut faces);
+            Surface::new(&points, &faces)
+        };
+        // A reversed solid still crosses but cannot provide positive winding.
+        let reversed = cube(-Point::ONE, Point::ONE, true);
+        let other = cube(Point::splat(-0.5), Point::splat(1.5), true);
+        let hit = reversed
+            .measure(&other, 4, 1000., &mut Scratch::default(), false)
+            .unwrap();
+        assert_eq!(hit.max, None);
+        // The inside samples are real, but below the relative surface epsilon.
+        let a = cube(Point::splat(-1.), Point::new(0., 1., 1.), false);
+        let b = cube(
+            Point::new(-1e-9, -0.5, -0.5),
+            Point::new(1., 0.5, 0.5),
+            false,
+        );
+        let hit = a
+            .measure(&b, 4, 1000., &mut Scratch::default(), false)
+            .unwrap();
+        assert!(hit.max.is_some_and(|d| d > 0. && d < 0.5), "{:?}", hit.max);
+    }
+
+    #[test]
     fn oriented_room_and_diagonal() {
         let (mut points, mut faces) = (vec![], vec![]);
         shell(
@@ -584,6 +773,88 @@ mod tests {
         assert!((lo.distance(hi) - 1.5).abs() < 1e-9);
         assert!(segment(a, a).is_none());
         assert_eq!(distance_squared(a, Point::new(2., 2., 1.)), 3.);
+        let faces = [[0, 1, 2]];
+        let hit = Surface::new(&a, &faces)
+            .clearance(&Surface::new(&b, &faces), [(&a, &faces), (&b, &faces)]);
+        assert!(hit.3);
+        assert_eq!(
+            (hit.0, hit.1, hit.2),
+            (0., (lo + hi) * 0.5, (lo + hi) * 0.5)
+        );
+    }
+
+    #[test]
+    fn open_crossings_measure_transverse_overhang_in_either_order() {
+        let surface = |tri: Tri| Surface::new(&tri, &[[0, 1, 2]]);
+        let ground = surface([-Point::X - Point::Y, Point::X - Point::Y, Point::Y]);
+        for mm in [0.1, 0.5, 5.] {
+            let sheet = surface([
+                Point::Z,
+                -Point::X * 0.25 - Point::Z * (mm / 1000.),
+                Point::X * 0.25 - Point::Z * (mm / 1000.),
+            ]);
+            for (a, b) in [(&ground, &sheet), (&sheet, &ground)] {
+                let hit = a
+                    .measure(b, 1, 1000., &mut Scratch::default(), false)
+                    .unwrap();
+                assert!((hit.max.unwrap() - mm).abs() < 1e-9);
+                assert_eq!(hit.max, hit.p95);
+            }
+        }
+    }
+
+    #[test]
+    fn tapered_sheets_compare_depth_at_the_same_cross_section() {
+        let sheet = |x: f64, axis: Point| {
+            Surface::new(
+                &[
+                    Point::X * x + axis * 0.0008,
+                    Point::X * x - axis * 0.0008,
+                    -Point::X * x,
+                ],
+                &[[0, 1, 2]],
+            )
+        };
+        let a = sheet(1., Point::Y * 100.);
+        let b = sheet(-1., Point::Y * 100. + Point::Z);
+        let m = a
+            .measure(&b, 1, 1000., &mut Scratch::default(), false)
+            .unwrap();
+        assert!((m.max.unwrap() - 0.4).abs() < 0.0001, "{:?}", m.max);
+    }
+
+    #[test]
+    fn internal_edges_do_not_end_open_crossings() {
+        let ground = Surface::new(
+            &[
+                Point::X * 3. - Point::Y,
+                -Point::X * 3. - Point::Y,
+                Point::Y,
+            ],
+            &[[0, 1, 2]],
+        );
+        for depth in [0.005, 0.5] {
+            let rows = [-depth, -0.0002, -0.0001, 0.0001, 0.0002, depth];
+            let points: Vec<_> = rows
+                .into_iter()
+                .flat_map(|z| [-1., 1.].map(|x| Point::new(x, 0., z)))
+                .collect();
+            let faces: Vec<_> = (0..points.len() - 2)
+                .step_by(2)
+                .flat_map(|i| [[i, i + 1, i + 2], [i + 1, i + 3, i + 2]])
+                .collect();
+            let sheet = Surface::new(&points, &faces);
+            for (a, b) in [(&ground, &sheet), (&sheet, &ground)] {
+                let m = a
+                    .measure(b, 2, 1000., &mut Scratch::default(), false)
+                    .unwrap();
+                assert!(
+                    (m.max.unwrap() - depth * 1000.).abs() < 1e-9,
+                    "{depth}: {:?}",
+                    m.max
+                );
+            }
+        }
     }
 
     #[test]
@@ -607,5 +878,33 @@ mod tests {
             assert_eq!(surface.depth(center + Point::Y * 0.25), Some(0.75));
             assert_eq!(surface.depth(center + Point::X * 2.), None);
         }
+    }
+
+    #[test]
+    fn dense_fans_require_exact_edge_multiplicity() {
+        // A bipyramid has two high-valence poles and a ring of short fans.
+        let ring = 2048;
+        let mut faces = Vec::new();
+        for i in 0..ring {
+            let j = (i + 1) % ring;
+            faces.extend([[0, i + 2, j + 2], [1, j + 2, i + 2]]);
+        }
+        assert!(closed(ring + 2, &faces));
+        // A second copy of a face twice keeps every degree even, but
+        // three edges now have multiplicity four instead of two.
+        faces.extend([faces[0]; 2]);
+        assert!(!closed(ring + 2, &faces));
+        faces.truncate(4096);
+        faces[0][0] = 1;
+        assert!(!closed(ring + 2, &faces));
+    }
+
+    #[test]
+    fn rounded_flush_faces_need_area_and_opposite_normals_for_a_joint() {
+        let tri = [Point::ZERO, Point::X, Point::Y];
+        let offset = Point::Z * f64::from(f32::EPSILON);
+        assert!(coplanar_overlap(tri, tri.map(|p| p + offset)));
+        assert!(!coplanar_overlap(tri, tri.map(|p| p + Point::X - offset)));
+        assert!(!coplanar_overlap(tri, tri.map(|p| p + Point::Z * 0.001)));
     }
 }

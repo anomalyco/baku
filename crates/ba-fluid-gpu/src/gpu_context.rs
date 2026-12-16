@@ -67,6 +67,16 @@ static SHARED_CONTEXT: OnceLock<Mutex<Option<Weak<GpuContext>>>> = OnceLock::new
 /// Debug label applied to the device, queue and encoder created by this module.
 const DEVICE_LABEL: &str = "ba-fluid-gpu";
 
+pub(crate) fn timing_features() -> Option<wgpu::Features> {
+    let requested = cfg!(target_os = "linux")
+        && matches!(
+            std::env::var("BA_FLUID_TIMINGS").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+    requested
+        .then_some(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
+}
+
 /// Upper bound on how long a blocking read-back waits for the GPU.
 ///
 /// A compute submission that has not completed within half a minute is either
@@ -101,7 +111,7 @@ pub fn gpu_available() -> bool {
         PROBE_AVAILABLE => true,
         PROBE_UNAVAILABLE => false,
         _ => {
-            let instance = create_instance();
+            let instance = create_instance(false);
             let available = pollster::block_on(request_adapter(&instance)).is_ok();
             GPU_PROBE.store(
                 if available {
@@ -131,7 +141,7 @@ pub fn gpu_instance_probe_count() -> u64 {
 
 /// Build a headless `wgpu::Instance` honoring `WGPU_BACKEND` (defaulting to DX12 on Windows,
 /// Metal on macOS, Vulkan on Linux for maximum stability across headless drivers).
-fn create_instance() -> wgpu::Instance {
+fn create_instance(legacy_intel: bool) -> wgpu::Instance {
     GPU_INSTANCE_PROBES.fetch_add(1, Ordering::SeqCst);
     let default_backends = if cfg!(target_os = "windows") {
         wgpu::Backends::DX12
@@ -143,6 +153,15 @@ fn create_instance() -> wgpu::Instance {
     let backends = wgpu::Backends::from_env().unwrap_or(default_backends);
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = backends;
+    if legacy_intel {
+        // wgpu 30 maps DEBUG to D3DCOMPILE_SKIP_OPTIMIZATION for FXC.
+        // This is separate from the DX12 validation layer.
+        desc.flags.insert(wgpu::InstanceFlags::DEBUG);
+    }
+    #[cfg(windows)]
+    if let Some(compiler) = wgpu::Dx12Compiler::from_env() {
+        desc.backend_options.dx12.shader_compiler = compiler;
+    }
     wgpu::Instance::new(desc)
 }
 
@@ -216,17 +235,48 @@ impl GpuContext {
 
     /// Creates a fresh device, bypassing the shared cache.
     fn create() -> FluidResult<Self> {
-        let instance = create_instance();
+        let instance = create_instance(false);
         let adapter = pollster::block_on(request_adapter(&instance))?;
+        // Intel UHD loses the drift dispatch with optimized FXC bytecode
+        // (even a collider-free jet reads back zero spray). Use the same
+        // compiler settings as debug builds on this legacy path only.
+        // Auto can select DXC; subgroup support rules out FXC (SM 5.1).
+        #[cfg(windows)]
+        let adapter = {
+            let info = adapter.get_info();
+            let legacy = match wgpu::Dx12Compiler::from_env().unwrap_or_default() {
+                wgpu::Dx12Compiler::Fxc => true,
+                wgpu::Dx12Compiler::Auto => !adapter.features().contains(wgpu::Features::SUBGROUP),
+                _ => false,
+            };
+            if !cfg!(debug_assertions)
+                && legacy
+                && info.backend == wgpu::Backend::Dx12
+                && info.vendor == 0x8086
+                && info.device_type == wgpu::DeviceType::IntegratedGpu
+            {
+                pollster::block_on(request_adapter(&create_instance(true)))?
+            } else {
+                adapter
+            }
+        };
         let info = adapter.get_info();
         let adapter_limits = adapter.limits();
         let required_limits = negotiate_limits(&adapter_limits);
 
+        // Timestamps are optional, even when requested. Negotiate both flags
+        // before caching the shared device, without raising the solver baseline.
+        let mut required_features = wgpu::Features::empty();
+        if let Some(timestamps) = timing_features() {
+            if adapter.features().contains(timestamps) {
+                required_features = timestamps;
+            } else {
+                eprintln!("BA_FLUID_TIMINGS: {} lacks in-pass timestamps", info.name);
+            }
+        }
         let descriptor = wgpu::DeviceDescriptor {
             label: Some(DEVICE_LABEL),
-            // The solver's WGSL is plain WGSL 1.0: no 64-bit integers, no
-            // float atomics, no vendor extensions.
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,

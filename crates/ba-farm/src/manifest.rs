@@ -495,7 +495,7 @@ mod tests {
                 decoded.bounds(decoded.chunks.len() as u32 - 1).unwrap().1 as u64,
                 len
             );
-            assert!(crate::worker::capacity(len, None, 100 << 30).is_none());
+            assert!(crate::worker::capacity(len, None, 100 << 30, 0).is_none());
             assert!(crate::transfer::staging_ms(len) > 120_000);
         }
     }

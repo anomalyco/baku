@@ -7,6 +7,7 @@ authors.workspace = true
 description = "Cross-platform pure-Rust + standalone WGSL 3D GPU liquid, smoke, fire & explosion solver for Baku"
 
 [dependencies]
+base64.workspace = true
 blake3.workspace = true
 zlib-rs = "0.6.9"
 tempfile.workspace = true
@@ -18,3 +19,6 @@ pollster = "0.4"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+[features]
+test-hooks = []

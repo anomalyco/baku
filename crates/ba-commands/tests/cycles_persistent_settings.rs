@@ -5,7 +5,6 @@
 //! and keyed).
 //! Cycles CPU, so it runs without a GPU.
 
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -110,7 +109,9 @@ fn run(ok: &mut OkFn<'_>, code: &str) {
 
 #[test]
 fn warm_cycles_render_after_settings_change_equals_cold() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -331,7 +332,6 @@ fn warm_cycles_render_after_settings_change_equals_cold() {
         "stale warm renders:\n{}",
         failures.join("\n")
     );
-    });
 }
 
 /// A JSON value as the JavaScript literal for it.

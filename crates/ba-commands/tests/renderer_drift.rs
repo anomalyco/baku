@@ -13,7 +13,6 @@
 //!
 //! cargo test -p ba-commands --test renderer_drift -- --ignored --test-threads=1
 
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode, GpuMode};
 use ba_spec::SpecRegistry;
@@ -183,7 +182,9 @@ fn assert_eq_with_diff(after: &Value, before: &Value, what: &str) {
 #[test]
 #[ignore = "needs GPU"]
 fn render_calls_restore_the_scene_exactly() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let mut h = Harness::new("restore");
     h.ok("session.reset", json!({"width": 64, "height": 36}));
     h.ok("script.run", json!({"code": SCENE}));
@@ -342,5 +343,4 @@ fn render_calls_restore_the_scene_exactly() {
     // be lost by these calls and only a direct read would see it.
 
     let _ = std::fs::remove_dir_all(&h.dir);
-    });
 }

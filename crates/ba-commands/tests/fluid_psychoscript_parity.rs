@@ -11,7 +11,6 @@
 //!
 //!    Verifying cache contents, rendered frames, and bake time <= stock.
 
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -358,7 +357,9 @@ fn write_truncated_record(path: &Path, len: usize) {
 
 #[test]
 fn fluid_psychoscript_stock_suite_and_differential_parity() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -1559,5 +1560,4 @@ return true;
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
-    });
 }

@@ -15,7 +15,7 @@ use std::io::{self, Write};
 /// a maximal incompressible image still validate.
 const MAX_PNG_BYTES: usize = 256 * 1024 * 1024 + 1024 * 1024;
 const MAX_PIXELS: u64 = 64_000_000;
-const MAX_SIDE: u32 = 65_536;
+use ba_protocol::farm::MAX_SIDE;
 const MAX_METADATA_BYTES: usize = 1024 * 1024;
 const MAX_CHUNKS: usize = 4096;
 const MAX_IDAT_OVERHEAD: u64 = 1024 * 1024;

@@ -13,7 +13,7 @@ use blender_sys::{BlenderEngine, rna};
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{Read, Write},
     ops::Range,
@@ -21,6 +21,7 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"BAFLUID1";
+const STAGING: &str = "fluid_staging_limit";
 const MAX_INDEX: usize = 32 << 20;
 type Span = Range<usize>;
 
@@ -55,6 +56,33 @@ struct Source {
     raw: String,
     layer: Layer,
     timing: Option<Timing>,
+    frames: Option<Vec<i32>>,
+}
+
+impl Source {
+    // One sample number per scene exposure, starting at scene frame one.
+    // Map before consulting the cache's stride, both locally and when sealing.
+    fn sample_frame(&self, frame: i32) -> Result<i32> {
+        let Some(frames) = &self.frames else {
+            return Ok(frame);
+        };
+        let index = usize::try_from(frame).ok().and_then(|n| n.checked_sub(1));
+        index.and_then(|i| frames.get(i).copied()).with_context(|| {
+            format!(
+                "{}: scene frame {frame} outside baku_fluid_frames",
+                self.name
+            )
+        })
+    }
+}
+
+fn frame_map(raw: &str) -> Result<Vec<i32>, String> {
+    let frames: Vec<i32> = serde_json::from_str(raw)
+        .map_err(|_| "baku_fluid_frames must be a JSON array of positive frame numbers")?;
+    if frames.is_empty() || frames.iter().any(|&n| n < 1) {
+        return Err("baku_fluid_frames needs positive frame numbers".into());
+    }
+    Ok(frames)
 }
 
 struct Timing {
@@ -71,11 +99,41 @@ fn prop(id: R, key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn proxy_layer(kind: &str, name: Option<&str>) -> Result<Layer, String> {
+    let layer = match name {
+        Some("foam" | "pointcloud") => Layer::Spray,
+        Some(name) => serde_json::from_value(serde_json::Value::from(name))
+            .map_err(|_| "unsupported Baku Fluid layer")?,
+        None if kind == "POINTCLOUD" => Layer::Spray,
+        None => Layer::Liquid,
+    };
+    match (kind, layer) {
+        (_, Layer::Vdb) => Err("VDB requires a volume".into()),
+        ("POINTCLOUD", Layer::Spray) | ("MESH", _) => Ok(layer),
+        _ => Err("invalid fluid proxy".into()),
+    }
+}
+
 fn sources(volumes: bool) -> Result<Vec<Source>, String> {
     let data = R::data()?;
     let mut result = Vec::new();
-    for ob in data.ptr("objects")?.items()? {
-        if ob.string("type")? != "MESH" {
+    let mut objects = R::context()?.ptr("scene")?.ptr("objects")?.items()?;
+    let mut visited = BTreeSet::new();
+    let mut active_volumes = BTreeSet::new();
+    while let Some(ob) = objects.pop() {
+        if !visited.insert(ob.string("name")?) {
+            continue;
+        }
+        if ob.string("instance_type")? == "COLLECTION"
+            && let Some(group) = ob.opt("instance_collection")?
+        {
+            objects.extend(group.ptr("all_objects")?.items()?);
+        }
+        let kind = ob.string("type")?;
+        if volumes && kind == "VOLUME" {
+            active_volumes.insert(ob.ptr("data")?.string("name")?);
+        }
+        if !matches!(kind.as_str(), "MESH" | "POINTCLOUD") {
             continue;
         }
         // Keyed imports use baku_fluid_sequence as a collection label, not a path.
@@ -103,26 +161,30 @@ fn sources(volumes: bool) -> Result<Vec<Source>, String> {
         if ob.opt("library")?.is_some() || ob.ptr("data")?.opt("library")?.is_some() {
             return Err("linked fluid proxy".into());
         };
-        let layer = match prop(ob, "baku_fluid_layer").as_deref() {
-            Some("spray") => Layer::Spray,
-            Some("liquid") | None => Layer::Liquid,
-            _ => return Err("unsupported Baku Fluid layer".into()),
-        };
+        let layer = proxy_layer(&kind, prop(ob, "baku_fluid_layer").as_deref())?;
         result.push(Source {
             name: ob.string("name")?,
             raw,
             layer,
             timing: None,
+            frames: prop(ob, "baku_fluid_frames")
+                .as_deref()
+                .map(frame_map)
+                .transpose()?,
         });
     }
     if volumes {
         for v in data.ptr("volumes")?.items()? {
+            if !active_volumes.contains(&v.string("name")?) {
+                continue;
+            }
             let raw = v.string("filepath")?;
             if raw.to_ascii_lowercase().ends_with(".vdb") && v.opt("packed_file")?.is_none() {
                 result.push(Source {
                     name: v.string("name")?,
                     raw,
                     layer: Layer::Vdb,
+                    frames: None,
                     timing: if v.boolean("is_sequence")? {
                         Some(Timing {
                             duration: v.int("frame_duration")?.into(),
@@ -178,6 +240,105 @@ fn numbered(path: &Path, frame: i32) -> Result<PathBuf> {
     Ok(path.with_file_name(format!("{prefix}{frame:0width$}.{ext}")))
 }
 
+struct Location {
+    path: PathBuf,
+    dir: PathBuf,
+    direct: bool,
+}
+
+impl Location {
+    fn resolve(source: &Source, base: &Path) -> Result<Self> {
+        let raw = source.raw.strip_prefix("//").unwrap_or(&source.raw);
+        let path = crate::render_inputs::resolve_export_path(
+            base.join(raw).to_str().context(MISSING_DATA)?,
+            base,
+        )
+        .context(MISSING_DATA)?;
+        ensure!(path.is_absolute(), MISSING_DATA);
+        let direct = path
+            .extension()
+            .is_some_and(|e| e == "bfluid" || e == "ba_mseq" || e == "json")
+            || source.layer == Layer::Vdb;
+        let dir = if direct {
+            path.parent().context(MISSING_DATA)?
+        } else {
+            &path
+        };
+        Ok(Self {
+            dir: dir.to_owned(),
+            path,
+            direct,
+        })
+    }
+
+    fn sequence(&self, layer: Layer) -> Result<Option<Sequence>> {
+        // A sibling manifest owns frame_####.bfluid only, never another
+        // explicitly named liquid take sharing its directory.
+        if layer == Layer::Vdb
+            || (layer == Layer::Liquid
+                && self.path.extension().is_some_and(|e| e == "bfluid")
+                && numbered(&self.path, 1)? != self.dir.join(layer.file(1)))
+        {
+            return Ok(None);
+        }
+        if self.dir.join(MANIFEST).try_exists()? {
+            return Ok(Some(Sequence::open(&self.dir)?));
+        }
+        Ok(None)
+    }
+
+    fn unindexed(&self, layer: Layer, frame: i32) -> Result<PathBuf> {
+        ensure!(layer == Layer::Liquid, "layer requires sequence.json");
+        if self.direct {
+            ensure!(
+                self.path.extension().is_some_and(|e| e == "bfluid"),
+                MISSING_DATA
+            );
+            numbered(&self.path, frame)
+        } else {
+            Ok(self.dir.join(layer.file(u32::try_from(frame)?)))
+        }
+    }
+}
+
+// VDBs remain bound until frame teardown. Sequence directories, including
+// manifest and scalars, live for one upload only. Unindexed liquid is read
+// directly from the mapping. Reserve a quarter of /jobs for Blender itself.
+#[derive(Default)]
+struct Scratch {
+    volumes: u64,
+    proxy: u64,
+}
+
+impl Scratch {
+    fn include(&mut self, layer: Layer, index: Option<&Span>, sample: &Sample) -> Result<()> {
+        use ba_protocol::farm::{WORKER_FILE_BYTES, WORKER_SCRATCH_BYTES};
+        if index.is_none() && layer != Layer::Vdb {
+            return Ok(());
+        }
+        let mut bytes = 0;
+        for span in index
+            .into_iter()
+            .chain(sample.data.iter())
+            .chain(sample.scalars.iter())
+        {
+            let size = span.len() as u64;
+            ensure!(size <= WORKER_FILE_BYTES, STAGING);
+            bytes += size;
+        }
+        if layer == Layer::Vdb {
+            self.volumes += bytes;
+        } else {
+            self.proxy = self.proxy.max(bytes);
+        }
+        ensure!(
+            self.volumes + self.proxy <= WORKER_SCRATCH_BYTES * 3 / 4,
+            STAGING
+        );
+        Ok(())
+    }
+}
+
 struct Writer {
     file: File,
     root: PathBuf,
@@ -217,62 +378,67 @@ impl Writer {
             .checked_add(meta.len())
             .context(TOO_LARGE)?;
         ensure!(end <= MAX_EXPORT_BYTES, TOO_LARGE);
-        let mut input = File::open(&path)?;
-        let mut header = [0; 8];
-        input.read_exact(&mut header)?;
-        let supported = match path.extension().and_then(|s| s.to_str()) {
-            Some("bfluid") => header.starts_with(&ba_fluid_gpu::export::BFLUID_MAGIC),
-            Some("scalars") => header.starts_with(b"BSAT"),
-            Some(ext) if ext.eq_ignore_ascii_case("vdb") => header == *b" BDV\0\0\0\0",
-            _ => path.file_name().is_some_and(|f| f == MANIFEST),
-        };
-        ensure!(supported, MISSING_DATA);
-        self.file.write_all(&header)?;
-        ensure!(
-            std::io::copy(
-                &mut Read::by_ref(&mut input).take(meta.len() - 8),
-                &mut self.file
-            )? == meta.len() - 8
-                && input.metadata()?.len() == meta.len(),
-            "fluid sample changed"
-        );
         let span = self.pos..end as usize;
         self.pos = span.end;
         self.seen.insert(path, span.clone());
         Ok(span)
     }
 
+    /// Preflight the extents first, so an oversized take does not consume
+    /// gigabytes of spool space just to determine that it must stay local.
+    fn copy(&mut self) -> Result<()> {
+        let mut files: Vec<_> = std::mem::take(&mut self.seen).into_iter().collect();
+        files.sort_unstable_by_key(|(_, span)| span.start);
+        for (path, span) in files {
+            self.check(&path)?;
+            let meta = fs::symlink_metadata(&path)?;
+            ensure!(
+                meta.is_file() && meta.len() == span.len() as u64,
+                MISSING_DATA
+            );
+            let mut input = File::open(&path)?;
+            let mut header = [0; 8];
+            input.read_exact(&mut header)?;
+            let supported = match path.extension().and_then(|s| s.to_str()) {
+                Some("bfluid") => header.starts_with(&ba_fluid_gpu::export::BFLUID_MAGIC),
+                Some("ba_mseq") => matches!(
+                    &header[..4],
+                    b"WT01" | b"TF01" | b"SW01" | b"TC01" | b"SC01"
+                ),
+                Some("scalars") => header.starts_with(b"BSAT"),
+                Some(ext) if ext.eq_ignore_ascii_case("vdb") => header == *b" BDV\0\0\0\0",
+                _ => path.file_name().is_some_and(|f| f == MANIFEST),
+            };
+            ensure!(supported, MISSING_DATA);
+            self.file.write_all(&header)?;
+            ensure!(
+                std::io::copy(
+                    &mut Read::by_ref(&mut input).take(meta.len() - 8),
+                    &mut self.file
+                )? == meta.len() - 8
+                    && input.metadata()?.len() == meta.len(),
+                "fluid sample changed"
+            );
+        }
+        Ok(())
+    }
+
     fn track(&mut self, source: Source, base: &Path, frames: &[i32]) -> Result<Track> {
-        let raw = source.raw.strip_prefix("//").unwrap_or(&source.raw);
-        let path = crate::render_inputs::resolve_export_path(
-            base.join(raw).to_str().context(MISSING_DATA)?,
-            base,
-        )
-        .context(MISSING_DATA)?;
+        let location = Location::resolve(&source, base)?;
         let layer = source.layer;
-        let direct = path
-            .extension()
-            .is_some_and(|e| e == "bfluid" || e == "json")
-            || layer == Layer::Vdb;
-        let dir = if direct {
-            path.parent().context(MISSING_DATA)?
-        } else {
-            &path
-        };
+        let dir = &location.dir;
+        let path = &location.path;
         self.check(dir)?;
         let mut track = Track {
-            name: source.name,
+            name: source.name.clone(),
             layer,
             index: None,
             frames: BTreeMap::new(),
         };
-        let sequence = if layer != Layer::Vdb && dir.join(MANIFEST).try_exists()? {
-            let seq = Sequence::open(dir)?;
+        let sequence = location.sequence(layer)?;
+        if sequence.is_some() {
             track.index = Some(self.add(dir.join(MANIFEST))?);
-            Some(seq)
-        } else {
-            None
-        };
+        }
         for &frame in frames {
             let mut sample = Sample {
                 number: 0,
@@ -283,12 +449,13 @@ impl Writer {
                 sample.data = match &source.timing {
                     Some(timing) => volume_frame(timing, frame)
                         .map_err(anyhow::Error::msg)?
-                        .map(|i| self.add(numbered(&path, i)?))
+                        .map(|i| self.add(numbered(path, i)?))
                         .transpose()?,
                     None => Some(self.add(path.clone())?),
                 };
             } else {
-                let f = u32::try_from(frame)?;
+                let mapped = source.sample_frame(frame)?;
+                let f = u32::try_from(mapped)?;
                 if let Some(seq) = &sequence {
                     ensure!((seq.frame_start..=seq.frame_end).contains(&f), MISSING_DATA);
                     let src = if layer == Layer::Spray && seq.embedded_spray() {
@@ -308,17 +475,8 @@ impl Writer {
                         sample.scalars = Some(self.add(dir.join(file))?);
                     }
                 } else {
-                    ensure!(layer == Layer::Liquid, "spray requires sequence.json");
                     sample.number = f;
-                    let file = if direct {
-                        ensure!(
-                            path.extension().is_some_and(|e| e == "bfluid"),
-                            MISSING_DATA
-                        );
-                        numbered(&path, frame)?
-                    } else {
-                        dir.join(layer.file(f))
-                    };
+                    let file = location.unindexed(layer, mapped)?;
                     sample.data = Some(self.add(file)?);
                 }
             }
@@ -329,8 +487,7 @@ impl Writer {
 }
 
 impl Bundle {
-    /// A local fallback needs the same animated meshes, but Blender already
-    /// resolves its own local volume paths.
+    /// Seal an export. Local sequence playback uses Local instead.
     pub fn capture(
         engine: &BlenderEngine,
         scratch: &Path,
@@ -383,6 +540,7 @@ impl Bundle {
         .map_err(|e| match e.to_string().as_str() {
             ASSET_OUTSIDE_ROOT => ASSET_OUTSIDE_ROOT,
             TOO_LARGE => TOO_LARGE,
+            STAGING => STAGING,
             _ => MISSING_DATA,
         })
     }
@@ -399,8 +557,7 @@ impl Bundle {
             inputs.len().saturating_mul(frames.len()) <= MAX_INDEX / 64,
             TOO_LARGE
         );
-        let mut file = tempfile::tempfile_in(scratch)?;
-        file.write_all(blend)?;
+        let file = tempfile::tempfile_in(scratch)?;
         let mut writer = Writer {
             file,
             root,
@@ -411,6 +568,14 @@ impl Bundle {
             .into_iter()
             .map(|s| writer.track(s, base, frames))
             .collect::<Result<Vec<_>>>()?;
+        if !blend.is_empty() {
+            for frame in frames {
+                let mut peak = Scratch::default();
+                for track in &tracks {
+                    peak.include(track.layer, track.index.as_ref(), &track.frames[frame])?;
+                }
+            }
+        }
         let metadata = serde_json::to_vec(&Index {
             blend: blend.len(),
             tracks,
@@ -420,6 +585,8 @@ impl Bundle {
                 && (writer.pos + metadata.len() + 12) as u64 <= MAX_EXPORT_BYTES,
             TOO_LARGE
         );
+        writer.file.write_all(blend)?;
+        writer.copy()?;
         writer.file.write_all(&metadata)?;
         writer
             .file
@@ -442,7 +609,12 @@ impl Bundle {
             );
             for track in &index.tracks {
                 ensure!(
-                    matches!(track.layer, Layer::Liquid | Layer::Spray | Layer::Vdb),
+                    match track.layer {
+                        Layer::Vdb => track.index.is_none(),
+                        Layer::Liquid => true,
+                        Layer::Spray | Layer::Wetting | Layer::ThinFilm | Layer::ShallowWater =>
+                            track.index.is_some(),
+                    },
                     "invalid fluid layer"
                 );
                 for span in track.index.iter().chain(
@@ -518,7 +690,7 @@ impl Bundle {
                 continue;
             }
             let bytes = &self.bytes[sample.data.clone().context("missing surface")?];
-            let (surface, time, mixed, foam, current) = if let Some(index) = &track.index {
+            let proxy = if let Some(index) = &track.index {
                 fs::write(dir.join(MANIFEST), &self.bytes[index.clone()])?;
                 let seq = Sequence::open(dir)?;
                 let source = if track.layer == Layer::Spray && seq.embedded_spray() {
@@ -531,52 +703,145 @@ impl Bundle {
                 if let Some(span) = &sample.scalars {
                     fs::write(file.with_extension("scalars"), &self.bytes[span.clone()])?;
                 }
-                let f = u32::try_from(frame)?;
-                let liquid = track.layer == Layer::Liquid;
-                (
-                    seq.load(dir, track.layer, f)?,
-                    seq.sample_time(f),
-                    liquid && seq.mixed,
-                    liquid && seq.foam.is_some(),
-                    liquid && !seq.legacy_foam(),
-                )
+                // The packed sample has already been retimed and stride-resolved
+                // at home. The worker only has that sample's bytes.
+                Proxy::indexed(&seq, dir, track.layer, i32::try_from(sample.number)?)?
             } else {
-                let cache = ba_fluid_gpu::export::read_bfluid_bytes(bytes)?;
-                ensure!(cache.frame == sample.number, "wrong Baku Fluid frame");
-                (
-                    Surface {
-                        mesh: cache.mesh,
-                        scalars: vec![],
-                    },
-                    0.,
-                    false,
-                    false,
-                    false,
-                )
+                Proxy::liquid(
+                    ba_fluid_gpu::export::read_bfluid_bytes(bytes)?,
+                    sample.number,
+                )?
             };
-            let ob = data
-                .ptr("objects")
-                .and_then(|c| c.named(&track.name))
-                .map_err(anyhow::Error::msg)?
-                .context("missing fluid object")?;
-            let mesh = ob.ptr("data").map_err(anyhow::Error::msg)?;
-            ensure!(
-                ob.string("type").map_err(anyhow::Error::msg)? == "MESH",
-                "invalid fluid object"
-            );
-            let name = mesh.string("name").map_err(anyhow::Error::msg)?;
-            let copy = mesh.make("copy", &[]).map_err(anyhow::Error::msg)?;
-            if let Err(error) = ob.set_ptr("data", Some(copy)) {
-                let _ = data
-                    .ptr("meshes")
-                    .and_then(|c| c.exec("remove", &[Arg::Ptr(copy)]));
-                return Err(anyhow::Error::msg(error));
-            }
-            guard.meshes.push((track.name.clone(), name));
-            playback::upload(engine, &track.name, surface, time, mixed, foam, current)
-                .map_err(anyhow::Error::msg)?;
+            guard.apply(engine, data, &track.name, track.layer, proxy)?;
         }
         Ok(guard)
+    }
+}
+
+struct Proxy {
+    surface: Surface,
+    time: f32,
+    mixed: bool,
+    foam: bool,
+    current: bool,
+}
+
+impl Proxy {
+    fn indexed(seq: &Sequence, dir: &Path, layer: Layer, frame: i32) -> Result<Self> {
+        let frame = u32::try_from(frame)?;
+        let liquid = layer == Layer::Liquid;
+        Ok(Self {
+            surface: seq.load(dir, layer, frame)?,
+            time: seq.sample_time(frame),
+            mixed: liquid && seq.mixed,
+            foam: liquid && seq.foam.is_some(),
+            current: liquid && !seq.legacy_foam(),
+        })
+    }
+
+    fn liquid(cache: ba_fluid_gpu::export::BfluidFrame, number: u32) -> Result<Self> {
+        ensure!(cache.frame == number, "wrong Baku Fluid frame");
+        Ok(Self {
+            surface: Surface {
+                mesh: cache.mesh,
+                scalars: vec![],
+            },
+            time: 0.,
+            mixed: false,
+            foam: false,
+            current: false,
+        })
+    }
+}
+
+/// Local playback retains only paths and validated indices. Load a single
+/// sample directly, without export roots, staging or an aggregate byte cap.
+pub struct Local(Vec<(Source, Location, Option<Sequence>)>);
+
+impl Local {
+    pub fn discover(engine: &BlenderEngine) -> Result<Option<Self>> {
+        let inputs = {
+            let _handles = Handles::acquire().map_err(anyhow::Error::msg)?;
+            sources(false).map_err(anyhow::Error::msg)?
+        };
+        if inputs.is_empty() {
+            return Ok(None);
+        }
+        let file = PathBuf::from(engine.file_path());
+        let base = file.parent().unwrap_or(Path::new(""));
+        let mut tracks = Vec::new();
+        for source in inputs {
+            let loc = Location::resolve(&source, base)?;
+            let seq = loc.sequence(source.layer)?;
+            tracks.push((source, loc, seq));
+        }
+        Ok(Some(Self(tracks)))
+    }
+
+    pub fn bind(&self, engine: &BlenderEngine, frame: i32) -> Result<BoundFrame> {
+        let mut guard = BoundFrame::default();
+        let _handles = Handles::acquire().map_err(anyhow::Error::msg)?;
+        let data = R::data().map_err(anyhow::Error::msg)?;
+        for (source, location, seq) in &self.0 {
+            let frame = source.sample_frame(frame)?;
+            let proxy = if let Some(seq) = seq {
+                Proxy::indexed(seq, &location.dir, source.layer, frame)?
+            } else {
+                let path = location.unindexed(source.layer, frame)?;
+                Proxy::liquid(
+                    ba_fluid_gpu::export::read_bfluid_file(&path)?,
+                    u32::try_from(frame)?,
+                )?
+            };
+            guard.apply(engine, data, &source.name, source.layer, proxy)?;
+        }
+        Ok(guard)
+    }
+}
+
+impl BoundFrame {
+    fn apply(
+        &mut self,
+        engine: &BlenderEngine,
+        data: R,
+        object: &str,
+        layer: Layer,
+        proxy: Proxy,
+    ) -> Result<()> {
+        let Proxy {
+            surface,
+            time,
+            mixed,
+            foam,
+            current,
+        } = proxy;
+        let ob = data
+            .ptr("objects")
+            .and_then(|c| c.named(object))
+            .map_err(anyhow::Error::msg)?
+            .context("missing fluid object")?;
+        let mesh = ob.ptr("data").map_err(anyhow::Error::msg)?;
+        let collection = match ob.string("type").map_err(anyhow::Error::msg)?.as_str() {
+            "MESH" => "meshes",
+            "POINTCLOUD" if layer == Layer::Spray => "pointclouds",
+            _ => anyhow::bail!("invalid fluid object"),
+        };
+        let name = mesh.string("name").map_err(anyhow::Error::msg)?;
+        let copy = mesh.make("copy", &[]).map_err(anyhow::Error::msg)?;
+        if let Err(error) = ob.set_ptr("data", Some(copy)) {
+            let _ = data
+                .ptr(collection)
+                .and_then(|c| c.exec("remove", &[Arg::Ptr(copy)]));
+            return Err(anyhow::Error::msg(error));
+        }
+        self.proxies.push((object.to_owned(), collection, name));
+        if collection == "pointclouds" {
+            playback::upload_points(copy, surface).map_err(anyhow::Error::msg)?;
+        } else {
+            playback::upload(engine, object, surface, time, mixed, foam, current)
+                .map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
     }
 }
 
@@ -584,7 +849,7 @@ impl Bundle {
 #[derive(Default)]
 pub struct BoundFrame {
     volumes: Vec<(String, String, bool, tempfile::TempDir)>,
-    meshes: Vec<(String, String)>,
+    proxies: Vec<(String, &'static str, String)>,
 }
 
 impl BoundFrame {
@@ -600,7 +865,7 @@ impl BoundFrame {
     }
 
     fn restore(&mut self) -> Result<(), String> {
-        if self.meshes.is_empty() && self.volumes.is_empty() {
+        if self.proxies.is_empty() && self.volumes.is_empty() {
             return Ok(());
         }
         let _handles = Handles::acquire()?;
@@ -610,16 +875,16 @@ impl BoundFrame {
             volume.set_str("filepath", &raw)?;
             volume.set_bool("is_sequence", seq)?;
         }
-        for (name, old) in self.meshes.drain(..) {
+        for (name, collection, old) in self.proxies.drain(..) {
             let objects = data.ptr("objects")?;
-            let meshes = data.ptr("meshes")?;
-            let ob = objects.named(&name)?.ok_or("missing fluid mesh object")?;
+            let proxies = data.ptr(collection)?;
+            let ob = objects.named(&name)?.ok_or("missing fluid object")?;
             let tmp = ob.ptr("data")?;
             ob.set_ptr(
                 "data",
-                Some(meshes.named(&old)?.ok_or("missing original mesh")?),
+                Some(proxies.named(&old)?.ok_or("missing original data")?),
             )?;
-            meshes.exec("remove", &[Arg::Ptr(tmp)])?;
+            proxies.exec("remove", &[Arg::Ptr(tmp)])?;
         }
         Ok(())
     }
@@ -631,4 +896,95 @@ impl Drop for BoundFrame {
             eprintln!("ba: restoring fluid playback: {error}");
         }
     }
+}
+
+#[test]
+fn solver_frames_are_positive_and_explicit() {
+    for invalid in ["null", "[]", "[0]", "[1,-1]", "[1.5]", "[2147483648]"] {
+        assert!(frame_map(invalid).is_err(), "{invalid}");
+    }
+    let track = Source {
+        name: "Pour".into(),
+        raw: "//take".into(),
+        layer: Layer::Liquid,
+        timing: None,
+        frames: Some(frame_map("[7,7,2]").unwrap()),
+    };
+    for frame in [i32::MIN, -1, 0, 4] {
+        assert!(track.sample_frame(frame).is_err());
+    }
+    assert_eq!(track.sample_frame(3).unwrap(), 2);
+}
+
+#[test]
+fn proxy_layers_are_typed() {
+    for layer in [
+        Layer::Liquid,
+        Layer::Spray,
+        Layer::Wetting,
+        Layer::ThinFilm,
+        Layer::ShallowWater,
+    ] {
+        assert_eq!(proxy_layer("MESH", Some(layer.name())).unwrap(), layer);
+    }
+    assert_eq!(proxy_layer("MESH", None).unwrap(), Layer::Liquid);
+    assert_eq!(
+        proxy_layer("POINTCLOUD", Some("foam")).unwrap(),
+        Layer::Spray
+    );
+    assert!(proxy_layer("POINTCLOUD", Some("wetting")).is_err());
+    assert!(proxy_layer("MESH", Some("vdb")).is_err());
+    assert!(proxy_layer("MESH", Some("bogus")).is_err());
+}
+
+#[test]
+fn staging_limits_count_retained_volumes_and_only_one_proxy() {
+    let sample = |bytes| Sample {
+        number: 1,
+        data: Some(0..bytes),
+        scalars: None,
+    };
+    let file = ba_protocol::farm::WORKER_FILE_BYTES as usize;
+    let mut peak = Scratch::default();
+    assert!(peak.include(Layer::Vdb, None, &sample(file + 1)).is_err());
+    let index = 0..200;
+    let mut fields = sample(file);
+    fields.scalars = Some(0..file + 1);
+    assert!(peak.include(Layer::Liquid, Some(&index), &fields).is_err());
+    fields.scalars = Some(0..100);
+    for _ in 0..10 {
+        peak.include(Layer::Liquid, Some(&index), &fields).unwrap();
+    }
+    for _ in 0..4 {
+        peak.include(Layer::Vdb, None, &sample(file)).unwrap();
+    }
+    assert_eq!(
+        peak.include(Layer::Vdb, None, &sample(file))
+            .unwrap_err()
+            .to_string(),
+        STAGING
+    );
+    assert!(
+        Scratch::default()
+            .include(Layer::Liquid, None, &sample(file + 1))
+            .is_ok()
+    );
+}
+
+#[test]
+fn oversized_vdb_is_refused_before_payload_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let file = File::create(root.join("smoke.vdb")).unwrap();
+    file.set_len(ba_protocol::farm::WORKER_FILE_BYTES + 1)
+        .unwrap();
+    let source = Source {
+        name: "Mist".into(),
+        raw: "//smoke.vdb".into(),
+        layer: Layer::Vdb,
+        timing: None,
+        frames: None,
+    };
+    let result = Bundle::pack(b"BLENDER", &root, root.clone(), &root, vec![source], &[1]);
+    assert_eq!(result.err().unwrap().to_string(), STAGING);
 }

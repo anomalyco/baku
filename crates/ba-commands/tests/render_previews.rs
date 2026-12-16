@@ -3,7 +3,6 @@
 //! the image has alpha; an OPEN_EXR's preview is its render colour-managed as Blender saves a
 //! PNG of it. The written file stays full-resolution. Cycles CPU, so it runs without a GPU.
 
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_imaging::MODEL_IMAGE_MAX_EDGE;
 use ba_protocol::{BaConfig, ErrorCode};

@@ -120,7 +120,9 @@ return true;"#;
 
 #[test]
 fn occlusion_fractions_and_occluders() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let mut t = T {
         eng: BlenderEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
@@ -490,5 +492,4 @@ return true;"#,
         1e-9,
         "active unlinked output with inactive volume occludes",
     );
-    });
 }

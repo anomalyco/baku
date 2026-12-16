@@ -2,7 +2,6 @@
 //! (scene.camera and camera-bound markers restored) and the effective settings
 //! render.sequence reports. Cycles on the CPU, so it runs without a GPU.
 
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
@@ -49,7 +48,9 @@ fn centre_colour(path: &str) -> usize {
 /// One Blender per process, so every case shares one test.
 #[test]
 fn render_overrides_leave_the_scene_unchanged() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -340,5 +341,4 @@ fn render_overrides_leave_the_scene_unchanged() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
-    });
 }

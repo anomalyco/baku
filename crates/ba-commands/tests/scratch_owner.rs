@@ -13,7 +13,12 @@ const OWNER_ENV: &str = "BA_TEST_SCRATCH_OWNER";
 /// `test` makes it, alive until its stdin closes; with the dir it printed.
 fn spawn_owner(test: &str, session: &str) -> (Child, Lines<BufReader<ChildStdout>>, PathBuf) {
     let mut owner = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &format!("scratch_owner::{test}"), "--nocapture", "--test-threads=1"])
+        .args([
+            "--exact",
+            &format!("scratch_owner::{test}"),
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env(OWNER_ENV, session)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -730,7 +730,18 @@ fn run_solve(globals: &Globals, args: &[String]) -> Result<serde_json::Value, Cl
         "voxel_mm": voxel_mm,
         "surface_mm": voxel_mm / session.surface_scale() as f32,
         "requested_surface_scale":requested_scale,"surface_scale":session.surface_scale(), "optics":sequence.optics,
-        "warnings": warning.iter().collect::<Vec<_>>(),
+        "warnings": warning
+            .iter()
+            .map(|issue| serde_json::json!(issue))
+            .chain((session.surface_scale() < requested_scale).then(|| serde_json::json!({
+                "code": "SURFACE_SCALE_FALLBACK",
+                "message": format!(
+                    "meshing.surface_scale {requested_scale} did not fit the memory budget: the surface was built at scale {}",
+                    session.surface_scale()
+                ),
+                "fix_hint": "Lower the resolution or raise memory_budget.max_vram_bytes.",
+            })))
+            .collect::<Vec<_>>(),
         "gpu_wait_ms": crate::gpu_cmd::wait_ms(&admission),
         "scene": options.scene.label(),
         "preset": preset,

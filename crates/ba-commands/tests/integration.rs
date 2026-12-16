@@ -269,6 +269,9 @@ mod persistent_render_scene_ops;
 #[path = "pilot_bugs.rs"]
 mod pilot_bugs;
 #[cfg(feature = "script")]
+#[path = "raw_image.rs"]
+mod raw_image;
+#[cfg(feature = "script")]
 #[path = "recipe_producer.rs"]
 mod recipe_producer;
 #[cfg(feature = "script")]
@@ -525,7 +528,7 @@ fn all_test_files_are_registered_in_integration_rs() {
         "Unregistered integration test file(s) in crates/ba-commands/tests/: {:?}. \
          autotests = false is enabled to keep a single test binary (~130 MiB instead of ~19 GiB); \
          register each new file in crates/ba-commands/tests/integration.rs via `#[path = \"<file>.rs\"] mod <name>;` \
-         (and wrap standalone BlenderEngine::init* tests in `crate::support::in_fresh_process`).",
+         (and guard standalone BlenderEngine::init* tests with `if !crate::support::in_fresh_process() {{ return; }}`).",
         unregistered
     );
 }

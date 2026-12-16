@@ -6,7 +6,6 @@
 //!
 //! Run with: `cargo test -p ba-commands --test gpu_backface_culling -- --ignored`
 
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -66,7 +65,9 @@ fn probe(path: &str) -> ([u8; 3], u8) {
 #[test]
 #[ignore = "needs GPU; run after training"]
 fn eevee_honours_backface_culling_on_inverted_hull() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(true).expect("ba_init(gpu=true)");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -125,5 +126,4 @@ fn eevee_honours_backface_culling_on_inverted_hull() {
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
-    });
 }

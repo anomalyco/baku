@@ -11,11 +11,11 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use crate::collider::Collider;
+use crate::collider::{Clearance, Collider};
 use crate::config::{DomainConfig, SolverMode};
 use crate::emitter::LiquidEmitterShape;
 use crate::emitter::{GasEmitter, LiquidEmitter};
@@ -32,11 +32,11 @@ use crate::wetting::{self, Chart, Receiver};
 use glam::Vec3;
 
 /// Maximum number of liquid emitters a session accepts.
-pub const MAX_LIQUID_EMITTERS: usize = 64;
+pub const MAX_LIQUID_EMITTERS: usize = 256;
 /// Maximum number of gas/smoke emitters a session accepts.
 pub const MAX_GAS_EMITTERS: usize = 64;
 /// Maximum number of colliders a session accepts.
-pub const MAX_COLLIDERS: usize = 64;
+pub const MAX_COLLIDERS: usize = 256;
 
 /// Per-frame telemetry for the liquid solver.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -109,9 +109,13 @@ pub struct FluidSession {
     liquid_emitters: Vec<LiquidEmitter>,
     gas_emitters: Vec<GasEmitter>,
     colliders: Vec<Collider>,
+    // One per collider: what the birth test builds once, not on every frame.
+    clearance: Vec<Clearance>,
     // Resolve after the complete obstacle rig has been authored. Sequence
     // preflight (CPU-only) and GPU initialization share the same allocation.
     charts: OnceLock<Vec<Chart>>,
+    // Film on sticky meshes: found on the GPU, advanced along mesh edges here.
+    skin_film: Mutex<wetting::Film>,
     explicit_receivers: bool,
     colliders_dirty: bool,
     frame: u32,
@@ -122,6 +126,8 @@ pub struct FluidSession {
     band_summary: Option<BandSummary>,
     gas: Option<GpuGasSolver>,
     mesher: Option<GpuMesher>,
+    /// Export-only film data reconciled against this frame's actual surface.
+    render_drops: Option<(Vec<GpuWhitewater>, crate::sequence::PointFields)>,
     thin_film_cfg: Option<ThinFilmConfig>,
     thin_film: Option<ThinFilmSolver>,
     shallow_water_cfg: Option<ShallowWaterConfig>,
@@ -143,7 +149,9 @@ impl FluidSession {
             liquid_emitters: Vec::new(),
             gas_emitters: Vec::new(),
             colliders: Vec::new(),
+            clearance: Vec::new(),
             charts: OnceLock::new(),
+            skin_film: Mutex::default(),
             explicit_receivers: false,
             colliders_dirty: true,
             frame: 0,
@@ -154,6 +162,7 @@ impl FluidSession {
             band_summary: None,
             gas: None,
             mesher: None,
+            render_drops: None,
             thin_film_cfg: None,
             thin_film: None,
             shallow_water_cfg: None,
@@ -168,6 +177,7 @@ impl FluidSession {
         config.validate()?;
         config.meshing.surface_scale = config.effective_surface_scale(u64::MAX);
         self.domain = Some(config);
+        self.render_drops = None;
         self.frame = 0;
         self.time_s = 0.0;
         self.cancelled.store(false, Ordering::SeqCst);
@@ -225,10 +235,25 @@ impl FluidSession {
         if self.charts.get().is_none_or(Vec::is_empty) {
             return Ok(vec![]);
         }
-        self.liquid
+        let mut cells = self
+            .liquid
             .as_ref()
             .ok_or_else(|| FluidError::InvalidState("wetting requires a liquid step".into()))?
-            .wetting_state()
+            .wetting_state()?;
+        if let Some(charts) = self.charts.get() {
+            let mut film = self
+                .skin_film
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            wetting::advance_skins(
+                charts,
+                &mut film,
+                &mut cells,
+                self.frame,
+                self.require_domain()?,
+            )?;
+        }
+        Ok(cells)
     }
 
     /// Attach a lazy 2D GPU conservative thin-film rivulet patch (vertical wall/glass/skin).
@@ -334,9 +359,10 @@ impl FluidSession {
         for (i, a) in enabled_emitters.iter().enumerate() {
             for b in &enabled_emitters[i + 1..] {
                 let start = a.start_frame.max(b.start_frame);
+                let now = f64::from(start) + 1.;
                 if a.is_active(start)
                     && b.is_active(start)
-                    && crate::overlap::sources(&a.shape, &b.shape, domain)
+                    && crate::overlap::sources(&a.at(now).shape, &b.at(now).shape, domain)
                 {
                     issues.push(SceneValidationIssue {
                         code: "OVERLAPPING_EMITTERS".into(),
@@ -363,8 +389,13 @@ impl FluidSession {
             }
             for c in &self.colliders {
                 if c.enabled
-                    && !c.keyframes.is_empty()
-                    && crate::overlap::obstacle(&e.shape, c, self.frame, domain)
+                    && (!c.keyframes.is_empty() || !e.keyframes.is_empty())
+                    && crate::overlap::obstacle(
+                        &e.at(f64::from(self.frame) + 1.).shape,
+                        c,
+                        self.frame,
+                        domain,
+                    )
                 {
                     return Ok(Some(overlap_issue(e, c, self.frame)));
                 }
@@ -437,6 +468,7 @@ impl FluidSession {
             self.charts.take();
         }
         self.colliders.push(collider);
+        self.clearance.push(Clearance::default());
         self.colliders_dirty = true;
         Ok(())
     }
@@ -448,6 +480,7 @@ impl FluidSession {
 
     pub fn clear_obstacles(&mut self) {
         self.colliders.clear();
+        self.clearance.clear();
         self.charts.take();
         self.explicit_receivers = false;
         if let Some(solver) = self.liquid.as_mut() {
@@ -523,7 +556,10 @@ impl FluidSession {
     /// A pure wave/film take has no FLIP sources. Keep the 3D marker
     /// pool, pressure grid, surface pages and collision sweeps completely lazy.
     pub(crate) fn sheet_only(&self) -> bool {
+        // Explicit receivers and preflighted UV bakes require the contact
+        // solver even on an emitterless take. Resolve this before allocation.
         self.liquid_emitters.is_empty()
+            && self.charts.get().is_none_or(Vec::is_empty)
             && self.liquid.is_none()
             && (self
                 .thin_film_cfg
@@ -532,7 +568,7 @@ impl FluidSession {
                 || self
                     .shallow_water_cfg
                     .as_ref()
-                    .is_some_and(|cfg| cfg.capillary.is_some()))
+                    .is_some_and(|cfg| cfg.capillary.is_some() || !cfg.bed.is_empty()))
     }
 
     /// Sample the current frame on its final welded mesh. This temporarily
@@ -630,46 +666,123 @@ impl FluidSession {
             let active_colliders: Vec<_> = self
                 .colliders
                 .iter()
-                .filter(|c| c.enabled)
-                .map(|c| (&c.shape, c.pose(f64::from(frame_idx), domain.frame_dt())))
+                .zip(&self.clearance)
+                .filter(|(c, _)| c.enabled)
+                .map(|(c, clearance)| {
+                    (
+                        &c.shape,
+                        c.pose(f64::from(frame_idx), domain.frame_dt()),
+                        clearance,
+                    )
+                })
                 .collect();
-            for (ei, emitter) in self.liquid_emitters.iter().enumerate() {
-                if remaining == 0 {
-                    break;
-                }
-                // Mix frame_idx for continuous emitters so nozzles never repeat static bands
-                let frame_mix = if emitter.continuous {
-                    (u64::from(frame_idx)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-                } else {
-                    0
-                };
-                let seed = domain
-                    .seed
-                    .wrapping_add((ei as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                    .wrapping_add(frame_mix);
-                let mut batch = emitter.emit_particles(&domain, frame_idx, seed, remaining)?;
-                // Never spawn liquid particles inside solid colliders!
-                if !active_colliders.is_empty() && !batch.is_empty() {
-                    batch.retain(|p| {
-                        let pos = [p.pos_mass[0], p.pos_mass[1], p.pos_mass[2]];
-                        active_colliders
+            // A lip inlet is seeded after the step: its plug is sampled where
+            // it is born, so the column leaves the origin in every frame.
+            let mut stats = None;
+            for after_step in [false, true] {
+                if after_step {
+                    // No cancellation check between the emitter append above and the liquid
+                    // step: a frame is all-or-nothing, so once particles have been
+                    // appended the step must run to completion to avoid committing a partial
+                    // particle set (and desyncing a Coupled liquid/gas frame).
+                    if domain.liquid.v6 && domain.liquid.lip_inlet {
+                        let jets: Vec<_> = self
+                            .liquid_emitters
                             .iter()
-                            .all(|(shape, pose)| pose.evaluate(shape, Vec3::from(pos)).1 >= skin)
-                    });
-                }
-                if !batch.is_empty() {
-                    if emitter.phase.is_some() {
-                        solver.palette.bind(ei, &mut batch);
+                            .enumerate()
+                            .filter(|(_, e)| e.at_lip(&domain) && e.is_active(frame_idx))
+                            .collect();
+                        let speed = jets
+                            .iter()
+                            .map(|(_, e)| Vec3::from(e.initial_velocity).length())
+                            .fold(0., f32::max)
+                            .min(domain.max_speed);
+                        let budget = remaining;
+                        stats = Some(solver.step_with_inlets(
+                            frame_idx,
+                            time_s,
+                            &self.colliders,
+                            speed,
+                            |step, steps, palette, births| {
+                                for &(ei, emitter) in &jets {
+                                    if births.len() >= budget {
+                                        break;
+                                    }
+                                    let seed = domain.seed.wrapping_add(
+                                        (ei as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                                    );
+                                    let mut batch = emitter.emit_substep(
+                                        &domain, frame_idx, seed, budget, step, steps,
+                                    )?;
+                                    let end = f64::from(frame_idx)
+                                        + f64::from(step + 1) / f64::from(steps);
+                                    for (c, clearance) in self
+                                        .colliders
+                                        .iter()
+                                        .zip(&self.clearance)
+                                        .filter(|(c, _)| c.enabled)
+                                    {
+                                        let pose = c.pose(end, domain.frame_dt());
+                                        batch.retain(|p| {
+                                            clearance.clear(
+                                                &c.shape,
+                                                &pose,
+                                                Vec3::from_slice(&p.pos_mass),
+                                                skin,
+                                            )
+                                        });
+                                    }
+                                    if emitter.phase.is_some() {
+                                        palette.bind(ei, &mut batch);
+                                    }
+                                    batch.truncate(budget - births.len());
+                                    births.extend(batch);
+                                }
+                                Ok(())
+                            },
+                        )?);
+                        break;
                     }
-                    let new_total = solver.append_particles(&batch)?;
-                    remaining = max_particles.saturating_sub(new_total as usize);
+                    stats = Some(solver.step_frame(frame_idx, time_s, &self.colliders)?);
+                    remaining = max_particles.saturating_sub(solver.particle_count() as usize);
+                }
+                for (ei, emitter) in self.liquid_emitters.iter().enumerate() {
+                    if remaining == 0 {
+                        break;
+                    }
+                    if emitter.at_lip(&domain) != after_step {
+                        continue;
+                    }
+                    // Mix frame_idx for continuous emitters so nozzles never repeat static bands
+                    let frame_mix = if emitter.continuous {
+                        (u64::from(frame_idx)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                    } else {
+                        0
+                    };
+                    let seed = domain
+                        .seed
+                        .wrapping_add((ei as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                        .wrapping_add(frame_mix);
+                    let mut batch = emitter.emit_particles(&domain, frame_idx, seed, remaining)?;
+                    // Never spawn liquid particles inside solid colliders!
+                    if !active_colliders.is_empty() && !batch.is_empty() {
+                        batch.retain(|p| {
+                            let pos = Vec3::new(p.pos_mass[0], p.pos_mass[1], p.pos_mass[2]);
+                            active_colliders.iter().all(|(shape, pose, clearance)| {
+                                clearance.clear(shape, pose, pos, skin)
+                            })
+                        });
+                    }
+                    if !batch.is_empty() {
+                        if emitter.phase.is_some() {
+                            solver.palette.bind(ei, &mut batch);
+                        }
+                        let new_total = solver.append_particles(&batch)?;
+                        remaining = max_particles.saturating_sub(new_total as usize);
+                    }
                 }
             }
-            // No cancellation check between the emitter append above and the liquid
-            // step below: a frame is all-or-nothing, so once particles have been
-            // appended the step must run to completion to avoid committing a partial
-            // particle set (and desyncing a Coupled liquid/gas frame).
-            let stats = solver.step_frame(frame_idx, time_s, &self.colliders)?;
+            let stats = stats.expect("the second pass steps the solver");
             liquid_tel = Some(LiquidTelemetry {
                 band: stats.band,
                 resident_bytes: stats.resident_bytes,
@@ -751,6 +864,7 @@ impl FluidSession {
             }
         }
 
+        self.render_drops = None;
         self.frame = self.frame.saturating_add(1);
         if let Some(b) = liquid_tel.as_ref().and_then(|t| t.band) {
             let total = self.band_summary.get_or_insert_default();
@@ -890,6 +1004,16 @@ impl FluidSession {
                 self.frame
             )));
         }
+        if mesher.config().liquid.v6 && mesher.config().liquid.uses_foam() {
+            let (mut points, mut fields) = liquid.optical_drops()?;
+            crate::mesher::foam::reconcile(
+                &mesh,
+                &mut points,
+                &mut fields,
+                mesher.config().voxel_size(),
+            );
+            self.render_drops = Some((points, fields));
+        }
         Ok(mesh)
     }
 
@@ -936,6 +1060,9 @@ impl FluidSession {
     pub(crate) fn optical_drops(
         &self,
     ) -> FluidResult<(Vec<GpuWhitewater>, crate::sequence::PointFields)> {
+        if let Some(drops) = &self.render_drops {
+            return Ok(drops.clone());
+        }
         self.liquid
             .as_ref()
             .ok_or_else(|| FluidError::InvalidState("missing liquid".into()))?
@@ -959,6 +1086,7 @@ impl FluidSession {
     /// Reset simulation state (frame=0, time=0, clear cancellation, clear GPU particle & grid buffers).
     pub fn reset(&mut self) -> FluidResult<()> {
         let _ = self.require_domain()?;
+        self.render_drops = None;
         self.frame = 0;
         self.time_s = 0.0;
         self.cancelled.store(false, Ordering::SeqCst);
@@ -1097,6 +1225,7 @@ mod tests {
         })
         .unwrap();
         s.add_emitter(LiquidEmitter {
+            keyframes: Vec::new(),
             phase: None,
             id: "drop".into(),
             shape: LiquidEmitterShape::Sphere {

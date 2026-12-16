@@ -79,7 +79,9 @@ impl Harness {
 
 #[test]
 fn side_effecting_results_match_their_result_schema() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let dir = std::env::temp_dir().join(format!(
         "ba-spec-effects-{}-{}",
         std::process::id(),
@@ -371,5 +373,4 @@ return true;"#,
     h.checked("scene.object_inspect", json!({"name": "RBCube"}));
 
     let _ = fs::remove_dir_all(&dir);
-    });
 }

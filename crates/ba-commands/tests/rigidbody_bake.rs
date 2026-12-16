@@ -5,7 +5,6 @@
 //! Blender is initialized once for this binary; sub-cases reset the file. No GPU, no render.
 //! Run with --test-threads=1.
 
-
 use ba_commands::handlers::{bake, scene, script};
 use ba_commands::{CommandContext, HandlerFn, HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
@@ -173,7 +172,9 @@ fn bake_rigidbody(fixture: &mut Fixture, extra: Value) -> Value {
 
 #[test]
 fn rigidbody_bake_behaviour() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let mut fixture = Fixture {
         eng: BlenderEngine::init_default(false).expect("ba_init failed"),
         specs: SpecRegistry::load_all(),
@@ -329,5 +330,4 @@ return {keys: res, bodies: [...D.objects].filter(o => o.rigid_body).map(o => o.n
     assert_eq!(not_a_body.code, ErrorCode::InvalidState, "{not_a_body:?}");
 
     fixture.eng.file_reset(320, 180, 4, 24).unwrap();
-    });
 }

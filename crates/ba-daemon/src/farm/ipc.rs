@@ -34,6 +34,8 @@ const RENDER: Duration = Duration::from_secs(620);
 #[serde(deny_unknown_fields)]
 enum Open {
     Start {
+        #[serde(default)]
+        actor: Option<Actor>,
         spec: RunSpec,
         generation: Id,
         bytes: u64,
@@ -41,6 +43,38 @@ enum Open {
     LocalOnly {
         reason: String,
     },
+}
+
+// The ABI binds the build, shim and colour configuration. The profile
+// additionally binds native binaries, device and driver on this machine.
+#[derive(Serialize, Deserialize, Clone, Copy)]
+struct Actor {
+    abi: Hash,
+    profile: Hash,
+}
+
+impl Actor {
+    fn current(device: ba_farm::Device) -> Result<Self> {
+        let policy = super::Policy::load(&super::trust_dir()?)?;
+        let cohort = super::launcher::cohort(device, policy.mixed(device))?;
+        Ok(Self {
+            abi: cohort.abi,
+            profile: cohort.profile,
+        })
+    }
+}
+
+fn compatible(home: &Home, actor: Option<Actor>, device: ba_farm::Device) -> bool {
+    actor.is_some_and(|a| {
+        home.exact(
+            ba_farm::broker::Cohort {
+                abi: a.abi,
+                profile: a.profile,
+                device,
+            },
+            device,
+        )
+    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -81,7 +115,7 @@ pub(super) fn read<T: DeserializeOwned>(s: &mut Stream) -> Result<T> {
 pub(super) fn write<T: Serialize>(s: &mut Stream, m: &T) -> Result<()> {
     Ok(write_frame_with_limit(s, m, REQUEST_LIMIT)?)
 }
-fn body(s: &mut Stream, n: u64, max: usize) -> Result<Vec<u8>> {
+fn body(s: &mut impl Read, n: u64, max: usize) -> Result<Vec<u8>> {
     ensure!((1..=max as u64).contains(&n), "invalid bulk length");
     let mut data = vec![0; n as usize];
     s.read_exact(&mut data)?;
@@ -196,22 +230,23 @@ impl Drop for Listener {
 }
 
 fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
-    let (spec, generation, size) = match read::<Open>(&mut s)? {
+    let (actor, spec, generation, size) = match read::<Open>(&mut s)? {
         Open::LocalOnly { reason } => {
             home.local_only(&reason);
             return Ok(());
         }
         Open::Start {
+            actor,
             spec,
             generation,
             bytes,
-        } => (spec, generation, bytes),
+        } => (actor, spec, generation, bytes),
     };
     ensure!(
         farm::generation(root, &spec.session)? == Some(generation),
         "stale generation"
     );
-    if !home.ready(generation, spec.recipe.device) {
+    if !compatible(home, actor, spec.recipe.device) || !home.ready(generation, spec.recipe.device) {
         return write(&mut s, &Reply::Local);
     }
     let available = home.available_bytes()?;
@@ -224,19 +259,24 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
             },
         );
     }
+    let Some(upload) = home.reserve_upload() else {
+        return write(&mut s, &Reply::Local);
+    };
     write(&mut s, &Reply::Upload)?;
     let Some(mut run) = home.start_stream(spec, generation, size, &mut s)? else {
         return write(&mut s, &Reply::Local);
     };
-    s.set_read_timeout(Some(RENDER))?;
-    s.set_write_timeout(Some(RENDER))?;
+    drop(upload);
+    configure_delivery(&s)?;
     let (send, rx) = mpsc::sync_channel(1);
-    let mut reader = s.try_clone()?;
+    let input = Arc::new(s.try_clone()?);
+    let reader = input.clone();
     let (id, owner) = (run.id(), home.clone());
     // A disappearing actor cancels the run even if the broker is blocked
     // waiting for a remote frame or the local Blender call has not returned.
     let pump = thread::spawn(move || {
-        while let Ok(p) = read::<Pixels>(&mut reader) {
+        let mut reader = &*reader;
+        while let Ok(Some(p)) = read_frame_with_limit::<_, Pixels>(&mut reader, REQUEST_LIMIT) {
             let Ok(bytes) = body(&mut reader, p.bytes, MAX_IMAGE) else {
                 break;
             };
@@ -248,9 +288,16 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
     });
     let result = drive(&mut run, &mut s, &rx, rt);
     drop(run);
-    let _ = s.shutdown(Shutdown::Both);
+    transport::interrupt(&input, Shutdown::Both);
     let _ = pump.join();
     result
+}
+
+fn configure_delivery(s: &Stream) -> std::io::Result<()> {
+    // EOF still cancels a remote-only tail. Only drive's outstanding
+    // Render request has a Pixels deadline, including its bulk body.
+    s.set_read_timeout(None)?;
+    s.set_write_timeout(Some(RENDER))
 }
 
 fn drive(
@@ -387,6 +434,9 @@ impl FarmClient for Client {
         let Ok(Some(generation)) = farm::generation(&self.root, &self.session) else {
             return Ok(Outcome::Local("session_not_granted"));
         };
+        let Ok(actor) = Actor::current(spec.recipe.device) else {
+            return Ok(Outcome::Local("no_compatible_worker"));
+        };
         let Ok(mut socket) = connect(&farm::session_path(&self.root)) else {
             return Ok(Outcome::Local("broker_offline"));
         };
@@ -399,6 +449,7 @@ impl FarmClient for Client {
         }
         let total = spec.frames.len() as i32;
         let open = Open::Start {
+            actor: Some(actor),
             spec,
             generation,
             bytes: scene.len() as u64,
@@ -515,5 +566,54 @@ fn preflight_distinguishes_grant_broker_and_worker_state() {
         )
         .unwrap();
         assert_eq!(client.ineligible("film"), expected);
+    }
+}
+
+#[test]
+fn remote_tail_has_no_pixels_read_deadline_but_still_observes_eof() {
+    let (mut broker, actor) = transport::pair().unwrap();
+    broker.set_read_timeout(Some(INITIAL)).unwrap();
+    configure_delivery(&broker).unwrap();
+    assert_eq!(broker.read_timeout().unwrap(), None);
+    drop(actor);
+    assert!(read::<Pixels>(&mut broker).is_err());
+}
+
+#[test]
+fn old_or_different_actors_cannot_authorize_an_upload() {
+    use ba_farm::{
+        Device,
+        broker::Cohort,
+        trust::{Role, Trust},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let device = Device::Cpu;
+    let actor = Actor {
+        abi: [1; 32],
+        profile: [2; 32],
+    };
+    let home = Home::new(
+        Trust::open(dir.path(), Role::Home).unwrap(),
+        dir.path().into(),
+        vec![Cohort {
+            abi: actor.abi,
+            profile: actor.profile,
+            device,
+        }],
+    )
+    .unwrap();
+    assert!(compatible(&home, Some(actor), device));
+    for stale in [
+        None,
+        Some(Actor {
+            abi: [3; 32],
+            ..actor
+        }),
+        Some(Actor {
+            profile: [4; 32],
+            ..actor
+        }),
+    ] {
+        assert!(!compatible(&home, stale, device));
     }
 }

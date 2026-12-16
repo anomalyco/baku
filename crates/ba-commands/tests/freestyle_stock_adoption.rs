@@ -9,7 +9,6 @@
 //!    `tests/python/bl_rna_defaults.py:114` (`FreestyleLineStyle` defaults match stock Blender) and
 //!    `tests/python/bl_blendfile_versioning.py:445` (`invalid_struct_size_linestyle_modifier.blend`).
 
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;

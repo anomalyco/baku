@@ -10,6 +10,7 @@ use ba_fluid_gpu::{
 
 fn source(id: &str, shape: Shape, initial_velocity: [f32; 3], jitter: f32) -> LiquidEmitter {
     LiquidEmitter {
+        keyframes: Vec::new(),
         phase: None,
         id: id.into(),
         shape,
@@ -468,4 +469,62 @@ fn full_size_bed_preserves_a_flat_lake_and_picks_up_an_edge_drop() {
     let waves = sw.wave_state().unwrap();
     assert_eq!(waves.len(), 1024 * 1024);
     assert!(waves.iter().any(|s| s[0].abs() > 0.00001));
+}
+
+#[test]
+fn production_surface_binding_boundary_and_budget_have_distinct_remedies() {
+    use ba_fluid_gpu::config::SurfaceFallback;
+    let mut d = DomainConfig {
+        resolution: [214, 331, 184],
+        ..Default::default()
+    };
+    d.liquid.max_particles = 10_000_000;
+    d.memory_budget.max_vram_bytes = 31_000_000_000;
+    let binding = i32::MAX as u64;
+    assert_eq!(d.effective_surface_scale(binding), 2);
+    d.resolution = [155, 454, 237];
+    let scratch = 2_187_440_196;
+    assert_eq!(d.effective_surface_scale(scratch), 2);
+    for (a, b, name) in [
+        (binding, u64::MAX, "max_storage_buffer_binding_size"),
+        (scratch, binding, "max_buffer_size"),
+    ] {
+        let reason = d.surface_fallback(a, b).unwrap();
+        assert_eq!(
+            reason,
+            SurfaceFallback::Device {
+                samples: 266_761 * 512,
+                bytes: scratch,
+                name,
+                limit: binding
+            }
+        );
+        assert!(reason.to_string().contains(name));
+        assert!(!reason.fix_hint().contains("max_vram_bytes"));
+    }
+    d.memory_budget.max_vram_bytes = d.estimate_vram_bytes() - 1;
+    let reason = d.surface_fallback(scratch, scratch).unwrap();
+    assert!(matches!(reason, SurfaceFallback::Budget { .. }));
+    assert!(reason.fix_hint().contains("max_vram_bytes"));
+    assert!(matches!(
+        d.surface_fallback(binding, binding),
+        Some(SurfaceFallback::Device { .. })
+    ));
+}
+
+#[test]
+fn large_virtual_grid_keeps_half_pitch_when_sparse_pool_fits() {
+    use ba_fluid_gpu::{gpu_context::GpuContext, mesher::GpuMesher};
+    let ctx = GpuContext::acquire().unwrap();
+    eprintln!("surface limits: {:?}", ctx.summary);
+    let mut d = DomainConfig {
+        resolution: [155, 454, 237],
+        ..Default::default()
+    };
+    d.liquid.max_particles = 32_768;
+    d.meshing.max_vertices = 32_768;
+    d.meshing.max_triangles = 65_536;
+    d.memory_budget.max_vram_bytes = 31_000_000_000;
+    let mesher = GpuMesher::new(ctx, d).unwrap();
+    assert_eq!(mesher.config().meshing.surface_scale, 2);
 }

@@ -160,6 +160,10 @@ impl Options {
     }
 
     pub fn execute(&self, fetch: &release::Fetch<'_>) -> Result<Value> {
+        self.execute_at(fetch, None)
+    }
+
+    fn execute_at(&self, fetch: &release::Fetch<'_>, _runtime: Option<&Path>) -> Result<Value> {
         let latest = release::resolve(&self.channel, fetch)?;
         let current = install::current(&self.prefix)?;
         let required = current.as_deref() != Some(&latest.version);
@@ -169,7 +173,13 @@ impl Options {
             "latest":latest.version,"signature_verified":true,"update_available":required && !install,
             "updated":install,"prefix":self.prefix,"install_dir":self.bin});
         if install {
+            #[cfg(feature = "farm")]
+            let runtime = ba_supervisor::resolve_runtime_root(_runtime);
+            #[cfg(feature = "farm")]
+            let broker = ba_supervisor::farm::upgrade::watch(&runtime);
             let entries = install::apply(self, &latest, fetch, current.as_deref())?;
+            #[cfg(feature = "farm")]
+            add_farm_receipt(&mut result, broker, &runtime, &self.prefix);
             add_notes(&mut result, entries, self.notes);
         } else if !self.check {
             install::cleanup(&self.prefix)?;
@@ -259,7 +269,11 @@ pub fn run(globals: &Globals, args: &[String]) -> i32 {
         );
         Ok(Box::new(response.into_body().into_reader()))
     };
-    match options.execute(&fetch) {
+    let result = match globals.runtime_dir.as_deref() {
+        Some(root) => options.execute_at(&fetch, Some(root)),
+        None => options.execute(&fetch),
+    };
+    match result {
         Ok(value) => {
             output::print_json(&value, globals.pretty);
             0
@@ -269,5 +283,23 @@ pub fn run(globals: &Globals, args: &[String]) -> i32 {
             output::print_error(&err, globals.pretty);
             err.exit
         }
+    }
+}
+
+#[cfg(feature = "farm")]
+fn add_farm_receipt(
+    result: &mut Value,
+    broker: std::io::Result<Option<ba_supervisor::farm::upgrade::Broker>>,
+    runtime: &Path,
+    prefix: &Path,
+) {
+    let status = match broker {
+        Ok(Some(broker)) => broker.wait_for_update(runtime, prefix),
+        Ok(None) => Ok(false),
+        Err(_) => Err("unconfirmed broker; restart legacy farm manually when idle"),
+    };
+    result["farm_restarted"] = json!(status == Ok(true));
+    if let Err(reason) = status {
+        result["farm_deferred"] = json!(reason);
     }
 }

@@ -28,7 +28,7 @@ pub fn short_value(spec: &CommandSpec, more: &str) -> Value {
     let (signature, example) = parts(spec, more.len());
     let mut value = Map::new();
     value.insert("name".into(), json!(spec.name));
-    value.insert("mcp_name".into(), json!(spec.mcp_tool_name()));
+    value.insert("mcp_name".into(), json!(spec.mcp_endpoint()));
     value.insert("signature".into(), json!(signature));
     value.insert("summary".into(), json!(first_sentence(&spec.summary)));
     if let Some(example) = example {

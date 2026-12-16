@@ -563,6 +563,17 @@ impl Trust {
         })
     }
 
+    /// A first dial pins a route before any acknowledgement. It can be
+    /// resumed after a lost reply, but is not proof of a completed join.
+    pub fn is_paired(&self) -> bool {
+        self.role == Role::Worker
+            && self
+                .state
+                .peers
+                .iter()
+                .any(|p| p.revoked_at.is_none() && p.paired_at.is_some())
+    }
+
     /// The home a worker is paired with, or the pinned home it still has to pair with.
     pub fn home(&self) -> Option<EndpointAddr> {
         if self.role != Role::Worker {
@@ -1575,6 +1586,22 @@ mod tests {
         drop(home);
         let home = Trust::open(tmp.path(), Role::Home).expect("reopen");
         assert!(home.peers().is_empty(), "the tombstone holds");
+    }
+
+    #[test]
+    fn interrupted_join_keeps_the_route_but_needs_a_ticket() {
+        let tmp = dir();
+        let addr = home_addr(&SecretKey::generate());
+        let mut worker = Trust::open(tmp.path(), Role::Worker).unwrap();
+        worker.pin(addr.clone()).unwrap();
+        drop(worker);
+        let mut worker = Trust::open(tmp.path(), Role::Worker).unwrap();
+        assert!(!worker.is_paired());
+        assert_eq!(worker.home(), Some(addr.clone()));
+        worker.paired(addr.id).unwrap();
+        assert!(worker.is_paired());
+        worker.revoke(&addr.id.to_string()).unwrap();
+        assert!(!worker.is_paired());
     }
 
     #[test]

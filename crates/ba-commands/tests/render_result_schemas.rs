@@ -2,7 +2,6 @@
 //! here), JPEG and OPEN_EXR (written by Blender). Cycles CPU, so it runs without a GPU. The preview presets
 //! need a GPU; their results are checked in spec_result_schema_gpu.rs.
 
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -21,7 +20,9 @@ sc.camera = cam;
 
 #[test]
 fn render_frame_results_match_their_result_schema() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -60,5 +61,4 @@ fn render_frame_results_match_their_result_schema() {
         assert!(result["preview"]["width"].is_u64(), "{result}");
     }
     let _ = std::fs::remove_dir_all(&dir);
-    });
 }

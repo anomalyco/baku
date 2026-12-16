@@ -134,7 +134,9 @@ fn run_session(eng: &BlenderEngine, gpu: bool, dir: &Path) -> (Value, Vec<(bool,
 #[test]
 #[ignore = "needs the GPU"]
 fn a_gpu_session_keeps_the_scenes_cycles_device_as_stock_does_and_warns_on_the_cpu() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let dir =
         std::env::temp_dir().join(format!("ba_gpu_cycles_device_stock_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -191,5 +193,4 @@ fn a_gpu_session_keeps_the_scenes_cycles_device_as_stock_does_and_warns_on_the_c
         "device GPU for one call leaves the scene's device"
     );
     let _ = std::fs::remove_dir_all(&dir);
-    });
 }

@@ -59,7 +59,9 @@ impl Harness {
 
 #[test]
 fn digest_reports_edits_below_six_significant_digits() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let mut h = Harness {
         eng: BlenderEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
@@ -95,5 +97,4 @@ fn digest_reports_edits_below_six_significant_digits() {
     h.run("D.objects.get('A')['n'] = 3.0; return 1");
     let diff = h.ok("snapshot.diff", json!({"name": "s"}));
     assert_eq!(diff["summary"]["changed"], json!(0), "{diff}");
-    });
 }

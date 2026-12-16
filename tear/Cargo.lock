@@ -146,16 +146,17 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "ba-bl-ops"
-version = "0.4.30"
+version = "0.7.4"
 
 [[package]]
 name = "ba-cli"
-version = "0.4.30"
+version = "0.7.4"
 dependencies = [
  "anyhow",
  "ba-edit",
  "ba-ext",
  "ba-fluid-gpu",
+ "ba-imaging",
  "ba-mcp",
  "ba-protocol",
  "ba-spec",
@@ -179,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "ba-commands"
-version = "0.4.30"
+version = "0.7.4"
 dependencies = [
  "anyhow",
  "ba-bl-ops",
@@ -199,11 +200,13 @@ dependencies = [
  "exr",
  "getrandom 0.4.4",
  "glam",
+ "gltf",
  "image",
  "libc",
  "libloading 0.8.9",
  "memmap2",
  "meshopt-pure",
+ "png",
  "psychoscript",
  "psychoscript-std",
  "quick-xml",
@@ -217,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "ba-daemon"
-version = "0.4.30"
+version = "0.7.4"
 dependencies = [
  "anyhow",
  "ba-commands",
@@ -239,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "ba-edit"
-version = "0.4.30"
+version = "0.7.4"
 dependencies = [
  "anyhow",
  "ba-frames",
@@ -253,17 +256,19 @@ dependencies = [
  "image",
  "libc",
  "libloading 0.9.1",
+ "libm",
  "realfft",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "symphonia",
  "tempfile",
  "wide",
 ]
 
 [[package]]
 name = "ba-ext"
-version = "0.4.30"
+version = "0.7.4"
 dependencies = [
  "blake3",
  "flate2",
@@ -276,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "ba-farm"
-version = "0.4.30"
+version = "0.7.4"
 dependencies = [
  "anyhow",
  "ba-protocol",
@@ -306,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "ba-fluid"
-version = "0.4.30"
+version = "0.7.4"
 dependencies = [
  "libc",
  "psychoscript",
@@ -315,8 +320,9 @@ dependencies = [
 
 [[package]]
 name = "ba-fluid-gpu"
-version = "0.4.30"
+version = "0.7.4"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "bytemuck",
  "glam",
@@ -332,13 +338,14 @@ dependencies = [
 
 [[package]]
 name = "ba-frames"
-version = "0.4.30"
+version = "0.7.4"
 dependencies = [
  "anyhow",
  "ba-imaging",
  "crc32fast",
  "flate2",
  "image",
+ "png",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -347,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "ba-freestyle"
-version = "0.4.30"
+version = "0.7.4"
 dependencies = [
  "blender-sys",
  "libc",
@@ -357,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "ba-hair-gpu"
-version = "0.4.30"
+version = "0.7.4"
 dependencies = [
  "bytemuck",
  "glam",
@@ -368,15 +375,24 @@ dependencies = [
 
 [[package]]
 name = "ba-imaging"
-version = "0.4.30"
+version = "0.7.4"
 dependencies = [
+ "anyhow",
+ "exr",
+ "flate2",
+ "glam",
+ "gltf",
  "image",
+ "png",
+ "rayon",
  "serde",
+ "serde_json",
+ "tobj",
 ]
 
 [[package]]
 name = "ba-mcp"
-version = "0.4.30"
+version = "0.7.4"
 dependencies = [
  "ba-edit",
  "ba-ext",
@@ -390,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "ba-protocol"
-version = "0.4.30"
+version = "0.7.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -401,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "ba-spec"
-version = "0.4.30"
+version = "0.7.4"
 dependencies = [
  "ba-protocol",
  "regex-lite",
@@ -411,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "ba-supervisor"
-version = "0.4.30"
+version = "0.7.4"
 dependencies = [
  "ba-protocol",
  "blake3",
@@ -465,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "ba-test-support"
-version = "0.4.30"
+version = "0.7.4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -579,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "blender-sys"
-version = "0.4.30"
+version = "0.7.4"
 dependencies = [
  "ba-fluid",
  "libc",
@@ -889,6 +905,31 @@ name = "critical-section"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
+
+[[package]]
+name = "crossbeam-deque"
+version = "0.8.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
+dependencies = [
+ "crossbeam-epoch",
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-epoch"
+version = "0.9.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crunchy"
@@ -1243,6 +1284,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "extended"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "af9673d8203fcb076b19dfd17e38b3d4ae9f44959416ea532ce72415a6020365"
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1579,6 +1626,42 @@ dependencies = [
  "slotmap",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "gltf"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3ce1918195723ce6ac74e80542c5a96a40c2b26162c1957a5cd70799b8cacf7"
+dependencies = [
+ "byteorder",
+ "gltf-json",
+ "lazy_static",
+ "serde_json",
+]
+
+[[package]]
+name = "gltf-derive"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14070e711538afba5d6c807edb74bcb84e5dbb9211a3bf5dea0dfab5b24f4c51"
+dependencies = [
+ "inflections",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "gltf-json"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6176f9d60a7eab0a877e8e96548605dedbde9190a7ae1e80bbcc1c9af03ab14"
+dependencies = [
+ "gltf-derive",
+ "serde",
+ "serde_derive",
+ "serde_json",
 ]
 
 [[package]]
@@ -2017,6 +2100,12 @@ dependencies = [
  "equivalent",
  "hashbrown 0.17.2",
 ]
+
+[[package]]
+name = "inflections"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a257582fdcde896fd96463bf2d40eefea0580021c0712a0e2b028b60b47a837a"
 
 [[package]]
 name = "inout"
@@ -4006,6 +4095,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "rayon"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
+dependencies = [
+ "either",
+ "rayon-core",
+]
+
+[[package]]
+name = "rayon-core"
+version = "1.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
+dependencies = [
+ "crossbeam-deque",
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "realfft"
 version = "3.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4752,6 +4861,155 @@ dependencies = [
 ]
 
 [[package]]
+name = "symphonia"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7edef6a96b696d4e0cab5ee9ebb7ca155ed95f30a6b45bbb8b97d2727f02424"
+dependencies = [
+ "lazy_static",
+ "symphonia-bundle-flac",
+ "symphonia-bundle-mp3",
+ "symphonia-codec-aac",
+ "symphonia-codec-pcm",
+ "symphonia-codec-vorbis",
+ "symphonia-core",
+ "symphonia-format-isomp4",
+ "symphonia-format-ogg",
+ "symphonia-format-riff",
+ "symphonia-metadata",
+]
+
+[[package]]
+name = "symphonia-bundle-flac"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6405d5c34ff6f8f7ca08a4101efe66d21e180f7322ef9359900a0e55698a7892"
+dependencies = [
+ "log",
+ "symphonia-common",
+ "symphonia-core",
+ "symphonia-metadata",
+]
+
+[[package]]
+name = "symphonia-bundle-mp3"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98ea5ffc8716bff677dfb3b01b420c7b758de901a72b8c330bf2040ab74b4add"
+dependencies = [
+ "lazy_static",
+ "log",
+ "symphonia-core",
+]
+
+[[package]]
+name = "symphonia-codec-aac"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5bf8e39552d34a3c4c98333370e62f48c92456d2e814f273b5c3ad7c4a5f45c"
+dependencies = [
+ "lazy_static",
+ "log",
+ "symphonia-common",
+ "symphonia-core",
+]
+
+[[package]]
+name = "symphonia-codec-pcm"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e04ba75686acbe43542fdd374571195f0530c0b7785ca25cc6840e9c6c4b6eea"
+dependencies = [
+ "log",
+ "symphonia-core",
+]
+
+[[package]]
+name = "symphonia-codec-vorbis"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73d90b4fcf796137cc683c538282804ff9629f8ad9dbfd881fcbba331ac4e986"
+dependencies = [
+ "log",
+ "symphonia-common",
+ "symphonia-core",
+]
+
+[[package]]
+name = "symphonia-common"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2acc3fcc18ec9b8cdd48614e259c4cf0d27b71d41e5d9b120b42c5adab12d7c4"
+dependencies = [
+ "log",
+ "symphonia-core",
+ "symphonia-metadata",
+]
+
+[[package]]
+name = "symphonia-core"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01c412864d599d4750d0c3d684d7e093ec05e5309681ef5252cc1096a437f6e0"
+dependencies = [
+ "bitflags 2.13.2",
+ "bytemuck",
+ "lazy_static",
+ "log",
+ "num-complex",
+ "smallvec",
+]
+
+[[package]]
+name = "symphonia-format-isomp4"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e681a70e1870d34e02abf1dbc51e4267c3f1827801474e8870be8c689fc4dc3"
+dependencies = [
+ "log",
+ "symphonia-common",
+ "symphonia-core",
+ "symphonia-metadata",
+]
+
+[[package]]
+name = "symphonia-format-ogg"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b5495e7f7e3c7035328d82b6d6e377eef289bb0c4105bdeb557fc93a833f994"
+dependencies = [
+ "log",
+ "symphonia-common",
+ "symphonia-core",
+ "symphonia-metadata",
+]
+
+[[package]]
+name = "symphonia-format-riff"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ff70929083a8c1a5f6cd7c904b6071c7914ad04739b510c2f7239dfc9b7dabe"
+dependencies = [
+ "extended",
+ "log",
+ "symphonia-core",
+ "symphonia-metadata",
+]
+
+[[package]]
+name = "symphonia-metadata"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83713a97705d77bdef7cdbc0768fd6e5a54e4cd7e48d60a806ae85639e2c87c6"
+dependencies = [
+ "lazy_static",
+ "log",
+ "regex-lite",
+ "smallvec",
+ "symphonia-core",
+]
+
+[[package]]
 name = "syn"
 version = "1.0.109"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5030,6 +5288,12 @@ name = "tinyvec"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
+name = "tobj"
+version = "4.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6eb8e04167c1c0c76b5de63226fd733485ad63ef71e40de31e16272f47b099e2"
 
 [[package]]
 name = "tokio"
@@ -5316,7 +5580,7 @@ dependencies = [
 
 [[package]]
 name = "ufbx-write"
-version = "0.4.30"
+version = "0.7.4"
 dependencies = [
  "cc",
 ]

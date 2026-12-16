@@ -25,3 +25,11 @@ fn aperture(a:vec4<f32>, b:vec4<f32>, axis:u32, inv_dx:f32)->f32 {
   let area = round(255.0 * open_area(centre, tangent)) / 255.0;
   return select(area, 0.0, area < 0.02);
 }
+
+// Raise only *open* V6 links to the next representable UNORM8 area.
+// Preserve the exact zero mask used by material exchange, including slits
+// sealed by aperture(). This area also weights the swept wall flux.
+fn projection_aperture(area: f32, v6: bool) -> f32 {
+  if (!v6 || area == 0.0) { return area; }
+  return max(area, ceil(0.025 * 255.0) / 255.0);
+}

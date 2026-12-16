@@ -1,9 +1,9 @@
 //! Receiver coordinates live in the collider's bind space. Keep the old
 //! +/-axis representation for boxes so V3 manifests reserialize identically.
-use super::{Chart, Face, GpuChart};
+use super::{Chart, Face, GpuChart, skin};
 use crate::{
     DomainConfig, FluidError, FluidResult,
-    collider::{Collider, ColliderShape, TriangleMeshData},
+    collider::{Collider, ColliderShape},
 };
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,10 @@ pub(super) enum Layout {
         origin: [f32; 3],
         size: [f32; 2],
     },
+    /// One texel chart per triangle: caches written before 0.7.3.
     Triangle,
+    /// One state per vertex of a refined, welded copy of a mesh in its bind pose.
+    Skin,
     Mantle,
     Disk {
         top: bool,
@@ -129,6 +132,8 @@ impl Chart {
                 let u = tangent(n);
                 (origin.into(), u, n.cross(u), size.into(), 0.)
             }
+            // A skin has no parametrisation; its vertices are the samples.
+            (S::TriangleMesh(_), Layout::Skin) => (Vec3::ZERO, Vec3::X, Vec3::Y, Vec2::ONE, 0.),
             (S::TriangleMesh(_), Layout::Triangle) => {
                 let [a, b, c] = triangle(&self.owner).ok_or_else(bad)?;
                 let u = (b - a).normalize();
@@ -202,129 +207,72 @@ impl Chart {
     }
 }
 
-// Clip in world space before allocating. A kilometre-wide ground triangle
-// shouldn't force every six-millimetre wall texel to become a metre wide.
-fn clip(tri: [Vec3; 3], d: &DomainConfig) -> Vec<Vec3> {
-    let mut poly = tri.to_vec();
-    for axis in 0..3 {
-        for sign in [-1., 1.] {
-            let limit = if sign > 0. {
-                d.domain_max[axis]
-            } else {
-                d.domain_min[axis]
-            };
-            let Some(mut prev) = poly.last().copied() else {
-                return poly;
-            };
-            let mut next = Vec::with_capacity(poly.len() + 1);
-            for p in poly {
-                let a = sign * (prev[axis] - limit);
-                let b = sign * (p[axis] - limit);
-                if a * b < 0. {
-                    next.push(prev.lerp(p, a / (a - b)));
-                }
-                if b <= 0. {
-                    next.push(p);
-                }
-                prev = p;
-            }
-            poly = next;
-        }
-    }
-    poly
-}
-
-// Static mesh charts store just their own three vertices, never a copy of
-// the entire input mesh per face. Put the longest edge across the atlas.
-fn facets(
-    c: &Collider,
-    m: &TriangleMeshData,
-    d: &DomainConfig,
-    out: &mut Vec<Chart>,
-) -> FluidResult<()> {
-    for indices in &m.triangles {
-        let poly = clip(indices.map(|i| Vec3::from(m.vertices[i as usize])), d);
-        for i in 2..poly.len() {
-            let mut t = [poly[0], poly[i - 1], poly[i]];
-            let edge = |k: usize| t[k].distance_squared(t[(k + 1) % 3]);
-            let base = (0..3).max_by(|&a, &b| edge(a).total_cmp(&edge(b))).unwrap();
-            t.rotate_left(base);
-            if (t[1] - t[0]).cross(t[2] - t[0]).length_squared() < 1e-20 {
-                continue;
-            }
-            let owner = Collider {
-                id: c.id.clone(),
-                shape: ColliderShape::TriangleMesh(TriangleMeshData {
-                    vertices: t.map(|p| p.to_array()).to_vec(),
-                    triangles: vec![[0, 1, 2]],
-                }),
-
-                linear_velocity: c.linear_velocity,
-                angular_velocity: c.angular_velocity,
-                keyframes: Vec::new(),
-                pivot: c.pivot,
-                sticky: true,
-                enabled: true,
-                friction_override: c.friction_override,
-                adhesion_override: c.adhesion_override,
-            };
-            out.push(Chart::new(u32::MAX, Layout::Triangle, owner));
-            if out.len() > MAX_CHARTS {
-                return Err(too_many());
-            }
-        }
-    }
-    Ok(())
-}
-
-#[derive(Default, Debug, Clone, Copy)]
-pub(super) struct Bounds {
-    pub lo: Vec3,
-    pub hi: Vec3,
-    pub end: u32,
-}
-
-// Preorder BVH with a stackless skip pointer: no per-particle loop over
-// the whole triangle soup. Built once; playback only needs the UV charts.
-fn index_mesh(charts: &mut [Chart], base: usize) {
-    if charts.is_empty() {
-        return;
-    }
-    let mut lo = Vec3::splat(f32::INFINITY);
-    let mut hi = -lo;
-    for c in charts.iter_mut() {
-        let [a, b, d] = triangle(&c.owner).unwrap();
-        c.bounds.lo = a.min(b).min(d);
-        c.bounds.hi = a.max(b).max(d);
-        lo = lo.min(c.bounds.lo);
-        hi = hi.max(c.bounds.hi);
-    }
-    let extent = hi - lo;
-    let axis = if extent.x >= extent.y.max(extent.z) {
-        0
-    } else if extent.y >= extent.z {
-        1
-    } else {
-        2
-    };
-    let middle = charts.len() / 2;
-    charts.select_nth_unstable_by(middle, |a, b| {
-        let centre = |c: &Chart| c.bounds.lo[axis] + c.bounds.hi[axis];
-        centre(a).total_cmp(&centre(b))
-    });
-    charts.swap(0, middle);
-    charts[0].bounds = Bounds {
-        lo,
-        hi,
-        end: (base + charts.len()) as u32,
-    };
-    let (left, right) = charts[1..].split_at_mut(middle);
-    index_mesh(left, base + 1);
-    index_mesh(right, base + 1 + middle);
-}
-
 pub(super) fn too_many() -> FluidError {
     FluidError::InvalidConfig("wetting atlas exceeds 65535 patches or 4M texels; simplify sticky meshes or select fewer receivers".into())
+}
+
+fn skin_resolution(vertices: usize) -> [u32; 2] {
+    let w = ((vertices as f64).sqrt().ceil() as u32).clamp(8, 4096);
+    [w, (vertices as u32).div_ceil(w).clamp(8, 4096)]
+}
+
+// One chart per sticky mesh. `scale` coarsens the refined copy with the
+// rest of the atlas when the budget is short.
+fn skins(domain: &DomainConfig, colliders: &[Collider], scale: f32) -> Vec<Chart> {
+    colliders
+        .iter()
+        .filter(|c| c.enabled)
+        .scan(0u32, |next, c| {
+            let index = *next;
+            *next += u32::from(c.has_descriptor());
+            Some((index, c))
+        })
+        .filter(|(_, c)| c.sticky)
+        .filter_map(|(index, c)| {
+            let ColliderShape::TriangleMesh(mesh) = &c.shape else {
+                return None;
+            };
+            // A keyed surface can enter from outside the bind domain.
+            // Bound the inverse sweep by a sphere about its pivot; the
+            // distance to a linearly interpolated pivot peaks at a key.
+            let mut clip = domain.clone();
+            if !c.keyframes.is_empty() {
+                let pivot = Vec3::from(c.pivot.unwrap_or_default());
+                let radius = c
+                    .keyframes
+                    .iter()
+                    .map(|key| {
+                        let p = pivot + Vec3::from(key.translation);
+                        (Vec3::from(domain.domain_min) - p)
+                            .abs()
+                            .max((Vec3::from(domain.domain_max) - p).abs())
+                            .length()
+                    })
+                    .fold(0.0_f32, f32::max);
+                clip.domain_min = (pivot - radius).to_array();
+                clip.domain_max = (pivot + radius).to_array();
+            }
+            let refined = skin::refine(mesh, &clip, PITCH * skin::EDGE_PER_PITCH * scale)?;
+            let mut chart = Chart::new(
+                if c.keyframes.is_empty() {
+                    u32::MAX
+                } else {
+                    index
+                },
+                Layout::Skin,
+                Collider {
+                    shape: ColliderShape::TriangleMesh(refined.mesh),
+                    sticky: true,
+                    enabled: true,
+                    ..c.clone()
+                },
+            );
+            chart.normals = refined.normals;
+            chart.source_faces = refined.source_faces;
+            chart.resolution = skin_resolution(chart.mesh()?.vertices.len());
+            Some(chart)
+        })
+        .collect()
 }
 
 pub(super) fn automatic(
@@ -335,11 +283,10 @@ pub(super) fn automatic(
     use ColliderShape as S;
     use Face::*;
     let mut charts = Vec::new();
-    let mut facets_out = Vec::new();
     let mut primitive = 0;
     for c in colliders.iter().filter(|c| c.enabled) {
         let index = primitive;
-        primitive += u32::from(c.shape.is_analytic());
+        primitive += u32::from(c.has_descriptor());
         if !c.sticky {
             continue;
         }
@@ -357,7 +304,7 @@ pub(super) fn automatic(
                     push(face);
                 }
             }
-            S::TriangleMesh(mesh) => facets(c, mesh, domain, &mut facets_out)?,
+            S::TriangleMesh(_) => {}
             S::Cylinder { .. } => {
                 push(Layout::Mantle);
                 push(Layout::Disk { top: true });
@@ -366,12 +313,12 @@ pub(super) fn automatic(
             S::Capsule { .. } | S::Sphere { .. } => push(Layout::Mantle),
         }
     }
-    if charts.len() + facets_out.len() > MAX_CHARTS {
+    let mut scale = 1.0_f32;
+    let mut meshes = skins(domain, colliders, scale);
+    if charts.len() + meshes.len() > MAX_CHARTS {
         return Err(too_many());
     }
-    index_mesh(&mut facets_out, charts.len());
-    charts.extend(facets_out);
-    if charts.is_empty() {
+    if charts.is_empty() && meshes.is_empty() {
         return Ok(charts);
     }
     let sizes = charts
@@ -380,15 +327,39 @@ pub(super) fn automatic(
         .collect::<FluidResult<Vec<_>>>()?;
     // Keep a single pitch across all faces. Include staging, two packed
     // states, hit words, chart descriptors and other resident solvers.
+    let count = charts.len() + meshes.len();
     let fixed = domain
         .estimate_vram_bytes()
         .saturating_add(other_bytes)
-        .saturating_add((charts.len() * size_of::<GpuChart>()) as u64);
+        .saturating_add((count * size_of::<GpuChart>()) as u64);
     let budget = domain.memory_budget.max_vram_bytes;
-    let available = ((budget.saturating_sub(fixed) / 52).min(MAX_CELLS as u64)) as usize;
-    if available < charts.len() * 64 {
+    let triangles = |meshes: &[Chart]| {
+        meshes
+            .iter()
+            .map(|c| c.mesh().map_or(0, |m| m.triangles.len() as u64))
+            .sum::<u64>()
+            * size_of::<GpuChart>() as u64
+    };
+    let texels = |meshes: &[Chart]| meshes.iter().map(Chart::cells).sum::<usize>();
+    let room = |meshes: &[Chart]| {
+        ((budget.saturating_sub(fixed.saturating_add(triangles(meshes))) / 52)
+            .min(MAX_CELLS as u64)) as usize
+    };
+    // A skin may take most of the atlas, never all of it.
+    for _ in 0..8 {
+        let (used, limit) = (texels(&meshes), room(&meshes) * 3 / 4);
+        if used <= limit || meshes.is_empty() {
+            break;
+        }
+        scale *= (used as f32 / limit.max(1) as f32).sqrt().max(1.25);
+        meshes = skins(domain, colliders, scale);
+    }
+    let available = room(&meshes).saturating_sub(texels(&meshes));
+    if available < charts.len() * 64 || texels(&meshes) > room(&meshes) {
         return Err(FluidError::MemoryBudgetExceeded {
-            requested_bytes: fixed.saturating_add((charts.len() * 64 * 52) as u64),
+            requested_bytes: fixed
+                .saturating_add(triangles(&meshes))
+                .saturating_add(((charts.len() * 64 + texels(&meshes)) * 52) as u64),
             budget_bytes: budget,
             context: "automatic wetting (8×8 minimum per face)".into(),
         });
@@ -409,7 +380,7 @@ pub(super) fn automatic(
             })
             .sum::<u64>()
     };
-    let mut pitch = PITCH;
+    let mut pitch = PITCH * scale;
     if count(pitch) > available as u64 {
         let mut lower = pitch;
         while count(pitch) > available as u64 {
@@ -427,5 +398,6 @@ pub(super) fn automatic(
     for (chart, size) in charts.iter_mut().zip(sizes) {
         chart.resolution = resolution(size, pitch);
     }
+    charts.extend(meshes);
     Ok(charts)
 }

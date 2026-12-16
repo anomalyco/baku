@@ -64,7 +64,8 @@ case "$CHANNEL" in
     release_channel=stable
     release_version=$version
     notes_url="https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag"
-    [ ! -f "changelog/$version.md" ] || notes="changelog/$version.md"
+    [ -s "changelog/$version.md" ] || die "Missing changelog/$version.md — write terse agent release notes before cutting stable $version."
+    notes="changelog/$version.md"
     ;;
   dev | check)
     release_channel=dev

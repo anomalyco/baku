@@ -13,6 +13,23 @@ use super::{
 use std::path::Path;
 
 impl Permit {
+    /// Snapshot for farm credit only. Launch must still acquire a permit.
+    pub fn has_idle_capacity(limit: usize, prefix: &Path) -> Result<bool, String> {
+        if limit == 0 || limit > MAX_GPU_SESSIONS_CEILING {
+            return Ok(false);
+        }
+        let dir = residency_dir(prefix);
+        prepare_dir(&dir)?;
+        with_alloc(&dir, || {
+            for slot in 1..=limit {
+                if try_lock_path(&slot_lock_path(&dir, slot))?.is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
     /// Take one of at most `limit` residency permits only if one is free right now. `Ok(None)`
     /// means every permit is held: the caller drops its disposable child or declines farm work,
     /// and no user session is asked to park.

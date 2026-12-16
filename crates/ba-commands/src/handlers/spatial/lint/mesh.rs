@@ -1,3 +1,4 @@
+use super::atlas::Atlas;
 use super::geometry::{Bounds, Surface, Tri};
 use super::{Frame, parallel_mut, uv};
 use crate::handlers::asset::{Handles, rna::R, shader, unit_scale_cm};
@@ -17,7 +18,7 @@ pub(super) struct Mesh {
     pub signature: Option<blake3::Hash>,
     pub missing: bool,
     pub issues: Vec<(Option<String>, Vec<uv::Issue>)>,
-    points: Vec<DVec3>,
+    pub(super) points: Vec<DVec3>,
     pub faces: Arc<Vec<[usize; 3]>>,
     quad_first: Vec<bool>,
     surface: OnceLock<Surface>,
@@ -105,6 +106,9 @@ struct Pending {
     corners: Arc<Vec<i32>>,
     layers: Vec<(Option<String>, Arc<Vec<f32>>)>,
     reflected: bool,
+    exemptions: Vec<Vec<bool>>,
+    material_indices: Vec<i32>,
+    textured: Vec<bool>,
 }
 
 impl Pending {
@@ -149,8 +153,25 @@ impl Pending {
             missing: false,
             issues: vec![],
         };
-        let required = required_uvs(evaluated, mesh, materials)?;
-        out.missing = required.contains("") && local.active.is_none();
+        let (mut required, mut bindings) = required_uvs(evaluated, mesh, materials)?;
+        if !bindings.slots.is_empty()
+            && let Some((layer, _)) = &local.active
+        {
+            bindings.active = layer.string("name")?;
+        }
+        if required.remove("") {
+            if let Some(layer) = mesh
+                .ptr("uv_layers")?
+                .items()?
+                .into_iter()
+                .find(|l| l.boolean("active_render").unwrap_or(false))
+            {
+                bindings.render = layer.string("name")?;
+                required.insert(bindings.render.clone());
+            } else {
+                out.missing = true;
+            }
+        }
         let mut layers = Vec::with_capacity(usize::from(local.active.is_some()) + required.len());
         if let Some((_, uv)) = &local.active {
             layers.push((None, Arc::clone(uv)));
@@ -174,10 +195,41 @@ impl Pending {
                     .extend((2..n).map(|corner| n == 4 && corner == 2));
             }
         }
+        // Resolve lazily per referenced image, before sending any geometry
+        // to worker threads. No RNA handle or float atlas crosses this point.
+        let mut exemptions = Vec::with_capacity(layers.len());
+        for (name, uv) in &layers {
+            let mask = if bindings.slots.is_empty() {
+                Vec::new()
+            } else {
+                local
+                    .corners
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .map(|(i, tri)| {
+                        let tex = tri.map(|j| {
+                            let k = j as usize * 2;
+                            DVec2::new(uv[k] as f64, uv[k + 1] as f64)
+                        });
+                        bindings.exempt(i, name.as_deref(), tex, &mut materials.images)
+                    })
+                    .collect()
+            };
+            exemptions.push(mask);
+        }
         Ok(Self {
             mesh: out,
             corners: Arc::clone(&local.corners),
             layers,
+            exemptions,
+            material_indices: bindings.indices,
+            textured: bindings
+                .slots
+                .iter()
+                .map(|s| s.as_ref().is_some_and(|m| !m.textures.is_empty()))
+                .collect(),
             reflected: world.determinant() < 0.,
         })
     }
@@ -185,19 +237,31 @@ impl Pending {
     // No RNA handles cross into worker threads.
     fn analyze(&mut self, compact: bool) {
         let out = &mut self.mesh;
-        for (name, uv) in self.layers.drain(..) {
+        for ((name, uv), mask) in self.layers.drain(..).zip(self.exemptions.drain(..)) {
+            if !mask.is_empty() && mask.iter().all(|&skip| skip) {
+                continue;
+            }
             let corners = self.corners.as_chunks::<3>().0;
-            let issues = uv::analyze(
-                corners.len(),
-                |i| {
-                    let tex = corners[i].map(|j| {
-                        let k = j as usize * 2;
-                        DVec2::new(uv[k] as f64, uv[k + 1] as f64)
-                    });
-                    (out.triangle(i), tex)
-                },
-                compact,
-            );
+            let tex = |i: usize| {
+                corners[i].map(|j| {
+                    let k = j as usize * 2;
+                    DVec2::new(uv[k] as f64, uv[k + 1] as f64)
+                })
+            };
+            let get = |i| (out.triangle(i), tex(i));
+            // Specialize the unassigned fast path: no shader branch per distorted face.
+            let issues = if mask.is_empty() {
+                uv::analyze(corners.len(), get, compact, &[], |_| false)
+            } else {
+                let groups = uv::islands(
+                    &out.faces,
+                    tex,
+                    &self.material_indices,
+                    &self.textured,
+                    &mask,
+                );
+                uv::analyze(corners.len(), get, compact, &groups, |i| mask[i])
+            };
             if !issues.is_empty() {
                 out.issues.push((name, issues));
             }
@@ -274,20 +338,28 @@ fn animated(ob: R) -> Result<bool, String> {
     Ok(false)
 }
 
+// Two instances of the same group can bind different vector sources.
+fn socket_path(socket: R, groups: &[R]) -> (u64, Vec<u64>) {
+    (
+        socket.0.to_bits(),
+        groups.iter().map(|g| g.0.to_bits()).collect(),
+    )
+}
+
 // The empty name denotes the default UV. Track sockets, not just nodes:
 // Generated and UV may both come from the same Texture Coordinate node.
-fn vector_sources(vector: R, required: &mut BTreeSet<String>) -> Result<(), String> {
+fn vector_sources(vector: R, groups: &[R], required: &mut BTreeSet<String>) -> Result<(), String> {
     if !shader::is_linked(vector) {
         required.insert(String::new());
         return Ok(());
     }
-    let mut pending = vec![vector];
+    let mut pending = vec![(vector, groups.to_vec())];
     let mut seen = HashSet::new();
-    while let Some(input) = pending.pop() {
-        let Some(feed) = shader::trace_back(input) else {
+    while let Some((input, mut groups)) = pending.pop() {
+        let Some(feed) = shader::trace_in(input, &mut groups) else {
             continue;
         };
-        if !seen.insert(feed.socket.0.to_bits()) {
+        if !seen.insert(socket_path(feed.socket, &groups)) {
             continue;
         }
         match shader::node_kind(feed.node).as_str() {
@@ -302,45 +374,155 @@ fn vector_sources(vector: R, required: &mut BTreeSet<String>) -> Result<(), Stri
             _ => pending.extend(
                 shader::sockets(feed.node, "inputs")
                     .into_iter()
-                    .filter(|&s| shader::is_linked(s) && shader::sock_type(s) != "SHADER"),
+                    .filter(|&s| shader::is_linked(s) && shader::sock_type(s) != "SHADER")
+                    .map(|s| (s, groups.clone())),
             ),
         }
     }
     Ok(())
 }
 
-// Material overrides are per object. Memoize only the traversal of the
-// very same evaluated shader tree, and only for this pose.
-type Materials = HashMap<u64, BTreeSet<String>>;
-
-fn required_uvs(ob: R, mesh: R, materials: &mut Materials) -> Result<BTreeSet<String>, String> {
-    let mut required = BTreeSet::new();
-    let slots = ob.ptr("material_slots")?;
-    if slots.len()? == 0 {
-        return Ok(required);
-    }
-    let used = mesh.ptr("polygons")?.ints("material_index", 1)?;
-    for (i, slot) in slots.items()?.into_iter().enumerate() {
-        if !used.contains(&(i as i32)) {
-            continue;
-        }
-        let Some(mat) = slot.opt("material")? else {
-            continue;
-        };
-        let Some(tree) = mat.opt("node_tree")? else {
-            continue;
-        };
-        let names = match materials.entry(tree.0.to_bits()) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => e.insert(shader_uvs(tree)?),
-        };
-        required.extend(names.iter().cloned());
-    }
-    Ok(required)
+/// Per-pose cache. Keep RNA on the caller thread and share one readback
+/// across instances, material slots and image nodes.
+#[derive(Default)]
+struct Materials {
+    trees: HashMap<u64, Arc<Shader>>,
+    images: HashMap<u64, Option<Atlas>>,
 }
 
-fn shader_uvs(tree: R) -> Result<BTreeSet<String>, String> {
+#[derive(Default)]
+struct Shader {
+    required: BTreeSet<String>,
+    // Unknown coordinate transforms retain geometric diagnostics.
+    textures: Vec<(String, Option<R>, bool)>,
+    uv_procedural: bool,
+    attributes: Vec<String>,
+}
+
+#[derive(Default)]
+struct Bindings {
+    indices: Vec<i32>,
+    slots: Vec<Option<Arc<Shader>>>,
+    active: String,
+    render: String,
+}
+
+impl Bindings {
+    fn exempt(
+        &self,
+        i: usize,
+        layer: Option<&str>,
+        uv: [DVec2; 3],
+        images: &mut HashMap<u64, Option<Atlas>>,
+    ) -> bool {
+        let index = self.indices.get(i).copied().unwrap_or(0) as usize;
+        let Some(Some(shader)) = self.slots.get(index) else {
+            return false;
+        };
+        if shader.uv_procedural {
+            return false;
+        }
+        if shader.textures.is_empty() {
+            return true;
+        }
+        let mut sampled = false;
+        for (name, image, nearest) in &shader.textures {
+            let used = if name.is_empty() { &self.render } else { name };
+            if used != layer.unwrap_or(&self.active) {
+                continue;
+            }
+            let Some(image) = image else {
+                return false;
+            };
+            if uv
+                .iter()
+                .any(|p| !p.is_finite() || p.min_element() < 0. || p.max_element() >= 1.)
+            {
+                return false;
+            }
+            let atlas = images
+                .entry(image.0.to_bits())
+                .or_insert_with(|| Atlas::read(*image));
+            if !atlas.as_ref().is_some_and(|a| a.uniform(uv, *nearest)) {
+                return false;
+            }
+            sampled = true;
+        }
+        sampled
+    }
+}
+
+fn required_uvs(
+    ob: R,
+    mesh: R,
+    materials: &mut Materials,
+) -> Result<(BTreeSet<String>, Bindings), String> {
     let mut required = BTreeSet::new();
+    let mut bindings = Bindings::default();
+    let slots = ob.ptr("material_slots")?;
+    if slots.len()? == 0 {
+        return Ok((required, bindings));
+    }
+    let slots = slots.items()?;
+    // Every triangle of a single-slot mesh shares one binding.
+    let indices = if slots.len() == 1 {
+        Vec::new()
+    } else {
+        mesh.ptr("loop_triangles")?.ints("material_index", 1)?
+    };
+    let mut used = vec![slots.len() == 1; slots.len()];
+    for &i in &indices {
+        if let Some(v) = used.get_mut(i as usize) {
+            *v = true;
+        }
+    }
+    bindings.indices = indices;
+    for (i, slot) in slots.into_iter().enumerate() {
+        let Some(mat) = slot.opt("material")?.filter(|_| used[i]) else {
+            bindings.slots.push(None);
+            continue;
+        };
+        let shader = if let Some(tree) = mat.opt("node_tree")? {
+            match materials.trees.entry(tree.0.to_bits()) {
+                std::collections::hash_map::Entry::Occupied(e) => Arc::clone(e.get()),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    Arc::clone(e.insert(Arc::new(shader_uvs(tree)?)))
+                }
+            }
+        } else {
+            Arc::default()
+        };
+        required.extend(shader.required.iter().cloned());
+        // A shared tree can read a color layer on one mesh and a UV attribute on another.
+        let mut known = true;
+        for name in &shader.attributes {
+            if mesh.ptr("color_attributes")?.named(name)?.is_none() {
+                known = false;
+                break;
+            }
+        }
+        bindings.slots.push(known.then_some(shader));
+    }
+    Ok((required, bindings))
+}
+
+// Coordinates are atlas coordinates only for the identity transform.
+fn identity_mapping(node: R) -> Result<bool, String> {
+    let mapping = node.ptr("texture_mapping")?;
+    Ok(mapping.string("vector_type")? == "POINT"
+        && mapping.string("mapping")? == "FLAT"
+        && mapping.array("scale")? == [1.; 3]
+        && mapping.array("translation")? == [0.; 3]
+        && mapping.array("rotation")? == [0.; 3]
+        && !mapping.boolean("use_min")?
+        && !mapping.boolean("use_max")?
+        && mapping.string("mapping_x")? == "X"
+        && mapping.string("mapping_y")? == "Y"
+        && mapping.string("mapping_z")? == "Z")
+}
+
+fn shader_uvs(tree: R) -> Result<Shader, String> {
+    let mut shader = Shader::default();
     let mut pending: Vec<_> = shader::sockets(tree, "nodes")
         .into_iter()
         .filter(|&n| {
@@ -348,25 +530,62 @@ fn shader_uvs(tree: R) -> Result<BTreeSet<String>, String> {
                 && n.boolean("is_active_output").unwrap_or(false)
         })
         .flat_map(|n| shader::sockets(n, "inputs"))
+        .map(|s| (s, Vec::new()))
         .collect();
     let mut seen = std::collections::HashSet::new();
-    while let Some(socket) = pending.pop() {
-        let Some(feed) = shader::trace_back(socket) else {
+    while let Some((socket, mut groups)) = pending.pop() {
+        let Some(feed) = shader::trace_in(socket, &mut groups) else {
             continue;
         };
         let node = feed.node;
-        if !seen.insert(node.0.to_bits()) || node.boolean("mute").unwrap_or(false) {
+        if !seen.insert(socket_path(feed.socket, &groups)) || node.boolean("mute").unwrap_or(false)
+        {
             continue;
         }
-        if shader::node_kind(node) == "ShaderNodeTexImage"
-            && node.opt("image")?.is_some()
+        let kind = shader::node_kind(node);
+        if kind == "ShaderNodeUVMap"
+            || (kind == "ShaderNodeTexCoord" && feed.socket.string("name")? == "UV")
+        {
+            shader.uv_procedural = true;
+        } else if kind == "ShaderNodeAttribute" {
+            shader.attributes.push(node.string("attribute_name")?);
+        }
+        if kind == "ShaderNodeTexImage"
+            && let Some(image) = node.opt("image")?
             && let Some(v) = shader::input(node, "Vector")
         {
-            vector_sources(v, &mut required)?;
+            let mut names = BTreeSet::new();
+            vector_sources(v, &groups, &mut names)?;
+            let direct = !shader::is_linked(v)
+                || shader::trace_in(v, &mut groups.clone()).is_some_and(|f| {
+                    matches!(
+                        shader::node_kind(f.node).as_str(),
+                        "ShaderNodeUVMap" | "ShaderNodeTexCoord"
+                    )
+                });
+            let interpolation = node.string("interpolation")?;
+            let can_sample = direct
+                && node.string("projection")? == "FLAT"
+                && identity_mapping(node)?
+                && matches!(interpolation.as_str(), "Closest" | "Linear");
+            for name in names {
+                let atlas = can_sample.then_some(image);
+                shader.required.insert(name.clone());
+                shader
+                    .textures
+                    .push((name, atlas, interpolation == "Closest"));
+            }
+            if direct {
+                continue;
+            }
         }
-        pending.extend(shader::sockets(node, "inputs"));
+        pending.extend(
+            shader::sockets(node, "inputs")
+                .into_iter()
+                .map(|s| (s, groups.clone())),
+        );
     }
-    Ok(required)
+    Ok(shader)
 }
 
 // The mesh digest can be reused without copying its buffers only if there
@@ -425,7 +644,7 @@ struct Source {
     cached: Option<(Stamp, Arc<Mesh>)>,
 }
 
-pub(super) struct Sweep {
+pub(in crate::handlers::spatial) struct Sweep {
     scene: R,
     original: (i32, f32),
     camera: Option<R>,
@@ -474,7 +693,7 @@ impl Sweep {
         Ok(())
     }
 
-    pub fn read(
+    pub(super) fn read(
         &mut self,
         comparing: bool,
         compact: bool,
@@ -483,7 +702,7 @@ impl Sweep {
         let mut meshes = Vec::with_capacity(self.sources.len());
         let mut pending = Vec::with_capacity(self.sources.len());
         let mut local: Option<Local> = None;
-        let mut materials = Materials::new();
+        let mut materials = Materials::default();
         for (id, src) in self.sources.iter().enumerate() {
             let evaluated = src.object.call("evaluated_get", &[graph])?;
             if evaluated.boolean("hide_render")? || !evaluated.boolean("visible_camera")? {
@@ -518,6 +737,7 @@ impl Sweep {
             }
         }
         drop(local);
+        drop(materials);
         let total = pending
             .iter()
             .map(|(_, _, p)| p.mesh.faces.len())
@@ -553,6 +773,13 @@ impl Sweep {
 impl Drop for Sweep {
     fn drop(&mut self) {
         let _ = self.finish();
+        // Frame seeks, mesh evaluation and restoration can all set the RNA
+        // write bit. The script boundary has already recorded caller writes.
+        // Drain only our temporary writes while the binding is still alive,
+        // including on an early error or unwind.
+        if crate::handlers::script::rna_active() {
+            blender_sys::rna::sync(false);
+        }
     }
 }
 
@@ -560,9 +787,9 @@ pub(super) fn failed(e: String) -> CommandError {
     CommandError::new(ErrorCode::BlenderError, format!("Lint: {e}"))
 }
 
-pub(super) fn with_sweep(
-    scan: impl FnOnce(&mut Sweep) -> Result<(), CommandError>,
-) -> Result<(), CommandError> {
+pub(in crate::handlers::spatial) fn with_sweep<T>(
+    scan: impl FnOnce(&mut Sweep) -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
     let _handles = Handles::acquire().map_err(failed)?;
     let scene = R::context().and_then(|c| c.ptr("scene")).map_err(failed)?;
     let mut sweep = Sweep {

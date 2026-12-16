@@ -54,10 +54,11 @@ pub(super) fn current(prefix: &Path) -> Result<Option<String>> {
     if !target.join("bin").join(binary("ba")).is_file() {
         return Ok(None);
     }
-    Ok(target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(str::to_owned))
+    Ok(target.file_name().and_then(|n| n.to_str()).map(|name| {
+        name.split_once('~')
+            .map_or(name, |(version, _)| version)
+            .to_owned()
+    }))
 }
 
 #[cfg(unix)]
@@ -262,52 +263,34 @@ pub fn point(prefix: &Path, version: &str, stage: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn replace(new: &Path, target: &Path, _versions: &Path) -> Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let a = CString::new(new.as_os_str().as_bytes())?;
-    let b = CString::new(target.as_os_str().as_bytes())?;
-    // SAFETY: these NUL-terminated paths remain valid for the syscall. The
-    // displaced directory goes back into the private staging tree.
-    #[cfg(target_os = "linux")]
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            a.as_ptr(),
-            libc::AT_FDCWD,
-            b.as_ptr(),
-            libc::RENAME_EXCHANGE,
-        )
+/// Published trees are immutable: a broker may still spawn its verifier
+/// and children from the old generation until its last receipt is durable.
+/// '~' is outside the release version alphabet. The private staging nonce
+/// distinguishes repairs without changing the logical version in receipts.
+fn activate(prefix: &Path, version: &str, managed: bool, new: &Path, stage: &Path) -> Result<()> {
+    let versions = prefix.join("versions");
+    let target = versions.join(version);
+    let generation = if present(&target)? {
+        plain_dir(&target)?;
+        ensure!(
+            managed && target.join("bin").join(binary("ba")).is_file(),
+            "Refusing to replace an unrelated version directory"
+        );
+        let nonce = stage
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("invalid update generation")?;
+        format!("{version}~{nonce}")
+    } else {
+        version.to_owned()
     };
-    #[cfg(target_os = "macos")]
-    let result = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) };
-    if result != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn replace(new: &Path, target: &Path, versions: &Path) -> Result<()> {
-    let exe = target.join("bin/ba.exe");
-    let running = std::env::current_exe()?.canonicalize()? == exe.canonicalize()?;
-    let old = versions.join("ba.exe.old");
-    let backup = new.with_file_name("displaced");
-    if running {
-        ensure!(!present(&old)?, "A previous updater is still running");
-        fs::rename(&exe, &old).context("Moving the running ba.exe aside")?;
-    }
-    let result = fs::rename(target, &backup).and_then(|()| {
-        fs::rename(new, target).inspect_err(|_| {
-            let _ = fs::rename(&backup, target);
-        })
-    });
-    if result.is_err() && running {
-        fs::rename(old, exe)?;
-    }
-    result?;
-    Ok(())
+    let destination = versions.join(&generation);
+    ensure!(
+        !present(&destination)?,
+        "installation generation already exists"
+    );
+    fs::rename(new, destination)?;
+    point(prefix, &generation, stage)
 }
 
 pub(super) fn cleanup(_prefix: &Path) -> Result<()> {
@@ -378,18 +361,7 @@ pub(super) fn apply(
         "root":ba_supervisor::paths::display_path(prefix),"install_dir":ba_supervisor::paths::display_path(&options.bin)}).to_string();
     text.push('\n');
     fs::write(&receipt, text)?;
-    let target = versions.join(&release.version);
-    if present(&target)? {
-        plain_dir(&target)?;
-        ensure!(
-            managed && target.join("bin").join(binary("ba")).is_file(),
-            "Refusing to replace an unrelated version directory"
-        );
-        replace(&new, &target, &versions)?;
-    } else {
-        fs::rename(new, &target)?;
-    }
-    point(prefix, &release.version, stage.path())?;
+    activate(prefix, &release.version, managed, &new, stage.path())?;
     fs::rename(receipt, prefix.join("install.json"))?;
     for (tmp, path) in links {
         fs::rename(tmp, path)?;

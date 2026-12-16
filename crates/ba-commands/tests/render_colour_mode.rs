@@ -4,7 +4,6 @@
 //! transparency, not its channel count, and takes a one-channel PNG.
 //! Cycles on the CPU, so it runs without a GPU.
 
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -46,7 +45,9 @@ fn decoded(path: &Path) -> image::DynamicImage {
 /// One Blender per process, so every case shares one test.
 #[test]
 fn still_and_sequence_frames_use_the_scenes_colour_mode() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -158,5 +159,4 @@ fn still_and_sequence_frames_use_the_scenes_colour_mode() {
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
-    });
 }

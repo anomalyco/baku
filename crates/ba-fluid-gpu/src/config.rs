@@ -429,7 +429,7 @@ pub struct LiquidConfig {
     pub surface_tension: f32,
     /// APIC/FLIP blend factor (0.0 = pure APIC, 0.95 = FLIP-dominant; 1.0 = FLIP velocity increments).
     pub flip_ratio: f32,
-    /// Number of Red-Black SOR pressure projection iterations per substep (0 disables grid pressure solve).
+    /// SOR sweep budget. V6 maps this to at most 4–6 V-cycles; 0 disables projection.
     pub pressure_iters: u32,
     /// SOR relaxation factor `omega` in (1.0, 1.95).
     pub sor_omega: f32,
@@ -455,6 +455,14 @@ pub struct LiquidConfig {
     /// Meter continuous jets by the positive nozzle-relative normal flux.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub metered_inlet: bool,
+    /// Seed continuous jets after the step of each frame, metered, with a
+    /// plug one frame of travel long: every sampled frame shows the column
+    /// leaving the jet origin, and nothing is ever seeded behind it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lip_inlet: bool,
+    /// Opt in to the multigrid, particle and surface quality path.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub v6: bool,
 }
 
 /// Default capacity, independent of the number emitted or actually resident.
@@ -467,11 +475,12 @@ impl Default for LiquidConfig {
 }
 
 impl LiquidConfig {
-    /// Blood retains ballistic droplets independently of optional froth.
+    /// V6 gates all secondary resources on foam. The legacy arterial recipe
+    /// retains its independent spray for existing bakes.
     pub fn uses_whitewater(&self) -> bool {
         self.whitewater.enabled
             && self.whitewater.max_particles > 0
-            && (self.foam.enabled || self.preset == LiquidPreset::ArterialBlood)
+            && (self.foam.enabled || (!self.v6 && self.preset == LiquidPreset::ArterialBlood))
     }
 
     pub fn uses_foam(&self) -> bool {
@@ -505,6 +514,8 @@ impl LiquidConfig {
                 foam: FoamConfig::from_preset(preset),
                 mixing_rate: 0.0,
                 metered_inlet: false,
+                lip_inlet: false,
+                v6: false,
             },
             LiquidPreset::ArterialBlood => Self {
                 preset,
@@ -532,6 +543,8 @@ impl LiquidConfig {
                 foam: FoamConfig::from_preset(preset),
                 mixing_rate: 0.0,
                 metered_inlet: false,
+                lip_inlet: false,
+                v6: false,
             },
             LiquidPreset::ThickBlood => Self {
                 preset,
@@ -554,6 +567,8 @@ impl LiquidConfig {
                 foam: FoamConfig::from_preset(preset),
                 mixing_rate: 0.0,
                 metered_inlet: false,
+                lip_inlet: false,
+                v6: false,
             },
             LiquidPreset::Ooze => Self {
                 preset,
@@ -579,6 +594,8 @@ impl LiquidConfig {
                 foam: FoamConfig::from_preset(preset),
                 mixing_rate: 0.0,
                 metered_inlet: false,
+                lip_inlet: false,
+                v6: false,
             },
             LiquidPreset::Honey => Self {
                 preset,
@@ -604,6 +621,8 @@ impl LiquidConfig {
                 foam: FoamConfig::from_preset(preset),
                 mixing_rate: 0.0,
                 metered_inlet: false,
+                lip_inlet: false,
+                v6: false,
             },
             LiquidPreset::Slime => Self {
                 preset,
@@ -743,6 +762,42 @@ pub struct WhitewaterConfig {
     /// Radius in metres. Independent of the particle support radius.
     pub radius_min_m: f32,
     pub radius_max_m: f32,
+    /// Spray torn off a fast free surface by the air. A free jet has no
+    /// crest and no impact, so without this it sheds nothing until it lands.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub air_shear: Option<AirShearConfig>,
+}
+
+/// Aerodynamic stripping of a free surface: the atomisation of a hose jet.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AirShearConfig {
+    /// Drops per surface cell per second once fully developed (s^-1).
+    pub rate: f32,
+    /// Gas Weber number `1.2 |v - wind|² dx / surface_tension` at which
+    /// stripping starts; it is fully developed at four times this.
+    pub weber: f32,
+    /// Share of its slip against the air that a drop gets along the outward
+    /// normal. The drag (`air_drag`, by radius) then opens the cone.
+    pub eject: f32,
+}
+
+impl Default for AirShearConfig {
+    fn default() -> Self {
+        Self {
+            rate: 60.0,
+            weber: 40.0,
+            eject: 0.12,
+        }
+    }
+}
+
+impl AirShearConfig {
+    pub fn validate(&self) -> FluidResult<()> {
+        check_finite_range("whitewater.air_shear.rate", self.rate, 0.0, 512.0)?;
+        check_finite_range("whitewater.air_shear.weber", self.weber, 0.01, 1e6)?;
+        check_finite_range("whitewater.air_shear.eject", self.eject, 0.0, 2.0)
+    }
 }
 
 impl Default for WhitewaterConfig {
@@ -756,6 +811,7 @@ impl Default for WhitewaterConfig {
             lifetime_s: 1.5,
             radius_min_m: 0.00009,
             radius_max_m: 0.0011,
+            air_shear: None,
         }
     }
 }
@@ -771,6 +827,7 @@ impl WhitewaterConfig {
             lifetime_s: 2.0,
             radius_min_m: 0.00012,
             radius_max_m: 0.00125,
+            air_shear: None,
         }
     }
 
@@ -801,6 +858,9 @@ impl WhitewaterConfig {
         )?;
         check_finite_range("whitewater.air_drag", self.air_drag, 0.0, 100.0)?;
         check_finite_range("whitewater.lifetime_s", self.lifetime_s, 0.01, 600.0)?;
+        if let Some(shear) = &self.air_shear {
+            shear.validate()?;
+        }
         Ok(())
     }
 }
@@ -1171,6 +1231,35 @@ impl Default for DomainConfig {
     }
 }
 
+/// Why a requested half-pitch surface was lowered to the pressure pitch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SurfaceFallback {
+    #[error(
+        "fine surface scratch ({samples} samples including halo, {bytes} bytes including page tables) exceeds GPU {name} ({limit} bytes)"
+    )]
+    Device {
+        samples: u64,
+        bytes: u64,
+        name: &'static str,
+        limit: u64,
+    },
+    #[error(
+        "estimated scene allocation at scale 2 ({bytes} bytes) exceeds memory_budget.max_vram_bytes ({limit} bytes)"
+    )]
+    Budget { bytes: u64, limit: u64 },
+}
+
+impl SurfaceFallback {
+    pub fn fix_hint(self) -> &'static str {
+        match self {
+            Self::Device { .. } => "Reduce domain resolution or set meshing.surface_scale: 1.",
+            Self::Budget { .. } => {
+                "Lower the resolution, set meshing.surface_scale: 1 or raise memory_budget.max_vram_bytes."
+            }
+        }
+    }
+}
+
 impl DomainConfig {
     /// Uniform voxel size `dx` derived from the longest domain axis / resolution.
     pub fn voxel_size(&self) -> f32 {
@@ -1253,21 +1342,42 @@ impl DomainConfig {
     /// exceed either the scene budget or one adapter binding. Never shrink
     /// the MAC domain or silently publish a truncated surface.
     pub fn effective_surface_scale(&self, binding_limit: u64) -> u32 {
-        let scale = self.meshing.surface_scale;
-        if scale != 2 || !self.meshing.enabled || self.mode == SolverMode::Gas {
-            return scale;
-        }
-        let fine = self.bytes_at(2);
-        let coarse = self.bytes_at(1);
-        let largest = (self.surface_pages() + 1) * 512 * 16 + self.page_header_bytes();
-        if (fine > self.memory_budget.max_vram_bytes && coarse < fine)
-            || (largest > binding_limit
-                && self.total_cells().unwrap_or(u64::MAX).saturating_mul(16) <= binding_limit)
-        {
+        if self.surface_fallback(binding_limit, u64::MAX).is_some() {
             1
         } else {
-            2
+            self.meshing.surface_scale
         }
+    }
+
+    /// Use the same page count and byte layout as allocation. A hardware
+    /// constraint takes precedence: buying more scene budget cannot fix it.
+    pub fn surface_fallback(&self, binding: u64, buffer: u64) -> Option<SurfaceFallback> {
+        if self.liquid.v6
+            || self.meshing.surface_scale != 2
+            || !self.meshing.enabled
+            || self.mode == SolverMode::Gas
+        {
+            return None;
+        }
+        let samples = (self.surface_pages() + 1) * 512;
+        let bytes = (samples * 16).saturating_add(self.page_header_bytes());
+        let limit = binding.min(buffer);
+        if bytes > limit && self.total_cells()?.saturating_mul(16) <= limit {
+            return Some(SurfaceFallback::Device {
+                samples,
+                bytes,
+                limit,
+                name: if binding <= buffer {
+                    "max_storage_buffer_binding_size"
+                } else {
+                    "max_buffer_size"
+                },
+            });
+        }
+        let bytes = self.bytes_at(2);
+        let limit = self.memory_budget.max_vram_bytes;
+        (bytes > limit && self.bytes_at(1) < bytes)
+            .then_some(SurfaceFallback::Budget { bytes, limit })
     }
 
     fn page_header_bytes(&self) -> u64 {
@@ -1295,7 +1405,9 @@ impl DomainConfig {
                 .into_iter()
                 .map(|n| u64::from(n) + 1)
                 .fold(1u64, u64::saturating_mul);
-            grid_bytes = grid_bytes.saturating_add(faces.saturating_sub(cells).saturating_mul(80));
+            grid_bytes = grid_bytes
+                .saturating_add(faces.saturating_sub(cells).saturating_mul(80))
+                .saturating_add(crate::liquid_solver::COLLIDER_SLAB_BYTES);
         }
         let particle_bytes = if matches!(self.mode, SolverMode::Liquid | SolverMode::Coupled) {
             let cap = u64::from(self.liquid.max_particles);
@@ -1321,6 +1433,12 @@ impl DomainConfig {
         } else {
             0
         };
+        let other = grid_bytes
+            .saturating_add(particle_bytes)
+            .saturating_add(crate::liquid_solver::v6_bytes(self));
+        if self.liquid.v6 && scale == 2 && self.meshing.enabled && self.mode != SolverMode::Gas {
+            return other.saturating_add(self.v6_surface_bytes(other));
+        }
         let mesh_bytes = if self.meshing.enabled
             && matches!(self.mode, SolverMode::Liquid | SolverMode::Coupled)
         {
@@ -1344,9 +1462,7 @@ impl DomainConfig {
         } else {
             0
         };
-        grid_bytes
-            .saturating_add(particle_bytes)
-            .saturating_add(mesh_bytes)
+        other.saturating_add(mesh_bytes)
     }
 
     /// Validate all fields strictly (rejecting NaN, Inf, zero/negative volumes, out-of-range caps, OOM).

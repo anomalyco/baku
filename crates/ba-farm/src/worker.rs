@@ -32,6 +32,8 @@ pub trait Renderer: Send + Sync + 'static {
     }
     /// A capability is not a credit until the installed backend renders a
     /// local reference under the exact same containment and admission.
+    /// Only Failed means an admitted reference rejected this backend.
+    /// LocalPriority is temporary; NoSandbox is not evidence against a GPU.
     fn warmup(&self) -> impl Future<Output = Result<(), Reason>> + Send {
         std::future::ready(Ok(()))
     }
@@ -48,7 +50,12 @@ pub trait Renderer: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<u8>, Reason>> + Send;
 }
 
-pub(crate) fn capacity(logical: u64, quota: Option<u64>, free: u64) -> Option<(bool, u64, u64)> {
+pub(crate) fn capacity(
+    logical: u64,
+    quota: Option<u64>,
+    free: u64,
+    runtime: u64,
+) -> Option<(bool, u64, u64)> {
     if let Some(limit) = quota
         && logical > limit
     {
@@ -61,7 +68,8 @@ pub(crate) fn capacity(logical: u64, quota: Option<u64>, free: u64) -> Option<(b
     } else {
         1
     };
-    let required = logical * copies + logical.min(crate::store::DEFAULT_BUDGET);
+    let required =
+        (logical * copies + logical.min(crate::store::DEFAULT_BUDGET)).saturating_add(runtime);
     (required > free).then_some((false, required, free))
 }
 
@@ -89,7 +97,9 @@ pub struct Worker<R> {
     spool: PathBuf,
     quota: Option<u64>,
     renderer: R,
+    runtime_bytes: u64,
     probe_retry: bool,
+    upgrading: Box<dyn Fn() -> bool + Send + Sync>,
     status: Mutex<Status>,
 }
 
@@ -120,7 +130,9 @@ impl<R: Renderer> Worker<R> {
             trust: Mutex::new(trust),
             cohort,
             renderer,
+            runtime_bytes: 0,
             probe_retry: false,
+            upgrading: Box::new(|| false),
             cache,
             spool,
             quota: None,
@@ -149,8 +161,25 @@ impl<R: Renderer> Worker<R> {
         self
     }
 
+    /// A latched upgrade is checked under the lease fence, never as
+    /// renderer pressure (which would cancel an in-flight frame).
+    pub fn with_upgrade_check(mut self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.upgrading = Box::new(check);
+        self
+    }
+
+    pub fn upgrade_ready(&self) -> bool {
+        let status = self.status.lock().unwrap();
+        (self.upgrading)() && status.leased.is_empty()
+    }
+
+    pub fn with_runtime_bytes(mut self, bytes: u64) -> Self {
+        self.runtime_bytes = bytes;
+        self
+    }
+
     pub fn probe_failed(&self) -> bool {
-        self.status.lock().unwrap().reason == Some("no_sandbox")
+        self.status.lock().unwrap().reason == Some("backend_failed")
     }
 
     pub fn retry_probe(
@@ -163,7 +192,7 @@ impl<R: Renderer> Worker<R> {
         ensure!(
             self.probe_retry
                 && status.conn.is_none()
-                && status.reason == Some("no_sandbox")
+                && status.reason == Some("backend_failed")
                 && cohort.valid(),
             "no failed probe to retry"
         );
@@ -193,6 +222,10 @@ impl<R: Renderer> Worker<R> {
             "rtt_ms":rtt.map(|d|d.as_millis()),"rtt_us":rtt.map(|d|d.as_micros()),
             "cache_hit_bytes":s.hits,"input_bytes_sent":s.input
         }],"jobs":[]})
+    }
+
+    pub fn is_paired(&self) -> bool {
+        self.trust.lock().unwrap().is_paired()
     }
 
     pub fn home(&self) -> Option<EndpointId> {
@@ -309,7 +342,9 @@ impl<R: Renderer> Worker<R> {
         let mut status = self.status.lock().unwrap();
         status.conn = None;
         status.leased.clear();
-        status.state = if self.renderer.contained() && status.reason != Some("no_sandbox") {
+        status.state = if self.renderer.contained()
+            && !matches!(status.reason, Some("no_sandbox" | "cache_full"))
+        {
             "warming"
         } else {
             "unavailable"
@@ -324,20 +359,22 @@ impl<R: Renderer> Worker<R> {
                 status.state = "unavailable";
                 status.reason = Some("no_sandbox");
             }
-            if self.probe_retry {
-                return Ok(());
-            }
             link.send(Message::Error {
                 reason: Reason::NoSandbox,
             })
             .await?;
-            let _ = link.conn.closed().await;
+            // A previous home may keep heartbeating after NoSandbox.
+            // Only wait briefly for delivery before returning to backoff.
+            let _ = timeout(crate::link::BEAT, link.conn.closed()).await;
             return Ok(());
         }
         let mut previous = None;
         let mut warmed = false;
         let mut pressure = tokio::time::interval(Duration::from_millis(250));
         loop {
+            if (self.upgrading)() {
+                return Ok(());
+            }
             let mut busy = self.renderer.busy();
             if busy && warmed {
                 self.renderer.retire().await;
@@ -346,8 +383,10 @@ impl<R: Renderer> Worker<R> {
             if !busy && !warmed {
                 {
                     let mut status = self.status.lock().unwrap();
-                    status.state = "warming";
-                    status.reason = None;
+                    if previous != Some(true) {
+                        status.state = "warming";
+                        status.reason = None;
+                    }
                     status.leased.clear();
                 }
                 let probe = tokio::select! {
@@ -357,20 +396,29 @@ impl<R: Renderer> Worker<R> {
                 match probe {
                     Ok(()) => warmed = true,
                     Err(Reason::LocalPriority) => busy = true,
-                    Err(_) => {
+                    Err(reason) => {
+                        let failed = reason == Reason::Failed;
                         {
                             let mut status = self.status.lock().unwrap();
                             status.state = "unavailable";
-                            status.reason = Some("no_sandbox");
+                            status.reason = Some(match reason {
+                                Reason::Failed => "backend_failed",
+                                Reason::CacheFull => "cache_full",
+                                _ => "no_sandbox",
+                            });
                         }
-                        if self.probe_retry {
+                        if failed && self.probe_retry {
                             return Ok(());
                         }
                         link.send(Message::Error {
-                            reason: Reason::NoSandbox,
+                            reason: if reason == Reason::CacheFull {
+                                reason
+                            } else {
+                                Reason::NoSandbox
+                            },
                         })
                         .await?;
-                        let _ = link.conn.closed().await;
+                        let _ = timeout(crate::link::BEAT, link.conn.closed()).await;
                         return Ok(());
                     }
                 }
@@ -425,6 +473,9 @@ impl<R: Renderer> Worker<R> {
                 attempt: None,
                 ordinal: None,
             };
+            if (self.upgrading)() {
+                return Ok(());
+            }
             if self.renderer.busy() {
                 link.send(Message::Decline {
                     offer,
@@ -489,7 +540,9 @@ impl<R: Renderer> Worker<R> {
             .await?;
             return Ok(None);
         };
-        if let Some((quota, required, available)) = capacity(logical, self.quota, free) {
+        if let Some((quota, required, available)) =
+            capacity(logical, self.quota, free, self.runtime_bytes)
+        {
             self.status.lock().unwrap().refusal = Some(capacity_detail(quota, required, available));
             link.send(Message::Capacity {
                 offer,
@@ -631,6 +684,9 @@ impl<R: Renderer> Worker<R> {
             );
             {
                 let mut s = self.status.lock().unwrap();
+                if (self.upgrading)() {
+                    return Ok(());
+                }
                 s.state = "rendering";
                 s.leased = units.iter().map(|u| u.frame).collect();
             }
@@ -648,6 +704,11 @@ impl<R: Renderer> Worker<R> {
                 let ms = start.elapsed().as_millis() as u64;
                 self.return_image(link, work, attempt, unit, png, ms)
                     .await?;
+            }
+            // All units now have durable receipts, including the last one.
+            self.status.lock().unwrap().leased.clear();
+            if (self.upgrading)() {
+                return Ok(());
             }
         }
     }
@@ -828,9 +889,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cold_runtime_can_exhaust_disk_even_when_scene_fits() {
+        let (scene, free, runtime) = (200 << 20, 1024 << 20, 900 << 20);
+        assert!(capacity(scene, None, free, 0).is_none());
+        let (quota, required, available) = capacity(scene, None, free, runtime).unwrap();
+        assert!(!quota && required >= 1300 << 20 && available == free);
+    }
+
+    #[test]
     fn quota_and_filesystem_are_distinct_byte_limits() {
         let size = 2_801_826_229;
-        let (quota, required, available) = capacity(size, None, 500).unwrap();
+        let (quota, required, available) = capacity(size, None, 500, 0).unwrap();
         assert!(!quota);
         let copies = if cfg!(any(windows, target_os = "macos")) {
             3
@@ -844,9 +913,9 @@ mod tests {
             })
         );
         assert_eq!(
-            capacity(size, Some(size - 1), u64::MAX),
+            capacity(size, Some(size - 1), u64::MAX, 0),
             Some((true, size, size - 1))
         );
-        assert!(capacity(size, Some(size), required).is_none());
+        assert!(capacity(size, Some(size), required, 0).is_none());
     }
 }

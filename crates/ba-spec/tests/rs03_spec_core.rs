@@ -647,6 +647,7 @@ fn mutating_and_image_flags_are_accurate() {
         ("job.wait", false, false),
         ("job.cancel", true, false),
         ("mesh.bmesh_ops", true, false),
+        ("mesh.sculpt_strokes", true, false),
         ("render.frame", false, true),
         ("render.contact_sheet", false, true),
         ("render.sequence", false, false),
@@ -658,11 +659,17 @@ fn mutating_and_image_flags_are_accurate() {
         ("asset.catalog", false, false),
         ("asset.export", false, false),
         ("image.save", false, false),
+        ("image.stats", false, false),
+        ("image.diff", false, false),
+        ("export.glb", false, false),
+        ("texture.project", false, false),
+        ("texture.extract", false, false),
+        ("texture.delight", false, false),
         ("schema.search", false, false),
         ("schema.describe", false, false),
         ("script.run", true, true),
     ];
-    assert_eq!(expectations.len(), 37);
+    assert_eq!(expectations.len(), 44);
     for (name, mutating, returns_image) in expectations {
         let spec = registry()
             .get(name)

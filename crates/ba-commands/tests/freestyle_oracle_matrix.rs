@@ -3,7 +3,6 @@
 //! Rust Parameter Editor, zero Python) and stock Blender 5.3.0 (`~/opt/blender/blender -b`) on
 //! Cycles CPU, asserting exact 0-pixel parity.
 
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -121,7 +120,9 @@ fn clear_linesets_js() -> &'static str {
 
 #[test]
 fn freestyle_39_modifiers_and_options_match_stock() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let Some(stock) = stock_blender_bin() else {
         eprintln!("skipping: stock Blender not found at ~/opt/blender/blender");
         return;
@@ -697,5 +698,4 @@ Operators.create(TrueUP1D(), [BackboneStretcherShader(6.0), TipRemoverShader(3.0
     );
 
     let _ = std::fs::remove_dir_all(&dir);
-    });
 }

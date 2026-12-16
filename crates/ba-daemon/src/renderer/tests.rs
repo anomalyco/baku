@@ -50,9 +50,7 @@ fn peer() {
     };
     let bytes = std::fs::read(task.scratch.join(".render.blend")).unwrap();
     assert_eq!(
-        ba_commands::blend_digest::digest_blend(&bytes, &[])
-            .unwrap()
-            .global,
+        ba_commands::blend_digest::worker_digest(&bytes).unwrap(),
         digest
     );
     // A cached frame precedes the remaining write. The private plan
@@ -729,4 +727,76 @@ fn rejected_render_names_the_changed_datablock_and_field() {
     let diff = &err.details.unwrap()["first_difference"];
     assert_eq!(diff["name"], "Vignette");
     assert_eq!(diff["section"], "bNode.custom1");
+}
+
+#[cfg(feature = "farm")]
+#[test]
+fn cancelled_publisher_rolls_back_before_returning_to_author() {
+    use ba_commands::handlers::render::PUBLISH_STAGE;
+    use std::fs;
+    const NAME: &str = "renderer::tests::cancelled_publisher_rolls_back_before_returning_to_author";
+    let root = ba_protocol::platform::runtime_dir();
+    match std::env::var(STALL_ROLE).as_deref() {
+        Ok("publisher") => {
+            let mut socket = inherited().unwrap();
+            assert!(matches!(next(&mut socket), Request::Execute(..)));
+            let files = ["one", "two"].map(|name| (root.join("src"), root.join(name)));
+            ba_supervisor::farm::publication::publish(&root, &files, || {
+                if fs::read(root.join("one")).unwrap() == b"new" {
+                    write_frame(&mut &socket, &step(PUBLISH_STAGE)).unwrap();
+                    // The author must kill this process between renames.
+                    let _: Result<Option<Request>, _> = read_frame(&mut &socket);
+                }
+                false
+            })
+            .unwrap();
+        }
+        Ok("author") => {
+            fs::write(root.join("src"), b"new").unwrap();
+            for name in ["one", "two"] {
+                fs::write(root.join(name), b"old").unwrap();
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            let scope = Arc::new(jobs::JobScope::new("test", cancel.clone(), move |e| {
+                if e.stage == PUBLISH_STAGE {
+                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }));
+            let mut local = Local::new(&Default::default());
+            local.lane = Some(stall_lane(NAME, "publisher", None));
+            let result = jobs::with_job_scope(scope, || {
+                local.execute(Task {
+                    farm_job: None,
+                    op: Operation::Sequence,
+                    params: json!({}),
+                    scene: Scene::Exact {
+                        revision: 1,
+                        digest: 0,
+                    },
+                    scratch: root.clone(),
+                    config: BaConfig {
+                        farm: true,
+                        ..Default::default()
+                    },
+                    frames: Some((1, 1)),
+                    freestyle_scripts_trusted: false,
+                })
+            });
+            assert!(matches!(result,Err(e) if e.code==ErrorCode::JobCancelled));
+            for name in ["one", "two"] {
+                assert_eq!(fs::read(root.join(name)).unwrap(), b"old");
+            }
+            assert!(!root.join("farm/finish.journal").exists());
+        }
+        _ => {
+            let dir = tempfile::tempdir().unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--nocapture"])
+                .env(STALL_ROLE, "author")
+                .env("BAKU_RUNTIME_DIR", dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    }
 }

@@ -95,6 +95,7 @@ pub(super) fn write(doc: &mut Doc, node: R, channels: &str) -> Result<Value> {
 
     let source = match image_index(doc, &image, channels) {
         Ok(index) => index,
+        Err(error) if doc.opt("confine_sources", false) => return Err(error),
         Err(error) => {
             doc.warnings
                 .push(format!("image texture '{name}': {error}"));
@@ -157,11 +158,14 @@ pub(super) fn combine(doc: &mut Doc, first: R, second: R, alpha: bool) -> Result
     // Stock names a combined image after its sources in socket order, joined by a hyphen:
     // metallic before roughness, base color before alpha.
     let (first_name, second_name) = (left.string("name")?, right.string("name")?);
-    let key = if alpha {
+    let mut key = if alpha {
         format!("{first_name}-{second_name}|{alpha}")
     } else {
         format!("{second_name}-{first_name}|{alpha}")
     };
+    for image in [&left, &right] {
+        key.push_str(&source_identity(image, &image.string("filepath")?)?);
+    }
     if let Some(&index) = doc.images.get(&key) {
         return info(doc, first, index);
     }
@@ -170,8 +174,8 @@ pub(super) fn combine(doc: &mut Doc, first: R, second: R, alpha: bool) -> Result
     } else {
         Channels::Roughness
     };
-    let (w, h, data) = pixel_rgba(&left, channels)?;
-    let (w2, h2, data2) = pixel_rgba(&right, Channels::Metallic)?;
+    let (w, h, data) = pixel_rgba(doc, &left, channels)?;
+    let (w2, h2, data2) = pixel_rgba(doc, &right, Channels::Metallic)?;
     let width = w.max(w2);
     let height = h.max(h2);
     let resize = |w, h, data| -> Result<image::RgbaImage> {
@@ -204,6 +208,7 @@ pub(super) fn combine(doc: &mut Doc, first: R, second: R, alpha: bool) -> Result
 pub(super) fn maps(doc: &mut Doc, slots: &[(R, usize, usize)]) -> Result<Value> {
     let mut images = vec![];
     let mut names = vec![];
+    let mut sources = String::new();
     let mut size = (0, 0);
     for &(node, src, dst) in slots {
         let image = node.ptr("image")?;
@@ -211,7 +216,8 @@ pub(super) fn maps(doc: &mut Doc, slots: &[(R, usize, usize)]) -> Result<Value> 
         if !names.contains(&name) {
             names.push(name);
         }
-        let (w, h, data) = pixel_rgba(&image, Channels::Orm)?;
+        sources.push_str(&source_identity(&image, &image.string("filepath")?)?);
+        let (w, h, data) = pixel_rgba(doc, &image, Channels::Orm)?;
         if size != (0, 0) && size != (w, h) {
             return Ok(Value::Null);
         }
@@ -219,7 +225,7 @@ pub(super) fn maps(doc: &mut Doc, slots: &[(R, usize, usize)]) -> Result<Value> 
         images.push((data, src, dst));
     }
     let key = format!(
-        "{}|{:?}",
+        "{}|{:?}{sources}",
         names.join("-"),
         slots.iter().map(|v| (v.1, v.2)).collect::<Vec<_>>()
     );
@@ -247,11 +253,12 @@ fn image_index(doc: &mut Doc, image: &R, channels: Channels) -> Result<usize> {
         && image.string("source")? == "TILED"
     {
         let filename = filepath.replace("<UDIM>", &tile.to_string());
-        let key = format!("{filename}|{tile}");
+        let key = format!("{filename}|{tile}{}", source_identity(image, &filename)?);
         if let Some(&index) = doc.images.get(&key) {
             return Ok(index);
         }
-        let bytes = read_file(&filename).ok_or_else(|| format!("missing tile {filename}"))?;
+        let bytes =
+            read_file(doc, image, &filename)?.ok_or_else(|| format!("missing tile {filename}"))?;
         let mime = sniff(&bytes).ok_or_else(|| format!("unsupported image tile {filename}"))?;
         return doc.image(&key, mime, bytes);
     }
@@ -266,7 +273,11 @@ fn image_index(doc: &mut Doc, image: &R, channels: Channels) -> Result<usize> {
     } else {
         &name
     };
-    let key = format!("{name}|{filepath}|{}|{colorspace}", channels.label());
+    let key = format!(
+        "{name}|{filepath}|{}|{colorspace}{}",
+        channels.label(),
+        source_identity(image, &filepath)?
+    );
     if let Some(&index) = doc.images.get(&key) {
         return Ok(index);
     }
@@ -298,7 +309,7 @@ fn gather(doc: &Doc, image: &R, channels: Channels) -> Result<(&'static str, Vec
     let file = if !from_file || image.boolean("is_dirty")? || packed {
         None
     } else {
-        read_file(&image.string("filepath")?)
+        read_file(doc, image, &image.string("filepath")?)?
     };
 
     if let Some(bytes) = &file {
@@ -320,7 +331,7 @@ fn gather(doc: &Doc, image: &R, channels: Channels) -> Result<(&'static str, Vec
     let decoded = file.as_deref().and_then(decode_rgba);
     let (width, height, rgba) = match decoded {
         Some(decoded) => decoded,
-        None => pixel_rgba(image, channels)?,
+        None => pixel_rgba(doc, image, channels)?,
     };
     let packed = pack(&rgba, channels);
     if (image.string("file_format")? == "JPEG" || packed_source_jpeg(image)?) && !channels.rewrite()
@@ -366,17 +377,50 @@ fn resolve(blend: &str, filepath: &str) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
-fn read_file(filepath: &str) -> Option<Vec<u8>> {
-    if filepath.is_empty() {
-        return None;
+/// A linked image belongs to its library, possibly linked through
+/// another library. Resolve each // relative to that file's owner.
+fn source_owner(image: &R) -> Result<PathBuf> {
+    let mut owner = image.opt("library")?;
+    let mut chain = Vec::new();
+    while let Some(library) = owner {
+        if chain.len() >= 64 {
+            return Err("library chain too deep".into());
+        }
+        chain.push(library.string("filepath")?);
+        owner = library.opt("parent")?;
     }
-    let blend = R::data()
-        .ok()
-        .and_then(|data| data.string("filepath").ok())
-        .unwrap_or_default();
-    std::fs::read(resolve(&blend, filepath))
-        .ok()
-        .filter(|bytes| !bytes.is_empty())
+    let mut base = PathBuf::from(R::data()?.string("filepath")?);
+    for name in chain.iter().rev().map(String::as_str) {
+        base = resolve(&base.to_string_lossy(), name);
+    }
+    Ok(base)
+}
+
+fn source_path(image: &R, filepath: &str) -> Result<PathBuf> {
+    Ok(resolve(&source_owner(image)?.to_string_lossy(), filepath))
+}
+
+// Keep the leading name for sidecar naming. The same // path in two
+// different owning files must not share an encoded image or UDIM tile.
+fn source_identity(image: &R, filepath: &str) -> Result<String> {
+    let owner = source_owner(image)?;
+    let resolved = resolve(&owner.to_string_lossy(), filepath);
+    Ok(format!("|source:{owner:?}:{resolved:?}"))
+}
+
+fn read_file(doc: &Doc, image: &R, filepath: &str) -> Result<Option<Vec<u8>>> {
+    if filepath.is_empty() {
+        return Ok(None);
+    }
+    let path = source_path(image, filepath)?;
+    let bytes = if doc.opt("confine_sources", false) {
+        let files = crate::handlers::command_files::Files::current();
+        let path = files.path(&path, false).map_err(|e| e.message)?;
+        Some(files.read(&path).map_err(|e| e.to_string())?)
+    } else {
+        std::fs::read(path).ok()
+    };
+    Ok(bytes.filter(|b| !b.is_empty()))
 }
 
 fn sniff(bytes: &[u8]) -> Option<&'static str> {
@@ -395,8 +439,20 @@ fn decode_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 /// Pixels of a packed, generated or dirty image, as RGBA8 in the image file's encoding.
-fn pixel_rgba(image: &R, channels: Channels) -> Result<(u32, u32, Vec<u8>)> {
+fn pixel_rgba(doc: &Doc, image: &R, channels: Channels) -> Result<(u32, u32, Vec<u8>)> {
     let name = image.string("name")?;
+    // Blender can load an external buffer on first pixel access, including
+    // when channel packing bypasses read_file. Check the actual disk path first.
+    if doc.opt("confine_sources", false)
+        && image.opt("packed_file")?.is_none()
+        && !matches!(image.string("source")?.as_str(), "GENERATED" | "VIEWER")
+    {
+        let path = std::path::absolute(source_path(image, &image.string("filepath")?)?)
+            .map_err(|e| e.to_string())?;
+        crate::handlers::command_files::Files::current()
+            .path(&path, false)
+            .map_err(|e| e.message)?;
+    }
     // Reading the pixels loads the buffer, which the size and channel count describe.
     let pixels = image.pixels()?;
     let size = image.array("size")?;
@@ -682,9 +738,11 @@ pub(super) fn unused_images(doc: &mut Doc) -> Result<()> {
         }
         let filepath = image.string("filepath")?;
         let name = image.string("name")?;
+        let identity = source_identity(&image, &filepath)?;
         if doc.images.keys().any(|k| {
-            k.split('|').next() == Some(&name)
-                || (!filepath.is_empty() && k.split('|').nth(1) == Some(&filepath))
+            k.ends_with(&identity)
+                && (k.split('|').next() == Some(&name)
+                    || (!filepath.is_empty() && k.split('|').nth(1) == Some(&filepath)))
         }) {
             continue;
         }

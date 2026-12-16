@@ -1,8 +1,7 @@
 //! P-FLUID-GPU: properties of the pure-Rust + standalone-WGSL fluid host layer.
 //!
-//! These properties exercise every GPU-free entry point of `ba-fluid-gpu` and only
-//! acquire a real `wgpu` device inside `p_fluid_gpu_physics_invariants` (and only when
-//! an adapter exists). The configuration, emitter, collider, `.bfluid` and OpenVDB
+//! GPU properties acquire a real `wgpu` device only when an adapter exists.
+//! The configuration, emitter, collider, `.bfluid` and OpenVDB
 //! paths are pure host code, so they must prove the lazy-initialisation guarantee: a
 //! clean process never creates a `wgpu` instance or device while validating configs,
 //! seeding emitters, round-tripping frames or writing `.vdb` bytes.
@@ -199,6 +198,7 @@ fn fault_is_matched(err: &FluidError, fault: ConfigFault) -> bool {
 
 fn valid_liquid_emitter() -> LiquidEmitter {
     LiquidEmitter {
+        keyframes: Vec::new(),
         phase: None,
         id: "probe-drop".into(),
         shape: LiquidEmitterShape::Sphere {
@@ -745,6 +745,7 @@ impl EmitterCase {
 
     fn emitter(&self) -> LiquidEmitter {
         LiquidEmitter {
+            keyframes: Vec::new(),
             phase: None,
             id: format!("emitter-{}", self.shape_index),
             shape: self.shape(),
@@ -897,6 +898,7 @@ fn p_fluid_emitter_conservation_and_determinism() {
 
         // A shape that overfills the domain hits the budget exactly.
         let giant = LiquidEmitter {
+            keyframes: Vec::new(),
             phase: None,
             id: "giant".into(),
             shape: LiquidEmitterShape::Sphere {
@@ -2191,6 +2193,7 @@ fn p_fluid_v2_physics_and_ergonomics_regressions() {
         let mut s = FluidSession::new();
         s.init_domain(valid_domain(32, SolverMode::Liquid)).unwrap();
         s.add_emitter(LiquidEmitter {
+            keyframes: Vec::new(),
             phase: None,
             id: "inside_wall_core".into(),
             shape: LiquidEmitterShape::Sphere {
@@ -2236,6 +2239,7 @@ fn p_fluid_v2_physics_and_ergonomics_regressions() {
         s.init_domain(valid_domain(32, SolverMode::Liquid)).unwrap();
         for i in 0..8 {
             s.add_emitter(LiquidEmitter {
+                keyframes: Vec::new(),
                 phase: None,
                 id: format!("overlap_{i}"),
                 shape: LiquidEmitterShape::Sphere {
@@ -2413,6 +2417,7 @@ fn moving_seal(band: bool) {
     let mut s = FluidSession::new();
     s.init_domain(cfg).unwrap();
     s.add_emitter(LiquidEmitter {
+        keyframes: Vec::new(),
         phase: None,
         id: "head".into(),
         shape: LiquidEmitterShape::Box {
@@ -2638,6 +2643,7 @@ fn p_fluid_auto_receivers_cover_both_returns_and_back_not_polished_faces() {
             })
             .unwrap();
             s.add_emitter(LiquidEmitter {
+                keyframes: Vec::new(),
                 phase: None,
                 id: format!("splash-{id}"),
                 shape: LiquidEmitterShape::Sphere {
@@ -2782,6 +2788,7 @@ fn settled_patch(jitter: f32, filtered: bool) -> f64 {
     let mut s = FluidSession::new();
     s.init_domain(d).unwrap();
     s.add_emitter(LiquidEmitter {
+        keyframes: Vec::new(),
         phase: None,
         id: "level".into(),
         shape: LiquidEmitterShape::Box {
@@ -2852,6 +2859,122 @@ fn p_fluid_v4_narrow_band_and_geometric_smoothing() {
     .seed(0xBAF1_0010)
     .runs(4)
     .suppress_health_check(HealthCheck::TooSlow)
+    .check();
+}
+
+#[tear_pbt::test]
+fn p_fluid_heightfield_mass_positivity_and_rest() {
+    use ba_fluid_gpu::{
+        capillary::{CapillaryConfig, Drop, Rain},
+        shallow_water::{ShallowWaterConfig, ShallowWaterSolver},
+    };
+    if !gpu_available() {
+        return;
+    }
+    let ctx = ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap();
+    let cases = r#gen::tuple((
+        f32_in(-0.18..=0.18),
+        r#gen::u32_range(1..=10000),
+        r#gen::u32_range(1..=4),
+    ));
+    property(cases, |_, (slope, seed, start)| {
+        let mut cfg = ShallowWaterConfig {
+            resolution: [32, 16],
+            size_xy: [0.64, 0.32],
+            origin_xy: [0.; 2],
+            base_depth_m: 0.0005,
+            surface_z: 4096.,
+            bed: (0..512)
+                .map(|i| slope * ((i % 32) as f32 - 16.) * 0.02 + 0.005 * ((i + seed) as f32).sin())
+                .collect(),
+            ..Default::default()
+        };
+        let mut lake = ShallowWaterSolver::new(ctx.clone(), cfg.clone()).unwrap();
+        for _ in 0..6 {
+            lake.step_frame(1. / 60.).unwrap();
+        }
+        prop_assert!(
+            lake.read_state()
+                .unwrap()
+                .iter()
+                .zip(&cfg.bed)
+                .all(|(s, z)| if *z >= cfg.base_depth_m {
+                    s[..3] == [0.; 3]
+                } else {
+                    s[0] > 0. && s[1].hypot(s[2]) < 1e-6 * s[0]
+                })
+        );
+        cfg.capillary = Some(CapillaryConfig {
+            local_depth_m: Some(0.001),
+            rain: Some(Rain {
+                rate_mm_hr: 50.,
+                drop_radius_m: 0.001,
+                seed: seed.into(),
+                start_frame: start,
+                end_frame: start + 2,
+            }),
+            drops: (0..6)
+                .map(|i| Drop {
+                    frame: start + i / 3,
+                    center: [0.12 * (i % 3) as f32, 0.15],
+                    radius_m: 0.005,
+                    impulse_m_s: -0.03,
+                    volume_ml: 0.7,
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let mut sw = ShallowWaterSolver::new(ctx.clone(), cfg).unwrap();
+        for frame in 1..=8u32 {
+            let step = sw.step_frame(1. / 60.).unwrap();
+            prop_assert!(step.peak_cfl <= 0.34001);
+            let elapsed = (frame + 1).saturating_sub(start);
+            let expected =
+                0.64 * 0.32 * (0.001 + 50. / 3_600_000. * f64::from(elapsed.min(3)) / 60.)
+                    + 2.1e-6 * f64::from(elapsed.min(2));
+            prop_assert!((step.total_volume_m3 / expected - 1.).abs() < 1e-4);
+            prop_assert!(sw.read_state().unwrap().iter().all(|s| s[0] >= 0.));
+        }
+    })
+    .seed(0xbaf1_0027)
+    .runs(12)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .check();
+}
+
+#[tear_pbt::test]
+fn p_fluid_uv_skin_bounds() {
+    let mut session = FluidSession::new();
+    session
+        .init_domain(valid_domain(16, SolverMode::Liquid))
+        .unwrap();
+    session.add_obstacle(serde_json::from_value(serde_json::json!({
+        "id":"skin","shape":{"TriangleMesh":{"vertices":[[0,0,0],[0.04,0,0],[0,0.04,0]],"triangles":[[0,1,2]]}},
+        "linear_velocity":[0,0,0],"angular_velocity":[0,0,0],"sticky":true,"enabled":true
+    })).unwrap()).unwrap();
+    property(
+        r#gen::tuple((r#gen::u32_range(32..=96), f32_in(0.1..=0.45))),
+        |_, (size, d)| {
+            let narrow = d + 0.15 / size as f32;
+            let uv = ba_fluid_gpu::wetting::UvBake::new(
+                &session,
+                "skin",
+                &[[[d, d], [narrow, d], [d, 0.95]]],
+                size,
+            )
+            .unwrap();
+            let cells: Vec<_> = (0..1024)
+                .map(|i| [0.001 * (i % 2) as f32, 0.01, 0., (i % 2) as f32])
+                .collect();
+            let pixels = uv.sample(&cells).unwrap();
+            prop_assert_eq!(pixels.len(), (size * size) as usize);
+            prop_assert!(pixels.iter().any(|p| p[0] > 0. && p[0] < 1.));
+            prop_assert!(pixels.iter().all(|p| (0.0..=1.).contains(&p[0])
+                && (0.0..=0.001001).contains(&p[1])
+                && (0.0..=0.010001).contains(&p[2])));
+        },
+    )
+    .seed(0xbaf1_0028)
     .check();
 }
 
@@ -3145,6 +3268,15 @@ fn p_fluid_v5_hydrostatic_column_and_dye_lots() {
 /// support. Vary the sub-cell position so a lucky centre sample cannot pass.
 #[tear_pbt::test]
 fn p_fluid_v54_glass_support() {
+    glass_support(false);
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn p_fluid_v6_glass_support() {
+    glass_support(true);
+}
+
+fn glass_support(v6: bool) {
     use ba_fluid_gpu::{
         LiquidRecipe,
         sequence::{Layer, Output, Sequence},
@@ -3157,6 +3289,7 @@ fn p_fluid_v54_glass_support() {
     let _ctx = ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap();
     property(f32_in(0.112..=0.122), |_, wall| {
         let mut d = valid_domain(20, SolverMode::Liquid);
+        d.liquid.v6 = v6;
         d.domain_min = [0.; 3];
         d.domain_max = [0.2; 3];
         d.fps = 100.;
@@ -3192,14 +3325,22 @@ fn p_fluid_v54_glass_support() {
         .unwrap();
         let root = tempfile::tempdir().unwrap();
         let mut visible = 0;
+        let mut closest = f32::INFINITY;
         for f in 1..=12 {
             s.step_frame().unwrap();
-            prop_assert!(
-                s.read_particles()
-                    .unwrap()
-                    .iter()
-                    .all(|p| p.pos_mass[0] < wall)
-            );
+            let live = s.read_particles().unwrap();
+            prop_assert!(!live.is_empty() && live.iter().all(|p| p.pos_mass[0] < wall - 0.0001));
+            if v6 {
+                let surface = s.extract_mesh().unwrap();
+                prop_assert!(
+                    !surface.is_empty() && !surface.vertex_overflow && !surface.triangle_overflow
+                );
+                for p in &surface.positions {
+                    let gap = wall - 0.0001 - p[0];
+                    prop_assert!(gap >= 0., "frame {f}, pane {wall}, primary vertex {p:?}");
+                    closest = closest.min(gap);
+                }
+            }
             let view = seq
                 .capture(&mut s, Layer::Spray, f, Some(root.path()))
                 .unwrap()
@@ -3214,6 +3355,9 @@ fn p_fluid_v54_glass_support() {
             }
         }
         prop_assert!(visible > 0);
+        if v6 {
+            prop_assert!(closest < 0.01);
+        }
         seq.seal(root.path()).unwrap();
         let seek = Sequence::open(root.path()).unwrap();
         seek.verify(root.path(), None).unwrap();
@@ -3226,10 +3370,14 @@ fn p_fluid_v54_glass_support() {
                 .is_empty()
         );
     })
-    .property_id("P-FLUID-GPU-15")
-    .title("Sub-cell pane contains FLIP, film radii and OpenVDB reconstruction support")
+    .property_id(if v6 {
+        "P-FLUID-GPU-15-V6"
+    } else {
+        "P-FLUID-GPU-15"
+    })
+    .title("Sub-cell pane contains FLIP, primary surface, film and OpenVDB support")
     .seed(0xBAF1_0015)
-    .runs(4)
+    .runs(if v6 { 32 } else { 4 })
     .suppress_health_check(HealthCheck::TooSlow)
     .check();
 }
@@ -3458,4 +3606,866 @@ fn sealed_dye_transport() {
     .property_id("P-FLUID-SEALED-DYE")
     .seed(0x0570_0004)
     .check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn fine_surface_resource_boundary() {
+    use ba_fluid_gpu::config::SurfaceFallback;
+    property(r#gen::u32_range(40..=212), |_, side| {
+        let mut d = DomainConfig {
+            resolution: [side, side - 3, side + 1],
+            ..Default::default()
+        };
+        d.memory_budget.max_vram_bytes = u64::MAX;
+        let tiles: u64 = d
+            .resolution
+            .into_iter()
+            .map(|n| u64::from(n.div_ceil(4)))
+            .product();
+        let scratch = (tiles + 1) * 8192 + (2 * tiles + 1) * 4;
+        let total = d.estimate_vram_bytes();
+        d.memory_budget.max_vram_bytes = total;
+        prop_assert_eq!(d.surface_fallback(scratch, scratch), None);
+        d.memory_budget.max_vram_bytes -= 1;
+        let budget = d.surface_fallback(scratch, scratch).unwrap();
+        prop_assert!(matches!(budget, SurfaceFallback::Budget { .. }));
+        prop_assert!(budget.fix_hint().contains("max_vram_bytes"));
+        for (a, b, field) in [
+            (scratch - 1, scratch, "max_storage_buffer_binding_size"),
+            (scratch, scratch - 1, "max_buffer_size"),
+        ] {
+            let reason = d.surface_fallback(a, b).unwrap();
+            prop_assert!(reason.to_string().contains(field));
+            prop_assert!(reason.to_string().contains(&(scratch - 1).to_string()));
+            prop_assert!(!reason.fix_hint().contains("max_vram_bytes"));
+            d.memory_budget.max_vram_bytes = u64::MAX;
+            prop_assert_eq!(d.surface_fallback(a, b), Some(reason));
+        }
+    })
+    .property_id("P-FLUID-SURFACE-LIMIT")
+    .check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn rigid_mesh_contact_frame() {
+    use ba_fluid_gpu::collider::ColliderKeyframe;
+    use glam::{Quat, Vec3};
+    property(r#gen::u32_range(1..=999), |_, sample| {
+        let t = sample as f32 / 1000.;
+        let theta = 5.8 * t - 2.9;
+        let shift = Vec3::new(t, -0.34, 0.1);
+        let axis = Vec3::new(1., t, 0.3).normalize();
+        let end = Quat::from_axis_angle(axis, theta);
+        let pivot = Vec3::new(-0.2, 0.1, 0.3);
+        let c = Collider {
+            shape: ColliderShape::TriangleMesh(cube_mesh([-0.5; 3], 1.)),
+            pivot: Some(pivot.to_array()),
+            keyframes: vec![
+                ColliderKeyframe {
+                    frame: 0,
+                    translation: [0.; 3],
+                    rotation: Quat::IDENTITY.to_array(),
+                },
+                ColliderKeyframe {
+                    frame: 10,
+                    translation: shift.to_array(),
+                    rotation: if sample % 2 == 0 { end } else { -end }.to_array(),
+                },
+            ],
+            ..valid_obstacle()
+        };
+        prop_assert!(c.validate().is_ok());
+        let frame = f64::from(sample) / 100.;
+        let pose = c.pose(frame, 0.1);
+        let q = Quat::from_axis_angle(axis, theta * t);
+        let local = Vec3::new(0.65, 0.1, 0.);
+        let r = q * (local - pivot);
+        let world = pivot + t * shift + r;
+        prop_assert!(pose.local(world).distance(local) < 1e-5);
+        let (normal, d) = pose.evaluate(&c.shape, world);
+        prop_assert!((d - 0.15).abs() < 1e-5);
+        prop_assert!(normal.distance(q * Vec3::X) < 1e-5);
+        let v = pose.velocity(world);
+        prop_assert!(v.distance(shift + (theta * axis).cross(r)) < 1e-5);
+        let at = |f| c.pose(f, 0.1).world(local);
+        prop_assert!(v.distance((at(frame + 0.005) - at(frame - 0.005)) / 0.001) < 0.002);
+        prop_assert!(at(10.).distance(at(10.01)) < 1e-5);
+        prop_assert_eq!(c.pose(10.01, 0.1).velocity(world), Vec3::ZERO);
+    })
+    .property_id("P-FLUID-MESH-TWIST")
+    .check();
+}
+
+mod v6 {
+    use super::*;
+    use ba_fluid_gpu::{
+        gpu_context::GpuContext, liquid_solver::GpuLiquidSolver, measure_mgpcg_wave_residual,
+        mesher::GpuMesher,
+    };
+    use glam::{DMat3, DVec3, Vec3};
+    use std::sync::Arc;
+
+    fn gpu() -> Option<Arc<GpuContext>> {
+        if !gpu_available() {
+            eprintln!("[P-FLUID-V6] no wgpu adapter; skipping GPU property");
+            return None;
+        }
+        Some(GpuContext::acquire().unwrap())
+    }
+
+    fn domain() -> DomainConfig {
+        let mut d = valid_domain(16, SolverMode::Liquid);
+        d.liquid.v6 = true;
+        d.domain_min = [0.; 3];
+        d.domain_max = [0.16; 3];
+        d.fps = 200.;
+        d.gravity = [0.; 3];
+        d.liquid.flip_ratio = 0.;
+        d.liquid.enable_morton_sort = false;
+        d.liquid.surface_tension = 0.;
+        d.liquid.viscosity = 0.;
+        d.liquid.viscosity_iters = 0;
+        d.liquid.whitewater.enabled = false;
+        d
+    }
+
+    fn block(d: &DomainConfig) -> Vec<GpuParticle> {
+        let mut source = valid_liquid_emitter();
+        source.shape = LiquidEmitterShape::Box {
+            min: [0.04; 3],
+            max: [0.12; 3],
+        };
+        source.jitter = 0.;
+        source.particles_per_cell = 4;
+        source.initial_velocity = [0.; 3];
+        source.emit_particles(d, 0, 42, 4096).unwrap()
+    }
+
+    // A partial tank: a submerged sphere cuts wet cells, the upper phase
+    // meets air, and the lower phase has a different hydrostatic gradient.
+    // Start *moving* downwards to exclude the solver's at-rest head seed.
+    // The rigid floor requires the projected vertical plug velocity to vanish.
+    fn project_column(ratio: f32, radius: f32, offset: f32, budget: u32) {
+        let mut d = domain();
+        d.resolution = [12, 12, 29];
+        d.domain_max = [0.12, 0.12, 0.29];
+        d.liquid.pressure_iters = budget;
+        d.liquid.max_particles = 30_000;
+        let mut s = FluidSession::new();
+        s.init_domain(d).unwrap();
+        let mut solid = valid_obstacle();
+        solid.sticky = false;
+        solid.shape = ColliderShape::Sphere {
+            center: [offset, 0.06, 0.06],
+            radius,
+        };
+        s.add_obstacle(solid.clone()).unwrap();
+        for i in 0..2 {
+            let mut e = valid_liquid_emitter();
+            e.id = format!("layer-{i}");
+            let z = i as f32 * 0.12;
+            e.shape = LiquidEmitterShape::Box {
+                min: [0., 0., z],
+                max: [0.12, 0.12, z + 0.12],
+            };
+            e.phase = (i == 0).then_some(ba_fluid_gpu::PhaseConfig {
+                rest_density: Some(1000. * ratio),
+                ..Default::default()
+            });
+            e.jitter = 0.;
+            e.particles_per_cell = 8;
+            e.initial_velocity = [0., 0., -0.5];
+            s.add_emitter(e).unwrap();
+        }
+        let stats = s.step_frame().unwrap().liquid.unwrap();
+        prop_assert!(s.is_mixed());
+        prop_assert_eq!(stats.primary_speed_clamps, 0);
+        prop_assert_eq!(stats.substeps, 1);
+        let mut count = [0; 2];
+        let mut kinetic = [0.; 2];
+        let mut wet_cut = 0;
+        for p in s.read_particles().unwrap() {
+            let i = usize::from(p.phase_fractions()[1] > 0.5);
+            count[i] += 1;
+            kinetic[i] += Vec3::from_slice(&p.vel_vol).length_squared();
+            let (_, distance) = solid.evaluate_sdf(Vec3::from_slice(&p.pos_mass).to_array());
+            prop_assert!(distance >= 0.);
+            wet_cut += usize::from(distance < 0.01);
+        }
+        prop_assert!(wet_cut > 100 && count[1] > 12000 && count[0] >= 13000);
+        for i in 0..2 {
+            let relative = (kinetic[i] / count[i] as f32).sqrt() / 0.5;
+            prop_assert!(relative < 0.25, "ratio={ratio} layer={i}, rms/u={relative}");
+        }
+    }
+
+    // Whole periods keep the normal velocity zero at both end walls, so
+    // the same nonzero longitudinal mode is compatible with either gauge.
+    #[tear_pbt::test(profile = "pr")]
+    fn mgpcg_wave_residual() {
+        let Some(ctx) = gpu() else { return };
+        let waves = r#gen::tuple((
+            r#gen::u32_range(12..=23),
+            r#gen::u32_range(11..=19),
+            r#gen::u32_range(13..=21),
+            r#gen::bool(),
+        ));
+        let column = r#gen::tuple((
+            f32_in(1.2..=4.),
+            f32_in(0.019..=0.029),
+            f32_in(0.05..=0.07),
+            r#gen::u32_range(16..=30),
+        ));
+        property(
+            r#gen::tuple((waves, column)),
+            |cx, ((period, y, z, closed), (ratio, radius, offset, budget))| {
+                cx.collect(if closed { "Neumann" } else { "open top" });
+                let (initial, residual) =
+                    measure_mgpcg_wave_residual(ctx.clone(), [period, y, z], period, 24, closed)
+                        .unwrap();
+                prop_assert!(initial.is_finite() && initial > 0.);
+                prop_assert!(
+                    residual >= 0. && residual / initial < 1e-4,
+                    "L2 divergence {initial} -> {residual}, closed={closed}"
+                );
+                project_column(ratio, radius, offset, budget);
+            },
+        )
+        .example(((17, 15, 19, true), (1.2, 0.019, 0.05, 16)))
+        .example(((20, 17, 13, false), (4., 0.029, 0.07, 30)))
+        .runs(32)
+        .suppress_health_check(HealthCheck::TooSlow)
+        .property_id("P-FLUID-V6-MGPCG")
+        .seed(0xBAF6_0001)
+        .check();
+    }
+
+    fn energy(particles: &[GpuParticle]) -> f64 {
+        particles
+            .iter()
+            .map(|p| {
+                let [u, v, w, _] = p.vel_vol;
+                0.5 * f64::from(p.pos_mass[3])
+                    * DVec3::from([u, v, w].map(f64::from)).length_squared()
+            })
+            .sum()
+    }
+
+    // Quadratic B-spline APIC represents both orbital motion and the
+    // angular momentum of the affine field over a particle (variance dx²/4).
+    fn momentum(particles: &[GpuParticle], dx: f32) -> (DVec3, DVec3) {
+        let mut linear = DVec3::ZERO;
+        let mut angular = DVec3::ZERO;
+        for p in particles {
+            let mass = f64::from(p.pos_mass[3]);
+            let x = Vec3::from_slice(&p.pos_mass).as_dvec3() - DVec3::splat(0.08);
+            let v = Vec3::from_slice(&p.vel_vol).as_dvec3();
+            let curl = DVec3::from(
+                [
+                    p.c2_flags[1] - p.c1_age[2],
+                    p.c0_wet[2] - p.c2_flags[0],
+                    p.c1_age[0] - p.c0_wet[1],
+                ]
+                .map(f64::from),
+            );
+            linear += mass * v;
+            angular += mass * (x.cross(v) + curl * f64::from(dx).powi(2) / 4.);
+        }
+        (linear, angular)
+    }
+
+    fn transfer(solver: &mut GpuLiquidSolver, seed: &[GpuParticle]) -> Vec<GpuParticle> {
+        solver.reset().unwrap();
+        solver.append_particles(seed).unwrap();
+        let stats = solver.step_frame(0, 0., &[]).unwrap();
+        prop_assert_eq!(stats.substeps, 1);
+        prop_assert_eq!(stats.primary_speed_clamps, 0);
+        prop_assert_eq!(stats.particle_count as usize, seed.len());
+        solver.read_particles().unwrap()
+    }
+
+    // A transverse mode solves u_t = (mu/rho) u_yy. Compare one implicit
+    // step to the analytic backward-Euler attenuation in the interior;
+    // the zero-viscosity twin removes APIC transfer loss. Exclude pressure
+    // impulses at the finite ends when testing stress in isolation.
+    #[tear_pbt::test(profile = "pr")]
+    fn implicit_shear_dissipation() {
+        let Some(ctx) = gpu() else { return };
+        let mut d = domain();
+        d.liquid.pressure_iters = 0;
+        d.liquid.viscosity_iters = 48;
+        let dx = d.voxel_size();
+        let mut source = valid_liquid_emitter();
+        source.shape = LiquidEmitterShape::Box {
+            min: [0.02; 3],
+            max: [0.14; 3],
+        };
+        source.particles_per_cell = 8;
+        source.jitter = 0.;
+        let lattice = source.emit_particles(&d, 0, 42, 20_000).unwrap();
+        let mut inviscid = GpuLiquidSolver::new(ctx.clone(), d.clone()).unwrap();
+        let mut projected = [0., 10., 20., 30.].map(|viscosity| {
+            let mut cfg = domain();
+            cfg.liquid.viscosity_iters = 12;
+            cfg.liquid.viscosity = viscosity;
+            GpuLiquidSolver::new(ctx.clone(), cfg).unwrap()
+        });
+        property(
+            r#gen::tuple((
+                f32_in(10.0..=30.),
+                r#gen::usize_range(0..=2),
+                f32_in(-0.2..=0.2),
+            )),
+            |_, (mu, axis, phase)| {
+                let mut seed = lattice.clone();
+                let k = std::f32::consts::TAU / (6. * dx);
+                let mode =
+                    |p: &GpuParticle| (k * (p.pos_mass[(axis + 1) % 3] - 0.08) + phase).sin();
+                for p in &mut seed {
+                    p.vel_vol[..3].fill(0.);
+                    p.vel_vol[axis] = 0.2 + mode(p);
+                }
+                let after = |solver: &mut GpuLiquidSolver| {
+                    let live = transfer(solver, &seed);
+                    let amplitude: f32 = seed
+                        .iter()
+                        .zip(&live)
+                        .filter(|(p, _)| p.pos_mass[..3].iter().all(|x| (x - 0.08).abs() < 3. * dx))
+                        .map(|(p, q)| mode(p) * (q.vel_vol[axis] - 0.2))
+                        .sum();
+                    (energy(&live), amplitude, momentum(&live, dx))
+                };
+                let initial = energy(&seed);
+                let (control, a, _) = after(&mut inviscid);
+                let mut cfg = d.clone();
+                cfg.liquid.viscosity = mu;
+                let mut solver = GpuLiquidSolver::new(ctx.clone(), cfg).unwrap();
+                let (viscous, b, (p1, l1)) = after(&mut solver);
+                prop_assert!(control > 0.01 * initial && control <= initial && a > 0.);
+                prop_assert!(
+                    viscous > 0. && viscous < 0.9 * control,
+                    "initial={initial}, inviscid={control}, mu={mu}: {viscous}"
+                );
+                let expected = 1. / (1. + mu / d.liquid.rest_density * k * k * d.frame_dt());
+                let (p0, l0) = momentum(&seed, dx);
+                let dp = (p1 - p0).length() / p0.length();
+                let dl = (l1 - l0).length() / l0.length();
+                prop_assert!(
+                    (b / a - expected).abs() < 0.03,
+                    "mu={mu}, expected={expected}, measured={}",
+                    b / a
+                );
+                prop_assert!(dp < 0.002 && dl < 0.01, "linear={dp}, angular={dl}");
+
+                // Retain the shorter-wave regression with both projections
+                // enabled, where free-surface pressure also removes energy.
+                let mut patch = block(&d);
+                for p in &mut patch {
+                    let y = p.pos_mass[(axis + 1) % 3];
+                    p.vel_vol[axis] = (std::f32::consts::TAU * y / 0.04 + phase).sin();
+                }
+                let initial = energy(&patch);
+                let control = energy(&transfer(&mut projected[0], &patch));
+                let index = (mu / 10.).round() as usize;
+                let viscous = energy(&transfer(&mut projected[index], &patch));
+                prop_assert!(control > 0.01 * initial && control <= initial);
+                prop_assert!(viscous > 0. && viscous < 0.9 * control);
+            },
+        )
+        .runs(32)
+        .suppress_health_check(HealthCheck::TooSlow)
+        .property_id("P-FLUID-V6-VISCOSITY")
+        .seed(0xBAF6_0002)
+        .check();
+    }
+
+    fn affine(p: &GpuParticle) -> DMat3 {
+        let row = |[x, y, z, _]: [f32; 4]| DVec3::from([x, y, z].map(f64::from));
+        // Both the Frobenius norm and determinant are invariant to transpose.
+        DMat3::from_cols(row(p.c0_wet), row(p.c1_age), row(p.c2_flags))
+    }
+
+    fn check_affine(p: &GpuParticle, dt: f32) -> (f64, f64) {
+        prop_assert!(p.pos_mass.iter().chain(&p.vel_vol).all(|v| v.is_finite()));
+        let strain = affine(p) * f64::from(dt);
+        let norm = strain
+            .to_cols_array()
+            .iter()
+            .map(|x| x * x)
+            .sum::<f64>()
+            .sqrt();
+        let det = strain.determinant();
+        prop_assert!(
+            norm <= 6.00006 && det.abs() <= 1.00001,
+            "dt={dt}: ||dt C||={norm}, det(dt C)={det}"
+        );
+        (norm, det)
+    }
+
+    #[tear_pbt::test(profile = "pr")]
+    fn apic_determinant() {
+        let Some(ctx) = gpu() else { return };
+        let mut d = domain();
+        d.fps = 1000.;
+        d.liquid.pressure_iters = 0;
+        let mut legacy = d.clone();
+        legacy.liquid.v6 = false;
+        let mut control = GpuLiquidSolver::new(ctx.clone(), legacy).unwrap();
+        let mut solver = GpuLiquidSolver::new(ctx.clone(), d.clone()).unwrap();
+        // Intentionally exceed the advective CFL in an isolated transfer.
+        // A single substep lets us exercise both limiter branches before
+        // transport can scramble the manufactured velocity field.
+        let mut stress = [60., 100., 240.].map(|fps| {
+            let mut cfg = d.clone();
+            cfg.fps = fps;
+            cfg.max_substeps = 1;
+            cfg.max_speed = 100.;
+            GpuLiquidSolver::new(ctx.clone(), cfg).unwrap()
+        });
+        property(
+            r#gen::tuple((
+                f32_in(145.0..=185.),
+                r#gen::bool(),
+                r#gen::usize_range(0..=2),
+            )),
+            |_, (rate, reverse, index)| {
+                let mut seed = block(&d);
+                let sign = if reverse { -1. } else { 1. };
+                // Full-rank, trace-free cyclic shear. No uploaded C.
+                for p in &mut seed {
+                    let [x, y, z, _] = p.pos_mass;
+                    p.vel_vol[0] = rate * (y - 0.08);
+                    p.vel_vol[1] = rate * (z - 0.08);
+                    p.vel_vol[2] = sign * rate * (x - 0.08);
+                }
+                control.reset().unwrap();
+                control.append_particles(&seed).unwrap();
+                control.step_frame(0, 0., &[]).unwrap();
+                prop_assert!(
+                    control
+                        .read_particles()
+                        .unwrap()
+                        .iter()
+                        .any(|p| affine(p).determinant().abs() > 1e6)
+                );
+                solver.reset().unwrap();
+                solver.append_particles(&seed).unwrap();
+                for frame in 0..4 {
+                    let stats = solver
+                        .step_frame(frame, frame as f32 * d.frame_dt(), &[])
+                        .unwrap();
+                    prop_assert_eq!(stats.primary_speed_clamps, 0);
+                    let live = solver.read_particles().unwrap();
+                    prop_assert_eq!(live.len(), seed.len());
+                    for p in &live {
+                        check_affine(p, d.frame_dt() / stats.substeps as f32);
+                    }
+                    if frame == 0 {
+                        prop_assert!(
+                            live.iter()
+                                .any(|p| affine(p).determinant() * f64::from(sign) > 1e6)
+                        );
+                    }
+                }
+                let s = &mut stress[index];
+                let dt = s.config().frame_dt();
+                for rank_one in [false, true] {
+                    let mut markers = Vec::new();
+                    for i in -2..=2 {
+                        for j in -2..=2 {
+                            for k in -2..=2 {
+                                let dx = d.voxel_size();
+                                let [x, y, z] = [i, j, k].map(|n| n as f32 * dx);
+                                let a = rate / 100. / dt;
+                                let velocity = if rank_one {
+                                    [a * (5. * y + sign * 2. * z), 0., 0.]
+                                } else {
+                                    [a * y, a * z, sign * a * x]
+                                };
+                                let volume = dx.powi(3) / 8.;
+                                markers.push(GpuParticle {
+                                    pos_mass: [0.08 + x, 0.08 + y, 0.08 + z, 1000. * volume],
+                                    vel_vol: Vec3::from(velocity).extend(volume).to_array(),
+                                    c2_flags: [0., 0., 0., f32::from_bits(1)],
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    }
+                    let live = transfer(s, &markers);
+                    prop_assert_eq!(live.len(), markers.len());
+                    for p in &live {
+                        check_affine(p, dt);
+                    }
+                    let center = &live[markers.len() / 2];
+                    let (norm, det) = check_affine(center, dt);
+                    if rank_one {
+                        prop_assert!(norm > 5.99 && det.abs() < 1e-5, "dt={dt}, norm={norm}");
+                        prop_assert!(
+                            (center.c0_wet[1] / center.c0_wet[2] - sign * 2.5).abs() < 0.01
+                        );
+                    } else {
+                        prop_assert!(det * f64::from(sign) > 0.999, "dt={dt}, det={det}");
+                    }
+                }
+            },
+        )
+        .example((165., true, 0))
+        .example((165., false, 2))
+        .runs(32)
+        .suppress_health_check(HealthCheck::TooSlow)
+        .property_id("P-FLUID-V6-APIC")
+        .seed(0xBAF6_0003)
+        .check();
+    }
+
+    #[tear_pbt::test(profile = "pr")]
+    fn sparse_surface_parity() {
+        let Some(ctx) = gpu() else { return };
+        let mut sparse = domain();
+        sparse.resolution = [27, 19, 17];
+        sparse.domain_max = [0.27, 0.19, 0.17];
+        sparse.meshing.surface_scale = 2;
+        // Match pitch and the half-pitch kernel's saturated 3-voxel
+        // support. Seed on the fine grid to stay below both mass caps.
+        let mut dense = sparse.clone();
+        dense.resolution = sparse.resolution.map(|n| 2 * n);
+        dense.meshing.surface_scale = 1;
+        dense.meshing.particle_radius_voxels = 3.;
+        let dx = dense.voxel_size();
+        let mut solver = GpuLiquidSolver::new(ctx.clone(), sparse.clone()).unwrap();
+        let mut meshers = [1, 2, 3].map(|smooth| {
+            let make = |mut d: DomainConfig| {
+                d.meshing.sdf_smoothing_iters = smooth;
+                let scale = d.meshing.surface_scale;
+                let mesher = GpuMesher::new(ctx.clone(), d).unwrap();
+                assert_eq!(mesher.config().meshing.surface_scale, scale);
+                mesher
+            };
+            (make(dense.clone()), make(sparse.clone()))
+        });
+        property(
+            r#gen::tuple((
+                f32_in(-0.004..=0.004),
+                r#gen::usize_range(0..=2),
+                f32_in(0.022..=0.03),
+            )),
+            |_, (shift, index, radius)| {
+                let (fine, paged) = &mut meshers[index];
+                let mut history = Vec::new();
+                // Vacate the original pages, change population and then
+                // revisit them, all on the same pair of allocations.
+                for (page, r) in [(2, 0.032), (5, radius), (2, 0.032)] {
+                    let mut source = valid_liquid_emitter();
+                    let seam_x = page as f32 * 8.;
+                    source.shape = LiquidEmitterShape::Sphere {
+                        center: [seam_x * dx + shift, 0.08 - shift, 0.08],
+                        radius: r,
+                    };
+                    source.particles_per_cell = 2;
+                    let seed = source.emit_particles(&dense, 0, 42, 4096).unwrap();
+                    solver.reset().unwrap();
+                    let n = solver.append_particles(&seed).unwrap();
+                    let extract = |mesher: &mut GpuMesher| {
+                        let mesh = mesher.extract(solver.particle_buffer(), n).unwrap();
+                        prop_assert!(!mesh.vertex_overflow && !mesh.triangle_overflow);
+                        prop_assert!(mesh.triangle_count() > 100 && mesh.signed_volume() > 0.);
+                        prop_assert_eq!(mesh.open_boundary_stats(), (0, 0));
+                        mesh
+                    };
+                    let reference = extract(fine);
+                    let tiled = extract(paged);
+                    history.push((
+                        tiled.active_cells,
+                        tiled.triangle_count(),
+                        tiled.vertex_count(),
+                    ));
+                    prop_assert_eq!(tiled.active_cells, reference.active_cells);
+                    prop_assert_eq!(tiled.triangle_count(), reference.triangle_count());
+                    prop_assert_eq!(tiled.vertex_count(), reference.vertex_count());
+                    prop_assert!(
+                        (tiled.signed_volume() / reference.signed_volume() - 1.).abs() < 1e-4
+                    );
+                    // Atomic MC emission can reorder vertices. Check local geometry
+                    // and normal direction at each crossed page seam, independent of IDs.
+                    let mut crossed = [false; 3];
+                    for (&pos, &normal) in reference.positions.iter().zip(&reference.normals) {
+                        let seam: [bool; 3] = std::array::from_fn(|i| {
+                            (pos[i] / dx - [seam_x, 16., 16.][i]).abs() < 0.5
+                        });
+                        if !seam.contains(&true) {
+                            continue;
+                        }
+                        for i in 0..3 {
+                            crossed[i] |= seam[i];
+                        }
+                        prop_assert!(
+                            tiled.positions.iter().zip(&tiled.normals).any(|(&q, &n)| {
+                                Vec3::from(pos).distance_squared(Vec3::from(q))
+                                    < (0.01 * dx).powi(2)
+                                    && Vec3::from(normal).dot(Vec3::from(n)) > 0.999
+                            }),
+                            "missing seam sample {pos:?}, normal {normal:?}"
+                        );
+                    }
+                    prop_assert_eq!(crossed, [true; 3]);
+                }
+                prop_assert_eq!(history[0], history[2]);
+                prop_assert!(history[1] != history[0]);
+            },
+        )
+        .runs(32)
+        .suppress_health_check(HealthCheck::TooSlow)
+        .property_id("P-FLUID-V6-SPARSE")
+        .seed(0xBAF6_0004)
+        .check();
+    }
+
+    #[tear_pbt::test(profile = "pr")]
+    fn foam_off() {
+        let Some(ctx) = gpu() else { return };
+        let make = |preset, master, foam, cap| {
+            let mut d = domain();
+            d.gravity[2] = -9.81;
+            d.liquid = LiquidConfig {
+                v6: true,
+                max_particles: 4096,
+                enable_morton_sort: false,
+                ..LiquidConfig::from_preset(preset)
+            };
+            d.liquid.whitewater.enabled = master;
+            d.liquid.whitewater.max_particles = cap;
+            if preset == LiquidPreset::ArterialBlood {
+                d.liquid.whitewater.air_shear = Some(ba_fluid_gpu::config::AirShearConfig {
+                    weber: 0.25,
+                    rate: 200.,
+                    ..Default::default()
+                });
+            }
+            d.liquid.foam.enabled = foam;
+            d.liquid.foam.nucleation_rate = 300.;
+            d.liquid.foam.clumping = 1.;
+            GpuLiquidSolver::new(ctx.clone(), d).unwrap()
+        };
+        // Include an odd capacity as well as both ends of the range.
+        let mut pools = [1024, 3079, 8192].map(|cap| {
+            [LiquidPreset::Water, LiquidPreset::ArterialBlood].map(|preset| {
+                [
+                    make(preset, false, true, cap),
+                    make(preset, true, false, cap),
+                    make(preset, true, true, cap),
+                ]
+            })
+        });
+        property(
+            r#gen::tuple((
+                r#gen::usize_range(0..=2),
+                f32_in(2.8..=4.),
+                r#gen::usize_range(0..=2),
+            )),
+            |_, (index, speed, axis)| {
+                let run = |solver: &mut GpuLiquidSolver, cellular: bool| {
+                    let mut seed = block(solver.config());
+                    let dt = solver.config().frame_dt();
+                    // Exercise the legacy blood spray exception under shear.
+                    // V6 foam-off must suppress even ballistic births. Water
+                    // moves as a plug, below the mechanical spray threshold.
+                    let blood = solver.config().liquid.preset == LiquidPreset::ArterialBlood;
+                    for p in &mut seed {
+                        p.vel_vol[axis] = if !blood {
+                            0.1 * speed
+                        } else if p.pos_mass[(axis + 1) % 3] < 0.08 {
+                            -speed
+                        } else {
+                            speed
+                        };
+                    }
+                    let bytes = solver.cellular_foam_bytes();
+                    prop_assert_eq!(bytes > 0, cellular);
+                    solver.reset().unwrap();
+                    solver.append_particles(&seed).unwrap();
+                    let mut spawned = 0;
+                    for frame in 0..3 {
+                        let stats = solver.step_frame(frame, frame as f32 * dt, &[]).unwrap();
+                        prop_assert_eq!(stats.primary_speed_clamps, 0);
+                        prop_assert_eq!(stats.particle_count as usize, seed.len());
+                        prop_assert_eq!(solver.cellular_foam_bytes(), bytes);
+                        spawned += stats.whitewater_count;
+                        if !cellular {
+                            prop_assert_eq!(stats.whitewater_rejected, 0);
+                            prop_assert!(solver.read_whitewater().unwrap().is_empty());
+                        }
+                    }
+                    let drops = solver.read_whitewater().unwrap();
+                    prop_assert_eq!(spawned > 0, cellular);
+                    prop_assert_eq!(!drops.is_empty(), cellular);
+                    if cellular {
+                        prop_assert!(drops.iter().any(|p| matches!(p.vel_kind[3], 1.0 | 2.0)));
+                    }
+                    let resident = solver.last_stats().resident_bytes;
+                    solver.reset().unwrap();
+                    prop_assert_eq!(solver.cellular_foam_bytes(), bytes);
+                    prop_assert!(solver.read_whitewater().unwrap().is_empty());
+                    resident
+                };
+                for [bare, off, on] in &mut pools[index] {
+                    let resident = run(bare, false);
+                    prop_assert_eq!(run(off, false), resident);
+                    prop_assert!(run(on, true) > resident);
+                }
+            },
+        )
+        .runs(32)
+        .suppress_health_check(HealthCheck::TooSlow)
+        .property_id("P-FLUID-V6-FOAM")
+        .seed(0xBAF6_0005)
+        .check();
+    }
+
+    // A liquid bridge with a sinusoidal radius and no initial velocity.
+    // Work in its material frame, not grid slices. At kR = 2π/10 < 1
+    // capillarity should amplify the perturbation and empty the central
+    // neck. The two outer wavelengths buffer the measurement from the caps.
+    #[tear_pbt::test(profile = "pr")]
+    fn rayleigh_plateau_oblique_bridge() {
+        let Some(ctx) = gpu() else { return };
+        const DX: f32 = 0.0005;
+        const K: f32 = std::f32::consts::TAU / 30.;
+        let mut d = domain();
+        d.resolution = [96, 24, 24];
+        d.domain_max = d.resolution.map(|n| n as f32 * DX);
+        d.fps = 1000.;
+        d.min_substeps = 2;
+        d.liquid.max_particles = 24_000;
+        d.liquid.surface_tension = 0.072;
+        d.liquid.flip_ratio = 0.82;
+        let center = Vec3::from(d.domain_max) * 0.5;
+        let mut mesher = GpuMesher::new(ctx.clone(), d.clone()).unwrap();
+        let mut solver = GpuLiquidSolver::new(ctx, d).unwrap();
+
+        let pi = std::f32::consts::PI;
+        property(
+            r#gen::tuple((f32_in(0.28..=0.36), f32_in(0.06..=0.12), f32_in(-pi..=pi))),
+            |_, (epsilon, slope, angle)| {
+                let axis = Vec3::new(1., slope * angle.cos(), slope * angle.sin()).normalize();
+                let u = axis.cross(Vec3::Z).normalize();
+                let v = axis.cross(u);
+                let mut seed = Vec::new();
+                for i in -90..90 {
+                    let x = (i as f32 + 0.5) * 0.5;
+                    let stretch = 1. - epsilon * (K * x).cos();
+                    // Include the cross-section Jacobian to preserve density.
+                    let volume = (DX * 0.5).powi(3) * stretch * stretch;
+                    for j in -6..6 {
+                        for l in -6..6 {
+                            let y = (j as f32 + 0.5) * 0.5;
+                            let z = (l as f32 + 0.5) * 0.5;
+                            if y * y + z * z > 9. {
+                                continue;
+                            }
+                            let pos = center + DX * (axis * x + stretch * (u * y + v * z));
+                            seed.push(GpuParticle {
+                                pos_mass: pos.extend(1000. * volume).to_array(),
+                                vel_vol: [0., 0., 0., volume],
+                                c2_flags: [0., 0., 0., f32::from_bits(1)],
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+                let measure = |particles: &[GpuParticle]| {
+                    let mut wave = 0.;
+                    let mut mass = 0.;
+                    let mut lobes = [0.; 2];
+                    for p in particles {
+                        let x = (Vec3::from_slice(&p.pos_mass) - center).dot(axis) / DX;
+                        prop_assert!(x.is_finite());
+                        if x.abs() <= 15. {
+                            mass += p.pos_mass[3];
+                            wave -= p.pos_mass[3] * (K * x).cos();
+                        }
+                        if (8.0..=22.).contains(&x.abs()) {
+                            lobes[usize::from(x > 0.)] += p.pos_mass[3];
+                        }
+                    }
+                    (wave / mass, lobes)
+                };
+                // Project complete triangles, not just vertices or bin centres:
+                // a nonempty gap here separates the reconstructed liquid even
+                // when isolated spray markers cross the neck.
+                let mut gap = |s: &GpuLiquidSolver| {
+                    let mesh = mesher
+                        .extract(s.particle_buffer(), s.particle_count())
+                        .unwrap();
+                    prop_assert!(
+                        !mesh.is_empty() && !mesh.vertex_overflow && !mesh.triangle_overflow
+                    );
+                    let mut spans = Vec::new();
+                    let mut sides = [false; 2];
+                    for tri in mesh.indices.as_chunks::<3>().0 {
+                        let x = tri.map(|i| {
+                            (Vec3::from(mesh.positions[i as usize]) - center).dot(axis) / DX
+                        });
+                        let lo = x[0].min(x[1]).min(x[2]);
+                        let hi = x[0].max(x[1]).max(x[2]);
+                        sides[0] |= lo < -12.;
+                        sides[1] |= hi > 12.;
+                        if hi >= -8. && lo <= 8. {
+                            spans.push((lo, hi));
+                        }
+                    }
+                    prop_assert_eq!(sides, [true, true]);
+                    spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                    let mut end = -8f32;
+                    let mut width = 0f32;
+                    for (lo, hi) in spans {
+                        width = width.max(lo - end);
+                        end = end.max(hi);
+                    }
+                    width.max(8. - end)
+                };
+                let (initial, lobes) = measure(&seed);
+                // The volume signal is proportional to (1-ε cos(kx))².
+                let expected = epsilon / (1. + 0.5 * epsilon * epsilon);
+                prop_assert!((initial - expected).abs() < 0.001);
+                solver.reset().unwrap();
+                solver.append_particles(&seed).unwrap();
+                prop_assert_eq!(gap(&solver), 0.);
+                let mut pinched = false;
+                let mut peak = initial;
+                for frame in 1..=96 {
+                    let stats = solver
+                        .step_frame(frame - 1, (frame - 1) as f32 / 1000., &[])
+                        .unwrap();
+                    prop_assert_eq!(stats.primary_speed_clamps, 0);
+                    prop_assert_eq!(stats.particle_count as usize, seed.len());
+                    if frame < 24 || frame % 8 != 0 {
+                        continue;
+                    }
+                    let (wave, mass) = measure(&solver.read_particles().unwrap());
+                    if gap(&solver) > 2. {
+                        prop_assert!(
+                            peak > 1.25 * initial,
+                            "mode {initial} -> {peak} before pinch at {frame}"
+                        );
+                        for i in 0..2 {
+                            prop_assert!(mass[i] > 0.5 * lobes[i]);
+                        }
+                        pinched = true;
+                        break;
+                    }
+                    peak = peak.max(wave);
+                }
+                prop_assert!(
+                    pinched,
+                    "no two-cell vacuum gap between the surviving lobes"
+                );
+            },
+        )
+        .runs(32)
+        .suppress_health_check(HealthCheck::TooSlow)
+        .property_id("P-FLUID-V6-RAYLEIGH-PLATEAU")
+        .seed(0xBAF6_0006)
+        .check();
+    }
 }

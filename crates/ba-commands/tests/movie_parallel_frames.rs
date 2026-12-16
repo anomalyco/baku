@@ -4,7 +4,6 @@
 //! clock time Blender's writer stamps each movie with (the scene's Date stamp, as stock writes it).
 //! Cycles CPU, so it runs without a GPU.
 
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -93,7 +92,9 @@ fn without_encode_time(mut movie: Vec<u8>) -> Vec<u8> {
 
 #[test]
 fn frames_decoded_in_parallel_give_the_same_movie() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -150,5 +151,4 @@ fn frames_decoded_in_parallel_give_the_same_movie() {
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
-    });
 }

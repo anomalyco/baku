@@ -67,7 +67,9 @@ fn keys(value: &Value) -> Vec<&str> {
 
 #[test]
 fn compact_results_detail_and_more() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let mut h = Harness {
         eng: BlenderEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
@@ -221,5 +223,4 @@ return true;"#}),
         json!({"code": "const a = await ba.scene.inspect({}); const b = await ba.scene.inspect({detail: false}); return [a.objects.length, a.collections ? 1 : 0, b.objects === undefined, Array.isArray(b.collections)];"}),
     );
     assert_eq!(out["result"], json!([total, 1, true, true]), "{out}");
-    });
 }

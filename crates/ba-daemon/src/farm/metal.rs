@@ -62,9 +62,7 @@ impl Lane {
         else {
             return Ok(None);
         };
-        let dir = tempfile::Builder::new()
-            .prefix("render-")
-            .tempdir_in(&launcher.state)?;
+        let dir = super::scratch::create(&launcher.state)?;
         let scene = dir.path().join("scene.blend");
         fs::write(&scene, b"baku/reference/1")?;
         let library = blender_sys::loaded_lib_path();
@@ -148,7 +146,18 @@ impl Lane {
         };
         let exchange = async {
             self.input.write_all(&request).await?;
-            let len = self.output.read_u32().await?;
+            let len = match self.output.read_u32().await {
+                Ok(len) => len,
+                Err(error) => {
+                    if task.probe
+                        && self.child.wait().await?.code()
+                            == Some(super::child::BACKEND_UNAVAILABLE)
+                    {
+                        return Err(anyhow::anyhow!(super::child::BackendUnavailable));
+                    }
+                    return Err(error.into());
+                }
+            };
             ensure!((1..=2048).contains(&len), "bad Metal reply");
             let mut body = vec![0; len as usize];
             self.output.read_exact(&mut body).await?;
@@ -227,10 +236,12 @@ impl Pool {
             }
             other => {
                 lane.stop().await;
-                Err(if other.is_err() {
-                    Reason::Failed
-                } else {
-                    Reason::LocalPriority
+                Err(match other {
+                    Err(error) if task.probe && !error.is::<super::child::BackendUnavailable>() => {
+                        Reason::NoSandbox
+                    }
+                    Err(_) => Reason::Failed,
+                    Ok(_) => Reason::LocalPriority,
                 })
             }
         }

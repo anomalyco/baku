@@ -5,7 +5,6 @@
 //! which leaves the property as it was, and the property reads back as the names that are set.
 //! GPU-free; needs stock Blender (BA_STOCK_BLENDER, default ~/opt/blender/blender).
 
-
 use crate::support;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -163,7 +162,9 @@ fn assert_same(at: &str, ba: &Value, stock: &Value) {
 
 #[test]
 fn enum_flag_properties_take_item_lists_as_stock_takes_sets() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let dir = std::env::temp_dir().join(format!("ba_enum_flag_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -244,5 +245,4 @@ fn enum_flag_properties_take_item_lists_as_stock_takes_sets() {
         "{stock}"
     );
     let _ = std::fs::remove_dir_all(&dir);
-    });
 }

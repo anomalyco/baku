@@ -12,6 +12,7 @@ pub mod script;
 pub mod session;
 pub mod snapshot;
 pub mod spatial;
+pub mod texture;
 
 use crate::job_options;
 use crate::schema::CommandSpec;
@@ -23,6 +24,10 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
     let candidates: Vec<CommandSpec> = match prefix {
         "session" => session::specs(),
         "snapshot" => snapshot::specs(),
+        // Avoid building unrelated camera and scene schemas for
+        // diagnostics, but apply the common job envelope below.
+        "scene" if name == "scene.lint" => vec![spatial::lint_spec()],
+        "spatial" => vec![spatial::clearance_spec(), spatial::section_spec()],
         "scene" => {
             let mut all = scene::specs();
             all.extend(spatial::specs());
@@ -35,7 +40,9 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
         "render" => render::specs(),
         "bake" => bake::specs(),
         "asset" => asset::specs(),
+        "export" => vec![asset::glb()],
         "image" => image::specs(),
+        "texture" => texture::specs(),
         "schema" => schema::specs(),
         "script" => script::specs(),
         _ => return None,
@@ -64,10 +71,12 @@ pub fn all_specs() -> Vec<CommandSpec> {
     out.extend(render::specs());
     out.extend(bake::specs());
     out.extend(asset::specs());
+    out.push(asset::glb());
     out.extend(image::specs());
     out.extend(schema::specs());
     out.extend(script::specs());
     out.extend(spatial::specs());
+    out.extend(texture::specs());
     out.into_iter()
         .map(with_render_status)
         .map(job_options::merge_into)

@@ -5,7 +5,6 @@
 //! frame's end, to the sample, the movie timescale counting samples; both start at time 0. Read
 //! from the MP4's own boxes. Cycles CPU at a few pixels, so it runs without a GPU.
 
-
 use ba_commands::{HandlerRegistry, SessionState, handlers::jobs};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;

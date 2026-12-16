@@ -1157,6 +1157,45 @@ fn parse_scene<'a>(bytes: &'a ExactSave<'_>) -> Result<Parsed<'a>, String> {
     })
 }
 
+impl Parsed<'_> {
+    // Exact saves include zero-user curves left behind by Text -> Mesh.
+    // Loading rebuilds font layout (len_wchar, totbox and sub-blocks) even
+    // though nothing renders them. Keep live/fake-user curves and keep all
+    // IDs in snapshot and cache digests. Diagnostics must walk the same list.
+    fn worker_groups(&self) -> impl Iterator<Item = (usize, &Group, u64)> {
+        // Blender clears serialized ID.us even for live curves. Decide
+        // orphanhood from the saved pointer graph and ID_FLAG_FAKEUSER.
+        const ID_FLAG_FAKEUSER: u16 = 1 << 9;
+        let flag = self.dna.member("ID", &["flag"]);
+        let users = self.dna.member("ID", &["us"]);
+        let candidate = move |g: &Group| {
+            let id = &self.blocks[g.blocks.start].data;
+            g.code == *b"CU"
+                && g.library.is_none()
+                && users.is_some_and(|(off, len)| len == 4 && read_u32(id, off) == Some(0))
+                && flag.is_some_and(|(off, len)| {
+                    len == 2 && read_u16(id, off).is_some_and(|v| v & ID_FLAG_FAKEUSER == 0)
+                })
+        };
+        let scan = self.groups.iter().any(candidate);
+        let mut canon = self.canon(true);
+        if scan {
+            canon.referrers = vec![BTreeSet::new(); self.groups.len()];
+        }
+        let groups: Vec<_> = self
+            .groups
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| !is_ui(g))
+            .map(|(i, g)| (i, g, canon.hash_group::<Fast>(i, scan)))
+            .collect();
+        let referrers = canon.referrers;
+        groups
+            .into_iter()
+            .filter(move |(i, g, _)| !scan || !candidate(g) || !referrers[*i].is_empty())
+    }
+}
+
 fn is_ui(g: &Group) -> bool {
     UI_CODES.iter().any(|c| **c == g.code)
 }
@@ -1183,6 +1222,17 @@ fn uncacheable(blocks: &[Block<'_>], dna: &Sdna) -> Option<String> {
         }
     }
     None
+}
+
+/// An exact worker reload must preserve the current frame, subframe and camera.
+pub fn worker_digest(bytes: &[u8]) -> Result<u64, String> {
+    let save = ExactSave::from(bytes);
+    let scene = parse_scene(&save)?;
+    let mut hash = DefaultHasher::new();
+    for (_, _, digest) in scene.worker_groups() {
+        hash.write_u64(digest);
+    }
+    Ok(hash.finish())
 }
 
 /// Digest a saved .blend (see the module docs). `cameras` are the shot camera object names.

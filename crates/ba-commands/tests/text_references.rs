@@ -21,7 +21,6 @@
 //! lists the references that are meant not to exist, each in the text it is in; an entry that
 //! matches nothing fails.
 
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -908,7 +907,9 @@ fn spec_texts(specs: &[ba_spec::CommandSpec]) -> Vec<Text> {
 
 #[test]
 fn shipped_text_names_paths_and_commands_that_exist() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     // The test dispatches commands: keep any config write off the user's config.
     let dir = std::env::temp_dir().join(format!("ba_text_references_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -1194,5 +1195,4 @@ return true;"#}),
         failures.len(),
         failures.join("\n")
     );
-    });
 }

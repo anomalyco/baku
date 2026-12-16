@@ -61,15 +61,23 @@ The loop
      Read once: scene.inspect (type_filter, name_prefix, limit, include_bounds) or
      scene.object_inspect {name}. Before Cycles, aim for a <1 s check on key objects:
      camera.project {objects,exact:true,occlusion:true} for coverage, cropping and occluders;
+     spatial.clearance {a:"Foot",b:"Floor"} for exact world-space closest points and gap_mm
+     (INTERSECTING, CONTACT through 0.5 mm, NEAR_GAP through 5 mm, DISJOINT beyond);
+     spatial.section {object:"Pipe",axis:"z",value:1} for loops, holes, area and perimeter.
+     Use plane:{origin:[0,0,0],normal:[1,0,1]} instead of axis/value for a tilted cut.
+     For these and scene.lint, use ba_describe and ba_exec {command,params} in MCP.
      scene.overlaps {objects,exact:true} for intersections; render.frame with preset:"wireframe"
      or "workbench". Fix defects first. camera.fit computes framing. For a reference, use
      camera.fit {points} then camera.fit {reference:target,render}; check the image, not just rms_px.
      Aim: cam.rotation_euler = Vector(point).sub(cam.location).to_track_quat('-Z', 'Y').to_euler()
      Optional: ba lint --frames 1:48 --step 2 (script.run: await ba.scene.lint({frames:"1:48",step:2})).
+     Add --near-gap-mm 5 (near_gap_mm:5) to warn on floating props, including stationary pairs.
      Advisory JSON only; no render depends on it. Verify artistic contacts and mirrored islands.
      Before editing, add --save-baseline before.json; afterwards use --baseline before.json with
      the same frames to isolate new/deeper contacts and new/worse UV findings. --include-static
      includes kitbashing and parent attachments. --crops DIR highlights visible ambiguous cases.
+     --allowlist pairs accept * and ? in either order (give a reason). Measured clipping up to
+     0.5 mm warns as seam; flush faces appear in seams (info). Collapse/stretch skip solid materials and uniform direct-UV swatches.
      See ba lint --help. Only explicit --fail-on error|warning makes findings exit 6.
   3. Keep Psychoscript ES modules as source. Use snapshot.save before risky edits, snapshot.diff
      and snapshot.restore {name} or {steps:-1}. Keep hero assets separate from per-shot .blends
@@ -175,6 +183,7 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
   const b = fs.read_bytes('frame.bin'); // little-endian xyz; reuse Int32Array topology
   bulk.mesh_upload({object:'Cloth', positions:new Float32Array(b.buffer,b.byteOffset,b.byteLength/4), face_vertices, face_sizes});
   bulk.mesh_read    {object:'Cube'} returns evaluated typed arrays; evaluated:false reads the base mesh
+  bulk.mesh_distance {object:'Cube',positions} world XYZ Float32Array to signed distances in metres
   bulk.*            typed arrays: mesh_upload, vertex_groups, vertex_group_weights;
                     mesh_upload takes Float32Array positions, Int32Array or Uint32Array face_vertices and face_sizes.
                     Optional: Int32Array material_indices per face, Float32Array uvs per corner,
@@ -184,6 +193,21 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
                     list to reach. They also reach the run's result.warnings, as a
                     host-dispatched operator's (exporter, importer) do, so reading them is
                     optional: use it when the program must branch on one.
+  Replayable sculpting:
+    Save a base snapshot, then keep the ordered recipe with the shot. Restore the same base before
+    replaying. Pin coordinates and curve points are in metres, object-local by default. For world
+    viewport picks use space:"world". Edit the original mesh in object mode (shared data is shared).
+    await ba.mesh.sculpt_strokes({object:"Head",space:"world",strokes:[
+      {op:"inflate",at:[0.03,-0.08,0.04],radius:0.025,strength:0.004,mirror:"x"},
+      {op:"crease",curve:[[0.01,-0.09,0.03],[0.04,-0.08,0.035]],radius:0.009,strength:0.002}]})
+    Choose at or curve. Edge distance from the nearest sampled vertices keeps folds separate;
+    topology_aware:false deliberately crosses gaps. A mask_group scales movement by vertex weight.
+    Use metres for inflate, deflate, ridge, crease and clay; grab takes delta:[dx,dy,dz] instead.
+    Flatten, pinch and smooth take strength 0..1. For smooth, preserve_volume:true uses Taubin
+    smoothing to reduce shrinkage. Check vertices_affected, max_displacement_mm and bounds_delta.
+    CLI: ba mesh.sculpt_strokes --object Head --strokes '[{"op":"pinch","at":[0,0,0],"radius":0.03,"strength":0.4}]'
+    MCP: ba_describe {command:"mesh.sculpt_strokes",full:true}; ba_exec {command:"mesh.sculpt_strokes",params:{object,strokes}}.
+    Pass a pooled session beside params; omit session on legacy connections.
 
 Errors, jobs, config
   An error is {code, message, fix_hint, retryable, params?, details?}; details.fix is the
@@ -238,7 +262,7 @@ extensions
 edit
   Use ba edit instead of ffmpeg for PNG cuts, holds and WAV trim/fade/mux. In a new project:
   ba edit conform --project reel --args '{"clips":[{"images":"frames/*.png","hold_frames":12},{"still":"card.png","duration":24}],"audio":{"path":"track.wav","trim_start":0,"trim_end":18.12,"fade_out_ms":25,"pad_to_video":true}}'
-  Project-relative paths, matching raster (default 1920x1080, 24/1), 48 kHz WAV, trims in seconds.
+  Project-relative paths, matching raster (default 1920x1080, 24/1), mono or stereo audio, trims in seconds.
   images: directory/glob sorted by last number then name, or ordered paths (repeats OK).
   range:[1,121] requires 1..120 once each; frames_per_image:2 plays twos; hold_frames adds
   repeats of the last image. Top-level hold_until_audio_end extends picture to cover the WAV.
@@ -282,8 +306,8 @@ edit
   Check cleaned stems without pictures: ba edit export --project reel --out check --audio-only [--stem ID | --stems ID,ID]
   Only audio.json and aligned stereo 48 kHz PCM24 WAVs are written (post-FX and ducking, pre-master). Unselected keys still drive ducking.
   Use audio[].path from the receipt: ba edit get --project check --args '{"wav":"stem-0.wav"}'
-  For WAV length and levels: ba edit get --project reel --args '{"wav":"music.wav"}'
-  WAV get also reports clipped_samples (|x| ≥ .999), clipped_runs per channel, dc_offset (largest absolute channel mean, signed), noise_floor_p10_dbfs and estimated_snr_db (P90−P10 of 50 ms RMS, ignore a tail under 25 ms after a full frame; silence/undefined = null). Use "analyze":false for levels only.
+  For source format and 48 kHz levels: ba edit get --project reel --args '{"audio":"voice.mp3"}' (alias: wav)
+  Audio inspection also reports clipped_samples (|x| ≥ .999), clipped_runs per channel, dc_offset (largest absolute channel mean, signed), noise_floor_p10_dbfs and estimated_snr_db (P90−P10 of 50 ms RMS, ignore a tail under 25 ms after a full frame; silence/undefined = null). Use "analyze":false for levels only.
   bands_dbfs edges: 40/160/300/3000/8000 Hz. hum_peaks: strongest 30–1000 Hz DC-removed Blackman-Harris Welch peaks (Hz, main-lobe RMS dBFS, prominence ≥8 dB over local median). warnings are advisory: speech and music can also produce peaks; compare before cutting.
   Optional ordered fx on stem.set (after source mapping, before trim/duck/pan; duck keys stay dry) or mastering.set (after sum, before mastering). ba edit export --out prints stem fx only. Max 16 inserts per chain, one denoise.
   Example stem field: "fx":[{"kind":"highpass","hz":80,"order":4},{"kind":"notch","hz":60,"q":24,"harmonics":3},{"kind":"denoise","strength":0.6}]
@@ -292,7 +316,7 @@ edit
   soft_clip: drive_db ±24 and ceiling_db -60..0 (both default 0). denoise: mode spectral, strength 0..1 (0.8), floor_db -80..0 (-24). Adaptive noise tracking waits for diffuse audio before learning a noise floor; use a notch for steady hum.
   For all pinned cues and mastering settings: ba edit get --project reel --args '{"mix":true}'
   Read ba edit get --project reel (current revision, shots, source handles); apply only changes at that revision with a fresh --id, then build and verify. Don't reconform a multistem timeline.
-  Example: existing 2-second picture at revision 1; put 48 kHz mono/stereo WAVs in reel/ (music ≥2 s).
+  Example: existing 2-second picture at revision 1; put mono/stereo WAVs in reel/ (music ≥2 s).
   ba edit apply --project reel --rev 1 --id mix1 --ops '[
     {"op":"stem.set","stem":{"id":"vo","role":"dialogue","source":"voice.wav","at":24000}},
     {"op":"stem.set","stem":{"id":"bed","role":"music","source":"music.wav","at":0,"source_in":0,"samples":96000,"gain_db":-3,"fade_in_ms":10,"fade_out_ms":12,"fade_curve":"linear","duck":{"key":"vo","duck_db":-18,"attack_ms":10,"hold_ms":80,"release_ms":250,"headroom_db":12},"silence":[[48000,54000]],"duck_ranges":[{"at":[72000,84000],"duck_db":-9}]}},
@@ -302,9 +326,9 @@ edit
   ba edit build --project reel --rev 2
   ba edit verify --project reel --rev 2
   stem.set replaces one whole cue by id. Use distinct ids to cut the same source repeatedly.
-  source = project-relative WAV (PCM16/24/32 or float32), or media = registered audio id; sha256 auto-pinned.
+  source = project-relative WAV (PCM16/24/32 or float32), MP3, M4A/AAC, FLAC or Ogg Vorbis; or media = registered audio id. Mono/stereo 8–192 kHz auto-converts to 48 kHz stereo, cached by source SHA-256.
   role: dialogue (default), music, sfx, ambience. All audio positions are integer 48 kHz sample frames (48/ms).
-  at = signed timeline start (0); source_in = WAV start (0); samples = length (0/omitted: rest of WAV). Picture fixes end.
+  at = signed timeline start (0); source_in = source start (0); samples = length (0/omitted: rest of source). Picture fixes end.
   gain_db = trim (-120..36, default 0) times gain_ratio [1,1] (linear 0..64); pan -1 left to 1 right (0).
   fade_in_ms/fade_out_ms: whole ms (0), or fade_in/fade_out in samples (0); sum ≤ samples. fade_curve: linear (default) or exponential.
   Optional automation.gain / automation.pan: sorted [{ "at":0,"value":1 }] in cue-local samples, linear interpolation; gain multiplies (0..64), pan overrides (-1..1).
@@ -329,6 +353,8 @@ farm
   At home: ba --session NAME worker host <worker-id>; paste the printed ticket into that
   prompt. The grant shares the session's whole scene. ba status shows the lanes (idle: ready);
   renders then use them with no extra parameters. ba worker revoke <id> removes access.
+  Workers prefer GPU. A CPU pin in farm-policy.json overrides AUTO; yielded means local work has priority.
+  ba update restarts idle brokers; active workers finish their lease first.
   render.sequence --farm-calibration default compares mixed profiles on the first frame:
   mean channel difference <= 2 and p99.99 <= 32 (8-bit). strict uses max <= 32 instead;
   off skips comparison for trusted fleets. See ba status → farm.jobs[].calibration.
@@ -357,6 +383,13 @@ physics
     trapped_air_rate:18,crest_threshold:0.3,vorticity_threshold:30,dissolve_rate_s:0.8,
     clumping:0.55,bubble_radius_mm:0.6,tint:[1,0.94,0.88]} tunes cellular froth.
   Keep .scalars files with the liquid cache; auto materials read mix_color and foam_density.
+  A hose: one continuous Jet with lip_inlet:true and keyframes:[{frame:1,origin,direction,radius,
+    speed,spread:0.01,turbulence:0.06,turbulence_scale:0.1}]. Channels interpolate key to key and
+    the plug of each frame is sheared along them, so a nozzle that sweeps draws a curve. turbulence
+    (rms lateral share of the speed, 0.04-0.08) is frozen into the column and works lumps and
+    ligaments out of it downstream; spread is the half-angle of its cone (rad). A straight jet has no
+    crest, so add whitewater:{air_shear:{rate:120,weber:40,eject:0.12}}: the air strips drops off any
+    free surface that moves fast through it, and air_drag sorts them by radius. Up to 256 emitters.
   Narrow-Band FLIP keeps a 3–4-cell collar at ≥1M slots (default 4M, up to 10M for
   large shots); set narrow_band:true|false or surface_particles_per_cell:12. Check
   liquid.narrow_band, liquid.reserved_bytes and surface_scale (2 by default; 1 on tight budgets).
@@ -379,7 +412,9 @@ physics
   Set sticky:true on each surface that should catch wet blood or water trails, including
   the inner shaft walls and the back wall. receivers:"auto" is the liquid default: all six
   box faces, domain planes, outward mesh triangles and analytic curved surfaces. The
-  wetting layer follows the solid's motion. It needs no thin_film solver. Use receivers:[]
+  wetting layer follows the solid's motion. It needs no thin_film solver. A sticky mesh is
+  static and carries one film on its own welded surface: pass the evaluated render mesh,
+  and key people that move as analytic compounds (up to 256 colliders). Use receivers:[]
   to disable it, or an explicit list like [{collider:"L",face:"+y",resolution:[80,160]}]
   to replace auto selection. Pose keys use source frames, metres from rest and
   optional unit rotation:[x,y,z,w] about pivot; preroll and stride preserve the source clock.
@@ -393,7 +428,9 @@ physics
   keyed collection (output_object, default FluidGPU); save the .blend for self-contained playback.
   .bfluid = Baku Fluid, a generic binary fluid cache for water, beer, espresso, honey, blood, etc.
   For lightweight render.sequence playback, save the scene and set a proxy mesh object's
-  baku_fluid_sequence_dir to "//take" and baku_fluid_layer to "liquid" or "spray".
+  baku_fluid_sequence_dir to "//take" and baku_fluid_layer to liquid, spray, wetting, thin_film or shallow_water.
+  Optional on each proxy: baku_fluid_frames = JSON.stringify([1,4,7,8,9]) maps scene frames 1..5 to
+  positive solver frames before stride. Set it on all layers and cover the rendered range, even while hidden.
   Keep sequence.json and .scalars companions. Use Blender Volume sequences for smoke/fire (.vdb).
   Farm workers receive only referenced samples under the saved scene's folder.
   take.gpu_fluid.layers lists the sampled tracks. liquid: .bfluid mesh + velocity;
@@ -407,6 +444,10 @@ physics
   See bake.physics (full) for layers, preroll, stride, materials and playback. No JS mesh arrays needed.
 
 CLI
+  Texture: ba texture extract photo.png --box 20,30,400,410 --tileable --delight --pbr-out mat (or ba texture delight photo.png --pbr-out mat).
+  Bake: ba texture project model.glb --material Skin --views cameras.json --delight --pbr-out face. Script with root: await ba.texture.project({mesh:"model.glb",views:"cameras.json",out:"face",pbr:true}); also texture.extract/delight. MCP: ba_describe {command:"texture.project"}.
+  Local QA: ba image stats frame.png --box 0,0,399,299 --luma-above 200 --mask 'r>80,g<25,b<40' (inclusive pixels).
+  Compare two files with ba image diff A B or find freezes with ba image diff --sequence 'frame_*.exr' (clipped sRGB8).
   ba update --check verifies signed checksums and compares versions without installing.
   ba update installs the latest on BAKU_CHANNEL or the installed channel (otherwise stable).
   After updating, run ba changelog --since <prev> for release notes, or use ba update --notes.
@@ -490,6 +531,9 @@ MCP primer
   append with fs.write(p,(fs.exists(p)?fs.read(p):'')+text).
   Pixels: const px=new Float32Array(im.pixels.length); im.pixels.foreach_get(px), not Array.from.
   Save with await ba.image.save({image:im.name,path}), not im.save().
+  Data maps: add raw:true to bypass the view transform. PNG bit_depth:8 (default) or 16;
+  EXR 16 (half) or 32 (default). Bakes refresh the view layer and check UV texel-centre coverage.
+  bpy.ops.export_scene.gltf uses the native exporter.
   Binary glTF: .glb path, omit format. To append:
   const got=D.libraries.load(path,{objects:[name]}); C.scene.collection.objects.link(got.objects[0]);
   Turn 1: Search extensions first; reuse matches. ba_describe {topic:"extensions",query} → ba.extensions.use

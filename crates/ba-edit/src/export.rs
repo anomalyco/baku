@@ -110,7 +110,7 @@ fn stems(project: &Project, t: &Timeline, dir: &Path, ids: &[String]) -> Result<
     for s in dialogue.iter().chain(selected.iter().map(|(_, s)| s)) {
         ensure!(
             s.source_in + s.samples <= waves[&s.sha256].len() as u64 / 2,
-            "short WAV: {}",
+            "short audio: {}",
             s.id
         );
     }

@@ -26,6 +26,8 @@ const COMMANDS: &[&str] = &[
     "scene.object_inspect",
     "scene.validate",
     "scene.lint",
+    "spatial.clearance",
+    "spatial.section",
     "scene.overlaps",
     "camera.project",
     "camera.fit",
@@ -35,6 +37,12 @@ const COMMANDS: &[&str] = &[
     "asset.export",
     "asset.import",
     "image.save",
+    "image.stats",
+    "image.diff",
+    "export.glb",
+    "texture.project",
+    "texture.extract",
+    "texture.delight",
     "bake.physics",
     "bake.clear",
     "snapshot.save",
@@ -47,13 +55,16 @@ const COMMANDS: &[&str] = &[
     "schema.search",
     "schema.describe",
     "mesh.bmesh_ops",
+    "mesh.sculpt_strokes",
     "config.get",
     "config.set",
 ];
 
 #[test]
 fn all_specs_match_handlers_and_dispatch_gpu_free() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let specs = SpecRegistry::load_all();
     let handlers = HandlerRegistry::new();
 
@@ -223,5 +234,4 @@ return 40 + 2;
         "config.set without persist: true must not write the config file"
     );
     let _ = std::fs::remove_dir_all(&dir);
-    });
 }

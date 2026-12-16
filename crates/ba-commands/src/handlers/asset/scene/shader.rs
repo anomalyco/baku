@@ -77,8 +77,13 @@ pub fn find_shader(socket: R, want: &str) -> Option<R> {
     None
 }
 
-pub fn trace_back(mut socket: R) -> Option<Feed> {
-    let mut groups: Vec<R> = Vec::new();
+pub fn trace_back(socket: R) -> Option<Feed> {
+    trace_in(socket, &mut Vec::new())
+}
+
+/// Carry the group instance path across successive input walks. A Group
+/// Input belongs to the instance that led to this socket, not just its tree.
+pub(crate) fn trace_in(mut socket: R, groups: &mut Vec<R>) -> Option<Feed> {
     for _ in 0..MAX_STEPS {
         if !is_linked(socket) {
             return None;
@@ -96,9 +101,10 @@ pub fn trace_back(mut socket: R) -> Option<Feed> {
                     .iter()
                     .position(|output| output.0 == from_socket.0)?;
                 let tree = node.opt("node_tree").ok()??;
-                let output = sockets(tree, "nodes")
-                    .into_iter()
-                    .find(|candidate| node_kind(*candidate) == "NodeGroupOutput")?;
+                let output = sockets(tree, "nodes").into_iter().find(|candidate| {
+                    node_kind(*candidate) == "NodeGroupOutput"
+                        && candidate.boolean("is_active_output").unwrap_or(true)
+                })?;
                 socket = input_at(output, index)?;
                 groups.push(node);
             }

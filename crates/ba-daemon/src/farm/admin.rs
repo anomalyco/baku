@@ -16,7 +16,7 @@ use ba_supervisor::{FileLock, farm};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{BufRead, Read, Write},
+    io::{BufRead, Read, Seek, Write},
     path::Path,
     process::{Command, Stdio},
 };
@@ -105,6 +105,9 @@ fn launch(root: &Path, role: Role) -> Result<Stream> {
     if let Ok(s) = ipc::connect(&admin) {
         return Ok(s);
     }
+    // A pipe can fill before the ready byte, or wait for EOF throughout
+    // the broker lifetime. Read a bounded diagnostic only on startup failure.
+    let mut diagnostic = tempfile::tempfile_in(&private)?;
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.arg(match role {
         Role::Home => "--farm-home",
@@ -114,7 +117,7 @@ fn launch(root: &Path, role: Role) -> Result<Stream> {
     .arg("--activate")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
-    .stderr(Stdio::null())
+    .stderr(diagnostic.try_clone()?)
     .env_remove("BAKU_TOKEN")
     .env_remove("BAKU_REQUIRE_CHECKPOINT");
     #[cfg(unix)]
@@ -135,9 +138,22 @@ fn launch(root: &Path, role: Role) -> Result<Stream> {
         .context("broker bootstrap")?
         .write_all(caps.as_flattened())?;
     let mut response = [0; 1];
-    child.stdout.take().context("broker startup")?.read_exact(&mut response)
-        .context("cannot start broker: check the installed runtime, private configuration and current role")?;
-    ensure!(response == [1], "broker refused startup");
+    if child
+        .stdout
+        .take()
+        .context("broker startup")?
+        .read_exact(&mut response)
+        .is_err()
+        || response != [1]
+    {
+        diagnostic.rewind()?;
+        let mut bytes = Vec::new();
+        diagnostic.take(2048).read_to_end(&mut bytes)?;
+        bail!(
+            "cannot start broker: {}",
+            String::from_utf8_lossy(&bytes).trim()
+        );
+    }
     ipc::connect(&admin)
 }
 
@@ -160,7 +176,7 @@ fn worker_id(root: &Path) -> Result<(EndpointId, bool)> {
         return Ok((id.parse()?, paired));
     }
     let trust = Trust::open(&trust_dir()?, Role::Worker)?;
-    Ok((trust.id(), trust.home().is_some()))
+    Ok((trust.id(), trust.is_paired()))
 }
 
 fn read_ticket() -> Result<String> {

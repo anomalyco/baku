@@ -5,7 +5,6 @@
 //! runs without a GPU. Compares against `~/opt/blender/blender -b` (BA_STOCK_BLENDER overrides);
 //! skipped when stock Blender is missing.
 
-
 use crate::support;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -126,7 +125,9 @@ fn stock_app(stock: &Path) -> Value {
 /// One Blender per process, so every case shares one test.
 #[test]
 fn movies_load_and_render_as_stock_blender_does() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let Some(stock) = stock_blender() else {
         eprintln!("skipping: stock Blender not found");
         return;
@@ -255,5 +256,4 @@ fn movies_load_and_render_as_stock_blender_does() {
         "frames 3 and 9 of the movie render alike"
     );
     let _ = std::fs::remove_dir_all(&dir);
-    });
 }

@@ -46,6 +46,7 @@ mod film_surface;
 pub mod gas_solver;
 pub mod gpu_context;
 pub mod liquid_solver;
+pub use liquid_solver::measure_mgpcg_wave_residual;
 pub mod materials;
 pub mod mc_tables;
 pub mod mesher;
@@ -96,7 +97,21 @@ pub mod shaders {
     pub type ShaderEntryPoints = (&'static str, &'static [&'static str]);
 
     /// Number of standalone WGSL shaders shipped with the crate.
-    pub const SHADER_COUNT: usize = 20;
+    pub const SHADER_COUNT: usize = 24;
+
+    pub const SEPARATION: &str = include_str!("../shaders/separation.wgsl");
+    pub const MGPCG: &str = include_str!("../shaders/mgpcg.wgsl");
+    pub const VISCOUS: &str = concat!(
+        include_str!("../shaders/aperture.wgsl"),
+        include_str!("../shaders/viscous.wgsl")
+    );
+    pub const CELLULAR: &str = concat!(
+        include_str!("../shaders/packed_drop.wgsl"),
+        "\n",
+        include_str!("../shaders/whitewater.wgsl"),
+        "\n",
+        include_str!("../shaders/cellular.wgsl")
+    );
 
     /// Conservative grid interior and surface marker resampling.
     pub const NARROW_BAND: &str = include_str!("../shaders/narrow_band.wgsl");
@@ -133,8 +148,8 @@ pub mod shaders {
     /// `gas_emit_and_forces`, `gas_vorticity`, `gas_advect_forward`,
     /// `gas_advect_maccormack`.
     pub const GAS_ADVECT: &str = include_str!("../shaders/gas_advect.wgsl");
-    /// Analytic obstacle SDF union and moving-collider velocity voxelisation:
-    /// `voxelize_colliders`, `advect_particles`, `advance_wetting`.
+    /// Rigid obstacle SDF union and moving-collider velocity voxelisation:
+    /// `voxelize_colliders`, `advect_particles`, `mesh_contacts`, `advance_wetting`.
     pub const COLLIDER_SDF: &str = concat!(
         include_str!("../shaders/domain_boundary.wgsl"),
         include_str!("../shaders/packed_drop.wgsl"),
@@ -176,6 +191,10 @@ pub mod shaders {
 
     /// Every standalone shader as `(name, WGSL source)`, in pipeline order.
     pub static ALL_SHADERS: [ShaderSource; SHADER_COUNT] = [
+        ("separation", SEPARATION),
+        ("mgpcg", MGPCG),
+        ("viscous", VISCOUS),
+        ("cellular", CELLULAR),
         ("narrow_band", NARROW_BAND),
         ("liquid_p2g", LIQUID_P2G),
         ("liquid_grid_update", LIQUID_GRID_UPDATE),
@@ -202,6 +221,61 @@ pub mod shaders {
     /// as [`ALL_SHADERS`].
     pub static SHADER_ENTRY_POINTS: [ShaderEntryPoints; SHADER_COUNT] = [
         (
+            "separation",
+            &["clear_bins", "bin_markers", "relax_markers"],
+        ),
+        (
+            "mgpcg",
+            &[
+                "schedule",
+                "coarsen",
+                "residual",
+                "link_components",
+                "component_source",
+                "compatibility",
+                "component_mode",
+                "balance",
+                "red",
+                "presmooth",
+                "black",
+                "restrict_residual",
+                "prolong",
+                "dot_rz",
+                "beta",
+                "direction",
+                "apply_matrix",
+                "alpha",
+                "update",
+                "component_gauge",
+                "read_gauge",
+                "pin_gauge",
+                "coarse_cycle",
+            ],
+        ),
+        (
+            "viscous",
+            &[
+                "freeze",
+                "size_bricks",
+                "start",
+                "beta",
+                "direction",
+                "apply_matrix",
+                "alpha",
+                "update",
+            ],
+        ),
+        (
+            "cellular",
+            &[
+                "clear_foam_bins",
+                "bin_foam",
+                "foam_lambda",
+                "foam_correct",
+                "foam_finish",
+            ],
+        ),
+        (
             "narrow_band",
             &[
                 "couple_grid",
@@ -222,10 +296,10 @@ pub mod shaders {
             "liquid_grid_update",
             &[
                 "grid_normalize_and_forces",
-                "freeze_stress",
-                "freeze_faces",
-                "seed_head",
                 "grid_viscosity_rb",
+                "freeze_stress",
+                "seed_head",
+                "freeze_faces",
             ],
         ),
         (
@@ -234,6 +308,7 @@ pub mod shaders {
                 "compute_divergence",
                 "pressure_sor_red",
                 "pressure_sor_black",
+                "subtract_liquid_pressure_gradient",
                 "subtract_pressure_gradient",
                 "assemble_tiles",
                 "size_tiles",
@@ -248,6 +323,9 @@ pub mod shaders {
                 "deposit_clusters",
                 "step_whitewater",
                 "spawn_whitewater",
+                "clear_history",
+                "splat_history",
+                "gather_history",
             ],
         ),
         ("optical_splat", &["scatter", "gather"]),
@@ -262,7 +340,12 @@ pub mod shaders {
         ),
         (
             "collider_sdf",
-            &["voxelize_colliders", "advect_particles", "advance_wetting"],
+            &[
+                "voxelize_colliders",
+                "advect_particles",
+                "mesh_contacts",
+                "advance_wetting",
+            ],
         ),
         (
             "sparse_bricks",
@@ -286,6 +369,7 @@ pub mod shaders {
             "surface_sdf",
             &[
                 "mark_surface_band",
+                "collect_primary_drops",
                 "mark_interior",
                 "splat_interior",
                 "compact_surface_band",
@@ -296,6 +380,8 @@ pub mod shaders {
                 "finalize_sdf",
                 "smooth_sdf_narrow_band",
                 "smooth_page",
+                "dilate_sdf",
+                "erode_sdf",
                 "volume_histogram",
                 "match_volume",
                 "apply_volume_and_solids",
@@ -502,7 +588,7 @@ mod tests {
 
     #[test]
     fn shader_table_is_complete() {
-        assert_eq!(shaders::SHADER_COUNT, 20);
+        assert_eq!(shaders::SHADER_COUNT, 24);
         assert_eq!(shaders::all_shaders().len(), shaders::SHADER_COUNT);
         assert_eq!(shaders::SHADER_ENTRY_POINTS.len(), shaders::SHADER_COUNT);
         for &(name, source) in shaders::all_shaders() {

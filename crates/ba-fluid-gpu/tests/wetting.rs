@@ -44,6 +44,7 @@ fn shot() -> FluidSession {
 
 fn slug(s: &mut FluidSession, center: Vec3, n: Vec3) {
     s.add_emitter(LiquidEmitter {
+        keyframes: Vec::new(),
         phase: None,
         id: format!("slug{}", s.liquid_emitters().len()),
         shape: LiquidEmitterShape::Sphere {
@@ -219,4 +220,164 @@ fn wet_curved_surfaces_do_not_turn_into_flat_proxy_quads() {
         touched[id] |= film.scalars[1].1[2 * i] > 0.25;
     }
     assert!(touched.into_iter().all(|v| v));
+}
+
+fn uv_sphere(center: Vec3, radius: f32, segments: u32, rings: u32) -> TriangleMeshData {
+    let mut vertices = vec![(center + Vec3::Z * radius).to_array()];
+    for r in 1..rings {
+        let (sin, cos) = (std::f32::consts::PI * r as f32 / rings as f32).sin_cos();
+        for s in 0..segments {
+            let (y, x) = (std::f32::consts::TAU * s as f32 / segments as f32).sin_cos();
+            vertices.push((center + radius * Vec3::new(sin * x, sin * y, cos)).to_array());
+        }
+    }
+    vertices.push((center - Vec3::Z * radius).to_array());
+    let last = vertices.len() as u32 - 1;
+    let ring = |r: u32, s: u32| 1 + (r - 1) * segments + s % segments;
+    let mut triangles = Vec::new();
+    for s in 0..segments {
+        triangles.push([0, ring(1, s), ring(1, s + 1)]);
+        for r in 1..rings - 1 {
+            triangles.push([ring(r, s), ring(r + 1, s), ring(r + 1, s + 1)]);
+            triangles.push([ring(r, s), ring(r + 1, s + 1), ring(r, s + 1)]);
+        }
+        triangles.push([last, ring(rings - 1, s + 1), ring(rings - 1, s)]);
+    }
+    TriangleMeshData {
+        vertices,
+        triangles,
+    }
+}
+
+#[test]
+fn a_sticky_mesh_is_one_film_across_its_triangles() {
+    let mut s = shot();
+    let center = Vec3::new(0., 0., 0.5);
+    let ball = uv_sphere(center, 0.14, 12, 6);
+    let coarse = ball.triangles.len();
+    s.add_obstacle(body("ball", ColliderShape::TriangleMesh(ball)))
+        .unwrap();
+    slug(&mut s, center + 0.23 * Vec3::Y, -Vec3::Y);
+    // One receiver for the whole mesh, not one per triangle.
+    let film = surface(&mut s, 6, 1);
+    let mut wet = Vec::new();
+    for (i, pair) in film.mesh.positions.as_chunks::<2>().0.iter().enumerate() {
+        let back = Vec3::from(pair[1]) - center;
+        // On the faceted ball: between the inscribed and the true sphere.
+        assert!(
+            (0.1300..0.1402).contains(&back.length()),
+            "{}",
+            back.length()
+        );
+        assert!(Vec3::from(pair[0]).distance(center) >= back.length());
+        if film.scalars[1].1[2 * i] > 0.9 {
+            wet.push(back.normalize());
+        }
+    }
+    eprintln!("wet samples on a {coarse}-triangle ball: {}", wet.len());
+    assert!(wet.len() > 150);
+    // The stain sits where the slug struck and spans many input triangles:
+    // 12 segments are 30° wide.
+    assert!(wet.iter().all(|n| n.y > 0.2));
+    let azimuth = wet.iter().map(|n| n.x.atan2(n.y).to_degrees());
+    let (lo, hi) = azimuth.fold((f32::MAX, f32::MIN), |(lo, hi), a| (lo.min(a), hi.max(a)));
+    assert!(hi - lo > 45., "{lo}..{hi}");
+    // One connected shell holds the stain, never a shell per input triangle.
+    let mut root = (0..film.mesh.positions.len()).collect::<Vec<_>>();
+    fn find(root: &mut [usize], mut i: usize) -> usize {
+        while root[i] != i {
+            root[i] = root[root[i]];
+            i = root[i];
+        }
+        i
+    }
+    for tri in film.mesh.indices.as_chunks::<3>().0 {
+        let a = find(&mut root, tri[0] as usize);
+        for &i in &tri[1..] {
+            let b = find(&mut root, i as usize);
+            root[b] = a;
+        }
+    }
+    let mut size = std::collections::HashMap::new();
+    for i in 0..root.len() {
+        *size.entry(find(&mut root, i)).or_insert(0) += 1;
+    }
+    let largest = *size.values().max().unwrap();
+    assert!(
+        largest * 5 > root.len() * 4,
+        "{largest} of {} in {} shells",
+        root.len(),
+        size.len()
+    );
+}
+
+#[test]
+fn a_large_mesh_round_trips_packed_and_a_small_one_as_lists() {
+    let small = uv_sphere(Vec3::ZERO, 1., 8, 4);
+    let text = serde_json::to_string(&small).unwrap();
+    assert!(text.starts_with(r#"{"vertices":[["#));
+    assert_eq!(
+        serde_json::from_str::<TriangleMeshData>(&text).unwrap(),
+        small
+    );
+    let large = uv_sphere(Vec3::ZERO, 1., 128, 64);
+    let text = serde_json::to_string(&large).unwrap();
+    assert!(text.starts_with(r#"{"vertices":""#));
+    assert!(text.len() < 56 * large.vertices.len());
+    assert_eq!(
+        serde_json::from_str::<TriangleMeshData>(&text).unwrap(),
+        large
+    );
+    let bad = text.replacen("\":\"", "\":\"A", 1);
+    assert!(serde_json::from_str::<TriangleMeshData>(&bad).is_err());
+}
+
+#[test]
+fn keyed_mesh_hits_in_local_space_and_replays_a_welded_moving_skin() {
+    let mut s = shot();
+    // Resting outside the domain, with the diagonal passing through the impact.
+    let mut door = body(
+        "leaf",
+        ColliderShape::TriangleMesh(TriangleMeshData {
+            vertices: vec![
+                [1., -0.26, 0.24],
+                [1., -0.26, 0.76],
+                [1., 0.26, 0.76],
+                [1., 0.26, 0.24],
+            ],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+        }),
+    );
+    door.pivot = Some([1., 0., 0.5]);
+    let angle = 0.20_f32;
+    door.keyframes = serde_json::from_value(json!([
+        {"frame":0,"position":[-0.85,0,0]},
+        {"frame":4,"translation":[-0.85,0,0]},
+        {"frame":10,"position":[-0.89,0.06,0],"rotation":glam::Quat::from_rotation_z(angle).to_array()}
+    ])).unwrap();
+    s.add_obstacle(door.clone()).unwrap();
+    slug(&mut s, Vec3::new(0.05, 0., 0.5), Vec3::X);
+    let film = surface(&mut s, 10, 1);
+    let pose = door.pose(10., 1. / 60.);
+    let mut sides = [0; 2];
+    for (i, pair) in film.mesh.positions.as_chunks::<2>().0.iter().enumerate() {
+        let world = Vec3::from(pair[1]);
+        let local = pose.local(world);
+        assert!((local.x - 0.99996).abs() < 2e-5);
+        let velocity = Vec3::from(film.mesh.velocities[2 * i + 1]);
+        assert!(velocity.distance(pose.velocity(world)) < 1e-4);
+        if film.scalars[1].1[2 * i] > 0.4 {
+            sides[usize::from(local.y > local.z - 0.5)] += 1;
+        }
+    }
+    assert!(sides.into_iter().all(|n| n > 10), "{sides:?}");
+    let particles = s.read_particles().unwrap();
+    assert!(!particles.is_empty());
+    for p in particles {
+        let [x, y, z, _] = p.pos_mass;
+        let q = pose.local(Vec3::new(x, y, z));
+        if q.y.abs() < 0.25 && (q.z - 0.5).abs() < 0.25 {
+            assert!(q.x <= 0.997, "particle crossed moving leaf: {q:?}");
+        }
+    }
 }

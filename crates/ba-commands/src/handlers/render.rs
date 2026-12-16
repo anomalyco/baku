@@ -112,6 +112,55 @@ fn cancelled_render() -> CommandError {
     CommandError::new(ErrorCode::JobCancelled, "The render was cancelled")
 }
 
+/// The shim returns either the device message or Blender's "Error: ...\n"
+/// report. Do not match substrings: a second report may be a permanent error.
+fn cold_metal_kernel(message: &str) -> bool {
+    let line = message.trim();
+    let line = line.strip_prefix("Error: ").unwrap_or(line);
+    line.strip_prefix("Metal kernel ")
+        .and_then(|s| s.strip_suffix(" was not compiled for this scene"))
+        .is_some_and(|name| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+}
+
+/// Retry inside the current render lane, before publishing any output. The
+/// second attempt is final, even if the device reports another cold kernel.
+pub fn retry_cold_metal<T>(
+    metal: bool,
+    mut render: impl FnMut() -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
+    match render() {
+        Err(e)
+            if metal
+                && e.code == ErrorCode::BlenderError
+                && cold_metal_kernel(&e.message)
+                && !super::jobs::is_cancelled() =>
+        {
+            eprintln!(
+                "[baku] {}; retrying Cycles Metal render once",
+                e.message.trim()
+            );
+            render()
+        }
+        result => result,
+    }
+}
+
+fn local_metal(eng: &BlenderEngine, engine: Option<&str>) -> bool {
+    if !cfg!(target_os = "macos") || !eng.gpu_enabled() {
+        return false;
+    }
+    let state = cycles_device_state(eng);
+    state.compute_type == "METAL"
+        && state.scene_device == "GPU"
+        && state.devices_enabled > 0
+        && engine.map_or_else(
+            || rna_str(eng, "scene.render.engine").as_deref() == Some("CYCLES"),
+            |e| e == "CYCLES",
+        )
+}
+
 /// Map a render failure, adding an actionable hint for the common "no camera" case.
 fn render_err(e: ShimError) -> CommandError {
     if super::jobs::is_cancelled() {
@@ -1244,13 +1293,15 @@ fn render_frame_raw(
         png_compression,
         write_still: 1,
     };
-    let mut res = BaRenderResult::default();
-    let rc = unsafe { blender_sys::ba_render_frame(&opts, &mut res) };
-    if rc != blender_sys::BA_OK {
-        return Err(render_err(last_shim_error(rc)));
-    }
-    check_freestyle_script_error()?;
-    Ok(res)
+    retry_cold_metal(local_metal(eng, engine), || {
+        let mut res = BaRenderResult::default();
+        let rc = unsafe { blender_sys::ba_render_frame(&opts, &mut res) };
+        if rc != blender_sys::BA_OK {
+            return Err(render_err(last_shim_error(rc)));
+        }
+        check_freestyle_script_error()?;
+        Ok(res)
+    })
 }
 
 /// Both cold renders and repairs receive a nonempty, already chunked list
@@ -1907,14 +1958,23 @@ fn render_frame_rgba(
     // RNA. Only the TARGA fallback that actually writes a file sets the output format.
 
     let temp = TempFile(unique_path(temp_dir, "ba-render"));
+    let metal = local_metal(eng, engine);
     let pixels = (percentage == 100).then(|| {
-        eng.render_result_pixels(engine, Some(frame), width, height, samples, simplify_subdiv)
+        retry_cold_metal(metal, || {
+            eng.render_result_pixels(engine, Some(frame), width, height, samples, simplify_subdiv)
+                .map_err(render_err)
+        })
     });
     check_freestyle_script_error()?;
     // The pixel path's failure falls back to a file render, unless the command was cancelled:
     // that would render the frame again.
     if pixels.as_ref().is_some_and(Result::is_err) && super::jobs::is_cancelled() {
         return Err(cancelled_render());
+    }
+    // A failed Metal render has already had its one eligible retry. A file
+    // fallback here would give the same failing kernel another two attempts.
+    if metal && let Some(Err(error)) = pixels {
+        return Err(error);
     }
     if let Some(Ok((rgba, res))) = pixels
         && res.width > 0
@@ -1980,16 +2040,18 @@ fn render_tiles(
     samples: i32,
     simplify_subdiv: i32,
 ) -> Result<(Vec<RgbaImage>, Vec<f64>), CommandError> {
-    render_tiles_cb(
-        eng,
-        engine,
-        frames,
-        width,
-        height,
-        samples,
-        simplify_subdiv,
-        on_timed_frame,
-    )
+    retry_cold_metal(local_metal(eng, engine), || {
+        render_tiles_cb(
+            eng,
+            engine,
+            frames,
+            width,
+            height,
+            samples,
+            simplify_subdiv,
+            on_timed_frame,
+        )
+    })
 }
 
 /// [`render_tiles`] with the frame callback chosen by the caller.
@@ -2777,13 +2839,12 @@ pub fn handle_contact_sheet(
     let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
     let (chosen, source, cameras) = sheet_source(eng, params, scene_start, scene_end)?;
     let params = chosen.as_ref().unwrap_or(params);
-    let views = params["views"].as_array();
     let shot_plan = plan_shot_tiles(eng, params, scene_start, scene_end)?;
     let frames = match &shot_plan {
         Some(plan) => plan.tiles.iter().map(|t| t.frame).collect(),
         None => resolve_frames(params, scene_start, scene_end)?,
     };
-    let labels = match &shot_plan {
+    let mut labels = match &shot_plan {
         Some(plan) if params.get("labels").is_none_or(Value::is_null) => plan.labels(),
         _ => resolve_labels(params, &tile_frames(&frames), || timeline_markers(eng))?,
     };
@@ -2873,6 +2934,35 @@ pub fn handle_contact_sheet(
         label_scale,
         label_position,
     )?;
+    let target_views = params["targets"]
+        .as_array()
+        .map(|names| {
+            let aspect = tile_width as f64
+                * rna_f64(eng, "scene.render.pixel_aspect_x").unwrap_or(1.)
+                / (tile_height as f64 * rna_f64(eng, "scene.render.pixel_aspect_y").unwrap_or(1.));
+            views::targets(
+                names,
+                &mut labels,
+                params["stats_overlay"] == true,
+                aspect,
+                simplify,
+            )
+        })
+        .transpose()?;
+    let views = match target_views {
+        Some(v) => Some(v),
+        None => params["views"]
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| View::parse(v, &format!("views[{i}]")))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?,
+    };
+    let views = views.as_deref();
     let out = sheet_out_path(ctx, params)?;
 
     ensure_cycles_default_device(ctx, engine.as_deref())?;
@@ -2987,9 +3077,14 @@ pub fn handle_contact_sheet(
             )
         };
         let mut render = |index: usize, batch: &[i32]| -> Result<(), CommandError> {
-            if let (Some(camera), Some(views)) = (&view_camera, views) {
-                camera.aim(&View::parse(&views[index], &format!("views[{index}]"))?)?;
-            }
+            let _origin = if let (Some(camera), Some(views)) = (&view_camera, views) {
+                let view = &views[index];
+                let origin = views::TileOrigin::apply(camera, view)?;
+                camera.aim(view)?;
+                Some(origin)
+            } else {
+                None
+            };
             let _through = cameras
                 .get(index)
                 .map(|name| CameraOverride::through(eng, name))
@@ -3300,6 +3395,7 @@ const AUTO_SHEET_FRAMES: i32 = 8;
 fn explicit_sheet(params: &Value) -> bool {
     [
         "views",
+        "targets",
         "shots",
         "per_shot",
         "frames",
@@ -3338,6 +3434,12 @@ fn sheet_source(
     scene_start: i32,
     scene_end: i32,
 ) -> Result<(Option<Value>, &'static str, Vec<String>), CommandError> {
+    if let Some(targets) = params["targets"].as_array() {
+        let mut chosen = params.clone();
+        chosen["frames"] = json!(vec![current_frame(eng); targets.len()]);
+        chosen["labels"] = json!(targets);
+        return Ok((Some(chosen), "views", Vec::new()));
+    }
     if let Some(views) = params["views"].as_array() {
         let current = current_frame(eng);
         let mut chosen = params.clone();
@@ -4407,6 +4509,7 @@ fn frame_rate(eng: &BlenderEngine, params: &Value) -> Result<(i32, f32), Command
 /// The stage a GPU render reports as it starts its MP4 encode, which reports nothing until it
 /// returns: a renderer's stall clock stops until the next stage.
 pub const ENCODE_STAGE: &str = "encode";
+pub const PUBLISH_STAGE: &str = "publish";
 /// The stage reported when the encode returned, restarting the stall clock.
 pub const ENCODED_STAGE: &str = "encoded";
 pub const CACHE_HIT_STAGE: &str = "cache_hit";
@@ -4508,7 +4611,8 @@ fn freeze_sequence(
         json!({"driver":ba_supervisor::driver::identity().map_err(anyhow::Error::msg)?})
     };
     let cohort = (
-        "sequence-machine:v1",
+        // v1 could contain mixed-profile farm frames with calibration disabled.
+        "sequence-machine:v2",
         build,
         eng.version(),
         blender_sys::lib_patch(),
@@ -4794,8 +4898,7 @@ fn render_sequence(
     )?;
     #[cfg(feature = "farm")]
     let local_fluids = if farm.is_none() {
-        crate::render_export::fluids::Bundle::capture(eng, &ctx.state.scratch_dir, &frames, false)
-            .map_err(|e| {
+        crate::render_export::fluids::Local::discover(eng).map_err(|e| {
             invalid(
                 format!("Baku Fluid playback: {e}"),
                 "Check the saved scene and its relative sequence directory.",
@@ -4851,7 +4954,7 @@ fn render_sequence(
     let mut chunk_intervals = Vec::new();
     let mut total_frames = 0;
     let span = ProgressSpan::of(frames.len() as i32);
-    let render = |run: &[i32], stage: &Path| -> anyhow::Result<()> {
+    let mut render = |run: &[i32], stage: &Path| -> anyhow::Result<ba_frames::Provenance> {
         if super::jobs::is_cancelled() {
             return Err(cancelled_render().into());
         }
@@ -4869,27 +4972,28 @@ fn render_sequence(
                 chunk_intervals.push(intervals);
                 span.advance(run.len() as i32);
                 total_frames += run.len() as i32;
-                return Ok(());
+                return Ok(farm.provenance);
             }
         }
         #[cfg(feature = "farm")]
-        let bound = farm
-            .as_ref()
-            .map(|f| &f.scene)
-            .or(local_fluids.as_ref())
-            .map(|b| b.bind(eng, run[0], stage))
-            .transpose()?;
+        let bound = match (&farm, &local_fluids) {
+            (Some(f), _) => Some(f.scene.bind(eng, run[0], stage)?),
+            (_, Some(local)) => Some(local.bind(eng, run[0])?),
+            _ => None,
+        };
         let t0 = Instant::now();
         let (res, intervals) = console
             .chunk(run, step, || {
-                render_sequence_run(
-                    eng,
-                    run,
-                    step,
-                    [width, height, percentage, samples],
-                    stage,
-                    on_timed_frame,
-                )
+                retry_cold_metal(local_metal(eng, None), || {
+                    render_sequence_run(
+                        eng,
+                        run,
+                        step,
+                        [width, height, percentage, samples],
+                        stage,
+                        on_timed_frame,
+                    )
+                })
             })
             .map_err(|mut error| {
                 // Native write failures should identify the public frame, not a
@@ -4924,7 +5028,7 @@ fn render_sequence(
                 std::fs::rename(src, dst)?;
             }
         }
-        Ok(())
+        Ok(ba_frames::Provenance::Exact)
     };
     let progress = |event: ba_frames::Event<'_>| -> anyhow::Result<()> {
         use super::jobs;
@@ -4963,7 +5067,7 @@ fn render_sequence(
     };
     let stats = match cache {
         Some((store, proof)) => store
-            .resolve_with_progress(
+            .resolve_with_provenance(
                 &proof,
                 &frames,
                 step,
@@ -4979,7 +5083,13 @@ fn render_sequence(
             .map(|r| r.stats)
             .collect(),
         None => ba_frames::render_once_with_progress(
-            source, size, &frames, step, chunk_size, render, progress,
+            source,
+            size,
+            &frames,
+            step,
+            chunk_size,
+            |run, stage| render(run, stage).map(|_| ()),
+            progress,
         )
         .map_err(sequence_error)?,
     };

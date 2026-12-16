@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 
 struct Session<'a> {
     eng: &'a BlenderEngine,
+    root: &'a std::path::Path,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
     state: SessionState,
@@ -22,9 +23,10 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(eng: &'a BlenderEngine, name: &str) -> Self {
+    fn new(eng: &'a BlenderEngine, name: &str, root: &'a std::path::Path) -> Self {
         Self {
             eng,
+            root,
             handlers: HandlerRegistry::new(),
             specs: SpecRegistry::load_all(),
             state: SessionState::new(name),
@@ -49,7 +51,7 @@ impl<'a> Session<'a> {
     }
 
     fn run(&mut self, code: &str) -> Result<Value, CommandError> {
-        self.call("script.run", json!({"code": code}))
+        self.call("script.run", json!({"code": code,"root":self.root}))
     }
 }
 
@@ -106,7 +108,7 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
         let dir = std::env::temp_dir().join(format!("ba_scene_write_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
-        let mut s = Session::new(eng, "teartest-scene-write");
+        let mut s = Session::new(eng, "teartest-scene-write", &dir);
         // A library to read and load from, and the scene file session.open reopens.
         s.ok("session.reset", json!({}));
         s.ok("script.run", json!({"code": SCENE}));
@@ -172,6 +174,10 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
             json!({"object": "Cube", "ops": [{"op": "subdivide", "cuts": 1}]}),
         );
         command(
+            "mesh.sculpt_strokes",
+            json!({"object":"Cube","strokes":[{"op":"inflate","at":[1,1,1],"radius":2,"strength":0.1}]}),
+        );
+        command(
             "render.contact_sheet",
             json!({"frames": [1], "path": path("sheet.png"), "device": "CPU"}),
         );
@@ -189,6 +195,8 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
         // Like scene.overlaps, check the current pose here: seeking also advances
         // this fixture’s unbaked cloth cache. Tear P-LINT-1 covers frame restoration.
         command("scene.lint", json!({}));
+        command("spatial.clearance", json!({"a":"Cube","b":"Skin"}));
+        command("spatial.section", json!({"object":"Cube"}));
         command("scene.validate", json!({}));
         command("schema.describe", json!({"id": "ShaderNodeBsdfPrincipled"}));
         command("schema.search", json!({"query": "Principled"}));
@@ -201,6 +209,42 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
         command("snapshot.diff", json!({"name": "base"}));
         command("snapshot.restore", json!({"name": "base"}));
         command("snapshot.save", json!({"name": "probe"}));
+        // The texture commands write files under the script root, not scene data.
+        image::RgbImage::from_pixel(16, 16, image::Rgb([80, 120, 160]))
+            .save(path("panel.png"))
+            .unwrap();
+        std::fs::write(
+            path("panel.json"),
+            json!({
+                "positions":[[-1,-1,0],[1,-1,0],[1,1,0],[-1,1,0]],
+                "uvs":[[0,0],[1,0],[1,1],[0,1]],"triangles":[[0,1,2],[0,2,3]]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            path("views.json"),
+            json!([{
+                "image":"panel.png","eye":[0,0,4],"target":[0,0,0],"up":[0,1,0],"ortho_width":2
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        command("image.stats", json!({"path":"panel.png"}));
+        command("image.diff", json!({"a":"panel.png","b":"panel.png"}));
+        command("export.glb", json!({"objects":["Cube"],"path":"qa.glb"}));
+        command(
+            "texture.delight",
+            json!({"image":"panel.png","out":"delight"}),
+        );
+        command(
+            "texture.extract",
+            json!({"image":"panel.png","box":[0,0,15,15],"size":16,"out":"extract"}),
+        );
+        command(
+            "texture.project",
+            json!({"mesh":"panel.json","views":"views.json","size":512,"out":"project"}),
+        );
         cases.push((
             "bulk.mesh_upload",
             Value::Null,
@@ -210,6 +254,11 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
             "bulk.mesh_read",
             Value::Null,
             "bulk.mesh_read({object: 'Skin'});".into(),
+        ));
+        cases.push((
+            "bulk.mesh_distance",
+            Value::Null,
+            "bulk.mesh_distance({object: 'Cube', positions: new Float32Array([0, 0, 0])});".into(),
         ));
         cases.push((
             "bulk.vertex_groups",

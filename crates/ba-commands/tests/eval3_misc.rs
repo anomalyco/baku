@@ -11,7 +11,9 @@ use serde_json::{Value, json};
 /// One Blender per process, so every case shares one test.
 #[test]
 fn samples_and_fit_warnings() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -109,5 +111,4 @@ fn samples_and_fit_warnings() {
         warnings.contains("lens[0] driver") && !warnings.contains("F-curve"),
         "{warnings}"
     );
-    });
 }

@@ -232,10 +232,11 @@ pub(super) fn obstacle(
         S::TriangleMesh(ref mesh) => {
             return any_part(source, domain, |shape| {
                 let p = shape.support(V::X);
-                c.evaluate_sdf(p.as_vec3().to_array()).1 < -1e-6
+                pose.evaluate(&c.shape, p.as_vec3()).1 < -1e-6
                     || mesh.triangles.iter().any(|t| {
-                        shape
-                            .intersects(Convex::Triangle(t.map(|i| vec(mesh.vertices[i as usize]))))
+                        shape.intersects(Convex::Triangle(
+                            t.map(|i| world(mesh.vertices[i as usize])),
+                        ))
                     })
             });
         }

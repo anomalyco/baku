@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 
 #[test]
 fn a_startup_python_module_registers_nothing() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let dir = std::env::temp_dir().join(format!("ba-no-python-foreign-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("startup")).unwrap();
@@ -69,5 +71,4 @@ fn a_startup_python_module_registers_nothing() {
     assert_eq!(out["result"], json!(["FINISHED"]), "{out}");
     assert!(!marker.exists(), "the startup module ran");
     let _ = std::fs::remove_dir_all(&dir);
-    });
 }

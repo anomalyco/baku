@@ -341,6 +341,13 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         });
     }
 
+    if globals.socket.is_some()
+        && rest.iter().any(|v| v == "--all")
+        && (command == "session.shutdown"
+            || (command == "session" && rest.first().is_some_and(|v| v == "stop")))
+    {
+        return Err(CliError::parse("cannot combine --socket and --all"));
+    }
     let invocation = match command.as_str() {
         "commands" => Invocation::Commands(rest),
         "describe" => Invocation::Describe(rest),
@@ -357,6 +364,10 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "changelog" => Invocation::Changelog(rest),
         "search" => Invocation::Search(rest),
         "daemon" => Invocation::Daemon(rest),
+        "session" if rest.first().is_some_and(|s| s == "stop") => Invocation::Daemon(rest),
+        "session.shutdown" if rest.first().is_some_and(|s| s == "--all") => {
+            Invocation::Daemon(std::iter::once("stop".into()).chain(rest).collect())
+        }
         "session.list" => Invocation::SessionList(rest),
         "extension" | "ext" => Invocation::Extension(rest),
         "fluid" => Invocation::Fluid(rest),
@@ -459,6 +470,31 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
         "gpu" => {
             "Usage: ba gpu status | ba [--session NAME] gpu run -- PROGRAM [ARG...]\nRun an external GPU workload in the host queue. Baku renders and fluid solves already queue.\n"
         }
+        "fluid.solve" | "ba.fluid.solve" => concat!(
+            "ba fluid solve --scene blood --frames 24 --out-dir /tmp/fluid\n",
+            "  Standalone GPU simulation; prints JSON. Choose --preset, --recipe JSON, --res,\n",
+            "  --format bfluid|ply|obj|vdb or --no-mesh. See ba fluid presets and ba fluid --help.\n",
+            "script.run: await ba.fluid.solve({scene:\"blood\",frames:24})\n",
+            "  Runs in the session and can publish the surface into the scene. For collider,\n",
+            "  wetting and cache options see ba describe bake.physics --full.\n\n",
+            "Terrain example (script.run, metres):\n",
+            "  await ba.fluid.solve({preset:'water',frames:48,fps:24,layers:['shallow_water'],\n",
+            "    sequence_dir:'sheet',playback:'none',shallow_water:{resolution:[128,128],\n",
+            "      origin_xy:[0,0],size_xy:[4,4],surface_z:0,base_depth_m:0.002,drag_rate:1,\n",
+            "      capillary:{yield_pa:0,pool:{center:[2,2],radii:[1,1],depth_m:0.0015}}}})\n",
+            "  shallow_water.bed or capillary.bed: one signed offset per cell, row-major,\n",
+            "    from surface_z - base_depth_m. Initial depth = max(base_depth_m - bed, 0).\n",
+            "    Set local_depth_m for a bed-following film (0 starts dry). An elliptical pool\n",
+            "    masks either fill; pool.depth_m or capillary.depth_m sets its local depth.\n",
+            "  shallow_water.capillary: sigma_n_m, density_kg_m3, viscosity, yield_pa, damping_s,\n",
+            "    driver (keyed box), grout:{spacing,offset,width_m,depth_m}, and\n",
+            "    drops:[{frame,center:[x,y],radius_m,impulse_m_s,volume_ml}] (same frame OK).\n",
+            "  shallow_water.rain or capillary.rain: {rate_mm_hr,drop_radius_m,seed,start_frame,\n",
+            "    end_frame}; frames are one-based and inclusive, counting preroll.\n",
+            "  shallow_water.textures: {out_dir,format:'png'|'exr'} for raw grid maps.\n",
+            "  wetting.bake_uv: {out_dir,format,resolution:8..4096,collider,object} for automatic\n",
+            "    liquid receivers; corner_uvs can supply UV triples in collider triangle order.\n"
+        ),
         "fluid" => concat!(
             "Usage: ba fluid <presets|solve|bench> [OPTIONS]\n\n",
             "Run the standalone pure-Rust + WGSL GPU fluid solver: no Blender daemon, no Python.\n",
@@ -511,7 +547,8 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "  Writes sequence.json + all enabled layers; --layers selects a comma-separated subset.\n",
             "  .bfluid = Baku Fluid, the generic binary fluid cache. Liquid: frame_0001.bfluid; spray: spray_0001.bfluid.\n",
             "  Water, beer, espresso, honey and blood use the same format. Smoke/fire volumes: frame_0001.vdb.\n",
-            "  Farm: set a mesh's baku_fluid_sequence_dir to //take and baku_fluid_layer to liquid or spray.\n",
+            "  Farm: set a mesh's baku_fluid_sequence_dir to //take and baku_fluid_layer to liquid, spray, wetting, thin_film or shallow_water.\n",
+            "  Local and farm: optional baku_fluid_frames JSON string (e.g. [1,4,7,8,9]) maps scene frames 1..N to solver frames before cache stride.\n",
             "  wetting_0001.ba_mseq: local contact trails on sticky colliders; --receivers none disables.\n",
             "  thin_film_0001.ba_mseq: closed wall mesh with thickness (m) + wet_mask;\n",
             "  shallow_water_0001.ba_mseq: displaced wave grid with height (m) + foam crest mask.\n",

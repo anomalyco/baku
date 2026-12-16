@@ -14,7 +14,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use ba_commands::blend_digest;
 use ba_commands::handlers::render::{
-    activate_cycles_device, enabled_cycles_devices, render_farm_unit,
+    activate_cycles_device, enabled_cycles_devices, render_farm_unit, retry_cold_metal,
 };
 use ba_commands::render_export::fluids::Bundle;
 use ba_commands::shots::MAX_FRAME;
@@ -38,6 +38,15 @@ pub(super) struct Task {
 }
 
 impl Task {
+    // Both the factory probe and retained units must finish the one Metal
+    // retry before the parent sees a failure and retires this lane.
+    fn render<T>(
+        &self,
+        run: impl FnMut() -> Result<T, ba_protocol::CommandError>,
+    ) -> Result<T, ba_protocol::CommandError> {
+        retry_cold_metal(self.recipe.device == Device::Metal, run)
+    }
+
     pub fn probe(device: Device) -> Self {
         Self {
             recipe: Recipe {
@@ -80,6 +89,89 @@ const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ORDINAL: u32 = (MAX_FRAME as u32) * 2;
 /// A recipe table index is bounded to a small u16-sized table in v1.
 const MAX_RECIPE_INDEX: u32 = 0;
+
+/// Private process status, never supplied by a peer. A failed containment
+/// proof, slot denial, timeout or lost pipe must not select a different GPU.
+pub(super) const BACKEND_UNAVAILABLE: i32 = 78;
+
+#[derive(Debug)]
+pub(super) struct BackendUnavailable;
+
+impl std::fmt::Display for BackendUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("factory probe could not initialize the requested GPU")
+    }
+}
+
+fn render_failure(task: &Task, error: ba_protocol::CommandError, kernels: &str) -> anyhow::Error {
+    let message = error.message.to_ascii_lowercase();
+    let kernel = kernels == "failed"
+        || message.contains("kernel")
+            && ["gpu", "cuda", "optix", "hip", "metal", "oneapi", "cycles"]
+                .iter()
+                .any(|backend| message.contains(backend));
+    let failed = task.probe
+        && task.recipe.device != Device::Cpu
+        && error.code == ba_protocol::ErrorCode::BlenderError
+        && kernel;
+    let error = anyhow!("farm render failed: {error}");
+    if failed {
+        error.context(BackendUnavailable)
+    } else {
+        error
+    }
+}
+
+#[test]
+fn cold_metal_kernel_retries_before_probe_or_unit_failure() {
+    use ba_protocol::{CommandError, ErrorCode};
+    for device in [Device::Metal, Device::Optix, Device::Cpu] {
+        for probe in [true, false] {
+            let mut task = Task::probe(device);
+            task.probe = probe;
+            let mut attempts = 0;
+            let result = task.render(|| {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(CommandError::new(
+                        ErrorCode::BlenderError,
+                        "Metal kernel shader_eval_volume_density was not compiled for this scene",
+                    ))
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(result.is_ok(), device == Device::Metal);
+            assert_eq!(attempts, if device == Device::Metal { 2 } else { 1 });
+        }
+    }
+}
+
+#[test]
+fn only_gpu_factory_kernel_errors_advance_candidates() {
+    use ba_protocol::{CommandError, ErrorCode};
+    let kernel = || {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            "Cycles GPU kernel compilation failed",
+        )
+    };
+    let mut task = Task::probe(Device::Optix);
+    assert!(render_failure(&task, kernel(), "ready").is::<BackendUnavailable>());
+    assert!(
+        !render_failure(
+            &task,
+            CommandError::new(ErrorCode::BlenderError, "write failed"),
+            "ready"
+        )
+        .is::<BackendUnavailable>()
+    );
+    task.probe = false;
+    assert!(!render_failure(&task, kernel(), "failed").is::<BackendUnavailable>());
+    assert!(
+        !render_failure(&Task::probe(Device::Cpu), kernel(), "failed").is::<BackendUnavailable>()
+    );
+}
 
 /// Read the initial task and render it. A retained Metal probe can then
 /// acknowledge more units of its one sealed offer.
@@ -127,7 +219,16 @@ pub(super) fn serve() -> Result<()> {
     };
 
     let gpu = !matches!(task.recipe.device, Device::Cpu);
-    let engine = BlenderEngine::init_default(gpu).context("cannot initialise Blender")?;
+    let backend = |error: anyhow::Error| {
+        if task.probe && gpu {
+            error.context(BackendUnavailable)
+        } else {
+            error
+        }
+    };
+    let engine = BlenderEngine::init_default(gpu)
+        .context("cannot initialise Blender")
+        .map_err(backend)?;
 
     // Baku always compiles auto-run off, but verify what this library reports
     // before opening a file: a mismatched build must not run scene scripts.
@@ -148,7 +249,7 @@ pub(super) fn serve() -> Result<()> {
         engine.rna_set_str("scene.render.engine", "CYCLES")?;
         engine.rna_set_str("scene.cycles.device", if gpu { "GPU" } else { "CPU" })?;
     }
-    ensure_backend(&engine, task.recipe)?;
+    ensure_backend(&engine, task.recipe).map_err(backend)?;
 
     #[cfg(target_os = "macos")]
     let started = super::timestamp_us();
@@ -156,13 +257,14 @@ pub(super) fn serve() -> Result<()> {
         .as_ref()
         .map(|(bundle, _)| bundle.bind(&engine, task.unit.frame, prepared.scratch()))
         .transpose()?;
-    let frame = render_farm_unit(&engine, task.recipe, task.unit, prepared.scratch())
-        .map_err(|e| anyhow!("farm render failed: {e}"))?;
+    let frame = task
+        .render(|| render_farm_unit(&engine, task.recipe, task.unit, prepared.scratch()))
+        .map_err(|e| render_failure(&task, e, blender_sys::cycles_kernels_state()))?;
     if let Some(bound) = bound {
         bound.finish()?;
     }
     if gpu && !matches!(blender_sys::cycles_kernels_state(), "none" | "ready") {
-        bail!("Cycles kernels not ready");
+        return Err(backend(anyhow!("Cycles kernels not ready")));
     }
     validate_frame(&frame, dimensions)?;
     prepared.write_frame(&frame)?;
@@ -265,7 +367,8 @@ mod metal {
                     task.unit.frame,
                     prepared.scratch(),
                 )?;
-                let png = render_farm_unit(engine, task.recipe, task.unit, prepared.scratch())
+                let png = task
+                    .render(|| render_farm_unit(engine, task.recipe, task.unit, prepared.scratch()))
                     .map_err(|e| anyhow!(e.message))?;
                 bound.finish()?;
                 validate_frame(&png, dimensions)?;

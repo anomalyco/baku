@@ -42,7 +42,9 @@ return D.objects.length;"#;
 
 #[test]
 fn hidden_objects_report_current_world_state() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -188,5 +190,4 @@ fn hidden_objects_report_current_world_state() {
     )["result"]
         .clone();
     assert_eq!(hidden, json!([true, true, true]), "{hidden}");
-    });
 }

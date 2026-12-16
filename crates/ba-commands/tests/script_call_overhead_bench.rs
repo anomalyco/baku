@@ -26,7 +26,9 @@ fn per_call_us(f: &mut dyn FnMut()) -> f64 {
 #[test]
 #[ignore = "benchmark; run explicitly with --ignored --nocapture"]
 fn script_call_overhead() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -102,5 +104,4 @@ fn script_call_overhead() {
             script - dispatch - canon - convert
         );
     }
-    });
 }

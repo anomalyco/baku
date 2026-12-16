@@ -37,7 +37,9 @@ impl Harness {
 
 #[test]
 fn rs13_schema_oracle() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let engine = BlenderEngine::init_default(false).expect("ba_init (no GPU) failed");
     engine
         .file_reset(320, 180, 4, 24)
@@ -173,5 +175,4 @@ fn rs13_schema_oracle() {
         first_elapsed.as_secs_f64() * 1000.0,
         cached_avg_us,
     );
-    });
 }

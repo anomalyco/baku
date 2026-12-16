@@ -50,7 +50,9 @@ fn sha256(path: &std::path::Path) -> String {
 
 #[test]
 fn session_info_reports_the_libs_patch() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let patch = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../patches/blender-5.3-ba-lib.patch");
     let want = sha256(&patch);
@@ -81,5 +83,4 @@ fn session_info_reports_the_libs_patch() {
         info["build"]["lib"],
         info["build"]
     );
-    });
 }

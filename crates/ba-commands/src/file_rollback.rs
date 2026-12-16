@@ -467,7 +467,7 @@ pub fn copy_in_place(path: &Path, from: &mut impl Read) -> Result<(), (String, O
 
 /// A new file beside `path` under a random name, never one that exists (a sibling a crashed
 /// process left may be the only full copy of a file's bytes).
-fn new_sibling(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+pub(crate) fn new_sibling(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     loop {
         let mut random = [0u8; 8];
@@ -511,7 +511,7 @@ fn drop_sibling_if_redundant(path: &Path, sibling: &Path) -> bool {
 }
 
 /// The directories `create_dir_all(dir)` would make, outermost first.
-fn missing_dirs(dir: Option<&Path>) -> Vec<PathBuf> {
+pub(crate) fn missing_dirs(dir: Option<&Path>) -> Vec<PathBuf> {
     let mut missing = Vec::new();
     let mut at = dir;
     while let Some(d) = at {

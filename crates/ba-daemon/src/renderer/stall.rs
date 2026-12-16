@@ -10,7 +10,7 @@
 //! frame never is: a slow 8K still and a hang look the same) and the MP4 encode. Time queued for
 //! GPU admission or waiting for farm commits never counts. Heartbeats and cancel still apply throughout.
 use super::worker_log::Destination;
-use ba_commands::handlers::render::{CACHE_HIT_STAGE, ENCODE_STAGE};
+use ba_commands::handlers::render::{CACHE_HIT_STAGE, ENCODE_STAGE, PUBLISH_STAGE};
 use ba_protocol::{CommandError, ErrorCode, ProgressEvent};
 use serde_json::json;
 use std::time::Duration;
@@ -107,7 +107,7 @@ impl Watch {
             }
             _ => {}
         }
-        if queued || event.stage == ENCODE_STAGE {
+        if queued || matches!(event.stage.as_str(), ENCODE_STAGE | PUBLISH_STAGE) {
             self.paused = true;
             return;
         }
@@ -316,6 +316,15 @@ mod tests {
         fast.progress(secs(2), &written(1, 1), false);
         assert!(!fast.expired(secs(2 + 300)));
         assert!(fast.expired(secs(2 + 301)));
+    }
+
+    #[test]
+    fn farm_delivery_after_last_cache_hit_is_not_frame_time() {
+        let mut w = Watch::new(secs(2), Some((1, 1)));
+        w.progress(secs(1), &event(CACHE_HIT_STAGE, 10, 10), false);
+        assert!(w.expired(secs(5)));
+        w.progress(secs(2), &event(PUBLISH_STAGE, 1, 1), false);
+        assert!(!w.expired(secs(500)));
     }
 
     #[test]

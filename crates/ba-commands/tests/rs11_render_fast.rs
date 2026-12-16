@@ -24,7 +24,9 @@ fn test_scene() -> Option<std::path::PathBuf> {
 #[test]
 #[ignore = "needs GPU; run after training"]
 fn rs11_gpu_render_suite() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(true).expect("ba_init(GPU) failed");
     // The factory startup scene (cube, light, camera), or BA_TEST_SCENE when set.
     if let Some(scene) = test_scene() {
@@ -210,5 +212,4 @@ fn rs11_gpu_render_suite() {
     );
 
     let _ = std::fs::remove_dir_all(&out_dir);
-    });
 }

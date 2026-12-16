@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 #[test]
 fn degraded_warnings_follow_rendered_frames_and_strict_keeps_files() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).unwrap();
     eng.file_reset(32, 24, 1, 24).unwrap();
     eng.op_call_json("OBJECT_OT_camera_add", r#"{"location":[0,0,6]}"#, None)
@@ -148,7 +150,6 @@ fn degraded_warnings_follow_rendered_frames_and_strict_keeps_files() {
     let schema = &specs.get("render.frame").unwrap().result_schema;
     let errors = ba_spec::validate_params(&details["result"], schema);
     assert!(errors.is_empty(), "{errors:?}");
-    });
 }
 
 struct Worker(Value);

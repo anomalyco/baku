@@ -9,7 +9,9 @@ use serde_json::json;
 
 #[test]
 fn script_run_without_the_feature_says_how_to_get_it() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let mut state = SessionState::new("teartest-script-stub");
     let error = HandlerRegistry::new()
@@ -28,5 +30,4 @@ fn script_run_without_the_feature_says_how_to_get_it() {
         !state.dirty,
         "a refused script.run leaves the session clean"
     );
-    });
 }

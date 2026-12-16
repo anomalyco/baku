@@ -112,6 +112,71 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
 - **P-DIFF-4** The diff does not depend on object or key order; `summary` counts agree with the
   lists.
 
+### GPU fluid (`tests/pbt_fluid_gpu.rs`, `tests/mbt_fluid_gpu.rs`)
+
+- **P-FLUID-SURFACE-LIMIT** Vary the domain across page boundaries. At exact fit,
+  retain half-pitch sampling. One byte short names the binding, allocation or
+  scene budget; raising the budget cannot erase a hardware limit.
+- **P-FLUID-MESH-TWIST** Vary off-centre rigid motion, fractional time and quaternion
+  sign. Check transformed distance, outward normal, point velocity against a
+  finite difference, and the stationary hold beyond the last key.
+- **M-FLUID-KEYED-SKIN** On a live GPU impact a welded leaf, withdraw and rotate
+  it, then reopen and seek the cache. Wet sample IDs persist and the closed
+  film's back vertices remain at the authored local offset on every seek.
+
+#### V6 liquid
+
+Run `cargo test --manifest-path tear/Cargo.toml --test pbt_fluid_gpu --test mbt_fluid_gpu -- v6 --test-threads=1 --nocapture`.
+The V6 properties each run 32 generated cases on the same adapter, plus
+explicit regressions where specified. They skip without a wgpu adapter.
+The glass test shares its fixture with the legacy P-FLUID-GPU-15.
+
+- **P-FLUID-V6-MGPCG**: the diagnostic longitudinal wave on odd/even rectangular
+  grids, sealed or open, has nonzero initial divergence and relative L2
+  divergence below 1e-4 after 24 requested iterations. Separately, run the
+  production projection (4–6 cycles) in a partially filled tank with a GFM
+  free surface, submerged sphere cutting wet cells and a density jump of
+  1.2–4×. Both layers must lose at least 75% of their initial vertical plug
+  speed (RMS of all three components), with no penetration or speed clamps.
+- **P-FLUID-V6-VISCOSITY**: vary viscosity, direction and phase of a force-free
+  transverse shear. Relative to the inviscid transfer, the interior mode
+  follows `1/(1 + (mu/rho) k² dt)` within 0.03 and kinetic energy drops by
+  at least 10%. Relative drift stays below 0.2% for linear momentum and
+  1% for angular momentum, including APIC spin.
+- **P-FLUID-V6-APIC**: cyclic shear of both signs exercises the legacy
+  determinant above 1e6. Bound the reconstructed V6 Frobenius norm by
+  `6/dt` and absolute determinant by `1/dt³` using the actual substep
+  (10 ppm readback tolerance). Require saturation under rank-one and
+  full-rank stress across time steps, with no primary speed clamp.
+- **P-FLUID-V6-SPARSE**: compare dense and paged 8³ meshes at matched pitch
+  and kernel radius. Move to a disjoint page set, resize and return on the
+  same allocations. Check closed topology, counts, signed volume and seam
+  positions and normals in all three axes at every extraction.
+- **P-FLUID-V6-FOAM**: foam-off water and ArterialBlood have no cellular
+  scratch, secondary births or additional residency over master-off,
+  even with aerodynamic stripping enabled for blood. Check both through
+  reset against nucleating foam-on controls.
+- **P-FLUID-V6-RAYLEIGH-PLATEAU**: perturb a stationary oblique cylinder
+  at `kR = 2π/10`. The central mass mode grows by over 25% before pinch-off.
+  Within 96 ms a gap wider than two voxels separates the reconstructed
+  surface triangles while each lobe retains over half its original mass.
+- **P-FLUID-GPU-15-V6**: vary a subvoxel pane's offset. All primary markers
+  and mesh vertices must remain on the incident side, including at impact.
+  Check film and fog reconstruction support and reopen the sealed spray cache.
+- **M-FLUID-V6-REPLAY**: generated step, inspect, cancel, reset and re-init
+  histories with two timed pulses match complete particle records from an
+  uninterrupted unmeshed bake, including after rejected calls. Sparse mesh
+  counts and volume match a second reference inspected every frame.
+
+### P-TEX texture extraction (`ba-imaging`)
+- **P-TEX-1** Perspective quads map corners and round-trip within 0.5 pixel.
+- **P-TEX-2** Tile edges match exactly. Sparse push-pull fills every hole with finite colour without inventing confidence.
+- **P-TEX-3** Delighting reduces a multiplicative gradient by over half while preserving linear-light RGB ratios.
+- **P-TEX-4** BVH visibility obeys segment bounds, receiver exclusion and monotonicity under added occluders.
+- **P-TEX-5** Random BVH4 segments agree with a brute-force f64 plane and oriented half-space oracle.
+- **P-TEX-6** Periodic quilts preserve ramp continuity at the cut and both borders.
+- **P-TEX-7** Tangent normals have unit length within quantization, upward +Y and neutral transparent boundaries.
+
 ### P-IMG imaging (`ba-imaging`)
 - **P-IMG-1** Contact sheet: `auto_cols` and sheet dimensions follow the documented formula, every
   tile lands in its cell (solid tiles probed by pixel), labels stay inside their tile, the pixel
@@ -120,6 +185,20 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
   aspect kept to one pixel, never upscaled.
 - **P-IMG-3** Stats: values in their documented ranges, exact for solid images, `is_blank` agrees
   with its documented rule.
+- **P-IMG-STATS** Random crops: RGB and luma percentiles are ordered and match sorted samples; above, below and equal counts conserve pixels, and mask counts match a direct scan.
+- **P-IMG-DIFF** Random cropped pairs: error is symmetric, self-error is zero, and RGB error, changed counts, percentages and bounds match direct comparison at each threshold.
+
+### P-RENDER worker inputs and Metal (`tests/pbt_scene.rs`)
+- **P-RENDER-1** An operator-imported numbered VDB can become a sequence and dispatch
+  without reopening. Changing a sibling invalidates even a warm renderer.
+- **P-RENDER-2** With a wgpu adapter, a gas bake binds a Volume at the requested start
+  and offset. Its second frame dispatches immediately; deleting it blocks dispatch.
+- **P-RENDER-3** A keyed procedural Ocean in GENERATE or DISPLACE mode passes worker
+  verification and farm export; adding live cloth blocks both.
+- **P-RENDER-4** Only a single Cycles Metal cold-kernel error on Metal retries once.
+  The second outcome is final, including a permanent fault or another cold miss.
+- **P-RENDER-5** Packed and referenced images exceeding 16384 pixels on either axis produce a farm
+  warning naming the image, dimensions and remedy. Exactly 16384 is valid.
 
 ### P-FARM render farm (`tests/pbt_farm.rs`)
 - **P-FARM-1** Control frames and bulk headers round-trip through the real Writer/Reader and
@@ -149,6 +228,35 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
 - **P-FARM-9** Inactive rendering makes zero client calls even with a client installed.
   Status creates no farm directory and ignores a leftover snapshot. Enabling the policy
   reaches the same instrumented client and makes the snapshot visible.
+
+### P-FARM seams (`tests/pbt_farm_seams.rs`)
+
+`tear/check.sh` discovers both seam targets through Cargo. `tear/check.sh --farm-seams`
+runs a focused stress pass: 500 generated cases per property and 100 histories of 20 steps
+each (`FARM_CASES` and `MBT_RUNS` override the counts). No physical GPU is needed.
+
+- **P-FARM-10** Exit a child without destructors during staging or between renames. Inspect
+  the interrupted prefix, then replay through `publish` before retrying. For the gap with
+  no callback, finish the last rename and replay with and without the checksummed commit
+  marker. After recovery every destination equals the old take (including absent frames)
+  or the committed take byte for byte; no journal or `.baku-publish-*` area remains.
+- **P-FARM-11** On Unix, race reads against atomic `current` switches. A stable same
+  generation needs no restart. A version change or same-version repair blocks admission,
+  keeps a live lease renewable and accepts its result before handover. Check the locked
+  broker receipt during drain and again at replacement readiness.
+- **P-FARM-12** Check both scaled sides against 65,536 and area against 64 million pixels
+  at 1–1000%. Only 8-bit RGB/RGBA sequences reach the client. Capture and reparse
+  `BAFLUID1`, delete the sources and bind liquid, spray, wetting, thin film, shallow
+  water, scalars and VDB at different frames. Sparse extents (1 B–3 GiB) with bad headers
+  distinguish refusal before copy from payload validation. Check the per-file cap and
+  six retained volumes plus one proxy exceeding the per-frame scratch allowance.
+- **P-FARM-13** A persisted pending route permits another dial but grants no authority.
+  Check acknowledgement, restart, revoke, fresh join and pruning of expired tickets on
+  reopen. On Unix, newly created keys are 0600; altered bytes, group/other permissions
+  and symlinks fail closed. Restoring the original key restores the original identity.
+- **P-FARM-14** A GPU warmup returning `LocalPriority` over loopback yields credit without
+  reporting backend failure. Check the same GPU after resumption. Repeated mid-lease
+  yields fence stale attempts; a fresh claim and the home lane finish every frame once.
 
 ### P-CFG config (`ba-protocol::config`)
 - **P-CFG-1** `save_to` then `load_file` round-trips every config.
@@ -227,6 +335,8 @@ disable Tear's `TooSlow` check: only case counts bound the search, never wall ti
   filter, ordering, signed sample offsets and rational 48 kHz boundaries.
 - **P-EDIT-13** Execute the three-stem CLI help recipe on seeded waveforms; check duck depth,
   12 ms fade, silence, decoded LUFS, true peak, sync and packet reuse after a picture retake.
+- **P-EDIT-INGEST** Mono/stereo sources at 8–192 kHz round once onto the 48 kHz clock. Renames
+  reuse SHA-pinned PCM, damaged cache entries repair byte-for-byte, and changed bytes miss.
 
 ### P-FBX native FBX binary writer (`ufbx-write` ↔ `ufbx`)
 - **P-FBX-1** Random valid polygon meshes (tris/quads/n-gons, normals, UVs, vertex colors, per-face materials, Blender Phong PBR roughness/metalness) round-trip through `ufbx-write` → `ufbx` preserving topology, coordinates, attributes and material values.
@@ -277,8 +387,15 @@ The test-only hooks are a dev dependency of this workspace. Real QUIC runs separ
   to that peer for this run, even after reconnect. A pipe rendezvous kills a real test renderer
   mid-lease (SIGKILL on Unix, TerminateProcess on Windows) and checks that only unfinished
   work is retried.
+- **M-FARM-5** (`tests/mbt_farm_seams.rs`) Interleave publication, writer death,
+  recovery and retry with a pending join across restart, revoke/rejoin, GPU yield and
+  re-lease, and a generation switch before or after the job finishes. Every 20-step
+  history checks the pairing model, worker backend and credit, live attempt, drain
+  readiness and recovered bytes. Reap abandoned job scratch and require no remaining
+  receipt directories. Unix uses real install links; Windows injects the upgrade
+  signal at the broker boundary.
 
-Run both with `cargo test --manifest-path tear/Cargo.toml --locked --test pbt_farm --test mbt_farm`.
+Run all four farm targets with `cargo test --manifest-path tear/Cargo.toml --locked --test "pbt_farm*" --test "mbt_farm*"`.
 The farm properties have fixed default seeds; `PBT_SEED` and Tear's printed replay token
 override them. Trials doing durable writes use bounded case/operation counts instead of the
 pure-code speed check, so storage latency does not determine correctness.

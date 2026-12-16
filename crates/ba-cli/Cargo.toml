@@ -19,6 +19,7 @@ path = "src/main.rs"
 
 [dependencies]
 semver = "1"
+ba-imaging = { path = "../ba-imaging" }
 ba-edit = { path = "../ba-edit" }
 ba-ext = { path = "../ba-ext" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
@@ -27,7 +28,8 @@ ba-spec = { path = "../ba-spec" }
 ba-supervisor = { path = "../ba-supervisor" }
 ba-mcp = { path = "../ba-mcp" }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# Preserve image QA floats byte-for-byte across the daemon JSON round trip.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 anyhow.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 
 #[test]
 fn solved_camera_and_cycles_passes() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).unwrap();
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -161,5 +163,4 @@ return await ba.render.frame({file_format:"OPEN_EXR",path:params.path,frame:8,sa
     );
     assert_eq!(live["render_window"], json!([0, 0, 64, 48]));
     assert_eq!(live["border"], json!([0.25, 0.125, 0.875, 0.75]));
-    });
 }

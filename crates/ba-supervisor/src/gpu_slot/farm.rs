@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::{
     ADMIT_LOCK, GpuSlot, Reservation, TICKET_SUFFIX, close_in_forked_children, free_slots,
     lock_blocking, lock_slot, open_existing, priority_rank, queue_dir, reserve_stem, reserved,
-    system_free_mib, try_lock, unlock, vram_pressure, vram_shortfall, write_holder_for,
+    try_lock, unlock, vram_pressure, vram_shortfall, write_holder_for,
 };
 
 /// Priority reserved for synthetic `farm-*` sessions, unless the operator config lowers it.
@@ -86,7 +86,7 @@ impl FarmSlot {
 /// Whether a CPU farm child bypasses GPU admission: the config does not charge CPU renders for
 /// GPU slots, so no slot, probe or queue applies.
 fn cpu_bypass(config: &BaConfig, gpu: bool) -> bool {
-    !gpu && !config.gpu_slots_for_cpu_renders
+    !gpu && (config.gpu_slots == 0 || !config.gpu_slots_for_cpu_renders)
 }
 
 /// Whether starting a farm child now would take capacity a local user request should keep:
@@ -146,7 +146,7 @@ pub fn farm_pressure(config: &BaConfig, gpu: bool) -> bool {
     if !gpu {
         return false;
     }
-    match vram_pressure(&prefix, &mut system_free_mib) {
+    match vram_pressure(&prefix, &mut gpu_free_mib) {
         Ok(pressure) => pressure.is_some(),
         Err(error) => {
             eprintln!("[baku] warning: cannot inspect VRAM pressure for farm: {error}");
@@ -224,7 +224,7 @@ pub fn farm_try_acquire(
 
 /// One free-VRAM reading, only for a GPU child; unknown is None.
 fn gpu_free_mib() -> Option<u64> {
-    system_free_mib()
+    crate::vram::farm_free_mib()
 }
 
 /// Whether a live ticket in `dir` has a priority above `priority`. Call under the admit lock so a
@@ -510,6 +510,21 @@ mod tests {
         drop(ticket);
         assert!(!farm_pressure(&config, false));
         drop((farm, other));
+    }
+
+    #[test]
+    fn cpu_at_zero_slots_bypasses_even_when_charged() {
+        let mut cfg = config(&prefix("zero"));
+        cfg.gpu_slots = 0;
+        cfg.gpu_slots_for_cpu_renders = true;
+        assert!(!farm_busy(&cfg, false));
+        assert!(!farm_pressure(&cfg, false));
+        assert!(
+            farm_try_acquire(&cfg, false, 9301)
+                .unwrap()
+                .unwrap()
+                .is_bypass()
+        );
     }
 
     #[test]

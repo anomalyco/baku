@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
+mod png8;
 mod versions;
 pub use versions::Versions;
 mod prune;
@@ -114,6 +115,14 @@ fn frame_map<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<i32, Str
         .collect()
 }
 
+/// Only an exact renderer can populate a Frozen proof. Mixed farm
+/// previews are verified and delivered but are not reusable evidence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Provenance {
+    Exact,
+    Mixed,
+}
+
 impl Frozen {
     pub fn new(size: [u32; 2], scene: &impl Serialize, renderer: &impl Serialize) -> Result<Self> {
         Ok(Self {
@@ -189,12 +198,13 @@ pub fn runs(frames: &[i32], step: i32, limit: usize) -> impl Iterator<Item = &[i
 struct RasterStream {
     z: flate2::Decompress,
     buffer: Vec<u8>,
+    retain: bool,
     expected: u64,
     finished: bool,
 }
 
 impl RasterStream {
-    fn new([w, h]: [u32; 2], depth: u8, color: u8, interlace: u8) -> Result<Self> {
+    fn new([w, h]: [u32; 2], depth: u8, color: u8, interlace: u8, decode: bool) -> Result<Self> {
         let channels = match color {
             0 => 1,
             2 => 3,
@@ -235,10 +245,20 @@ impl RasterStream {
             .map(|(x, y, dx, dy)| pass(x, y, dx, dy))
             .sum()
         };
+        let retain = decode
+            && depth == 8
+            && interlace == 0
+            && matches!(color, 2 | 6)
+            && expected <= 64 << 20;
         Ok(Self {
             z: flate2::Decompress::new(true),
             // Reuse a bounded inflate buffer across all the IDAT chunks.
-            buffer: vec![0; expected.min(128 * 1024) as usize],
+            buffer: if retain {
+                Vec::with_capacity(expected as usize + 1)
+            } else {
+                vec![0; expected.min(128 * 1024) as usize]
+            },
+            retain,
             expected,
             finished: false,
         })
@@ -254,10 +274,12 @@ impl RasterStream {
             } else {
                 FlushDecompress::None
             };
-            let status = self
-                .z
-                .decompress(input, &mut self.buffer, flush)
-                .context("bad PNG zlib stream")?;
+            let status = if self.retain {
+                self.z.decompress_vec(input, &mut self.buffer, flush)
+            } else {
+                self.z.decompress(input, &mut self.buffer, flush)
+            }
+            .context("bad PNG zlib stream")?;
             input = &input[(self.z.total_in() - before.0) as usize..];
             ensure!(
                 self.z.total_out() <= self.expected,
@@ -279,13 +301,19 @@ impl RasterStream {
 
 // A decoder can stop after the last IDAT scanline. Check all chunks including
 // CRCs and IEND so that a truncated, partially flushed PNG cannot be accepted.
-fn check_png(data: &[u8], size: [u32; 2], mut color: impl FnMut(&[u8])) -> Result<()> {
+fn check_png(
+    data: &[u8],
+    size: [u32; 2],
+    decode: bool,
+    mut color: impl FnMut(&[u8]),
+) -> Result<Option<image::DynamicImage>> {
     ensure!(
         data.starts_with(b"\x89PNG\r\n\x1a\n"),
         "empty or invalid PNG"
     );
     let mut chunks = &data[8..];
     let mut raster: Option<RasterStream> = None;
+    let mut after_data = false;
     loop {
         ensure!(chunks.len() >= 12, "truncated PNG: missing IEND");
         let n = u32::from_be_bytes(chunks[..4].try_into()?) as usize;
@@ -295,6 +323,11 @@ fn check_png(data: &[u8], size: [u32; 2], mut color: impl FnMut(&[u8])) -> Resul
             crc32fast::hash(&chunk[4..8 + n]) == u32::from_be_bytes(chunk[8 + n..].try_into()?),
             "PNG CRC mismatch"
         );
+        if raster.as_ref().is_some_and(|r| r.z.total_in() != 0)
+            && !matches!(&chunk[4..8], b"IDAT" | b"IEND")
+        {
+            after_data = true;
+        }
         match &chunk[4..8] {
             b"IHDR" => {
                 ensure!(
@@ -306,7 +339,9 @@ fn check_png(data: &[u8], size: [u32; 2], mut color: impl FnMut(&[u8])) -> Resul
                     size[1]
                 );
                 ensure!(raster.is_none(), "duplicate PNG header");
-                raster = Some(RasterStream::new(size, chunk[16], chunk[17], chunk[20])?);
+                raster = Some(RasterStream::new(
+                    size, chunk[16], chunk[17], chunk[20], decode,
+                )?);
                 color(&chunk[8..18]);
             }
             b"IDAT" => raster
@@ -317,11 +352,13 @@ fn check_png(data: &[u8], size: [u32; 2], mut color: impl FnMut(&[u8])) -> Resul
             b"acTL" => bail!("animated PNG is not a single source frame"),
             b"IEND" => {
                 ensure!(n == 0 && chunks.len() == 12, "invalid PNG end");
-                raster
-                    .as_mut()
-                    .context("missing PNG header")?
-                    .feed(&[], true)?;
-                return Ok(());
+                let mut raster = raster.context("missing PNG header")?;
+                raster.feed(&[], true)?;
+                return if raster.retain && !after_data {
+                    Ok(png8::decode(data, raster.buffer))
+                } else {
+                    Ok(None)
+                };
             }
             _ => {}
         }
@@ -348,8 +385,10 @@ fn stats(decoded: image::DynamicImage) -> Result<ImageStats> {
 pub fn verify(proof: &Frozen, frame: i32, data: &[u8]) -> Result<Receipt> {
     let mut pixels = Sha256::new();
     pixels.update(b"pixels:v1");
-    check_png(data, proof.size, |bytes| pixels.update(bytes))?;
-    let decoded = image::load_from_memory_with_format(data, image::ImageFormat::Png)?;
+    let decoded = match check_png(data, proof.size, true, |bytes| pixels.update(bytes))? {
+        Some(img) => img,
+        None => image::load_from_memory_with_format(data, image::ImageFormat::Png)?,
+    };
     let alpha = decoded.color().has_alpha();
     pixels.update(decoded.as_bytes());
     let stats = stats(decoded)?;
@@ -396,12 +435,14 @@ pub enum Event<'a> {
 // whole take or holding its decoded pixels in memory.
 fn parallel<T: Send>(
     size: [u32; 2],
+    budget: usize,
     frames: &[i32],
     op: impl Fn(i32) -> Result<T> + Sync,
     mut accept: impl FnMut(i32, T) -> Result<()>,
 ) -> Result<()> {
     let pixels = u64::from(size[0]) * u64::from(size[1]);
-    let width = (((16 << 20) / pixels.max(1)).clamp(1, 4) as usize).min(frames.len());
+    let width = (((budget as u64 * (4 << 20)) / pixels.max(1)).clamp(1, budget as u64) as usize)
+        .min(frames.len());
     if width <= 1 {
         for &f in frames {
             accept(f, op(f)?)?;
@@ -526,6 +567,15 @@ impl Store {
         };
         parallel(
             proof.size,
+            // A cold sealed reel verifies independent images. For
+            // repeat builds the same four metadata lanes are sufficient.
+            if versions.has_previous() {
+                4
+            } else {
+                std::thread::available_parallelism()
+                    .map_or(1, usize::from)
+                    .min(16)
+            },
             frames,
             |f| {
                 let r = pinned(f)?;
@@ -622,8 +672,34 @@ impl Store {
         chunk: usize,
         out: Option<&Path>,
         mut render: impl FnMut(&[i32], &Path) -> Result<()>,
+        notify: impl FnMut(Event<'_>) -> Result<()>,
+    ) -> Result<(Manifest, Report)> {
+        self.resolve_with_provenance(
+            proof,
+            frames,
+            step,
+            chunk,
+            out,
+            |run, stage| {
+                render(run, stage)?;
+                Ok(Provenance::Exact)
+            },
+            notify,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_with_provenance(
+        &self,
+        proof: &Frozen,
+        frames: &[i32],
+        step: i32,
+        chunk: usize,
+        out: Option<&Path>,
+        mut render: impl FnMut(&[i32], &Path) -> Result<Provenance>,
         mut notify: impl FnMut(Event<'_>) -> Result<()>,
     ) -> Result<(Manifest, Report)> {
+        let mut exact_take = true;
         ensure!(
             !frames.is_empty()
                 && step > 0
@@ -643,6 +719,7 @@ impl Store {
         let mut missing = Vec::new();
         parallel(
             proof.size,
+            4,
             frames,
             |f| -> Result<_> {
                 let path = self.receipt(&proof.frame_key(f)?);
@@ -681,13 +758,15 @@ impl Store {
             for run in runs(&missing, step, chunk) {
                 let stage = Stage::new(&self.root)?;
                 report.runs.push([run[0], run[run.len() - 1], step]);
-                render(run, &stage.frames)?;
+                let exact = render(run, &stage.frames)? == Provenance::Exact;
+                exact_take &= exact;
                 if run.last() == missing.last() {
                     notify(Event::Rendered)?;
                 }
                 report.rendered += run.len();
                 parallel(
                     proof.size,
+                    4,
                     run,
                     |f| -> Result<Option<Receipt>> {
                         let data = read_png(&path(&stage.frames, f))
@@ -701,11 +780,13 @@ impl Store {
                                 });
                             }
                         };
-                        let blob = self.blob(&r)?;
-                        if file_hash(&blob).ok().as_ref() != Some(&r.blob) {
-                            atomic(&blob, &bytes)?;
+                        if exact {
+                            let blob = self.blob(&r)?;
+                            if file_hash(&blob).ok().as_ref() != Some(&r.blob) {
+                                atomic(&blob, &bytes)?;
+                            }
+                            json(&self.receipt(&r.key), &r)?;
                         }
-                        json(&self.receipt(&r.key), &r)?;
                         if let Some(out) = out {
                             materialize(out, &r, &bytes)?;
                         }
@@ -732,7 +813,7 @@ impl Store {
             frozen: proof.clone(),
             frames: verified.into_values().collect(),
         };
-        if let Some(dir) = out {
+        if let Some(dir) = out.filter(|_| exact_take) {
             json(&dir.join("frame-report.json"), &report)?;
             json(&dir.join("frames.json"), &manifest)?;
         }
@@ -751,24 +832,34 @@ fn materialize(dir: &Path, r: &Receipt, bytes: &[u8]) -> Result<bool> {
 
 /// Retire only our own delivery sidecars. A cold job may target a directory
 /// containing unrelated, user-authored JSON of the same name.
-fn retire<T: serde::de::DeserializeOwned>(dir: &Path, name: &str) -> Result<()> {
-    let path = dir.join(name);
-    let file = match File::open(&path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
-    if serde_json::from_reader::<_, T>(std::io::BufReader::new(file)).is_ok() {
-        fs::remove_file(path)?;
-        sync_dir(dir)?;
+pub fn delivery_sidecars(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    fn recognized<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<bool> {
+        let meta = match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            result => result?,
+        };
+        Ok(meta.is_file()
+            && serde_json::from_reader::<_, T>(std::io::BufReader::new(File::open(path)?)).is_ok())
     }
-    Ok(())
+    let mut files = Vec::new();
+    let manifest = dir.join("frames.json");
+    let report = dir.join("frame-report.json");
+    if recognized::<Manifest>(&manifest)? {
+        files.push(manifest);
+    }
+    if recognized::<Report>(&report)? {
+        files.push(report);
+    }
+    Ok(files)
 }
 
 /// Retire a previous cached delivery when an uncached take replaces it.
 pub fn retire_delivery(dir: &Path) -> Result<()> {
-    retire::<Manifest>(dir, "frames.json")?;
-    retire::<Report>(dir, "frame-report.json")
+    for path in delivery_sidecars(dir)? {
+        fs::remove_file(path)?;
+        sync_dir(dir)?;
+    }
+    Ok(())
 }
 
 fn frame_error(out: Option<&Path>, f: i32) -> String {
@@ -814,6 +905,7 @@ pub fn render_once_with_progress(
     let mut result = Vec::with_capacity(frames.len());
     parallel(
         size.unwrap_or([4096, 4096]),
+        4,
         frames,
         |f| {
             let inspect = || -> Result<ImageStats> {
@@ -828,7 +920,7 @@ pub fn render_once_with_progress(
                         ]
                     }
                 };
-                check_png(&bytes, expected, |_| {})?;
+                check_png(&bytes, expected, false, |_| {})?;
                 stats(image::load_from_memory_with_format(
                     &bytes,
                     image::ImageFormat::Png,

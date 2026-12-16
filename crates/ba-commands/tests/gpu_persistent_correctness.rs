@@ -243,7 +243,9 @@ impl Drop for Harness {
 #[test]
 #[ignore = "needs GPU; run after training"]
 fn persistent_render_matches_cold_across_all_mutation_kinds() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let mut h = Harness::new("persist_matrix");
 
     // Build a deterministic lit scene with camera, hero cube, control empty, driver, modifier, material.
@@ -588,5 +590,4 @@ return true;"}),
             "parallel GPU material prep must be bit-for-bit deterministic! diff={det_diff:?}"
         );
     }
-    });
 }

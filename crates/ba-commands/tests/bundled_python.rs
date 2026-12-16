@@ -165,7 +165,9 @@ fn library_search_path(path: &Path) -> Vec<String> {
 
 #[test]
 fn the_lib_ships_no_cpython_and_the_exporters_are_native() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let lib_dir = lib_dir();
 
     // No bundled interpreter, at any of the paths Blender's own install would use.
@@ -306,5 +308,4 @@ return null;",
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!(&glb[..4], b"glTF", "GLB magic");
     assert!(fbx.starts_with(b"Kaydara FBX Binary"), "FBX header");
-    });
 }

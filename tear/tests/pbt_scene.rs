@@ -656,6 +656,39 @@ fn snapshot_bytes() {
     .check();
 }
 
+/// Solidifying a mirrored plane gives a box with an analytic world-space distance.
+#[tear_pbt::test(profile = "pr")]
+fn mesh_distance() {
+    property(r#gen::i32_range(-40..=40), |_, x| {
+        shared_engine(move |engine| {
+            let mut s = Scene::new(engine);
+            let mut result = s.ok("script.run", json!({"params":{"x":x},"code":r#"
+                C.scene.unit_settings.system="METRIC";
+                C.scene.unit_settings.scale_length=0.5;
+                bpy.ops.mesh.primitive_plane_add({size:2,location:[7,0,0]});
+                const ob=C.active_object;
+                ob.scale=[-2,3,1];
+                const positions=new Float32Array([99,7,0,-0.5, 9,0,0, 12,0,5, 7+params.x/8,0,0]).subarray(1);
+                const read=()=>bulk.mesh_distance({object:ob.name,positions}).distances;
+                const open=read();
+                const m=ob.modifiers.new("Box","SOLIDIFY");
+                m.offset=0; m.thickness=2;
+                const box=read();
+                if (!(box instanceof Float32Array)) throw Error("Expected Float32Array");
+                return [open[0],...box];
+            "#}));
+            let got: Vec<f64> = serde_json::from_value(result["result"].take()).unwrap();
+            let d = (f64::from(x.abs()) / 8. - 2.).max(-1.) * 0.5;
+            assert_eq!(got, [0.25, -0.25, 0., 2.5, d]);
+        });
+    })
+    .example(0)
+    .example(16)
+    .property_id("P-SCR-12")
+    .seed(0x0510_0183)
+    .check();
+}
+
 /// P-LINT-1: compare the complete finding set with independently injected faults.
 /// The baseline records the weld even though the default report hides it.
 #[tear_pbt::test(profile = "pr")]
@@ -1119,4 +1152,241 @@ fn lint_sweep_reprojects_cached_contacts_and_uv_ties() {
             json!([7, "Away"])
         );
     });
+}
+
+/// P-RENDER-1: import receipts cover the numbered VDB siblings before the author
+/// enables sequence playback. A warm lane still checks the original files.
+#[tear_pbt::test(profile = "pr")]
+fn render_vdb_import() {
+    property(r#gen::u32_range(2..=5), |_, n| {
+        shared_engine(move |eng| {
+            use ba_fluid_gpu::{gas_solver::GasVolumeFrame, vdb_writer::write_vdb_bytes};
+            let mut s = Scene::new(eng);
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let file = |i| root.join(format!("mist_{i:04}.vdb"));
+            for frame in 1..=n {
+                let gas = GasVolumeFrame {
+                    frame,
+                    resolution: [8; 3],
+                    domain_min: [0.; 3],
+                    voxel_size: 0.1,
+                    active_bricks: vec![],
+                    total_density: 0.,
+                    max_temp_k: 300.,
+                    step_ms: 0.,
+                };
+                fs::write(file(frame), write_vdb_bytes(&gas, false).unwrap()).unwrap();
+            }
+            ba_commands::render_executor::install(Some(Box::new(InputLane)));
+            let _reset = ResetLane;
+            let other = tempfile::tempdir().unwrap();
+            let denied = s
+                .call(
+                    "script.run",
+                    json!({"root":other.path(),"params":{"file":file(1)},"code":
+                "bpy.ops.object.volume_import({filepath:params.file});"}),
+                )
+                .unwrap_err();
+            assert!(denied.message.contains("outside"), "{denied:?}");
+            s.ok(
+                "script.run",
+                json!({"root":root,"params":{"file":file(1),"n":n},"code":r#"
+                bpy.ops.object.volume_import({filepath:params.file});
+                const v=D.volumes[0]; v.is_sequence=true; v.frame_duration=params.n;
+            "#}),
+            );
+            let params = json!({"engine":"CYCLES","device":"GPU","frame":n});
+            assert_eq!(s.ok("render.frame", params.clone())["sync"], "exact");
+            #[cfg(unix)]
+            {
+                let link = file(n + 1);
+                std::os::unix::fs::symlink(other.path().join("outside.vdb"), &link).unwrap();
+                assert!(s.call("render.frame", params.clone()).is_err());
+                fs::remove_file(link).unwrap();
+            }
+            fs::write(file(n), b"changed").unwrap();
+            let e = s.call("render.frame", params).unwrap_err();
+            assert!(e.message.contains(&format!("mist_{n:04}.vdb")), "{e:?}");
+        });
+    })
+    .runs(3)
+    .property_id("P-RENDER-1")
+    .seed(0x0510_0901)
+    .check();
+}
+
+/// P-RENDER-2: bake and dispatch a non-first gas frame in the same session.
+#[tear_pbt::test(profile = "pr")]
+fn render_gas_bake() {
+    if !ba_fluid_gpu::gpu_context::gpu_available() {
+        return;
+    }
+    property(r#gen::u32_range(1..=8), |_, start| {
+        shared_engine(move |eng| {
+            let mut s = Scene::new(eng);
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            ba_commands::render_executor::install(Some(Box::new(InputLane)));
+            let _reset = ResetLane;
+            let result = s.ok(
+                "script.run",
+                json!({"root":root,"params":{"start":start},"code":r#"
+                const coupled=params.start%2===0;
+                const output=coupled ? {mode:"coupled",sequence_dir:"smoke",layers:["vdb"]} :
+                    {mode:"gas",vdb_dir:"smoke"};
+                ba.fluid.solve({...output,resolution:[16,16,16],allow_coarse:true,
+                    frame_start:params.start,frames:2,output_object:"Fog",
+                    gas_emitters:[{shape:{type:"sphere",center:[0,0,1],radius:0.2}}]});
+                const ob=D.objects.get(coupled ? "Fog.gas" : "Fog"); if (!ob) return null;
+                const v=ob.data;
+                return [ob.type,v.is_sequence,v.frame_start,v.frame_duration,v.frame_offset];
+            "#}),
+            );
+            assert_eq!(
+                result["result"],
+                json!(["VOLUME", true, start, 2, start - 1])
+            );
+            let params = json!({"engine":"CYCLES","device":"GPU","frame":start+1});
+            assert_eq!(s.ok("render.frame", params.clone())["sync"], "exact");
+            fs::remove_file(root.join(format!("smoke/frame_{:04}.vdb", start + 1))).unwrap();
+            assert!(s.call("render.frame", params).is_err());
+        });
+    })
+    .example(1)
+    .example(2)
+    .runs(2)
+    .property_id("P-RENDER-2")
+    .seed(0x0510_0902)
+    .check();
+}
+
+/// P-RENDER-3: a keyed, uncached Ocean is portable; live physics is not.
+#[tear_pbt::test(profile = "pr")]
+fn render_ocean() {
+    property(r#gen::u8_range(1..=8), |_, time| {
+        shared_engine(move |eng| {
+            let mut s = Scene::new(eng);
+            ba_commands::render_executor::install(Some(Box::new(InputLane)));
+            let _reset = ResetLane;
+            let mode = if time%2 == 0 { "GENERATE" } else { "DISPLACE" };
+            s.js(&format!(r#"
+                C.scene.render.engine="CYCLES";
+                const o=D.objects.new("Sea",D.meshes.new("Water")); C.scene.collection.objects.link(o);
+                const m=o.modifiers.new("Waves","OCEAN"); m.geometry_mode="{mode}";
+                m.time={time}; m.keyframe_insert("time",{{frame:1}});
+            "#));
+            let params = json!({"engine":"CYCLES","device":"GPU"});
+            assert_eq!(s.ok("render.frame", params.clone())["sync"], "exact");
+            ba_commands::render_export::eligible(eng).unwrap();
+            s.js("D.objects.get('Sea').modifiers.new('Live','CLOTH');");
+            let error = s.call("render.frame", params).unwrap_err();
+            assert!(error.message.contains("CLOTH"));
+            assert_eq!(ba_commands::render_export::eligible(eng), Err(ba_commands::render_export::SIMULATION));
+        });
+    })
+    .example(2)
+    .example(3)
+    .runs(3)
+    .property_id("P-RENDER-3")
+    .seed(0x0510_0903)
+    .check();
+}
+
+/// P-RENDER-4: no retry on other backends, near matches, cancellation or
+/// multiple reports. The second result, including another cold miss, is final.
+#[tear_pbt::test(profile = "pr")]
+#[allow(clippy::result_large_err)]
+fn render_metal_retry() {
+    use ba_commands::handlers::render::retry_cold_metal;
+    use ba_protocol::ErrorCode;
+    property(r#gen::u32_range(0..=999), |_, id| {
+        let message = format!(
+            "Error: Metal kernel shader_eval_volume_density_{id} was not compiled for this scene\n"
+        );
+        for (metal, code, text, expected) in [
+            (true, ErrorCode::BlenderError, message.clone(), 2),
+            (false, ErrorCode::BlenderError, message.clone(), 1),
+            (true, ErrorCode::InvalidState, message.clone(), 1),
+            (
+                true,
+                ErrorCode::BlenderError,
+                format!("{message}Error: device lost"),
+                1,
+            ),
+            (
+                true,
+                ErrorCode::BlenderError,
+                message.replace("compiled", "available"),
+                1,
+            ),
+            (
+                true,
+                ErrorCode::BlenderError,
+                "Metal kernel  was not compiled for this scene".into(),
+                1,
+            ),
+        ] {
+            for second in [None, Some(message.as_str()), Some("out of memory")] {
+                let mut calls = 0;
+                let got = retry_cold_metal(metal, || {
+                    calls += 1;
+                    assert!(calls <= 2);
+                    if calls == 1 {
+                        return Err(CommandError::new(code, text.clone()));
+                    }
+                    second.map_or(Ok(42), |m| {
+                        Err(CommandError::new(ErrorCode::BlenderError, m))
+                    })
+                });
+                prop_assert_eq!(calls, expected);
+                prop_assert_eq!(
+                    got.map_err(|e| e.message),
+                    if expected == 1 {
+                        Err(text.clone())
+                    } else {
+                        second.map_or(Ok(42), |m| Err(m.to_owned()))
+                    }
+                );
+            }
+        }
+    })
+    .property_id("P-RENDER-4")
+    .seed(0x0510_0904)
+    .check();
+}
+
+/// P-RENDER-5: either axis of a real packed image can exceed the Metal limit.
+#[tear_pbt::test(profile = "pr")]
+fn render_metal_texture() {
+    property(r#gen::u32_range(16380..=16400), |_, n| {
+        shared_engine(move |eng| {
+            let mut s = Scene::new(eng);
+            let dir = tempfile::tempdir().unwrap();
+            for (w, h) in [(n, 2), (2, n)] {
+                let file = dir.path().join("earth.png");
+                image::RgbaImage::new(w, h).save(&file).unwrap();
+                s.js(&format!("D.images.load({});", json!(file)));
+                for packed in [false, true] {
+                    if packed {
+                        s.js("D.images.get('earth.png').pack();");
+                    }
+                    let warnings = ba_commands::render_export::metal_texture_warnings();
+                    assert_eq!(warnings.len(), usize::from(n > 16384), "{warnings:?}");
+                    if n > 16384 {
+                        let expected = format!("earth.png ({w}x{h}) exceeds Metal 16384 px texture limit; resize to <=16384 px for Mac GPU workers");
+                        assert_eq!(warnings[0], expected);
+                    }
+                }
+                s.ok("session.reset", json!({}));
+            }
+        });
+    })
+    .example(16384)
+    .example(16385)
+    .example(24000)
+    .runs(3)
+    .property_id("P-RENDER-5")
+    .seed(0x0510_0905)
+    .check();
 }

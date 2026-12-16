@@ -63,7 +63,9 @@ return m === null ? null : [m.users, m.use_fake_user];"
 
 #[test]
 fn snapshots_keep_zero_user_datablocks_and_session_save_drops_them() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let mut h = Harness {
         eng: BlenderEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
@@ -111,5 +113,4 @@ fn snapshots_keep_zero_user_datablocks_and_session_save_drops_them() {
     );
     assert_eq!(diff["objects"]["changed"], json!([]), "diff: {diff}");
     let _ = std::fs::remove_dir_all(&dir);
-    });
 }

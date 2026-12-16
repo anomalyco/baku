@@ -83,6 +83,7 @@ pub fn blood_wall_splat_and_crown_splash(
     let emitters = vec![
         // 1. Shallow floor blood basin for crown splash
         LiquidEmitter {
+            keyframes: Vec::new(),
             phase: None,
             id: "floor_pool".into(),
             shape: LiquidEmitterShape::Box {
@@ -101,6 +102,7 @@ pub fn blood_wall_splat_and_crown_splash(
         //    glass wall at x = 0.55: one solid sheet across the impact window
         //    instead of a hollow spread ring, so it drips as connected rivulets.
         LiquidEmitter {
+            keyframes: Vec::new(),
             phase: None,
             id: "wall_splat_burst".into(),
             shape: LiquidEmitterShape::Jet {
@@ -118,6 +120,7 @@ pub fn blood_wall_splat_and_crown_splash(
         },
         // 3. Falling blood sphere generating a 3D crown splash in the floor pool
         LiquidEmitter {
+            keyframes: Vec::new(),
             phase: None,
             id: "crown_drop".into(),
             shape: LiquidEmitterShape::Sphere {
@@ -199,6 +202,7 @@ pub fn vertical_wall_adhesion_probe(
     };
 
     let emitters = vec![LiquidEmitter {
+        keyframes: Vec::new(),
         phase: None,
         id: "adhesion_burst".into(),
         shape: LiquidEmitterShape::Sphere {
@@ -590,6 +594,7 @@ pub fn build_scenario(
 
             // ONE clean connected slug strictly outside the vertical wall at x = 0.55!
             let liquid_emitters = vec![LiquidEmitter {
+                keyframes: Vec::new(),
                 phase: None,
                 id: "wall_impact_slug".into(),
                 shape: LiquidEmitterShape::Sphere {
@@ -656,6 +661,7 @@ pub fn build_scenario(
             };
 
             let liquid_emitters = vec![LiquidEmitter {
+                keyframes: Vec::new(),
                 phase: None,
                 id: "lake_crown_plunge".into(),
                 shape: LiquidEmitterShape::CrownRing {
@@ -714,6 +720,7 @@ pub fn build_scenario(
             };
 
             let liquid_emitters = vec![LiquidEmitter {
+                keyframes: Vec::new(),
                 phase: None,
                 id: "swamp_plunge_crown".into(),
                 shape: LiquidEmitterShape::CrownRing {
@@ -766,6 +773,7 @@ pub fn build_scenario(
             };
 
             let liquid_emitters = vec![LiquidEmitter {
+                keyframes: Vec::new(),
                 phase: None,
                 id: "arterial_spray_jet".into(),
                 shape: LiquidEmitterShape::Jet {

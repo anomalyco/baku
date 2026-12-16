@@ -8,7 +8,6 @@
 //! Compares against `~/opt/blender/blender -b` (BA_STOCK_BLENDER overrides); skipped when stock
 //! Blender is missing.
 
-
 use crate::support;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -83,7 +82,9 @@ fn differing_px(a: &Path, b: &Path) -> usize {
 
 #[test]
 fn keyed_render_settings_match_stock_blender() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let Some(stock) = support::stock_blender() else {
         eprintln!("skipping: stock Blender not found (set BA_STOCK_BLENDER)");
         return;
@@ -226,5 +227,4 @@ fn keyed_render_settings_match_stock_blender() {
         "keyed render settings differ from stock:\n{}",
         failures.join("\n")
     );
-    });
 }

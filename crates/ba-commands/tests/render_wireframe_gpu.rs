@@ -8,7 +8,6 @@
 //!
 //! cargo test -p ba-commands --features script --test render_wireframe_gpu -- --ignored --test-threads=1
 
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, GpuMode};
 use ba_spec::SpecRegistry;
@@ -157,7 +156,9 @@ fn dark_pixels(path: &std::path::Path) -> usize {
 #[test]
 #[ignore = "needs GPU"]
 fn wireframe_draws_edges_and_restores_the_scene_exactly() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let mut h = Harness::new();
     h.ok("session.reset", json!({"width": 320, "height": 180}));
     h.ok("script.run", json!({"code": SCENE}));
@@ -207,5 +208,4 @@ fn wireframe_draws_edges_and_restores_the_scene_exactly() {
         before,
         "render.contact_sheet preset wireframe did not restore the scene"
     );
-    });
 }

@@ -527,6 +527,7 @@ fn v2_watertight_zero_open_loops_and_volume_conservation_across_impact() {
     session.init_domain(domain).unwrap();
     session
         .add_emitter(LiquidEmitter {
+            keyframes: Vec::new(),
             phase: None,
             id: "impact_slug".into(),
             shape: LiquidEmitterShape::Sphere {
@@ -631,6 +632,7 @@ fn v2_sticky_flag_independence_and_thin_film_rivulet_conservation() {
         let mut s = FluidSession::new();
         s.init_domain(domain).unwrap();
         s.add_emitter(LiquidEmitter {
+            keyframes: Vec::new(),
             phase: None,
             id: "slug".into(),
             shape: LiquidEmitterShape::Sphere {

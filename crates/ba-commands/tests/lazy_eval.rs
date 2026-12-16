@@ -261,7 +261,9 @@ fn sequences() -> Vec<Sequence> {
 /// One Blender per process: the checks share it.
 #[test]
 fn lazy_evaluation_matches_eager() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let mut h = harness();
     for (label, steps, objects) in sequences() {
         let lazy = h.run(&steps, &objects, false);
@@ -276,5 +278,4 @@ fn lazy_evaluation_matches_eager() {
             .collect();
         assert_eq!(failed.len(), 0, "{label}: {failed:#?}");
     }
-    });
 }

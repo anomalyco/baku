@@ -57,7 +57,9 @@ return D.objects.length;"#;
 
 #[test]
 fn snapshot_diff_reports_a_rename_as_removed_and_added() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let mut h = Harness {
         eng: BlenderEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
@@ -132,5 +134,4 @@ fn snapshot_diff_reports_a_rename_as_removed_and_added() {
     let diff = h.diff("twins");
     assert_eq!(diff["objects"]["removed"], json!(["Box", "Twin"]), "{diff}");
     assert_eq!(diff["objects"]["added"], json!(["Left", "Right"]), "{diff}");
-    });
 }

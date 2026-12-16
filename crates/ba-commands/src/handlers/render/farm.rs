@@ -79,6 +79,25 @@ fn unsupported_scene(eng: &BlenderEngine) -> Option<&'static str> {
     None
 }
 
+// The native sequence writer preserves depth and planes. Contact sheets
+// use our own RGBA8 encoder, independently of these scene settings.
+fn sequence_png(depth: Option<&str>, mode: Option<&str>) -> Result<(), &'static str> {
+    if depth != Some("8") || !matches!(mode, Some("RGB" | "RGBA")) {
+        return Err("png_settings");
+    }
+    Ok(())
+}
+
+#[test]
+fn only_8_bit_colour_sequences_can_be_distributed() {
+    for mode in ["RGB", "RGBA"] {
+        assert!(sequence_png(Some("8"), Some(mode)).is_ok());
+        assert_eq!(sequence_png(Some("16"), Some(mode)), Err("png_settings"));
+    }
+    assert_eq!(sequence_png(Some("8"), Some("BW")), Err("png_settings"));
+    assert!(sequence_png(None, Some("RGBA")).is_err());
+}
+
 /// Render one indivisible farm unit and return its PNG bytes.
 ///
 /// A [`Product::Sequence`] frame is written by Blender's own native writer through
@@ -448,7 +467,9 @@ impl RenderLane for FarmLane<'_> {
             .map_err(|e| {
                 CommandError::new(ErrorCode::InvalidState, format!("Farm fluid input: {e}"))
             })?;
-        let rendered = render_farm_unit(self.eng, self.recipe, unit, &dir);
+        let rendered = super::retry_cold_metal(self.recipe.device == Device::Metal, || {
+            render_farm_unit(self.eng, self.recipe, unit, &dir)
+        });
         if let Some(bound) = bound {
             bound.finish()?;
         }
@@ -554,6 +575,7 @@ pub(super) struct SequenceFarm {
     pub audio: Option<PathBuf>,
     batch: Option<Batch>,
     pub mixed: bool,
+    pub provenance: ba_frames::Provenance,
     pub rendered_here: bool,
 }
 
@@ -592,9 +614,17 @@ impl SequenceFarm {
         if let Some(video) = video {
             files.push((self.directory().join("video.mp4"), PathBuf::from(video)));
         }
-        ba_supervisor::farm::publication::publish(
+        jobs::stage(super::PUBLISH_STAGE);
+        ba_supervisor::farm::publication::publish_with_retirement(
             &ba_protocol::platform::runtime_dir(),
             &files,
+            || {
+                if cached {
+                    Ok(Vec::new())
+                } else {
+                    ba_frames::delivery_sidecars(dir)
+                }
+            },
             jobs::is_cancelled,
         )
         .map_err(|e| {
@@ -607,9 +637,6 @@ impl SequenceFarm {
                 )
             }
         })?;
-        if !cached {
-            ba_frames::retire_delivery(dir).map_err(super::sequence_error)?;
-        }
         Ok(())
     }
 
@@ -638,7 +665,11 @@ impl SequenceFarm {
             frames: lane.frames.clone(),
             chunk_size: chunk_size as u32,
         };
-        match render_plan::run(&spec, &self.scene.bytes, &mut lane)? {
+        let outcome = render_plan::run(&spec, &self.scene.bytes, &mut lane)?;
+        if matches!(outcome, Outcome::Mixed(_)) {
+            self.provenance = ba_frames::Provenance::Mixed;
+        }
+        match outcome {
             Outcome::Local(reason) => {
                 render_plan::local_only(&self.session, reason);
                 report.local(reason, render_plan::local_warning(reason));
@@ -725,6 +756,10 @@ pub(super) fn prepare_sequence(
         if let Some(reason) = unsupported_scene(eng) {
             return Err(reason);
         }
+        sequence_png(
+            rna_str(eng, "scene.render.image_settings.color_depth").as_deref(),
+            rna_str(eng, "scene.render.image_settings.color_mode").as_deref(),
+        )?;
         let device = effective_device(eng).ok_or("unknown_device")?;
         let recipe = render_plan::recipe(
             Product::Sequence,
@@ -749,6 +784,9 @@ pub(super) fn prepare_sequence(
         }
     };
     crate::render_flush::prepare(eng)?;
+    report
+        .warnings
+        .extend(crate::render_export::metal_texture_warnings());
     let scene = match Bundle::capture(eng, &ctx.state.scratch_dir, frames, true) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Ok(None),
@@ -786,6 +824,7 @@ pub(super) fn prepare_sequence(
         audio,
         batch: None,
         mixed: false,
+        provenance: ba_frames::Provenance::Exact,
         rendered_here: false,
     }))
 }
@@ -883,6 +922,9 @@ pub(crate) fn run_sheet(
         stay_local(&session, "small", report);
         return Ok(None);
     }
+    report
+        .warnings
+        .extend(crate::render_export::metal_texture_warnings());
     let scene = match seal(eng, &ctx.state.scratch_dir) {
         Ok(bytes) => bytes,
         Err(reason) => {
@@ -958,4 +1000,85 @@ pub(crate) fn run_sheet(
 /// Seal the scene for a worker; the one place this crate names the exporter.
 fn seal(eng: &BlenderEngine, scratch: &Path) -> Result<memmap2::Mmap, &'static str> {
     crate::render_export::seal(eng, scratch)
+}
+
+#[cfg(test)]
+fn with_farm_plan(test: impl FnOnce(&CommandContext<'_>) + Send + 'static) {
+    struct Ready;
+    impl ba_protocol::farm::FarmClient for Ready {
+        fn available(&self, _: &str) -> bool {
+            true
+        }
+        fn local_only(&self, _: &str, _: &'static str) {}
+        fn run(
+            &self,
+            _: &RunSpec,
+            _: &[u8],
+            _: &mut dyn RenderLane,
+        ) -> Result<Outcome, CommandError> {
+            unreachable!()
+        }
+    }
+    blender_sys::shared_engine(move |engine| {
+        engine.file_reset(256, 256, 1, 24).unwrap();
+        engine.rna_set_str("scene.render.engine", "CYCLES").unwrap();
+        engine
+            .rna_set_str("scene.render.image_settings.file_format", "PNG")
+            .unwrap();
+        let ctx = CommandContext {
+            engine,
+            state: &mut crate::SessionState::new("farm-png"),
+            config: &mut ba_protocol::BaConfig {
+                farm: true,
+                ..Default::default()
+            },
+            registry: &ba_spec::SpecRegistry::load_all(),
+            registered_commands: &[],
+        };
+        render_plan::install(Some(Box::new(Ready)));
+        test(&ctx);
+        render_plan::install(None);
+        engine.file_reset(256, 256, 1, 24).unwrap();
+    });
+}
+
+#[test]
+fn unsupported_png_settings_stay_local_before_export() {
+    with_farm_plan(|ctx| {
+        let engine = ctx.engine;
+        for (depth, mode) in [("16", "RGB"), ("8", "BW")] {
+            engine
+                .rna_set_str("scene.render.image_settings.color_depth", depth)
+                .unwrap();
+            engine
+                .rna_set_str("scene.render.image_settings.color_mode", mode)
+                .unwrap();
+            let mut report = Report::default();
+            let plan = prepare_sequence(ctx, &[1, 2], [256, 256, 100], Some(1), None, &mut report)
+                .unwrap();
+            assert!(plan.is_none());
+            assert_eq!(report.ineligibility.unwrap()["reason"], "png_settings");
+        }
+    });
+}
+
+#[test]
+fn farm_plan_names_oversized_texture_before_worker_dispatch() {
+    use crate::handlers::asset::{
+        Handles,
+        rna::{Arg, R},
+    };
+    with_farm_plan(|ctx| {
+        {
+            let _scope = Handles::acquire().unwrap();
+            let images = R::data().unwrap().ptr("images").unwrap();
+            images
+                .make("new", &[Arg::Str("Earth"), Arg::Num(24000.), Arg::Num(2.)])
+                .unwrap();
+        }
+        let mut report = Report::default();
+        let _plan =
+            prepare_sequence(ctx, &[1, 2], [256, 256, 100], Some(1), None, &mut report).unwrap();
+        assert!(report.warnings.iter().any(|warning|warning.contains("Earth (24000x2) exceeds Metal 16384 px texture limit; resize to <=16384 px for Mac GPU workers")), "{:?}",report.warnings);
+    });
 }

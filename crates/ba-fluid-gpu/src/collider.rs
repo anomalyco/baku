@@ -50,6 +50,9 @@ use crate::error::{FluidError, FluidResult};
 use crate::types::GpuColliderPrim;
 use glam::{Quat, Vec3};
 
+mod birth;
+pub(crate) use birth::Clearance;
+
 /// Far-field signed distance written to every cell outside the narrow band.
 ///
 /// Identical to `SDF_FAR` in `shaders/collider_sdf.wgsl` so a CPU-built mesh
@@ -193,10 +196,55 @@ fn check_vec3(name: &str, v: [f32; 3], max_magnitude: f32) -> FluidResult<()> {
 /// sign test used by [`Collider::evaluate_sdf`] depend on that orientation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TriangleMeshData {
-    /// World-space vertex positions.
+    /// Vertex positions in the authored world-space bind pose.
+    #[serde(with = "packed")]
     pub vertices: Vec<[f32; 3]>,
     /// Index triples into [`TriangleMeshData::vertices`].
+    #[serde(with = "packed")]
     pub triangles: Vec<[u32; 3]>,
+}
+
+/// Long triple lists are written as base64 of their little-endian bytes: a
+/// refined wetting skin must fit in a sequence manifest. Both forms are read.
+pub(crate) mod packed {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    const ABOVE: usize = 4096;
+
+    pub fn serialize<T: bytemuck::Pod + Serialize, S: Serializer>(
+        list: &[[T; 3]],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if list.len() > ABOVE && cfg!(target_endian = "little") {
+            serializer.serialize_str(&STANDARD.encode(bytemuck::cast_slice::<_, u8>(list)))
+        } else {
+            list.serialize(serializer)
+        }
+    }
+
+    pub fn deserialize<'de, T, D>(deserializer: D) -> Result<Vec<[T; 3]>, D::Error>
+    where
+        T: bytemuck::Pod + Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Form<T> {
+            Packed(String),
+            List(Vec<[T; 3]>),
+        }
+        match Form::deserialize(deserializer)? {
+            Form::List(list) => Ok(list),
+            Form::Packed(text) => {
+                let bytes = STANDARD.decode(text).map_err(D::Error::custom)?;
+                if !bytes.len().is_multiple_of(size_of::<[T; 3]>()) {
+                    return Err(D::Error::custom("packed list has a partial element"));
+                }
+                Ok(bytemuck::pod_collect_to_vec(&bytes))
+            }
+        }
+    }
 }
 
 impl TriangleMeshData {
@@ -350,7 +398,8 @@ pub enum ColliderShape {
         radius: f32,
         half_height: f32,
     },
-    /// Arbitrary triangle mesh, rasterized on the CPU into a narrow-band SDF.
+    /// Static meshes use the frozen CPU band; keyed meshes use a GPU
+    /// bind-space BVH and rotate around the supplied pivot (default origin).
     TriangleMesh(TriangleMeshData),
 }
 
@@ -368,7 +417,7 @@ impl ColliderShape {
         }
     }
 
-    /// True for shapes that can be packed into a [`GpuColliderPrim`].
+    /// True for analytic shapes with a primitive code.
     pub fn is_analytic(&self) -> bool {
         self.kind_code().is_some()
     }
@@ -459,13 +508,13 @@ impl ColliderShape {
 // ---------------------------------------------------------------------------
 
 /// Absolute rigid offset from the authored shape at a source frame. Translation
-/// is in world metres; quaternion components are XYZW (identity = [0,0,0,1]).
+/// (also accepted as `position`) is in world metres; quaternion components are XYZW (identity = [0,0,0,1]).
 /// The pose at integer f is the END of the step producing frame f.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ColliderKeyframe {
     pub frame: i32,
-    #[serde(default)]
+    #[serde(default, alias = "position")]
     pub translation: [f32; 3],
     #[serde(default = "identity_rotation", alias = "rotation_xyzw")]
     pub rotation: [f32; 4],
@@ -605,12 +654,6 @@ impl Collider {
         if self.keyframes.is_empty() {
             return Ok(());
         }
-        if !self.shape.is_analytic() {
-            return Err(FluidError::InvalidGeometry(format!(
-                "{}: keyframes require an analytic primitive; use a rigid compound of boxes, capsules, cylinders or spheres",
-                self.id
-            )));
-        }
         if self.linear_velocity != [0.0; 3] || self.angular_velocity != [0.0; 3] {
             return Err(FluidError::InvalidGeometry(format!(
                 "{}: keyframes derive surface velocities; omit linear_velocity and angular_velocity",
@@ -715,6 +758,17 @@ impl Collider {
             || self.angular_velocity.iter().any(|w| *w != 0.0)
     }
 
+    pub(crate) fn keyed_mesh(&self) -> Option<&TriangleMeshData> {
+        match &self.shape {
+            ColliderShape::TriangleMesh(m) if self.enabled && !self.keyframes.is_empty() => Some(m),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_descriptor(&self) -> bool {
+        self.enabled && (self.shape.is_analytic() || !self.keyframes.is_empty())
+    }
+
     /// Packs an analytic collider into the 128-byte [`GpuColliderPrim`] layout.
     ///
     /// Triangle meshes and disabled colliders return `None`. Field packing
@@ -730,6 +784,7 @@ impl Collider {
     ///
     /// A `.w` of `-1.0` means "no override, use the domain default".
     pub fn to_gpu_prim(&self) -> Option<GpuColliderPrim> {
+        self.shape.kind_code()?;
         self.primitive_at(0.0, 1.0)
     }
 
@@ -738,7 +793,11 @@ impl Collider {
         if !self.enabled {
             return None;
         }
-        let kind = self.shape.kind_code()?;
+        let kind = match self.shape.kind_code() {
+            Some(kind) => kind,
+            None if !self.keyframes.is_empty() => 5,
+            None => return None,
+        };
         let mut flag_bits = if self.sticky { 1u32 } else { 0u32 };
         if self.is_moving() {
             flag_bits |= 1 << 1;
@@ -781,7 +840,7 @@ impl Collider {
                 [center[0], center[1], center[2], radius.max(RADIUS_EPS)],
                 [0.0, 0.0, 0.0, half_height.max(RADIUS_EPS)],
             ),
-            ColliderShape::TriangleMesh(_) => return None,
+            ColliderShape::TriangleMesh(_) => ([0.; 4], [0.; 4]),
         };
 
         Some(GpuColliderPrim {
@@ -1043,6 +1102,106 @@ fn mesh_sdf_point(mesh: &TriangleMeshData, p: [f32; 3]) -> ([f32; 3], f32) {
 // ---------------------------------------------------------------------------
 // Mesh acceleration structure for the narrow-band voxelizer
 // ---------------------------------------------------------------------------
+
+/// One triangle and the bounds of the subtree that starts with it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Node {
+    pub tri: u32,
+    pub lo: Vec3,
+    pub hi: Vec3,
+    pub end: u32,
+}
+
+// Preorder BVH with a stackless skip pointer: no per-particle loop over
+// the whole triangle soup.
+fn index(nodes: &mut [Node], base: usize) {
+    if nodes.is_empty() {
+        return;
+    }
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = -lo;
+    for n in nodes.iter() {
+        lo = lo.min(n.lo);
+        hi = hi.max(n.hi);
+    }
+    let extent = hi - lo;
+    let axis = if extent.x >= extent.y.max(extent.z) {
+        0
+    } else if extent.y >= extent.z {
+        1
+    } else {
+        2
+    };
+    let middle = nodes.len() / 2;
+    nodes.select_nth_unstable_by(middle, |a, b| {
+        (a.lo[axis] + a.hi[axis]).total_cmp(&(b.lo[axis] + b.hi[axis]))
+    });
+    nodes.swap(0, middle);
+    let (left, right) = nodes[1..].split_at_mut(middle);
+    index(left, base + 1);
+    index(right, base + 1 + middle);
+    nodes[0].lo = lo;
+    nodes[0].hi = hi;
+    nodes[0].end = (base + nodes.len()) as u32;
+}
+
+pub(crate) fn mesh_bvh(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> Vec<Node> {
+    let mut nodes = triangles
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let [a, b, c] = t.map(|i| Vec3::from(vertices[i as usize]));
+            Node {
+                tri: i as u32,
+                lo: a.min(b).min(c),
+                hi: a.max(b).max(c),
+                end: 0,
+            }
+        })
+        .collect::<Vec<_>>();
+    index(&mut nodes, 0);
+
+    nodes
+}
+
+/// Reuse the immutable tail of the primitive binding: drift already uses
+/// all eight portable storage slots. Each node is one 128-byte record.
+/// Only the sign uses the vertex pseudonormals, packed as 3 x 10 bits.
+/// The closest point and contact normal are evaluated at full precision.
+pub(crate) fn collision_nodes(mesh: &TriangleMeshData, base: u32) -> Vec<GpuColliderPrim> {
+    let accel = MeshAccel::build(mesh);
+    mesh_bvh(&accel.positions, &accel.indices)
+        .into_iter()
+        .map(|node| {
+            let i = node.tri as usize;
+            let [a, b, c] = accel.indices[i].map(|j| {
+                Vec3::from(accel.positions[j as usize])
+                    .extend(0.)
+                    .to_array()
+            });
+            let vertex = |k| {
+                let n = normalize_or(
+                    accel.feature_normal(i, Feature::Vertex(k)),
+                    accel.face_normals[i],
+                );
+                let [x, y, z] = n.map(|v| (v * 511.).round() as i32 as u32 & 1023);
+                x | y << 10 | z << 20
+            };
+            let edge = |k| Vec3::from(accel.feature_normal(i, Feature::Edge(k)));
+            let ca = edge(2);
+            GpuColliderPrim {
+                kind_flags: [base + node.end, vertex(0), vertex(1), vertex(2)],
+                p0: node.lo.extend(ca.x).to_array(),
+                p1: node.hi.extend(ca.y).to_array(),
+                vel_lin: a,
+                vel_ang_adh: b,
+                rotation: [c[0], c[1], c[2], ca.z],
+                pivot: edge(0).extend(0.).to_array(),
+                translation: edge(1).extend(0.).to_array(),
+            }
+        })
+        .collect()
+}
 
 /// Precomputed per-mesh data: face normals, angle-weighted vertex pseudonormals,
 /// an edge-pseudonormal table, and the rigid-body rotation pivot.
@@ -1697,7 +1856,7 @@ pub fn voxelize_triangle_meshes_cpu(
         let ColliderShape::TriangleMesh(mesh) = &collider.shape else {
             continue;
         };
-        if mesh.validate().is_err() {
+        if !collider.keyframes.is_empty() || mesh.validate().is_err() {
             continue;
         }
         let accel = MeshAccel::build(mesh);

@@ -816,6 +816,45 @@ fn child_environment(root: &Path) -> Result<Vec<u16>> {
     Ok(block)
 }
 
+/// Both trees copied for every cold job. Measure the installed generation
+/// once, using the same reparse-point policy as copy_tree.
+pub fn runtime_bytes(bin: &Path) -> Result<u64> {
+    fn tree(dir: &Path) -> Result<u64> {
+        ensure!(!is_reparse(attributes(dir)?), "invalid runtime directory");
+        std::fs::read_dir(dir)?.try_fold(0u64, |total, entry| {
+            let path = entry?.path();
+            let attr = attributes(&path)?;
+            ensure!(!is_reparse(attr), "invalid runtime entry");
+            let size = if attr & files::FILE_ATTRIBUTE_DIRECTORY != 0 {
+                tree(&path)?
+            } else {
+                std::fs::metadata(path)?.len()
+            };
+            total.checked_add(size).context("oversized runtime")
+        })
+    }
+    let blender = bin
+        .parent()
+        .context("missing runtime root")?
+        .join(LIB_DIR)
+        .join(BLENDER_VERSION);
+    tree(bin)?
+        .checked_add(tree(&blender)?)
+        .context("oversized runtime")
+}
+
+#[test]
+fn runtime_measurement_includes_nested_blender_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join(BIN_DIR);
+    let data = dir.path().join(LIB_DIR).join(BLENDER_VERSION).join("data");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(bin.join("baku.dll"), [1; 10]).unwrap();
+    std::fs::write(data.join("resource"), [2; 23]).unwrap();
+    assert_eq!(runtime_bytes(&bin).unwrap(), 33);
+}
+
 fn copy_tree(source: &Path, destination: &Path, buffer: &mut [u8]) -> Result<()> {
     let entries =
         std::fs::read_dir(source).with_context(|| format!("read {}", source.display()))?;
@@ -1155,7 +1194,7 @@ impl Job {
 
         // Keep the copy inside the worker's disposable generation. A new
         // broker can then collect the entire tree after an abrupt exit.
-        let root = scene
+        let root = output
             .parent()
             .context("private job directory")?
             .join(format!("job-{}", hex::encode(crate::random::<8>())));
@@ -1446,6 +1485,11 @@ impl Job {
         Ok(())
     }
 
+    /// Available once try_wait has reported completion.
+    pub fn exit_code(&self) -> Option<u32> {
+        self.exit
+    }
+
     /// Reports the child's exit once it happened, `true` only for a successful render.
     ///
     /// On the first successful exit the private `frame.png` is copied into the caller's output
@@ -1506,6 +1550,14 @@ impl Job {
             unsafe { thr::GetExitCodeProcess(self.process, &mut code) },
             "read the killed render child exit code",
         )?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while active_processes(self.job)? != 0 {
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "render descendants still running"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         self.exit = Some(code);
         Ok(())
     }
@@ -1564,7 +1616,19 @@ impl Drop for Job {
             unsafe { f::CloseHandle(self.thread) };
             self.thread = ptr::null_mut();
         }
-        let _ = std::fs::remove_dir_all(&self.root);
+        for attempt in 0..5 {
+            match std::fs::remove_dir_all(&self.root) {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) if attempt < 4 && matches!(e.raw_os_error(), Some(5 | 32)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(25))
+                }
+                Err(e) => {
+                    eprintln!("ba: deferring job cleanup: {e}");
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -2135,11 +2199,10 @@ mod tests {
     fn job_kills_the_whole_process_tree() {
         let (_fixture, mut job) = holding_tree();
         job.kill().expect("kill the render job");
-        assert!(
-            wait_until(std::time::Duration::from_secs(10), || {
-                active_processes(job.job).unwrap_or(1) == 0
-            }),
-            "the job still holds processes after the kill"
+        assert_eq!(
+            active_processes(job.job).unwrap(),
+            0,
+            "kill must drain the entire job before returning"
         );
         assert_eq!(
             job.try_wait().expect("reap the killed child"),

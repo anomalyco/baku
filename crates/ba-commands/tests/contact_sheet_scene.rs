@@ -4,7 +4,6 @@
 //! are darker than an earlier render or than their neighbours. Cycles CPU, so it runs
 //! without a GPU.
 
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -86,7 +85,9 @@ fn no_warnings(result: &Value) {
 /// One Blender per process, so every case shares one test.
 #[test]
 fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -278,6 +279,79 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
     assert_eq!(small["width"], W, "{small}");
     assert_eq!(small["height"], H, "{small}");
 
+    // In-process CPU rendering: inspect the actual renderer after cleanup,
+    // rather than a different author process which never had the camera.
+    ok("session.reset", json!({"width":64,"height":64}));
+    ok(
+        "script.run",
+        json!({"code":r#"
+        C.scene.render.engine='CYCLES'; C.scene.cycles.samples=1;C.scene.cycles.device='CPU';
+        bpy.ops.mesh.primitive_cube_add();
+        const o=C.object;
+        o.scale=[1,1,1]; o.keyframe_insert("scale",{frame:1});
+        o.scale=[3,3,3]; o.keyframe_insert("scale",{frame:2});
+        C.scene.frame_set(1,{subframe:0.5});
+        const m=o.modifiers.new("Sub","SUBSURF");m.subdivision_type="SIMPLE";m.levels=0;m.render_levels=1;
+        bpy.ops.mesh.primitive_cube_add({location:[10,0,0]});C.object.hide_render=true;
+    "#}),
+    );
+    ok("session.save", json!({"path":dir.join("target.blend")}));
+    let before = ok("session.info", json!({}));
+    assert_eq!(before["dirty"], false);
+    let report = ok(
+        "render.contact_sheet",
+        json!({"targets":["Cube"],"stats_overlay":true,"tile_width":128,"tile_height":128,"path":dir.join("target.png")}),
+    );
+    assert_eq!(report["labels"], json!(["Cube 48 tri 2x2x2"]));
+    let after = ok(
+        "script.run",
+        json!({"code":r#"
+        try {await ba.render.contact_sheet({targets:["Cube","Cube.001"]});}
+        catch(e){return [e.message,D.cameras.length,D.objects.length,C.scene.frame_subframe,D.objects["Cube"].modifiers[0].levels];}
+        return null;
+    "#}),
+    );
+    let values = after["result"].as_array().unwrap();
+    assert!(values[0].as_str().unwrap().contains("hidden"), "{after}");
+    assert_eq!(&values[1..], &[json!(0), json!(2), json!(0.5), json!(0)]);
+    assert_eq!(ok("session.info", json!({}))["dirty"], false);
+    ok(
+        "script.run",
+        json!({"code":r#"
+        C.scene.frame_set(1);
+        bpy.ops.mesh.primitive_cube_add({size:0.0001,location:[5000,5000,5000]});
+        C.object.name="Tiny";
+    "#}),
+    );
+    ok(
+        "render.contact_sheet",
+        json!({"targets":["Tiny"],"tile_width":64,"tile_height":64,"path":dir.join("tiny.png")}),
+    );
+    let restored = ok(
+        "script.run",
+        json!({"code":"return [D.cameras.length,...D.objects['Tiny'].delta_location,...D.objects['Cube'].delta_location]"}),
+    );
+    assert_eq!(restored["result"], json!([0, 0, 0, 0, 0, 0, 0]));
+    // Direct membership in a disabled subtree is insufficient. A second
+    // enabled path restores visibility, but cannot override camera flags.
+    let visibility = ok(
+        "script.run",
+        json!({"params":{"path":dir.join("visibility.png")},"code":r#"
+        const o=D.objects["Tiny"];
+        const parent=D.collections.new("Hidden"), child=D.collections.new("Child");
+        C.scene.collection.children.link(parent);parent.children.link(child);
+        child.objects.link(o);C.scene.collection.objects.unlink(o);parent.hide_render=true;
+        const render=async()=>{
+            try{await ba.render.contact_sheet({targets:["Tiny"],path:params.path,tile_width:64,tile_height:64});return true;}
+            catch(e){if(!e.message.includes("hidden"))throw e;return false;}
+        };
+        const disabled=await render();
+        C.scene.collection.objects.link(o);
+        const enabled=await render();
+        o.visible_camera=false;
+        return [disabled,enabled,await render()];
+    "#}),
+    );
+    assert_eq!(visibility["result"], json!([false, true, false]));
     let _ = std::fs::remove_dir_all(&dir);
-    });
 }

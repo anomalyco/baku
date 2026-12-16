@@ -884,7 +884,7 @@ pub(crate) use vm::{KeptPixels, keep_unsaved_pixels, restore_unsaved_pixels};
 
 /// GPU bakes reached through ba.bake.physics use the same run roots as ba.fluid.
 #[cfg(feature = "script")]
-pub(crate) use vm::resolved_cache_dirs;
+pub(crate) use vm::{active_file_roots, resolved_cache_dirs};
 
 #[cfg(not(feature = "script"))]
 pub(crate) fn resolved_cache_dirs(
@@ -1120,7 +1120,14 @@ mod vm {
                         | "camera.project"
                         | "config.get"
                         | "image.save"
+                        | "image.stats"
+                        | "image.diff"
+                        | "export.glb"
+                        | "texture.project"
+                        | "texture.delight"
+                        | "texture.extract"
                         | "mesh.bmesh_ops"
+                        | "mesh.sculpt_strokes"
                         | "scene.inspect"
                         | "scene.object_inspect"
                         | "scene.overlaps"
@@ -1191,6 +1198,10 @@ mod vm {
     /// The policy of the run on this thread.
     fn policy() -> Option<Arc<Policy>> {
         POLICY.with(|p| p.borrow().clone())
+    }
+
+    pub(crate) fn active_file_roots() -> Option<Arc<crate::handlers::script_fs::Roots>> {
+        policy().map(|p| Arc::clone(&p.fs))
     }
 
     /// The type and function name of an RNA call, from the type description the binding caches.
@@ -2024,6 +2035,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 
     /// An image's pixels as they were before the run, by its full name.
     pub(crate) struct KeptPixels {
+        size: [u32; 2],
         name: String,
         /// Image.pixels as floats (exact for byte buffers too: b / 255 rounds back to b).
         pixels: Vec<u8>,
@@ -2076,7 +2088,15 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 let len = rna::prop_len(image, pixels).ok()?;
                 let mut buf = vec![0u8; len as usize * 4];
                 rna::prop_foreach(image, pixels, false, &mut buf, RAW_FLOAT, len).ok()?;
-                Some(KeptPixels { name, pixels: buf })
+                let size = crate::handlers::asset::rna::R(image).array("size").ok()?;
+                let [w, h] = size[..] else {
+                    return None;
+                };
+                Some(KeptPixels {
+                    name,
+                    size: [w as u32, h as u32],
+                    pixels: buf,
+                })
             })
             .collect()
     }
@@ -2098,6 +2118,18 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     continue;
                 };
                 let kept = kept.iter().find(|k| k.name == image_name).expect("kept");
+                use crate::handlers::asset::rna::{Arg, R};
+                let im = R(image);
+                let [w, h] = kept.size;
+                let desired = [w as f32, h as f32];
+                if im.array("size").ok().as_deref() != Some(&desired)
+                    && (im
+                        .exec("scale", &[Arg::Num(w.into()), Arg::Num(h.into())])
+                        .is_err()
+                        || im.array("size").ok().as_deref() != Some(&desired))
+                {
+                    continue;
+                }
                 let len = (kept.pixels.len() / 4) as u32;
                 let mut buf = kept.pixels.clone();
                 if rna::prop_len(image, pixels).ok() == Some(len)
@@ -3221,7 +3253,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         }
         // A call whose path is an input or internal scratch, not a file it wrote for the
         // caller: session.open reads a .blend, snapshot.save writes one in the scratch dir.
-        const NOT_WRITTEN: [&str; 7] = [
+        const NOT_WRITTEN: [&str; 9] = [
+            "image.stats",
+            "image.diff",
             "session.open",
             "snapshot.save",
             "snapshot.restore",
@@ -3233,7 +3267,16 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         if NOT_WRITTEN.contains(&cmd) {
             return;
         }
-        const FILES: [&str; 6] = [".png", ".jpg", ".jpeg", ".exr", ".mp4", ".blend"];
+        if cmd.starts_with("texture.")
+            && let Some(paths) = value["files"].as_array()
+        {
+            for path in paths.iter().filter_map(Value::as_str) {
+                if run.files.len() < MAX_FILES && !run.files.iter().any(|f| f == path) {
+                    run.files.push(path.to_owned());
+                }
+            }
+        }
+        const FILES: [&str; 7] = [".glb", ".png", ".jpg", ".jpeg", ".exr", ".mp4", ".blend"];
         for key in ["path", "out_path", "mp4", "video", "video_path"] {
             if let Some(path) = value.get(key).and_then(Value::as_str)
                 && FILES
@@ -4044,6 +4087,42 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 None => return Ok(dirs),
             },
         };
+        // Resolve map writes before prepare(bake) captures the pre-run
+        // scene, including flat calls and the capillary spelling. The
+        // handler also resolves immediately before using each path.
+        if !reading {
+            let water = effective.get("shallow_water");
+            for (name, section) in [
+                (
+                    "shallow_water.textures",
+                    water.and_then(|w| w.get("textures")),
+                ),
+                (
+                    "shallow_water.capillary.textures",
+                    water.and_then(|w| w.pointer("/capillary/textures")),
+                ),
+                (
+                    "wetting.bake_uv",
+                    effective.get("wetting").and_then(|w| w.get("bake_uv")),
+                ),
+            ] {
+                let Some(raw) = section
+                    .and_then(|v| v.get("out_dir"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let raw = raw.trim();
+                let full = policy.fs.resolve("write", raw, true).map_err(|why| {
+                    CommandError::new(
+                        ErrorCode::ValidationError,
+                        format!("fluid.solve {name}.out_dir: {why}"),
+                    )
+                })?;
+                policy.fs.check_cache_dir(raw, &full)?;
+            }
+        }
+
         for (key, slot) in [
             ("vdb_dir", &mut dirs.vdb_dir),
             ("bfluid_dir", &mut dirs.bfluid_dir),
@@ -4090,7 +4169,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// preset lookup and a bake that only wrote caches leave at zero.
     fn uploaded_frames(result: &Result<Value, CommandError>) -> bool {
         result.as_ref().is_ok_and(|value| {
-            value.get("collection").is_some_and(Value::is_string)
+            value
+                .pointer("/gpu_fluid/vdb/object")
+                .is_some_and(Value::is_string)
+                || value.get("collection").is_some_and(Value::is_string)
                 || value
                     .pointer("/gpu_fluid/collection")
                     .is_some_and(Value::is_string)
@@ -4629,6 +4711,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                         } else {
                             rna::sync(true);
                         }
+                    } else {
+                        // note_rna_writes above accounted for all caller changes.
+                        // Discard internal evaluation/restore flags even on error.
+                        rna::sync(false);
                     }
                     result
                 })
@@ -4655,8 +4741,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     }
 
     /// Run a bulk.* call's work with the session and turn its reply into the program's value.
-    /// A read-only one (bulk.mesh_read or bulk.vertex_group_weights) keeps the pre-run state unsaved and the
-    /// scene clean: it reads the mesh and changes nothing.
+    /// A read-only call keeps the pre-run state unsaved and the scene clean.
     fn host_call(
         name: &'static str,
         location: Option<(u32, u32)>,
@@ -4742,6 +4827,21 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 }),
             )
         });
+        let distance = HostFunction::new(move |args, call| {
+            let parsed = bulk_arg("bulk.mesh_distance", args.first()).map(|arg| {
+                let positions = typed(arg.get("positions"), TypedKind::F32, f32::from_le_bytes)
+                    .expect("validated positions");
+                (string_field(arg, "object"), positions)
+            });
+            host_call(
+                "bulk.mesh_distance",
+                call.location(),
+                Box::new(move |_| {
+                    let (object, positions) = parsed?;
+                    crate::handlers::bulk::mesh_distance(&object, &positions).map(Reply::Mesh)
+                }),
+            )
+        });
         let upload = HostFunction::new(move |args, call| {
             let mesh = bulk_arg("bulk.mesh_upload", args.first()).map(mesh_arrays);
             host_call(
@@ -4809,6 +4909,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         HostValue::Object(vec![
             ("mesh_upload".into(), HostValue::Function(upload)),
             ("mesh_read".into(), HostValue::Function(read)),
+            ("mesh_distance".into(), HostValue::Function(distance)),
             ("vertex_groups".into(), HostValue::Function(vertex_groups)),
             ("vertex_group_weights".into(), HostValue::Function(weights)),
         ])
@@ -5957,6 +6058,16 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         )
     }
 
+    fn prepare_bake(ctx: &mut CommandContext<'_>, op: &str) -> Result<bool, CommandError> {
+        let baking = matches!(op, "object.bake" | "object.bake_image");
+        if baking {
+            note_rna_writes(ctx);
+            crate::eval::mark(ctx.state, Pending::Tagged);
+            crate::eval::flush(ctx.engine, ctx.state)?;
+        }
+        Ok(baking)
+    }
+
     /// Run one Blender operator in place without dispatching a command:
     /// public command: bpy.ops calls it from inside the program with its own kwargs. The native
     /// bl_ops operators never reach it: bpy.ops runs them itself, on a build without Python too.
@@ -6119,6 +6230,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 }
             }
         }
+        let baking = prepare_bake(ctx, &canonical)?;
         // The poll is taken with the context the call will run in: with a context_override the C
         // shim applies it and polls (its outcome says `polled`), and without one this poll is the
         // one the operator will see.
@@ -6275,6 +6387,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 ));
             }
             crate::render_executor::bake(ctx, &canonical, &args, &override_value)?
+        } else if baking {
+            crate::handlers::gpu::acquire()?;
+            crate::render_bake::run(ctx.engine, &canonical, &args, &override_value, false, None)?
         } else {
             if renders_on_gpu(&canonical) {
                 crate::handlers::gpu::acquire()?;
@@ -7024,12 +7139,15 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         if args.get(1).is_null() {
             // The poll with no context override: the stock operator's poll, or the native
             // implementation's own for a host-dispatched id.
-            let polled = with_session(|ctx, _| match host_op_poll(ctx, &canonical, &Value::Null) {
-                Some(result) => result,
-                None => ctx
-                    .engine
-                    .op_poll(&canonical)
-                    .map_err(crate::handlers::session::map_shim_err),
+            let polled = with_session(|ctx, _| {
+                prepare_bake(ctx, &canonical)?;
+                match host_op_poll(ctx, &canonical, &Value::Null) {
+                    Some(result) => result,
+                    None => ctx
+                        .engine
+                        .op_poll(&canonical)
+                        .map_err(crate::handlers::session::map_shim_err),
+                }
             });
             return match polled {
                 Some(Ok(can_run)) => Ok(Val::bool(can_run)),
@@ -7042,8 +7160,52 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         let result = with_session(|ctx, stats| {
             note_rna_writes(ctx);
             let started = Instant::now();
+            let volume_import = canonical == "object.volume_import";
+            let roots = policy()
+                .filter(|p| volume_import && (p.fs.root.is_some() || !p.fs.modules.is_empty()));
+            let mut op_args = op_args;
+            if let Some(p) = &roots
+                && let Some(file) = op_args.get_mut("filepath")
+                && let Some(raw) = file.as_str()
+            {
+                let resolved = crate::expand_path(raw, &ctx.engine.file_path())?;
+                let path =
+                    p.fs.resolve("read", &resolved, false)
+                        .map_err(|e| CommandError::new(ErrorCode::ValidationError, e))?;
+                *file = json!(path);
+            }
+            let before = (volume_import && crate::render_executor::enabled())
+                .then(|| crate::render_inputs::Inputs::volumes(ctx.engine))
+                .transpose()?;
             let result = op_call(ctx, &op, op_args, override_);
             if result.is_ok()
+                && let Some(before) = before
+            {
+                for (uid, path) in crate::render_inputs::Inputs::volumes(ctx.engine)? {
+                    if before.contains_key(&uid) {
+                        continue;
+                    }
+                    // All numbered siblings are regular files in this same directory;
+                    // Frame::read refuses symlinks. Apply the program's read roots
+                    // before enumerating or hashing any file.
+                    if let Some(policy) = &roots {
+                        if !path.is_absolute()
+                            || crate::file_rollback::file_identity(&path).is_none()
+                        {
+                            return Err(CommandError::new(
+                                ErrorCode::ValidationError,
+                                "Expected a regular VDB under a script read root",
+                            ));
+                        }
+                        policy
+                            .fs
+                            .resolve("read", &path.to_string_lossy(), false)
+                            .map_err(|e| CommandError::new(ErrorCode::ValidationError, e))?;
+                    }
+                    ctx.state.inputs.volume_loaded(uid, path);
+                }
+                ctx.state.inputs.refresh(ctx.engine)?;
+            } else if result.is_ok()
                 && crate::render_executor::enabled()
                 && (op.ends_with(".open") || op.contains("import"))
             {

@@ -178,6 +178,14 @@ pub fn commands(globals: &Globals, args: &[String]) -> i32 {
 }
 
 pub fn describe(globals: &Globals, args: &[String]) -> i32 {
+    if args.iter().any(|arg| arg == "--search") {
+        let query: Vec<_> = args
+            .iter()
+            .filter(|arg| *arg != "--search")
+            .cloned()
+            .collect();
+        return search(globals, &query);
+    }
     let mut as_json = false;
     let mut full = false;
     let mut errors = false;
@@ -396,7 +404,7 @@ pub fn spec_value(spec: &CommandSpec) -> Value {
         return value;
     }
     if let Value::Object(object) = &mut value {
-        object.insert("mcp_name".to_string(), Value::String(spec.mcp_tool_name()));
+        object.insert("mcp_name".to_string(), Value::String(spec.mcp_endpoint()));
     }
     value
 }

@@ -1,7 +1,6 @@
 //! The shot-cache scene digest (blend_digest) changes with everything a render can see and
 //! stays put otherwise; isolated shot cameras get their own digest. CPU only, no render.
 
-
 use ba_commands::blend_digest::{SceneDigest, digest_blend};
 use ba_commands::handlers::script;
 use ba_commands::{CommandContext, HandlerRegistry, SessionState};
@@ -89,7 +88,9 @@ fn local(d: &SceneDigest, cam: &str) -> u64 {
 
 #[test]
 fn digest_tracks_render_inputs_and_isolates_shot_cameras() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init");
     eng.file_reset(64, 36, 1, 24).expect("file_reset");
     let handlers = HandlerRegistry::new();
@@ -232,7 +233,6 @@ e.instance_collection = D.collections.get("Rig");"#);
     // Physics caches make the scene uncacheable.
     py!(r#"D.objects.get("Plane").modifiers.new("Cloth", "CLOTH")"#);
     assert!(digest(&eng).uncacheable.is_some());
-    });
 }
 
 fn save(eng: &BlenderEngine) -> std::path::PathBuf {

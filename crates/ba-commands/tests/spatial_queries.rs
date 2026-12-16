@@ -73,7 +73,9 @@ impl T {
 
 #[test]
 fn spatial_queries_match_analytic_geometry() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let mut t = T {
         eng: BlenderEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
@@ -564,7 +566,6 @@ return true;"#,
     t.lat("camera.fit", json!({"objects": ["Box"]}));
     t.lat("scene.overlaps", json!({}));
     t.lat("scene.overlaps", json!({"objects": objects, "exact": true}));
-    });
 }
 
 fn vis_names(eng: &BlenderEngine) -> Vec<String> {

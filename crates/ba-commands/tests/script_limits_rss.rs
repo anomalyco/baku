@@ -16,7 +16,9 @@ fn rss_kib() -> u64 {
 
 #[test]
 fn larger_script_limits_do_not_reserve_the_budget() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let engine = blender_sys::BlenderEngine::init_default(false).unwrap();
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -38,5 +40,4 @@ fn larger_script_limits_do_not_reserve_the_budget() {
     eprintln!("small script RSS: {old} -> {new} KiB");
     // Allow ordinary page/allocator noise, not an eager heap or slot table.
     assert!(new <= old + 4096, "{old} -> {new} KiB");
-    });
 }

@@ -3,15 +3,19 @@
 //! particle is removed or counted again as additional fluid mass.
 use crate::{
     DomainConfig, FluidError, FluidResult,
-    collider::{Collider, ColliderShape},
+    collider::{Collider, ColliderShape, TriangleMeshData},
     sequence::Surface,
     thin_film::ThinFilmConfig,
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
 mod atlas;
+mod skin;
+mod uv;
 use atlas::Layout;
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, OnceLock};
+pub use uv::UvBake;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Face {
@@ -62,8 +66,17 @@ pub(crate) struct Chart {
     face: Layout,
     owner: Collider,
     pub(crate) resolution: [u32; 2],
+    /// Shading normals of a skin, one per vertex of its refined mesh.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "crate::collider::packed"
+    )]
+    normals: Vec<[f32; 3]>,
     #[serde(skip)]
-    bounds: atlas::Bounds,
+    topology: OnceLock<Arc<skin::Topology>>,
+    #[serde(skip)]
+    source_faces: Vec<u32>,
 }
 
 impl Chart {
@@ -73,8 +86,26 @@ impl Chart {
             face,
             owner,
             resolution: [8; 2],
-            bounds: Default::default(),
+            normals: Vec::new(),
+            topology: OnceLock::new(),
+            source_faces: vec![],
         }
+    }
+
+    /// The refined mesh of a skin chart.
+    fn mesh(&self) -> Option<&TriangleMeshData> {
+        match (&self.owner.shape, self.face) {
+            (ColliderShape::TriangleMesh(m), Layout::Skin) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn skin(&self) -> Option<(&TriangleMeshData, &skin::Topology)> {
+        let mesh = self.mesh()?;
+        let topology = self
+            .topology
+            .get_or_init(|| Arc::new(skin::Topology::new(mesh, &self.normals)));
+        Some((mesh, topology))
     }
 
     pub(crate) fn cells(&self) -> usize {
@@ -99,7 +130,7 @@ pub(crate) fn bind(receivers: &[Receiver], colliders: &[Collider]) -> FluidResul
     for entry in receivers {
         let mut available = colliders
             .iter()
-            .filter(|c| c.enabled && c.shape.is_analytic())
+            .filter(|c| c.has_descriptor())
             .enumerate()
             .filter(|(_, c)| c.id == entry.collider);
         let Some((index, c)) = available.next() else {
@@ -138,12 +169,16 @@ pub(crate) fn automatic(
     let mut reserve = film.map_or(0, |f| {
         u64::from(f.resolution[0]) * u64::from(f.resolution[1]) * 56
     });
+    // A moving mesh needs one immutable BVH, not a full frozen grid.
+    reserve += colliders
+        .iter()
+        .filter_map(Collider::keyed_mesh)
+        .map(|mesh| mesh.triangles.len() as u64 * size_of::<crate::GpuColliderPrim>() as u64)
+        .sum::<u64>();
     if colliders
         .iter()
-        .any(|c| c.enabled && !c.shape.is_analytic())
-        && colliders
-            .iter()
-            .any(|c| c.enabled && !c.keyframes.is_empty())
+        .any(|c| c.enabled && !c.shape.is_analytic() && c.keyframes.is_empty())
+        && colliders.iter().any(|c| c.enabled && c.keyframes.len() > 1)
     {
         reserve += domain.total_cells().unwrap_or(0) * 32;
     }
@@ -162,6 +197,15 @@ pub(crate) fn validate(charts: &[Chart]) -> FluidResult<usize> {
         if charts.len() > atlas::MAX_CHARTS || total > atlas::MAX_CELLS {
             return Err(atlas::too_many());
         }
+        if chart
+            .mesh()
+            .is_some_and(|m| m.vertices.len() > chart.cells())
+        {
+            return Err(FluidError::InvalidConfig(format!(
+                "wetting skin on '{}' has more vertices than samples",
+                chart.owner.id
+            )));
+        }
         chart.owner.validate()?;
         chart.patch()?;
     }
@@ -174,7 +218,7 @@ pub(crate) fn assign_ranges(charts: &[Chart], prims: &mut [crate::GpuColliderPri
     for (i, c) in charts
         .iter()
         .enumerate()
-        .take_while(|(_, c)| c.primitive != u32::MAX)
+        .take_while(|(_, c)| c.mesh().is_none())
     {
         let range = &mut prims[c.primitive as usize].kind_flags[3];
         let start = if *range == 0 { i as u32 } else { *range >> 16 };
@@ -182,9 +226,71 @@ pub(crate) fn assign_ranges(charts: &[Chart], prims: &mut [crate::GpuColliderPri
     }
 }
 
+/// First skin triangle in the descriptor buffer, and whether any follow.
 pub(crate) fn split(charts: &[Chart]) -> u32 {
-    let analytic = charts.partition_point(|c| c.primitive != u32::MAX);
-    ((analytic as u32) << 16) | charts.len() as u32
+    let meshes = charts.iter().any(|c| c.mesh().is_some());
+    ((charts.len() as u32) << 16) | u32::from(meshes)
+}
+
+/// Contact entries for the skins: one preorder BVH per mesh, after every
+/// descriptor that owns samples. They never change, so upload them once.
+pub(crate) fn triangles(charts: &[Chart], domain: &DomainConfig) -> Vec<GpuChart> {
+    let mut out = Vec::new();
+    let mut offset = 0;
+    for chart in charts {
+        if let Some((mesh, topology)) = chart.skin() {
+            let base = (charts.len() + out.len()) as u32;
+            let p = |i: u32| Vec3::from(mesh.vertices[i as usize]);
+            out.extend(topology.bvh(mesh).iter().map(|node| {
+                let [a, b, c] = mesh.triangles[node.tri as usize];
+                GpuChart {
+                    // No sample is at u32::MAX: the search in
+                    // advance_wetting stays among the charts before these.
+                    span: [chart.primitive, u32::MAX, offset + a, offset + b],
+                    origin: p(a).extend(0.).to_array(),
+                    u: (p(b) - p(a)).extend(0.).to_array(),
+                    v: (p(c) - p(a)).extend(0.).to_array(),
+                    flow: [
+                        f32::from_bits(offset + c),
+                        0.,
+                        domain.frame_dt(),
+                        domain.voxel_size(),
+                    ],
+                    lo: node.lo.extend((base + node.end) as f32).to_array(),
+                    hi: node.hi.extend(3.).to_array(),
+                }
+            }));
+        }
+        offset += chart.cells() as u32;
+    }
+    out
+}
+
+pub(crate) use skin::Film;
+
+/// Advance every skin film to `frame` and replace the contact samples the
+/// GPU keeps for them by [thickness, runoff speed, 0, wet mask].
+pub(crate) fn advance_skins(
+    charts: &[Chart],
+    film: &mut Film,
+    cells: &mut [[f32; 4]],
+    frame: u32,
+    domain: &DomainConfig,
+) -> FluidResult<()> {
+    let mut offset = 0;
+    let mut skins = Vec::new();
+    for chart in charts {
+        if let Some((mesh, topology)) = chart.skin() {
+            let pose = chart.owner.pose(frame.into(), domain.frame_dt());
+            let gravity = pose.rotation.conjugate() * Vec3::from(domain.gravity);
+            skins.push((offset, mesh, topology, gravity));
+        }
+        offset += chart.cells();
+    }
+    if !skins.is_empty() && cells.len() >= offset {
+        film.advance(&skins, cells, frame, domain.frame_dt(), &domain.liquid)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn descriptors(
@@ -204,6 +310,7 @@ pub(crate) fn descriptors(
             let kind = match chart.face {
                 Layout::Mantle => 1.,
                 Layout::Disk { .. } => 2.,
+                Layout::Skin => 3.,
                 _ => 0.,
             };
             let gu = if matches!(chart.face, Layout::Mantle) {
@@ -217,8 +324,8 @@ pub(crate) fn descriptors(
                 u: p.u.extend(w as f32 / p.size.x).to_array(),
                 v: p.v.extend(h as f32 / p.size.y).to_array(),
                 flow: [gu, g.dot(p.v), dt, domain.voxel_size()],
-                lo: chart.bounds.lo.extend(chart.bounds.end as f32).to_array(),
-                hi: chart.bounds.hi.extend(kind).to_array(),
+                lo: [0.; 4],
+                hi: [0., 0., 0., kind],
             };
             offset += w * h;
             Ok(gpu)
@@ -280,6 +387,13 @@ pub(crate) fn surface(
     let mut offset = 0;
     for (id, chart) in charts.iter().enumerate() {
         let pose = chart.owner.pose(frame.into(), dt);
+        let end = offset + chart.cells();
+        if let Some((mesh, topology)) = chart.skin() {
+            skin::surface(mesh, topology, &cells[offset..end], &pose, &mut out);
+            out.scalars[2].1.resize(out.mesh.vertex_count(), id as f32);
+            offset = end;
+            continue;
+        }
         let p = chart.patch()?;
         let patch = ThinFilmConfig {
             resolution: chart.resolution,
@@ -290,7 +404,6 @@ pub(crate) fn surface(
             height_m: p.size.y,
             ..Default::default()
         };
-        let end = offset + chart.cells();
         let layer = patch.surface(&cells[offset..end], 1e-6, 1.);
         let base = out.mesh.vertex_count() as u32;
         for (([x, y, z], normal), velocity) in layer

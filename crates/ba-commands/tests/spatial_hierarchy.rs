@@ -107,7 +107,9 @@ fn pair(a: &str, b: &str) -> (String, String) {
 
 #[test]
 fn hierarchy_options_on_a_rigged_figure() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let mut t = T {
         eng: BlenderEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
@@ -246,5 +248,4 @@ return true;"#,
         json!({"objects": ["Rig", "Desk"], "include_children": true, "ignore_same_hierarchy": true}),
     );
     assert_eq!(pairs(&o), vec![pair("Body", "Desk")]);
-    });
 }

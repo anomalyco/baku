@@ -1,29 +1,27 @@
-//! Opaque, associated linear RGBA HALF plates. Use exr for the header,
-//! offset table and chunks; specialize the RGB8 -> ZIP16 path.
+//! Opaque linear RGBA HALF plates. Have exr validate and serialize the
+//! header. Append single-part ZIP16 scanline chunks in increasing order.
 use crate::{color, parallel};
 use anyhow::{Result, ensure};
 use exr::{
-    block::{
-        chunk::{Chunk, CompressedBlock, CompressedScanLineBlock},
-        writer::{ChunksWriter, write_chunks_with},
-    },
     compression::Compression,
     meta::{
-        BlockDescription,
+        BlockDescription, MetaData,
         attribute::{ChannelDescription, LineOrder, SampleType},
         header::Header,
+        magic_number,
     },
     prelude::f16,
 };
 use flate2::{Compress, FlushCompress, Status};
-use std::{fs::File, io::BufWriter, path::Path, sync::LazyLock};
+use std::{cell::RefCell, path::Path, sync::LazyLock};
+
+mod predict;
 
 static LINEAR: LazyLock<[u16; 256]> =
     LazyLock::new(|| std::array::from_fn(|i| f16::from_f64(color::srgb_eotf(i as u8)).to_bits()));
 
 struct Zip {
     codec: Compress,
-    shuffled: Vec<u8>,
     delta: Vec<u8>,
 }
 
@@ -31,108 +29,128 @@ impl Zip {
     fn new() -> Self {
         Self {
             codec: Compress::new(flate2::Compression::fast(), true),
-            shuffled: Vec::new(),
             delta: Vec::new(),
         }
     }
 
-    fn block(&mut self, width: usize, rgb: &[u8]) -> Result<Vec<u8>> {
-        let lut = &*LINEAR;
+    fn block(&mut self, width: usize, rgb: &[u8], out: &mut Vec<u8>) -> Result<()> {
         let n = rgb.len() / 3 * 8;
-        self.shuffled.resize(n, 0);
-        let (low, high) = self.shuffled.split_at_mut(n / 2);
-        // ZIP splits the little-endian stream into even and odd bytes.
-        // Emit directly into those planes in scanline-major A,B,G,R order.
-        for ((src, lo), hi) in rgb
-            .chunks_exact(3 * width)
-            .zip(low.chunks_exact_mut(4 * width))
-            .zip(high.chunks_exact_mut(4 * width))
-        {
-            lo[..width].fill(0);
-            hi[..width].fill(0x3c);
-            for (c, (l, h)) in lo[width..]
-                .chunks_exact_mut(width)
-                .zip(hi[width..].chunks_exact_mut(width))
-                .enumerate()
-            {
-                for ((pixel, a), b) in src.as_chunks::<3>().0.iter().zip(l).zip(h) {
-                    [*a, *b] = lut[pixel[2 - c] as usize].to_le_bytes();
+        self.delta.resize(n, 0);
+        predict::encode(width, rgb, &mut self.delta);
+        self.codec.reset();
+        let start = out.len();
+        out.reserve(n);
+        let status = self
+            .codec
+            .compress_vec(&self.delta, out, FlushCompress::Finish)?;
+        if status != Status::StreamEnd || out.len() - start >= n {
+            // ZIP would expand. Store the original interleaved HALF data.
+            out.truncate(start);
+            let lut = &*LINEAR;
+            for row in rgb.chunks_exact(3 * width) {
+                for _ in 0..width {
+                    out.extend(f16::ONE.to_le_bytes());
+                }
+                for c in [2, 1, 0] {
+                    for p in row.as_chunks::<3>().0 {
+                        out.extend(lut[p[c] as usize].to_le_bytes());
+                    }
                 }
             }
         }
-        // Separate input and output let LLVM vectorize adjacent differences.
-        self.delta.resize(n, 0);
-        self.delta[0] = self.shuffled[0];
-        for (out, pair) in self.delta[1..].iter_mut().zip(self.shuffled.windows(2)) {
-            *out = pair[1].wrapping_sub(pair[0]).wrapping_add(128);
+        Ok(())
+    }
+}
+
+struct Plate {
+    size: (usize, usize),
+    prefix: usize,
+    bytes: Vec<u8>,
+    zip: Zip,
+}
+
+thread_local! {
+    static PLATE: RefCell<Plate> = RefCell::new(Plate {
+        size: (0, 0),
+        prefix: 0,
+        bytes: Vec::new(),
+        zip: Zip::new(),
+    });
+}
+
+impl Plate {
+    fn prepare(&mut self, w: usize, h: usize) -> Result<()> {
+        if self.size != (w, h) {
+            let channels = ["A", "B", "G", "R"]
+                .into_iter()
+                .map(|c| ChannelDescription::named(c, SampleType::F16))
+                .collect();
+            let header = Header::new("plate".into(), (w, h), channels).with_encoding(
+                Compression::ZIP16,
+                BlockDescription::ScanLines,
+                LineOrder::Increasing,
+            );
+            let headers = [header];
+            let requirements = MetaData::validate(&headers, true)?;
+            self.bytes.clear();
+            magic_number::write(&mut self.bytes)?;
+            requirements.write(&mut self.bytes)?;
+            Header::write_all(&headers, &mut self.bytes, false)?;
+            self.size = (w, h);
+            self.prefix = self.bytes.len();
         }
-        self.codec.reset();
-        let mut out = Vec::with_capacity(n);
-        let status = self
-            .codec
-            .compress_vec(&self.delta, &mut out, FlushCompress::Finish)?;
-        if status != Status::StreamEnd || out.len() >= n {
-            // An unprofitable ZIP block must be stored untransformed.
-            out.clear();
-            let (low, high) = self.shuffled.split_at(n / 2);
-            for (&a, &b) in low.iter().zip(high) {
-                out.extend([a, b]);
-            }
-        }
-        Ok(out)
+        self.bytes.resize(self.prefix + 8 * h.div_ceil(16), 0);
+        Ok(())
     }
 }
 
 pub(super) fn write_plate(path: &Path, img: &image::RgbImage, lanes: usize) -> Result<()> {
     let (w, h) = (img.width() as usize, img.height() as usize);
     ensure!(w > 0 && h > 0, "empty EXR");
-    let channels = ["A", "B", "G", "R"]
-        .into_iter()
-        .map(|c| ChannelDescription::named(c, SampleType::F16))
-        .collect();
-    let header = Header::new("plate".into(), (w, h), channels).with_encoding(
-        Compression::ZIP16,
-        BlockDescription::ScanLines,
-        LineOrder::Increasing,
-    );
     let rows = img.as_raw().chunks(16 * 3 * w);
-    // Whole takes already parallelize frames. Share the worker budget
-    // across stripes when there are fewer frames than workers.
-    let lanes = lanes.min(rows.len());
-    let parts = parallel::map(lanes, lanes, |i| {
-        let mut zip = Zip::new();
-        rows.clone()
-            .skip(i)
-            .step_by(lanes)
-            .map(|rgb| zip.block(w, rgb))
-            .collect::<Result<Vec<_>>>()
-    })?;
-    let mut parts: Vec<_> = parts.into_iter().map(Vec::into_iter).collect();
-    let file = BufWriter::with_capacity(256 * 1024, File::create(path)?);
-    write_chunks_with(
-        file,
-        std::iter::once(header).collect(),
-        true,
-        |_, writer| {
-            for i in 0..rows.len() {
-                let block = CompressedScanLineBlock {
-                    y_coordinate: (16 * i) as i32,
-                    compressed_pixels_le: parts[i % lanes].next().unwrap(),
-                };
-                writer.write_chunk(
-                    i,
-                    Chunk {
-                        layer_index: 0,
-                        compressed_block: CompressedBlock::ScanLine(block),
-                    },
-                )?;
+    let lanes = lanes.min(rows.len()).max(1);
+    // A whole take already parallelizes frames. Use independent stripes
+    // only on short exports; the common path compresses into the file
+    // buffer itself and reuses both it and the deflater across frames.
+    let mut parts = if lanes > 1 {
+        parallel::map(lanes, lanes, |i| {
+            let mut zip = Zip::new();
+            let blocks = rows
+                .clone()
+                .skip(i)
+                .step_by(lanes)
+                .map(|rgb| {
+                    let mut out = Vec::new();
+                    zip.block(w, rgb, &mut out)?;
+                    Ok(out)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(blocks.into_iter())
+        })?
+    } else {
+        Vec::new()
+    };
+    PLATE.with_borrow_mut(|plate| {
+        plate.prepare(w, h)?;
+        let out = &mut plate.bytes;
+        for (i, rgb) in rows.enumerate() {
+            let offset = plate.prefix + 8 * i;
+            let start = out.len();
+            out[offset..offset + 8].copy_from_slice(&(start as u64).to_le_bytes());
+            out.extend(i32::try_from(i * 16)?.to_le_bytes());
+            out.extend([0; 4]);
+            if lanes == 1 {
+                plate.zip.block(w, rgb, out)?;
+            } else {
+                out.extend(parts[i % lanes].next().unwrap());
             }
-            Ok(())
-        },
-    )?;
-    Ok(())
+            let len = i32::try_from(out.len() - start - 8)?;
+            out[start + 4..start + 8].copy_from_slice(&len.to_le_bytes());
+        }
+        std::fs::write(path, out)?;
+        Ok(())
+    })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,11 +159,17 @@ mod tests {
     fn zip16_round_trip_exact_linear_half() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("plate.exr");
-        for (w, h) in [(1, 1), (257, 16), (259, 35)] {
+        for (w, h, lanes) in [
+            (1, 1, 1),
+            (257, 16, 1),
+            (259, 35, 3),
+            (256, 33, 1),
+            (256, 33, 1),
+        ] {
             let img = image::RgbImage::from_fn(w, h, |x, y| {
                 image::Rgb([x as u8, (y * 7 + x * 13) as u8, (255 - x % 256) as u8])
             });
-            write_plate(&path, &img, 3)?;
+            write_plate(&path, &img, lanes)?;
             let meta = MetaData::read_from_file(&path, true)?;
             let header = &meta.headers[0];
             assert_eq!(header.compression, Compression::ZIP16);

@@ -125,7 +125,9 @@ return D.objects.length;"#;
 
 #[test]
 fn rs10_snapshots_and_datablock_diff() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let engine = BlenderEngine::init_default(false).expect("ba_init failed");
     let mut h = Harness {
         eng: engine,
@@ -357,5 +359,4 @@ fn rs10_snapshots_and_datablock_diff() {
     );
 
     h.state.clear_snapshots();
-    });
 }

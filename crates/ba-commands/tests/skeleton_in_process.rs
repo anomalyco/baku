@@ -12,7 +12,9 @@ fn test_scene() -> Option<std::path::PathBuf> {
 
 #[test]
 fn in_process_skeleton_smoke_gpu_free() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let specs = SpecRegistry::load_all();
     let handlers = HandlerRegistry::new();
@@ -110,13 +112,14 @@ fn in_process_skeleton_smoke_gpu_free() {
         assert_eq!(objs.len(), count as usize, "inspect covers every object");
         eprintln!("BA_TEST_SCENE: {count} objects");
     }
-    });
 }
 
 #[test]
 #[ignore = "needs GPU; run after training"]
 fn workbench_anim_progress_gpu() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     use std::sync::atomic::{AtomicI32, Ordering};
     let eng = BlenderEngine::init_default(true).expect("ba_init failed");
     // The factory startup scene, or BA_TEST_SCENE when set.
@@ -155,5 +158,4 @@ fn workbench_anim_progress_gpu() {
     assert_eq!(anim.frames_rendered, 4);
     assert_eq!(ticks.load(Ordering::Relaxed), 4);
     let _ = std::fs::remove_dir_all(&out_dir);
-    });
 }

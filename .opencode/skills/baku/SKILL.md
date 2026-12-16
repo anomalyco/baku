@@ -5,6 +5,13 @@ description: Drive headless Blender 5.3 with Baku (the `ba` CLI). Open a .blend 
 
 # Baku
 
+```sh
+ba script scene.js --root .
+ba render.frame --path still.png
+ba render.contact_sheet --json '{"path":"sheet.png","views":[{"location":[3,-5,2],"target":[0,0,0]}],"tile_width":480,"tile_height":320}'
+ba session stop --all
+```
+
 **Updates (CLI only):** `ba update --check` checks the signed release without writing files.
 Run `ba update` to install, `--channel stable|dev` to switch or `--force` to reinstall.
 After updating, run `ba changelog --since <prev>` for release notes, or use `ba update --notes`.
@@ -25,7 +32,17 @@ Baku keeps one warm Blender 5.3 per named session. Script it in Psychoscript (bp
 4. **Review four angles in one sheet.** Pass `views` to `render.contact_sheet` for Hero, Macro Close-Up, Side Silhouette and Ground Contact without creating cameras. Inspect clipping, seams, silhouette and floating feet before a full sequence.
 5. **Render, conform, shut down.** Submit top-level `render.sequence --background`, then `job.wait` once. After success use `ba edit conform` for PNG shots, holds and WAV trim/fade/pad. Save edits and run `ba --session <name> session.shutdown` (MCP: `session_shutdown`) to free GPU memory.
 
-**Optional diagnostics, never a render gate.** `ba lint --frames 1:48 --step 2` (or `await ba.scene.lint({frames:"1:48",step:2})` inside script.run) ranks evaluated crossings, buried meshes and UV anisotropy, density, winding or missing UVs. Findings exit 0 by default. Only explicit `--fail-on error` or `--fail-on warning` makes findings exit 6. Verify intent before changing geometry: a weld or mirror may be deliberate. Default checks skip static pairs and parent attachments; use `--include-static` to inspect them. Save `--save-baseline before.json` before edits and compare with `--baseline before.json` on the same frames, or use `--allowlist '[{"a":"Belt","b":"Coat","reason":"sewn"}]'`. Inspect `--crops DIR` for highlighted visible crossings and UV warnings. Use closed solids for sampled depth and containment.
+**Sculpt:** Save a base snapshot. Keep pin or curve recipes and replay from that base: `await ba.mesh.sculpt_strokes({object:"Head",space:"world",strokes:[{op:"inflate",at:[0.03,-0.08,0.04],radius:0.025,strength:0.004,mirror:"x"}]})`. Use `curve:[[x,y,z],...]` instead of `at` for a strip. Coordinates and radii are metres; default space is object-local. Edge-distance falloff protects nearby folds. Use `mask_group` for weights and `preserve_volume:true` for Taubin smoothing. MCP: `ba_describe({command:"mesh.sculpt_strokes",full:true})` then `ba_exec`.
+
+**Textures:** `ba texture extract photo.png --box 20,30,400,410 --tileable --delight --pbr-out mat` or `ba texture delight photo.png --pbr-out mat`.
+**UV bake:** `ba texture project model.glb --material Skin --views cameras.json --delight --pbr-out face`. With script `root` use `await ba.texture.project({mesh:"model.glb",views:"cameras.json",out:"face",pbr:true})`; also `extract` and `delight`. MCP: `ba_describe({command:"texture.project"})`.
+**Frame QA:** `ba image stats frame.png --luma-above 200 --mask 'r>80,g<25,b<40'` reports glints and red coverage. Spot freezes with `ba image diff --sequence 'frame_*.png'`; add `--box x0,y0,x1,y1` to crop either check. With script `root`: `await ba.image.stats({path:"frame.png"})` and `await ba.image.diff({a:"before.png",b:"after.png"})`.
+
+**Measure fit.** `await ba.spatial.clearance({a:"Foot",b:"Floor"})` returns the gap in mm, state and world points. Use `await ba.spatial.section({object:"Pipe",axis:"z",value:1})` for contours, area and perimeter in scene units. Replace axis/value with `plane:{origin:[0,0,0],normal:[1,0,1]}` for a tilted cut. MCP: look these up with `ba_describe` and call `ba_exec` with `{command,params}`. Add `--near-gap-mm 5` to lint to flag hovering props (also static) above 0.5 mm and through 5 mm.
+
+**Optional diagnostics, never a render gate.** `ba lint --frames 1:48 --step 2` (or `await ba.scene.lint({frames:"1:48",step:2})` inside script.run) ranks evaluated crossings, buried meshes and UV anisotropy, density, winding or missing UVs. Findings exit 0 by default. Only explicit `--fail-on error` or `--fail-on warning` makes findings exit 6. Verify intent before changing geometry: a weld or mirror may be deliberate. Default checks skip static pairs and parent attachments; use `--include-static` to inspect them. Save `--save-baseline before.json` before edits and compare with `--baseline before.json` on the same frames, or use `--allowlist '[{"a":"Glass_*","b":"Frame_?","reason":"sash"}]'`. Inspect `--crops DIR` for highlighted visible crossings and UV warnings. Pairs match either order; * matches any string, ? one character. Use closed solids for sampled depth and containment. Clipping up to 0.5 mm warns as `seam`; flush faces appear in `seams` (info). Collapse and stretch skip solid materials and uniform direct-UV swatches.
+
+**Game assets:** Bakes refresh the view layer and check UV texel-centre coverage. Save data maps with `await ba.image.save({image:im.name,path,raw:true,bit_depth:16})` (PNG 8 or 16; EXR 16 or 32). `await ba.export.glb({path:"hero.glb",objects:["Hero"]})` writes atomically and returns triangle, vertex, defect and Y-up bounds stats. For per-object views, pass `targets:["Hero"], stats_overlay:true` to `render.contact_sheet`.
 
 A round from Code Mode (in a plain shell, run the same heredoc):
 
@@ -158,7 +175,7 @@ ba.fluid.solve({preset:"blood", fps:96, frames:48, layers:["shallow_water"],
 
 ## Finish a cut
 
-Use **`ba edit` instead of raw ffmpeg** for PNG sequences, shot assembly, holds and WAV trim/fade/mux. Put matching PNGs and a 48 kHz WAV under `reel/` (paths below are relative to that project). One command builds and verifies H.264/AAC, default 1080p24:
+Use **`ba edit` instead of raw ffmpeg** for PNG sequences, shot assembly, holds and WAV trim/fade/mux. Put matching PNGs and mono or stereo audio under `reel/` (paths below are relative to that project). One command builds and verifies H.264/AAC, default 1080p24:
 
 ```sh
 ba edit conform --project reel --args '{"clips":[{"images":"frames/*.png","hold_frames":12},{"still":"card.png","duration":24}],"audio":{"path":"track.wav","trim_start":0,"trim_end":18.12,"fade_out_ms":25,"pad_to_video":true}}'
@@ -173,8 +190,8 @@ NEVER rm -rf an existing ba edit project between retakes. Keep project.json, his
 Check cleaned stems without pictures: ba edit export --project reel --out check --audio-only [--stem ID | --stems ID,ID]
 Only audio.json and aligned stereo 48 kHz PCM24 WAVs are written (post-FX and ducking, pre-master). Unselected keys still drive ducking.
 Use audio[].path from the receipt: ba edit get --project check --args '{"wav":"stem-0.wav"}'
-For WAV length and levels: ba edit get --project reel --args '{"wav":"music.wav"}'
-WAV get also reports clipped_samples (|x| ≥ .999), clipped_runs per channel, dc_offset (largest absolute channel mean, signed), noise_floor_p10_dbfs and estimated_snr_db (P90−P10 of 50 ms RMS, ignore a tail under 25 ms after a full frame; silence/undefined = null). Use "analyze":false for levels only.
+For source format and 48 kHz levels: ba edit get --project reel --args '{"audio":"voice.mp3"}' (alias: wav)
+Audio inspection also reports clipped_samples (|x| ≥ .999), clipped_runs per channel, dc_offset (largest absolute channel mean, signed), noise_floor_p10_dbfs and estimated_snr_db (P90−P10 of 50 ms RMS, ignore a tail under 25 ms after a full frame; silence/undefined = null). Use "analyze":false for levels only.
 bands_dbfs edges: 40/160/300/3000/8000 Hz. hum_peaks: strongest 30–1000 Hz DC-removed Blackman-Harris Welch peaks (Hz, main-lobe RMS dBFS, prominence ≥8 dB over local median). warnings are advisory: speech and music can also produce peaks; compare before cutting.
 Optional ordered fx on stem.set (after source mapping, before trim/duck/pan; duck keys stay dry) or mastering.set (after sum, before mastering). ba edit export --out prints stem fx only. Max 16 inserts per chain, one denoise.
 Example stem field: "fx":[{"kind":"highpass","hz":80,"order":4},{"kind":"notch","hz":60,"q":24,"harmonics":3},{"kind":"denoise","strength":0.6}]
@@ -183,7 +200,7 @@ gate/compressor/deesser: threshold_db -120..0, ratio 1..100, attack_ms and relea
 soft_clip: drive_db ±24 and ceiling_db -60..0 (both default 0). denoise: mode spectral, strength 0..1 (0.8), floor_db -80..0 (-24). Adaptive noise tracking waits for diffuse audio before learning a noise floor; use a notch for steady hum.
 For all pinned cues and mastering settings: ba edit get --project reel --args '{"mix":true}'
 Read ba edit get --project reel (current revision, shots, source handles); apply only changes at that revision with a fresh --id, then build and verify. Don't reconform a multistem timeline.
-Example: existing 2-second picture at revision 1; put 48 kHz mono/stereo WAVs in reel/ (music ≥2 s).
+Example: existing 2-second picture at revision 1; put mono/stereo WAVs in reel/ (music ≥2 s).
 ```sh
 ba edit apply --project reel --rev 1 --id mix1 --ops '[
   {"op":"stem.set","stem":{"id":"vo","role":"dialogue","source":"voice.wav","at":24000}},
@@ -196,9 +213,9 @@ ba edit verify --project reel --rev 2
 ```
 
 stem.set replaces one whole cue by id. Use distinct ids to cut the same source repeatedly.
-source = project-relative WAV (PCM16/24/32 or float32), or media = registered audio id; sha256 auto-pinned.
+source = project-relative WAV (PCM16/24/32 or float32), MP3, M4A/AAC, FLAC or Ogg Vorbis; or media = registered audio id. Mono/stereo 8–192 kHz auto-converts to 48 kHz stereo, cached by source SHA-256.
 role: dialogue (default), music, sfx, ambience. All audio positions are integer 48 kHz sample frames (48/ms).
-at = signed timeline start (0); source_in = WAV start (0); samples = length (0/omitted: rest of WAV). Picture fixes end.
+at = signed timeline start (0); source_in = source start (0); samples = length (0/omitted: rest of source). Picture fixes end.
 gain_db = trim (-120..36, default 0) times gain_ratio [1,1] (linear 0..64); pan -1 left to 1 right (0).
 fade_in_ms/fade_out_ms: whole ms (0), or fade_in/fade_out in samples (0); sum ≤ samples. fade_curve: linear (default) or exponential.
 Optional automation.gain / automation.pan: sorted [{ "at":0,"value":1 }] in cue-local samples, linear interpolation; gain multiplies (0..64), pan overrides (-1..1).

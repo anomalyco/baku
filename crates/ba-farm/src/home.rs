@@ -365,7 +365,7 @@ impl Home {
                 msg=link.recv()=>msg?.1,
             };
             if let Message::Error {
-                reason: Reason::NoSandbox,
+                reason: reason @ (Reason::NoSandbox | Reason::CacheFull),
             } = message
             {
                 let mut s = self.lock();
@@ -375,9 +375,12 @@ impl Home {
                     .filter(|p| p.owner == owner)
                     .context("fenced")?;
                 p.state = "unavailable";
-                p.reason = Some("no_sandbox");
-                ready = Some(false);
-                continue;
+                p.reason = Some(if reason == Reason::CacheFull {
+                    "cache_full"
+                } else {
+                    "no_sandbox"
+                });
+                return Ok(());
             }
             let Message::Ready {
                 lane: 0,
@@ -741,58 +744,63 @@ impl Home {
         }
         let scope = o.scope.result(attempt, ordinal);
         let before = traffic.output;
-        let seq = link
-            .send(Message::Receive {
-                attempt,
-                ordinal,
-                kind: Kind::Table,
-                indices: vec![0],
-            })
-            .await?;
-        let table = traffic
-            .receive(
-                link,
-                scope.at(Kind::Table, 0, seq),
-                Expected::Descriptor(chunk_table_root, None),
-            )
-            .await?;
-        let manifest = Manifest::decode(&table)?;
-        ensure!(
-            manifest.sha256 == sha256 && manifest.len == len && manifest.recipe == recipe,
-            "wrong result table"
-        );
-        let mut image = Vec::with_capacity(len as usize);
-        for (i, chunk) in manifest.chunks.iter().enumerate() {
-            {
-                let mut s = self.lock();
-                self.authorize(&s, o)?;
-                let r = s.runs.get_mut(&run).context("closed")?;
-                let now = self.now();
-                ensure!(
-                    r.authority(o.owner).current(o.owner, attempt, ordinal, now)
-                        && r.authority_mut(o.owner).renew(o.owner, attempt, now),
-                    "expired transfer"
-                );
-            }
-            let index = i as u32;
+        // One wall-clock budget for the descriptor and all output chunks,
+        // independent of each stream's own timeout. Renew during reads too:
+        // a single valid stream may outlast the entire lease.
+        let transfer = async {
             let seq = link
                 .send(Message::Receive {
                     attempt,
                     ordinal,
-                    kind: Kind::Output,
-                    indices: vec![index],
+                    kind: Kind::Table,
+                    indices: vec![0],
                 })
                 .await?;
-            let data = traffic
+            let table = traffic
                 .receive(
                     link,
-                    scope.at(Kind::Output, index, seq),
-                    Expected::Chunk(*chunk),
+                    scope.at(Kind::Table, 0, seq),
+                    Expected::Descriptor(chunk_table_root, None),
                 )
                 .await?;
-            image.extend_from_slice(&data);
-        }
-        manifest.verify(&image)?;
+            let manifest = Manifest::decode(&table)?;
+            ensure!(
+                manifest.sha256 == sha256 && manifest.len == len && manifest.recipe == recipe,
+                "wrong result table"
+            );
+            let mut image = Vec::with_capacity(len as usize);
+            for (i, chunk) in manifest.chunks.iter().enumerate() {
+                self.renew(o, attempt)?;
+                let index = i as u32;
+                let seq = link
+                    .send(Message::Receive {
+                        attempt,
+                        ordinal,
+                        kind: Kind::Output,
+                        indices: vec![index],
+                    })
+                    .await?;
+                let data = traffic
+                    .receive(
+                        link,
+                        scope.at(Kind::Output, index, seq),
+                        Expected::Chunk(*chunk),
+                    )
+                    .await?;
+                image.extend_from_slice(&data);
+            }
+            tokio::task::spawn_blocking(move || {
+                manifest.verify(&image)?;
+                Ok::<_, anyhow::Error>(image)
+            })
+            .await?
+        };
+        let image = transfer_with_renewal(
+            transfer,
+            || self.renew(o, attempt),
+            Duration::from_secs(600),
+        )
+        .await?;
         let digest = self
             .commit(run, o.owner, attempt, unit, image, timing_ms)
             .await?;
@@ -807,4 +815,41 @@ impl Home {
         .await?;
         Ok(true)
     }
+}
+
+/// Only home extends the lease; traffic cannot reset the overall deadline.
+async fn transfer_with_renewal<T>(
+    work: impl Future<Output = Result<T>>,
+    mut renew: impl FnMut() -> Result<()>,
+    budget: Duration,
+) -> Result<T> {
+    let mut beat = tokio::time::interval(BEAT);
+    let deadline = tokio::time::Instant::now() + budget;
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            _=tokio::time::sleep_until(deadline)=>bail!("result transfer timeout"),
+            _=beat.tick()=>renew()?,
+            result=&mut work=>return result,
+        }
+    }
+}
+
+#[tokio::test]
+async fn slow_chunks_renew_without_extending_the_transfer_budget() {
+    let mut beats = 0;
+    let stalled = std::future::pending::<Result<()>>();
+    let err = transfer_with_renewal(
+        stalled,
+        || {
+            beats += 1;
+            Ok(())
+        },
+        BEAT * 2 + Duration::from_millis(200),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("transfer timeout"));
+    assert!(beats >= 3);
 }

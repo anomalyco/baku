@@ -19,6 +19,8 @@ libloading = "0.9"
 libc.workspace = true
 ebur128 = "0.1.11"
 hound = "3.5"
+libm = "0.2"
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "aac", "isomp4", "flac", "ogg", "vorbis", "pcm", "wav", "id3v2", "id3v1"] }
 font8x8 = "0.3"
 flate2.workspace = true
 realfft = "3.5.1"

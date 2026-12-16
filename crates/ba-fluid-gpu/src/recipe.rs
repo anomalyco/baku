@@ -87,7 +87,12 @@ fn overlay<T: DeserializeOwned + Serialize>(base: &T, key: &str, v: Value) -> Fl
         }
         Value::Object(fields) => {
             for (k, val) in fields {
-                if !current.contains_key(&k) && !(key == "foam" && k == "nucleation_rate") {
+                // Left out of the serialized base while they are off.
+                let optional = matches!(
+                    (key, k.as_str()),
+                    ("foam", "nucleation_rate") | ("whitewater", "air_shear")
+                );
+                if !current.contains_key(&k) && !optional {
                     return Err(invalid(format!("unknown {key}.{k}")));
                 }
                 current.insert(k, val);
@@ -143,6 +148,8 @@ liquid_fields!(
     enable_morton_sort,
     mixing_rate,
     metered_inlet,
+    lip_inlet,
+    v6,
 );
 
 fn take_preset(map: &mut Map<String, Value>) -> FluidResult<Option<LiquidPreset>> {

@@ -227,3 +227,69 @@ echo '{"entries":[{"version":"12.2.0","markdown":"Next"},{"version":"12.1.0","ma
     assert_eq!(dev.len(), 2);
     assert_eq!(dev[0].version, "12.2.0");
 }
+
+#[cfg(all(unix, feature = "farm"))]
+#[test]
+fn farm_receipt_requires_ready_replacement_or_reports_drain() {
+    use super::super::add_farm_receipt;
+    use ba_supervisor::farm::upgrade;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let farm = ba_supervisor::farm::private_dir(&root).unwrap();
+    let _lock = ba_supervisor::FileLock::acquire(&farm.join("broker.lock")).unwrap();
+    let ready = |version: &str, draining: bool| {
+        let exe = root.join("versions").join(version).join("bin/ba-daemon");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"fixture").unwrap();
+        fs::write(
+            farm.join("broker-ready.json"),
+            json!({"exe":exe,"draining":draining}).to_string(),
+        )
+        .unwrap();
+    };
+    ready("old", false);
+    let before = upgrade::watch(&root).unwrap();
+    point(&root, "new", dir.path()).unwrap();
+    ready("new", false);
+    let mut result = json!({"updated":true});
+    add_farm_receipt(&mut result, Ok(before.clone()), &root, &root);
+    assert_eq!(result["farm_restarted"], true);
+    assert!(result.get("farm_deferred").is_none());
+    ready("old", true);
+    add_farm_receipt(&mut result, Ok(before), &root, &root);
+    assert_eq!(result["farm_restarted"], false);
+    assert_eq!(result["farm_deferred"], "draining active render");
+}
+
+#[test]
+fn same_version_repair_keeps_live_generation_and_switches_current() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let versions = root.join("versions");
+    fs::create_dir(&versions)?;
+    let mut old = None;
+    for generation in 0..3 {
+        let stage = tempfile::Builder::new()
+            .prefix(".update-")
+            .tempdir_in(&versions)?;
+        let new = stage.path().join("new");
+        fs::create_dir_all(new.join("bin"))?;
+        for name in ["ba", "ba-daemon"] {
+            fs::write(new.join("bin").join(binary(name)), [generation])?;
+        }
+        activate(&root, "0.7.2", generation > 0, &new, stage.path())?;
+        drop(stage);
+        let active = root
+            .join("current/bin")
+            .join(binary("ba-daemon"))
+            .canonicalize()?;
+        assert_eq!(current(&root)?.as_deref(), Some("0.7.2"));
+        assert_eq!(fs::read(&active)?, [generation]);
+        if let Some(previous) = old {
+            assert_ne!(active, previous);
+            assert_eq!(fs::read(previous)?, [generation - 1]);
+        }
+        old = Some(active);
+    }
+    Ok(())
+}

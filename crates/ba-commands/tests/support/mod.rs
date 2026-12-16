@@ -56,20 +56,19 @@ pub fn stock_blender() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// Run a test body in its own OS process when invoked under plain `cargo test`
+/// Re-run the current test in its own OS process when invoked under plain `cargo test`
 /// (Blender can only be initialised once per process via `BlenderEngine::init*`,
 /// and some tests mutate process env/cwd). Under `cargo nextest` (which already
-/// spawns one process per test), this runs inline with zero extra overhead.
-pub fn in_fresh_process(run: impl FnOnce()) {
+/// spawns one process per test), the test runs inline. Only the parent returns false.
+#[must_use]
+pub fn in_fresh_process() -> bool {
     if std::env::var_os("NEXTEST").is_some() {
-        run();
-        return;
+        return true;
     }
     let thread = std::thread::current();
     let name = thread.name().expect("test thread has a name");
     if std::env::var("BA_ISOLATED_TEST").as_deref() == Ok(name) {
-        run();
-        return;
+        return true;
     }
     let status = std::process::Command::new(std::env::current_exe().expect("current_exe"))
         .args(["--exact", name, "--include-ignored", "--nocapture"])
@@ -80,4 +79,5 @@ pub fn in_fresh_process(run: impl FnOnce()) {
         status.success(),
         "{name}: isolated test process failed ({status})"
     );
+    false
 }

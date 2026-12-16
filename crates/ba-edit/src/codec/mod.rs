@@ -304,13 +304,31 @@ pub(crate) fn picture_holds(
     count: usize,
     mut read: impl FnMut(usize) -> Result<Option<RgbImage>>,
 ) -> Result<Packets> {
+    picture_planes(v, count, |i| {
+        read(i)?.map(|img| planes(v, &img)).transpose()
+    })
+}
+
+pub(crate) fn planes(v: Video, image: &RgbImage) -> Result<[Vec<u8>; 3]> {
+    ensure!(
+        [image.width(), image.height()] == v.size,
+        "unexpected source raster"
+    );
+    color::to_yuv(image, v.hdr)
+}
+
+pub(crate) fn picture_planes(
+    v: Video,
+    count: usize,
+    mut read: impl FnMut(usize) -> Result<Option<[Vec<u8>; 3]>>,
+) -> Result<Packets> {
     ensure!(
         (1..=48).contains(&count),
         "picture segment must have 1..48 frames"
     );
     let mut e = Encoder::new(Kind::Picture(v))?;
     for i in 0..count {
-        let Some(image) = read(i)? else {
+        let Some(yuv) = read(i)? else {
             ensure!(i != 0, "GOP cannot begin with a hold");
             // SAFETY: the SDK references the image buffers, not our frame
             // header. Re-submit those unchanged planes at the next PTS.
@@ -320,11 +338,6 @@ pub(crate) fn picture_holds(
             e.send(false)?;
             continue;
         };
-        ensure!(
-            [image.width(), image.height()] == v.size,
-            "unexpected source raster"
-        );
-        let yuv = color::to_yuv(&image, v.hdr)?;
         // SAFETY: make_writable gives exclusive planes of width x height and
         // half-resolution U/V. Both the stride and packed shape are checked.
         unsafe {

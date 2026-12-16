@@ -4,7 +4,6 @@
 //! The cache must never hand back a tile that differs from a fresh render: every reused sheet
 //! is compared with a cache=false render of the same state.
 
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
@@ -78,7 +77,9 @@ fn reused(sheet: &Value) -> Vec<(String, usize, usize)> {
 /// One Blender per process, so every case shares one test.
 #[test]
 fn markers_define_shots_and_shot_sheets_reuse_only_unchanged_tiles() {
-    crate::support::in_fresh_process(|| {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -275,5 +276,4 @@ for (const [name, frame, cam] of [["s1", 1, "CamR"], ["s2", 11, "CamG"], ["s3", 
     assert_eq!(err.code, ErrorCode::InvalidState, "{err:?}");
 
     let _ = std::fs::remove_dir_all(&dir);
-    });
 }
