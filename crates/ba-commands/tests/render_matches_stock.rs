@@ -3,10 +3,8 @@
 //! film_transparent. Cycles CPU, so it runs without a GPU. Compares against
 //! `~/opt/blender/blender -b` (BA_STOCK_BLENDER overrides); skipped when stock Blender is missing.
 
-#![cfg(feature = "script")]
 
-mod support;
-
+use crate::support;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -71,6 +69,7 @@ fn run(ok: &mut impl FnMut(&str, Value) -> Value, code: &str) {
 
 #[test]
 fn render_frame_matches_stock_blender() {
+    crate::support::in_fresh_process(|| {
     let Some(stock) = support::stock_blender() else {
         eprintln!("skipping: stock Blender not found (set BA_STOCK_BLENDER)");
         return;
@@ -281,4 +280,5 @@ fn render_frame_matches_stock_blender() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+    });
 }

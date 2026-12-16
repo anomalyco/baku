@@ -11,7 +11,6 @@
 //! Stock runs `~/opt/blender/blender -b <fixture> --python ...` (BA_STOCK_BLENDER overrides),
 //! built from the same 5.3.0 sources the port was read from. The PNG pass needs a GPU context,
 //! so the oracle's script renders an 8x8 workbench frame first, as any headless caller must.
-#![cfg(feature = "script")]
 
 use ba_commands::handlers::asset;
 use ba_commands::{CommandContext, HandlerRegistry, SessionState};

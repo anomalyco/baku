@@ -7,7 +7,6 @@
 //!
 //! The scene is built through script.run, the only way left to create objects, so this needs
 //! the crate's `script` feature.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;

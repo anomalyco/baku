@@ -10,7 +10,6 @@
 //!
 //! CPU only: a recording stub answers for the renderer, keeps each exact copy it is sent and
 //! each patch, and the test replays them onto a fresh copy to compare with the author.
-#![cfg(feature = "script")]
 
 use ba_commands::mirror::Delta;
 use ba_commands::render_executor::{self, Outcome, RenderExecutor, Scene, Task};

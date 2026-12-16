@@ -5,7 +5,6 @@
 //! operators. The dumps both sides produce are `tools/bvh/dump.js` and its Python twin below.
 //! Numbers are compared with the tolerance of two float32 pipelines (1e-4 absolute plus a
 //! relative part), strings and structure exactly.
-#![cfg(feature = "script")]
 
 use ba_commands::{CommandContext, HandlerRegistry, SessionState, handlers::script};
 use ba_protocol::BaConfig;

@@ -8,7 +8,6 @@
 //!
 //! Cross-platform: std only (no libc, no /proc, no Unix-only imports); paths are built with
 //! PathBuf, and the FBX host-path check names every platform's absolute prefix.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState, checkpoint};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};

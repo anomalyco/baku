@@ -2,7 +2,6 @@
 //! driver's variables and targets, scene.validate names the unresolved target, and the same
 //! D/C paths repair it in place. GPU-free.
 //! The scene is built through script.run's bpy binding, so this needs the crate's `script` feature.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};
@@ -92,6 +91,7 @@ fn invalid_driver_issues(report: &Value) -> Vec<Value> {
 
 #[test]
 fn invalid_driver_is_found_inspected_and_repaired_in_place() {
+    crate::support::in_fresh_process(|| {
     let mut h = Harness::new("teartest-r2-driver-repair");
     h.ok("session.reset", json!({}));
     h.run(BUILD);
@@ -169,4 +169,5 @@ fn invalid_driver_is_found_inspected_and_repaired_in_place() {
     // lift = 0.5 -> location.z = 2.0 after evaluation.
     let z = crate_row["transform"]["location"][2].as_f64().unwrap();
     assert!((z - 2.0).abs() < 1e-4, "{crate_row}");
+    });
 }

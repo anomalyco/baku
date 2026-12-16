@@ -5,7 +5,6 @@
 //! The engine is initialized without the GPU and this test never renders, so
 //! it is safe to run while the RTX 5090 is busy with model training.
 
-#![cfg(feature = "script")]
 
 use ba_commands::handlers::{asset, bake, script};
 use ba_commands::{CommandContext, HandlerFn, HandlerRegistry, SessionState};
@@ -180,6 +179,7 @@ fn expect_err(result: Result<Value, CommandError>, code: ba_protocol::ErrorCode)
 
 #[test]
 fn bake_and_assets_in_process() {
+    crate::support::in_fresh_process(|| {
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let specs = SpecRegistry::load_all();
     let mut cfg = BaConfig::default();
@@ -634,4 +634,5 @@ mod.node_group = ng;
 
     let _ = std::fs::remove_dir_all(Path::new(&root));
     reset(&eng);
+    });
 }

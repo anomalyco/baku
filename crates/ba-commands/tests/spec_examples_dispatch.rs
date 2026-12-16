@@ -52,6 +52,7 @@ fn example_is_safe(cmd: &str, params: &Value) -> bool {
 
 #[test]
 fn documented_examples_are_not_rejected_as_invalid_params() {
+    crate::support::in_fresh_process(|| {
     let dir = std::env::temp_dir().join(format!(
         "ba-spec-examples-{}-{}",
         std::process::id(),
@@ -195,4 +196,5 @@ return 1;
         failures.len(),
         failures.join("\n")
     );
+    });
 }

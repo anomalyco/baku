@@ -6,10 +6,8 @@
 //!
 //! Run with the GPU free: cargo test -p ba-commands --test gpu_render_matches_stock -- --ignored
 
-#![cfg(feature = "script")]
 
-mod support;
-
+use crate::support;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_imaging::{PixelTolerance, diff_rgba8};
 use ba_protocol::BaConfig;
@@ -66,6 +64,7 @@ fn read_rgba(path: &Path) -> (u32, Vec<u8>) {
 #[test]
 #[ignore = "needs GPU and stock Blender"]
 fn gpu_renders_match_stock_blender() {
+    crate::support::in_fresh_process(|| {
     let stock = support::stock_blender().unwrap_or_else(|| {
         panic!(
             "stock Blender not found (set BA_STOCK_BLENDER or install it at ~/opt/blender/blender)"
@@ -166,4 +165,5 @@ fn gpu_renders_match_stock_blender() {
     }
     assert_eq!(checked, 6);
     let _ = std::fs::remove_dir_all(&dir);
+    });
 }

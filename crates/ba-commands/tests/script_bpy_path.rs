@@ -1,6 +1,5 @@
 //! bpy.path in JavaScript: "//" resolves against the open file's own directory like
 //! bpy.data.filepath, and the string helpers give what path.py (native os.path) gives.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};

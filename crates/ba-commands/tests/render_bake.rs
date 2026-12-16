@@ -1,7 +1,6 @@
 //! An isolated bake may only return pixels that live in the author's image
 //! buffers. These run on the real CPU engine and fail before the fix: a scene's
 //! bake target is implicit, and a dirty UDIM is silently truncated by capture.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState, render_bake};
 use ba_protocol::{BaConfig, ErrorCode};

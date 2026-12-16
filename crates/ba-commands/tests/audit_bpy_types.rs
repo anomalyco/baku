@@ -3,7 +3,6 @@
 //! keys, Library.users_id, Texture users), the write-through matrix row, stale handles after
 //! session.open, and read-only runs that leave the scene and the saved file alone. GPU-free, on
 //! the shared engine.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};

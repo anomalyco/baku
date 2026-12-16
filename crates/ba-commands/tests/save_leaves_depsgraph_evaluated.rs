@@ -4,7 +4,6 @@
 //! tagged each data-block with a path for an update, the next evaluation re-evaluated everything
 //! using them (every image texture, every material and object with one). Observed through the
 //! depsgraph's own state, not time. GPU-free, on the shared engine.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};

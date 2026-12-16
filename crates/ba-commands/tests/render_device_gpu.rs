@@ -6,7 +6,6 @@
 //!
 //! cargo test -p ba-commands --test render_device_gpu -- --ignored --test-threads=1
 
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -67,6 +66,7 @@ fn queue_files(prefix: &Path) -> Vec<(String, Vec<u8>)> {
 #[test]
 #[ignore = "needs GPU"]
 fn a_cpu_render_in_a_gpu_session_needs_no_admission() {
+    crate::support::in_fresh_process(|| {
     let eng = BlenderEngine::init_default(true).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -181,6 +181,7 @@ fn a_cpu_render_in_a_gpu_session_needs_no_admission() {
         scene_device
     );
     let _ = std::fs::remove_dir_all(&dir);
+    });
 }
 
 /// Whether a request waits in the slot queue `dir` (its ticket file is there).

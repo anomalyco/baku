@@ -1,7 +1,6 @@
 //! A rollback, and a snapshot restore, give back linked datablocks nothing uses: a linked object
 //! never put in a scene, a linked material on nothing. The exact copy kept every unused local
 //! datablock but left unused linked ones out, so they were gone after a restore.
-#![cfg(feature = "script")]
 
 use std::path::{Path, PathBuf};
 

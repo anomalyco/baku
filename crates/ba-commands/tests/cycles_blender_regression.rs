@@ -7,7 +7,6 @@
 //! `BA_RUN_BLENDER_CYCLES_REGRESSION=1` is set). Supports `BA_CYCLES_REGRESSION_CATS=cat1,cat2`
 //! for sharded execution and `BA_CYCLES_REGRESSION_DEVICE=CPU|CUDA|OPTIX|METAL` (default `CPU`).
 
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -579,6 +578,7 @@ with open({bin_path:?}, 'wb') as f:
 
 #[test]
 fn blender_cycles_render_regression_suite() {
+    crate::support::in_fresh_process(|| {
     // BA_CYCLES_REGRESSION=1 is the required lane: it both enables the suite and fails when
     // nothing actually executed. BA_REQUIRE_STOCK_CORPUS does the same for a required corpus run.
     let required = std::env::var("BA_CYCLES_REGRESSION").ok().as_deref() == Some("1")
@@ -772,4 +772,5 @@ fn blender_cycles_render_regression_suite() {
         counts.run,
         counts.failed.join("\n")
     );
+    });
 }

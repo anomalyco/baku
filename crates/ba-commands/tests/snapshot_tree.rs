@@ -2,7 +2,6 @@
 //! current snapshot when it was saved, re-using a name keeps its parent, undo walks the parent
 //! chain, and defaulting to a missing current snapshot is a state error, not a params error.
 //! The scene is built through script.run's bpy binding, so this needs the crate's `script` feature.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, ErrorCode};
@@ -63,6 +62,7 @@ impl Harness {
 
 #[test]
 fn snapshot_parent_chain_and_no_current_is_state_error() {
+    crate::support::in_fresh_process(|| {
     let mut h = Harness::new("test-snapshot-tree");
 
     // No current snapshot: schema-valid params, so INVALID_STATE with a hint.
@@ -135,6 +135,7 @@ fn snapshot_parent_chain_and_no_current_is_state_error() {
 
     h.state.clear_snapshots();
     restore_name_is_only_a_snapshot_name(&mut h);
+    });
 }
 
 /// One Blender per process, so this runs inside the test above.

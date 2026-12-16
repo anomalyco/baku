@@ -2,7 +2,6 @@
 //! content of a material's node tree (socket default_values, mute, re-wiring), so snapshot.diff
 //! reports an edit to them instead of "unchanged", while a no-op still reports nothing. GPU-free.
 //! The scene is built through script.run's bpy binding, so this needs the crate's `script` feature.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;

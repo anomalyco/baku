@@ -5,7 +5,6 @@
 //! are refused. The scripts a .blend carries (registered text blocks, Python drivers beyond the
 //! restricted check, Freestyle style modules) never run, whatever opens it.
 //! GPU-free; the tests share the process's one engine (blender_sys::shared_engine).
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};

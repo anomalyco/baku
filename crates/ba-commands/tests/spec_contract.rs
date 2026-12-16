@@ -53,6 +53,7 @@ const COMMANDS: &[&str] = &[
 
 #[test]
 fn all_specs_match_handlers_and_dispatch_gpu_free() {
+    crate::support::in_fresh_process(|| {
     let specs = SpecRegistry::load_all();
     let handlers = HandlerRegistry::new();
 
@@ -222,4 +223,5 @@ return 40 + 2;
         "config.set without persist: true must not write the config file"
     );
     let _ = std::fs::remove_dir_all(&dir);
+    });
 }

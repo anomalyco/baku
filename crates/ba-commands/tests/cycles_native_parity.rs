@@ -6,7 +6,6 @@
 //! 4. Adopted Blender `tests/python/cycles_osl_compile_test.py` (`test_compile_simple`).
 //! 5. Persistent data reuse, render cancellation, and saved-file compatibility.
 
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;

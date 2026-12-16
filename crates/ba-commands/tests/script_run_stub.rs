@@ -1,6 +1,5 @@
 //! Without the "script" cargo feature, script.run is registered and documented but reports
 //! that the VM is not built in, so a default build behaves as before. GPU-free.
-#![cfg(not(feature = "script"))]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, ErrorCode};
@@ -10,6 +9,7 @@ use serde_json::json;
 
 #[test]
 fn script_run_without_the_feature_says_how_to_get_it() {
+    crate::support::in_fresh_process(|| {
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let mut state = SessionState::new("teartest-script-stub");
     let error = HandlerRegistry::new()
@@ -28,4 +28,5 @@ fn script_run_without_the_feature_says_how_to_get_it() {
         !state.dirty,
         "a refused script.run leaves the session clean"
     );
+    });
 }

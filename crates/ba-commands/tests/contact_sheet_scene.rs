@@ -4,7 +4,6 @@
 //! are darker than an earlier render or than their neighbours. Cycles CPU, so it runs
 //! without a GPU.
 
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -87,6 +86,7 @@ fn no_warnings(result: &Value) {
 /// One Blender per process, so every case shares one test.
 #[test]
 fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
+    crate::support::in_fresh_process(|| {
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -279,4 +279,5 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
     assert_eq!(small["height"], H, "{small}");
 
     let _ = std::fs::remove_dir_all(&dir);
+    });
 }

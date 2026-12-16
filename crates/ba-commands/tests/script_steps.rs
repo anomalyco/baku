@@ -1,6 +1,5 @@
 //! script.run: rollback on failure, compact results, short errors, and a session that stays
 //! live between runs. The checkpoint (ba.step) tests are gone with the feature.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};

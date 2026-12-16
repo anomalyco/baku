@@ -1,6 +1,5 @@
 //! A posted edit writes a fresh copy, its review image and one successful JSONL record.
 //! The scene and the copy can both be used for the next edit. Cycles CPU only.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode, GpuMode};

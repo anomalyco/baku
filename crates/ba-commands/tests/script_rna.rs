@@ -1,7 +1,6 @@
 //! script.run's RNA binding (D, C): bpy's layer in JavaScript, on Blender's thread. Properties,
 //! collections, RNA functions, bulk arrays, keyframes; removed data raises instead of crashing;
 //! file-touching functions and Preferences writes are refused. GPU-free, on the shared engine.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};

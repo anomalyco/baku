@@ -3,10 +3,8 @@
 //! as stock renders the same .blend, and differs from the same scene with Simplify off.
 //! GPU-free; needs stock Blender (BA_STOCK_BLENDER, default ~/opt/blender/blender).
 
-#![cfg(feature = "script")]
 
-mod support;
-
+use crate::support;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -72,6 +70,7 @@ fn stock_render(stock: &Path, blend: &Path, prefix: &Path) {
 
 #[test]
 fn scene_simplify_renders_like_stock_blender() {
+    crate::support::in_fresh_process(|| {
     let stock = support::stock_blender().unwrap_or_else(|| {
         panic!(
             "stock Blender not found (set BA_STOCK_BLENDER or install it at ~/opt/blender/blender)"
@@ -122,4 +121,5 @@ fn scene_simplify_renders_like_stock_blender() {
     // The scene's Simplify really changes the render (it used to be cleared for every render).
     assert!(ba_on != ba_off, "Simplify on and off render the same");
     let _ = std::fs::remove_dir_all(&dir);
+    });
 }

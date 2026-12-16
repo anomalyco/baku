@@ -1,7 +1,6 @@
 //! camera.project occlusion=true: the shim's CPU depth + object-index pass.
 //! An orthographic camera makes every expected fraction analytic (pixel edges line up with the
 //! cube edges at the default 512 buffer). GPU-free.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -121,6 +120,7 @@ return true;"#;
 
 #[test]
 fn occlusion_fractions_and_occluders() {
+    crate::support::in_fresh_process(|| {
     let mut t = T {
         eng: BlenderEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
@@ -490,4 +490,5 @@ return true;"#,
         1e-9,
         "active unlinked output with inactive volume occludes",
     );
+    });
 }

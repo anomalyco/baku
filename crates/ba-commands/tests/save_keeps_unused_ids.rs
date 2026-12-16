@@ -1,7 +1,6 @@
 //! snapshot.save writes the live scene exactly, including datablocks with zero users, so a restore
 //! brings them back; session.save writes what Blender's save does, without them. GPU-free.
 //! The scene is built through script.run's bpy binding, so this needs the crate's `script` feature.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -64,6 +63,7 @@ return m === null ? null : [m.users, m.use_fake_user];"
 
 #[test]
 fn snapshots_keep_zero_user_datablocks_and_session_save_drops_them() {
+    crate::support::in_fresh_process(|| {
     let mut h = Harness {
         eng: BlenderEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
@@ -111,4 +111,5 @@ fn snapshots_keep_zero_user_datablocks_and_session_save_drops_them() {
     );
     assert_eq!(diff["objects"]["changed"], json!([]), "diff: {diff}");
     let _ = std::fs::remove_dir_all(&dir);
+    });
 }

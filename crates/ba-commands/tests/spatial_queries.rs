@@ -1,7 +1,6 @@
 //! Spatial queries against known geometry: camera.project / camera.fit and scene.overlaps.
 //! Projection is checked against analytic values. Prints per-query latency. GPU-free.
 //! The scene is built through script.run's bpy binding, so the file needs "script".
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -10,7 +9,7 @@ use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::time::Instant;
 
-mod support;
+use crate::support;
 use support::key_two;
 
 fn close(a: &Value, b: f64, tol: f64, what: &str) {
@@ -74,6 +73,7 @@ impl T {
 
 #[test]
 fn spatial_queries_match_analytic_geometry() {
+    crate::support::in_fresh_process(|| {
     let mut t = T {
         eng: BlenderEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
@@ -564,6 +564,7 @@ return true;"#,
     t.lat("camera.fit", json!({"objects": ["Box"]}));
     t.lat("scene.overlaps", json!({}));
     t.lat("scene.overlaps", json!({"objects": objects, "exact": true}));
+    });
 }
 
 fn vis_names(eng: &BlenderEngine) -> Vec<String> {

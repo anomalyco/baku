@@ -2,7 +2,6 @@
 //! with the report, whatever status the operator returned; one without an error report succeeds.
 //!
 //! Blender is initialized once for this binary. No GPU, no render. Run with --test-threads=1.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, ErrorCode};

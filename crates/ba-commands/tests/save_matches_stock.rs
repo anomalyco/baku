@@ -4,10 +4,8 @@
 //! session.save command) and in stock Blender 5.3's Python (`~/opt/blender/blender -b`,
 //! BA_STOCK_BLENDER overrides; skipped when stock Blender is missing); each file is reopened and
 //! its images and materials listed with users and fake users. GPU-free.
-#![cfg(feature = "script")]
 
-mod support;
-
+use crate::support;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;

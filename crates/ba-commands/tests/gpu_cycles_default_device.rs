@@ -11,7 +11,6 @@
 //!
 //! Run with the GPU free: cargo test -p ba-commands --test gpu_cycles_default_device -- --ignored
 
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -54,6 +53,7 @@ fn rgb(path: &Path) -> Vec<u8> {
 #[test]
 #[ignore = "needs the GPU"]
 fn cycles_renders_apply_the_default_device_and_previews_override_simplify() {
+    crate::support::in_fresh_process(|| {
     let eng = BlenderEngine::init_default(true).expect("ba_init(gpu) failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -181,4 +181,5 @@ fn cycles_renders_apply_the_default_device_and_previews_override_simplify() {
         "eevee_fast did not simplify the subdivision"
     );
     let _ = std::fs::remove_dir_all(&dir);
+    });
 }

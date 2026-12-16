@@ -3,10 +3,8 @@
 //! a save. Its Cycles renders run on the CPU and never warn about the scene's device (GPU-free is
 //! CPU by design). Compared with stock Blender 5.3 (`~/opt/blender/blender -b --factory-startup`;
 //! that part is skipped when it is missing).
-#![cfg(feature = "script")]
 
-mod support;
-
+use crate::support;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;

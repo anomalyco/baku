@@ -24,7 +24,6 @@
 //!
 //! Stock runs ~/opt/blender/blender -b --factory-startup (BA_STOCK_BLENDER overrides), built from
 //! the same 5.3.0 sources the ports were read from. GPU-free.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;

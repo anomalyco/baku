@@ -3,7 +3,6 @@
 //! so reopening alone would regenerate a generated one blank and clean, and bring a packed one back
 //! as it was when packed. A clean packed image's pixels are in that file and come back as they are
 //! (with alpha: a packed image without one comes back opaque, as its PNG has it).
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};

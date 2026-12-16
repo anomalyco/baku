@@ -9,7 +9,6 @@
 //!
 //! Run with: `cargo test -p ba-commands --test gpu_light_accumulation -- --ignored`
 
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -117,6 +116,7 @@ fn ball_diffs(a: &RgbImage, b: &RgbImage) -> Vec<u8> {
 #[test]
 #[ignore = "needs GPU"]
 fn light_accumulation_materials_lit_on_every_render() {
+    crate::support::in_fresh_process(|| {
     let root = std::env::temp_dir().join(format!("ba_gpu_light_acc_{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let eng = BlenderEngine::init_default(true).expect("ba_init(gpu=true)");
@@ -182,4 +182,5 @@ fn light_accumulation_materials_lit_on_every_render() {
     if std::env::var_os("BA_KEEP_TEST_OUTPUT").is_none() {
         let _ = std::fs::remove_dir_all(&root);
     }
+    });
 }

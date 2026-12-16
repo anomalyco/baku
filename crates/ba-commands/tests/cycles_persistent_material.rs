@@ -5,7 +5,6 @@
 //! patches on an in-use material, material.assign with face_indices, world node edits and light
 //! linking. Cycles CPU, so it runs without a GPU.
 
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -140,6 +139,7 @@ fn run(ok: &mut OkFn<'_>, body: &str) -> Value {
 
 #[test]
 fn warm_cycles_render_after_material_change_equals_cold() {
+    crate::support::in_fresh_process(|| {
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -343,4 +343,5 @@ fn warm_cycles_render_after_material_change_equals_cold() {
         "stale warm renders:\n{}",
         failures.join("\n")
     );
+    });
 }

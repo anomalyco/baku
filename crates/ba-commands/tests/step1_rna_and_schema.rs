@@ -4,7 +4,6 @@
 //! and bpy_struct's members beyond properties work (id_data, socket links, drivers,
 //! keyframe_delete, id_properties_ui, is_property_set, path_resolve, Mesh.from_pydata, colour
 //! components, bpy.ops context overrides). GPU-free, on the shared engine.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};

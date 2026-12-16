@@ -5,7 +5,6 @@
 //! reported success, and Blender logged "Saved", for every one of them. Cycles on the CPU, on the
 //! shared engine. Unix only: the limit and its "File too large" error are the POSIX ones; Windows
 //! has no RLIMIT_FSIZE and refuses a write with its own error instead.
-#![cfg(all(unix, feature = "script"))]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};

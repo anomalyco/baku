@@ -5,7 +5,6 @@
 //! objects, drivers, duplicates and deletes, and mesh edits through mesh.bmesh_ops. The edits
 //! themselves go through script.run's bpy binding, the one write path left. GPU-free.
 //! The scene is built through script.run's bpy binding, so this needs the crate's `script` feature.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -262,6 +261,7 @@ fn sequences() -> Vec<Sequence> {
 /// One Blender per process: the checks share it.
 #[test]
 fn lazy_evaluation_matches_eager() {
+    crate::support::in_fresh_process(|| {
     let mut h = harness();
     for (label, steps, objects) in sequences() {
         let lazy = h.run(&steps, &objects, false);
@@ -276,4 +276,5 @@ fn lazy_evaluation_matches_eager() {
             .collect();
         assert_eq!(failed.len(), 0, "{label}: {failed:#?}");
     }
+    });
 }

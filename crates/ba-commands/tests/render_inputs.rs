@@ -1,7 +1,6 @@
 //! External render inputs are stamped when the session loads them and refused when they
 //! change or vanish before a GPU render. Blender is initialized once for this binary; no GPU,
 //! no render. Run with --test-threads=1.
-#![cfg(feature = "script")]
 
 use ba_commands::render_inputs::Inputs;
 use ba_commands::{HandlerRegistry, SessionState};

@@ -2,7 +2,6 @@
 //! so an agent can tell whether anything saved over it since it last read the scene. Stable
 //! while the file does not change, different after another tool writes over it, absent for a
 //! session that has no file. GPU-free, on the shared engine.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;

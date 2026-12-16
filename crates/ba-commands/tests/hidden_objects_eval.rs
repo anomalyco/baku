@@ -4,7 +4,6 @@
 //! children of hidden parents and of objects constrained to hidden targets, and the hidden
 //! objects stay hidden. GPU-free.
 //! The scene is built through script.run's bpy binding, so this needs the crate's `script` feature.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -43,6 +42,7 @@ return D.objects.length;"#;
 
 #[test]
 fn hidden_objects_report_current_world_state() {
+    crate::support::in_fresh_process(|| {
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -188,4 +188,5 @@ fn hidden_objects_report_current_world_state() {
     )["result"]
         .clone();
     assert_eq!(hidden, json!([true, true, true]), "{hidden}");
+    });
 }

@@ -1,7 +1,6 @@
 //! render.contact_sheet with images tiles PNG/JPEG files already on disk: no render, so it
 //! runs in a GPU-free session. The images are made here.
 
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
@@ -44,6 +43,7 @@ fn channel(frame: i32) -> usize {
 /// One Blender per process, so every case shares one test.
 #[test]
 fn sheets_from_images_on_disk() {
+    crate::support::in_fresh_process(|| {
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -426,4 +426,5 @@ sc.timeline_markers.new("close", {frame: 7}).camera = D.objects.get("CamB");
     assert_eq!(e.code, ErrorCode::ValidationError, "{e:?}");
     assert!(e.message.contains("1 entries"), "{e:?}");
     let _ = std::fs::remove_dir_all(&dir);
+    });
 }

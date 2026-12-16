@@ -4,7 +4,6 @@
 //!
 //! The ball's keys are written through the bpy binding in `script.run` (cargo feature
 //! "script"), so the whole file needs it.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, ErrorCode};
@@ -12,7 +11,7 @@ use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 
-mod support;
+use crate::support;
 use support::key_two;
 
 struct T {
@@ -88,6 +87,7 @@ fn union_bounds(p: &Value) -> [f64; 4] {
 
 #[test]
 fn spatial_queries_across_frames_and_marker_cameras() {
+    crate::support::in_fresh_process(|| {
     let mut t = T {
         eng: BlenderEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
@@ -361,4 +361,5 @@ return true;"#}),
     let fit = t.ok("camera.fit", json!({"objects": ["Ball"], "frame": 40}));
     assert_eq!(fit["camera"], "Far");
     assert!(fit.get("per_frame").is_none());
+    });
 }

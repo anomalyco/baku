@@ -8,7 +8,6 @@
 //! Blender may only be initialized once per OS process, so every sub-case runs
 //! inside this one test against the same engine, using session.reset between scenes.
 //! The scene is built through script.run's bpy binding, so this needs the crate's `script` feature.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, ErrorCode};
@@ -126,6 +125,7 @@ return D.objects.length;"#;
 
 #[test]
 fn rs10_snapshots_and_datablock_diff() {
+    crate::support::in_fresh_process(|| {
     let engine = BlenderEngine::init_default(false).expect("ba_init failed");
     let mut h = Harness {
         eng: engine,
@@ -357,4 +357,5 @@ fn rs10_snapshots_and_datablock_diff() {
     );
 
     h.state.clear_snapshots();
+    });
 }

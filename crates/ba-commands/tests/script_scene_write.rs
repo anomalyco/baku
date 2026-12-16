@@ -5,7 +5,6 @@
 //! `changed`), and after a no-op write that makes the run digest the scene, `changed` shows
 //! nothing it did. camera.fit with and without apply is the case the two sides meet on.
 //! GPU-free, on the shared engine.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};

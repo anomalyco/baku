@@ -5,7 +5,6 @@
 //!
 //! cargo test -p ba-commands --test contact_sheet_shots_gpu -- --ignored --test-threads=1
 
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -45,6 +44,7 @@ fn rgb(path: &Path) -> image::RgbImage {
 #[test]
 #[ignore = "needs GPU"]
 fn shot_sheet_defaults_to_eevee_fast_and_reuses_tiles_exactly() {
+    crate::support::in_fresh_process(|| {
     let eng = BlenderEngine::init_default(true).expect("ba_init(GPU) failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -110,4 +110,5 @@ for (const [name, frame, cam] of [["wide", 1, "CamR"], ["mid", 11, "CamG"], ["cl
         cold["elapsed_ms"], warm["elapsed_ms"], one["elapsed_ms"]
     );
     let _ = std::fs::remove_dir_all(&dir);
+    });
 }

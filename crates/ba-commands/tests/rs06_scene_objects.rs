@@ -3,7 +3,6 @@
 //! commands are gone); scene.inspect, scene.object_inspect, scene.validate, scene.overlaps and
 //! mesh.bmesh_ops are the subjects.
 //! The scene is built through script.run's bpy binding, so this needs the crate's `script` feature.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};

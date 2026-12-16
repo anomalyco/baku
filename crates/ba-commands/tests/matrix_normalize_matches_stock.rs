@@ -6,10 +6,8 @@
 //! is the ValueError, which ba throws as an Error.) GPU-free; needs stock Blender
 //! (BA_STOCK_BLENDER, default ~/opt/blender/blender).
 
-#![cfg(feature = "script")]
 
-mod support;
-
+use crate::support;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -105,6 +103,7 @@ fn assert_same(at: &str, ba: &Value, stock: &Value) {
 
 #[test]
 fn matrix_normalize_matches_stock() {
+    crate::support::in_fresh_process(|| {
     let dir = std::env::temp_dir().join(format!("ba_matrix_normalize_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -160,4 +159,5 @@ fn matrix_normalize_matches_stock() {
     assert_same("", &ba, &stock);
     assert_eq!(stock["m2.normalize"]["error"], "ValueError", "{stock}");
     let _ = std::fs::remove_dir_all(&dir);
+    });
 }

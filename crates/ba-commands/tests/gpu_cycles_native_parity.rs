@@ -4,7 +4,6 @@
 //! Run through the GPU slot queue:
 //!   cargo test -p ba-commands --test gpu_cycles_native_parity -- --ignored
 
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -44,6 +43,7 @@ fn max_channel_diff(a: &[u8], b: &[u8]) -> u8 {
 #[test]
 #[ignore = "needs GPU and stock Blender"]
 fn gpu_cycles_render_and_bake_match_stock() {
+    crate::support::in_fresh_process(|| {
     let stock = stock_blender();
     let eng = BlenderEngine::init_default(true).expect("ba_init(gpu) failed");
     let handlers = HandlerRegistry::new();
@@ -275,4 +275,5 @@ return true;
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+    });
 }

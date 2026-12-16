@@ -3,7 +3,6 @@
 //! and unit settings) must return to exactly the fresh-session state, checked through
 //! session.info's digest, scene.inspect and direct bpy reads. Cycles on the CPU, no GPU.
 //! The scene is built through script.run's bpy binding, so this needs the crate's `script` feature.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};
@@ -11,7 +10,7 @@ use ba_spec::SpecRegistry;
 use blender_sys::{BlenderEngine, shared_engine};
 use serde_json::{Value, json};
 
-mod support;
+use crate::support;
 use support::key_two;
 
 struct Session<'a> {

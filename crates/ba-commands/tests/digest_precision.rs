@@ -2,7 +2,6 @@
 //! edits that a rounded, field-by-field digest could lose: two locations that print the same at
 //! 6 significant digits, and whole floats that equal their integer spelling. GPU-free.
 //! The scene is built through script.run's bpy binding, so this needs the crate's `script` feature.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -60,6 +59,7 @@ impl Harness {
 
 #[test]
 fn digest_reports_edits_below_six_significant_digits() {
+    crate::support::in_fresh_process(|| {
     let mut h = Harness {
         eng: BlenderEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),
@@ -95,4 +95,5 @@ fn digest_reports_edits_below_six_significant_digits() {
     h.run("D.objects.get('A')['n'] = 3.0; return 1");
     let diff = h.ok("snapshot.diff", json!({"name": "s"}));
     assert_eq!(diff["summary"]["changed"], json!(0), "{diff}");
+    });
 }

@@ -7,10 +7,8 @@
 //! what stock's functions tag. GPU-free; needs stock Blender (BA_STOCK_BLENDER, default
 //! ~/opt/blender/blender).
 
-#![cfg(feature = "script")]
 
-mod support;
-
+use crate::support;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;

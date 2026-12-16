@@ -6,7 +6,6 @@
 //!
 //! Each case compares a twin (the first script, then the read) with the same first script followed
 //! by a failing atomic run (the read only after the rollback: reading in the mode would flush).
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};

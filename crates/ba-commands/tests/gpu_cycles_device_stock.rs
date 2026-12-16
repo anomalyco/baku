@@ -5,10 +5,8 @@
 //! for it warns, naming scene.cycles.device; one on the card, or pinned to the CPU for the call,
 //! does not; device GPU for one call renders on the card and leaves the scene's CPU. Compared with
 //! stock Blender 5.3 (`~/opt/blender/blender -b --factory-startup`; skipped when missing).
-#![cfg(feature = "script")]
 
-mod support;
-
+use crate::support;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -136,6 +134,7 @@ fn run_session(eng: &BlenderEngine, gpu: bool, dir: &Path) -> (Value, Vec<(bool,
 #[test]
 #[ignore = "needs the GPU"]
 fn a_gpu_session_keeps_the_scenes_cycles_device_as_stock_does_and_warns_on_the_cpu() {
+    crate::support::in_fresh_process(|| {
     let dir =
         std::env::temp_dir().join(format!("ba_gpu_cycles_device_stock_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -192,4 +191,5 @@ fn a_gpu_session_keeps_the_scenes_cycles_device_as_stock_does_and_warns_on_the_c
         "device GPU for one call leaves the scene's device"
     );
     let _ = std::fs::remove_dir_all(&dir);
+    });
 }

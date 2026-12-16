@@ -10,7 +10,6 @@
 //!
 //! cargo test -p ba-commands --test gpu_slot_hold -- --ignored --test-threads=1
 
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -125,6 +124,7 @@ fn held_ms(windows: &[(Duration, Duration)]) -> (f64, Option<Duration>) {
 #[test]
 #[ignore = "needs GPU"]
 fn a_render_holds_its_slot_only_while_it_renders() {
+    crate::support::in_fresh_process(|| {
     let eng = BlenderEngine::init_default(true).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -243,4 +243,5 @@ fn a_render_holds_its_slot_only_while_it_renders() {
         "a slot is free right after the renders"
     );
     let _ = std::fs::remove_dir_all(&dir);
+    });
 }

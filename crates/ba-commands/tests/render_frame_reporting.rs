@@ -3,7 +3,6 @@
 //! PNG, JPEG and OPEN_EXR are written.
 //! Cycles CPU, so it runs without a GPU.
 
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, ErrorCode};
@@ -29,6 +28,7 @@ sc.cycles.samples = 1;
 
 #[test]
 fn render_frame_reports_the_frame_it_wrote() {
+    crate::support::in_fresh_process(|| {
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -127,4 +127,5 @@ fn render_frame_reports_the_frame_it_wrote() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+    });
 }
