@@ -451,3 +451,41 @@ fn unsaved_bake_updates_the_same_live_buffer() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires an isolated GPU worker"]
+fn nonclearing_bake_stages_clean_file_pixels_after_repath() {
+    let root = common::root("repath");
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    let manager = manager(&root, &root.join("slots").join("gpu-slot"));
+    let _guard = Guard {
+        root: root.clone(),
+        manager: manager.clone(),
+        pids: Arc::default(),
+    };
+    let client = manager.ensure_running(SESSION).unwrap();
+    call(&client, "session.reset", json!({}));
+    let result = call(
+        &client,
+        "script.run",
+        json!({"params":{"red":root.join("red.png"),"green":root.join("green.png")},"code":r#"
+        C.scene.render.engine="CYCLES";C.scene.cycles.samples=1;
+        const src=D.images.new("Src",16,16,{float_buffer:true});
+        for(const [path,r] of [[params.red,1],[params.green,0]]){
+            const px=[]; for(let i=0;i<256;i++)px.push(r,1-r,0,1);
+            src.pixels=px; await ba.image.save({image:"Src",path,raw:true});
+        }
+        const im=D.images.load(params.red);
+        const red=im.pixels[0]; im.filepath_raw=params.green;
+        bpy.ops.mesh.primitive_plane_add();
+        const ob=C.active_object;
+        for(const loop of ob.data.uv_layers.active.uv)loop.vector=[loop.vector[0]*.5,loop.vector[1]*.5];
+        const m=D.materials.new("M");m.use_nodes=true;ob.data.materials.append(m);
+        const n=m.node_tree.nodes.new("ShaderNodeTexImage");n.image=im;m.node_tree.nodes.active=n;
+        const clean=!im.is_dirty;
+        const status=bpy.ops.object.bake({type:"NORMAL",use_clear:false,margin:0});
+        return [red,clean,status,im.pixels[1020],im.pixels[1021]];
+    "#}),
+    );
+    assert_eq!(result["result"], json!([1, true, ["FINISHED"], 1, 0]));
+}

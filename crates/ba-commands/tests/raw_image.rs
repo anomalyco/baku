@@ -73,3 +73,36 @@ fn raw_agx_round_trip_and_atomic_rollback() {
         assert_eq!(std::fs::read(path).unwrap(), b"original");
     });
 }
+
+#[test]
+fn raw_hard_links_share_writes_and_rollback() {
+    shared_engine(|engine| {
+        engine.file_reset(64, 64, 1, 24).unwrap();
+        let mut state = SessionState::new("raw-links");
+        let mut config = BaConfig::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.png");
+        let alias = dir.path().join("alias.png");
+        std::fs::write(&path, b"before").unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+        let mut call = |code: &str| {
+            HandlerRegistry::new().dispatch(
+                "script.run",
+                &json!({"params":{"p":path},"code":code}),
+                engine,
+                &mut state,
+                &mut config,
+                &SpecRegistry::load_all(),
+            )
+        };
+        call("D.images.new('Map',2,2); await ba.image.save({image:'Map',path:params.p,raw:true});")
+            .unwrap();
+        let original = std::fs::read(&path).unwrap();
+        assert_eq!(original, std::fs::read(&alias).unwrap());
+        let e=call("D.images['Map'].pixels[0]=1; await ba.image.save({image:'Map',path:params.p,raw:true}); throw Error('undo');").unwrap_err();
+        assert!(e.message.contains("undo"));
+        assert_eq!(std::fs::read(&alias).unwrap(), original);
+        std::fs::write(&alias, b"still linked").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"still linked");
+    });
+}

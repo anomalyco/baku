@@ -1,6 +1,5 @@
-//! Explain a rejected render replica. Compare exactly the same canonical
-//! blocks, in the same order, as the render digest (not snapshot.diff, which
-//! includes frame and camera routing and collapses same-name linked IDs).
+//! Explain an exact worker reload rejection using the same ordered blocks
+//! and scene routing as worker_digest (including frame and camera).
 use super::{Canon, Fast, Parsed, Sdna, id_category, is_ui, parse_scene};
 use blender_sys::ExactSave;
 use std::hash::{DefaultHasher, Hasher};
@@ -106,7 +105,7 @@ pub fn first_render_difference(
 ) -> Result<Option<RenderDifference>, String> {
     let (a, b) = (ExactSave::from(before), ExactSave::from(after));
     let (old, new) = (parse_scene(&a)?, parse_scene(&b)?);
-    let (mut left, mut right) = (old.canon(false), new.canon(false));
+    let (mut left, mut right) = (old.canon(true), new.canon(true));
     let mut source = old.groups.iter().enumerate().filter(|(_, g)| !is_ui(g));
     let mut loaded = new.groups.iter().enumerate().filter(|(_, g)| !is_ui(g));
     loop {

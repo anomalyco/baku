@@ -1185,6 +1185,11 @@ fn uncacheable(blocks: &[Block<'_>], dna: &Sdna) -> Option<String> {
     None
 }
 
+/// An exact worker reload must preserve the current frame, subframe and camera.
+pub fn worker_digest(bytes: &[u8]) -> Result<u64, String> {
+    digest_scene(bytes, &[], true).map(|scene| scene.global)
+}
+
 /// Digest a saved .blend (see the module docs). `cameras` are the shot camera object names.
 pub fn digest_blend(bytes: &[u8], cameras: &[String]) -> Result<SceneDigest, String> {
     digest_scene(bytes, cameras, false)

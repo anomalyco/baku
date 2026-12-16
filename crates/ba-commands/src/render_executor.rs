@@ -180,7 +180,15 @@ fn dispatch_timed(
         state.mirror.invalidate();
         state.inputs.refresh(ctx.engine)?;
     }
-    let verified = state.inputs.verify_render();
+    let bake = matches!(op, Operation::Bake | Operation::BakeImage);
+    let verify = |inputs: &crate::render_inputs::Inputs| {
+        if bake {
+            inputs.verify_bake(ctx.engine, &params["targets"])
+        } else {
+            inputs.verify_render()
+        }
+    };
+    let verified = verify(&state.inputs);
     phases.inputs = since(started);
     if let Err(error) = verified {
         state.mirror.invalidate();
@@ -209,7 +217,7 @@ fn dispatch_timed(
             freestyle_scripts_trusted: ctx.state.freestyle_scripts_trusted,
         };
         if same
-            && !matches!(op, Operation::Bake | Operation::BakeImage)
+            && !bake
             && let Some(delta) = ctx.state.mirror.delta()
         {
             let started = Instant::now();
@@ -230,18 +238,17 @@ fn dispatch_timed(
                 .engine
                 .file_save_exact_bytes(&path)
                 .map_err(crate::handlers::session::map_shim_err)?;
-            let digest = crate::blend_digest::digest_blend(&bytes, &[])
-                .map_err(|e| CommandError::new(ErrorCode::InvalidState, e))?
-                .global;
+            let digest = crate::blend_digest::worker_digest(&bytes)
+                .map_err(|e| CommandError::new(ErrorCode::InvalidState, e))?;
             std::fs::write(&path, bytes).map_err(|e| {
                 CommandError::new(ErrorCode::InternalError, format!("stage render scene: {e}"))
             })?;
-            if matches!(op, Operation::Bake | Operation::BakeImage) {
-                crate::render_bake::capture_bake_inputs(&pixels)?;
+            if bake {
+                crate::render_bake::stage_bake(&pixels, &params["targets"])?;
             } else {
                 crate::render_bake::capture_scoped(&pixels)?;
             }
-            ctx.state.inputs.verify_render()?;
+            verify(&ctx.state.inputs)?;
             phases.stage = Some(since(started));
             let started = Instant::now();
             let outcome = executor.execute(task(Scene::Exact {
@@ -310,7 +317,7 @@ pub fn bake(
     let raw = dispatch(
         ctx,
         op,
-        &serde_json::json!({"args":args,"overrides":overrides}),
+        &serde_json::json!({"args":args,"overrides":overrides,"targets":targets}),
     );
     ctx.state.mirror.invalidate();
     let result = raw.and_then(|raw| {

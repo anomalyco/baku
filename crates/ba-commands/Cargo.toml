@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 exr.workspace = true
+png = "0.18"
 memmap2 = { version = "0.9", optional = true }
 ba-frames = { path = "../ba-frames" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }

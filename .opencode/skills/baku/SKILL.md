@@ -29,7 +29,7 @@ Baku keeps one warm Blender 5.3 per named session. Script it in Psychoscript (bp
 
 **Optional diagnostics, never a render gate.** `ba lint --frames 1:48 --step 2` (or `await ba.scene.lint({frames:"1:48",step:2})` inside script.run) ranks evaluated crossings, buried meshes and UV anisotropy, density, winding or missing UVs. Findings exit 0 by default. Only explicit `--fail-on error` or `--fail-on warning` makes findings exit 6. Verify intent before changing geometry: a weld or mirror may be deliberate. Default checks skip static pairs and parent attachments; use `--include-static` to inspect them. Save `--save-baseline before.json` before edits and compare with `--baseline before.json` on the same frames, or use `--allowlist '[{"a":"Glass_*","b":"Frame_?","reason":"sash"}]'`. Inspect `--crops DIR` for highlighted visible crossings and UV warnings. Pairs match either order; * matches any string, ? one character. Use closed solids for sampled depth and containment. Clipping up to 0.5 mm warns as `seam`; flush faces appear in `seams` (info). Collapse and stretch skip solid materials and uniform direct-UV swatches.
 
-**Game assets:** Bakes refresh the view layer and check target pixels. Save data maps with `await ba.image.save({image:im.name,path,raw:true,bit_depth:16})` (PNG 8 or 16; EXR 16 or 32). `bpy.ops.export_scene.gltf` uses the native exporter.
+**Game assets:** Bakes refresh the view layer and check UV texel-centre coverage. Save data maps with `await ba.image.save({image:im.name,path,raw:true,bit_depth:16})` (PNG 8 or 16; EXR 16 or 32). `bpy.ops.export_scene.gltf` uses the native exporter.
 
 A round from Code Mode (in a plain shell, run the same heredoc):
 

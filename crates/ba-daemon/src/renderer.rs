@@ -692,9 +692,7 @@ impl Replica {
                     .engine
                     .file_save_exact_bytes(dir.join(".render.blend"))
                     .map_err(failure)?;
-                let got = ba_commands::blend_digest::digest_blend(&loaded, &[])
-                    .map_err(failure)?
-                    .global;
+                let got = ba_commands::blend_digest::worker_digest(&loaded).map_err(failure)?;
                 if got != digest {
                     // Only pay for the per-ID comparison on a real refusal.
                     let difference = std::fs::read(dir.join(".render.blend"))

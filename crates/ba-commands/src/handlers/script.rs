@@ -2024,6 +2024,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 
     /// An image's pixels as they were before the run, by its full name.
     pub(crate) struct KeptPixels {
+        size: [u32; 2],
         name: String,
         /// Image.pixels as floats (exact for byte buffers too: b / 255 rounds back to b).
         pixels: Vec<u8>,
@@ -2076,7 +2077,15 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 let len = rna::prop_len(image, pixels).ok()?;
                 let mut buf = vec![0u8; len as usize * 4];
                 rna::prop_foreach(image, pixels, false, &mut buf, RAW_FLOAT, len).ok()?;
-                Some(KeptPixels { name, pixels: buf })
+                let size = crate::handlers::asset::rna::R(image).array("size").ok()?;
+                let [w, h] = size[..] else {
+                    return None;
+                };
+                Some(KeptPixels {
+                    name,
+                    size: [w as u32, h as u32],
+                    pixels: buf,
+                })
             })
             .collect()
     }
@@ -2098,6 +2107,18 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     continue;
                 };
                 let kept = kept.iter().find(|k| k.name == image_name).expect("kept");
+                use crate::handlers::asset::rna::{Arg, R};
+                let im = R(image);
+                let [w, h] = kept.size;
+                let desired = [w as f32, h as f32];
+                if im.array("size").ok().as_deref() != Some(&desired)
+                    && (im
+                        .exec("scale", &[Arg::Num(w.into()), Arg::Num(h.into())])
+                        .is_err()
+                        || im.array("size").ok().as_deref() != Some(&desired))
+                {
+                    continue;
+                }
                 let len = (kept.pixels.len() / 4) as u32;
                 let mut buf = kept.pixels.clone();
                 if rna::prop_len(image, pixels).ok() == Some(len)
@@ -5960,6 +5981,16 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         )
     }
 
+    fn prepare_bake(ctx: &mut CommandContext<'_>, op: &str) -> Result<bool, CommandError> {
+        let baking = matches!(op, "object.bake" | "object.bake_image");
+        if baking {
+            note_rna_writes(ctx);
+            crate::eval::mark(ctx.state, Pending::Tagged);
+            crate::eval::flush(ctx.engine, ctx.state)?;
+        }
+        Ok(baking)
+    }
+
     /// Run one Blender operator in place without dispatching a command:
     /// public command: bpy.ops calls it from inside the program with its own kwargs. The native
     /// bl_ops operators never reach it: bpy.ops runs them itself, on a build without Python too.
@@ -6122,13 +6153,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 }
             }
         }
-        let baking = matches!(canonical.as_str(), "object.bake" | "object.bake_image");
-        if baking {
-            // Newly linked objects must be visible to both poll and override resolution.
-            ctx.engine
-                .depsgraph_update()
-                .map_err(crate::handlers::session::map_shim_err)?;
-        }
+        let baking = prepare_bake(ctx, &canonical)?;
         // The poll is taken with the context the call will run in: with a context_override the C
         // shim applies it and polls (its outcome says `polled`), and without one this poll is the
         // one the operator will see.
@@ -7037,12 +7062,15 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         if args.get(1).is_null() {
             // The poll with no context override: the stock operator's poll, or the native
             // implementation's own for a host-dispatched id.
-            let polled = with_session(|ctx, _| match host_op_poll(ctx, &canonical, &Value::Null) {
-                Some(result) => result,
-                None => ctx
-                    .engine
-                    .op_poll(&canonical)
-                    .map_err(crate::handlers::session::map_shim_err),
+            let polled = with_session(|ctx, _| {
+                prepare_bake(ctx, &canonical)?;
+                match host_op_poll(ctx, &canonical, &Value::Null) {
+                    Some(result) => result,
+                    None => ctx
+                        .engine
+                        .op_poll(&canonical)
+                        .map_err(crate::handlers::session::map_shim_err),
+                }
             });
             return match polled {
                 Some(Ok(can_run)) => Ok(Val::bool(can_run)),

@@ -185,19 +185,28 @@ fn normal([a, b, c]: Tri) -> Point {
 /// Strict separating-axis test in the common plane. One triangle
 /// entirely on or outside any edge excludes positive-area overlap.
 fn coplanar_overlap(a: Tri, b: Tri) -> bool {
-    let n = normal(a);
-    let m = normal(b);
-    if n == Point::ZERO || m == Point::ZERO {
+    let extent = edges(a)
+        .into_iter()
+        .chain(edges(b))
+        .map(|(p, q)| p.distance(q))
+        .fold(0., f64::max);
+    let tol = 8. * f32::EPSILON as f64 * extent;
+    let Some(n) = normal(a).try_normalize() else {
         return false;
-    }
-    let tol = 32. * f64::EPSILON * n.length() * (a[1] - a[0]).length().max((a[2] - a[0]).length());
-    if b.iter().any(|p| (*p - a[0]).dot(n).abs() > tol) {
+    };
+    let Some(m) = normal(b).try_normalize() else {
+        return false;
+    };
+    if b.iter().any(|p| (*p - a[0]).dot(n).abs() > tol)
+        || a.iter().any(|p| (*p - b[0]).dot(m).abs() > tol)
+    {
         return false;
     }
     let overlaps = |t: Tri, other: Tri, normal: Point| {
         edges(t).iter().all(|&(p, q)| {
             let inward = normal.cross(q - p);
-            other.iter().any(|r| (*r - p).dot(inward) > 0.)
+            let margin = tol * inward.length();
+            other.iter().any(|r| (*r - p).dot(inward) > margin)
         })
     };
     overlaps(a, b, n) && overlaps(b, a, m)
@@ -449,30 +458,38 @@ impl Surface {
         depths.len() > start
     }
 
-    /// A shared face needs overlapping interiors, not merely coincident
-    /// bounding boxes or a shared edge. Query the other BVH only after
-    /// both penetration tests and the native crossing test came up empty.
-    fn touches_face(&self, other: &Self) -> bool {
+    /// On consistently oriented closed meshes, opposite normals bound
+    /// adjacent interiors; equal normals put both solids on the same side.
+    fn shared_face(&self, other: &Self) -> Option<bool> {
         if self.tris.len() > other.tris.len() {
-            return other.touches_face(self);
+            return other.shared_face(self);
         }
-        self.tris.iter().any(|&a| {
+        let mut contact = None;
+        for &a in &self.tris {
             let bounds = Bounds::of(&a);
             if !bounds.overlaps(other.bounds) {
-                return false;
+                continue;
             }
-            let mut hit = false;
             Node::visit(
                 &other.nodes,
                 &other.tris,
                 &other.tris,
                 &|node| bounds.mask(node),
                 &mut |leaf| {
-                    hit = hit || leaf.iter().any(|&b| coplanar_overlap(a, b));
+                    for &b in leaf {
+                        if coplanar_overlap(a, b) {
+                            let volume =
+                                self.closed && other.closed && normal(a).dot(normal(b)) > 0.;
+                            contact = Some(volume || contact == Some(true));
+                        }
+                    }
                 },
             );
-            hit
-        })
+            if contact == Some(true) {
+                break;
+            }
+        }
+        contact
     }
 
     pub fn measure(
@@ -511,9 +528,10 @@ impl Surface {
                 (a, b, outline, contacts)
             };
         if crossings == 0 && !a_in_b && !b_in_a {
-            if !self.touches_face(other) {
-                return None;
+            if !self.shared_face(other)? {
+                depths.push(0.);
             }
+        } else if crossings > 0 && self.closed && other.closed && depths.is_empty() {
             depths.push(0.);
         }
         let p95 = depths.len().saturating_sub(1) * 95 / 100;
@@ -715,5 +733,14 @@ mod tests {
         faces.truncate(4096);
         faces[0][0] = 1;
         assert!(!closed(ring + 2, &faces));
+    }
+
+    #[test]
+    fn rounded_flush_faces_need_area_and_opposite_normals_for_a_joint() {
+        let tri = [Point::ZERO, Point::X, Point::Y];
+        let offset = Point::Z * f64::from(f32::EPSILON);
+        assert!(coplanar_overlap(tri, tri.map(|p| p + offset)));
+        assert!(!coplanar_overlap(tri, tri.map(|p| p + Point::X - offset)));
+        assert!(!coplanar_overlap(tri, tri.map(|p| p + Point::Z * 0.001)));
     }
 }

@@ -318,8 +318,208 @@ fn multires_bake_image_requires_new_texels_even_on_a_dirty_target() {
                 &SpecRegistry::load_all(),
             )
             .unwrap_err();
-        for s in ["bake wrote 0 texels", "Cube", "Map", "unchanged pixels"] {
+        for s in [
+            "bake wrote 0 texels",
+            "Cube",
+            "Map",
+            "no UV texel centres covered",
+        ] {
             assert!(err.message.contains(s), "{err:?}");
+        }
+    });
+}
+
+#[test]
+fn black_transparent_and_identical_bakes_are_valid() {
+    shared_engine(|engine| {
+        engine.file_reset(64, 64, 1, 24).unwrap();
+        let mut state = SessionState::new("valid-black");
+        let mut config = BaConfig::default();
+        let out = run(
+            engine,
+            &mut state,
+            &mut config,
+            r#"
+            C.scene.render.engine="CYCLES";C.scene.cycles.samples=1;
+            bpy.ops.mesh.primitive_plane_add();
+            const ob=C.active_object;
+            for(const name of ["Surface","Unused"]){
+                const m=D.materials.new(name);m.use_nodes=true;ob.data.materials.append(m);
+                const nt=m.node_tree,n=nt.nodes.new("ShaderNodeTexImage");
+                n.image=D.images.new(name,8,8,{alpha:true,float_buffer:true});
+                nt.nodes.active=n;n.select=true;
+            }
+            const bake=()=>bpy.ops.object.bake({type:"EMIT",use_clear:false});
+            const a=bake(),b=bake();
+            const nt=D.materials["Surface"].node_tree;
+            const t=nt.nodes.new("ShaderNodeBsdfTransparent");
+            nt.links.new(t.outputs[0],nt.nodes.get("Material Output").inputs["Surface"]);
+            const n=nt.nodes.get("Image Texture");nt.nodes.active=n;n.select=true;
+            return [a,b,bake(),bake()];
+        "#,
+        );
+        assert_eq!(
+            out["result"],
+            json!([["FINISHED"], ["FINISHED"], ["FINISHED"], ["FINISHED"]])
+        );
+    });
+}
+
+#[test]
+fn empty_normal_and_external_bakes_cannot_pass_by_clearing() {
+    shared_engine(|engine| {
+        for mode in ["INTERNAL", "EXTERNAL"] {
+            engine.file_reset(64, 64, 1, 24).unwrap();
+            let mut state = SessionState::new("empty-normal");
+            let mut config = BaConfig::default();
+            let err = HandlerRegistry::new()
+                .dispatch(
+                    "script.run",
+                    &json!({"params":{"mode":mode},"code":r#"
+                C.scene.render.engine="CYCLES";C.scene.cycles.samples=1;
+                bpy.ops.mesh.primitive_plane_add();
+                const ob=C.active_object;ob.name="Uncovered";
+                for(const l of ob.data.uv_layers.active.uv)l.vector=[0.001,0.001];
+                const m=D.materials.new("M");m.use_nodes=true;ob.data.materials.append(m);
+                const n=m.node_tree.nodes.new("ShaderNodeTexImage");
+                n.image=D.images.new("Tangent",8,8,{alpha:false,float_buffer:true});
+                m.node_tree.nodes.active=n;
+                return bpy.ops.object.bake({type:"NORMAL",use_clear:true,save_mode:params.mode});
+            "#}),
+                    engine,
+                    &mut state,
+                    &mut config,
+                    &SpecRegistry::load_all(),
+                )
+                .unwrap_err();
+            assert!(
+                err.message.contains("0 texels")
+                    && err.message.contains("Tangent")
+                    && err.message.contains("Uncovered"),
+                "{err:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn failed_script_restores_scaled_buffer_before_pixels() {
+    shared_engine(|engine| {
+        engine.file_reset(64, 64, 1, 24).unwrap();
+        let mut state = SessionState::new("resize-rollback");
+        let mut config = BaConfig::default();
+        run(
+            engine,
+            &mut state,
+            &mut config,
+            "const im=D.images.new('Map',2,4,{float_buffer:true}); im.scale(4,2);im.pixels[0]=2.5;",
+        );
+        HandlerRegistry::new().dispatch("script.run",&json!({"code":"const im=D.images['Map']; im.scale(8,8);im.pixels[0]=0;throw Error('undo');"}),engine,&mut state,&mut config,&SpecRegistry::load_all()).unwrap_err();
+        assert_eq!(
+            run(
+                engine,
+                &mut state,
+                &mut config,
+                "const im=D.images['Map'];return [im.size[0],im.size[1],im.pixels[0]];"
+            )["result"],
+            json!([4, 2, 2.5])
+        );
+    });
+}
+
+#[test]
+fn poll_flushes_links_and_shared_atlas_checks_each_object() {
+    shared_engine(|engine| {
+        engine.file_reset(64, 64, 1, 24).unwrap();
+        let mut state = SessionState::new("shared-bake");
+        let mut config = BaConfig::default();
+        let out = run(
+            engine,
+            &mut state,
+            &mut config,
+            r#"
+            C.scene.render.engine="CYCLES"; C.scene.cycles.samples=1;
+            bpy.ops.mesh.primitive_plane_add();
+            const first=C.active_object;
+            first.name="Covered";
+            const m=D.materials.new("M");m.use_nodes=true;first.data.materials.append(m);
+            const n=m.node_tree.nodes.new("ShaderNodeTexImage");n.image=D.images.new("Atlas",8,8);
+            m.node_tree.nodes.active=n;
+            const second=D.objects.new("Empty",first.data.copy());
+            C.scene.collection.objects.link(second);
+            for(const loop of second.data.uv_layers.active.uv)loop.vector=[2,2];
+            bpy.ops.object.bake.poll();
+            return C.view_layer.objects.get("Empty")!==null;
+        "#,
+        );
+        assert_eq!(out["result"], true);
+        let err = render_bake::validate_op(
+            engine,
+            "object.bake",
+            &json!({"type":"NORMAL"}),
+            &json!({"active_object":"Covered","selected_objects":["Covered","Empty"]}),
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("Atlas") && err.message.contains("Empty"),
+            "{err:?}"
+        );
+    });
+}
+
+#[test]
+fn active_group_and_texture_flag_win_over_first_texture() {
+    shared_engine(|engine| {
+        engine.file_reset(64, 64, 1, 24).unwrap();
+        let mut state = SessionState::new("group-bake");
+        let mut config = BaConfig::default();
+        let out = run(
+            engine,
+            &mut state,
+            &mut config,
+            r#"
+            C.scene.render.engine="CYCLES"; C.scene.cycles.samples=1;
+            bpy.ops.mesh.primitive_plane_add();
+            const m=D.materials.new("M");m.use_nodes=true;C.active_object.data.materials.append(m);
+            const nt=m.node_tree, a=nt.nodes.new("ShaderNodeTexImage");
+            a.image=D.images.new("Wrong",8,8);a.show_texture=false;
+            const group=nt.nodes.new("ShaderNodeGroup");
+            group.node_tree=D.node_groups.new("Nested","ShaderNodeTree");
+            const nodes=group.node_tree.nodes;
+            const first=nodes.new("ShaderNodeTexImage");first.image=a.image;
+            const target=nodes.new("ShaderNodeTexImage");target.image=D.images.new("Right",8,8);
+            nodes.active=nodes.new("ShaderNodeValue");
+            target.show_texture=true;target.select=true;first.show_texture=false;
+            nt.nodes.active=group;
+            const status=bpy.ops.object.bake({type:"NORMAL"});
+            return [status,a.image.is_dirty,target.image.is_dirty];
+        "#,
+        );
+        assert_eq!(out["result"], json!([["FINISHED"], false, true]));
+    });
+}
+
+#[test]
+fn exact_worker_digest_includes_scene_routing() {
+    shared_engine(|engine| {
+        engine.file_reset(64, 64, 1, 24).unwrap();
+        let mut state = SessionState::new("digest-bake");
+        let mut config = BaConfig::default();
+        let mut hashes = std::collections::HashSet::new();
+        for code in [
+            "for(const n of ['A','B']) C.scene.collection.objects.link(D.objects.new(n,D.cameras.new(n)));C.scene.camera=D.objects['A'];",
+            "C.scene.frame_set(5);",
+            "C.scene.frame_set(5,{subframe:0.25});",
+            "C.scene.camera=D.objects['B'];",
+        ] {
+            run(engine, &mut state, &mut config, code);
+            let bytes = engine
+                .file_save_exact_bytes(state.scratch_dir.join("route.blend"))
+                .unwrap();
+            assert!(
+                hashes.insert(ba_commands::blend_digest::worker_digest(&bytes).unwrap()),
+                "missing routing change: {code}"
+            );
         }
     });
 }

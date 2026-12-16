@@ -57,13 +57,13 @@ pub(super) fn analyze(
     len: usize,
     get: impl Fn(usize) -> (Tri, [DVec2; 3]) + Sync,
     compact: bool,
-    exempt: impl Fn(usize) -> bool,
+    exempt: impl Fn(usize) -> bool + Sync,
 ) -> Vec<Issue> {
     let mut blocks = vec![Metrics::default(); len.div_ceil(4)];
     super::parallel_mut(&mut blocks, 4096, |i, slot| {
         *slot = metrics(std::array::from_fn(|j| {
             let index = 4 * i + j;
-            if index < len {
+            if index < len && !exempt(index) {
                 get(index)
             } else {
                 Default::default()
@@ -119,16 +119,14 @@ pub(super) fn analyze(
             })
         };
         if density == 0. {
-            if !exempt(triangle) {
-                report("uv_collapsed", 1., true);
-            }
+            report("uv_collapsed", 1., true);
             continue;
         }
         if signed < 0. {
             report("uv_flipped", 1., false);
         }
         let above = |value: f64, limit: f64| value - limit > 32. * f64::EPSILON;
-        if above(ratio, 1.5) && !exempt(triangle) {
+        if above(ratio, 1.5) {
             report("uv_anisotropy", ratio, above(ratio, 2.5));
         }
         let deviation = if density >= median {

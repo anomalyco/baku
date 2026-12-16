@@ -16,6 +16,6 @@ and report only new or worse findings per frame. Use identical frame selections.
 Active UVs: anisotropy >1.5/2.5 and density deviation >sqrt(2)/2 warn/error.
 Negative UV winding warns (mirrors may be deliberate); collapsed or missing
 image-texture UVs are errors. Collapse and stretch ignore solid materials and
-uniform atlas patches with direct UV coordinates. --crops writes highlighted PNGs for visible, ambiguous hits.
+verified uniform direct-UV swatches (one texel alone is insufficient). --crops writes highlighted PNGs for visible, ambiguous hits.
 Advisory by default: findings exit 0 and never block renders. Only explicit
 --fail-on error or --fail-on warning exits 6, counting findings before --top.

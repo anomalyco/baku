@@ -372,6 +372,26 @@ impl Inputs {
         self.verify()
     }
 
+    /// Only the explicitly staged, resident FILE target is supplied by
+    /// memory instead of its path. Rescan on a private copy so another
+    /// consumer of the same path still needs its original receipt and no
+    /// subsequent render inherits the exception.
+    pub(crate) fn verify_bake(
+        &self,
+        engine: &BlenderEngine,
+        targets: &serde_json::Value,
+    ) -> Result<(), CommandError> {
+        if self.verify_render().is_ok() {
+            return Ok(());
+        }
+        let blend = PathBuf::from(engine.file_path());
+        let found =
+            crate::mirror::with_scope(|| scan_except(&blend, self, targets).map_err(invalid))?;
+        let mut inputs = self.clone();
+        inputs.adopt(blend, found, Boundary::Refresh);
+        inputs.verify_render()
+    }
+
     fn adopt(&mut self, blend: PathBuf, mut found: Found, boundary: Boundary) {
         let mut sequences = BTreeMap::new();
         for image in found.numbered {
@@ -580,6 +600,13 @@ impl Found {
 /// absent by design is not an RNA read failure: only explicitly optional
 /// properties use the optional accessors. Never adopt a partial scan.
 fn scan(blend: &Path, inputs: &Inputs) -> Result<Found, String> {
+    scan_except(blend, inputs, &serde_json::Value::Null)
+}
+fn scan_except(
+    blend: &Path,
+    inputs: &Inputs,
+    targets: &serde_json::Value,
+) -> Result<Found, String> {
     let data = rna::root(0).map_err(|e| e.message)?;
     let mut r = Rna::default();
     let mut found = Found::default();
@@ -590,8 +617,12 @@ fn scan(blend: &Path, inputs: &Inputs) -> Result<Found, String> {
         }
     }
     for image in r.items(data, "images")? {
-        let label = format!("image {}", r.text(image, "name_full")?);
+        let name = r.text(image, "name_full")?;
+        let label = format!("image {name}");
         let source = r.text(image, "source")?;
+        if source == "FILE" && targets.get(&name).is_some() && r.flag(image, "has_data")? {
+            continue;
+        }
         if matches!(source.as_str(), "GENERATED" | "VIEWER") {
             continue;
         }

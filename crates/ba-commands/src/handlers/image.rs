@@ -69,9 +69,41 @@ fn raw_depth(params: &Value, format: &str) -> Result<Option<u32>, CommandError> 
     }
 }
 
+/// PNG stores 16-bit samples in network order. Explicit finish is part
+/// of the transaction: Drop would discard a failed IEND or flush.
+fn write_png(
+    file: impl std::io::Write,
+    width: u32,
+    height: u32,
+    depth: u32,
+    pixels: &[f32],
+) -> Result<(), png::EncodingError> {
+    let mut encoder = png::Encoder::new(file, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(if depth == 8 {
+        png::BitDepth::Eight
+    } else {
+        png::BitDepth::Sixteen
+    });
+    let mut writer = encoder.write_header()?;
+    let samples = pixels
+        .chunks_exact(width as usize * 4)
+        .rev()
+        .flatten()
+        .map(|x| f64::from(x.clamp(0., 1.)));
+    let bytes: Vec<u8> = if depth == 8 {
+        samples.map(|v| (v * 255.).round() as u8).collect()
+    } else {
+        samples
+            .flat_map(|v| ((v * 65535.).round() as u16).to_be_bytes())
+            .collect()
+    };
+    writer.write_image_data(&bytes)?;
+    writer.finish()
+}
+
 fn save_raw(name: &str, path: &Path, format: &str, depth: u32) -> Result<(), CommandError> {
     use crate::handlers::asset::rna::R;
-    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
     let fail = |message: String| {
         CommandError::new(
             ErrorCode::BlenderError,
@@ -104,54 +136,59 @@ fn save_raw(name: &str, path: &Path, format: &str, depth: u32) -> Result<(), Com
     })?;
     // Blender stores the bottom row first. Flip once without colour conversion
     // or unpremultiplication, even for a transparent data channel.
-    let rows = pixels.chunks_exact(width as usize * 4).rev();
-    let mut tmp =
-        tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(|e| fail(e.to_string()))?;
-    let file = tmp.as_file_mut();
-    if format == "PNG" {
-        let samples = rows.flatten().map(|x| f64::from(x.clamp(0., 1.)));
-        if depth == 8 {
-            let bytes: Vec<u8> = samples.map(|v| (v * 255.).round() as u8).collect();
-            PngEncoder::new(file).write_image(&bytes, width, height, ExtendedColorType::Rgba8)
+    let (tmp, file) = crate::file_rollback::new_sibling(path).map_err(|e| fail(e.to_string()))?;
+    let result = (|| {
+        use std::io::Write;
+        let mut file = std::io::BufWriter::new(file);
+        if format == "PNG" {
+            write_png(&mut file, width, height, depth, &pixels).map_err(|e| fail(e.to_string()))?;
         } else {
-            let words: Vec<u16> = samples.map(|v| (v * 65535.).round() as u16).collect();
-            PngEncoder::new(file).write_image(
-                bytemuck::cast_slice(&words),
-                width,
-                height,
-                ExtendedColorType::Rgba16,
-            )
+            use exr::prelude::{Image, SpecificChannels, Vec2, WritableImage, f16};
+            let size = (width as usize, height as usize);
+            let rgba = |Vec2(x, y): Vec2<usize>| {
+                let i = ((size.1 - 1 - y) * size.0 + x) * 4;
+                (pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3])
+            };
+            if depth == 16 {
+                let channels = SpecificChannels::rgba(|p| {
+                    let (r, g, b, a) = rgba(p);
+                    (
+                        f16::from_f32(r),
+                        f16::from_f32(g),
+                        f16::from_f32(b),
+                        f16::from_f32(a),
+                    )
+                });
+                Image::from_channels(size, channels)
+                    .write()
+                    .to_buffered(&mut file)
+            } else {
+                Image::from_channels(size, SpecificChannels::rgba(rgba))
+                    .write()
+                    .to_buffered(&mut file)
+            }
+            .map_err(|e| fail(e.to_string()))?;
         }
-        .map_err(|e| fail(e.to_string()))?;
-    } else {
-        use exr::prelude::{Image, SpecificChannels, Vec2, WritableImage, f16};
-        let size = (width as usize, height as usize);
-        let rgba = |Vec2(x, y): Vec2<usize>| {
-            let i = ((size.1 - 1 - y) * size.0 + x) * 4;
-            (pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3])
-        };
-        if depth == 16 {
-            let channels = SpecificChannels::rgba(|p| {
-                let (r, g, b, a) = rgba(p);
-                (
-                    f16::from_f32(r),
-                    f16::from_f32(g),
-                    f16::from_f32(b),
-                    f16::from_f32(a),
-                )
-            });
-            Image::from_channels(size, channels)
-                .write()
-                .to_unbuffered(file)
+        file.flush().map_err(|e| fail(e.to_string()))?;
+        drop(file);
+        if crate::file_rollback::in_place(path) {
+            let mut src = std::fs::File::open(&tmp).map_err(|e| fail(e.to_string()))?;
+            crate::file_rollback::copy_in_place(path, &mut src).map_err(|(e, staged)| {
+                if let Some(file) = staged {
+                    let _ = std::fs::remove_file(file);
+                }
+                fail(e)
+            })?;
+            drop(src);
+            std::fs::remove_file(&tmp).map_err(|e| fail(e.to_string()))
         } else {
-            Image::from_channels(size, SpecificChannels::rgba(rgba))
-                .write()
-                .to_unbuffered(file)
+            ba_protocol::platform::replace_file(&tmp, path).map_err(|e| fail(e.to_string()))
         }
-        .map_err(|e| fail(e.to_string()))?;
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
     }
-    tmp.persist(path).map_err(|e| fail(e.to_string()))?;
-    Ok(())
+    result
 }
 
 /// Write through Blender's save_render by default or encode raw data on request.
@@ -252,5 +289,24 @@ mod tests {
         ] {
             assert_eq!(format_from_path(Path::new(path)), format, "{path}");
         }
+    }
+
+    #[test]
+    fn raw_png_flush_failure_is_not_success() {
+        struct Broken;
+        impl std::io::Write for Broken {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("disk full"))
+            }
+        }
+        assert!(
+            write_png(Broken, 1, 1, 8, &[0.; 4])
+                .unwrap_err()
+                .to_string()
+                .contains("disk full")
+        );
     }
 }

@@ -122,7 +122,10 @@ impl Baseline {
             return Err(limit());
         }
         let mut entries = HashMap::with_capacity(snapshot.entries.len());
-        for Entry(key, value, error) in snapshot.entries {
+        for Entry(mut key, value, error) in snapshot.entries {
+            if key.kind == "seam" {
+                "clipping".clone_into(&mut key.kind);
+            }
             let error = error.unwrap_or(match key.kind.as_str() {
                 "uv_anisotropy" => value - 2.5 > 32. * f64::EPSILON,
                 "uv_density" => value - 2. > 32. * f64::EPSILON,

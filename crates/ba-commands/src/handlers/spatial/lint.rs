@@ -1,5 +1,6 @@
 //! Opt-in scene diagnostics. Renderers never call lint; escalation runs after
 //! measurement, policy, baseline comparison and top-N selection.
+mod atlas;
 mod baseline;
 mod geometry;
 mod mesh;
@@ -142,10 +143,19 @@ impl Scan {
         error: bool,
         triangle: Option<(&Mesh, usize)>,
     ) -> Result<Option<(f64, bool)>, CommandError> {
+        // Severity changes belong to the same physical contact.
+        let seam = key.kind == "seam";
+        if seam {
+            "clipping".clone_into(&mut key.kind);
+        }
         if let Some(save) = &mut self.save {
             save.push(key, value, error)?;
         }
-        Ok(self.old.as_ref().and_then(|old| old.get(key, triangle)))
+        let before = self.old.as_ref().and_then(|old| old.get(key, triangle));
+        if seam {
+            "seam".clone_into(&mut key.kind);
+        }
+        Ok(before)
     }
 
     fn observe(
@@ -609,7 +619,10 @@ fn pair(
     };
     let kind = if crossings == 0 && (m.a_in_b != m.b_in_a) {
         "containment"
-    } else if m.max.is_some_and(|depth| depth <= 0.5) {
+    } else if m
+        .max
+        .is_some_and(|depth| depth <= 0.5 + 8. * f32::EPSILON as f64)
+    {
         "seam"
     } else {
         "clipping"

@@ -7,6 +7,7 @@
 //! scene or a UDIM's tiles cannot be carried that way, so the effective bake
 //! settings (including the ones inherited from the scene) and the images the
 //! bake would write are checked before dispatch, and again at the worker.
+use crate::handlers::asset::rna::{Arg, R};
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::{BlenderEngine, rna};
 use serde_json::{Value, json};
@@ -44,10 +45,6 @@ fn text(handle: f64, prop: u32) -> Result<String, CommandError> {
     Ok(value(handle, prop)?.text().into_owned())
 }
 
-fn flag(handle: f64, name: &str) -> Result<bool, CommandError> {
-    Ok(value(handle, prop(handle, name)?)?.num != 0.0)
-}
-
 /// A pointer or collection property as its encoded handle; `None` for bpy's None.
 fn pointer(handle: f64, name: &str) -> Result<Option<f64>, CommandError> {
     let value = value(handle, prop(handle, name)?)?;
@@ -68,7 +65,7 @@ struct Image {
     pixels: u32,
     size: u32,
     dirty: bool,
-    generated: bool,
+    live: bool,
     tiled: bool,
 }
 
@@ -84,6 +81,19 @@ impl Image {
             return Err(invalid("expected an RGBA image"));
         }
         Ok((width, height, len))
+    }
+    fn apply(&self, size: (u32, u32), bytes: &mut [u8]) -> Result<(), CommandError> {
+        let (w, h, _) = self.shape()?;
+        if (w, h) != size {
+            R(self.handle)
+                .exec("scale", &[Arg::Num(size.0.into()), Arg::Num(size.1.into())])
+                .map_err(invalid)?;
+        }
+        let (w, h, len) = self.shape()?;
+        if size != (w, h) || bytes.len() != len as usize * 4 {
+            return Err(invalid("image buffer could not be resized"));
+        }
+        self.transfer(true, bytes, len)
     }
     fn transfer(&self, write: bool, bytes: &mut [u8], len: u32) -> Result<(), CommandError> {
         rna::prop_foreach(self.handle, self.pixels, write, bytes, RAW_FLOAT, len).map_err(invalid)
@@ -114,7 +124,8 @@ fn images() -> Result<BTreeMap<String, Image>, CommandError> {
                     size,
                     dirty: value(handle, dirty)?.num != 0.0,
                     tiled: source == TILED,
-                    generated: source == "GENERATED",
+                    live: source == "GENERATED"
+                        || (source == "FILE" && R(handle).boolean("has_data").map_err(invalid)?),
                 },
             )
             .is_some()
@@ -125,13 +136,8 @@ fn images() -> Result<BTreeMap<String, Image>, CommandError> {
     Ok(out)
 }
 
-/// Process one float buffer at a time. When publishing a capture, the
-/// manifest is the commit point; verify exactly the bytes being sent.
-fn visit_pixels(
-    dir: Option<&Path>,
-    include: impl Fn(&str, &Image) -> bool,
-    mut visit: impl FnMut(&str, &[f32]) -> Result<(), CommandError>,
-) -> Result<(), CommandError> {
+/// Process one float buffer at a time. The manifest is the commit point.
+fn capture(dir: &Path, include: impl Fn(&str, &Image) -> bool) -> Result<(), CommandError> {
     // Plan every buffer before writing anything, so a refused or unreadable
     // image leaves the previous capture (and the author's pixels) untouched.
     let mut planned = Vec::new();
@@ -151,35 +157,28 @@ fn visit_pixels(
         let (width, height, len) = image.shape()?;
         planned.push((name, image, width, height, len));
     }
-    if let Some(dir) = dir {
-        fs::create_dir_all(dir).map_err(invalid)?;
-        let manifest = dir.join("images.json");
-        if manifest.exists() {
-            fs::remove_file(manifest).map_err(invalid)?;
-        }
+    fs::create_dir_all(dir).map_err(invalid)?;
+    let manifest = dir.join("images.json");
+    if manifest.exists() {
+        fs::remove_file(manifest).map_err(invalid)?;
     }
     let mut index = Vec::new();
     let mut pixels = Vec::<f32>::new();
     for (name, image, width, height, len) in planned {
         pixels.resize(len as usize, 0.);
         image.transfer(false, bytemuck::cast_slice_mut(&mut pixels), len)?;
-        visit(&name, &pixels)?;
-        if let Some(dir) = dir {
-            fs::write(
-                dir.join(index.len().to_string()),
-                bytemuck::cast_slice(&pixels),
-            )
-            .map_err(invalid)?;
-            index.push((name, width, height));
-        }
-    }
-    if let Some(dir) = dir {
         fs::write(
-            dir.join("images.json"),
-            serde_json::to_vec(&index).map_err(invalid)?,
+            dir.join(index.len().to_string()),
+            bytemuck::cast_slice(&pixels),
         )
         .map_err(invalid)?;
+        index.push((name, width, height));
     }
+    fs::write(
+        dir.join("images.json"),
+        serde_json::to_vec(&index).map_err(invalid)?,
+    )
+    .map_err(invalid)?;
     Ok(())
 }
 
@@ -233,37 +232,76 @@ fn restore_buffers(
         {
             return Err(invalid(format!("invalid pixel buffer: {name}")));
         }
-        // Image.scale changes the live ImBuf, not the dimensions regenerated
-        // on opening the .blend. Resize only the disposable worker's copy.
-        if worker {
-            let (old_w, old_h, _) = image.shape()?;
-            if (w, h) != (old_w, old_h) {
-                use crate::handlers::asset::rna::{Arg, R};
-                R(image.handle)
-                    .exec("scale", &[Arg::Num(w.into()), Arg::Num(h.into())])
-                    .map_err(invalid)?;
-            }
-        }
         let (width, height, len) = image.shape()?;
-        if (w, h) != (width, height) {
+        if !worker && (w, h) != (width, height) {
             return Err(invalid(format!("size changed: {name}")));
         }
-        transfers.push((image, bytes, len));
+        if bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|b| !f32::from_ne_bytes(*b).is_finite())
+        {
+            return Err(invalid(format!("non-finite pixels: {name}")));
+        }
+        let mut old = vec![0; len as usize * 4];
+        image.transfer(false, &mut old, len)?;
+        transfers.push(Transfer {
+            image,
+            pixels: bytes,
+            size: (w, h),
+            old,
+            old_size: (width, height),
+        });
     }
-    for (image, mut bytes, len) in transfers {
-        image.transfer(true, &mut bytes, len)?
-    }
+    let result = transfer_all(&mut transfers, Image::apply);
     rna::sync(true);
+    result
+}
+
+struct Transfer {
+    image: Image,
+    pixels: Vec<u8>,
+    size: (u32, u32),
+    old: Vec<u8>,
+    old_size: (u32, u32),
+}
+
+fn transfer_all(
+    transfers: &mut [Transfer],
+    mut apply: impl FnMut(&Image, (u32, u32), &mut [u8]) -> Result<(), CommandError>,
+) -> Result<(), CommandError> {
+    // A failed scale or write may already have touched its destination.
+    // Attempt *all* restorations, even when one destination is read-only.
+    for i in 0..transfers.len() {
+        let t = &mut transfers[i];
+        if let Err(mut error) = apply(&t.image, t.size, &mut t.pixels) {
+            for t in transfers[..=i].iter_mut().rev() {
+                if let Err(rollback) = apply(&t.image, t.old_size, &mut t.old) {
+                    error
+                        .message
+                        .push_str(&format!("; rollback failed: {}", rollback.message));
+                }
+            }
+            return Err(error);
+        }
+    }
     Ok(())
 }
 
 pub fn capture_scoped(dir: &Path) -> Result<(), CommandError> {
-    crate::mirror::with_scope(|| visit_pixels(Some(dir), |_, im| im.dirty, |_, _| Ok(())))
+    crate::mirror::with_scope(|| capture(dir, |_, im| im.dirty))
 }
 
 pub fn capture_bake_inputs(dir: &Path) -> Result<(), CommandError> {
+    stage_bake(dir, &Value::Null)
+}
+
+pub(crate) fn stage_bake(dir: &Path, targets: &Value) -> Result<(), CommandError> {
     crate::mirror::with_scope(|| {
-        visit_pixels(Some(dir), |_, im| im.dirty || im.generated, |_, _| Ok(()))
+        capture(dir, |name, im| {
+            im.dirty || im.live || targets.get(name).is_some()
+        })
     })
 }
 
@@ -301,7 +339,11 @@ impl Op {
 
 /// An explicit keyword wins over the scene. Split-material and
 /// automatic filenames apply only to EXTERNAL, which cannot be returned.
-fn settings(eng: &BlenderEngine, args: &Value) -> Result<bool, CommandError> {
+fn settings(
+    eng: &BlenderEngine,
+    args: &Value,
+    isolated: bool,
+) -> Result<Option<bool>, CommandError> {
     let effective = |field: &str| -> Result<(Value, String), CommandError> {
         if let Some(value) = args.get(field) {
             return Ok((value.clone(), field.into()));
@@ -311,7 +353,14 @@ fn settings(eng: &BlenderEngine, args: &Value) -> Result<bool, CommandError> {
         Ok((value, path))
     };
     for (key, want) in [("target", IMAGE_TEXTURES), ("save_mode", INTERNAL)] {
+        // Blender 5.3 forces local image bakes to INTERNAL.
+        if !isolated && key == "save_mode" {
+            continue;
+        }
         let (got, source) = effective(key)?;
+        if !isolated && got == "VERTEX_COLORS" {
+            return Ok(None);
+        }
         if got != want {
             return Err(
                 invalid(format!("{key} {got} cannot return an in-memory image"))
@@ -325,6 +374,7 @@ fn settings(eng: &BlenderEngine, args: &Value) -> Result<bool, CommandError> {
     effective("use_selected_to_active")?
         .0
         .as_bool()
+        .map(Some)
         .ok_or_else(|| invalid("use_selected_to_active must be boolean"))
 }
 
@@ -380,89 +430,198 @@ fn baked_objects(selected_to_active: bool, overrides: &Value) -> Result<Vec<f64>
     Ok(objects)
 }
 
-fn is_image_node(node: f64) -> Result<bool, CommandError> {
-    let idname = text(node, prop(node, "bl_idname")?)?;
-    Ok(IMAGE_NODES.contains(&idname.as_str()))
-}
-
-/// The node whose image Blender's ED_object_get_active_image would return: the
-/// active texture node, else the tree's first image-bearing texture node.
-/// object.bake ignores a node that is not selected, and then writes no image.
-fn active_image_node(op: Op, tree: f64) -> Result<Option<f64>, CommandError> {
-    let collection = value(tree, prop(tree, "nodes")?)?;
-    if collection.tag != rna::HANDLE {
-        return Err(invalid("a material's node tree has no node collection"));
+/// Blender's node_get_active_texture: the active texture, the active
+/// group, a flagged texture, other groups, then the first texture node.
+fn active_texture(tree: R, depth: u32) -> Result<Option<R>, String> {
+    if depth > 64 {
+        return Err("cyclic or excessively nested shader groups".into());
     }
-    let handles = rna::coll_items(collection.num, |items| items.to_vec()).map_err(invalid)?;
-    let active = pointer(collection.num, "active")?;
-    let first = || -> Result<Option<f64>, CommandError> {
-        for &node in &handles {
-            if is_image_node(node)? {
-                return Ok(Some(node));
+    let nodes = tree.ptr("nodes")?;
+    let active = nodes.opt("active")?.map(|n| n.0);
+    let mut first = None;
+    let mut flagged = None;
+    let mut active_group = None;
+    let mut groups = Vec::new();
+    for n in nodes.items()? {
+        let kind = n.string("bl_idname")?;
+        if n.boolean("show_texture")? {
+            if Some(n.0) == active {
+                return Ok(Some(n));
             }
-        }
-        Ok(None)
-    };
-    let mut candidate = match active {
-        Some(node) => {
-            if is_image_node(node)? {
-                Some(node)
-            } else {
-                first()?
-            }
-        }
-        None => first()?,
-    };
-    if let Some(node) = candidate
-        && op == Op::Bake
-        && !flag(node, "select")?
-    {
-        candidate = None;
-    }
-    Ok(candidate)
-}
-
-/// Image identity is name_full on both sides, never a handle from an earlier
-/// scope. Several slots or objects can share a single bake destination.
-pub(crate) type Targets = BTreeMap<String, String>;
-
-fn targets(op: Op, objects: &[f64], isolated: bool) -> Result<Targets, CommandError> {
-    let mut targets = Targets::new();
-    for &object in objects {
-        let object_name = text(object, prop(object, "name")?)?;
-        for slot in items(object, "material_slots")? {
-            let Some(material) = pointer(slot, "material")? else {
-                continue;
-            };
-            if !flag(material, "use_nodes")? {
-                continue;
-            }
-            let Some(tree) = pointer(material, "node_tree")? else {
-                continue;
-            };
-            let Some(node) = active_image_node(op, tree)? else {
-                continue;
-            };
-            let Some(image) = pointer(node, "image")? else {
-                continue;
-            };
-            let name = text(image, prop(image, "name_full")?)?;
-            if text(image, prop(image, "source")?)? == TILED {
-                if !isolated {
-                    continue;
+            flagged = Some(n);
+        } else if kind == "ShaderNodeGroup" {
+            if let Some(group) = n.opt("node_tree")? {
+                if Some(n.0) == active {
+                    active_group = Some(group);
+                } else {
+                    groups.push(group);
                 }
-                return Err(invalid(format!(
-                    "bake would write the tiled image '{name}' of object '{object_name}'"
-                )).with_hint(
-                    "A UDIM's tiles cannot cross an isolated bake; save the UDIM, or run the bake in the session that owns its pixels.",
-                ).with_details(json!({
-                    "image": name, "object": object_name, "material": text(material,prop(material,"name")?)?,
-                })));
             }
-            targets.entry(name).or_insert_with(|| object_name.clone());
+        } else if kind.starts_with("ShaderNodeTex") && kind != "ShaderNodeTexCoord" {
+            first.get_or_insert(n);
         }
     }
-    Ok(targets)
+    if let Some(group) = active_group
+        && let Some(node) = active_texture(group, depth + 1)?
+    {
+        return Ok(Some(node));
+    }
+    if flagged.is_some() {
+        return Ok(flagged);
+    }
+    for group in groups {
+        if let Some(n) = active_texture(group, depth + 1)?
+            && (first.is_none() || n.boolean("show_texture")?)
+        {
+            return Ok(Some(n));
+        }
+    }
+    Ok(first)
+}
+
+/// In pixel space, each integer scan line here passes through texel
+/// centres. Intersect it with the three edges and test the first possible
+/// centre, rather than walking every pixel in a large bounding box.
+fn covers(uv: [[f32; 2]; 3], w: u32, h: u32) -> bool {
+    use glam::DVec2;
+    let t = uv.map(|[x, y]| DVec2::new(x as f64 * w as f64 - 0.5, y as f64 * h as f64 - 0.5));
+    if !t.iter().all(|p| p.is_finite()) || (t[1] - t[0]).perp_dot(t[2] - t[0]) == 0. {
+        return false;
+    }
+    let lo = t[0].min(t[1]).min(t[2]).ceil().max(DVec2::ZERO);
+    let hi = t[0]
+        .max(t[1])
+        .max(t[2])
+        .floor()
+        .min(DVec2::new(w as f64 - 1., h as f64 - 1.));
+    if !lo.cmple(hi).all() {
+        return false;
+    }
+    for y in lo.y as u32..=hi.y as u32 {
+        let y = y as f64;
+        let (mut left, mut right) = (f64::INFINITY, f64::NEG_INFINITY);
+        for [a, b] in [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]] {
+            if a.y == b.y || y < a.y.min(b.y) || y > a.y.max(b.y) {
+                continue;
+            }
+            let x = a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x);
+            left = left.min(x);
+            right = right.max(x);
+        }
+        if left.ceil().max(lo.x) <= right.min(hi.x) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) type Targets = BTreeMap<String, std::collections::BTreeSet<String>>;
+
+/// Union slots sharing a target on this object only. A covered atlas
+/// island on a different object must not satisfy this object's check.
+fn object_targets(
+    ob: R,
+    op: Op,
+    layer: &str,
+    isolated: bool,
+    targets: &mut Targets,
+) -> Result<(), CommandError> {
+    if ob.string("type").map_err(invalid)? != "MESH" {
+        return Ok(());
+    }
+    let object = ob.string("name").map_err(invalid)?;
+    let mesh = ob.ptr("data").map_err(invalid)?;
+    mesh.invoke("calc_loop_triangles").map_err(invalid)?;
+    let triangles = mesh.ptr("loop_triangles").map_err(invalid)?;
+    let slots = ob
+        .ptr("material_slots")
+        .and_then(R::items)
+        .map_err(invalid)?;
+    let indices = triangles.ints("material_index", 1).map_err(invalid)?;
+    let mut used = vec![false; slots.len()];
+    for &i in &indices {
+        if let Some(v) = used.get_mut(i as usize) {
+            *v = true;
+        }
+    }
+    let mut names = vec![None; slots.len()];
+    let mut pending = BTreeMap::new();
+    for (i, slot) in slots.into_iter().enumerate() {
+        if !used[i] {
+            continue;
+        }
+        let Some(mat) = slot.opt("material").map_err(invalid)? else {
+            continue;
+        };
+        let Some(tree) = mat.opt("node_tree").map_err(invalid)? else {
+            continue;
+        };
+        let Some(node) = active_texture(tree, 0).map_err(invalid)? else {
+            continue;
+        };
+        if !IMAGE_NODES.contains(&node.string("bl_idname").map_err(invalid)?.as_str())
+            || (op == Op::Bake && !node.boolean("select").map_err(invalid)?)
+        {
+            continue;
+        }
+        let Some(image) = node.opt("image").map_err(invalid)? else {
+            continue;
+        };
+        let image = image.opt("original").map_err(invalid)?.unwrap_or(image);
+        let name = image.string("name_full").map_err(invalid)?;
+        if image.string("source").map_err(invalid)? == TILED {
+            if !isolated {
+                continue;
+            }
+            return Err(invalid(format!("bake would write the tiled image '{name}' of object '{object}' (UDIM)"))
+                .with_hint("UDIM tiles cannot cross an isolated bake.")
+                .with_details(json!({"image":name,"object":object,"material":mat.string("name").map_err(invalid)?})));
+        }
+        let size = image.array("size").map_err(invalid)?;
+        let [w, h] = size[..] else {
+            return Err(invalid("missing image dimensions"));
+        };
+        targets
+            .entry(name.clone())
+            .or_default()
+            .insert(object.clone());
+        pending.insert(name.clone(), (w as u32, h as u32));
+        names[i] = Some(name);
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let layers = mesh.ptr("uv_layers").map_err(invalid)?;
+    let layer = if layer.is_empty() {
+        layers.opt("active")
+    } else {
+        layers.named(layer)
+    }
+    .map_err(invalid)?;
+    if let Some(layer) = layer {
+        let uv = layer
+            .ptr("uv")
+            .and_then(|v| v.floats("vector", 2))
+            .map_err(invalid)?;
+        let corners = triangles.ints("loops", 3).map_err(invalid)?;
+        for (&i, tri) in indices.iter().zip(corners.as_chunks::<3>().0) {
+            let Some(Some(name)) = names.get(i as usize) else {
+                continue;
+            };
+            if let Some(&(w, h)) = pending.get(name)
+                && covers(tri.map(|j| uv.as_chunks::<2>().0[j as usize]), w, h)
+            {
+                pending.remove(name);
+                if pending.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    if let Some((name, _)) = pending.first_key_value() {
+        return Err(empty(name, &object, "no UV texel centres covered"));
+    }
+    Ok(())
 }
 
 pub fn validate(engine: &BlenderEngine, args: &Value) -> Result<(), CommandError> {
@@ -488,19 +647,26 @@ pub(crate) fn plan(
     let op = Op::parse(op)?;
     crate::mirror::with_scope(|| {
         let selected = if op == Op::Bake {
-            match settings(engine, args) {
-                Ok(selected) => selected,
-                // A local bake may legitimately write vertex colours or external files.
-                Err(_) if !isolated => return Ok(Targets::new()),
-                Err(e) => return Err(e),
-            }
+            let Some(selected) = settings(engine, args, isolated)? else {
+                return Ok(Targets::new());
+            };
+            selected
         } else {
             false
         };
         if isolated {
             check_dirty_images()?;
         }
-        targets(op, &baked_objects(selected, overrides)?, isolated)
+        let graph = R::context()
+            .and_then(|c| c.call("evaluated_depsgraph_get", &[]))
+            .map_err(invalid)?;
+        let mut out = Targets::new();
+        let layer = args["uv_layer"].as_str().unwrap_or("");
+        for ob in baked_objects(selected, overrides)? {
+            let evaluated = R(ob).call("evaluated_get", &[graph]).map_err(invalid)?;
+            object_targets(evaluated, op, layer, isolated, &mut out)?;
+        }
+        Ok(out)
     })
 }
 
@@ -549,20 +715,6 @@ pub(crate) fn run(
             .map_err(crate::handlers::session::map_shim_err)?;
     }
     let targets = plan(eng, op, args, overrides, isolated)?;
-    let clear = args
-        .get("use_clear")
-        .cloned()
-        .or_else(|| crate::handlers::scene::rna_opt(eng, "scene.render.bake.use_clear"))
-        == Some(Value::Bool(true));
-    // is_dirty is not a write receipt: a dirty input stays dirty on a no-op.
-    let mut before = BTreeMap::new();
-    let selected = |name: &str, _: &Image| targets.contains_key(name);
-    crate::mirror::with_scope(|| {
-        visit_pixels(None, selected, |name, pixels| {
-            before.insert(name.to_owned(), blake3::hash(bytemuck::cast_slice(pixels)));
-            Ok(())
-        })
-    })?;
     let raw = eng
         .op_call_json(op, &args.to_string(), Some(&overrides.to_string()))
         .map_err(crate::handlers::session::map_shim_err)?;
@@ -573,21 +725,48 @@ pub(crate) fn run(
                 "bake wrote 0 texels: no active image target. Select the target Image Texture node on each baked material.",
             ));
         }
-        crate::mirror::with_scope(|| {
-            visit_pixels(output, selected, |name, pixels| {
-                let object = &targets[name];
-                if before.remove(name) == Some(blake3::hash(bytemuck::cast_slice(pixels))) {
-                    return Err(empty(name, object, "unchanged pixels"));
-                }
-                if clear && pixels.iter().all(|&v| v == 0.) {
-                    return Err(empty(name, object, "only cleared pixels"));
-                }
-                Ok(())
-            })
-        })?;
-        if let Some((name, _)) = before.first_key_value() {
-            return Err(empty(name, &targets[name], "missing buffer"));
+        if let Some(dir) = output {
+            crate::mirror::with_scope(|| capture(dir, |name, _| targets.contains_key(name)))?;
         }
     }
     Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_second_write_restores_both_images_and_dimensions() {
+        let mut destinations = [((1, 2), 3), ((2, 1), 4)];
+        let before = destinations;
+        let mut transfers = before
+            .iter()
+            .enumerate()
+            .map(|(i, &(old_size, byte))| Transfer {
+                image: Image {
+                    handle: i as f64,
+                    pixels: 0,
+                    size: 0,
+                    dirty: true,
+                    tiled: false,
+                    live: true,
+                },
+                pixels: vec![9],
+                size: (3, 3),
+                old: vec![byte],
+                old_size,
+            })
+            .collect::<Vec<_>>();
+        let result = transfer_all(&mut transfers, |im, size, bytes| {
+            let i = im.handle as usize;
+            destinations[i] = (size, bytes[0]);
+            if i == 1 && bytes[0] == 9 {
+                return Err(invalid("interrupted"));
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(destinations, before);
+    }
 }

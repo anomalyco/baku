@@ -506,7 +506,7 @@ MCP primer
   Pixels: const px=new Float32Array(im.pixels.length); im.pixels.foreach_get(px), not Array.from.
   Save with await ba.image.save({image:im.name,path}), not im.save().
   Data maps: add raw:true to bypass the view transform. PNG bit_depth:8 (default) or 16;
-  EXR 16 (half) or 32 (default). Bakes refresh the view layer and check target pixels.
+  EXR 16 (half) or 32 (default). Bakes refresh the view layer and check UV texel-centre coverage.
   bpy.ops.export_scene.gltf uses the native exporter.
   Binary glTF: .glb path, omit format. To append:
   const got=D.libraries.load(path,{objects:[name]}); C.scene.collection.objects.link(got.objects[0]);
