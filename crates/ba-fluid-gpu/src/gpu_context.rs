@@ -143,6 +143,10 @@ fn create_instance() -> wgpu::Instance {
     let backends = wgpu::Backends::from_env().unwrap_or(default_backends);
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = backends;
+    #[cfg(windows)]
+    if let Some(compiler) = wgpu::Dx12Compiler::from_env() {
+        desc.backend_options.dx12.shader_compiler = compiler;
+    }
     wgpu::Instance::new(desc)
 }
 

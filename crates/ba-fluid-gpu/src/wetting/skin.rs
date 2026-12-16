@@ -1,4 +1,4 @@
-//! A sticky static triangle mesh is wetted on its own welded topology. One
+//! A sticky triangle mesh is wetted on its own welded topology. One
 //! state per vertex of a refined copy replaces a texel chart per triangle,
 //! so contact, runoff and the contact line cross every edge of the input.
 use crate::{
@@ -217,47 +217,7 @@ pub(super) fn refine(m: &TriangleMeshData, d: &DomainConfig, edge: f32) -> Optio
         },
     })
 }
-/// One triangle and the bounds of the subtree that starts with it.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Node {
-    pub tri: u32,
-    pub lo: Vec3,
-    pub hi: Vec3,
-    pub end: u32,
-}
-
-// Preorder BVH with a stackless skip pointer: no per-particle loop over
-// the whole triangle soup.
-fn index(nodes: &mut [Node], base: usize) {
-    if nodes.is_empty() {
-        return;
-    }
-    let mut lo = Vec3::splat(f32::INFINITY);
-    let mut hi = -lo;
-    for n in nodes.iter() {
-        lo = lo.min(n.lo);
-        hi = hi.max(n.hi);
-    }
-    let extent = hi - lo;
-    let axis = if extent.x >= extent.y.max(extent.z) {
-        0
-    } else if extent.y >= extent.z {
-        1
-    } else {
-        2
-    };
-    let middle = nodes.len() / 2;
-    nodes.select_nth_unstable_by(middle, |a, b| {
-        (a.lo[axis] + a.hi[axis]).total_cmp(&(b.lo[axis] + b.hi[axis]))
-    });
-    nodes.swap(0, middle);
-    let (left, right) = nodes[1..].split_at_mut(middle);
-    index(left, base + 1);
-    index(right, base + 1 + middle);
-    nodes[0].lo = lo;
-    nodes[0].hi = hi;
-    nodes[0].end = (base + nodes.len()) as u32;
-}
+use crate::collider::{Node, mesh_bvh};
 
 /// Derived from the mesh alone; never stored with a cache.
 #[derive(Debug, Default)]
@@ -336,24 +296,7 @@ impl Topology {
     }
 
     pub(super) fn bvh(&self, m: &TriangleMeshData) -> &[Node] {
-        self.bvh.get_or_init(|| {
-            let mut nodes = m
-                .triangles
-                .iter()
-                .enumerate()
-                .map(|(i, t)| {
-                    let [a, b, c] = t.map(|i| Vec3::from(m.vertices[i as usize]));
-                    Node {
-                        tri: i as u32,
-                        lo: a.min(b).min(c),
-                        hi: a.max(b).max(c),
-                        end: 0,
-                    }
-                })
-                .collect::<Vec<_>>();
-            index(&mut nodes, 0);
-            nodes
-        })
+        self.bvh.get_or_init(|| mesh_bvh(&m.vertices, &m.triangles))
     }
 }
 
@@ -391,6 +334,7 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 
 #[derive(Debug)]
 struct Part {
+    gravity: Vec3,
     h: Vec<f32>,
     wet: Vec<f32>,
     /// Film a full contact leaves behind: lanes that persist down a wall.
@@ -408,6 +352,7 @@ impl Part {
     fn new(m: &TriangleMeshData, t: &Topology, gravity: Vec3, seed: u32) -> Self {
         let n = m.vertices.len();
         let mut part = Self {
+            gravity,
             h: vec![0.; n],
             wet: vec![0.; n],
             depth: Vec::with_capacity(n),
@@ -416,7 +361,6 @@ impl Part {
             down: Vec::new(),
             delta: vec![0.; n],
         };
-        part.start.push(0);
         for i in 0..n {
             let p = Vec3::from(m.vertices[i]);
             let normal = t.normals[i];
@@ -427,9 +371,25 @@ impl Part {
                 0.68 * retention(q, seed) + 0.32 * retention(q * 2.7, seed.wrapping_add(3049));
             part.depth
                 .push(0.00016 + (0.0018 - 0.00016) * smoothstep(0.22, 0.80, pin));
+        }
+        part.set_gravity(m, t, gravity);
+        part
+    }
+
+    // Keep film and pinning in material coordinates. Only rebuild the
+    // downhill stencil when rotation changes gravity in that frame.
+    fn set_gravity(&mut self, m: &TriangleMeshData, t: &Topology, gravity: Vec3) {
+        self.gravity = gravity;
+        self.down.clear();
+        self.rate.clear();
+        self.start.clear();
+        self.start.push(0);
+        for (i, &vertex) in m.vertices.iter().enumerate() {
+            let p = Vec3::from(vertex);
+            let normal = t.normals[i];
             let slope = gravity - normal * gravity.dot(normal);
             let pull = slope.length();
-            let first = part.down.len();
+            let first = self.down.len();
             let mut total = 0.;
             let mut reach = 0.;
             if pull > 1e-4 {
@@ -438,23 +398,22 @@ impl Part {
                     let along = e.normalize_or_zero().dot(slope / pull).max(0.);
                     let w = along * along;
                     if w > 1e-4 {
-                        part.down.push((j, w));
+                        self.down.push((j, w));
                         total += w;
                         reach += w * e.length();
                     }
                 }
             }
-            for (j, w) in &mut part.down[first..] {
+            for (j, w) in &mut self.down[first..] {
                 *w *= t.areas[i] / (total * t.areas[*j as usize].max(1e-12));
             }
-            part.rate.push(if total > 0. {
+            self.rate.push(if total > 0. {
                 pull * RUNOFF * total / reach.max(1e-6)
             } else {
                 0.
             });
-            part.start.push(part.down.len() as u32);
+            self.start.push(self.down.len() as u32);
         }
-        part
     }
 
     /// `cells` arrive holding the recent contact in x; they leave as
@@ -507,14 +466,13 @@ pub(crate) struct Film {
 }
 
 impl Film {
-    /// `skins` are (first texel, mesh, topology) in chart order.
+    /// `skins` are (first texel, mesh, topology, local gravity) in chart order.
     pub(super) fn advance(
         &mut self,
-        skins: &[(usize, &TriangleMeshData, &Topology)],
+        skins: &[(usize, &TriangleMeshData, &Topology, Vec3)],
         cells: &mut [[f32; 4]],
         frame: u32,
         dt: f32,
-        gravity: Vec3,
     ) {
         let stale = self.parts.len() != skins.len()
             || frame < self.frame
@@ -528,14 +486,17 @@ impl Film {
             self.parts = skins
                 .iter()
                 .enumerate()
-                .map(|(i, (_, m, t))| {
-                    Part::new(m, t, gravity, 1_597_334_677_u32.wrapping_mul(i as u32 + 1))
+                .map(|(i, (_, m, t, gravity))| {
+                    Part::new(m, t, *gravity, 1_597_334_677_u32.wrapping_mul(i as u32 + 1))
                 })
                 .collect();
         }
         let elapsed = (frame - self.frame) as f32 * dt;
         self.frame = frame;
-        for (part, (offset, ..)) in self.parts.iter_mut().zip(skins) {
+        for (part, (offset, mesh, topology, gravity)) in self.parts.iter_mut().zip(skins) {
+            if part.gravity != *gravity {
+                part.set_gravity(mesh, topology, *gravity);
+            }
             let cells = &mut cells[*offset..*offset + part.h.len()];
             if elapsed > 0. {
                 part.step(cells, elapsed);

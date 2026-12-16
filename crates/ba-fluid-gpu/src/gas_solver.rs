@@ -1991,6 +1991,11 @@ fn pack_colliders(colliders: &[Collider]) -> FluidResult<Vec<GpuColliderPrim>> {
     let mut prims = Vec::new();
     for collider in colliders {
         collider.validate()?;
+        if collider.keyed_mesh().is_some() {
+            return Err(FluidError::InvalidConfig(
+                "animated colliders require mode: liquid".into(),
+            ));
+        }
         if let Some(prim) = collider.to_gpu_prim() {
             prims.push(prim);
         }

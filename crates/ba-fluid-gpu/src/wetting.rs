@@ -125,7 +125,7 @@ pub(crate) fn bind(receivers: &[Receiver], colliders: &[Collider]) -> FluidResul
     for entry in receivers {
         let mut available = colliders
             .iter()
-            .filter(|c| c.enabled && c.shape.is_analytic())
+            .filter(|c| c.has_descriptor())
             .enumerate()
             .filter(|(_, c)| c.id == entry.collider);
         let Some((index, c)) = available.next() else {
@@ -164,12 +164,16 @@ pub(crate) fn automatic(
     let mut reserve = film.map_or(0, |f| {
         u64::from(f.resolution[0]) * u64::from(f.resolution[1]) * 56
     });
+    // A moving mesh needs one immutable BVH, not a full frozen grid.
+    reserve += colliders
+        .iter()
+        .filter_map(Collider::keyed_mesh)
+        .map(|mesh| mesh.triangles.len() as u64 * size_of::<crate::GpuColliderPrim>() as u64)
+        .sum::<u64>();
     if colliders
         .iter()
-        .any(|c| c.enabled && !c.shape.is_analytic())
-        && colliders
-            .iter()
-            .any(|c| c.enabled && !c.keyframes.is_empty())
+        .any(|c| c.enabled && !c.shape.is_analytic() && c.keyframes.is_empty())
+        && colliders.iter().any(|c| c.enabled && c.keyframes.len() > 1)
     {
         reserve += domain.total_cells().unwrap_or(0) * 32;
     }
@@ -209,7 +213,7 @@ pub(crate) fn assign_ranges(charts: &[Chart], prims: &mut [crate::GpuColliderPri
     for (i, c) in charts
         .iter()
         .enumerate()
-        .take_while(|(_, c)| c.primitive != u32::MAX)
+        .take_while(|(_, c)| c.mesh().is_none())
     {
         let range = &mut prims[c.primitive as usize].kind_flags[3];
         let start = if *range == 0 { i as u32 } else { *range >> 16 };
@@ -237,7 +241,7 @@ pub(crate) fn triangles(charts: &[Chart], domain: &DomainConfig) -> Vec<GpuChart
                 GpuChart {
                     // No sample is at u32::MAX: the search in
                     // advance_wetting stays among the charts before these.
-                    span: [u32::MAX, u32::MAX, offset + a, offset + b],
+                    span: [chart.primitive, u32::MAX, offset + a, offset + b],
                     origin: p(a).extend(0.).to_array(),
                     u: (p(b) - p(a)).extend(0.).to_array(),
                     v: (p(c) - p(a)).extend(0.).to_array(),
@@ -272,18 +276,14 @@ pub(crate) fn advance_skins(
     let mut skins = Vec::new();
     for chart in charts {
         if let Some((mesh, topology)) = chart.skin() {
-            skins.push((offset, mesh, topology));
+            let pose = chart.owner.pose(frame.into(), domain.frame_dt());
+            let gravity = pose.rotation.conjugate() * Vec3::from(domain.gravity);
+            skins.push((offset, mesh, topology, gravity));
         }
         offset += chart.cells();
     }
     if !skins.is_empty() && cells.len() >= offset {
-        film.advance(
-            &skins,
-            cells,
-            frame,
-            domain.frame_dt(),
-            Vec3::from(domain.gravity),
-        );
+        film.advance(&skins, cells, frame, domain.frame_dt());
     }
 }
 

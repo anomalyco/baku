@@ -3467,3 +3467,91 @@ fn sealed_dye_transport() {
     .seed(0x0570_0004)
     .check();
 }
+
+#[tear_pbt::test(profile = "pr")]
+fn fine_surface_resource_boundary() {
+    use ba_fluid_gpu::config::SurfaceFallback;
+    property(r#gen::u32_range(40..=212), |_, side| {
+        let mut d = DomainConfig {
+            resolution: [side, side - 3, side + 1],
+            ..Default::default()
+        };
+        d.memory_budget.max_vram_bytes = u64::MAX;
+        let tiles: u64 = d
+            .resolution
+            .into_iter()
+            .map(|n| u64::from(n.div_ceil(4)))
+            .product();
+        let scratch = (tiles + 1) * 8192 + (2 * tiles + 1) * 4;
+        let total = d.estimate_vram_bytes();
+        d.memory_budget.max_vram_bytes = total;
+        prop_assert_eq!(d.surface_fallback(scratch, scratch), None);
+        d.memory_budget.max_vram_bytes -= 1;
+        let budget = d.surface_fallback(scratch, scratch).unwrap();
+        prop_assert!(matches!(budget, SurfaceFallback::Budget { .. }));
+        prop_assert!(budget.fix_hint().contains("max_vram_bytes"));
+        for (a, b, field) in [
+            (scratch - 1, scratch, "max_storage_buffer_binding_size"),
+            (scratch, scratch - 1, "max_buffer_size"),
+        ] {
+            let reason = d.surface_fallback(a, b).unwrap();
+            prop_assert!(reason.to_string().contains(field));
+            prop_assert!(reason.to_string().contains(&(scratch - 1).to_string()));
+            prop_assert!(!reason.fix_hint().contains("max_vram_bytes"));
+            d.memory_budget.max_vram_bytes = u64::MAX;
+            prop_assert_eq!(d.surface_fallback(a, b), Some(reason));
+        }
+    })
+    .property_id("P-FLUID-SURFACE-LIMIT")
+    .check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn rigid_mesh_contact_frame() {
+    use ba_fluid_gpu::collider::ColliderKeyframe;
+    use glam::{Quat, Vec3};
+    property(r#gen::u32_range(1..=999), |_, sample| {
+        let t = sample as f32 / 1000.;
+        let theta = 5.8 * t - 2.9;
+        let shift = Vec3::new(t, -0.34, 0.1);
+        let axis = Vec3::new(1., t, 0.3).normalize();
+        let end = Quat::from_axis_angle(axis, theta);
+        let pivot = Vec3::new(-0.2, 0.1, 0.3);
+        let c = Collider {
+            shape: ColliderShape::TriangleMesh(cube_mesh([-0.5; 3], 1.)),
+            pivot: Some(pivot.to_array()),
+            keyframes: vec![
+                ColliderKeyframe {
+                    frame: 0,
+                    translation: [0.; 3],
+                    rotation: Quat::IDENTITY.to_array(),
+                },
+                ColliderKeyframe {
+                    frame: 10,
+                    translation: shift.to_array(),
+                    rotation: if sample % 2 == 0 { end } else { -end }.to_array(),
+                },
+            ],
+            ..valid_obstacle()
+        };
+        prop_assert!(c.validate().is_ok());
+        let frame = f64::from(sample) / 100.;
+        let pose = c.pose(frame, 0.1);
+        let q = Quat::from_axis_angle(axis, theta * t);
+        let local = Vec3::new(0.65, 0.1, 0.);
+        let r = q * (local - pivot);
+        let world = pivot + t * shift + r;
+        prop_assert!(pose.local(world).distance(local) < 1e-5);
+        let (normal, d) = pose.evaluate(&c.shape, world);
+        prop_assert!((d - 0.15).abs() < 1e-5);
+        prop_assert!(normal.distance(q * Vec3::X) < 1e-5);
+        let v = pose.velocity(world);
+        prop_assert!(v.distance(shift + (theta * axis).cross(r)) < 1e-5);
+        let at = |f| c.pose(f, 0.1).world(local);
+        prop_assert!(v.distance((at(frame + 0.005) - at(frame - 0.005)) / 0.001) < 0.002);
+        prop_assert!(at(10.).distance(at(10.01)) < 1e-5);
+        prop_assert_eq!(c.pose(10.01, 0.1).velocity(world), Vec3::ZERO);
+    })
+    .property_id("P-FLUID-MESH-TWIST")
+    .check();
+}

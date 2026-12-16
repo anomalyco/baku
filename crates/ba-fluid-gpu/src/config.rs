@@ -1222,6 +1222,35 @@ impl Default for DomainConfig {
     }
 }
 
+/// Why a requested half-pitch surface was lowered to the pressure pitch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SurfaceFallback {
+    #[error(
+        "fine surface scratch ({samples} samples including halo, {bytes} bytes including page tables) exceeds GPU {name} ({limit} bytes)"
+    )]
+    Device {
+        samples: u64,
+        bytes: u64,
+        name: &'static str,
+        limit: u64,
+    },
+    #[error(
+        "estimated scene allocation at scale 2 ({bytes} bytes) exceeds memory_budget.max_vram_bytes ({limit} bytes)"
+    )]
+    Budget { bytes: u64, limit: u64 },
+}
+
+impl SurfaceFallback {
+    pub fn fix_hint(self) -> &'static str {
+        match self {
+            Self::Device { .. } => "Reduce domain resolution or set meshing.surface_scale: 1.",
+            Self::Budget { .. } => {
+                "Lower the resolution, set meshing.surface_scale: 1 or raise memory_budget.max_vram_bytes."
+            }
+        }
+    }
+}
+
 impl DomainConfig {
     /// Uniform voxel size `dx` derived from the longest domain axis / resolution.
     pub fn voxel_size(&self) -> f32 {
@@ -1304,21 +1333,39 @@ impl DomainConfig {
     /// exceed either the scene budget or one adapter binding. Never shrink
     /// the MAC domain or silently publish a truncated surface.
     pub fn effective_surface_scale(&self, binding_limit: u64) -> u32 {
-        let scale = self.meshing.surface_scale;
-        if scale != 2 || !self.meshing.enabled || self.mode == SolverMode::Gas {
-            return scale;
-        }
-        let fine = self.bytes_at(2);
-        let coarse = self.bytes_at(1);
-        let largest = (self.surface_pages() + 1) * 512 * 16 + self.page_header_bytes();
-        if (fine > self.memory_budget.max_vram_bytes && coarse < fine)
-            || (largest > binding_limit
-                && self.total_cells().unwrap_or(u64::MAX).saturating_mul(16) <= binding_limit)
-        {
+        if self.surface_fallback(binding_limit, u64::MAX).is_some() {
             1
         } else {
-            2
+            self.meshing.surface_scale
         }
+    }
+
+    /// Use the same page count and byte layout as allocation. A hardware
+    /// constraint takes precedence: buying more scene budget cannot fix it.
+    pub fn surface_fallback(&self, binding: u64, buffer: u64) -> Option<SurfaceFallback> {
+        if self.meshing.surface_scale != 2 || !self.meshing.enabled || self.mode == SolverMode::Gas
+        {
+            return None;
+        }
+        let samples = (self.surface_pages() + 1) * 512;
+        let bytes = (samples * 16).saturating_add(self.page_header_bytes());
+        let limit = binding.min(buffer);
+        if bytes > limit && self.total_cells()?.saturating_mul(16) <= limit {
+            return Some(SurfaceFallback::Device {
+                samples,
+                bytes,
+                limit,
+                name: if binding <= buffer {
+                    "max_storage_buffer_binding_size"
+                } else {
+                    "max_buffer_size"
+                },
+            });
+        }
+        let bytes = self.bytes_at(2);
+        let limit = self.memory_budget.max_vram_bytes;
+        (bytes > limit && self.bytes_at(1) < bytes)
+            .then_some(SurfaceFallback::Budget { bytes, limit })
     }
 
     fn page_header_bytes(&self) -> u64 {

@@ -120,7 +120,8 @@ pub struct GpuGasEmitter {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 pub struct GpuColliderPrim {
-    /// `kind (0=Plane,1=Box,2=Sphere,3=Capsule,4=Cylinder), sticky(0/1), moving(0/1), pad`.
+    /// Kind (0..4 analytic, 5 keyed mesh), wall flags, keyed marker
+    /// (BVH root for meshes), packed wetting chart range.
     pub kind_flags: [u32; 4],
     /// `xyz` = center or plane unit normal, `w` = plane offset or radius.
     pub p0: [f32; 4],

@@ -1,3 +1,5 @@
+override MESH_GRID: bool = false;
+override KEYED_MESH: bool = false;
 override PHASES: bool = true;
 override AERATION: bool = true;
 // collider_sdf.wgsl
@@ -173,6 +175,108 @@ fn sdf_cylinder(p: vec3<f32>, prim: GpuColliderPrim) -> vec4<f32> {
   return vec4<f32>(n, d);
 }
 
+// A keyed descriptor's nonzero .z doubles as the root of a stackless
+// bind-space BVH in the immutable tail of prims (see collision_nodes).
+// Each node owns a triangle and a skip link to the end of its subtree.
+fn vertex_pseudo(bits: u32) -> vec3<f32> {
+  let v = vec3<u32>(bits, bits >> 10u, bits >> 20u);
+  return vec3<f32>(bitcast<vec3<i32>>(v << vec3<u32>(22u)) >> vec3<u32>(22u));
+}
+
+struct MeshClosest {
+  delta: vec3<f32>,
+  pseudo: vec3<f32>,
+}
+
+fn edge_point(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, edge: vec3<f32>,
+              va: u32, vb: u32) -> MeshClosest {
+  let e = b - a;
+  let t = clamp(dot(p - a, e) / max(dot(e, e), 1e-30), 0.0, 1.0);
+  var n = edge;
+  if (t <= 0.0) { n = vertex_pseudo(va); }
+  if (t >= 1.0) { n = vertex_pseudo(vb); }
+  return MeshClosest(p - a - t * e, n);
+}
+
+fn triangle_point(p: vec3<f32>, node: GpuColliderPrim) -> MeshClosest {
+  let a = node.vel_lin.xyz;
+  let b = node.vel_ang_adh.xyz;
+  let c = node.rotation.xyz;
+  let n = cross(b - a, c - a);
+  if (dot(n, cross(b - a, p - a)) >= 0.0 &&
+      dot(n, cross(c - b, p - b)) >= 0.0 &&
+      dot(n, cross(a - c, p - c)) >= 0.0) {
+    let unit = normalize(n);
+    return MeshClosest(unit * dot(unit, p - a), unit);
+  }
+  let ids = node.kind_flags.yzw;
+  var best = edge_point(p, a, b, node.pivot.xyz, ids.x, ids.y);
+  let bc = edge_point(p, b, c, node.translation.xyz, ids.y, ids.z);
+  if (dot(bc.delta, bc.delta) < dot(best.delta, best.delta)) { best = bc; }
+  let ca = edge_point(p, c, a, vec3<f32>(node.p0.w, node.p1.w, node.rotation.w), ids.z, ids.x);
+  if (dot(ca.delta, ca.delta) < dot(best.delta, best.delta)) { best = ca; }
+  return best;
+}
+
+fn box_delta(p: vec3<f32>, node: GpuColliderPrim) -> vec3<f32> {
+  return p - clamp(p, node.p0.xyz, node.p1.xyz);
+}
+
+// Descend toward the nearer child to seed an upper bound. Any vertex
+// of the selected leaf lies on the surface. The exact traversal below
+// still checks every subtree that might improve that distance.
+fn mesh_upper_bound(p: vec3<f32>, root: u32) -> f32 {
+  var k = root;
+  loop {
+    let end = prims[k].kind_flags.x;
+    if (k + 1u >= end) { break; }
+    k++;
+    let right = prims[k].kind_flags.x;
+    if (right < end) {
+      let a = box_delta(p, prims[k]);
+      let b = box_delta(p, prims[right]);
+      if (dot(b,b) < dot(a,a)) { k = right; }
+    }
+  }
+  let v = p - prims[k].vel_lin.xyz;
+  return dot(v,v) * 1.0001 + 1e-12;
+}
+
+fn mesh_distance(p: vec3<f32>, root: u32) -> vec4<f32> {
+  let first = prims[root];
+  let outside = box_delta(p, first);
+  let band = 4.0 * params.domain_min_dx.w;
+  // Outside the support band the box is a conservative lower bound for
+  // swept advancement. Never truncate the interior of a closed solid.
+  if (dot(outside, outside) > band * band) {
+    return vec4<f32>(normalize(outside), length(outside));
+  }
+  var best2 = SDF_FAR * SDF_FAR;
+  if (MESH_GRID) { best2 = mesh_upper_bound(p, root); }
+  var closest: MeshClosest;
+  var k = root;
+  while (k < first.kind_flags.x) {
+    let node = prims[k];
+    let lower = box_delta(p, node);
+    if (dot(lower, lower) >= best2) {
+      k = node.kind_flags.x;
+      continue;
+    }
+    k++;
+    let point = triangle_point(p, node);
+    let d2 = dot(point.delta, point.delta);
+    if (d2 < best2) {
+      best2 = d2;
+      closest = point;
+    }
+  }
+  let dist = sqrt(best2);
+  let side = select(1.0, -1.0, dot(closest.delta, closest.pseudo) < 0.0);
+  let normal = safe_normalize(side * closest.delta, safe_normalize(closest.pseudo, vec3<f32>(0.,0.,1.)));
+  return vec4<f32>(normal, side * dist);
+}
+
+
 fn evaluate_prim(kind: u32, prim: GpuColliderPrim, p: vec3<f32>) -> vec4<f32> {
   switch (kind) {
     case 0u: {
@@ -216,6 +320,10 @@ fn rigid_sdf(prim: GpuColliderPrim, p: vec3<f32>, t: f32) -> vec4<f32> {
   }
   let origin = prim.pivot.xyz + prim.translation.xyz - t * prim.vel_lin.xyz;
   let local = prim.pivot.xyz + rotate(vec4<f32>(-q.xyz, q.w), p - origin);
+  if (KEYED_MESH && prim.kind_flags.x == 5u) {
+    let mesh = mesh_distance(local, prim.kind_flags.z);
+    return vec4<f32>(rotate(q, mesh.xyz), mesh.w);
+  }
   let sd = evaluate_prim(prim.kind_flags.x, prim, local);
   return vec4<f32>(rotate(q, sd.xyz), sd.w);
 }
@@ -391,7 +499,8 @@ fn first_hit(p: vec3<f32>, v: vec3<f32>, remaining: f32, skin: f32) -> Contact {
         }
         break;
       }
-      let closing = approach + spin * r;
+      // Meshes need not be convex. Bound approach in every direction.
+      let closing = select(approach, length(rel), KEYED_MESH && prim.kind_flags.x == 5u) + spin * r;
       if (closing <= 0.0) { break; }
       time += gap / closing;
       if (time > remaining || time >= hit.time) { break; }
@@ -422,18 +531,18 @@ fn clear_centre(p: vec3<f32>, radius: f32) -> bool {
 }
 
 fn resolve_pinch(p: vec3<f32>, start: vec3<f32>, radius: f32) -> vec3<f32> {
-  if (clear_centre(p, radius)) { return p; }
-  if (clear_centre(start, radius)) { return start; }
-  let dx = params.domain_min_dx.w;
-  var r = 0.0625 * dx;
-  for (var ring = 0; ring < 6; ring++) {
-    for (var k = 0u; k < 27u; k++) {
+  // One query site: FXC inlines the whole distance traversal.
+  for (var step = 0u; step < 164u; step++) {
+    var q = p;
+    if (step == 1u) { q = start; }
+    if (step >= 2u) {
+      let k = (step - 2u) % 27u;
       if (k == 13u) { continue; }
+      let r = params.domain_min_dx.w * 0.0625 * f32(1u << ((step - 2u) / 27u));
       let d = vec3<f32>(f32(k % 3u), f32((k / 3u) % 3u), f32(k / 9u)) - vec3<f32>(1.0);
-      let q = p + r * d;
-      if (clear_centre(q, radius)) { return q; }
+      q += r * d;
     }
-    r *= 2.0;
+    if (clear_centre(q, radius)) { return q; }
   }
   return p;
 }
@@ -518,7 +627,7 @@ fn drift(start: vec3<f32>, velocity: vec3<f32>, radius: f32, secondary: bool) ->
       }
     }
   }
-  if (params.flags.x != 0u && (params.flags.w & 65535u) != 0u) {
+  if ((params.flags.w & 65535u) != 0u) {
     let band = radius + select(0.42 * dx, 0.04 * dx, secondary);
     if (grid_obs_sdf[cell_of(p)].w <= band + dx) { deposit_mesh(p, band, secondary); }
   }
@@ -684,11 +793,17 @@ fn deposit(i: u32, prim: GpuColliderPrim, point: vec3<f32>, normal: vec3<f32>,
 
 // A contact marks the three vertices of the skin triangle under it. The
 // film lives on the welded mesh, so nothing stops at a triangle edge.
-fn deposit_mesh(p: vec3<f32>, reach: f32, secondary: bool) {
+fn deposit_mesh(world: vec3<f32>, reach: f32, secondary: bool) {
   let end = arrayLength(&charts);
   var k = params.flags.w >> 16u;
   while (k < end) {
     let c = charts[k];
+    var p = world;
+    if (KEYED_MESH && c.span.x != 0xffffffffu) {
+      let prim = prims[params.flags.y + c.span.x];
+      let inv = vec4<f32>(-prim.rotation.xyz, prim.rotation.w);
+      p = prim.pivot.xyz + rotate(inv, world - prim.pivot.xyz - prim.translation.xyz);
+    }
     if (any(p < c.lo.xyz - vec3<f32>(reach)) || any(p > c.hi.xyz + vec3<f32>(reach))) {
       k = u32(c.lo.w);
       continue;

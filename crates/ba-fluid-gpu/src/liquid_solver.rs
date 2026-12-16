@@ -307,6 +307,8 @@ pub struct GpuLiquidSolver {
     whitewater_capacity: u32,
     counters: wgpu::Buffer,
     collider_prims: wgpu::Buffer,
+    // Descriptor slot -> root in the immutable tail of collider_prims.
+    mesh_roots: Vec<(usize, u32)>,
     collider_count: u32,
     collider_signature: u64,
     colliders_dirty: bool,
@@ -705,6 +707,7 @@ impl GpuLiquidSolver {
             whitewater_capacity,
             counters,
             collider_prims,
+            mesh_roots: Vec::new(),
             collider_count: 0,
             collider_signature: FNV_OFFSET,
             colliders_dirty: true,
@@ -769,21 +772,116 @@ impl GpuLiquidSolver {
         self.last_stats
     }
 
-    /// Uploads (or removes) the obstacle set and, for triangle meshes, their
-    /// CPU-rasterized narrow-band SDF.
-    ///
-    /// Disabled colliders and triangle meshes produce no [`GpuColliderPrim`]:
-    /// meshes travel through [`voxelize_triangle_meshes_cpu`] instead, and the
-    /// analytic pass unions the two fields on the next step. The GPU work itself
-    /// happens in the first substep of the next [`GpuLiquidSolver::step_frame`].
-    ///
-    /// # Errors
-    ///
-    /// * [`FluidError::InvalidGeometry`] from [`Collider::validate`].
-    /// * [`FluidError::InvalidConfig`] when more analytic primitives are
-    ///   supplied than the solver's primitive capacity.
+    /// Grow the primitive binding once for the bind-space BVHs. Specialize
+    /// only the two collision kernels, leaving static scenes on the original
+    /// pipeline and avoiding an extra storage binding on baseline devices.
+    fn upload_meshes(
+        &mut self,
+        colliders: &[Collider],
+        prims: &mut [GpuColliderPrim],
+    ) -> FluidResult<()> {
+        let count: u64 = colliders
+            .iter()
+            .filter_map(Collider::keyed_mesh)
+            .map(|m| m.triangles.len() as u64)
+            .sum();
+        if count == 0 {
+            self.mesh_roots.clear();
+            return Ok(());
+        }
+        let stride = size_of::<GpuColliderPrim>() as u64;
+        let bytes = (MAX_LIQUID_COLLIDERS as u64 + count) * stride;
+        let device = &self.ctx.device;
+        if bytes > self.collider_prims.size() {
+            let requested_bytes = self.resident_bytes + bytes - self.collider_prims.size();
+            let budget_bytes = self.domain.memory_budget.max_vram_bytes;
+            if requested_bytes > budget_bytes {
+                return Err(FluidError::MemoryBudgetExceeded {
+                    requested_bytes,
+                    budget_bytes,
+                    context: "moving mesh BVH".into(),
+                });
+            }
+            let limits = device.limits();
+            let buffer = create_buffer(
+                device,
+                "moving mesh BVH",
+                bytes,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                limits
+                    .max_buffer_size
+                    .min(limits.max_storage_buffer_binding_size),
+            )?;
+            let layout = self.pipelines.advect.get_bind_group_layout(0);
+            if self.collider_prims.size() == MAX_LIQUID_COLLIDERS as u64 * stride {
+                let module = compile_module(&self.ctx, "keyed mesh", crate::shaders::COLLIDER_SDF)?;
+                let pl = pipeline_layout(device, "moving mesh", &layout);
+                self.pipelines.collider_voxelize = specialized(
+                    device,
+                    "mesh voxelize",
+                    &pl,
+                    &module,
+                    "voxelize_colliders",
+                    &[("KEYED_MESH", 1.), ("MESH_GRID", 1.)],
+                )?;
+                self.pipelines.advect = specialized(
+                    device,
+                    "mesh drift",
+                    &pl,
+                    &module,
+                    "advect_particles",
+                    &[
+                        ("KEYED_MESH", 1.),
+                        ("PHASES", f64::from(self.palette.mixed())),
+                        ("AERATION", f64::from(self.whitewater_capacity > 0)),
+                    ],
+                )?;
+            }
+            self.binds.collider = collider_bindings(
+                device,
+                &layout,
+                self.max_substeps,
+                &BindingContext {
+                    particles: &self.particles,
+                    sort_scratch: &self.sort_scratch,
+                    sort_keys: &self.sort_keys,
+                    whitewater: &self.whitewater,
+                    use_secondaries: self.whitewater_capacity > 0,
+                    counters: &self.counters,
+                    collider_prims: &buffer,
+                    grid: &self.grid,
+                    uniforms: &self.uniforms,
+                    stride: self.uniform_stride,
+                },
+            );
+            self.collider_prims = buffer;
+            self.resident_bytes = requested_bytes;
+        }
+        let mut base = MAX_LIQUID_COLLIDERS as u32;
+        self.mesh_roots.clear();
+        for (slot, collider) in colliders.iter().filter(|c| c.has_descriptor()).enumerate() {
+            if let Some(mesh) = collider.keyed_mesh() {
+                let nodes = crate::collider::collision_nodes(mesh, base);
+                if nodes.is_empty() {
+                    return Err(FluidError::InvalidGeometry("empty moving mesh BVH".into()));
+                }
+                self.ctx.queue.write_buffer(
+                    &self.collider_prims,
+                    u64::from(base) * stride,
+                    cast_slice(&nodes),
+                );
+                self.mesh_roots.push((slot, base));
+                prims[slot].kind_flags[2] = base;
+                base += nodes.len() as u32;
+            }
+        }
+        Ok(())
+    }
+
+    /// Upload rigid descriptors, keyed mesh BVHs and the frozen CPU band.
     pub fn upload_colliders(&mut self, colliders: &[Collider]) -> FluidResult<()> {
         let mut prims = pack_colliders(colliders)?;
+        self.upload_meshes(colliders, &mut prims)?;
         wetting::assign_ranges(&self.charts, &mut prims);
         if prims.is_empty() {
             self.queue().write_buffer(
@@ -800,7 +898,9 @@ impl GpuLiquidSolver {
         // Rasterizing the mesh band costs one full-grid allocation, so only do
         // it when the collider set actually carries a triangle mesh.
         let has_mesh = colliders.iter().any(|collider| {
-            collider.enabled && matches!(&collider.shape, ColliderShape::TriangleMesh(_))
+            collider.enabled
+                && collider.keyframes.is_empty()
+                && matches!(&collider.shape, ColliderShape::TriangleMesh(_))
         });
         let real_cells = u64::from(self.real_dims[0])
             .saturating_mul(u64::from(self.real_dims[1]))
@@ -1531,6 +1631,9 @@ impl GpuLiquidSolver {
                         .iter()
                         .filter_map(|c| c.primitive_at(end, self.domain.frame_dt())),
                 );
+                for &(slot, root) in &self.mesh_roots {
+                    prims[base as usize + slot].kind_flags[2] = root;
+                }
                 wetting::assign_ranges(&self.charts, &mut prims[base as usize..]);
             }
             let params = GpuColliderParams {
@@ -2326,6 +2429,9 @@ fn collider_signature(colliders: &[Collider]) -> u64 {
         for v in [collider.adhesion_override, collider.friction_override] {
             hash = fnv_bytes(hash, &v.unwrap_or(-1.0).to_le_bytes());
         }
+        if let Some(pivot) = collider.pivot {
+            hash = fnv_bytes(hash, cast_slice(&pivot));
+        }
         for key in &collider.keyframes {
             hash = fnv_bytes(hash, &key.frame.to_le_bytes());
             hash = fnv_bytes(hash, cast_slice(&key.translation));
@@ -2358,18 +2464,18 @@ fn collider_signature(colliders: &[Collider]) -> u64 {
     hash
 }
 
-/// Validates `colliders` and packs the analytic ones into their GPU layout.
+/// Validates `colliders` and packs rigid descriptors into their GPU layout.
 fn pack_colliders(colliders: &[Collider]) -> FluidResult<Vec<GpuColliderPrim>> {
     let mut prims = Vec::new();
     for collider in colliders {
         collider.validate()?;
-        if let Some(prim) = collider.to_gpu_prim() {
+        if let Some(prim) = collider.primitive_at(0., 1.) {
             prims.push(prim);
         }
     }
     if prims.len() > MAX_LIQUID_COLLIDERS {
         return Err(FluidError::InvalidConfig(format!(
-            "{} analytic colliders exceed the {MAX_LIQUID_COLLIDERS}-primitive capacity",
+            "{} rigid colliders exceed the {MAX_LIQUID_COLLIDERS}-primitive capacity",
             prims.len()
         )));
     }
@@ -2880,6 +2986,46 @@ fn create_pipelines(
     })
 }
 
+fn collider_bindings(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    max_substeps: u32,
+    buffers: &BindingContext<'_>,
+) -> Vec<wgpu::BindGroup> {
+    let collider_size = size_of::<GpuColliderParams>() as u64;
+    let sim_size = size_of::<GpuSimParams>() as u64;
+    (0..max_substeps)
+        .map(|substep| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ba-fluid-gpu liquid collider bind"),
+                layout,
+                entries: &[
+                    ranged_binding(
+                        0,
+                        &buffers.uniforms.collider,
+                        u64::from(substep) * buffers.stride,
+                        collider_size,
+                    ),
+                    storage_binding(1, buffers.collider_prims),
+                    storage_binding(2, &buffers.grid.obs_sdf),
+                    storage_binding(3, &buffers.grid.obs_vel),
+                    ranged_binding(
+                        4,
+                        &buffers.uniforms.sim,
+                        u64::from(substep) * 3 * buffers.stride,
+                        sim_size,
+                    ),
+                    storage_binding(5, buffers.particles),
+                    storage_binding(6, buffers.whitewater),
+                    storage_binding(7, buffers.counters),
+                    storage_binding(8, &buffers.grid.wet_charts),
+                    storage_binding(9, &buffers.grid.wet_hits),
+                ],
+            })
+        })
+        .collect()
+}
+
 /// Builds every bind group once, at fixed buffer offsets.
 fn create_bindings(
     device: &wgpu::Device,
@@ -2891,7 +3037,6 @@ fn create_bindings(
     let sim_size = size_of::<GpuSimParams>() as u64;
     let pressure_size = size_of::<GpuPressureParams>() as u64;
     let sort_size = size_of::<GpuSortParams>() as u64;
-    let collider_size = size_of::<GpuColliderParams>() as u64;
 
     let substeps = usize::try_from(max_substeps).unwrap_or(1).max(1);
     let mut p2g = Vec::with_capacity(substeps);
@@ -3016,36 +3161,7 @@ fn create_bindings(
         }));
     }
 
-    let collider = (0..max_substeps)
-        .map(|substep| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ba-fluid-gpu liquid collider bind"),
-                layout: &layouts.collider,
-                entries: &[
-                    ranged_binding(
-                        0,
-                        &buffers.uniforms.collider,
-                        u64::from(substep) * buffers.stride,
-                        collider_size,
-                    ),
-                    storage_binding(1, buffers.collider_prims),
-                    storage_binding(2, &buffers.grid.obs_sdf),
-                    storage_binding(3, &buffers.grid.obs_vel),
-                    ranged_binding(
-                        4,
-                        &buffers.uniforms.sim,
-                        u64::from(substep) * 3 * buffers.stride,
-                        sim_size,
-                    ),
-                    storage_binding(5, buffers.particles),
-                    storage_binding(6, buffers.whitewater),
-                    storage_binding(7, buffers.counters),
-                    storage_binding(8, &buffers.grid.wet_charts),
-                    storage_binding(9, &buffers.grid.wet_hits),
-                ],
-            })
-        })
-        .collect();
+    let collider = collider_bindings(device, &layouts.collider, max_substeps, buffers);
     let wetting = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("wetting"),
         layout: &layouts.wetting,

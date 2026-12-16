@@ -21,7 +21,7 @@ pub(super) enum Layout {
     },
     /// One texel chart per triangle: caches written before 0.7.3.
     Triangle,
-    /// One state per vertex of a refined, welded copy of a static mesh.
+    /// One state per vertex of a refined, welded copy of a mesh in its bind pose.
     Skin,
     Mantle,
     Disk {
@@ -221,18 +221,47 @@ fn skin_resolution(vertices: usize) -> [u32; 2] {
 fn skins(domain: &DomainConfig, colliders: &[Collider], scale: f32) -> Vec<Chart> {
     colliders
         .iter()
-        .filter(|c| c.enabled && c.sticky)
-        .filter_map(|c| {
+        .filter(|c| c.enabled)
+        .scan(0u32, |next, c| {
+            let index = *next;
+            *next += u32::from(c.has_descriptor());
+            Some((index, c))
+        })
+        .filter(|(_, c)| c.sticky)
+        .filter_map(|(index, c)| {
             let ColliderShape::TriangleMesh(mesh) = &c.shape else {
                 return None;
             };
-            let refined = skin::refine(mesh, domain, PITCH * skin::EDGE_PER_PITCH * scale)?;
+            // A keyed surface can enter from outside the bind domain.
+            // Bound the inverse sweep by a sphere about its pivot; the
+            // distance to a linearly interpolated pivot peaks at a key.
+            let mut clip = domain.clone();
+            if !c.keyframes.is_empty() {
+                let pivot = Vec3::from(c.pivot.unwrap_or_default());
+                let radius = c
+                    .keyframes
+                    .iter()
+                    .map(|key| {
+                        let p = pivot + Vec3::from(key.translation);
+                        (Vec3::from(domain.domain_min) - p)
+                            .abs()
+                            .max((Vec3::from(domain.domain_max) - p).abs())
+                            .length()
+                    })
+                    .fold(0.0_f32, f32::max);
+                clip.domain_min = (pivot - radius).to_array();
+                clip.domain_max = (pivot + radius).to_array();
+            }
+            let refined = skin::refine(mesh, &clip, PITCH * skin::EDGE_PER_PITCH * scale)?;
             let mut chart = Chart::new(
-                u32::MAX,
+                if c.keyframes.is_empty() {
+                    u32::MAX
+                } else {
+                    index
+                },
                 Layout::Skin,
                 Collider {
                     shape: ColliderShape::TriangleMesh(refined.mesh),
-                    keyframes: Vec::new(),
                     sticky: true,
                     enabled: true,
                     ..c.clone()
@@ -256,7 +285,7 @@ pub(super) fn automatic(
     let mut primitive = 0;
     for c in colliders.iter().filter(|c| c.enabled) {
         let index = primitive;
-        primitive += u32::from(c.shape.is_analytic());
+        primitive += u32::from(c.has_descriptor());
         if !c.sticky {
             continue;
         }

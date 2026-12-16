@@ -1201,3 +1201,72 @@ fn m_fluid_v2_coupled_scenarios_and_watertightness() {
         }
     }
 }
+
+/// Impact at rest, withdraw the leaf, then seek the sealed cache in arbitrary order.
+#[tear_pbt::test(profile = "pr")]
+fn m_fluid_keyed_skin_replay() {
+    use ba_fluid_gpu::{
+        collider::TriangleMeshData,
+        sequence::{Layer, Output, Sequence},
+    };
+    use glam::{Quat, Vec3};
+    if !gpu_available() {
+        return;
+    }
+    property(r#gen::vec(r#gen::u32_range(4..=9), 3..=6), |_, seeks| {
+        let mut s = FluidSession::new();
+        let mut d = valid_domain(SolverMode::Liquid);
+        d.gravity = [0.;3];
+        d.fps = 60.;
+        d.resolution = [32;3];
+        s.init_domain(d).unwrap();
+        let leaf = Collider {
+            shape: ColliderShape::TriangleMesh(TriangleMeshData {
+                vertices:vec![[-0.3,-0.3,0.], [0.3,-0.3,0.], [0.3,0.3,0.], [-0.3,0.3,0.]],
+                triangles:vec![[0,1,2],[0,2,3]],
+            }),
+            keyframes: serde_json::from_value(serde_json::json!([
+                {"frame":4},
+                {"frame":9,"position":[0.06,0.,-0.12],"rotation":Quat::from_rotation_y(0.15).to_array()}
+            ])).unwrap(),
+            ..valid_obstacle()
+        };
+        s.add_obstacle(leaf).unwrap();
+        s.add_emitter(LiquidEmitter{
+            shape: LiquidEmitterShape::Sphere { center:[0.,0.,0.10],radius:0.05 },
+            initial_velocity: [0.,0.,-3.],
+            particles_per_cell:4,
+            ..valid_liquid_emitter()
+        }).unwrap();
+        let mut seq = Sequence::new(&s,1,9,Output {layers:Some(vec![Layer::Wetting]),..Default::default()}).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let dir = cache.path();
+        let mut contact = Vec::new();
+        for f in 1..=9 {
+            s.step_frame().unwrap();
+            seq.capture(&mut s,Layer::Wetting,f,Some(dir)).unwrap();
+            let cells = s.wetting_state().unwrap();
+            if f == 4 {
+                contact = cells.iter().enumerate().filter_map(|(i,v)| (v[3]>0.5).then_some(i)).collect();
+                prop_assert!(!contact.is_empty());
+            }
+            for &i in &contact {
+                prop_assert!(cells[i][3] > 0.45);
+            }
+        }
+        seq.seal(dir).unwrap();
+        let replay = Sequence::open(dir).unwrap();
+        for f in [9,4].into_iter().chain(seeks) {
+            let film = replay.load(dir,Layer::Wetting,f).unwrap();
+            prop_assert!(!film.mesh.is_empty());
+            prop_assert_eq!(film.mesh.open_boundary_stats(), (0,0));
+            let t = (f-4) as f32 / 5.;
+            let q = Quat::from_rotation_y(-0.15*t);
+            let shift = t * Vec3::new(0.06,0.,-0.12);
+            for pair in film.mesh.positions.as_chunks::<2>().0 {
+                let local = q * (Vec3::from(pair[1])-shift);
+                prop_assert!((local.z-0.00004).abs() < 1e-5);
+            }
+        }
+    }).runs(3).suppress_health_check(HealthCheck::TooSlow).property_id("M-FLUID-KEYED-SKIN").check();
+}

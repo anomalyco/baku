@@ -1332,8 +1332,12 @@ impl GpuMesher {
     pub fn new(ctx: Arc<GpuContext>, mut config: DomainConfig) -> FluidResult<Self> {
         config.validate()?;
 
-        let scale =
-            config.effective_surface_scale(ctx.device.limits().max_storage_buffer_binding_size);
+        let limits = ctx.device.limits();
+        let scale = config.effective_surface_scale(
+            limits
+                .max_storage_buffer_binding_size
+                .min(limits.max_buffer_size),
+        );
         config.meshing.surface_scale = scale;
         let [nx, ny, nz] = config.resolution.map(|n| n * scale);
         if nx < 2 || ny < 2 || nz < 2 {
@@ -1344,7 +1348,6 @@ impl GpuMesher {
 
         let dx = config.voxel_size() / scale as f32;
         let device = &ctx.device;
-        let limits = device.limits();
         if limits.max_storage_buffers_per_shader_stage < 8 {
             return Err(FluidError::GpuUnavailable(format!(
                 "Marching Cubes needs 8 storage buffers per compute stage, device allows {}",
@@ -1358,22 +1361,10 @@ impl GpuMesher {
         let (band, cells, active_capacity, header_bytes) = if scale == 2 {
             let [bx, by, bz] = [nx, ny, nz].map(|n| n.div_ceil(8));
             let total = bx * by * bz;
-            let allowed = limits
-                .max_storage_buffer_binding_size
-                .min(limits.max_buffer_size);
-            let budget = config.memory_budget.max_vram_bytes;
-            let max_pages = (allowed.saturating_sub(4 * (u64::from(total) + 1))
-                / (512 * SDF_FIXED_STRIDE + 4))
-                .saturating_sub(1);
-            let cap = config
-                .surface_pages()
-                .min(max_pages)
-                .min(budget / (64 * 512)) as u32;
-            if cap == 0 {
-                return Err(FluidError::InvalidConfig(
-                    "surface tile table exceeds the device limit".into(),
-                ));
-            }
+            // Never silently shrink a planned pool. The exact binding and
+            // scene budget were checked above; allocation checks below
+            // still reject a device that cannot support either pitch.
+            let cap = config.surface_pages() as u32;
             let pool = (u64::from(cap) + 1) * 512;
             (
                 [bx, by, total, cap],

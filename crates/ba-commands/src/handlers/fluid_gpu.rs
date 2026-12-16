@@ -386,7 +386,7 @@ pub fn run_gpu_fluid_bake(
     // A brand-new session is completely lazy: no instance, adapter or device exists
     // until step_frame. init_domain and add_* only validate and store plain data.
     let mut session = FluidSession::new();
-    session.init_domain(domain).map_err(fluid_error)?;
+    session.init_domain(domain.clone()).map_err(fluid_error)?;
     for emitter in liquid {
         session.add_emitter(emitter).map_err(fluid_error)?;
     }
@@ -640,6 +640,9 @@ pub fn run_gpu_fluid_bake(
     }
 
     let adapter = session.adapter_summary();
+    let fallback = adapter.as_ref().and_then(|gpu| {
+        domain.surface_fallback(gpu.max_storage_buffer_binding_size, gpu.max_buffer_size)
+    });
     let surface_scale = session.surface_scale();
     let surface_mm = voxel_mm / surface_scale as f32;
     let buffer_bytes = session.liquid_buffer_bytes();
@@ -778,12 +781,13 @@ pub fn run_gpu_fluid_bake(
     details["surface_scale"] = json!(surface_scale);
     details["requested_surface_scale"] = json!(requested_scale);
     if surface_scale < requested_scale
+        && let Some(reason) = fallback
         && let Some(warnings) = details["warnings"].as_array_mut()
     {
         warnings.push(json!({
             "code": "SURFACE_SCALE_FALLBACK",
-            "message": format!("meshing.surface_scale {requested_scale} did not fit the memory budget: the surface was built at scale {surface_scale} ({surface_mm} mm)"),
-            "fix_hint": "Lower the resolution or raise memory_budget.max_vram_bytes.",
+            "message": format!("meshing.surface_scale {requested_scale}: {reason}; the surface was built at scale {surface_scale} ({surface_mm} mm)"),
+            "fix_hint": reason.fix_hint(),
         }));
     }
 
@@ -2106,6 +2110,21 @@ mod tests {
         assert_eq!(plan.colliders[0].id, "collider_1");
         assert_eq!(plan.colliders[0].linear_velocity, [0.0, 0.0, 0.0]);
         assert!(plan.colliders[0].friction_override.is_none());
+    }
+
+    #[test]
+    fn keyed_mesh_aliases_share_the_rigid_clock() {
+        let colliders = colliders_from(&json!([{
+            "shape":{"type":"mesh","vertices":[[0,0,0],[1,0,0],[0,1,0]],"triangles":[[0,1,2]]},
+            "sticky":true,
+            "keyframes":[{"frame":1,"position":[1,0,0]}, {"frame":3,"translation":[2,0,0],"rotation":[0,0,0,1]}]
+        }])).unwrap();
+        let mesh = &colliders[0];
+        mesh.validate().unwrap();
+        assert!(mesh.sticky && matches!(&mesh.shape, ColliderShape::TriangleMesh(_)));
+        let pose = mesh.pose(2., 0.5);
+        assert_eq!(pose.translation.to_array(), [1.5, 0., 0.]);
+        assert_eq!(pose.linear_velocity.to_array(), [1., 0., 0.]);
     }
 
     #[test]

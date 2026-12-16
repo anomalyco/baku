@@ -112,6 +112,18 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
 - **P-DIFF-4** The diff does not depend on object or key order; `summary` counts agree with the
   lists.
 
+### GPU fluid (`tests/pbt_fluid_gpu.rs`, `tests/mbt_fluid_gpu.rs`)
+
+- **P-FLUID-SURFACE-LIMIT** Vary the domain across page boundaries. At exact fit,
+  retain half-pitch sampling. One byte short names the binding, allocation or
+  scene budget; raising the budget cannot erase a hardware limit.
+- **P-FLUID-MESH-TWIST** Vary off-centre rigid motion, fractional time and quaternion
+  sign. Check transformed distance, outward normal, point velocity against a
+  finite difference, and the stationary hold beyond the last key.
+- **M-FLUID-KEYED-SKIN** On a live GPU impact a welded leaf, withdraw and rotate
+  it, then reopen and seek the cache. Wet sample IDs persist and the closed
+  film's back vertices remain at the authored local offset on every seek.
+
 ### P-IMG imaging (`ba-imaging`)
 - **P-IMG-1** Contact sheet: `auto_cols` and sheet dimensions follow the documented formula, every
   tile lands in its cell (solid tiles probed by pixel), labels stay inside their tile, the pixel
