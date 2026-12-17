@@ -570,6 +570,8 @@ pub fn output_schema(spec: &CommandSpec) -> Value {
         props.remove("frame_reuse");
         if spec.name == "render.frame" {
             for key in [
+                "auto_camera",
+                "fallback_engine",
                 "canvas",
                 "border",
                 "render_window",

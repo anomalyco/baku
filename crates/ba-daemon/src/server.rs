@@ -93,6 +93,9 @@ pub(crate) struct Shared {
     /// so a request admitted before the close keeps the park waiting instead of running
     /// beside it.
     park_closed: Mutex<bool>,
+    /// Shutdown may win before commitment, but cannot acknowledge
+    /// deletion after a clean handoff has already won.
+    pub upgrade_committed: Mutex<bool>,
     /// Monotone count of admitted work (see [`Shared::work_sequence`]).
     work_seq: AtomicU64,
     pub streams: Mutex<BTreeMap<u64, Arc<Stream>>>,
@@ -149,6 +152,7 @@ impl Shared {
             in_flight: AtomicUsize::new(0),
             actor_wake: std::sync::OnceLock::new(),
             park_closed: Mutex::new(false),
+            upgrade_committed: Mutex::new(false),
             work_seq: AtomicU64::new(0),
             streams: Mutex::new(BTreeMap::new()),
             next_conn: AtomicU64::new(0),
@@ -702,7 +706,17 @@ fn connection_loop(
                         reply,
                     })
                     .is_ok()
-                && recv.recv().unwrap_or(false);
+                && loop {
+                    match recv.recv_timeout(KEEPALIVE_INTERVAL) {
+                        Ok(parked) => break parked,
+                        Err(RecvTimeoutError::Disconnected) => break false,
+                        Err(RecvTimeoutError::Timeout) => {
+                            if write_frame(&mut writer, &keepalive()).is_err() {
+                                break false;
+                            }
+                        }
+                    }
+                };
             let resp = respond(request_id, Ok(json!({"parked":parked})), started);
             if write_frame(&mut writer, &resp).is_err() {
                 break;
@@ -1127,7 +1141,15 @@ fn control_plane(
         ("session.shutdown", _) => {
             // Queued jobs are cancelled when the actor exits; the running one is
             // asked to stop so the daemon does not wait for a long render.
+            let committed = shared
+                .upgrade_committed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *committed {
+                return Some(respond(req.id.clone(), Err(parking_error(shared)), started));
+            }
             shared.stop_requested.store(true, Ordering::SeqCst);
+            drop(committed);
             shared.queue.cancel_running();
             cmd_jobs::stop_all();
             let _ = tx.send(ActorMsg::Wake);
@@ -1829,6 +1851,19 @@ mod tests {
         assert!(!shared.begin_park(), "a queued job still has work to run");
         let _ = shared.queue.cancel(&job.id);
         assert!(shared.begin_park(), "a cancelled job leaves nothing to run");
+    }
+
+    #[test]
+    fn shutdown_cannot_acknowledge_a_closed_upgrade() {
+        let shared = shared();
+        assert!(shared.begin_park());
+        *shared.upgrade_committed.lock().unwrap() = true;
+        let (mut client, _, handle) = connect(&shared);
+        let response = reply(&mut client, Request::new("session.shutdown", json!({})));
+        assert!(!response.ok);
+        assert!(!shared.stopping());
+        drop(client);
+        handle.join().unwrap();
     }
 
     #[test]

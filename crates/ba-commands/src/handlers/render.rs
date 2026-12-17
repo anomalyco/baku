@@ -1094,6 +1094,21 @@ fn activate_cycles_gpu_device(eng: &BlenderEngine) -> Result<String, CommandErro
     ))
 }
 
+fn first_scene_camera() -> Result<Option<String>, CommandError> {
+    use super::asset::{Handles, rna::R};
+    let read = || -> Result<Option<String>, String> {
+        let _handles = Handles::acquire()?;
+        let mut names = Vec::new();
+        for ob in R::context()?.ptr("scene")?.ptr("objects")?.items()? {
+            if ob.string("type")? == "CAMERA" {
+                names.push(ob.string("name")?);
+            }
+        }
+        Ok(names.into_iter().min())
+    };
+    read().map_err(|e| CommandError::new(ErrorCode::BlenderError, e))
+}
+
 fn frame_engine(requested: Option<&str>, fallback: bool) -> Option<&str> {
     match requested {
         Some(raw) => Some(ba_spec::deprecated::canonical_value(
@@ -2543,7 +2558,14 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         Some((_, simplify)) => *simplify,
         None => simplify_override.unwrap_or(-1),
     };
-    let samples = get_i32(params, "samples")?.unwrap_or(if preview.is_some() { 4 } else { 0 });
+    let samples = match get_i32(params, "samples")? {
+        Some(n) => n,
+        None if fallback => rna_i32(eng, "scene.eevee.taa_render_samples")
+            .filter(|n| *n > 0)
+            .unwrap_or(64),
+        None if preview.is_some() => 4,
+        None => 0,
+    };
     if samples != 0 {
         check_range("samples", samples, 1, SAMPLES_MAX)?;
     }
@@ -2593,19 +2615,24 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     } else {
         camera_used(eng, params, frame)?
     };
-    let camera = if camera_source.is_none() {
-        let name = super::scene::scene_view(eng)?
-            .of_type("CAMERA")
-            .into_iter()
-            .map(|ob| ob.name.clone())
-            .min()
-            .ok_or_else(|| {
-                CommandError::new(ErrorCode::InvalidState, "The scene has no camera")
-                    .with_hint("Add a camera or pass view:{location:[0,-5,2],target:[0,0,0]}.")
-            })?;
+    let auto_camera = camera_source.is_none();
+    let camera = if auto_camera {
+        let name = first_scene_camera()?.ok_or_else(|| {
+            CommandError::new(ErrorCode::InvalidState, "The scene has no camera")
+                .with_hint("Add a camera or pass view:{location:[0,-5,2],target:[0,0,0]}.")
+        })?;
         let guard = CameraOverride::through(eng, &name)?;
         camera_name = Some(name);
-        camera_source = Some("auto");
+        camera_source = Some("override");
+        Some(guard)
+    } else if camera_source == Some("marker") && rna_str(eng, "scene.camera").is_none() {
+        // Blender checks for a scene camera before evaluating shot markers.
+        let guard = CameraOverride {
+            eng,
+            scene_camera: None,
+            markers: Vec::new(),
+        };
+        set_camera_pointer(eng, "scene.camera", camera_name.as_deref())?;
         Some(guard)
     } else {
         CameraOverride::apply(eng, params)?
@@ -2832,7 +2859,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "stats": stats,
         "warnings": cpu_warning.iter().collect::<Vec<_>>(),
     });
-    if camera_source == Some("auto") {
+    if auto_camera {
         result["auto_camera"] = json!(camera_name);
     }
     if fallback {

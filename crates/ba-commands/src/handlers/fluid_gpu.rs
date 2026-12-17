@@ -459,8 +459,14 @@ fn check_map(path: &Path, overwrite: bool) -> std::io::Result<bool> {
 struct MapBatch {
     dirs: crate::file_rollback::CreatedDirs,
     staged: Vec<(tempfile::TempPath, PathBuf)>,
-    installed: Vec<(PathBuf, Option<tempfile::TempPath>)>,
+    installed: Vec<Installed>,
 }
+struct Installed {
+    path: PathBuf,
+    backup: Option<tempfile::TempPath>,
+    identity: (u64, u64, u64),
+}
+
 impl MapBatch {
     fn preflight(
         sequence: &Sequence,
@@ -570,6 +576,8 @@ impl MapBatch {
             .sort_by_key(|(_, path)| path.ends_with(MANIFEST));
         for (file, path) in self.staged.drain(..) {
             self.dirs.create(path.parent().unwrap())?;
+            let identity = crate::file_rollback::file_identity(&file)
+                .ok_or_else(|| std::io::Error::other("cannot identify staged cache file"))?;
             let backup = if check_map(&path, overwrite)? {
                 let saved =
                     tempfile::NamedTempFile::new_in(path.parent().unwrap())?.into_temp_path();
@@ -586,7 +594,11 @@ impl MapBatch {
                 }
                 return Err(e.error);
             }
-            self.installed.push((path, backup));
+            self.installed.push(Installed {
+                path,
+                backup,
+                identity,
+            });
         }
         Ok(())
     }
@@ -598,10 +610,20 @@ impl MapBatch {
 }
 impl Drop for MapBatch {
     fn drop(&mut self) {
-        for (path, backup) in self.installed.drain(..).rev() {
+        for Installed {
+            path,
+            backup,
+            identity,
+        } in self.installed.drain(..).rev()
+        {
+            // A competing publisher may already have replaced this name.
+            // Never roll their file back along with our own.
+            let ours = crate::file_rollback::file_identity(&path) == Some(identity);
             if let Some(saved) = backup {
-                let _ = Self::restore(saved, &path, true);
-            } else {
+                if let Err(error) = Self::restore(saved, &path, ours) {
+                    eprintln!("Cache rollback: {error}");
+                }
+            } else if ours {
                 let _ = std::fs::remove_file(path);
             }
         }
@@ -1500,42 +1522,48 @@ pub fn run_gpu_fluid_bake(
                 .map_err(|e| fluid_error(e.into()))?;
         }
     }
-    let mut tracked = Vec::new();
-    for (_, path) in &map_batch.staged {
-        check_map(path, overwrite).map_err(|e| fluid_error(e.into()))?;
-        if let Some(key) = ctx
-            .state
-            .before_file_write(path, ctx.config.file_rollback_max_bytes)?
-        {
-            tracked.push(key);
-        }
-    }
-    map_batch
-        .install(overwrite)
-        .map_err(|e| fluid_error(e.into()))?;
-    let publish_start = Instant::now();
-    let published = match playback {
-        Playback::Keyed => playback::keyed(
-            engine,
-            mesh_dir.expect("keyed bake stages its frames"),
-            &sequence,
-            &output_object,
-            &materials,
-        )?,
-        Playback::Last if !final_surfaces.is_empty() => playback::last(
-            engine,
-            &sequence,
-            &output_object,
-            final_surfaces,
-            &materials,
-        )?,
-        _ => vec![],
-    };
-    let volume_object = bind_volume(ctx, &sequence)?;
-    map_batch.commit();
-    for key in tracked {
-        ctx.state.after_file_write(&key);
-    }
+    let (published, volume_object, publish_start) =
+        crate::file_rollback::publication(ctx, |ctx, tracked| {
+            for (_, path) in &map_batch.staged {
+                if crate::file_rollback::file_identity(path).is_some_and(|(_, _, n)| n > 1) {
+                    return Err(validation(
+                        "Cache destination has multiple hard links",
+                        "Use a private cache file.",
+                    ));
+                }
+                check_map(path, overwrite).map_err(|e| fluid_error(e.into()))?;
+                if let Some(key) = ctx
+                    .state
+                    .before_file_write(path, ctx.config.file_rollback_max_bytes)?
+                {
+                    tracked.push(key);
+                }
+            }
+            map_batch
+                .install(overwrite)
+                .map_err(|e| fluid_error(e.into()))?;
+            let publish_start = Instant::now();
+            let published = match playback {
+                Playback::Keyed => playback::keyed(
+                    engine,
+                    mesh_dir.expect("keyed bake stages its frames"),
+                    &sequence,
+                    &output_object,
+                    &materials,
+                )?,
+                Playback::Last if !final_surfaces.is_empty() => playback::last(
+                    engine,
+                    &sequence,
+                    &output_object,
+                    final_surfaces,
+                    &materials,
+                )?,
+                _ => vec![],
+            };
+            let volume_object = bind_volume(ctx, &sequence)?;
+            map_batch.commit();
+            Ok((published, volume_object, publish_start))
+        })?;
     let publish_ms = round_ms(publish_start.elapsed().as_secs_f64() * 1000.0);
     let mut layers = sequence.summary();
     if mesh_dir.is_none() {
@@ -2931,6 +2959,21 @@ mod tests {
         }
         assert_eq!(std::fs::read(original).unwrap(), b"original");
         assert!(!root.path().join("new").exists());
+    }
+
+    #[test]
+    fn failed_playback_preserves_a_concurrent_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame.vdb");
+        let mut batch = MapBatch::default();
+        let temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        batch.staged.push((temp.into_temp_path(), path.clone()));
+        batch.install(false).unwrap();
+        let other = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        std::fs::write(other.path(), b"another publisher").unwrap();
+        other.persist(&path).unwrap();
+        drop(batch);
+        assert_eq!(std::fs::read(path).unwrap(), b"another publisher");
     }
 
     #[test]

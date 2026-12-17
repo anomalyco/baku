@@ -774,6 +774,11 @@ fn editable_mesh(name: &str) -> Result<(R, R), CommandError> {
         );
     }
     let mesh = ob.ptr("data").map_err(invalid)?;
+    if mesh.boolean("is_editmode").map_err(invalid)? {
+        return Err(invalid(
+            "The mesh is still being edited in another view layer",
+        ));
+    }
     if mesh.opt("shape_keys").map_err(invalid)?.is_some() {
         return Err(CommandError::new(
             ErrorCode::InvalidState,
@@ -919,15 +924,14 @@ fn sculpt(
 
 pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     crate::eval::flush(ctx.engine, ctx.state)?;
-    let mut mode = super::asset::ObjectModeGuard::enter(ctx.engine).map_err(invalid)?;
-    let out = crate::mirror::with_scope(|| {
-        let name = params["object"]
-            .as_str()
-            .ok_or_else(|| invalid("Expected object"))?;
-        let (ob, mesh) = editable_mesh(name)?;
-        LAST.with_borrow_mut(|topo| sculpt(ctx.engine, name, params, topo, ob, mesh))
-            .map_err(invalid)
-    })?;
+    let name = params["object"]
+        .as_str()
+        .ok_or_else(|| invalid("Expected object"))?;
+    let mut mode = super::asset::ObjectModeGuard::enter(ctx.engine, Some(name)).map_err(invalid)?;
+    let (ob, mesh) = editable_mesh(name)?;
+    let out = LAST
+        .with_borrow_mut(|topo| sculpt(ctx.engine, name, params, topo, ob, mesh))
+        .map_err(invalid)?;
     mode.restore().map_err(invalid)?;
     crate::eval::mark(ctx.state, crate::eval::Pending::Tagged);
     Ok(out)

@@ -23,55 +23,113 @@ pub(crate) fn switchable(mode: &str) -> bool {
 /// object with the same name is not the object whose mode we borrowed.
 pub(crate) struct ObjectModeGuard<'a> {
     engine: &'a BlenderEngine,
-    original: Option<(i32, String)>,
+    original: Option<Interaction>,
     _handles: Handles,
 }
 
+struct Interaction {
+    active: Option<i32>,
+    owner: i32,
+    mode: String,
+    selected: std::collections::BTreeSet<i32>,
+}
+
 impl<'a> ObjectModeGuard<'a> {
-    pub(crate) fn enter(engine: &'a BlenderEngine) -> Result<Self> {
+    pub(crate) fn enter(engine: &'a BlenderEngine, target: Option<&str>) -> Result<Self> {
         let mut guard = Self {
             engine,
             original: None,
             _handles: Handles::acquire()?,
         };
-        if let Some(ob) = Self::active()? {
-            let mode = ob.string("mode")?;
-            if switchable(&mode) {
-                guard.original = Some((ob.int("session_uid")?, mode));
-                super::set_mode(engine, "OBJECT")?;
+        let layer = R::context()?.ptr("view_layer")?.ptr("objects")?;
+        let active = layer.opt("active")?;
+        let mut owner = active.filter(|ob| ob.string("mode").is_ok_and(|mode| switchable(&mode)));
+        // RNA can make another object active without ending an edit
+        // session. Check the target's shared Mesh before raw writes.
+        if owner.is_none()
+            && let Some(name) = target
+            && let Some(ob) = layer.named(name)?
+        {
+            if switchable(&ob.string("mode")?) {
+                owner = Some(ob);
+            } else if ob.string("type")? == "MESH" && ob.ptr("data")?.boolean("is_editmode")? {
+                let mesh = ob.ptr("data")?.int("session_uid")?;
+                for candidate in layer.items()? {
+                    if candidate.string("mode")? == "EDIT"
+                        && candidate.string("type")? == "MESH"
+                        && candidate.ptr("data")?.int("session_uid")? == mesh
+                    {
+                        owner = Some(candidate);
+                        break;
+                    }
+                }
             }
         }
+        let Some(owner) = owner else { return Ok(guard) };
+        let mut selected = std::collections::BTreeSet::new();
+        for ob in layer.items()? {
+            if ob.call_bool("select_get")? {
+                selected.insert(ob.int("session_uid")?);
+            }
+        }
+        if !owner.call_bool("visible_get")? {
+            return Err("Cannot switch a hidden object's mode".into());
+        }
+        let mode = owner.string("mode")?;
+        let owner_id = owner.int("session_uid")?;
+        let active = active.map(|ob| ob.int("session_uid")).transpose()?;
+        guard.original = Some(Interaction {
+            active,
+            owner: owner_id,
+            mode,
+            selected,
+        });
+        if active != Some(owner_id) {
+            layer.set_ptr("active", Some(owner))?;
+        }
+        if !engine.op_poll("object.mode_set").map_err(|e| e.message)? {
+            return Err("Cannot switch the active object's mode in this view layer".into());
+        }
+        super::set_mode(engine, "OBJECT")?;
         Ok(guard)
     }
 
-    fn active() -> Result<Option<R>> {
-        R::context()?
-            .ptr("view_layer")?
-            .ptr("objects")?
-            .opt("active")
-    }
-
     pub(crate) fn restore(&mut self) -> Result<()> {
-        if let Some((uid, mode)) = &self.original {
-            let current = Self::active()?;
-            if current.map(|ob| ob.int("session_uid")).transpose()? != Some(*uid) {
-                let layer = R::context()?.ptr("view_layer")?.ptr("objects")?;
-                let Some(original) = layer
-                    .items()?
-                    .into_iter()
-                    .find(|ob| ob.int("session_uid") == Ok(*uid))
-                else {
-                    // Deleted or replaced, including a same-name replacement.
-                    self.original = None;
-                    return Ok(());
-                };
-                layer.set_ptr("active", Some(original))?;
+        let Some(saved) = &self.original else {
+            return Ok(());
+        };
+        let layer = R::context()?.ptr("view_layer")?.ptr("objects")?;
+        let mut active = None;
+        let mut owner = None;
+        // Restore the selection *before* Edit Mode: every selected mesh
+        // would otherwise join the original object's BMesh session.
+        for ob in layer.items()? {
+            let id = ob.int("session_uid")?;
+            if Some(id) == saved.active {
+                active = Some(ob);
             }
-            if let Some(active) = Self::active()?
-                && active.string("mode")? == "OBJECT"
+            if id == saved.owner {
+                owner = Some(ob);
+            }
+            let want = saved.selected.contains(&id);
+            if ob.call_bool("select_get")? != want {
+                ob.exec("select_set", &[super::rna::Arg::Bool(want)])?;
+            }
+        }
+        if let Some(ob) = owner
+            && ob.string("mode")? == "OBJECT"
+        {
+            layer.set_ptr("active", Some(ob))?;
+            if self
+                .engine
+                .op_poll("object.mode_set")
+                .map_err(|e| e.message)?
             {
-                super::set_mode(self.engine, mode)?;
+                super::set_mode(self.engine, &saved.mode)?;
             }
+        }
+        if saved.active != Some(saved.owner) || owner.is_none() {
+            layer.set_ptr("active", active)?;
         }
         self.original = None;
         Ok(())

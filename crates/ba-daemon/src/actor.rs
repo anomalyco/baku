@@ -612,11 +612,20 @@ pub(crate) fn run(
                 Ok(()) => {
                     // A shutdown acknowledged during checkpointing ends
                     // this document instead of leaving a parked copy.
+                    let mut committed = shared
+                        .upgrade_committed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    handoff = Some(transition);
                     if shared.stop_requested.load(Ordering::SeqCst) {
                         ba_supervisor::parking::close(&opts.runtime_root, &opts.session_id)?;
+                        if let Some(request) = upgrade {
+                            let _ = request.reply.send(false);
+                        }
+                        break "closed during parking";
                     }
-                    handoff = Some(transition);
                     if let Some(request) = upgrade {
+                        *committed = true;
                         let _ = request.reply.send(true);
                         break "clean upgrade";
                     }

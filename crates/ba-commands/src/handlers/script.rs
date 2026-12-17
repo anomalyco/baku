@@ -4805,7 +4805,11 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 if write {
                     ctx.state.dirty = true;
                 }
-                let result = work(ctx);
+                let result = if matches!(name, "bulk.mesh_read" | "bulk.mesh_distance") {
+                    crate::eval::flush(ctx.engine, ctx.state).and_then(|()| work(ctx))
+                } else {
+                    work(ctx)
+                };
                 rna::sync(write);
                 if write {
                     crate::eval::mark(ctx.state, Pending::Tagged);
@@ -6305,6 +6309,12 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         let started = Instant::now();
         // The host-dispatched operators: their bodies are Rust here, with the stock keyword
         // interface. Each validates its own options, so an unsupported one is refused by name.
+        if matches!(
+            canonical.as_str(),
+            "export_scene.gltf" | "uv.export_layout" | "export_anim.bvh"
+        ) {
+            crate::eval::flush(ctx.engine, ctx.state)?;
+        }
         let host_result: Option<Result<Value, CommandError>> = match canonical.as_str() {
             "uv.export_layout" => Some(
                 crate::handlers::asset::export_uv_layout(ctx.engine, &args, &override_value)
@@ -6376,7 +6386,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 // The filepath is the program's parameter: a missing one is a ValidationError
                 // naming the operator, not the exporter's internal message.
                 gltf_filepath(&args, shown)?;
-                crate::handlers::asset::export_gltf(ctx.engine, &args)
+                crate::handlers::asset::export_gltf_operator(ctx, &args)
                     .map(|result| op_result(&canonical, started, &result))
                     .map_err(|e| {
                         CommandError::new(

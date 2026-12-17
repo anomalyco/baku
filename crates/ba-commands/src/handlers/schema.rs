@@ -836,6 +836,7 @@ struct LiveContext {
     active_name: Option<String>,
     active_type: Option<String>,
     active_mode: Option<String>,
+    can_switch_mode: bool,
     selected: Option<usize>,
     sequence_editor: Option<bool>,
     active_strip: Option<bool>,
@@ -885,6 +886,7 @@ impl LiveContext {
             active_name: None,
             active_type: None,
             active_mode: None,
+            can_switch_mode: false,
             selected: None,
             sequence_editor: None,
             active_strip: None,
@@ -918,6 +920,11 @@ impl LiveContext {
                 .and_then(|value| value.as_str().map(str::to_string));
             context.active_mode = rna_value(engine, &format!("scene.{key}.mode"))
                 .and_then(|value| value.as_str().map(str::to_string));
+            context.can_switch_mode = context
+                .active_mode
+                .as_deref()
+                .is_some_and(super::asset::switchable)
+                && engine.op_poll("object.mode_set").unwrap_or(false);
             context.constraint =
                 rna_pointer_present(engine, &format!("scene.{key}.constraints.active"));
             context.rigid_body = rna_pointer_present(engine, &format!("scene.{key}.rigid_body"));
@@ -993,14 +1000,7 @@ fn evaluate(requirement: ba_bl_ops::ContextRequirement, live: &LiveContext) -> P
             (true, Some(_)) => PollState::Missing,
             (true, None) => PollState::Unknown,
         },
-        Need::ObjectMode
-            if live
-                .active_mode
-                .as_deref()
-                .is_some_and(super::asset::switchable) =>
-        {
-            PollState::Met
-        }
+        Need::ObjectMode if live.can_switch_mode => PollState::Met,
         Need::ObjectMode => match live.mode_is("OBJECT") {
             Some(found) => state(Some(found)),
             None => PollState::Unknown,

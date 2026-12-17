@@ -112,7 +112,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "atomic": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Roll the scene back to before the run when the run fails, bpy.app writes and the files image.save, export.glb, texture.*, fs.write and fs.write_bytes wrote included (details.files); false keeps the changes made up to the failure. Files the run saved with session.save, renders and asset.export keep its state; details.saved lists the saves; config.set changes stay. When the run opened, reset or restored the file, or started from an empty scene, details.scene is what the session holds after the rollback (filepath, objects, camera) and details.undone the call it undid."
+                    "description": "Roll the scene back to before the run when the run fails, bpy.app writes and the files image.save, export.glb, asset.export, asset.catalog, GPU fluid caches, texture.*, fs.write and fs.write_bytes wrote included (details.files); false keeps the changes made up to the failure. Files the run saved with session.save and renders keep its state; details.saved lists the saves; config.set changes stay. When the run opened, reset or restored the file, or started from an empty scene, details.scene is what the session holds after the rollback (filepath, objects, camera) and details.undone the call it undid."
                 },
                 "rollback": {
                     "type": "boolean",

@@ -1015,6 +1015,7 @@ fn scoped_frame_restores_unbound_camera_and_engine_on_success_and_failure() {
         let mut s = Session::new(eng);
         s.script(
             r#"
+            D.objects.new("AOrphan",D.cameras.new("AOrphan"));
             for (const name of ["Zulu","Alpha"]) {
                 const ob=D.objects.new(name,D.cameras.new(name));
                 C.scene.collection.objects.link(ob);
@@ -1022,14 +1023,26 @@ fn scoped_frame_restores_unbound_camera_and_engine_on_success_and_failure() {
             }
             C.scene.camera=null;
             C.scene.render.engine="BLENDER_EEVEE";
+            C.scene.eevee.taa_render_samples=2;
         "#,
         )
         .unwrap();
         let frame = json!({"width":16,"height":16,"samples":1,"attach":"none"});
         let result = s.ok("render.frame", frame.clone());
         assert_eq!(result["auto_camera"], "Alpha");
+        assert_eq!(result["camera_source"], "override");
+        let implicit = s.ok(
+            "render.frame",
+            json!({"width":8,"height":8,"attach":"none"}),
+        );
+        assert_eq!(implicit["samples"], 2);
         assert_eq!(result["fallback_engine"], "CYCLES");
         assert_eq!(result["device"], "CPU");
+        s.script(r#"C.scene.timeline_markers.new("shot",{frame:1}).camera=D.objects["Zulu"]; C.scene.camera=null;"#).unwrap();
+        let shot = s.ok("render.frame", frame.clone());
+        assert_eq!(shot["camera"], "Zulu");
+        assert_eq!(shot["camera_source"], "marker");
+        assert!(shot.get("auto_camera").is_none());
         let dir = tempfile::tempdir().unwrap();
         for explicit in ["BLENDER_EEVEE", "EEVEE", "BLENDER_EEVEE_NEXT"] {
             let mut params = frame.clone();
@@ -1071,6 +1084,15 @@ fn evaluated_reads_follow_same_script_moves_and_files_rollback() {
         assert_eq!(result["result"][0], 1000);
         assert_eq!(result["result"][1].as_f64(), Some(4.0));
         assert!(result["result"][2].is_number());
+        let catalog = s.ok(
+            "script.run",
+            json!({"root":tmp.path(),"code":r#"
+            const path="library/sets/kit.blend";
+            const a=await ba.asset.catalog({path, create:["A"]});
+            const b=await ba.asset.catalog({path, create:["B"]});
+            return [a.catalogs[0].id===b.catalogs[0].id,b.catalogs.length];"#}),
+        );
+        assert_eq!(catalog["result"], json!([true, 2]));
         let frames = s.ok(
             "asset.export",
             json!({

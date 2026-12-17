@@ -348,10 +348,14 @@ function __bl_poll(id, C, D, override_) {
   if (typeof impl.poll !== "function") {
     return true;
   }
-  if (__bl_spec(id).object_mode && !override_ && __bl_active(C) && __bl_switchable(__bl_active(C).mode)) {
-    return true;
+  const ctx = __bl_context(C, override_);
+  if (__bl_spec(id).object_mode && ctx === C && __bl_active(C) && __bl_switchable(__bl_active(C).mode)) {
+    if (!__bl_active(C).visible_get() || !__bl_bpy_().ops.object.mode_set.poll()) return false;
+    const scoped = Object.create(C);
+    Object.defineProperty(scoped, "mode", {value:"OBJECT"});
+    return !!impl.poll(scoped, D);
   }
-  return !!impl.poll(__bl_context(C, override_), D);
+  return !!impl.poll(ctx, D);
 }
 
 function __bl_call(id, C, D, kwargs, override_) {
@@ -383,10 +387,11 @@ function __bl_call(id, C, D, kwargs, override_) {
     props[name] = __bl_coerce(id, prop, supplied[name]);
     given.add(name);
   }
-  const active = spec.object_mode && !override_ && __bl_active(C);
+  const ctx = __bl_context(C, override_);
+  const active = spec.object_mode && ctx === C && __bl_active(C);
   const mode = active && active.mode;
-  if (!__bl_switchable(mode)) {
-    return __bl_execute(id, impl, __bl_context(C, override_), D, props, given);
+  if (!__bl_switchable(mode) || !active.visible_get() || !__bl_bpy_().ops.object.mode_set.poll()) {
+    return __bl_execute(id, impl, ctx, D, props, given);
   }
   const uid = active.session_uid;
   const set = mode => __bl_bpy_().ops.object.mode_set({mode, toggle: false});
@@ -395,7 +400,7 @@ function __bl_call(id, C, D, kwargs, override_) {
     return __bl_execute(id, impl, __bl_context(C, override_), D, props, given);
   } finally {
     const current = __bl_active(C);
-    if (current && current.session_uid === uid && current.mode === "OBJECT") set(mode);
+    if (current && current.session_uid === uid && current.mode === "OBJECT" && __bl_bpy_().ops.object.mode_set.poll()) set(mode);
   }
 }
 

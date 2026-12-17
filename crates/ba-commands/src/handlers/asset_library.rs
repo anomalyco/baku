@@ -504,29 +504,32 @@ pub fn handle_catalog(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         created.push(wanted);
     }
     if !added.is_empty() {
-        let key = ctx
-            .state
-            .before_file_write(&file, ctx.config.file_rollback_max_bytes)?;
-        let mut dirs = crate::file_rollback::CreatedDirs::default();
-        if let Some(parent) = file.parent() {
-            dirs.create(parent).map_err(|e| {
-                CommandError::new(
-                    ErrorCode::BlenderError,
-                    format!("Cannot create '{}': {e}", parent.display()),
-                )
-            })?;
-        }
-        if files.destination(&file)? != file {
-            return Err(invalid(
-                "Catalog destination changed",
-                "Retry with a stable library path.",
-            ));
-        }
-        append_catalogs(&file, &text, &added)?;
-        if let Some(key) = key {
-            ctx.state.after_file_write(&key);
-        }
-        dirs.commit();
+        crate::file_rollback::publication(ctx, |ctx, tracked| {
+            let key = ctx
+                .state
+                .before_file_write(&file, ctx.config.file_rollback_max_bytes)?;
+            let mut dirs = crate::file_rollback::CreatedDirs::default();
+            if let Some(parent) = file.parent() {
+                dirs.create(parent).map_err(|e| {
+                    CommandError::new(
+                        ErrorCode::BlenderError,
+                        format!("Cannot create '{}': {e}", parent.display()),
+                    )
+                })?;
+            }
+            if files.destination(&file)? != file {
+                return Err(invalid(
+                    "Catalog destination changed",
+                    "Retry with a stable library path.",
+                ));
+            }
+            append_catalogs(&file, &text, &added)?;
+            if let Some(key) = key {
+                tracked.push(key);
+            }
+            dirs.commit();
+            Ok(())
+        })?;
     }
 
     Ok(json!({

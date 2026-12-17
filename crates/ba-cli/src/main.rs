@@ -245,10 +245,8 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
             return error.exit;
         }
     };
-    let restarted = can_start
-        && !recovered
-        && command != "session.ping"
-        && session::park_stale(&mut connection, &resolved);
+    let restarted =
+        can_start && !recovered && command != "session.ping" && session::park_stale(&resolved);
     let ext_dir = ba_ext::env_extensions_project().map(|p| p.display().to_string());
     let request = |session: &session::Session| Request {
         id: Some("cli".to_string()),

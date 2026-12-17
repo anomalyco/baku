@@ -239,6 +239,11 @@ pub(crate) fn upload(
             return Err(format!("'{name}' must be a mesh in Object mode"));
         }
         let data = ob.ptr("data")?;
+        if data.boolean("is_editmode")? {
+            return Err(format!(
+                "'{name}' has a live edit mesh in another view layer"
+            ));
+        }
         if data.opt("library")?.is_some() || data.opt("override_library")?.is_some() {
             return Err(format!("'{name}' requires a local mesh"));
         }
@@ -378,7 +383,8 @@ pub(super) fn last(
     surfaces: BTreeMap<Layer, Surface>,
     materials: &BTreeMap<Layer, String>,
 ) -> Result<Vec<String>, CommandError> {
-    let mut mode = crate::handlers::asset::ObjectModeGuard::enter(engine).map_err(error)?;
+    let mut mode =
+        crate::handlers::asset::ObjectModeGuard::enter(engine, Some(base)).map_err(error)?;
     let _handles = Handles::acquire().map_err(error)?;
     let mut materials = Materials::resolve(seq, materials).map_err(error)?;
     let mut names = vec![];
@@ -476,7 +482,7 @@ pub(super) fn keyed(
     base: &str,
     materials: &BTreeMap<Layer, String>,
 ) -> Result<Vec<String>, CommandError> {
-    let mut mode = crate::handlers::asset::ObjectModeGuard::enter(engine).map_err(error)?;
+    let mut mode = crate::handlers::asset::ObjectModeGuard::enter(engine, None).map_err(error)?;
     if seq.frame_end > 1_048_574 || base.len() > 228 {
         return Err(validation(
             "Sequence exceeds Blender frame or name limits",
@@ -648,7 +654,8 @@ pub(super) fn load(
         [lo, hi]
     });
     let decoded = started.elapsed();
-    let mut mode = crate::handlers::asset::ObjectModeGuard::enter(engine).map_err(error)?;
+    let mut mode =
+        crate::handlers::asset::ObjectModeGuard::enter(engine, Some(&object)).map_err(error)?;
     let _handles = Handles::acquire().map_err(error)?;
     let mut materials = Materials::resolve(&seq, &materials).map_err(error)?;
     let mixed = layer == Layer::Liquid && seq.mixed;

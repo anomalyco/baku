@@ -179,7 +179,7 @@ fn upgrade_requires_positive_evidence_of_age() {
 
 /// Ask for a checkpoint *before* sending the user's command. No legacy
 /// shutdown fallback: a dirty check on a separate request would race writes.
-pub fn park_stale(client: &mut crate::client::Client, session: &Session) -> bool {
+pub fn park_stale(session: &Session) -> bool {
     // Only the colocated daemon can be assumed to match this CLI.
     if std::env::var_os("BAKU_DAEMON_BIN").is_some()
         || std::env::var_os("BA_DAEMON_BIN").is_some()
@@ -193,6 +193,11 @@ pub fn park_stale(client: &mut crate::client::Client, session: &Session) -> bool
         return false;
     }
     let Some(pid) = session.pid else { return false };
+    // Probe on a disposable stream. A delayed reply after a timeout
+    // must never be mistaken for the actual command's response.
+    let Ok(mut client) = crate::client::Client::connect(&session.socket_path) else {
+        return false;
+    };
     let request = |cmd: &str, params| {
         let mut req = ba_protocol::Request::new(cmd, params);
         req.token.clone_from(&session.token);

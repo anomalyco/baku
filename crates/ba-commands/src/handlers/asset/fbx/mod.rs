@@ -236,7 +236,11 @@ fn object_fbx_matrix(
     Ok(dinverse(c_parent) * local * c_ob)
 }
 
-pub(super) fn export(engine: &BlenderEngine, request: &ExportRequest) -> Result<Value> {
+pub(super) fn export(
+    engine: &BlenderEngine,
+    request: &ExportRequest,
+    destination: &Path,
+) -> Result<Value> {
     let out_path = Path::new(&request.path);
     let export_dir = out_path.parent().unwrap_or_else(|| Path::new(""));
 
@@ -248,8 +252,8 @@ pub(super) fn export(engine: &BlenderEngine, request: &ExportRequest) -> Result<
         engine,
         scene_handle,
         request,
-        export_dir,
-        out_path,
+        destination.parent().unwrap_or_else(|| Path::new("")),
+        destination,
         &mut guard,
     );
     let (mut ctx, names) = scene::combine(gathered, guard.finish())?;

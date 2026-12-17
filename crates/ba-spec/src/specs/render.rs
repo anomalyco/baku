@@ -384,6 +384,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "simplify_subdiv": {"type": ["integer", "null"], "description": "Preview presets: Simplify subdivision level forced for this call; null when the preset turned Simplify off."},
                     "file_format": {"type": "string", "description": "Format written: the file_format param, else the scene's."},
                     "camera": {"type": ["string", "null"], "description": "Camera object name, or null for an ad hoc view or no camera."},
+                    "auto_camera":{"type":"string","description":"Scene camera selected by name for this render only."},
+                    "fallback_engine":{"type":"string","enum":["CYCLES"],"description":"Implicit EEVEE rendered on CPU for this frame only."},
                     "camera_source": {"type": ["string", "null"], "enum": ["override", "marker", "scene", "view", null], "description": "Where camera came from: an ad hoc view, the camera param, the camera-bound timeline marker active at the frame, or scene.camera."},
                     "canvas": {"type":"array","items":{"type":"integer","minimum":1},"minItems":2,"maxItems":2,"description":"OPEN_EXR: full render gate [width,height] before cropping."},
                     "border": {"type":"array","items":{"type":"number","minimum":0,"maximum":1},"minItems":4,"maxItems":4,"description":"OPEN_EXR: normalized Blender [xmin,ymin,xmax,ymax], bottom-left origin."},
