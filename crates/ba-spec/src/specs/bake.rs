@@ -233,5 +233,152 @@ pub fn specs() -> Vec<CommandSpec> {
             returns_image: false,
             plane: CommandPlane::Scene,
         },
+        maps_spec(),
     ]
+}
+
+fn maps_spec() -> CommandSpec {
+    CommandSpec {
+        name: "bake.maps".into(),
+        category: "bake".into(),
+        summary: "Bakes UV-space game-asset maps from a low mesh, optional high mesh and optional cage on the GPU.".into(),
+        description: "Low coordinates are in low object space; the high mesh and cage are transformed into it, with normals by inverse transpose. Low UVs use Blender V-up and high UVs are not needed. A cage must match the low corners. Writes one file per map in request order as directory/{map}.{ext}: normal and bent_normal are tangent-space XYZ remapped 0.5+0.5*value (directx flips green); object_normal is low-local; ao is scalar replicated; height is signed along the cage axis (EXR signed, PNG 0.5+0.5*h/max(cage_extrusion,max_ray_distance)); thickness is distance/ao_distance; curvature is 0.5 flat; material_id is little-endian RGB24; vertex_color is linear. Row 0 is top and margins are included. Returns the written paths and bake metrics.".into(),
+        side_effects: "Writes or overwrites directory/{map}.{ext} for each requested map; pack:true adds packed Non-Color images to the scene. Partial writes are rolled back on failure.".into(),
+        cost_hint: "GPU work grows with resolution, map count, AA, AO samples and triangle count.".into(),
+        params_schema: json!({
+            "type": "object",
+            "properties": {
+                "low": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Low-poly mesh object name in the current scene; its object space is the bake space."
+                },
+                "high": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional high-poly mesh object name, transformed into low object space (normals by inverse transpose). Omit to bake the low mesh against itself."
+                },
+                "cage": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional cage mesh object name; its corners must match the low mesh corners."
+                },
+                "directory": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Output directory; each map is written to directory/{map}.{ext}. In scripts, under root."
+                },
+                "pack": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Also load and pack each map as a Non-Color Blender image."
+                },
+                "resolution": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 4096,
+                    "default": 1024,
+                    "description": "Square output resolution in pixels (1..4096)."
+                },
+                "maps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {"type": "string", "enum": ["normal", "object_normal", "ao", "bent_normal", "curvature", "thickness", "height", "material_id", "vertex_color"]},
+                    "default": ["normal"],
+                    "description": "One or more distinct maps to bake, in file and path order: normal, object_normal, ao, bent_normal, curvature, thickness, height, material_id, vertex_color."
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["png8", "png16", "exr32"],
+                    "default": "png8",
+                    "description": "Output format: png8 or png16 (.png) or exr32 (.exr)."
+                },
+                "directx": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Flip green for DirectX tangent-space normals; false uses OpenGL (+Y)."
+                },
+                "aa": {
+                    "type": "integer",
+                    "enum": [1, 2, 4],
+                    "default": 1,
+                    "description": "Rotated-grid samples per pixel: 1, 2 or 4."
+                },
+                "ao_samples": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 64,
+                    "default": 16,
+                    "description": "AO ray samples per texel (1..64)."
+                },
+                "ao_distance": {
+                    "type": "number",
+                    "exclusiveMinimum": 0.0,
+                    "default": 1.0,
+                    "description": "AO ray distance (> 0); thickness is normalized by it."
+                },
+                "cage_extrusion": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "default": 0.1,
+                    "description": "Cage extrusion distance in low object units (>= 0)."
+                },
+                "max_ray_distance": {
+                    "type": "number",
+                    "exclusiveMinimum": 0.0,
+                    "default": 0.1,
+                    "description": "Maximum ray distance behind the low surface (> 0); also a height PNG scale term."
+                },
+                "margin_px": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 64,
+                    "default": 16,
+                    "description": "Padding/dilation margin around covered UV islands in pixels (0..64)."
+                }
+            },
+            "required": ["low", "directory"],
+            "additionalProperties": false
+        }),
+        result_schema: json!({
+            "type": "object",
+            "properties": {
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Written map file paths, one per map in request order."
+                },
+                "metrics": {
+                    "type": "object",
+                    "properties": {
+                        "adapter": {"type": "string", "description": "GPU adapter used for the bake."},
+                        "covered": {"type": "integer", "minimum": 0, "description": "Covered texels before padding."},
+                        "build_ms": {"type": "number", "minimum": 0, "description": "CPU mesh preparation and BVH time in milliseconds."},
+                        "gpu_ms": {"type": ["number", "null"], "minimum": 0, "description": "GPU bake time in milliseconds, when measured."},
+                        "padding_ms": {"type": ["number", "null"], "minimum": 0, "description": "Margin padding time in milliseconds, when run."},
+                        "readback_ms": {"type": "number", "minimum": 0, "description": "GPU readback time in milliseconds."}
+                    },
+                    "required": ["adapter", "covered", "build_ms", "gpu_ms", "padding_ms", "readback_ms"],
+                    "additionalProperties": false
+                }
+            },
+            "required": ["paths", "metrics"],
+            "additionalProperties": false
+        }),
+        examples: vec![
+            CommandExample {
+                params: json!({"low": "HeroLow", "high": "HeroHigh", "directory": "maps", "maps": ["normal", "ao"]}),
+                note: "Bake tangent normal and AO maps from a low/high pair".into()
+            },
+            CommandExample {
+                params: json!({"low": "HeroLow", "directory": "maps"}),
+                note: "Bake the default normal map on the low mesh alone".into()
+            }
+        ],
+        mutating: true,
+        scene_write: crate::schema::SceneWrite::When("pack".into()),
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
 }

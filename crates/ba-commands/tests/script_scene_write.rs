@@ -67,6 +67,7 @@ const mesh = (name, verts, faces, loc) => {
 };
 const cube = mesh("Cube", [[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1], [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]],
   [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]], [0, 0, 0]);
+cube.data.uv_layers.new({name:"UVMap"});
 cube.data.materials.append(D.materials.new("Paint"));
 D.images.new("Bake", 4, 4);
 const skin = mesh("Skin", [[0, 0, 0], [1, 0, 0], [0, 1, 0]], [[0, 1, 2]], [3, 0, 0]);
@@ -152,6 +153,12 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
             "asset.load",
             json!({"path": path("library.blend"), "datablocks": {"objects": ["LibObj"]}}),
         );
+        for pack in [false, true] {
+            command(
+                "bake.maps",
+                json!({"low":"Cube","resolution":16,"maps":["ao"],"directory":"maps","pack":pack}),
+            );
+        }
         command("bake.clear", json!({"kind": "CLOTH", "objects": ["Cloth"]}));
         command(
             "bake.physics",

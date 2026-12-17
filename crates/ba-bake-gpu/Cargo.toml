@@ -1,0 +1,22 @@
+[package]
+name = "ba-bake-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "UV-space GPU mesh map baking with a shared projection and visibility BVH"
+
+[dependencies]
+anyhow.workspace = true
+bevy_mikktspace = "1"
+bytemuck = { version = "1", features = ["derive"] }
+exr.workspace = true
+glam = "0.30"
+png = "0.18"
+pollster = "0.4"
+serde.workspace = true
+wgpu = "30"
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
