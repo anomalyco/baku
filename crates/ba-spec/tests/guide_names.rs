@@ -39,35 +39,63 @@ fn every_command_the_guide_names_exists() {
 fn the_guide_generates_its_signatures_exit_codes_and_groups() {
     let registry = SpecRegistry::load_all();
     let text = guide();
-    for placeholder in [
-        "{signatures}",
-        "{commands}",
-        "{config_keys}",
-        "{exit_codes}",
-    ] {
-        assert!(
-            !text.contains(placeholder),
-            "{placeholder} was left unfilled"
+    let lines: Vec<_> = text
+        .rsplit_once("\nCLI\n")
+        .unwrap()
+        .1
+        .lines()
+        .map(str::trim)
+        .collect();
+    let codes = lines
+        .iter()
+        .find_map(|l| l.strip_prefix("Exit statuses: "))
+        .unwrap();
+    let codes: Vec<_> = codes
+        .split(", ")
+        .map(|row| {
+            let (number, meaning) = row.split_once(' ').unwrap();
+            (number.parse::<i32>().unwrap(), meaning)
+        })
+        .collect();
+    assert_eq!(codes.as_slice(), ba_protocol::error::EXIT_CODES);
+    let mut groups = std::collections::BTreeMap::new();
+    let categories = registry.by_category();
+    for line in &lines {
+        if let Some((category, names)) = line.split_once(": ")
+            && categories.contains_key(category)
+        {
+            assert!(
+                groups
+                    .insert(category, names.split_whitespace().collect::<Vec<_>>())
+                    .is_none()
+            );
+        }
+    }
+    for (category, specs) in categories {
+        assert_eq!(
+            groups.get(category.as_str()).unwrap(),
+            &specs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>()
         );
     }
-    for (code, meaning) in ba_protocol::error::EXIT_CODES {
-        assert!(
-            text.contains(&format!("{code} {meaning}")),
-            "the guide does not print exit status {code}"
-        );
-    }
-    for name in ba_spec::guide::KEY_COMMANDS {
-        let spec = registry.get(name).expect(name);
-        assert!(
-            text.contains(&ba_spec::describe::signature(
-                spec,
-                ba_spec::guide::SIGNATURE_BYTES
-            )),
-            "the guide does not print {name}'s generated signature"
-        );
-    }
-    let groups = ba_spec::guide::commands(&registry);
-    assert!(text.contains(groups.trim_end()), "command groups missing");
+    let signatures: Vec<_> = lines
+        .iter()
+        .filter(|l| {
+            l.split_whitespace()
+                .next()
+                .is_some_and(|n| ba_spec::guide::KEY_COMMANDS.contains(&n))
+        })
+        .copied()
+        .collect();
+    let expected: Vec<_> = ba_spec::guide::KEY_COMMANDS
+        .iter()
+        .map(|name| {
+            ba_spec::describe::signature(
+                registry.get(name).unwrap(),
+                ba_spec::guide::SIGNATURE_BYTES,
+            )
+        })
+        .collect();
+    assert_eq!(signatures, expected);
 }
 
 #[test]

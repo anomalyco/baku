@@ -484,6 +484,11 @@ return out;
   STALE once an input has a newer version; ba wait --as ROLE [--job SESSION:JOB_ID] is the only
   way to wait for another agent, never poll or sleep; ba status: open tasks, artifacts, jobs, GPU
   queue. ba task --help prints every flag.
+  Scoped CLI workflow: give each worker one session and a named collection (--deliver Hero.blend)
+  or model (--deliver Hero.glb). Share BAKU_RUNTIME_DIR. Dispatch workers explicitly. task claim
+  returns handoff.lease for heartbeat and submit. Creator inspects the submitted snapshot and
+  uses task review or reopen with its receipt. ba --session shot task assemble t1 t2 appends
+  accepted assets; --link keeps blend libraries linked. Check framing and contacts after assembly.
   For reproducible files use ba --session NAME put with --from and --recipe SPEC to restore
   to a new path. Include engine, device and options in SPEC and every input file in --from.
   On hit:false build the file in that session, then repeat with --record KEY from that reply.

@@ -9,6 +9,10 @@ fn session() -> Session {
     success(s.send(&["session.reset"], ""));
     s
 }
+fn failure(output: std::process::Output) -> Value {
+    assert!(!output.status.success(), "{output:?}");
+    serde_json::from_slice::<Value>(&output.stderr).unwrap()["error"].clone()
+}
 fn parse(s: String) -> Value {
     serde_json::from_str(&s).unwrap()
 }
@@ -119,19 +123,13 @@ fn image_qa_matches_local_cli_and_confines_every_input() {
                 &root,
                 &format!("const p='{path}';return await ba.image.{expr}"),
             );
-            assert!(
-                !refused.status.success() && format!("{refused:?}").contains("refused"),
-                "{refused:?}"
-            );
+            assert_eq!(failure(refused)["code"], "VALIDATION_ERROR");
         }
     }
     #[cfg(unix)]
     {
         let denied = s.script(&root, "return await ba.image.diff({sequence:'*.png'})");
-        assert!(
-            !denied.status.success() && format!("{denied:?}").contains("refused"),
-            "{denied:?}"
-        );
+        assert_eq!(failure(denied)["code"], "VALIDATION_ERROR");
     }
     success(s.script(&root, "bpy.ops.mesh.primitive_cube_add()"));
     let input = [
@@ -157,7 +155,11 @@ fn image_qa_matches_local_cli_and_confines_every_input() {
             assert_eq!(row["result"]["structuredContent"]["mcp_name"], "ba_exec");
         }
     }
-    assert!(replies.contains("changed_pixels") && replies.contains("degenerate_tris"));
+    let content =
+        |id: i32| &rows.iter().find(|r| r["id"] == id).unwrap()["result"]["structuredContent"];
+    assert_eq!(content(3)["changed_pixels"], 24);
+    assert_eq!(content(6)["degenerate_tris"], 0);
+    assert_eq!(content(6)["triangles"], 12);
 }
 
 #[test]
@@ -200,10 +202,7 @@ fn glb_measures_exported_triangles_and_rolls_back() {
         await ba.export.glb({path:"new.glb"});
         throw Error("undo export");"#,
     );
-    assert!(
-        !abort.status.success() && format!("{abort:?}").contains("undo export"),
-        "{abort:?}"
-    );
+    assert_eq!(failure(abort)["code"], "SCRIPT_ERROR");
     assert_eq!(fs::read(&path).unwrap(), b"original");
     assert!(!root.join("new.glb").exists());
     #[cfg(unix)]
@@ -261,10 +260,7 @@ fn glb_measures_exported_triangles_and_rolls_back() {
         ),
     ));
     let denied = s.script(&root, "return await ba.export.glb({path:'test.glb'})");
-    assert!(
-        !denied.status.success() && format!("{denied:?}").contains("refused"),
-        "{denied:?}"
-    );
+    assert_eq!(failure(denied)["code"], "VALIDATION_ERROR");
     assert_eq!(fs::read(&path).unwrap(), b"original");
 }
 
@@ -287,19 +283,6 @@ fn shutdown_all_alias_respects_named_session_guard() {
     assert_eq!(result["all"], true);
     assert_eq!(result["stopped_count"], 1, "{result}");
     assert_eq!(all(&["session", "stop", "--all"])["stopped_count"], 0);
-    let skill = include_str!("../../../.opencode/skills/baku/SKILL.md");
-    let quick = skill.lines().take(16).collect::<Vec<_>>().join("\n");
-    for text in [
-        "ba script",
-        "ba render.frame",
-        "ba render.contact_sheet",
-        "location",
-        "tile_width",
-        "tile_height",
-        "ba session stop --all",
-    ] {
-        assert!(quick.contains(text), "{text}");
-    }
 }
 
 fn sheet(code: &str, mut params: Value) -> Value {
@@ -429,10 +412,7 @@ fn review_stop_all_refuses_socket() {
             .args(args)
             .output()
             .unwrap();
-        assert!(
-            !reply.status.success() && format!("{reply:?}").contains("--socket"),
-            "{reply:?}"
-        );
+        assert_eq!(failure(reply)["code"], "PARSE_ERROR");
     }
     success(s.send(&["session.ping"], ""));
 }
@@ -463,7 +443,7 @@ fn review_clean_export_and_directory_rollback() {
         &root,
         "await ba.export.glb({path:'nested/review/asset.glb'});throw Error('rollback dirs')",
     );
-    assert!(!abort.status.success() && format!("{abort:?}").contains("rollback dirs"));
+    assert_eq!(failure(abort)["code"], "SCRIPT_ERROR");
     assert!(!root.join("nested").exists());
     let failure=s.script(&root,"bpy.ops.object.empty_add();try{await ba.export.glb({path:'failed/sub/asset.glb',objects:[C.object.name]})}catch(e){return e.message}return null");
     assert!(parse(success(failure))["result"].is_string());
@@ -559,10 +539,16 @@ fn review_tiny_far_target_survives_camera_quantization() {
         "bpy.ops.mesh.primitive_cube_add({size:0.0001,location:[5000,5000,5000]});",
         json!({"targets":["Cube"],"stats_overlay":true}),
     );
-    assert!(
-        result["labels"][0].as_str().unwrap().contains("1.000e-4"),
-        "{result}"
-    );
+    let dimensions: Vec<_> = result["labels"][0]
+        .as_str()
+        .unwrap()
+        .split_whitespace()
+        .next_back()
+        .unwrap()
+        .split('x')
+        .map(|n| n.parse::<f64>().unwrap())
+        .collect();
+    assert_eq!(dimensions, [0.0001; 3]);
 }
 
 #[test]

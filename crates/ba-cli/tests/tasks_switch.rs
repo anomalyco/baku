@@ -270,9 +270,12 @@ fn switched_on_the_cli_records_wakes_and_reports() {
     ]));
     ok(&runtime.run(&["put", "lantern", path, "--as", "clay"]));
     let status = ok(&runtime.run(&["status"]));
-    let text = status.to_string();
-    assert!(text.contains("t1 [open] ink: title cards"), "{status}");
-    assert!(text.contains("s2 v1 STALE"), "{status}");
+    let current = ok(&runtime.run(&["task", "show", "t1"]));
+    assert_eq!(current["state"], card["state"]);
+    assert_eq!(current["to"], card["to"]);
+    assert_eq!(current["artifacts"].as_array().unwrap().len(), 1);
+    assert_eq!(status["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(status["stale"], json!(["s2"]));
     assert!(status["gpu"]["slots"].is_array(), "{status}");
     let error = error(&runtime.run(&["task", "add", "x"]));
     assert_eq!(
@@ -353,10 +356,9 @@ fn switched_on_mcp_tools_record_and_a_wait_reports_progress() {
     assert_eq!(woke["events"][0]["kind"], "set", "{response}");
     assert_eq!(woke["tasks"][0]["to"], "sound", "{response}");
     let (status, _) = call(&mut mcp, 4, "status", json!({}), json!({}));
-    assert!(
-        status.to_string().contains("t1 [open] sound: mix"),
-        "{status}"
-    );
+    assert_eq!(status["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(woke["tasks"][0]["state"], "open");
+    assert_eq!(woke["tasks"][0]["title"], card["title"]);
 }
 
 fn recipe_scene(tag: &str) -> Runtime {
@@ -487,7 +489,14 @@ fn recipe_rejects_reverted_external_and_live_changes() {
         }
         std::fs::write(r.dir.join("next"), b"wrong pixels").unwrap();
         let failure = error(&preview(&r, "next", Some(miss["record"].as_str().unwrap())));
-        assert!(failure.to_string().contains("changed"), "{failure}");
+        assert_eq!(failure["code"], "VALIDATION_ERROR");
+        assert_eq!(
+            ok(&r.run(&["status"]))["artifacts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         std::fs::remove_file(r.dir.join("next")).unwrap();
     }
 }
@@ -544,10 +553,7 @@ fn recipes_require_an_explicit_live_session_even_with_an_environment_default() {
             .output()
             .unwrap(),
     );
-    assert!(
-        implicit["message"].as_str().unwrap().contains("--session"),
-        "{implicit}"
-    );
+    assert_eq!(implicit["code"], "VALIDATION_ERROR");
     let mut explicit = vec!["--session", "shot"];
     explicit.extend(args);
     assert!(!r.run(&explicit).status.success());
@@ -577,4 +583,113 @@ fn pooled_recipe_uses_the_named_producer_and_rejects_missing_routing() {
         std::fs::read(r.dir.join("pooled")).unwrap(),
         std::fs::read(r.dir.join("first")).unwrap()
     );
+}
+
+#[test]
+fn scoped_receipts_fence_retries_and_recovery_survives_a_torn_tail() {
+    let r = Runtime::new("review", None);
+    let file = r.dir.join("worker.blend");
+    let src = file.to_str().unwrap();
+    std::fs::write(&file, b"take 1").unwrap();
+    let run = |args: &[&str]| ok(&r.run(args));
+    let reject = |args: &[&str]| assert_eq!(error(&r.run(args))["code"], "VALIDATION_ERROR");
+    run(&["task", "add", "base", "--as", "lead"]);
+    run(&[
+        "tasks",
+        "add",
+        "top",
+        "--deliver",
+        "Top.blend",
+        "--needs",
+        "t1",
+        "--as",
+        "lead",
+    ]);
+    reject(&["task", "set", "t1", "--needs", "t2", "--as", "lead"]);
+    let claim = ["task", "claim", "t2", "--as", "artist"];
+    reject(&claim);
+    run(&["task", "set", "t1", "--state", "done", "--as", "lead"]);
+    let mut log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(r.tasks_dir().join("log.jsonl"))
+        .unwrap();
+    log.write_all(b"{\"seq\":4,\"by\":\"\xf0\x9f").unwrap();
+    drop(log);
+    let lease = run(&claim)["handoff"]["lease"].to_string();
+    reject(&claim);
+    reject(&["task", "set", "t2", "--state", "done", "--as", "artist"]);
+    reject(&["put", "Top", src, "--as", "artist", "--task", "t2"]);
+    let submit = |token: &str| {
+        run(&[
+            "task", "submit", "t2", src, "--as", "artist", "--lease", token,
+        ])
+    };
+    let first = submit(&lease);
+    let receipt = first["handoff"]["submission"]["receipt"].to_string();
+    let review = [
+        "task",
+        "review",
+        "t2",
+        "--as",
+        "lead",
+        "--receipt",
+        &receipt,
+    ];
+    reject(&[
+        "task",
+        "review",
+        "t2",
+        "--as",
+        "artist",
+        "--receipt",
+        &receipt,
+    ]);
+    std::fs::write(&file, b"take 2").unwrap();
+    let path = first["handoff"]["submission"]["path"].as_str().unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"take 1");
+    std::fs::write(path, b"corrupt").unwrap();
+    reject(&review);
+    run(&[
+        "task",
+        "reopen",
+        "t2",
+        "--as",
+        "lead",
+        "--receipt",
+        &receipt,
+        "--reason",
+        "bad bytes",
+    ]);
+    let second = run(&claim);
+    assert_eq!(second["handoff"]["reason"], "bad bytes");
+    reject(&[
+        "task", "submit", "t2", src, "--as", "artist", "--lease", &lease,
+    ]);
+    let new = submit(&second["handoff"]["lease"].to_string());
+    reject(&review);
+    let done = run(&[
+        "task",
+        "review",
+        "t2",
+        "--as",
+        "lead",
+        "--receipt",
+        &new["handoff"]["submission"]["receipt"].to_string(),
+    ]);
+    assert_eq!(done["state"], "done");
+    assert_eq!(run(&["status"])["tasks"], json!([]));
+}
+
+#[test]
+fn competing_waiters_consume_one_assignment_once() {
+    let r = Runtime::new("waiters", None);
+    let args = ["wait", "--as", "artist", "--timeout_ms", "1000"];
+    let children: Vec<_> = (0..4).map(|_| r.command(&args).spawn().unwrap()).collect();
+    let card = ok(&r.run(&["task", "add", "asset", "--as", "lead", "--to", "artist"]));
+    let mut delivered = Vec::new();
+    for child in children {
+        let result = ok(&child.wait_with_output().unwrap());
+        delivered.extend(result["tasks"].as_array().unwrap().iter().cloned());
+    }
+    assert_eq!(delivered, [card]);
 }

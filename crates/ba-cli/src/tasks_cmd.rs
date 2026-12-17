@@ -1,4 +1,4 @@
-//! `ba task add|set|note`, `ba put`, `ba wait` and `ba status` (config `tasks`): flags to the
+//! `ba task` (alias `tasks`), `ba put`, `ba wait` and `ba status` (config `tasks`): flags to the
 //! params of `ba_supervisor::tasks`, which the MCP tools task, put, wait and status share.
 
 use crate::error::CliError;
@@ -9,7 +9,14 @@ use ba_supervisor::tasks::{self, Store};
 use serde_json::{Map, Value, json};
 
 const USAGE: &str = "Usage:
-  ba task add \"<title>\" --as ROLE [--origin TEXT | --origin-file FILE] [--parent tN] [--to ROLE] [--needs tN...]
+  ba task add \"<title>\" --as ROLE [--origin TEXT | --origin-file FILE] [--deliver NAME.blend|NAME.glb] [--parent tN] [--to ROLE] [--needs tN...]
+  ba task show tN
+  ba task claim tN --as WORKER [--seconds 900]
+  ba task heartbeat tN --as WORKER --lease N [--seconds 900]
+  ba task submit tN PATH --as WORKER --lease N
+  ba task review tN --as CREATOR --receipt N
+  ba task reopen tN --as CREATOR --receipt N --reason TEXT
+  ba --session NAME task assemble tN... [--link]
   ba task set tN --as ROLE [--to ROLE] [--state open|doing|blocked|review|done|cancelled] [--needs tN...]
   ba task note tN --as ROLE \"<text>\"
   ba put NAME PATH --as ROLE [--from NAME...] [--task tN]
@@ -19,7 +26,7 @@ const USAGE: &str = "Usage:
 
 /// The words this module answers, when config `tasks` is on.
 pub fn is_tasks_word(word: &str) -> bool {
-    matches!(word, "task" | "put" | "wait" | "status")
+    matches!(word, "task" | "tasks" | "put" | "wait" | "status")
 }
 
 /// Read host policy once, only for the task system's words.
@@ -77,9 +84,9 @@ fn split(tokens: &[String], flags: &[&str]) -> Result<(Vec<String>, Map<String, 
             }
         };
         let value = match name {
-            "timeout_ms" => json!(value.parse::<u64>().map_err(|_| CliError::validation(
-                format!("--timeout_ms takes a whole number, not '{value}'")
-            ))?),
+            "seconds" | "lease" | "receipt" | "timeout_ms" => json!(value.parse::<u64>().map_err(
+                |_| CliError::validation(format!("--{name} takes a whole number, not '{value}'"))
+            )?),
             "origin-file" => {
                 // cmd.exe does not expand ~; the CLI does so every platform reads it alike.
                 let file = ba_protocol::platform::expand_home(&value);
@@ -126,14 +133,59 @@ fn run_inner(
     let root = ba_supervisor::resolve_runtime_root(globals.runtime_dir.as_deref());
     let store = Store::new(&root);
     match word {
-        "task" => {
-            let (op, rest) = tokens.split_first().ok_or_else(|| {
-                CliError::parse("ba task needs add, set or note").with_hint(USAGE)
-            })?;
+        "task" | "tasks" => {
+            let (op, rest) = tokens
+                .split_first()
+                .ok_or_else(|| CliError::parse("ba task needs a verb").with_hint(USAGE))?;
+            if op == "show" {
+                too_many(rest, 1)?;
+                return store
+                    .card(
+                        rest.first()
+                            .ok_or_else(|| CliError::parse("missing task id"))?,
+                    )
+                    .map_err(command_error);
+            }
+            if op == "assemble" {
+                let session = globals
+                    .session
+                    .as_deref()
+                    .ok_or_else(|| CliError::validation("assemble requires --session NAME"))?;
+                let link = rest.iter().any(|s| s == "--link");
+                let ids: Vec<_> = rest.iter().filter(|s| *s != "--link").cloned().collect();
+                if ids.is_empty() {
+                    return Err(CliError::parse("assemble needs task ids"));
+                }
+                let assets = store.manifest(&ids).map_err(command_error)?;
+                if link && assets.iter().any(|a| a["glb"] == true) {
+                    return Err(CliError::validation("link requires .blend collections"));
+                }
+                return crate::session::call_logical(
+                    globals,
+                    session,
+                    "script.run",
+                    &json!({"code":ASSEMBLE,"atomic":true,"params":{"assets":assets,"link":link}}),
+                    None,
+                );
+            }
             let (positionals, mut params) = match op.as_str() {
+                "claim" => split(rest, &["as", "seconds"])?,
+                "heartbeat" => split(rest, &["as", "seconds", "lease"])?,
+                "submit" => split(rest, &["as", "lease"])?,
+                "review" => split(rest, &["as", "receipt"])?,
+                "reopen" => split(rest, &["as", "receipt", "reason"])?,
+
                 "add" => split(
                     rest,
-                    &["as", "origin", "origin-file", "parent", "to", "needs"],
+                    &[
+                        "as",
+                        "origin",
+                        "origin-file",
+                        "deliver",
+                        "parent",
+                        "to",
+                        "needs",
+                    ],
                 )?,
                 "set" => split(rest, &["as", "to", "state", "needs"])?,
                 "note" => split(rest, &["as"])?,
@@ -149,7 +201,15 @@ fn run_inner(
                     params.insert("title".into(), positional(&positionals, 0, "the title")?);
                     too_many(&positionals, 1)?;
                 }
-                "set" => {
+                "submit" => {
+                    params.insert("id".into(), positional(&positionals, 0, "the task id")?);
+                    params.insert(
+                        "path".into(),
+                        positional(&positionals, 1, "the deliverable path")?,
+                    );
+                    too_many(&positionals, 2)?;
+                }
+                "claim" | "heartbeat" | "review" | "reopen" | "set" => {
                     params.insert("id".into(), positional(&positionals, 0, "the task id")?);
                     too_many(&positionals, 1)?;
                 }
@@ -246,3 +306,30 @@ pub fn run(globals: &Globals, word: &str, tokens: &[String], config: &BaConfig) 
         }
     }
 }
+
+// One atomic scene edit. No agent-provided strings are interpolated into code.
+const ASSEMBLE: &str = r#"
+for (const a of params.assets) {
+    const path = a.submission.path;
+    if (D.collections.get(a.name)) throw Error("collection already present: " + a.name);
+    if (a.glb) {
+        const before = new Set(Array.from(C.scene.objects, o => o.name));
+        const root = D.collections.new(a.name);
+        C.scene.collection.children.link(root);
+        await ba.asset.import({path});
+        for (const o of Array.from(C.scene.objects)) {
+            if (before.has(o.name)) continue;
+            for (const old of Array.from(o.users_collection)) old.objects.unlink(o);
+            root.objects.link(o);
+        }
+        if (!root.objects.length) throw Error("empty model: " + a.name);
+    } else {
+        const got = D.libraries.load(path, {collections:[a.name], link:params.link});
+        const root = got.collections[0];
+        if (!root) throw Error("missing collection: " + a.name);
+        C.scene.collection.children.link(root);
+    }
+}
+C.view_layer.update();
+return params.assets;
+"#;

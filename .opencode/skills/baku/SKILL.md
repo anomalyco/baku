@@ -240,6 +240,14 @@ Use clip.set for a replacement placement, stem.set for a cue. Unchanged GOPs and
 
 Only when several agents build one production; a single agent needs none of this. It needs config `tasks` (on by default). Every write names your role, any name, with `--as <role>`; one store per runtime root (`~/.baku/tasks/`) is shared by every agent. `ba task --help` prints every flag; over MCP the tools are `task` (`op: add|set|note`), `put`, `wait` and `status`.
 
+**For independent assets use scoped CLI tasks.** Director: agree world origin, units, contact planes, palette, camera and lighting ownership. Give each worker one asset, one unique session and scratch directory, and a shared absolute `BAKU_RUNTIME_DIR`. Create `ba task add "scope + acceptance criteria" --as lead --to artist --deliver Hero.blend --origin-file brief.txt`. Dispatch the agent explicitly; tasks coordinate but do not launch agents.
+
+1. Worker: `ba task show t1`, then `ba task claim t1 --as artist`. Keep `handoff.lease` N. Renew before expiry with `ba task heartbeat t1 --as artist --lease N` (default 900 s, configurable with `--seconds`). After expiry a replacement can claim; use a fresh session and path. Roles are cooperative labels, not authentication.
+2. Build just the named **Hero** root collection in a fresh scene; pack dependencies, save a standalone .blend (or deliver one self-contained .glb). Run lint, measure contacts with clearance, render and inspect. `ba task submit t1 Hero.blend --as artist --lease N` snapshots the bytes and wakes the creator. Do not edit snapshots.
+3. Creator: inspect `handoff.submission.path` in another session. Check the collection, render, scale and fit. `ba task review t1 --as lead --receipt R` accepts that exact submission; `ba task reopen t1 --as lead --receipt R --reason "measured defect"` wakes the worker for a new claim. R is `handoff.submission.receipt`. Use bounded waits and inspect expiry with `ba status` after timeouts.
+4. In a clean scene `ba --session shot task assemble t1 t2` appends approved collections or imports GLBs. Optional `--link` keeps .blend collections linked; retain the runtime snapshots. Pick the active camera and world in shot, lint across assets, inspect the final render and save.
+
+For unscoped notes and derivatives:
 - `ba task add "<title>" --as <role> --origin-file note.txt [--to <role>] [--parent tN] [--needs tN ...]` files the user's words verbatim (`--origin TEXT` for a short one). No command changes an origin; every card shows it and its parents'.
 - `ba task set tN --as <role> [--state open|doing|blocked|review|done|cancelled] [--to <role>] [--needs tN ...]` changes a task; `ba task note tN --as <role> "<text>"` wakes only its assignee.
 - `ba put <name> <path> --as <role> [--from <name> ...] [--task tN]` publishes a file or folder as the next version of `<name>`, built from the latest versions of `--from`. Ordinary puts go STALE once one of those has a newer version.

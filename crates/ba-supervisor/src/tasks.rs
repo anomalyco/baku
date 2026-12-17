@@ -27,7 +27,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const WAIT_SLICE: Duration = Duration::from_millis(200);
 
 mod artifacts;
+mod handoff;
 pub use artifacts::Producer;
+use handoff::Handoff;
 
 /// A derived artifact recorded by an opt-in recipe; both values are BLAKE3 digests.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -36,7 +38,7 @@ pub struct CacheEntry {
     digest: String,
 }
 
-/// Task states; `review` is only a state.
+/// Ordinary tasks can freely change state. Scoped tasks transition via fenced receipts.
 pub const STATES: [&str; 6] = ["open", "doing", "blocked", "review", "done", "cancelled"];
 
 /// How many of a task's latest notes its card shows.
@@ -60,6 +62,8 @@ pub struct Event {
 pub enum What {
     Add {
         task: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handoff: Option<Handoff>,
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<String>,
@@ -72,6 +76,8 @@ pub enum What {
     },
     Set {
         task: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handoff: Option<Handoff>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -104,6 +110,8 @@ pub enum What {
 
 #[derive(Debug, Clone)]
 struct Task {
+    handoff: Option<Handoff>,
+    revision: u64,
     id: u64,
     title: String,
     origin: Option<String>,
@@ -164,6 +172,12 @@ impl State {
                 if let Some(state) = state
                     && *state != t.state
                 {
+                    if t.handoff.is_some()
+                        && matches!(state.as_str(), "open" | "done" | "cancelled")
+                        && let Some(owner) = &t.to
+                    {
+                        wake(owner);
+                    }
                     // 5. A task I created is done, blocked or in review.
                     if matches!(state.as_str(), "done" | "blocked" | "review") {
                         wake(&t.by);
@@ -196,6 +210,7 @@ impl State {
         match &event.what {
             What::Add {
                 task,
+                handoff,
                 title,
                 origin,
                 parent,
@@ -206,6 +221,8 @@ impl State {
                     *task,
                     Task {
                         id: *task,
+                        revision: event.seq,
+                        handoff: handoff.clone(),
                         title: title.clone(),
                         origin: origin.clone(),
                         by: event.by.clone(),
@@ -219,11 +236,16 @@ impl State {
             }
             What::Set {
                 task,
+                handoff,
                 to,
                 state,
                 needs,
             } => {
                 if let Some(t) = self.tasks.get_mut(task) {
+                    t.revision = event.seq;
+                    if handoff.is_some() {
+                        t.handoff = handoff.clone();
+                    }
                     if let Some(to) = to {
                         t.to = Some(to.clone());
                     }
@@ -390,6 +412,10 @@ impl State {
             "by": t.by,
             "origins": origins,
         });
+        if let Some(h) = &t.handoff {
+            card["handoff"] = json!(h);
+            card["revision"] = json!(t.revision);
+        }
         let object = card.as_object_mut().unwrap();
         if let Some(parent) = t.parent {
             object.insert("parent".into(), json!(format!("t{parent}")));
@@ -696,25 +722,46 @@ impl Store {
 
     /// Every event in the log (a line cut short by a crash is skipped).
     fn events(&self) -> Result<Vec<Event>, CommandError> {
+        self.read_log(false)
+    }
+
+    /// Only the appender under log.lock repairs an unterminated tail.
+    fn read_log(&self, repair: bool) -> Result<Vec<Event>, CommandError> {
         let path = self.log_path();
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(io_error("cannot read", &path, e)),
         };
-        Ok(text
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect())
+        if repair && !bytes.is_empty() && bytes.last() != Some(&b'\n') {
+            let len = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
+            OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .and_then(|f| f.set_len(len as u64))
+                .map_err(|e| io_error("repair", &path, e))?;
+        }
+        bytes
+            .split_inclusive(|b| *b == b'\n')
+            .filter(|line| line.last() == Some(&b'\n'))
+            .map(|line| {
+                serde_json::from_slice(line)
+                    .map_err(|e| invalid(format!("invalid task event: {e}")))
+            })
+            .collect()
     }
 
     fn state(&self) -> Result<(State, Vec<Event>), CommandError> {
         let events = self.events()?;
+        Ok((Self::replay(&events), events))
+    }
+
+    fn replay(events: &[Event]) -> State {
         let mut state = State::default();
-        for event in &events {
+        for event in events {
             state.apply(event);
         }
-        Ok((state, events))
+        state
     }
 
     /// Append one event (its `seq` is the next), under the lock; returns it.
@@ -734,7 +781,8 @@ impl Store {
         by: &str,
         build: impl FnOnce(&State, u64) -> Result<What, CommandError>,
     ) -> Result<(Event, State), CommandError> {
-        let (mut state, events) = self.state()?;
+        let events = self.read_log(true)?;
+        let mut state = Self::replay(&events);
         let seq = events.last().map_or(1, |event| event.seq + 1);
         let what = build(&state, seq)?;
         let event = Event {
@@ -769,7 +817,7 @@ impl Store {
         Ok((event, state))
     }
 
-    /// `task` with `op` add, set or note.
+    /// Shared task board, including opt-in scoped asset transitions.
     pub fn task(&self, args: &Value) -> Result<Value, CommandError> {
         let by = required(args, "as")?;
         let op = required(args, "op")?;
@@ -783,14 +831,26 @@ impl Store {
         let check_needs = |state: &State, needs: &Option<Vec<u64>>, own: u64| {
             for n in needs.iter().flatten() {
                 state.task(*n)?;
-                if *n == own {
-                    return Err(invalid(format!("t{own} cannot need itself")));
+                let mut pending = vec![*n];
+                let mut seen = std::collections::BTreeSet::new();
+                while let Some(id) = pending.pop() {
+                    if id == own {
+                        return Err(invalid(format!("dependency cycle at t{own}")));
+                    }
+                    if seen.insert(id) {
+                        pending.extend(&state.task(id)?.needs);
+                    }
                 }
             }
             Ok(())
         };
         match op {
+            "claim" | "heartbeat" | "submit" | "review" | "reopen" => self.transition(args, by, op),
             "add" => {
+                let handoff = args
+                    .get("deliver")
+                    .map(|_| Handoff::new(required(args, "deliver")?))
+                    .transpose()?;
                 let title = required(args, "title")?.to_string();
                 let origin = args
                     .get("origin")
@@ -804,7 +864,11 @@ impl Store {
                     }
                     let id = state.tasks.keys().last().map_or(1, |l| l + 1);
                     check_needs(state, &needs, id)?;
+                    if handoff.is_some() && to.as_deref() == Some(by) {
+                        return Err(invalid("worker and reviewer must differ"));
+                    }
                     Ok(What::Add {
+                        handoff,
                         task: id,
                         title,
                         origin,
@@ -834,9 +898,21 @@ impl Store {
                     return Err(invalid("task set needs to, state or needs"));
                 }
                 let (_, state) = self.append(by, |state, _| {
-                    state.task(id)?;
+                    let task = state.task(id)?;
+                    if task.handoff.is_some()
+                        && !(by == task.by
+                            && to.is_none()
+                            && needs.is_none()
+                            && state_name.as_deref() == Some("cancelled")
+                            && task.state != "done")
+                    {
+                        return Err(invalid(
+                            "use claim, heartbeat, submit, review or reopen for scoped work",
+                        ));
+                    }
                     check_needs(state, &needs, id)?;
                     Ok(What::Set {
+                        handoff: None,
                         task: id,
                         to,
                         state: state_name,
@@ -854,9 +930,7 @@ impl Store {
                 })?;
                 Ok(state.card(id))
             }
-            other => Err(invalid(format!(
-                "params.op: '{other}' is not one of add, set, note"
-            ))),
+            other => Err(invalid(format!("unknown task operation: {other}"))),
         }
     }
 
@@ -899,8 +973,10 @@ impl Store {
         };
         let mut restored = None;
         let appended = self.append(by, |state, _| {
-            if let Some(task) = task {
-                state.task(task)?;
+            if let Some(task) = task
+                && state.task(task)?.handoff.is_some()
+            {
+                return Err(invalid("use task submit for a scoped task"));
             }
             let inputs = state.inputs(&from)?;
             let cache = match prepared {
@@ -986,7 +1062,25 @@ impl Store {
             .iter()
             .filter_map(|(name, v)| v.last().map(|a| json!(state.artifact_line(name, a))))
             .collect();
-        Ok(json!({"tasks": tasks, "artifacts": artifacts}))
+        let stale: Vec<_> = state
+            .artifacts
+            .iter()
+            .filter_map(|(name, versions)| {
+                let a = versions.last()?;
+                state.stale(name, a.version).then_some(name)
+            })
+            .collect();
+        let scoped: Vec<_> = state
+            .tasks
+            .values()
+            .filter(|t| t.handoff.is_some() && !matches!(t.state.as_str(), "done" | "cancelled"))
+            .map(|t| state.card(t.id))
+            .collect();
+        let mut result = json!({"tasks":tasks,"artifacts":artifacts,"stale":stale});
+        if !scoped.is_empty() {
+            result["scoped"] = json!(scoped);
+        }
+        Ok(result)
     }
 
     /// The events that wake `role`: the job event of `job` (`session` and id, from
@@ -1047,7 +1141,6 @@ impl Store {
         if ended.is_empty() {
             return Ok(());
         }
-        let _lock = self.lock()?;
         let mut keys = self.delivered_jobs(role);
         for key in ended {
             if !keys.contains(key) {
@@ -1114,6 +1207,8 @@ impl Store {
             let now_len = self.log_len();
             if now_len != len {
                 len = now_len;
+                // Select and consume the wake as one transaction, even for concurrent waiters.
+                let _lock = self.lock()?;
                 let after = self.seen(&role);
                 let delivered = self.delivered_jobs(&role);
                 let want = job
@@ -1158,7 +1253,6 @@ impl Store {
     }
 
     fn mark_seen(&self, role: &str, seq: u64) -> Result<(), CommandError> {
-        let _lock = self.lock()?;
         let path = self.seen_path(role);
         if self.seen(role) >= seq {
             return Ok(());
@@ -1466,14 +1560,9 @@ mod tests {
         put("s2", &["lantern"]);
         put("master", &["s2"]);
         assert_eq!(put("lantern", &[])["artifact"], "lantern v2");
-        let status = s.status().unwrap().to_string();
-        assert!(status.contains("s2 v1 STALE"), "{status}");
-        assert!(status.contains("master v1 STALE"), "{status}");
-        assert!(!status.contains("lantern v2 STALE"), "{status}");
+        assert_eq!(s.status().unwrap()["stale"], json!(["master", "s2"]));
         put("s2", &["lantern"]);
-        let status = s.status().unwrap().to_string();
-        assert!(!status.contains("s2 v2 STALE"), "{status}");
-        assert!(status.contains("master v1 STALE"), "{status}");
+        assert_eq!(s.status().unwrap()["stale"], json!(["master"]));
         assert!(
             s.put(
                 &json!({"as": "x", "name": "y", "path": p, "from": ["nothing"]}),
@@ -1571,7 +1660,10 @@ mod tests {
         s.job_ended("shots", "job-000001", "succeeded").unwrap();
         let log = std::fs::read_to_string(t.0.join("tasks").join("log.jsonl")).unwrap();
         assert_eq!(log.lines().count(), 1, "{log}");
-        assert!(log.contains("failed"), "the first outcome stands: {log}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&log).unwrap()["state"],
+            "failed"
+        );
         assert!(s.job_ended("shots", "job-000002", "succeeded").is_ok());
         assert!(
             s.job_ended("bad session", "job-000003", "succeeded")
