@@ -62,6 +62,30 @@ C.scene.frame_set(7);
 return list;
 "#;
 
+// Independent Blender oracle: materialize a temporary copy rather than
+// borrowing the evaluated datablock used by the BLENDER command.
+const ORACLE: &str = r#"
+const saved = C.scene.frame_current;
+C.scene.frame_set(params.frame);
+const ev = D.objects.get(params.name).evaluated_get(C.evaluated_depsgraph_get());
+const me = ev.to_mesh();
+try {
+  const xyz = v => [v[0], v[1], v[2]];
+  const positions = me.vertices.map(v => xyz(v.co));
+  const normals = me.vertex_normals.map(n => xyz(n.vector));
+  if (me.has_custom_normals) {
+    const corners = me.corner_normals;
+    for (let i=0; i<me.loops.length; i++) {
+      normals[me.loops[i].vertex_index] = xyz(corners[i].vector);
+    }
+  }
+  return {positions, normals};
+} finally {
+  ev.to_mesh_clear();
+  C.scene.frame_set(saved);
+}
+"#;
+
 #[test]
 #[ignore = "requires a hardware compute adapter and Blender"]
 fn mesh_evaluate_parity() {
@@ -98,10 +122,21 @@ fn mesh_evaluate_parity() {
             let (a, b) = (&cpu[i], &gpu[i]);
             assert_eq!(a["faces"], b["faces"], "{name} at {frame}");
             assert_eq!(b["solver"], "GPU");
+            let mut reply = call(
+                "script.run",
+                json!({"code":ORACLE,"params":{"name":name,"frame":frame},"atomic":false}),
+            )
+            .unwrap();
+            let oracle = if let Some(path) = reply["result_file"].as_str() {
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+            } else {
+                reply["result"].take()
+            };
             let max = |k: &str| {
                 let read =
                     |o: &Value| serde_json::from_value::<Vec<[f32; 3]>>(o[k].clone()).unwrap();
-                let (p, q) = (read(a), read(b));
+                let (p, q) = (read(&oracle), read(b));
+                assert_eq!(p, read(a), "BLENDER differs from to_mesh: {name} {k}");
                 assert!(!p.is_empty() && p.len() == q.len());
                 p.into_iter()
                     .zip(q)
