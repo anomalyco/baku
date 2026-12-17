@@ -37,7 +37,7 @@ fn side_b(s: Studio) -> Target {
 fn can_pick_b(s: Studio, b: Target) -> bool {
     let c = s.project.clips[scene_index(s)]
     s.project.editable && c.shot == s.project.clips[clip_at(s.project,b.frame)].shot &&
-        c.take != b.take && c.takes.contains(b.take)
+        c.take != b.take && c.takes.contains(b.take) && !c.loose.contains(b.take)
 }
 
 fn compare_mode(mut s: Studio, mode: CompareMode) {

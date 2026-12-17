@@ -1,0 +1,132 @@
+namespace baku
+
+// Explicit native benchmark. Measures through GPU submission, not scan-out.
+// One different source frame per sample; no recycling a small hot loop.
+fn bench_control(mut s: Studio, lane: EditLane) -> bool needs { std.sys.Clock, std.sys.Sleep, std.sys.Stdio } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now()-start < 20000000000 {
+        let _ = control_tick(mut s,lane,std.sys.Clock.now())
+        if s.remote.pending == 0 && !s.remote.busy() && s.remote.opening == "" { return true }
+        std.sys.Sleep.sleep(100000)
+    }
+    std.sys.Stdio.eprintln("Edit timeout: ${s.status}")
+    false
+}
+
+fn bench_mutations(mut s: Studio, lane: EditLane, disposable: str) -> bool needs { std.sys.Clock, std.sys.Sleep, std.sys.Stdio } {
+    if disposable == "" || disposable != s.project.title || !s.project.editable { return false }
+    let rev = s.project.revision
+    let b = side_b(s)
+    if !can_pick_b(s,b) { return false }
+    request_pick(mut s,b.take)
+    let start = std.sys.Clock.now()
+    queue_edit(mut s)
+    if !bench_control(mut s,lane) || s.project.revision <= rev || program(s).take != b.take { return false }
+    std.sys.Stdio.eprintln("take_pick_refresh_ms=${(std.sys.Clock.now()-start).to_f64()/1e6} ${s.status}")
+    s.event = "flag_retake"
+    queue_edit(mut s)
+    if s.remote.queued is .Some(call) {
+        let stale = call.clone()
+        stale.revision = rev
+        s.remote.queued = .Some(move stale)
+    }
+    if !bench_control(mut s,lane) || s.remote.fault != "RevisionConflict" { return false }
+    std.sys.Stdio.eprintln("stale=${s.remote.fault}")
+    s.event = "flag_retake"; s.remote.fault = ""
+    queue_edit(mut s)
+    if !bench_control(mut s,lane) || s.remote.fault != "" || !s.project.clips[scene_index(s)].retake { return false }
+    std.sys.Stdio.eprintln("retake=${s.status}")
+    s.event = "build"
+    queue_edit(mut s)
+    if !bench_control(mut s,lane) { return false }
+    while s.remote.job.state == 1 && std.sys.Clock.now()-start < 60000000000 {
+        std.sys.Sleep.sleep(50000000)
+        if !bench_control(mut s,lane) { return false }
+    }
+    std.sys.Stdio.eprintln("build=${s.remote.job.state} ${s.remote.job.error} ${s.remote.job.hash}")
+    s.remote.job.state == 2 && s.remote.job.revision == s.project.revision && s.remote.job.hash != ""
+}
+
+fn edit_bench(args: Vec<str>, mut s: Studio, workers: EditWorkers, mut sh: ui.WindowShell) -> bool
+    needs { std.sys.Clock, std.sys.Sleep, std.sys.Stdio, ui.WindowHost, ui.MacUnsafeHost } {
+    let start = std.sys.Clock.now()
+    s.directory.scan = true
+    loop {
+        let now = std.sys.Clock.now()
+        let _ = discover(mut s.directory,workers.discovery,now)
+        if s.directory.waiting == 0 { break }
+        if now-start > 8000000000 { return false }
+        std.sys.Sleep.sleep(100000)
+    }
+    let opened = std.sys.Clock.now()
+    if s.directory.cards.len() == 0 || !bench_control(mut s,workers.control) || s.remote.id == "" {
+        std.sys.Stdio.eprintln("Discovery/open failed ${s.desk.error}")
+        return false
+    }
+    std.sys.Stdio.eprintln("chooser_ms=${(opened-start).to_f64()/1e6} snapshot_ms=${(std.sys.Clock.now()-opened).to_f64()/1e6} r${s.project.revision}")
+    let disposable = option(args,"--edit-disposable","")
+    if disposable != "" { return bench_mutations(mut s,workers.control,disposable) }
+    if !s.project.editable {
+        s.event = "flag_retake"; queue_edit(mut s)
+        if s.remote.queued.is_some() || !s.status.starts_with("ReadOnly") { return false }
+        std.sys.Stdio.eprintln(s.status); s.status = ""
+    }
+    let ci = scene_index(s)
+    let take = option(args,"--compare-take","")
+    if !s.project.clips[ci].takes.contains(take) || s.project.clips[ci].take == take { return false }
+    let first_frame = s.frame
+    let count = std.num.min(32u64,s.project.clips[ci].end-first_frame)
+    if count < 8 { return false }
+    let w = ui.slab.Window.open<Msg>(node_budget(s.project),1440.0,900.0)
+    w.prefer(.Instant)
+    let plates = Plates {}
+    defer plates.close(mut s,mut sh)
+    let playback = args.contains("--edit-playback")
+    s.playing = playback
+    for pass in 0..2u64 {
+        s.remote.epoch += 1
+        let cache = PictureCache {}
+        cache.a.generation = pass*count*2
+        if pass == 1 { compare_mode(mut s,.Pair); s.compare.take = take.clone() }
+        let times: Vec<u64> = []
+        let began = std.sys.Clock.now()
+        let period = (1e9/s.project.fps).to_u64()
+        for i in 0..count {
+            if playback && i > 0 {
+                let next = began+period*i
+                while std.sys.Clock.now() < next {
+                    let _ = picture_tick(mut cache,mut s,workers,mut plates,mut sh,std.sys.Clock.now())
+                    std.sys.Sleep.sleep(500000)
+                }
+            }
+            let before = std.sys.Clock.now()
+            seek(mut s,first_frame+i)
+            loop {
+                let now = std.sys.Clock.now()
+                let _ = picture_tick(mut cache,mut s,workers,mut plates,mut sh,now)
+                if cache.ready { break }
+                if now-before > 3000000000 { std.sys.Stdio.eprintln("Frame ${s.frame}: ${s.status}"); return false }
+                std.sys.Sleep.sleep(100000)
+            }
+            w.invalidate()
+            let update = w.step_host(s,mut sh)
+            if update is .Idle { return false }
+            let _ = sh.flush(w.slab.v.decl.bytes.view_of(),update,false)
+            if sh.core.gpu.error.is_some() { return false }
+            times.push(std.sys.Clock.now()-before)
+            if i == 0 { began = std.sys.Clock.now() }
+        }
+        if playback {
+            let hz = (count-1).to_f64()*1e9/(std.sys.Clock.now()-began).to_f64()
+            std.sys.Stdio.eprintln("paced_fps=$hz cache_hits=${cache.hits}")
+        }
+        plates.close(mut s,mut sh)
+        let total = 0u64
+        for n in times { total += n }
+        times.sort()
+        let fps = count.to_f64()*1e9/total.to_f64()
+        std.sys.Stdio.eprintln("panes=${pass+1} n=$count fps=$fps mean_ms=${1000.0/fps} p50=${times[count/2].to_f64()/1e6} p95=${times[count*95/100].to_f64()/1e6} fetched=${cache.fetched} hits=${cache.hits}")
+        if cache.fetched < count*(pass+1) { return false }
+    }
+    true
+}

@@ -198,7 +198,9 @@ fn shot_panel(s: Studio, mut v: ui.slab.View<Msg>) {
     let c = s.project.clips[scene_index(s)]
     let changed = s.diff.shots.contains(c.shot)
     headline(mut v, k, short(std.text.upper(c.shot), 12), short(c.take, 10), Role.Neutral, if changed { "changed since r${s.diff.base}" } else { "" })
-    label(mut v, "blend", short(first(c.blend, "No linked .blend"), 46), 0.0, 18.0, 11.0, MONO, FAINT)
+    if s.remote.id != "" {
+        label(mut v,"remote",if c.retake { "Flagged for retake" } else { "Streaming from ${short(s.remote.label,20)}" },0.0,18.0,11.0,MEDIUM,if c.retake { Role.Warn.ink() } else { MUTED })
+    } else { label(mut v, "blend", short(first(c.blend, "No linked .blend"), 46), 0.0, 18.0, 11.0, MONO, FAINT) }
     v.spacer("air", .Fill, .Fixed(8.0))
     let facts = panel(mut v, k, "facts")
     fact(mut v, "range", "Timeline", "${c.start} – ${c.end - 1}  ·  ${c.end - c.start} f")
@@ -268,6 +270,24 @@ fn standing(s: Studio, f: Flag) -> Standing {
 fn flags_panel(s: Studio, mut v: ui.slab.View<Msg>) {
     let k = s.kit
     let c = s.project.clips[scene_index(s)]
+    if s.remote.id != "" {
+        section(mut v,"retakes","SHOT RETAKES","r${s.project.revision}")
+        if s.project.editable && !c.retake {
+            button(mut v,k,Btn { key:"retake.pin",label:"Flag ${short(c.shot,16)} for retake",
+                value:monitor_value(s),symbol:"flag.fill",fill:true },.Flag)
+        }
+        let count = 0u64
+        for i in 0..s.project.clips.len() {
+            let clip = s.project.clips[i]
+            if !clip.retake { continue }
+            button(mut v,k,Btn { key:"retake.remote.$i",label:"${short(clip.shot,14)}  ·  ${tc(clip.start,s.project.fps)}",
+                value:"frame=${clip.start}",symbol:"flag.fill",selected:i == scene_index(s),fill:true },.ClipAt { i })
+            count += 1
+            if count >= MAX_PINS { break }
+        }
+        if count == 0 { label(mut v,"empty","No shots flagged in this cut",0.0,22.0,12.0,MEDIUM,MUTED) }
+        return
+    }
     section(mut v, "notes", "RETAKE NOTE", "")
     note_field(mut v, k, "note", "baku.retake.note\tDescribe the retake…", s.note, BASE, note_change)
     // The note lands on exactly this address: say it before the press, not after.

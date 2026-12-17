@@ -34,8 +34,12 @@ pub fn stage_view(surface: ViewportSurface, value: str, w: f32, h: f32, k: Kit, 
         v.style(ui.slab.Style { radius: R_SM, border_w: k.hair, border_color: .Some(rgb(mix(DEEP, WHITE, EDGE))) })
         ax(mut v, if value.starts_with("3d ") { "viewport.3d" } else { "monitor" }, if value.starts_with("3d ") { "3D scene" } else { "Program monitor" }, value)
         v.spacer("above", .Fill, .Fill)
-        label_at(mut v, "offline", if value.starts_with("3d ") { "Connecting to session…" } else { "Frame unavailable" }, 0.0, 20.0, 13.0, MEDIUM, MUTED, .Center)
-        label_at(mut v, "hint", if value.starts_with("3d ") { "Waiting for evaluated geometry" } else { "This take has no decodable plate at the playhead" }, 0.0, 18.0, 11.5, ui.FACE_REGULAR, FAINT, .Center)
+        if value.starts_with("streaming ") {
+            label_at(mut v,"loading","Streaming…",0.0,20.0,13.0,MEDIUM,MUTED,.Center)
+        } else {
+            label_at(mut v, "offline", if value.starts_with("3d ") { "Connecting to session…" } else { "Frame unavailable" }, 0.0, 20.0, 13.0, MEDIUM, MUTED, .Center)
+            label_at(mut v, "hint", if value.starts_with("3d ") { "Waiting for evaluated geometry" } else { "This take has no decodable plate at the playhead" }, 0.0, 18.0, 11.5, ui.FACE_REGULAR, FAINT, .Center)
+        }
         v.spacer("below", .Fill, .Fill)
         v.end(move frame)
     }
@@ -167,7 +171,10 @@ pub fn transport(s: Studio, mut v: ui.slab.View<Msg>) {
     v.spacer("tail", .Fill, .Fill)
     // One quiet line for what the last action did: no toast, no banner, gone with the next one.
     let failed = s.status.contains("failed") || s.status.contains("Could not") || s.status.contains("unavailable")
-    if v.width() >= 1130.0 {
+    if s.remote.id != "" && s.status != "" && v.width() >= 1130.0 {
+        let warning = failed || s.status.starts_with("ReadOnly") || s.status.starts_with("RevisionConflict") || s.remote.offline
+        pill(mut v,k,"remote.status",short(s.status,32),if warning { Role.Warn } else { Role.Accent },false,BASE)
+    } else if v.width() >= 1130.0 {
         label_at(mut v, "result", short(s.status, 34), 250.0, 20.0, 12.0, ui.FACE_REGULAR, if failed { Role.Danger.ink() } else { MUTED }, .Right)
     }
     v.end(move row)
@@ -218,15 +225,15 @@ fn compare_picture(s: Studio, mut v: ui.slab.View<Msg>, b: bool, gate: ui.Rect, 
     let surface = if b { s.surface_b } else { s.surface }
     let pane = v.col(side,.Fixed(visible),.Fixed(gate.h),0.0)
     let front = s.compare.mode is .Wipe && b == s.compare.swapped
-    if front && surface.image.is_none() { v.style(ui.slab.Style { overlay:true,fill_color:.Some(rgb(DEEP)) }) }
+    if front && (s.remote.buffering || surface.image.is_none()) { v.style(ui.slab.Style { overlay:true,fill_color:.Some(rgb(DEEP)) }) }
     v.clip()
     ax(mut v,"monitor.$side","Compare $side","shot=${c.shot} take=${t.take} frame=${t.frame} source=${source_frame(c,t.frame)}")
-    if surface.image.is_none() {
+    if s.remote.buffering || surface.image.is_none() {
         let inset = if s.compare.mode is .Wipe && !front { (gate.w*s.compare.split).floor() } else { 0.0f32 }
         if visible-inset >= 130.0 {
             v.pad(ui.slab.Insets { left:inset,top:0.0,right:0.0,bottom:0.0 })
             v.spacer("top",.Fill,.Fill)
-            label_at(mut v,"empty","Frame unavailable",0.0,20.0,12.0,MEDIUM,MUTED,.Center)
+            label_at(mut v,"empty",if s.remote.buffering { "Streaming…" } else { "Frame unavailable" },0.0,20.0,12.0,MEDIUM,MUTED,.Center)
             v.spacer("bottom",.Fill,.Fill)
         }
     } else {

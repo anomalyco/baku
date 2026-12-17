@@ -1,0 +1,297 @@
+namespace baku
+
+// REMOTE-EDIT.md. One request per capability-prefixed stream. Never serialize
+// a filesystem path; the receiver only accepts opaque project handles.
+const E_PEERS: u8 = 32
+const E_LIST: u8 = 33
+const E_VIEW: u8 = 34
+const E_FRAME: u8 = 35
+const E_APPLY: u8 = 36
+const E_BUILD: u8 = 37
+const E_STATUS: u8 = 38
+const E_NAMES: u8 = 39
+
+@derive(Clone)
+struct EditCall {
+    op: u8, peer: str = "", project: str = "", revision: u64 = NONE
+    shot: str = "", take: str = "", source: i64 = 0, width: u64 = 960, height: u64 = 540
+    slot: u8 = 0, generation: u64 = 0, ahead: bool = false, client: u64 = 0
+    action: u8 = 0, nonce: str = "", from_take: str = "", epoch: u64 = 0, opening: bool = false
+}
+
+struct EditCard {
+    id: str, title: str, host: str, revision: u64, shots: u64, frames: u64, editable: bool
+    peer: str = "", ns: u64 = 0
+}
+struct EditAlias { peer: str, name: str }
+struct EditJob { id: u64 = 0, revision: u64 = 0, state: u8 = 0, progress: u64 = 0, error: str = "", hash: str = "" }
+struct EditResult {
+    call: EditCall, code: str = "", message: str = "", ns: u64 = 0
+    peers: Vec<str> = [], names: Vec<EditAlias> = [], cards: Vec<EditCard> = []
+    view: Option<Project> = .None, job: EditJob = EditJob {}, revision: u64 = 0
+    pixels: Option<image.Image> = .None
+}
+
+fn project_id(id: str) -> bool {
+    if id.len != 32 { return false }
+    for i in 0..id.len {
+        let c = id.byte(i)
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 70 || c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+fn edit_name(value: str) -> bool {
+    if value.len == 0 || value.len > 256 { return false }
+    for i in 0..value.len { if value.byte(i) < 32 || value.byte(i) == 127 { return false } }
+    true
+}
+
+fn encode_edit(mut b: std.bytes.Bytes, q: EditCall) fails { WireError } {
+    if q.op < E_PEERS || q.op > E_NAMES { fail WireError.Invalid }
+    let start = b.len()
+    b.push_str("BKU1"); b.push_byte(q.op); b.push_byte(if q.peer == "" { 0 } else { 2 })
+    b.push_u16_le(0); b.push_u32_le(WIRE_ID); b.push_u32_le(0)
+    if q.peer != "" {
+        if !edit_name(q.peer) || q.op == E_PEERS || q.op == E_NAMES { fail WireError.Invalid }
+        wire_string(mut b,q.peer)?
+    }
+    if q.op >= E_VIEW && q.op <= E_STATUS {
+        if !project_id(q.project) { fail WireError.Invalid }
+        wire_string(mut b,q.project)?
+    }
+    if q.op == E_VIEW {
+        if q.revision == NONE { b.push_byte(0) }
+        else { b.push_byte(1); b.push_u64_le(q.revision) }
+    } else if q.op == E_FRAME {
+        if !edit_name(q.shot) || !edit_name(q.take) || q.slot > 1 || q.width > 8192 || q.height > 8192 ||
+            q.source < -2147483648 || q.source > 2147483647 || q.client == 0 || (!q.ahead && q.generation == 0) { fail WireError.Invalid }
+        wire_string(mut b,q.shot)?; wire_string(mut b,q.take)?
+        b.push_u32_le(if q.source < 0 { (4294967296+q.source).to_u32() } else { q.source.to_u32() })
+        b.push_u32_le(q.width.to_u32()); b.push_u32_le(q.height.to_u32())
+        b.push_byte(2); b.push_byte(q.slot); b.push_u64_le(q.generation)
+        b.push_byte(if q.ahead { 1 } else { 0 }); b.push_u64_le(q.client)
+    } else if q.op == E_APPLY || q.op == E_BUILD {
+        b.push_u64_le(q.revision)
+        if q.op == E_APPLY {
+            if !edit_name(q.nonce) || !edit_name(q.shot) || q.action > 3 { fail WireError.Invalid }
+            wire_string(mut b,q.nonce)?; b.push_byte(q.action); wire_string(mut b,q.shot)?
+            if q.action == 0 || q.action == 3 {
+                if !edit_name(q.take) { fail WireError.Invalid }
+                wire_string(mut b,q.take)?
+            }
+            if q.action == 3 {
+                if !edit_name(q.from_take) { fail WireError.Invalid }
+                wire_string(mut b,q.from_take)?
+            }
+        }
+    }
+    if b.len()-start > 4096 { fail WireError.Invalid }
+    b.put_u32_le(start+12,(b.len()-start-16).to_u32())
+}
+
+fn WireReader.edit_job(mut r: WireReader) -> EditJob fails { WireError } {
+    let job = EditJob { id:r.wide()?, revision:r.wide()?, state:r.byte()?, progress:r.word()?, error:r.string()?, hash:r.string()? }
+    if job.state > 3 || job.progress > 1000 { fail WireError.Invalid }
+    job
+}
+
+fn WireReader.edit_rate(mut r: WireReader) -> f64 fails { WireError } {
+    let n = r.word()?
+    let d = r.word()?
+    if n == 0 || d == 0 { fail WireError.Invalid }
+    n.to_f64()/d.to_f64()
+}
+
+fn WireReader.edit_card(mut r: WireReader) -> EditCard fails { WireError } {
+    let id = r.string()?
+    let title = r.string()?
+    let host = r.string()?
+    let revision = r.wide()?
+    let _ = r.edit_rate()?
+    let frames = r.word()?
+    let shots = r.word()?
+    let upgraded = r.word()?
+    let editable = r.flag()?
+    let _ = r.wide()?
+    let poster = r.word()?
+    if !project_id(id) || upgraded > shots || poster > 16384 || title.len > 1024 || host.len > 256 { fail WireError.Invalid }
+    let _ = r.take(poster)?
+    EditCard { id,title,host,revision,shots,frames,editable }
+}
+
+@derive(Copy)
+struct Knot { record: i64, source: i64 }
+
+struct EditShot {
+    pick: str, retake: bool, camera: str = "", lens: str = "", objects: Vec<str> = []
+    takes: Vec<str> = [], loose: Vec<str> = [], size: u64 = 0
+}
+
+fn WireReader.edit_shot(mut r: WireReader) -> EditShot fails { WireError } {
+    let begin = r.at
+    let shot = EditShot { pick:r.string()?, retake:r.flag()? }
+    let count = r.count()?
+    if count > 256 || !edit_name(shot.pick) { fail WireError.Invalid }
+    for i in 0..count {
+        let id = r.string()?
+        let _ = r.signed()?; let _ = r.signed()?
+        let registered = r.flag()?
+        let camera = r.string()?
+        let lens = r.single()?
+        let objects = r.strings()?
+        if !edit_name(id) || shot.takes.contains(id) || objects.len() > 2048 { fail WireError.Invalid }
+        if id == shot.pick {
+            shot.camera = move camera
+            if lens > 0.0 { shot.lens = "$lens" }
+            shot.objects = move objects
+        }
+        if !registered { shot.loose.push(id.clone()) }
+        shot.takes.push(move id)
+        let ranges = r.count()?
+        for j in 0..ranges {
+            let a = r.signed()?
+            if r.signed()? <= a { fail WireError.Invalid }
+        }
+    }
+    if !shot.takes.contains(shot.pick) { fail WireError.Invalid }
+    shot.size = r.at-begin
+    shot
+}
+
+fn WireReader.edit_view(mut r: WireReader, q: EditCall) -> Project fails { WireError } {
+    let revision = r.wide()?
+    let title = r.string()?
+    let _ = r.string()?
+    let editable = r.flag()?
+    let fps = r.edit_rate()?
+    let total = r.word()?
+    let _ = r.word()?; let _ = r.word()?
+    let count = r.count()?
+    if count == 0 || count > 4096 || total == 0 || total > 100000000 || fps < 0.01 || fps > 1000.0 { fail WireError.Invalid }
+    let p = Project { dir:"bku:${q.peer}:${q.project}",title,revision,fps,total,editable }
+    for i in 0..count {
+        let c = Clip { id:r.string()?, shot:r.string()?, start:r.word()?, end:r.word()?, source:r.signed()? }
+        if c.start >= c.end || c.end > total || !edit_name(c.shot) { fail WireError.Invalid }
+        let knots = r.count()?
+        for j in 0..knots {
+            let k = Knot { record:r.signed()?, source:r.signed()? }
+            if k.record < 0 || k.record > 100000000 || (j > 0 && k.record <= c.knots[j-1].record) { fail WireError.Invalid }
+            c.knots.push(k)
+        }
+        p.clips.push(move c)
+    }
+    let shots: Vec<EditShot> = []
+    let ids = std.Map.new<str,u64>()
+    let n = r.count()?
+    for i in 0..n {
+        let name = r.string()?
+        if !edit_name(name) || (try ids.get(name)).is_ok() { fail WireError.Invalid }
+        ids.insert(move name,i)
+        shots.push(r.edit_shot()?)
+    }
+    // Repeated placements must not amplify a small wire table without bound.
+    let expanded = 0u64
+    for i in 0..count {
+        let j = ids.get(p.clips[i].shot) ?? fail WireError.Invalid
+        let shot = shots[j]
+        expanded += shot.size
+        if expanded > 16777216 { fail WireError.Invalid }
+        p.clips[i].take = shot.pick.clone()
+        p.clips[i].takes = shot.takes.clone()
+        p.clips[i].loose = shot.loose.clone()
+        p.clips[i].retake = shot.retake
+        p.clips[i].camera = shot.camera.clone()
+        p.clips[i].lens = shot.lens.clone()
+        p.clips[i].objects = shot.objects.clone()
+    }
+    let stems = r.count()?
+    if stems > 2048 { fail WireError.Invalid }
+    for i in 0..stems {
+        let id = r.string()?
+        let offset = r.wide()?
+        let samples = r.wide()?
+        let gain = r.single()?
+        let size = r.word()?
+        if size > 512 || samples > 48000000000 || (offset > 48000000000 && NONE-offset > 48000000000) { fail WireError.Invalid }
+        let signed = if offset > 48000000000 { -1-(NONE-offset).to_i64() } else { offset.to_i64() }
+        let start = signed.to_f64()*fps/48000.0
+        let peaks: Vec<u8> = []
+        for j in 0..size { peaks.push(r.byte()?) }
+        let prefix = std.text.lower(id.split(".")[0])
+        let role = match prefix {
+            "music" | "score" => "music"
+            "ambience" | "amb" => "ambience"
+            "voice" | "dialogue" | "vo" => "dialogue"
+            _ => "sfx"
+        }
+        let db = if gain > 0.0 { 20.0*std.f64.log10(gain.to_f64()) } else { -120.0 }
+        p.stems.push(Stem { id,role,start,end:start+samples.to_f64()*fps/48000.0,gain:"$db",duck:"",fx:"",source:"",
+            diagnostics:.Null,samples,peaks,peaked:true })
+    }
+    p
+}
+
+// Validate lengths and correlation before exposing a single image to the decoder.
+fn edit_length(b: [u8], op: u8) -> u64 fails { WireError } {
+    if b.len < ENVELOPE || (b[0] != (op | 128u8) && b[0] != OP_ERROR) ||
+        b[1] != 0 || b[2] != 0 || b[3] != 0 || std.bytes.load_u32_le(b,4) != WIRE_ID { fail WireError.Invalid }
+    let n = std.bytes.load_u32_le(b,8).to_u64()
+    if n > (if b[0] == 163 { MESH_LIMIT+26 } else { HEADER_LIMIT }) { fail WireError.Invalid }
+    n+ENVELOPE
+}
+
+fn decode_edit(b: [u8], q: EditCall) -> EditResult fails { WireError } {
+    if edit_length(b,q.op)? != b.len { fail WireError.Invalid }
+    let r = WireReader { data:b[ENVELOPE..b.len] }
+    let out = EditResult { call:q.clone() }
+    match b[0] {
+        128 => {
+            out.code = r.string()?
+            out.message = short(r.string()?,100)
+            let _ = r.string()?
+            if out.code == "" { fail WireError.Invalid }
+        }
+        160 => out.peers = r.strings()?
+        161 => {
+            let n = r.count()?
+            if n > 64 { fail WireError.Invalid }
+            for i in 0..n { out.cards.push(r.edit_card()?) }
+        }
+        162 => {
+            if r.flag()? {
+                out.view = .Some(r.edit_view(q)?)
+                out.job = r.edit_job()?
+            } else if q.revision == NONE { fail WireError.Invalid }
+        }
+        163 => {
+            let w = r.word()?
+            let h = r.word()?
+            if w == 0 || h == 0 || w > q.width || h > q.height || w*h > 2073600 || r.byte()? != 2 ||
+                r.signed()? != q.source || r.byte()? != q.slot || r.wide()? != q.generation { fail WireError.Invalid }
+            let n = r.word()?
+            if n == 0 || n != r.data.len-r.at { fail WireError.Invalid }
+            let data = r.data[r.at..r.data.len]
+            let .Some(info) = image.probe(data,image.Caps {}) else { fail WireError.Invalid }
+            if !(info.format is .Jpeg) || info.w.to_u64() != w || info.h.to_u64() != h { fail WireError.Invalid }
+            let decoded = image.decode(data,image.Caps { max_pixels:w*h }) ?? fail WireError.Invalid
+            if decoded.w.to_u64() != w || decoded.h.to_u64() != h { fail WireError.Invalid }
+            out.pixels = .Some(move decoded)
+            r.at += n
+        }
+        164 => {
+            out.revision = r.wide()?
+            if r.byte()? != q.action || r.string()? != q.shot { fail WireError.Invalid }
+            if (q.action == 0 || q.action == 3) && r.string()? != q.take { fail WireError.Invalid }
+            if q.action == 3 && r.string()? != q.from_take { fail WireError.Invalid }
+        }
+        165 | 166 => out.job = r.edit_job()?
+        167 => {
+            let n = r.count()?
+            for i in 0..n { out.names.push(EditAlias { peer:r.string()?,name:r.string()? }) }
+        }
+        _ => fail WireError.Invalid
+    }
+    if r.at != r.data.len { fail WireError.Invalid }
+    out
+}

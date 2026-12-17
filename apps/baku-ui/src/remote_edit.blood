@@ -1,0 +1,157 @@
+namespace baku
+
+// Each lane owns a bounded pair of Blood channels. The pthread ABI receives
+// only a checked, one-use handle, never an address into the window's stack.
+extern service EditThreads {
+    @c_symbol("baku_edit_entry") fn entry() -> std.ffi.CFn<u64>
+    fn start(mut tid: u64, attr: u64, entry: std.ffi.CFn<u64>, arg: u64) -> i32 = "pthread_create"
+    fn join(tid: u64, result: u64) -> i32 = "pthread_join"
+}
+
+struct EditPipe {
+    root: str, requests: std.sync.Channel<EditCall>, replies: std.sync.Sink<EditResult>, parallel: bool
+}
+
+struct EditLane {
+    tid: u64, tx: std.sync.Sink<EditCall>, rx: std.sync.Channel<EditResult>
+}
+
+struct EditWorkers { discovery: EditLane, control: EditLane, left: EditLane, right: EditLane, ahead: EditLane, ahead_b: EditLane }
+
+fn EditPipe.dispose(move p: EditPipe) {
+    let EditPipe { root,requests,replies,parallel } = move p
+    replies.release()
+    let _ = std.sync.Channel.into_vec<EditCall>(move requests)
+}
+
+fn EditLane.new(root: str, parallel: bool) -> EditLane needs { EditThreads } {
+    let requests = std.sync.Channel.new<EditCall>(if parallel { 128 } else { 1 })
+    let rx = std.sync.Channel.new<EditResult>(if parallel { 16 } else { 2 })
+    let tx = requests.sink()
+    let pipe = EditPipe { root:root.clone(), requests:move requests, replies:rx.sink(), parallel }
+    let tid = 0u64
+    match std.hot.try_box_new_shared<EditPipe>(move pipe) {
+        .Ok(box) => {
+            if EditThreads.start(mut tid,0,EditThreads.entry(),box) != 0 {
+                tid = 0
+                let failed = std.hot.box_into_inner<EditPipe>(box)
+                tx.close()
+                failed.dispose()
+            }
+        }
+        .Err(failed) => { tx.close(); failed.dispose() }
+    }
+    EditLane { tid,tx:move tx,rx:move rx }
+}
+
+fn EditLane.stop(move lane: EditLane) needs { EditThreads } {
+    let EditLane { tid,tx,rx } = move lane
+    rx.close()
+    tx.release()
+    if tid != 0 { let _ = EditThreads.join(tid,0) }
+    let _ = std.sync.Channel.into_vec<EditResult>(move rx)
+}
+
+fn EditWorkers.stop(move pool: EditWorkers) needs { EditThreads } {
+    let EditWorkers { discovery,control,left,right,ahead,ahead_b } = move pool
+    discovery.stop(); control.stop(); left.stop(); right.stop(); ahead.stop(); ahead_b.stop()
+}
+
+struct EditStream {
+    call: EditCall, raw: i32 = -1, rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    start: u64, total: u64 = 0
+}
+
+fn EditStream.close(mut stream: EditStream) needs { std.sys.Net } {
+    if stream.raw >= 0 {
+        let fd = std.os.from_raw(stream.raw)
+        stream.raw = -1
+        std.sys.Net.close(move fd) ?? ()
+    }
+}
+
+fn EditStream.open(mut stream: EditStream, root: str)
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs } {
+    let control = stream.call.op == E_APPLY || stream.call.op == E_BUILD || stream.call.op == E_STATUS
+    let path = broker_socket(root,control)
+    let .Some(address) = UnixAddress.new(path) else { return }
+    let cap = std.sys.Fs.read("$path.cap") ?? return
+    if cap.len() != 32 { return }
+    let request = std.bytes.Bytes.new()
+    request.push_bytes(cap.view_of())
+    encode_edit(mut request,stream.call) ?? return
+    let raw = std.os.Libc.socket(1,1,0) ?? return
+    let fd = std.os.from_raw(raw)
+    if (try std.sys.Net.set_nonblocking(fd,true)).is_err() ||
+        SceneSocket.dial(raw,address,(path.len+3).to_u32()) != 0 ||
+        (try std.sys.Net.send(fd,request.view_of())).is_err() {
+        std.sys.Net.close(move fd) ?? ()
+        return
+    }
+    stream.raw = std.os.into_raw(move fd)
+}
+
+fn EditStream.poll(mut stream: EditStream) -> Option<EditResult> needs { std.sys.Net, std.sys.Clock } {
+    let q = stream.call.clone()
+    let deadline = if q.op == E_LIST { 6000000000u64 } else { 15000000000u64 }
+    if stream.raw < 0 || std.sys.Clock.now()-stream.start >= deadline {
+        return .Some(EditResult { call:q,code:"Offline" })
+    }
+    for i in 0..16u64 {
+        let fd = std.os.from_raw(stream.raw)
+        let n = try std.sys.Net.recv_upto(fd,mut stream.rx,262144)
+        stream.raw = std.os.into_raw(move fd)
+        match n {
+            .Err(e) => {
+                if e.kind is .Other { code } && (code == std.os.EAGAIN || code == std.os.EINTR) { return .None }
+                return .Some(EditResult { call:q,code:"Offline" })
+            }
+            .Ok(size) => if size == 0 { return .Some(EditResult { call:q,code:"Offline" }) }
+        }
+        if stream.total == 0 && stream.rx.len() >= ENVELOPE {
+            stream.total = edit_length(stream.rx.view_of(),q.op) ?? return .Some(EditResult { call:q,code:"Invalid reply" })
+        }
+        if stream.total > 0 && stream.rx.len() >= stream.total {
+            return .Some(decode_edit(stream.rx.view_of(),q) ?? EditResult { call:q.clone(),code:"Invalid reply" })
+        }
+    }
+    .None
+}
+
+// Discovery multiplexes all paired peers. On the picture lanes a newer
+// request immediately closes the previous socket, even mid-response.
+fn edit_loop(pipe: EditPipe) needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Sleep } {
+    let active: Vec<EditStream> = []
+    while !pipe.requests.is_closed() {
+        let incoming: Option<EditCall> = if active.len() == 0 { (try pipe.requests.recv()).ok() }
+            else if active.len() < 32 { pipe.requests.try_recv().ok() } else { .None }
+        if incoming is .Some(call) {
+            if !pipe.parallel && active.len() > 0 { active[0].close(); active.clear() }
+            if call.op == 0 { continue }
+            let stream = EditStream { call:call.clone(),start:std.sys.Clock.now() }
+            stream.open(pipe.root)
+            active.push(move stream)
+            if pipe.parallel { continue }
+        }
+        let i = 0u64
+        while i < active.len() {
+            let .Some(reply) = active[i].poll() else { i += 1; continue }
+            reply.ns = std.sys.Clock.now()-active[i].start
+            active[i].close()
+            let _ = try active.swap_remove(i)
+            let _ = pipe.replies.send(move reply)
+        }
+        if active.len() > 0 { std.sys.Sleep.sleep(50000) }
+    }
+    for i in 0..active.len() { active[i].close() }
+}
+
+@c_fn("baku_edit_entry")
+pub fn edit_entry(box: u64) -> u64 {
+    provide { SceneSocket, std.os.Libc, std.sys.Host } {
+        let pipe = std.hot.box_into_inner<EditPipe>(box)
+        edit_loop(pipe)
+        pipe.dispose()
+        0u64
+    }
+}

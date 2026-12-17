@@ -197,6 +197,58 @@ project inventory on Linux and macOS.
 
 ## Workspaces and steering
 
+### Shared edit projects
+
+Open **BAKU → Shared Projects** (⌘O) to see the local broker and paired
+machines next to the Mac's own files. Each card shows the machine, project,
+shot and frame counts, revision, grant and measured list-request time.
+**Refresh** runs discovery again. A slow or offline host does not hold back
+the others. Selecting a card opens its timeline; the monitor streams the
+program pick, Flip, 2-Up and Wipe without staging a project on the client.
+
+Both brokers need [remote edit support](../../REMOTE-EDIT.md). Pair them
+and [publish the film on the serving machine](../../crates/ba-daemon/EDIT-CONFIG.md).
+Use a read-only binding for viewing. The client addresses a project by
+paired alias or endpoint ID and the 32-digit opaque project ID from the
+broker, never by sending a path. The chooser supplies both automatically.
+
+```sh
+target/baku-ui --remote-project "linux:$PROJECT_ID" --frame 120
+target/baku-ui --peer linux --remote-project "$PROJECT_ID"
+```
+
+`--peer-label` optionally labels the specified `--peer` in the viewer.
+It does not change routing. A local broker can be selected with
+`--remote-project "local:$PROJECT_ID"`. The host field in the chooser
+control identity is the paired ID, so two same-named projects remain
+distinct. Haunt exposes `baku.workspace.remote.<peer>:<project_id>`.
+
+Discovery, control, playhead A/B and lookahead A/B run on separate
+workers. Each stream uses the local broker capability followed by BKU1;
+the broker handles iroh. Foreground generations are independent per
+pane. The window accepts both requested images before showing a pair.
+2-Up requests JPEGs up to 960×540 per pane; Single, Flip and Wipe request
+up to 1920×1080. Playback, forward steps and settled seeks prefetch the
+next eight frames on the Output tier. Decoded images share a 160 MiB,
+48-entry LRU. Switching projects or losing access invalidates the cache.
+
+With a writable control grant, click a registered take or **Pick B** to
+commit that take. Loose alternates are previews. **Flag Retake** sends
+the shot flag; the protocol does not carry free-text notes. **Build**
+starts the host job and shows its progress. The UI submits the displayed
+revision and refreshes after a write or conflict. It does not replay
+failed edits. Local review files and local `ba edit` commands do not
+substitute for a denied remote mutation.
+
+For a native benchmark, add `--edit-bench --compare-take NAME` to a direct
+launch with at least eight available frames remaining in the shot. Use
+`--edit-playback` to pace it at the edit rate. Times cover discovery, open,
+and up to 32 sequential seeks through decode, upload, layout and GPU
+submission (not display scan-out). The separate
+`--edit-bench --edit-disposable LABEL` **changes the selected writable
+test project**: it picks a rival, tests stale revision rejection, flags
+a retake and waits for a build. The label must match the disposable project.
+
 Click the **BAKU** breadcrumb or press **⌘O / ⌘K** for the left workspace
 sheet. Press Escape or click outside it to dismiss. Collapse **Live Sessions**,
 **Projects** or **Files** independently. Expand a project with its triangle

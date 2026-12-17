@@ -35,6 +35,7 @@ fn places(n: u64) -> u64 {
 }
 
 pub struct Studio {
+    directory: Directory = Directory {}, remote: EditSession = EditSession {}
     project: Project, live: Live = Live {}, frame: u64 = 0, playing: bool = false
     scene: bool = false, tab: u64 = 0, stem: u64 = 0, worker: u64 = 0, object: str = ""
     span: u64 = 432, left: u64 = 0, phase: f64 = 0.0, dragging: bool = false
@@ -214,10 +215,12 @@ impl ui.slab.App<Msg> for Studio {
             .WorkerAt { i } => { s.worker = i; s.tab = 3; s.event = "worker" }
             .Jump { i } => { seek(mut s, s.flags[i].frame); s.playing = false }
             .Flag => {
-                s.flags.push(pin(s))
-                s.note.set("")
+                if s.remote.id == "" {
+                    s.flags.push(pin(s))
+                    s.note.set("")
+                    s.tab = 2
+                }
                 s.playing = false
-                s.tab = 2
                 s.event = "flag_retake"
             }
             .Note { change } => { let _ = s.note.apply_change(change) }

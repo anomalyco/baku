@@ -76,7 +76,14 @@ fn header(s: Studio, mut v: ui.slab.View<Msg>, width: f32) {
     if width >= 1340.0 && !job && s.live.session != "" && s.project.title != s.live.session {
         word(mut v,"session","Session  ${header_name(s.live.session,16)}",12.0,MEDIUM,MUTED)
     }
-    if s.project.editable && (!compact || !job) {
+    if s.remote.id != "" {
+        let text = if s.remote.offline { "Offline" } else { short(s.remote.label,12) }
+        pill(mut v,k,"remote.host",text,if s.remote.offline { Role.Warn } else { Role.Ok },true,BASE)
+        chip(mut v,k,"remote.rev","r${s.project.revision}",Role.Muted,BASE)
+        if !compact && !job {
+            chip(mut v,k,"remote.grant",if s.project.editable { "Editable" } else { "Read only" },Role.Muted,BASE)
+        }
+    } else if s.project.editable && (!compact || !job) {
         let fresh = s.diff.any()
         button(mut v,k,Btn {
             key:"revision", label:"Revision r${s.project.revision}", shown:"r${s.project.revision}"
@@ -84,7 +91,7 @@ fn header(s: Studio, mut v: ui.slab.View<Msg>, width: f32) {
             symbol:if fresh { "circle.fill" } else { "" }, tint:ACCENT, tone:Tone.Quiet, round:true, height:24.0
         },.Changes)
     }
-    if !s.desk.standalone {
+    if !s.desk.standalone && (s.remote.id == "" || s.live.session != "") {
         segments(mut v,k,"mode",["Edit","Scene"],[if s.scene { "inactive" } else { "active" },if s.scene { "active" } else { "inactive" }],
             ["Edit","Scene"],if s.scene { 1u64 } else { 0u64 },124.0,BASE,pick_mode)
     }
@@ -203,7 +210,9 @@ pub fn workspace(s: Studio, mut v: ui.slab.View<Msg>) {
         let h = height - HEADER - MONITOR_HEAD - TRANSPORT - FOOT - 2.0*k.hair
         monitor_head(s,mut v,w)
         if paired(s) { compare_stage(s,mut v,w,h) }
-        else { stage_view(if s.ab { s.surface_b } else { s.surface },monitor_value(s),w,h,k,mut v) }
+        else if s.remote.buffering {
+            stage_view(ViewportSurface {},"streaming ${monitor_value(s)}",w,h,k,mut v)
+        } else { stage_view(if s.ab { s.surface_b } else { s.surface },monitor_value(s),w,h,k,mut v) }
         transport(s, mut v)
     }
     v.end(move main)

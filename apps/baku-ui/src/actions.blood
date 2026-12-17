@@ -9,6 +9,7 @@ fn request_pick(mut s: Studio, take: str) {
 }
 
 pub fn arguments(s: Studio, nonce: str) -> Vec<str> {
+    if s.remote.id != "" && (s.event == "take_pick" || s.event == "build" || s.event == "analyze") { return [] }
     let rev = "${s.project.revision}"
     let root = s.project.dir.clone()
     let session = s.live.session.clone()
@@ -58,6 +59,9 @@ pub fn flags_path(s: Studio, home: str) -> str { "$home/ui-flags-${ui.key(s.proj
 
 pub fn emit(mut s: Studio, home: str, sh: ui.WindowShell) needs { std.sys.Time, std.sys.Fs, std.sys.Process, ui.WindowHost } {
     if s.event == "" { return }
+    if s.remote.id != "" && (s.event == "take_pick" || s.event == "build" || s.event == "flag_retake") {
+        queue_edit(mut s)
+    }
     let stamp = std.sys.Time.now().ns
     let json = context(s, stamp / 1000000)
     // Playback updates the exact current frame without treating every tick
@@ -77,7 +81,7 @@ pub fn emit(mut s: Studio, home: str, sh: ui.WindowShell) needs { std.sys.Time, 
         if (try std.sys.Fs.write_atomic(reviewed_path(s.project, home), "{\"revision\":${s.reviewed}}")).is_err() { s.status = "Could not save review mark" }
         else { s.status = "r${s.reviewed} marked reviewed" }
     }
-    if s.event == "flag_retake" {
+    if s.event == "flag_retake" && s.remote.id == "" {
         if (try std.sys.Fs.write_atomic(flags_path(s, home), std.json.encode(s.flags))).is_err() { s.status = "Could not save flags" }
     }
     let argv = arguments(s, "$stamp")
@@ -109,7 +113,7 @@ pub fn emit(mut s: Studio, home: str, sh: ui.WindowShell) needs { std.sys.Time, 
 }
 
 pub fn refresh(mut s: Studio) -> bool needs { std.sys.Fs } {
-    if !s.project.editable { return false }
+    if !s.project.editable || s.remote.id != "" { return false }
     let rev = num(read("${s.project.dir}/project.json"), "revision")
     if rev == 0 || rev == s.project.revision { return false }
     let next = load(s.project.dir)

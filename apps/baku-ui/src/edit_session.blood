@@ -1,0 +1,254 @@
+namespace baku
+
+struct Directory {
+    cards: Vec<EditCard> = [], names: Vec<EditAlias> = [], offline: Vec<str> = []
+    epoch: u64 = 0, waiting: u64 = 0, scan: bool = false, started: u64 = 0
+    peer: str = "", label: str = "", elapsed: u64 = 0
+}
+
+fn Directory.name(d: Directory, peer: str, fallback: str) -> str {
+    if peer == "" { return "Local" }
+    let label = first(fallback,peer)
+    for a in d.names {
+        if a.peer == peer {
+            if a.name == d.peer && d.label != "" { return d.label.clone() }
+            label = a.name.clone()
+        }
+    }
+    if d.peer == peer && d.label != "" { return d.label.clone() }
+    label
+}
+
+fn Directory.merge(mut d: Directory, move item: EditCard) {
+    for card in d.cards { if item.id == card.id && item.peer == card.peer { return } }
+    let i = d.cards.len()
+    if i >= 128 { return }
+    d.cards.push(move item)
+    while i > 0 {
+        let a = d.cards[i-1]
+        let b = d.cards[i]
+        if a.peer < b.peer || (a.peer == b.peer && (a.title < b.title || (a.title == b.title && a.id <= b.id))) { break }
+        d.cards.swap(i,i-1)
+        i -= 1
+    }
+}
+
+fn Directory.send(mut d: Directory, lane: EditLane, op: u8, peer: str) {
+    if lane.tx.try_send(EditCall { op,peer:peer.clone(),epoch:d.epoch }).is_ok() { d.waiting += 1 }
+    else if peer != "" { d.offline.push(peer.clone()) }
+}
+
+fn discover(mut d: Directory, lane: EditLane, now: u64) -> bool {
+    let changed = d.scan
+    if d.scan {
+        d.scan = false; d.epoch += 1; d.waiting = 0; d.started = now; d.elapsed = 0
+        d.cards.clear(); d.names.clear(); d.offline.clear()
+        d.send(lane,E_PEERS,""); d.send(lane,E_NAMES,""); d.send(lane,E_LIST,"")
+    }
+    for i in 0..16u64 {
+        let .Ok(reply) = lane.rx.try_recv() else { break }
+        if reply.call.epoch != d.epoch { continue }
+        changed = true
+        d.waiting -= 1
+        let peer = reply.call.peer.clone()
+        if reply.code != "" {
+            if peer != "" { d.offline.push(peer) }
+            continue
+        }
+        if reply.call.op == E_PEERS {
+            for j in 0..std.num.min(96u64,reply.peers.len()) {
+                if edit_name(reply.peers[j]) { d.send(lane,E_LIST,reply.peers[j]) }
+            }
+        } else if reply.call.op == E_NAMES {
+            d.names = move reply.names
+        } else {
+            if peer != "" && reply.cards.len() > 0 && d.elapsed == 0 { d.elapsed = now-d.started }
+            while reply.cards.len() > 0 {
+                let card = reply.cards.pop() ?? break
+                card.peer = peer.clone(); card.ns = reply.ns
+                d.merge(move card)
+            }
+        }
+    }
+    changed
+}
+
+struct EditSession {
+    peer: str = "", id: str = "", label: str = "", opening: str = "", opening_label: str = ""
+    queued: Option<EditCall> = .None, pending: u8 = 0, epoch: u64 = 0, refresh: bool = false
+    next: u64 = 0, poll_job: u64 = 0, job: EditJob = EditJob {}, offline: bool = false
+    ns: u64 = 0, buffering: bool = false, client: u64 = 0, sequence: u64 = 0
+    start_frame: u64 = 0, span: u64 = 432, start_left: u64 = 0, fault: str = ""
+}
+
+fn EditSession.busy(e: EditSession) -> bool {
+    e.pending == E_APPLY || e.pending == E_BUILD || e.queued.is_some() || e.refresh
+}
+
+fn open_remote(mut s: Studio, address: str) {
+    if s.busy != "" || s.remote.busy() || s.desk.request == "asset" {
+        s.desk.error = "Wait for the current edit"; return
+    }
+    let peer = machine_of(address)
+    let id = session_of(address)
+    if !project_id(id) || !edit_name(peer) { s.desk.error = "Invalid project address"; return }
+    s.remote.opening = address.clone()
+    s.remote.opening_label = s.directory.name(if peer == "local" { "" } else { peer }, "")
+    for item in s.directory.cards {
+        if item.id == id && item.peer == peer { s.remote.opening_label = s.directory.name(peer,item.host) }
+    }
+    s.desk.error = ""
+    s.status = "Opening project…"
+}
+
+fn queue_edit(mut s: Studio) {
+    let e = s.remote
+    if e.offline { s.status = "Offline · reconnecting"; return }
+    if !s.project.editable { s.status = "ReadOnly · request control"; return }
+    if e.busy() || e.opening != "" { s.status = "Waiting for remote edit"; return }
+    let clip = s.project.clips[scene_index(s)]
+    if s.event == "take_pick" && clip.loose.contains(s.pending) { s.status = "Preview only · unregistered"; return }
+    let op = if s.event == "build" { E_BUILD } else { E_APPLY }
+    let action = if s.event == "flag_retake" { 1u8 } else { 0u8 }
+    let call = EditCall { op,peer:e.peer.clone(),project:e.id.clone(),revision:s.project.revision,
+        nonce:"studio-${e.client}-${e.sequence}",action,shot:clip.shot.clone(),take:s.pending.clone() }
+    s.remote.sequence += 1
+    s.remote.queued = .Some(move call)
+    s.status = if op == E_BUILD { "Starting build…" } else { "Saving edit…" }
+}
+
+fn adopt_edit(mut s: Studio, move p: Project, opening: bool) {
+    let changed = opening || p.revision != s.project.revision
+    s.project = move p
+    if opening {
+        s.desk.standalone = false; s.desk.detached = true; s.desk.panel = 0
+        s.live = Live {}; s.scene = false; s.playing = false; s.tab = 0
+        s.flags.clear(); s.note.set(""); s.solo = 0; s.muted = 0; s.folded = 0
+        s.status = ""; s.copied = 0; s.dragging = false
+        s.frame = s.remote.start_frame; s.span = s.remote.span; s.left = s.remote.start_left
+        s.remote.start_frame = 0; s.remote.start_left = 0; s.remote.span = 432
+    }
+    s.span = std.num.clamp(s.span,1u64,s.project.total)
+    s.left = std.num.min(s.left,s.project.total-s.span)
+    s.frame = std.num.min(s.frame,s.project.total-1)
+    if !changed && s.compare.take != "" {
+        let b = side_b(s)
+        if b.frame >= s.project.total || !s.project.clips[clip_at(s.project,b.frame)].takes.contains(b.take) {
+            s.compare = Comparison {}; s.ab = false
+        }
+    }
+    if s.stem >= s.project.stems.len() { s.stem = 0 }
+    if changed {
+        s.compare = Comparison {}; s.ab = false; s.phase = 0.0; s.armed = 0
+        s.linted = false; s.findings.clear(); s.details.clear(); s.finding = NONE
+        s.object = ""; s.stem = 0; s.diff = Diff {}; s.reviewed = s.project.revision
+        seek(mut s,s.frame)
+        s.event = if opening { "film" } else { "revision" }
+    }
+    s.remote.epoch += 1
+}
+
+fn edit_error(mut s: Studio, op: u8, code: str) {
+    s.remote.fault = code.clone()
+    s.status = match code {
+        "RevisionConflict" => "RevisionConflict · refreshing"
+        "ReadOnly" | "PERMISSION_DENIED" => "ReadOnly · control denied"
+        "Offline" => "Offline · reconnecting"
+        _ => short(code,32)
+    }
+    if op == E_VIEW || code == "PermissionDenied" || code == "UnknownProject" {
+        s.remote.offline = true
+        s.remote.buffering = false
+        s.remote.queued = .None
+        s.remote.refresh = false
+        s.remote.epoch += 1
+        s.playing = false
+        s.project.editable = false
+    } else if op == E_APPLY || op == E_BUILD {
+        if code == "ReadOnly" || code == "PERMISSION_DENIED" { s.project.editable = false }
+        s.remote.refresh = true
+    }
+}
+
+fn remote_job(mut s: Studio, move job: EditJob, now: u64) {
+    s.remote.poll_job = now+500000000
+    if job.state == 1 { s.status = "Building r${job.revision} · ${job.progress/10}%" }
+    else if s.remote.job.state == 1 || s.remote.pending == E_BUILD {
+        s.status = if job.state == 2 { "Build r${job.revision} complete" } else { "Build failed · ${short(job.error,18)}" }
+    }
+    s.remote.job = move job
+}
+
+fn edit_complete(mut s: Studio, move reply: EditResult, now: u64) {
+    let q = reply.call
+    let opening = q.op == E_VIEW && q.opening
+    if opening && (q.project != session_of(s.remote.opening) ||
+        first(q.peer,"local") != machine_of(s.remote.opening)) { s.remote.pending = 0; return }
+    if opening { s.remote.opening = "" }
+    if reply.code != "" {
+        if opening {
+            s.desk.error = "Could not open · ${short(reply.code,21)}"
+            s.status = s.desk.error.clone()
+            s.remote.fault = reply.code.clone()
+        } else { edit_error(mut s,q.op,reply.code) }
+        s.remote.next = now+1500000000
+        s.remote.poll_job = now+1500000000
+    } else if q.op == E_VIEW {
+        s.remote.ns = reply.ns
+        s.remote.next = now+2000000000
+        if s.remote.offline { s.status = "Connected" }
+        s.remote.offline = false; s.remote.refresh = false
+        if opening {
+            s.remote.id = q.project.clone(); s.remote.peer = q.peer.clone()
+            s.remote.label = s.remote.opening_label.clone()
+            s.remote.job = EditJob {}
+        }
+        if move reply.view is .Some(p) {
+            adopt_edit(mut s,move p,opening)
+            remote_job(mut s,move reply.job,now)
+        }
+    } else if q.op == E_APPLY {
+        s.status = "Saved · r${reply.revision}"
+        s.remote.refresh = true
+    } else { remote_job(mut s,move reply.job,now) }
+    s.remote.pending = 0
+}
+
+fn control_tick(mut s: Studio, lane: EditLane, now: u64) -> bool {
+    let changed = false
+    if lane.rx.try_recv() is .Ok(reply) {
+        if reply.call.epoch == s.remote.epoch && s.remote.pending == reply.call.op {
+            edit_complete(mut s,move reply,now)
+            changed = true
+        }
+    }
+    if s.remote.pending != 0 { return changed }
+    let call = EditCall { op:E_VIEW,peer:s.remote.peer.clone(),project:s.remote.id.clone(),epoch:s.remote.epoch }
+    if s.remote.opening != "" {
+        call.opening = true
+        call.peer = machine_of(s.remote.opening)
+        if call.peer == "local" { call.peer = "" }
+        call.project = session_of(s.remote.opening)
+    } else if s.remote.id == "" { return changed }
+    else if s.remote.queued is .Some(edit) {
+        if s.remote.offline || !s.project.editable {
+            s.remote.queued = .None
+            s.status = "ReadOnly · control denied"
+            return true
+        }
+        call = edit.clone()
+        call.epoch = s.remote.epoch
+        s.remote.queued = .None
+    } else if s.remote.refresh || now >= s.remote.next {
+        if !s.remote.refresh && !s.remote.offline { call.revision = s.project.revision }
+        s.remote.refresh = false
+    } else if s.remote.job.state == 1 && now >= s.remote.poll_job { call.op = E_STATUS }
+    else { return changed }
+    s.remote.pending = call.op
+    if lane.tx.try_send(move call).is_err() {
+        s.remote.pending = 0; s.remote.opening = ""; s.remote.next = now+2000000000
+        s.status = "Edit worker unavailable"; s.desk.error = s.status.clone()
+        return true
+    }
+    changed
+}

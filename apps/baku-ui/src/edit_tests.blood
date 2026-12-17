@@ -1,0 +1,216 @@
+namespace baku
+
+const EDIT_TEST_ID: str = "0123456789abcdef0123456789abcdef"
+
+fn test_string(mut b: std.bytes.Bytes, value: str) {
+    b.push_u32_le(value.len.to_u32())
+    b.push_str(value)
+}
+
+fn test_job(mut b: std.bytes.Bytes) {
+    b.push_u64_le(3); b.push_u64_le(27); b.push_byte(1); b.push_u32_le(501)
+    test_string(mut b,""); test_string(mut b,"")
+}
+
+// Independently assembled server records. Recompute the length at every
+// truncation so each field reader, not just the envelope guard, is exercised.
+fn edit_record(op: u8) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    if op == E_PEERS || op == E_NAMES {
+        b.push_u32_le(1); test_string(mut b,"peer")
+        if op == E_NAMES { test_string(mut b,"studio") }
+    } else if op == E_LIST {
+        b.push_u32_le(1); test_string(mut b,EDIT_TEST_ID); test_string(mut b,"Film"); test_string(mut b,"Host")
+        b.push_u64_le(27)
+        for n in [24u32,1,48,1,1] { b.push_u32_le(n) }
+        b.push_byte(0); b.push_u64_le(111); b.push_u32_le(0)
+    } else if op == E_VIEW {
+        b.push_byte(1); b.push_u64_le(27); test_string(mut b,"Film"); test_string(mut b,"Cut"); b.push_byte(1)
+        for n in [24u32,1,48,1920,1080,1] { b.push_u32_le(n) }
+        test_string(mut b,"A"); test_string(mut b,"shot")
+        for n in [0u32,48,4294967294,2,0,4294967294,48,94,1] { b.push_u32_le(n) }
+        test_string(mut b,"shot"); test_string(mut b,"p"); b.push_byte(1); b.push_u32_le(1)
+        test_string(mut b,"p"); b.push_u32_le(4294967294); b.push_u32_le(94); b.push_byte(1)
+        test_string(mut b,"Camera"); b.push_u32_le(0); b.push_u32_le(0)
+        b.push_u32_le(1); b.push_u32_le(0); b.push_u32_le(4)
+        b.push_u32_le(1); test_string(mut b,"music.main"); b.push_u64_le(NONE); b.push_u64_le(48000)
+        b.push_u32_le(0); b.push_u32_le(2); b.push_byte(20); b.push_byte(255)
+        test_job(mut b)
+    } else if op == E_APPLY {
+        b.push_u64_le(28); b.push_byte(0); test_string(mut b,"shot"); test_string(mut b,"p")
+    } else if op == E_FRAME {
+        let frame = image.Image { w:8,h:8,pixels:Vec.filled(256,255u8) }
+        let jpg = image.jpeg_encode(frame,85) ?? []
+        b.push_u32_le(8); b.push_u32_le(8); b.push_byte(2); b.push_u32_le(4294967294)
+        b.push_byte(1); b.push_u64_le(321); b.push_u32_le(jpg.len().to_u32()); b.push_bytes(jpg.view_of())
+    } else { test_job(mut b) }
+    b
+}
+
+test "P-UI-18 BKU1 all edit opcodes, little-endian fixture and torn/malformed bodies" {
+    {
+        for op in [E_PEERS,E_LIST,E_VIEW,E_FRAME,E_APPLY,E_BUILD,E_STATUS,E_NAMES] {
+            let q = EditCall { op,peer:if op == E_PEERS || op == E_NAMES { "" } else { "lab" },
+                project:EDIT_TEST_ID,shot:"shot",take:"p",source:-2,slot:1,generation:321,client:5,nonce:"pick" }
+            let encoded = std.bytes.Bytes.new()
+            assert (try encode_edit(mut encoded,q)).is_ok()
+            let bytes = encoded.view_of()
+            assert bytes[4] == op && bytes[5] == (if q.peer == "" { 0u8 } else { 2u8 })
+            assert std.bytes.load_u32_le(bytes,8) == 1 && std.bytes.load_u32_le(bytes,12).to_u64()+16 == bytes.len
+            if op == E_FRAME {
+                assert std.bytes.eq(bytes[72..bytes.len],[254u8,255,255,255,192,3,0,0,28,2,0,0,2,1,65,1,0,0,0,0,0,0,0,5,0,0,0,0,0,0,0])
+            }
+            let body = edit_record(op)
+            let frame = reply_fixture(op+128,body.view_of())
+            let .Ok(record) = try decode_edit(frame.rx.view_of(),q) else { assert false; continue }
+            if op == E_VIEW {
+                let .Some(p) = record.view else { assert false; continue }
+                assert p.revision == 27 && p.clips[0].retake && source_frame(p.clips[0],3) == 4
+                assert p.stems[0].start < 0.0 && p.stems[0].peaks[1] == 255 && record.job.progress == 501
+            }
+            if op == E_FRAME {
+                let .Some(image) = record.pixels else { assert false; continue }
+                assert image.pixels[3] == 255 && image.pixels[0] >= 250 && image.pixels[255] == 255
+                q.generation += 1
+                assert (try decode_edit(frame.rx.view_of(),q)).is_err()
+                q.generation -= 1
+            }
+            for cut in 0..frame.rx.len() {
+                let b = frame.rx.view_of()[0..cut]
+                assert (try decode_edit(b,q)).is_err()
+                if cut >= ENVELOPE {
+                    let partial = reply_fixture(op+128,b[ENVELOPE..cut])
+                    assert (try decode_edit(partial.rx.view_of(),q)).is_err()
+                }
+            }
+            for i in 0..128u64 {
+                let d = dice(i+1)
+                let corrupt = reply_fixture(op+128,body.view_of())
+                let at = draw(mut d,corrupt.rx.len()-3)
+                corrupt.rx.put_u32_le(at,4294967295u32)
+                let parsed = try decode_edit(corrupt.rx.view_of(),q)
+                if at < 12 { assert parsed.is_err() }
+            }
+        }
+    }
+}
+
+test "P-UI-18 discovery merge sorts hosts independently of arrival and isolates offline peers" {
+    for seed in 1..129u64 {
+        let rng = dice(seed)
+        let d = Directory { offline:["down"] }
+        let hosts = ["local","east","west","north"]
+        for i in 0..32u64 {
+            let peer = hosts[draw(mut rng,4)].clone()
+            d.merge(EditCard { id:EDIT_TEST_ID,title:"Film",host:"",peer,shots:2,frames:99,revision:1,editable:false })
+        }
+        assert d.cards.len() == 4 && d.cards[0].peer == "east" && d.cards[3].peer == "west"
+        assert d.offline.len() == 1 && d.offline[0] == "down"
+        for i in 1..d.cards.len() { assert d.cards[i-1].peer < d.cards[i].peer }
+    }
+}
+
+test "P-UI-18 paired generations, stale completion, pin survival and bounded decoded LRU" {
+    // Both full-resolution wipe horizons must fit to prevent idle churn.
+    assert PICTURE_BYTES >= 2*9*1920*1080*4
+    for seed in 1..65u64 {
+        let rng = dice(seed)
+        let c = PictureCache { epoch:seed,budget:4*(2+draw(mut rng,94)) }
+        let b = EditCall { op:E_FRAME,epoch:seed,slot:1,source:7,take:"B" }
+        assert c.b.target(b.clone())
+        let held = c.b.wanted.clone()
+        for i in 0..96u64 {
+            let old = c.a.wanted.clone()
+            let next = EditCall { op:E_FRAME,epoch:seed,source:(i*10+draw(mut rng,10)).to_i64(),take:"A" }
+            assert c.a.target(next.clone())
+            assert !c.a.accept(EditResult { call:old },i)
+            assert !c.b.target(b.clone()) && c.b.generation == 1
+            c.store(next,image.Image { w:1,h:1,pixels:[1u8,2,3,255] })
+            assert c.entries.len() <= 48 && c.bytes == c.entries.len()*4 && c.bytes <= c.budget
+            assert c.find(next) != NONE
+        }
+        assert c.b.accept(EditResult { call:held },99)
+        assert c.entries.len() == std.num.min(48u64,c.budget/4)
+        for item in c.entries { assert item.key.source >= (96-c.entries.len()).to_i64()*10 }
+        let wrong = b.clone(); wrong.epoch += 1
+        c.store(wrong,image.Image { w:1,h:1,pixels:[0u8,0,0,255] })
+        assert c.find(wrong) == NONE
+    }
+}
+
+test "M-UI-2 remote pick, denial, stale revision, disconnect and reconnect never fall back to local ba" {
+    provide { std.sys.SystemFs } {
+        for seed in 1..65u64 {
+            let rng = dice(seed)
+            let s = sample()
+            s.remote = EditSession { id:EDIT_TEST_ID,peer:"lab",client:seed }
+            s.project.editable = true
+            let rev = s.project.revision
+            let can_write = true
+            for i in 0..32u64 {
+                let event = draw(mut rng,5)
+                if event == 0 {
+                    edit_error(mut s,E_VIEW,"Offline")
+                    can_write = false
+                } else if event == 1 {
+                    let restored = sample()
+                    restored.project.editable = true
+                    restored.project.revision = rev
+                    let q = EditCall { op:E_VIEW,peer:"lab",project:EDIT_TEST_ID }
+                    edit_complete(mut s,EditResult { call:q,view:.Some(move restored.project) },i)
+                    can_write = true
+                } else {
+                    request_pick(mut s,"p2")
+                    assert arguments(s,"test").len() == 0
+                    queue_edit(mut s)
+                    assert s.remote.queued.is_some() == can_write
+                    if !can_write { continue }
+                    let .Some(q) = s.remote.queued else { assert false; continue }
+                    assert q.revision == rev && q.take == "p2" && q.peer == "lab" && q.project == EDIT_TEST_ID
+                    s.remote.queued = .None
+                    let code = if event == 2 { "ReadOnly" } else if event == 3 { "RevisionConflict" } else { "" }
+                    edit_complete(mut s,EditResult { call:EditCall { op:E_APPLY },revision:rev+1,code },i)
+                    assert s.project.revision == rev && s.remote.refresh
+                    if event == 4 { rev += 1 }
+                    can_write = false
+                }
+            }
+        }
+    }
+}
+
+test "P-UI-18 a shared project opens by peer and opaque ID from the native chooser" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        s.directory.names.push(EditAlias { peer:"workstation",name:"studio" })
+        s.directory.merge(EditCard { id:EDIT_TEST_ID,title:"Film",host:"host",peer:"workstation",shots:7,frames:1234,revision:9,editable:false,ns:1200000 })
+        s.directory.offline.push("unavailable")
+        s.desk.rows.push(Destination { kind:"film",title:"Local film",path:"/film/project.json",detail:"2 shots · 240 frames · r7 · Editable" })
+        panel_toggle(mut s,WORKSPACES)
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project),1440.0,900.0)
+        w.prefer(.Instant)
+        let sh = ui.slab.FakeShell {}
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        let issue = check_frame(w,s,false)
+        if issue != "" { dbg(issue); let _ = check_frame(w,s,true); assert false }
+        assert press(mut w,mut s,"baku.workspace.remote.workstation:$EDIT_TEST_ID")
+        assert s.remote.opening == "workstation:$EDIT_TEST_ID" && s.remote.opening_label == "studio"
+        let q = EditCall { op:E_VIEW,project:EDIT_TEST_ID,peer:"workstation",opening:true }
+        let data = edit_record(E_VIEW)
+        let frame = reply_fixture(162,data.view_of())
+        let .Ok(reply) = try decode_edit(frame.rx.view_of(),q) else { assert false; return }
+        edit_complete(mut s,move reply,1)
+        assert s.desk.panel == 0 && s.remote.id == EDIT_TEST_ID && s.remote.peer == "workstation"
+        assert s.frame == 0 && s.project.total == 48 && s.project.revision == 27 && s.project.clips[0].retake
+        assert s.remote.job.state == 1 && !s.scene
+        let projected = parse(context(s,11))
+        assert get(projected,"host") == "workstation" && get(projected,"connection") == "live"
+        s.tab = 2
+        w.invalidate()
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert press(mut w,mut s,"baku.retake.remote.0")
+        assert s.frame == 0 && s.tab == 0
+        edit_error(mut s,E_VIEW,"PermissionDenied")
+        assert connection(s) == "offline" && !s.project.editable
+    }
+}

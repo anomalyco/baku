@@ -4,7 +4,7 @@ const WORKSPACES: u64 = 1
 const DIRECTOR: u64 = 2
 
 @derive(std.Json)
-struct Destination { kind: str, title: str, path: str, owner: str = "" }
+struct Destination { kind: str, title: str, path: str, owner: str = "", detail: str = "" }
 
 struct Workspace {
     panel: u64 = 0, standalone: bool = false, detached: bool = false
@@ -38,6 +38,7 @@ fn panel_toggle(mut s: Studio, panel: u64) {
     s.vp.held = false
     s.desk.panel = if s.desk.panel == panel { 0u64 } else { panel }
     if s.desk.panel == WORKSPACES && s.desk.job == "" { s.desk.request = "catalog" }
+    if s.desk.panel == WORKSPACES { s.directory.scan = true }
     s.chat.focus = s.desk.panel == DIRECTOR
     s.typing = s.chat.focus
     s.event = "drawer"
@@ -60,6 +61,9 @@ fn select_session(mut s: Studio, address: str) {
 }
 
 fn choose_workspace(mut s: Studio, kind: str, path: str) {
+    if kind == "remote" { open_remote(mut s,path); return }
+    if kind == "catalog" { s.directory.scan = true }
+    if s.remote.opening != "" || s.remote.busy() { s.desk.error = "Waiting for remote edit"; return }
     if s.desk.job != "" && s.desk.request == "asset" { return }
     if kind == "browse" { s.desk.browse = !s.desk.picking; return }
     if kind == "session" { select_session(mut s,path); return }
@@ -75,6 +79,9 @@ fn switch_film(mut s: Studio, dir: str, home: str) needs { std.sys.Fs } {
     let next = load(dir)
     if next.total == 0 || next.clips.len() == 0 { s.desk.error = "No playable film at this path"; return }
     if s.busy != "" { s.desk.error = "Wait for the current job to finish"; return }
+    if s.remote.id != "" {
+        s.remote = EditSession { client:s.remote.client,epoch:s.remote.epoch+1,sequence:s.remote.sequence }
+    }
     s.project = move next
     s.desk.standalone = false; s.desk.detached = true; s.desk.panel = 0
     s.compare = Comparison {}
@@ -122,7 +129,7 @@ fn workspace_tick(mut s: Studio, home: str) -> bool needs { std.sys.Fs, std.sys.
         if s.desk.request == "" { return false }
         s.desk.error = ""
         let req = WorkspaceRequest { kind: s.desk.request.clone(), path: s.desk.path.clone(),
-            roots: [s.project.dir.clone(),s.desk.assets.clone()], hosts:s.desk.hosts.clone(),home:home.clone(),runtime:s.desk.runtime.clone() }
+            roots: [if s.remote.id == "" { s.project.dir.clone() } else { "" },s.desk.assets.clone()], hosts:s.desk.hosts.clone(),home:home.clone(),runtime:s.desk.runtime.clone() }
         s.desk.job = studio_job(home,std.json.encode(req))
         if s.desk.job == "" { s.desk.error = "Workspace worker unavailable"; s.desk.request = "" }
         return true
@@ -181,7 +188,8 @@ fn destination(s: Studio, mut v: ui.slab.View<Msg>, i: u64) -> bool {
     let selected = if film { item.path == "${s.project.dir}/project.json" } else { session && item.path == s.live.session }
     let open = film && (selected != s.desk.toggled.contains(item.path))
     let display = if film { project_name(item.path,item.title) } else { item.title.clone() }
-    let row = v.aligned("entry$i",.Fill,.Fixed(if nested { 30.0 } else { 34.0 }),2.0,.Center)
+    let details = film && item.detail != ""
+    let row = v.aligned("entry$i",.Fill,.Fixed(if details { 56.0 } else if nested { 30.0 } else { 34.0 }),2.0,.Center)
     if film {
         let toggle = v.stack("disclosure",.Fixed(30.0),.Fill)
         hit(mut v,s.kit,"workspace.expand.$i","Toggle $display","expanded=$open",false,BASE,R_SM,
@@ -194,16 +202,21 @@ fn destination(s: Studio, mut v: ui.slab.View<Msg>, i: u64) -> bool {
     let id = if session { item.path.clone() } else { "$i" }
     hit(mut v,s.kit,"workspace.${item.kind}.$id",display,"${item.path} selected=$selected",selected,BASE,R_SM,
         .Destination { kind:if session { "session" } else { "asset" },path:item.path.clone() })
+    let body = v.col("body",.Fill,.Fill,0.0)
+    v.decorative()
     let line = v.aligned("line",.Fill,.Fill,8.0,.Center)
     v.decorative()
     v.pad(ui.slab.Insets.xy(8.0,0.0))
     icon(mut v,s.kit,"icon",if session { "circle.fill" } else if film { "film" } else { "cube" },
         16.0,if session { 7.0 } else { 13.0 },if session { Role.Ok.ink() } else { MUTED })
-    let limit = if session { 22u64 } else if film { 26u64 } else { 31u64 }
+    let limit = if session { 22u64 } else if film { 20u64 } else { 31u64 }
     word(mut v,"name",header_name(display,limit),if nested { 12.0 } else { 12.5 },MEDIUM,if nested { MUTED } else { TEXT })
     v.spacer("gap",.Fill,.Fill)
     if session { chip(mut v,s.kit,"host",short(machine_of(item.path),10),if selected { Role.Accent } else { Role.Muted },BASE) }
+    if film { chip(mut v,s.kit,"host","Local",Role.Muted,BASE) }
     v.end(move line)
+    if details { label(mut v,"details","  ${short(item.detail,45)}",0.0,21.0,11.0,MEDIUM,MUTED) }
+    v.end(move body)
     v.end(move cell)
     v.end(move row)
     open
@@ -238,14 +251,51 @@ fn switcher(s: Studio, mut v: ui.slab.View<Msg>) {
     }
     button(mut v,s.kit,Btn { key:"workspace.refresh",label:"Refresh",symbol:"arrow.clockwise",fill:true,height:30.0 },.Destination { kind:"catalog",path:"" })
     v.end(move row)
-    if s.desk.request != "" || s.desk.error != "" {
-        let note = if s.desk.error != "" { short(s.desk.error,39) } else if s.desk.request == "asset" { "Opening a dedicated session…" } else { "Finding sessions…" }
+    if s.desk.request != "" || s.desk.error != "" || s.remote.opening != "" {
+        let note = if s.desk.error != "" { short(s.desk.error,39) } else if s.remote.opening != "" { "Opening project…" } else if s.desk.request == "asset" { "Opening a dedicated session…" } else { "Finding sessions…" }
         label(mut v,"status",note,0.0,22.0,11.5,MEDIUM,if s.desk.error == "" { MUTED } else { Role.Warn.ink() })
     }
     let list = v.scroll("catalog",.Fill,.Fill,2.0)
+    remote_cards(s,mut v)
     destinations(s,mut v,"sessions","session","LIVE SESSIONS")
     destinations(s,mut v,"projects","film","PROJECTS")
     destinations(s,mut v,"files","blend","FILES")
     v.end(move list)
     v.end(move pane)
+}
+
+fn remote_cards(s: Studio, mut v: ui.slab.View<Msg>) {
+    let d = s.directory
+    if d.cards.len() == 0 && d.offline.len() == 0 && d.waiting == 0 { return }
+    if !group_header(s,mut v,"paired","SHARED PROJECTS",d.cards.len()) { return }
+    for i in 0..d.cards.len() {
+        let c = d.cards[i]
+        let host = short(d.name(c.peer,c.host),12)
+        let address = "${first(c.peer,"local")}:${c.id}"
+        let ms = std.text.fmt_f64_fixed(c.ns.to_f64()/1e6,1)
+        let cell = v.stack("shared.$address",.Fill,.Fixed(76.0))
+        hit(mut v,s.kit,"workspace.remote.$address",c.title,"$host · ${c.shots} shots · ${c.frames} frames · r${c.revision}",
+            s.remote.id == c.id && s.remote.peer == c.peer,CARD,R_SM,.Destination { kind:"remote",path:address.clone() })
+        let body = v.col("body",.Fill,.Fill,5.0)
+        v.decorative()
+        v.pad(ui.slab.Insets.xy(10.0,8.0))
+        let top = v.aligned("top",.Fill,.Fixed(24.0),6.0,.Center)
+        pill(mut v,s.kit,"host",host,Role.Ok,true,CARD)
+        word(mut v,"title",header_name(c.title,17),13.5,BOLD,TEXT)
+        v.spacer("gap",.Fill,.Fill)
+        word(mut v,"ms","$ms ms",10.5,MONO,MUTED)
+        v.end(move top)
+        let info = v.aligned("info",.Fill,.Fixed(24.0),7.0,.Center)
+        word(mut v,"length","${c.shots} shots · ${c.frames} frames",11.5,MEDIUM,MUTED)
+        v.spacer("push",.Fill,.Fill)
+        chip(mut v,s.kit,"rev","r${c.revision}",Role.Muted,CARD)
+        chip(mut v,s.kit,"mode",if c.editable { "Editable" } else { "Read only" },if c.editable { Role.Accent } else { Role.Muted },CARD)
+        v.end(move info)
+        v.end(move body)
+        v.end(move cell)
+    }
+    if d.waiting > 0 { label(mut v,"discover","Checking paired machines…",0.0,22.0,11.5,MEDIUM,MUTED) }
+    for i in 0..d.offline.len() {
+        label(mut v,"offline$i","${short(d.name(d.offline[i],""),16)}  ·  Offline",0.0,24.0,11.5,MEDIUM,MUTED)
+    }
 }

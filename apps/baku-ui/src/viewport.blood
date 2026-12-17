@@ -17,6 +17,7 @@ pub struct SceneView {
 fn live_view(s: Studio) -> bool { s.scene && s.vp.session != "" && s.vp.session == s.live.session }
 
 fn connection(s: Studio) -> str {
+    if s.remote.id != "" && !s.scene { return if s.remote.offline { "offline" } else { "live" } }
     if !live_view(s) { return "detached" }
     if s.vp.offline { return "offline" }
     if s.vp.version == 0 { return "connecting" }

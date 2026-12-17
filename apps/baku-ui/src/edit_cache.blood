@@ -1,0 +1,230 @@
+namespace baku
+
+// The epoch fences project changes and refreshes. Generations are per slot,
+// monotonically increasing even when a held B survives many changes to A.
+struct EditSlot {
+    wanted: EditCall = EditCall { op:0 }, generation: u64 = 0, shown: u64 = 0
+    pending: bool = false, retry: u64 = 0, error: str = ""
+}
+struct Picture {
+    key: EditCall, pixels: image.Image, used: u64, bytes: u64
+}
+// Hold both full-size Wipe panes and their eight-frame horizons together.
+// A smaller cap can evict f+1 while inserting f+8 and refetch forever.
+const PICTURE_BYTES: u64 = 167772160
+struct PictureCache {
+    entries: Vec<Picture> = [], bytes: u64 = 0, clock: u64 = 0, hits: u64 = 0
+    budget: u64 = PICTURE_BYTES
+    epoch: u64 = 0, a: EditSlot = EditSlot {}, b: EditSlot = EditSlot {}
+    changed: u64 = 0, ahead: bool = false, ahead_b: bool = false
+    future: EditCall = EditCall { op:0 }, future_b: EditCall = EditCall { op:0 }
+    frame: u64 = NONE, linear: bool = false, skip: Vec<EditCall> = []
+    ready: bool = false, fetched: u64 = 0
+}
+
+fn same_picture(a: EditCall, b: EditCall) -> bool {
+    a.op == b.op && a.epoch == b.epoch && a.width == b.width && a.height == b.height &&
+        a.source == b.source && a.take == b.take && a.shot == b.shot
+}
+
+fn PictureCache.find(cache: PictureCache, key: EditCall) -> u64 {
+    for i in 0..cache.entries.len() { if same_picture(cache.entries[i].key,key) { return i } }
+    NONE
+}
+
+fn PictureCache.store(mut cache: PictureCache, key: EditCall, move pixels: image.Image) {
+    let bytes = pixels.pixels.len()
+    if bytes > cache.budget || key.epoch != cache.epoch || cache.find(key) != NONE { return }
+    while cache.entries.len() >= 48 || cache.bytes+bytes > cache.budget {
+        let victim = NONE
+        for i in 0..cache.entries.len() {
+            let item = cache.entries[i]
+            if same_picture(item.key,cache.a.wanted) || same_picture(item.key,cache.b.wanted) { continue }
+            if victim == NONE || item.used < cache.entries[victim].used { victim = i }
+        }
+        if victim == NONE { return }
+        cache.bytes -= cache.entries[victim].bytes
+        let _ = try cache.entries.swap_remove(victim)
+    }
+    cache.bytes += bytes; cache.clock += 1; cache.fetched += 1
+    cache.entries.push(Picture { key:key.clone(),pixels:move pixels,bytes,used:cache.clock })
+}
+
+fn picture_call(s: Studio, t: Target, slot: u8) -> EditCall {
+    let clip = s.project.clips[clip_at(s.project,t.frame)]
+    let small = s.compare.mode is .Pair
+    EditCall { op:E_FRAME,peer:s.remote.peer.clone(),project:s.remote.id.clone(),client:s.remote.client,
+        epoch:s.remote.epoch,slot,shot:clip.shot.clone(),take:t.take.clone(),source:source_frame(clip,t.frame),
+        width:if small { 960 } else { 1920 },height:if small { 540 } else { 1080 } }
+}
+
+fn EditSlot.target(mut slot: EditSlot, move call: EditCall) -> bool {
+    if same_picture(slot.wanted,call) { return false }
+    slot.generation += 1
+    call.generation = slot.generation
+    slot.wanted = move call
+    slot.pending = false; slot.retry = 0; slot.error = ""
+    true
+}
+
+fn EditSlot.request(mut slot: EditSlot, lane: EditLane, now: u64) {
+    if slot.pending || slot.wanted.op == 0 || now < slot.retry { return }
+    if slot.retry != 0 && slot.error != "Busy" {
+        slot.generation += 1
+        slot.wanted.generation = slot.generation
+    }
+    slot.pending = lane.tx.try_send(slot.wanted.clone()).is_ok()
+    if lane.tid == 0 { slot.error = "Edit worker unavailable"; slot.retry = NONE }
+}
+
+fn EditSlot.accept(mut slot: EditSlot, reply: EditResult, now: u64) -> bool {
+    if slot.wanted.op == 0 || reply.call.generation != slot.generation || !same_picture(slot.wanted,reply.call) { return false }
+    slot.pending = false; slot.error = reply.code.clone()
+    if reply.code == "" { slot.retry = 0; return true }
+    slot.retry = now + (if reply.code == "Busy" { 20000000u64 } else { 1500000000u64 })
+    false
+}
+
+fn PictureCache.receive(mut cache: PictureCache, lane: EditLane, now: u64) {
+    for i in 0..2u64 {
+        let .Ok(reply) = lane.rx.try_recv() else { return }
+        if reply.call.epoch != cache.epoch { continue }
+        if reply.call.ahead {
+            if reply.call.slot == 0 { cache.ahead = false } else { cache.ahead_b = false }
+            if reply.code != "" {
+                if cache.skip.len() < 16 { cache.skip.push(reply.call.clone()) }
+                continue
+            }
+        } else if reply.call.slot == 0 {
+            if !cache.a.accept(reply,now) { continue }
+        } else if !cache.b.accept(reply,now) { continue }
+        if move reply.pixels is .Some(pixels) { cache.store(reply.call,move pixels) }
+    }
+}
+
+fn PictureCache.prefetch(mut cache: PictureCache, s: Studio, lane: EditLane, slot: u8) {
+    if slot == 0 && cache.ahead { return }
+    if slot == 1 && (cache.ahead_b || cache.b.wanted.op == 0 || s.compare.pinned != NONE) { return }
+    for step in 1..9u64 {
+        if s.frame+step >= s.project.total { return }
+        let t = if slot == 0 {
+            Target { frame:s.frame+step,take:s.project.clips[clip_at(s.project,s.frame+step)].take.clone() }
+        } else {
+            let b = side_b(s)
+            if b.frame+step >= s.project.total || clip_at(s.project,b.frame) != clip_at(s.project,b.frame+step) ||
+                scene_index(s) != clip_at(s.project,s.frame+step) { continue }
+            Target { frame:b.frame+step,take:b.take.clone() }
+        }
+        let call = picture_call(s,t,slot)
+        call.ahead = true
+        if cache.find(call) != NONE { continue }
+        let failed = false
+        for key in cache.skip { if same_picture(key,call) { failed = true; break } }
+        if failed { continue }
+        if lane.tx.try_send(call.clone()).is_ok() {
+            if slot == 0 { cache.future = move call; cache.ahead = true }
+            else { cache.future_b = move call; cache.ahead_b = true }
+        }
+        return
+    }
+}
+
+fn show_picture(mut slot: EditSlot, picture: Picture, mut surface: ViewportSurface, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    if slot.shown == slot.generation && !surface.image.is_none() { return }
+    let previous = surface.image
+    let raw = if slot.wanted.slot == 0 { 1u32 } else { 4u32 }
+    surface = upload_plate(picture.pixels,mut sh,raw)
+    if !previous.is_none() && !previous.is_external() { sh.release_image(previous) }
+    if previous.is_external() && !surface.image.is_external() { sh.clear_external(ui.ExternalSlot { raw }) }
+    if !surface.image.is_none() { slot.shown = slot.generation }
+}
+
+fn picture_tick(mut cache: PictureCache, mut s: Studio, workers: EditWorkers, mut plates: Plates,
+                mut sh: ui.WindowShell, now: u64) -> bool needs { ui.WindowHost } {
+    let dirty = false
+    if cache.epoch != s.remote.epoch {
+        if cache.a.pending { let _ = workers.left.tx.try_send(EditCall { op:0 }) }
+        if cache.b.pending { let _ = workers.right.tx.try_send(EditCall { op:0 }) }
+        if cache.ahead { let _ = workers.ahead.tx.try_send(EditCall { op:0 }) }
+        plates.close(mut s,mut sh)
+        if cache.ahead_b { let _ = workers.ahead_b.tx.try_send(EditCall { op:0 }) }
+        cache.entries.clear(); cache.bytes = 0; cache.skip.clear(); cache.ahead = false; cache.ahead_b = false
+        cache.frame = NONE; cache.linear = false
+        cache.epoch = s.remote.epoch; cache.ready = false
+        let _ = cache.a.target(EditCall { op:0 }); let _ = cache.b.target(EditCall { op:0 })
+        dirty = true
+    }
+    if s.remote.id == "" || s.remote.offline { return dirty }
+    let dual = paired(s) || s.ab
+    let left_busy = cache.a.pending
+    let right_busy = cache.b.pending
+    let a = cache.a.target(picture_call(s,program(s),0))
+    let b = cache.b.target(if dual { picture_call(s,side_b(s),1) } else { EditCall { op:0 } })
+    if a || b {
+        cache.linear = cache.frame != NONE && s.frame == cache.frame+1
+        cache.frame = s.frame; cache.changed = now; cache.skip.clear(); cache.ready = false
+        if b && !dual { plates.b.release(mut s.surface_b,mut sh) }
+    }
+    cache.receive(workers.left,now); cache.receive(workers.right,now); cache.receive(workers.ahead,now); cache.receive(workers.ahead_b,now)
+    let left = cache.find(cache.a.wanted)
+    let right = if dual { cache.find(cache.b.wanted) } else { NONE }
+    // Let an already decoding lookahead finish, but never wait behind a
+    // slow Output request for more than one 120 Hz interval.
+    let grace = now-cache.changed < 8000000
+    if left == NONE {
+        if !grace || !cache.ahead || !same_picture(cache.future,cache.a.wanted) { cache.a.request(workers.left,now) }
+    }
+    else if a {
+        cache.hits += 1
+        if left_busy { let _ = workers.left.tx.try_send(EditCall { op:0 }) }
+    }
+    if dual && right == NONE {
+        if !grace || !cache.ahead_b || !same_picture(cache.future_b,cache.b.wanted) { cache.b.request(workers.right,now) }
+    }
+    else if b {
+        if dual { cache.hits += 1 }
+        if right_busy { let _ = workers.right.tx.try_send(EditCall { op:0 }) }
+    }
+    // Start the next decode before this pair reaches the GPU. Arbitrary
+    // jumps stay interactive-only until the pointer has settled.
+    if s.playing || cache.linear || (!s.dragging && now-cache.changed >= 60000000) {
+        cache.prefetch(s,workers.ahead,0)
+        if dual { cache.prefetch(s,workers.ahead_b,1) }
+    }
+    let missing = left == NONE || (dual && right == NONE)
+    if missing {
+        let error = first(cache.a.error,cache.b.error)
+        if error == "PermissionDenied" || error == "PERMISSION_DENIED" || error == "UnknownProject" {
+            edit_error(mut s,E_VIEW,error)
+            s.remote.pending = 0
+            s.remote.next = now+1500000000
+            plates.close(mut s,mut sh)
+            return true
+        }
+        let waiting = error == "" || error == "Busy" || error == "Superseded"
+        if s.remote.buffering != waiting { s.remote.buffering = waiting; dirty = true }
+        if !waiting {
+            if a || b { dirty = true }
+            if s.playing { s.playing = false; dirty = true }
+            if left == NONE { plates.a.release(mut s.surface,mut sh) }
+            else { show_picture(mut cache.a,cache.entries[left],mut s.surface,mut sh) }
+            if right == NONE { plates.b.release(mut s.surface_b,mut sh) }
+            else { show_picture(mut cache.b,cache.entries[right],mut s.surface_b,mut sh) }
+            if s.status != error { s.status = error; dirty = true }
+        }
+        return dirty
+    }
+    if !cache.ready {
+        s.remote.buffering = false
+        cache.clock += 1; cache.entries[left].used = cache.clock
+        show_picture(mut cache.a,cache.entries[left],mut s.surface,mut sh)
+        if dual {
+            cache.entries[right].used = cache.clock
+            show_picture(mut cache.b,cache.entries[right],mut s.surface_b,mut sh)
+        }
+        cache.ready = cache.a.shown == cache.a.generation && (!dual || cache.b.shown == cache.b.generation)
+        if s.status == "FrameUnavailable" || s.status == "Offline" { s.status = "" }
+        dirty = true
+    }
+    dirty
+}

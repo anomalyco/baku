@@ -80,8 +80,18 @@ fn add_file(mut out: Catalog, path: str) needs { std.sys.Fs } {
     let parts = path.split("/")
     let name = parts[parts.len()-1]
     if name == "project.json" {
-        let title = project_name(path,get(read(path),"title"))
-        out.rows.push(Destination { kind:"film",title,path:path.clone() })
+        let manifest = read(path)
+        let title = project_name(path,get(manifest,"title"))
+        let catalog = field(manifest,"catalog")
+        let cut = get(field(catalog,"timelines"),get(catalog,"active"))
+        let dir = path[0..path.len-name.len]
+        let edit = if cut != "" { read("${dir}history/timelines/$cut/timeline.json") } else { manifest.clone() }
+        let shots = keys_of(field(catalog,"shots")).len()
+        let total = 0u64
+        for clip in values(field(edit,"clips")) { total = std.num.max(total,nth(field(clip,"at"),1)) }
+        let grant = if cut != "" { "Editable" } else { "Read only" }
+        let detail = if total == 0 { "" } else { "$shots shots · $total frames · r${num(manifest,"revision")} · $grant" }
+        out.rows.push(Destination { kind:"film",title,path:path.clone(),detail })
     } else if std.text.lower(name).ends_with(".blend") {
         out.rows.push(Destination { kind:"blend",title:name.clone(),path:path.clone() })
     }

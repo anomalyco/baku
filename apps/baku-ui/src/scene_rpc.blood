@@ -36,7 +36,11 @@ fn Rpc.close(mut r: Rpc) needs { std.sys.Net } {
 fn control_method(cmd: str) -> bool { cmd == "scene.set_frame" || cmd == "ext.invoke" }
 
 fn broker_path(root: str, cmd: str) -> str {
-    let kind = if control_method(cmd) { "control" } else { "watch" }
+    broker_socket(root,control_method(cmd))
+}
+
+fn broker_socket(root: str, control: bool) -> str {
+    let kind = if control { "control" } else { "watch" }
     let plain = "$root/farm/$kind.sock"
     if plain.len <= (if std.os.macos() { 103u64 } else { 107u64 }) { return plain }
     let hash = 14695981039346656037u64

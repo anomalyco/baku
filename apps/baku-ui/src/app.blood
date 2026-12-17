@@ -6,13 +6,20 @@ pub fn option(args: Vec<str>, name: str, fallback: str) -> str {
 }
 
 pub fn main() -> u8 {
-    provide { PlateDecoder, SceneSocket, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Host, std.os.Libc, http.DnsLookup, tls.NativeAes } {
+    provide { EditThreads, PlateDecoder, SceneSocket, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Host, std.os.Libc, http.DnsLookup, tls.NativeAes } {
         let args = std.os.args()
+        // Keep the pthread callback reachable on the 0.0.4 native linker.
+        if false { let _ = edit_entry(0) }
         std.sys.Process.ignore_sigpipe()
         if args.contains("--rpc-bench") { return rpc_bench(args) }
         if args.len() == 2 && args[0] == "--open-worker" { return open_worker(args[1]) }
         if args.len() == 2 && args[0] == "--director-worker" { return director_worker(args[1]) }
-        run(args)
+        let root = std.os.env("BAKU_RUNTIME_DIR") ?? "${std.os.env("HOME") ?? "."}/.baku"
+        let workers = EditWorkers { discovery:EditLane.new(root,true),control:EditLane.new(root,false),
+            left:EditLane.new(root,false),right:EditLane.new(root,false),ahead:EditLane.new(root,false),ahead_b:EditLane.new(root,false) }
+        let result = run(args,workers)
+        workers.stop()
+        result
     }
 }
 
@@ -29,7 +36,26 @@ fn press(mut w: ui.slab.Window<Msg>, mut s: Studio, id: str) -> bool {
     false
 }
 
-fn run(args: Vec<str>) -> u8 needs { PlateDecoder, SceneSocket, std.sys.Net, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Time, std.sys.Clock } {
+// Drive the same event handlers for offscreen Haunt captures. The interactive
+// loop never waits for a complete directory, snapshot, or presentation.
+fn capture_workspace(mut s: Studio, workers: EditWorkers, home: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Sleep } {
+    let opening = s.remote.opening != ""
+    let deadline = std.sys.Clock.now()+16000000000
+    while std.sys.Clock.now() < deadline {
+        let now = std.sys.Clock.now()
+        let _ = discover(mut s.directory,workers.discovery,now)
+        let _ = control_tick(mut s,workers.control,now)
+        let _ = workspace_tick(mut s,home)
+        if s.remote.opening == "" && s.directory.waiting == 0 && s.desk.job == "" {
+            return !opening || s.remote.id != "" && s.desk.error == ""
+        }
+        std.sys.Sleep.sleep(200000)
+    }
+    false
+}
+
+fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.sys.Sleep, PlateDecoder, SceneSocket, std.sys.Net, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Time, std.sys.Clock } {
     let launch = args.len() == 0 || args[0].starts_with("--")
     let home = option(args, "--home", "${std.os.env("HOME") ?? "."}/.baku")
     let hex = option(args, "--hex-out", "")
@@ -70,6 +96,21 @@ fn run(args: Vec<str>) -> u8 needs { PlateDecoder, SceneSocket, std.sys.Net, Ope
     s.desk.runtime = runtime.clone()
     if machine_of(session) != "local" { s.desk.hosts.push(",${machine_of(session)}") }
     if standalone && session == "" { panel_toggle(mut s,WORKSPACES) }
+    let direct = option(args,"--remote-project","")
+    s.directory.peer = option(args,"--peer","")
+    s.directory.label = option(args,"--peer-label","")
+    let entropy = std.sys.Random.bytes(8) ?? return 2
+    s.remote.client = std.num.max(1u64,std.bytes.load_u64_le(entropy.view_of(),0))
+    if direct != "" {
+        let address = if direct.contains(":") { direct.clone() } else { "${first(s.directory.peer,"local")}:$direct" }
+        open_remote(mut s,address)
+        if s.remote.opening == "" { std.sys.Stdio.eprintln(s.desk.error); return 2 }
+        s.remote.start_frame = std.num.parse_u64(option(args,"--frame","0")) ?? 0
+        s.remote.start_left = std.num.parse_u64(option(args,"--left","0")) ?? 0
+        s.remote.span = std.num.parse_u64(option(args,"--span","432")) ?? 432
+        s.desk.panel = 0; s.desk.request = ""; s.directory.scan = false
+    }
+    let pictures = PictureCache {}
     let gpu = engine.Monitor { shared: engine.HAS_SCENE && !args.contains("--rgba") }
     // Benchmark the full orbit loop, including context publication and UI submission.
     let resize = args.contains("--resize-bench")
@@ -113,16 +154,26 @@ fn run(args: Vec<str>) -> u8 needs { PlateDecoder, SceneSocket, std.sys.Net, Ope
         else if retina { .Headless { scale: .Retina2x } } else { .Headless { scale: .Scale1x } }
     let sh = ui.WindowShell.open(1440, 900, "Baku  /  Director Studio", .Dark, mode)
     if !sh.is_open() { return 3 }
+    let dense = sh.pixel_size().w.to_f32() >= 1.5 * 1440.0 || retina
+    s.kit = Kit { symbols: std.os.target_os() == 1u8, hair: if dense { 0.5 } else { 1.0 } }
+    if args.contains("--edit-bench") {
+        let ok = direct != "" && output == "" && edit_bench(args,mut s,workers,mut sh)
+        sh.close()
+        return if ok { 0u8 } else { 5u8 }
+    }
+    let capture_remote = output != "" && (direct != "" || s.desk.panel == WORKSPACES)
+    if capture_remote && !capture_workspace(mut s,workers,home) {
+        std.sys.Stdio.eprintln(first(s.desk.error,"Remote workspace unavailable"))
+        sh.close()
+        return 5
+    }
     let reserved = node_budget(s.project)
     let w = ui.slab.Window.open<Msg>(reserved, 1440.0, 900.0)
     w.prefer(.Instant)
-    // One device pixel for every hairline, and SF Symbols where the host has them.
-    let dense = sh.pixel_size().w.to_f32() >= 1.5 * 1440.0 || retina
-    s.kit = Kit { symbols: std.os.target_os() == 1u8, hair: if dense { 0.5 } else { 1.0 } }
     s.gallery = args.contains("--gallery")
     let text = ui.slab.OutlineText {}
     let plates = Plates {}
-    let _ = plates.sync(mut s,mut sh,false,false)
+    if s.remote.id == "" { let _ = plates.sync(mut s,mut sh,false,false) }
     if output != "" { while warm(mut s, 8) {} }
     if output == "" && s.scene { connect(mut s,mut link) }
     let kind = w.step_host(s, mut sh)
@@ -131,16 +182,36 @@ fn run(args: Vec<str>) -> u8 needs { PlateDecoder, SceneSocket, std.sys.Net, Ope
     let pressed = option(args, "--press", "")
     if output != "" && pressed != "" {
         for id in pressed.split(",") {
-            if !press(mut w, mut s, id) { std.sys.Stdio.eprintln("No control $id in this frame"); return 5 }
+            if !press(mut w, mut s, id) { std.sys.Stdio.eprintln("No control $id in this frame"); plates.close(mut s,mut sh); sh.close(); return 5 }
             s.event = ""
+            if s.directory.scan || s.remote.opening != "" {
+                if !capture_workspace(mut s,workers,home) { plates.close(mut s,mut sh); sh.close(); return 5 }
+                if node_budget(s.project) > reserved {
+                    reserved = node_budget(s.project)
+                    w = ui.slab.Window.open<Msg>(reserved,1440.0,900.0)
+                    w.prefer(.Instant)
+                }
+                w.invalidate()
+            }
             let _ = w.step_host(s, mut sh)
         }
-        let _ = plates.sync(mut s,mut sh,false,false)
+        if s.remote.id == "" { let _ = plates.sync(mut s,mut sh,false,false) }
         while warm(mut s, 8) {}
         w.invalidate()
         kind = w.step_host(s, mut sh)
     }
     if output != "" {
+        if s.remote.id != "" {
+            let deadline = std.sys.Clock.now()+16000000000
+            while !pictures.ready && std.sys.Clock.now() < deadline {
+                let _ = picture_tick(mut pictures,mut s,workers,mut plates,mut sh,std.sys.Clock.now())
+                if pictures.a.error != "" && pictures.a.error != "Busy" || pictures.b.error != "" && pictures.b.error != "Busy" { break }
+                if !pictures.ready { std.sys.Sleep.sleep(200000) }
+            }
+            if !pictures.ready { std.sys.Stdio.eprintln("Missing picture: ${s.status}"); plates.close(mut s,mut sh); sh.close(); return 5 }
+            w.invalidate()
+            kind = w.step_host(s,mut sh)
+        }
         let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), kind, false)
         let ok = sh.screenshot(output)
         plates.close(mut s,mut sh)
@@ -172,7 +243,9 @@ fn run(args: Vec<str>) -> u8 needs { PlateDecoder, SceneSocket, std.sys.Net, Ope
             // A paused peer returns to the normal idle cadence after one tick.
             let burst = (link.watch.rx.len() > 0 && std.sys.Clock.now()-link.watch.last < 4000000) || link.pack.uploading ||
                 (link.transfer.rx.len() > 0 && std.sys.Clock.now()-link.transfer.last < 4000000)
-            let wait = if burst || (local_bench && local.warm > 0) || (benchmark && s.vp.version > 0) || (playback_bench && bench.warm > 0) { 0u64 } else if s.vp.held || s.vp.time.waiting || s.vp.time.playing || s.vp.time.dragging { 1u64 }
+            let wait = if s.remote.pending != 0 || s.directory.waiting > 0 ||
+                (s.remote.id != "" && !s.remote.offline && (s.remote.buffering || pictures.ahead || pictures.ahead_b || s.dragging)) { 1u64 }
+                else if burst || (local_bench && local.warm > 0) || (benchmark && s.vp.version > 0) || (playback_bench && bench.warm > 0) { 0u64 } else if s.vp.held || s.vp.time.waiting || s.vp.time.playing || s.vp.time.dragging { 1u64 }
                 else if s.playing || rolling { 4u64 } else { 30u64 }
             sh.poll_window(wait, mut batch, mut w, text)
         }
@@ -233,6 +306,13 @@ fn run(args: Vec<str>) -> u8 needs { PlateDecoder, SceneSocket, std.sys.Net, Ope
             if s.event != "" { emit(mut s, home, sh); w.invalidate() }
         }
         if file_panel_tick(mut s.desk) { w.invalidate() }
+        let stamp = std.sys.Clock.now()
+        if discover(mut s.directory,workers.discovery,stamp) { w.invalidate() }
+        if control_tick(mut s,workers.control,stamp) {
+            if s.event == "film" { session = ""; next_poll = 0 }
+            if s.desk.error != "" && s.remote.id == "" && standalone { s.desk.panel = WORKSPACES }
+            w.invalidate()
+        }
         let switched = workspace_tick(mut s,home)
         if switched {
             if s.event == "session" || s.event == "film" { session = s.live.session.clone(); next_poll = 0 }
@@ -252,6 +332,7 @@ fn run(args: Vec<str>) -> u8 needs { PlateDecoder, SceneSocket, std.sys.Net, Ope
         if expire(mut s, now) { w.invalidate() }
         if s.copied != 0 && now >= s.copied { s.copied = 0; w.invalidate() }
         if !s.playing { next_frame = 0 }
+        else if s.remote.id != "" && !pictures.ready { next_frame = std.num.max(next_frame,now) }
         else {
             let period = std.num.max(1u64, (1000000000.0 / s.project.fps).to_u64())
             if next_frame == 0 { next_frame = now + period }
@@ -274,6 +355,10 @@ fn run(args: Vec<str>) -> u8 needs { PlateDecoder, SceneSocket, std.sys.Net, Ope
             let _ = expire(mut s, now)
             s.wall_ms = (std.sys.Time.now().ns / 1000000).to_u64()
             reload = refresh(mut s) || reload
+            next_poll = now + 2000000000
+            w.invalidate()
+        }
+        {
             // A revision that outgrew the window's reservation gets a new window state, not a trap.
             if node_budget(s.project) > reserved {
                 reserved = node_budget(s.project) * 2
@@ -281,10 +366,9 @@ fn run(args: Vec<str>) -> u8 needs { PlateDecoder, SceneSocket, std.sys.Net, Ope
                 w = ui.slab.Window.open<Msg>(reserved, size.w, size.h)
                 w.prefer(.Instant)
             }
-            next_poll = now + 2000000000
-            w.invalidate()
         }
-        if plates.sync(mut s,mut sh,reload,retry) { w.invalidate() }
+        if picture_tick(mut pictures,mut s,workers,mut plates,mut sh,now) { w.invalidate() }
+        if s.remote.id == "" && plates.sync(mut s,mut sh,reload,retry) { w.invalidate() }
         if engine.HAS_SCENE && s.vp.session != (if s.scene { s.live.session.clone() } else { "" }) {
             sh.clear_external(SCENE_SLOT)
             connect(mut s,mut link)

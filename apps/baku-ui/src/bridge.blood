@@ -74,7 +74,8 @@ pub fn context(s: Studio, ts: i64) -> str {
         viewport_mode: mode(s), selected_objects: objects, active_stems: active, retake_flags: s.flags.clone()
         farm: s.live.farm.clone(), clip_id: c.id.clone(), source_frame: if scene { s.vp.packet.frame } else { source_frame(c, s.frame) }
         selected_stem: if s.stem < s.project.stems.len() { s.project.stems[s.stem].id.clone() } else { "" }
-        host:machine_of(s.live.session), connection:connection(s), drawer:s.desk.panel, director_status:s.chat.phase.clone()
+        host:if s.remote.id != "" && !scene { first(s.remote.peer,"local") } else { machine_of(s.live.session) },
+        connection:connection(s), drawer:s.desk.panel, director_status:s.chat.phase.clone()
         requested_take: s.pending.clone(), session: session_of(s.live.session), job_id: s.live.job.clone(), inspector: s.tab
         playing: if scene { s.vp.time.playing } else { s.playing }, clip_in: c.start, clip_out: c.end
         lint_findings: if lint_here(s) { s.findings.clone() } else { [] }
