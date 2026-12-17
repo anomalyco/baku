@@ -1,5 +1,5 @@
-//! Armature modifier extraction: per-vertex deform weights, combined skin
-//! matrices in mesh-local space and the dual-quaternion (preserve volume) mode.
+//! Armature modifier extraction: per-vertex deform weights, channel
+//! matrices in rig space and the dual-quaternion (preserve volume) mode.
 //!
 //! Mirrors `BKE_armature_deform_coords_with_mesh` for vertex-group deformation.
 //! Configurations this model cannot represent (envelopes, modifier masks,
@@ -28,7 +28,15 @@ pub(super) struct Binding {
 impl Binding {
     /// Original object and bone names are stable across frame changes; evaluated
     /// RNA handles are not. Vertex memberships never need re-reading per frame.
-    pub(super) fn palette(&self, obj: R, graph: R) -> Result<Vec<Mat4>> {
+    pub(super) fn visible(&self) -> Result<bool> {
+        R::data()?
+            .ptr("objects")?
+            .named(&self.target)?
+            .ok_or("missing armature")?
+            .call_bool("visible_get")
+    }
+
+    pub(super) fn palette(&self, obj: R, graph: R) -> Result<(Vec<Mat4>, Mat4)> {
         let target = R::data()?
             .ptr("objects")?
             .named(&self.target)?
@@ -39,18 +47,22 @@ impl Binding {
             .call("evaluated_get", &[graph])?
             .matrix("matrix_world")?;
         let to_mesh = world.inverse() * target.matrix("matrix_world")?;
-        let to_rig = to_mesh.inverse();
-        self.bones
+        if !to_mesh.inverse().is_finite() {
+            return Err("singular armature bind transform".into());
+        }
+        let palette = self
+            .bones
             .iter()
             .map(|name| {
                 let bone = pose.named(name)?.ok_or("missing pose bone")?;
-                let matrix = to_mesh * bone.matrix("matrix_channel")? * to_rig;
+                let matrix = bone.matrix("matrix_channel")?;
                 if !matrix.is_finite() {
                     return Err("singular armature bind transform".into());
                 }
                 Ok(matrix)
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        Ok((palette, to_mesh))
     }
 }
 
@@ -63,8 +75,7 @@ struct BoneInfo {
 /// Reads the armature modifier on `obj` at the depsgraph's current frame.
 ///
 /// Returns one weight row per mesh vertex (matrix indices into the returned
-/// matrices), the combined matrices mapping mesh-local positions to mesh-local
-/// deformed positions, and whether Blender's preserve-volume (dual quaternion)
+/// matrices), the live pose binding, and whether Blender's preserve-volume (dual quaternion)
 /// deformation is enabled.
 pub(super) fn read(obj: R, modifier: R, graph: R) -> Result<Skin> {
     if modifier.string("type")? != "ARMATURE" {

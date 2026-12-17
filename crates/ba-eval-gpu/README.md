@@ -24,7 +24,8 @@ polygon-corner order and preserves them on the snapshot.
 ## Coverage
 
 - Armature: vertex-group LBS, or preserve-volume dual quaternions for rigid
-  bone transforms. Influences are not truncated. Ordinary stacked armatures
+  bone channels. Blending takes place in rig space before the mesh transform,
+  including for scaled mesh objects. Influences are not truncated. Ordinary stacked armatures
   run in sequence. Envelopes, B-Bones, animated bone flags, masks and
   multi-modifier blending require Blender.
 - One uncreased Catmull-Clark Subsurf, levels 1–3, finite refinement or
@@ -40,7 +41,8 @@ polygon-corner order and preserves them on the snapshot.
 
 Frame ranges share base geometry and settings. For animated armatures the
 command samples pose palettes with the source stack temporarily muted using
-the same restoration transaction as playback capture. Animated modifier
+the same restoration transaction as playback capture. Hidden rigs retain
+their Armature dependency during sampling. Animated modifier
 settings and moving target queries fall back. Playback packs themselves carry
 transform tracks and skin palettes, not per-frame mesh arrays.
 

@@ -88,8 +88,13 @@ fn scene_batch() -> Result<()> {
                 );
             } else {
                 for (index, binding) in bindings {
-                    if let Modifier::Armature { poses, .. } = &mut modifiers[*index] {
-                        poses.push(binding.palette(*obj, graph)?);
+                    if let Modifier::Armature {
+                        poses, rig_to_mesh, ..
+                    } = &mut modifiers[*index]
+                    {
+                        let (palette, space) = binding.palette(*obj, graph)?;
+                        poses.push(palette);
+                        rig_to_mesh.push(space);
                     }
                 }
             }

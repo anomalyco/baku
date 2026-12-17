@@ -48,6 +48,7 @@ fn compile(mesh: &Mesh, frames: usize) -> Result<Evaluator> {
         mesh,
         &[
             Modifier::Armature {
+                rig_to_mesh: vec![],
                 weights,
                 poses,
                 preserve_volume: true,

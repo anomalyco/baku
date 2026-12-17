@@ -11,6 +11,7 @@ fn hardware_stack() {
         edges: vec![[0, 1], [1, 2], [2, 3], [3, 0]],
     };
     let arm = |preserve_volume| Modifier::Armature {
+        rig_to_mesh: vec![],
         weights: vec![vec![(0, 1.)]; 4],
         poses: vec![vec![Mat4::IDENTITY], vec![Mat4::from_rotation_z(0.3)]],
         preserve_volume,

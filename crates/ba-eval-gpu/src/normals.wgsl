@@ -143,6 +143,16 @@ fn bn_corner_value(base: u32, fstart: u32, flen: u32, cidx: u32, mode: u32) -> f
   return 0.0;
 }
 
+// Blender stores a zero custom normal for a cancelled or unusable fan.
+// When read, that sentinel selects the ordinary angle-weighted normal.
+fn bn_finish_weighted(base:u32,vert:u32,acc:vec3<f32>)->vec3<f32> {
+  let d=dot(acc,acc);
+  if (d >= 1.0e-12 && d <= 3.4028234e38) {
+    return acc / sqrt(d);
+  }
+  return bn_std_normal(base,vert);
+}
+
 fn bn_weighted_normal(base: u32, vert: u32) -> vec3<f32> {
   let oi = data[5u] + vert;
   let start = data[oi];
@@ -166,7 +176,7 @@ fn bn_weighted_normal(base: u32, vert: u32) -> vec3<f32> {
       let value = bn_corner_value(base, first, size, data[e+2u], mode);
       acc += bn_face_normal(base, first, size) * value;
     }
-    return bn_normalize_math(acc);
+    return bn_finish_weighted(base,vert,acc);
   }
   var item_curr_val = 0.0;
   var loops_num = 0u;
@@ -212,7 +222,9 @@ fn bn_weighted_normal(base: u32, vert: u32) -> vec3<f32> {
       loops_num = loops_num + 1u;
       item_curr_val = best_val;
     }
-    let inv_weight = 1.0 / pow(weight, f32(loops_num));
+    let divisor = pow(weight, f32(loops_num));
+    if (divisor < 1.1754944e-38) { return bn_std_normal(base,vert); }
+    let inv_weight = 1.0 / divisor;
     acc = acc + face_normal * (best_val * inv_weight);
 
     have_last = true;
@@ -220,15 +232,7 @@ fn bn_weighted_normal(base: u32, vert: u32) -> vec3<f32> {
     last_idx = best_idx;
   }
 
-  let d = dot(acc, acc);
-  if (d > 1.0e-35) {
-    let len = sqrt(d);
-    if (len < 1.0e-6) {
-      return vec3<f32>(0.0);
-    }
-    return acc * (1.0 / len);
-  }
-  return vec3<f32>(0.0);
+  return bn_finish_weighted(base,vert,acc);
 }
 
 fn evaluate(i: u32, frame: u32, base: u32) -> vec3<f32> {

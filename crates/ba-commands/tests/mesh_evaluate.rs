@@ -28,6 +28,29 @@ for(const mod of ["SUBSURF","DISPLACE","SMOOTH","CORRECTIVE_SMOOTH","WEIGHTED_NO
     if(mod==="SHRINKWRAP"){m.target=target;m.offset=0.01;m.invert_vertex_group=true;}
   }
 }
+// Mirrored target: a coplanar point outside an edge within the offset
+// epsilon mixes the target normal into the snap direction.
+const mirror=mk("Mirror",[[0,0,0],[1,0,0],[0,1,0]],[[0,1,2]]);
+mirror.scale=[-1,1,1];
+const outside=mk("Outside",[[5e-6,0.5,0],[5e-6,0.6,0],[6e-6,0.51,0]],[[0,1,2]]);
+const wrap=outside.modifiers.new("Near","SHRINKWRAP");
+wrap.target=mirror;wrap.offset=0.1;
+mk("Disabled").modifiers.new("Unassigned","SHRINKWRAP");
+const cancelled=mk("Cancel",[[0,0,0],[2,0,0],[0,1,0],[2,0,0],[1.7320508,-1,0]],[[0,1,2],[0,3,4]]);
+cancelled.modifiers.new("WN","WEIGHTED_NORMAL");
+const cap=[[0,0,0]],rings=[];
+for(let i=0;i<16;i++){
+  const r=1+0.1*i,a=Math.PI*i/8;
+  cap.push([r*Math.cos(a),r*Math.sin(a),0.2]);
+  rings.push([0,i+1,(i+1)%16+1]);
+}
+const wn=mk("Cap",cap,rings).modifiers.new("WN","WEIGHTED_NORMAL");
+wn.weight=1;wn.thresh=0;
+list.push("Outside","Disabled","Cancel","Cap");
+const hidden=mk("Hidden");
+hidden.hide_viewport=true;
+hidden.location=[5,6,7];
+hidden.modifiers.new("Offset","DISPLACE").direction="Z";
 const arm=D.armatures.new("RigData"),rig=D.objects.new("Rig",arm);
 C.scene.collection.objects.link(rig);
 C.view_layer.objects.active=rig;
@@ -41,9 +64,9 @@ await bpy.ops.object.mode_set({mode:"OBJECT"},{object:rig});
 for(const [name,sign] of [["A",1],["B",-1]]){
   const pb=rig.pose.bones[name];
   pb.rotation_mode="QUATERNION";
-  for(const frame of [1,3]){
+  for(const frame of [1,3,5]){
     const a=sign*(frame===1?1.45:0.32);
-    pb.rotation_quaternion=[Math.cos(a),0,Math.sin(a),0];
+    pb.rotation_quaternion=frame===5?(sign===1?[1,0,0,0]:[0,1,0,0]):[Math.cos(a),0,Math.sin(a),0];
     pb.keyframe_insert("rotation_quaternion",{frame});
   }
 }
@@ -74,10 +97,19 @@ try {
   const positions = me.vertices.map(v => xyz(v.co));
   const normals = me.vertex_normals.map(n => xyz(n.vector));
   if (me.has_custom_normals) {
-    const corners = me.corner_normals;
+    const byVertex = normals.map(() => []);
+    const corners = me.corner_normals.map(n => xyz(n.vector));
     for (let i=0; i<me.loops.length; i++) {
-      normals[me.loops[i].vertex_index] = xyz(corners[i].vector);
+      byVertex[me.loops[i].vertex_index].push(corners[i]);
     }
+    let split = false;
+    for (let i=0; i<normals.length; i++) {
+      const fan = byVertex[i];
+      if (!fan.length) continue;
+      if (fan.every(n => n.every((x,j) => x === fan[0][j]))) normals[i] = fan[0];
+      else split = true;
+    }
+    if (split) return {positions, normals, corner_normals: corners};
   }
   return {positions, normals};
 } finally {
@@ -102,8 +134,22 @@ fn mesh_evaluate_parity() {
     call("session.reset", json!({"width":32,"height":32,"samples":1})).unwrap();
     let names = call("script.run", json!({"code":SETUP,"atomic":false})).unwrap();
     for name in names["result"].as_array().unwrap() {
+        if name == "DQ" {
+            // Leave one visible user of a hidden rig. Blend inside its bind
+            // space rather than conjugating the channels into the scaled mesh.
+            let code = r#"
+            D.objects.get("LBS").modifiers[0].show_viewport=false;
+            D.objects.get("Rig").hide_viewport=true;
+            const mesh=D.objects.get("DQ");
+            mesh.scale=[2,1,1];
+            mesh.rotation_mode="QUATERNION";
+            mesh.rotation_quaternion=[0,0,0,1];
+            return true;
+            "#;
+            call("script.run", json!({"code":code,"atomic":false})).unwrap();
+        }
         let frames = if name == "DQ" || name == "LBS" {
-            vec![1, 3]
+            vec![1, 3, 5]
         } else {
             vec![1]
         };
@@ -132,10 +178,15 @@ fn mesh_evaluate_parity() {
             } else {
                 reply["result"].take()
             };
-            let max = |k: &str| {
+            let split = |row: &Value| {
+                serde_json::from_value::<Option<Vec<[f32; 3]>>>(row["corner_normals"].clone())
+                    .unwrap()
+            };
+            assert_eq!(split(a), split(&oracle));
+            let max = |k: &str, actual: &Value| {
                 let read =
                     |o: &Value| serde_json::from_value::<Vec<[f32; 3]>>(o[k].clone()).unwrap();
-                let (p, q) = (read(&oracle), read(b));
+                let (p, q) = (read(&oracle), read(actual));
                 assert_eq!(p, read(a), "BLENDER differs from to_mesh: {name} {k}");
                 assert!(!p.is_empty() && p.len() == q.len());
                 p.into_iter()
@@ -143,12 +194,45 @@ fn mesh_evaluate_parity() {
                     .map(|(p, q)| glam::Vec3::from_array(p).distance(glam::Vec3::from_array(q)))
                     .fold(0f32, f32::max)
             };
-            let mm = 1000. * max("positions");
-            let normals = max("normals");
+            let mm = 1000. * max("positions", b);
+            let normals = max("normals", b);
             println!("{name} at {frame}: {mm} mm, normal L2={normals}");
-            assert!(mm < 0.05 && normals < 0.0002);
+            assert!(mm < 0.05);
+            if name == "Cap" {
+                // At weight 1 the apex has sixteen distinct ranks. The inverse
+                // power overflows; it must resolve to the geometric normal.
+                // Blender's short-pair custom normal encoding affects the rim.
+                let apex = |v: &Value| {
+                    glam::Vec3::from_array(serde_json::from_value(v["normals"][0].clone()).unwrap())
+                };
+                assert!(apex(&oracle).distance(apex(b)) < 1e-6);
+                assert!(normals < 0.0006, "rim differs by more than 0.035 degrees");
+                // Quantize the GPU result through Blender's snapshot writer
+                // and compare in the same representation as to_mesh().
+                let applied = call(
+                    "mesh.evaluate",
+                    json!({"objects":[name],"solver":"GPU","apply":true}),
+                )
+                .unwrap();
+                let roundtrip = call(
+                    "mesh.evaluate",
+                    json!({"objects":[applied["results"][0]["created"]],"solver":"BLENDER"}),
+                )
+                .unwrap();
+                assert!(max("normals", &roundtrip["results"][0]) < 0.0002);
+            } else {
+                assert!(normals < 0.0002);
+            }
         }
     }
+    let result = call(
+        "mesh.evaluate",
+        json!({"objects":["Hidden"],"solver":"GPU","apply":true}),
+    )
+    .unwrap();
+    let hidden_snapshot = &result["results"][0]["created"];
+    let check=call("script.run",json!({"code":"const o=D.objects.get(params.name);return [D.objects.get('Hidden').hide_viewport,o.location[0],o.location[1],o.location[2]];","params":{"name":hidden_snapshot}})).unwrap();
+    assert_eq!(check["result"], json!([true, 5, 6, 7]));
     let unsupported = json!({"objects":["Unsupported"],"frames":[16]});
     assert!(
         call(

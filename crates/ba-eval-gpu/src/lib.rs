@@ -27,6 +27,8 @@ pub enum Modifier {
     Armature {
         weights: Vec<Vec<(u32, f32)>>,
         poses: Vec<Vec<Mat4>>,
+        /// One rig-to-mesh transform per pose, or empty for mesh-local palettes.
+        rig_to_mesh: Vec<Mat4>,
         preserve_volume: bool,
     },
     Subsurf {
@@ -134,13 +136,16 @@ impl Evaluator {
                 Modifier::Armature {
                     weights,
                     poses,
+                    rig_to_mesh,
                     preserve_volume,
                 } => {
                     ensure!(
                         poses.len() == frames,
                         "one armature palette per frame required"
                     );
-                    passes.push(armature::build(current, weights, poses, *preserve_volume)?);
+                    let mut pass = armature::build(current, weights, poses, *preserve_volume)?;
+                    armature::bind_spaces(&mut pass, rig_to_mesh)?;
+                    passes.push(pass);
                 }
                 Modifier::Subsurf {
                     levels,

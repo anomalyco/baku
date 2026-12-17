@@ -64,12 +64,18 @@ fn geometry(data: R) -> Result<Mesh> {
     })
 }
 
-fn shrinkwrap(obj: R, m: R, graph: R) -> Result<Modifier> {
+fn shrinkwrap(obj: R, m: R, graph: R) -> Result<Option<Modifier>> {
+    let Some(target) = m.opt("target")? else {
+        return Ok(None);
+    };
+    if target.string("type")? != "MESH" || target.string("name_full")? == obj.string("name_full")? {
+        return Ok(None);
+    }
     if m.string("wrap_method")? != "NEAREST_SURFACEPOINT" || m.string("wrap_mode")? != "ON_SURFACE"
     {
         return Err("SHRINKWRAP requires nearest surface / on surface".into());
     }
-    let target = m.ptr("target")?.call("evaluated_get", &[graph])?;
+    let target = target.call("evaluated_get", &[graph])?;
     let relative = obj
         .call("evaluated_get", &[graph])?
         .matrix("matrix_world")?
@@ -88,18 +94,28 @@ fn shrinkwrap(obj: R, m: R, graph: R) -> Result<Modifier> {
     }
     let mesh = target.ptr("data")?;
     mesh.invoke("calc_loop_triangles")?;
-    if mesh.ptr("loop_triangles")?.len()? > 1_000_000 {
+    let count = mesh.ptr("loop_triangles")?.len()?;
+    if count == 0 {
+        return Ok(None);
+    }
+    if count > 1_000_000 {
         return Err("SHRINKWRAP target too large".into());
     }
     let xyz = mesh.ptr("vertices")?.floats("co", 3)?;
     let coords = xyz.as_chunks::<3>().0;
+    let mirrored = relative.determinant() < 0.;
     let triangles = mesh
         .ptr("loop_triangles")?
         .ints("vertices", 3)?
         .as_chunks::<3>()
         .0
         .iter()
-        .map(|tri| {
+        .map(|&indices| {
+            // Keep target-space normal orientation for the near-contact offset blend.
+            let mut tri = indices;
+            if mirrored {
+                tri.swap(1, 2);
+            }
             tri.map(|i| {
                 relative
                     .transform_point3(Vec3::from_array(coords[i as usize]))
@@ -107,10 +123,10 @@ fn shrinkwrap(obj: R, m: R, graph: R) -> Result<Modifier> {
             })
         })
         .collect();
-    Ok(Modifier::Shrinkwrap {
+    Ok(Some(Modifier::Shrinkwrap {
         triangles,
         offset: m.num("offset")?,
-    })
+    }))
 }
 
 fn stack(
@@ -145,11 +161,12 @@ fn stack(
                 if binding.bones.is_empty() {
                     continue;
                 }
-                let palette = binding.palette(obj, graph)?;
+                let (palette, space) = binding.palette(obj, graph)?;
                 bindings.push((out.len(), binding));
                 Modifier::Armature {
                     weights,
                     poses: vec![palette],
+                    rig_to_mesh: vec![space],
                     preserve_volume,
                 }
             }
@@ -199,7 +216,12 @@ fn stack(
                         .clamp(-10000., 10000.),
                 }
             }
-            "SHRINKWRAP" => shrinkwrap(obj, m, graph)?,
+            "SHRINKWRAP" => {
+                let Some(sw) = shrinkwrap(obj, m, graph)? else {
+                    continue;
+                };
+                sw
+            }
             "SMOOTH" => Modifier::Smooth {
                 factor: m.num("factor")?,
                 iterations: m.int("iterations")? as u32,
@@ -304,16 +326,26 @@ fn batch(
             let mut restore =
                 crate::handlers::playback::Restore::capture(engine, R::context()?.ptr("scene")?)?;
             let sampled = (|| -> Result<()> {
+                // Hidden rigs can depend on the Armature modifier for depsgraph
+                // visibility. Keep that relation live throughout the sweep.
+                let mute_armature = bindings.iter().all(|(_, b)| b.visible().unwrap_or(false));
                 for m in obj.ptr("modifiers")?.items()? {
-                    if m.boolean("show_viewport")? {
+                    if m.boolean("show_viewport")?
+                        && (mute_armature || m.string("type")? != "ARMATURE")
+                    {
                         restore.mute(m)?;
                     }
                 }
                 for &frame in &frames[1..] {
                     let graph = seek(sweep, frame, true)?;
                     for (index, binding) in &bindings {
-                        if let Modifier::Armature { poses, .. } = &mut stack0[*index] {
-                            poses.push(binding.palette(obj, graph)?);
+                        if let Modifier::Armature {
+                            poses, rig_to_mesh, ..
+                        } = &mut stack0[*index]
+                        {
+                            let (palette, space) = binding.palette(obj, graph)?;
+                            poses.push(palette);
+                            rig_to_mesh.push(space);
                         }
                     }
                 }
@@ -449,95 +481,103 @@ pub(super) fn handle(
     let solver = p["solver"].as_str().unwrap_or("AUTO");
     let apply = p["apply"] == true;
     let explicit = p["frames"].is_array();
-    with_sweep(|sweep| {
-        let current = R::context()
-            .and_then(|c| c.ptr("scene")?.int("frame_current"))
-            .map_err(validation)? as i64;
-        let frames = if let Some(f) = p["frames"].as_array() {
-            f.iter()
-                .map(|x| {
-                    x.as_i64()
-                        .filter(|v| (-1048574..=1048574).contains(v))
-                        .ok_or_else(|| validation("invalid frame"))
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?
-        } else {
-            vec![current]
-        };
-        if !(1..=256).contains(&frames.len())
-            || (apply && (frames != [current] || names.len() != 1))
-        {
-            return Err(validation(
-                "expected 1-256 frames; apply requires one object at the current frame",
-            ));
-        }
-        let mut results = Vec::new();
-        let mut remaining = MAX_ELEMENTS;
-        for name in names {
-            let name = name
-                .as_str()
-                .ok_or_else(|| validation("invalid mesh name"))?;
-            let mut fallback = None;
-            let gpu = if solver == "BLENDER" {
-                None
+    let requested = names
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| validation("invalid mesh name"))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    crate::handlers::scene::with_viewport_enabled(ctx.engine, &requested, || {
+        with_sweep(|sweep| {
+            let current = R::context()
+                .and_then(|c| c.ptr("scene")?.int("frame_current"))
+                .map_err(validation)? as i64;
+            let frames = if let Some(f) = p["frames"].as_array() {
+                f.iter()
+                    .map(|x| {
+                        x.as_i64()
+                            .filter(|v| (-1048574..=1048574).contains(v))
+                            .ok_or_else(|| validation("invalid frame"))
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?
             } else {
-                match batch(ctx.engine, sweep, name, &frames, explicit) {
-                    Ok(out) => Some(out),
-                    Err(BatchError::Fallback(reason)) if solver == "AUTO" => {
-                        fallback = Some(reason);
-                        None
-                    }
-                    Err(BatchError::Restore(reason)) => {
-                        return Err(CommandError::new(
-                            ErrorCode::BlenderError,
-                            format!("Restoring {name}: {reason}"),
-                        ));
-                    }
-                    Err(BatchError::Fallback(reason)) => {
-                        return Err(CommandError::new(
-                            ErrorCode::InvalidState,
-                            format!("{name}: {reason}"),
-                        ));
-                    }
-                }
+                vec![current]
             };
-            for (index, &frame) in frames.iter().enumerate() {
-                let cpu;
-                let (out, n, start, split) = if let Some(out) = &gpu {
-                    let n = out.positions.len() / frames.len();
-                    (out, n, index * n, None)
-                } else {
-                    let graph = seek(sweep, frame, explicit).map_err(validation)?;
-                    cpu = blender(name, graph).map_err(validation)?;
-                    (&cpu.0, cpu.0.positions.len(), 0, cpu.1.as_deref())
-                };
-                remaining = remaining
-                    .checked_sub(
-                        2 * n
-                            + split.map_or(0, |s| s.len() / 3)
-                            + out.faces.iter().map(Vec::len).sum::<usize>(),
-                    )
-                    .ok_or_else(|| {
-                        validation(
-                            "mesh.evaluate result too large; request fewer objects or frames",
-                        )
-                    })?;
-                let mut row = json!({"object":name,"frame":frame,"solver":if gpu.is_some(){"GPU"}else{"BLENDER"},"positions":out.positions[start..start+n],"normals":out.normals[start..start+n],"faces":out.faces});
-                if let Some(values) = split {
-                    row["corner_normals"] = json!(values.as_chunks::<3>().0);
-                }
-                if let Some(reason) = &fallback {
-                    row["fallback"] = json!(reason);
-                }
-                if apply {
-                    row["created"] = json!(snapshot(ctx, name, out, split).map_err(validation)?);
-                }
-                results.push(row);
+            if !(1..=256).contains(&frames.len())
+                || (apply && (frames != [current] || names.len() != 1))
+            {
+                return Err(validation(
+                    "expected 1-256 frames; apply requires one object at the current frame",
+                ));
             }
-        }
-        Ok(Value::Object(serde_json::Map::from_iter([(
-            "results".into(),
-            Value::Array(results),
-        )])))
+            let mut results = Vec::new();
+            let mut remaining = MAX_ELEMENTS;
+            for name in &requested {
+                let mut fallback = None;
+                let gpu = if solver == "BLENDER" {
+                    None
+                } else {
+                    match batch(ctx.engine, sweep, name, &frames, explicit) {
+                        Ok(out) => Some(out),
+                        Err(BatchError::Fallback(reason)) if solver == "AUTO" => {
+                            fallback = Some(reason);
+                            None
+                        }
+                        Err(BatchError::Restore(reason)) => {
+                            return Err(CommandError::new(
+                                ErrorCode::BlenderError,
+                                format!("Restoring {name}: {reason}"),
+                            ));
+                        }
+                        Err(BatchError::Fallback(reason)) => {
+                            return Err(CommandError::new(
+                                ErrorCode::InvalidState,
+                                format!("{name}: {reason}"),
+                            ));
+                        }
+                    }
+                };
+                for (index, &frame) in frames.iter().enumerate() {
+                    let cpu;
+                    let (out, n, start, split) = if let Some(out) = &gpu {
+                        let n = out.positions.len() / frames.len();
+                        (out, n, index * n, None)
+                    } else {
+                        let graph = seek(sweep, frame, explicit).map_err(validation)?;
+                        cpu = blender(name, graph).map_err(validation)?;
+                        (&cpu.0, cpu.0.positions.len(), 0, cpu.1.as_deref())
+                    };
+                    remaining = remaining
+                        .checked_sub(
+                            2 * n
+                                + split.map_or(0, |s| s.len() / 3)
+                                + out.faces.iter().map(Vec::len).sum::<usize>(),
+                        )
+                        .ok_or_else(|| {
+                            validation(
+                                "mesh.evaluate result too large; request fewer objects or frames",
+                            )
+                        })?;
+                    let mut row = json!({"object":name,"frame":frame,"solver":if gpu.is_some(){"GPU"}else{"BLENDER"},"positions":out.positions[start..start+n],"normals":out.normals[start..start+n],"faces":out.faces});
+                    if let Some(values) = split {
+                        row["corner_normals"] = json!(values.as_chunks::<3>().0);
+                    }
+                    if let Some(reason) = &fallback {
+                        row["fallback"] = json!(reason);
+                    }
+                    if apply {
+                        row["created"] =
+                            json!(snapshot(ctx, name, out, split).map_err(validation)?);
+                    }
+                    results.push(row);
+                }
+            }
+            Ok(Value::Object(serde_json::Map::from_iter([(
+                "results".into(),
+                Value::Array(results),
+            )])))
+        })
     })
 }

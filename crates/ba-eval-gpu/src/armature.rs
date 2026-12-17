@@ -1,7 +1,7 @@
 //! Armature (skin) deformation backend matching Blender's armature modifier.
 //!
 //! `poses[frame][bone]` are precombined rest->deformed bone transforms in mesh
-//! space. Linear blend accepts any finite affine transform. Preserve-volume
+//! or rig space (see `bind_spaces`). Linear blend accepts any finite affine transform. Preserve-volume
 //! uses Blender's dual-quaternion path, which is supported here only for rigid
 //! transforms (orthonormal, positive determinant).
 
@@ -11,7 +11,7 @@ use glam::{Mat4, Vec3};
 use crate::{Mesh, Pass};
 
 const SHADER: &str = include_str!("armature.wgsl");
-const HEADER_LEN: usize = 5;
+const HEADER_LEN: usize = 6;
 const LINEAR_STRIDE: usize = 12;
 const DQ_STRIDE: usize = 8;
 const RIGID_TOL: f32 = 1e-4;
@@ -324,6 +324,26 @@ pub(crate) fn build(
     })
 }
 
+// Optional per-pose bind spaces follow the bone table. Blend first in rig
+// space: conjugation before quaternion extraction breaks exact half turns
+// and makes a rigid channel appear sheared under nonuniform object scale.
+pub(crate) fn bind_spaces(pass: &mut Pass, spaces: &[Mat4]) -> Result<()> {
+    if spaces.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        spaces.len() == pass.data[1] as usize,
+        "one bind space per pose required"
+    );
+    pass.data[5] = to_u32(pass.data.len(), "bind table offset")?;
+    for (frame, &to_mesh) in spaces.iter().enumerate() {
+        for m in [to_mesh.inverse(), to_mesh] {
+            validate_affine(&m, frame, 0)?;
+            pass.data.extend(m.to_cols_array().map(f32::to_bits));
+        }
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,5 +1,4 @@
-fn evaluate(i: u32, frame: u32, base: u32) -> vec3<f32> {
-    let p = point(base, i);
+fn deform(i:u32,frame:u32,p:vec3<f32>)->vec3<f32> {
     if (frame >= data[1]) {
         return p;
     }
@@ -93,4 +92,20 @@ fn evaluate(i: u32, frame: u32, base: u32) -> vec3<f32> {
         return p + delta * (1.0 / total);
     }
     return p;
+}
+
+fn arm_transform(offset:u32,p:vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(f(offset),f(offset+1u),f(offset+2u))*p.x
+        + vec3<f32>(f(offset+4u),f(offset+5u),f(offset+6u))*p.y
+        + vec3<f32>(f(offset+8u),f(offset+9u),f(offset+10u))*p.z
+        + vec3<f32>(f(offset+12u),f(offset+13u),f(offset+14u));
+}
+
+fn evaluate(i: u32, frame: u32, base: u32) -> vec3<f32> {
+    let p = point(base, i);
+    if (data[5u] == 0u) { return deform(i,frame,p); }
+    if (data[data[data[2u]+i]] == 0u) { return p; }
+    let offset=data[5u]+frame*32u;
+    let rig_position=arm_transform(offset,p);
+    return arm_transform(offset+16u,deform(i,frame,rig_position));
 }

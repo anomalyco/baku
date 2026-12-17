@@ -392,6 +392,7 @@ fn p_eval_lbs() {
                 })
                 .collect();
             let stack = [Modifier::Armature {
+                rig_to_mesh: vec![],
                 weights,
                 poses: poses.clone(),
                 preserve_volume: false,
@@ -455,6 +456,7 @@ fn p_eval_dq() {
 
             let single = vec![vec![(0, 1.0)]; vertices];
             let stack = [Modifier::Armature {
+                rig_to_mesh: vec![],
                 weights: single,
                 poses: vec![vec![rigid]],
                 preserve_volume: true,
@@ -475,6 +477,7 @@ fn p_eval_dq() {
             let opposite = vec![vec![(0, 0.5), (1, 0.5)]; vertices];
             let poses = vec![vec![plus, minus]];
             let dq_stack = [Modifier::Armature {
+                rig_to_mesh: vec![],
                 weights: opposite.clone(),
                 poses: poses.clone(),
                 preserve_volume: true,
@@ -493,6 +496,7 @@ fn p_eval_dq() {
             }
 
             let lbs_stack = [Modifier::Armature {
+                rig_to_mesh: vec![],
                 weights: opposite,
                 poses,
                 preserve_volume: false,
@@ -746,6 +750,7 @@ fn p_eval_deterministic() {
             };
             let stack = [
                 Modifier::Armature {
+                    rig_to_mesh: vec![],
                     weights,
                     poses,
                     preserve_volume: corrective,
