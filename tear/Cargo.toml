@@ -34,6 +34,7 @@ ba-fluid-gpu = { path = "../crates/ba-fluid-gpu", features = ["test-hooks"] }
 ba-hair-gpu = { path = "../crates/ba-hair-gpu" }
 ba-rigid-gpu = { path = "../crates/ba-rigid-gpu" }
 ba-bake-gpu = { path = "../crates/ba-bake-gpu" }
+ba-cloth-gpu = { path = "../crates/ba-cloth-gpu" }
 glam = "0.30"
 ba-frames = { path = "../crates/ba-frames" }
 blender-sys = { path = "../crates/blender-sys" }

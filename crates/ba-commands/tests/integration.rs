@@ -544,3 +544,7 @@ fn all_test_files_are_registered_in_integration_rs() {
         unregistered
     );
 }
+
+#[cfg(feature = "script")]
+#[path = "cloth_gpu.rs"]
+mod cloth_gpu;

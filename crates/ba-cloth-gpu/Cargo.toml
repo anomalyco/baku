@@ -1,0 +1,15 @@
+[package]
+name = "ba-cloth-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Graph-colored XPBD for animated garment meshes"
+publish = false
+
+[dependencies]
+ba-fluid-gpu = { path = "../ba-fluid-gpu" }
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.30"
+serde.workspace = true
+wgpu = "30"

@@ -181,6 +181,7 @@ name = "ba-cli"
 version = "0.7.4"
 dependencies = [
  "anyhow",
+ "ba-cloth-gpu",
  "ba-edit",
  "ba-ext",
  "ba-fluid-gpu",
@@ -212,12 +213,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ba-cloth-gpu"
+version = "0.7.4"
+dependencies = [
+ "ba-fluid-gpu",
+ "bytemuck",
+ "glam",
+ "serde",
+ "wgpu",
+]
+
+[[package]]
 name = "ba-commands"
 version = "0.7.4"
 dependencies = [
  "anyhow",
  "ba-bake-gpu",
  "ba-bl-ops",
+ "ba-cloth-gpu",
  "ba-commands",
  "ba-edit",
  "ba-ext",

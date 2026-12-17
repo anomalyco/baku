@@ -59,7 +59,9 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
 /// script.run's functions with an argument schema (bulk.*): described like commands, never
 /// dispatched as one.
 pub fn script_functions() -> Vec<CommandSpec> {
-    bulk::specs()
+    let mut functions = bulk::specs();
+    functions.extend(bake::cloth_functions());
+    functions
 }
 
 pub fn all_specs() -> Vec<CommandSpec> {

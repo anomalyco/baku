@@ -7,6 +7,7 @@ mod bake_geometry;
 pub mod bake_maps;
 #[cfg(feature = "script")]
 mod bulk;
+mod cloth_gpu;
 mod command_files;
 pub mod config;
 pub mod fluid_gpu;

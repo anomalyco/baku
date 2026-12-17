@@ -1577,26 +1577,24 @@ fn bake_clear_via_blender(
     }))
 }
 
-/// The `solver` parameter of a bake: MANTAFLOW (Blender's Mantaflow, the default) or GPU
-/// (the pure-Rust ba-fluid-gpu solver). Any other value is a VALIDATION_ERROR.
-fn fluid_solver(params: &Value) -> Result<String, CommandError> {
+/// Select the backend without opening a device.
+fn bake_solver(params: &Value) -> Result<String, CommandError> {
     match params.get("solver") {
         None | Some(Value::Null) => Ok("MANTAFLOW".to_string()),
         Some(Value::String(raw)) => {
             let solver = raw.trim().to_ascii_uppercase();
             match solver.as_str() {
-                "MANTAFLOW" | "AUTO" => Ok("MANTAFLOW".to_string()),
-                "GPU" => Ok(solver),
+                "MANTAFLOW" | "BLENDER" | "GPU" => Ok(solver),
                 other => Err(invalid(
-                    format!("Unknown fluid solver '{other}'"),
-                    "Use solver: \"MANTAFLOW\" for Blender's Mantaflow, or \"GPU\" for the ba-fluid-gpu solver.",
+                    format!("Unknown bake solver '{other}'"),
+                    "Use BLENDER for native cloth, MANTAFLOW for native fluid, or GPU for either.",
                 )
-                .with_details(json!({"fix": {"param": "solver", "accepted": ["MANTAFLOW", "GPU"]}}))),
+                .with_details(json!({"fix": {"param": "solver", "accepted": ["MANTAFLOW", "BLENDER", "GPU"]}}))),
             }
         }
         Some(other) => Err(invalid(
             format!("'solver' must be a string, got {other}"),
-            "Use solver: \"MANTAFLOW\" (default) or \"GPU\".",
+            "Use BLENDER, MANTAFLOW or GPU.",
         )),
     }
 }
@@ -1760,31 +1758,54 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     }
     let rigid_only = types == ["rigidbody"];
     let preset = parse_rigid_preset(params)?;
+    if rigid_only && params.get("gpu_cloth").is_some() {
+        return Err(invalid("gpu_cloth needs GPU cloth", "Use kind: \"CLOTH\"."));
+    }
     let rigid_solver = if rigid_only {
         Some(parse_rigid_solver(params)?)
     } else {
-        // solver picks the FLUID backend: MANTAFLOW (Blender's default), GPU (ba-fluid-gpu)
-        // or AUTO (Blender's default).
-        let solver = fluid_solver(params)?;
+        // A GPU bake must select a single supported simulation family.
+        let solver = bake_solver(params)?;
+        if solver == "BLENDER" && types != ["cloth"] {
+            return Err(invalid(
+                "BLENDER selects native cloth",
+                "Use kind: \"CLOTH\".",
+            ));
+        }
+        if solver == "GPU" && types == ["cloth"] {
+            if frame_step != 1 || params.get("gpu_fluid").is_some() {
+                return Err(invalid(
+                    "GPU cloth samples every frame",
+                    "Use frame_step: 1 and gpu_cloth options.",
+                ));
+            }
+            return super::cloth_gpu::bake(ctx, &objects, frame_start, frame_end, params);
+        }
+        if params.get("gpu_cloth").is_some() {
+            return Err(invalid(
+                "gpu_cloth needs GPU cloth",
+                "Use kind: \"CLOTH\", solver: \"GPU\".",
+            ));
+        }
         if solver == "GPU" {
-            // The GPU solver bakes liquid/smoke/fire only. AUTO (and `all`, or a mixed `types`
+            // The fluid path bakes liquid/smoke/fire only. AUTO (and `all`, or a mixed `types`
             // list) also selects cloth, rigidbody, particle and geometry-nodes caches, which the
             // GPU path would drop without a word — so a bake that asked for them is refused
             // instead of reporting a success that baked less than the request named.
             if types != ["fluid"] {
                 return Err(invalid(
                     format!(
-                        "solver=GPU bakes fluid simulations only: this request selects {}",
+                        "solver=GPU requires a single supported simulation family: this request selects {}",
                         if types.is_empty() {
                             "no simulation family".to_string()
                         } else {
                             types.join(", ")
                         }
                     ),
-                    "Pass kind: \"FLUID\" with solver: \"GPU\", or drop solver to bake cloth, rigidbody, particle and geometry-nodes caches with Mantaflow.",
+                    "Pass kind: \"FLUID\", \"CLOTH\" or \"RIGIDBODY\" with solver: \"GPU\", or omit solver for native caches.",
                 )
                 .with_details(json!({
-                    "fix": {"param": "kind", "accepted": ["FLUID"]},
+                    "fix": {"param": "kind", "accepted": ["FLUID", "CLOTH", "RIGIDBODY"]},
                     "selected": types,
                 })));
             }
