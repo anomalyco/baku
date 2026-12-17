@@ -2,7 +2,7 @@
 //! Uses Baku's lazy, shared GPU device; topology and materials need no adapter.
 mod gpu;
 mod topology;
-pub use gpu::Solver;
+pub use gpu::{BindVertex, PaletteMatrix, Solver};
 use serde::{Deserialize, Serialize};
 pub use topology::Topology;
 pub type Point = [f32; 3];

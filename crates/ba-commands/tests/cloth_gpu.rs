@@ -98,3 +98,84 @@ fn layered_keys_survive_reopen() {
     engine.file_open(&path).unwrap();
     assert_eq!(js(&mut ctx, probe), before);
 }
+
+#[test]
+#[ignore = "requires libbaku and a compute adapter"]
+fn animated_palette_and_mixed_collider_stacks() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
+    let engine = BlenderEngine::init_default(false).unwrap();
+    engine.file_reset(320, 180, 4, 24).unwrap();
+    let mut ctx = CommandContext {
+        engine: &engine,
+        config: &mut BaConfig::default(),
+        state: &mut SessionState::new("cloth-animated-palette"),
+        registry: &SpecRegistry::load_all(),
+        registered_commands: &HandlerRegistry::new().names(),
+    };
+    ctx.config.gpu = ba_protocol::GpuMode::On;
+    ba_commands::handlers::gpu::renderer_state(json!({"enabled":true,"backend":"lazy"}), None);
+    let js = |ctx: &mut CommandContext<'_>, code: &str| {
+        script::handle_run(ctx, &json!({"code":code,"atomic":false})).unwrap()["result"].clone()
+    };
+    js(
+        &mut ctx,
+        r#"
+const s=C.scene;
+s.frame_start=1; s.frame_end=8;
+function sheet(name,z){
+    const d=D.meshes.new(name),o=D.objects.new(name,d);
+    d.from_pydata([[-1,-1,z],[1,-1,z],[1,1,z],[-1,1,z]],[],[[0,1,2,3]]);
+    d.update();s.collection.objects.link(o);return o;
+}
+const arm=D.armatures.new('Skeleton'),rig=D.objects.new('Skeleton',arm);
+s.collection.objects.link(rig);
+C.view_layer.objects.active=rig;rig.select_set(true);
+await bpy.ops.object.mode_set({mode:'EDIT'},{object:rig});
+const b=arm.edit_bones.new('lift');b.head=[0,0,0];b.tail=[0,1,0];
+await bpy.ops.object.mode_set({mode:'OBJECT'},{object:rig});
+const bone=rig.pose.bones.get('lift');
+for(const frame of [1,8]){bone.location=[0,0,(frame-1)*0.004];bone.keyframe_insert('location',{frame});}
+const floor=sheet("Floor",0);
+floor.vertex_groups.new({name:"lift"}).add([0,1,2,3],1,"REPLACE");
+const skin=floor.modifiers.new("Skin","ARMATURE");skin.object=rig;skin.use_deform_preserve_volume=false;
+floor.modifiers.new("Collider","COLLISION");
+const cloth=sheet("Sheet",0.05);cloth.scale=[0.15,0.15,1];
+cloth.modifiers.new("Cloth","CLOTH");
+const rigid=sheet("Board",-1);rigid.parent=rig;rigid.modifiers.new("Physics","COLLISION");
+const deform=sheet("Driver",-2);deform.modifiers.new("Smooth","SMOOTH");deform.modifiers.new("Physics","COLLISION");
+s.frame_set(3);
+"#,
+    );
+    let receipt = bake::handle_physics(
+        &mut ctx,
+        &json!({"kind":"CLOTH","gpu_cloth":{"preset":"linen"}}),
+    )
+    .unwrap();
+    let colliders = receipt["gpu_cloth"]["colliders"].as_array().unwrap();
+    for (name, mode) in [
+        ("Floor", "GPU_SKIN"),
+        ("Board", "GPU_RIGID"),
+        ("Driver", "EVALUATED"),
+    ] {
+        assert!(
+            colliders
+                .iter()
+                .any(|c| c["object"] == name && c["sampling"] == mode),
+            "{colliders:?}"
+        );
+    }
+    let result = js(
+        &mut ctx,
+        r#"const f=C.scene.frame_current;C.scene.frame_set(8);return [f,D.objects.Floor.modifiers.Skin.show_viewport,D.objects.Board.modifiers.Physics.show_viewport,bulk.mesh_read({object:"Sheet"}).positions[2],bulk.mesh_read({object:"Floor"}).positions[2]]"#,
+    );
+    assert_eq!(result[0], 3);
+    assert_eq!(result[1], true);
+    assert_eq!(result[2], true);
+    let height = result[4].as_f64().unwrap();
+    assert!(
+        height > 0.02 && result[3].as_f64().unwrap() > height,
+        "{result}"
+    );
+}

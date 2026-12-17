@@ -60,6 +60,10 @@ the previous garments as moving surfaces, with no feedback to lower layers.
   Set `relax_pins:false` to insist on the original tracks, or true to start
   with yielding attachments. This path alternates a unilateral stretch
   envelope with local contact planes and restarts its momentum on refresh.
+  Yielding fits use a four-point rest-curvature stencil instead of the signed
+  angle gradient near folds. Their projected writes use a binary grid of
+  2⁻²⁰ m to keep small rounding errors out of the feedback loop. An extra
+  attraction term shares the residual of pins that drift far from their goals.
   Its extra sweeps are expensive; they do not prove a global strain bound.
   When every target and collider vertex is stationary on a yielding fit,
   keyed playback uses a 125 ms low-pass filter to damp contact chatter.
@@ -87,6 +91,43 @@ the previous garments as moving surfaces, with no feedback to lower layers.
   Keyed or shared source meshes are copied before publishing, with the source
   retained as a datablock. Integer frames are the playback contract.
 
+## Collider animation
+
+`gpu_cloth.colliders` in the receipt names each source and its sampling path:
+
+- `GPU_RIGID` stores one evaluated local mesh. Each frame supplies its world
+  transform, including object and bone parenting.
+- `GPU_SKIN` uses the same deform-bone ordering, channel matrices and normalized
+  top-four selection as `scene.playback_pack`. A zero-weight point follows its
+  mesh. One native weight column per group is read at bind time. The WGSL
+  prepass writes both endpoints directly into the solver's motion buffer and
+  reduces maximum triangle span and vertex travel on the GPU. There is no
+  intermediate CPU readback.
+- `EVALUATED` retains Blender's bulk evaluated mesh path for shape keys,
+  masked, segmented, multiple or preserve-volume armatures, geometry nodes
+  and deformation stacks such as corrective smoothing and shrinkwrap. Static
+  postprocessing that depends on an animated shape also takes this path.
+  Engine-owned modifier flags are restored on exit. The cloth's own upstream
+  mesh is still evaluated for the animated pin targets.
+
+One solve can mix all three. Each layer puts the GPU-animated prefix ahead
+of the evaluated sources and any earlier garments. The prepass has a
+separate binding layout so the cloth pipelines stay within eight storage
+bindings. The measured time `evaluate_ms` includes the entire dependency
+graph update. Replacing a stack with a stripped animation proxy can make
+that much cheaper but changes the contact surfaces.
+
+## Pin feasibility
+
+For two target vertices separated by distance `D`, a connecting path with
+rest length `L`, and maximum extension `e`, at least one target must miss by
+`max(0, D - L * (1 + e)) / 2` or more (triangle inequality). On the wool-coat
+stress fixture, a 15-edge path connects pins 9688 and 3644. At frame 120,
+`D = 269.751 mm` and `L = 144.092 mm`. Even before collision is considered,
+a 5% strain ceiling implies at least 59.227 mm of yield. Changing the control
+track or the rest pattern is necessary to require both 10 mm and 5%.
+
+
 ## Limits
 
 Use outward-wound collision meshes, stable vertex order and a nondegenerate
@@ -97,7 +138,7 @@ crossings, edge-edge contact and large triangles spanning the self stencil.
 Overfull contact chains fail the solve. Hard pins can prescribe intersections.
 Check the result on the target motion, including the shortest edges. Integer-frame playback
 does not imply that a fresh simulation reproduces its inputs or its result bit
-for bit. In particular, the Vulkan coat stress test has shown run-to-run drift.
+for bit. Test repeated solves on the same device and driver; cross-backend bit equality is not a contract.
 
 ## Reproduce
 

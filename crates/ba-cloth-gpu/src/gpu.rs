@@ -1,7 +1,9 @@
+mod skin;
 use crate::{Face, Point, Result, Settings, Topology, faces, points};
 use ba_fluid_gpu::gpu_context::GpuContext;
 use bytemuck::{Pod, Zeroable, cast_slice};
 use glam::Vec3;
+pub use skin::{BindVertex, PaletteMatrix};
 use std::sync::Arc;
 use wgpu::{BufferUsages as Usage, util::DeviceExt};
 
@@ -32,13 +34,15 @@ pub struct Solver {
     topology: Topology,
     settings: Settings,
     faces: Vec<Face>,
+    indices: wgpu::Buffer,
+    skin: Option<skin::Animation>,
     motion: Vec<[V; 2]>,
     snapshot: wgpu::Buffer,
     animation: wgpu::Buffer,
     uniform: wgpu::Buffer,
     grid: wgpu::Buffer,
     bindings: wgpu::BindGroup,
-    pipelines: [wgpu::ComputePipeline; 11],
+    pipelines: [wgpu::ComputePipeline; 12],
     buckets: u32,
     stride: usize,
     pub bytes: u64,
@@ -65,7 +69,7 @@ impl Solver {
             * (1 + settings.iterations as usize * topology.batches.len());
         let sizes = [
             n * 48,
-            topology.constraints.len() * 32,
+            topology.constraints.len() * size_of::<crate::topology::Constraint>(),
             (n + body.len()) * 32,
             topology.incident.len() * 4,
             m.max(1) * 16,
@@ -144,7 +148,7 @@ impl Solver {
         let grid = alloc(sizes[5], Usage::STORAGE);
         let snap = alloc(sizes[6], Usage::STORAGE | Usage::COPY_SRC);
         let planes = alloc(sizes[7], Usage::STORAGE);
-        let uniform = alloc(steps * stride, Usage::UNIFORM);
+        let uniform = alloc(steps * stride, Usage::UNIFORM | Usage::STORAGE);
         let buffers = [
             &uniform, &particles, &rules, &animation, &incident, &collider, &grid, &snap, &planes,
         ];
@@ -203,6 +207,7 @@ impl Solver {
             "accelerate",
             "refresh",
             "polish",
+            "curvature",
         ]
         .map(|name| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -225,6 +230,8 @@ impl Solver {
             topology,
             settings,
             faces: triangles.to_vec(),
+            indices: collider,
+            skin: None,
             motion,
             snapshot: snap,
             animation,
@@ -273,6 +280,7 @@ impl Solver {
     pub fn playback_weight(&self) -> f32 {
         if self.settings.relax_pins
             && !self.faces.is_empty()
+            && self.skin.as_ref().is_none_or(|s| s.stationary)
             && self.motion.iter().all(|[old, new]| old == new)
         {
             1. / (1. + 0.125 * self.settings.fps)
@@ -288,6 +296,18 @@ impl Solver {
     /// Encode all substeps without waiting for GPU completion. The next
     /// scene update can run concurrently with this submission.
     pub fn enqueue(&mut self, targets: &[Point], body: &[Point]) -> Result<()> {
+        self.enqueue_palette(targets, body, &[])
+    }
+
+    pub fn enqueue_palette(
+        &mut self,
+        targets: &[Point],
+        body: &[Point],
+        palette: &[PaletteMatrix],
+    ) -> Result<()> {
+        if self.skin.is_none() && !palette.is_empty() {
+            return Err("unexpected collider palette".into());
+        }
         if self.queued >= self.capacity {
             return Err("Cloth capture window full".into());
         }
@@ -295,26 +315,31 @@ impl Solver {
         let s = self.settings;
         let f = self.topology.fabric;
         points(targets, n)?;
-        points(body, self.motion.len() - n)?;
+        let skin_count = self.skin.as_ref().map_or(0, |s| s.vertices);
+        let tail = n + skin_count;
+        points(body, self.motion.len() - tail)?;
         let mut travel = 0f32;
-        for (i, (pair, &p)) in self
-            .motion
+        let (cloth, colliders) = self.motion.split_at_mut(n);
+        for (i, (pair, &p)) in cloth
             .iter_mut()
+            .chain(&mut colliders[skin_count..])
             .zip(targets.iter().chain(body))
             .enumerate()
         {
             pair[0] = pair[1];
-            if i >= n {
+            if i >= n && skin_count == 0 {
                 travel = travel.max(Vec3::from_slice(&pair[0]).distance(p.into()));
             }
             pair[1] = pack(p, pair[0][3]);
         }
         // Linear interpolation cannot exceed either endpoint's max span.
         let mut span = 0f32;
-        for face in &self.faces {
-            for k in [0, 1] {
-                let [a, b, c] = face.map(|i| Vec3::from_slice(&self.motion[n + i as usize][k]));
-                span = span.max((a.max(b).max(c) - a.min(b).min(c)).max_element());
+        if skin_count == 0 {
+            for face in &self.faces {
+                for k in [0, 1] {
+                    let [a, b, c] = face.map(|i| Vec3::from_slice(&self.motion[n + i as usize][k]));
+                    span = span.max((a.max(b).max(c) - a.min(b).min(c)).max_element());
+                }
             }
         }
         let steps = s.substeps as f32;
@@ -323,12 +348,25 @@ impl Solver {
         let pitch = 1.001 * (span + 2. * band);
         let q = &self.context.queue;
         let now = std::time::Instant::now();
-        q.write_buffer(&self.animation, 0, cast_slice(&self.motion));
-        self.upload_ms += now.elapsed().as_secs_f64() * 1000.;
+
         let mut encoder = self
             .context
             .device
             .create_command_encoder(&Default::default());
+        if let Some(skin) = &mut self.skin {
+            skin.encode(&mut encoder, q, palette)?;
+            q.write_buffer(&self.animation, 0, cast_slice(&self.motion[..n]));
+            if tail < self.motion.len() {
+                q.write_buffer(
+                    &self.animation,
+                    (tail * size_of::<[V; 2]>()) as u64,
+                    cast_slice(&self.motion[tail..]),
+                );
+            }
+        } else {
+            q.write_buffer(&self.animation, 0, cast_slice(&self.motion));
+        }
+        self.upload_ms += now.elapsed().as_secs_f64() * 1000.;
         let mut params = vec![0u8; self.uniform.size() as usize];
         let mut cursor = 0;
         let mut push = |step: &Step| {
@@ -371,7 +409,12 @@ impl Solver {
                 let mut current = None;
                 for b in &self.topology.batches {
                     if current != Some(b.bend) {
-                        pass.set_pipeline(&self.pipelines[2 + usize::from(b.bend)]);
+                        let stage = match (b.bend, s.relax_pins) {
+                            (false, _) => 2,
+                            (true, false) => 3,
+                            (true, true) => 11,
+                        };
+                        pass.set_pipeline(&self.pipelines[stage]);
                         current = Some(b.bend);
                     }
                     step.batch = [b.start, b.count, 0, 0];
@@ -388,7 +431,7 @@ impl Solver {
                 // Only the output pose needs a converged envelope. Between
                 // substeps a few local sweeps are enough to bound predictor drift.
                 let final_step = k + 1 == s.substeps;
-                let rounds = if final_step { 1580 } else { 6 };
+                let rounds = if final_step { 920 } else { 6 };
                 for j in 0..rounds {
                     if final_step && j == rounds - 80 {
                         pass.set_pipeline(&self.pipelines[10]);

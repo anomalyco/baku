@@ -7,6 +7,8 @@ use std::collections::HashMap;
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct Constraint {
     ids: [u32; 4],
+    // Hinge only: coefficients B,C, scaled compliance, rest curvature.
+    fit: [f32; 4],
     // rest, compliance, lambda (reset in first sweep), unused
     data: [f32; 4],
 }
@@ -45,7 +47,14 @@ impl Colors {
             groups: vec![],
         }
     }
-    fn add(&mut self, ids: [u32; 4], rest: f32, compliance: f32, len: usize) -> Result<()> {
+    fn add(
+        &mut self,
+        ids: [u32; 4],
+        rest: f32,
+        compliance: f32,
+        len: usize,
+        fit: [f32; 4],
+    ) -> Result<()> {
         let active = &ids[..len];
         let color = active
             .iter()
@@ -62,6 +71,7 @@ impl Colors {
         }
         self.groups[color].push(Constraint {
             ids,
+            fit,
             data: [rest, compliance, 0., 0.],
         });
         Ok(())
@@ -130,6 +140,7 @@ impl Topology {
                             e.length(),
                             if shear { fabric.shear } else { fabric.stretch },
                             2,
+                            [0.; 4],
                         )?;
                         *slot = Some(w);
                     }
@@ -141,7 +152,25 @@ impl Topology {
                         let l = e.cross(pos(w) - pos(u));
                         let r = (pos(t) - pos(u)).cross(e);
                         let angle = e.normalize().dot(l.cross(r)).atan2(l.dot(r));
-                        bend.add([u, v, w, t], angle, fabric.bend, 4)?;
+                        // For a yielding anchor fit use a rest-linear curvature
+                        // stencil. The opposite heights cancel on a flat cloth;
+                        // remove the component along the shared edge as well.
+                        let x = pos(w) - pos(u);
+                        let y = pos(t) - pos(u);
+                        let h0 = l.length() / e.length();
+                        let h1 = r.length() / e.length();
+                        let c = h1 / (h0 + h1);
+                        let d = 1. - c;
+                        let b = -(x * c + y * d).dot(e) / e.length_squared();
+                        let rest_curve = (e * b + x * c + y * d).length();
+                        let h = h0 * c;
+                        bend.add(
+                            [u, v, w, t],
+                            angle,
+                            fabric.bend,
+                            4,
+                            [b, c, fabric.bend * h * h, rest_curve],
+                        )?;
                         *slot = Some(u32::MAX);
                     }
                 }

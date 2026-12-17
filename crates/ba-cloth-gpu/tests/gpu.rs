@@ -162,3 +162,47 @@ fn constrained_seam_yields_only_when_requested() {
         assert!(edge <= 0.105, "{q:?}");
     }
 }
+
+#[test]
+#[ignore = "requires GPU"]
+fn mixed_palette_and_evaluated_colliders() {
+    use ba_cloth_gpu::BindVertex;
+    use glam::{Mat4, Vec3};
+    let floor = [[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]];
+    let mut body = floor.to_vec();
+    body.extend(floor.map(|p| [p[0] + 3., p[1], 0.]));
+    let solver =
+        || Solver::new(sheet(), Settings::default(), &body, &[[0, 1, 2], [3, 4, 5]]).unwrap();
+    let mut skinned = solver();
+    let mut evaluated = solver();
+    let binds = floor.map(|p| BindVertex::new(p, [0, 1, 0, 0], [0.75, 0.25, 0., 0.]));
+    let identity = Mat4::IDENTITY.to_cols_array();
+    skinned
+        .bind_colliders(&binds, &[identity, identity])
+        .unwrap();
+    let targets = [
+        [0., 0., 0.02],
+        [0.1, 0., 0.02],
+        [0., 0.1, 0.02],
+        [0.1, 0.1, 0.02],
+    ];
+    let mut current = body.clone();
+    for i in 1..=8 {
+        let z = i as f32 * 0.001;
+        for p in &mut current[..3] {
+            p[2] = z;
+        }
+        let joint = Mat4::from_translation(Vec3::Z * (4. * z)).to_cols_array();
+        skinned
+            .enqueue_palette(&targets, &current[3..], &[identity, joint])
+            .unwrap();
+        evaluated.enqueue(&targets, &current).unwrap();
+    }
+    let a = skinned.drain().unwrap();
+    let b = evaluated.drain().unwrap();
+    assert_eq!(a.len(), 8);
+    assert!(a[7][3][2] >= 0.01099);
+    for (p, q) in a.iter().flatten().zip(b.iter().flatten()) {
+        assert!(Vec3::from(*p).distance((*q).into()) < 1e-5, "{p:?} {q:?}");
+    }
+}

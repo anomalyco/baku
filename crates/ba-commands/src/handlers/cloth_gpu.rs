@@ -15,6 +15,8 @@ use glam::{Mat4, Vec3};
 use serde_json::{Value, json};
 use std::time::Instant;
 
+mod colliders;
+
 type Result<T> = std::result::Result<T, String>;
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -467,15 +469,10 @@ fn run(
     garments.sort_by_key(|g| names.iter().position(|n| n == &g.0));
     scene.frame_set(start, 0.)?;
     let graph = context.call("evaluated_depsgraph_get", &[])?;
-    let mut bodies = vec![];
     let mut positions = vec![];
     let mut faces = vec![];
-    for ob in colliders {
-        let mesh = Mesh::read(ob, graph)?;
-        mesh.append(&mut faces, positions.len());
-        mesh.sample(graph, &mut positions)?;
-        bodies.push(mesh);
-    }
+    let mut bodies =
+        colliders::Colliders::read(engine, colliders, graph, &mut positions, &mut faces)?;
     let mut layers = vec![];
     let mut bytes = 0u64;
     for (name, ob, modifier) in garments {
@@ -518,11 +515,14 @@ fn run(
             .budget_mb
             .min(2048)
             .saturating_sub(bytes.div_ceil(1 << 20) as u32);
-        let solver = if contact {
+        let mut solver = if contact {
             Solver::new(topology, settings, &positions, &faces)?
         } else {
             Solver::new(topology, settings, &[], &[])?
         };
+        if contact && !bodies.vertices.is_empty() {
+            solver.bind_colliders(&bodies.vertices, &bodies.palette)?;
+        }
         bytes += solver.bytes;
         mesh.append(&mut faces, positions.len());
         positions.extend_from_slice(&rest);
@@ -545,6 +545,7 @@ fn run(
         layer.store(local, rest.clone(), &rest, 1.);
         layers.push(layer);
     }
+    bodies.mute(&mut guard)?;
     let mut evaluate_ms = 0.;
     let mut inputs_ms = 0.;
     let mut output_ms = 0.;
@@ -560,9 +561,7 @@ fn run(
         evaluate_ms += before.elapsed().as_secs_f64() * 1000.;
         let mut input_start = Instant::now();
         positions.clear();
-        for body in &bodies {
-            body.sample(graph, &mut positions)?;
-        }
+        bodies.sample(graph, &mut positions)?;
         for (index, layer) in layers.iter_mut().enumerate() {
             let mut targets = vec![];
             let local = layer.mesh.sample(graph, &mut targets)?;
@@ -582,9 +581,13 @@ fn run(
                 layer.auto_fit = false;
             }
             let now = Instant::now();
-            layer
-                .solver
-                .enqueue(&targets, if layer.contact { &positions } else { &[] })?;
+            if layer.contact {
+                layer
+                    .solver
+                    .enqueue_palette(&targets, &positions, &bodies.palette)?;
+            } else {
+                layer.solver.enqueue(&targets, &[])?;
+            }
             let weight = layer.solver.playback_weight();
             // An inner layer must feed the next collider immediately.
             // Only the outermost layer is independent of host feedback.
@@ -639,7 +642,7 @@ fn run(
         "types":["cloth"], "requested_objects":names, "solver":"GPU", "solver_used":"GPU",
         "elapsed_ms":begin.elapsed().as_secs_f64()*1000.,
         "gpu_cloth":{
-            "evaluate_ms":evaluate_ms, "bulk_read_ms":inputs_ms, "writeback_ms":output_ms,
+            "colliders":bodies.receipt,"evaluate_ms":evaluate_ms, "bulk_read_ms":inputs_ms, "writeback_ms":output_ms,
             "layers":metrics, "adapter":layers[0].solver.adapter(),
             "allocated_bytes":bytes, "playback":"shape_keys"
         }

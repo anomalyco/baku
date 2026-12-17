@@ -103,7 +103,10 @@ pub(super) fn collect(graph: R, tracks: &[Track], rigs: &[Rig]) -> Result<Vec<Sk
     Ok(out)
 }
 
-fn top_four(weights: &mut [(usize, f32)], rigid: u16) -> ([u16; 4], [f32; 4]) {
+pub(in crate::handlers) fn top_four(
+    weights: &mut [(usize, f32)],
+    rigid: u16,
+) -> ([u16; 4], [f32; 4]) {
     weights.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     let mut joints = [0; 4];
     let mut values = [0.; 4];

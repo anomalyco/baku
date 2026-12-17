@@ -11,7 +11,7 @@ struct Step {
 }
 struct Particle { p: vec4f, prev: vec4f, vel: vec4f }
 struct Motion { a: vec4f, b: vec4f }
-struct Constraint { ids: vec4u, data: vec4f }
+struct Constraint { ids: vec4u, fit:vec4f, data: vec4f }
 @group(0) @binding(0) var<uniform> u: Step;
 @group(0) @binding(1) var<storage,read_write> particles: array<Particle>;
 @group(0) @binding(2) var<storage,read_write> rules: array<Constraint>;
@@ -28,7 +28,12 @@ fn cap(v:vec3f, limit:f32)->vec3f {
 fn unit(v:vec3f)->vec3f {return v*inverseSqrt(max(dot(v,v),1e-24));}
 fn anchor(i:u32,t:f32)->vec3f {return select(mix(motion[i].a.xyz,motion[i].b.xyz,t),motion[i].b.xyz,t==1.);}
 fn body(i:u32,t:f32)->vec3f {return anchor(u.counts.x+i,t);}
-fn put(i:u32,v:vec3f){particles[i].p=vec4f(v,particles[i].p.w);}
+fn put(i:u32,v:vec3f){
+    // Keep sub-micron rounding noise from feeding back through the long
+    // projection loop. Do not quantize prescribed hard pins.
+    let stable=round(v*1048576.)*(1./1048576.);
+    particles[i].p=vec4f(select(v,stable,u.time.w>0.),particles[i].p.w);
+}
 @compute @workgroup_size(128)
 fn predict(@builtin(global_invocation_id) gid:vec3u){
     let i=gid.x;
@@ -39,7 +44,9 @@ fn predict(@builtin(global_invocation_id) gid:vec3u){
     if p.w==0. {
         if u.time.w==0. {put(i,goal);return;}
         let advected=p.xyz+(goal-anchor(i,u.time.y));
-        put(i,advected+cap(goal-advected,0.00005));
+        let lag=goal-advected;
+        let limit=0.00005+0.0012*smoothstep(0.047,0.097,length(lag));
+        put(i,advected+cap(lag,limit));
         return;
     }
     let dt=u.gravity.w;
@@ -67,8 +74,8 @@ fn predict(@builtin(global_invocation_id) gid:vec3u){
     }
     put(i,predicted);
 }
-fn multiplier(i:u32,c:f32,w:f32)->f32 {
-    let alpha=rules[i].data.y/(u.gravity.w*u.gravity.w);
+fn multiplier(i:u32,c:f32,w:f32,compliance:f32)->f32 {
+    let alpha=compliance/(u.gravity.w*u.gravity.w);
     let prior=select(rules[i].data.z,0.,u.counts.w==0u);
     let dl=(-c-alpha*prior)/max(w+alpha,1e-20);
     rules[i].data.z=prior+dl;
@@ -84,7 +91,7 @@ fn distance_rule(@builtin(global_invocation_id) gid:vec3u){
     let d=a.xyz-b.xyz;
     let len=length(d);
     if len<1e-9 || a.w+b.w==0. {rules[i].data.z=0.;return;}
-    let delta=d*(multiplier(i,len-rules[i].data.x,a.w+b.w)/len);
+    let delta=d*(multiplier(i,len-rules[i].data.x,a.w+b.w,rules[i].data.y)/len);
     put(ids.x,a.xyz+a.w*delta);
     put(ids.y,b.xyz-b.w*delta);
 }
@@ -112,11 +119,35 @@ fn hinge(@builtin(global_invocation_id) gid:vec3u){
     let ga=-gb-gc-gd;
     let w=a.w*dot(ga,ga)+b.w*dot(gb,gb)+c.w*dot(gc,gc)+d.w*dot(gd,gd);
     if w==0. {return;}
-    let dl=multiplier(i,err,w);
+    let dl=multiplier(i,err,w,rules[i].data.y);
     put(ids.x,a.xyz+a.w*dl*ga);
     put(ids.y,b.xyz+b.w*dl*gb);
     put(ids.z,c.xyz+c.w*dl*gc);
     put(ids.w,d.xyz+d.w*dl*gd);
+}
+
+// The angular gradient is ill-conditioned at folded, nearly flat
+// triangles. On a yielding fit use the norm of the rest stencil instead.
+@compute @workgroup_size(128)
+fn curvature(@builtin(global_invocation_id) gid:vec3u){
+    if gid.x>=u.batch.y {return;}
+    let i=gid.x+u.batch.x;
+    let ids=rules[i].ids;
+    let a=particles[ids.x].p;
+    let b=particles[ids.y].p;
+    let c=particles[ids.z].p;
+    let d=particles[ids.w].p;
+    let fit=rules[i].fit;
+    let w=vec4f(-1.-fit.x,fit.x,fit.y,1.-fit.y);
+    let delta=w.y*(b.xyz-a.xyz)+w.z*(c.xyz-a.xyz)+w.w*(d.xyz-a.xyz);
+    let len=length(delta);
+    let denom=dot(vec4f(a.w,b.w,c.w,d.w),w*w);
+    if len<1e-9 || denom==0. {rules[i].data.z=0.;return;}
+    let change=(multiplier(i,len-fit.w,denom,fit.z)/len)*delta;
+    put(ids.x,a.xyz+(a.w*w.x)*change);
+    put(ids.y,b.xyz+(b.w*w.y)*change);
+    put(ids.z,c.xyz+(c.w*w.z)*change);
+    put(ids.w,d.xyz+(d.w*w.w)*change);
 }
 
 // Zero terminates a chain. Scatter order is arbitrary; reductions below
@@ -374,7 +405,13 @@ fn accelerate(@builtin(global_invocation_id) gid:vec3u){
     let i=gid.x;
     if i>=u.counts.x{return;}
     let p=particles[i].p;
-    put(i,project(i,p.xyz+cap(0.975*(p.xyz-snap[i].xyz),0.002)));
+    var candidate=p.xyz+cap(0.975*(p.xyz-snap[i].xyz),0.002);
+    if p.w==0. {
+        // A weak proximal term shares the residual over neighboring pins.
+        let delta=anchor(i,u.time.x)-candidate;
+        candidate+=0.00055*(delta-cap(delta,0.078));
+    }
+    put(i,project(i,candidate));
     snap[i]=p;
 }
 
