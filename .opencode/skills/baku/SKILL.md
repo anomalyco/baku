@@ -5,11 +5,20 @@ description: Drive headless Blender 5.3 with Baku (the `ba` CLI). Open a .blend 
 
 # Baku
 
+**Two or more independent shots or fixes? Start them together.** Seed the board once, then dispatch the ready work immediately. Tasks coordinate workers; they don't launch them.
+```sh
+printf '%s' '[{"title":"Sleeve clip","to":"pose"},{"title":"Floor glare","to":"look"}]' | ba tasks add-batch --as lead
+ba tasks ready
+```
+Share one absolute BAKU_RUNTIME_DIR. Give each worker a distinct `ba --session NAME`, scratch directory and output. Without delegation, issue those CLI calls concurrently yourself. Serialize edits to the same live scene or shared file. Mark finished cards done and dispatch newly unblocked work.
+
+**Before Cycles:** check the whole motion in one `await ba.spatial.clearance({pairs:[{a:"Hand",b:"Coat"}],frame_start:1,frame_end:36})`. Inspect `worst_frame` and `failing_frames` (intersections), then preview with `await ba.render.contact_sheet({path:"check.png",frames:[1,18,36],preset:"workbench"})`. Avoid per-frame script loops.
+
 ```sh
 ba script scene.js --root .
 ba render.frame --path still.png
 ba render.contact_sheet --json '{"path":"sheet.png","views":[{"location":[3,-5,2],"target":[0,0,0]}],"tile_width":480,"tile_height":320}'
-ba session stop --all
+ba --session NAME session.shutdown
 ```
 
 **Updates (CLI only):** `ba update --check` checks the signed release without writing files.
@@ -244,7 +253,7 @@ Use clip.set for a replacement placement, stem.set for a cue. Unchanged GOPs and
 
 ## Multi-agent productions
 
-Only when several agents build one production; a single agent needs none of this. It needs config `tasks` (on by default). Every write names your role, any name, with `--as <role>`; one store per runtime root (`~/.baku/tasks/`) is shared by every agent. `ba task --help` prints every flag; over MCP the tools are `task` (`op: add|set|note`), `put`, `wait` and `status`.
+Coordinate independent fixes even when driving several sessions yourself. Requires config `tasks` (on by default). Every write names your role, any name, with `--as <role>`; one store per runtime root (`~/.baku/tasks/`) is shared by every agent. `ba task --help` prints every flag; over MCP the tools are `task` (`op: add|set|note`), `put`, `wait` and `status`.
 
 **For independent assets use scoped CLI tasks.** Director: agree world origin, units, contact planes, palette, camera and lighting ownership. Give each worker one asset, one unique session and scratch directory, and a shared absolute `BAKU_RUNTIME_DIR`. Create `ba task add "scope + acceptance criteria" --as lead --to artist --deliver Hero.blend --origin-file brief.txt`. Dispatch the agent explicitly; tasks coordinate but do not launch agents. Give a **first delivery deadline**, not just a lease: reserve time for review and assembly. Include one world-space size or contact check per part, a shared camera reference and exactly one owner for final lighting.
 

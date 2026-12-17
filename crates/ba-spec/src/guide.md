@@ -1,6 +1,13 @@
 Baku (ba): reference
 
 Model
+  Two or more independent shots/fixes: seed once and dispatch ready work concurrently.
+  CLI: printf '%s' '[{"title":"Pose","to":"rig"},{"title":"Floor","to":"look"}]' | ba tasks add-batch --as lead
+  Run ba tasks ready. Launch workers explicitly or issue concurrent calls yourself. Share
+  BAKU_RUNTIME_DIR; isolate each --session NAME, scratch and output. Serialize shared writes.
+  Before Cycles, check motion in one spatial.clearance {pairs:[{a:"Hand",b:"Coat"}],
+  frame_start:1,frame_end:36}. Check worst_frame and failing_frames (intersections).
+  Preview render.contact_sheet {path:"check.png",frames:[1,18,36],preset:"workbench"}.
   One warm Blender 5.3 per session. Every command has the
   same params, results and errors as CLI `ba render.frame --frame 12`, MCP tool render_frame
   (dots become _) and, inside script.run, `await ba.render.frame({frame: 12})`.
@@ -484,7 +491,7 @@ return out;
   heredoc's EOF stands alone on its line. Modules: ba --session s1 script - --module_paths ./helpers.
   Flags are snake_case as in the schema (--module_paths, --tile_width). After a ba update:
   session.save, then ba daemon restart --session <name>, and session.open the file again.
-  Multi-agent productions only (config tasks, on by default; one agent needs none of it); every
+  Task coordination (config tasks, on by default); every
   write says --as ROLE. ba task add "<title>" --as ROLE --origin-file FILE [--to ROLE] [--needs
   tN...] files the user's words verbatim, never changed; ba task set tN, ba task note tN "<text>"
   (wakes only the assignee); ba put NAME PATH --as ROLE [--from NAME...] versions an output,
@@ -509,7 +516,7 @@ return out;
   Config keys: {config_keys}
 
 MCP primer
-  Baku: one live scene/session. Open once; never reset or reopen to inspect.
+  Baku: one live scene/session. Run independent shots concurrently in separate pooled sessions. Open once; never reset or reopen to inspect.
   Start: scene_inspect {} (type_filter, name_prefix, limit); scene_object_inspect for one.
   In script_run: await ba.scene.inspect({}).
   MCP: typed JSON, underscored names. Code Mode: await tools.baku.<tool>(args).

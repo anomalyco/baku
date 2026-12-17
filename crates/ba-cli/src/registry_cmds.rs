@@ -17,7 +17,7 @@ pub fn help(globals: &Globals) -> i32 {
         "Beyond one scene (each has --help; guide topics edit, farm, extensions below):\n",
     );
     text.push_str(
-        "  ba lint       check evaluated clipping, containment and UV stretch; ba lint --help\n",
+        "  ba tasks      independent shots/fixes: add-batch --as lead < tasks.json, then ready;\n                dispatch in parallel with separate --session names\n  ba lint       check evaluated clipping, containment and UV stretch; ba lint --help\n",
     );
     text.push_str(
         "  ba edit       conform PNG shots, holds and 48 kHz WAV trim/fade/pad in one command;\n",
