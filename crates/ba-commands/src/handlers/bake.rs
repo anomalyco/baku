@@ -1419,7 +1419,7 @@ fn write_keyframes_sampled(
 
     // The bodies must go before the keys can drive the objects; Blender's operator does the same.
     if remove_bodies {
-        engine
+        let raw = engine
             .op_call_json(
                 "RIGIDBODY_OT_objects_remove",
                 "{}",
@@ -1430,6 +1430,12 @@ fn write_keyframes_sampled(
             .map_err(|error| {
                 map_shim_err(error).with_hint("Rigid bodies could not be removed, so the keys would be overridden by the simulation; bake without to_keyframes to keep the cache instead.")
             })?;
+        if let Some(reason) = op_failed_because(&raw) {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                format!("Rigid-body removal failed: {reason}"),
+            ));
+        }
     }
 
     let raw = engine
@@ -1863,12 +1869,13 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
                     ) {
                         Ok(result) => gpu_result = Some(result),
                         Err(error)
-                            if error
-                                .details
-                                .as_ref()
-                                .and_then(|details| details.get("mutated"))
-                                .and_then(Value::as_bool)
-                                == Some(true) =>
+                            if error.code == ErrorCode::JobCancelled
+                                || error
+                                    .details
+                                    .as_ref()
+                                    .and_then(|details| details.get("mutated"))
+                                    .and_then(Value::as_bool)
+                                    == Some(true) =>
                         {
                             return Err(error);
                         }

@@ -449,6 +449,9 @@ pub(crate) fn pack(bodies: &[Body], settings: Settings) -> Result<Packed> {
                 }
                 shape_id = if hull { 3 } else { 4 };
                 let closed = validate_triangles(vertices, faces, hull)?;
+                if hull {
+                    crate::hull::validate(vertices, faces)?;
+                }
                 let props = solid_props(vertices, faces, body.mass, closed)?;
                 com = props.com;
                 inv_inertia = props.inv_inertia;

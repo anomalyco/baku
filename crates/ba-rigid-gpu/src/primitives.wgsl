@@ -385,8 +385,26 @@ fn prim_boxCapsule(box: State, bi: Info, cap: State, ci: Info) -> Contact {
     } else {
         outLocal = vec3f(0.0, 0.0, outSign);
     }
-    let nLocal = -outLocal;
     let mid = prim_segmentInsideMid(p0, p1, h);
+    // A crossing centreline can have a shorter escape along a box
+    // edge cross-axis, e.g. a diagonal capsule grazing a corner.
+    for (var k=0u;k<3u;k++) {
+        let edge = select(vec3f(0),vec3f(1),vec3u(0,1,2)==vec3u(k));
+        let raw = cross(p1-p0,edge);
+        if dot(raw,raw)<1e-12 { continue; }
+        let n = normalize(raw);
+        let offset = dot(n,mid);
+        let depth = dot(abs(n),h)+r-abs(offset);
+        if depth<bestD {
+            bestD=depth;
+            outLocal=select(n,-n,offset<0.0);
+            outIdx=3u;
+        }
+    }
+    let nLocal = -outLocal;
+    if outIdx==3u {
+        return Contact(rotate(box.q,nLocal),bestD,bc+rotate(box.q,mid+outLocal*(bestD*0.5-r)));
+    }
     var faceLocal = clamp(mid, -h, h);
     if (outIdx == 0u) { faceLocal.x = outSign * h.x; }
     else if (outIdx == 1u) { faceLocal.y = outSign * h.y; }

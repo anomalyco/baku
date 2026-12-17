@@ -278,7 +278,14 @@ fn shape_for_body(
                 half_segment,
             }
         }
-        "CONVEX_HULL" | "MESH" => {
+        "CONVEX_HULL" => ba_rigid_gpu::Shape::convex_hull(&vertices).map_err(|error| {
+            unsupported(
+                format!("{name}: {error}"),
+                "Use a simpler collision mesh or solver BULLET.",
+                json!({"object":name}),
+            )
+        })?,
+        "MESH" => {
             let mut faces = mesh_triangles(data, name)?;
             let volume = signed_volume(&vertices, &faces);
             if volume < 0.0 {
@@ -286,11 +293,7 @@ fn shape_for_body(
                     face.swap(1, 2);
                 }
             }
-            if shape_name == "CONVEX_HULL" {
-                ba_rigid_gpu::Shape::Hull { vertices, faces }
-            } else {
-                ba_rigid_gpu::Shape::Mesh { vertices, faces }
-            }
+            ba_rigid_gpu::Shape::Mesh { vertices, faces }
         }
         other => {
             return Err(unsupported(
@@ -330,6 +333,18 @@ pub(super) fn run_rigid_gpu_bake(
             .with_hint("Create a rigid-body world and add rigid bodies to it.")
         })?;
 
+    if !request.overwrite
+        && world
+            .ptr("point_cache")
+            .and_then(|cache| cache.boolean("is_baked"))
+            .unwrap_or(true)
+    {
+        return Err(unsupported(
+            "The rigid-body cache is already baked",
+            "Use BULLET to keep it or set overwrite: true.",
+            json!({"already_baked":true}),
+        ));
+    }
     if let Ok(Some(constraints)) = world.opt("constraints")
         && constraints.len().unwrap_or(0) > 0
     {
@@ -380,7 +395,15 @@ pub(super) fn run_rigid_gpu_bake(
     let names: Vec<String> = body_objects.iter().map(|(_, name)| name.clone()).collect();
     let frames = bake::request_frames(request);
     let frame_count = frames.len();
-    let frame_count_u32 = u32::try_from(frame_count).map_err(|_| {
+    let simulation_frames = (frame_count - 1) * request.frame_step as usize + 1;
+    if simulation_frames > 16384 {
+        return Err(unsupported(
+            "Rigid GPU frame range exceeds 16384",
+            "Use a shorter range or BULLET.",
+            json!({"frames":simulation_frames}),
+        ));
+    }
+    let frame_count_u32 = u32::try_from(simulation_frames).map_err(|_| {
         CommandError::new(
             ErrorCode::ValidationError,
             format!(
@@ -406,12 +429,13 @@ pub(super) fn run_rigid_gpu_bake(
     let fps = render.num("fps").unwrap_or(24.0);
     let fps_base = render.num("fps_base").unwrap_or(1.0).max(1e-6);
     let time_scale = world.num("time_scale").unwrap_or(1.0).max(1e-6);
-    let fps = fps / (fps_base * request.frame_step as f32 * time_scale);
+    let fps = fps / (fps_base * time_scale);
 
     let mut bodies: Vec<ba_rigid_gpu::Body> = Vec::with_capacity(body_objects.len());
     let mut samples: Vec<BodySample> = Vec::with_capacity(body_objects.len());
     let mut passive_indices = Vec::new();
 
+    let mut common_groups = u32::MAX;
     for (bi, (ob, name)) in body_objects.iter().enumerate() {
         let rb = ob
             .ptr("rigid_body")
@@ -428,6 +452,30 @@ pub(super) fn run_rigid_gpu_bake(
             .map_err(|error| rna_err(name, format!("cannot read rigid_body.type: {error}")))?;
         let kinematic = rb.boolean("kinematic").unwrap_or(false);
         let is_active = body_type == "ACTIVE" && !kinematic;
+        let groups = rb
+            .array("collision_collections")
+            .map_err(|e| rna_err(name, e))?;
+        common_groups &= groups
+            .iter()
+            .take(32)
+            .enumerate()
+            .fold(0u32, |mask, (i, &enabled)| {
+                mask | (u32::from(enabled != 0.) << i)
+            });
+        if common_groups == 0
+            || rb.boolean("use_start_deactivated").unwrap_or(false)
+            || (kinematic && body_type == "ACTIVE")
+            || (rb.string("mesh_source").as_deref() != Ok("BASE")
+                && ob.ptr("modifiers").and_then(|m| m.len()).unwrap_or(1) > 0)
+        {
+            return Err(unsupported(
+                format!(
+                    "{name}: unsupported collision filtering, deactivation, animated ACTIVE body or evaluated geometry"
+                ),
+                "Use solver BULLET for this rigid-body world.",
+                json!({"object":name}),
+            ));
+        }
         let mass = if is_active {
             rb.num("mass")
                 .map_err(|error| rna_err(name, format!("cannot read mass: {error}")))?
@@ -487,7 +535,10 @@ pub(super) fn run_rigid_gpu_bake(
     // Animated PASSIVE / kinematic bodies become solver keyframes; static ones stay static.
     if !passive_indices.is_empty() {
         let animated: Vec<_> = passive_indices.iter().map(|&i| names[i].clone()).collect();
-        let sampled = bake::world_matrices(engine, &animated, &frames)?;
+        let timeline: Vec<_> = (0..simulation_frames)
+            .map(|i| frames[0] + i as f64)
+            .collect();
+        let sampled = bake::world_matrices(engine, &animated, &timeline)?;
         for bi in passive_indices {
             let name = samples[bi].name.clone();
             let mut poses = Vec::with_capacity(frame_count);
@@ -566,7 +617,7 @@ pub(super) fn run_rigid_gpu_bake(
     drop(gpu);
     drop(slot);
 
-    if poses.len() != frame_count {
+    if poses.len() != simulation_frames {
         return Err(CommandError::new(
             ErrorCode::InternalError,
             format!(
@@ -593,7 +644,7 @@ pub(super) fn run_rigid_gpu_bake(
     let mut target: BTreeMap<String, Vec<[[f64; 4]; 4]>> = BTreeMap::new();
     for (bi, body) in samples.iter().enumerate() {
         let mut rows = Vec::with_capacity(frame_count);
-        for frame in &poses {
+        for frame in poses.iter().step_by(request.frame_step as usize) {
             rows.push(matrix_from_pose(frame[bi], body.scale));
         }
         target.insert(body.name.clone(), rows);

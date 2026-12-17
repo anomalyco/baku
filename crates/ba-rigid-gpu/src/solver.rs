@@ -47,10 +47,27 @@ fn plan(bodies: &[Body], s: Settings) -> Result<Plan> {
     let n = bodies.len() as u64;
     let cells = (2 * n).next_power_of_two();
     let frame_bytes = 32 * n;
-    let batch = (MAX_HISTORY / frame_bytes).min(u64::from(s.frames));
+    // Bound command-buffer growth as well as output bytes. A single
+    // submission never spans more than 256 substeps or 8192 dispatches.
+    let per_frame = u64::from(s.substeps) * (u64::from(s.iterations) + 3) + 1;
+    let batch = (MAX_HISTORY / frame_bytes)
+        .min(u64::from(s.frames))
+        .min(256 / u64::from(s.substeps))
+        .min((8192 / per_frame).max(1));
     let mut tris = 0u64;
     let mut keys = 0u64;
     for body in bodies {
+        match &body.shape {
+            Shape::Hull { vertices, faces } => ensure!(
+                vertices.len() <= 4096 && faces.len() <= crate::hull::MAX_HULL_FACES,
+                "convex hull exceeds SAT budget"
+            ),
+            Shape::Mesh { faces, .. } => ensure!(
+                faces.len() <= 4096,
+                "triangle mesh exceeds GPU collision budget"
+            ),
+            _ => {}
+        }
         if let Shape::Mesh { faces, .. } | Shape::Hull { faces, .. } = &body.shape {
             tris += faces.len() as u64;
         }
@@ -170,7 +187,11 @@ pub fn solve(
         .radii
         .iter()
         .enumerate()
-        .filter(|(_, r)| 2.0 * **r > cell)
+        .filter(|(i, r)| {
+            2.0 * **r > cell
+                || (bodies[*i].mass == 0.0
+                    && matches!(bodies[*i].shape, Shape::Box { .. } | Shape::Mesh { .. }))
+        })
         .map(|(i, _)| i as u32)
         .collect();
     let mut grid = vec![0u32; (p.cells + 2 * p.n + large.len() as u32 + 1) as usize];

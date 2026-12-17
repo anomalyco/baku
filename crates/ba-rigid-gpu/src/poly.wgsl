@@ -394,6 +394,11 @@ fn polySatAxis(a: State, ia: Info, b: State, ib: Info, axisRaw: vec3f,
     if (st.hit != 0u && depth >= st.depth) { return st; }
     var point = vec3f(0.0, 0.0, 0.0);
     if (isEdge) {
+        // Parallel edges give the same SAT axis; only the supporting
+        // edges can supply witness points for the impulse lever arms.
+        let closeA = select(pa.x,pa.y,d2<d1);
+        let closeB = select(pb.y,pb.x,d2<d1);
+        if abs(dot(ea.a,axis)-closeA)>1e-5 || abs(dot(eb.a,axis)-closeB)>1e-5 { return st; }
         let sp = polyClosestSegments(ea.a, ea.b, eb.a, eb.b);
         point = 0.5 * (sp.p + sp.q);
     } else {
@@ -474,9 +479,21 @@ fn polySatAxisTri(a: State, ia: Info, tri: Triangle, axisRaw: vec3f,
     var depth = d1;
     var n = axis;
     if (d2 < d1) { depth = d2; n = -axis; }
+    if abs(pb.y-pb.x)<1e-6 {
+        // For a thin triangle take the approach side, not the closest
+        // exit through the back of the surface after a fast substep.
+        let before = dot(a.p.xyz-a.v.xyz*cfg.gravity.w,axis);
+        if before>=pb.y { depth=d1; n=axis; }
+        if before<=pb.x { depth=d2; n=-axis; }
+    }
     if (st.hit != 0u && depth >= st.depth) { return st; }
     var point = vec3f(0.0, 0.0, 0.0);
     if (isEdge) {
+        // Parallel edges give the same SAT axis; only the supporting
+        // edges can supply witness points for the impulse lever arms.
+        let closeA = select(pa.x,pa.y,d2<d1);
+        let closeB = select(pb.y,pb.x,d2<d1);
+        if abs(dot(ea.a,axis)-closeA)>1e-5 || abs(dot(eb.a,axis)-closeB)>1e-5 { return st; }
         let sp = polyClosestSegments(ea.a, ea.b, eb.a, eb.b);
         point = 0.5 * (sp.p + sp.q);
     } else {
@@ -762,6 +779,7 @@ fn polyHullCapsuleAxis(hull: State, hi: Info, s0: vec3f, s1: vec3f, r: f32,
     if (st.hit != 0u && depth >= st.depth) { return st; }
     var point = vec3f(0.0, 0.0, 0.0);
     if (isEdge) {
+        if abs(dot(edge.a,axis)-select(pa.x,pa.y,d2<d1))>1e-5 { return st; }
         let sp = polyClosestSegments(edge.a, edge.b, s0, s1);
         point = 0.5 * (sp.p + sp.q + n * r);
     } else {

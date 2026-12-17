@@ -83,6 +83,7 @@ impl Default for Settings {
         }
     }
 }
+mod hull;
 mod pack;
 mod solver;
 pub use solver::{estimate_bytes, solve};

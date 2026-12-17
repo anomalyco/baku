@@ -148,3 +148,61 @@ fn ten_box_stack_and_incline() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a hardware GPU"]
+fn corner_and_kinematic_contacts() -> anyhow::Result<()> {
+    let (d, q) = gpu();
+    let corner = Body::new(
+        Shape::Box {
+            half: Vec3::new(1., 1., 0.2),
+        },
+        Vec3::ZERO,
+        0.,
+    );
+    // The capsule's centreline just clips the corner at (1,1,0).
+    // The separating direction is an edge cross-axis, not the thin Z face.
+    let mut cap = Body::new(
+        Shape::Capsule {
+            radius: 0.1,
+            half_segment: 0.99 * 2f32.sqrt(),
+        },
+        Vec3::new(0.99, 0.99, 0.),
+        1.,
+    );
+    cap.rotation = glam::Quat::from_rotation_arc(Vec3::Z, Vec3::new(1., -1., 0.).normalize());
+    let mut lift = Body::new(
+        Shape::Box {
+            half: Vec3::new(0.5, 0.5, 0.05),
+        },
+        Vec3::new(-4., 0., -0.05),
+        0.,
+    );
+    lift.keyframes = (0..13)
+        .map(|i| ba_rigid_gpu::Pose {
+            position: lift.position + Vec3::Z * (i as f32 / 24.),
+            rotation: glam::Quat::IDENTITY,
+        })
+        .collect();
+    let sphere = Body::new(Shape::Sphere { radius: 0.2 }, Vec3::new(-4., 0., 0.2), 1.);
+    let rows = solve(
+        &d,
+        &q,
+        &[corner, cap, lift, sphere],
+        Settings {
+            frames: 13,
+            gravity: Vec3::ZERO,
+            ..Default::default()
+        },
+    )?;
+    let p = rows[1][1].position;
+    let xy = 1. + 0.1 / 2f32.sqrt();
+    assert!(
+        p.distance(Vec3::new(xy, xy, 0.)) < 0.002,
+        "corner contact {p:?}"
+    );
+    for frame in &rows {
+        assert!((frame[3].position.z - frame[2].position.z - 0.25).abs() < 0.01);
+    }
+    Ok(())
+}

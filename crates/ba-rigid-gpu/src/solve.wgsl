@@ -33,9 +33,9 @@ fn predict(@builtin(global_invocation_id) id: vec3u) {
     if a.p.w > 0.0 {
         let accel = cfg.gravity.xyz*h;
         a.p = vec4f(a.p.xyz + h*(a.v.xyz+0.5*accel), a.p.w);
-        a.v = vec4f((a.v.xyz+accel)*pow(max(0.0,1.0-data.mat.z),h),a.v.w);
+        a.v = vec4f((a.v.xyz+accel)*exp(-data.mat.z*h),a.v.w);
         a.q = advance(a.q,h*a.w.xyz);
-        a.w = vec4f(a.w.xyz*pow(max(0.0,1.0-data.mat.w),h),0);
+        a.w = vec4f(a.w.xyz*exp(-data.mat.w*h),0);
     } else if data.geo.w > 0u {
         let step = u32(cfg.tuning.z);
         let k = data.geo.w-1u+2u*(step/cfg.counts.z);
@@ -51,7 +51,7 @@ fn predict(@builtin(global_invocation_id) id: vec3u) {
         a.q = q;
     }
     dst[i] = a;
-    if data.dim.w*2.0 <= cfg.tuning.x {
+    if data.dim.w*2.0 <= cfg.tuning.x && !(a.p.w==0.0 && (data.geo.x==1u || data.geo.x==4u)) {
         let cell = vec3i(floor(a.p.xyz*cfg.tuning.y));
         let old = atomicExchange(&grid[hashCell(cell)],i+1u);
         atomicStore(&grid[cfg.counts.y+i],old);
@@ -68,16 +68,16 @@ fn extent(a: State, data: Info, axis: vec3f) -> f32 {
 
 // Swept crossing of a stationary box face, including thin ground slabs.
 // Resolve on the approach side even if discrete SAT chose the far face.
-fn sweep(a: State,b: State,ia: Info,ib: Info) -> Contact {
+fn sweep(a: State,b: State,ia: Info,ib: Info,travel:vec3f) -> Contact {
     let r = inverseRotate(b.q,a.p.xyz-b.p.xyz);
-    let delta = inverseRotate(b.q,(a.v.xyz-b.v.xyz)*cfg.gravity.w);
+    let delta = inverseRotate(b.q,travel);
     if dot(delta,delta) < 1e-12 { return miss(); }
     var best = miss();
     var entry = -1.0;
     for(var k=0u;k<3u;k++) {
         if abs(delta[k]) < 1e-7 { continue; }
-        var n = vec3f(0);
-        n[k] = -sign(delta[k]);
+        // A dynamic vector-lane assignment forces FXC to unroll gather.
+        let n = select(vec3f(0),vec3f(-sign(delta[k])),vec3u(0,1,2)==vec3u(k));
         let axis = rotate(b.q,n);
         let radius = extent(a,ia,axis);
         let depth = ib.dim[k]+radius-r[k]*n[k];
@@ -86,7 +86,9 @@ fn sweep(a: State,b: State,ia: Info,ib: Info) -> Contact {
         let at = abs(r-(1.0-t)*delta);
         let j = (k+1u)%3u;
         let l = (k+2u)%3u;
-        if at[j] <= ib.dim[j] && at[l] <= ib.dim[l] {
+        let x = rotate(b.q,select(vec3f(0),vec3f(1),vec3u(0,1,2)==vec3u(j)));
+        let y = rotate(b.q,select(vec3f(0),vec3f(1),vec3u(0,1,2)==vec3u(l)));
+        if at[j] <= ib.dim[j]+extent(a,ia,x) && at[l] <= ib.dim[l]+extent(a,ia,y) {
             entry = t;
             best = Contact(axis,depth,a.p.xyz-axis*radius);
         }
@@ -117,7 +119,8 @@ fn candidate(i: u32,j: u32,count: u32) -> u32 {
     var c = collide(src[u],src[v],info[u],info[v]);
     if flip { c.normal = -c.normal; }
     if swept && (c.depth<0.0 || dot(a.v.xyz-b.v.xyz,c.normal)>0.0) {
-        let hit = sweep(a,b,ia,ib);
+        // dst still holds both poses from before prediction (including damping).
+        let hit = sweep(a,b,ia,ib,d-(dst[i].p.xyz-dst[j].p.xyz));
         if hit.depth >= 0.0 { c = hit; }
     }
     if c.depth<0.0 { return count; }
@@ -310,9 +313,8 @@ fn project(@builtin(global_invocation_id) id:vec3u) {
             let gaps = abs(rel)-info[j].dim.xyz;
             let largest = max(gaps.x,max(gaps.y,gaps.z));
             if largest >= info[i].dim.w { continue; }
-            var axis = vec3f(0);
             let l = select(select(2u,1u,gaps.y>=gaps.z),0u,gaps.x>=largest);
-            axis[l] = sign(rel[l]);
+            let axis = select(vec3f(0),vec3f(sign(rel[l])),vec3u(0,1,2)==vec3u(l));
             if axis[l]!=0.0 {
                 out = barrier(out,info[i],slab,info[j],rotate(slab.q,axis));
             }
