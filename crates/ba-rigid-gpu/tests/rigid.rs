@@ -206,3 +206,65 @@ fn corner_and_kinematic_contacts() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a hardware GPU"]
+fn momentum_and_wake() -> anyhow::Result<()> {
+    let (device, queue) = gpu();
+    let mut left = ball(1.);
+    left.position.x = -0.75;
+    left.velocity = Vec3::X;
+    left.restitution = 1.;
+    let mut right = ball(1.);
+    right.position.x = 0.75;
+    right.velocity = -Vec3::X;
+    right.restitution = 1.;
+    let poses = solve(
+        &device,
+        &queue,
+        &[left, right],
+        Settings {
+            frames: 25,
+            gravity: Vec3::ZERO,
+            ..Default::default()
+        },
+    )?;
+    for frame in &poses {
+        assert!((frame[0].position.x + frame[1].position.x).abs() < 1e-5);
+    }
+    let a = 24. * (poses[24][0].position.x - poses[23][0].position.x);
+    let b = 24. * (poses[24][1].position.x - poses[23][1].position.x);
+    assert!(
+        (a + 1.).abs() < 1e-4 && (b - 1.).abs() < 1e-4,
+        "elastic velocities {a}, {b}"
+    );
+    let mut base = floor();
+    base.keyframes = (0..49)
+        .map(|i| ba_rigid_gpu::Pose {
+            position: base.position - Vec3::Z * if i > 24 { 4. } else { 0. },
+            rotation: glam::Quat::IDENTITY,
+        })
+        .collect();
+    let cube = Body::new(
+        Shape::Box {
+            half: Vec3::splat(0.25),
+        },
+        Vec3::Z * 0.25,
+        1.,
+    );
+    let poses = solve(
+        &device,
+        &queue,
+        &[base, cube],
+        Settings {
+            frames: 49,
+            ..Default::default()
+        },
+    )?;
+    assert!((poses[24][1].position.z - 0.25).abs() < 1e-5);
+    assert!(
+        poses[48][1].position.z < -3.7,
+        "lost support should wake the sleeping body"
+    );
+    Ok(())
+}

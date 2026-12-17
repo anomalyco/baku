@@ -49,7 +49,7 @@ pub(crate) fn rigid_solver_schema() -> Value {
         "type": "string",
         "enum": RIGID_SOLVERS,
         "default": "AUTO",
-        "description": "Rigid-body backend. AUTO (default): GPU when available, else BULLET. BULLET: Blender's rigid-body engine. GPU: Baku pure-Rust + standalone WGSL GPU rigid-body solver."
+        "description": "Rigid-body backend. AUTO (default): GPU for supported keyframe bakes on GPU daemons; BULLET for native caches and unsupported scenes. BULLET: Blender's rigid-body engine. GPU: Baku WGSL rigid-body solver; requires to_keyframes:true."
     })
 }
 
@@ -160,7 +160,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "string",
                         "enum": BAKE_SOLVERS,
                         "default": "MANTAFLOW",
-                        "description": "Backend. kind=FLUID: MANTAFLOW (default) or GPU (Baku pure-Rust + standalone WGSL 3D GPU liquid/smoke/fire solver with real wall adhesion, surface tension, viscosity, anisotropic Marching Cubes, OpenVDB .vdb). kind=RIGIDBODY or RIGID_BODY: AUTO (default), BULLET or GPU."
+                        "description": "Backend. kind=FLUID: MANTAFLOW (default) or GPU (Baku pure-Rust + standalone WGSL 3D GPU liquid/smoke/fire solver with real wall adhesion, surface tension, viscosity, anisotropic Marching Cubes, OpenVDB .vdb). kind=RIGIDBODY or RIGID_BODY: AUTO (default), BULLET or GPU. GPU requires to_keyframes:true. AUTO uses Bullet for native caches and unsupported scenes."
                     },
                     "rigid_preset": rigid_preset_schema(),
                     "gpu_fluid": {

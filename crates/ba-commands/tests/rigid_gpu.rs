@@ -384,6 +384,38 @@ fn run_reopen_phase(dir: &Path) {
     );
 }
 
+fn fallback_phase() {
+    let eng = BlenderEngine::init_default(true).expect("ba_init(gpu=true)");
+    let mut s = Session::new(&eng);
+    build_scene(&mut s);
+    assert_eq!(
+        s.ok("rigid.presets", json!({}))["presets"],
+        json!(["preview", "balanced", "quality"])
+    );
+    // Place the floor on a disjoint collision layer. Treating it as
+    // collidable would produce a plausible-looking but incorrect bake.
+    s.script(
+        r#"
+        const rb=D.objects.get("Floor").rigid_body;
+        rb.collision_collections[1]=true;
+        rb.collision_collections[0]=false;
+    "#,
+    );
+    let strict = s
+        .call("rigid.solve", json!({"solver":"GPU","frame_end":24}))
+        .unwrap_err();
+    assert!(strict.message.contains("collision filtering"), "{strict:?}");
+    assert_eq!(
+        s.script("return [...D.objects].filter(o=>o.rigid_body).length"),
+        7
+    );
+    let auto = s.ok("rigid.solve", json!({"solver":"AUTO","frame_end":24}));
+    s.assert_schema("rigid.solve", &auto);
+    assert_eq!(auto["solver"], "BULLET");
+    assert_eq!(auto["keyed"].as_array().unwrap().len(), BOXES.len());
+    let (rows, _) = sample(&mut s, &[24]);
+    assert!(rows[0][0][2] < 0.0, "excluded floor stopped box: {rows:?}");
+}
 fn run_child(dir: &Path, phase: &str) -> bool {
     let status = Command::new(std::env::current_exe().expect("current_exe"))
         .args([
@@ -407,6 +439,7 @@ fn rigid_gpu_bake_survives_cold_blend_reopen() {
             std::env::var_os("BA_RIGID_GPU_DIR").expect("BA_RIGID_GPU_DIR"),
         );
         match phase.as_str() {
+            "fallback" => fallback_phase(),
             "bake" => run_bake_phase(&dir),
             "reopen" => run_reopen_phase(&dir),
             other => panic!("unknown phase {other}"),
@@ -423,6 +456,10 @@ fn rigid_gpu_bake_survives_cold_blend_reopen() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
+    assert!(
+        run_child(&dir, "fallback"),
+        "unsupported-scene fallback failed"
+    );
     assert!(
         run_child(&dir, "bake"),
         "GPU rigid bake phase failed; scratch kept at {}",

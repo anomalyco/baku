@@ -507,7 +507,7 @@ pub(crate) fn pack(bodies: &[Body], settings: Settings) -> Result<Packed> {
             bail!("body {bi} has non-finite shape dimensions");
         }
 
-        // State: p is center of mass; q xyzw; v w sleep timer; w angular velocity.
+        // State: p is center of mass; q xyzw; v.w support flag; w.w quiet time.
         let com_world = body.position + q * com;
         check_vec3(com_world, &label("world COM"))?;
         let inv_mass = if body.mass > 0.0 {

@@ -23,7 +23,7 @@ The Rust API takes world-space positions in metres, velocities in m/s and
 rad/s, local-space geometry, xyzw quaternions, and one pose per output frame
 for animated colliders. Mass zero denotes an immovable or kinematic collider.
 Frame zero is the initial configuration. A capsule's segment is along local Z.
-Hulls need closed, convex, outward-wound triangles. Triangle meshes can be
+Hulls need closed, convex, outward-wound triangles. The Blender bridge builds a hull from up to 4,096 source points, with a 64-triangle SAT limit. Triangle meshes (up to 4,096 triangles) can be
 open but cannot be dynamic. Use primitive colliders for large debris piles;
 polytope SAT visits triangle features directly.
 
@@ -38,7 +38,7 @@ The solver rotates the local inverse inertia into world space, computes
 contact-point velocities and projects the tangential impulse into the
 Coulomb disk. Restitution uses incoming normal speed. Box face clipping
 reduces a patch to a representative point. Centred vertical support chains
-use shock propagation. Swept face checks cover fast primitives crossing a
+use shock propagation. Quiet supported bodies sleep after half a second and keep participating in contact detection for wake-up. Swept face checks cover fast primitives crossing a
 static slab; arbitrary dynamic pairs use discrete substeps. This is not a
 general continuous collision or bonded fracture solver. The showcase uses
 separate, pre-fractured pieces.
@@ -67,3 +67,30 @@ also reports the last substep in each batch. Blender's bake timer includes
 dependency-graph evaluation and cache writing. Neither timing includes scene
 construction or rendering; these measure different bake paths, not a ratio
 of solver kernels.
+
+## Hardware run — 120 frames at 24 fps
+
+Release builds on shared machines. Each scene used 20 cm cubes at 22 cm
+spacing, a floor at zero, gravity −9.81 m/s², friction 0.5, restitution zero,
+six substeps and four iterations. Entries are **ms/frame (total seconds)**.
+The GPU clock starts at `solve` after device creation and a 1,000-box
+warm-up. First-call totals for the final 1,000-box solve were 0.717 s (Metal)
+and 0.279 s (Vulkan). Runs include driver compilation and are sensitive to
+system load. These are observations, not latency guarantees.
+
+| Device / boxes | Bullet bake | GPU initial¹ | GPU revised | Bake / solve |
+| --- | ---: | ---: | ---: | ---: |
+| M5 Max Metal · 1k | 252.02 (30.24) | 3.02 (0.363) | 1.36 (0.163) | 186× |
+| M5 Max Metal · 10k | 2872.90 (344.75) | 4.73 (0.567) | 1.64 (0.197) | 1748× |
+| M5 Max Metal · 50k | — | 9.63 (1.156) | 5.81 (0.697) | — |
+| RTX 5090 Vulkan · 1k | 60.60 (7.27) | 27.64 (3.317) | 1.08 (0.130) | 56× |
+| RTX 5090 Vulkan · 10k | 1790.06 (214.81) | 34.99 (4.199) | 1.46 (0.176) | 1223× |
+| RTX 5090 Vulkan · 50k | — | 48.45 (5.814) | 3.39 (0.407) | — |
+
+¹ The initial version failed the floor test under load. These numbers are
+diagnostic only. The revised version uses support-chain propagation, a
+post-projection slab guard, transposed contacts, and per-scene shape-pair
+specialization. Across the three sizes the lowest final centre was 0.1000 m
+on both devices. At 50k, the queue wait plus map was 4.25 ms/frame (Metal)
+and 2.21 ms/frame (Vulkan). This omits preparation, submission and decoding.
+Dashes indicate no completed Bullet result at publication.

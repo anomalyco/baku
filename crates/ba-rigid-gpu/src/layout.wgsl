@@ -2,8 +2,8 @@
 struct State {
     p: vec4f, // xyz center of mass, w inverse mass
     q: vec4f,
-    v: vec4f, // w sleep timer
-    w: vec4f,
+    v: vec4f, // w indicates an anchored vertical contact
+    w: vec4f, // w is quiet time in seconds
 }
 struct Info {
     dim: vec4f, // xyz box half size OR x radius, z capsule half_segment; w bounding radius

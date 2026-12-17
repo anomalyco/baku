@@ -31,11 +31,21 @@ fn predict(@builtin(global_invocation_id) id: vec3u) {
     let h = cfg.gravity.w;
     let data = info[i];
     if a.p.w > 0.0 {
-        let accel = cfg.gravity.xyz*h;
-        a.p = vec4f(a.p.xyz + h*(a.v.xyz+0.5*accel), a.p.w);
-        a.v = vec4f((a.v.xyz+accel)*exp(-data.mat.z*h),a.v.w);
-        a.q = advance(a.q,h*a.w.xyz);
-        a.w = vec4f(a.w.xyz*exp(-data.mat.w*h),0);
+        // Sleep only on a confirmed support chain. Sleeping bodies still
+        // scatter and solve, so an impact or lost support wakes them.
+        let quiet = a.v.w>0.0 && dot(a.v.xyz,a.v.xyz)<1e-6 &&
+            dot(a.w.xyz,a.w.xyz)*data.dim.w*data.dim.w<1e-6;
+        let age = select(0.0,min(0.5,a.w.w+h),quiet);
+        if age>=0.5 {
+            a.v = vec4f(0,0,0,a.v.w);
+            a.w = vec4f(0,0,0,age);
+        } else {
+            let accel = cfg.gravity.xyz*h;
+            a.p = vec4f(a.p.xyz + h*(a.v.xyz+0.5*accel), a.p.w);
+            a.v = vec4f((a.v.xyz+accel)*exp(-data.mat.z*h),a.v.w);
+            a.q = advance(a.q,h*a.w.xyz);
+            a.w = vec4f(a.w.xyz*exp(-data.mat.w*h),age);
+        }
     } else if data.geo.w > 0u {
         let step = u32(cfg.tuning.z);
         let k = data.geo.w-1u+2u*(step/cfg.counts.z);
@@ -290,7 +300,7 @@ fn project(@builtin(global_invocation_id) id:vec3u) {
         out.p = vec4f(a.p.xyz+dp,a.p.w);
         out.q = advance(a.q,dq);
         out.v = vec4f(a.v.xyz+dv,supported);
-        out.w = vec4f(a.w.xyz+dw,0);
+        out.w = vec4f(a.w.xyz+dw,a.w.w);
     }
     if hasBoundary && info[i].geo.x<=2u {
         for(var k=0u;k<count;k++) {
