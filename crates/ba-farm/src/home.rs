@@ -563,7 +563,6 @@ impl Home {
             Reason::NoSandbox => "no_sandbox",
             Reason::CacheFull => "cache_full",
             Reason::RelayBudget => "relay_budget",
-
             Reason::Timeout => "worker_timeout",
             Reason::Invalid => "invalid_result",
             Reason::Cancelled => "cancelled",

@@ -1884,6 +1884,39 @@ mod tests {
     }
 
     #[test]
+    fn failed_frames_only_accept_known_reason_codes() {
+        for code in 0..=u8::MAX {
+            let mut body = vec![0; 16];
+            if code < 128 {
+                body.push(code);
+            } else {
+                body.extend([code, 1]);
+            }
+            let decoded = decode_body(23, &body);
+            if matches!(code, 0..=12 | 80..=94) {
+                let Message::Failed { reason, .. } = decoded.unwrap() else {
+                    panic!("wrong frame")
+                };
+                assert_eq!(reason.code(), code);
+                assert_eq!(
+                    reason.render_failure().is_some(),
+                    matches!(code, 3 | 80..=94)
+                );
+                assert_eq!(
+                    encode_body(&Message::Failed {
+                        attempt: [0; 16],
+                        reason
+                    })
+                    .unwrap(),
+                    body
+                );
+            } else {
+                assert!(decoded.is_err(), "unexpected reason {code}");
+            }
+        }
+    }
+
+    #[test]
     fn every_message_roundtrips() {
         for msg in sample() {
             let body = encode_body(&msg).expect("encode");

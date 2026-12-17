@@ -124,7 +124,10 @@ pub(super) fn exit_error(code: Option<i32>, probe: bool) -> anyhow::Error {
         return anyhow!(BackendUnavailable);
     }
     let reason = match code {
-        None => Reason::RenderCrash,
+        None | Some(..=-1) => Reason::RenderCrash,
+        // bubblewrap reaps the namespace child and exits with 128 + signal.
+        #[cfg(target_os = "linux")]
+        Some(129..=192) => Reason::RenderCrash,
         Some(code) => u8::try_from(code)
             .ok()
             .and_then(Reason::from_code)
@@ -157,6 +160,28 @@ fn render_failure(task: &Task, error: ba_protocol::CommandError, kernels: &str) 
         error.context(BackendUnavailable)
     } else {
         error.context(Failure(reason))
+    }
+}
+
+#[test]
+fn render_child_statuses_preserve_failures_and_reject_policy_codes() {
+    for code in 0..=u8::MAX {
+        let error = exit_error(Some(i32::from(code)), false)
+            .downcast::<Failure>()
+            .unwrap();
+        let expected = match code {
+            80..=94 => Reason::from_code(code).unwrap(),
+            #[cfg(target_os = "linux")]
+            129..=192 => Reason::RenderCrash,
+            _ => Reason::Failed,
+        };
+        assert_eq!(error.0, expected, "exit {code}");
+    }
+    for status in [None, Some(-1)] {
+        assert_eq!(
+            exit_error(status, false).downcast::<Failure>().unwrap().0,
+            Reason::RenderCrash
+        );
     }
 }
 
@@ -459,6 +484,9 @@ mod metal {
                     .render(|| render_farm_unit(engine, task.recipe, task.unit, prepared.scratch()))
                     .map_err(|e| render_failure(&task, e, blender_sys::cycles_kernels_state()))?;
                 bound.finish().context(Failure(Reason::FrameAssets))?;
+                if !matches!(blender_sys::cycles_kernels_state(), "none" | "ready") {
+                    bail!(Failure(Reason::Kernels));
+                }
                 validate_frame(&png, dimensions).context(Failure(Reason::FrameOutput))?;
                 prepared
                     .write_frame(&png)
@@ -536,6 +564,59 @@ fn verify_reload(
         bail!(Failure(Reason::ReloadMismatch));
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "script"))]
+#[test]
+fn exact_ik_rig_reload_preserves_authored_pose() {
+    blender_sys::shared_engine(|engine| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pose.blend");
+        let mut state = ba_commands::SessionState::new("farm-ik");
+        engine.file_reset(64, 64, 1, 24).unwrap();
+        let run = |state: &mut ba_commands::SessionState, code: &str| {
+            ba_commands::HandlerRegistry::new()
+                .dispatch(
+                    "script.run",
+                    &serde_json::json!({"code":code}),
+                    engine,
+                    state,
+                    &mut ba_protocol::BaConfig::default(),
+                    &ba_spec::SpecRegistry::load_all(),
+                )
+                .unwrap();
+        };
+        run(
+            &mut state,
+            r#"
+            const arm=D.armatures.new("Skeleton"), rig=D.objects.new("Rig",arm);
+            const goal=D.objects.new("Goal",null);
+            C.scene.collection.objects.link(rig); C.scene.collection.objects.link(goal);
+            goal.location=[0.4,0.7,0.2];
+            C.view_layer.objects.active=rig; rig.select_set(true);
+            await bpy.ops.object.mode_set({mode:"EDIT"},{object:rig});
+            const bone=arm.edit_bones.new("Joint"); bone.tail=[0,0,1];
+            await bpy.ops.object.mode_set({mode:"OBJECT"},{object:rig});
+            const joint=rig.pose.bones.get("Joint");
+            const ik=joint.constraints.new("IK"); ik.target=goal; ik.chain_count=1;
+            C.view_layer.update();
+        "#,
+        );
+        engine.file_save_exact(&path).unwrap();
+        let digest = input_digest(&path).unwrap();
+        engine.file_open_copy(&path).unwrap();
+        verify_reload(engine, &path, &digest).unwrap();
+        run(
+            &mut state,
+            r#"D.objects.get("Rig").pose.bones.get("Joint").location=[0.125,0,0];"#,
+        );
+        let error = verify_reload(engine, &path, &digest).unwrap_err();
+        assert_eq!(
+            error.downcast::<Failure>().unwrap().0,
+            Reason::ReloadMismatch
+        );
+        engine.file_reset(64, 64, 1, 24).unwrap();
+    });
 }
 
 fn require_autorun_disabled() -> Result<()> {

@@ -169,6 +169,13 @@ policy; matching CPU builds can also compare across platforms. Stills
 and sheet cells retain the default matching rules. See the
 [live Linux/M4 validation](../../CROSS-OS-VALIDATION.md) for results.
 
+If a worker fails to render a calibration or production frame, check
+`farm.jobs[].ineligibility` and the lane's `ineligibility` in `ba status`.
+For `worker_render_failed`, `error_code` and `detail` identify the failed step
+without copying child stderr. For example, `scene_digest_mismatch` means
+the reopened scene differed from the sealed input before rendering.
+A new offer clears the lane's previous failure.
+
 `workers.json` holds public identities, grants, revocations and invite digests.
 Linux and macOS store the private key in `identity.key` (0600) in the private
 config directory (0700, normally `~/.config/baku`). Windows uses user-scope DPAPI.

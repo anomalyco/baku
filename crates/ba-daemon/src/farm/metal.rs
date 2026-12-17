@@ -145,20 +145,31 @@ impl Lane {
             }
         };
         let exchange = async {
-            self.input.write_all(&request).await?;
-            let len = match self.output.read_u32().await {
-                Ok(len) => len,
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            let transfer = async {
+                self.input.write_all(&request).await?;
+                let len = self.output.read_u32().await?;
+                ensure!((1..=2048).contains(&len), "bad Metal reply");
+                let mut body = vec![0; len as usize];
+                self.output.read_exact(&mut body).await?;
+                Ok::<_, anyhow::Error>(body)
+            };
+            let body = match transfer.await {
+                Ok(body) => body,
+                Err(error)
+                    if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                        matches!(
+                            e.kind(),
+                            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
+                        )
+                    }) =>
+                {
                     return Err(super::child::exit_error(
                         self.child.wait().await?.code(),
                         task.probe,
                     ));
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error),
             };
-            ensure!((1..=2048).contains(&len), "bad Metal reply");
-            let mut body = vec![0; len as usize];
-            self.output.read_exact(&mut body).await?;
             let reply: Done = serde_json::from_slice(&body)?;
             ensure!(
                 reply.unit == task.unit && reply.ended_us >= reply.started_us,

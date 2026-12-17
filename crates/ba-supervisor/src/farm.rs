@@ -527,6 +527,12 @@ fn shorten_worker_ids(value: &mut Value) {
             ids.insert(id.to_owned());
         }
     }
+    // A refused peer may have no committed lane and may no longer be connected.
+    for job in value["jobs"].as_array().into_iter().flatten() {
+        if let Some(id) = job["ineligibility"]["worker"].as_str() {
+            ids.insert(id.to_owned());
+        }
+    }
     if ids.is_empty() {
         return;
     }
@@ -554,6 +560,11 @@ fn shorten_worker_ids(value: &mut Value) {
     }
     if let Some(jobs) = value.get_mut("jobs").and_then(Value::as_array_mut) {
         for job in jobs {
+            if let Some(worker) = job.pointer_mut("/ineligibility/worker")
+                && let Some(id) = worker.as_str()
+            {
+                *worker = Value::String(id.chars().take(width).collect());
+            }
             if let Some(lanes) = job.get_mut("lanes").and_then(Value::as_array_mut) {
                 lanes.iter_mut().for_each(shorten);
             }
@@ -771,6 +782,30 @@ mod tests {
         assert!(a.starts_with("f813"), "{a}");
         assert_ne!(a, b, "prefixes must stay unique");
         assert_eq!(short["workers"][0]["id"], "home");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mcp_refused_worker_participates_in_unique_prefixes() {
+        let root = temp("refusal");
+        let live = format!("{}a", "1".repeat(63));
+        let refused = format!("{}{}", "1".repeat(12), "2".repeat(52));
+        publish(
+            &root,
+            &json!({
+                "role":"home", "workers":[{"id":"home"}, {"id":live}],
+                "jobs":[{"session":"film","ineligibility":{"reason":"worker_render_failed","worker":refused,
+                    "error_code":"scene_digest_mismatch"}}]
+            }),
+        )
+        .unwrap();
+        let local = snapshot(&root, true).unwrap();
+        assert_eq!(local["jobs"][0]["ineligibility"]["worker"], refused);
+        let short = snapshot(&root, false).unwrap();
+        assert_eq!(short["workers"][1]["id"], &live[..13]);
+        let failure = &short["jobs"][0]["ineligibility"];
+        assert_eq!(failure["worker"], &refused[..13]);
+        assert_eq!(failure["error_code"], "scene_digest_mismatch");
         let _ = std::fs::remove_dir_all(root);
     }
 

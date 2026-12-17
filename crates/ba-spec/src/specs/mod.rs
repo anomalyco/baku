@@ -140,6 +140,8 @@ fn with_render_status(mut spec: CommandSpec) -> CommandSpec {
                 "properties": {
                     "reason":{"type":"string"},
                     "worker":{"type":"string"},
+                    "error_code":{"type":"string"},
+                    "detail":{"type":"string"},
                     "required_bytes":{"type":"integer","minimum":0},
                     "available_bytes":{"type":"integer","minimum":0},
                     "missing_bytes":{"type":"integer","minimum":0},

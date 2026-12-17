@@ -1043,6 +1043,33 @@ fn with_farm_plan(test: impl FnOnce(&CommandContext<'_>) + Send + 'static) {
 }
 
 #[test]
+fn worker_failure_is_valid_in_both_render_receipts() {
+    let mut report = Report::default();
+    report.home_only(json!({
+        "reason":"worker_render_failed", "worker":"remote",
+        "error_code":"scene_digest_mismatch",
+        "detail":"Reopened scene digest differs from the sealed input"
+    }));
+    let refusal = report.ineligibility.unwrap();
+    for name in ["render.sequence", "render.contact_sheet"] {
+        let root = ba_spec::specs::find_spec(name).unwrap().result_schema;
+        let branches = root["oneOf"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(std::slice::from_ref(&root));
+        let mut checked = false;
+        for branch in branches {
+            if let Some(schema) = branch.pointer("/properties/farm_ineligibility") {
+                let errors = ba_spec::validate_params(&refusal, schema);
+                assert!(errors.is_empty(), "{name}: {errors:?}");
+                checked = true;
+            }
+        }
+        assert!(checked, "no refusal schema for {name}");
+    }
+}
+
+#[test]
 fn unsupported_png_settings_stay_local_before_export() {
     with_farm_plan(|ctx| {
         let engine = ctx.engine;

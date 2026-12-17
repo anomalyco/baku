@@ -266,6 +266,10 @@ The glass test shares its fixture with the legacy P-FLUID-GPU-15.
   Status creates no farm directory and ignores a leftover snapshot. Enabling the policy
   reaches the same instrumented client and makes the snapshot visible.
 
+- **P-FARM-15** Vary one bit in an evaluated pose matrix or endpoint and verify
+  the sealed and reopened digests still match. An authored transform or IK edit must
+  change the digest. Round-trip the reload refusal and reject unknown failure codes.
+
 ### P-FARM seams (`tests/pbt_farm_seams.rs`)
 
 `tear/check.sh` discovers both seam targets through Cargo. `tear/check.sh --farm-seams`

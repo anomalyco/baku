@@ -690,6 +690,14 @@ async fn render_failures_reach_job_and_both_lane_snapshots() -> Result<()> {
             assert_eq!(refusal["error_code"], code);
             assert_eq!(refusal["detail"], reason.render_failure().unwrap().1);
         }
+        // A successful new offer must clear the previous refusal on both ends.
+        let mut next = spec();
+        next.recipe.device = Device::Metal;
+        wait(|| home.ready(GENERATION, Device::Metal)).await?;
+        finish(home.start(next, GENERATION, scene())?.unwrap()).await?;
+        assert!(candidate.calls.load(SeqCst) > call + 2);
+        assert!(worker.snapshot()["workers"][0]["ineligibility"].is_null());
+        assert!(home.snapshot()["workers"][1]["ineligibility"].is_null());
         task.abort();
         let _ = task.await;
         worker.shutdown().await?;
