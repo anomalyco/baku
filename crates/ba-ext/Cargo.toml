@@ -6,8 +6,12 @@ license.workspace = true
 authors.workspace = true
 description = "Baku generic, domain-agnostic, 1-turn searchable extensions host (manifest, JCS+BLAKE3 integrity, lockfile, offline inverted index, verified ESM closure resolver)"
 
+[features]
+test-hooks = []
+
 [dependencies]
 ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+url = "2"
 tempfile.workspace = true
 blake3.workspace = true
 http = "1"

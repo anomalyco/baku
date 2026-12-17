@@ -283,6 +283,7 @@ dependencies = [
  "thiserror 2.0.21",
  "unicode-normalization",
  "ureq",
+ "url",
 ]
 
 [[package]]
@@ -470,6 +471,7 @@ dependencies = [
  "crc32fast",
  "glam",
  "hound",
+ "http",
  "image",
  "libc",
  "psychoscript-std",

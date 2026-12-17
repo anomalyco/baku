@@ -17,6 +17,8 @@ pub mod assets;
 pub mod panel;
 mod transport;
 pub use panel::{MAX_PANEL_BYTES, PanelSpec, validate_panel};
+#[cfg(feature = "test-hooks")]
+pub use transport::resolve_scripted;
 pub mod error;
 pub mod esm_scan;
 pub mod index;

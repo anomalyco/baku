@@ -525,3 +525,165 @@ fn pinned_asset_and_panel_vocabulary() {
         assert!(ba_ext::validate_panel(&spec,&tree).is_err());
     }).seed(0x4153_5345_5453).property_id("P-EXT-8").title("asset suffixes and panel operations are closed vocabularies").check();
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AssetFault {
+    Redirect(u16, Option<&'static str>),
+    Loop,
+    Oversize,
+    Blake3,
+    Sha256,
+}
+
+fn check_asset_chain(hops: &[(u16, bool)], data: &[u8], fault: Option<AssetFault>) {
+    use AssetFault::*;
+    use ba_ext::{AssetSpec, lock, resolve_scripted};
+    use http::Response;
+    use sha2::{Digest, Sha256 as Sha};
+
+    let root = TempDir::new("redirect");
+    let project = root.path();
+    let cache = project.join("shared");
+    let mut host = "origin.example.org".to_owned();
+    let mut expected = format!("https://{host}/dir/start");
+    let mut spec = AssetSpec {
+        kind: "glb".into(),
+        bytes: data.len() as u64,
+        blake3: blake3_hex(data),
+        sha256: Some(format!("{:x}", Sha::digest(data))),
+        url: Some(expected.clone()),
+        license: None,
+    };
+    let mut body = data.to_vec();
+    match fault {
+        Some(Oversize) => body.push(0),
+        Some(Blake3) => spec.blake3 = "0".repeat(64),
+        Some(Sha256) => spec.sha256 = Some("0".repeat(64)),
+        _ => {}
+    }
+    let blob = lock::blob_path(project, &spec.blake3).unwrap();
+    let shared = cache
+        .join("blobs")
+        .join(&spec.blake3[..2])
+        .join(&spec.blake3);
+    let views = lock::store_root(project).join("asset-views");
+    let dirs = [
+        blob.parent().unwrap(),
+        shared.parent().unwrap(),
+        views.as_path(),
+    ];
+    let assert_empty = || {
+        for dir in dirs {
+            assert_eq!(
+                fs::read_dir(dir).unwrap().count(),
+                0,
+                "partial file in {dir:?}"
+            );
+        }
+    };
+    let mut gets = 0;
+    let result = resolve_scripted(project, &cache, &spec, |url| {
+        assert_empty();
+        assert_eq!(url, expected);
+        let i = gets;
+        gets += 1;
+        assert!(i <= 5, "followed a sixth redirect");
+        let (status, location) = if let Some(&(status, absolute)) = hops.get(i) {
+            if absolute {
+                host = format!("cdn{i}.example.org");
+            }
+            expected = format!("https://{host}/dir/{i}?sig=a%2Fb");
+            let location = if absolute {
+                expected.clone()
+            } else {
+                format!("../dir/{i}?sig=a%2Fb")
+            };
+            (status, Some(location))
+        } else {
+            match fault {
+                Some(Redirect(status, target)) => {
+                    assert_eq!(i, hops.len(), "followed a forbidden hop");
+                    (status, target.map(str::to_owned))
+                }
+                Some(Loop) => (307, Some(expected.clone())),
+                _ => return Response::new(body.clone()),
+            }
+        };
+        let mut response = Response::builder().status(status);
+        if let Some(location) = location {
+            response = response.header("location", location);
+        }
+        response.body(b"ignored redirect body".to_vec()).unwrap()
+    });
+    assert_eq!(
+        gets,
+        if fault == Some(Loop) {
+            6
+        } else {
+            (hops.len() + 1).min(6)
+        }
+    );
+    if fault.is_some() || hops.len() > 5 {
+        let err = result.unwrap_err();
+        if matches!(fault, Some(Oversize | Blake3 | Sha256)) {
+            assert_eq!(err.code, ExtErrorCode::HashMismatch);
+        }
+        assert_empty();
+        return;
+    }
+    let (view, read) = result.unwrap();
+    assert_eq!(read, data.len());
+    for dir in dirs {
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
+    for path in [&shared, &blob, &view] {
+        assert_eq!(fs::read(path).unwrap(), data);
+        assert!(path.metadata().unwrap().permissions().readonly());
+    }
+    let warm = resolve_scripted(project, &cache, &spec, |_| panic!("warm GET")).unwrap();
+    assert_eq!(warm, (view, 0));
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn p_ext_9_asset_redirects_validate_every_hop_before_publication() {
+    use AssetFault::*;
+    let hop = r#gen::tuple((
+        r#gen::constant_from(vec![301u16, 302, 303, 307, 308]),
+        r#gen::bool(),
+    ));
+    let fault = r#gen::constant_from(vec![
+        Redirect(301, Some("http://cdn.example.org/file")),
+        Redirect(302, Some("https://user:pass@cdn.example.org/file")),
+        Redirect(303, Some("//user@cdn.example.org/file")),
+        Redirect(307, Some("https://10.0.0.1/")),
+        Redirect(308, Some("//127.0.0.1/")),
+        Redirect(302, Some("https://[::1]/")),
+        Redirect(301, Some("https://169.254.169.254/")),
+        Redirect(302, Some("https://[fe80::1]/")),
+        Redirect(302, Some("https://[::ffff:192.168.1.1]/")),
+        Redirect(302, Some("https://metadata.google.internal/")),
+        Redirect(300, Some("/unexpected")),
+        Redirect(304, Some("/unexpected")),
+        Redirect(302, None),
+        Loop,
+        Oversize,
+        Blake3,
+        Sha256,
+    ]);
+    property(
+        r#gen::tuple((
+            r#gen::vec(hop, 0..=8),
+            r#gen::vec(r#gen::u8_range(0..=255), 1..=128),
+            fault,
+        )),
+        |_, (hops, data, fault)| {
+            check_asset_chain(&hops, &data, None);
+            // Exercise faults after a random valid prefix, never masked by the hop limit.
+            check_asset_chain(&hops[..hops.len().min(4)], &data, Some(fault));
+        },
+    )
+    .seed(0x4153_5345_5439)
+    .property_id("P-EXT-9")
+    .title("redirects stop before forbidden requests; only verified bodies reach both stores")
+    .check();
+}

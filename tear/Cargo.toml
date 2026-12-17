@@ -39,7 +39,8 @@ anyhow = "1"
 tempfile = "3"
 hound = "3.5"
 crc32fast = "1"
-ba-ext = { path = "../crates/ba-ext" }
+ba-ext = { path = "../crates/ba-ext", features = ["test-hooks"] }
+http = "1"
 ba-commands = { path = "../crates/ba-commands", features = ["farm"] }
 # The deterministic broker model replaces only its transport and clock.
 # Keep all farm dependencies out of the tear-host binary.

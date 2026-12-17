@@ -76,7 +76,11 @@ impl AssetSpec {
         {
             return Err(invalid());
         }
-        if let Some(url) = &self.url {
+        Self::validate_source(self.url.as_deref())
+    }
+
+    pub(crate) fn validate_source(source: Option<&str>) -> ExtResult<()> {
+        if let Some(url) = source {
             if !url.starts_with("https://")
                 || !url.bytes().all(|b| b.is_ascii_graphic())
                 || url.contains(['\\', '#'])
@@ -131,7 +135,7 @@ fn stream(mut src: impl Read, mut dst: impl Write, spec: &AssetSpec) -> ExtResul
             break;
         }
         remaining = remaining.checked_sub(n as u64).ok_or_else(mismatch)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         READ_BYTES.with(|count| count.set(count.get() + n));
         b3.update(&buf[..n]);
         if let Some(s) = &mut sha {
@@ -208,8 +212,8 @@ fn cache_dir() -> ExtResult<PathBuf> {
     Ok(data.join("baku/assets"))
 }
 
-#[cfg(test)]
-thread_local! {static READ_BYTES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {pub(crate) static READ_BYTES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Stamp {
@@ -395,7 +399,7 @@ fn digest_lock(root: &Path, spec: &AssetSpec) -> ExtResult<File> {
     Ok(guard)
 }
 
-fn resolve(
+pub(crate) fn resolve(
     project: &Path,
     name: &str,
     spec: &AssetSpec,
@@ -589,6 +593,33 @@ mod tests {
         assert!(public_address("8.8.8.8".parse().unwrap()));
         assert!(public_address("2606:4700:4700::1111".parse().unwrap()));
     }
+    #[test]
+    fn release_redirect_stages_only_the_verified_body() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let data = b"release asset";
+        let mut spec = pin(data);
+        spec.url = Some("https://github.com/org/repo/releases/download/v1/model".into());
+        let target = "https://objects.githubusercontent.com/model?sig=a%2Fb";
+        let (view, read) =
+            crate::transport::resolve_scripted(root.path(), cache.path(), &spec, |url| {
+                if url == spec.url.as_deref().unwrap() {
+                    return http::Response::builder()
+                        .status(302)
+                        .header("location", target)
+                        .body(b"redirect".to_vec())
+                        .unwrap();
+                }
+                assert_eq!(url, target);
+                http::Response::new(data.to_vec())
+            })
+            .unwrap();
+        let staged = fs::read(view).unwrap();
+        assert_eq!(read as u64, spec.bytes);
+        assert_eq!(staged, data);
+        assert_eq!(blake3::hash(&staged).to_hex().as_str(), spec.blake3);
+    }
+
     #[test]
     fn mismatch_never_publishes() {
         let root = tempfile::tempdir().unwrap();
