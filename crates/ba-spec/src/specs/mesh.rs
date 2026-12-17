@@ -75,6 +75,21 @@ fn op(name: &str, description: &str, props: Value) -> Value {
     })
 }
 
+fn mesh_result_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["object", "vertices", "triangles"],
+        "properties": {
+            "object": {"type": "string", "description": "Resulting mesh object."},
+            "vertices": {"type": "integer", "minimum": 0, "description": "Vertex count after the operation."},
+            "triangles": {"type": "integer", "minimum": 0, "description": "Triangle count after the operation."},
+            "gpu_wait_ms": {"type": "number", "minimum": 0},
+            "gpu_slot": {"type": "object"}
+        },
+        "additionalProperties": false
+    })
+}
+
 fn bbox_schema() -> Value {
     json!({
         "type": "object",
@@ -356,6 +371,9 @@ pub fn specs() -> Vec<CommandSpec> {
             plane: CommandPlane::Scene
         },
         sculpt_strokes(),
+        remesh(),
+        boolean_op(),
+        decimate(),
         from_buffers(), compare(), evaluate(),
     ]
 }
@@ -419,6 +437,123 @@ fn sculpt_strokes() -> CommandSpec {
             ]}),
             note: "Raise both cheeks and draw one fold.".into(),
         }],
+        mutating: true,
+        scene_write: crate::schema::SceneWrite::Always,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
+fn remesh() -> CommandSpec {
+    CommandSpec {
+        name: "mesh.remesh".into(),
+        category: "mesh".into(),
+        summary: "Voxel remesh a mesh object into clean, manifold triangles.".into(),
+        description: "Samples the surface on a voxel grid and extracts a new triangle mesh. dual_contour preserves sharp detail; surface_nets is faster and follows the surface directly. adaptivity 0 is uniform, higher values use fewer triangles in flat regions. All sizes are millimetres.".into(),
+        side_effects: "Replaces the object's mesh with the remeshed geometry; modifiers, materials and the object transform stay unchanged.".into(),
+        cost_hint: "Grows with surface area divided by voxel_size_mm squared.".into(),
+        params_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["object", "voxel_size_mm"],
+            "properties": {
+                "object": {"type": "string", "minLength": 1, "description": "Mesh object to remesh."},
+                "voxel_size_mm": {"type": "number", "exclusiveMinimum": 0.0, "description": "Voxel edge length in millimetres; smaller keeps more detail."},
+                "mode": {"type": "string", "enum": ["dual_contour", "surface_nets"], "default": "dual_contour", "description": "Surface extraction method."},
+                "adaptivity": {"type": "number", "minimum": 0.0, "exclusiveMaximum": 1.0, "default": 0.0, "description": "0 is uniform; toward 1 simplifies flat regions more."},
+                "preserve_sharp": {"type": "boolean", "default": true, "description": "Keep sharp corners and creases where the voxel grid allows."},
+                "transfer_attributes": {"type": "boolean", "default": true, "description": "Reproject the active UV layer and material indices. Other mesh attributes are discarded."}
+            }
+        }),
+        result_schema: mesh_result_schema(),
+        examples: vec![
+            CommandExample {
+                params: json!({"object": "Hero", "voxel_size_mm": 1.0}),
+                note: "Remesh a sculpt at 1 mm voxels.".into(),
+            },
+            CommandExample {
+                params: json!({"object": "Hero", "voxel_size_mm": 2.0, "mode": "surface_nets", "adaptivity": 0.3}),
+                note: "Faster remesh with adaptive triangle density.".into(),
+            },
+        ],
+        mutating: true,
+        scene_write: crate::schema::SceneWrite::Always,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
+fn boolean_op() -> CommandSpec {
+    CommandSpec {
+        name: "mesh.boolean".into(),
+        category: "mesh".into(),
+        summary: "Combine two closed meshes with a voxel boolean or smooth blend.".into(),
+        description: "a is the primary solid and b the second operand. difference is a minus b; smooth_union and smooth_difference round the join by smooth_radius_mm. Voxel size and smooth radius are millimetres.".into(),
+        side_effects: "Replaces a’s mesh, including with an empty mesh for an empty result. Leaves b intact.".into(),
+        cost_hint: "Grows with the sampled surface area and mesh complexity.".into(),
+        params_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["a", "b", "op"],
+            "properties": {
+                "a": {"type": "string", "minLength": 1, "description": "Primary mesh object."},
+                "b": {"type": "string", "minLength": 1, "description": "Second mesh object or cutter."},
+                "op": {"type": "string", "enum": ["union", "difference", "intersect", "smooth_union", "smooth_difference"], "description": "Boolean operation."},
+                "voxel_size_mm": {"type": "number", "exclusiveMinimum": 0.0, "default": 1.0, "description": "Voxel edge length in millimetres."},
+                "smooth_radius_mm": {"type": "number", "minimum": 0.0, "default": 2.0, "description": "Blend radius for smooth_union and smooth_difference, in millimetres."}
+            }
+        }),
+        result_schema: mesh_result_schema(),
+        examples: vec![
+            CommandExample {
+                params: json!({"a": "Body", "b": "Cutter", "op": "difference"}),
+                note: "Cut a shape out of a mesh.".into(),
+            },
+            CommandExample {
+                params: json!({"a": "Head", "b": "Nose", "op": "smooth_union", "voxel_size_mm": 0.5, "smooth_radius_mm": 3.0}),
+                note: "Fuse two parts with a rounded join.".into(),
+            },
+        ],
+        mutating: true,
+        scene_write: crate::schema::SceneWrite::Always,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
+fn decimate() -> CommandSpec {
+    CommandSpec {
+        name: "mesh.decimate".into(),
+        category: "mesh".into(),
+        summary: "Reduce a mesh's triangle count while keeping its shape.".into(),
+        description: "Give exactly one of ratio (fraction of triangles to keep, best effort under constraints) or target_tris (exact, reachable triangle count). preserve_uv_seams keeps UV seam edges; preserve_boundaries keeps open borders.".into(),
+        side_effects: "Rewrites the object's mesh geometry; modifiers, materials and the object transform stay unchanged.".into(),
+        cost_hint: "Grows with input triangle count times the simplification work.".into(),
+        params_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["object"],
+            "oneOf": [{"required": ["ratio"]}, {"required": ["target_tris"]}],
+            "properties": {
+                "object": {"type": "string", "minLength": 1, "description": "Mesh object to decimate."},
+                "ratio": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0, "description": "Fraction of triangles to keep, in (0, 1]."},
+                "target_tris": {"type": "integer", "minimum": 1, "description": "Desired triangle count."},
+                "preserve_sharp": {"type": "boolean", "default": true, "description": "Protect sharp dihedral edges during reduction."},
+                "preserve_uv_seams": {"type": "boolean", "default": true, "description": "Keep UV seam edges from collapsing."},
+                "preserve_boundaries": {"type": "boolean", "default": true, "description": "Keep open boundary edges in place."}
+            }
+        }),
+        result_schema: mesh_result_schema(),
+        examples: vec![
+            CommandExample {
+                params: json!({"object": "Hero", "ratio": 0.5}),
+                note: "Keep half the triangles.".into(),
+            },
+            CommandExample {
+                params: json!({"object": "Hero", "target_tris": 12000}),
+                note: "Decimate to a triangle budget.".into(),
+            },
+        ],
         mutating: true,
         scene_write: crate::schema::SceneWrite::Always,
         returns_image: false,

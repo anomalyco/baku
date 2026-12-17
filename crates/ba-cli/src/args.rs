@@ -443,9 +443,12 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "mcp" => Invocation::Mcp(parse_mcp_args(&rest)?),
         "version" => Invocation::Version,
         "mesh"
-            if rest
-                .first()
-                .is_some_and(|s| matches!(s.as_str(), "from_buffers" | "compare" | "evaluate")) =>
+            if rest.first().is_some_and(|s| {
+                matches!(
+                    s.as_str(),
+                    "from_buffers" | "compare" | "evaluate" | "remesh" | "boolean" | "decimate"
+                )
+            }) =>
         {
             Invocation::Run {
                 cmd: format!("mesh.{}", rest[0]),

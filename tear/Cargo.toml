@@ -36,6 +36,7 @@ ba-rigid-gpu = { path = "../crates/ba-rigid-gpu" }
 ba-eval-gpu = { path = "../crates/ba-eval-gpu" }
 ba-bake-gpu = { path = "../crates/ba-bake-gpu" }
 ba-cloth-gpu = { path = "../crates/ba-cloth-gpu" }
+ba-remesh-gpu = { path = "../crates/ba-remesh-gpu" }
 glam = "0.30"
 ba-frames = { path = "../crates/ba-frames" }
 blender-sys = { path = "../crates/blender-sys" }

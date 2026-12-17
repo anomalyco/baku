@@ -242,6 +242,9 @@ mod mesh_buffers;
 #[path = "mesh_evaluate.rs"]
 mod mesh_evaluate;
 #[cfg(feature = "script")]
+#[path = "mesh_remesh.rs"]
+mod mesh_remesh;
+#[cfg(feature = "script")]
 #[path = "mirror_fences.rs"]
 mod mirror_fences;
 #[cfg(feature = "script")]
