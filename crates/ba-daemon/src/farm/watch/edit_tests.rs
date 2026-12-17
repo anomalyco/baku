@@ -16,6 +16,7 @@ use std::{fs, path::Path};
 
 fn frame(project_id: &str, max_width: u32, format: u8, prefetch: bool) -> Call {
     Call::EditFrame {
+        client_id: 1,
         project_id: project_id.into(),
         shot: "opening".into(),
         take: "A".into(),
@@ -106,14 +107,11 @@ impl Renderer for Idle {
     }
 }
 
-fn project(root: &Path) -> Result<Vec<u8>> {
+fn project(root: &Path, pixels: image::RgbaImage) -> Result<Vec<u8>> {
     fs::create_dir_all(root.join("plates"))?;
-    // More than 64 KiB of pixel data, with distinguishable rows and columns.
-    let pixels =
-        image::RgbaImage::from_fn(192, 128, |x, y| image::Rgba([x as u8, y as u8, 34, 255]));
     pixels.save(root.join("plates/frame_0007.png"))?;
     Project::open(root)?.init(serde_json::from_value(json!({
-        "schema":"baku.edit/1", "rate":[24,1], "canvas":[192,128],
+        "schema":"baku.edit/1", "rate":[24,1], "canvas":[pixels.width(),pixels.height()],
         "shots":{"opening":{"pick":"A","takes":{"A":{
             "available":[7,8], "source":{"kind":"frames","directory":"plates"}
         }}}},
@@ -122,13 +120,41 @@ fn project(root: &Path) -> Result<Vec<u8>> {
     Ok(pixels.into_raw())
 }
 
+fn loopback() -> (Network, Cohort) {
+    let net = Network {
+        loopback: true,
+        ..Default::default()
+    };
+    let cohort = Cohort {
+        abi: [4; 32],
+        profile: [6; 32],
+        device: Device::Cpu,
+    };
+    (net, cohort)
+}
+
 struct Proxy {
     service: Arc<Service>,
     endpoint: Endpoint,
 }
 
 impl Proxy {
-    async fn request(&self, peer: Option<&str>, call: Call) -> Result<Frame> {
+    fn new(root: &Path, worker: &Worker<Idle>) -> Self {
+        let peers = worker.session_peers();
+        let service = Arc::new(Service::new(root.into(), peers.clone()));
+        peers.register(service.clone());
+        Self {
+            service,
+            endpoint: worker.endpoint(),
+        }
+    }
+
+    async fn exchange<T: Send + 'static>(
+        &self,
+        peer: Option<&str>,
+        call: &Call,
+        read: impl FnOnce(&mut Stream, u32) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let (mut client, mut socket) = transport::pair()?;
         client.write_all(&call.request(17, None, peer)?)?;
         let service = self.service.clone();
@@ -136,12 +162,22 @@ impl Proxy {
         let rt = Handle::current();
         let control = call.requires_control();
         let answer = tokio::task::spawn_blocking(move || {
-            service.answer(&mut socket, endpoint, &rt, &BTreeMap::new(), control)
+            let mut names = BTreeMap::from([("offline".into(), "00".repeat(32))]);
+            if let Some(id) = service.peers.paired_ids().into_iter().next() {
+                names.insert("desk".into(), id);
+            }
+            service.answer(&mut socket, endpoint, &rt, &names, control)
         });
         // Drain concurrently: a native frame can exceed the IPC socket buffer.
-        let read = tokio::task::spawn_blocking(move || Frame::read(&mut client, 17));
+        let read = tokio::task::spawn_blocking(move || read(&mut client, 17));
         let ((), result) = timeout(OPEN, async { tokio::try_join!(answer, read) }).await??;
-        let frame = result?;
+        result
+    }
+
+    async fn request(&self, peer: Option<&str>, call: Call) -> Result<Frame> {
+        let frame = self
+            .exchange(peer, &call, |r, id| Ok(Frame::read(r, id)?))
+            .await?;
         assert!(call.accepts(frame.response.op()), "{:?}", frame.response);
         Ok(frame)
     }
@@ -161,16 +197,11 @@ async fn paired_edit(render: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let film = root.join("film");
-    let pixels = project(&film)?;
-    let net = Network {
-        loopback: true,
-        ..Default::default()
-    };
-    let cohort = Cohort {
-        abi: [4; 32],
-        profile: [6; 32],
-        device: Device::Cpu,
-    };
+    // More than 64 KiB of pixel data, with distinguishable rows and columns.
+    let pixels =
+        image::RgbaImage::from_fn(192, 128, |x, y| image::Rgba([x as u8, y as u8, 34, 255]));
+    let pixels = project(&film, pixels)?;
+    let (net, cohort) = loopback();
     let mut trust = Trust::open(&root.join("home"), Role::Home)?;
     let mut worker_trust = Trust::open(&root.join("worker"), Role::Worker)?;
     let id = worker_trust.id();
@@ -192,11 +223,7 @@ async fn paired_edit(render: bool) -> Result<()> {
     worker_trust.paired(addr.id)?;
     let worker = Worker::bind(worker_trust, net, root.join("cache"), cohort, Idle).await?;
     let client = worker.session_peers();
-    let proxy = Proxy {
-        service: Arc::new(Service::new(root.into(), client.clone())),
-        endpoint: worker.endpoint(),
-    };
-    client.register(proxy.service.clone());
+    let proxy = Proxy::new(root, &worker);
     let channels = client.channels(addr.id)?;
     let session = if render {
         Some(timeout(OPEN, worker.connect(None)).await??)
@@ -226,6 +253,19 @@ async fn paired_edit(render: bool) -> Result<()> {
     };
     assert_eq!(paired, [addr.id.to_string()]);
     let peer = Some(paired[0].as_str());
+    assert_eq!(
+        proxy.request(None, Call::EditPeerNames {}).await?.response,
+        Response::EditPeerNames {
+            names: vec![binary::EditPeer {
+                peer: paired[0].clone(),
+                name: "desk".into()
+            }]
+        }
+    );
+    assert!(matches!(
+        proxy.request(peer, Call::EditPeerNames {}).await?.response,
+        Response::Error { .. }
+    ));
     assert!(matches!(
         proxy.request(peer, Call::EditPeers {}).await?.response,
         Response::Error { .. }
@@ -328,6 +368,122 @@ async fn paired_edit(render: bool) -> Result<()> {
         "{response:?}"
     );
     assert_eq!(Project::open(&film)?.inspect()?.revision, 0);
+    drop(session);
+    worker.shutdown().await?;
+    server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paired_control_revoke_interrupts_frame_and_denies_further_edits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let film = root.join("film");
+    // 8 MiB of raw RGBA exceeds both the IPC buffer and the 2 MiB QUIC stream window.
+    let mut pixels = image::RgbaImage::new(2048, 1024);
+    for block in pixels.as_chunks_mut::<4096>().0 {
+        block.copy_from_slice(&ba_farm::random::<4096>());
+    }
+    let pixels = project(&film, pixels)?;
+    let (net, cohort) = loopback();
+    let home = Home::new(
+        Trust::open(&root.join("home"), Role::Home)?,
+        root.join("jobs"),
+        vec![cohort],
+    )?;
+    let worker = Worker::bind(
+        Trust::open(&root.join("worker"), Role::Worker)?,
+        net,
+        root.join("cache"),
+        cohort,
+        Idle,
+    )
+    .await?;
+    let id = worker.id();
+    let peers = Peers::home(home.clone());
+    let service = Service::new(root.into(), peers.clone())
+        .with_edits(std::slice::from_ref(&film), false)?
+        .with_control(serde_json::from_value(json!([id.to_string()]))?);
+    let server = home.listen_with(net, 0, |r| service.register(r)).await?;
+    let proxy = Proxy::new(root, &worker);
+    let invite = home
+        .host(id, [7; 16], server.address()?)?
+        .context("invite")?;
+    let session = timeout(OPEN, worker.connect(Some(&invite.encode()))).await??;
+    assert!(worker.is_paired());
+    let channels = peers.channels(id)?;
+    let host = home.id().to_string();
+    let peer = Some(host.as_str());
+
+    let Response::EditListProjects { projects } = proxy
+        .request(peer, Call::EditListProjects {})
+        .await?
+        .response
+    else {
+        anyhow::bail!("missing chooser");
+    };
+    let [card] = projects.as_slice() else {
+        anyhow::bail!("expected just the registered film");
+    };
+    assert!(card.editable);
+    let project_id = &card.project_id;
+    assert_eq!(
+        proxy.request(peer, flag(project_id)).await?.response,
+        Response::EditApply {
+            new_rev: 1,
+            op: EditOp::FlagRetake {
+                shot: "opening".into()
+            },
+        }
+    );
+    let project = Project::open(&film)?;
+    assert_eq!(project.inspect()?.revision, 1);
+
+    proxy
+        .exchange(
+            peer,
+            &frame(project_id, 0, 1, false),
+            move |r, request_id| {
+                let Response::EditFrame {
+                    byte_len,
+                    format: 1,
+                    ..
+                } = binary::Metadata::read(r, request_id)?.response
+                else {
+                    anyhow::bail!("expected a raw frame");
+                };
+                assert_eq!(byte_len as usize, pixels.len());
+                let mut first = [0; 4096];
+                r.read_exact(&mut first)?;
+                assert_eq!(first, pixels[..first.len()]);
+                // Stop draining until the home has withdrawn this live pairing.
+                assert!(home.revoke(&id.to_string())?);
+                assert!(channels.revoked());
+                let rest = std::io::copy(r, &mut std::io::sink())?;
+                assert!(first.len() as u64 + rest < u64::from(byte_len));
+                Ok(())
+            },
+        )
+        .await?;
+
+    // Use a fresh operation at the current revision so neither deduplication
+    // nor a revision conflict can account for the unchanged project.
+    let clear = Call::EditApply {
+        project_id: project_id.clone(),
+        expected_rev: 1,
+        client_op_id: "clear-opening".into(),
+        op: EditOp::ClearRetake {
+            shot: "opening".into(),
+        },
+    };
+    assert!(!peers.admitted(id));
+    let response = proxy.request(peer, clear).await?.response;
+    assert!(
+        matches!(&response, Response::Error { code, .. } if code == "SESSION_ERROR"),
+        "{response:?}"
+    );
+    let cut = project.inspect()?;
+    assert_eq!(cut.revision, 1);
+    assert!(cut.notes.iter().any(|note| note.id == "retake:opening"));
     drop(session);
     worker.shutdown().await?;
     server.shutdown().await

@@ -1,8 +1,7 @@
-//! Encoded frames can be shared across connections. Request generations cannot.
+//! Encoded frames can be shared across sessions. Generations belong to a project and client.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 
@@ -92,26 +91,92 @@ impl Cache {
     }
 }
 
-/// Connection-local high water marks. Zero denotes an unused slot.
+const MAX_CLIENTS: usize = 64;
+
+struct Client {
+    project: String,
+    id: u64,
+    slots: Arc<Slots>,
+}
+
+/// One table per session, shared by pooled connections.
+#[derive(Default)]
+pub struct ClientSlots {
+    // Least recently used first. Only idle entries may be evicted.
+    clients: Mutex<VecDeque<Client>>,
+}
+
+impl ClientSlots {
+    pub fn get(&self, project: &str, client_id: u64) -> Option<Arc<Slots>> {
+        let mut clients = self.clients.lock().unwrap();
+        let client = if let Some(index) = clients
+            .iter()
+            .position(|client| client.id == client_id && client.project == project)
+        {
+            clients.remove(index)?
+        } else {
+            if clients.len() == MAX_CLIENTS {
+                let idle = clients
+                    .iter()
+                    .position(|client| Arc::strong_count(&client.slots) == 1)?;
+                clients.remove(idle);
+            }
+            Client {
+                project: project.into(),
+                id: client_id,
+                slots: Arc::default(),
+            }
+        };
+        let slots = Arc::clone(&client.slots);
+        clients.push_back(client);
+        Some(slots)
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    generation: u64,
+    retryable: bool,
+}
+
+/// Project- and client-local high water marks. Zero denotes an unused slot.
 #[derive(Default)]
 pub struct Slots {
-    latest: [AtomicU64; 2],
+    latest: [Mutex<Slot>; 2],
 }
 
 impl Slots {
     /// Only a strictly newer request can preempt work in the same slot.
     pub fn accept(&self, slot: u8, generation: u64) -> bool {
-        self.latest
-            .get(usize::from(slot))
-            .is_some_and(|latest| latest.fetch_max(generation, Ordering::AcqRel) < generation)
+        let Some(latest) = self.latest.get(usize::from(slot)) else {
+            return false;
+        };
+        let mut latest = latest.lock().unwrap();
+        if generation < latest.generation || (generation == latest.generation && !latest.retryable)
+        {
+            return false;
+        }
+        latest.generation = generation;
+        latest.retryable = false;
+        true
+    }
+
+    /// Allow one retry after Busy without lowering the high water mark.
+    pub fn retry(&self, slot: u8, generation: u64) {
+        if let Some(latest) = self.latest.get(usize::from(slot)) {
+            let mut latest = latest.lock().unwrap();
+            if generation != 0 && latest.generation == generation {
+                latest.retryable = true;
+            }
+        }
     }
 
     pub fn current(&self, slot: u8, generation: u64) -> bool {
         generation != 0
-            && self
-                .latest
-                .get(usize::from(slot))
-                .is_some_and(|latest| latest.load(Ordering::Acquire) == generation)
+            && self.latest.get(usize::from(slot)).is_some_and(|latest| {
+                let latest = latest.lock().unwrap();
+                latest.generation == generation && !latest.retryable
+            })
     }
 }
 
@@ -190,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn preemption_is_local_to_one_slot_and_connection() {
+    fn preemption_is_local_to_one_slot_and_client() {
         let slots = Slots::default();
         let other = Slots::default();
         assert!(slots.accept(0, 7));
@@ -206,8 +271,58 @@ mod tests {
     }
 
     #[test]
+    fn pooled_connections_share_generations_but_restarts_and_projects_do_not() {
+        let clients = ClientSlots::default();
+        let original = clients.get("a", 1).unwrap();
+        assert!(original.accept(0, u64::MAX));
+        assert!(!clients.get("a", 1).unwrap().accept(0, 1));
+        assert!(clients.get("a", 2).unwrap().accept(0, 1));
+        assert!(clients.get("b", 1).unwrap().accept(0, 1));
+        assert!(original.current(0, u64::MAX));
+    }
+
+    #[test]
+    fn full_table_preserves_active_clients_and_evicts_the_oldest_idle_client() {
+        let clients = ClientSlots::default();
+        let mut active: Vec<_> = (0..64).map(|id| clients.get("a", id).unwrap()).collect();
+        assert!(clients.get("a", 64).is_none());
+        assert!(Arc::ptr_eq(&active[63], &clients.get("a", 63).unwrap()));
+
+        let second = Arc::downgrade(&active[1]);
+        let third = Arc::downgrade(&active[2]);
+        active.drain(1..=2);
+        drop(clients.get("a", 1).unwrap());
+        assert!(clients.get("a", 64).is_some());
+        assert!(third.upgrade().is_none());
+        assert!(second.upgrade().is_some());
+        assert!(Arc::ptr_eq(&active[0], &clients.get("a", 0).unwrap()));
+    }
+
+    #[test]
+    fn busy_allows_one_retry_without_reviving_older_work() {
+        let slots = Slots::default();
+        assert!(slots.accept(0, 7));
+        assert!(slots.accept(0, 8));
+        slots.retry(0, 8);
+        assert!(!slots.current(0, 7));
+        assert!(!slots.current(0, 8));
+        assert!(!slots.accept(0, 7));
+        assert!(slots.accept(0, 8));
+        assert!(slots.current(0, 8));
+        assert!(!slots.accept(0, 8));
+
+        assert!(slots.accept(0, 9));
+        slots.retry(0, 8);
+        assert!(slots.current(0, 9));
+        assert!(!slots.accept(0, 8));
+        assert!(!slots.accept(0, 9));
+    }
+
+    #[test]
     fn invalid_slots_and_unused_generations_are_never_current() {
         let slots = Slots::default();
+        slots.retry(0, 0);
+        slots.retry(2, 1);
         assert!(!slots.current(0, 0));
         assert!(!slots.accept(0, 0));
         assert!(!slots.accept(2, 1));

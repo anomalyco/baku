@@ -9,6 +9,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::PathBuf,
+    time::SystemTime,
 };
 
 const FRAME_LIMIT: u64 = 64 << 20;
@@ -16,6 +17,20 @@ const FRAME_LIMIT: u64 = 64 << 20;
 pub struct Index {
     pub shots: Vec<EditShot>,
     pub files: HashMap<(String, String, i32), String>,
+    pub discovery: Discovery,
+}
+
+type Signature = (SystemTime, u64);
+
+#[derive(Default, PartialEq)]
+pub struct Discovery(HashMap<String, Option<Signature>>);
+
+impl Discovery {
+    pub fn changed(&self, project: &Project) -> bool {
+        self.0
+            .iter()
+            .any(|(hint, signature)| directory(project, hint).map(|(_, stamp)| stamp) != *signature)
+    }
 }
 
 // The page digest also covers the frozen proof. Only deserialize the
@@ -45,7 +60,7 @@ fn component(s: &str) -> bool {
 
 // Only list/stat here. Reject aliases at each level and check that the
 // resolved directory is still under the canonical project directory.
-fn directory(project: &Project, hint: &str) -> Option<PathBuf> {
+fn directory(project: &Project, hint: &str) -> Option<(PathBuf, Signature)> {
     if hint.len() > 1024 {
         return None;
     }
@@ -68,7 +83,11 @@ fn directory(project: &Project, hint: &str) -> Option<PathBuf> {
         }
     }
     let path = path.canonicalize().ok()?;
-    path.starts_with(project.directory()).then_some(path)
+    if !path.starts_with(project.directory()) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&path).ok()?;
+    Some((path, (meta.modified().ok()?, meta.len())))
 }
 
 fn digest(s: &str) -> bool {
@@ -82,6 +101,22 @@ fn debit(left: &mut usize, n: usize) -> Result<()> {
 }
 
 impl Scan<'_> {
+    // Record before listing so a concurrent addition triggers another scan.
+    // Missing roots and empty take directories must also be rechecked.
+    fn watch(&mut self, hint: &str) -> Result<Option<PathBuf>> {
+        if hint.len() > 1024 {
+            return Ok(None);
+        }
+        debit(&mut self.strings, hint.len() + 64)?;
+        let dir = directory(self.project, hint);
+        self.index
+            .discovery
+            .0
+            .entry(hint.to_owned())
+            .or_insert_with(|| dir.as_ref().map(|(_, stamp)| *stamp));
+        Ok(dir.map(|(path, _)| path))
+    }
+
     fn page<T: serde::de::DeserializeOwned>(
         &mut self,
         path: &str,
@@ -165,7 +200,7 @@ impl Scan<'_> {
     }
 
     fn loose(&mut self, shot: &str, take: &mut EditTake, hint: &str) -> Result<()> {
-        let Some(dir) = directory(self.project, hint).and_then(|p| fs::read_dir(p).ok()) else {
+        let Some(dir) = self.watch(hint)?.and_then(|p| fs::read_dir(p).ok()) else {
             return Ok(());
         };
         let mut frames = BTreeMap::new();
@@ -228,7 +263,7 @@ impl Scan<'_> {
         takes: &mut Vec<EditTake>,
     ) -> Result<()> {
         let root = format!("shots/{shot}/frames");
-        let Some(dir) = directory(self.project, &root).and_then(|p| fs::read_dir(p).ok()) else {
+        let Some(dir) = self.watch(&root)?.and_then(|p| fs::read_dir(p).ok()) else {
             return Ok(());
         };
         let first = takes.len();
@@ -283,10 +318,11 @@ pub fn index(project: &Project, t: &Timeline) -> Result<Index> {
     ensure!(t.shots.len() <= 65536, "too many edit shots");
     let mut scan = Scan {
         project,
-        blobs: directory(project, "media/blobs"),
+        blobs: None,
         index: Index {
             shots: Vec::new(),
             files: HashMap::new(),
+            discovery: Discovery::default(),
         },
         entries: 1_000_000,
         pages: 512 << 20,
@@ -295,6 +331,7 @@ pub fn index(project: &Project, t: &Timeline) -> Result<Index> {
         // 16 bytes per item also bounds the BKU1 aggregate item count.
         metadata: 3 << 20,
     };
+    scan.blobs = scan.watch("media/blobs")?;
     ensure!(t.notes.len() <= 65536, "too many edit notes");
     let retakes: HashSet<_> = t
         .notes
@@ -347,19 +384,9 @@ pub fn index(project: &Project, t: &Timeline) -> Result<Index> {
     Ok(scan.index)
 }
 
-#[tokio::test]
-async fn add_and_pick_a_discovered_take() -> Result<()> {
-    use crate::{Registry, Slots};
-    use ba_edit::Project;
-    use ba_ui_rpc::binary::{Call, EditOp, Response};
-    use std::sync::Arc;
-    let dir = tempfile::tempdir()?;
-    let root = dir.path().join("movie");
-    let source = root.join("shots/opening/frames/review");
-    std::fs::create_dir_all(&source)?;
-    image::RgbImage::from_pixel(32, 16, image::Rgb([42, 81, 97]))
-        .save(source.join("frame_0001.png"))?;
-    let p = Project::open(&root)?;
+#[cfg(test)]
+fn test_project(root: &std::path::Path) -> Result<Project> {
+    let p = Project::open(root)?;
     p.init(serde_json::from_value(serde_json::json!({
         "schema":"baku.edit/1", "rate":[24,1], "canvas":[32,16],
         "shots":{"opening":{"pick":"base","takes":{"base":{
@@ -367,22 +394,121 @@ async fn add_and_pick_a_discovered_take() -> Result<()> {
         }}}},
         "clips":[{"id":"clip","shot":"opening","at":[0,1],"source_in":1}]
     }))?)?;
-    let registry = Registry::open(&[root], false, "desk".into())?;
-    let id = registry.session().into_keys().next().unwrap();
-    let slots = Arc::new(Slots::default());
+    Ok(p)
+}
+
+#[cfg(test)]
+fn test_frame(id: &str, take: &str, generation: u64) -> ba_ui_rpc::binary::Call {
+    ba_ui_rpc::binary::Call::EditFrame {
+        project_id: id.into(),
+        shot: "opening".into(),
+        take: take.into(),
+        source_frame: 1,
+        max_width: 0,
+        max_height: 0,
+        format: 0,
+        slot: 0,
+        generation,
+        prefetch: false,
+        client_id: 1,
+    }
+}
+
+#[tokio::test]
+async fn discover_new_takes_and_frames_without_a_revision_change() -> Result<()> {
+    use crate::Registry;
+    use ba_ui_rpc::binary::{Call, Response};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir()?;
+    let frames = dir.path().join("shots/opening/frames");
+    fs::create_dir_all(&frames)?;
+    test_project(dir.path())?;
+    #[cfg(unix)]
+    fs::File::open(&frames)?.set_modified(SystemTime::UNIX_EPOCH)?;
+    let registry = Registry::open(&[dir.path().to_owned()], false, "desk".into())?;
+    let (id, slots) = registry.session().pop_first().unwrap();
     let rpc = |call| registry.handle(call, slots.clone(), true, Arc::new(|| true));
+    let snapshot = |since_rev| Call::EditSnapshot {
+        project_id: id.clone(),
+        since_rev,
+    };
+    let poll = || snapshot(Some(0));
+    assert!(matches!(
+        rpc(snapshot(None)).await.0,
+        Response::EditSnapshot { snapshot: Some(v) } if v.shots[0].takes.len() == 1
+    ));
+    assert_eq!(
+        rpc(poll()).await.0,
+        Response::EditSnapshot { snapshot: None }
+    );
+
+    let take = frames.join("review");
+    fs::create_dir(&take)?;
+    let write = |n: i32, value: u8| {
+        image::RgbImage::from_pixel(32, 16, image::Rgb([value; 3]))
+            .save(take.join(format!("frame_{n:04}.png")))
+    };
+    write(1, 42)?;
+    #[cfg(unix)]
+    fs::File::open(&take)?.set_modified(SystemTime::UNIX_EPOCH)?;
+    for _ in 0..2 {
+        assert!(matches!(
+            rpc(poll()).await.0,
+            Response::EditSnapshot { snapshot: Some(v) }
+                if v.revision == 0 && v.shots[0].takes[1].id == "review"
+        ));
+    }
+    let frame = |generation| test_frame(&id, "review", generation);
+    assert_eq!(rpc(frame(1)).await.1.as_ref(), &[42; 32 * 16 * 3]);
+    write(1, 81)?;
+    write(2, 97)?;
+    assert!(matches!(
+        rpc(poll()).await.0,
+        Response::EditSnapshot { snapshot: Some(v) } if v.shots[0].takes[1].end == 3
+    ));
+    assert_eq!(rpc(frame(2)).await.1.as_ref(), &[81; 32 * 16 * 3]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_and_pick_a_discovered_take() -> Result<()> {
+    use crate::Registry;
+    use ba_ui_rpc::binary::{Call, EditOp, Response};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("movie");
+    let source = root.join("shots/opening/frames/review");
+    fs::create_dir(&root)?;
+    let p = test_project(&root)?;
+    let head = root.join("project.json");
+    let stamp = fs::metadata(&head)?.modified()?;
+    let registry = Registry::open(&[root], false, "desk".into())?;
+    let (id, slots) = registry.session().pop_first().unwrap();
+    let rpc = |call| registry.handle(call, slots.clone(), true, Arc::new(|| true));
+    // TakeAdd also discovers an alternate without a preceding snapshot.
+    fs::create_dir_all(&source)?;
+    image::RgbImage::from_pixel(32, 16, image::Rgb([42, 81, 97]))
+        .save(source.join("frame_0001.png"))?;
     let add = Call::EditApply {
         project_id: id.clone(),
         expected_rev: 0,
         client_op_id: "register".into(),
         op: EditOp::TakeAdd {
             shot: "opening".into(),
-            take: "chosen".into(),
+            take: "review".into(),
             from_take: "review".into(),
         },
     };
     let receipt = rpc(add.clone()).await;
     assert!(matches!(receipt.0, Response::EditApply { new_rev: 1, .. }));
+    // The first frame after apply must work even without a metadata poll.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&head)?
+        .set_modified(stamp)?;
+    let frame = |generation| test_frame(&id, "review", generation);
+    assert_eq!(rpc(frame(1)).await.1.as_ref(), [42, 81, 97].repeat(32 * 16));
     assert_eq!(receipt, rpc(add).await);
     let pick = Call::EditApply {
         project_id: id.clone(),
@@ -390,27 +516,38 @@ async fn add_and_pick_a_discovered_take() -> Result<()> {
         client_op_id: "pick".into(),
         op: EditOp::TakePick {
             shot: "opening".into(),
-            take: "chosen".into(),
+            take: "review".into(),
         },
     };
     assert!(matches!(
         rpc(pick).await.0,
         Response::EditApply { new_rev: 2, .. }
     ));
-    std::fs::remove_file(source.join("frame_0001.png"))?;
-    let (_, pixels) = rpc(Call::EditFrame {
+    fs::remove_file(source.join("frame_0001.png"))?;
+    assert_eq!(rpc(frame(2)).await.1.as_ref(), [42, 81, 97].repeat(32 * 16));
+
+    // External edits bypass the registry's explicit invalidation.
+    let stamp = fs::metadata(&head)?.modified()?;
+    p.apply(
+        2,
+        "external",
+        vec![ba_edit::Op::Retake {
+            shot: "opening".into(),
+            flagged: true,
+        }],
+    )?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&head)?
+        .set_modified(stamp)?;
+    let snapshot = rpc(Call::EditSnapshot {
         project_id: id,
-        shot: "opening".into(),
-        take: "chosen".into(),
-        source_frame: 1,
-        max_width: 0,
-        max_height: 0,
-        format: 0,
-        slot: 0,
-        generation: 1,
-        prefetch: false,
+        since_rev: Some(2),
     })
     .await;
-    assert_eq!(pixels.as_ref(), [42, 81, 97].repeat(32 * 16));
+    assert!(matches!(
+        snapshot.0,
+        Response::EditSnapshot { snapshot: Some(v) } if v.revision == 3 && v.shots[0].retake
+    ));
     Ok(())
 }

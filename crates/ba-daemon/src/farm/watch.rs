@@ -17,7 +17,7 @@ use ba_protocol::{
     transport::{self, Stream},
     watch::{ALPN, HEADER, Query},
 };
-use ba_remote_edit::{Registry as Edits, Slots};
+use ba_remote_edit::{ClientSlots, Registry as Edits, Slots};
 use ba_supervisor::{farm, logical, session};
 use ba_ui_rpc::binary::{self, Call};
 use serde_json::Value;
@@ -152,6 +152,22 @@ impl Routed {
     }
 }
 
+fn edit_slots(session: &ClientSlots, call: &Call) -> Result<Arc<Slots>> {
+    if let Call::EditFrame {
+        project_id,
+        client_id,
+        prefetch: false,
+        ..
+    } = call
+    {
+        session
+            .get(project_id, *client_id)
+            .context("client limit reached")
+    } else {
+        Ok(Arc::default())
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Service {
     root: PathBuf,
@@ -159,7 +175,7 @@ pub(super) struct Service {
     control: ba_farm::watch::ControlGrants,
     incoming: Arc<Semaphore>,
     edits: Arc<Edits>,
-    local_slots: Arc<BTreeMap<String, Arc<Slots>>>,
+    local_slots: Arc<ClientSlots>,
 }
 
 impl std::fmt::Debug for Service {
@@ -182,7 +198,7 @@ impl Service {
     pub fn with_edits(mut self, roots: &[PathBuf], read_only: bool) -> Result<Self> {
         let host = hostname::get()?.to_string_lossy().into_owned();
         self.edits = Edits::open(roots, read_only, host)?;
-        self.local_slots = Arc::new(self.edits.session());
+
         Ok(self)
     }
 
@@ -288,6 +304,22 @@ impl Service {
             reply.fail("PERMISSION_DENIED");
             return Ok(());
         }
+        if let Routed::Binary(id, Call::EditPeerNames {}) = &q {
+            ensure!(peer.is_none(), "local only");
+            let paired = self.peers.paired_ids();
+            let response = binary::Response::EditPeerNames {
+                names: names
+                    .iter()
+                    .filter(|(_, peer)| paired.contains(peer))
+                    .map(|(name, peer)| binary::EditPeer {
+                        peer: peer.clone(),
+                        name: name.clone(),
+                    })
+                    .collect(),
+            };
+            reply.send(|mut socket| socket.write_all(&response.prefix(*id, 0)?))?;
+            return Ok(());
+        }
         if let Routed::Binary(id, Call::EditPeers {}) = &q {
             ensure!(peer.is_none(), "local only");
             let response = binary::Response::EditPeers {
@@ -300,17 +332,12 @@ impl Service {
             if let Routed::Binary(id, call) = &q
                 && call.is_edit()
             {
-                let (response, body) = rt.block_on(
-                    self.edits.handle(
-                        call.clone(),
-                        call.edit_project()
-                            .and_then(|id| self.local_slots.get(id))
-                            .cloned()
-                            .unwrap_or_default(),
-                        control,
-                        Arc::new(|| true),
-                    ),
-                );
+                let (response, body) = rt.block_on(self.edits.handle(
+                    call.clone(),
+                    edit_slots(&self.local_slots, call)?,
+                    control,
+                    Arc::new(|| true),
+                ));
                 reply.send(|mut socket| {
                     socket.write_all(&response.prefix(*id, body.len())?)?;
                     socket.write_all(&body)
@@ -398,7 +425,7 @@ impl Service {
         mut recv: RecvStream,
         id: EndpointId,
         channels: Arc<ChannelLimiter>,
-        session: Arc<BTreeMap<String, Arc<Slots>>>,
+        session: Arc<ClientSlots>,
     ) -> Result<()> {
         let bytes = timeout(OPEN, recv.read_to_end(LIMIT)).await??;
         let query = Routed::remote(&bytes)?;
@@ -412,11 +439,7 @@ impl Service {
             let peers = self.peers.clone();
             let allowed: Arc<dyn Fn() -> bool + Send + Sync> =
                 Arc::new(move || !pairing.revoked() && peers.admitted(id));
-            let slots = call
-                .edit_project()
-                .and_then(|id| session.get(id))
-                .cloned()
-                .unwrap_or_default();
+            let slots = edit_slots(&session, call)?;
             let (response, mut body) = self
                 .edits
                 .handle(
@@ -607,7 +630,7 @@ impl ProtocolHandler for Service {
             conn.close(2u32.into(), b"denied");
             return Ok(());
         }
-        let slots = Arc::new(self.edits.session());
+        let slots = Arc::new(ClientSlots::default());
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             tokio::select! {

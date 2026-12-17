@@ -120,7 +120,7 @@ fn edit_messages() {
             assert_eq!(call.requires_control(), matches!(tag, 0x24 | 0x25));
             assert_eq!(
                 call.edit_project(),
-                (tag >= 0x22).then_some(card.project_id.as_str())
+                ((0x22..=0x26).contains(&tag)).then_some(card.project_id.as_str())
             );
             let wire = call.request(id, None, peer).unwrap();
             assert_eq!(wire[4], tag);
@@ -161,6 +161,17 @@ fn edit_messages() {
             vec![],
         );
         check(
+            0x27,
+            Call::EditPeerNames {},
+            Response::EditPeerNames {
+                names: vec![EditPeer {
+                    peer: shot(),
+                    name: take(),
+                }],
+            },
+            vec![],
+        );
+        check(
             0x21,
             Call::EditListProjects {},
             Response::EditListProjects {
@@ -197,6 +208,7 @@ fn edit_messages() {
                 slot,
                 generation,
                 prefetch: b[12] & 1 != 0,
+                client_id: rev,
             },
             frame_header(2, 2, format, payload.len() as u32, generation),
             vec![payload],
@@ -712,6 +724,7 @@ fn projects() {
                         original
                     };
                     let call = Call::EditFrame {
+                        client_id: 1,
                         project_id,
                         shot: "s".into(),
                         take: TAKES[head.pick].into(),

@@ -25,6 +25,10 @@ macro_rules! with_bytes {
         }
     }
 }
+record!(EditPeer {
+    peer: String,
+    name: String
+});
 with_bytes!(EditCard {
     project_id: String, display_name: String, host_label: String, revision: u64,
     fps_num: u32, fps_den: u32, total_frames: u32, shot_count: u32,
@@ -92,8 +96,10 @@ impl Call {
         }
     }
     pub fn is_edit(&self) -> bool {
-        matches!(self, Self::EditPeers {} | Self::EditListProjects {})
-            || self.edit_project().is_some()
+        matches!(
+            self,
+            Self::EditPeers {} | Self::EditPeerNames {} | Self::EditListProjects {}
+        ) || self.edit_project().is_some()
     }
     pub(super) fn valid_edit(&self) -> bool {
         if let Some(id) = self.edit_project()

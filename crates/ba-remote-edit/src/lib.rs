@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use ba_edit::{Op, Project};
 use ba_ui_rpc::binary::*;
 use bytes::Bytes;
-pub use cache::{Cache, Key, Slots};
+pub use cache::{Cache, ClientSlots, Key, Slots};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
@@ -26,20 +26,45 @@ type Files = HashMap<(String, String, i32), String>;
 
 struct Cut {
     stamp: SystemTime,
+    head: blake3::Hash,
+    discovery: index::Discovery,
+    same_rev_update: bool,
+    // Cache and pending keys must distinguish rescans, including late decodes.
+    generation: u64,
     files: Files,
     view: EditView,
     poster: Vec<u8>,
 }
+struct Published {
+    cut: Arc<Cut>,
+    dirty: bool,
+}
 struct Binding {
     project: Project,
-    cut: Mutex<Arc<Cut>>,
+    published: Mutex<Published>,
     builds: build::Builds,
 }
 
 impl Binding {
-    fn load(project: &Project, builds: &build::Builds, stamp: SystemTime) -> Result<Arc<Cut>> {
+    fn head(project: &Project) -> Result<blake3::Hash> {
+        Ok(blake3::hash(
+            &project.read_scoped("project.json", 16 << 20)?,
+        ))
+    }
+
+    fn load(
+        project: &Project,
+        builds: &build::Builds,
+        stamp: SystemTime,
+        previous: Option<&Cut>,
+    ) -> Result<Arc<Cut>> {
+        let head = Self::head(project)?;
         let t = project.inspect()?;
-        let index::Index { shots, files } = index::index(project, &t)?;
+        let index::Index {
+            shots,
+            files,
+            discovery,
+        } = index::index(project, &t)?;
         let clips = t
             .clips
             .iter()
@@ -93,8 +118,18 @@ impl Binding {
                 (bytes.len() <= 16384).then(|| bytes.to_vec())
             })
             .unwrap_or_default();
+        // since_rev has no discovery token. Every client polling this revision
+        // needs the new view, even if another client triggered the refresh.
+        let same_rev_update = previous.is_some_and(|old| {
+            old.view.revision == view.revision
+                && (old.same_rev_update || old.head != head || old.discovery != discovery)
+        });
         Ok(Arc::new(Cut {
             stamp,
+            head,
+            discovery,
+            same_rev_update,
+            generation: previous.map_or(0, |old| old.generation + 1),
             files,
             view,
             poster,
@@ -103,11 +138,11 @@ impl Binding {
     // A new take can only reference an existing registration or a complete
     // PNG range in this binding's index. The wire never contains source paths.
     fn source(&self, shot: &str, from: &str) -> Result<ba_edit::Take> {
+        let cut = self.current(true)?;
         let t = self.project.inspect()?;
         if let Some(take) = t.shots.get(shot).and_then(|s| s.takes.get(from)) {
             return Ok(take.clone());
         }
-        let cut = self.current()?;
         let take = cut
             .view
             .shots
@@ -146,13 +181,21 @@ impl Binding {
         ensure!(m.is_file(), "invalid head");
         Ok(m.modified()?)
     }
-    fn current(&self) -> Result<Arc<Cut>> {
-        let mut cut = self.cut.lock().unwrap();
+    // Frame requests use the cheap stamp and explicit apply invalidation.
+    // Metadata requests also detect restored timestamps and loose media.
+    fn current(&self, metadata: bool) -> Result<Arc<Cut>> {
+        let mut published = self.published.lock().unwrap();
+        let cut = &published.cut;
         let stamp = Self::stamp(&self.project)?;
-        if stamp != cut.stamp {
-            *cut = Self::load(&self.project, &self.builds, stamp)?;
+        if published.dirty
+            || stamp != cut.stamp
+            || metadata
+                && (Self::head(&self.project)? != cut.head || cut.discovery.changed(&self.project))
+        {
+            published.cut = Self::load(&self.project, &self.builds, stamp, Some(cut))?;
+            published.dirty = false;
         }
-        Ok(cut.clone())
+        Ok(published.cut.clone())
     }
 }
 
@@ -189,7 +232,10 @@ impl Registry {
             let project = Project::open(root)?.for_remote()?;
             let stamp = Binding::stamp(&project)?;
             let builds = build::Builds::default();
-            let cut = Mutex::new(Binding::load(&project, &builds, stamp)?);
+            let published = Mutex::new(Published {
+                cut: Binding::load(&project, &builds, stamp, None)?,
+                dirty: false,
+            });
             let mut h = blake3::Hasher::new_derive_key("baku.project-handle/1");
             h.update(host.as_bytes())
                 .update(&[0])
@@ -201,7 +247,7 @@ impl Registry {
                         id,
                         Binding {
                             project,
-                            cut,
+                            published,
                             builds
                         }
                     )
@@ -267,12 +313,13 @@ impl Registry {
             }
             this.lookahead(&call, &slots, &allowed);
             this.dispatch(call, &slots, editable, allowed)
-                .unwrap_or_else(|e| {
-                    if e.to_string().contains("REV_CONFLICT") {
-                        error("RevisionConflict")
-                    } else {
-                        error("EditUnavailable")
+                .unwrap_or_else(|e| match e.to_string().as_str() {
+                    "Busy" => error("Busy"),
+                    "project access revoked" | "build access denied" | "PermissionDenied" => {
+                        error("PermissionDenied")
                     }
+                    s if s.contains("REV_CONFLICT") => error("RevisionConflict"),
+                    _ => error("EditUnavailable"),
                 })
         })
         .await
@@ -294,6 +341,7 @@ impl Registry {
             slot,
             generation,
             prefetch: false,
+            ..
         } = call
         else {
             return;
@@ -302,9 +350,14 @@ impl Registry {
             return;
         }
         let binding = &self.projects[project_id];
-        let Ok(cut) = binding.cut.try_lock().map(|c| c.clone()) else {
+        let Ok(published) = binding.published.try_lock() else {
             return;
         };
+        if published.dirty {
+            return;
+        }
+        let cut = published.cut.clone();
+        drop(published);
         let (slot, generation) = (*slot, *generation);
         let mut coord = (shot.clone(), take.clone(), *source_frame);
         if !cut.files.contains_key(&coord) {
@@ -320,7 +373,7 @@ impl Registry {
             };
             let key = Key {
                 project_id: project_id.clone(),
-                revision: cut.view.revision,
+                revision: cut.generation,
                 path: path.clone(),
                 width: *max_width,
                 height: *max_height,
@@ -377,7 +430,7 @@ impl Registry {
             let mut projects = vec![];
             let mut left = 192 * 1024;
             for (id, b) in &self.projects {
-                let cut = b.current()?;
+                let cut = b.current(true)?;
                 let v = &cut.view;
                 let poster = if cut.poster.len() <= left {
                     left -= cut.poster.len();
@@ -409,15 +462,23 @@ impl Registry {
         let Some(b) = call.edit_project().and_then(|id| self.projects.get(id)) else {
             return Ok(error("UnknownProject"));
         };
+        // Hash the original operation, not its resolved plate or sealed reel.
+        // Correlation and route data must have no bearing on idempotency.
+        let request = if matches!(call, Call::EditApply { .. }) {
+            call.request(0, None, None)?
+        } else {
+            vec![]
+        };
         let response = match call {
             Call::EditSnapshot { since_rev, .. } => {
-                let cut = b.current()?;
-                let snapshot = (since_rev != Some(cut.view.revision)).then(|| {
-                    let mut view = cut.view.clone();
-                    view.editable = editable;
-                    view.job = b.builds.status();
-                    view
-                });
+                let cut = b.current(true)?;
+                let snapshot =
+                    (cut.same_rev_update || since_rev != Some(cut.view.revision)).then(|| {
+                        let mut view = cut.view.clone();
+                        view.editable = editable;
+                        view.job = b.builds.status();
+                        view
+                    });
                 Response::EditSnapshot { snapshot }
             }
             Call::EditApply {
@@ -451,16 +512,21 @@ impl Registry {
                 if !allowed() {
                     return Ok(error("PermissionDenied"));
                 }
-                let receipt =
-                    b.project
-                        .apply_while(expected_rev, &client_op_id, vec![edit], || allowed())?;
+                let receipt = b.project.apply_resolved(
+                    expected_rev,
+                    &client_op_id,
+                    &request,
+                    vec![edit],
+                    || allowed(),
+                )?;
+                b.published.lock().unwrap().dirty = true;
                 Response::EditApply {
                     new_rev: receipt.revision,
                     op,
                 }
             }
             Call::EditBuild { expected_rev, .. } => {
-                if b.current()?.view.revision != expected_rev {
+                if b.current(true)?.view.revision != expected_rev {
                     return Ok(error("RevisionConflict"));
                 }
                 let job = b.builds.start(b.project.clone(), expected_rev, allowed)?;
@@ -480,18 +546,22 @@ impl Registry {
                 slot,
                 generation,
                 prefetch,
+                ..
             } => {
-                let valid = || allowed() && (prefetch || slots.current(slot, generation));
-                if !valid() {
+                let valid = || -> Result<bool> {
+                    ensure!(allowed(), "PermissionDenied");
+                    Ok(prefetch || slots.current(slot, generation))
+                };
+                if !valid()? {
                     return Ok(error("Superseded"));
                 }
-                let cut = b.current()?;
+                let cut = b.current(false)?;
                 let Some(path) = cut.files.get(&(shot, take, source_frame)) else {
                     return Ok(error("FrameUnavailable"));
                 };
                 let key = Key {
                     project_id,
-                    revision: cut.view.revision,
+                    revision: cut.generation,
                     path: path.clone(),
                     width: max_width,
                     height: max_height,
@@ -503,22 +573,25 @@ impl Registry {
                 } else {
                     let pool = if prefetch { &self.output } else { &self.decode };
                     let Ok(_permit) = pool.try_acquire() else {
+                        if !prefetch {
+                            slots.retry(slot, generation);
+                        }
                         return Ok(error("Busy"));
                     };
                     let source = b.project.read_scoped(path, 64 << 20)?;
-                    if !valid() {
+                    if !valid()? {
                         return Ok(error("Superseded"));
                     }
                     let frame = self
                         .workers()
                         .install(|| media::transcode(&source, max_width, max_height, format))?;
-                    if !valid() {
+                    if !valid()? {
                         return Ok(error("Superseded"));
                     }
                     self.cache.lock().unwrap().insert(key, frame.clone());
                     frame
                 };
-                if !valid() {
+                if !valid()? {
                     return Ok(error("Superseded"));
                 }
                 return Ok((

@@ -38,9 +38,14 @@ impl Builds {
         // Serialize duplicate submissions with both launch and completion.
         let mut current = self.0.lock().unwrap();
         if let Some(active) = current.as_ref().filter(|job| job.state == 1) {
+            if active.revision != expected_rev {
+                anyhow::bail!("Busy");
+            }
             return Ok(active.clone());
         }
-        let slot = SLOT.try_acquire().map_err(|_| anyhow!("build busy"))?;
+        let Ok(slot) = SLOT.try_acquire() else {
+            anyhow::bail!("Busy");
+        };
         let id = current.as_ref().map_or(0, |job| job.id);
         let job = EditJob {
             id: id
@@ -169,6 +174,40 @@ mod tests {
         }))?)
     }
 
+    #[test]
+    fn active_build_rejects_a_different_revision() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project = Project::open(dir.path())?;
+        let builds = Builds::default();
+        let running = EditJob {
+            id: 1,
+            revision: 7,
+            state: 1,
+            ..builds.status()
+        };
+        *builds.0.lock().unwrap() = Some(running.clone());
+        let error = builds.start(project, 8, Arc::new(|| true)).unwrap_err();
+        assert_eq!(error.to_string(), "Busy");
+        assert_eq!(builds.status(), running);
+        Ok(())
+    }
+
+    // Tests that acquire the process-wide encoder slot must not race each other.
+    static SLOT_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn another_project_holding_the_encoder_returns_busy() -> Result<()> {
+        let _serial = SLOT_TEST.lock().await;
+        let _other_project = SLOT.acquire().await?;
+        let dir = tempfile::tempdir()?;
+        let project = Project::open(dir.path())?;
+        let builds = Builds::default();
+        let error = builds.start(project, 0, Arc::new(|| true)).unwrap_err();
+        assert_eq!(error.to_string(), "Busy");
+        assert_eq!(builds.status().state, 0);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn racing_starts_share_the_running_job() -> Result<()> {
         use std::sync::{
@@ -177,6 +216,7 @@ mod tests {
             mpsc,
         };
 
+        let _serial = SLOT_TEST.lock().await;
         let dir = tempfile::tempdir()?;
         let project = Project::open(dir.path())?;
         let builds = Builds::default();

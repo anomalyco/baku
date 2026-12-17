@@ -5,10 +5,11 @@ variants!(Call {
     0x20 => EditPeers {},
     0x21 => EditListProjects {},
     0x22 => EditSnapshot { project_id: String, since_rev: Option<u64> },
-    0x23 => EditFrame { project_id: String, shot: String, take: String, source_frame: i32, max_width: u32, max_height: u32, format: u8, slot: u8, generation: u64, prefetch: bool },
+    0x23 => EditFrame { project_id: String, shot: String, take: String, source_frame: i32, max_width: u32, max_height: u32, format: u8, slot: u8, generation: u64, prefetch: bool, client_id:u64 },
     0x24 => EditApply { project_id: String, expected_rev: u64, client_op_id: String, op: EditOp },
     0x25 => EditBuild { project_id: String, expected_rev: u64 },
     0x26 => EditBuildStatus { project_id: String },
+    0x27 => EditPeerNames {},
     1 => List{},
     2 => Watch { session: String, interval_ms: u32 },
     3 => Snapshot { session: String },
@@ -25,6 +26,7 @@ impl Call {
         match self {
             Self::List {}
             | Self::EditPeers {}
+            | Self::EditPeerNames {}
             | Self::EditListProjects {}
             | Self::EditSnapshot { .. }
             | Self::EditFrame { .. }
@@ -149,6 +151,7 @@ variants!(Response {
     0xa4 => EditApply { new_rev: u64, op: EditOp },
     0xa5 => EditBuild { job: EditJob },
     0xa6 => EditBuildStatus { job: EditJob },
+    0xa7 => EditPeerNames { names: Vec<EditPeer> },
     0x80 => Error { code: String, message: String, fix_hint: String },
     0x81 => Heartbeat{},
     0x82 => List { sessions: Vec<Session> },

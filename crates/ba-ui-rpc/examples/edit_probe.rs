@@ -1,6 +1,6 @@
 //! `cargo run --release -p ba-ui-rpc --example edit_probe -- [PEER [PROJECT_ID]] [--frames N] [--shot ID] [--disposable]`
 //!
-//! Uses BAKU_RUNTIME_DIR (default ~/.baku). No arguments lists peer labels;
+//! Uses BAKU_RUNTIME_DIR (default ~/.baku). No arguments lists peer IDs;
 //! a label lists projects. Only --disposable switches takes and builds.
 //! "Cold" is the first pass here; the probe never flushes host caches.
 use ba_protocol::transport::Stream;
@@ -158,7 +158,8 @@ impl Probe {
             max_height: size.1,
             format: 2,
             slot: lane.slot,
-            generation: self.epoch + u64::from(self.next.load(Ordering::Relaxed)),
+            generation: u64::from(self.next.load(Ordering::Relaxed)),
+            client_id: self.epoch,
             prefetch: false,
         })
     }

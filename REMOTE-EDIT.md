@@ -38,10 +38,11 @@ One edit RPC per stream. All media and metadata use these binary fields.
 | 20 EditPeers (local only) | empty | a0 | [peer:s] |
 | 21 EditListProjects | empty | a1 | [Card] |
 | 22 EditSnapshot | p since_rev:?u64 | a2 | ?View (absent = NotModified) |
-| 23 EditFrame | p shot:s take:s source:i32 max_width:u32 max_height:u32 format:u8 slot:u8 generation:u64 prefetch:b | a3 | width:u32 height:u32 format:u8 source:i32 slot:u8 generation:u64 byte_len:u32 raw bytes |
+| 23 EditFrame | p shot:s take:s source:i32 max_width:u32 max_height:u32 format:u8 slot:u8 generation:u64 prefetch:b client_id:u64 | a3 | width:u32 height:u32 format:u8 source:i32 slot:u8 generation:u64 byte_len:u32 raw bytes |
 | 24 EditApply | p expected_rev:u64 client_op_id:s Op | a4 | new_rev:u64 Op |
 | 25 EditBuild | p expected_rev:u64 | a5 | Job |
 | 26 EditBuildStatus | p | a6 | Job |
+| 27 EditPeerNames (local only) | empty | a7 | [(peer:s name:s)] |
 
 ```text
 Card = p display_name:s host_label:s revision:u64 fps_num:u32 fps_den:u32
@@ -61,11 +62,15 @@ Op   = 00 shot:s take:s                 take.pick
      | 03 shot:s take:s from_take:s     take.add
 ```
 
-1. Fetch `20` once locally. Issue `21` in parallel for each paired ID and
+1. Fetch `20` and optional aliases (`27`) locally. Include the local broker
+   by omitting the peer flag. Issue `21` in parallel for each paired ID and
    render each result immediately. Address a project by **(peer, p)**.
    `poster` is an optional JPEG (0–16 KiB); `upgraded_count` counts shots
    with alternatives. Neither the registry nor the protocol browses paths.
 2. Fetch `22` without a revision, then poll with the last seen revision.
+   Loose takes can appear independently of the project revision. After a
+   directory change the broker returns a complete view for that revision
+   on each poll, so every connected client sees the change.
    Times are half-open. Clip knots are local-record/source pairs. Available
    intervals describe indexed pictures, including holes in loose takes.
    Empty camera/object metadata means unavailable. Stems use 48 kHz samples,
@@ -73,7 +78,9 @@ Op   = 00 shot:s take:s                 take.pick
 3. Use signed source coordinates for `23`. Formats: 0 packed RGB8, 1 packed
    RGBA8, 2 JPEG, 3 PNG. Width zero requests native size; otherwise fit within
    both limits (height zero = unrestricted), never upscale. Slot 0 = A, 1 = B.
-   Increase nonzero generations independently per slot. Ignore stale replies
+   Choose a fresh random `client_id` per UI instance. Increase nonzero
+   generations per (project, slot). Retry the same generation only after
+   `Busy`, if the pane still wants that frame. Ignore stale replies
    and stream resets after moving the playhead. Speculative reads set
    `prefetch` and never claim a foreground generation.
 4. Send `24` on the local control socket. Reuse the same operation ID only
@@ -81,7 +88,8 @@ Op   = 00 shot:s take:s                 take.pick
    to reapply. `take.add` names a registered take or a contiguous, indexed
    PNG alternate (up to 512 frames). Only registered takes can be picked.
    Retake flags are undoable, cut-local notes. `ReadOnly` denies mutation.
-5. `25` starts or returns an active job. Poll `26` independently of `since_rev`.
+5. `25` starts or returns a matching active job; a different active revision
+   returns `Busy`. Poll `26` independently of `since_rev`.
    Job states 0 idle, 1 running, 2 done, 3 failed. Stage progress 0–1000.
    `hash` is the primary master BLAKE3. A remote build requires the host
    codec bundle and a sealed cut; no renderer is launched.
@@ -94,3 +102,22 @@ Broker requests are capped at 4096 bytes, metadata at 4 MiB, frames at
 64 MiB, 8192 per side and 16,777,216 pixels. The encoded LRU is shared
 across bindings (256 MiB, 1024 entries). Errors include `UnknownProject`,
 `FrameUnavailable`, `Superseded`, `Busy` and `EditUnavailable`.
+
+## Admission and measurement
+
+A connection remembers up to 64 active (project, client) pairs and evicts
+idle entries first. Foreground frames have four decode permits. Explicit
+prefetch has one. The broker also looks up to twelve frames ahead for
+viewport JPEGs, admitting at most four speculative jobs without waiting.
+All three paths use the same eight-worker Rayon pool. Each accepted stream
+can retain its response until QUIC finishes, even after eviction from the
+LRU. Builds share a single non-queuing encoder permit. One project has at
+most a million indexed frames, 128 MiB of file-index strings and 4 MiB of
+serialized view data. These are separate bounds, not a process RSS limit.
+
+For the Linux release smoke workload, use a 1 GiB peak RSS acceptance
+budget per server: two 1080p project bindings, simultaneous two-pane
+JPEG requests and a native three-frame build on disposable media. Record
+`VmHWM` for the server PID printed by the ignored `edit_lan` fixture.
+The smoke budget is specific to that workload, not a sizing estimate for
+8K EXR exports. Run the live project only on the separate read-only fixture.

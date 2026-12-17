@@ -2,7 +2,7 @@
 
 Configure the **destination** broker on the machine that holds the projects.
 Both home and worker start with an empty project allowlist. Pairing alone
-exposes no project directories. Remote writes also require a live pairing and
+exposes no project directories. Remote writes require a live pairing and
 the caller's full ID in `control_peers`.
 Adding a directory never grants control.
 

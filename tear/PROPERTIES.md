@@ -339,7 +339,7 @@ Run `cargo test --locked --manifest-path tear/Cargo.toml --test pbt_remote_edit`
 same native libraries as P-EDIT. The tests run in-process on CPU. Programs shrink as vectors;
 use `PBT_SEED` or the printed `PBT_REPLAY` token to reproduce a failure.
 
-- **P-REMOTE-WIRE** All seven edit calls and replies, including every edit operation, nested
+- **P-REMOTE-WIRE** All eight edit calls and replies, including every edit operation, nested
   views and signed source frames, preserve typed values, routing and control requirements.
   Relay changes the correlation ID and preserves the payload. Truncated streams and wrong IDs fail.
 - **P-REMOTE-LIMITS** Bound names in UTF-8 bytes, project counts, poster sizes, dimensions,

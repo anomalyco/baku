@@ -647,8 +647,30 @@ impl Project {
         allowed: impl Fn() -> bool,
     ) -> Result<Revision> {
         ensure!(!ops.is_empty(), "empty batch");
-        self.transact_while(expected_revision, op_id, Action::Apply(ops), allowed)
+        self.transact_while(expected_revision, op_id, Action::Apply(ops), None, allowed)
     }
+
+    /// Apply operations resolved from a stable wire request. The caller must
+    /// include the entire edit in `request`: a retry can resolve a loose take
+    /// to its sealed reel, so the resolved operations do not identify it.
+    pub fn apply_resolved(
+        &self,
+        expected_revision: u64,
+        op_id: &str,
+        request: &[u8],
+        ops: Vec<Op>,
+        allowed: impl Fn() -> bool,
+    ) -> Result<Revision> {
+        ensure!(!ops.is_empty(), "empty batch");
+        self.transact_while(
+            expected_revision,
+            op_id,
+            Action::Apply(ops),
+            Some(request),
+            allowed,
+        )
+    }
+
     pub fn undo(&self, expected_revision: u64, op_id: &str) -> Result<Revision> {
         self.transact(expected_revision, op_id, Action::Undo)
     }
@@ -691,18 +713,22 @@ impl Project {
     /// revisions, not a mutable cursor. A bookmark doesn't consume a Cmd+Z
     /// or discard redo. Restoring one is a normal, undoable branch edit.
     fn transact(&self, expected: u64, id: &str, action: Action) -> Result<Revision> {
-        self.transact_while(expected, id, action, || true)
+        self.transact_while(expected, id, action, None, || true)
     }
     fn transact_while(
         &self,
         expected: u64,
         id: &str,
         action: Action,
+        wire_request: Option<&[u8]>,
         allowed: impl Fn() -> bool,
     ) -> Result<Revision> {
         ensure!(allowed(), "project access revoked");
         catalog::valid_id(id)?;
-        let request = content_id(&(expected, id, &action))?;
+        let request = match wire_request {
+            Some(bytes) => content_id(&("baku.edit/apply-resolved/1", expected, id, bytes))?,
+            None => content_id(&(expected, id, &action))?,
+        };
         let mut lease = self.lease()?;
         let base = self.read_locked()?;
         if let Some(receipt) = self.replayed(id, &request, base.revision)? {
@@ -925,6 +951,39 @@ mod tests {
                 .to_string()
                 .contains("damaged shots")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_take_add_replays_after_sealing() -> Result<()> {
+        let (dir, p) = project()?;
+        image::RgbImage::new(64, 64).save(dir.path().join("review.png"))?;
+        let mut loose = p.inspect()?.shots["s"].takes["a"].clone();
+        loose.available = [0, 1];
+        loose.source = Source::Png {
+            images: PngImages::List(vec!["review.png".into()]),
+            range: None,
+        };
+        let add = |media| {
+            vec![Op::Add {
+                shot: "s".into(),
+                take: "review".into(),
+                media,
+            }]
+        };
+        let request = b"take.add:s:review:review";
+        let receipt = p.apply_resolved(0, "add", request, add(loose), || true)?;
+
+        let p = Project::open(dir.path())?;
+        let sealed = p.inspect()?.shots["s"].takes["review"].clone();
+        assert!(matches!(sealed.source, Source::Reel { .. }));
+        let retry = |wire: &[u8]| p.apply_resolved(0, "add", wire, add(sealed.clone()), || true);
+        assert_eq!(retry(request)?, receipt);
+        assert_eq!(
+            retry(b"take.add:s:review:other").unwrap_err().to_string(),
+            "idempotency key reused with different request"
+        );
+        assert_eq!(p.summary()?.revision, 1);
         Ok(())
     }
 
