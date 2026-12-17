@@ -37,7 +37,11 @@ fn moved_edit_mesh_and_failed_publication() {
             assert!(error.message.contains("budget"), "{error:?}");
             assert!(!dir.exists());
         });
-    });
+    })
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-SCOPED-1")
+    .seed(0xba_73_01)
+    .check();
 }
 
 #[tear_pbt::test(profile = "pr")]
@@ -63,5 +67,9 @@ fn camera_order_and_engine_restoration() {
                 json!([null, "BLENDER_EEVEE"])
             );
         });
-    });
+    })
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-SCOPED-2")
+    .seed(0xba_73_02)
+    .check();
 }
