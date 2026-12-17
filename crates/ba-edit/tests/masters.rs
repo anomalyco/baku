@@ -490,6 +490,13 @@ fn warm_build_rechecks_master_proof_and_sealed_png_bytes() -> Result<()> {
     let proof = path(&restored).with_file_name("proof.json");
     fs::write(proof, b"{}")?;
     assert!(p.verify(None).is_err());
+    assert!(
+        ba_edit::request(
+            root,
+            json!({"action":"get","args":{"mix":true,"step_ms":250}})
+        )
+        .is_err()
+    );
     let blobs = root.join(".baku-edit/source/blobs");
     let frame = fs::read_dir(blobs)?.next().unwrap()?.path();
     let mut png = fs::read(&frame)?;
