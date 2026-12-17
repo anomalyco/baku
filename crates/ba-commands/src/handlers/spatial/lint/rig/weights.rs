@@ -1,4 +1,5 @@
 use super::{Armature, BTreeMap, BlenderEngine, R, Report, Value, json};
+use crate::handlers::spatial::RIG_MAX_INFLUENCES;
 
 #[derive(Default)]
 pub(super) struct Weights {
@@ -299,7 +300,9 @@ pub(super) fn read(
     }
     // A second armature is an independent normalization domain. A vertex
     // outside a modifier's mask doesn't need any weight for that armature.
-    let limit = params["rig_max_influences"].as_u64().unwrap_or(4) as usize;
+    let limit = params["rig_max_influences"]
+        .as_u64()
+        .unwrap_or(RIG_MAX_INFLUENCES) as usize;
     let mut out = Weights {
         names: data.names.clone(),
         rows: vec![vec![]; n],

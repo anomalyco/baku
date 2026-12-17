@@ -32,6 +32,11 @@ pub(super) use lint::mesh_distances;
 type V3 = [f64; 3];
 type M4 = [[f64; 4]; 4];
 
+// Shared with the registry default checks in spec_defaults.
+pub(super) const RIG_MAX_INFLUENCES: u64 = 4;
+pub(super) const RIG_MAX_EDGE_STRAIN: f64 = 1.65;
+pub(super) const RIG_MAX_AREA_RATIO: f64 = 2.2;
+
 /// Frame counts above this are rejected: every frame is a full scene evaluation.
 const MAX_FRAMES: usize = 10_000;
 const EPS: f64 = 1e-9;

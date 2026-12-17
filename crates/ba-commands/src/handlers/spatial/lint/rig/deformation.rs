@@ -1,5 +1,6 @@
 use super::super::geometry::new_crossings;
 use super::{BTreeMap, DVec3, R, Report, Value, json, weights::Weights};
+use crate::handlers::spatial::{RIG_MAX_AREA_RATIO, RIG_MAX_EDGE_STRAIN};
 
 fn points(mesh: R) -> Result<Vec<DVec3>, String> {
     Ok(mesh
@@ -151,7 +152,9 @@ fn analyze(
     let limits = [
         (
             "rig_edge_stretch",
-            params["rig_max_edge_strain"].as_f64().unwrap_or(1.65),
+            params["rig_max_edge_strain"]
+                .as_f64()
+                .unwrap_or(RIG_MAX_EDGE_STRAIN),
             "Inspect the joint pivot and smooth weight falloff across this edge.",
         ),
         (
@@ -161,7 +164,9 @@ fn analyze(
         ),
         (
             "rig_area_expansion",
-            params["rig_max_area_ratio"].as_f64().unwrap_or(2.2),
+            params["rig_max_area_ratio"]
+                .as_f64()
+                .unwrap_or(RIG_MAX_AREA_RATIO),
             "Reduce local area growth; review overlapping weights and corrective shapes.",
         ),
         (

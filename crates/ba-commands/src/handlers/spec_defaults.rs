@@ -6,7 +6,7 @@
 //! itself uses with the parameter left out; config.set's documented defaults are checked
 //! against `BaConfig::default()`.
 
-use super::{jobs, schema, script};
+use super::{jobs, schema, script, spatial};
 use ba_protocol::BaConfig;
 use ba_spec::specs::all_specs;
 use serde_json::{Value, json};
@@ -17,6 +17,9 @@ fn effective_default(command: &str, param: &str, config: &BaConfig) -> Option<Va
     Some(match (command, param) {
         ("job.list", "limit") => json!(jobs::JobFilter::from_params(&none).limit),
         ("schema.search", "limit") => json!(schema::search_limit(&none).unwrap()),
+        ("scene.lint", "rig_max_influences") => json!(spatial::RIG_MAX_INFLUENCES),
+        ("scene.lint", "rig_max_area_ratio") => json!(spatial::RIG_MAX_AREA_RATIO),
+        ("scene.lint", "rig_max_edge_strain") => json!(spatial::RIG_MAX_EDGE_STRAIN),
         ("script.run", "timeout_ms") => json!(script::timeout_ms(&none, config)),
         ("script.run", "max_heap_mb") => json!(script::max_heap_mb(&none)),
         ("script.run", "max_result_mb") => json!(script::max_result_mb(&none)),
