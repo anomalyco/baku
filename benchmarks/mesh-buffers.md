@@ -3,7 +3,7 @@
 ```sh
 ba mesh from_buffers --name A --positions '[0,0,0,1,0,0,0,1,0]'
 ba mesh.from_buffers --name B --positions '[0,0,0.005,1,0,0.005,0,1,0.005]'
-ba mesh compare --a A --b B --frames '[1,20]' --heatmap-out changes.png
+ba mesh compare --a A --b B --frames '[1,20]' --heatmap_out changes.png
 ```
 
 For generated meshes keep the data in Code Mode:
