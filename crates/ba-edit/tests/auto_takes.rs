@@ -205,3 +205,89 @@ fn switch_rebases_only_incompatible_source_origins() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn short_prefix_never_erases_a_trim() -> Result<()> {
+    let (_tmp, p) = fixture()?;
+    apply(
+        &p,
+        json!([
+            {"op":"take.add","shot":"s","take":"v1","media":{"available":[1,101],"source":{"kind":"solid","rgb":[0,0,0]}}},
+            {"op":"clip.set","clip":{"id":"c","shot":"s","at":[0,20],"source_in":40}}
+        ]),
+    )?;
+    let wip = p.directory().join("shots/s/frames/wip");
+    for i in 1..=20 {
+        image(&wip.join(format!("frame_{i:04}.png")), i)?;
+    }
+    let disk = discover_takes(p.directory(), &p.snapshot()?)?;
+    assert_eq!(disk.len(), 1);
+    assert!(!disk[0].complete);
+    assert_eq!(
+        request(
+            p.directory(),
+            json!({"action":"sync","args":{"pick_latest":true}})
+        )?["changes"],
+        0
+    );
+    assert!(apply(&p, json!([{"op":"take.pick","shot":"s","take":"wip"}])).is_err());
+    assert_eq!(p.snapshot()?.clips[0].source_in, 40);
+    assert_eq!(p.summary()?.revision, 1);
+    Ok(())
+}
+
+#[test]
+fn sibling_stills_and_directories_sync_together() -> Result<()> {
+    let (_tmp, p) = fixture()?;
+    let root = p.directory().join("shots/s");
+    for i in 0..8 {
+        image(&root.join(format!("frames/still{i}.png")), i)?;
+    }
+    image(&root.join("direct/frame_0001.png"), 55)?;
+    image(&root.join("other/frame_0001.png"), 78)?;
+    image(&root.join("frames/other/frame_0001.png"), 90)?;
+    let disk = discover_takes(p.directory(), &p.snapshot()?)?;
+    assert_eq!(disk.len(), 10);
+    assert_eq!(
+        disk.iter().find(|d| d.take == "other").unwrap().path,
+        "shots/s/frames/other"
+    );
+    let sync = || request(p.directory(), json!({"action":"sync"}));
+    assert_eq!(sync()?["registered"], 10);
+    assert_eq!(sync()?["changes"], 0);
+    apply(&p, json!([{"op":"take.pick","shot":"s","take":"other"}]))?;
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+    fs::File::options()
+        .write(true)
+        .open(root.join("direct/frame_0001.png"))?
+        .set_modified(later)?;
+    request(
+        p.directory(),
+        json!({"action":"sync","args":{"pick_latest":true}}),
+    )?;
+    assert_eq!(p.snapshot()?.shots["s"].pick, "direct");
+    Ok(())
+}
+
+#[test]
+fn registered_movie_discovery_uses_its_sealed_length_without_decoding() -> Result<()> {
+    let (_tmp, p) = fixture()?;
+    apply(
+        &p,
+        json!([
+            {"op":"take.add","shot":"s","take":"clip","media":{"available":[0,90],"source":{"kind":"solid","rgb":[0,0,0]}}},
+            {"op":"clip.set","clip":{"id":"c","shot":"s","at":[0,20],"source_in":40}}
+        ]),
+    )?;
+    let dir = p.directory().join("shots/s/frames");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("clip.mov"), b"unavailable codec")?;
+    let disk = discover_takes(p.directory(), &p.snapshot()?)?;
+    assert_eq!(disk.len(), 1);
+    assert_eq!(disk[0].available, [0, 90]);
+    assert_eq!(
+        request(p.directory(), json!({"action":"sync"}))?["changes"],
+        0
+    );
+    Ok(())
+}

@@ -499,7 +499,7 @@ impl Project {
                         )?;
                         continue;
                     }
-                    crate::takes::pick(active, shot, take, shots[shot].takes[take].available, ops)?;
+                    crate::takes::pick(active, shot, take, &shots[shot], ops)?;
                 }
                 Op::Retake { shot, flagged } => {
                     let cut = cuts

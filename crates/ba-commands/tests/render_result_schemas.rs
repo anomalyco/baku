@@ -81,6 +81,15 @@ fn render_frame_results_match_their_result_schema() {
     assert_eq!(sequence["edit_take"]["frames"], 2);
     assert_eq!(sequence["edit_take"]["active_pick"], "board");
     assert_eq!(sequence["edit_take"]["takes"], json!(["board", "final"]));
+    for (file, take) in [
+        (frames.join("lights/"), "lights"),
+        (frames.join("pose.png"), "pose"),
+        (dir.join("shots/open/top.png"), "top"),
+    ] {
+        let still = ok("render.frame", json!({"file_format":"PNG","path":file}));
+        assert_eq!(still["edit_take"]["take"], take, "{still}");
+        assert_eq!(still["edit_take"]["active_pick"], "board");
+    }
     assert_eq!(
         project.snapshot().unwrap().shots["open"].takes["final"].available,
         [1, 3]

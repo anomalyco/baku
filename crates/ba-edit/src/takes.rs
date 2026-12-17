@@ -14,7 +14,7 @@ use std::{
 mod import;
 pub(crate) use import::version;
 mod render;
-pub use render::{register_render, render_lock};
+pub use render::{frame_lock, register_render, render_lock};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", deny_unknown_fields)]
@@ -92,8 +92,15 @@ fn required(t: &Timeline, shot: &str) -> Result<Option<[i32; 2]>> {
     Ok(result)
 }
 
-fn covers([a, b]: [i32; 2], need: Option<[i32; 2]>) -> bool {
-    need.is_none_or(|[lo, hi]| b.abs_diff(a) >= hi.abs_diff(lo))
+fn alignment([a, b]: [i32; 2], need: Option<[i32; 2]>, old: Option<&Take>) -> Option<i32> {
+    let Some([lo, hi]) = need else { return Some(0) };
+    if a <= lo && hi <= b {
+        return Some(0);
+    }
+    // Rebase the original source origin, never the first *used* frame.
+    // Otherwise an unfinished prefix can silently erase a trim.
+    let delta = a.checked_sub(old?.available[0])?;
+    (delta != 0 && a <= lo.checked_add(delta)? && hi.checked_add(delta)? <= b).then_some(delta)
 }
 
 /// Leave compatible source coordinates alone. When a delivery starts on
@@ -103,15 +110,13 @@ pub(crate) fn pick(
     t: &mut Timeline,
     shot: &str,
     take: &str,
-    available: [i32; 2],
+    slot: &Shot,
     ops: &mut Vec<crate::Op>,
 ) -> Result<()> {
-    let [a, b] = available;
-    if let Some([lo, hi]) = required(t, shot)?
-        && (lo < a || hi > b)
-        && covers(available, Some([lo, hi]))
+    let old = slot.takes.get(t.picks.get(shot).unwrap_or(&slot.pick));
+    if let Some(delta) = alignment(slot.takes[take].available, required(t, shot)?, old)
+        && delta != 0
     {
-        let delta = a.checked_sub(lo).context("take origin overflow")?;
         for c in t.clips.iter_mut().filter(|c| c.shot == shot) {
             c.source_in = c
                 .source_in
@@ -153,7 +158,14 @@ impl Project {
         }
         bail!("no take on disk")
     }
-    fn probe(&self, t: &Timeline, shot: &str, name: Option<&str>, path: &str) -> Result<DiskTake> {
+    fn probe(
+        &self,
+        t: &Timeline,
+        shot: &str,
+        name: Option<&str>,
+        path: &str,
+        discovery: bool,
+    ) -> Result<DiskTake> {
         valid_id(shot)?;
         let file = self.media(path)?;
         let hint = Path::new(path);
@@ -168,6 +180,7 @@ impl Project {
             .or_else(|| stem?.to_str())
             .context("missing take name")?;
         valid_id(take)?;
+        let registered = t.shots.get(shot).and_then(|s| s.takes.get(take));
         let mut images = Vec::new();
         let mut movies = Vec::new();
         let mut add = |name: String| match extension(&name) {
@@ -214,10 +227,13 @@ impl Project {
         let (files, frames, available, contiguous) = if movie {
             ensure!(movies.len() == 1, "expected one movie or an image sequence");
             let source = child(&movies[0]);
-            let n = crate::codec::probe_movie(&self.media(&source)?)?;
-            let a = need.map_or(0, |r| r[0]);
-            let b = a.checked_add(i32::try_from(n)?).context("movie too long")?;
-            (vec![source], n, [a, b], true)
+            let source_path = self.media(&source)?;
+            let n = if discovery && let Some(take) = registered {
+                take.available[0].abs_diff(take.available[1])
+            } else {
+                crate::codec::probe_movie(&source_path)?
+            };
+            (vec![source], n, [0, i32::try_from(n)?], true)
         } else if images.len() == 1 && (!directory || numbered(&images[0]).is_none()) {
             (vec![child(&images[0])], 1, need.unwrap_or([0, 1]), true)
         } else {
@@ -263,11 +279,8 @@ impl Project {
             available,
             frames,
             contiguous,
-            complete: contiguous && covers(available, need),
-            registered: t
-                .shots
-                .get(shot)
-                .is_some_and(|s| s.takes.contains_key(take)),
+            complete: contiguous && alignment(available, need, t.selected(shot).ok()).is_some(),
+            registered: registered.is_some(),
             mtime_ms: modified
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -281,24 +294,34 @@ impl Project {
         if !component(shot) {
             return vec![];
         }
-        let parent = format!("shots/{shot}/frames");
-        let Ok(dir) = self.media(&parent).and_then(|p| Ok(fs::read_dir(p)?)) else {
-            return vec![];
-        };
-        let mut found = Vec::new();
-        for entry in dir.flatten() {
-            let Ok(name) = entry.file_name().into_string() else {
+        let mut found = BTreeMap::new();
+        let base = format!("shots/{shot}");
+        for parent in [format!("{base}/frames"), base] {
+            let Ok(dir) = self.media(&parent).and_then(|p| Ok(fs::read_dir(p)?)) else {
                 continue;
             };
-            if name.starts_with('.') || !component(&name) {
-                continue;
+            let mut paths = Vec::new();
+            for entry in dir.flatten() {
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if name.starts_with('.') || name == "frames" || !component(&name) {
+                    continue;
+                }
+                let Ok(ty) = entry.file_type() else { continue };
+                if !ty.is_dir() && extension(&name).is_empty() {
+                    continue;
+                }
+                paths.push(format!("{parent}/{name}"));
             }
-            if let Ok(disk) = self.probe(t, shot, None, &format!("{parent}/{name}")) {
-                found.push(disk);
+            paths.sort();
+            for path in paths {
+                if let Ok(d) = self.probe(t, shot, None, &path, true) {
+                    found.entry(d.take.clone()).or_insert(d);
+                }
             }
         }
-        found.sort_by(|a, b| a.path.cmp(&b.path));
-        found
+        found.into_values().collect()
     }
 
     fn disk(&self, t: &Timeline, filter: Option<&str>) -> Result<Vec<DiskTake>> {
@@ -342,8 +365,7 @@ impl Project {
             let mut takes = json!({});
             for (name, take) in &s.takes {
                 let [a, b] = take.available;
-                takes[name] =
-                    json!({"frames":b.abs_diff(a),"available":[a,b],"complete":covers([a,b],need)});
+                takes[name] = json!({"frames":b.abs_diff(a),"available":[a,b],"complete":alignment([a,b],need,s.takes.get(&s.pick)).is_some()});
             }
             shots[id] = json!({"pick":s.pick,"takes":takes});
         }
@@ -401,7 +423,7 @@ impl Project {
             let sealed = crate::parallel::map(new.len(), workers, |i| {
                 let d = new[i];
                 Ok(self.read_delivery(&d.path).and_then(|_delivery| {
-                    let current = self.probe(&t, &d.shot, None, &d.path)?;
+                    let current = self.probe(&t, &d.shot, None, &d.path, false)?;
                     ensure!(
                         current.complete && current.available == d.available,
                         "delivery changed"

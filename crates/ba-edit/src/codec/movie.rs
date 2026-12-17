@@ -714,6 +714,19 @@ mod tests {
         let path = dir.path().join("silent.mov");
         silent_mov(&path)?;
         assert_eq!(probe_movie(&path)?, 7);
+        let project = crate::Project::open(dir.path())?;
+        project.init(crate::Timeline {
+            canvas: [96, 64],
+            ..Default::default()
+        })?;
+        project.apply(0,"trim",serde_json::from_value(serde_json::json!([
+            {"op":"take.add","shot":"s","take":"base","media":{"available":[0,7],"source":{"kind":"solid","rgb":[0,0,0]}}},
+            {"op":"clip.set","clip":{"id":"c","shot":"s","at":[0,3],"source_in":3}},
+            {"op":"media.set","shot":"s","path":"silent.mov"}
+        ]))?)?;
+        let cut = project.snapshot()?;
+        assert_eq!(cut.selected("s")?.available, [0, 7]);
+        assert_eq!(cut.clips[0].source_in, 3);
         let mut values = Vec::new();
         import_movie(&path, |image| {
             values.push(image[(0, 0)][0]);

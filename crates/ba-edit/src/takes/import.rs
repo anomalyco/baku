@@ -106,7 +106,7 @@ impl Project {
             PathOp::Set { shot, path } => (shot, None, path),
         };
         let _delivery = self.read_delivery(path)?;
-        let d = self.probe(t, shot, name, path)?;
+        let d = self.probe(t, shot, name, path, false)?;
         let media = self.seal_disk(&d, t.canvas)?;
         let base = (!matches!(op, PathOp::Set { .. })).then_some(d.take.as_str());
         let (take, new) = version(shots.get(shot), base, &media)?;
@@ -123,7 +123,7 @@ impl Project {
             });
         }
         if !matches!(op, PathOp::Add { .. }) {
-            pick(t, shot, &take, d.available, delta)?;
+            pick(t, shot, &take, &shots[shot], delta)?;
             delta.push(Op::Pick {
                 shot: shot.clone(),
                 take,

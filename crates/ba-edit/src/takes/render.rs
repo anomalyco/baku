@@ -11,7 +11,7 @@ struct Target {
 
 // Look up the lexical project first. Canonicalizing an escaped output first
 // could instead register a take in a different project behind a symlink.
-fn target(dir: &Path) -> Result<Target> {
+fn target(dir: &Path, still: Option<&Path>) -> Result<Target> {
     ensure!(
         !dir.components().any(|c| matches!(c, Component::ParentDir)),
         "invalid output"
@@ -31,6 +31,13 @@ fn target(dir: &Path) -> Result<Target> {
             let dir = relative(suffix)?;
             let parts: Vec<_> = dir.split('/').collect();
             let (shot, name) = match parts.as_slice() {
+                ["shots", shot, "frames"] | ["shots", shot] if still.is_some() => {
+                    let stem = still
+                        .and_then(Path::file_stem)
+                        .and_then(|n| n.to_str())
+                        .context("invalid still")?;
+                    (*shot, stem)
+                }
                 ["shots", shot, "frames", take] | ["shots", shot, take] => (*shot, *take),
                 [.., shot, "frames", take] | [.., shot, take]
                     if head.catalog.shots.contains_key(*shot) =>
@@ -63,7 +70,14 @@ fn target(dir: &Path) -> Result<Target> {
 /// Serialize publishers targeting the same mutable delivery directory. The
 /// project journal lease is separate and is never held during a render.
 pub fn render_lock(dir: &Path) -> Option<File> {
-    let t = target(dir).ok()?;
+    let t = target(dir, None).ok()?;
+    ba_frames::lock(&t.project.delivery_lock(&t.dir).ok()?).ok()
+}
+
+/// Lock the parent of the resolved output (the caller may have supplied
+/// either a directory hint or a filename).
+pub fn frame_lock(file: &Path) -> Option<File> {
+    let t = target(file.parent()?, Some(file)).ok()?;
     ba_frames::lock(&t.project.delivery_lock(&t.dir).ok()?).ok()
 }
 
@@ -85,7 +99,7 @@ fn register(output: &Path, frames: &[i32]) -> Result<Value> {
         shot,
         name,
         dir,
-    } = target(parent)?;
+    } = target(parent, still.then_some(output))?;
     ensure!(
         p.media(&dir)? == parent.canonicalize()?,
         "wrong take directory"
@@ -99,7 +113,7 @@ fn register(output: &Path, frames: &[i32]) -> Result<Value> {
         ensure!(!file.starts_with('.') && component(file), "invalid still");
         let path = format!("{dir}/{file}");
         p.local(p.root.join(&path))?;
-        p.probe(&t, &shot, Some(&name), &path)?
+        p.probe(&t, &shot, Some(&name), &path, false)?
     } else {
         let a = *frames.first().context("empty render")?;
         let b = frames
@@ -176,7 +190,7 @@ impl Project {
             .create(true)
             .truncate(false)
             .open(self.delivery_lock(&key)?)?;
-        lock.try_lock().context("render in progress")?;
+        lock.try_lock_shared().context("render in progress")?;
         Ok(lock)
     }
 

@@ -5353,17 +5353,19 @@ fn dispatch(
     use crate::render_executor::Operation;
     // Lock a project delivery before dispatch (including GPU/farm work).
     // Only the author, after publication and strict warning checks, seals it.
-    let dir = match op {
-        Operation::Sequence => p["out_dir"].as_str().map(abs_path),
-        Operation::Frame => p["path"]
+    let delivery = match op {
+        _ if ctx.state.render_replica => None,
+        Operation::Sequence => p["out_dir"]
             .as_str()
-            .and_then(|s| abs_path(s).parent().map(Path::to_owned)),
+            .and_then(|s| ba_edit::render_lock(&abs_path(s))),
+        Operation::Frame if p["path"].is_string() => {
+            let preview = p["preset"].as_str().is_some_and(|s| s != "scene");
+            frame_files(ctx, p, preview)
+                .ok()
+                .and_then(|files| ba_edit::frame_lock(&files.out))
+        }
         _ => None,
     };
-    let delivery = dir
-        .as_deref()
-        .filter(|_| !ctx.state.render_replica)
-        .and_then(ba_edit::render_lock);
     let mut result = if p["strict_warnings"] == true {
         let mut request = p.clone();
         request["strict_warnings"] = json!(false);
