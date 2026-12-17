@@ -556,5 +556,9 @@ fn all_test_files_are_registered_in_integration_rs() {
 mod cloth_gpu;
 
 #[cfg(feature = "script")]
+#[path = "collider_eval.rs"]
+mod collider_eval;
+
+#[cfg(feature = "script")]
 #[path = "softbody_gpu.rs"]
 mod softbody_gpu;

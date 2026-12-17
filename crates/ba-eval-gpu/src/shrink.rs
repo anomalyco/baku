@@ -112,6 +112,16 @@ pub(crate) fn build(mesh: &Mesh, triangles: &[[[f32; 3]; 3]], offset: f32) -> Re
     })
 }
 
+/// Append a single initial-to-current target transform after the static BVH.
+pub(super) fn add_transform(pass: &mut Pass) -> Result<u64> {
+    let start = pass.data.len();
+    u32::try_from(start + 16)?;
+    pass.data[3] = start as u32;
+    pass.data
+        .extend(glam::Mat4::IDENTITY.to_cols_array().map(f32::to_bits));
+    Ok(4 * start as u64)
+}
+
 fn build_node(
     order: &mut [u32],
     start: usize,

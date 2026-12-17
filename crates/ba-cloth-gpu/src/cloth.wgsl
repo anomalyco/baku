@@ -113,6 +113,7 @@ fn scatter(@builtin(global_invocation_id) gid:vec3u){
     }
     if i>=u.counts.y {return;}
     let f=faces[i];
+    if motion[u.counts.x+f.x].b.w==2. || u.distances.w<0. {return;}
     let a=body(f.x,u.time.x);
     let b=body(f.y,u.time.x);
     let c=body(f.z,u.time.x);
@@ -280,7 +281,8 @@ fn contact(i:u32,p:vec3f,prev:vec3f)->vec3f{
             let j=slot/8u;
             let f=faces[j];
             let a=body(f.x,u.time.x);let b=body(f.y,u.time.x);let c=body(f.z,u.time.x);
-            let n=cross(b-a,c-a);
+            let winding=select(1.,-1.,motion[u.counts.x+f.x].b.w<0.);
+            let n=winding*cross(b-a,c-a);
             if dot(n,n)<1e-22 {continue;}
             // Hash alias and far-corner rejection before the triangle feature test.
             let delta=max(min(a,min(b,c))-p,p-max(a,max(b,c)));
@@ -305,7 +307,7 @@ fn contact(i:u32,p:vec3f,prev:vec3f)->vec3f{
                 // Compare both endpoints in the moving triangle's frame.
                 if dot(d,n)<0. {
                     let oa=body(f.x,u.time.y);let ob=body(f.y,u.time.y);let oc=body(f.z,u.time.y);
-                    let old_normal=unit(cross(ob-oa,oc-oa));
+                    let old_normal=winding*unit(cross(ob-oa,oc-oa));
                     let old_height=dot(prev-oa,old_normal);
                     if old_height< -0.0001 && dot(history.xyz,old_normal)<0.7 {continue;}
                     let t=clamp(old_height/max(old_height-dot(d,unit(n)),1e-9),0.,1.);
@@ -382,7 +384,7 @@ fn finish(@builtin(global_invocation_id) gid:vec3u){
     if u.batch.z!=0u && u.counts.y>0u && particles[i].p.w>0. {
         p=contact(i,p,prev);
     }
-    let valid=all(abs(p)<vec3f(1e7));
+    let valid=all(abs(p)<vec3f(1e7)) && u.distances.w>=0.;
     p=select(prev,p,valid);
     var delta=select(particles[i].vel.xyz,p-prev,u.batch.z!=0u);
     if u.time.w>0. {

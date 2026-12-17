@@ -1,222 +1,217 @@
-//! Snapshot fixed topology once. Only the object matrix and deformation
-//! palette may change on a GPU track; keep the dependency graph for others.
+//! Compile one producer per collider, before muting anything. Blender's
+//! initial loop triangles index the *expanded* mesh, even after Subsurf.
 use super::{Mesh, Point, R, Restore, Result};
-use crate::handlers::playback::{Rig, skin::top_four};
-use ba_cloth_gpu::{BindVertex, Face, PaletteMatrix};
+use crate::handlers::spatial::evaluate::Collider as Capture;
+use ba_cloth_gpu::{Collider, Face};
+use ba_eval_gpu::Modifier;
 use serde_json::{Value, json};
+use std::time::Instant;
 
-enum Driver {
-    Rigid,
-    Armature { rig: Rig },
-    Evaluated(&'static str),
-}
 struct Track {
     object: R,
-    driver: Driver,
-    mute: Vec<R>,
-}
-
-impl Track {
-    fn classify(object: R) -> Result<Self> {
-        let data = object.ptr("data")?;
-        let fallback = |reason| Self {
-            object,
-            driver: Driver::Evaluated(reason),
-            mute: vec![],
-        };
-        if data.opt("shape_keys")?.is_some() {
-            return Ok(fallback("shape keys"));
-        }
-        let mut mute = vec![];
-        let mut armature = None;
-        let mut geometry = false;
-        for m in object.ptr("modifiers")?.items()? {
-            if !m.boolean("show_viewport")? {
-                continue;
-            }
-            let kind = m.string("type")?;
-            match kind.as_str() {
-                "COLLISION" | "WEIGHTED_NORMAL" => {}
-                "SUBSURF" | "SOLIDIFY" | "BEVEL" => {
-                    geometry = true;
-                }
-                "ARMATURE" => {
-                    if armature.is_some()
-                        || m.boolean("use_bone_envelopes")?
-                        || !m.boolean("use_vertex_groups")?
-                        || !m.string("vertex_group")?.is_empty()
-                        || m.boolean("use_deform_preserve_volume")?
-                    {
-                        return Ok(fallback("nonlinear or masked armature"));
-                    }
-                    let Some(rig) = m.opt("object")? else {
-                        return Ok(fallback("unbound armature"));
-                    };
-                    if rig
-                        .ptr("data")?
-                        .ptr("bones")?
-                        .items()?
-                        .iter()
-                        .any(|b| b.int("bbone_segments").is_ok_and(|n| n > 1))
-                    {
-                        return Ok(fallback("segmented bones"));
-                    }
-                    armature = Some(Rig::read(rig, rig.string("name_full")?)?);
-                }
-                _ => return Ok(fallback("deforming modifier")),
-            }
-            mute.push(m);
-        }
-        // Never treat changing tessellation or an animated modifier property
-        // as a rigid matrix. Transform-only actions need no per-frame mesh.
-        if geometry && (armature.is_some() || object.opt("animation_data")?.is_some()) {
-            return Ok(fallback("animated geometry stack"));
-        }
-        Ok(Self {
-            object,
-            mute,
-            driver: armature.map_or(Driver::Rigid, |rig| Driver::Armature { rig }),
-        })
-    }
-
-    fn palette(&self, graph: R, out: &mut Vec<PaletteMatrix>) -> Result<()> {
-        let world = self
-            .object
-            .call("evaluated_get", &[graph])?
-            .matrix("matrix_world")?;
-        if !world.inverse().is_finite() {
-            return Err("singular collider transform".into());
-        }
-        if let Driver::Armature { rig } = &self.driver {
-            let to_rig = rig
-                .object
-                .call("evaluated_get", &[graph])?
-                .matrix("matrix_world")?
-                .inverse()
-                * world;
-            let mut matrices = Vec::with_capacity(rig.bones.len());
-            rig.sample(graph, &mut matrices)?;
-            out.extend(matrices.into_iter().map(|m| (m * to_rig).to_cols_array()));
-        }
-        // Also the fallback joint for any unweighted vertex.
-        out.push(world.to_cols_array());
-        Ok(())
-    }
+    capture: Option<Capture>,
+    muted: Vec<R>,
 }
 
 #[derive(Default)]
 pub(super) struct Colliders {
     tracks: Vec<Track>,
-    animated: Vec<Mesh>,
-    pub vertices: Vec<BindVertex>,
-    pub palette: Vec<PaletteMatrix>,
+    pub sources: Vec<Collider>,
     pub receipt: Vec<Value>,
+    pub bytes: u64,
+    pub margin: f32,
+    setup_ms: f64,
+    pose_ms: f64,
+    submit_ms: f64,
+    fallback_ms: f64,
+    reads: usize,
 }
+
+fn ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.
+}
+
+fn active(object: R, graph: R) -> Result<bool> {
+    let eval = object.call("evaluated_get", &[graph])?;
+    if eval.boolean("hide_viewport")? || !object.call_bool("visible_get")? {
+        return Ok(false);
+    }
+    for modifier in eval.ptr("modifiers")?.items()? {
+        if modifier.string("type")? == "COLLISION" && modifier.boolean("show_viewport")? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl Colliders {
     pub fn read(
-        engine: &blender_sys::BlenderEngine,
         objects: Vec<R>,
-        graph: R,
+        mut graph: R,
+        end: i32,
         positions: &mut Vec<Point>,
         faces: &mut Vec<Face>,
+        budget_mb: Option<u32>,
     ) -> Result<Self> {
-        let mut tracks = objects
-            .into_iter()
-            .map(Track::classify)
-            .collect::<Result<Vec<_>>>()?;
-        tracks.sort_by_key(|t| matches!(t.driver, Driver::Evaluated(_)));
+        let begin = Instant::now();
+        let budget = u64::from(budget_mb.unwrap_or(512).min(2048)) << 20;
         let mut result = Self::default();
-        for track in tracks {
-            let ob = track.object;
-            let name = ob.string("name")?;
-            let mesh = Mesh::read(ob, graph)?;
-            mesh.append(faces, positions.len());
-            mesh.sample(graph, positions)?;
-            if let Driver::Evaluated(reason) = track.driver {
-                result
-                    .receipt
-                    .push(json!({"object":name,"sampling":"EVALUATED","reason":reason}));
-                result.animated.push(mesh);
+        let context = R::context()?;
+        let scene = context.ptr("scene")?;
+        let start = scene.int("frame_current")?;
+        for object in objects {
+            // A hidden mesh can expose only its base cage. Capture the first
+            // enabled topology instead, restoring the bake start before stepping.
+            if scene.int("frame_current")? != start {
+                scene.frame_set(start, 0.)?;
+                graph = context.call("evaluated_depsgraph_get", &[])?;
+            }
+            if !active(object, graph)? {
+                if object.opt("animation_data")?.is_none()
+                    && !R::data()?
+                        .ptr("collections")?
+                        .items()?
+                        .iter()
+                        .any(|collection| {
+                            collection.opt("animation_data").is_ok_and(|a| a.is_some())
+                        })
+                {
+                    continue;
+                }
+                for frame in start + 1..=end {
+                    if super::jobs::is_cancelled() {
+                        return Err("Collider sampling cancelled".into());
+                    }
+                    scene.frame_set(frame, 0.)?;
+                    graph = context.call("evaluated_depsgraph_get", &[])?;
+                    if active(object, graph)? {
+                        break;
+                    }
+                }
+                if !active(object, graph)? {
+                    continue;
+                }
+            }
+            let name = object.string("name")?;
+            let mesh = Mesh::read(object, graph)?;
+            if mesh.n == 0 || mesh.triangles.is_empty() {
                 continue;
             }
-            let start = result.palette.len() as u32;
-            track.palette(graph, &mut result.palette)?;
-            if let Driver::Armature { rig } = &track.driver {
-                let rest = ob.ptr("data")?;
-                let vertices = rest.ptr("vertices")?;
-                if vertices.len()? != mesh.n {
-                    return Err(format!("{name}: armature changes topology"));
+            result.margin = result
+                .margin
+                .max(object.ptr("collision")?.num("thickness_outer")?);
+            mesh.append(faces, positions.len(), false);
+            // Only reserve index space. The first dispatch seeds both
+            // endpoints. Shrinkwrap also verifies its bind pose before admission.
+            positions.resize(positions.len() + mesh.n, [0.; 3]);
+            let remaining = budget - result.bytes;
+            let compiled = Capture::read(object, graph).and_then(|(capture, base, stack)| {
+                let mut source = Collider::new(mesh.n, Some((&base, &stack)), remaining)?;
+                if stack
+                    .iter()
+                    .any(|m| matches!(m, Modifier::Shrinkwrap { .. }))
+                {
+                    // At a medial axis, sub-micron rounding can select a
+                    // different triangle millimetres away. Test the initial
+                    // projection on-device; never download its vertex array.
+                    let mut expected = Vec::new();
+                    mesh.sample(graph, &mut expected)?;
+                    let world = object
+                        .call("evaluated_get", &[graph])?
+                        .matrix("matrix_world")?;
+                    source.evaluate(capture.pose(graph)?, world, true)?;
+                    source.check_bind_pose(&expected, remaining)?;
                 }
-                // One bulk read per assigned group rather than one RNA
-                // traversal per vertex. Bone order breaks equal-weight ties.
-                let groups = ob.ptr("vertex_groups")?;
-                let bones = &rig.bones;
-                let mut weights = vec![[(0usize, 0f32); 4]; mesh.n];
-                for (index, bone) in bones.iter().enumerate() {
-                    if groups.named(bone)?.is_none() {
-                        continue;
-                    }
-                    let column = engine
-                        .vertex_group_weights(&name, bone, mesh.n)
-                        .map_err(|e| e.message)?;
-                    for (row, value) in weights.iter_mut().zip(column) {
-                        if value > row[3].1 {
-                            row[3] = (index, value);
-                            for k in (1..4).rev() {
-                                if row[k].1 <= row[k - 1].1 {
-                                    break;
-                                }
-                                row.swap(k - 1, k);
-                            }
-                        }
-                    }
-                }
-                let positions = vertices.floats("co", 3)?;
-                for (p, mut group) in positions.as_chunks::<3>().0.iter().zip(weights) {
-                    let (joints, weights) = top_four(&mut group, bones.len() as u16);
-                    result.vertices.push(BindVertex::new(
-                        *p,
-                        joints.map(|i| start + u32::from(i)),
-                        weights,
-                    ));
-                }
-                result
-                    .receipt
-                    .push(json!({"object":name,"sampling":"GPU_SKIN","bones":bones.len()}));
-            } else {
-                // Read local coordinates directly instead of inverting a
-                // possibly large world translation with single precision.
-                let eval = ob.call("evaluated_get", &[graph])?;
-                let rest = eval.ptr("data")?.ptr("vertices")?.floats("co", 3)?;
-                result.vertices.extend(
-                    rest.as_chunks::<3>()
-                        .0
-                        .iter()
-                        .map(|&p| BindVertex::rigid(p, start)),
-                );
-                result
-                    .receipt
-                    .push(json!({"object":name,"sampling":"GPU_RIGID"}));
-            }
-            result.tracks.push(track);
+                let sampling = match stack.as_slice() {
+                    [] => "GPU_RIGID",
+                    [
+                        Modifier::Armature {
+                            preserve_volume: false,
+                            ..
+                        },
+                    ] => "GPU_SKIN",
+                    _ => "GPU_EVAL",
+                };
+                Ok((
+                    Some(capture),
+                    source,
+                    json!({"object":name,"sampling":sampling,"vertices":mesh.n}),
+                ))
+            });
+            let (capture, source, row) = match compiled {
+                Ok(track) => track,
+                Err(reason) => (
+                    None,
+                    Collider::new(mesh.n, None, remaining)?,
+                    json!({"object":name,"sampling":"EVALUATED","reason":reason,"vertices":mesh.n}),
+                ),
+            };
+            result.bytes += source.bytes();
+            result.receipt.push(row);
+            result.sources.push(source);
+            result.tracks.push(Track {
+                object,
+                capture,
+                muted: vec![],
+            });
         }
+        if scene.int("frame_current")? != start {
+            scene.frame_set(start, 0.)?;
+            graph = context.call("evaluated_depsgraph_get", &[])?;
+        }
+        result.setup_ms = ms(begin);
+        result.sample(graph)?;
         Ok(result)
     }
+
     // A collider can also be a live deformation target of the garment or
     // another evaluated mesh. Muting it in that case changes the input to
     // the other modifier. Keep Blender's dependency alive while still
     // uploading only the palette for the collider itself.
-    fn live_targets(scene: R) -> Result<std::collections::HashSet<String>> {
+    pub(super) fn live_targets(scene: R) -> Result<std::collections::HashSet<String>> {
         let mut names = std::collections::HashSet::new();
+        for collection in R::data()?.ptr("collections")?.items()? {
+            if collection.opt("animation_data")?.is_some() {
+                names.insert(String::new());
+            }
+        }
         for ob in scene.ptr("objects")?.items()? {
-            if ob.string("type")? != "MESH" {
-                continue;
+            if matches!(ob.string("parent_type")?.as_str(), "VERTEX" | "VERTEX_3")
+                && let Some(parent) = ob.opt("parent")?
+            {
+                names.insert(parent.string("name")?);
+            }
+            let inspect = |owner: R, names: &mut std::collections::HashSet<String>| -> Result<()> {
+                for con in owner.ptr("constraints")?.items()? {
+                    if let Ok(Some(target)) = con.opt("target") {
+                        names.insert(target.string("name")?);
+                    }
+                }
+                Ok(())
+            };
+            inspect(ob, &mut names)?;
+            if ob.string("type")? == "ARMATURE"
+                && let Some(pose) = ob.opt("pose")?
+            {
+                for bone in pose.ptr("bones")?.items()? {
+                    inspect(bone, &mut names)?;
+                }
             }
             for m in ob.ptr("modifiers")?.items()? {
                 if !m.boolean("show_viewport")? {
                     continue;
                 }
                 let keys: &[&str] = match m.string("type")?.as_str() {
+                    // Node trees can read arbitrary object or collection geometry.
+                    "BOOLEAN" if m.string("operand_type")? == "COLLECTION" => {
+                        names.insert(String::new());
+                        continue;
+                    }
+                    "WARP" => &["object_from", "object_to"],
+                    "NODES" => {
+                        names.insert(String::new());
+                        continue;
+                    }
                     "SHRINKWRAP" => &["target", "auxiliary_target"],
                     "SURFACE_DEFORM" | "VERTEX_WEIGHT_PROXIMITY" => &["target"],
                     "MESH_DEFORM" | "DATA_TRANSFER" | "BOOLEAN" | "HOOK" => &["object"],
@@ -232,32 +227,193 @@ impl Colliders {
         Ok(names)
     }
 
-    pub fn mute(&self, guard: &mut Restore) -> Result<()> {
+    pub fn mute(
+        &mut self,
+        guard: &mut Restore,
+        live: &std::collections::HashSet<String>,
+    ) -> Result<()> {
         if self.tracks.is_empty() {
             return Ok(());
         }
-        let live = Self::live_targets(guard.scene)?;
-        for track in &self.tracks {
-            if live.contains(&track.object.string("name")?) {
+        for track in &mut self.tracks {
+            let Some(capture) = &track.capture else {
+                continue;
+            };
+            if live.contains("") || live.contains(&track.object.string("name")?) {
                 continue;
             }
-            for &m in &track.mute {
+            for &m in &capture.mute {
                 guard
                     .flags
                     .push((m, true, m.boolean("show_render")?, false));
                 m.set_bool("show_viewport", false)?;
+                track.muted.push(m);
             }
         }
         Ok(())
     }
-    pub fn sample(&mut self, graph: R, positions: &mut Vec<Point>) -> Result<()> {
-        self.palette.clear();
-        for track in &self.tracks {
-            track.palette(graph, &mut self.palette)?;
+
+    pub fn sample(&mut self, mut graph: R) -> Result<R> {
+        for ((track, source), row) in self
+            .tracks
+            .iter_mut()
+            .zip(&mut self.sources)
+            .zip(&mut self.receipt)
+        {
+            let begin = Instant::now();
+            let object = track.object;
+            if !active(object, graph)? {
+                source.hide()?;
+                self.submit_ms += ms(begin);
+                continue;
+            }
+            if let Some(capture) = &track.capture {
+                let world = object
+                    .call("evaluated_get", &[graph])?
+                    .matrix("matrix_world")?;
+                let pose = capture.pose(graph);
+                self.pose_ms += ms(begin);
+                let submit = Instant::now();
+                let result = pose.and_then(|p| source.evaluate(p, world, true));
+                self.submit_ms += ms(submit);
+                match result {
+                    Ok(()) => continue,
+                    Err(reason) => {
+                        // A DQ bone can acquire scale mid-take. Restore the
+                        // complete stack before reading this very same frame.
+                        track.capture = None;
+                        row["sampling"] = json!("EVALUATED");
+                        row["reason"] = json!(reason);
+                        for m in track.muted.drain(..) {
+                            m.set_bool("show_viewport", true)?;
+                        }
+                        graph = R::context()?.call("evaluated_depsgraph_get", &[])?;
+                        if !active(object, graph)? {
+                            source.hide()?;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let before = Instant::now();
+            let eval = object.call("evaluated_get", &[graph])?;
+            let coords = eval.ptr("data")?.ptr("vertices")?.floats("co", 3)?;
+            source.upload(
+                coords.as_chunks::<3>().0,
+                eval.matrix("matrix_world")?,
+                true,
+            )?;
+            self.reads += 1;
+            self.fallback_ms += ms(before);
         }
-        for mesh in &self.animated {
-            mesh.sample(graph, positions)?;
-        }
-        Ok(())
+        Ok(graph)
     }
+    pub fn statistics(&self) -> Value {
+        let gpu = self.tracks.iter().filter(|t| t.capture.is_some()).count();
+        json!({"gpu":gpu,"cpu_fallback":self.tracks.len()-gpu,"cpu_mesh_reads":self.reads,
+            "setup_ms":self.setup_ms,"pose_capture_ms":self.pose_ms,"gpu_submit_ms":self.submit_ms,
+            "fallback_ms":self.fallback_ms,"allocated_bytes":self.bytes,
+            "total_ms":self.setup_ms+self.pose_ms+self.submit_ms+self.fallback_ms})
+    }
+}
+
+/// Diagnostic only. Leave Blender's stack live and compare the exact
+/// world-space buffer consumed by XPBD against a temporary evaluated mesh.
+#[test]
+#[ignore = "requires BA_COLLIDER_SCENE, Blender and a compute adapter"]
+fn scene_parity() -> Result<()> {
+    use crate::handlers::asset::Handles;
+    use glam::Vec3;
+    let engine = blender_sys::BlenderEngine::init_default(false).map_err(|e| e.message)?;
+    engine
+        .file_open_copy(std::env::var("BA_COLLIDER_SCENE").unwrap())
+        .map_err(|e| e.message)?;
+    let _handles = Handles::acquire()?;
+    let context = R::context()?;
+    let scene = context.ptr("scene")?;
+    // Native simulation is disabled during the real sampling sweep.
+    for ob in scene.ptr("objects")?.items()? {
+        for m in ob.ptr("modifiers")?.items()? {
+            if matches!(m.string("type")?.as_str(), "CLOTH" | "SOFT_BODY") {
+                m.set_bool("show_viewport", false)?;
+            }
+        }
+    }
+    let objects = scene
+        .ptr("objects")?
+        .items()?
+        .into_iter()
+        .filter(|ob| {
+            ob.string("type").as_deref() == Ok("MESH")
+                && ob
+                    .ptr("modifiers")
+                    .and_then(|m| m.items())
+                    .is_ok_and(|mods| {
+                        mods.iter().any(|m| {
+                            m.string("type").as_deref() == Ok("COLLISION")
+                                && m.boolean("show_viewport").unwrap_or(false)
+                        })
+                    })
+        })
+        .collect();
+    let start = scene.int("frame_start")?;
+    scene.frame_set(start, 0.)?;
+    let graph = context.call("evaluated_depsgraph_get", &[])?;
+    let mut bodies = Colliders::read(
+        objects,
+        graph,
+        scene.int("frame_end")?,
+        &mut vec![],
+        &mut vec![],
+        None,
+    )?;
+    let mut worst = 0f64;
+    let mut sum = 0f64;
+    let mut count = 0u64;
+    let gpu = bodies.tracks.iter().filter(|t| t.capture.is_some()).count();
+    println!("colliders: {:?}", bodies.receipt);
+    for f in start..=scene.int("frame_end")? {
+        if f != start {
+            scene.frame_set(f, 0.)?;
+        }
+        let graph = context.call("evaluated_depsgraph_get", &[])?;
+        let graph = if f != start {
+            bodies.sample(graph)?
+        } else {
+            graph
+        };
+        assert_eq!(
+            gpu,
+            bodies.tracks.iter().filter(|t| t.capture.is_some()).count(),
+            "unexpected fallback at {f}"
+        );
+        for (track, source) in bodies.tracks.iter().zip(&bodies.sources) {
+            if track.capture.is_none() || !active(track.object, graph)? {
+                continue;
+            }
+            let evaluated = track.object.call("evaluated_get", &[graph])?;
+            let world = evaluated.matrix("matrix_world")?;
+            let mesh = evaluated.evaluated_mesh(graph)?;
+            let coords = mesh.ptr("vertices").and_then(|v| v.floats("co", 3));
+            evaluated.invoke("to_mesh_clear")?;
+            let coords = coords?;
+            let points = source.read_positions()?;
+            assert_eq!(points.len() * 3, coords.len());
+            for (&p, &q) in points.iter().zip(coords.as_chunks::<3>().0) {
+                let delta =
+                    f64::from(Vec3::from(p).distance(world.transform_point3(q.into()))) * 1000.;
+                assert!(delta.is_finite());
+                worst = worst.max(delta);
+                sum += delta * delta;
+                count += 1;
+            }
+        }
+    }
+    assert!(count > 0);
+    println!(
+        "vertices={count} max_mm={worst} rms_mm={}",
+        (sum / count as f64).sqrt()
+    );
+    assert!(worst <= 0.001, "collider parity failed: {worst} mm");
+    Ok(())
 }

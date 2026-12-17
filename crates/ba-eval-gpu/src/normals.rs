@@ -20,6 +20,19 @@ const HDR_DISTANCE: usize = 4;
 const HDR_INC_OFFSETS: usize = 5;
 const HDR_INC_ENTRIES: usize = 6;
 
+pub(super) fn validate_weighted(weight: u32, threshold: f32, mode: u32) -> Result<()> {
+    if !(1..=100).contains(&weight) {
+        bail!("normals: weighted normal weight {weight} is outside Blender's 1..=100 range");
+    }
+    if mode > 2 {
+        bail!("normals: unsupported weighted normal mode {mode}");
+    }
+    if !threshold.is_finite() || threshold < 0.0 {
+        bail!("normals: weighted normal threshold must be finite and non-negative");
+    }
+    Ok(())
+}
+
 /// Build the vertex normal pass.
 ///
 /// `None` computes Blender's standard angle-weighted vertex normals.
@@ -31,17 +44,7 @@ pub(crate) fn build(mesh: &Mesh, weighted: Option<(u32, f32, u32)>) -> Result<Pa
     let (kind, mode, weight_bits, threshold_bits) = match weighted {
         None => (KIND_STANDARD, 0u32, 0u32, 0u32),
         Some((weight, threshold, mode)) => {
-            if !(1..=100).contains(&weight) {
-                bail!(
-                    "normals: weighted normal weight {weight} is outside Blender's 1..=100 range"
-                );
-            }
-            if mode > 2 {
-                bail!("normals: unsupported weighted normal mode {mode}");
-            }
-            if !threshold.is_finite() || threshold < 0.0 {
-                bail!("normals: weighted normal threshold must be finite and non-negative");
-            }
+            validate_weighted(weight, threshold, mode)?;
             (
                 KIND_WEIGHTED,
                 mode,

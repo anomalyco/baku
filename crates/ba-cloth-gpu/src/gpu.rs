@@ -1,3 +1,5 @@
+mod collider;
+pub use collider::Collider;
 mod skin;
 use crate::{Face, Point, Result, Settings, Topology, faces, points};
 use ba_fluid_gpu::gpu_context::GpuContext;
@@ -478,7 +480,7 @@ impl Solver {
             .device
             .create_command_encoder(&Default::default());
         if let Some(skin) = &mut self.skin {
-            skin.encode(&mut encoder, q, palette)?;
+            skin.encode(&mut encoder, q, palette, &self.animation, n)?;
             q.write_buffer(&self.animation, 0, cast_slice(&self.motion[..n]));
             if tail < self.motion.len() {
                 q.write_buffer(

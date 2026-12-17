@@ -41,6 +41,10 @@ fn measure(@builtin(global_invocation_id) gid:vec3u){
     if gid.x>=config.counts.z{return;}
     let f=triangles[gid.x].xyz+vec3u(config.counts.y);
     let a=motion[f.x];let b=motion[f.y];let c=motion[f.z];
+    if max(max(a.a.w,a.b.w),max(max(b.a.w,b.b.w),max(c.a.w,c.b.w)))==3. {
+        atomicMax(&bounds[0],0xffffffffu); return;
+    }
+    if a.b.w==2. {return;}
     let size=max(span(a.a.xyz,b.a.xyz,c.a.xyz),span(a.b.xyz,b.b.xyz,c.b.xyz));
     let delta=max(distance(a.a.xyz,a.b.xyz),max(distance(b.a.xyz,b.b.xyz),distance(c.a.xyz,c.b.xyz)));
     // IEEE bits are ordered as unsigned integers for nonnegative distances.
@@ -52,7 +56,9 @@ fn measure(@builtin(global_invocation_id) gid:vec3u){
 fn update_steps(@builtin(global_invocation_id) gid:vec3u){
     if gid.x>=config.records.y{return;}
     let base=gid.x*config.records.x;
-    let width=bitcast<f32>(atomicLoad(&bounds[0]));
+    let bits=atomicLoad(&bounds[0]);
+    if bits==0xffffffffu {steps[base+15u]=bitcast<u32>(-1.);return;}
+    let width=bitcast<f32>(bits);
     let travel=bitcast<f32>(atomicLoad(&bounds[1]));
     // Step.distances.x = contact thickness, distances.w = pitch, time.z = band.
     let band=bitcast<f32>(steps[base+18u])+travel/f32(config.counts.w);

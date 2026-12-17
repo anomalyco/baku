@@ -377,6 +377,11 @@ impl SoftSolver {
     pub fn capacity(&self) -> usize {
         self.gpu.capacity()
     }
+    pub fn bind_evaluated(&mut self, sources: &[crate::Collider]) -> Result<()> {
+        self.gpu.bind_evaluated(sources)?;
+        self.bytes = self.gpu.bytes;
+        Ok(())
+    }
     pub fn bind_colliders(
         &mut self,
         vertices: &[BindVertex],

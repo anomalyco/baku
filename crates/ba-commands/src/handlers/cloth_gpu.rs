@@ -221,8 +221,14 @@ impl Mesh {
         );
         Ok(world.inverse())
     }
-    fn append(&self, faces: &mut Vec<Face>, offset: usize) {
-        faces.extend(self.triangles.iter().map(|f| f.map(|i| i + offset as u32)));
+    fn append(&self, faces: &mut Vec<Face>, offset: usize, mirrored: bool) {
+        faces.extend(self.triangles.iter().map(|&mut_face| {
+            let mut face = mut_face;
+            if mirrored {
+                face.swap(1, 2);
+            }
+            face.map(|i| i + offset as u32)
+        }));
     }
     fn publish(
         &mut self,
@@ -393,7 +399,6 @@ fn run(
     };
     let mut garments = vec![];
     let mut colliders = vec![];
-    let mut outer = 0f32;
     let mut total = 0usize;
     let mut presentation = vec![];
     for ob in scene.ptr("objects")?.items()? {
@@ -414,7 +419,11 @@ fn run(
                         return Err(format!("{name}: multiple CLOTH modifiers are unsupported"));
                     }
                 }
-                "COLLISION" if m.boolean("show_viewport")? => body = true,
+                "COLLISION"
+                    if m.boolean("show_viewport")? || ob.opt("animation_data")?.is_some() =>
+                {
+                    body = true
+                }
                 _ => {}
             }
         }
@@ -442,7 +451,6 @@ fn run(
             }
             garments.push((name, ob, mods[index]));
         } else if body {
-            outer = outer.max(ob.ptr("collision")?.num("thickness_outer")?);
             colliders.push(ob);
         } else {
             presentation.push(ob);
@@ -457,8 +465,20 @@ fn run(
     // Hidden dependents (e.g. a subdivision and surface-deform finishing
     // stack) need not run during input sampling. Blender still evaluates
     // hidden objects required by a visible dependency.
+    if !garments
+        .iter()
+        .map(|(_, _, m)| m.ptr("collision_settings")?.boolean("use_collision"))
+        .collect::<Result<Vec<_>>>()?
+        .contains(&true)
+    {
+        colliders.clear();
+    }
+    let live = crate::handlers::cloth_gpu::colliders::Colliders::live_targets(scene)?;
     for ob in presentation {
-        if !ob.boolean("hide_viewport")? {
+        if !live.contains("")
+            && !live.contains(&ob.string("name")?)
+            && !ob.boolean("hide_viewport")?
+        {
             guard.hidden.push(ob);
             ob.set_bool("hide_viewport", true)?;
         }
@@ -468,10 +488,17 @@ fn run(
     let graph = context.call("evaluated_depsgraph_get", &[])?;
     let mut positions = vec![];
     let mut faces = vec![];
-    let mut bodies =
-        colliders::Colliders::read(engine, colliders, graph, &mut positions, &mut faces)?;
+    let mut bodies = colliders::Colliders::read(
+        colliders,
+        graph,
+        end,
+        &mut positions,
+        &mut faces,
+        options.budget_mb,
+    )?;
+    let graph = context.call("evaluated_depsgraph_get", &[])?;
     let mut layers = vec![];
-    let mut bytes = 0u64;
+    let mut bytes = bodies.bytes;
     for (name, ob, modifier) in garments {
         let mesh = Mesh::read(ob, graph)?;
         let mut rest = vec![];
@@ -481,7 +508,7 @@ fn run(
                 "{name}: modifiers before CLOTH change vertex count"
             ));
         }
-        let (mut fabric, s, mut group) = material(scene, modifier, outer, options)?;
+        let (mut fabric, s, mut group) = material(scene, modifier, bodies.margin, options)?;
         if options.preset.is_none() {
             let area = mesh
                 .triangles
@@ -517,11 +544,11 @@ fn run(
         } else {
             Solver::new(topology, settings, &[], &[])?
         };
-        if contact && !bodies.vertices.is_empty() {
-            solver.bind_colliders(&bodies.vertices, &bodies.palette)?;
+        if contact && !bodies.sources.is_empty() {
+            solver.bind_evaluated(&bodies.sources)?;
         }
         bytes += solver.bytes;
-        mesh.append(&mut faces, positions.len());
+        mesh.append(&mut faces, positions.len(), local.determinant() < 0.);
         positions.extend_from_slice(&rest);
         let mut layer = Layer {
             modifier,
@@ -541,7 +568,7 @@ fn run(
         layer.store(local, rest.clone(), &rest);
         layers.push(layer);
     }
-    bodies.mute(&mut guard)?;
+    bodies.mute(&mut guard, &live)?;
     let mut evaluate_ms = 0.;
     let mut inputs_ms = 0.;
     let mut output_ms = 0.;
@@ -557,7 +584,7 @@ fn run(
         evaluate_ms += before.elapsed().as_secs_f64() * 1000.;
         let mut input_start = Instant::now();
         positions.clear();
-        bodies.sample(graph, &mut positions)?;
+        let graph = bodies.sample(graph)?;
         for (index, layer) in layers.iter_mut().enumerate() {
             let mut targets = vec![];
             let local = layer.mesh.sample(graph, &mut targets)?;
@@ -578,9 +605,7 @@ fn run(
             }
             let now = Instant::now();
             if layer.contact {
-                layer
-                    .solver
-                    .enqueue_palette(&targets, &positions, &bodies.palette)?;
+                layer.solver.enqueue(&targets, &positions)?;
             } else {
                 layer.solver.enqueue(&targets, &[])?;
             }
@@ -638,7 +663,7 @@ fn run(
         "types":["cloth"], "requested_objects":names, "solver":"GPU", "solver_used":"GPU",
         "elapsed_ms":begin.elapsed().as_secs_f64()*1000.,
         "gpu_cloth":{
-            "colliders":bodies.receipt,"evaluate_ms":evaluate_ms, "bulk_read_ms":inputs_ms, "writeback_ms":output_ms,
+            "colliders":bodies.receipt,"collider_eval":bodies.statistics(),"evaluate_ms":evaluate_ms, "bulk_read_ms":inputs_ms, "writeback_ms":output_ms,
             "layers":metrics, "adapter":layers[0].solver.adapter(),
             "allocated_bytes":bytes, "playback":"shape_keys"
         }

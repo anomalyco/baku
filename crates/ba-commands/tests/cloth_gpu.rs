@@ -157,7 +157,7 @@ s.frame_set(3);
     for (name, mode) in [
         ("Floor", "GPU_SKIN"),
         ("Board", "GPU_RIGID"),
-        ("Driver", "EVALUATED"),
+        ("Driver", "GPU_EVAL"),
     ] {
         assert!(
             colliders

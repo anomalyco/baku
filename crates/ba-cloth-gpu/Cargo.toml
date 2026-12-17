@@ -8,6 +8,7 @@ description = "Graph-colored XPBD for animated garment meshes"
 publish = false
 
 [dependencies]
+ba-eval-gpu = { path = "../ba-eval-gpu" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.30"

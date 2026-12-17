@@ -3,6 +3,9 @@
 mod armature;
 #[cfg(test)]
 mod bench;
+mod collider;
+
+pub(crate) use collider::Collider;
 
 use super::{
     lint::mesh::{Sweep, with_sweep},
@@ -14,7 +17,7 @@ use crate::{
 };
 use ba_eval_gpu::{DEFAULT_BUDGET, Mesh, Modifier, Output};
 use ba_protocol::{CommandError, ErrorCode};
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use serde_json::{Value, json};
 
 type Result<T> = std::result::Result<T, String>;
@@ -64,18 +67,7 @@ fn geometry(data: R) -> Result<Mesh> {
     })
 }
 
-fn shrinkwrap(obj: R, m: R, graph: R) -> Result<Option<Modifier>> {
-    let Some(target) = m.opt("target")? else {
-        return Ok(None);
-    };
-    if target.string("type")? != "MESH" || target.string("name_full")? == obj.string("name_full")? {
-        return Ok(None);
-    }
-    if m.string("wrap_method")? != "NEAREST_SURFACEPOINT" || m.string("wrap_mode")? != "ON_SURFACE"
-    {
-        return Err("SHRINKWRAP requires nearest surface / on surface".into());
-    }
-    let target = target.call("evaluated_get", &[graph])?;
+fn relative_transform(obj: R, target: R, graph: R) -> Result<Mat4> {
     let relative = obj
         .call("evaluated_get", &[graph])?
         .matrix("matrix_world")?
@@ -92,6 +84,22 @@ fn shrinkwrap(obj: R, m: R, graph: R) -> Result<Option<Modifier>> {
     {
         return Err("SHRINKWRAP needs a rigid relative transform".into());
     }
+    Ok(relative)
+}
+
+fn shrinkwrap(obj: R, m: R, graph: R, mode: Mode) -> Result<Option<(Modifier, Mat4)>> {
+    let Some(target) = m.opt("target")? else {
+        return Ok(None);
+    };
+    if target.string("type")? != "MESH" || target.string("name_full")? == obj.string("name_full")? {
+        return Ok(None);
+    }
+    if m.string("wrap_method")? != "NEAREST_SURFACEPOINT" || m.string("wrap_mode")? != "ON_SURFACE"
+    {
+        return Err("SHRINKWRAP requires nearest surface / on surface".into());
+    }
+    let target = target.call("evaluated_get", &[graph])?;
+    let relative = relative_transform(obj, target, graph)?;
     let mesh = target.ptr("data")?;
     mesh.invoke("calc_loop_triangles")?;
     let count = mesh.ptr("loop_triangles")?.len()?;
@@ -103,6 +111,13 @@ fn shrinkwrap(obj: R, m: R, graph: R) -> Result<Option<Modifier>> {
     }
     let xyz = mesh.ptr("vertices")?.floats("co", 3)?;
     let coords = xyz.as_chunks::<3>().0;
+    // The streaming BVH stays in target space, like Blender. Factor a
+    // fixed reflection out of the live matrix to retain a proper rotation.
+    let relative = match mode {
+        Mode::Evaluate => relative,
+        Mode::Collider if relative.determinant() < 0. => Mat4::from_scale(Vec3::new(-1., 1., 1.)),
+        Mode::Collider => Mat4::IDENTITY,
+    };
     let mirrored = relative.determinant() < 0.;
     let triangles = mesh
         .ptr("loop_triangles")?
@@ -123,17 +138,30 @@ fn shrinkwrap(obj: R, m: R, graph: R) -> Result<Option<Modifier>> {
             })
         })
         .collect();
-    Ok(Some(Modifier::Shrinkwrap {
-        triangles,
-        offset: m.num("offset")?,
-    }))
+    Ok(Some((
+        Modifier::Shrinkwrap {
+            triangles,
+            offset: m.num("offset")?,
+        },
+        relative,
+    )))
 }
 
-fn stack(
-    obj: R,
-    graph: R,
-    bindings: &mut Vec<(usize, armature::Binding)>,
-) -> Result<Vec<Modifier>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Evaluate,
+    Collider,
+}
+
+#[derive(Default)]
+struct Stack {
+    modifiers: Vec<Modifier>,
+    bindings: Vec<(usize, armature::Binding)>,
+    targets: Vec<(R, Mat4)>,
+    mute: Vec<R>,
+}
+
+fn stack(obj: R, graph: R, mode: Mode) -> Result<Stack> {
     let data = obj.ptr("data")?;
     if data.boolean("has_custom_normals")? {
         return Err("existing custom normals require Blender".into());
@@ -141,13 +169,26 @@ fn stack(
     if data.opt("shape_keys")?.is_some() {
         return Err("shape keys require Blender".into());
     }
-    let mut out = Vec::new();
-    let eval = obj.call("evaluated_get", &[graph])?;
-    for m in eval.ptr("modifiers")?.items()? {
+    let mut out = Stack::default();
+    // For a single evaluation, sample animated settings from the graph. Streaming
+    // has already ruled those out and must retain only original RNA handles.
+    let source = match mode {
+        Mode::Evaluate => obj.call("evaluated_get", &[graph])?,
+        Mode::Collider => obj,
+    };
+    for m in source.ptr("modifiers")?.items()? {
         if !m.boolean("show_viewport")? {
             continue;
         }
         let kind = m.string("type")?;
+        if mode == Mode::Collider {
+            if kind == "COLLISION" {
+                continue;
+            }
+            if collider::can_mute(m, &kind)? {
+                out.mute.push(m);
+            }
+        }
         if matches!(
             kind.as_str(),
             "SMOOTH" | "DISPLACE" | "SHRINKWRAP" | "CORRECTIVE_SMOOTH" | "WEIGHTED_NORMAL"
@@ -162,7 +203,7 @@ fn stack(
                     continue;
                 }
                 let (palette, space) = binding.palette(obj, graph)?;
-                bindings.push((out.len(), binding));
+                out.bindings.push((out.modifiers.len(), binding));
                 Modifier::Armature {
                     weights,
                     poses: vec![palette],
@@ -217,9 +258,12 @@ fn stack(
                 }
             }
             "SHRINKWRAP" => {
-                let Some(sw) = shrinkwrap(obj, m, graph)? else {
+                let Some((sw, initial)) = shrinkwrap(obj, m, graph, mode)? else {
                     continue;
                 };
+                if mode == Mode::Collider {
+                    out.targets.push((m.ptr("target")?, initial));
+                }
                 sw
             }
             "SMOOTH" => Modifier::Smooth {
@@ -274,7 +318,7 @@ fn stack(
                 ));
             }
         };
-        out.push(modifier);
+        out.modifiers.push(modifier);
     }
     Ok(out)
 }
@@ -307,8 +351,11 @@ fn batch(
     let graph = seek(sweep, frames[0], explicit)?;
     let obj = object(name)?;
     let mesh = geometry(obj.ptr("data")?)?;
-    let mut bindings = Vec::new();
-    let mut stack0 = stack(obj, graph, &mut bindings)?;
+    let Stack {
+        modifiers: mut stack0,
+        bindings,
+        ..
+    } = stack(obj, graph, Mode::Evaluate)?;
     if frames.len() > 1 {
         // A pose-only sweep can reuse playback's restore transaction. Never mute
         // driven visibility, linked data or a stack with scene-space targets.

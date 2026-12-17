@@ -3,7 +3,7 @@
 //   data[0] = triangle count (u32)
 //   data[1] = BVH node count (u32)
 //   data[2] = offset (f32 bits)
-//   data[3] = reserved (0)
+//   data[3] = target matrix word offset (0 for static geometry)
 //   data[4 .. 4 + 9*T] = triangles, 9 f32 bits per triangle (a.xyz, b.xyz, c.xyz)
 //   data[4 + 9*T ..] = BVH nodes, 8 words each:
 //       bbox min.xyz, bbox max.xyz (f32 bits), a (u32), b (u32)
@@ -118,8 +118,28 @@ fn shrink_tri_normal(v1: vec3<f32>, v2: vec3<f32>, v3: vec3<f32>) -> vec3<f32> {
   return vec3<f32>(0.0);
 }
 
+fn shrink_epsilon(goal: f32, hit: vec3<f32>) -> f32 {
+  return (abs(goal) + abs(hit.x) + abs(hit.y) + abs(hit.z)) * 1.0e-4;
+}
+
 fn evaluate(i: u32, frame: u32, base: u32) -> vec3<f32> {
-  let p = point(base, i);
+  let query = point(base, i);
+  var p = query;
+  let transform = data[3u];
+  var rotation: mat3x3<f32>;
+  var translation: vec3<f32>;
+  if (transform != 0u) {
+    let k = transform;
+    rotation = mat3x3<f32>(
+      vec3<f32>(f(k), f(k+1u), f(k+2u)),
+      vec3<f32>(f(k+4u), f(k+5u), f(k+6u)),
+      vec3<f32>(f(k+8u), f(k+9u), f(k+10u))
+    );
+    translation = vec3<f32>(f(k+12u), f(k+13u), f(k+14u));
+    // Rigid motion preserves distances and leaves the initial BVH valid.
+    p = transpose(rotation) * (query - translation);
+  }
+
   let goal = f(2u);
   let first_node_base = 4u + 9u * shrink_u(0u);
 
@@ -189,20 +209,41 @@ fn evaluate(i: u32, frame: u32, base: u32) -> vec3<f32> {
     }
   }
 
+  if (transform != 0u) {
+    // Blender's near-contact blend depends on the absolute coordinates of
+    // the hit. Apply it in current mesh space, including the rotated normal.
+    best_hit = rotation * best_hit + translation;
+    best_no = rotation * best_no;
+  }
+  // Near contact, a few ulps of round-trip error can flip the offset side
+  // or turn a zero-distance hit into a full offset. Refine just the winning
+  // triangle in the same coordinates as a freshly transformed target.
+  if (goal != 0.0 && best_idx != 0xffffffffu &&
+        distance(query, best_hit) <= max(1.0e-6, shrink_epsilon(goal, best_hit))) {
+    var tri = shrink_tri(best_idx);
+    if (transform != 0u) {
+      tri.a = rotation * tri.a + translation;
+      tri.b = rotation * tri.b + translation;
+      tri.c = rotation * tri.c + translation;
+    }
+    best_hit = shrink_closest_on_tri(query, tri.a, tri.b, tri.c);
+    best_no = shrink_tri_normal(tri.a, tri.b, tri.c);
+  }
+
   if (goal == 0.0) {
     return best_hit;
   }
 
   // Blender shrinkwrap_snap_with_side(goal, forcesign=0, forcesnap=true):
   // On Surface leaves the vertex goal distance from the hit toward its original point.
-  let delta0 = p - best_hit;
+  let delta0 = query - best_hit;
   let dist = length(delta0);
   if (dist < 1.192092896e-7) {
     return best_hit;
   }
   var forcesign = shrink_signf(dot(delta0, best_no));
   var delta = delta0 * (forcesign / dist);
-  let dist_eps = (abs(goal) + abs(best_hit.x) + abs(best_hit.y) + abs(best_hit.z)) * 1.0e-4;
+  let dist_eps = shrink_epsilon(goal, best_hit);
   if (dist < dist_eps) {
     delta = mix(best_no, delta, dist / dist_eps);
   }

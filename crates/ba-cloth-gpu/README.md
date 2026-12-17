@@ -99,29 +99,53 @@ the previous garments as moving surfaces, with no feedback to lower layers.
 
 ## Collider animation
 
-`gpu_cloth.colliders` in the receipt names each source and its sampling path:
+Both `gpu_cloth` and `gpu_softbody` include `colliders` and `collider_eval`
+in the bake receipt. The two script solve helpers use the same paths.
 
-- `GPU_RIGID` stores one evaluated local mesh. Each frame supplies its world
-  transform, including object and bone parenting.
-- `GPU_SKIN` uses the same deform-bone ordering, channel matrices and normalized
-  top-four selection as `scene.playback_pack`. A zero-weight point follows its
-  mesh. One native weight column per group is read at bind time. The WGSL
-  prepass writes both endpoints directly into the solver's motion buffer and
-  reduces maximum triangle span and vertex travel on the GPU. There is no
-  intermediate CPU readback.
-- `EVALUATED` retains Blender's bulk evaluated mesh path for shape keys,
-  masked, segmented, multiple or preserve-volume armatures, geometry nodes
-  and deformation stacks such as corrective smoothing and shrinkwrap. Static
-  postprocessing that depends on an animated shape also takes this path.
-  Engine-owned modifier flags are restored on exit. The cloth's own upstream
-  mesh is still evaluated for the animated pin targets.
+- `GPU_RIGID` uploads a fixed local mesh once and samples the object matrix.
+- `GPU_SKIN` runs a single linear armature through `ba-eval-gpu`. It uses
+  all deform weights, including vertices with more than four influences.
+- `GPU_EVAL` streams the supported modifier stack. This includes rigid
+  preserve-volume bone channels, uncreased Catmull-Clark, constant local
+  displacement, Smooth, SIMPLE Corrective Smooth and nearest-surface
+  Shrinkwrap against a rigidly moving target. Full corrective reconstruction
+  requires the original topology; after subdivision use smooth-only mode.
+  Terminal Weighted Normal does not change positions.
+- `EVALUATED` reads Blender's evaluated mesh for this object only. Check
+  `reason` for unsupported settings, animated modifiers, shape keys, moving
+  target geometry or resource limits. A DQ channel acquiring scale switches
+  to this path on that frame. Mesh topology must stay fixed during the bake.
 
-One solve can mix all three. Each layer puts the GPU-animated prefix ahead
-of the evaluated sources and any earlier garments. The prepass has a
-separate binding layout so the cloth pipelines stay within eight storage
-bindings. The measured time `evaluate_ms` includes the entire dependency
-graph update. Replacing a stack with a stripped animation proxy can make
-that much cheaper but changes the contact surfaces.
+Blender supplies the first visible loop triangles after subdivision.
+For Shrinkwrap only, setup also reads one Blender reference pose and
+reduces its maximum world-space error against the GPU output on-device.
+Only a scalar is mapped. If it exceeds 0.001 mm, that object falls back.
+This protects the initial pose, not all future closest-feature choices. The GPU
+producer retains immutable weights, subdivision tables and target BVHs.
+Each frame's final local positions feed a world-space endpoint kernel on
+the XPBD device. The solver copies those endpoint pairs device-to-device
+before reducing triangle span and travel for the spatial hash. Each layer
+uses the same producers, then appends earlier garments. Visibility resets
+the sweep on reactivation; reflected transforms reverse the contact normal.
+A live Blender dependent can require leaving a source stack enabled.
+The garment's own upstream geometry still supplies its pin targets.
+
+`collider_eval` counts `gpu` and `cpu_fallback` objects and `cpu_mesh_reads`
+(fallback frames only, excluding setup reference geometry). Milliseconds here are host timings:
+setup, pose capture, GPU command submission and Blender fallback. Submission
+can overlap solver work; it is not a GPU timestamp. `evaluate_ms` measures
+the whole dependency graph update separately. For numerical diagnostics:
+
+```sh
+BA_COLLIDER_SCENE=/path/to/unbaked.blend cargo test -p ba-commands --lib \
+  cloth_gpu::colliders::scene_parity -- --ignored --nocapture
+cargo test --locked --manifest-path tear/Cargo.toml --test pbt_resident_colliders
+```
+
+The ignored test keeps Blender live and compares the world endpoints to
+`to_mesh()` every frame. It fails above 0.001 mm. Nearest-surface queries
+at nearly tied features can choose different primitives; validate the
+actual scene before relying on that bound.
 
 ## Pin feasibility
 

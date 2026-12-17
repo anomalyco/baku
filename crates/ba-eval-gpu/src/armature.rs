@@ -145,7 +145,7 @@ fn validate_affine(m: &Mat4, frame: usize, bone: usize) -> Result<()> {
     Ok(())
 }
 
-fn validate_rigid(m: &Mat4, frame: usize, bone: usize) -> Result<()> {
+pub(super) fn validate_rigid(m: &Mat4, frame: usize, bone: usize) -> Result<()> {
     validate_affine(m, frame, bone)?;
     let c = [
         Vec3::new(m.x_axis.x, m.x_axis.y, m.x_axis.z),
@@ -215,15 +215,6 @@ pub(crate) fn build(
             "armature: non-finite mesh position at vertex {vi}"
         );
     }
-    for (frame_idx, frame) in poses.iter().enumerate() {
-        for (bone_idx, m) in frame.iter().enumerate() {
-            if preserve_volume {
-                validate_rigid(m, frame_idx, bone_idx)?;
-            } else {
-                validate_affine(m, frame_idx, bone_idx)?;
-            }
-        }
-    }
     for (vi, ws) in weights.iter().enumerate() {
         let mut seen: Vec<u32> = Vec::with_capacity(ws.len());
         for &(bone, w) in ws {
@@ -284,7 +275,6 @@ pub(crate) fn build(
         .checked_mul(num_bones)
         .and_then(|v| v.checked_mul(stride))
         .ok_or_else(|| anyhow::anyhow!("armature: transform table size overflow"))?;
-    data.reserve(total_floats);
     ensure!(
         bones_off
             .checked_add(total_floats)
@@ -292,27 +282,9 @@ pub(crate) fn build(
         "armature: transform data overflows u32"
     );
 
-    if preserve_volume {
-        for frame in poses {
-            for m in frame {
-                for v in rigid_to_dq(m) {
-                    data.push(v.to_bits());
-                }
-            }
-        }
-    } else {
-        for frame in poses {
-            for m in frame {
-                let x = m.x_axis;
-                let y = m.y_axis;
-                let z = m.z_axis;
-                let t = m.w_axis;
-                let rows = [x.x, y.x, z.x, t.x, x.y, y.y, z.y, t.y, x.z, y.z, z.z, t.z];
-                for v in rows {
-                    data.push(v.to_bits());
-                }
-            }
-        }
+    data.reserve(total_floats);
+    for (index, frame) in poses.iter().enumerate() {
+        pack_frame(&mut data, frame, index, preserve_volume)?;
     }
     debug_assert_eq!(data.len(), bones_off + total_floats);
 
@@ -337,13 +309,82 @@ pub(crate) fn bind_spaces(pass: &mut Pass, spaces: &[Mat4]) -> Result<()> {
     );
     pass.data[5] = to_u32(pass.data.len(), "bind table offset")?;
     for (frame, &to_mesh) in spaces.iter().enumerate() {
-        for m in [to_mesh.inverse(), to_mesh] {
-            validate_affine(&m, frame, 0)?;
-            pass.data.extend(m.to_cols_array().map(f32::to_bits));
+        pack_space(&mut pass.data, to_mesh, frame)?;
+    }
+    Ok(())
+}
+
+fn pack_frame(
+    data: &mut Vec<u32>,
+    frame: &[Mat4],
+    index: usize,
+    preserve_volume: bool,
+) -> Result<()> {
+    for (bone, m) in frame.iter().enumerate() {
+        if preserve_volume {
+            validate_rigid(m, index, bone)?;
+            data.extend(rigid_to_dq(m).map(f32::to_bits));
+        } else {
+            validate_affine(m, index, bone)?;
+            let x = m.x_axis;
+            let y = m.y_axis;
+            let z = m.z_axis;
+            let t = m.w_axis;
+            let rows = [x.x, y.x, z.x, t.x, x.y, y.y, z.y, t.y, x.z, y.z, z.z, t.z];
+            data.extend(rows.map(f32::to_bits));
         }
     }
     Ok(())
 }
+
+fn pack_space(data: &mut Vec<u32>, to_mesh: Mat4, frame: usize) -> Result<()> {
+    for m in [to_mesh.inverse(), to_mesh] {
+        validate_affine(&m, frame, 0)?;
+        data.extend(m.to_cols_array().map(f32::to_bits));
+    }
+    Ok(())
+}
+
+/// Only the contiguous bone and bind-space suffix changes between submissions.
+pub(super) struct Palette {
+    pub offset: u64,
+    pub words: Vec<u32>,
+    bones: usize,
+    preserve_volume: bool,
+}
+
+impl Palette {
+    pub fn new(pass: &mut Pass, spaces: &[Mat4]) -> Result<Self> {
+        // A mesh-local initial palette can still switch spaces on later poses.
+        bind_spaces(
+            pass,
+            if spaces.is_empty() {
+                &[Mat4::IDENTITY]
+            } else {
+                spaces
+            },
+        )?;
+        let start = pass.data[3] as usize;
+        Ok(Self {
+            offset: 4 * start as u64,
+            words: Vec::with_capacity(pass.data.len() - start),
+            bones: pass.data[0] as usize,
+            preserve_volume: pass.data[4] != 0,
+        })
+    }
+
+    pub fn pack(&mut self, bones: &[Mat4], to_mesh: Mat4) -> Result<()> {
+        ensure!(
+            bones.len() == self.bones,
+            "armature: expected {} bones",
+            self.bones
+        );
+        self.words.clear();
+        pack_frame(&mut self.words, bones, 0, self.preserve_volume)?;
+        pack_space(&mut self.words, to_mesh, 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,6 +4,7 @@
 mod armature;
 mod gpu;
 mod normals;
+mod resident;
 mod shrink;
 mod smooth;
 mod subdiv;
@@ -11,6 +12,8 @@ mod subdiv;
 use anyhow::{Result, ensure};
 use glam::Mat4;
 use std::collections::HashSet;
+
+pub use resident::{Pose, Resident};
 
 pub const DEFAULT_BUDGET: u64 = 512 << 20;
 
@@ -108,15 +111,40 @@ pub struct Evaluator {
     faces: Vec<Vec<u32>>,
 }
 
-impl Evaluator {
-    pub fn new(mesh: &Mesh, stack: &[Modifier], frames: usize, budget: u64) -> Result<Self> {
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Batch(usize),
+    Resident,
+}
+
+impl Mode {
+    fn frames(self) -> usize {
+        match self {
+            Self::Batch(frames) => frames,
+            Self::Resident => 1,
+        }
+    }
+}
+
+struct Plan {
+    mode: Mode,
+    topology: Option<Mesh>,
+    passes: Vec<Pass>,
+    streams: resident::Streams,
+}
+
+impl Plan {
+    fn compile(mesh: &Mesh, stack: &[Modifier], mode: Mode, budget: u64) -> Result<Self> {
+        let frames = mode.frames();
+        let mut streams = resident::Streams::default();
         ensure!(
             (1..=256).contains(&frames) && stack.len() <= 64,
             "invalid frame or modifier count"
         );
+        let min_bytes = if mode == Mode::Resident { 16 } else { 64 };
         let check_size = |n: usize| -> Result<()> {
             ensure!(
-                n <= (128 << 20) / 16 / frames && (n as u64) * 64 * frames as u64 <= budget,
+                n <= (128 << 20) / 16 / frames && (n as u64) * min_bytes * frames as u64 <= budget,
                 "vertex batch exceeds storage or VRAM budget"
             );
             Ok(())
@@ -144,7 +172,11 @@ impl Evaluator {
                         "one armature palette per frame required"
                     );
                     let mut pass = armature::build(current, weights, poses, *preserve_volume)?;
-                    armature::bind_spaces(&mut pass, rig_to_mesh)?;
+                    if mode == Mode::Resident {
+                        streams.armature(first, &mut pass, rig_to_mesh)?;
+                    } else {
+                        armature::bind_spaces(&mut pass, rig_to_mesh)?;
+                    }
                     passes.push(pass);
                 }
                 Modifier::Subsurf {
@@ -188,7 +220,11 @@ impl Evaluator {
                     });
                 }
                 Modifier::Shrinkwrap { triangles, offset } => {
-                    passes.push(shrink::build(current, triangles, *offset)?)
+                    let mut pass = shrink::build(current, triangles, *offset)?;
+                    if mode == Mode::Resident {
+                        streams.target(first, &mut pass)?;
+                    }
+                    passes.push(pass);
                 }
                 Modifier::Smooth {
                     factor,
@@ -229,12 +265,32 @@ impl Evaluator {
                 );
             }
         }
-        let current = topology.as_ref().unwrap_or(mesh);
-        passes.push(normals::build(current, weighted)?);
-        let batch = gpu::Batch::new(&mesh.positions, &passes, frames, budget)?;
+        if mode == Mode::Resident {
+            if let Some((weight, threshold, kind)) = weighted {
+                normals::validate_weighted(weight, threshold, kind)?;
+            }
+        } else {
+            let current = topology.as_ref().unwrap_or(mesh);
+            passes.push(normals::build(current, weighted)?);
+        }
+        Ok(Plan {
+            mode,
+            topology,
+            passes,
+            streams,
+        })
+    }
+}
+
+impl Evaluator {
+    pub fn new(mesh: &Mesh, stack: &[Modifier], frames: usize, budget: u64) -> Result<Self> {
+        let plan = Plan::compile(mesh, stack, Mode::Batch(frames), budget)?;
+        let batch = gpu::Batch::new(&mesh.positions, &plan, budget)?;
         Ok(Self {
             batch,
-            faces: topology.map_or_else(|| mesh.faces.clone(), |m| m.faces),
+            faces: plan
+                .topology
+                .map_or_else(|| mesh.faces.clone(), |m| m.faces),
         })
     }
 

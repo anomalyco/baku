@@ -1,4 +1,4 @@
-use super::Pass;
+use super::{Mode, Plan};
 use anyhow::{Result, ensure};
 use std::{
     collections::HashMap,
@@ -111,20 +111,17 @@ pub(super) struct Batch {
     pub adapter: String,
     steps: Vec<Dispatch>,
     output: [Buffer; 2],
-    bytes: u64,
+    output_bytes: u64,
     frames: u32,
     offset: u32,
-    staging: Buffer,
+    staging: Option<Buffer>,
+    tables: Vec<Buffer>,
+    pub total: u64,
 }
 
 type Points = Vec<[f32; 3]>;
 impl Batch {
-    pub fn new(
-        positions: &[[f32; 3]],
-        passes: &[Pass],
-        frames: usize,
-        budget: u64,
-    ) -> Result<Self> {
+    pub fn new(positions: &[[f32; 3]], plan: &Plan, budget: u64) -> Result<Self> {
         static GPU: OnceLock<Mutex<Option<Context>>> = OnceLock::new();
         let mut gpu = GPU
             .get_or_init(Default::default)
@@ -133,19 +130,66 @@ impl Batch {
         if gpu.is_none() {
             *gpu = Some(Context::new()?);
         }
-        let ctx = gpu.as_mut().unwrap();
+        Self::prepare(gpu.as_mut().unwrap(), positions, plan, budget)
+    }
+
+    pub fn resident(
+        device: &Device,
+        queue: &Queue,
+        positions: &[[f32; 3]],
+        plan: &Plan,
+        budget: u64,
+    ) -> Result<Self> {
+        let mut ctx = Context {
+            device: device.clone(),
+            queue: queue.clone(),
+            name: String::new(),
+            pipelines: HashMap::new(),
+        };
+        Self::prepare(&mut ctx, positions, plan, budget)
+    }
+
+    fn prepare(
+        ctx: &mut Context,
+        positions: &[[f32; 3]],
+        plan: &Plan,
+        budget: u64,
+    ) -> Result<Self> {
+        let passes = &plan.passes;
+        let frames = plan.mode.frames();
+        let resident = plan.mode == Mode::Resident;
         let limits = ctx.device.limits();
-        let binding = limits.max_storage_buffer_binding_size;
+        let binding = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
         let n = positions.len();
-        let count = passes.last().unwrap().count;
+        let count = passes.last().map_or(n, |p| p.count);
         let bytes = (16 * count * frames) as u64;
-        let max_count = passes.iter().map(|p| p.count).max().unwrap().max(n);
+        let max_count = passes.iter().map(|p| p.count).max().unwrap_or(n).max(n);
         let scratch = (16 * max_count * frames) as u64;
         let copies = if passes.len() == 1 { frames } else { 1 };
-        let mut total = (16 * n * copies) as u64 + 2 * scratch + 2 * bytes;
+        let work_count = if resident {
+            passes.iter().map(|p| p.repeats).sum::<usize>().min(2)
+        } else {
+            2
+        };
+        let readback = if resident { 0 } else { 2 * bytes };
+        let mut total = (16 * n * copies) as u64 + work_count as u64 * scratch + readback;
+        let max_groups = limits.max_compute_workgroups_per_dimension;
         ensure!(
-            scratch <= binding && 2 * bytes <= limits.max_buffer_size,
+            scratch <= binding && readback <= limits.max_buffer_size,
             "batch exceeds adapter limits"
+        );
+        ensure!(
+            passes.is_empty()
+                || (limits.max_compute_workgroup_size_x >= 128
+                    && limits.max_compute_invocations_per_workgroup >= 128
+                    && limits.max_storage_buffers_per_shader_stage >= 3
+                    && limits.max_uniform_buffers_per_shader_stage >= 1
+                    && limits.max_uniform_buffer_binding_size >= 16
+                    && frames as u32 <= max_groups
+                    && (max_count as u32).div_ceil(128).div_ceil(max_groups) <= max_groups),
+            "mesh dispatch exceeds adapter limits"
         );
         for p in passes {
             let size = 4 * p.data.len() as u64;
@@ -178,13 +222,21 @@ impl Batch {
             .map(|&[x, y, z]| [x, y, z, 1.])
             .collect();
         let mut src = upload(d, &initial, Usage::STORAGE | Usage::COPY_SRC);
-        let work = [(); 2].map(|()| buffer(scratch, Usage::STORAGE | Usage::COPY_SRC));
-        let staging = buffer(2 * bytes, Usage::COPY_DST | Usage::MAP_READ);
+        let work: Vec<_> = (0..work_count)
+            .map(|_| buffer(scratch, Usage::STORAGE | Usage::COPY_SRC))
+            .collect();
+        let staging = (!resident).then(|| buffer(readback, Usage::COPY_DST | Usage::MAP_READ));
+        let mut tables = Vec::new();
         let mut steps = Vec::new();
         let mut stride = if copies == frames { n } else { 0 };
         let mut previous = src.clone();
         for (pass, pipeline) in passes.iter().zip(pipelines) {
-            let table = upload(d, &pass.data, Usage::STORAGE);
+            let usage = if resident {
+                Usage::STORAGE | Usage::COPY_DST
+            } else {
+                Usage::STORAGE
+            };
+            let table = upload(d, &pass.data, usage);
             let groups = (pass.count as u32).div_ceil(128);
             let x = groups.min(limits.max_compute_workgroups_per_dimension);
             for _ in 0..pass.repeats {
@@ -217,6 +269,9 @@ impl Batch {
                 src = dst.clone();
                 stride = pass.count;
             }
+            if resident {
+                tables.push(table);
+            }
         }
         let errors = [
             pollster::block_on(oom.pop()),
@@ -231,11 +286,34 @@ impl Batch {
             adapter: ctx.name.clone(),
             steps,
             output: [previous, src],
-            bytes,
+            output_bytes: bytes,
             frames: frames as u32,
             offset: 0,
             staging,
+            tables,
+            total,
         })
+    }
+
+    pub fn positions(&self) -> &Buffer {
+        &self.output[1]
+    }
+
+    pub fn write(&self, table: usize, offset: u64, bytes: &[u8]) {
+        self.queue.write_buffer(&self.tables[table], offset, bytes);
+    }
+
+    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, single: bool) {
+        if self.steps.is_empty() {
+            return;
+        }
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        for step in &self.steps {
+            pass.set_pipeline(&step.pipeline);
+            pass.set_bind_group(0, &step.bindings, &[]);
+            let [x, y, z] = step.groups;
+            pass.dispatch_workgroups(x, if single { 1 } else { y }, z);
+        }
     }
 
     pub fn run(&mut self, frame: Option<u32>) -> Result<(Points, Points)> {
@@ -249,25 +327,18 @@ impl Batch {
             self.offset = first;
         }
         let bytes = if frame.is_some() {
-            self.bytes / u64::from(self.frames)
+            self.output_bytes / u64::from(self.frames)
         } else {
-            self.bytes
+            self.output_bytes
         };
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            for step in &self.steps {
-                pass.set_pipeline(&step.pipeline);
-                pass.set_bind_group(0, &step.bindings, &[]);
-                let [x, y, z] = step.groups;
-                pass.dispatch_workgroups(x, if frame.is_some() { 1 } else { y }, z);
-            }
-        }
+        self.encode(&mut encoder, frame.is_some());
+        let staging = self.staging.as_ref().expect("batch readback");
         for (i, buf) in self.output.iter().enumerate() {
-            encoder.copy_buffer_to_buffer(buf, 0, &self.staging, bytes * i as u64, bytes);
+            encoder.copy_buffer_to_buffer(buf, 0, staging, bytes * i as u64, bytes);
         }
         let submitted = self.queue.submit([encoder.finish()]);
-        let slice = self.staging.slice(..2 * bytes);
+        let slice = staging.slice(..2 * bytes);
         let (tx, rx) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -291,7 +362,82 @@ impl Batch {
             Ok((unpack(a)?, unpack(b)?))
         };
         let result = read();
-        self.staging.unmap();
+        staging.unmap();
         result
     }
+}
+
+#[test]
+#[ignore = "requires a hardware compute adapter"]
+fn resident_matches_rebuilt_targets_across_submissions() -> Result<()> {
+    use crate::{DEFAULT_BUDGET, Mesh, Modifier, Pose, Resident, evaluate};
+    use glam::{Mat4, Vec3, Vec4};
+
+    let Context { device, queue, .. } = Context::new()?;
+    // Near an edge, exactly on the face, and away from the moving target.
+    let mesh = Mesh {
+        positions: vec![[50.001, 0.25, 0.001], [50., 0.25, -0.25], [3., 4., 0.]],
+        faces: vec![vec![0, 1, 2]],
+        edges: vec![[0, 1], [1, 2], [2, 0]],
+    };
+    let fixed = Resident::new(&device, &queue, &mesh, &[], 48)?;
+    assert_eq!(fixed.bytes(), 48);
+    let stack = |motion: Mat4, bone, space| {
+        [
+            Modifier::Shrinkwrap {
+                triangles: vec![
+                    [Vec3::ZERO, Vec3::X * 16., Vec3::Y * 16.]
+                        .map(|p| motion.transform_point3(p).to_array()),
+                ],
+                offset: 0.1,
+            },
+            Modifier::Armature {
+                weights: vec![vec![(0, 1.)]; 3],
+                poses: vec![vec![bone]],
+                rig_to_mesh: vec![space],
+                preserve_volume: true,
+            },
+        ]
+    };
+    let id = Mat4::IDENTITY;
+    let initial = stack(id, id, id);
+    let mut resident = Resident::new(&device, &queue, &mesh, &initial, DEFAULT_BUDGET)?;
+    assert!(Resident::new(&device, &queue, &mesh, &initial, resident.bytes() - 1).is_err());
+    let motion = Mat4::from_cols(-Vec4::Z, Vec4::Y, Vec4::X, Vec4::new(50., 0., 0., 1.));
+    let output = resident.positions().clone();
+    for (target, bone, space) in [
+        (id, id, id),
+        (
+            motion,
+            Mat4::from_translation(Vec3::X),
+            Mat4::from_scale(Vec3::splat(2.)),
+        ),
+        (Mat4::from_rotation_z(0.2), id, id),
+        (id, Mat4::from_rotation_y(0.2), id),
+    ] {
+        let pose = Pose {
+            armatures: vec![(vec![bone], space)],
+            targets: vec![target],
+        };
+        let mut encoder = device.create_command_encoder(&Default::default());
+        resident.encode(&mut encoder, &pose)?;
+        queue.submit([encoder.finish()]);
+        // Only the test consumer downloads the stable buffer for comparison.
+        let (tx, rx) = mpsc::channel();
+        wgpu::util::DownloadBuffer::read_buffer(&device, &queue, &output.slice(..), move |r| {
+            tx.send(r).unwrap();
+        });
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        let bytes = rx.recv()??;
+        let points: &[[f32; 4]] = bytemuck::cast_slice(&bytes);
+        let expected = evaluate(&mesh, &stack(target, bone, space), 1, DEFAULT_BUDGET)?;
+        assert_eq!(points.len(), resident.len());
+        for (&got, want) in points.iter().zip(expected.positions) {
+            assert!(
+                Vec4::from_array(got).abs_diff_eq(Vec3::from_array(want).extend(1.), 1e-5),
+                "{got:?} != {want:?}"
+            );
+        }
+    }
+    Ok(())
 }

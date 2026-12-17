@@ -1,6 +1,6 @@
 //! GPU animation for a contiguous prefix of the collider vertices. Later
 //! vertices can be evaluated meshes and already simulated inner garments.
-use crate::{Point, Result};
+use crate::{Collider, Point, Result};
 use bytemuck::{Pod, Zeroable, cast_slice};
 use wgpu::{BufferUsages as Usage, util::DeviceExt};
 
@@ -30,6 +30,7 @@ pub(super) struct Animation {
     pub(super) vertices: usize,
     joints: usize,
     palette: wgpu::Buffer,
+    sources: Vec<wgpu::Buffer>,
     bounds: wgpu::Buffer,
     bindings: wgpu::BindGroup,
     kernels: [wgpu::ComputePipeline; 3],
@@ -44,13 +45,33 @@ impl super::Solver {
         vertices: &[BindVertex],
         initial: &[PaletteMatrix],
     ) -> Result<()> {
+        self.bind_sources(vertices, initial, &[])
+    }
+
+    /// Attach the shared device motion prefix. The caller owns and charges
+    /// each producer once, even when several layers consume its endpoints.
+    pub fn bind_evaluated(&mut self, sources: &[Collider]) -> Result<()> {
+        self.bind_sources(&[], &[], sources)
+    }
+
+    fn bind_sources(
+        &mut self,
+        vertices: &[BindVertex],
+        initial: &[PaletteMatrix],
+        sources: &[Collider],
+    ) -> Result<()> {
         if self.skin.is_some() || self.transfers != 0 || self.queued != 0 {
             return Err("bind colliders before stepping".into());
         }
         let n = self.model.inv.len();
-        if vertices.is_empty()
-            || vertices.len() > self.motion.len() - n
-            || initial.is_empty()
+        let count = vertices.len()
+            + sources
+                .iter()
+                .map(|s| s.motion.size() as usize / 32)
+                .sum::<usize>();
+        if count == 0
+            || count > self.motion.len() - n
+            || vertices.is_empty() != initial.is_empty()
             || initial.iter().flatten().any(|x| !x.is_finite())
             || vertices.iter().any(|v| {
                 v.rest.iter().any(|x| !x.is_finite())
@@ -66,8 +87,18 @@ impl super::Solver {
         let max = limits
             .max_buffer_size
             .min(limits.max_storage_buffer_binding_size);
-        let bind_data = cast_slice::<_, u8>(vertices);
-        let palette_data = cast_slice::<_, u8>(initial);
+        // The common bounds layout requires valid bindings even when
+        // no legacy skin workgroups are dispatched.
+        let bind_data = if vertices.is_empty() {
+            &[0u8; 48][..]
+        } else {
+            cast_slice(vertices)
+        };
+        let palette_data = if initial.is_empty() {
+            &[0u8; 64][..]
+        } else {
+            cast_slice(initial)
+        };
         let extra = (bind_data.len() + palette_data.len() + 40) as u64;
         let records = self.uniform.size() / self.stride as u64;
         if self.bytes + extra > u64::from(self.settings.budget_mb.min(2048)) << 20
@@ -164,8 +195,9 @@ impl super::Solver {
             })
         });
         self.skin = Some(Animation {
-            vertices: vertices.len(),
+            vertices: count,
             joints: initial.len(),
+            sources: sources.iter().map(|s| s.motion.clone()).collect(),
             palette,
             bounds,
             bindings,
@@ -188,11 +220,20 @@ impl Animation {
         encoder: &mut wgpu::CommandEncoder,
         queue: &wgpu::Queue,
         matrices: &[PaletteMatrix],
+        animation: &wgpu::Buffer,
+        first: usize,
     ) -> Result<()> {
         if self.joints != matrices.len() || matrices.iter().flatten().any(|x| !x.is_finite()) {
             return Err("invalid collider bone palette".into());
         }
-        queue.write_buffer(&self.palette, 0, cast_slice(matrices));
+        if !matrices.is_empty() {
+            queue.write_buffer(&self.palette, 0, cast_slice(matrices));
+        }
+        let mut offset = first as u64 * 32;
+        for motion in &self.sources {
+            encoder.copy_buffer_to_buffer(motion, 0, animation, offset, motion.size());
+            offset += motion.size();
+        }
         encoder.clear_buffer(&self.bounds, 0, None);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("collider motion and hash bounds"),

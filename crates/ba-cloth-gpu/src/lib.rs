@@ -3,7 +3,7 @@
 mod gpu;
 pub mod softbody;
 mod topology;
-pub use gpu::{BindVertex, PaletteMatrix, Solver};
+pub use gpu::{BindVertex, Collider, PaletteMatrix, Solver};
 use serde::{Deserialize, Serialize};
 pub use topology::Topology;
 pub type Point = [f32; 3];

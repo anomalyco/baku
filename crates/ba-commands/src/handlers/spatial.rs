@@ -22,7 +22,7 @@ use super::scene::{
 };
 
 mod compare;
-mod evaluate;
+pub(crate) mod evaluate;
 mod evaluated;
 mod lint;
 mod pose;

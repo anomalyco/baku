@@ -200,6 +200,7 @@ dependencies = [
 name = "ba-cloth-gpu"
 version = "0.7.4"
 dependencies = [
+ "ba-eval-gpu",
  "ba-fluid-gpu",
  "bytemuck",
  "glam",

@@ -36,8 +36,12 @@ fn scene_batch() -> Result<()> {
         {
             continue;
         }
-        let mut bindings = vec![];
-        let Ok(modifiers) = stack(obj, graph, &mut bindings) else {
+        let Ok(Stack {
+            modifiers,
+            bindings,
+            ..
+        }) = stack(obj, graph, Mode::Evaluate)
+        else {
             skipped += 1;
             continue;
         };

@@ -363,7 +363,6 @@ fn run(
     };
     let mut solids = vec![];
     let mut collider_objects = vec![];
-    let mut outer = 0f32;
     let mut total = 0usize;
     let mut presentation = vec![];
     for ob in scene.ptr("objects")?.items()? {
@@ -386,7 +385,11 @@ fn run(
                         ));
                     }
                 }
-                "COLLISION" if m.boolean("show_viewport")? => body = true,
+                "COLLISION"
+                    if m.boolean("show_viewport")? || ob.opt("animation_data")?.is_some() =>
+                {
+                    body = true
+                }
                 _ => {}
             }
         }
@@ -414,7 +417,6 @@ fn run(
             }
             solids.push((name, ob, mods[index]));
         } else if body {
-            outer = outer.max(ob.ptr("collision")?.num("thickness_outer")?);
             collider_objects.push(ob);
         } else {
             presentation.push(ob);
@@ -429,8 +431,12 @@ fn run(
     // Hidden dependents (e.g. a subdivision and surface-deform finishing
     // stack) need not run during input sampling. Blender still evaluates
     // hidden objects required by a visible dependency.
+    let live = crate::handlers::cloth_gpu::colliders::Colliders::live_targets(scene)?;
     for ob in presentation {
-        if !ob.boolean("hide_viewport")? {
+        if !live.contains("")
+            && !live.contains(&ob.string("name")?)
+            && !ob.boolean("hide_viewport")?
+        {
             guard.hidden.push(ob);
             ob.set_bool("hide_viewport", true)?;
         }
@@ -441,15 +447,17 @@ fn run(
     let mut positions = vec![];
     let mut faces = vec![];
     let mut colliders = super::colliders::Colliders::read(
-        engine,
         collider_objects,
         graph,
+        end,
         &mut positions,
         &mut faces,
+        options.budget_mb,
     )?;
+    let graph = context.call("evaluated_depsgraph_get", &[])?;
     let resolution = options.resolution.unwrap_or(6);
     let mut layers = vec![];
-    let mut bytes = 0u64;
+    let mut bytes = colliders.bytes;
     for (name, ob, modifier) in solids {
         let mesh = Mesh::read(ob, graph)?;
         let mut rest = vec![];
@@ -463,7 +471,8 @@ fn run(
         let cage_volume = cage.volume();
         let cage_nodes = cage.nodes.len();
         let cage_tets = cage.tets.len();
-        let (material, mut settings) = material_and_settings(scene, modifier, options, outer)?;
+        let (material, mut settings) =
+            material_and_settings(scene, modifier, options, colliders.margin)?;
         let pins = pins(engine, modifier, &name, rest.len())?;
         settings.budget_mb = settings
             .budget_mb
@@ -471,11 +480,11 @@ fn run(
             .saturating_sub(bytes.div_ceil(1 << 20) as u32);
         let mut solver =
             SoftSolver::new(cage, &rest, &pins, material, settings, &positions, &faces)?;
-        if !colliders.vertices.is_empty() {
-            solver.bind_colliders(&colliders.vertices, &colliders.palette)?;
+        if !colliders.sources.is_empty() {
+            solver.bind_evaluated(&colliders.sources)?;
         }
         bytes += solver.bytes;
-        mesh.append(&mut faces, positions.len());
+        mesh.append(&mut faces, positions.len(), local.determinant() < 0.);
         positions.extend_from_slice(&rest);
         let mut layer = Layer {
             modifier,
@@ -497,7 +506,7 @@ fn run(
         layer.store(local, rest.clone(), &rest);
         layers.push(layer);
     }
-    colliders.mute(&mut guard)?;
+    colliders.mute(&mut guard, &live)?;
     let mut evaluate_ms = 0.;
     let mut inputs_ms = 0.;
     let mut output_ms = 0.;
@@ -513,15 +522,13 @@ fn run(
         evaluate_ms += before.elapsed().as_secs_f64() * 1000.;
         let mut input_start = Instant::now();
         positions.clear();
-        colliders.sample(graph, &mut positions)?;
+        let graph = colliders.sample(graph)?;
         for (index, layer) in layers.iter_mut().enumerate() {
             let mut targets = vec![];
             let local = layer.mesh.sample(graph, &mut targets)?;
             inputs_ms += input_start.elapsed().as_secs_f64() * 1000.;
             let now = Instant::now();
-            layer
-                .solver
-                .enqueue_palette(&targets, &positions, &colliders.palette)?;
+            layer.solver.enqueue(&targets, &positions)?;
             // An inner layer must feed the next collider immediately.
             // Only the outermost layer is independent of host feedback.
             if index < last {
@@ -577,7 +584,7 @@ fn run(
         "types":["softbody"], "requested_objects":names, "solver":"GPU", "solver_used":"GPU",
         "elapsed_ms":begin.elapsed().as_secs_f64()*1000.,
         "gpu_softbody":{
-            "colliders":colliders.receipt, "evaluate_ms":evaluate_ms,
+            "colliders":colliders.receipt,"collider_eval":colliders.statistics(), "evaluate_ms":evaluate_ms,
             "bulk_read_ms":inputs_ms, "writeback_ms":output_ms,
             "layers":metrics, "adapter":layers[0].solver.adapter(),
             "allocated_bytes":bytes, "playback":"shape_keys"
