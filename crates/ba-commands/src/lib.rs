@@ -166,6 +166,11 @@ impl HandlerRegistry {
         } else {
             params.clone()
         };
+        if cmd == "render.frame" {
+            // Direct in-process dispatch bypasses the server's alias pass.
+            ba_spec::deprecated::canonicalize(cmd, &mut clean_params)
+                .map_err(|message| CommandError::new(ErrorCode::ValidationError, message))?;
+        }
         coerce_params(&mut clean_params, &spec.params_schema);
         if let Err(invalid) = check(cmd, &clean_params, &spec.params_schema) {
             return Err(

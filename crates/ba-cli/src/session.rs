@@ -147,6 +147,89 @@ pub fn check_protocol(globals: &Globals, session: &Session) -> Result<(), CliErr
     })))
 }
 
+/// A hash mismatch alone cannot tell us which side is newer. Do not
+/// downgrade a newer release or guess when either identity is incomplete.
+fn older_build(peer: &Value, version: &str, stamp: &str) -> bool {
+    let (Some(remote), Ok(local)) = (
+        peer["version"]
+            .as_str()
+            .and_then(|v| semver::Version::parse(v).ok()),
+        semver::Version::parse(version),
+    ) else {
+        return false;
+    };
+    match remote.cmp_precedence(&local) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => {
+            matches!((peer["commit_time"].as_str().and_then(|s| s.parse::<u64>().ok()), stamp.parse::<u64>()), (Some(old), Ok(new)) if old < new)
+        }
+    }
+}
+
+#[test]
+fn upgrade_requires_positive_evidence_of_age() {
+    let peer = json!({"version":"1.0.1","commit_time":"30"});
+    assert!(older_build(&peer, "1.0.2", "20"));
+    assert!(older_build(&peer, "1.0.1", "31"));
+    assert!(!older_build(&peer, "1.0.1", "30"));
+    assert!(!older_build(&peer, "1.0.0", "40"));
+    assert!(!older_build(&Value::Null, "1.0.2", "40"));
+}
+
+/// Ask for a checkpoint *before* sending the user's command. No legacy
+/// shutdown fallback: a dirty check on a separate request would race writes.
+pub fn park_stale(client: &mut crate::client::Client, session: &Session) -> bool {
+    // Only the colocated daemon can be assumed to match this CLI.
+    if std::env::var_os("BAKU_DAEMON_BIN").is_some()
+        || std::env::var_os("BA_DAEMON_BIN").is_some()
+        || !std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .is_ok_and(|exe| {
+                exe.with_file_name(format!("ba-daemon{}", std::env::consts::EXE_SUFFIX))
+                    .is_file()
+            })
+    {
+        return false;
+    }
+    let Some(pid) = session.pid else { return false };
+    let request = |cmd: &str, params| {
+        let mut req = ba_protocol::Request::new(cmd, params);
+        req.token.clone_from(&session.token);
+        req
+    };
+    let Ok(response) = client.call(&request("session.ping", json!({}))) else {
+        return false;
+    };
+    let (Some(build), Some(pong)) = (response.build, response.result) else {
+        return false;
+    };
+    if !response.ok
+        || build == crate::output::cli_build()
+        || build == "unknown"
+        || pong["pid"] != pid
+        || pong["session_id"] != session.session_id
+        || pong["protocol"] != ba_protocol::PROTOCOL_VERSION
+        || pong["clean_park"]["format"] != 1
+        || pong["stopping"] != false
+        || pong["parking"] != false
+        || !pong["running"].is_null()
+        || !older_build(
+            &pong["clean_park"],
+            env!("BA_BUILD_VERSION"),
+            env!("BA_COMMIT_TIME"),
+        )
+    {
+        return false;
+    }
+    client
+        .call(&request(
+            "session.park_clean",
+            json!({"pid":pid, "build":build, "target":crate::output::cli_build(),"session":session.session_id}),
+        ))
+        .is_ok_and(|r| r.ok && r.result.is_some_and(|v| v["parked"] == true))
+}
+
 fn map_sup_err(err: SupervisorError) -> CliError {
     let hint = err.hint();
     match err {

@@ -923,8 +923,9 @@ fn solve4(mut m: [[f64; 4]; 4], mut v: [f64; 4]) -> Option<[f64; 4]> {
         v.swap(col, pivot);
         for row in col + 1..4 {
             let f = m[row][col] / m[col][col];
-            for k in col..4 {
-                m[row][k] -= f * m[col][k];
+            let pivot = m[col];
+            for (value, coefficient) in m[row][col..].iter_mut().zip(&pivot[col..]) {
+                *value -= f * coefficient;
             }
             v[row] -= f * v[col];
         }

@@ -3,7 +3,8 @@
 //!
 //! Tracked writes: image.save (also the way a bake reaches disk: Blender 5.3's object.bake writes
 //! into image buffers only, even with save_mode 'EXTERNAL', object_bake_api.cc bake_init_api_data)
-//! and script.run's fs.write. Rendered images, asset.export, session.save, bake.physics caches and
+//! and script.run's fs.write. Native asset exports, catalog writes and GPU caches participate too.
+//! Rendered images, session.save, other physics caches and
 //! the config file persist. After commit, post.save copies, post.preview renders and append-only
 //! post.log entries are also persistent and untracked. Publication directories and `.ba-*`
 //! staging siblings stay outside the journal too; the publisher cleans up its own temporaries.
@@ -523,6 +524,59 @@ pub(crate) fn missing_dirs(dir: Option<&Path>) -> Vec<PathBuf> {
     }
     missing.reverse();
     missing
+}
+
+/// Command-local rollback also runs for a caught error (no script abort).
+/// Record only mkdir calls we won, and remove only empty directories.
+#[derive(Default)]
+pub(crate) struct CreatedDirs(Vec<PathBuf>);
+
+impl CreatedDirs {
+    pub(crate) fn create(&mut self, dir: &Path) -> std::io::Result<()> {
+        for path in missing_dirs(Some(dir)) {
+            match std::fs::create_dir(&path) {
+                Ok(()) => self.0.push(path),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AlreadyExists
+                        && path.symlink_metadata()?.is_dir() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if !dir.as_os_str().is_empty() && !dir.is_dir() {
+            return Err(std::io::Error::other(format!(
+                "{} is not a directory",
+                dir.display()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for CreatedDirs {
+    fn drop(&mut self) {
+        for path in self.0.iter().rev() {
+            let _ = std::fs::remove_dir(path);
+        }
+    }
+}
+
+#[test]
+fn failed_mkdir_batch_only_prunes_its_empty_branches() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("owned/nested");
+    let b = root.path().join("other/nested");
+    let mut dirs = CreatedDirs::default();
+    dirs.create(&a).unwrap();
+    dirs.create(&b).unwrap();
+    std::fs::write(b.join("foreign"), b"keep").unwrap();
+    assert!(dirs.create(&b.join("foreign/bad")).is_err());
+    drop(dirs);
+    assert!(!root.path().join("owned").exists());
+    assert_eq!(std::fs::read(b.join("foreign")).unwrap(), b"keep");
 }
 
 /// A free temporary name beside `path`.

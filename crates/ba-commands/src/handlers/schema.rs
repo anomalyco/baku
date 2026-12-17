@@ -993,6 +993,14 @@ fn evaluate(requirement: ba_bl_ops::ContextRequirement, live: &LiveContext) -> P
             (true, Some(_)) => PollState::Missing,
             (true, None) => PollState::Unknown,
         },
+        Need::ObjectMode
+            if live
+                .active_mode
+                .as_deref()
+                .is_some_and(super::asset::switchable) =>
+        {
+            PollState::Met
+        }
         Need::ObjectMode => match live.mode_is("OBJECT") {
             Some(found) => state(Some(found)),
             None => PollState::Unknown,

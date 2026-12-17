@@ -770,7 +770,7 @@ fn editable_mesh(name: &str) -> Result<(R, R), CommandError> {
     {
         return Err(
             CommandError::new(ErrorCode::InvalidState, "Expected a mesh in object mode")
-                .with_hint("Select a mesh and leave edit or sculpt mode."),
+                .with_hint("Use a local mesh in the current view layer."),
         );
     }
     let mesh = ob.ptr("data").map_err(invalid)?;
@@ -918,6 +918,8 @@ fn sculpt(
 }
 
 pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    crate::eval::flush(ctx.engine, ctx.state)?;
+    let mut mode = super::asset::ObjectModeGuard::enter(ctx.engine).map_err(invalid)?;
     let out = crate::mirror::with_scope(|| {
         let name = params["object"]
             .as_str()
@@ -926,6 +928,7 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         LAST.with_borrow_mut(|topo| sculpt(ctx.engine, name, params, topo, ob, mesh))
             .map_err(invalid)
     })?;
+    mode.restore().map_err(invalid)?;
     crate::eval::mark(ctx.state, crate::eval::Pending::Tagged);
     Ok(out)
 }

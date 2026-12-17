@@ -386,6 +386,10 @@ fn norm_state(state: &str) -> &str {
 /// retention cap, and the list totals.
 fn check_all(q: &JobQueue, model: &Model, observed: &mut BTreeMap<String, MState>) {
     assert_eq!(
+        q.can_park(),
+        model.queued_count() == 0 && model.running_count() == 0
+    );
+    assert_eq!(
         q.pending(),
         model.queued_count(),
         "P-JOB-3 pending() disagrees with the queued records"

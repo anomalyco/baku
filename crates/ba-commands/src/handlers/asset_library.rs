@@ -370,7 +370,7 @@ fn random_uuid() -> Result<String, CommandError> {
 
 /// The catalog definition file next to a library .blend, or in a directory.
 fn catalog_file(path: &Path) -> PathBuf {
-    if path.is_dir() {
+    if path.is_dir() || (!path.exists() && path.extension().is_none()) {
         path.join(CATALOG_FILE)
     } else if path.file_name() == Some(std::ffi::OsStr::new(CATALOG_FILE)) {
         path.to_path_buf()
@@ -439,7 +439,14 @@ fn append_catalogs(file: &Path, existing: &str, added: &[Catalog]) -> Result<(),
             catalog.id, catalog.path, catalog.simple_name
         );
     }
-    std::fs::write(file, text).map_err(|e| {
+    (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new_in(file.parent().unwrap_or(Path::new(".")))?;
+        tmp.write_all(text.as_bytes())?;
+        tmp.persist(file).map_err(|e| e.error)?;
+        Ok(())
+    })()
+    .map_err(|e| {
         CommandError::new(
             ErrorCode::BlenderError,
             format!("Cannot write '{}': {e}", file.display()),
@@ -449,12 +456,16 @@ fn append_catalogs(file: &Path, existing: &str, added: &[Catalog]) -> Result<(),
 }
 
 /// asset.catalog - read, and with create extend, a library's asset catalogs.
-pub fn handle_catalog(
-    _ctx: &mut CommandContext<'_>,
-    params: &Value,
-) -> Result<Value, CommandError> {
+pub fn handle_catalog(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let (_, path) = path_param(params)?;
+    let requested = string_array(params, "create")?;
+    let files = super::command_files::Files::export();
     let file = catalog_file(&path);
+    let file = if requested.is_empty() {
+        files.path(&file, false)?
+    } else {
+        files.destination(&file)?
+    };
     let existed = file.is_file();
     let text = if existed {
         std::fs::read_to_string(&file).map_err(|e| {
@@ -472,7 +483,7 @@ pub fn handle_catalog(
     // give both assets the same catalog.
     let mut added = Vec::new();
     let mut created = Vec::new();
-    for wanted in string_array(params, "create")? {
+    for wanted in requested {
         let wanted = wanted.trim_matches('/').to_string();
         if wanted.is_empty() {
             return Err(invalid(
@@ -493,17 +504,29 @@ pub fn handle_catalog(
         created.push(wanted);
     }
     if !added.is_empty() {
-        if let Some(parent) = file.parent()
-            && !parent.as_os_str().is_empty()
-            && !parent.is_dir()
-        {
-            return Err(CommandError::new(
-                ErrorCode::NotFound,
-                format!("Directory not found: '{}'", parent.display()),
-            )
-            .with_hint("Pass the path of an existing library .blend or its directory."));
+        let key = ctx
+            .state
+            .before_file_write(&file, ctx.config.file_rollback_max_bytes)?;
+        let mut dirs = crate::file_rollback::CreatedDirs::default();
+        if let Some(parent) = file.parent() {
+            dirs.create(parent).map_err(|e| {
+                CommandError::new(
+                    ErrorCode::BlenderError,
+                    format!("Cannot create '{}': {e}", parent.display()),
+                )
+            })?;
+        }
+        if files.destination(&file)? != file {
+            return Err(invalid(
+                "Catalog destination changed",
+                "Retry with a stable library path.",
+            ));
         }
         append_catalogs(&file, &text, &added)?;
+        if let Some(key) = key {
+            ctx.state.after_file_write(&key);
+        }
+        dirs.commit();
     }
 
     Ok(json!({

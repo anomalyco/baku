@@ -73,6 +73,16 @@ pub fn canonicalize(command: &str, params: &mut Value) -> Result<Vec<String>, St
     let Some(object) = params.as_object_mut() else {
         return Ok(warnings);
     };
+    // Historical Blender engine spellings denote an explicit request,
+    // never permission to change engines on a GPU-free daemon.
+    if command == "render.frame"
+        && matches!(
+            object.get("engine").and_then(Value::as_str),
+            Some("EEVEE" | "BLENDER_EEVEE_NEXT")
+        )
+    {
+        object.insert("engine".to_string(), json!("BLENDER_EEVEE"));
+    }
     for entry in for_command(command) {
         warnings.extend(entry.apply(object)?);
     }

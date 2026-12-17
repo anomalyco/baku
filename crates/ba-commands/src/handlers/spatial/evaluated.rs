@@ -310,6 +310,7 @@ pub(super) fn clearance(
     ctx: &mut CommandContext<'_>,
     params: &Value,
 ) -> Result<Value, CommandError> {
+    crate::eval::flush(ctx.engine, ctx.state)?;
     let contact = params["contact_mm"].as_f64().unwrap_or(0.5);
     let near = params["near_gap_mm"].as_f64().unwrap_or(5.);
     if near < contact {

@@ -1501,6 +1501,9 @@ pub fn specs_json() -> String {
         }
         out.push_str("{\"id\":");
         push_json_string(&mut out, spec.id);
+        if spec.context_requirement == ContextRequirement::ObjectMode {
+            out.push_str(",\"object_mode\":true");
+        }
         out.push_str(",\"label\":");
         push_json_string(&mut out, spec.label);
         out.push_str(",\"description\":");

@@ -661,13 +661,13 @@ fn error_message(
     let func = if fn_name.is_null() || fn_len == 0 {
         ""
     } else {
-        let slice = unsafe { std::slice::from_raw_parts(fn_name as *const u8, fn_len) };
+        let slice = unsafe { std::slice::from_raw_parts(fn_name.cast::<u8>(), fn_len) };
         std::str::from_utf8(slice).unwrap_or("")
     };
     let text = if desc.is_null() || desc_len == 0 {
         ""
     } else {
-        let slice = unsafe { std::slice::from_raw_parts(desc as *const u8, desc_len) };
+        let slice = unsafe { std::slice::from_raw_parts(desc.cast::<u8>(), desc_len) };
         std::str::from_utf8(slice).unwrap_or("")
     };
     format!("ufbx_write error ({error_type}) in {func}: {text}")
@@ -744,7 +744,7 @@ impl Scene {
     }
 
     pub fn fatal_error(&self) -> Option<String> {
-        let mut buf = [0i8; 256];
+        let mut buf = [0 as c_char; 256];
         let has = unsafe { ufbxw_shim_get_fatal_error(self.raw, buf.as_mut_ptr(), buf.len()) };
         if has {
             let text = unsafe { CStr::from_ptr(buf.as_ptr()) }
@@ -1849,7 +1849,7 @@ impl Scene {
         let c_path = cstring(path_str)?;
         let c_creator = override_creator.map(cstring).transpose()?;
         let creator_ptr = c_creator.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
-        let mut err = [0i8; 256];
+        let mut err = [0 as c_char; 256];
         let ok = unsafe {
             ufbxw_shim_save_file(
                 self.raw,
@@ -1882,7 +1882,7 @@ impl Scene {
         let creator_ptr = c_creator.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
         let mut data: *mut c_void = std::ptr::null_mut();
         let mut size: usize = 0;
-        let mut err = [0i8; 256];
+        let mut err = [0 as c_char; 256];
         let ok = unsafe {
             ufbxw_shim_save_memory(
                 self.raw,

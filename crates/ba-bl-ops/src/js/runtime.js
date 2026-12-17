@@ -336,12 +336,19 @@ function __bl_context(C, override_) {
   return ctx;
 }
 
+function __bl_switchable(mode) {
+  return ["EDIT", "SCULPT", "WEIGHT_PAINT", "VERTEX_PAINT", "TEXTURE_PAINT"].includes(mode);
+}
+
 function __bl_poll(id, C, D, override_) {
   const impl = __bl_impls.get(id);
   if (impl === undefined) {
     throw new Error("bl_ops: '" + id + "' is not registered");
   }
   if (typeof impl.poll !== "function") {
+    return true;
+  }
+  if (__bl_spec(id).object_mode && !override_ && __bl_active(C) && __bl_switchable(__bl_active(C).mode)) {
     return true;
   }
   return !!impl.poll(__bl_context(C, override_), D);
@@ -376,7 +383,23 @@ function __bl_call(id, C, D, kwargs, override_) {
     props[name] = __bl_coerce(id, prop, supplied[name]);
     given.add(name);
   }
-  const ctx = __bl_context(C, override_);
+  const active = spec.object_mode && !override_ && __bl_active(C);
+  const mode = active && active.mode;
+  if (!__bl_switchable(mode)) {
+    return __bl_execute(id, impl, __bl_context(C, override_), D, props, given);
+  }
+  const uid = active.session_uid;
+  const set = mode => __bl_bpy_().ops.object.mode_set({mode, toggle: false});
+  try {
+    set("OBJECT");
+    return __bl_execute(id, impl, __bl_context(C, override_), D, props, given);
+  } finally {
+    const current = __bl_active(C);
+    if (current && current.session_uid === uid && current.mode === "OBJECT") set(mode);
+  }
+}
+
+function __bl_execute(id, impl, ctx, D, props, given) {
   if (typeof impl.poll === "function" && !impl.poll(ctx, D)) {
     const error = new Error("Operator bpy.ops." + id + ".poll() failed, context is incorrect");
     error.code = "POLL_FAILED";

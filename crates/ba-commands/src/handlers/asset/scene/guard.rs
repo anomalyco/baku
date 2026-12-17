@@ -11,6 +11,97 @@ use super::rna::R;
 use super::{Handles, Result};
 use blender_sys::BlenderEngine;
 
+/// Modes with a live edit/sculpt/paint buffer that Blender can flush and resume.
+pub(crate) fn switchable(mode: &str) -> bool {
+    matches!(
+        mode,
+        "EDIT" | "SCULPT" | "WEIGHT_PAINT" | "VERTEX_PAINT" | "TEXTURE_PAINT"
+    )
+}
+
+/// Never retain an RNA object handle over an upload or a deletion. A new
+/// object with the same name is not the object whose mode we borrowed.
+pub(crate) struct ObjectModeGuard<'a> {
+    engine: &'a BlenderEngine,
+    original: Option<(i32, String)>,
+    _handles: Handles,
+}
+
+impl<'a> ObjectModeGuard<'a> {
+    pub(crate) fn enter(engine: &'a BlenderEngine) -> Result<Self> {
+        let mut guard = Self {
+            engine,
+            original: None,
+            _handles: Handles::acquire()?,
+        };
+        if let Some(ob) = Self::active()? {
+            let mode = ob.string("mode")?;
+            if switchable(&mode) {
+                guard.original = Some((ob.int("session_uid")?, mode));
+                super::set_mode(engine, "OBJECT")?;
+            }
+        }
+        Ok(guard)
+    }
+
+    fn active() -> Result<Option<R>> {
+        R::context()?
+            .ptr("view_layer")?
+            .ptr("objects")?
+            .opt("active")
+    }
+
+    pub(crate) fn restore(&mut self) -> Result<()> {
+        if let Some((uid, mode)) = &self.original {
+            let current = Self::active()?;
+            if current.map(|ob| ob.int("session_uid")).transpose()? != Some(*uid) {
+                let layer = R::context()?.ptr("view_layer")?.ptr("objects")?;
+                let Some(original) = layer
+                    .items()?
+                    .into_iter()
+                    .find(|ob| ob.int("session_uid") == Ok(*uid))
+                else {
+                    // Deleted or replaced, including a same-name replacement.
+                    self.original = None;
+                    return Ok(());
+                };
+                layer.set_ptr("active", Some(original))?;
+            }
+            if let Some(active) = Self::active()?
+                && active.string("mode")? == "OBJECT"
+            {
+                super::set_mode(self.engine, mode)?;
+            }
+        }
+        self.original = None;
+        Ok(())
+    }
+}
+
+impl Drop for ObjectModeGuard<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.restore() {
+            eprintln!("Cannot restore object mode: {error}");
+        }
+    }
+}
+
+#[test]
+fn only_flush_live_edit_buffers() {
+    for mode in [
+        "EDIT",
+        "SCULPT",
+        "WEIGHT_PAINT",
+        "VERTEX_PAINT",
+        "TEXTURE_PAINT",
+    ] {
+        assert!(switchable(mode));
+    }
+    for mode in ["POSE", "OBJECT", "SCULPT_CURVES", ""] {
+        assert!(!switchable(mode));
+    }
+}
+
 /// A temporary mesh an exporter must clear before restoring modifiers.
 struct TempMesh {
     owner: R,

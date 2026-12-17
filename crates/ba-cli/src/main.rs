@@ -245,6 +245,10 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
             return error.exit;
         }
     };
+    let restarted = can_start
+        && !recovered
+        && command != "session.ping"
+        && session::park_stale(&mut connection, &resolved);
     let ext_dir = ba_ext::env_extensions_project().map(|p| p.display().to_string());
     let request = |session: &session::Session| Request {
         id: Some("cli".to_string()),
@@ -254,11 +258,13 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         protocol: ba_protocol::PROTOCOL_VERSION,
         extensions: ext_dir.clone(),
     };
-    let mut result = connection.exchange(&request(&resolved));
-    if globals.socket.is_none()
-        && !globals.no_start
-        && matches!(&result,Ok(response) if response.error.as_ref().is_some_and(|e|
-            e.code==ba_protocol::ErrorCode::InvalidState && ba_supervisor::parking::refused(e.details.as_ref())))
+    // A clean upgrade and a concurrent idle park both hand off an
+    // unexecuted command. Resume through the same logical session path.
+    let result = (!restarted).then(|| connection.exchange(&request(&resolved)));
+    if restarted
+        || (can_start
+            && matches!(&result, Some(Ok(response)) if response.error.as_ref().is_some_and(|e|
+            e.code==ba_protocol::ErrorCode::InvalidState && ba_supervisor::parking::refused(e.details.as_ref()))))
     {
         drop(connection);
         let name = &resolved.session_id;
@@ -268,6 +274,9 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
             .and_then(|_| session::call_logical(globals, name, command, &params, None));
         return match retried {
             Ok(mut value) => {
+                if restarted && let Some(obj) = value.as_object_mut() {
+                    obj.insert("_restarted_stale_daemon".into(), Value::Bool(true));
+                }
                 if let Some(paths) = &image_paths {
                     paths.restore(&mut value);
                 }
@@ -284,6 +293,7 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
             }
         };
     }
+    let mut result = result.expect("only an upgrade skips the first exchange");
     // A connection that drops before the first reply means the daemon died (e.g. it was
     // just killed and its exiting threads still held the listener). A request that was
     // never fully written can't have run, so it is retried on the recovered session; one

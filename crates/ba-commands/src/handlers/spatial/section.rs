@@ -277,6 +277,7 @@ fn bounds(min: DVec2, max: DVec2) -> [f64; 4] {
 }
 
 pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    crate::eval::flush(ctx.engine, ctx.state)?;
     let object = params["object"].as_str().unwrap_or_default();
     let plane = Plane::parse(params)?;
     let ([mesh], _) = evaluated::read(ctx, params, [object])?;

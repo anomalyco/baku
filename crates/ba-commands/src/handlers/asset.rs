@@ -13,13 +13,19 @@ pub mod svg;
 pub mod uv_layout;
 
 /// Share the script's existing handle table with native scene edits.
-pub(crate) use scene::{Handles, guard::MeshScope, rna, shader, unit_scale_cm};
+pub(crate) use scene::{
+    Handles,
+    guard::{MeshScope, ObjectModeGuard},
+    rna, shader, unit_scale_cm,
+};
 
 use super::asset_gltf::{GltfFile, Staging};
 use crate::handlers::session::map_shim_err;
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
+#[cfg(feature = "script")]
+pub(crate) use scene::guard::switchable;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -413,12 +419,15 @@ fn scene_object_names(engine: &blender_sys::BlenderEngine) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn ensure_export_parent(path: &Path) -> Result<(), CommandError> {
+fn ensure_export_parent(
+    path: &Path,
+    dirs: &mut crate::file_rollback::CreatedDirs,
+) -> Result<(), CommandError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
     {
-        std::fs::create_dir_all(parent).map_err(|e| {
+        dirs.create(parent).map_err(|e| {
             CommandError::new(
                 ErrorCode::BlenderError,
                 format!(
@@ -600,20 +609,18 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
 
 fn export(ctx: &mut CommandContext<'_>, params: &Value, qa: bool) -> Result<Value, CommandError> {
     let started = Instant::now();
-    let (path_text, mut path) = required_path(params)?;
-    if qa {
-        path = super::command_files::Files::current().destination(&path)?;
-        if !matches!(AssetFormat::from_path(&path), Some(AssetFormat::Glb)) {
-            return Err(invalid(
-                "export.glb needs a .glb destination",
-                "Pass path ending in .glb.",
-            ));
-        }
-    }
-    if path.is_dir() {
+    crate::eval::flush(ctx.engine, ctx.state)?;
+    let (path_text, path) = required_path(params)?;
+    let files = if qa {
+        super::command_files::Files::current()
+    } else {
+        super::command_files::Files::export()
+    };
+    let path = files.destination(&path)?;
+    if qa && !matches!(AssetFormat::from_path(&path), Some(AssetFormat::Glb)) {
         return Err(invalid(
-            format!("Asset export path is a directory: '{}'", path.display()),
-            "Pass a file path including a supported extension, e.g. /tmp/hero.glb.",
+            "export.glb needs a .glb destination",
+            "Pass path ending in .glb.",
         ));
     }
     let format = resolve_format(params, &path)?;
@@ -692,38 +699,29 @@ fn export(ctx: &mut CommandContext<'_>, params: &Value, qa: bool) -> Result<Valu
     }
     // Capture the preimage before mkdir so script rollback also knows
     // which parents it owns. A caught error needs immediate cleanup.
-    let missing = if qa {
-        crate::file_rollback::missing_dirs(path.parent())
-    } else {
-        Vec::new()
-    };
-    let tracked = if qa {
-        ctx.state
-            .before_file_write(&path, ctx.config.file_rollback_max_bytes)?
-    } else {
-        None
-    };
+    let mut dirs = crate::file_rollback::CreatedDirs::default();
+    let mut tracked = Vec::new();
+    if let Some(key) = ctx
+        .state
+        .before_file_write(&path, ctx.config.file_rollback_max_bytes)?
+    {
+        tracked.push(key);
+    }
     let outcome = (|| {
-        ensure_export_parent(&path)?;
-        if qa && super::command_files::Files::current().destination(&path)? != path {
+        ensure_export_parent(&path, &mut dirs)?;
+        if files.destination(&path)? != path {
             return Err(invalid(
                 "Export destination changed while creating its directory",
                 "Retry with a stable output path.",
             ));
         }
-        // Every glTF export is written beside the destination first: measured, its textures capped
-        // and its budget checked there, then published; nothing is left behind otherwise.
-        let staging = match gltf {
-            true => Some(Staging::new(&path).map_err(|e| {
-                CommandError::new(ErrorCode::BlenderError, format!("Could not export: {e}"))
-                    .with_hint("Check that the destination's directory is writable.")
-            })?),
-            false => None,
+        // Stage the entire family (including e.g. OBJ materials) so a
+        // failed writer never displaces an earlier successful export.
+        let failed = |e: String| {
+            CommandError::new(ErrorCode::BlenderError, format!("Could not export: {e}"))
         };
-        let export_path = match &staging {
-            Some(staging) => staging.file().to_string_lossy().into_owned(),
-            None => path_text.clone(),
-        };
+        let staging = Staging::new(&path).map_err(failed)?;
+        let export_path = staging.file().to_string_lossy().into_owned();
         let request = ExportRequest {
             path: export_path,
             format,
@@ -753,7 +751,34 @@ fn export(ctx: &mut CommandContext<'_>, params: &Value, qa: bool) -> Result<Valu
             })?,
             _ => export_asset_via_blender(ctx.engine, &request)?,
         };
-        if let Some(staging) = staging {
+        // Blender reports numbered OBJ frames by their private paths.
+        // Return only paths that still exist after publication.
+        if let Some(outputs) = result.get_mut("files").and_then(Value::as_array_mut) {
+            for output in outputs {
+                if let Some(raw) = output.as_str()
+                    && let Ok(relative) =
+                        Path::new(raw).strip_prefix(staging.file().parent().unwrap())
+                {
+                    *output = json!(path.parent().unwrap().join(relative));
+                }
+            }
+        }
+        for output in staging.outputs(&path).map_err(failed)? {
+            if files.destination(&output)? != output {
+                return Err(invalid(
+                    "Export sidecar destination changed",
+                    "Use a stable output directory.",
+                ));
+            }
+            if output != path
+                && let Some(key) = ctx
+                    .state
+                    .before_file_write(&output, ctx.config.file_rollback_max_bytes)?
+            {
+                tracked.push(key);
+            }
+        }
+        if gltf {
             if qa {
                 let failed = |e: String| {
                     CommandError::new(ErrorCode::BlenderError, format!("GLB export: {e}"))
@@ -782,15 +807,12 @@ fn export(ctx: &mut CommandContext<'_>, params: &Value, qa: bool) -> Result<Valu
             }
             let (receipt, bytes) =
                 finish_gltf(staging.file(), web.max_texture_edge, web.budget.as_ref())?;
-            staging.publish(&path).map_err(|e| {
-                CommandError::new(ErrorCode::BlenderError, format!("Could not export: {e}"))
-                    .with_hint("Check that the destination's directory is writable.")
-            })?;
             if let Some(obj) = result.as_object_mut() {
                 obj.insert("bytes".to_string(), json!(bytes));
                 obj.insert("gltf".to_string(), receipt);
             }
         }
+        staging.publish(&path).map_err(failed)?;
         if let Some(obj) = result.as_object_mut() {
             obj.insert("path".to_string(), json!(path_text));
             obj.insert("format".to_string(), json!(format.name()));
@@ -802,12 +824,10 @@ fn export(ctx: &mut CommandContext<'_>, params: &Value, qa: bool) -> Result<Valu
         }
         Ok(result)
     })();
-    if outcome.is_err() {
-        for dir in missing.iter().rev() {
-            let _ = std::fs::remove_dir(dir);
-        }
+    if outcome.is_ok() {
+        dirs.commit();
     }
-    if let Some(key) = tracked {
+    for key in tracked {
         ctx.state.after_file_write(&key);
     }
     outcome

@@ -368,6 +368,20 @@ impl Staging {
         ))
     }
 
+    pub(crate) fn outputs(&self, dest: &Path) -> Result<Vec<PathBuf>, String> {
+        let mut files = Vec::new();
+        staged_files(&self.dir, Path::new(""), &mut files)?;
+        // An animated OBJ produces only numbered frame files and
+        // materials, not an unnumbered main file.
+        if files.is_empty() {
+            return Err("exporter did not produce any files".into());
+        }
+        Ok(files
+            .into_iter()
+            .map(|rel| parent_of(dest).join(rel))
+            .collect())
+    }
+
     pub(crate) fn file(&self) -> &Path {
         &self.file
     }
@@ -531,10 +545,13 @@ fn staged_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<(), S
     for entry in std::fs::read_dir(root.join(rel)).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let rel = rel.join(entry.file_name());
-        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if kind.is_dir() {
             staged_files(root, &rel, out)?;
-        } else {
+        } else if kind.is_file() {
             out.push(rel);
+        } else {
+            return Err(format!("not a regular staged output: {}", rel.display()));
         }
     }
     Ok(())

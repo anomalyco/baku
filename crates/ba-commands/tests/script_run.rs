@@ -985,3 +985,126 @@ fn mesh_upload_100k() {
         }
     });
 }
+
+#[test]
+fn scoped_sculpt_flushes_edit_mesh_and_preserves_mode_on_errors() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let result = s.script(r#"
+            bpy.ops.mesh.primitive_cube_add();
+            const ob=C.active_object;
+            ob.location=[4,0,0];
+            bpy.ops.object.mode_set({mode:"EDIT"});
+            const sculpt=await ba.mesh.sculpt_strokes({object:ob.name,space:"world",
+                strokes:[{op:"inflate",at:[5,1,1],radius:0.4,strength:0.03}]});
+            if (!bpy.ops.object.align.poll()) throw new Error("Object-mode guard unavailable");
+            bpy.ops.object.align({align_axis:["X"]});
+            const mode=C.mode;
+            try { await ba.mesh.sculpt_strokes({object:"absent",strokes:[{op:"inflate",at:[0,0,0],radius:1,strength:0.1}]}); } catch {}
+            const after=C.mode;
+            bpy.ops.object.mode_set({mode:"OBJECT"});
+            return [sculpt.vertices_affected,mode,after];
+        "#).unwrap();
+        assert_eq!(result["result"], json!([1, "EDIT_MESH", "EDIT_MESH"]));
+    });
+}
+
+#[test]
+fn scoped_frame_restores_unbound_camera_and_engine_on_success_and_failure() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        s.script(
+            r#"
+            for (const name of ["Zulu","Alpha"]) {
+                const ob=D.objects.new(name,D.cameras.new(name));
+                C.scene.collection.objects.link(ob);
+                ob.location=[0,0,5];
+            }
+            C.scene.camera=null;
+            C.scene.render.engine="BLENDER_EEVEE";
+        "#,
+        )
+        .unwrap();
+        let frame = json!({"width":16,"height":16,"samples":1,"attach":"none"});
+        let result = s.ok("render.frame", frame.clone());
+        assert_eq!(result["auto_camera"], "Alpha");
+        assert_eq!(result["fallback_engine"], "CYCLES");
+        assert_eq!(result["device"], "CPU");
+        let dir = tempfile::tempdir().unwrap();
+        for explicit in ["BLENDER_EEVEE", "EEVEE", "BLENDER_EEVEE_NEXT"] {
+            let mut params = frame.clone();
+            params["engine"] = json!(explicit);
+            params["path"] = json!(dir.path().join("new/failed/frame.png"));
+            let error = s.call("render.frame", params).unwrap_err();
+            assert!(error.message.contains("GPU"), "{error:?}");
+            assert!(!dir.path().join("new").exists());
+        }
+        assert_eq!(
+            s.script("return [C.scene.camera,C.scene.render.engine]")
+                .unwrap()["result"],
+            json!([null, "BLENDER_EEVEE"])
+        );
+    });
+}
+
+#[test]
+fn evaluated_reads_follow_same_script_moves_and_files_rollback() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let tmp = tempfile::tempdir().unwrap();
+        let result = s
+            .script(
+                r#"
+            bpy.ops.mesh.primitive_cube_add();
+            C.active_object.name="A";
+            bpy.ops.mesh.primitive_cube_add();
+            const b=C.active_object;
+            b.name="B"; b.location=[3,0,0];
+            const c=await ba.spatial.clearance({a:"A",b:"B"});
+            b.location.x=5;
+            const section=await ba.spatial.section({object:"B",axis:"x",value:5});
+            const lint=await ba.scene.lint({});
+            return [c.gap_mm,section.area,lint.errors];
+        "#,
+            )
+            .unwrap();
+        assert_eq!(result["result"][0], 1000);
+        assert_eq!(result["result"][1].as_f64(), Some(4.0));
+        assert!(result["result"][2].is_number());
+        let frames = s.ok(
+            "asset.export",
+            json!({
+                "path":tmp.path().join("numbered/shot.obj"),"frame_start":1,"frame_end":2
+            }),
+        );
+        let paths = frames["files"].as_array().unwrap();
+        assert_eq!(paths.len(), 2);
+        for path in paths {
+            let path = std::path::Path::new(path.as_str().unwrap());
+            assert!(path.is_file() && path.with_extension("mtl").is_file());
+        }
+        let library = tmp.path().join("assets/kit/library.blend");
+        let error = s
+            .call(
+                "script.run",
+                json!({"root":tmp.path(),"code":format!(r#"
+            await ba.asset.catalog({{path:{},create:["Kit"]}});
+            await ba.export.glb({{path:"out/sub/scene.glb"}});
+            throw new Error("rollback-marker");
+        "#,json!(library))}),
+            )
+            .unwrap_err();
+        assert!(error.message.contains("rollback-marker"), "{error:?}");
+        assert!(!tmp.path().join("out").exists());
+        assert!(!tmp.path().join("assets").exists());
+        let path = tmp.path().join("rejected/out/hero.glb");
+        let err = s
+            .call(
+                "asset.export",
+                json!({"path":path,"budget":{"triangles":1}}),
+            )
+            .unwrap_err();
+        assert!(err.message.contains("budget"), "{err:?}");
+        assert!(!tmp.path().join("rejected").exists());
+    });
+}

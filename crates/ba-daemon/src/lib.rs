@@ -430,7 +430,9 @@ pub fn serve_with_setup(
         );
     }
     if let Some((_, meta)) = &restore {
-        if meta["build"]["commit"] != env!("BA_BUILD_COMMIT") {
+        if meta["build"]["commit"] != env!("BA_BUILD_COMMIT")
+            && !(meta["dirty"] == false && meta["upgrade_to"] == env!("BA_BUILD_COMMIT"))
+        {
             return Err(
                 "SESSION_RESTORE_FAILED: checkpoint needs the original daemon build".into(),
             );

@@ -83,6 +83,8 @@ pub(crate) fn main() {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     println!("cargo:rustc-env=BA_BUILD_COMMIT={commit}");
+    let stamp = git(&root, &["show", "-s", "--format=%ct", "HEAD"]).unwrap_or_default();
+    println!("cargo:rustc-env=BA_COMMIT_TIME={stamp}");
     println!(
         "cargo:rustc-env=BA_BUILD_DATE={}",
         civil_date(secs / 86_400)

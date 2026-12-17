@@ -21,6 +21,17 @@ impl Files {
             roots: super::script::active_file_roots(),
         }
     }
+    /// Traditional exporters and D.libraries.catalog also accept an
+    /// explicit destination without script.run filesystem bindings.
+    /// When a root is supplied, resolve before reading or staging.
+    pub(super) fn export() -> Self {
+        Self {
+            #[cfg(feature = "script")]
+            roots: super::script::active_file_roots()
+                .filter(|roots| roots.root.is_some() || !roots.modules.is_empty()),
+        }
+    }
+
     pub(super) fn path(&self, path: &Path, write: bool) -> Result<PathBuf, CommandError> {
         #[cfg(feature = "script")]
         if let Some(roots) = &self.roots {

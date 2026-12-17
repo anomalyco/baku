@@ -2168,6 +2168,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         save_prerun(ctx, run)?;
         if let Some(edit) = run.location.take() {
             edit.apply()?;
+            crate::eval::mark(ctx.state, Pending::Tagged);
         }
         Ok(())
     }
@@ -4798,12 +4799,17 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             let result = if let Err(error) = ready {
                 Err(error)
             } else {
+                // Even a read-only host helper synchronizes the RNA
+                // binding below. Preserve any pending caller transform.
+                note_rna_writes(ctx);
                 if write {
-                    note_rna_writes(ctx);
                     ctx.state.dirty = true;
                 }
                 let result = work(ctx);
                 rna::sync(write);
+                if write {
+                    crate::eval::mark(ctx.state, Pending::Tagged);
+                }
                 result
             };
             record(stats, name, &result, location, started);
@@ -7254,6 +7260,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .unwrap_or(false);
             if !replaced {
                 rna::sync(true);
+                // Unlike a property write, an operator can tag Blender IDs
+                // without setting the RNA binding's write flag.
+                crate::eval::mark(ctx.state, Pending::Tagged);
             }
             result
         });

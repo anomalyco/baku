@@ -50,7 +50,7 @@ pub(crate) fn mark_if_deferred(state: &mut SessionState, reply: &serde_json::Val
 }
 /// Run the pending evaluation, if any.
 pub fn flush(engine: &BlenderEngine, state: &mut SessionState) -> Result<(), CommandError> {
-    let Some(kind) = state.eval_pending.take() else {
+    let Some(kind) = state.eval_pending else {
         return Ok(());
     };
     let frame = (kind == Pending::NewFrame)
@@ -61,6 +61,7 @@ pub fn flush(engine: &BlenderEngine, state: &mut SessionState) -> Result<(), Com
         // A sub-frame position would be lost by re-setting the frame: evaluate the tags only.
         None => engine.depsgraph_update(),
     }
+    .map(|()| state.eval_pending = None)
     .map_err(|e| {
         CommandError::new(
             ErrorCode::BlenderError,

@@ -1197,3 +1197,41 @@ fn retained_job_preview_survives_parking_and_wake() {
         assert_eq!(image(&call(&woken, "job.wait", args.clone())), expected);
     }
 }
+
+#[test]
+fn upgrade_only_parks_clean_idle_matching_generation() {
+    let root = Tmp::new("clean-upgrade");
+    let cleanup = Cleanup(manager(&root.0, false));
+    let mgr = &cleanup.0;
+    let name = NAMES[0];
+    let client = open(mgr, name);
+    let info = call(&client, "session.info", json!({}));
+    let params = json!({"build":info["build"]["commit"],"target":info["build"]["commit"],"session":name,"pid":info["pid"]});
+    let mut wrong = params.clone();
+    wrong["pid"] = json!(0);
+    assert_eq!(call(&client, "session.park_clean", wrong)["parked"], false);
+    script(&client, BUILD);
+    assert_eq!(call(&client, "session.info", json!({}))["dirty"], true);
+    assert_eq!(
+        call(&client, "session.park_clean", params.clone())["parked"],
+        false
+    );
+    assert_eq!(client.ping().unwrap()["pid"], info["pid"]);
+    assert_eq!(
+        script(&client, "return D.objects['ParkedCube'].location.x"),
+        1.25
+    );
+    call(
+        &client,
+        "session.save",
+        json!({"path":root.0.join("upgrade.blend")}),
+    );
+    assert_eq!(call(&client, "session.park_clean", params)["parked"], true);
+    ba_supervisor::parking::after_park(&mgr.runtime_root, name).unwrap();
+    let resumed = open(mgr, name);
+    assert_ne!(resumed.ping().unwrap()["pid"], info["pid"]);
+    assert_eq!(
+        script(&resumed, "return D.objects['ParkedCube'].location.x"),
+        1.25
+    );
+}

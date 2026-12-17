@@ -35,7 +35,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+struct Upgrade {
+    epoch: u64,
+    target: String,
+    reply: std::sync::mpsc::Sender<bool>,
+}
+
 struct Actor {
+    upgrade: Option<Upgrade>,
     observed: std::sync::Weak<handlers::watch::Snapshot>,
     engine: BlenderEngine,
     handlers: HandlerRegistry,
@@ -315,6 +322,19 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
             work: Work::Panel(_),
             ..
         } => handle_dispatch(actor, shared, msg),
+        ActorMsg::ParkClean {
+            epoch,
+            target,
+            reply,
+        } => {
+            if actor.upgrade.is_none() {
+                actor.upgrade = Some(Upgrade {
+                    epoch,
+                    target,
+                    reply,
+                });
+            }
+        }
         msg @ ActorMsg::Dispatch { .. } => {
             // A real message ends the session's idle advertisement before any of its work runs,
             // whether it arrived first or was drained after a Wake. A dispatch can queue and run
@@ -437,6 +457,7 @@ pub(crate) fn run(
     cmd_jobs::set_engine_ready(true);
 
     let mut actor = Actor {
+        upgrade: None,
         observed: Default::default(),
         engine,
         handlers: HandlerRegistry::new(),
@@ -498,20 +519,30 @@ pub(crate) fn run(
         if let Some(reason) = actor.unclaimed_exit(&shared) {
             break reason;
         }
-        if actor.should_idle_shutdown(&shared) {
-            if !(park_on_idle || opts.gpu) || shared.unclaimed().is_some() {
+        // Dropping an upgrade reply without sending means "declined".
+        // Never turn a failed upgrade into the idle shutdown path.
+        let upgrade = actor.upgrade.take();
+        if upgrade.is_some() || actor.should_idle_shutdown(&shared) {
+            if upgrade.is_none() && (!(park_on_idle || opts.gpu) || shared.unclaimed().is_some()) {
                 if shared.begin_idle_exit() {
                     break "idle timeout";
                 }
                 continue;
             }
-            let epoch = shared.work_sequence();
+            let epoch = upgrade
+                .as_ref()
+                .map_or_else(|| shared.work_sequence(), |request| request.epoch);
+            if upgrade.is_some()
+                && (!actor.is_idle(&shared) || actor.state.dirty || shared.unclaimed().is_some())
+            {
+                continue;
+            }
             let transition =
                 match ba_supervisor::parking::transition(&opts.runtime_root, &opts.session_id) {
                     Ok(lock) => lock,
                     Err(e) => {
                         log(&format!("parking refused: {e}"));
-                        if shared.begin_idle_exit() {
+                        if upgrade.is_none() && shared.begin_idle_exit() {
                             break "idle timeout";
                         }
                         continue;
@@ -521,7 +552,10 @@ pub(crate) fn run(
                 continue;
             }
 
-            if shared.work_sequence() != epoch || stopping(&actor, &shared) {
+            if shared.work_sequence() != epoch
+                || stopping(&actor, &shared)
+                || (upgrade.is_some() && (actor.state.dirty || !actor.is_idle(&shared)))
+            {
                 shared.abort_park();
                 continue;
             }
@@ -557,6 +591,12 @@ pub(crate) fn run(
                     }
                     let mut meta =
                         ba_commands::checkpoint::save(dir, &actor.engine, &mut actor.state)?;
+                    // Only this clean checkpoint may cross builds, and
+                    // only to the exact requested target. Ordinary parked
+                    // scenes remain pinned to their writer.
+                    if let Some(request) = &upgrade {
+                        meta["upgrade_to"] = json!(request.target);
+                    }
                     meta["gpu_capable"] = json!(opts.gpu);
                     meta["overrides"] = json!(handlers::config::session_overrides());
                     meta["job_history"] = history;
@@ -576,10 +616,18 @@ pub(crate) fn run(
                         ba_supervisor::parking::close(&opts.runtime_root, &opts.session_id)?;
                     }
                     handoff = Some(transition);
+                    if let Some(request) = upgrade {
+                        let _ = request.reply.send(true);
+                        break "clean upgrade";
+                    }
                     break "parked on idle timeout";
                 }
                 Err(reason) => {
                     log(&format!("parking refused: {reason}"));
+                    if upgrade.is_some() {
+                        shared.abort_park();
+                        continue;
+                    }
                     shared.stop_requested.store(true, Ordering::SeqCst);
                     break "idle timeout";
                 }

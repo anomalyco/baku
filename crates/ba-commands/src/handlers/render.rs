@@ -1094,6 +1094,23 @@ fn activate_cycles_gpu_device(eng: &BlenderEngine) -> Result<String, CommandErro
     ))
 }
 
+fn frame_engine(requested: Option<&str>, fallback: bool) -> Option<&str> {
+    match requested {
+        Some("BLENDER_EEVEE_NEXT" | "EEVEE") => Some("BLENDER_EEVEE"),
+        None if fallback => Some("CYCLES"),
+        engine => engine,
+    }
+}
+
+#[test]
+fn explicit_engines_never_fall_back() {
+    for eevee in ["EEVEE", "BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"] {
+        assert_eq!(frame_engine(Some(eevee), true), Some("BLENDER_EEVEE"));
+    }
+    assert_eq!(frame_engine(None, true), Some("CYCLES"));
+    assert_eq!(frame_engine(None, false), None);
+}
+
 /// The camera a render at `frame` goes through and where it comes from: the `camera` override,
 /// the camera-bound marker active at that frame, or scene.camera (null, null without any).
 fn camera_used(
@@ -2500,10 +2517,16 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             }
         }
     }
-    let engine = match &preview {
+    let requested = match &preview {
         Some((engine, _)) => Some(engine.as_str()),
         None => get_str(params, "engine")?,
     };
+    // The frame shim already scopes an engine override on every exit. Keep
+    // explicit engine/preset requests on the normal device admission path.
+    let fallback = !eng.gpu_enabled()
+        && requested.is_none()
+        && rna_str(eng, "scene.render.engine").as_deref() == Some("BLENDER_EEVEE");
+    let engine = frame_engine(requested, fallback);
     if let Some(e) = engine
         && !ALLOWED_ENGINES.contains(&e)
     {
@@ -2561,12 +2584,28 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             Ok::<_, CommandError>(camera)
         })
         .transpose()?;
-    let (camera_name, camera_source) = if view.is_some() {
+    let (mut camera_name, mut camera_source) = if view.is_some() {
         (None, Some("view"))
     } else {
         camera_used(eng, params, frame)?
     };
-    let camera = CameraOverride::apply(eng, params)?;
+    let camera = if camera_source.is_none() {
+        let name = super::scene::scene_view(eng)?
+            .of_type("CAMERA")
+            .into_iter()
+            .map(|ob| ob.name.clone())
+            .min()
+            .ok_or_else(|| {
+                CommandError::new(ErrorCode::InvalidState, "The scene has no camera")
+                    .with_hint("Add a camera or pass view:{location:[0,-5,2],target:[0,0,0]}.")
+            })?;
+        let guard = CameraOverride::through(eng, &name)?;
+        camera_name = Some(name);
+        camera_source = Some("auto");
+        Some(guard)
+    } else {
+        CameraOverride::apply(eng, params)?
+    };
     let film = FilmOverride::apply(eng, params)?;
     let _wireframe = (preset == "wireframe")
         .then(super::wireframe::WireframeOverride::apply)
@@ -2579,7 +2618,18 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         _ => ba_imaging::PngChannels::Rgb,
     };
     let attach = get_str(params, "attach")?.unwrap_or("full");
-    ensure_parent(&out)?;
+    let mut dirs = crate::file_rollback::CreatedDirs::default();
+    if let Some(parent) = out.parent() {
+        dirs.create(parent).map_err(|error| {
+            io_err(
+                format!(
+                    "Could not create output directory {}: {error}",
+                    parent.display()
+                ),
+                "Check that the path is writable and the disk has space.",
+            )
+        })?;
+    }
     let mut exr_receipt = None;
     let border = window::border(eng);
     let crop = rna_bool(eng, "scene.render.use_crop_to_border") == Some(true);
@@ -2778,6 +2828,12 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "stats": stats,
         "warnings": cpu_warning.iter().collect::<Vec<_>>(),
     });
+    if camera_source == Some("auto") {
+        result["auto_camera"] = json!(camera_name);
+    }
+    if fallback {
+        result["fallback_engine"] = json!("CYCLES");
+    }
     if let Some(Value::Object(fields)) = exr_receipt {
         result.as_object_mut().unwrap().extend(fields);
     }
@@ -2809,6 +2865,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     }
     // A style module that failed anywhere in this frame's render fails the command.
     check_freestyle(eng)?;
+    dirs.commit();
     Ok(result)
 }
 
