@@ -180,8 +180,8 @@ pub(super) fn run(
                 }
                 for (j, source) in sources.iter_mut().enumerate() {
                     if let Source::Rig(rig) = source {
-                        let slot = gpu::solver_slot(ctx.config).ok();
-                        let (meshes, used) = rig.finish(slot.is_some());
+                        let slot = gpu::opportunistic_slot(ctx.config);
+                        let (meshes, used) = rig.finish(slot.is_ok());
                         if used {
                             gpu_meshes.insert(&req.names[j]);
                         }

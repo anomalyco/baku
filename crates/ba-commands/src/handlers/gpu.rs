@@ -711,10 +711,7 @@ pub(super) fn solver_slot(config: &BaConfig) -> Result<SolverSlot, CommandError>
     Ok(SolverSlot(true))
 }
 
-fn acquire_with(pending: Option<Settings>) -> Result<(), CommandError> {
-    let Some(settings) = pending else {
-        return Ok(());
-    };
+fn slot_request(settings: &Settings) -> (SlotRequest, u64) {
     let mut request = SlotRequest::new(settings.slots, settings.min_free_mib, &settings.prefix);
     request.holder = SESSION.get().cloned();
     request.holder_lock = LIFE_LOCK.get().cloned();
@@ -723,6 +720,35 @@ fn acquire_with(pending: Option<Settings>) -> Result<(), CommandError> {
     // What this render may still allocate: the expected peak minus what this process holds.
     let peak = expected_peak_mib();
     request.expected_mib = peak.saturating_sub((settings.used)().unwrap_or(0));
+    (request, peak)
+}
+
+/// Clearance already has the Blender fallback in hand. Take the normal
+/// admission path (fair queue, live caps and VRAM reservations), withdrawing
+/// on the first wait rather than blocking a pose edit behind a render.
+/// Ok(None) means admission is disabled or the enclosing command owns it.
+pub(super) fn opportunistic_slot(config: &BaConfig) -> Result<Option<Admission>, AcquireError> {
+    if SCOPE.with(|s| {
+        s.borrow()
+            .as_ref()
+            .is_some_and(|scope| scope.held.is_some())
+    }) {
+        return Ok(None);
+    }
+    settings(config, true).map(try_admission).transpose()
+}
+
+fn try_admission(settings: Settings) -> Result<Admission, AcquireError> {
+    let (request, _) = slot_request(&settings);
+    // acquire checks cancellation only after an unsuccessful admission.
+    gpu_slot::acquire(&request, &mut { settings.probe }, || true, |_| {})
+}
+
+fn acquire_with(pending: Option<Settings>) -> Result<(), CommandError> {
+    let Some(settings) = pending else {
+        return Ok(());
+    };
+    let (request, peak) = slot_request(&settings);
     let mut probe = settings.probe;
     let started = std::time::Instant::now();
     let meter = METER.with(|m| m.borrow().clone());
@@ -1083,6 +1109,18 @@ mod tests {
             used: || None,
         };
         (settings, Tmp(dir))
+    }
+
+    #[test]
+    fn opportunistic_work_withdraws_when_busy_and_releases_on_drop() {
+        let (settings, _tmp) = test_settings("opportunistic", 1);
+        let first = try_admission(settings.clone()).unwrap();
+        assert!(matches!(
+            try_admission(settings.clone()),
+            Err(AcquireError::Cancelled { .. })
+        ));
+        drop(first);
+        let _again = try_admission(settings).unwrap();
     }
 
     /// The reservations in a slot prefix's queue directory, as other processes read them (MiB).

@@ -193,7 +193,10 @@ pub(super) fn clearance_spec() -> CommandSpec {
                 "frame":frame,"pair":{"type":"integer"},"state":state,"gap_mm":{"type":"number","minimum":0},"signed_distance_mm":{"type":"number"}
             }}}
         }}]}),
-        examples: vec![CommandExample{params:json!({"a":"Foot","b":"Floor"}),note:"Check whether the foot floats.".into()}],
+        examples: vec![
+            CommandExample{params:json!({"a":"Foot","b":"Floor"}),note:"Check whether the foot floats.".into()},
+            CommandExample{params:json!({"pairs":[{"a":"Foot","b":"Floor"},{"a":"Foot","b":"Pipe"}],"frame_start":1,"frame_end":36}),note:"Check all contacts in one sweep; inspect failing_frames.".into()},
+        ],
         mutating: false,
         scene_write: crate::schema::SceneWrite::Never,
         returns_image: false,
