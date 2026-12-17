@@ -2999,9 +2999,11 @@ mod tests {
         let original = previous.to_path_buf();
         std::fs::write(&original, b"other").unwrap();
         let mut batch = MapBatch::default();
-        batch
-            .installed
-            .push((dir.path().to_owned(), Some(previous)));
+        batch.installed.push(Installed {
+            path: dir.path().to_owned(),
+            backup: Some(previous),
+            identity: crate::file_rollback::file_identity(&dest).unwrap(),
+        });
         drop(batch);
         assert_eq!(std::fs::read(original).unwrap(), b"other");
     }
