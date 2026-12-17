@@ -3,7 +3,6 @@
 //! without `new` and a flat matrix_world goes straight into Matrix(): m[r][c], .translation,
 //! .to_euler(), .decompose(), .inverted() and .toFlat(). An error in the program is still
 //! located on the program's own line.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};

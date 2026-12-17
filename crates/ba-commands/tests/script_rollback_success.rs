@@ -1,5 +1,4 @@
 //! Temporary script runs use the atomic transaction without a named snapshot.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};

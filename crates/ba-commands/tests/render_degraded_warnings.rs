@@ -13,6 +13,9 @@ use std::sync::Arc;
 
 #[test]
 fn degraded_warnings_follow_rendered_frames_and_strict_keeps_files() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).unwrap();
     eng.file_reset(32, 24, 1, 24).unwrap();
     eng.op_call_json("OBJECT_OT_camera_add", r#"{"location":[0,0,6]}"#, None)

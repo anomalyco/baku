@@ -1,6 +1,5 @@
 //! A zero scale at the current frame can be intentional. Both health reports should
 //! point only at axes left at zero without animation.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;

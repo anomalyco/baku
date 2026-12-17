@@ -7,7 +7,6 @@
 //! deterministic semantic digest (`blend_digest`), never with saved pointer addresses; a copy or
 //! metadata that changed after the park is refused. GPU-free, on the shared engine. No render,
 //! no GPU.
-#![cfg(feature = "script")]
 
 use ba_commands::blend_digest::digest_blend_ids;
 use ba_commands::{HandlerRegistry, SessionState, checkpoint};

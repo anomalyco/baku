@@ -1,7 +1,6 @@
 //! Regression tests for SF1 (separator-neutral `blend_digest` with stock Blender `clean_paths()`)
 //! and the three C++ NITs (`ba_shim.cc` POSIX path split, `ba_shim_health.cc` single-stat FIFO
 //! check). GPU-free; requires the `script` feature for the JS RNA scene builder.
-#![cfg(feature = "script")]
 
 use ba_commands::blend_digest::{diff_id_digests, digest_blend, digest_blend_ids};
 use ba_commands::{HandlerRegistry, SessionState};
@@ -632,7 +631,7 @@ fn nit1_posix_program_path_with_backslash_resolves_system_resources() {
     let out = std::process::Command::new(&exe)
         .args([
             "--exact",
-            "nit1_posix_program_path_with_backslash_resolves_system_resources",
+            "clean_paths_and_nits::nit1_posix_program_path_with_backslash_resolves_system_resources",
             "--nocapture",
         ])
         .env_remove("BLENDER_SYSTEM_RESOURCES")

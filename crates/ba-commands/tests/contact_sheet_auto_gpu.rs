@@ -8,20 +8,21 @@
 //!
 //! cargo test -p ba-commands --test contact_sheet_auto_gpu -- --ignored --test-threads=1
 
-#![cfg(feature = "script")]
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 
-mod support;
+use crate::support;
 use support::key_two;
 
 #[test]
 #[ignore = "needs GPU"]
 fn contact_sheet_chooses_what_the_scene_has() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(true).expect("ba_init(GPU) failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();

@@ -1,6 +1,5 @@
 //! script.run's script layer: confined text files (fs), the digest a run returns (what changed,
 //! problems with fixes, files) and failures that say where and what to do next.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};

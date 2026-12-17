@@ -11,7 +11,6 @@
 //! `svg_util_test.py`'s cases run as Rust tests over the ported helpers, the operator's poll and
 //! its `schema.search`/`schema.describe` metadata are checked against the live stock RNA, and
 //! the file closes with an alternating-pairs performance comparison and a 30-import soak.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;

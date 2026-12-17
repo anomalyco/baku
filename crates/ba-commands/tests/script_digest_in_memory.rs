@@ -2,7 +2,6 @@
 //! file_save_exact_bytes) instead of a saved file read back: those bytes must be the file's,
 //! byte for byte, wherever the copy is placed, so the rollback copy and `changed` stay as they
 //! were.
-#![cfg(feature = "script")]
 
 use std::path::PathBuf;
 

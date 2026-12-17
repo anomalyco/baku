@@ -2,7 +2,6 @@
 //! lights, cameras, modifier parameters, scene settings) and never claims "unchanged" when
 //! it could not read the pre-run scene. `files` lists the outputs a run wrote and leaves out
 //! the paths it only read or kept internally.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};

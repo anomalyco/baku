@@ -2,7 +2,6 @@
 //! camera.fit with include_children (an armature stands for the meshes it deforms) and
 //! scene.overlaps with include_children / ignore_same_hierarchy. Expected values are analytic.
 //! GPU-free. The rig is built through script.run's bpy binding (no armature command survives).
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -108,6 +107,9 @@ fn pair(a: &str, b: &str) -> (String, String) {
 
 #[test]
 fn hierarchy_options_on_a_rigged_figure() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let mut t = T {
         eng: BlenderEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),

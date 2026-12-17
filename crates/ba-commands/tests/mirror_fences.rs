@@ -12,7 +12,6 @@
 //! wrong geometry with a success. It must fence instead. This test fails on the pre-fix code
 //! (the coordinate write reports one change) and holds once `vertices()` refuses Edit mode.
 //! CPU only: no render, no GPU; the nested case answers with a stub executor.
-#![cfg(feature = "script")]
 
 use ba_commands::render_executor::{self, Outcome, RenderExecutor, Scene, Task};
 use ba_commands::{HandlerRegistry, SessionState, blend_digest, render_flush};

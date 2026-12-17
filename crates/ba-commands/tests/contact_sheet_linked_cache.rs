@@ -1,8 +1,6 @@
 //! The shot tile cache tells a linked datablock from its library override of the same name.
 //! Cycles on the CPU (preset scene), so it runs without a GPU.
 
-#![cfg(feature = "script")]
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};
 use ba_spec::SpecRegistry;
@@ -85,6 +83,9 @@ fn rgb(path: &Path) -> image::RgbImage {
 
 #[test]
 fn swapping_a_linked_collection_for_its_override_misses_the_tile_cache() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();

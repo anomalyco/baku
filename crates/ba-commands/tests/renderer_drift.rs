@@ -13,8 +13,6 @@
 //!
 //! cargo test -p ba-commands --test renderer_drift -- --ignored --test-threads=1
 
-#![cfg(feature = "script")]
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode, GpuMode};
 use ba_spec::SpecRegistry;
@@ -184,6 +182,9 @@ fn assert_eq_with_diff(after: &Value, before: &Value, what: &str) {
 #[test]
 #[ignore = "needs GPU"]
 fn render_calls_restore_the_scene_exactly() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let mut h = Harness::new("restore");
     h.ok("session.reset", json!({"width": 64, "height": 36}));
     h.ok("script.run", json!({"code": SCENE}));

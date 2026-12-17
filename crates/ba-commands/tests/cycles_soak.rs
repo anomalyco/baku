@@ -3,8 +3,6 @@
 //! atomic script rollbacks, engine switches, saves and reopens, checking for
 //! crashes and unbounded memory leaks.
 
-#![cfg(feature = "script")]
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -23,6 +21,9 @@ fn current_rss_kib() -> Option<u64> {
 
 #[test]
 fn native_cycles_soak_sessions_renders_rollbacks() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let iterations: usize = std::env::var("BA_CYCLES_SOAK_ITERS")
         .ok()
         .and_then(|s| s.parse().ok())

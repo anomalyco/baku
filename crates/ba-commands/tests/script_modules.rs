@@ -1,6 +1,5 @@
 //! script.run module imports from read-only module paths, and the source cap. GPU-free, on the
 //! process's shared engine.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};

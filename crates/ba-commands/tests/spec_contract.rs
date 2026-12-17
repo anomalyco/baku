@@ -62,6 +62,9 @@ const COMMANDS: &[&str] = &[
 
 #[test]
 fn all_specs_match_handlers_and_dispatch_gpu_free() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let specs = SpecRegistry::load_all();
     let handlers = HandlerRegistry::new();
 

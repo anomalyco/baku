@@ -1,7 +1,6 @@
 //! A .py startup module cannot put an operator into Baku's lib: there is no Python interpreter to
 //! import it, so the module never runs and its operator does not exist. Its own binary: the
 //! environment variable must be set before Blender starts. GPU-free.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -11,6 +10,9 @@ use serde_json::{Value, json};
 
 #[test]
 fn a_startup_python_module_registers_nothing() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let dir = std::env::temp_dir().join(format!("ba-no-python-foreign-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("startup")).unwrap();

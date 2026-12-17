@@ -2,7 +2,6 @@
 //! symbol in libbaku or in the OpenUSD it loads. Nothing in Baku runs Python, so the exporters
 //! that Blender writes in Python are native here (asset.export's glTF and FBX crates), and this
 //! test proves they work with zero CPython present. GPU-free.
-#![cfg(all(unix, feature = "script"))]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -166,6 +165,9 @@ fn library_search_path(path: &Path) -> Vec<String> {
 
 #[test]
 fn the_lib_ships_no_cpython_and_the_exporters_are_native() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let lib_dir = lib_dir();
 
     // No bundled interpreter, at any of the paths Blender's own install would use.

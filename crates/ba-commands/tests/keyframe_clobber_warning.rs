@@ -4,7 +4,6 @@
 //! animation comes out flat. script.run warns, naming the object, the data_path with its index
 //! and the frames; the right order (frame_set, then set, then key; or a key at an explicit frame)
 //! and a value held on purpose do not warn. GPU-free, on the shared engine.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;

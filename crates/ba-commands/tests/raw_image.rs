@@ -1,4 +1,3 @@
-#![cfg(feature = "script")]
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;

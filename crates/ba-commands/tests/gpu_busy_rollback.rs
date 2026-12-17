@@ -5,7 +5,6 @@
 //!
 //! No GPU: the session renders on the CPU with config.gpu_slots_for_cpu_renders, and the test
 //! holds the only slot of its own prefix itself, so the render queues. Run with --test-threads=1.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;

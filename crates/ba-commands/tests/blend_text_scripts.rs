@@ -1,7 +1,6 @@
 //! .blend text blocks: a file's Psychoscript in Text datablocks (bpy.data.texts) runs through
 //! the confined VM, by name (script.run {text}) or on open (session.open {run_scripts: true});
 //! Python blocks never do. GPU-free, on the shared engine (blender_sys::shared_engine).
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};

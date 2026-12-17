@@ -5,8 +5,6 @@
 //!
 //! cargo test -p ba-commands --test render_overrides_gpu -- --ignored --test-threads=1
 
-#![cfg(feature = "script")]
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -53,6 +51,9 @@ fn centre_colour(path: &str) -> usize {
 #[test]
 #[ignore = "needs GPU"]
 fn preview_camera_override_is_per_call() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(true).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();

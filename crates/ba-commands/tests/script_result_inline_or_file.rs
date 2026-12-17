@@ -3,8 +3,6 @@
 //! session's scratch dir holding exactly the whole value, with `result_bytes` its size. MCP passes
 //! the same on, in structuredContent and in its text.
 
-#![cfg(feature = "script")]
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -13,6 +11,9 @@ use serde_json::{Value, json};
 
 #[test]
 fn script_result_is_inline_or_in_a_file() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();

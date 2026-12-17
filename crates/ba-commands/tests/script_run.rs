@@ -1,7 +1,6 @@
 //! script.run: a JavaScript program calls ba commands in-process (cargo feature "script"),
 //! with the socket's validation and errors, counted calls, logs and limits. GPU-free. Tests run
 //! on parallel harness threads against the process's one engine (blender_sys::shared_engine).
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};

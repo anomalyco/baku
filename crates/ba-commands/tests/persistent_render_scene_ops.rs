@@ -4,8 +4,6 @@
 //! headless mutation counter); otherwise a warm render keeps the old object set. Cycles CPU
 //! only, so it runs without a GPU.
 
-#![cfg(feature = "script")]
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -156,6 +154,9 @@ fn check_op(h: &mut Harness, label: &str, op: impl FnOnce(&mut Harness)) {
 
 #[test]
 fn warm_render_picks_up_objects_from_every_create_path() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let dir = std::env::temp_dir().join(format!("ba_persist_ops_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

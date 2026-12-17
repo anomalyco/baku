@@ -107,6 +107,8 @@ struct Pending {
     layers: Vec<(Option<String>, Arc<Vec<f32>>)>,
     reflected: bool,
     exemptions: Vec<Vec<bool>>,
+    material_indices: Vec<i32>,
+    textured: Vec<bool>,
 }
 
 impl Pending {
@@ -222,6 +224,12 @@ impl Pending {
             corners: Arc::clone(&local.corners),
             layers,
             exemptions,
+            material_indices: bindings.indices,
+            textured: bindings
+                .slots
+                .iter()
+                .map(|s| s.as_ref().is_some_and(|m| !m.textures.is_empty()))
+                .collect(),
             reflected: world.determinant() < 0.,
         })
     }
@@ -230,6 +238,9 @@ impl Pending {
     fn analyze(&mut self, compact: bool) {
         let out = &mut self.mesh;
         for ((name, uv), mask) in self.layers.drain(..).zip(self.exemptions.drain(..)) {
+            if !mask.is_empty() && mask.iter().all(|&skip| skip) {
+                continue;
+            }
             let corners = self.corners.as_chunks::<3>().0;
             let tex = |i: usize| {
                 corners[i].map(|j| {
@@ -240,9 +251,16 @@ impl Pending {
             let get = |i| (out.triangle(i), tex(i));
             // Specialize the unassigned fast path: no shader branch per distorted face.
             let issues = if mask.is_empty() {
-                uv::analyze(corners.len(), get, compact, |_| false)
+                uv::analyze(corners.len(), get, compact, &[], |_| false)
             } else {
-                uv::analyze(corners.len(), get, compact, |i| mask[i])
+                let groups = uv::islands(
+                    &out.faces,
+                    tex,
+                    &self.material_indices,
+                    &self.textured,
+                    &mask,
+                );
+                uv::analyze(corners.len(), get, compact, &groups, |i| mask[i])
             };
             if !issues.is_empty() {
                 out.issues.push((name, issues));
@@ -320,20 +338,28 @@ fn animated(ob: R) -> Result<bool, String> {
     Ok(false)
 }
 
+// Two instances of the same group can bind different vector sources.
+fn socket_path(socket: R, groups: &[R]) -> (u64, Vec<u64>) {
+    (
+        socket.0.to_bits(),
+        groups.iter().map(|g| g.0.to_bits()).collect(),
+    )
+}
+
 // The empty name denotes the default UV. Track sockets, not just nodes:
 // Generated and UV may both come from the same Texture Coordinate node.
-fn vector_sources(vector: R, required: &mut BTreeSet<String>) -> Result<(), String> {
+fn vector_sources(vector: R, groups: &[R], required: &mut BTreeSet<String>) -> Result<(), String> {
     if !shader::is_linked(vector) {
         required.insert(String::new());
         return Ok(());
     }
-    let mut pending = vec![vector];
+    let mut pending = vec![(vector, groups.to_vec())];
     let mut seen = HashSet::new();
-    while let Some(input) = pending.pop() {
-        let Some(feed) = shader::trace_back(input) else {
+    while let Some((input, mut groups)) = pending.pop() {
+        let Some(feed) = shader::trace_in(input, &mut groups) else {
             continue;
         };
-        if !seen.insert(feed.socket.0.to_bits()) {
+        if !seen.insert(socket_path(feed.socket, &groups)) {
             continue;
         }
         match shader::node_kind(feed.node).as_str() {
@@ -348,7 +374,8 @@ fn vector_sources(vector: R, required: &mut BTreeSet<String>) -> Result<(), Stri
             _ => pending.extend(
                 shader::sockets(feed.node, "inputs")
                     .into_iter()
-                    .filter(|&s| shader::is_linked(s) && shader::sock_type(s) != "SHADER"),
+                    .filter(|&s| shader::is_linked(s) && shader::sock_type(s) != "SHADER")
+                    .map(|s| (s, groups.clone())),
             ),
         }
     }
@@ -369,6 +396,7 @@ struct Shader {
     // Unknown coordinate transforms retain geometric diagnostics.
     textures: Vec<(String, Option<R>, bool)>,
     uv_procedural: bool,
+    attributes: Vec<String>,
 }
 
 #[derive(Default)]
@@ -465,7 +493,15 @@ fn required_uvs(
             Arc::default()
         };
         required.extend(shader.required.iter().cloned());
-        bindings.slots.push(Some(shader));
+        // A shared tree can read a color layer on one mesh and a UV attribute on another.
+        let mut known = true;
+        for name in &shader.attributes {
+            if mesh.ptr("color_attributes")?.named(name)?.is_none() {
+                known = false;
+                break;
+            }
+        }
+        bindings.slots.push(known.then_some(shader));
     }
     Ok((required, bindings))
 }
@@ -494,31 +530,34 @@ fn shader_uvs(tree: R) -> Result<Shader, String> {
                 && n.boolean("is_active_output").unwrap_or(false)
         })
         .flat_map(|n| shader::sockets(n, "inputs"))
+        .map(|s| (s, Vec::new()))
         .collect();
     let mut seen = std::collections::HashSet::new();
-    while let Some(socket) = pending.pop() {
-        let Some(feed) = shader::trace_back(socket) else {
+    while let Some((socket, mut groups)) = pending.pop() {
+        let Some(feed) = shader::trace_in(socket, &mut groups) else {
             continue;
         };
         let node = feed.node;
-        if !seen.insert(feed.socket.0.to_bits()) || node.boolean("mute").unwrap_or(false) {
+        if !seen.insert(socket_path(feed.socket, &groups)) || node.boolean("mute").unwrap_or(false)
+        {
             continue;
         }
         let kind = shader::node_kind(node);
         if kind == "ShaderNodeUVMap"
             || (kind == "ShaderNodeTexCoord" && feed.socket.string("name")? == "UV")
-            || matches!(kind.as_str(), "ShaderNodeAttribute" | "ShaderNodeGroup")
         {
             shader.uv_procedural = true;
+        } else if kind == "ShaderNodeAttribute" {
+            shader.attributes.push(node.string("attribute_name")?);
         }
         if kind == "ShaderNodeTexImage"
             && let Some(image) = node.opt("image")?
             && let Some(v) = shader::input(node, "Vector")
         {
             let mut names = BTreeSet::new();
-            vector_sources(v, &mut names)?;
+            vector_sources(v, &groups, &mut names)?;
             let direct = !shader::is_linked(v)
-                || shader::trace_back(v).is_some_and(|f| {
+                || shader::trace_in(v, &mut groups.clone()).is_some_and(|f| {
                     matches!(
                         shader::node_kind(f.node).as_str(),
                         "ShaderNodeUVMap" | "ShaderNodeTexCoord"
@@ -540,7 +579,11 @@ fn shader_uvs(tree: R) -> Result<Shader, String> {
                 continue;
             }
         }
-        pending.extend(shader::sockets(node, "inputs"));
+        pending.extend(
+            shader::sockets(node, "inputs")
+                .into_iter()
+                .map(|s| (s, groups.clone())),
+        );
     }
     Ok(shader)
 }

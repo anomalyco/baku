@@ -18,7 +18,6 @@
 //! (`ba_mcp::tools::output_schema`), which strict MCP clients enforce.
 //!
 //! The fixture is built through script.run's bpy binding, so the file needs the "script" feature.
-#![cfg(feature = "script")]
 
 use ba_commands::handlers::config::set_config_path_override;
 use ba_commands::{HandlerRegistry, SessionState};
@@ -174,6 +173,9 @@ fn run_example(
 
 #[test]
 fn every_safe_command_result_matches_its_result_schema() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let dir = std::env::temp_dir().join(format!(
         "ba-spec-results-{}-{}",
         std::process::id(),

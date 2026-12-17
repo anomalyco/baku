@@ -240,3 +240,71 @@ fn intrinsic_mapping_requires_identity_for_swatches() {
         }
     });
 }
+
+#[test]
+fn vertex_color_is_exempt_until_the_shader_also_uses_uvs() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(r#"
+            const me=D.meshes.new("Mesh");me.from_pydata([[0,0,0],[1,0,0],[0,1,0]],[],[[0,1,2]]);
+            C.scene.collection.objects.link(D.objects.new("Wall",me));
+            me.color_attributes.new({name:"Paint",type:"BYTE_COLOR",domain:"CORNER"});
+            for(const l of me.uv_layers.new({name:"UV"}).uv)l.vector=[.25,.25];
+            const m=D.materials.new("M");m.use_nodes=true;me.materials.append(m);
+            const nt=m.node_tree, attr=nt.nodes.new("ShaderNodeAttribute");attr.attribute_name="Paint";
+            nt.links.new(attr.outputs["Color"],nt.nodes.get("Principled BSDF").inputs["Base Color"]);
+        "#);
+        assert_eq!(s.ok("scene.lint", json!({}))["findings"], json!([]));
+        s.js(r#"
+            const nt=D.materials["M"].node_tree, uv=nt.nodes.new("ShaderNodeTexCoord");
+            nt.links.new(uv.outputs["UV"],nt.nodes.get("Principled BSDF").inputs["Roughness"]);
+        "#);
+        assert_eq!(
+            s.ok("scene.lint", json!({}))["findings"][0]["kind"],
+            "uv_collapsed"
+        );
+    });
+}
+
+#[test]
+fn vertex_color_does_not_hide_uv_inputs_of_nested_shader_instances() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        let result = s.js(r#"
+            const me=D.meshes.new("Mesh");me.from_pydata([[0,0,0],[1,0,0],[0,1,0]],[],[[0,1,2]]);
+            C.scene.collection.objects.link(D.objects.new("Panel",me));
+            me.color_attributes.new({name:"Paint",type:"BYTE_COLOR",domain:"CORNER"});
+            for(const loop of me.uv_layers.new({name:"UV"}).uv)loop.vector=[.5,.5];
+            const m=D.materials.new("M");m.use_nodes=true;me.materials.append(m);
+            const nt=m.node_tree, attr=nt.nodes.new("ShaderNodeAttribute");attr.attribute_name="Paint";
+            const bsdf=nt.nodes.get("Principled BSDF");
+            nt.links.new(attr.outputs["Color"],bsdf.inputs["Base Color"]);
+            function group(parent) {
+             const g=D.node_groups.new("Nested","ShaderNodeTree");
+             for(const io of ["INPUT","OUTPUT"])g.interface.new_socket({name:"Value",in_out:io,socket_type:"NodeSocketVector"});
+             const src=g.nodes.new("NodeGroupInput"),dst=g.nodes.new("NodeGroupOutput");
+             const instance=parent.nodes.new("ShaderNodeGroup");instance.node_tree=g;
+             return {g,src,dst,instance};
+            }
+            const a=group(nt),b=group(a.g);
+            const noise=b.g.nodes.new("ShaderNodeTexNoise");
+            b.g.links.new(b.src.outputs[0],noise.inputs["Vector"]);
+            b.g.links.new(noise.outputs["Color"],b.dst.inputs[0]);
+            a.g.links.new(a.src.outputs[0],b.instance.inputs[0]);
+            a.g.links.new(b.instance.outputs[0],a.dst.inputs[0]);
+            nt.links.new(a.instance.outputs[0],bsdf.inputs["Roughness"]);
+            const before=await ba.scene.lint({});
+            nt.links.new(nt.nodes.new("ShaderNodeTexCoord").outputs["UV"],a.instance.inputs[0]);
+            const after=await ba.scene.lint({});
+            const img=b.g.nodes.new("ShaderNodeTexImage");
+            img.image=D.images.new("Grid",8,8,{float_buffer:true}); img.image.pixels[4*(4*8+4)]=1;
+            b.g.links.new(b.src.outputs[0],img.inputs["Vector"]);
+            b.g.links.new(img.outputs["Color"],b.dst.inputs[0]);
+            return [before,after,await ba.scene.lint({})];
+        "#);
+        assert_eq!(result[0]["findings"], json!([]));
+        for i in [1, 2] {
+            assert_eq!(result[i]["findings"][0]["kind"], "uv_collapsed", "{result}");
+        }
+    });
+}

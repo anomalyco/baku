@@ -4,8 +4,6 @@
 //! One Blender per process, so the scene cases share one test; the build notice helper is
 //! pure and runs on its own.
 
-#![cfg(feature = "script")]
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, Response};
 use ba_spec::SpecRegistry;
@@ -128,6 +126,9 @@ fn daemon_build_mismatch_is_reported_not_blocking() {
 
 #[test]
 fn ortho_fit_centres_blank_images_and_compositor_warning() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let mut t = T {
         eng: BlenderEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),

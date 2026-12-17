@@ -1,6 +1,7 @@
 //! The shim reports crossing counts and bounds, not segments or distances.
 //! Index the same evaluated triangles lazily for those measurements.
 mod clearance;
+mod open;
 use glam::{DVec3 as Point, DVec4};
 
 pub(super) type Tri = [Point; 3];
@@ -265,7 +266,10 @@ fn segment(a: Tri, b: Tri) -> Option<(Point, Point)> {
     let [b0, b1] = slice(b, db);
     let lo = if a0.dot(dir) > b0.dot(dir) { a0 } else { b0 };
     let hi = if a1.dot(dir) < b1.dot(dir) { a1 } else { b1 };
-    ((hi - lo).dot(dir) > 0.).then_some((lo, hi))
+    if (hi - lo).dot(dir) <= 0. {
+        return None;
+    }
+    Some((lo, hi))
 }
 
 #[derive(Default)]
@@ -273,6 +277,7 @@ pub(super) struct Scratch {
     depths: Vec<f64>,
     forward: Vec<f64>,
     reverse: Vec<f64>,
+    open: open::Crossings,
 }
 
 pub(in crate::handlers::spatial) struct Surface {
@@ -534,11 +539,15 @@ impl Surface {
             depths,
             forward,
             reverse,
+            open,
         } = scratch;
+        open.depths.clear();
+        open.limit = (super::SEAM_MM + 8. * f32::EPSILON as f64) / mm;
         depths.clear();
         let crossing = crossings > 0 && self.closed && other.closed;
         // One dense pair can dominate an otherwise small batch. Both
         // sample sets are independent of the ordered seam traversal.
+        let parallel = parallel && (self.closed || other.closed);
         let (a_in_b, b_in_a, outline, contacts) =
             if parallel && self.tris.len().min(other.tris.len()) >= 512 {
                 forward.clear();
@@ -546,7 +555,7 @@ impl Surface {
                 let result = std::thread::scope(|s| {
                     let a = s.spawn(|| self.sample_inside(other, forward, crossing));
                     let b = s.spawn(|| other.sample_inside(self, reverse, crossing));
-                    let (outline, contacts) = self.seams(other, crossings, depths);
+                    let (outline, contacts) = self.seams(other, crossings, depths, open);
                     (a.join().unwrap(), b.join().unwrap(), outline, contacts)
                 });
                 depths.append(forward);
@@ -555,11 +564,15 @@ impl Surface {
             } else {
                 let a = self.sample_inside(other, depths, crossing);
                 let b = other.sample_inside(self, depths, crossing);
-                let (outline, contacts) = self.seams(other, crossings, depths);
+                let (outline, contacts) = self.seams(other, crossings, depths, open);
                 (a, b, outline, contacts)
             };
         if crossings == 0 && !a_in_b && !b_in_a && !self.shared_face(other)? {
             depths.push(0.);
+        }
+        // Prefer inward probes whenever a closed solid yielded a measurement.
+        if depths.is_empty() {
+            std::mem::swap(depths, &mut open.depths);
         }
         let p95 = depths.len().saturating_sub(1) * 95 / 100;
         let (max, p95) = if depths.is_empty() {
@@ -579,7 +592,13 @@ impl Surface {
         })
     }
 
-    fn seams(&self, other: &Self, crossings: u64, depths: &mut Vec<f64>) -> (f64, Vec<Point>) {
+    fn seams(
+        &self,
+        other: &Self,
+        crossings: u64,
+        depths: &mut Vec<f64>,
+        open: &mut open::Crossings,
+    ) -> (f64, Vec<Point>) {
         let mut outline = 0.;
         let mut contacts = Vec::with_capacity(if crossings > 0 { 48 } else { 0 });
         let mut segments = 0;
@@ -597,6 +616,9 @@ impl Surface {
                     &mut |leaf| {
                         for &b in leaf {
                             if let Some((lo, hi)) = segment(a, b) {
+                                if !self.closed || !other.closed {
+                                    open.measure((self, a), (other, b), lo, hi);
+                                }
                                 outline += lo.distance(hi);
                                 // Probe just inside narrow crossings that miss the regular samples.
                                 let mid = (lo + hi) * 0.5;
@@ -612,6 +634,9 @@ impl Surface {
                                     }
                                 }
                                 for (t, solid) in [(a, other), (b, self)] {
+                                    if !solid.closed {
+                                        continue;
+                                    }
                                     for p in t {
                                         for f in [0.5, 0.125, 0.03125, 0.0078125] {
                                             if let Some(d) = solid.probe_depth(
@@ -748,6 +773,88 @@ mod tests {
         assert!((lo.distance(hi) - 1.5).abs() < 1e-9);
         assert!(segment(a, a).is_none());
         assert_eq!(distance_squared(a, Point::new(2., 2., 1.)), 3.);
+        let faces = [[0, 1, 2]];
+        let hit = Surface::new(&a, &faces)
+            .clearance(&Surface::new(&b, &faces), [(&a, &faces), (&b, &faces)]);
+        assert!(hit.3);
+        assert_eq!(
+            (hit.0, hit.1, hit.2),
+            (0., (lo + hi) * 0.5, (lo + hi) * 0.5)
+        );
+    }
+
+    #[test]
+    fn open_crossings_measure_transverse_overhang_in_either_order() {
+        let surface = |tri: Tri| Surface::new(&tri, &[[0, 1, 2]]);
+        let ground = surface([-Point::X - Point::Y, Point::X - Point::Y, Point::Y]);
+        for mm in [0.1, 0.5, 5.] {
+            let sheet = surface([
+                Point::Z,
+                -Point::X * 0.25 - Point::Z * (mm / 1000.),
+                Point::X * 0.25 - Point::Z * (mm / 1000.),
+            ]);
+            for (a, b) in [(&ground, &sheet), (&sheet, &ground)] {
+                let hit = a
+                    .measure(b, 1, 1000., &mut Scratch::default(), false)
+                    .unwrap();
+                assert!((hit.max.unwrap() - mm).abs() < 1e-9);
+                assert_eq!(hit.max, hit.p95);
+            }
+        }
+    }
+
+    #[test]
+    fn tapered_sheets_compare_depth_at_the_same_cross_section() {
+        let sheet = |x: f64, axis: Point| {
+            Surface::new(
+                &[
+                    Point::X * x + axis * 0.0008,
+                    Point::X * x - axis * 0.0008,
+                    -Point::X * x,
+                ],
+                &[[0, 1, 2]],
+            )
+        };
+        let a = sheet(1., Point::Y * 100.);
+        let b = sheet(-1., Point::Y * 100. + Point::Z);
+        let m = a
+            .measure(&b, 1, 1000., &mut Scratch::default(), false)
+            .unwrap();
+        assert!((m.max.unwrap() - 0.4).abs() < 0.0001, "{:?}", m.max);
+    }
+
+    #[test]
+    fn internal_edges_do_not_end_open_crossings() {
+        let ground = Surface::new(
+            &[
+                Point::X * 3. - Point::Y,
+                -Point::X * 3. - Point::Y,
+                Point::Y,
+            ],
+            &[[0, 1, 2]],
+        );
+        for depth in [0.005, 0.5] {
+            let rows = [-depth, -0.0002, -0.0001, 0.0001, 0.0002, depth];
+            let points: Vec<_> = rows
+                .into_iter()
+                .flat_map(|z| [-1., 1.].map(|x| Point::new(x, 0., z)))
+                .collect();
+            let faces: Vec<_> = (0..points.len() - 2)
+                .step_by(2)
+                .flat_map(|i| [[i, i + 1, i + 2], [i + 1, i + 3, i + 2]])
+                .collect();
+            let sheet = Surface::new(&points, &faces);
+            for (a, b) in [(&ground, &sheet), (&sheet, &ground)] {
+                let m = a
+                    .measure(b, 2, 1000., &mut Scratch::default(), false)
+                    .unwrap();
+                assert!(
+                    (m.max.unwrap() - depth * 1000.).abs() < 1e-9,
+                    "{depth}: {:?}",
+                    m.max
+                );
+            }
+        }
     }
 
     #[test]

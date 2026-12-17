@@ -6,7 +6,6 @@
 //! accepted and ignored. Set BA_GLTF_TEST_DIR to keep the pairs for tools/gltf/validate.cjs;
 //! the stock Blender 5.3 oracle (\`BA_STOCK_BLENDER\`) is a separate process, because this lib
 //! carries no Python interpreter to run the add-on in-process.
-#![cfg(feature = "script")]
 
 use ba_commands::{
     CommandContext, HandlerRegistry, SessionState,

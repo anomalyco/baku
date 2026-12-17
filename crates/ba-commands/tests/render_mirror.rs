@@ -1,6 +1,5 @@
 //! Differential mirror tests on the real CPU engine. A renderer has only
 //! the base and the transmitted journal, never the author's script.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState, render_bake};
 use ba_protocol::BaConfig;

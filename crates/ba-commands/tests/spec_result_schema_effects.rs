@@ -6,7 +6,6 @@
 //! script.run's bpy binding. Every result must validate against the command's
 //! published `result_schema`.
 //! scene.inspect's collection hierarchy (`parent`) is pinned here as well.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
@@ -80,6 +79,9 @@ impl Harness {
 
 #[test]
 fn side_effecting_results_match_their_result_schema() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let dir = std::env::temp_dir().join(format!(
         "ba-spec-effects-{}-{}",
         std::process::id(),

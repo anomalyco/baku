@@ -2,7 +2,6 @@
 //! digest; a property change changes the scene hash; a change to one camera changes only that
 //! camera's hash. GPU-free, on the shared engine.
 //! The scene is built through script.run's bpy binding, so this needs the crate's `script` feature.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;

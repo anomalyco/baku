@@ -2,8 +2,6 @@
 //! the render | reference | difference composite and the result carries the numbers; through
 //! script.run the composite is what MCP attaches. Cycles CPU, so it runs without a GPU.
 
-#![cfg(feature = "script")]
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, ErrorCode};
 use ba_spec::SpecRegistry;

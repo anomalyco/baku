@@ -50,6 +50,60 @@ pub(super) struct Issue {
     pub error: bool,
 }
 
+// A packed atlas can give disconnected charts different scales. Join
+// triangles only through the same mesh vertex, UV and material. Keep a
+// single density reference per slot where there is no sampled image.
+pub(super) fn islands(
+    faces: &[[usize; 3]],
+    tex: impl Fn(usize) -> [DVec2; 3],
+    materials: &[i32],
+    textured: &[bool],
+    exempt: &[bool],
+) -> Vec<usize> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut parent: Vec<_> = (0..faces.len()).collect();
+    let mut seen = std::collections::HashMap::new();
+    for (i, face) in faces.iter().enumerate() {
+        if exempt[i] {
+            continue;
+        }
+        let slot = materials.get(i).copied().unwrap_or(0);
+        if !textured.get(slot as usize).copied().unwrap_or(false) {
+            let first = *seen.entry((slot, usize::MAX, [0; 2])).or_insert(i);
+            parent[i] = first;
+            continue;
+        }
+        for (&vertex, uv) in face.iter().zip(tex(i)) {
+            let key = (slot, vertex, uv.to_array().map(|x| (x as f32).to_bits()));
+            if let Some(&other) = seen.get(&key) {
+                let (a, b) = (root(&mut parent, i), root(&mut parent, other));
+                parent[a.max(b)] = a.min(b);
+            } else {
+                seen.insert(key, i);
+            }
+        }
+    }
+    // Roots precede their children, so compact the chart ids in place.
+    let mut next = 0;
+    for i in 0..parent.len() {
+        parent[i] = if exempt[i] {
+            0
+        } else if parent[i] == i {
+            next += 1;
+            next - 1
+        } else {
+            parent[parent[i]]
+        };
+    }
+    parent
+}
+
 // Only retain running records and their ties during ordinary scans. A
 // dense distorted layer may have more issues than triangles. Snapshot I/O
 // needs all of them, in the original triangle-major order.
@@ -57,6 +111,7 @@ pub(super) fn analyze(
     len: usize,
     get: impl Fn(usize) -> (Tri, [DVec2; 3]) + Sync,
     compact: bool,
+    charts: &[usize],
     exempt: impl Fn(usize) -> bool + Sync,
 ) -> Vec<Issue> {
     let mut blocks = vec![Metrics::default(); len.div_ceil(4)];
@@ -70,26 +125,35 @@ pub(super) fn analyze(
             }
         }));
     });
-    let mut densities = Vec::with_capacity(len);
-    for block in &blocks {
-        for d in block.density.to_array() {
+    let slot = |i: usize| charts.get(i).copied().unwrap_or(0);
+    let mut groups = vec![Vec::new(); charts.iter().copied().max().unwrap_or(0) + 1];
+    if groups.len() == 1 {
+        groups[0].reserve(len);
+    }
+    for (i, block) in blocks.iter().enumerate() {
+        for (j, d) in block.density.to_array().into_iter().enumerate() {
             if d.abs() > 0. {
-                densities.push(d.abs());
+                groups[slot(i * 4 + j)].push(d.abs());
             }
         }
     }
-    let n = densities.len();
-    let median = if n == 0 {
-        0.
-    } else {
-        let (lower, mid, _) = densities.select_nth_unstable_by(n / 2, f64::total_cmp);
-        let left = if n.is_multiple_of(2) {
-            *lower.iter().max_by(|a, b| a.total_cmp(b)).unwrap()
-        } else {
-            *mid
-        };
-        (left + *mid) * 0.5
-    };
+    let medians: Vec<_> = groups
+        .into_iter()
+        .map(|mut densities| {
+            let n = densities.len();
+            if n == 0 {
+                0.
+            } else {
+                let (lower, mid, _) = densities.select_nth_unstable_by(n / 2, f64::total_cmp);
+                let left = if n.is_multiple_of(2) {
+                    *lower.iter().max_by(|a, b| a.total_cmp(b)).unwrap()
+                } else {
+                    *mid
+                };
+                (left + *mid) * 0.5
+            }
+        })
+        .collect();
     let mut issues = vec![];
     let mut peaks = [0.; 2];
     let mut discarded = [0; 2];
@@ -129,6 +193,7 @@ pub(super) fn analyze(
         if above(ratio, 1.5) {
             report("uv_anisotropy", ratio, above(ratio, 2.5));
         }
+        let median = medians[slot(triangle)];
         let deviation = if density >= median {
             density / median
         } else {
@@ -199,7 +264,7 @@ mod tests {
                 let mut u = uv;
                 t.rotate_left(i);
                 u.rotate_left(i);
-                let severity = analyze(1, |_| (t, u), true, |_| false)
+                let severity = analyze(1, |_| (t, u), true, &[], |_| false)
                     .first()
                     .map(|issue| issue.error);
                 assert_eq!(severity, expected);
@@ -217,12 +282,49 @@ mod tests {
                 (tri, [DVec2::ZERO, DVec2::X * s, DVec2::Y * s])
             },
             false,
+            &[],
             |_| false,
         )
         .into_iter()
         .map(|i| (i.kind, i.triangle, i.error))
         .collect();
         assert_eq!(out, vec![("uv_density", 3, false), ("uv_density", 4, true)]);
+    }
+
+    #[test]
+    fn texture_charts_split_at_material_and_uv_seams() {
+        let faces = [[0, 1, 2], [2, 1, 3], [0, 1, 2], [0, 1, 2], [4, 5, 6]];
+        let charts = islands(
+            &faces,
+            |i| faces[i].map(|v| DVec2::new(v as f64, f64::from(i == 2))),
+            &[0, 0, 0, 1, 0],
+            &[true, true],
+            &[false; 5],
+        );
+        assert_eq!(charts, [0, 0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn density_compares_only_non_exempt_faces_of_the_same_material() {
+        let scales = [1., 32., 32., 1., 32., 4., 80., 80.];
+        let issues = analyze(
+            scales.len(),
+            |i| {
+                let s = scales[i];
+                (
+                    [DVec3::ZERO, DVec3::X, DVec3::Y],
+                    [DVec2::ZERO, DVec2::X * s, DVec2::Y * s],
+                )
+            },
+            false,
+            &[0, 1, 1, 0, 1, 0, 0, 0],
+            |i| i >= 6,
+        );
+        assert_eq!(issues.len(), 1);
+        assert_eq!(
+            (issues[0].kind, issues[0].triangle, issues[0].value),
+            ("uv_density", 5, 4.)
+        );
     }
 
     #[test]
@@ -249,13 +351,13 @@ mod tests {
                 [DVec2::ZERO, DVec2::X * scales[i], DVec2::Y * scales[i]],
             )
         };
-        let all = analyze(scales.len(), get, false, |_| false);
+        let all = analyze(scales.len(), get, false, &[], |_| false);
         let flags: Vec<_> = all.iter().map(|i| (i.triangle, i.error)).collect();
         assert_eq!(
             flags,
             [(8, false), (9, false), (10, true), (11, true), (12, true)]
         );
-        let peaks = analyze(scales.len(), get, true, |_| false);
+        let peaks = analyze(scales.len(), get, true, &[], |_| false);
         let winners: Vec<_> = peaks.iter().map(|i| (i.triangle, i.samples)).collect();
         assert_eq!(winners, [(10, 4), (12, 1)]);
     }

@@ -6,7 +6,6 @@
 //! - Tamper rejection (`HASH_MISMATCH`), grant revocation (`CAPABILITY_MISSING` even after
 //!   compiled cache hit), stale selector (`INDEX_CHANGED`), lazy closure isolation, and
 //!   refusal to fall back to `module_paths` for `ext:` / `ext-file:`.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_ext::{

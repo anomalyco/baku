@@ -2,7 +2,6 @@
 //! listings unless asked with detail: true; whatever information they leave out is named in
 //! more, with a call that returns it; inside script.run their calls get the full result unless
 //! a call passes detail: false. GPU-free.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};
@@ -68,6 +67,9 @@ fn keys(value: &Value) -> Vec<&str> {
 
 #[test]
 fn compact_results_detail_and_more() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let mut h = Harness {
         eng: BlenderEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),

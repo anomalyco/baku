@@ -5,10 +5,7 @@
 //! frame count. Compares against `~/opt/blender/blender -b` (BA_STOCK_BLENDER overrides); skipped
 //! when stock Blender is missing.
 
-#![cfg(feature = "script")]
-
-mod support;
-
+use crate::support;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -133,6 +130,9 @@ fn read_rgba(path: &Path) -> Vec<u8> {
 /// One Blender per process, so every case shares one test.
 #[test]
 fn encode_mp4_matches_stock_blenders_movie() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let Some(stock) = stock_blender() else {
         eprintln!("skipping: stock Blender not found");
         return;

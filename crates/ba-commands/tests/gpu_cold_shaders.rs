@@ -8,8 +8,6 @@
 //!
 //! Run with: `cargo test -p ba-commands --test gpu_cold_shaders -- --ignored`
 
-#![cfg(feature = "script")]
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -120,6 +118,9 @@ fn max_diff(a: &RgbImage, b: &RgbImage) -> u8 {
 #[test]
 #[ignore = "needs GPU"]
 fn cold_renders_wait_for_eevee_shaders() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let root = std::env::temp_dir().join(format!("ba_gpu_cold_{}", std::process::id()));
     let cache = root.join("cache");
     std::fs::create_dir_all(cache.join("nv")).unwrap();

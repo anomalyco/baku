@@ -2,8 +2,6 @@
 //! cancel/resume, clear, rollback, zero-leak handle & solver verification) tests
 //! for Baku's Python-free Psychoscript fluid solver.
 
-#![cfg(feature = "script")]
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -79,6 +77,9 @@ fn collect_cache_bytes(root: &std::path::Path) -> std::collections::BTreeMap<Str
 
 #[test]
 fn fluid_psychoscript_tear_and_soak() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();

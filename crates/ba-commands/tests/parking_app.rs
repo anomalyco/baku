@@ -7,7 +7,6 @@
 //!
 //! This runs in its own test binary on purpose: the pin is process-wide, so it would otherwise
 //! apply to every other case that shares the engine in the same binary.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState, eligibility};
 use ba_protocol::{BaConfig, CommandError};

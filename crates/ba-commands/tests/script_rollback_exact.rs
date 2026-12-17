@@ -6,7 +6,6 @@
 //!
 //! No GPU: renders run Cycles on the CPU; the cancelled run's render queues behind the only slot
 //! of the test's own prefix, which the test holds.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};

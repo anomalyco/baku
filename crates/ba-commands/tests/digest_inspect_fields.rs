@@ -3,7 +3,6 @@
 //! Edits to any of them show up as a changed datablock; the fields themselves are reported by
 //! scene.inspect / scene.object_inspect. GPU-free.
 //! The scene is built through script.run's bpy binding, so this needs the crate's `script` feature.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -51,6 +50,9 @@ fn inspect_object<'a>(inspect: &'a Value, name: &str) -> &'a Value {
 
 #[test]
 fn digest_and_inspect_report_visibility_mesh_counts_and_array_props() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let mut h = Harness {
         eng: BlenderEngine::init_default(false).expect("ba_init failed"),
         handlers: HandlerRegistry::new(),

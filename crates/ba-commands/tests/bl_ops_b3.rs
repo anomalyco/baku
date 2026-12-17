@@ -21,7 +21,6 @@
 //! its particle targets are added by bpy.ops.particle.new_target, which needs the context member
 //! particle_system that only a temp_override (stock) or a UI provides. That branch is pinned on
 //! its own in explode_blend_needs_a_particle_system_context.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;

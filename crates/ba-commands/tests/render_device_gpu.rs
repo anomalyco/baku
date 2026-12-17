@@ -6,8 +6,6 @@
 //!
 //! cargo test -p ba-commands --test render_device_gpu -- --ignored --test-threads=1
 
-#![cfg(feature = "script")]
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -67,6 +65,9 @@ fn queue_files(prefix: &Path) -> Vec<(String, Vec<u8>)> {
 #[test]
 #[ignore = "needs GPU"]
 fn a_cpu_render_in_a_gpu_session_needs_no_admission() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(true).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();

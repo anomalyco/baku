@@ -1,8 +1,6 @@
 //! Freestyle stability soak (repeated renders + atomic rollbacks + view-map-cache toggles, bounded
 //! memory, zero leaks, deterministic stroke counts) and stock-vs-Baku render timing benchmark.
 
-#![cfg(feature = "script")]
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -105,6 +103,9 @@ fn rss_supported() -> bool {
 
 #[test]
 fn freestyle_soak_renders_and_rollbacks_no_leaks() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -253,6 +254,9 @@ fn freestyle_soak_renders_and_rollbacks_no_leaks() {
 #[test]
 #[ignore = "perf benchmark; run explicitly with --ignored --nocapture"]
 fn freestyle_perf_vs_stock() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let blender_src = std::env::var_os("BLENDER_SRC_DIR")
         .map(PathBuf::from)

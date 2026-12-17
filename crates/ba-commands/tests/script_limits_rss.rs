@@ -1,5 +1,4 @@
 //! Keep this in its own test process: other Blender tests can retain large scenes.
-#![cfg(all(feature = "script", target_os = "linux"))]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -17,6 +16,9 @@ fn rss_kib() -> u64 {
 
 #[test]
 fn larger_script_limits_do_not_reserve_the_budget() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let engine = blender_sys::BlenderEngine::init_default(false).unwrap();
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();

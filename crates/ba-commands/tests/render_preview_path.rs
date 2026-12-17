@@ -2,7 +2,6 @@
 //! preview path when the pixels change and the same one when they do not, so a client can tell a
 //! fresh preview from a stale one. Each output path keeps only its latest preview in the session's
 //! scratch directory. Cycles on the CPU, on the shared engine.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};

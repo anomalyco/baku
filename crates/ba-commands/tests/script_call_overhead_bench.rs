@@ -4,7 +4,6 @@
 //! script thread and the actor. Prints µs per call; run with
 //! `cargo test --release -p ba-commands --features script --test script_call_overhead_bench -- --ignored --nocapture`.
 //! GPU-free.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -27,6 +26,9 @@ fn per_call_us(f: &mut dyn FnMut()) -> f64 {
 #[test]
 #[ignore = "benchmark; run explicitly with --ignored --nocapture"]
 fn script_call_overhead() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();

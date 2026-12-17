@@ -13,7 +13,6 @@
 //! this suite needs the `script` feature (ba-daemon's default).
 //!
 //! Run with: `cargo test -p ba-commands --test gpu_persistent_correctness -- --ignored --nocapture`
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -22,7 +21,7 @@ use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-mod support;
+use crate::support;
 use support::key_two_interp;
 
 /// An optional external .blend for section 10, configured through the environment:
@@ -244,6 +243,9 @@ impl Drop for Harness {
 #[test]
 #[ignore = "needs GPU; run after training"]
 fn persistent_render_matches_cold_across_all_mutation_kinds() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let mut h = Harness::new("persist_matrix");
 
     // Build a deterministic lit scene with camera, hero cube, control empty, driver, modifier, material.

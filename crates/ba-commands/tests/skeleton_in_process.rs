@@ -12,6 +12,9 @@ fn test_scene() -> Option<std::path::PathBuf> {
 
 #[test]
 fn in_process_skeleton_smoke_gpu_free() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let specs = SpecRegistry::load_all();
     let handlers = HandlerRegistry::new();
@@ -114,6 +117,9 @@ fn in_process_skeleton_smoke_gpu_free() {
 #[test]
 #[ignore = "needs GPU; run after training"]
 fn workbench_anim_progress_gpu() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     use std::sync::atomic::{AtomicI32, Ordering};
     let eng = BlenderEngine::init_default(true).expect("ba_init failed");
     // The factory startup scene, or BA_TEST_SCENE when set.

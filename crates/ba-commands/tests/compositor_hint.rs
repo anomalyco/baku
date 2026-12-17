@@ -2,8 +2,6 @@
 //! says, from script.run, clears the warning (compositor_unbound binds the tree,
 //! compositor_disabled turns compositing on).
 
-#![cfg(feature = "script")]
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -51,6 +49,9 @@ fn follow(ok: &mut dyn FnMut(&str, Value) -> Value, code: &str) {
 
 #[test]
 fn compositor_hints_fix_what_they_warn_about() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();

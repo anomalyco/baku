@@ -15,7 +15,6 @@
 //!    - imports each fixture via `WM_OT_fbx_import`, exports with the native writer, saves the
 //!      scene and has a separate pinned stock Blender export it, re-imports both, and compares
 //!      canonical scene dumps using Blender's `io_report.py` formatting & tolerances.
-#![cfg(feature = "script")]
 
 use ba_commands::{
     CommandContext, HandlerRegistry, SessionState,

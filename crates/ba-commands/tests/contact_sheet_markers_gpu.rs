@@ -4,8 +4,6 @@
 //!
 //! cargo test -p ba-commands --test contact_sheet_markers_gpu -- --ignored --test-threads=1
 
-#![cfg(feature = "script")]
-
 use ba_commands::handlers::render::handle_contact_sheet;
 use ba_commands::{CommandContext, HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -50,6 +48,9 @@ sc.frame_end = 3;
 #[test]
 #[ignore = "needs GPU"]
 fn contact_sheet_tiles_follow_camera_markers_and_label_from_markers() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(true).expect("ba_init(GPU) failed");
     eng.file_reset(320, 180, 1, 24).expect("file_reset");
 

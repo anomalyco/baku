@@ -7,7 +7,6 @@
 //!
 //! Each test asserts real Blender state (evaluated geometry, stored RNA, written files), not
 //! that a command answered. GPU-free: renders are Cycles CPU and tiny.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};

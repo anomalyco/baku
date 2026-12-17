@@ -9,10 +9,7 @@
 //! ba.image.save. Cycles CPU bakes at 32x32; needs stock Blender (BA_STOCK_BLENDER, default
 //! ~/opt/blender/blender).
 
-#![cfg(feature = "script")]
-
-mod support;
-
+use crate::support;
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::{SpecRegistry, validate_params};

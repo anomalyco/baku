@@ -11,8 +11,6 @@
 //!
 //! Run with the GPU free: cargo test -p ba-commands --test gpu_cycles_default_device -- --ignored
 
-#![cfg(feature = "script")]
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -54,6 +52,9 @@ fn rgb(path: &Path) -> Vec<u8> {
 #[test]
 #[ignore = "needs the GPU"]
 fn cycles_renders_apply_the_default_device_and_previews_override_simplify() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(true).expect("ba_init(gpu) failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();

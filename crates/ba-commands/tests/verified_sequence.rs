@@ -64,7 +64,11 @@ fn still_path_has_no_sequence_work() {
 fn run(gpu: bool) {
     let dir = tempfile::tempdir().unwrap();
     let status = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "sequence_child", "--nocapture"])
+        .args([
+            "--exact",
+            "verified_sequence::sequence_child",
+            "--nocapture",
+        ])
         .env("BAKU_FRAME_STORE", dir.path().join("store"))
         .env("BA_SEQUENCE_TRIAL", if gpu { "gpu" } else { "cpu" })
         .status()
@@ -90,7 +94,11 @@ fn still_microbenchmark() {
         let root = tempfile::tempdir().unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
-            .args(["--exact", "sequence_child", "--nocapture"])
+            .args([
+                "--exact",
+                "verified_sequence::sequence_child",
+                "--nocapture",
+            ])
             .env("BA_SEQUENCE_TRIAL", policy)
             .env("BA_STILL_OUTPUT", root.path())
             .env_remove("BAKU_FRAME_STORE");
@@ -103,6 +111,9 @@ fn still_microbenchmark() {
 
 #[test]
 fn sequence_child() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let Ok(device) = std::env::var("BA_SEQUENCE_TRIAL") else {
         return;
     };

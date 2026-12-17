@@ -1,7 +1,6 @@
 //! A rollback, and a snapshot restore, give back every path exactly as it was: relative paths
 //! of an unsaved scene stay relative (they used to come back absolute, made against the copy's
 //! scratch folder), and a saved scene's relative paths and libraries stay as they were.
-#![cfg(feature = "script")]
 
 use std::path::{Path, PathBuf};
 

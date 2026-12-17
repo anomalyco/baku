@@ -6,7 +6,6 @@
 //! that writes no file keeps nothing and makes no store.
 //!
 //! No GPU: the bake runs Cycles on the CPU.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};

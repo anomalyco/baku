@@ -4,7 +4,6 @@
 //! (so the solve's projection is the one scripts and camera.project use), reports it as the
 //! camera's own properties, and apply writes exactly those. What cannot determine a camera is
 //! refused with the reason. GPU-free, on the shared engine.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError};

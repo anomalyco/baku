@@ -3,8 +3,6 @@
 //! - Compared against Blender's own `workbench_renders/*.png` (`fail=0.016`, `failpercent=1.0`)
 //!   and `eevee_renders/*.png` (`fail=8/255`, `failpercent=0.5`, exact `eevee_render_tests.py:492-494`).
 
-#![cfg(feature = "script")]
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -171,6 +169,9 @@ return true;
 
 #[test]
 fn adopted_blender_freestyle_suite_gpu() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let Some(blender_src) = blender_src_dir() else {
         eprintln!("skipping: BLENDER_SRC_DIR / ~/src/blender tests not found");
         return;

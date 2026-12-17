@@ -12,8 +12,6 @@
 //!
 //! GPU-free; needs stock Blender (BA_STOCK_BLENDER, default ~/opt/blender/blender).
 
-#![cfg(feature = "script")]
-
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
@@ -241,6 +239,9 @@ fn run_ba() -> Value {
 
 #[test]
 fn handles_across_depsgraph_calls_match_stock_and_freed_evaluated_data_says_what_freed_it() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let stock = run_stock();
     let ba = run_ba();
     assert_same("", &ba["out"], &stock);

@@ -1,6 +1,5 @@
 //! CPU-only exact-export regressions: Blender flushes edit data on save;
 //! the renderer checks unsupported modes and records library overrides.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState, blend_digest, render_flush};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};

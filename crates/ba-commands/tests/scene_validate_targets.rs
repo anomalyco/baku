@@ -8,7 +8,6 @@
 //! to the warm renderer: no fence, no dirty flag, the next frame is a patch.
 //!
 //! CPU only.
-#![cfg(feature = "script")]
 
 use ba_commands::render_executor::{self, Outcome, RenderExecutor, Scene, Task};
 use ba_commands::{HandlerRegistry, SessionState};

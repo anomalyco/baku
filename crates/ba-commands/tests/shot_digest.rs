@@ -1,8 +1,6 @@
 //! The shot-cache scene digest (blend_digest) changes with everything a render can see and
 //! stays put otherwise; isolated shot cameras get their own digest. CPU only, no render.
 
-#![cfg(feature = "script")]
-
 use ba_commands::blend_digest::{SceneDigest, digest_blend};
 use ba_commands::handlers::script;
 use ba_commands::{CommandContext, HandlerRegistry, SessionState};
@@ -90,6 +88,9 @@ fn local(d: &SceneDigest, cam: &str) -> u64 {
 
 #[test]
 fn digest_tracks_render_inputs_and_isolates_shot_cameras() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init");
     eng.file_reset(64, 36, 1, 24).expect("file_reset");
     let handlers = HandlerRegistry::new();

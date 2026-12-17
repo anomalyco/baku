@@ -1,7 +1,6 @@
 //! Eval round 3 regressions: scene.inspect reports the active engine's samples, and camera.fit
 //! warns when F-curves or drivers set the channel it fits. GPU-free.
 //! The scene is built through script.run's bpy binding, so this needs the crate's `script` feature.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::BaConfig;
@@ -12,6 +11,9 @@ use serde_json::{Value, json};
 /// One Blender per process, so every case shares one test.
 #[test]
 fn samples_and_fit_warnings() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();

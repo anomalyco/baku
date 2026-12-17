@@ -9,7 +9,6 @@
 //! the identity a renderer would: no reservation may happen, the identity keys the recipe, and a
 //! different renderer fences a probe taken before it rendered.
 //! CPU only: the stub renders nothing.
-#![cfg(feature = "script")]
 
 use ba_commands::render_executor::{self, Outcome, RenderExecutor, Task};
 use ba_commands::{HandlerRegistry, SessionState};

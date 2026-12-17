@@ -5,7 +5,6 @@
 //! The fixture library is built by a script in this test, not committed. Blender is
 //! initialized once for this binary; sub-cases reset the file. No GPU, no render.
 //! Run with --test-threads=1.
-#![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
