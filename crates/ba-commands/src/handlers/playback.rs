@@ -357,7 +357,15 @@ fn unwind_after_a_seek_restores_both_modifier_states() {
         let _handles = Handles::acquire().unwrap();
         let context = R::context().unwrap();
         let scene = context.ptr("scene").unwrap();
-        let modifiers = context.ptr("object").unwrap().ptr("modifiers").unwrap();
+        let modifiers = context
+            .ptr("view_layer")
+            .unwrap()
+            .ptr("objects")
+            .unwrap()
+            .ptr("active")
+            .unwrap()
+            .ptr("modifiers")
+            .unwrap();
         let make = |name| {
             modifiers
                 .make("new", &[Arg::Str(name), Arg::Str("BEVEL")])
