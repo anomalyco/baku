@@ -1393,3 +1393,93 @@ fn render_metal_texture() {
     .seed(0x0510_0905)
     .check();
 }
+
+#[tear_pbt::test(profile = "pr")]
+fn bloom_parameters() {
+    let registry = ba_spec::SpecRegistry::load_all();
+    let handlers = ba_commands::HandlerRegistry::new();
+    property(r#gen::i32_range(-10..=110), |_, n| {
+        for name in ["render.frame", "render.sequence"] {
+            for (bloom, valid) in [
+                (json!({"size":n}), (6..=9).contains(&n)),
+                (json!({"strength":n}), (0..=100).contains(&n)),
+                (json!({"threshold":n}), n >= 0),
+                (json!({"glare_type":"STREAKS"}), false),
+                (json!({"quality":"AUTO"}), false),
+                (json!({"threshold":1e100}), false),
+                (json!({"size":7.5}), false),
+                (json!({"strength":true}), false),
+                (json!({"mix":0}), false),
+                (json!(null), false),
+                (json!([n]), false),
+            ] {
+                let mut p = json!({"bloom":bloom});
+                if name == "render.sequence" {
+                    p["out_dir"] = json!("frames");
+                }
+                match handlers.admit(name, &p, &registry) {
+                    Ok(_) => assert!(valid, "accepted {p}"),
+                    Err(e) => {
+                        assert!(!valid, "{p}: {e:?}");
+                        assert_eq!(e.code, ba_protocol::ErrorCode::ValidationError);
+                        assert!(e.message.contains("bloom") && e.fix_hint.is_some(), "{e:?}");
+                    }
+                }
+            }
+        }
+    })
+    .example(6)
+    .example(9)
+    .property_id("P-BLOOM-1")
+    .seed(0xb100_0001)
+    .check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn bloom_restoration() {
+    let cases = r#gen::tuple((
+        r#gen::u8_range(0..=3),
+        r#gen::u8_range(6..=9),
+        r#gen::u8_range(0..=2),
+    ));
+    property(cases, |_, (flags, size, q)| {
+        shared_engine(move |engine| {
+            let mut s = Scene::new(engine);
+            let setup = r#"
+                const sc=C.scene, t=D.node_groups.new('Baku Bloom','CompositorNodeTree');
+                t.nodes.new('CompositorNodeRLayers').label='original';
+                if(params.bound) sc.compositing_node_group=t;
+                sc.render.use_compositing=params.enabled;
+                sc.render.engine='CYCLES'; sc.cycles.use_denoising=false;
+                const cam=D.objects.new('Cam',D.cameras.new('Cam'));
+                sc.collection.objects.link(cam); sc.camera=cam;
+            "#;
+            s.ok("script.run", json!({"params":{"bound":flags&1!=0,"enabled":flags&2!=0},"code":setup}));
+            let probe = r#"const sc=C.scene,t=D.node_groups.get('Baku Bloom');
+                return [sc.compositing_node_group?.name ?? null,sc.render.use_compositing,sc.use_nodes,
+                        t.users,t.nodes.length,t.nodes[0].label,D.node_groups.length,sc.frame_current,D.is_dirty]"#;
+            let before = s.js(probe);
+            let revision = (s.state.mirror.revision(), s.state.dirty);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("render.png");
+            let quality = ["HIGH","MEDIUM","LOW"][q as usize];
+            let kind = if size % 2 == 0 {"BLOOM"} else {"FOG_GLOW"};
+            let bloom = json!({"size":size,"quality":quality,"glare_type":kind});
+            // Use the published file as a directory to fail after installation.
+            for (out, success) in [(&path, true), (&path.join("again.png"), false)] {
+                let result = s.call("render.frame", json!({"bloom":bloom,"path":out}));
+                assert_eq!(result.is_ok(), success, "{result:?}");
+                assert_eq!((s.state.mirror.revision(), s.state.dirty), revision);
+                assert_eq!(s.js(probe), before);
+            }
+        });
+    })
+    .example((0,6,0))
+    .example((1,7,1))
+    .example((2,8,2))
+    .example((3,9,0))
+    .runs(8)
+    .property_id("P-BLOOM-2")
+    .seed(0xb100_0002)
+    .check();
+}

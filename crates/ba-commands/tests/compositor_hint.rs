@@ -86,3 +86,35 @@ return true;"#}),
     );
     follow(&mut ok, "compositor_disabled");
 }
+
+#[test]
+fn missing_scene_node_tree_points_to_blender_53_compositor() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
+    let eng = BlenderEngine::init_default(false).unwrap();
+    let handlers = HandlerRegistry::new();
+    let specs = SpecRegistry::load_all();
+    let mut state = SessionState::new("scene-compositor-hint");
+    let mut config = BaConfig::default();
+    for code in [
+        "C.scene.use_nodes=true; const t=C.scene.node_tree; return t.nodes;",
+        "return C.scene.path_resolve('node_tree');",
+    ] {
+        let error = handlers
+            .dispatch(
+                "script.run",
+                &json!({"code":code}),
+                &eng,
+                &mut state,
+                &mut config,
+                &specs,
+            )
+            .unwrap_err();
+        let hint = error.fix_hint.unwrap();
+        assert!(
+            hint.contains("scene.compositing_node_group") && hint.contains("bloom:true"),
+            "{hint}"
+        );
+    }
+}

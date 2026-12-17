@@ -491,9 +491,9 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
         // The open schema accepts them without growing every tools/list.
         let advanced: &[&str] = match spec.name.as_str() {
             "image.save" => &["raw", "bit_depth"],
-            "render.frame" => &["view", "strict_warnings"],
+            "render.frame" => &["view", "strict_warnings", "bloom"],
             "render.contact_sheet" => &["views", "targets", "stats_overlay"],
-            "render.sequence" => &["strict_warnings", "farm_calibration"],
+            "render.sequence" => &["strict_warnings", "farm_calibration", "bloom"],
             "session.open" => &[
                 "no_default_extensions",
                 "disable_extension",

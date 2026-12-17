@@ -23,6 +23,7 @@
 // Every operation in this file is implemented with ba_* C primitives (render/RNA/cycles
 // device) plus pure-Rust imaging; no Python is involved.
 
+mod bloom;
 mod views;
 pub mod window;
 use super::render_console::{self, run_captured};
@@ -2637,6 +2638,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     } else {
         CameraOverride::apply(eng, params)?
     };
+    let _bloom = bloom::Bloom::apply(params)?;
     let film = FilmOverride::apply(eng, params)?;
     let _wireframe = (preset == "wireframe")
         .then(super::wireframe::WireframeOverride::apply)
@@ -4936,6 +4938,8 @@ fn render_sequence(
     // Held until the call ends: every chunk, and every worker's slice, renders on the
     // requested device (the result's device says which).
     let _device = DeviceOverride::apply(ctx, params, None, "the scene's engine")?;
+    // Install before farm staging and the frame-store digest so both see the rendered tree.
+    let _bloom = bloom::Bloom::apply(params)?;
 
     let engine_name = rna_str(eng, "scene.render.engine").unwrap_or_default();
     let or_scene = |value: i32, path: &str, default: i32| {

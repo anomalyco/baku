@@ -2960,6 +2960,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 started,
                 &budget.waits,
                 prep_ms,
+                &code,
             ),
             // Stopped by the watcher: its budget, or a cancel.
             Ok(Ok(None)) if budget.spent() => Err(budget.timed_out(&active.stats, &shape)),
@@ -8183,6 +8184,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         started: Instant,
         waits: &crate::handlers::gpu::AdmissionWait,
         prep: Duration,
+        source: &str,
     ) -> Result<Value, CommandError> {
         let logs: Vec<String> = outcome.log_lines();
         let errors: u64 = stats.commands.values().map(|c| c.1).sum();
@@ -8300,7 +8302,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 };
                 let hint = hint
                     .or_else(|| name_hint(&message, shape.origin))
-                    .or_else(|| repair_hint(raw_err));
+                    .or_else(|| repair_hint(raw_err, source));
                 let site = error_site(&message, diagnostic.location, shape);
                 let hint = match (&diagnostic.kind, hint) {
                     (_, Some(hint)) => Some(hint),
@@ -8518,7 +8520,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         }
     }
     /// Match the VM or binding diagnostic, not a word somewhere in the user's script.
-    fn repair_hint(first: &str) -> Option<String> {
+    fn repair_hint(first: &str, source: &str) -> Option<String> {
         if let Some(property) = first
             .strip_prefix("Object.")
             .and_then(|s| s.strip_suffix(": expected a sequence of 3 numbers"))
@@ -8534,6 +8536,15 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             };
         }
         let hint = match first {
+            // The VM names the next member of an undefined value, not the missing
+            // property. Disambiguate it from material/world node trees.
+            msg if (msg.starts_with("Scene.") && msg.contains("node_tree"))
+                || (msg.starts_with("TypeError: Cannot read properties of undefined")
+                    && (msg.contains("'nodes'") || msg.contains("'links'"))
+                    && source.contains("scene.node_tree")) =>
+            {
+                "Blender 5.3: use C.scene.compositing_node_group (a CompositorNodeTree with NodeGroupOutput), or await ba.render.frame({bloom:true}) for temporary glare."
+            }
             "enum \"EEVEE\" not found in 'engine'" => {
                 "Use C.scene.render.engine = 'BLENDER_EEVEE' (or 'CYCLES' on CPU)."
             }

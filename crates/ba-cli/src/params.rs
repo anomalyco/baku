@@ -147,6 +147,13 @@ pub fn coerce_params_with_stdin(
         let (value, extra) = match inline {
             Some(raw) => (flag(&raw)?, 0),
             None if is_bool => match tokens.get(i + 1) {
+                // A boolean/object union accepts both --bloom and --bloom '{"size":7}'.
+                Some(next)
+                    if next.trim_start().starts_with('{')
+                        && matches!(&slot, Slot::Known(schema) if flag_types(schema).contains(&"object")) =>
+                {
+                    (flag(next)?, 1)
+                }
                 Some(next) if !next.starts_with("--") && parse_bool(next).is_some() => {
                     (Value::Bool(parse_bool(next).unwrap()), 1)
                 }
@@ -1103,6 +1110,24 @@ mod tests {
         let err = coerce_params(&spec, &tokens(&["--mode", "c"])).expect_err("enum");
         assert_eq!(err.code, "VALIDATION_ERROR");
         assert!(err.message.contains("mode"));
+    }
+
+    #[test]
+    fn bloom_accepts_a_flag_or_options_without_swallowing_the_next_flag() {
+        let spec = ba_spec::SpecRegistry::find_command("render.frame").unwrap();
+        for (args, expected) in [
+            (
+                vec!["--bloom", "--samples", "1"],
+                json!({"bloom":true,"samples":1}),
+            ),
+            (vec!["--bloom", "false"], json!({"bloom":false})),
+            (
+                vec!["--bloom", r#"{"size":7}"#],
+                json!({"bloom":{"size":7}}),
+            ),
+        ] {
+            assert_eq!(coerce_params(&spec, &tokens(&args)).unwrap(), expected);
+        }
     }
 
     #[test]

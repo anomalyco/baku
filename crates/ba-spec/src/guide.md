@@ -138,12 +138,10 @@ Blender 5.3 itself
   Drive per-frame values through an Attribute node (attribute_type 'VIEW_LAYER') reading a
   keyed FLOAT scene custom property (an INT one rounds the curve): create it non-integer, then
   key it: C.scene['pulse'] = 0.5; C.scene['pulse'] = 1; C.scene.keyframe_insert('["pulse"]').
-  Compositor: use a CompositorNodeTree on C.scene.compositing_node_group (Blender 5.3).
-    const t=D.node_groups.new("Comp","CompositorNodeTree");
-    t.interface.new_socket("Image",{in_out:"OUTPUT",socket_type:"NodeSocketColor"});
-    const layers=t.nodes.new("CompositorNodeRLayers"), out=t.nodes.new("NodeGroupOutput");
-    t.links.new(layers.outputs.get("Image"),out.inputs.get("Image")); C.scene.compositing_node_group=t;
-    C.scene.render.use_compositing=true; // layers.scene defaults to C.scene.
+  Compositor (5.3): render.frame / render.sequence {bloom:true} for one call. For a persistent graph:
+    const t=D.node_groups.new("Comp","CompositorNodeTree"); C.scene.compositing_node_group=t; C.scene.render.use_compositing=true;
+    t.interface.new_socket("Image",{in_out:"OUTPUT",socket_type:"NodeSocketColor"}); const g=t.nodes.new("CompositorNodeGlare"); g.inputs.get("Type").default_value="Bloom";
+    t.links.new(t.nodes.new("CompositorNodeRLayers").outputs[0],g.inputs[0]); t.links.new(g.outputs[0],t.nodes.new("NodeGroupOutput").inputs[0]);
     Link Image Coordinates / Image Info's Image input or it returns constants. Check with scene.validate.
   drivers: expression ≤ 255 bytes, simple only; drivers.new is AVERAGE until
   driver.type = 'SCRIPTED'.

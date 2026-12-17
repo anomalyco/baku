@@ -133,6 +133,21 @@ fn render_warnings_schema() -> Value {
     json!({"type": "array", "items": {"type": "string"}, "description": "Warnings and errors Blender printed during the render (e.g. EEVEE 'Shadow buffer full', 'Too many lights'), plus notes about the request itself (e.g. an image MCP could not attach). No judgement of image content: read stats for that. GPU allocation failures (e.g. 'Could not allocate shadow atlas. Most likely out of GPU memory.') instead fail the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result."})
 }
 
+fn bloom_schema() -> Value {
+    json!({
+        "type": ["boolean", "object"],
+        "description": "Temporarily replace the scene compositor with Render Layers → Glare. true uses BLOOM, threshold 1, size 7, strength 0.35, quality HIGH. Pass an object to override these; false or omitted keeps the scene compositor.",
+        "properties": {
+            "glare_type": {"type":"string", "enum":["BLOOM","FOG_GLOW"], "default":"BLOOM"},
+            "quality": {"type":"string", "enum":["HIGH","MEDIUM","LOW"], "default":"HIGH"},
+            "threshold": {"type":"number", "minimum":0, "maximum":1000000, "default":1},
+            "strength": {"type":"number", "minimum":0, "maximum":100, "default":0.35},
+            "size": {"type":"integer", "minimum":6, "maximum":9, "default":7, "description":"6–9 maps to Blender 5.3 Size 25–100% in 25% steps."}
+        },
+        "additionalProperties": false
+    })
+}
+
 fn strict_warnings_schema() -> Value {
     json!({
         "type": "boolean", "default": false,
@@ -358,6 +373,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "view": view_schema(false),
                     "camera": {"type": "string", "minLength": 1, "description": "Camera object to render through; scene.camera and camera-bound markers are restored afterwards."},
                     "file_format": {"type": "string", "enum": ["PNG", "JPEG", "OPEN_EXR"], "description": "Output format override (default: the scene's, which must be one of these); preset scene only, as the preview presets always write PNG."},
+                    "bloom": bloom_schema(),
                     "film_transparent": {"type": "boolean", "description": "Transparent-film override."},
                     "device": device_schema(),
                     "attach": {
@@ -639,6 +655,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "fps": {"type": "integer", "minimum": 1, "maximum": 32767, "description": "Frame rate used when encoding the MP4. Defaults to the scene's frame rate (fps / fps_base)."},
                     "audio": {"type": "string", "minLength": 1, "description": "Audio file (WAV, FLAC, MP3, AAC, ...) muxed into the video as AAC, padded with silence or cut at the last frame: exactly as long as the video, to the sample, both from time 0; no limiter or loudness normalisation. Needs encode_mp4."},
                     "device": device_schema(),
+                    "bloom": bloom_schema(),
                     "farm_calibration": {"type":"string","enum":["default","strict","off"],"default":"default","description":"--farm-calibration default: mean error <= 2 and p99.99 <= 32 per 8-bit channel. strict uses max <= 32 instead. off skips the shared-frame check for trusted fleets."},
                     "strict_warnings": strict_warnings_schema(),
                     "encode_mp4": {

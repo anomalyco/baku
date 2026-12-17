@@ -160,3 +160,79 @@ fn still_and_sequence_frames_use_the_scenes_colour_mode() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bloom_lights_the_halo_only_for_the_requested_render() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
+    let eng = BlenderEngine::init_default(false).unwrap();
+    let handlers = HandlerRegistry::new();
+    let specs = SpecRegistry::load_all();
+    let mut state = SessionState::new("render-bloom");
+    let mut cfg = BaConfig {
+        gpu: ba_protocol::GpuMode::Off,
+        cycles_device: "CPU".into(),
+        ..BaConfig::default()
+    };
+    let mut call = |cmd: &str, params: Value| {
+        handlers
+            .dispatch(cmd, &params, &eng, &mut state, &mut cfg, &specs)
+            .unwrap_or_else(|e| panic!("{cmd}: {e:?}"))
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let bar = r#"
+        cam.location = [0,0,4]; cam.data.type = 'ORTHO'; cam.data.ortho_scale = 4;
+        ob.scale = [0.125,1,1];
+        em.inputs["Color"].default_value = [1,1,1,1];
+        em.inputs["Strength"].default_value = 20;
+        sc.render.film_transparent = false;
+        sc.render.use_compositing = false;
+        sc.render.dither_intensity = 0;
+        sc.view_settings.view_transform = "Standard";
+        sc.cycles.use_denoising = false;
+    "#;
+    call("script.run", json!({"code":format!("{SCENE}\n{bar}")}));
+    let probe = json!({"code":"return [C.scene.compositing_node_group?.name ?? null, C.scene.use_nodes, C.scene.render.use_compositing, D.node_groups.length]"});
+    let before = call("script.run", probe.clone())["result"].clone();
+    assert_eq!(before[0], Value::Null);
+    // At 128 px the projected bar spans x=[60,68), y=[32,96). Sample both
+    // sides 4..11 pixels beyond its edges, well clear of antialiasing.
+    let halo = |path: &Path| {
+        let img = decoded(path).to_luma8();
+        assert_eq!(img.dimensions(), (128, 128));
+        assert!(img.get_pixel(64, 64)[0] > 240);
+        let mut sum = 0u32;
+        for y in 40..88 {
+            for x in (48..56).chain(72..80) {
+                sum += u32::from(img.get_pixel(x, y)[0]);
+            }
+        }
+        f64::from(sum) / (48.0 * 16.0 * 255.0)
+    };
+    let path = dir.join("frame.png");
+    let [off, on, muted] = [json!(false), json!(true), json!({"threshold":100})].map(|bloom| {
+        call(
+            "render.frame",
+            json!({"path":path, "width":128, "height":128, "percentage":100, "samples":1, "bloom":bloom}),
+        );
+        assert_eq!(call("script.run", probe.clone())["result"], before);
+        halo(&path)
+    });
+    eprintln!("Halo luma: off={off:.6}, on={on:.6}, threshold 100={muted:.6}");
+    assert!(off < 0.01 && muted < 0.01 && on > off + 0.1);
+    call(
+        "script.run",
+        json!({"code":"C.scene.compositing_node_group = D.node_groups.new('Baku Bloom','CompositorNodeTree')"}),
+    );
+    let bound = call("script.run", probe.clone())["result"].clone();
+    call(
+        "render.sequence",
+        json!({"out_dir":dir,"frame_start":1,"frame_end":2,"chunk_size":1,"width":128,"height":128,"percentage":100,"samples":1,"bloom":{}}),
+    );
+    for name in ["frame_0001.png", "frame_0002.png"] {
+        assert!((halo(&dir.join(name)) - on).abs() < 0.01);
+    }
+    assert_eq!(call("script.run", probe)["result"], bound);
+}
