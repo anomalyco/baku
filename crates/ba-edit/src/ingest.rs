@@ -54,7 +54,23 @@ pub(crate) fn length(p: &Project, file: &Path, hash: &str) -> Result<u64> {
     Ok((pinned(p, file, hash)?.len() / 2) as u64)
 }
 
+fn charge(p: &Project, frames: usize) -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some(budget) = &p.meter_budget {
+        ensure!(
+            budget
+                .try_update(Relaxed, Relaxed, |n| n.checked_sub(frames))
+                .is_ok(),
+            "meter decode budget exceeded"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn inspect(p: &Project, file: &Path) -> Result<Wave> {
+    if p.meter_budget.is_some() {
+        return decode(p, &p.read_local(file, usize::MAX)?);
+    }
     let mut input = BufReader::new(File::open(file)?);
     if let Some(wav) = native(&mut input)? {
         return sound::decode_with_channels(wav);
@@ -68,6 +84,9 @@ pub(crate) fn inspect(p: &Project, file: &Path) -> Result<Wave> {
 pub(crate) fn pinned(p: &Project, file: &Path, hash: &str) -> Result<Vec<f32>> {
     let bytes = p.read_local(file, usize::MAX)?;
     ensure!(sha256(&bytes) == hash, "changed audio: {}", file.display());
+    if p.meter_budget.is_some() {
+        return Ok(decode(p, &bytes)?.pcm);
+    }
     if let Some(wav) = native(&mut Cursor::new(&bytes))? {
         return Ok(sound::decode_with_channels(wav)?.pcm);
     }
@@ -113,21 +132,28 @@ impl Payload for Wave {
 fn normalized(p: &Project, bytes: &[u8], hash: &str) -> Result<Wave> {
     let id = key("audio:stereo48:v1", &hash)?;
     p.local(p.state.join("objects").join(&id))?;
-    let artifact = cache::cached(&p.state, &id, || {
-        let mut wave = if bytes.starts_with(b"RIFF") {
-            sound::decode_with_channels(WavReader::new(Cursor::new(bytes))?)?
-        } else {
-            compressed(bytes).context(
-                "invalid or unsupported audio (expected WAV, MP3, AAC/M4A, FLAC or Ogg Vorbis)",
-            )?
-        };
-        if wave.rate != SAMPLE_RATE {
-            wave.pcm = resample::stereo(&wave.pcm, wave.rate)?;
-        }
-        wave.support = 0..wave.pcm.len() / 2;
-        Ok(wave)
-    })?;
-    Ok(artifact.value)
+    Ok(cache::cached(&p.state, &id, || decode(p, bytes))?.value)
+}
+
+fn decode(p: &Project, bytes: &[u8]) -> Result<Wave> {
+    let mut wave = if bytes.starts_with(b"RIFF") {
+        let wav = WavReader::new(Cursor::new(bytes))?;
+        charge(p, wav.duration() as usize)?;
+        sound::decode_with_channels(wav)?
+    } else {
+        compressed(p, bytes).context(
+            "invalid or unsupported audio (expected WAV, MP3, AAC/M4A, FLAC or Ogg Vorbis)",
+        )?
+    };
+    if wave.rate != SAMPLE_RATE {
+        charge(
+            p,
+            (wave.pcm.len() / 2 * SAMPLE_RATE as usize).div_ceil(wave.rate as usize),
+        )?;
+        wave.pcm = resample::stereo(&wave.pcm, wave.rate)?;
+    }
+    wave.support = 0..wave.pcm.len() / 2;
+    Ok(wave)
 }
 
 // A streaming Ogg reader may skip broken pages or accept EOF before EOS.
@@ -157,7 +183,7 @@ fn check_ogg(mut bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn compressed(bytes: &[u8]) -> Result<Wave> {
+fn compressed(p: &Project, bytes: &[u8]) -> Result<Wave> {
     if bytes.starts_with(b"OggS") {
         check_ogg(bytes)?;
     }
@@ -194,7 +220,8 @@ fn compressed(bytes: &[u8]) -> Result<Wave> {
     };
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(params, &AudioDecoderOptions::default().verify(true))?;
-    let mut pcm = Vec::new();
+    // Bound reservations from untrusted container metadata.
+    let mut pcm = Vec::with_capacity(2 * expected.unwrap_or_default().min(8_000_000) as usize);
     let mut samples = Vec::<f32>::new();
     let mut spec = None;
     let mut last = None;
@@ -212,12 +239,15 @@ fn compressed(bytes: &[u8]) -> Result<Wave> {
             *spec.get_or_insert((rate, channels)) == (rate, channels),
             "audio format changed mid-stream"
         );
-        samples.resize(buf.samples_interleaved(), 0.);
-        buf.copy_to_slice_interleaved(&mut samples);
+        charge(p, buf.samples_interleaved() / channels)?;
         if channels == 1 {
+            samples.resize(buf.samples_interleaved(), 0.);
+            buf.copy_to_slice_interleaved(&mut samples);
             pcm.extend(samples.iter().flat_map(|&s| [s; 2]));
         } else {
-            pcm.extend_from_slice(&samples);
+            let start = pcm.len();
+            pcm.resize(start + buf.samples_interleaved(), 0.);
+            buf.copy_to_slice_interleaved(&mut pcm[start..]);
         }
         if !m4a && matches!(codec, "mp3" | "aac") {
             last = Some(packet.data);

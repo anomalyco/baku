@@ -143,6 +143,10 @@ fn peaks(power: &[f64], support: usize) -> Vec<Value> {
 fn inspect(pcm: &[f32], channels: usize) -> Value {
     inspect_supported(pcm, channels, 0..pcm.len() / 2)
 }
+pub(crate) fn clipped(x: f32) -> bool {
+    x.abs() >= 0.999
+}
+
 pub(crate) fn inspect_supported(pcm: &[f32], channels: usize, support: Range<usize>) -> Value {
     let mut clipped_samples = 0u64;
     let mut clipped_runs = 0u64;
@@ -157,7 +161,7 @@ pub(crate) fn inspect_supported(pcm: &[f32], channels: usize, support: Range<usi
             .step_by(2)
         {
             sum += f64::from(x);
-            let hot = x.abs() >= 0.999;
+            let hot = clipped(x);
             clipped_samples += u64::from(hot);
             clipped_runs += u64::from(hot && !run);
             run = hot;

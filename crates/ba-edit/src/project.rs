@@ -259,6 +259,8 @@ enum Action {
 
 #[derive(Clone, Debug)]
 pub struct Project {
+    // Read-only metering shares one decode budget across Rayon workers.
+    pub(crate) meter_budget: Option<Arc<std::sync::atomic::AtomicUsize>>,
     pub(crate) gpu: bool,
     pub(crate) root: PathBuf,
     pub(crate) root_handle: Arc<File>,
@@ -294,6 +296,7 @@ impl Project {
             root,
             state,
             store,
+            meter_budget: None,
             gpu: true,
         };
         project.check_layout()?;
@@ -312,6 +315,12 @@ impl Project {
         self.gpu = enabled;
         self
     }
+    pub(crate) fn metering(mut self) -> Self {
+        self.meter_budget = Some(Arc::new(std::sync::atomic::AtomicUsize::new(160_000_000)));
+        self.read_limit = self.read_limit.min(512 << 20);
+        self
+    }
+
     pub fn with_store(mut self, store: ba_frames::Store) -> Self {
         self.store = store;
         self
@@ -500,12 +509,15 @@ impl Project {
             );
             head = step.head;
         }
-        if saved != head.revision {
+        if saved != head.revision && self.meter_budget.is_none() {
             ba_frames::atomic(&self.document(), &Self::encode_head(&head)?)?;
         }
         Ok(head)
     }
     pub fn summary(&self) -> Result<Summary> {
+        if self.meter_budget.is_some() {
+            return self.read_locked();
+        }
         let _lease = self.lease()?;
         self.read_locked()
     }

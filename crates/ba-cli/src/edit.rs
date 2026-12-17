@@ -22,7 +22,7 @@ Stereo 48 kHz PCM24 stems include fades, automation and ducking before mastering
 Each stem starts at record sample zero."#;
 const USAGE: &str = "Usage: ba edit <action> [flags]
 Actions: conform, init, summary, get (show), sync [--pick-latest], apply, undo, redo, snapshot.save, snapshot.restore,
-  snapshot.diff, deltas, build, verify, sheet, index, export
+  snapshot.diff, deltas, build, verify [--stems], sheet, index, export
 Flags: --gpu auto|true|false (build, conform, export), --project DIR|project.json (.), --rev N, --id KEY, --ops JSON|@FILE|-, --args JSON|@FILE|-,
   --rate NUM/DEN, --size WxH, --range START:END, --timeline JSON|@FILE|-, --limit N, --after N,
   --cursor TOKEN, --shot ID, --sequence NAME, --media ID, --scene ID, --name LABEL, --other LABEL
@@ -90,7 +90,11 @@ fn request(tokens: &[String]) -> Result<Option<(PathBuf, Value)>, CliError> {
             return Err(bad(format!("unexpected argument '{token}'")));
         };
         let (name, inline) = flag.split_once('=').unwrap_or((flag, ""));
+        if action == "verify" && name == "stems" && flag != name {
+            return Err(bad("--stems takes no value"));
+        }
         let value = if flag == "pick-latest"
+            || action == "verify" && flag == "stems"
             || flag == "gpu" && tokens.get(i + 1).is_none_or(|s| s.starts_with("--"))
         {
             Some("true".to_owned())
@@ -142,6 +146,9 @@ fn request(tokens: &[String]) -> Result<Option<(PathBuf, Value)>, CliError> {
         "other":flags.remove("other"),
         "step":flags.remove("step").map(|v|number(&v,"step")).transpose()?,
     });
+    if action == "verify" && flags.remove("stems").is_some() {
+        args["stems"] = json!(true);
+    }
     if action == "sync" && flags.remove("pick-latest").is_some() {
         args["pick_latest"] = json!(true);
     }
@@ -354,4 +361,20 @@ fn conform_keeps_revision_outside_the_cut_and_rejects_ambiguous_rates() {
     );
     let flags = ["conform", "--rate", "24/1", "--args", r#"{"rate":[25,1]}"#];
     assert!(request(&flags.map(String::from)).is_err());
+}
+
+#[test]
+fn verify_stems_is_a_switch_only_on_verify() {
+    let (_, input) = request(&["verify", "--stems", "--rev", "3"].map(String::from))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        input,
+        json!({"action":"verify","args":{"stems":true},"rev":3})
+    );
+    assert!(request(&["verify", "--stems=false"].map(String::from)).is_err());
+    let (_, export) = request(&["export", "--stems", "a,b"].map(String::from))
+        .unwrap()
+        .unwrap();
+    assert_eq!(export["args"]["stems"], json!(["a", "b"]));
 }

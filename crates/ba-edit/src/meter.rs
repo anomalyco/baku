@@ -51,45 +51,109 @@ pub(crate) fn measure_supported(pcm: &[f32], support: std::ops::Range<usize>) ->
     if pcm.is_empty() || !pcm.len().is_multiple_of(CHANNELS) {
         bail!("input must be a non-empty multiple of {CHANNELS} samples");
     }
-    let (mut peak, mut frame, mut sum) = (0.0f32, 0usize, 0.0f64);
     let lo = (support.start / 4800).saturating_sub(5) * 4800;
     let hi = ((support.end.div_ceil(4800) + 5) * 4800).min(pcm.len() / CHANNELS);
-    let active = &pcm[lo * CHANNELS..hi * CHANNELS];
-    for (index, &sample) in active.iter().enumerate() {
-        if !sample.is_finite() {
-            bail!("non-finite sample at interleaved index {index}");
-        }
-        if sample.abs() > peak {
-            (peak, frame) = (sample.abs(), lo + index / CHANNELS);
-        }
-        sum += f64::from(sample) * f64::from(sample);
-    }
-    let mut analyser = EbuR128::new(CHANNELS as u32, SAMPLE_RATE, Mode::I | Mode::TRUE_PEAK)
-        .context("ebur128 analyser")?;
-    analyser.add_frames_f32(active).context("ebur128 input")?;
-    let gated = analyser.loudness_global().context("ebur128 loudness")?;
-    // End-of-edit silence drains the interpolation FIR. Sample count, RMS
-    // and integrated gating above describe only the presentation, never
-    // these extra detector samples or an AAC encoder's own padding.
-    analyser
-        .add_frames_f32(&[0.; 32 * CHANNELS])
-        .context("flush true-peak interpolator")?;
-    let mut true_peak = 0.0f64;
-    for index in 0..CHANNELS as u32 {
-        true_peak = true_peak.max(analyser.true_peak(index).context("ebur128 true peak")?);
-    }
-    let mean_square = sum / pcm.len() as f64;
-    Ok(Meter {
-        sample_rate: SAMPLE_RATE,
-        frames: pcm.len() / CHANNELS,
-        lufs: gated.is_finite().then_some(gated),
-        true_peak_dbtp: (true_peak > 0.0).then(|| 20.0 * true_peak.log10()),
-        sample_peak: peak,
-        peak_sample: frame,
-        rms_dbfs: (mean_square > 0.0).then(|| 10.0 * mean_square.log10()),
-    })
+    let mut levels = Levels::new(pcm.len() / CHANNELS)?;
+    levels.push(&pcm[lo * CHANNELS..hi * CHANNELS], lo, CHANNELS)?;
+    levels.finish(pcm.len() / CHANNELS)
 }
 
+// Stream independent PCM24 taps on their record clock. Only the filter
+// history and a single strip block need to be resident for each worker.
+pub(crate) struct Levels {
+    analyser: EbuR128,
+    peak: f32,
+    frame: usize,
+    sum: f64,
+    pub clipped: usize,
+}
+
+impl Levels {
+    pub fn new(frames: usize) -> Result<Self> {
+        // Integrated loudness is undefined before the first 400 ms gate.
+        let mode = if frames < 19200 {
+            Mode::TRUE_PEAK
+        } else {
+            Mode::I | Mode::TRUE_PEAK
+        };
+        Ok(Self {
+            analyser: EbuR128::new(CHANNELS as u32, SAMPLE_RATE, mode)
+                .context("ebur128 analyser")?,
+            peak: 0.,
+            frame: 0,
+            sum: 0.,
+            clipped: 0,
+        })
+    }
+
+    // Feed only the silent hops touching a possible gated block, aligned
+    // as in measure_supported. No timeline-sized zero buffers.
+    pub fn silence(&mut self, frames: usize) -> Result<()> {
+        static ZERO: [f32; 4800 * CHANNELS] = [0.; 4800 * CHANNELS];
+        for i in (0..frames).step_by(4800) {
+            self.analyser
+                .add_frames_f32(&ZERO[..(frames - i).min(4800) * CHANNELS])?;
+        }
+        Ok(())
+    }
+
+    pub fn push(&mut self, pcm: &[f32], start: usize, channels: usize) -> Result<()> {
+        for (index, &sample) in pcm.iter().enumerate() {
+            if !sample.is_finite() {
+                bail!("non-finite sample at interleaved index {index}");
+            }
+            if sample.abs() > self.peak {
+                (self.peak, self.frame) = (sample.abs(), start + index / CHANNELS);
+            }
+            self.clipped +=
+                usize::from(crate::diagnostics::clipped(sample) && index % CHANNELS < channels);
+            self.sum += f64::from(sample) * f64::from(sample);
+        }
+        self.analyser.add_frames_f32(pcm).context("ebur128 input")?;
+        Ok(())
+    }
+
+    pub fn rms(&self, frames: usize) -> Option<f64> {
+        (self.sum > 0.).then(|| 10. * (self.sum / (frames * CHANNELS) as f64).log10())
+    }
+
+    pub fn finish(mut self, frames: usize) -> Result<Meter> {
+        let gated = if frames < 19200 {
+            None
+        } else {
+            let lu = self
+                .analyser
+                .loudness_global()
+                .context("ebur128 loudness")?;
+            lu.is_finite().then_some(lu)
+        };
+        // Drain the interpolation FIR without changing BS.1770 gating.
+        self.analyser.add_frames_f32(&[0.; 32 * CHANNELS])?;
+        let true_peak = self.analyser.true_peak(0)?.max(self.analyser.true_peak(1)?);
+        Ok(Meter {
+            sample_rate: SAMPLE_RATE,
+            frames,
+            lufs: gated,
+            true_peak_dbtp: (true_peak > 0.0).then(|| 20.0 * true_peak.log10()),
+            sample_peak: self.peak,
+            peak_sample: self.frame,
+            rms_dbfs: self.rms(frames),
+        })
+    }
+}
+
+impl Meter {
+    pub(crate) fn report(&self, start: usize, end: usize, clipped: usize) -> serde_json::Value {
+        let peak = f64::from(self.sample_peak);
+        serde_json::json!({
+            "start_sample":start,"end_sample":end,
+            "start_s":start as f64 / 48000., "end_s":end as f64 / 48000.,
+            "peak_dbfs":(peak > 0.).then(|| 20. * peak.log10()),
+            "dbtp":self.true_peak_dbtp, "rms_dbfs":self.rms_dbfs, "lufs":self.lufs,
+            "peak_sample":self.peak_sample,"clipped_samples":clipped
+        })
+    }
+}
 /// One window's decoded-vs-reference lag.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Alignment {

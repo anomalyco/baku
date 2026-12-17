@@ -57,7 +57,99 @@ impl crate::cache::Payload for Pcm24 {
     }
 }
 
-fn stems(project: &Project, t: &Timeline, dir: &Path, ids: &[String]) -> Result<Vec<Value>> {
+struct Strips<'a> {
+    n: usize,
+    samples: u64,
+    selected: Vec<(usize, &'a mix::Stem)>,
+    dialogue: Vec<&'a mix::Stem>,
+    waves: BTreeMap<&'a String, Vec<f32>>,
+    buses: usize,
+}
+
+fn pcm24(s: &mix::Stem, v: f64) -> Result<i32> {
+    ensure!(
+        v.abs() <= 1.,
+        "stem {} exceeds PCM24 full scale before mastering",
+        s.id
+    );
+    Ok(((v * 8388608.).round() as i32).min(8388607))
+}
+
+pub(crate) fn meter_stems(project: &Project, t: &Timeline, ids: &[String]) -> Result<Vec<Value>> {
+    use rayon::prelude::*;
+    let Strips {
+        n,
+        samples,
+        mut selected,
+        dialogue,
+        waves,
+        ..
+    } = strips(project, t, ids)?;
+    let total = usize::try_from(samples)?;
+    let media = |s: &mix::Stem| waves.get(&s.sha256).map(Vec::as_slice);
+    // As in export, the cue boundary cuts off all inserts. Preserve
+    // release and lookahead inside the cue, including silent source tails.
+    // Start long, stateful beds first so one score strip cannot become
+    // the serial tail. Restore timeline order for the response.
+    selected.sort_unstable_by_key(|(_, s)| std::cmp::Reverse(s.samples));
+    let mut rows = selected
+        .par_iter()
+        .map(|&(index, s)| {
+            let lo = s.at.max(0) as usize;
+            let hi = (s.at as i128 + s.samples as i128).min(n as i128) as usize;
+            let mut state = mix::MixState::default();
+            let mut levels = crate::meter::Levels::new(total)?;
+            levels.silence(lo - (lo / 4800).saturating_sub(5) * 4800)?;
+            let mut pcm = Vec::with_capacity(2 * sound::BLOCK.min(hi - lo));
+            for pos in (lo..hi).step_by(sound::BLOCK) {
+                let len = sound::BLOCK.min(hi - pos);
+                let start = pos as u64;
+                let keys = if s.duck.is_some() {
+                    let order: Vec<_> = std::iter::once(s)
+                        .chain(
+                            dialogue
+                                .iter()
+                                .copied()
+                                .filter(|d| mix::active(d, start, len)),
+                        )
+                        .collect();
+                    mix::Keys::new(&order, media, start, len)?
+                } else {
+                    mix::Keys::default()
+                };
+                let block = mix::Window {
+                    start,
+                    len,
+                    end: n as u64,
+                    keys: &keys,
+                };
+                pcm.clear();
+                block.channel(s, &waves[&s.sha256], &mut state, |_, pair| {
+                    for v in pair {
+                        pcm.push(pcm24(s, v)? as f32 / 8388608.);
+                    }
+                    Ok(())
+                })?;
+                levels.push(&pcm, pos, 2)?;
+            }
+            levels.silence(total.min((hi.div_ceil(4800) + 5) * 4800) - hi)?;
+            let active = levels.rms(hi - lo);
+            let clipped = levels.clipped;
+            let meter = levels.finish(total)?;
+            let mut row = meter.report(lo, hi, clipped);
+            row["id"] = json!(s.id);
+            row["role"] = json!(s.role);
+            row["active_samples"] = json!(hi - lo);
+            row["active_rms_dbfs"] = json!(active);
+            row["timeline_peak_sample"] = json!(meter.peak_sample);
+            Ok((index, row))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    rows.sort_unstable_by_key(|(index, _)| *index);
+    Ok(rows.into_iter().map(|(_, row)| row).collect())
+}
+
+fn strips<'a>(project: &Project, t: &'a Timeline, ids: &[String]) -> Result<Strips<'a>> {
     let n = usize::try_from(t.samples()?)?;
     let mut wanted: BTreeSet<_> = ids.iter().map(String::as_str).collect();
     ensure!(wanted.len() == ids.len(), "duplicate stem selection");
@@ -72,17 +164,14 @@ fn stems(project: &Project, t: &Timeline, dir: &Path, ids: &[String]) -> Result<
     if let Some(id) = wanted.first() {
         bail!("unknown or inactive stem: {id}");
     }
-    if active.is_empty() {
-        return Ok(vec![]);
-    }
+
     let cover = (u128::from(t.end()) * 48_000 * u128::from(t.rate.den)).div_ceil(t.rate.num.into());
     ensure!(
         cover * 6 + 128 <= u32::MAX as u128,
-        "stem {} exceeds RIFF size",
-        active[0].id
+        "stem exceeds RIFF size"
     );
     let samples = cover as u64;
-    let header = header(samples)?;
+
     // A selected bed still hears every requested dry dialogue key, but
     // unrelated cues need neither a decode nor a pass through the inserts.
     let buses: BTreeSet<_> = selected
@@ -94,12 +183,13 @@ fn stems(project: &Project, t: &Timeline, dir: &Path, ids: &[String]) -> Result<
         .copied()
         .filter(|s| mix::is_key(s) && (buses.contains("") || buses.contains(s.id.as_str())))
         .collect();
-    let keys = ba_frames::key("export-keys:v1", &dialogue)?;
+
     let mut inputs: BTreeMap<_, _> = BTreeMap::new();
     for s in dialogue.iter().chain(selected.iter().map(|(_, s)| s)) {
         inputs.entry(&s.sha256).or_insert(*s);
     }
-    let inputs: Vec<_> = inputs.into_values().collect();
+    let mut inputs: Vec<_> = inputs.into_values().collect();
+    inputs.sort_unstable_by_key(|s| std::cmp::Reverse(s.samples));
     let workers = parallel::workers(0);
     let waves: BTreeMap<_, _> = parallel::map(inputs.len(), workers.min(4), |i| {
         let s = inputs[i];
@@ -114,6 +204,31 @@ fn stems(project: &Project, t: &Timeline, dir: &Path, ids: &[String]) -> Result<
             s.id
         );
     }
+    Ok(Strips {
+        n,
+        samples,
+        selected,
+        dialogue,
+        waves,
+        buses: buses.len(),
+    })
+}
+
+fn stems(project: &Project, t: &Timeline, dir: &Path, ids: &[String]) -> Result<Vec<Value>> {
+    let Strips {
+        n,
+        samples,
+        selected,
+        dialogue,
+        waves,
+        buses,
+    } = strips(project, t, ids)?;
+    if selected.is_empty() {
+        return Ok(vec![]);
+    }
+    let header = header(samples)?;
+    let keys = ba_frames::key("export-keys:v1", &dialogue)?;
+    let workers = parallel::workers(0);
     let mut files = Vec::new();
     for &(i, _) in &selected {
         let path = dir.join(format!("stem-{i}.wav"));
@@ -125,7 +240,7 @@ fn stems(project: &Project, t: &Timeline, dir: &Path, ids: &[String]) -> Result<
     let media = |s: &mix::Stem| waves.get(&s.sha256).map(Vec::as_slice);
     // Bound shared detector storage even on long scores with many distinct
     // buses. A strip crosses windows sequentially, carrying its exact state.
-    let chunk = sound::BLOCK * (128 / buses.len().max(1)).max(1);
+    let chunk = sound::BLOCK * (128 / buses.max(1)).max(1);
     for start in (0..n).step_by(chunk) {
         let len = chunk.min(n - start);
         let jobs: Vec<_> = selected
@@ -173,12 +288,7 @@ fn stems(project: &Project, t: &Timeline, dir: &Path, ids: &[String]) -> Result<
                     block.channel(s, &waves[&s.sha256], &mut state, |_, pair| {
                         let frame = frames.next().context("long PCM24 tap")?;
                         for (dst, v) in frame.as_chunks_mut::<3>().0.iter_mut().zip(pair) {
-                            ensure!(
-                                v.abs() <= 1.,
-                                "stem {} exceeds PCM24 full scale before mastering",
-                                s.id
-                            );
-                            let sample = ((v * 8388608.).round() as i32).min(8388607);
+                            let sample = pcm24(s, v)?;
                             dst.copy_from_slice(&sample.to_le_bytes()[..3]);
                         }
                         Ok(())

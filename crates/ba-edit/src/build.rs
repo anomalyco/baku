@@ -531,6 +531,22 @@ impl Project {
         Ok(Reuse::Staged(b, deps))
     }
 
+    pub(crate) fn meter_master(&self, t: &Timeline) -> Result<Vec<f32>> {
+        let head = self.summary()?;
+        ensure!(
+            head.revision == t.revision,
+            "REV_CONFLICT: current {}",
+            head.revision
+        );
+        // A published mix may include an AAC compensation pass. An unbuilt
+        // cut still has a well-defined first-pass pre-encode master.
+        let calibration = self
+            .read_proof(&head, t)
+            .map(|(b, _, _)| b.sound.calibration)
+            .unwrap_or_default();
+        sound::master_pcm(self, t, calibration)
+    }
+
     fn published(&self, rev: Option<u64>) -> Result<(Timeline, Build, PathBuf)> {
         let head = self.summary()?;
         let t = self.resolve(&head.catalog, &head.catalog.active, head.revision)?;

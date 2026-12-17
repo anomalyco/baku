@@ -31,6 +31,7 @@ mod parallel;
 mod picture;
 mod plate;
 mod project;
+mod ranges;
 mod reel;
 mod request;
 mod resample;

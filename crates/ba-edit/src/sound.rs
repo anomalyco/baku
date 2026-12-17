@@ -294,7 +294,7 @@ fn master_inserts(
         let id = key("master-insert-block:v1", &(&recipe, i))?;
         let rest = &mut frames[start..];
         let len = BLOCK.min(rest.len());
-        let cached = cache::cached(&project.state, &id, || {
+        let cached = cache::audio(project, &id, || {
             let result = chain.render(fx, len, |offset| {
                 rest.get(offset).map(|pair| pair.map(f64::from))
             })?;
@@ -356,7 +356,26 @@ pub(crate) fn check_inputs(
     Ok(())
 }
 
-pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) -> Result<Sound> {
+struct Mixdown {
+    pcm: Vec<f32>,
+    blocks: Vec<String>,
+    pcm_keys: Vec<String>,
+    remixed: Vec<[u64; 2]>,
+    depth: f32,
+    duck_events: u64,
+    artifacts: Vec<(String, String)>,
+    print: master::Print,
+}
+
+pub(crate) fn master_pcm(
+    project: &Project,
+    t: &Timeline,
+    calibration: Calibration,
+) -> Result<Vec<f32>> {
+    Ok(mixdown(project, t, calibration)?.pcm)
+}
+
+fn mixdown(project: &Project, t: &Timeline, calibration: Calibration) -> Result<Mixdown> {
     let n = usize::try_from(t.samples()?)?;
     let mut media = BTreeMap::new();
     let mut state = MixState::default();
@@ -408,7 +427,7 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
                 &(start, len, &active, checkpoint(&state)),
             )?
         };
-        let block = cache::cached(&project.state, &id, || {
+        let block = cache::audio(project, &id, || {
             // Decode each new source once, only on a block miss. Keep
             // concurrent file-sized decoder scratch bounded.
             let mut seen = BTreeSet::new();
@@ -485,6 +504,30 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
         master_inserts(project, &mut pcm, &blocks, &t.mastering.fx, &mut artifacts)?;
     }
     let print = master::process(&mut pcm, &t.mastering, calibration)?;
+    Ok(Mixdown {
+        pcm,
+        blocks,
+        pcm_keys,
+        remixed,
+        depth,
+        duck_events,
+        artifacts,
+        print,
+    })
+}
+
+pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) -> Result<Sound> {
+    let Mixdown {
+        pcm,
+        mut blocks,
+        mut pcm_keys,
+        remixed,
+        depth,
+        duck_events,
+        mut artifacts,
+        print,
+    } = mixdown(project, t, calibration)?;
+    let n = pcm.len() / 2;
     // A time-varying gain cannot be reconstructed by multiplying a seek
     // range by a scalar. Pin the actual mastered blocks for random reads.
     if t.mastering.limiter() || !t.mastering.fx.is_empty() {
@@ -496,7 +539,7 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
         let recipe = key(domain, &(&blocks, &t.mastering, calibration))?;
         for (i, samples) in pcm.chunks(2 * BLOCK).enumerate() {
             let id = key("master-block:v1", &(&recipe, i))?;
-            let block = cache::cached(&project.state, &id, || {
+            let block = cache::audio(project, &id, || {
                 Ok(Block {
                     samples: samples.to_vec(),
                     ..Default::default()
@@ -534,7 +577,7 @@ pub(crate) fn render(project: &Project, t: &Timeline, calibration: Calibration) 
             &(print_key, &t.mastering, calibration, inserts),
         )?
     };
-    let aac = cache::cached(&project.state, &id, || codec::audio(&pcm))?;
+    let aac = cache::audio(project, &id, || codec::audio(&pcm))?;
     artifacts.push((id, aac.digest.clone()));
     let proof = SoundProof {
         mastering: t.mastering.clone(),

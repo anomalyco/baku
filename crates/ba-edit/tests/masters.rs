@@ -433,6 +433,25 @@ fn dsp_cache_resume_and_master_seeks_are_sample_exact() -> Result<()> {
     for (&got, &v) in print.iter().zip(&dry[47800..]) {
         assert_eq!(got, (f64::from(v) * 10f64.powf(0.3)).tanh() as f32);
     }
+    let missing = dir
+        .path()
+        .join(".baku-edit/objects")
+        .join(&cold.sound.pcm_keys[3]);
+    fs::remove_file(&missing)?;
+    let run = |action, args| ba_edit::request(dir.path(), json!({"action":action,"args":args}));
+    let windows = run("get", json!({"mix":true,"windows":[[23900,119901]]}))?;
+    let reference = ba_edit::meter::measure(&print)?;
+    let row = &windows["windows"][0];
+    assert_eq!(row["peak_sample"], reference.peak_sample);
+    assert_eq!(row["rms_dbfs"], json!(reference.rms_dbfs));
+    assert_eq!(row["dbtp"], json!(reference.true_peak_dbtp));
+    let verified = run("verify", json!({"stems":true}))?;
+    let measured = run("get", json!({"mix":true,"meter":true}))?;
+    assert_eq!(verified["stems"], measured["stems"]);
+    assert!(
+        !missing.exists(),
+        "inspection must not republish a missing block"
+    );
     p.verify(None)?;
     Ok(())
 }

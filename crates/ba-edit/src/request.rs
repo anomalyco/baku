@@ -105,14 +105,14 @@ fn help() -> Value {
         "actions":{"init":"args: rate [p,q], canvas [w,h] or timeline",
             "summary":"project catalog; args?: scene or media ID for provenance",
             "sync":"register complete disk takes; args?: pick_latest (default false)",
-            "get":"args?: sequence, range [start,end), cursor, shot, limit; or {audio: path} (alias: wav) for levels; or {mix:true} for all cue and master settings",
+            "get":"args?: sequence, range [start,end), cursor, shot, limit; or {audio: path} (alias: wav) for levels; or {mix:true} for cue and master settings; meter:true for stem levels; windows or step_ms for file/mix slices (help mix)",
             "apply":"rev, id, args: {ops:[...]} (atomic; replay by id)",
             "undo / redo":"rev, id → new project revision",
             "snapshot.save / snapshot.restore":"rev, id, args: {name}",
             "snapshot.diff":"args: name, other? (default current)",
             "deltas":"args: after (revision), limit?",
             "build":"rev? → verified masters/current.json; optional args.conform for PNGs + audio (help conform)",
-            "verify":"rev? → published movie, AAC and beat checks",
+            "verify":"rev?, stems? → published movie, AAC and beat checks",
             "sheet":"rev? → 16-frame contact sheet, cut ±2 and beat strips",
             "index":"args?: media ID for bin asset or step for master → peaks, keyframes and atlas"},
         "ops":["media.set","scene.set","timeline.add","timeline.select","timeline.remove","take.add","take.pick","clip.set","clip.remove","slip","roll","beatcut","beat_grid","beat.set","chapter.set","stem.set","stem.remove","audio.set","grade.set","mastering.set","profiles.set","note.add"],
@@ -283,6 +283,8 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
             p.sync_takes(options.pick_latest, rev)
         }
         "get" | "edit.get" => {
+            let mut args = args;
+            let ranges = args.get("windows").is_some() || args.get("step_ms").is_some();
             if args.get("wav").is_some() || args.get("audio").is_some() {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -296,7 +298,15 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
                     true
                 }
                 ensure!(rev.is_none(), "audio inspection takes no revision");
+                let windows = ranges
+                    .then(|| crate::ranges::Ranges::parse(&mut args, None))
+                    .transpose()?;
+                ensure!(
+                    !ranges || args.get("analyze").is_none_or(|v| v == false),
+                    "window queries exclude whole-track analysis"
+                );
                 let Inspection { wav: path, analyze } = from_value(args)?;
+                let p = if ranges { p.metering() } else { p };
                 let crate::sound::Wave {
                     pcm,
                     channels,
@@ -304,6 +314,13 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
                     rate,
                     codec,
                 } = crate::ingest::inspect(&p, &p.media(&path)?)?;
+                if let Some(windows) = windows {
+                    return Ok(
+                        json!({"wav":path,"source_sample_rate":rate,"source_channels":channels,"source_codec":codec,
+                        "sample_rate":48000,"channels":2,"samples":pcm.len()/2,"seconds":pcm.len() as f64/96000.,
+                        "windows":windows.measure(&pcm,channels)?}),
+                    );
+                }
                 let stats =
                     || crate::diagnostics::inspect_supported(&pcm, channels, support.clone());
                 let measure = || crate::meter::measure_supported(&pcm, support.clone());
@@ -327,13 +344,47 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
                 result["meter"] = to_value(meter)?;
                 return Ok(result);
             }
-            if args == json!({"mix":true}) {
+            if args["mix"] == true {
+                let p = if args == json!({"mix":true}) {
+                    p
+                } else {
+                    p.metering()
+                };
                 let t = p.snapshot()?;
                 ensure!(
                     rev.is_none_or(|r| r == t.revision),
                     "REV_CONFLICT: current {}",
                     t.revision
                 );
+                if ranges {
+                    let windows = crate::ranges::Ranges::parse(&mut args, Some(t.rate))?;
+                    ensure!(
+                        args == json!({"mix":true}),
+                        "unexpected mix window arguments"
+                    );
+                    ensure!(
+                        (1..=24_000_000).contains(&t.samples()?),
+                        "empty or excessive master (max 24M samples)"
+                    );
+                    let pcm = p.meter_master(&t)?;
+                    return Ok(
+                        json!({"revision":t.revision,"sample_rate":48000,"samples":pcm.len()/2,"windows":windows.measure(&pcm,2)?}),
+                    );
+                }
+                if args != json!({"mix":true}) {
+                    #[derive(Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct StemMeter {
+                        mix: bool,
+                        meter: bool,
+                        #[serde(default)]
+                        stem_ids: Vec<String>,
+                    }
+                    let opts: StemMeter = from_value(args)?;
+                    ensure!(opts.mix && opts.meter, "expected mix:true, meter:true");
+                    let stems = crate::export::meter_stems(&p, &t, &opts.stem_ids)?;
+                    return Ok(json!({"revision":t.revision,"sample_rate":48000,"stems":stems}));
+                }
                 return Ok(json!({"revision":t.revision,"stems":t.stems,"mastering":t.mastering}));
             }
             let View {
@@ -377,6 +428,7 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
             Ok(json!({"changes":p.deltas(changes.after,changes.limit.unwrap_or(4))?}))
         }
         "build" | "verify" => {
+            let mut stems = None;
             let b = if action == "build" {
                 let rev = if args == empty() {
                     rev
@@ -385,8 +437,26 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
                     Some(p.conform(conform.timeline(&p)?, rev)?)
                 };
                 p.build(rev)?
+            } else if args == json!({"stems":true}) {
+                let project = p.clone().metering();
+                let t = project.snapshot()?;
+                ensure!(
+                    rev.is_none_or(|r| r == t.revision),
+                    "REV_CONFLICT: current {}",
+                    t.revision
+                );
+                let (build, rows) = rayon::join(
+                    || project.verify(Some(t.revision)),
+                    || crate::export::meter_stems(&project, &t, &[]),
+                );
+                let build = build?;
+                stems = Some(rows?);
+                build
             } else {
-                ensure!(args == empty(), "verify takes only an optional revision");
+                ensure!(
+                    args == empty(),
+                    "verify accepts stems:true and an optional revision"
+                );
                 p.verify(rev)?
             };
             let dir = p.directory().join("masters").join(&b.generation);
@@ -400,14 +470,16 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
                 "lag_samples":m.qa.alignment.iter().find_map(|a|a.lag_samples),
                 "black_frames":m.qa.black_frames.len(),
             })).collect();
-            Ok(
-                json!({"revision":b.revision,"root":b.root,"timeline":b.timeline,"directory":dir,"proof":dir.join("proof.json"),"movies":movies,
+            let mut result = json!({"revision":b.revision,"root":b.root,"timeline":b.timeline,"directory":dir,"proof":dir.join("proof.json"),"movies":movies,
                 "beats":b.beats.len(),"cuts":b.cuts.len(),"aac_encoded":b.aac_encoded,
                 "master_gain_db":b.sound.master_gain_db,"duck_events":b.sound.duck_events,
                 "duck_db":b.sound.max_duck_db,"remixed_blocks":b.remixed.len(),
                 "source_hits":b.sources.values().map(|s|s.hit_verified).sum::<usize>(),
-                "source_fills":b.sources.values().map(|s|s.rendered).sum::<usize>()}),
-            )
+                "source_fills":b.sources.values().map(|s|s.rendered).sum::<usize>()});
+            if let Some(stems) = stems {
+                result["stems"] = Value::Array(stems);
+            }
+            Ok(result)
         }
         "sheet" => {
             ensure!(args == empty(), "sheet takes only an optional revision");
