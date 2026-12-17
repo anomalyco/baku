@@ -1,8 +1,12 @@
 //! Reuse the broker's live trust (including revocations) and the endpoint's
 //! authenticated path cache. Pending invites and pinned routes are not grants.
+use crate::channels::ChannelLimiter;
 use crate::{Id, broker::Home, endpoint::Network, trust::Trust};
 use anyhow::{Context, Result, ensure};
-use iroh::{EndpointAddr, EndpointId};
+use ba_protocol::watch::ALPN;
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, endpoint::Connection, protocol::DynProtocolHandler,
+};
 use std::sync::{Arc, Mutex};
 
 /// Explicit, full identity keys only. This narrows live pairing/session grants,
@@ -51,6 +55,64 @@ impl Peers {
             Source::Worker(..) => self.admitted(id),
         }
     }
+    /// The router owns the handler. A weak back reference avoids keeping
+    /// either the endpoint or the trust store alive after shutdown.
+    pub fn register(&self, service: Arc<dyn DynProtocolHandler>) {
+        self.with(|t| *t.channels.handler.lock().unwrap() = Some(Arc::downgrade(&service)));
+    }
+
+    pub fn channels(&self, id: EndpointId) -> Result<Arc<ChannelLimiter>> {
+        self.with(|t| {
+            ensure!(t.admitted(id), "not paired");
+            Ok(t.channels.peer(id))
+        })
+    }
+
+    pub fn incoming(&self, conn: &Connection) -> Result<Arc<ChannelLimiter>> {
+        self.with(|t| {
+            let id = conn.remote_id();
+            ensure!(t.admitted(id), "not paired");
+            let channels = t.channels.peer(id);
+            match conn.alpn() {
+                ALPN => channels.session(conn, true)?,
+                crate::wire::ALPN => channels.enable(conn)?,
+                _ => anyhow::bail!("unsupported ALPN"),
+            }
+            Ok(channels)
+        })
+    }
+
+    /// Prefer the authenticated render link. Coalesce concurrent dials when
+    /// only a session route exists. Never replay a request after writing.
+    pub async fn connect(
+        &self,
+        ep: &Endpoint,
+        addr: EndpointAddr,
+        channels: &Arc<ChannelLimiter>,
+    ) -> Result<Connection> {
+        let id = addr.id;
+        ensure!(Arc::ptr_eq(channels, &self.channels(id)?), "stale pairing");
+        if let Some(conn) = channels.route() {
+            return Ok(conn);
+        }
+        let _dial = channels.dial.lock().await;
+        if let Some(conn) = channels.route() {
+            return Ok(conn);
+        }
+        let conn = ep.connect(addr, ALPN).await?;
+        self.with(|t| {
+            ensure!(
+                conn.remote_id() == id
+                    && conn.alpn() == ALPN
+                    && t.admitted(id)
+                    && Arc::ptr_eq(channels, &t.channels.peer(id)),
+                "peer denied"
+            );
+            channels.session(&conn, false)?;
+            Ok(conn)
+        })
+    }
+
     pub fn resolve(&self, prefix: &str) -> Result<EndpointAddr> {
         ensure!(
             !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_hexdigit()),

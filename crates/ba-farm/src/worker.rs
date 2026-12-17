@@ -280,7 +280,12 @@ impl<R: Renderer> Worker<R> {
         };
         let peer = addr.id;
         let conn = self.net.connect(&self.endpoint, addr).await?;
-        let mut hello = Hello::new(conn.clone(), true).await?;
+        let control = {
+            let trust = self.trust.lock().unwrap();
+            ensure!(trust.home().is_some_and(|a| a.id == peer), "revoked");
+            trust.channels.peer(peer).render(&conn)?
+        };
+        let mut hello = Hello::new(conn.clone(), true, control).await?;
         let (epoch, hints) = timeout(HELLO, async {
             hello.writer.send(&mut hello.send, &message).await?;
             match hello.reader.recv(&mut hello.recv).await?.1 {
@@ -314,7 +319,7 @@ impl<R: Renderer> Worker<R> {
                 }
             }
         }
-        let link = hello.finish(epoch);
+        let mut link = hello.finish(epoch);
         let Cohort {
             abi,
             profile,
@@ -328,6 +333,7 @@ impl<R: Renderer> Worker<R> {
             credit: 0,
         })
         .await?;
+        link.multiplex(&self.trust.lock().unwrap(), false);
         self.status.lock().unwrap().conn = Some(conn);
         Ok(Session(link))
     }

@@ -148,7 +148,12 @@ impl Home {
         route_hints: Vec<u8>,
     ) -> Result<(Link, Owner, Cohort)> {
         let peer = conn.remote_id();
-        let mut hello = Hello::new(conn.clone(), false).await?;
+        let control = {
+            let s = self.lock();
+            ensure!(s.trust.admitted(peer) || s.trust.pending(peer), "denied");
+            s.trust.channels.peer(peer).render(&conn)?
+        };
+        let mut hello = Hello::new(conn.clone(), false, control).await?;
         let (_, message) = hello.reader.recv(&mut hello.recv).await?;
         let epoch = u64::from_be_bytes(random()).max(1);
         let owner = Owner {
@@ -175,6 +180,7 @@ impl Home {
             device,
         };
         if self.register(peer, owner, cohort, PeerLink::Quic(conn))? {
+            link.multiplex(&self.lock().trust, true);
             return Ok((link, owner, cohort));
         }
         link.send(Message::Error {

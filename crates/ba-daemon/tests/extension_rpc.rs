@@ -101,12 +101,19 @@ async fn remote(ep: &Endpoint, addr: &EndpointAddr, q: &Query) -> Result<Value> 
 async fn remote_frame(ep: &Endpoint, addr: &EndpointAddr, q: &Query) -> Result<Frame> {
     let conn = ep.connect(addr.clone(), ba_protocol::watch::ALPN).await?;
     let (mut tx, mut rx) = conn.open_bi().await?;
-    tx.write_all(&serde_json::to_vec(q)?).await?;
+    tx.write_all(&binary::bridge::request(q)?).await?;
     tx.finish()?;
     let bytes = rx.read_to_end(ba_protocol::watch::HEADER).await?;
     let mut data = &bytes[..];
     loop {
-        let h = Frame::read(&mut data)?;
+        let header = binary::bridge::read(&mut data)?;
+        let mut buffers = Vec::new();
+        for n in Frame::lengths(&header)? {
+            let (b, rest) = data.split_at_checked(n).context("truncated")?;
+            buffers.push(b.to_vec());
+            data = rest;
+        }
+        let h = Frame { header, buffers };
         if h.header["idle"] != true {
             return Ok(h);
         }

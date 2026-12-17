@@ -1,7 +1,11 @@
 //! One ordered control stream. A reader owns the partial frame, so timing
 //! out or cancelling a consumer can never lose bytes in the next message.
 use crate::{
-    Id, random,
+    Id,
+    channels::Control,
+    random,
+    trust::Trust,
+    wire::StreamClass,
     wire::{Message, Reader, Writer},
 };
 use anyhow::{Result, bail, ensure};
@@ -19,6 +23,7 @@ pub const LEASE_MS: u32 = 15_000;
 pub const BEAT: Duration = Duration::from_millis(HEARTBEAT_MS as u64);
 
 pub(crate) struct Hello {
+    control: Control,
     pub conn: Connection,
     pub send: SendStream,
     pub recv: RecvStream,
@@ -29,6 +34,7 @@ pub(crate) struct Hello {
 type Outbound = (Message, Option<oneshot::Sender<u64>>);
 
 pub(crate) struct Link {
+    pub control: Control,
     pub conn: Connection,
     pub epoch: u64,
     tx: mpsc::Sender<Outbound>,
@@ -37,14 +43,15 @@ pub(crate) struct Link {
 }
 
 impl Hello {
-    pub async fn new(conn: Connection, initiator: bool) -> Result<Self> {
+    pub async fn new(conn: Connection, initiator: bool, control: Control) -> Result<Self> {
         let (send, recv) = if initiator {
             conn.open_bi().await?
         } else {
             conn.accept_bi().await?
         };
-        send.set_priority(100)?;
+        StreamClass::Control.apply(&send)?;
         Ok(Self {
+            control,
             conn,
             send,
             recv,
@@ -55,6 +62,7 @@ impl Hello {
 
     pub fn finish(self, epoch: u64) -> Link {
         let Self {
+            control,
             conn,
             mut send,
             mut recv,
@@ -109,6 +117,7 @@ impl Hello {
             }
         });
         Link {
+            control,
             conn,
             epoch,
             tx,
@@ -119,6 +128,34 @@ impl Hello {
 }
 
 impl Link {
+    /// Optional, server-initiated capability exchange *after* Caps. The
+    /// worker's first bidi is always postcard control. Old brokers never
+    /// accept/open the reverse bidi; timeout leaves their render link intact.
+    pub fn multiplex(&mut self, trust: &Trust, home: bool) {
+        let Some(handler) = trust
+            .channels
+            .handler
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|h| h.upgrade())
+        else {
+            return;
+        };
+        let conn = self.conn.clone();
+        let channels = self.control.peer.clone();
+        self._tasks.spawn(async move {
+            let Ok(slot) = channels.acquire(StreamClass::Interactive) else {
+                return;
+            };
+            let negotiated = timeout(HELLO, negotiate(&conn, home)).await;
+            drop(slot);
+            if matches!(negotiated, Ok(Ok(()))) {
+                let _ = handler.accept(conn).await;
+            }
+        });
+    }
+
     pub async fn send(&self, msg: Message) -> Result<u64> {
         let (ack, receipt) = oneshot::channel();
         ensure!(
@@ -134,6 +171,29 @@ impl Link {
             None => bail!("connection closed"),
         }
     }
+}
+
+async fn negotiate(conn: &Connection, home: bool) -> Result<()> {
+    const TAG: &[u8] = b"BKM1BKU1";
+    let (mut tx, mut rx) = if home {
+        conn.open_bi().await?
+    } else {
+        conn.accept_bi().await?
+    };
+    StreamClass::Interactive.apply(&tx)?;
+    if home {
+        tx.write_all(TAG).await?;
+        tx.finish()?;
+    }
+    ensure!(
+        rx.read_to_end(TAG.len()).await? == TAG,
+        "unsupported channels"
+    );
+    if !home {
+        tx.write_all(TAG).await?;
+        tx.finish()?;
+    }
+    Ok(())
 }
 
 impl Drop for Link {

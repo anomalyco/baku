@@ -164,6 +164,7 @@ type StoreLock = File;
 
 /// This installation's identity, role, grants and pending invitations.
 pub struct Trust {
+    pub(crate) channels: crate::channels::Registry,
     dir: PathBuf,
     role: Role,
     key: SecretKey,
@@ -212,6 +213,7 @@ impl Trust {
         let key = identity(&dir)?;
         let state = load_state(&dir, role, key.public())?;
         let mut trust = Self {
+            channels: Default::default(),
             dir,
             role,
             key,
@@ -461,7 +463,13 @@ impl Trust {
     /// worker's pinned or paired home are removed; the tombstone and the epoch advance stay.
     pub fn revoke(&mut self, id: &str) -> Result<bool> {
         match parse_target(id)? {
-            Target::Peer(peer) => self.revoke_peer(peer),
+            Target::Peer(peer) => {
+                let removed = self.revoke_peer(peer)?;
+                if removed {
+                    self.channels.revoke(peer);
+                }
+                Ok(removed)
+            }
             Target::Invitation(invitation) => self.revoke_invitation(invitation),
         }
     }

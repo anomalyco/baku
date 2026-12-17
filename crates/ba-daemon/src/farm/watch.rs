@@ -4,17 +4,18 @@ use super::ipc;
 use crate::observe::Reply;
 use anyhow::{Context, Result, ensure};
 use ba_farm::{
+    channels::ChannelLimiter,
     iroh::{
         Endpoint, EndpointId,
-        endpoint::Connection,
+        endpoint::{Connection, RecvStream, SendStream},
         protocol::{AcceptError, ProtocolHandler, RouterBuilder},
     },
     watch::Peers,
+    wire::StreamClass,
 };
 use ba_protocol::{
     transport::{self, Stream},
     watch::{ALPN, HEADER, Query},
-    write_frame_with_limit,
 };
 use ba_supervisor::{farm, logical, session};
 use ba_ui_rpc::binary;
@@ -50,36 +51,41 @@ impl Routed {
             Self::Binary(id, q) => binary::connect(root, None, *id, q),
         }
     }
+    fn class(&self) -> StreamClass {
+        match self {
+            Self::Legacy(Query::Preview { .. }) | Self::Binary(_, binary::Call::Preview { .. }) => {
+                StreamClass::Output
+            }
+            Self::Legacy(Query::PlaybackPack { .. })
+            | Self::Binary(_, binary::Call::PlaybackPack { .. }) => StreamClass::Bulk,
+            _ => StreamClass::Interactive,
+        }
+    }
     fn request(&self) -> Result<Vec<u8>> {
         Ok(match self {
-            Self::Legacy(q) => serde_json::to_vec(q)?,
+            Self::Legacy(q) => binary::bridge::request(q)?,
             Self::Binary(id, q) => q.request(*id, None, None)?,
         })
     }
     fn response(&self, header: &Value) -> Result<Vec<u8>> {
         match self {
             Self::Binary(id, _) => Ok(binary::from_header(header)?.prefix(*id, 0)?),
-            Self::Legacy(_) => {
-                let mut bytes = vec![];
-                write_frame_with_limit(&mut bytes, header, HEADER)?;
-                Ok(bytes)
-            }
+            Self::Legacy(_) => Ok(binary::bridge::prefix(header)?),
         }
     }
     fn remote(bytes: &[u8]) -> Result<Self> {
-        let mut input = bytes;
-        if binary::detect(&mut input)? == binary::Preface::Binary {
-            let r = binary::Request::read(&mut input, LIMIT)?;
-            ensure!(
-                input.is_empty() && r.peer.is_none() && r.token.is_none(),
-                "invalid route"
-            );
-            Ok(Self::Binary(r.id, r.call))
-        } else {
-            let q: Query = serde_json::from_slice(bytes)?;
-            ensure!(q.valid(), "invalid query");
-            Ok(Self::Legacy(q))
+        let mut input = bytes
+            .strip_prefix(&binary::MAGIC)
+            .context("expected BKU1")?;
+        if let Some(q) = binary::bridge::decode(input)? {
+            return Ok(Self::Legacy(q));
         }
+        let r = binary::Request::read(&mut input, LIMIT)?;
+        ensure!(
+            input.is_empty() && r.peer.is_none() && r.token.is_none(),
+            "invalid route"
+        );
+        Ok(Self::Binary(r.id, r.call))
     }
     fn local(reply: &mut Reply<'_>) -> Result<(Option<String>, Self)> {
         match binary::detect(&mut reply.socket)? {
@@ -102,9 +108,9 @@ impl Routed {
             }
         }
     }
-    fn relay(&self, reply: &mut Reply<'_>, source: &mut impl Read) -> Result<()> {
+    fn relay(&self, reply: &mut Reply<'_>, source: &mut impl Read, remote: bool) -> Result<()> {
         match self {
-            Self::Legacy(q) => Service::relay(reply, source, q.continuous()),
+            Self::Legacy(q) => Service::relay(reply, source, q.continuous(), remote),
             Self::Binary(id, q) => {
                 let mut source = std::io::BufReader::new(source);
                 loop {
@@ -141,7 +147,7 @@ impl Service {
             root,
             peers,
             control: Default::default(),
-            incoming: Arc::new(Semaphore::new(4)),
+            incoming: Arc::new(Semaphore::new(64)),
         }
     }
     pub fn with_control(mut self, control: ba_farm::watch::ControlGrants) -> Self {
@@ -150,7 +156,9 @@ impl Service {
     }
 
     pub fn register(self, r: RouterBuilder) -> RouterBuilder {
-        r.accept(ALPN, self)
+        let service = Arc::new(self);
+        service.peers.register(service.clone());
+        r.accept(ALPN, service)
     }
 
     fn allowed(&self, peer: EndpointId, name: &str) -> bool {
@@ -248,7 +256,7 @@ impl Service {
             if q.session().is_none() {
                 reply.message(&self.list(None)?)?;
             } else {
-                q.relay(reply, &mut q.open(&self.root)?)?;
+                q.relay(reply, &mut q.open(&self.root)?, false)?;
             }
             return Ok(());
         };
@@ -263,17 +271,16 @@ impl Service {
         let id = addr.id;
         let request = q.request()?;
         ensure!(request.len() <= LIMIT, "oversize request");
-        let (conn, recv) = rt.block_on(async {
+        let channels = self.peers.channels(id)?;
+        let _slot = channels.acquire(q.class())?;
+        let recv = rt.block_on(async {
             timeout(OPEN, async {
-                let conn = ep.connect(addr, ALPN).await?;
-                ensure!(
-                    conn.remote_id() == id && conn.alpn() == ALPN && self.peers.admitted(id),
-                    "peer denied"
-                );
+                let conn = self.peers.connect(&ep, addr, &channels).await?;
                 let (mut send, recv) = conn.open_bi().await?;
+                q.class().apply(&send)?;
                 send.write_all(&request).await?;
                 send.finish()?;
-                Ok::<_, anyhow::Error>((conn, recv))
+                Ok::<_, anyhow::Error>(recv)
             })
             .await?
         })?;
@@ -284,15 +291,26 @@ impl Service {
             rt,
             client: reply.socket,
             peers: &self.peers,
+            pairing: &channels,
             id,
         };
-        let result = q.relay(reply, &mut source);
-        conn.close(0u32.into(), b"done");
-        result
+        q.relay(reply, &mut source, true)
     }
 
-    fn relay(reply: &mut Reply<'_>, source: &mut impl Read, continuous: bool) -> Result<()> {
-        while let Some(header) = ba_protocol::read_frame_with_limit::<_, Value>(source, HEADER)? {
+    fn relay(
+        reply: &mut Reply<'_>,
+        source: &mut impl Read,
+        continuous: bool,
+        remote: bool,
+    ) -> Result<()> {
+        let mut source = std::io::BufReader::new(source);
+        loop {
+            let header = if remote {
+                binary::bridge::read(&mut source)?
+            } else {
+                ba_protocol::read_frame_with_limit::<_, Value>(&mut source, HEADER)?
+                    .context("closed")?
+            };
             let lengths = ba_protocol::watch::Frame::lengths(&header)?;
             reply.frame(&header, |writer| {
                 for n in lengths {
@@ -310,10 +328,17 @@ impl Service {
         Ok(())
     }
 
-    async fn serve(&self, conn: &Connection, id: EndpointId) -> Result<()> {
-        let (mut send, mut recv) = timeout(OPEN, conn.accept_bi()).await??;
+    async fn serve(
+        &self,
+        mut send: SendStream,
+        mut recv: RecvStream,
+        id: EndpointId,
+        channels: Arc<ChannelLimiter>,
+    ) -> Result<()> {
         let bytes = timeout(OPEN, recv.read_to_end(LIMIT)).await??;
         let query = Routed::remote(&bytes)?;
+        let _slot = channels.acquire(query.class())?;
+        query.class().apply(&send)?;
         ensure!(self.peers.admitted(id), "denied");
         if let Some(name) = query.session() {
             if !self.allowed(id, name) || query.requires_control() && !self.control.contains(id) {
@@ -323,28 +348,61 @@ impl Service {
                 timeout(OPEN, send.stopped()).await??;
                 return Ok(());
             }
-            let source = Arc::new(query.open(&self.root)?);
-            // A stopped QUIC stream interrupts the blocking local read too.
+            let root = self.root.clone();
+            let service = self.clone();
+            let session = name.to_owned();
+            let checked = session.clone();
+            let pairing = channels.clone();
+            let mutable = query.requires_control();
+            let bridge = matches!(query, Routed::Legacy(_));
+            let source = tokio::task::spawn_blocking(move || {
+                ensure!(
+                    service.allowed(id, &checked)
+                        && !pairing.revoked()
+                        && (!mutable || service.control.contains(id)),
+                    "denied"
+                );
+                Ok::<_, anyhow::Error>(LocalSource(Arc::new(query.open(&root)?)))
+            })
+            .await??;
+            // Keep the local read interruptible even if the entire link task
+            // is cancelled. Translate only metadata for legacy local clients.
             let mut buffer = vec![0; 65536];
+            let mut remaining = 0;
             loop {
-                let socket = source.clone();
+                let socket = source.0.clone();
                 let read = tokio::task::spawn_blocking(move || {
-                    let n = socket.as_ref().read(&mut buffer)?;
-                    Ok::<_, std::io::Error>((buffer, n))
-                });
-                let (bytes, n) = tokio::select! {
-                    result=read=>result??,
-                    _=send.stopped()=>{
-                        transport::interrupt(&source,std::net::Shutdown::Both);
-                        return Ok(())
+                    let mut input = socket.as_ref();
+                    if bridge && remaining == 0 {
+                        let Some(header) =
+                            ba_protocol::read_frame_with_limit::<_, Value>(&mut input, HEADER)?
+                        else {
+                            return Ok::<_, std::io::Error>((buffer, 0, 0));
+                        };
+                        let n = ba_protocol::watch::Frame::lengths(&header)?
+                            .into_iter()
+                            .sum();
+                        let prefix = binary::bridge::prefix(&header)?;
+                        let len = prefix.len();
+                        return Ok((prefix, len, n));
                     }
+                    let size = if bridge { remaining.min(65536) } else { 65536 };
+                    buffer.resize(size, 0);
+                    let n = input.read(&mut buffer)?;
+                    Ok((buffer, n, remaining.saturating_sub(n)))
+                });
+                let (bytes, n, left) = tokio::select! {
+                    result=read=>result??,
+                    _=send.stopped()=>return Ok(())
                 };
+                remaining = left;
                 if n == 0 {
                     break;
                 }
                 ensure!(
-                    self.allowed(id, name)
-                        && (!query.requires_control() || self.control.contains(id)),
+                    self.allowed(id, &session)
+                        && !channels.revoked()
+                        && (!mutable || self.control.contains(id)),
                     "revoked"
                 );
                 timeout(OPEN, send.write_all(&bytes[..n])).await??;
@@ -359,12 +417,19 @@ impl Service {
                 }
             }
             let bytes = query.response(&view)?;
-            ensure!(self.peers.admitted(id), "revoked");
+            ensure!(self.peers.admitted(id) && !channels.revoked(), "revoked");
             timeout(OPEN, send.write_all(&bytes)).await??;
         }
         send.finish()?;
         timeout(OPEN, send.stopped()).await??;
         Ok(())
+    }
+}
+
+struct LocalSource(Arc<Stream>);
+impl Drop for LocalSource {
+    fn drop(&mut self) {
+        transport::interrupt(&self.0, std::net::Shutdown::Both);
     }
 }
 
@@ -374,6 +439,7 @@ struct RemoteReader<'a> {
     rt: &'a Handle,
     client: &'a Stream,
     peers: &'a Peers,
+    pairing: &'a ChannelLimiter,
     id: EndpointId,
 }
 
@@ -383,12 +449,14 @@ impl Read for RemoteReader<'_> {
         while start.elapsed() < Duration::from_secs(40)
             && !crate::server::peer_closed(self.client)
             && self.peers.admitted(self.id)
+            && !self.pairing.revoked()
         {
             let result = self
                 .rt
                 .block_on(async { timeout(Duration::from_millis(250), self.recv.read(buf)).await });
             if let Ok(n) = result
                 && self.peers.admitted(self.id)
+                && !self.pairing.revoked()
             {
                 return Ok(n.map_err(std::io::Error::other)?.unwrap_or(0));
             }
@@ -400,16 +468,29 @@ impl Read for RemoteReader<'_> {
 impl ProtocolHandler for Service {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let id = conn.remote_id();
-        if !self.peers.admitted(id) {
+        let Ok(channels) = self.peers.incoming(&conn) else {
             conn.close(2u32.into(), b"denied");
-            return Ok(());
-        }
-        let Ok(_slot) = self.incoming.try_acquire() else {
-            conn.close(3u32.into(), b"busy");
             return Ok(());
         };
-        if self.serve(&conn, id).await.is_err() {
-            conn.close(2u32.into(), b"denied");
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                biased;
+                _ = tasks.join_next(), if !tasks.is_empty() => {},
+                streams = conn.accept_bi() => {
+                    let Ok((send, recv)) = streams else { break };
+                    // Never queue behind a watch or wait for a partial request
+                    // in the accept loop. Reject only the excess stream.
+                    let Ok(slot) = self.incoming.clone().try_acquire_owned() else { continue };
+                    let Ok(opening) = channels.opening() else { continue };
+                    let service = self.clone();
+                    let peer = channels.clone();
+                    tasks.spawn(async move {
+                        let (_slot, _opening) = (slot, opening);
+                        let _ = service.serve(send, recv, id, peer).await;
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -482,7 +563,8 @@ mod tests {
             assert_eq!(request, call.request(42, None, None)?);
             binary::Response::Preview { mime: 0 }.prefix(42, 12)?
         } else {
-            ba_protocol::encode_frame(&json!({"png_bytes":12}))?
+            assert_eq!(request, binary::bridge::request(&query)?);
+            binary::bridge::prefix(&json!({"png_bytes":12}))?
         };
         bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
         tx.write_all(&bytes).await?;
@@ -518,10 +600,11 @@ mod tests {
         let list = || async {
             let conn = client.connect(addr.clone(), ALPN).await?;
             let (mut tx, mut rx) = conn.open_bi().await?;
-            tx.write_all(&serde_json::to_vec(&Query::List {})?).await?;
+            tx.write_all(&binary::bridge::request(&Query::List {})?)
+                .await?;
             tx.finish()?;
             let bytes = rx.read_to_end(HEADER).await?;
-            let view: Value = ba_protocol::read_frame(&mut &bytes[..])?.context("denied")?;
+            let view = binary::bridge::read(&mut &bytes[..])?;
             Ok::<_, anyhow::Error>(view)
         };
         assert!(timeout(OPEN, list()).await?.is_err());
@@ -537,3 +620,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod multiplex;

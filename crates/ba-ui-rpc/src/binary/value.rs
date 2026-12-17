@@ -55,7 +55,7 @@ pub fn hash(v: &V) -> Result<[u8; 32]> {
     Ok(out)
 }
 impl BinVal {
-    fn convert(v: &V, depth: usize) -> Result<Self> {
+    pub(super) fn convert(v: &V, depth: usize) -> Result<Self> {
         check(depth <= MAX_DEPTH)?;
         let child = |v: &V| Self::convert(v, depth + 1);
         Ok(match v {

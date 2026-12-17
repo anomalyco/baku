@@ -36,10 +36,10 @@ read may split or combine frames.
 
 For a binary stream, use the same endpoint, capability and grants. In place
 of the JSON request below, send `BKU1` once and a little-endian frame. QUIC
-uses the existing ALPN and one bidirectional stream per request; finish the
+uses one bidirectional stream per request; finish the
 send side after the request. All replies, including heartbeats and denials,
 use the 12-byte binary envelope without another magic prefix. A binary stream
-never falls back to JSON. Keep using JSON for older hosts.
+never falls back to JSON. JSON framing is local only.
 
 See [the wire specification](crates/ba-ui-rpc/src/binary.rs) for opcodes,
 field order, limits, dynamic values, string ids and section flags. For example,
@@ -78,7 +78,7 @@ loop {
   captured legacy metadata with the binary representation. Both byte counts
   include framing and mesh descriptors, excluding unchanged raw data.
 
-## Legacy JSON requests
+## Legacy JSON requests (local sockets only)
 
 Send **u32 big-endian JSON byte length**, then that many UTF-8 bytes, no
 newline. Maximum broker request: 4096 bytes. One request per connection.
@@ -159,7 +159,7 @@ added to each descriptor in place of trailing raw buffers.
 
 ## Pairing and scope
 
-Both brokers must support `baku/session-watch/1`. Use `ba worker` pairing
+Use `ba worker` pairing
 as usual. Select an unambiguous public-key prefix, or add a name to
 `~/.config/baku/farm-policy.json` before broker startup:
 `{"peer_names":{"studio":"<full 64-hex-digit peer ID>"}}`.
@@ -171,12 +171,49 @@ by an ordinary session daemon.
 A worker can access only home sessions whose current generation it was granted.
 A paired home can inspect sessions on its worker. Pair only machines trusted
 with those scenes, including blend paths. Pending invitations, unknown keys
-and revoked peers are denied. The QUIC stream carries only the closed
-`{cmd,params}` query (without `peer`, protocol or local credentials), then
-request FIN and the same reply frames. It cannot chain proxies. Authority is
+and revoked peers are denied. Each session stream carries one closed
+BKU1 query without `peer` or local credentials, then request FIN and binary
+replies. It cannot chain proxies. Authority is
 checked at admission and during transfer. Socket backpressure and delta
 comparison run off the actor; the actor services snapshots between writes
 and jobs. Observation does not extend the session's idle lease.
+
+### Multiplexed QUIC channels
+
+On `baku/render/1` the worker opens the first bidirectional stream for
+postcard Pair/Resume, Caps and all later ordered control frames. Credited
+uni transfers retain their v1 headers and receipts. After Caps, a home with
+the session service opens its first reverse bidi, sends the eight bytes
+`BKM1BKU1` and FIN. The worker echoes those bytes and FIN to enable BKU1
+streams in both directions. Missing or unsupported offers leave the farm
+protocol intact. The session-only route (`baku/session-watch/1`) is pooled
+when no negotiated render route exists. No request is replayed on failover.
+Both brokers must support the relevant binary operations. Legacy local
+clients use the [BKU1 metadata adapter](crates/ba-ui-rpc/src/binary/bridge.rs)
+to preserve the full actor metadata and stream unmodified buffers.
+
+| Class | QUIC priority | Concurrent per peer | Data |
+| --- | ---: | ---: | --- |
+| Control | 100 | 1 | Pair, heartbeat, lease, cancel, fences |
+| Interactive | 80 | 8 | Session calls, edits, panel, watch deltas |
+| Output | 40 | 4 | Returned images, previews |
+| Bulk | 10 | 4 | Input, manifest, chunk table, playback pack |
+
+Class comes from the validated operation or outstanding transfer credit.
+Limits span both directions and both routes. Each connection permits 16 bidi
+and 8 uni streams, with 2 MiB per-stream receive and 16 MiB connection
+receive/send windows. The service admits at most 16 concurrent incoming RPCs
+per peer and 64 globally, including incomplete requests. A rejected RPC
+ends its stream. Revoking a peer closes every registered route. Priority
+orders ready writes; it cannot undo packets in flight, congestion or
+connection-level flow control.
+
+Reproduce the loopback measurement with
+`cargo test -p ba-daemon --lib saturated_render_connection -- --ignored --nocapture`.
+It times Ping/Pong and SessionList round trips from the worker while the
+same home connection sends 64 MiB. The run fails unless both sets of 50
+finish before the bulk write returns. Percentiles are nearest rank; throughput
+uses decimal MB/s through the last byte read.
 
 ## Session edits and extension panels
 

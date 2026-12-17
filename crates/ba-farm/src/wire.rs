@@ -1,6 +1,7 @@
 //! Wire v1: control framing and typed bodies for the paired render broker.
 //!
-//! One ALPN (`ALPN`) carries a single ordered bidirectional control stream.
+//! One ALPN (`ALPN`) carries one ordered control stream, credited uni transfers,
+//! and optionally negotiated BKU1 streams (see link).
 //! Every frame is `u32be len | u8 version | u8 tag | u64be epoch | u64be seq |
 //! body`, where `len` counts version through body and is bounded to
 //! `1..=MAX_CONTROL_FRAME`. Bodies are canonical postcard:
@@ -22,6 +23,39 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The only ALPN for farm v1. A major version change means a new ALPN.
 pub const ALPN: &[u8] = b"baku/render/1";
+
+/// Local scheduling policy. These discriminants are not peer-supplied tags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StreamClass {
+    Control,
+    Interactive,
+    Output,
+    Bulk,
+}
+
+impl StreamClass {
+    pub const fn priority(self) -> i32 {
+        match self {
+            Self::Control => 100,
+            Self::Interactive => 80,
+            Self::Output => 40,
+            Self::Bulk => 10,
+        }
+    }
+
+    pub const fn limit(self) -> usize {
+        match self {
+            Self::Control => 1,
+            Self::Interactive => 8,
+            Self::Output | Self::Bulk => 4,
+        }
+    }
+
+    pub fn apply(self, stream: &iroh::endpoint::SendStream) -> Result<()> {
+        stream.set_priority(self.priority())?;
+        Ok(())
+    }
+}
 
 /// Wire version carried in every control frame and bulk header.
 pub const VERSION: u8 = 1;
@@ -80,6 +114,13 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub const fn class(self) -> StreamClass {
+        match self {
+            Self::Output => StreamClass::Output,
+            Self::Input | Self::Manifest | Self::Table => StreamClass::Bulk,
+        }
+    }
+
     /// Stable on-wire code, matching the postcard variant index.
     pub const fn code(self) -> u8 {
         match self {

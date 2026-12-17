@@ -111,11 +111,13 @@ impl Traffic {
     }
 
     pub async fn send(&mut self, link: &mut Link, credit: Credit, data: &[u8]) -> Result<()> {
+        let _slot = link.control.peer.acquire(credit.kind.class())?;
         let chunk = Chunk::new(data);
         self.charge(link, credit.kind, chunk.len)?;
         let header = credit.header(link.epoch, chunk);
         timeout(STREAM_BUDGET, async {
             let mut stream = link.conn.open_uni().await?;
+            credit.kind.class().apply(&stream)?;
             wire::write_bulk_header(&mut stream, &header).await?;
             stream.write_all(data).await?;
             stream.finish()?;
@@ -134,6 +136,7 @@ impl Traffic {
         expected: Expected,
     ) -> Result<Vec<u8>> {
         timeout(STREAM_BUDGET, async {
+            let _slot = link.control.peer.acquire(credit.kind.class())?;
             let mut stream = link.conn.accept_uni().await?;
             let header = wire::read_bulk_header(&mut stream).await?;
             let chunk = match expected {

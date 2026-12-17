@@ -68,6 +68,7 @@
 use ba_protocol::watch::{CHUNK, HEADER, PNG, TOTAL, playback};
 use std::io::{self, Read, Result, Write};
 
+pub mod bridge;
 mod value;
 pub use scene::*;
 pub use value::{from_header, hash};
