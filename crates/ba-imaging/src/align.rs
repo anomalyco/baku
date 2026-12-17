@@ -921,10 +921,11 @@ fn solve4(mut m: [[f64; 4]; 4], mut v: [f64; 4]) -> Option<[f64; 4]> {
         }
         m.swap(col, pivot);
         v.swap(col, pivot);
+        let pivot_row = m[col];
         for row in col + 1..4 {
-            let f = m[row][col] / m[col][col];
-            for k in col..4 {
-                m[row][k] -= f * m[col][k];
+            let f = m[row][col] / pivot_row[col];
+            for (cell, pivot_cell) in m[row][col..].iter_mut().zip(&pivot_row[col..]) {
+                *cell -= f * pivot_cell;
             }
             v[row] -= f * v[col];
         }
