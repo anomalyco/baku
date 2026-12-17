@@ -80,3 +80,24 @@ checks belong to the reviewer. Assembly loads only named collections (or whole
 GLBs), not a worker's world or active-camera setting. Linked assets depend on
 retaining the snapshots. The CLI exposes this workflow without expanding MCP
 tool definitions.
+
+## Separate runner / visual judge
+
+Model catalogs are per OpenCode server. If the CLI lacks a provider route,
+use the exact same provider/model and variant from a Code Mode server that
+lists it. Keep each arm isolated and log the transport and session IDs.
+`agent.start()` lets the director resume after the parallel `ask()` calls.
+Count all completed assistant steps across the director and workers, including
+repairs. For an externally launched arm, score the saved outputs identically:
+
+```sh
+bun benchmarks/tasks/score.mjs /absolute/path/to/arm
+```
+
+This expects `final.blend` and `final.png`, uses a dedicated `score` session,
+writes `score.png` and outputs one JSON record. Only pass the randomized A/B
+copies of `score.png` and scene brief to a fresh vision judge. With Code Mode,
+use `agent()` so the judge can open both images via `tools.read`; a text-only
+call with paths cannot see the images. Record the mapping privately before
+judging. Do not silently swap models, tally missing votes, or mix partial runs
+into a completed pair.

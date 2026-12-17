@@ -1,3 +1,4 @@
+import { score } from "./score.mjs";
 // The driver schedules cold OpenCode sessions; creative decisions, task decomposition,
 // review, corrections, and assembly belong to the agents. Score only reopened scenes.
 import { join, resolve } from "node:path";
@@ -100,22 +101,9 @@ function record(dir) {
     reasoning: 0,
   };
 }
-const grade = `
-let triangles=0,meshes=0;const materials=new Set();
-for(const o of C.scene.objects){
- if(o.type!=="MESH"||o.hide_render)continue;
- meshes++;
- const m=o.evaluated_get(C.evaluated_depsgraph_get()).data;
- for(const f of m.polygons) triangles+=f.vertices.length-2;
- for(const mat of m.materials) {
-  if(!mat||!mat.use_nodes)continue;
-  for(const n of mat.node_tree.nodes)if(n.type==="BSDF_PRINCIPLED")materials.add(JSON.stringify([n.inputs["Base Color"].default_value.toArray(),n.inputs["Metallic"].default_value,n.inputs["Roughness"].default_value]));
- }
-}
-return {triangles,meshes,pbr:materials.size};`;
 async function trial(model, scene, treatment, dir) {
   const row = { ...record(dir), treatment, complete: false };
-  const { ba, session, js, lint, render, stop } = runtime(dir);
+  const { ba, session, js, stop } = runtime(dir);
   const start = Date.now();
   const brief = `Create an exceptional cinematic 4:3 Cycles still: ${scene[0]}. Include all four areas: ${scene.slice(1).join("; ")}. Strong art direction, tactile PBR materials, believable scale/contact, fine bevels, lived-in details, deliberate framing and visual storytelling.`;
   const agent = (label, prompt, id, files) =>
@@ -208,20 +196,7 @@ async function trial(model, scene, treatment, dir) {
       );
     }
     row.seconds = (Date.now() - start) / 1000;
-    assert.ok(await Bun.file(join(dir, "final.png")).exists(), "no render");
-    await session("score", "session.open", "--path", join(dir, "final.blend"));
-    const report = await lint("score");
-    row.errors = report.errors;
-    row.gaps = report.findings.filter((f) => f.kind === "near_gap").length;
-    row.capped = report.findings.length === 1000;
-    Object.assign(row, await js("score", grade));
-    const path = join(dir, "score.png");
-    await render("score", path, 640, 12);
-    const stats = await ba("image", "stats", path, "--luma-below", "3", "--luma-above", "252");
-    row.luma = stats.luma;
-    row.black = stats.luma_below.pct;
-    row.white = stats.luma_above.pct;
-    row.complete = row.triangles > 0 && stats.luma.max > stats.luma.min;
+    Object.assign(row, await score(dir));
   } catch (e) {
     row.error = e.message.slice(0, 400);
   } finally {
