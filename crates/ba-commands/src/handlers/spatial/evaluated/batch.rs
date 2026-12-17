@@ -1,8 +1,9 @@
 //! Capture once per (object, frame) on Blender's thread. Only owned mesh
 //! snapshots reach Rayon; indexed collection preserves the caller's order.
-use super::{Geometry, classify, measure, mesh, snapshot, unit_scale_cm, validation};
+use super::{Geometry, capture::Source, classify, measure, mesh, unit_scale_cm, validation};
+use crate::handlers::{gpu, jobs};
 use crate::{CommandContext, handlers::asset::rna::R};
-use ba_protocol::CommandError;
+use ba_protocol::{CommandError, ErrorCode, GpuMode};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -35,11 +36,19 @@ impl Request {
             pairs.push(indices);
             Ok(())
         };
-        if let Some(list) = p["pairs"].as_array() {
+        if let Some(value) = p.get("pairs") {
+            let list = value
+                .as_array()
+                .ok_or_else(|| validation("Expected an array of pairs"))?;
             if p.get("a").is_some() || p.get("b").is_some() || !(1..=64).contains(&list.len()) {
                 return Err(validation("Pass a,b or 1–64 pairs, not both"));
             }
             for pair in list {
+                if !matches!(pair, Value::Array(v) if v.len()==2)
+                    && !matches!(pair,Value::Object(v) if v.len()==2)
+                {
+                    return Err(validation("Expected {a,b} or [a,b] for each pair"));
+                }
                 add(pair)?;
             }
         } else {
@@ -75,7 +84,10 @@ impl Request {
                     .map(|i| start + i * step)
                     .collect(),
             )
-        } else if let Some(list) = p["frames"].as_array() {
+        } else if let Some(value) = p.get("frames") {
+            let list = value
+                .as_array()
+                .ok_or_else(|| validation("Expected an array of frames"))?;
             if !(1..=256).contains(&list.len()) {
                 return Err(validation("Expected 1–256 frames"));
             }
@@ -116,23 +128,48 @@ pub(super) fn run(
             let mut worst: Option<(f64, bool, i64, usize, &str)> = None;
             let mut failing = Vec::new();
             let mut cursor = 0;
+            let mut gpu_meshes = std::collections::BTreeSet::new();
+            let cancelled = jobs::cancel_check();
             while cursor < frames.len() {
                 // Bound resident triangle/BVH storage even on long, dense shots.
                 let mut samples = Vec::new();
                 let mut elements = 0;
-                for &f in frames[cursor..].iter().take(36) {
+                let mut sources = Vec::new();
+                for &f in frames[cursor..].iter().take(64) {
+                    if cancelled() {
+                        return Err(CommandError::new(
+                            ErrorCode::JobCancelled,
+                            "Clearance cancelled",
+                        ));
+                    }
                     if req.frames.is_some() {
                         sweep.seek(f).map_err(validation)?;
                     }
-                    let meshes = req
-                        .names
-                        .iter()
-                        .map(|name| snapshot(scene, name))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    elements += meshes
-                        .iter()
-                        .map(|m| m.points.len() + m.faces.len())
-                        .sum::<usize>();
+                    if sources.is_empty() {
+                        let allow_gpu =
+                            !matches!(ctx.config.gpu, GpuMode::Off) && frames.len() - cursor > 1;
+                        sources = req
+                            .names
+                            .iter()
+                            .map(|name| {
+                                Source::prepare(scene, name, allow_gpu).unwrap_or(Source::Blender)
+                            })
+                            .collect::<Vec<_>>();
+                    }
+                    let mut meshes = Vec::with_capacity(sources.len());
+                    for (source, name) in sources.iter_mut().zip(&req.names) {
+                        let g = source.read(scene, name)?;
+                        elements += match source {
+                            Source::Rig(rig) => rig.elements(),
+                            Source::Fixed { geometry, .. }
+                                if !samples.is_empty() && Arc::ptr_eq(geometry, &g) =>
+                            {
+                                0
+                            }
+                            _ => g.points.len() + g.faces.len(),
+                        };
+                        meshes.push(g);
+                    }
                     samples.push(Sample {
                         meshes,
                         mm: unit_scale_cm(scene) * 10.,
@@ -141,26 +178,52 @@ pub(super) fn run(
                         break;
                     }
                 }
+                for (j, source) in sources.iter_mut().enumerate() {
+                    if let Source::Rig(rig) = source {
+                        let slot = gpu::solver_slot(ctx.config).ok();
+                        let (meshes, used) = rig.finish(slot.is_some());
+                        if used {
+                            gpu_meshes.insert(&req.names[j]);
+                        }
+                        for (sample, mesh) in samples.iter_mut().zip(meshes) {
+                            sample.meshes[j] = mesh;
+                        }
+                    }
+                }
                 let n = req.pairs.len();
                 let results = (0..samples.len() * n)
                     .into_par_iter()
                     .map(|i| {
+                        if cancelled() {
+                            return Err(CommandError::new(
+                                ErrorCode::JobCancelled,
+                                "Clearance cancelled",
+                            ));
+                        }
                         let s = &samples[i / n];
                         let [mut a, mut b] = req.pairs[i % n];
                         if req.names[a] > req.names[b] {
                             std::mem::swap(&mut a, &mut b);
                         }
-                        let (d, _, _, hit) = measure(&s.meshes[a], &s.meshes[b]);
-                        (d * s.mm, hit)
+                        let x = &s.meshes[a];
+                        let y = &s.meshes[b];
+                        let (d, hit) =
+                            if let Some(distance) = x.clipped_gap(y).or_else(|| y.clipped_gap(x)) {
+                                (distance, false)
+                            } else {
+                                let (d, _, _, hit) = measure(x, y);
+                                (d, hit)
+                            };
+                        Ok((d * s.mm, hit))
                     })
-                    .collect::<Vec<_>>();
+                    .collect::<Result<Vec<_>, _>>()?;
                 for (i, (signed, hit)) in results.into_iter().enumerate() {
                     let f = frames[cursor + i / n];
                     let state = classify(signed, hit, contact, near)?;
                     if hit && !failing.contains(&f) {
                         failing.push(f);
                     }
-                    if worst.is_none_or(|(d, h, _, _, _)| (hit || !h) && (hit != h || signed < d)) {
+                    if worst.is_none_or(|(d, h, ..)| if hit == h { signed < d } else { hit }) {
                         worst = Some((signed, hit, f, i % n, state));
                     }
                     rows.push(json!({"frame":f,"pair":i%n,"state":state,"signed_distance_mm":signed,"gap_mm":signed.max(0.)}));
@@ -175,7 +238,7 @@ pub(super) fn run(
                 .map(|&[a, b]| [&req.names[a], &req.names[b]])
                 .collect::<Vec<_>>();
             Ok(
-                json!({"pairs":pairs,"worst_frame":frame,"worst_pair":pair,"worst_state":state,"min_distance_mm":signed.max(0.),"failing_frames":failing,"results":rows}),
+                json!({"pairs":pairs,"gpu":gpu_meshes,"worst_frame":frame,"worst_pair":pair,"worst_state":state,"min_distance_mm":signed.max(0.),"failing_frames":failing,"results":rows}),
             )
         })
     })

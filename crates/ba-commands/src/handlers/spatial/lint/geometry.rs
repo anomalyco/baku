@@ -398,17 +398,24 @@ impl Surface {
         let mut nodes = vec![Node::default(); Node::capacity(tris.len())];
         let mut build = || {
             let bounds = Bounds::of(tris.as_flattened());
-            Node::build(&mut nodes, &mut tris, 0, bounds, true);
+            Node::build(
+                &mut nodes,
+                &mut tris,
+                0,
+                bounds,
+                rayon::current_thread_index().is_none(),
+            );
             bounds
         };
-        let (bounds, closed) = if classify && faces.len() >= 32768 {
-            std::thread::scope(|s| {
-                let check = s.spawn(closed);
-                (build(), check.join().unwrap())
-            })
-        } else {
-            (build(), closed())
-        };
+        let (bounds, closed) =
+            if classify && faces.len() >= 32768 && rayon::current_thread_index().is_none() {
+                std::thread::scope(|s| {
+                    let check = s.spawn(closed);
+                    (build(), check.join().unwrap())
+                })
+            } else {
+                (build(), closed())
+            };
         Self {
             bounds,
             nodes,

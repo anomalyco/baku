@@ -1,6 +1,7 @@
 //! Only owned coordinates and topology leave the RNA scope. In particular
 //! depsgraph instance iterator pointers cannot be retained across calls.
 mod batch;
+mod capture;
 use super::{
     lint::{geometry::Surface, mesh},
     validation,
@@ -22,6 +23,7 @@ pub(super) struct Geometry {
     pub points: Vec<DVec3>,
     pub faces: Vec<[usize; 3]>,
     surface: OnceLock<Surface>,
+    forecast: Option<capture::Forecast>,
 }
 
 // Cache only owned geometry. A datablock or frame number is not a
@@ -88,6 +90,7 @@ impl Geometry {
                 })
                 .collect(),
             surface: OnceLock::new(),
+            forecast: None,
         });
         if cacheable {
             RECENT.with_borrow_mut(|entries| {
@@ -297,6 +300,7 @@ fn measure(x: &Arc<Geometry>, y: &Arc<Geometry>) -> Measurement {
             g.surface();
         };
         if x.faces.len().min(y.faces.len()) >= 4096
+            && rayon::current_thread_index().is_none()
             && x.surface.get().is_none()
             && y.surface.get().is_none()
         {

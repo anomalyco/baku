@@ -6,6 +6,7 @@ mod bench;
 mod collider;
 
 pub(crate) use collider::Collider;
+pub(super) use collider::check_mesh;
 
 use super::{
     lint::mesh::{Sweep, with_sweep},

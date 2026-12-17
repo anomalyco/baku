@@ -186,6 +186,7 @@ pub(super) fn clearance_spec() -> CommandSpec {
             "closest_a":vec3("World point on a."),"closest_b":vec3("World point on b.")
         }},{"required":["pairs","worst_frame","worst_pair","worst_state","min_distance_mm","failing_frames","results"],"properties":{
             "pairs":{"type":"array","items":{"type":"array","items":name}},
+            "gpu":{"type":"array","items":name,"description":"Meshes evaluated in GPU batches with Blender verification."},
             "worst_frame":frame,"worst_pair":{"type":"integer"},"worst_state":state,
             "min_distance_mm":{"type":"number","minimum":0},"failing_frames":{"type":"array","items":frame},
             "results":{"type":"array","items":{"type":"object","required":["frame","pair","state","gap_mm","signed_distance_mm"],"properties":{

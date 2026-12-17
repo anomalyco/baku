@@ -515,3 +515,131 @@ fn folded_sheets_cross_only_when_the_incident_rays_alternate() {
         }
     });
 }
+
+#[tear_pbt::test(profile = "pr")]
+fn animated_clearance_batch() {
+    property(r#gen::i32_range(1..=1_000_000), |_, seed| {
+        shared_engine(move |engine| {
+            let mut s = Scene::new(engine);
+            s.ok(
+                "script.run",
+                json!({"params":{"seed":seed},"code":r#"
+              for (const name of ["Sleeve","Coat","Cuff"]) {
+                await bpy.ops.mesh.primitive_cube_add({size:2});
+                const o=C.view_layer.objects.active; o.name=name;
+                if(name==="Coat") o.scale=[-1,1,1];
+                if(name==="Sleeve") {
+                    for(const [f,x] of [[1,1.95],[3,2.0002],[5,2.003],[7,2.1]]){
+                        o.location=[x,(params.seed%133)/200,0];
+                        o.keyframe_insert("location",{frame:f});
+                    }
+                }
+                if(name==="Cuff") {
+                    o.location=[4.05,0,0];
+                    const m=o.modifiers.new("Edge","BEVEL");
+                    m.width=0.01+(params.seed%17)/1000;
+                }
+              }
+              C.scene.frame_set(11,{subframe:0.25});
+            "#}),
+            );
+            let pairs = if seed % 2 == 0 {
+                [["Sleeve", "Coat"], ["Cuff", "Sleeve"]]
+            } else {
+                [["Coat", "Sleeve"], ["Sleeve", "Cuff"]]
+            };
+            let mut input = json!({"pairs":[{"a":pairs[0][0],"b":pairs[0][1]},pairs[1]]});
+            let frames = if seed % 3 == 0 {
+                input["frames"] = json!([7, 3, 1, 5, 1]);
+                vec![7, 3, 1, 5, 1]
+            } else {
+                input["frame_start"] = json!(1);
+                input["frame_end"] = json!(8);
+                input["frame_step"] = json!(2);
+                vec![1, 3, 5, 7]
+            };
+            let got = s.ok("spatial.clearance", input);
+            assert_eq!(got["results"].as_array().unwrap().len(), frames.len() * 2);
+            assert_eq!(got["worst_state"], "INTERSECTING");
+            assert_eq!(got["min_distance_mm"], 0.);
+            let mut failures = vec![];
+            for (i, f) in frames.iter().enumerate() {
+                for (j, [a, b]) in pairs.iter().enumerate() {
+                    let oracle = s.ok("spatial.clearance", json!({"a":a,"b":b,"frame":f}));
+                    let actual = &got["results"][2 * i + j];
+                    assert_eq!(actual["frame"], *f);
+                    assert_eq!(actual["pair"], j);
+                    assert_eq!(actual["state"], oracle["state"]);
+                    for k in ["gap_mm", "signed_distance_mm"] {
+                        assert!(
+                            (actual[k].as_f64().unwrap() - oracle[k].as_f64().unwrap()).abs()
+                                <= 0.001,
+                            "{got} vs {oracle}"
+                        );
+                    }
+                    if oracle["state"] == "INTERSECTING" && !failures.contains(f) {
+                        failures.push(*f);
+                    }
+                }
+            }
+            assert_eq!(got["failing_frames"], json!(failures));
+            let clock = "return [C.scene.frame_current,C.scene.frame_subframe]";
+            assert_eq!(s.js(clock), json!([11, 0.25]));
+            assert!(
+                s.call(
+                    "spatial.clearance",
+                    json!({"a":"Coat","b":"Missing","frames":[4,6]})
+                )
+                .is_err()
+            );
+            assert_eq!(s.js(clock), json!([11, 0.25]));
+        });
+    })
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-SPATIAL-ANIMATED-CLEARANCE")
+    .seed(0xBA_12_36)
+    .check();
+}
+
+#[test]
+fn batch_selectors_chunk_boundary_and_worst_ties() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(r#"
+            for (const name of ["A","B"]) {
+                await bpy.ops.mesh.primitive_cube_add({size:2});
+                const ob=C.view_layer.objects.active;ob.name=name;
+                if(name==="B")ob.location=[2.002,0,0];
+            }
+            C.scene.frame_set(7,{subframe:0.25});
+        "#);
+        let out = s.ok(
+            "spatial.clearance",
+            json!({"a":"A","b":"B","frame_start":-4,"frame_end":126,"frame_step":2}),
+        );
+        let results = out["results"].as_array().unwrap();
+        assert_eq!(results.len(), 66);
+        assert_eq!(results[64]["frame"], 124);
+        assert_eq!(out["worst_frame"], -4);
+        assert_eq!(out["worst_state"], "NEAR_GAP");
+        assert_eq!(out["failing_frames"], json!([]));
+        assert_eq!(
+            s.js("return [C.scene.frame_current,C.scene.frame_subframe]"),
+            json!([7, 0.25])
+        );
+        for invalid in [
+            json!({"a":"A","b":"B","frames":[]}),
+            json!({"a":"A","b":"B","frames":[3],"frame":1}),
+            json!({"a":"A","b":"B","frame_start":1,"frame_end":257}),
+            json!({"a":"A","b":"B","frame_start":1,"frame_end":4,"frame_step":0}),
+            json!({"pairs":[["A","A"]]}),
+            json!({"pairs":[["A","B","C"]]}),
+            json!({"pairs":[["A","B"]],"a":"A"}),
+        ] {
+            assert!(
+                s.call("spatial.clearance", invalid.clone()).is_err(),
+                "{invalid}"
+            );
+        }
+    });
+}

@@ -552,6 +552,12 @@ impl Surface {
         best
     }
 
+    /// Already proved separated by the *unclipped* bounds. No closure,
+    /// convexity or containment test may be run on the clipped surface.
+    pub(in crate::handlers::spatial) fn separated_gap(&self, other: &Self) -> f64 {
+        self.closest(other, f64::INFINITY).d2.sqrt()
+    }
+
     // Lint needs no penetration depth: clip traversal to the expanded
     // sweep radius and discard zero-distance contacts before solid tests.
     pub(in crate::handlers::spatial::lint) fn near_gap(

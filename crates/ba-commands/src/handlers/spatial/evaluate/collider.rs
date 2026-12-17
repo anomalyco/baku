@@ -148,7 +148,7 @@ fn transform_path(path: &str) -> bool {
     )
 }
 
-fn check_mesh(obj: R) -> Result<()> {
+pub(in crate::handlers::spatial) fn check_mesh(obj: R) -> Result<()> {
     local(obj)?;
     if obj.string("type")? != "MESH" {
         return Err("collider and SHRINKWRAP target must be meshes".into());
