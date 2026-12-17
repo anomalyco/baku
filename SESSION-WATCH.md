@@ -152,7 +152,7 @@ Set `BAKU_SESSION_EXTENSIONS` to an absolute installed project directory **befor
 starting the session** or bind it in the user extensions config. This is
 separate from a single caller's `--extensions` binding. No peer can supply a
 project path. A direct client may use the normal local request `extensions`
-field. Embedded defaults and explicit project pins follow the usual enable,
+field (`ba_ui_rpc::call_local` in Rust). Embedded defaults and explicit project pins follow the usual enable,
 shadow, grant and integrity rules.
 
 Each example is one typed query (add `protocol`, local `token` or proxy
@@ -169,7 +169,8 @@ a top-level `error` is terminal. An inspect peer attempting a write gets
 
 * `ext.list` returns `{"extensions":[...]}` with `id`, `version`, `summary`,
   operation names in `operations` and optional `panel` metadata.
-* `ext.panel` runs the pinned `state_op` with `{}` or `{selection:[...]}`.
+* `ext.panel` runs the pinned `state_op` with `{selection:[...]}` (empty by
+  default), or `{}` for a strict global schema that excludes selection.
   The sandbox always rolls the scene back, including on success. Only the
   validated panel tree is returned.
 * `ext.invoke` requires control. It runs a named, schema-checked operation
@@ -208,7 +209,7 @@ only `read` effects or none. Return a tree like this (256 KiB maximum):
 
 Use unique section and control IDs. Every control has `type`, `id`, `label`.
 Sliders have an optional `unit`. `toggle` (boolean), `select` (string, plus
-`options:[{value,label}]`) and `color` (RGB triple) have `op`, `param` and
+`options:[{value,label}]`) and `color` (RGB triple in 0–1) have `op`, `param` and
 `value`. Send a change as `{[param]:newValue}`. A `button` has `op` and an
 optional `input` object. A `readonly` has a scalar `value`. Render labels as
 text and treat input as JSON, never markup or executable code.
@@ -240,7 +241,12 @@ ba ext fetch example.layout --project ./project  # omit ID for all pins
 ba ext verify --project ./project
 ```
 
-`BA_OFFLINE=1` permits local and cached assets only. A missing uncached pack
+A script may read its issued paths with `fs.read` and `fs.read_bytes` even
+without a script root. This grants no additional directory or write access.
+On Windows the default cache uses `%LOCALAPPDATA%\baku\assets` when available.
+
+`BA_OFFLINE=1` permits local and cached assets only. CLI and MCP callers also
+forward this restriction to existing sessions via `offline_assets:true`. A missing uncached pack
 returns `PACK_MISSING`. Length or digest mismatches return `HASH_MISMATCH`.
 Warm access checks file metadata. `verify` rehashes staged project blobs and
 views without downloading optional packs.

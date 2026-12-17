@@ -215,6 +215,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "minLength": 1, "description": "Absolute path to a .blend file; relative paths resolve against the daemon's working directory."},
+                    "offline_assets":{"type":"boolean","description":"Only resolve extension assets from the local project or user cache."},
                     "no_default_extensions":{"type":"boolean","description":"Exclude bundled extensions in registered scripts."},
                     "disable_extension":{"type":"array","items":{"type":"string"},"description":"Extension IDs excluded in registered scripts."},
                     "run_scripts": {"type": "boolean", "default": false, "description": "After opening, run the file's registered text blocks (Text datablocks with use_module, Blender's Register flag) in the confined VM, in datablock order, and allow the file's Freestyle Psychoscript style modules to run. Off by default: opening executes nothing and a file's styles stay fail-closed. The blocks are compiled as Psychoscript JavaScript, so Python syntax in one fails to compile and the error names it; a block that does run edits the open scene in memory only (the scene-editing command roots, no configuration, session lifecycle, asset, render, bake, snapshot or filesystem authority). The open is one transaction: a failing block restores the prior session, unsaved image pixels included."}

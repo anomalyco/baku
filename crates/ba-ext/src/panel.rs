@@ -114,8 +114,7 @@ enum Control {
         label: String,
         op: String,
         param: String,
-        #[serde(rename = "value")]
-        _value: [f64; 3],
+        value: [f64; 3],
     },
     Button {
         id: String,
@@ -176,14 +175,16 @@ pub fn validate_panel(spec: &PanelSpec, value: &Value) -> ExtResult<()> {
                     op,
                     param,
                     ..
-                }
-                | Control::Color {
+                } => (id, label, Some(op), Some(param)),
+                Control::Color {
                     id,
                     label,
                     op,
                     param,
-                    ..
-                } => (id, label, Some(op), Some(param)),
+                    value,
+                } if value.iter().all(|x| (0.0..=1.0).contains(x)) => {
+                    (id, label, Some(op), Some(param))
+                }
                 Control::Select {
                     id,
                     label,
@@ -191,14 +192,22 @@ pub fn validate_panel(spec: &PanelSpec, value: &Value) -> ExtResult<()> {
                     param,
                     value,
                     options,
-                } if options.iter().any(|o| o.value == value)
-                    && options.iter().all(|o| text(&o.label)) =>
+                } if options.iter().any(|o| o.value == value) && {
+                    let mut choices = BTreeSet::new();
+                    options
+                        .iter()
+                        .all(|o| text(&o.label) && text(&o.value) && choices.insert(&o.value))
+                } =>
                 {
                     (id, label, Some(op), Some(param))
                 }
                 Control::Button { id, label, op, .. } => (id, label, Some(op), None),
                 Control::Readonly { id, label, value }
-                    if !value.is_object() && !value.is_array() =>
+                    if !value.is_object()
+                        && !value.is_array()
+                        && value
+                            .as_str()
+                            .is_none_or(|v| !v.chars().any(char::is_control)) =>
                 {
                     (id, label, None, None)
                 }

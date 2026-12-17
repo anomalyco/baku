@@ -46,6 +46,7 @@ mod session_rpc;
 
 pub(crate) enum Work {
     Command(Admitted),
+    Panel(Admitted),
     Invoke(Admitted),
     SetFrame(i32),
 }

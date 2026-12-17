@@ -173,10 +173,36 @@ fn directory(root: &Path, rel: &Path, create: bool) -> ExtResult<PathBuf> {
     Ok(path)
 }
 
+thread_local! {static OFFLINE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+
+/// Restrict this synchronous host invocation (including plan checks) without
+/// changing the shared daemon's environment or relaxing an enclosing policy.
+pub fn with_offline<T>(offline: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OFFLINE.set(self.0)
+        }
+    }
+    let previous = OFFLINE.get();
+    let _restore = Restore(previous);
+    OFFLINE.set(previous || offline);
+    run()
+}
+
 fn cache_dir() -> ExtResult<PathBuf> {
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
+        .or_else(|| {
+            if cfg!(windows) {
+                std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+            } else {
+                None
+            }
+        })
         .or_else(|| std::env::home_dir().map(|h| h.join(".local/share")))
         .ok_or_else(|| ExtError::new(ExtErrorCode::IoError, "no user asset directory"))?;
     Ok(data.join("baku/assets"))
@@ -317,7 +343,7 @@ impl Entry {
 }
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
-type Views = HashMap<(PathBuf, String, String), Arc<Entry>>;
+type Views = HashMap<(PathBuf, AssetSpec), Arc<Entry>>;
 static VIEWS: LazyLock<Mutex<Views>> = LazyLock::new(Default::default);
 
 fn paths(project: &Path, spec: &AssetSpec, create: bool) -> ExtResult<(PathBuf, PathBuf)> {
@@ -337,6 +363,7 @@ fn paths(project: &Path, spec: &AssetSpec, create: bool) -> ExtResult<(PathBuf, 
 /// An unstaged pin is legal: installing an extension does not require all its packs.
 pub(crate) fn audit(project: &Path, spec: &AssetSpec) -> ExtResult<()> {
     let (blob, view) = paths(project, spec, false)?;
+    let _guard = digest_lock(&store_root(project), spec)?;
     let staged = verified(&blob, spec)?;
     if let Some(v) = verified_view(&view, spec, staged)?
         && (!v.readonly || staged.is_none())
@@ -375,7 +402,14 @@ fn resolve(
     cache: Option<&Path>,
     get: impl FnOnce(&str) -> ExtResult<Box<dyn Read>>,
 ) -> ExtResult<(PathBuf, &'static str)> {
-    let key = (project.to_owned(), spec.blake3.clone(), spec.kind.clone());
+    let absolute;
+    let project = if project.is_absolute() {
+        project
+    } else {
+        absolute = std::path::absolute(project).map_err(io_error)?;
+        &absolute
+    };
+    let key = (project.to_owned(), spec.clone());
     let hit = VIEWS.lock().unwrap().get(&key).cloned();
     if let Some(entry) = hit
         && entry.current(project, spec)
@@ -416,7 +450,7 @@ fn resolve(
                 source = "cache";
                 hit
             } else {
-                if std::env::var("BA_OFFLINE").as_deref() == Ok("1") {
+                if OFFLINE.get() || std::env::var("BA_OFFLINE").as_deref() == Ok("1") {
                     return Err(missing());
                 }
                 source = "https";
@@ -448,7 +482,6 @@ fn resolve(
     }
     original.check(&blob)?;
     materialized.check(&view)?;
-    let view = std::path::absolute(view).map_err(io_error)?;
     let entry = Entry {
         project: project.to_owned(),
         spec: spec.clone(),
@@ -591,6 +624,22 @@ mod tests {
         );
         assert_eq!(reader.limit(), 999_996);
     }
+    #[test]
+    fn offline_is_scoped_and_cannot_be_relaxed() {
+        let project = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        let spec = pin(b"asset");
+        let missing = with_offline(true, || {
+            with_offline(false, || {
+                resolve(project.path(), "file", &spec, Some(shared.path()), |_| {
+                    panic!("offline request opened transport")
+                })
+            })
+        });
+        assert_eq!(missing.unwrap_err().code, ExtErrorCode::PackMissing);
+        assert!(!OFFLINE.get());
+    }
+
     #[test]
     fn parallel_lazy_fetch_and_cache_reuse() {
         let cache = tempfile::tempdir().unwrap();

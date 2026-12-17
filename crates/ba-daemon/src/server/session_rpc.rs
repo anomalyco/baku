@@ -26,7 +26,11 @@ pub(super) fn serve(
     if q.session() != Some(&shared.session_id) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let _guard = InFlight::new(shared).map_err(io::Error::other)?;
+    let _guard = q
+        .requires_control()
+        .then(|| InFlight::new(shared))
+        .transpose()
+        .map_err(io::Error::other)?;
     if let Query::SetFrame { frame, .. } = q {
         return dispatch(
             out,
@@ -39,7 +43,7 @@ pub(super) fn serve(
     }
     let registry =
         ba_ext::Registry::new(project.clone(), &Value::Null).map_err(io::Error::other)?;
-    let (id, operation, input, read) = match q {
+    let (id, operation, mut input, read) = match q {
         Query::ExtList { .. } => {
             let mut items = vec![];
             for m in registry.manifests().map_err(io::Error::other)? {
@@ -59,7 +63,7 @@ pub(super) fn serve(
             (
                 id,
                 spec.state_op,
-                selection.map_or_else(|| json!({}), |names| json!({"selection":names})),
+                json!({"selection":selection.unwrap_or_default()}),
                 true,
             )
         }
@@ -79,7 +83,19 @@ pub(super) fn serve(
     if op.id != id || op.op != operation || read && panel.is_none_or(|p| p.state_op != operation) {
         return Err(io::Error::other("INDEX_CHANGED"));
     }
-    op.validate_input(&input).map_err(io::Error::other)?;
+    // A global state operation can explicitly reject extra properties.
+    // Never discard a selection that was declared but failed its constraints.
+    if read
+        && op.schema["additionalProperties"] == false
+        && op.schema["properties"].get("selection").is_none()
+    {
+        input = json!({});
+    }
+    // Brief adapters normalize first. The verified facade validates their
+    // result before calling the operation, exactly as for a named script call.
+    if !(op.has_brief_adapter && input["brief"].is_string()) {
+        op.validate_input(&input).map_err(io::Error::other)?;
+    }
     let mut script = Request::new(
         "script.run",
         json!({
@@ -88,9 +104,11 @@ pub(super) fn serve(
         }),
     );
     script.extensions = project.map(|p| p.to_string_lossy().into_owned());
-    let admitted = admit(&script).map_err(io::Error::other)?;
+    let admitted = admit(&script)
+        .map_err(io::Error::other)?
+        .inline_script_result();
     let work = if read {
-        Work::Command(admitted)
+        Work::Panel(admitted)
     } else {
         Work::Invoke(admitted)
     };
@@ -110,7 +128,7 @@ fn dispatch(
     let gone = Arc::new(AtomicBool::new(false));
     {
         let _gate = shared.job_gate.lock().unwrap_or_else(|e| e.into_inner());
-        if shared.stopping() {
+        if shared.stopping() || shared.parking() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         if panel.is_none() {

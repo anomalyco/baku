@@ -308,6 +308,7 @@ impl Log {
             modules: vec![],
             max_bytes,
             ext_project: ctx.state.extensions_project.clone(),
+            asset_views: Default::default(),
         };
         let resolved = roots.resolve("log", raw, true).map_err(invalid)?;
         let path = destination(&resolved, Some(root))?;

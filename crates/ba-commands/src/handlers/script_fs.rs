@@ -166,6 +166,9 @@ pub struct Roots {
     /// Optional bound extensions project whose lockfile and `.baku/extensions` store are
     /// protected against `fs.write` (including via directory symlinks and hard links).
     pub ext_project: Option<PathBuf>,
+    /// Exact typed views issued by ctx.asset in this run, not a directory grant.
+    pub(super) asset_views:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, ba_ext::AssetSpec>>>,
 }
 
 impl Roots {
@@ -207,6 +210,23 @@ impl Roots {
     /// A relative path is taken under each base; an absolute path must already be inside one.
     /// Checks the result stays under that base, symlinks resolved.
     pub fn resolve(&self, op: &str, path: &str, write: bool) -> Result<PathBuf, String> {
+        if !write
+            && matches!(op, "read" | "read_bytes" | "stat" | "exists")
+            && let Some(dir) = &self.ext_project
+            && let Some(spec) = self
+                .asset_views
+                .lock()
+                .unwrap()
+                .get(Path::new(path))
+                .cloned()
+        {
+            let view =
+                ba_ext::assets::verify_asset_blob(dir, "view", &spec).map_err(|e| e.to_string())?;
+            if view == Path::new(path) {
+                return Ok(view);
+            }
+            return Err(format!("fs.{op}: stale asset view"));
+        }
         let bases = self.bases(write);
         if bases.is_empty() {
             return Err(if write {
@@ -594,6 +614,7 @@ mod tests {
             modules: Vec::new(),
             max_bytes: 1024,
             ext_project: None,
+            asset_views: Default::default(),
         };
         for name in ["NUL", "con.txt", "COM1", "aux.log"] {
             let err = roots.write(name, "x", &mut |_| Ok(())).expect_err(name);
@@ -623,6 +644,7 @@ mod tests {
             modules: Vec::new(),
             max_bytes: 1024,
             ext_project: None,
+            asset_views: Default::default(),
         };
         // NTFS is case-insensitive: another spelling of the same path is the same file.
         let other_case = dir.join("data").join("x.txt");

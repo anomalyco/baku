@@ -494,8 +494,17 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
             "render.frame" => &["view", "strict_warnings"],
             "render.contact_sheet" => &["views", "targets", "stats_overlay"],
             "render.sequence" => &["strict_warnings", "farm_calibration"],
-            "session.open" => &["no_default_extensions", "disable_extension"],
-            "script.run" => &["rollback", "no_default_extensions", "disable_extension"],
+            "session.open" => &[
+                "no_default_extensions",
+                "disable_extension",
+                "offline_assets",
+            ],
+            "script.run" => &[
+                "rollback",
+                "no_default_extensions",
+                "disable_extension",
+                "offline_assets",
+            ],
             _ => &[],
         };
         for key in advanced {

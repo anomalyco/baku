@@ -333,6 +333,7 @@ pub fn run_text_scripts(
         // The result is discarded, so no block can write a scratch file for a payload nobody sees.
         let params = json!({
             "code": block.source,
+            "offline_assets": request["offline_assets"],
             "no_default_extensions": request["no_default_extensions"],
             "disable_extension": request["disable_extension"],
             "atomic": true,
@@ -2441,6 +2442,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 modules: Vec::new(),
                 max_bytes: u64::MAX,
                 ext_project: None,
+                asset_views: Default::default(),
             };
             let resolved = bases.resolve("script", path, false).map_err(refused)?;
             if !resolved.is_file() {
@@ -2743,6 +2745,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             unbound_lockfile.as_deref(),
         );
         let shape = Shape {
+            inline_result: params["inline_result"] == true,
             detail: params
                 .get("detail")
                 .and_then(Value::as_bool)
@@ -2771,6 +2774,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             modules: fs_modules,
             max_bytes: max_source as u64,
             ext_project: ext_project.clone(),
+            asset_views: Default::default(),
         });
         // What this run may reach, by its origin: the host boundary reads it (the command
         // dispatch, bpy.ops, the RNA functions and the file helpers).
@@ -2861,17 +2865,19 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             let _guard = ActiveGuard;
             ACTIVE.with(|slot| slot.set(&mut active));
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                execute(
-                    &compiled,
-                    &modules,
-                    data,
-                    limits,
-                    &commands,
-                    (Arc::clone(&fs), Arc::clone(&written)),
-                    (extensions, unbound_lockfile),
-                    Arc::clone(&budget),
-                    Arc::clone(&policy),
-                )
+                ba_ext::assets::with_offline(params["offline_assets"] == true, || {
+                    execute(
+                        &compiled,
+                        &modules,
+                        data,
+                        limits,
+                        &commands,
+                        (Arc::clone(&fs), Arc::clone(&written)),
+                        (extensions, unbound_lockfile),
+                        Arc::clone(&budget),
+                        Arc::clone(&policy),
+                    )
+                })
             }))
         };
         let imports = loader.stats();
@@ -3105,6 +3111,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 
     /// How the result is shaped: compact by default.
     struct Shape {
+        inline_result: bool,
         detail: bool,
         /// Where a result over MAX_RESULT_BYTES is written: the session's scratch dir, which goes
         /// with the session.
@@ -3653,8 +3660,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         budget: Arc<Budget>,
         policy: Arc<Policy>,
     ) -> Result<Option<Outcome>, CommandError> {
+        let ext = ext_host_object(ext_binding.0, ext_binding.1, fs.0.clone());
         let fs = fs_object(fs.0, fs.1, &limits);
-        let ext = ext_host_object(ext_binding.0, ext_binding.1);
         let fluid = fluid_host_object();
         let bulk = bulk();
         let mut ba = namespace("", commands);
@@ -3762,6 +3769,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     fn ext_host_object(
         registry: ba_ext::Registry,
         unbound_lockfile: Option<std::path::PathBuf>,
+        roots: Arc<crate::handlers::script_fs::Roots>,
     ) -> HostValue {
         let named = ba_ext::registry::Names::new(registry.clone());
         let selector_fn = HostFunction::new(move |args, _| {
@@ -3893,14 +3901,25 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             })?;
             let cached =
                 with_run(|_, run| run.asset_pins.get(&selector)?.get(&name).cloned()).flatten();
-            let path = if let Some(spec) = cached {
-                ba_ext::assets::verify_asset_blob(dir, &name, &spec)
-            } else {
-                asset_registry
-                    .resolve(&selector)
-                    .and_then(|op| op.resolve_asset(dir, &name))
-            }
-            .map_err(|e| ext_err_val("ba.extensions.asset", &e))?;
+            let spec = match cached {
+                Some(spec) => spec,
+                None => {
+                    let op = asset_registry
+                        .resolve(&selector)
+                        .map_err(|e| ext_err_val("ba.extensions.asset", &e))?;
+                    let spec = op
+                        .asset_spec(&name)
+                        .map_err(|e| ext_err_val("ba.extensions.asset", &e))?
+                        .clone();
+                    with_run(|_, run| {
+                        run.asset_pins.insert(selector, op.package.manifest.assets);
+                    });
+                    spec
+                }
+            };
+            let path = ba_ext::assets::verify_asset_blob(dir, &name, &spec)
+                .map_err(|e| ext_err_val("ba.extensions.asset", &e))?;
+            roots.asset_views.lock().unwrap().insert(path.clone(), spec);
             Ok(HostValue::from_json(&json!(path.display().to_string())))
         });
 
@@ -8145,7 +8164,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 // The result is the whole value, inline or in a file, never part of it. A run whose
                 // result is discarded (a file's run_scripts) writes no file for it: nobody would
                 // read a payload the caller never asked for.
-                if text.len() <= super::MAX_RESULT_BYTES {
+                if shape.inline_result || text.len() <= super::MAX_RESULT_BYTES {
                     value["result"] = result;
                 } else if shape.discard_result {
                     value["result"] = Value::Null;

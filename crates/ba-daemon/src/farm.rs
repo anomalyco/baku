@@ -712,6 +712,7 @@ fn run(role: Role, activate: bool, cpu: bool, upgrade: Arc<Upgrade>) -> Result<b
         farm::admin_path(&root),
         farm::session_path(&root),
         farm::watch_path(&root),
+        farm::control_path(&root),
     ] {
         let _ = transport::remove_endpoint(&path);
         let _ = fs::remove_file(ipc::cap_path(&path));

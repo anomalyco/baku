@@ -75,6 +75,9 @@ impl Policy {
         {
             return;
         }
+        if std::env::var("BA_OFFLINE").as_deref() == Ok("1") {
+            params["offline_assets"] = json!(true);
+        }
         let p = Self::invocation();
         if !p.defaults_enabled {
             params["no_default_extensions"] = json!(true);

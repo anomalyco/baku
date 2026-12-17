@@ -107,7 +107,7 @@ pub struct OperationSpec {
     pub intents: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AssetSpec {
     #[serde(rename = "type")]
     pub kind: String,

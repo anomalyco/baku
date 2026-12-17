@@ -310,6 +310,11 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
     match msg {
         // A wake is only a nudge to look at the queue: it changes nothing, so it is not activity.
         ActorMsg::Wake => {}
+        // State polling is observation. It cannot renew the session idle lease.
+        msg @ ActorMsg::Dispatch {
+            work: Work::Panel(_),
+            ..
+        } => handle_dispatch(actor, shared, msg),
         msg @ ActorMsg::Dispatch { .. } => {
             // A real message ends the session's idle advertisement before any of its work runs,
             // whether it arrived first or was drained after a Wake. A dispatch can queue and run
@@ -365,6 +370,14 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
     } else {
         cmd_jobs::with_request_cancel(gone, || match &work {
             Work::Command(admitted) | Work::Invoke(admitted) => actor.dispatch(&req, admitted),
+            Work::Panel(admitted) => {
+                let previous = actor.observed.clone();
+                let response = actor.dispatch(&req, admitted);
+                if response.ok {
+                    actor.observed = previous;
+                }
+                response
+            }
             Work::SetFrame(frame) => {
                 actor.observed = Default::default();
                 match handlers::watch::set_frame(&actor.engine, &mut actor.state, *frame) {

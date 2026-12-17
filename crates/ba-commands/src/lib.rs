@@ -91,6 +91,14 @@ impl Admitted {
         &self.cmd
     }
 
+    /// Session RPCs carry the whole (bounded) script result in their frame.
+    /// Set only after schema admission, never by an untrusted script parameter.
+    pub fn inline_script_result(mut self) -> Self {
+        debug_assert_eq!(self.cmd, "script.run");
+        self.params["inline_result"] = Value::Bool(true);
+        self
+    }
+
     pub fn params(&self) -> &Value {
         &self.params
     }

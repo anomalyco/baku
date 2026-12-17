@@ -98,12 +98,12 @@ pub fn set_frame(
 
 /// Traverse scene collections once rather than scanning all collections per object.
 fn memberships(root: R) -> Result<BTreeMap<String, Vec<String>>, String> {
-    let mut stack = vec![root];
+    let mut stack = std::collections::VecDeque::from([root]);
     let mut seen = BTreeSet::new();
     let mut by_object = BTreeMap::<String, Vec<String>>::new();
-    while let Some(c) = stack.pop() {
+    while let Some(c) = stack.pop_front() {
         let name = c.string("name_full")?;
-        if !seen.insert(name.clone()) {
+        if !seen.insert(c.0.to_bits()) {
             continue;
         }
         for ob in c.ptr("objects")?.items()? {

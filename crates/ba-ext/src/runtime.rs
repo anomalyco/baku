@@ -267,21 +267,19 @@ impl ResolvedOperation {
 
     /// Resolve a declared logical asset to a verified read-only local CAS path.
     pub fn resolve_asset(&self, project_dir: &Path, asset_name: &str) -> ExtResult<PathBuf> {
-        let asset = self
-            .package
-            .manifest
-            .assets
-            .get(asset_name)
-            .ok_or_else(|| {
-                ExtError::new(
-                    ExtErrorCode::PackMissing,
-                    format!(
-                        "asset '{asset_name}' is not declared by extension '{}'",
-                        self.id
-                    ),
-                )
-            })?;
-        verify_asset_blob(project_dir, asset_name, asset)
+        verify_asset_blob(project_dir, asset_name, self.asset_spec(asset_name)?)
+    }
+
+    pub fn asset_spec(&self, asset_name: &str) -> ExtResult<&crate::manifest::AssetSpec> {
+        self.package.manifest.assets.get(asset_name).ok_or_else(|| {
+            ExtError::new(
+                ExtErrorCode::PackMissing,
+                format!(
+                    "asset '{asset_name}' is not declared by extension '{}'",
+                    self.id
+                ),
+            )
+        })
     }
 }
 

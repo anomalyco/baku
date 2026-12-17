@@ -43,9 +43,10 @@ export async function state(ctx) {
  if (ctx.phase === 'plan') return {kind:'state'};
  const cube=bpy.data.objects['Cube'];
  const value=cube.location.x;
+ if (ctx.input.selection.length===0) return {schema:'baku.panel/1',sections:[]};
  cube.location.x=99;
  return {schema:'baku.panel/1',sections:[{id:'transform',title:'Transform',collapsible:true,
- controls:[{type:'readonly',id:'x',label:ctx.input.selection[0],value}]}]};
+ controls:[{type:'readonly',id:'x',label:ctx.input.selection[0],value},{type:'readonly',id:'detail',label:'Detail',value:'v'.repeat(40000)}]}]};
 }"#.to_vec()),
         ("move.js".into(),br#"import bpy from 'bpy';
 export async function move(ctx) {
@@ -54,8 +55,10 @@ export async function move(ctx) {
  cube.location.x=ctx.input.x;
  if (ctx.input.x<0) throw new Error('cancel edit');
  cube.data.vertices[0].co.x=ctx.input.x;
+ if(ctx.input.x===4) return 'y'.repeat(40000);
  return cube.location.x;
 }"#.to_vec()),
+        ("brief.js".into(),br#"export function adapt(input){return {x: input.brief === 'test' ? 5 : 'invalid'};}"#.to_vec()),
         ("state.json".into(),br#"{"type":"object","properties":{"selection":{"type":"array","items":{"type":"string"}}}}"#.to_vec()),
         ("move.json".into(),br#"{"type":"object","required":["x"],"properties":{"x":{"type":"number"}},"additionalProperties":false}"#.to_vec()),
     ]);
@@ -65,6 +68,7 @@ export async function move(ctx) {
         "schema":"baku.extension/1","id":ID,"version":"1.0.0","summary":"Transform fixture.",
         "runtime":{"abi":"baku.ps-esm/1","blender":"5.3"},
         "panel":{"schema":"baku.panel/1","title":"Transform","state_op":"scene.state","actions":["scene.move"]},
+        "quickstart":{"scene.move":{"adapter":"brief.js#adapt"}},
         "operations":{
             "scene.state":{"entry":"state.js#state","schema":"state.json","effects":["read"],"usage":"Read position.","example":{"selection":["Cube"]}},
             "scene.move":{"entry":"move.js#move","schema":"move.json","effects":["scene"],"usage":"Move object.","example":{"x":1}}
@@ -148,6 +152,21 @@ async fn extension_session_round_trip() -> Result<()> {
     );
     let state = local(&panel)?;
     assert_eq!(state["sections"][0]["controls"][0]["value"], 0., "{state}");
+    assert_eq!(
+        state["sections"][0]["controls"][1]["value"]
+            .as_str()
+            .unwrap()
+            .len(),
+        40000
+    );
+    assert_eq!(
+        local(&Query::ExtPanel {
+            session: SESSION.into(),
+            id: ID.into(),
+            selection: None
+        })?["sections"],
+        json!([])
+    );
     assert!(local(&invoke(json!("invalid")))?.get("error").is_some());
     assert!(local(&invoke(json!(-2)))?.get("error").is_some());
     assert_eq!(local(&panel)?, state);
@@ -301,6 +320,19 @@ async fn extension_session_round_trip() -> Result<()> {
     let moved = scene(&mut watch)?;
     assert_eq!(moved.header["frame"], 17);
     assert_eq!(moved.header["revision"], 3);
+    let brief = |text: &str| Query::ExtInvoke {
+        session: SESSION.into(),
+        id: ID.into(),
+        operation: "scene.move".into(),
+        input: json!({"brief":text}),
+    };
+    assert!(local(&brief("bad"))?.get("error").is_some());
+    let adapted = local(&brief("test"))?;
+    assert_eq!(adapted["result"], 5., "{adapted}");
+    assert_eq!(
+        local(&invoke(json!(4)))?["result"].as_str().unwrap().len(),
+        40000
+    );
     assert_eq!(
         local(&Query::SetFrame {
             session: SESSION.into(),

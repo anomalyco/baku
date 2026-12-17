@@ -84,6 +84,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "default": 4194304,
                     "description": "Cap on the bytes of logs kept; the rest is cut and truncated is set."
                 },
+                "offline_assets":{"type":"boolean","description":"Only resolve extension assets from the local project or user cache."},
                 "no_default_extensions":{"type":"boolean","description":"Exclude all bundled extensions for this run."},
                 "disable_extension":{"type":"array","items":{"type":"string"},"description":"Extension IDs excluded for this run."},
                 "module_paths": {

@@ -679,6 +679,8 @@ fn offline_prewarm_and_load_png_in_headless_session() {
 export async function run(ctx){
     if(ctx.phase==='plan') return {kind:'load'};
     const path=ctx.asset('pixel');
+    const bytes=fs.read_bytes(path,{length:4});
+    if(bytes.length!==4||bytes[0]!==137||bytes[1]!==80) throw new Error('verified PNG header unavailable');
     const im=bpy.data.images.load(path);
     return {path,width:im.size[0],height:im.size[1]};
 }"#
@@ -768,28 +770,16 @@ export async function run(ctx){
             input: json!({}),
         },
     );
-    let lazy = (|| -> std::io::Result<Value> {
-        let query = ba_ui_rpc::Query::ExtInvoke {
+    let lazy = ba_ui_rpc::call_local(
+        &runtime,
+        &cold,
+        &ba_ui_rpc::Query::ExtInvoke {
             session: "teartest-png".into(),
             id: "demo.image".into(),
             operation: "image.load".into(),
             input: json!({}),
-        };
-        let manager = ba_supervisor::SessionManager::new(Some(runtime.clone()), Default::default());
-        let record = manager.read_record("teartest-png").unwrap();
-        let mut stream = ba_protocol::transport::connect(&record.socket_path)?;
-        let req = query
-            .request(None)
-            .with_token(record.token)
-            .with_extensions(cold.to_str().unwrap());
-        ba_protocol::write_frame(&mut stream, &req)?;
-        loop {
-            let reply = ba_ui_rpc::Frame::read(&mut stream)?.header;
-            if reply["idle"] != true {
-                return Ok(reply);
-            }
-        }
-    })();
+        },
+    );
     run(&["daemon", "stop"]);
     let lazy = lazy.unwrap();
     assert_eq!(lazy["result"]["width"], 2, "{lazy}");
