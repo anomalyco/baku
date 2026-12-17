@@ -137,8 +137,10 @@ for (const [ob, kind] of [[floor, "PASSIVE"], ...boxes.map((b) => [b, "ACTIVE"])
     );
 }
 
+type FrameSamples = Vec<Vec<[f64; 3]>>;
+
 /// Evaluated world locations and rotations of the boxes at `frames`.
-fn sample(s: &mut Session<'_>, frames: &[i64]) -> (Vec<Vec<[f64; 3]>>, Vec<Vec<[f64; 3]>>) {
+fn sample(s: &mut Session<'_>, frames: &[i64]) -> (FrameSamples, FrameSamples) {
     let result = s.ok(
         "scene.object_inspect",
         json!({"objects": BOXES, "frames": frames}),
