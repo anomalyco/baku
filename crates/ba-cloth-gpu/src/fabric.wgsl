@@ -78,14 +78,15 @@ fn curvature(@builtin(global_invocation_id) gid:vec3u){
 
 // Unilateral envelope. The endpoints have equal mobility even across a
 // kinematic seam; otherwise two prescribed targets can make it infeasible.
-fn envelope(idx:u32,polishing:bool){
+fn envelope(idx:u32,polishing:bool,residual_pass:bool){
     let rule=rules[idx];
     let a=particles[rule.ids.x].p.xyz;
     let b=particles[rule.ids.y].p.xyz;
     let d=b-a;
     // Short seam edges amplify the residual from much longer neighbors.
     // Leave extra strain headroom on those edges during over-relaxation.
-    let margin=select(0.037,mix(0.037,0.072,smoothstep(0.0006,0.003,rule.data.x)),polishing);
+    let fit=mix(0.037,0.072,smoothstep(0.0006,0.003,rule.data.x));
+    let margin=select(select(0.037,fit,polishing),0.085,residual_pass);
     let limit=rule.data.x*(1.+margin);
     if dot(d,d)>limit*limit {
         let weight=select(0.5,0.92,polishing);
@@ -109,12 +110,18 @@ fn envelope(idx:u32,polishing:bool){
 @compute @workgroup_size(128)
 fn strain(@builtin(global_invocation_id) gid:vec3u){
     if gid.x>=u.batch.y {return;}
-    envelope(gid.x+u.batch.x,false);
+    envelope(gid.x+u.batch.x,false,false);
 }
 @compute @workgroup_size(128)
 fn polish(@builtin(global_invocation_id) gid:vec3u){
     if gid.x>=u.batch.y {return;}
-    envelope(gid.x+u.batch.x,true);
+    envelope(gid.x+u.batch.x,true,false);
+}
+
+@compute @workgroup_size(128)
+fn residual(@builtin(global_invocation_id) gid:vec3u){
+    if gid.x>=u.batch.y {return;}
+    envelope(gid.x+u.batch.x,true,true);
 }
 
 // Re-query after the tangential fit. Share the remaining edge slack

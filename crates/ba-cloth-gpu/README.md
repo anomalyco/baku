@@ -69,7 +69,10 @@ the previous garments as moving surfaces, with no feedback to lower layers.
   tightest incident edge. This limits how far opposing contact planes
   can pull a seam apart. It is not a global strain bound or a guarantee
   of clearance when the garment is trapped inside intersecting surfaces.
-  The same schedule runs every small step.
+  Every substep uses this fit. Before a sample becomes a moving
+  collider for the next layer, extra sweeps reconcile residual chains
+  above 8.5% extension. Contact recovery and the velocity bound run
+  after those sweeps.
   A mass-weighted one-ring damper acts on relative velocities in yielding
   fits. Playback uses the solved samples directly, including during holds
   (`damped_samples` remains zero).

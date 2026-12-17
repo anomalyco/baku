@@ -262,9 +262,9 @@ fn fitted_layers(n: u32, start: i32, substeps: u32, offset: f32) -> Vec<Vec<[f32
     ];
     let inner: [[f32; 3]; 9] = std::array::from_fn(|i| {
         [
-            0.02 + 0.003 * (i % 3) as f32,
-            0.02 + 0.003 * (i / 3) as f32,
-            if i == 4 { -offset } else { offset },
+            0.02 + 0.002 * (i % 3) as f32,
+            0.02 + 0.002 * (i / 3) as f32,
+            if i == 0 { -offset } else { offset },
         ]
     });
     let outer = inner.map(|[x, y, _]| [x, y, 0.008]);
@@ -319,11 +319,11 @@ fn dense_yielding_preroll() {
     }
     let _context = ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap();
     property(r#gen::f64_range(0.0001..=0.0003), |_cx, offset| {
-        for (n, start, steps) in [(4, -9, 14), (72, -16, 20)] {
+        for (n, start, steps) in [(4, -9, 14), (96, -16, 20)] {
             let run = || fitted_layers(n, start, steps, offset as f32);
             let frames = run();
             let (rms, flip) = temporal_fixture::jitter(&frames);
-            prop_assert!(rms < 0.00025 && flip < 0.20, "rms={rms}, flip={flip}");
+            prop_assert!(rms < 0.00025 && flip < 0.20, "n={n} rms={rms}, flip={flip}");
             prop_assert_eq!(frames, run());
         }
     })
