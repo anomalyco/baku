@@ -60,7 +60,8 @@ pub(in crate::handlers) fn unsupported(
             continue;
         }
         let mut found = false;
-        for m in ob.ptr("modifiers")?.items()? {
+        let modifiers = ob.ptr("modifiers")?.items()?;
+        for (index, m) in modifiers.iter().enumerate() {
             if m.string("type")? != "SOFT_BODY" {
                 continue;
             }
@@ -68,6 +69,50 @@ pub(in crate::handlers) fn unsupported(
                 return Ok(Some(format!(
                     "{name}: expected one mesh SOFT_BODY modifier"
                 )));
+            }
+            // The baked keys address the original vertices. Only admit
+            // deformation-only upstream stacks before mutating the scene.
+            for upstream in &modifiers[..index] {
+                let kind = upstream.string("type")?;
+                if upstream.boolean("show_viewport")?
+                    && !matches!(
+                        kind.as_str(),
+                        "ARMATURE"
+                            | "LATTICE"
+                            | "MESH_DEFORM"
+                            | "SURFACE_DEFORM"
+                            | "SIMPLE_DEFORM"
+                            | "CORRECTIVE_SMOOTH"
+                            | "SMOOTH"
+                            | "HOOK"
+                            | "SHRINKWRAP"
+                            | "DISPLACE"
+                            | "CAST"
+                            | "WARP"
+                            | "WAVE"
+                            | "WEIGHTED_NORMAL"
+                    )
+                {
+                    return Ok(Some(format!(
+                        "{name}: {kind} before SOFT_BODY requires Blender"
+                    )));
+                }
+            }
+            let data = ob.ptr("data")?;
+            let count = data.ptr("vertices")?.len()?;
+            if !(4..=1_000_000).contains(&count) || data.ptr("polygons")?.len()? == 0 {
+                return Ok(Some(format!(
+                    "{name}: GPU soft body requires a surface mesh"
+                )));
+            }
+            let mut used = vec![false; count];
+            for i in data.ptr("loops")?.ints("vertex_index", 1)? {
+                if let Some(val) = used.get_mut(i as usize) {
+                    *val = true;
+                }
+            }
+            if used.contains(&false) {
+                return Ok(Some(format!("{name}: loose vertices require Blender")));
             }
             found = true;
             let settings = m.ptr("settings")?;
@@ -200,8 +245,12 @@ fn pins(engine: &BlenderEngine, modifier: R, name: &str, count: usize) -> Result
     let mut weights = engine
         .vertex_group_weights(name, &group, count)
         .map_err(|e| e.message)?;
+    let lo = settings.num("goal_min")?;
+    let hi = settings.num("goal_max")?;
     for weight in &mut weights {
-        *weight = weight.clamp(0., 1.);
+        *weight = (lo + (hi - lo) * weight.clamp(0., 1.))
+            .clamp(0., 1.)
+            .powi(4);
     }
     Ok(weights)
 }
@@ -211,8 +260,6 @@ fn material_and_settings(
     modifier: R,
     options: &Options,
     outer: f32,
-    volume: f32,
-    count: usize,
 ) -> Result<(Material, Settings)> {
     let blender = modifier.ptr("settings")?;
     let mut material = if let Some(name) = &options.preset {
@@ -226,10 +273,13 @@ fn material_and_settings(
         let stiffness =
             (blender.num("pull")? + blender.num("push")? + blender.num("bend")?).max(0.001);
         m.name = "blender";
-        m.density = mass * count as f32 / volume.max(1e-9);
+        // Blender's point mass is a relative weight here. Using the
+        // render vertex count would change the material on subdivision.
+        m.density *= mass.clamp(0.001, 1000.);
         m.youngs_modulus *= stiffness;
-        m.damping = blender.num("damping")?;
-        m.friction = blender.num("friction")?;
+        // Blender friction is drag through the medium, not Coulomb
+        // friction at a contact. Keep the material's surface coefficient.
+        m.damping = blender.num("damping")? + blender.num("friction")?;
         m
     };
     if let Some(x) = options.density {
@@ -390,16 +440,13 @@ fn run(
     let graph = context.call("evaluated_depsgraph_get", &[])?;
     let mut positions = vec![];
     let mut faces = vec![];
-    let mut collider_receipts = vec![];
-    let mut collider_meshes = vec![];
-    for ob in collider_objects {
-        let name = ob.string("name")?;
-        let mesh = Mesh::read(ob, graph)?;
-        mesh.append(&mut faces, positions.len());
-        mesh.sample(graph, &mut positions)?;
-        collider_receipts.push(json!({"object":name,"sampling":"EVALUATED"}));
-        collider_meshes.push(mesh);
-    }
+    let mut colliders = super::colliders::Colliders::read(
+        engine,
+        collider_objects,
+        graph,
+        &mut positions,
+        &mut faces,
+    )?;
     let resolution = options.resolution.unwrap_or(6);
     let mut layers = vec![];
     let mut bytes = 0u64;
@@ -416,14 +463,17 @@ fn run(
         let cage_volume = cage.volume();
         let cage_nodes = cage.nodes.len();
         let cage_tets = cage.tets.len();
-        let (material, mut settings) =
-            material_and_settings(scene, modifier, options, outer, cage_volume, rest.len())?;
+        let (material, mut settings) = material_and_settings(scene, modifier, options, outer)?;
         let pins = pins(engine, modifier, &name, rest.len())?;
         settings.budget_mb = settings
             .budget_mb
             .min(2048)
             .saturating_sub(bytes.div_ceil(1 << 20) as u32);
-        let solver = SoftSolver::new(cage, &rest, &pins, material, settings, &positions, &faces)?;
+        let mut solver =
+            SoftSolver::new(cage, &rest, &pins, material, settings, &positions, &faces)?;
+        if !colliders.vertices.is_empty() {
+            solver.bind_colliders(&colliders.vertices, &colliders.palette)?;
+        }
         bytes += solver.bytes;
         mesh.append(&mut faces, positions.len());
         positions.extend_from_slice(&rest);
@@ -447,6 +497,7 @@ fn run(
         layer.store(local, rest.clone(), &rest);
         layers.push(layer);
     }
+    colliders.mute(&mut guard)?;
     let mut evaluate_ms = 0.;
     let mut inputs_ms = 0.;
     let mut output_ms = 0.;
@@ -462,15 +513,15 @@ fn run(
         evaluate_ms += before.elapsed().as_secs_f64() * 1000.;
         let mut input_start = Instant::now();
         positions.clear();
-        for collider in &collider_meshes {
-            collider.sample(graph, &mut positions)?;
-        }
+        colliders.sample(graph, &mut positions)?;
         for (index, layer) in layers.iter_mut().enumerate() {
             let mut targets = vec![];
             let local = layer.mesh.sample(graph, &mut targets)?;
             inputs_ms += input_start.elapsed().as_secs_f64() * 1000.;
             let now = Instant::now();
-            layer.solver.enqueue(&targets, &positions)?;
+            layer
+                .solver
+                .enqueue_palette(&targets, &positions, &colliders.palette)?;
             // An inner layer must feed the next collider immediately.
             // Only the outermost layer is independent of host feedback.
             if index < last {
@@ -526,7 +577,7 @@ fn run(
         "types":["softbody"], "requested_objects":names, "solver":"GPU", "solver_used":"GPU",
         "elapsed_ms":begin.elapsed().as_secs_f64()*1000.,
         "gpu_softbody":{
-            "colliders":collider_receipts, "evaluate_ms":evaluate_ms,
+            "colliders":colliders.receipt, "evaluate_ms":evaluate_ms,
             "bulk_read_ms":inputs_ms, "writeback_ms":output_ms,
             "layers":metrics, "adapter":layers[0].solver.adapter(),
             "allocated_bytes":bytes, "playback":"shape_keys"

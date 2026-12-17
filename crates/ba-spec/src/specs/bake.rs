@@ -200,7 +200,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     note: "Bake the rigid-body world to location/rotation keys and remove the bodies".into()
                 },
                 CommandExample {
-                    params: json!({"kind": "RIGID_BODY", "solver": "AUTO", "rigid_preset": "balanced", "frame_start": 1, "frame_end": 48}),
+                    params: json!({"kind": "RIGIDBODY", "rigid_preset": "balanced", "frame_start": 1, "frame_end": 48}),
                     note: "Bake a rigid-body world with an explicit solver preset".into()
                 }
             ],

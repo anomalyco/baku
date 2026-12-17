@@ -55,7 +55,7 @@ fn update_steps(@builtin(global_invocation_id) gid:vec3u){
     let width=bitcast<f32>(atomicLoad(&bounds[0]));
     let travel=bitcast<f32>(atomicLoad(&bounds[1]));
     // Step.distances.x = contact thickness, distances.w = pitch, time.z = band.
-    let band=2.*bitcast<f32>(steps[base+12u])+travel/f32(config.counts.w);
+    let band=bitcast<f32>(steps[base+18u])+travel/f32(config.counts.w);
     steps[base+15u]=bitcast<u32>(1.001*(width+2.*band));
     steps[base+18u]=bitcast<u32>(band);
 }

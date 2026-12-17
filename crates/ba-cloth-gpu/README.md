@@ -203,14 +203,14 @@ return await ba.softbody.solve({
   and embedding or use `Cage::explicit` to sample the nodes directly.
 - Four barycentric weights transfer every render point from its containing
   tet. With `use_goal`, a named `vertex_group_goal` supplies painted
-  weights, otherwise `goal_default` applies. The normalized transpose of
-  the embedding lifts animated displacements to the cage. Weight 1 follows
+  weights remapped through the goal range, otherwise `goal_default` applies. The normalized transpose of
+  the embedding lifts displacements and local painted-patch rotations to the cage. Weight 1 follows
   the evaluated surface exactly; softer goals use `goal_spring` or the
   override. Hard targets take precedence over collision.
 - The six presets are passive isotropic estimates in SI units. Density
   is kg/m³, Young's modulus Pa, Poisson ratio 0–0.495, damping s⁻¹,
-  friction dimensionless. Without a preset, per-vertex mass determines
-  density, pull/push/bend scale stiffness and damping/friction come from
+  friction dimensionless. Without a preset, point mass scales reference
+  density independently of render subdivision, pull/push/bend scale stiffness and damping includes medium drag from
   the modifier. These are approximations, not a spring-by-spring match.
 - The coupled stable Neo-Hookean XPBD solve uses signed `J = det(F)`,
   `‖F‖` and rest-volume-scaled compliances (Macklin & Müller, 2021).

@@ -1,7 +1,7 @@
 //! Volumetric XPBD. Positions are world-space metres, stiffness in pascals.
 mod cage;
 use crate::{
-    Face, Point, Result, Settings, Solver,
+    BindVertex, Face, PaletteMatrix, Point, Result, Settings, Solver,
     gpu::{Input, Model},
     points,
     topology::Batch,
@@ -197,10 +197,67 @@ struct Influence {
     weight: f32,
 }
 
+// Translation alone is insufficient for a node lying off a rotating
+// painted patch. Choose two non-collinear support directions in rest
+// space (largest radius, then largest area) for each such node.
+struct Patch {
+    node: usize,
+    axes: [usize; 2],
+    offset: Vec3,
+}
+fn basis(x: Vec3, y: Vec3) -> Option<Mat3> {
+    let a = x.try_normalize()?;
+    let c = a.cross(y).try_normalize()?;
+    Some(Mat3::from_cols(a, c.cross(a), c))
+}
+fn patches(nodes: &[Point], rest: &[Point], influences: &[Influence]) -> Vec<Patch> {
+    if influences.is_empty() {
+        return vec![];
+    }
+    let mut centers = vec![Vec3::ZERO; nodes.len()];
+    for b in influences {
+        centers[b.node] += b.weight * Vec3::from(rest[b.surface]);
+    }
+    let mut axes = vec![[0usize; 2]; nodes.len()];
+    let mut lengths = vec![0f32; nodes.len()];
+    for axis in 0..2 {
+        lengths.fill(0.);
+        for b in influences {
+            let i = b.node;
+            let v = Vec3::from(rest[b.surface]) - centers[i];
+            let length = if axis == 0 {
+                v.length_squared()
+            } else {
+                v.cross(Vec3::from(rest[axes[i][0]]) - centers[i])
+                    .length_squared()
+            };
+            if length > lengths[i] {
+                lengths[i] = length;
+                axes[i][axis] = b.surface;
+            }
+        }
+    }
+    axes.into_iter()
+        .enumerate()
+        .filter_map(|(node, axes)| {
+            let offset = Vec3::from(nodes[node]) - centers[node];
+            if lengths[node] <= 1e-18 || offset.length_squared() < 1e-16 {
+                return None;
+            }
+            let [x, y] = axes.map(|i| Vec3::from(rest[i]) - centers[node]);
+            Some(Patch {
+                node,
+                axes,
+                offset: basis(x, y)?.transpose() * offset,
+            })
+        })
+        .collect()
+}
 pub struct SoftSolver {
     gpu: Solver,
     nodes: Vec<Point>,
     rest: Vec<Point>,
+    patches: Vec<Patch>,
     influences: Vec<Influence>,
     hard: Vec<usize>,
     queued: Vec<Vec<Point>>,
@@ -274,7 +331,9 @@ impl SoftSolver {
                     continue;
                 }
                 let node = id as usize;
-                weights[node] = weights[node].max(pin);
+                // Only a coincident full goal may prescribe a cage DOF.
+                // A vertex inside a tet must not freeze its four corners.
+                weights[node] = weights[node].max(pin * w);
                 sum[node] += w * pin;
                 influences.push(Influence {
                     surface,
@@ -304,6 +363,7 @@ impl SoftSolver {
         Ok(Self {
             bytes: gpu.bytes,
             gpu,
+            patches: patches(&cage.nodes, rest, &influences),
             nodes: cage.nodes,
             rest: rest.to_vec(),
             influences,
@@ -317,10 +377,27 @@ impl SoftSolver {
     pub fn capacity(&self) -> usize {
         self.gpu.capacity()
     }
+    pub fn bind_colliders(
+        &mut self,
+        vertices: &[BindVertex],
+        initial: &[PaletteMatrix],
+    ) -> Result<()> {
+        self.gpu.bind_colliders(vertices, initial)?;
+        self.bytes = self.gpu.bytes;
+        Ok(())
+    }
     pub fn enqueue(&mut self, targets: &[Point], body: &[Point]) -> Result<()> {
+        self.enqueue_palette(targets, body, &[])
+    }
+    pub fn enqueue_palette(
+        &mut self,
+        targets: &[Point],
+        body: &[Point],
+        palette: &[PaletteMatrix],
+    ) -> Result<()> {
         points(targets, self.rest.len())?;
         if self.influences.is_empty() {
-            self.gpu.enqueue(&self.nodes, body)?;
+            self.gpu.enqueue_palette(&self.nodes, body, palette)?;
         } else {
             let mut goals = self.nodes.clone();
             for b in &self.influences {
@@ -328,7 +405,20 @@ impl SoftSolver {
                     Vec3::from(targets[b.surface]) - Vec3::from(self.rest[b.surface]);
                 goals[b.node] = (Vec3::from(goals[b.node]) + b.weight * displacement).to_array();
             }
-            self.gpu.enqueue(&goals, body)?;
+            if !self.patches.is_empty() {
+                let mut centers = vec![Vec3::ZERO; goals.len()];
+                for b in &self.influences {
+                    centers[b.node] += b.weight * Vec3::from(targets[b.surface]);
+                }
+                for patch in &self.patches {
+                    let center = centers[patch.node];
+                    let [x, y] = patch.axes.map(|i| Vec3::from(targets[i]) - center);
+                    if let Some(frame) = basis(x, y) {
+                        goals[patch.node] = (center + frame * patch.offset).to_array();
+                    }
+                }
+            }
+            self.gpu.enqueue_palette(&goals, body, palette)?;
         }
         self.queued
             .push(self.hard.iter().map(|&i| targets[i]).collect());
@@ -350,4 +440,25 @@ impl SoftSolver {
         self.enqueue(targets, body)?;
         Ok(self.drain()?.remove(0))
     }
+}
+
+#[test]
+fn rotating_goal_patch_keeps_its_normal_offset() {
+    // The node is not on the painted plane. Translating by the mean
+    // displacement alone would leave the node above it after a half turn.
+    let nodes = [[0., 0., 1.]];
+    let rest = [[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]];
+    let influences: Vec<_> = (0..4)
+        .map(|surface| Influence {
+            surface,
+            node: 0,
+            weight: 0.25,
+        })
+        .collect();
+    let fit = patches(&nodes, &rest, &influences);
+    let [x, y] = fit[0]
+        .axes
+        .map(|i| Vec3::from(rest[i]) * Vec3::new(-1., 1., -1.));
+    let rotated = basis(x, y).unwrap() * fit[0].offset;
+    assert!(rotated.distance(Vec3::NEG_Z) < 1e-6);
 }
