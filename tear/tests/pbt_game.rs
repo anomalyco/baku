@@ -7,12 +7,7 @@ use tear_pbt::prelude::*;
 
 // The integration properties serialize on the same Blender main thread. Budget
 // for the queue while retaining the PR case count and per-case watchdog.
-fn scene_profile() -> Profile {
-    Profile {
-        total_generation_timeout_ms: Some(120_000),
-        ..Profile::pr_plain()
-    }
-}
+const SCENE_BUDGET_MS: u64 = 120_000;
 
 #[tear_pbt::test(profile = "pr")]
 fn raw_is_independent_of_view() {
@@ -30,7 +25,7 @@ fn raw_is_independent_of_view() {
             assert_eq!(std::fs::read(&path).unwrap(),std::fs::read(&alias).unwrap());
             assert_eq!(image::open(&path).unwrap().to_rgba8().as_raw(), &[c,128,64,255]);
         }
-    })).profile(scene_profile()).property_id("P-GAME-1").seed(4191).check();
+    })).total_generation_timeout_ms(Some(SCENE_BUDGET_MS)).property_id("P-GAME-1").seed(4191).check();
 }
 
 #[tear_pbt::test(profile = "pr")]
@@ -69,7 +64,7 @@ fn symmetric_globs_and_seams() {
         s.js("C.active_object.location=[2,2,0];");
         let edge=s.ok("scene.lint",json!({"include_static":true}));
         assert!(edge["seams"].is_null(),"{edge}");
-    })).profile(scene_profile()).property_id("P-GAME-2").seed(4192).check();
+    })).total_generation_timeout_ms(Some(SCENE_BUDGET_MS)).property_id("P-GAME-2").seed(4192).check();
 }
 
 #[tear_pbt::test(profile = "pr")]
@@ -115,7 +110,7 @@ fn palette_and_real_uv_faults() {
         assert_eq!(rows.iter().map(|r|r["triangle_samples"].as_u64().unwrap()).sum::<u64>(),3,"{out}");
         assert!(rows.iter().any(|r|r["kind"]=="uv_collapsed"));
         assert_eq!(rows.iter().any(|r|r["kind"]=="uv_anisotropy"),!flat);
-    })).profile(scene_profile()).property_id("P-GAME-3").seed(4193).check();
+    })).total_generation_timeout_ms(Some(SCENE_BUDGET_MS)).property_id("P-GAME-3").seed(4193).check();
 }
 
 #[tear_pbt::test(profile = "pr")]
@@ -138,7 +133,7 @@ fn bake_transfer_includes_clean_buffers_and_preserves_samples() {
         ba_commands::render_bake::restore_worker(dir.path()).unwrap();
         let after=s.js("const b=D.images['Map']; return [D.images['Clean'].pixels[0],b.pixels.length,b.pixels[0]];");
         assert_eq!(after,json!([before[1],before[2],before[3]]));
-    })).profile(scene_profile()).property_id("P-GAME-4").seed(4194).check();
+    })).total_generation_timeout_ms(Some(SCENE_BUDGET_MS)).property_id("P-GAME-4").seed(4194).check();
 }
 
 #[tear_pbt::test(profile = "pr")]
@@ -168,7 +163,7 @@ fn evaluated_bake_coverage_not_colour() {
             return bpy.ops.object.bake({type:"NORMAL",use_clear:true});
         "#})).unwrap_err();
         assert!(err.message.contains("0 texels") && err.message.contains("Sheet") && err.message.contains("Map"),"{err:?}");
-    })).profile(scene_profile()).property_id("P-GAME-5").seed(4195).runs(12).check();
+    })).total_generation_timeout_ms(Some(SCENE_BUDGET_MS)).property_id("P-GAME-5").seed(4195).runs(12).check();
 }
 
 #[test]
