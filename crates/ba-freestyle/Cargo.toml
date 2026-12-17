@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 blender-sys = { path = "../blender-sys" }
 libc = { workspace = true }
-psychoscript = { version = "=0.10.0", default-features = false, optional = true }
+psychoscript = { version = "=0.10.1", default-features = false, optional = true }
 psychoscript-std = { version = "=0.8.0", default-features = false, features = ["modules"], optional = true }
 
 [features]

@@ -3961,9 +3961,9 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "psychoscript"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d7c878e5631fae9dbf0f6ebc2b7edde7d691d826d09b10b5d42c2296a2fd47b"
+checksum = "e0c4b1828b1f810a15855a3739f1e91f0596ab2b05dae54088b387aaeb2e1b75"
 dependencies = [
  "hashbrown 0.17.2",
  "icu_locale_core",
