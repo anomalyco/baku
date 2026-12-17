@@ -288,7 +288,12 @@ fn fitted_layers(n: u32, start: i32, substeps: u32, offset: f32) -> Vec<Vec<[f32
         let x = (frame - start) as f32 * 0.0001;
         let shift = |[a, b, c]: [f32; 3]| [a + x, b, c];
         let mut wall: Vec<_> = body[..count].iter().copied().map(shift).collect();
-        let a = first.advance(&inner.map(shift), &wall).unwrap();
+        // The first solve starts astride the slab's medial plane. Bring
+        // the seam targets up to the supported height by frame zero;
+        // measure chatter on the subsequent constant-speed take.
+        let lift = 0.005 * (1. - frame.min(0) as f32 / (start + 1) as f32);
+        let targets = inner.map(|[a, b, c]| [a + x, b, c + lift]);
+        let a = first.advance(&targets, &wall).unwrap();
         wall.extend_from_slice(&a);
         let b = second.advance(&outer.map(shift), &wall).unwrap();
         for (rest, actual) in [(&inner, &a), (&outer, &b)] {
