@@ -116,9 +116,10 @@ in the bake receipt. The two script solve helpers use the same paths.
   target geometry or resource limits. A DQ channel acquiring scale switches
   to this path on that frame. Mesh topology must stay fixed during the bake.
 
-Blender supplies the first visible loop triangles after subdivision.
-For Shrinkwrap only, setup also reads one Blender reference pose and
-reduces its maximum world-space error against the GPU output on-device.
+Blender supplies the first visible loop triangles after subdivision. Cloth
+uses the matching evaluated pose once to identify outward closed shells
+for overlap recovery. For Shrinkwrap, both solvers compare that first pose
+with the GPU output, reducing the maximum world-space error on-device.
 Only a scalar is mapped. If it exceeds 0.001 mm, that object falls back.
 On subsequent Shrinkwrap poses, the BVH checks for competing projections
 within a small distance tolerance. The CPU checks one four-byte status word

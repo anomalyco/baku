@@ -485,6 +485,7 @@ fn run(
         &mut positions,
         &mut faces,
         options.budget_mb,
+        true,
     )?;
     let live = bodies.live_targets(garments.iter().map(|g| g.1))?;
     for ob in presentation {

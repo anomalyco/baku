@@ -443,6 +443,7 @@ fn run(
         &mut positions,
         &mut faces,
         options.budget_mb,
+        false,
     )?;
     let live = colliders.live_targets(solids.iter().map(|g| g.1))?;
     for ob in presentation {

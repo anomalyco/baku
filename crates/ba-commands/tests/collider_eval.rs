@@ -193,6 +193,59 @@ fn softbody_mixed_colliders_match_blender() {
 
 #[test]
 #[ignore = "requires libbaku and a compute adapter"]
+fn mirrored_resident_shell_recovers_initial_overlap() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
+    let engine = BlenderEngine::init_default(false).unwrap();
+    engine.file_reset(320, 180, 4, 24).unwrap();
+    let mut ctx = CommandContext {
+        engine: &engine,
+        config: &mut BaConfig::default(),
+        state: &mut SessionState::new("collider-shell"),
+        registry: &SpecRegistry::load_all(),
+        registered_commands: &HandlerRegistry::new().names(),
+    };
+    ctx.config.gpu = GpuMode::On;
+    gpu::renderer_state(json!({"enabled":true,"backend":"lazy"}), None);
+    let setup = r#"
+        C.scene.frame_start=1; C.scene.frame_end=3; C.scene.use_gravity=false;
+        function mesh(name,vertices,faces){
+            const d=D.meshes.new(name);
+            d.from_pydata(vertices,[],faces); d.update();
+            const o=D.objects.new(name,d); C.scene.collection.objects.link(o);
+            return o;
+        }
+        const top=[[-1,-1,0],[1,-1,0],[1,1,0],[-1,1,0]];
+        const box=mesh("Shell",top.map(([x,y])=>[x,y,-1]).concat(top),
+            [[0,3,2,1],[4,5,6,7],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]]);
+        box.scale=[-1,1,1];
+        box.modifiers.new("Contact","COLLISION");
+        mesh("Sheet",top.map(([x,y])=>[x*.1,y*.1,-.001]),[[0,1,2,3]])
+            .modifiers.new("Solve","CLOTH");
+    "#;
+    script::handle_run(&mut ctx, &json!({"code":setup,"atomic":false})).unwrap();
+    let receipt = bake::handle_physics(
+        &mut ctx,
+        &json!({"kind":"CLOTH","solver":"GPU","objects":["Sheet"],
+            "gpu_cloth":{"preset":"linen","thickness":0.006,"relax_pins":true}}),
+    )
+    .unwrap();
+    let stats = &receipt["gpu_cloth"]["collider_eval"];
+    assert_eq!(stats["gpu"], 1, "{receipt}");
+    assert_eq!(stats["cpu_mesh_reads"], 0, "{receipt}");
+    let probe =
+        r#"C.scene.frame_set(3);return Array.from(bulk.mesh_read({object:"Sheet"}).positions)"#;
+    let result = script::handle_run(&mut ctx, &json!({"code":probe,"atomic":false})).unwrap();
+    let xyz: Vec<f32> = serde_json::from_value(result["result"].clone()).unwrap();
+    assert_eq!(xyz.len(), 12);
+    for p in xyz.as_chunks::<3>().0 {
+        assert!((p[2] - 0.006).abs() < 1e-5, "unexpected recovery: {p:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires libbaku and a compute adapter"]
 fn hidden_subsurf_skips_singular_pose_and_restores_flags() {
     if !crate::support::in_fresh_process() {
         return;

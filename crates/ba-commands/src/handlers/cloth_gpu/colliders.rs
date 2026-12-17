@@ -64,6 +64,7 @@ impl Colliders {
         positions: &mut Vec<Point>,
         faces: &mut Vec<Face>,
         budget_mb: Option<u32>,
+        classify_shells: bool,
     ) -> Result<Self> {
         let begin = Instant::now();
         let budget = u64::from(budget_mb.unwrap_or(512).min(2048)) << 20;
@@ -112,10 +113,11 @@ impl Colliders {
             result.margin = result
                 .margin
                 .max(object.ptr("collision")?.num("thickness_outer")?);
-            mesh.append(faces, positions.len(), false);
-            // Only reserve index space. The first dispatch seeds both
-            // endpoints. Shrinkwrap also verifies its bind pose before admission.
-            positions.resize(positions.len() + mesh.n, [0.; 3]);
+            let first = positions.len();
+            mesh.append(faces, first, false);
+            // Cloth classifies closed components by signed volume before
+            // binding the motion buffers. Use the first visible evaluated pose.
+            let mirrored = classify_shells && mesh.sample(graph, positions)?.determinant() < 0.;
             let remaining = budget - result.bytes;
             let compiled = Capture::read(object, graph).and_then(|(capture, base, stack)| {
                 let mut source = Collider::new(mesh.n, Some((&base, &stack)), remaining)?;
@@ -126,13 +128,14 @@ impl Colliders {
                     // At a medial axis, sub-micron rounding can select a
                     // different triangle millimetres away. Test the initial
                     // projection on-device; never download its vertex array.
-                    let mut expected = Vec::new();
-                    mesh.sample(graph, &mut expected)?;
+                    if !classify_shells {
+                        mesh.sample(graph, positions)?;
+                    }
                     let world = object
                         .call("evaluated_get", &[graph])?
                         .matrix("matrix_world")?;
                     source.evaluate(capture.pose(graph)?, world, true)?;
-                    source.check_bind_pose(&expected, remaining)?;
+                    source.check_bind_pose(&positions[first..], remaining)?;
                 }
                 let sampling = match stack.as_slice() {
                     [] => "GPU_RIGID",
@@ -158,6 +161,15 @@ impl Colliders {
                     json!({"object":name,"sampling":"EVALUATED","reason":reason,"vertices":mesh.n}),
                 ),
             };
+            // The shader corrects reflected winding dynamically. Remove the
+            // reflection only for classification, after the world-space check.
+            // Both actual sweep endpoints come from the device, not this array.
+            if mirrored {
+                for p in &mut positions[first..] {
+                    p[0] = -p[0];
+                }
+            }
+            positions.resize(first + mesh.n, [0.; 3]);
             result.bytes += source.bytes();
             result.receipt.push(row);
             result.sources.push(source);
@@ -436,6 +448,7 @@ fn scene_parity() -> Result<()> {
         &mut vec![],
         &mut vec![],
         None,
+        false,
     )?;
     let mut worst = 0f64;
     let mut sum = 0f64;
