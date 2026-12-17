@@ -217,7 +217,7 @@ fn p_fr_1_encode_decode_roundtrip() {
 #[tear_pbt::test]
 fn p_fr_2_concatenated_frames() {
     property(r#gen::vec(json_value(), 0..=6), |cx, values| {
-        cx.collect(&format!("{} frames", values.len()));
+        cx.collect(format!("{} frames", values.len()));
         let mut stream = Vec::new();
         for value in &values {
             write_frame_with_limit(&mut stream, value, MAX_FRAME_BYTES)
@@ -255,7 +255,7 @@ fn read_stream(bytes: &[u8]) -> (Vec<Value>, Option<io::ErrorKind>) {
 #[tear_pbt::test]
 fn p_fr_3_stream_cuts() {
     property(r#gen::vec(json_value(), 0..=4), |cx, values| {
-        cx.collect(&format!("{} frames", values.len()));
+        cx.collect(format!("{} frames", values.len()));
         let mut stream = Vec::new();
         let mut boundaries = vec![0usize];
         for value in &values {

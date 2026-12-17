@@ -254,7 +254,7 @@ fn p_farm_12_admission() {
             dimensions(side, 64, 200);
             dimensions(64, side, 200);
         }
-        cx.collect(&format!("{depth} {mode}"));
+        cx.collect(format!("{depth} {mode}"));
         preflight(depth, mode, frame, size, kind);
     })
     .example(((128, 128, 100), "8", "RGBA", 1, 1, 5))

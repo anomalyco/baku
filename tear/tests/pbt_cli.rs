@@ -1348,7 +1348,7 @@ fn globals_case() -> Gen<GlobalsCase> {
 #[test]
 fn p_cli_1_global_flags_at_any_position() {
     property(globals_case(), |cx, case| {
-        cx.collect(&format!("{} global units", case.globals.len().min(4)));
+        cx.collect(format!("{} global units", case.globals.len().min(4)));
         let argv = case.argv(&case.at);
         let front = case.argv(&vec![0; case.globals.len()]);
         let bare = case.argv(&[]);
