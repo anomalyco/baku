@@ -1,5 +1,7 @@
 # Session RPC
 
+For the paired project chooser, timeline, frame and edit calls, see [Remote edit](REMOTE-EDIT.md).
+
 A native client can list sessions, subscribe to evaluated geometry, or request
 a GPU preview over a local stream socket. No CLI subprocess, MCP registration,
 or link to the rendering engine is required. `ba` is one client:

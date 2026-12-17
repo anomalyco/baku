@@ -34,6 +34,7 @@ mod project;
 mod reel;
 mod request;
 mod resample;
+mod scoped;
 mod sound;
 pub mod time;
 mod window;

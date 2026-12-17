@@ -2,7 +2,7 @@
 //! consumed set of source times, once per take. Segment identity never includes
 //! the record offset, review metadata, file hint or current edit revision.
 use crate::{
-    Project, cache,
+    Blob, Project, cache,
     codec::{self, Packets, Video},
     compositor::{Blend, Plan, Prepared},
     model::*,
@@ -38,7 +38,7 @@ pub(crate) struct Cut<'a> {
     linear: bool,
     spans: Vec<Span>,
     plates: BTreeMap<String, BTreeMap<i32, Receipt>>,
-    images: BTreeMap<String, crate::Blob>,
+    images: BTreeMap<String, Blob>,
     pub sources: BTreeMap<String, Report>,
 }
 
@@ -85,14 +85,9 @@ impl<'a> Cut<'a> {
                 if let Source::Image { asset_hash, .. } = &t.selected(&c.shot)?.source
                     && !images.contains_key(asset_hash)
                 {
-                    let a: crate::Asset = project.get_page("media", asset_hash)?;
-                    let path = project.check_blob(&a.blob)?;
-                    if !linear && a.blob.bytes >= 4 {
-                        let mut header = [0; 4];
-                        fs::File::open(path)?.read_exact(&mut header)?;
-                        linear = header == [0x76, 0x2f, 0x31, 0x01];
-                    }
-                    images.insert(asset_hash.clone(), a.blob);
+                    let blob = project.asset_blob(asset_hash)?;
+                    linear |= verify_image(project, &blob)?;
+                    images.insert(asset_hash.clone(), blob);
                 }
                 if matches!(
                     t.selected(&c.shot)?.source,
@@ -151,13 +146,8 @@ impl<'a> Cut<'a> {
                         Ok(&frame.receipt)
                     },
                     |f| {
-                        let blob = &reel.frames[&f].blob;
-                        let path = if handles {
-                            project.check_blob(blob)?
-                        } else {
-                            project.root.join(&blob.path)
-                        };
-                        Ok(fs::read(path)?)
+                        // The store also verifies the SHA-256 and pixels against the receipt.
+                        picture_bytes(project, &reel.frames[&f].blob)
                     },
                     versions,
                 )?
@@ -461,11 +451,74 @@ impl<'a> Cut<'a> {
     }
 }
 
+/// Sniff the same stream we verify, without buffering a whole image on a warm build.
+fn verify_image(p: &Project, blob: &Blob) -> Result<bool> {
+    use sha2::{Digest, Sha256};
+    p.with_file(&p.root.join(&blob.path), blob.bytes, |input| {
+        ensure!(input.limit() == blob.bytes, "blob size mismatch");
+        let mut b3 = blake3::Hasher::new();
+        let mut sha = Sha256::new();
+        let mut buf = vec![0; 1 << 17];
+        let mut exr = false;
+        while input.limit() > 0 {
+            let remaining = input.limit();
+            let n = remaining.min(buf.len() as u64) as usize;
+            input.read_exact(&mut buf[..n])?;
+            if remaining == blob.bytes {
+                exr = buf[..n].starts_with(&[0x76, 0x2f, 0x31, 0x01]);
+            }
+            b3.update(&buf[..n]);
+            sha.update(&buf[..n]);
+        }
+        ensure!(
+            b3.finalize().to_hex().as_str() == blob.blake3
+                && format!("{:x}", sha.finalize()) == blob.sha256,
+            "blob content mismatch"
+        );
+        Ok(exr)
+    })
+}
+
+fn picture_bytes(p: &Project, blob: &Blob) -> Result<Vec<u8>> {
+    let data = p.read_scoped(&blob.path, usize::try_from(blob.bytes)?)?;
+    ensure!(
+        data.len() as u64 == blob.bytes && blake3::hash(&data).to_hex().as_str() == blob.blake3,
+        "changed pinned picture"
+    );
+    Ok(data)
+}
+
+fn plate_bytes(p: &Project, r: &Receipt) -> Result<Vec<u8>> {
+    let path = p.store.blob(r)?;
+    let data = if path.starts_with(&p.root) {
+        p.read_local(&path, usize::try_from(r.bytes)?)?
+    } else {
+        // Only a host-configured frame store can live outside the project.
+        fs::read(path)?
+    };
+    ensure!(
+        data.len() as u64 == r.bytes && sha256(&data) == r.blob,
+        "source frame changed during encode"
+    );
+    Ok(data)
+}
+
 enum Cell<'a> {
-    Image(&'a crate::Blob),
+    Image(&'a Blob),
     Solid([u8; 3]),
     Card(&'a str, [u8; 3], [u8; 3], Option<bool>),
     Plate(&'a Receipt),
+}
+
+// Check a still's header against the cut before allocating its raster.
+fn decode_still(data: &[u8], size: [u32; 2]) -> Result<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(size[0]);
+    limits.max_image_height = Some(size[1]);
+    limits.max_alloc = Some(u64::from(size[0]) * u64::from(size[1]) * 16 + (16 << 20));
+    reader.limits(limits);
+    Ok(reader.decode()?)
 }
 
 impl Cell<'_> {
@@ -482,19 +535,11 @@ impl Cell<'_> {
         use image::DynamicImage;
         let image = match self {
             Self::Image(blob) => {
-                let data = fs::read(p.media(&blob.path)?)?;
-                ensure!(
-                    blake3::hash(&data).to_hex().as_str() == blob.blake3,
-                    "changed bin image"
-                );
-                image::load_from_memory(&data)?
+                let data = picture_bytes(p, blob)?;
+                decode_still(&data, size)?
             }
             Self::Plate(r) => {
-                let data = fs::read(p.store.blob(r)?)?;
-                ensure!(
-                    sha256(&data) == r.blob,
-                    "source frame changed during encode"
-                );
+                let data = plate_bytes(p, r)?;
                 image::load_from_memory_with_format(&data, image::ImageFormat::Png)?
             }
             other => DynamicImage::ImageRgb8(other.draw(p, size)?),
@@ -549,12 +594,8 @@ impl Cell<'_> {
     fn draw(self, p: &Project, size: [u32; 2]) -> Result<RgbImage> {
         match self {
             Self::Image(blob) => {
-                let data = fs::read(p.media(&blob.path)?)?;
-                ensure!(
-                    blake3::hash(&data).to_hex().as_str() == blob.blake3,
-                    "changed bin image"
-                );
-                let image = image::load_from_memory(&data)?;
+                let data = picture_bytes(p, blob)?;
+                let image = decode_still(&data, size)?;
                 ensure!(
                     [image.width(), image.height()] == size,
                     "bin image raster differs from sequence"
@@ -564,11 +605,7 @@ impl Cell<'_> {
             Self::Solid(rgb) => Ok(RgbImage::from_pixel(size[0], size[1], Rgb(rgb))),
             Self::Card(text, ink, bg, closed) => paint::card(size, text, ink, bg, closed),
             Self::Plate(r) => {
-                let data = fs::read(p.store.blob(r)?)?;
-                ensure!(
-                    sha256(&data) == r.blob,
-                    "source frame changed during encode"
-                );
+                let data = plate_bytes(p, r)?;
                 // The frame store already checked the complete zlib stream
                 // at import/restore. Keep png's SIMD row filters for drawing.
                 let decoded = image::load_from_memory_with_format(&data, image::ImageFormat::Png)?;

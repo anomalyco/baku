@@ -46,6 +46,10 @@ impl Peers {
             Source::Worker(t, _) => f(&t.lock().unwrap()),
         }
     }
+    /// For the authenticated local chooser only. Never send the pairing graph to peers.
+    pub fn paired_ids(&self) -> Vec<String> {
+        self.with(|t| t.peers().into_iter().map(|id| id.to_string()).collect())
+    }
     pub fn admitted(&self, id: EndpointId) -> bool {
         self.with(|t| t.admitted(id))
     }

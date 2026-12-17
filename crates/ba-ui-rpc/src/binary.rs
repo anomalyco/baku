@@ -25,6 +25,8 @@
 //! 08 ExtPanel          s extension:str selection:[str]
 //! 09 ExtInvoke         s extension:str operation:str input:V
 //! 0a SceneLint         s include_static:bool top:u32 rig:bool
+//! 20..26 EditPeers, EditListProjects, EditSnapshot, EditFrame, EditApply,
+//! EditBuild, EditBuildStatus; a0..a6 replies. See REMOTE-EDIT.md.
 //! V = tag:u8 + 0 nothing, 1 bool, 2 i64, 3 f64, 4 str, 5 u32 byte count
 //! + raw bytes, 6 [V], 7 [(key:str,V)] (unique keys).
 //!
@@ -270,6 +272,8 @@ macro_rules! variants {
         }
     }
 }
+mod edit;
+pub use edit::*;
 mod scene;
 mod types;
 pub use types::*;
@@ -367,6 +371,31 @@ impl Response {
     fn payloads(&self, n: usize, metadata: usize) -> Result<usize> {
         let meshes = match self {
             Self::Scene { delta } => delta.meshes as usize,
+            Self::EditFrame {
+                width,
+                height,
+                format,
+                slot,
+                byte_len,
+                ..
+            } => {
+                check(
+                    *slot < 2
+                        && n == *byte_len as usize
+                        && edit::frame_size(*width, *height, *format, n),
+                )?;
+                0
+            }
+            Self::EditListProjects { projects } => {
+                check(
+                    n == 0
+                        && projects.len() <= 64
+                        && projects
+                            .iter()
+                            .all(|p| p.poster.len() <= 16384 && p.fps_den > 0),
+                )?;
+                0
+            }
             Self::Preview { mime } => {
                 check(*mime < 2 && (1..=PNG).contains(&n))?;
                 0
@@ -469,7 +498,7 @@ impl Metadata {
             check(self.remaining == 0)?;
         } else if matches!(
             self.response,
-            Response::Preview { .. } | Response::PlaybackPack { .. }
+            Response::Preview { .. } | Response::PlaybackPack { .. } | Response::EditFrame { .. }
         ) {
             copy(r, None, self.remaining)?;
         }
@@ -552,7 +581,9 @@ impl Frame {
                 check(self.meshes.len() == delta.meshes as usize)?;
                 self.meshes.len()
             }
-            Response::PlaybackPack { .. } | Response::Preview { .. } => 1,
+            Response::PlaybackPack { .. }
+            | Response::Preview { .. }
+            | Response::EditFrame { .. } => 1,
             _ => 0,
         };
         check(
@@ -622,4 +653,58 @@ pub fn connect(
     let mut stream = crate::broker(root, call.requires_control())?;
     stream.write_all(&call.request(id, None, peer)?)?;
     Ok(stream)
+}
+
+/// One request/response exchange via the local broker. The caller chooses
+/// the correlation id and owns the per-pane generation sequence.
+pub fn exchange(root: &std::path::Path, peer: Option<&str>, id: u32, call: &Call) -> Result<Frame> {
+    check(!matches!(call, Call::Watch { .. }))?;
+    let mut input = io::BufReader::new(connect(root, peer, id, call)?);
+    loop {
+        let frame = Frame::read(&mut input, id)?;
+        check(call.accepts(frame.response.op()))?;
+        if !matches!(frame.response, Response::Heartbeat {}) {
+            return Ok(frame);
+        }
+    }
+}
+
+/// Query each pairing independently so an offline machine never delays a
+/// reachable machine's cards. The callback runs on the calling thread.
+pub fn project_chooser(
+    root: &std::path::Path,
+    mut emit: impl FnMut(String, Result<Vec<EditCard>>),
+) -> Result<()> {
+    let Response::EditPeers { peers } = exchange(root, None, 1, &Call::EditPeers {})?.response
+    else {
+        return Err(invalid());
+    };
+    let peers = std::sync::Mutex::new(peers.into_iter());
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        for _ in 0..peers.lock().unwrap().len().min(6) {
+            let tx = tx.clone();
+            let peers = &peers;
+            scope.spawn(move || {
+                loop {
+                    let Some(peer) = peers.lock().unwrap().next() else {
+                        break;
+                    };
+                    let cards = exchange(root, Some(&peer), 2, &Call::EditListProjects {})
+                        .and_then(|f| match f.response {
+                            Response::EditListProjects { projects } => Ok(projects),
+                            _ => Err(invalid()),
+                        });
+                    if tx.send((peer, cards)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for (peer, cards) in rx {
+            emit(peer, cards)
+        }
+    });
+    Ok(())
 }

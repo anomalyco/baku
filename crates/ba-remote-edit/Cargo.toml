@@ -1,0 +1,23 @@
+[package]
+name = "ba-remote-edit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ba-edit = { path = "../ba-edit" }
+ba-ui-rpc = { path = "../ba-ui-rpc" }
+anyhow.workspace = true
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image = { workspace = true, features = ["exr"] }
+exr.workspace = true
+tempfile.workspace = true
+bytes = "1"
+png = "0.18"
+jpeg-encoder = { version = "0.6", features = ["simd"] }
+hound = "3.5"
+rayon = "1"
+tokio = { version = "1", features = ["sync", "rt-multi-thread", "macros"] }
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3"] }

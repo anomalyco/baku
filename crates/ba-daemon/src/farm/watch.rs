@@ -17,11 +17,23 @@ use ba_protocol::{
     transport::{self, Stream},
     watch::{ALPN, HEADER, Query},
 };
+use ba_remote_edit::{Registry as Edits, Slots};
 use ba_supervisor::{farm, logical, session};
-use ba_ui_rpc::binary;
+use ba_ui_rpc::binary::{self, Call};
 use serde_json::Value;
-use std::{collections::BTreeMap, io::Read, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io::{Read, Write},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{runtime::Handle, sync::Semaphore, time::timeout};
+
+#[cfg(test)]
+mod edit_lan;
+#[cfg(test)]
+mod edit_tests;
 
 const OPEN: Duration = Duration::from_secs(10);
 const LIMIT: usize = 4096;
@@ -58,6 +70,19 @@ impl Routed {
             }
             Self::Legacy(Query::PlaybackPack { .. })
             | Self::Binary(_, binary::Call::PlaybackPack { .. }) => StreamClass::Bulk,
+            Self::Binary(
+                _,
+                Call::EditApply { .. } | Call::EditBuild { .. } | Call::EditBuildStatus { .. },
+            ) => StreamClass::Control,
+            Self::Binary(_, Call::EditFrame { prefetch: true, .. }) => StreamClass::Output,
+            Self::Binary(
+                _,
+                Call::EditFrame {
+                    max_width: 0,
+                    format: 0 | 1 | 3,
+                    ..
+                },
+            ) => StreamClass::Bulk,
             _ => StreamClass::Interactive,
         }
     }
@@ -112,7 +137,7 @@ impl Routed {
         match self {
             Self::Legacy(q) => Service::relay(reply, source, q.continuous(), remote),
             Self::Binary(id, q) => {
-                let mut source = std::io::BufReader::new(source);
+                let mut source = std::io::BufReader::with_capacity(64 << 10, source);
                 loop {
                     let meta = binary::Metadata::read(&mut source, *id)?;
                     let op = meta.response.op();
@@ -133,6 +158,8 @@ pub(super) struct Service {
     peers: Peers,
     control: ba_farm::watch::ControlGrants,
     incoming: Arc<Semaphore>,
+    edits: Arc<Edits>,
+    local_slots: Arc<BTreeMap<String, Arc<Slots>>>,
 }
 
 impl std::fmt::Debug for Service {
@@ -148,8 +175,17 @@ impl Service {
             peers,
             control: Default::default(),
             incoming: Arc::new(Semaphore::new(64)),
+            edits: Edits::open(&[], true, String::new()).expect("empty registry"),
+            local_slots: Arc::default(),
         }
     }
+    pub fn with_edits(mut self, roots: &[PathBuf], read_only: bool) -> Result<Self> {
+        let host = hostname::get()?.to_string_lossy().into_owned();
+        self.edits = Edits::open(roots, read_only, host)?;
+        self.local_slots = Arc::new(self.edits.session());
+        Ok(self)
+    }
+
     pub fn with_control(mut self, control: ba_farm::watch::ControlGrants) -> Self {
         self.control = control;
         self
@@ -252,7 +288,35 @@ impl Service {
             reply.fail("PERMISSION_DENIED");
             return Ok(());
         }
+        if let Routed::Binary(id, Call::EditPeers {}) = &q {
+            ensure!(peer.is_none(), "local only");
+            let response = binary::Response::EditPeers {
+                peers: self.peers.paired_ids(),
+            };
+            reply.send(|mut socket| socket.write_all(&response.prefix(*id, 0)?))?;
+            return Ok(());
+        }
         let Some(peer) = peer else {
+            if let Routed::Binary(id, call) = &q
+                && call.is_edit()
+            {
+                let (response, body) = rt.block_on(
+                    self.edits.handle(
+                        call.clone(),
+                        call.edit_project()
+                            .and_then(|id| self.local_slots.get(id))
+                            .cloned()
+                            .unwrap_or_default(),
+                        control,
+                        Arc::new(|| true),
+                    ),
+                );
+                reply.send(|mut socket| {
+                    socket.write_all(&response.prefix(*id, body.len())?)?;
+                    socket.write_all(&body)
+                })?;
+                return Ok(());
+            }
             if q.session().is_none() {
                 reply.message(&self.list(None)?)?;
             } else {
@@ -272,7 +336,7 @@ impl Service {
         let request = q.request()?;
         ensure!(request.len() <= LIMIT, "oversize request");
         let channels = self.peers.channels(id)?;
-        let _slot = channels.acquire(q.class())?;
+        let _slot = channels.ui(q.class())?;
         let recv = rt.block_on(async {
             timeout(OPEN, async {
                 let conn = self.peers.connect(&ep, addr, &channels).await?;
@@ -334,13 +398,58 @@ impl Service {
         mut recv: RecvStream,
         id: EndpointId,
         channels: Arc<ChannelLimiter>,
+        session: Arc<BTreeMap<String, Arc<Slots>>>,
     ) -> Result<()> {
         let bytes = timeout(OPEN, recv.read_to_end(LIMIT)).await??;
         let query = Routed::remote(&bytes)?;
-        let _slot = channels.acquire(query.class())?;
+        let _slot = channels.ui(query.class())?;
         query.class().apply(&send)?;
         ensure!(self.peers.admitted(id), "denied");
-        if let Some(name) = query.session() {
+        if let Routed::Binary(request_id, call) = &query
+            && call.is_edit()
+        {
+            let pairing = channels.clone();
+            let peers = self.peers.clone();
+            let allowed: Arc<dyn Fn() -> bool + Send + Sync> =
+                Arc::new(move || !pairing.revoked() && peers.admitted(id));
+            let slots = call
+                .edit_project()
+                .and_then(|id| session.get(id))
+                .cloned()
+                .unwrap_or_default();
+            let (response, mut body) = self
+                .edits
+                .handle(
+                    call.clone(),
+                    slots.clone(),
+                    self.control.contains(id),
+                    allowed.clone(),
+                )
+                .await;
+            let prefix = response.prefix(*request_id, body.len())?;
+            ensure!(allowed(), "revoked");
+            timeout(OPEN, async {
+                send.write_all(&prefix).await?;
+                while !body.is_empty() {
+                    ensure!(allowed(), "revoked");
+                    if let Call::EditFrame {
+                        slot,
+                        generation,
+                        prefetch: false,
+                        ..
+                    } = call
+                        && !slots.current(*slot, *generation)
+                    {
+                        let _ = send.reset(3u32.into());
+                        anyhow::bail!("superseded")
+                    }
+                    let n = body.len().min(256 << 10);
+                    send.write_chunk(body.split_to(n)).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        } else if let Some(name) = query.session() {
             if !self.allowed(id, name) || query.requires_control() && !self.control.contains(id) {
                 let bytes = query.response(&serde_json::json!({"error":"PERMISSION_DENIED"}))?;
                 timeout(OPEN, send.write_all(&bytes)).await??;
@@ -498,6 +607,7 @@ impl ProtocolHandler for Service {
             conn.close(2u32.into(), b"denied");
             return Ok(());
         }
+        let slots = Arc::new(self.edits.session());
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -518,9 +628,10 @@ impl ProtocolHandler for Service {
                     let Ok(opening) = channels.opening() else { continue };
                     let service = self.clone();
                     let peer = channels.clone();
+                    let slots=slots.clone();
                     tasks.spawn(async move {
                         let (_slot, _opening) = (slot, opening);
-                        let _ = service.serve(send, recv, id, peer).await;
+                        let _ = service.serve(send, recv, id, peer,slots).await;
                     });
                 }
             }

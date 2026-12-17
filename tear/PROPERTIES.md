@@ -333,6 +333,33 @@ each (`FARM_CASES` and `MBT_RUNS` override the counts). No physical GPU is neede
   a valid legacy `initialize` still negotiates without metadata, keeps metadata-free calls, and
   a malformed modern request never changes the era.
 
+### BKU1 remote editing (`tests/pbt_remote_edit.rs`)
+
+Run `cargo test --locked --manifest-path tear/Cargo.toml --test pbt_remote_edit` with the
+same native libraries as P-EDIT. The tests run in-process on CPU. Programs shrink as vectors;
+use `PBT_SEED` or the printed `PBT_REPLAY` token to reproduce a failure.
+
+- **P-REMOTE-WIRE** All seven edit calls and replies, including every edit operation, nested
+  views and signed source frames, preserve typed values, routing and control requirements.
+  Relay changes the correlation ID and preserves the payload. Truncated streams and wrong IDs fail.
+- **P-REMOTE-LIMITS** Bound names in UTF-8 bytes, project counts, poster sizes, dimensions,
+  pixel count and encoded bytes. Reject unknown operation tags and inconsistent raw lengths.
+  Exercise the largest legal RGBA frame with metadata alone.
+- **P-REMOTE-ROOT** Duplicate nested layouts in two roots, exact byte budgets, regular files,
+  and on Unix replacing a directory with a link. The competing-writers regression checks
+  one commit, one conflict, idempotent replay and withdrawal at the final lease.
+- **M-REMOTE-SLOTS** Compare every acceptance and preemption with four independent high-water
+  marks (two connections × two slots), including zero, duplicates, invalid slots and `u64::MAX`.
+- **M-REMOTE-LRU** Compare hits and final contents with an ordered list, recomputing retained
+  bytes after every step. Vary one cache-key field at a time, replace entries, refresh hits,
+  skip oversized writes and evict multiple frames.
+- **M-REMOTE-EDIT** Eight generated histories plus a pinned trace drive `Registry::handle` via
+  BKU1 with two temporary 32×16 projects sharing shot and take names. After each step compare
+  both snapshots and both on-disk heads with independent revision, pick and retake models.
+  Check replayed receipts, revision conflicts, viewer and read-only denials, conditional
+  snapshots, prefetch and duplicate generations. Compare decoded source pictures pixel by
+  pixel (exact RGB, RGBA and PNG; JPEG within three codes).
+
 ### P-EDIT-GPU linear mastering (`tests/pbt_edit_gpu.rs`)
 
 - **P-EDIT-GPU-1** Every sRGB code round trips. Dissolves and dips preserve endpoints; invalid budgets and rasters fail.

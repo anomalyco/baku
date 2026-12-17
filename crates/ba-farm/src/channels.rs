@@ -40,6 +40,9 @@ impl Registry {
 pub struct ChannelLimiter {
     slots: [Arc<Semaphore>; 4],
     opening: Arc<Semaphore>,
+    // The render connection owns the original Control permit for its lifetime.
+    // Reserve a bounded UI control lane independently of that connection.
+    ui_control: Arc<Semaphore>,
     routes: Mutex<Routes>,
     pub(crate) dial: tokio::sync::Mutex<()>,
 }
@@ -59,6 +62,7 @@ impl Default for ChannelLimiter {
             slots: [Control, Interactive, Output, Bulk]
                 .map(|c| Arc::new(Semaphore::new(c.limit()))),
             opening: Arc::new(Semaphore::new(16)),
+            ui_control: Arc::new(Semaphore::new(4)),
             routes: Mutex::default(),
             dial: Default::default(),
         }
@@ -79,6 +83,17 @@ impl ChannelLimiter {
             .try_acquire_owned()
             .context("peer busy")
     }
+    pub fn ui(&self, class: StreamClass) -> Result<OwnedSemaphorePermit> {
+        if class == StreamClass::Control {
+            self.ui_control
+                .clone()
+                .try_acquire_owned()
+                .context("control busy")
+        } else {
+            self.acquire(class)
+        }
+    }
+
     pub fn acquire(&self, class: StreamClass) -> Result<OwnedSemaphorePermit> {
         self.slots[class as usize]
             .clone()
@@ -155,6 +170,7 @@ impl ChannelLimiter {
         let routes = {
             let mut routes = self.routes.lock().unwrap();
             self.opening.close();
+            self.ui_control.close();
             for slot in &self.slots {
                 slot.close();
             }

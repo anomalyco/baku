@@ -69,24 +69,11 @@ impl Project {
     /// by content. The source is copied, never linked, so later edits are safe.
     pub(crate) fn ingest(&self, hint: &str) -> Result<Blob> {
         let source = self.media(hint)?;
-        ensure!(
-            fs::symlink_metadata(&source)?.file_type().is_file(),
-            "media must be a regular file"
-        );
-        ensure!(!self.state.is_symlink(), "project state must be local");
-        let stage = self.state.join("blobs.tmp");
+        let stage = self.local(self.state.join("blobs.tmp"))?;
         fs::create_dir_all(&stage)?;
         let mut temp = NamedTempFile::new_in(&stage)?;
-        let input = File::open(&source)?;
-        let before = input.metadata()?;
-        let (blake3, sha256, bytes) = stream(&input, temp.as_file_mut())?;
-        let after = input.metadata()?;
-        ensure!(
-            bytes == before.len()
-                && bytes == after.len()
-                && before.modified()? == after.modified()?,
-            "media changed during import"
-        );
+        let (blake3, sha256, bytes) =
+            self.with_file(&source, u64::MAX, |input| stream(input, temp.as_file_mut()))?;
         ensure!(bytes > 0, "refusing empty media");
         let blob = Blob {
             path: format!("{DIR}/{blake3}"),
@@ -94,11 +81,8 @@ impl Project {
             sha256,
             bytes,
         };
-        let media = self.root.join("media");
-        ensure!(!media.is_symlink(), "media directory must be local");
-        let store = self.root.join(DIR);
+        let store = self.local(self.root.join(DIR))?;
         fs::create_dir_all(&store)?;
-        ensure!(store.is_dir() && !store.is_symlink(), "invalid blob store");
         let target = store.join(&blob.blake3);
         if fs::symlink_metadata(&target).is_ok() {
             self.check_blob(&blob).context("blob store conflict")?;
@@ -116,9 +100,15 @@ impl Project {
         Ok(blob)
     }
 
-    /// Verify a locator against the stored bytes and return its canonical
-    /// absolute path. Rejects empty, aliased, escaped or mismatched blobs.
-    pub fn check_blob(&self, blob: &Blob) -> Result<PathBuf> {
+    /// Look up a pinned media page by its asset hash, without consulting
+    /// the current bin or reading pixels. This validates the locator only.
+    pub fn asset_blob(&self, hash: &str) -> Result<Blob> {
+        let asset: Asset = self.get_page("media", hash)?;
+        Self::validate_locator(&asset.blob)?;
+        Ok(asset.blob)
+    }
+
+    fn validate_locator(blob: &Blob) -> Result<()> {
         ensure!(
             hex64(&blob.blake3) && hex64(&blob.sha256),
             "invalid blob digest"
@@ -128,25 +118,17 @@ impl Project {
             blob.path == format!("{DIR}/{}", blob.blake3),
             "mismatched blob locator"
         );
-        ensure!(
-            !self.root.join("media").is_symlink(),
-            "media directory must be local"
-        );
-        let store = self.root.join(DIR);
-        ensure!(!store.is_symlink(), "blob store must be local");
-        let path = store.join(&blob.blake3);
-        fs::symlink_metadata(&path)
-            .with_context(|| format!("missing blob {}", blob.path))?
-            .file_type()
-            .is_file()
-            .then_some(())
-            .context("blob is not a regular file")?;
-        let path = path.canonicalize()?;
-        ensure!(
-            path.starts_with(&self.root) && path.parent() == Some(store.as_path()),
-            "blob outside store"
-        );
-        let (b3, sha, bytes) = digest(&path)?;
+        Ok(())
+    }
+
+    /// Verify a locator against the stored bytes and return its canonical
+    /// absolute path. Rejects empty, aliased, escaped or mismatched blobs.
+    pub fn check_blob(&self, blob: &Blob) -> Result<PathBuf> {
+        Self::validate_locator(blob)?;
+        let path = self.root.join(&blob.path);
+        let (b3, sha, bytes) = self
+            .with_file(&path, blob.bytes, |input| stream(input, io::sink()))
+            .with_context(|| format!("cannot verify blob {}", blob.path))?;
         ensure!(
             bytes == blob.bytes && b3 == blob.blake3 && sha == blob.sha256,
             "blob content mismatch"
@@ -158,6 +140,36 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_asset_uses_checked_metadata_and_scoped_bytes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p = Project::open(dir.path())?;
+        fs::write(dir.path().join("input"), b"art")?;
+        let mut asset = Asset {
+            kind: MediaKind::Image,
+            origin: "input".into(),
+            blob: p.ingest("input")?,
+            revision: 0,
+            duration_samples: None,
+        };
+        let hash = p.put_page("media", &asset)?;
+        let blob = p.asset_blob(&hash)?;
+        assert_eq!(p.read_scoped(&blob.path, 3)?, b"art");
+        asset.blob.path = "input".into();
+        assert!(p.asset_blob(&p.put_page("media", &asset)?).is_err());
+        fs::write(dir.path().join(&blob.path), b"new")?;
+        assert!(p.check_blob(&blob).is_err());
+        #[cfg(unix)]
+        {
+            let path = dir.path().join(&blob.path);
+            fs::remove_file(&path)?;
+            std::os::unix::fs::symlink(dir.path().join("input"), path)?;
+            assert!(p.check_blob(&blob).is_err());
+            assert!(p.read_scoped(&blob.path, 3).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn import_once_and_survive_mutation() -> Result<()> {

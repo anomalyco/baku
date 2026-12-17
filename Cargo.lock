@@ -280,18 +280,21 @@ version = "0.7.4"
 dependencies = [
  "anyhow",
  "ba-commands",
+ "ba-edit",
  "ba-ext",
  "ba-farm",
  "ba-fluid-gpu",
  "ba-imaging",
  "ba-mcp",
  "ba-protocol",
+ "ba-remote-edit",
  "ba-spec",
  "ba-supervisor",
  "ba-test-support",
  "ba-ui-rpc",
  "base64 0.22.1",
  "blender-sys",
+ "hostname",
  "image",
  "libc",
  "memmap2",
@@ -333,6 +336,7 @@ dependencies = [
  "tempfile",
  "wgpu",
  "wide",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -542,6 +546,28 @@ dependencies = [
  "pollster",
  "rayon",
  "wgpu",
+]
+
+[[package]]
+name = "ba-remote-edit"
+version = "0.7.4"
+dependencies = [
+ "anyhow",
+ "ba-edit",
+ "ba-ui-rpc",
+ "blake3",
+ "bytes",
+ "exr",
+ "hound",
+ "image",
+ "jpeg-encoder",
+ "png",
+ "rayon",
+ "serde",
+ "serde_json",
+ "symphonia",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -1910,6 +1936,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hostname"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "617aaa3557aef3810a6369d0a99fac8a080891b68bd9f9812a1eeda0c0730cbd"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "windows-link",
+]
+
+[[package]]
 name = "hound"
 version = "3.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2642,6 +2679,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "jpeg-encoder"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b454d911ac55068f53495488d8ccd0646eaa540c033a28ee15b07838afafb01f"
 
 [[package]]
 name = "js-sys"

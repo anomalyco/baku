@@ -61,10 +61,52 @@ pub(crate) fn install(root: &Path, session: &str) {
     })));
 }
 
+fn check_edit_project(root: &Path) -> Result<()> {
+    ensure!(
+        root.is_absolute()
+            && root.file_name().is_some()
+            && !root
+                .components()
+                .any(|c| c == std::path::Component::ParentDir),
+        "edit project must be an absolute project directory without '..'"
+    );
+    Ok(())
+}
+
+#[derive(Default)]
+struct BrokerOptions {
+    cpu: bool,
+    edit_projects: Vec<PathBuf>,
+    read_only: bool,
+}
+
+impl BrokerOptions {
+    fn parse(role: Role, flags: &[String]) -> Result<Self> {
+        let mut options = Self::default();
+        let mut args = flags.iter();
+        while let Some(flag) = args.next() {
+            match flag.as_str() {
+                "--cpu" if role == Role::Worker && !options.cpu => options.cpu = true,
+                "--read-only" if !options.read_only => options.read_only = true,
+                "--edit-project" => {
+                    let root =
+                        PathBuf::from(args.next().context("--edit-project requires a directory")?);
+                    check_edit_project(&root)?;
+                    options.edit_projects.push(root);
+                }
+                _ => bail!("invalid broker argument: {flag}"),
+            }
+        }
+        Ok(options)
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Policy {
     control_peers: ba_farm::watch::ControlGrants,
+    edit_projects: Vec<PathBuf>,
+    read_only: bool,
     peer_names: std::collections::BTreeMap<String, String>,
     relay: bool,
     mdns: bool,
@@ -85,7 +127,11 @@ impl Policy {
                     file.metadata()?.len() <= 8192 && !path.is_symlink(),
                     "invalid farm policy"
                 );
-                Ok(serde_json::from_reader(file.take(8192))?)
+                let policy: Self = serde_json::from_reader(file.take(8192))?;
+                for root in &policy.edit_projects {
+                    check_edit_project(root)?;
+                }
+                Ok(policy)
             }
         }
     }
@@ -97,11 +143,24 @@ impl Policy {
             .unwrap_or(device != Device::Cpu && launcher::known_release())
     }
 
-    fn with_cpu_override(mut self, cpu: bool) -> Self {
-        if cpu {
+    fn with_options(mut self, options: BrokerOptions) -> Self {
+        if options.cpu {
             self.device = Some("CPU".into());
         }
+        // A one-off selection replaces the entire list. Neither source can
+        // undo a read-only restriction imposed by the other.
+        if !options.edit_projects.is_empty() {
+            self.edit_projects = options.edit_projects;
+        }
+        self.read_only |= options.read_only;
         self
+    }
+
+    fn watch_service(&self, root: PathBuf, peers: ba_farm::watch::Peers) -> Result<watch::Service> {
+        watch::Service::new(root, peers)
+            .with_control(self.control_peers.clone())
+            .with_edits(&self.edit_projects, self.read_only)
+            .context(Permanent("invalid farm edit project configuration"))
     }
 
     fn devices(&self, cfg: &BaConfig) -> Result<Vec<Device>> {
@@ -384,9 +443,9 @@ impl Broker {
                 matches!(farm::generation(&root,name),Ok(Some(g)) if g==generation))
             .with_upgrade_check(move || upgrade.pending())
             .with_decoder(launcher::decode);
-        let reads =
-            watch::Service::new(self.root.clone(), ba_farm::watch::Peers::home(home.clone()))
-                .with_control(self.policy.control_peers.clone());
+        let reads = self
+            .policy
+            .watch_service(self.root.clone(), ba_farm::watch::Peers::home(home.clone()))?;
         let server = listen(
             &home,
             self.policy.network(),
@@ -494,8 +553,9 @@ impl Broker {
             .with_scene_quota(self.policy.max_scene_bytes)
             .with_probe_retry(devices.len() > 0),
         );
-        let reads = watch::Service::new(self.root.clone(), worker.session_peers())
-            .with_control(self.policy.control_peers.clone());
+        let reads = self
+            .policy
+            .watch_service(self.root.clone(), worker.session_peers())?;
         let endpoint = worker.endpoint();
         let _router = reads
             .clone()
@@ -646,7 +706,7 @@ impl Broker {
     }
 }
 
-fn run(role: Role, activate: bool, cpu: bool, upgrade: Arc<Upgrade>) -> Result<bool> {
+fn run(role: Role, activate: bool, options: BrokerOptions, upgrade: Arc<Upgrade>) -> Result<bool> {
     // An installed login service can outlive its final revocation. In that
     // state even an explicit --resume must not open endpoints or read keys.
     let [admin_cap, session_cap] = admin::capabilities(activate)?;
@@ -668,7 +728,7 @@ fn run(role: Role, activate: bool, cpu: bool, upgrade: Arc<Upgrade>) -> Result<b
     let dir = trust_dir().context(Permanent("invalid farm configuration directory"))?;
     let policy = Policy::load(&dir)
         .context(Permanent("invalid farm-policy.json"))?
-        .with_cpu_override(cpu);
+        .with_options(options);
     let trust = Trust::open(&dir, role).context(Permanent("cannot open farm trust"))?;
     if !activate && !trust.active() {
         admin::enabled(false)?;
@@ -749,7 +809,7 @@ fn wait_for_predecessor() -> Result<()> {
 /// broker (including detached listeners) to exit before starting a new
 /// generation. Only the first child inherits activation arguments.
 #[cfg(windows)]
-fn supervise(mode: &str, activate: bool, cpu: bool) -> Result<()> {
+fn supervise(mode: &str, activate: bool, flags: &[String]) -> Result<()> {
     use std::os::windows::process::CommandExt;
     wait_for_predecessor()?;
     let running = farm::upgrade::Broker::running()?;
@@ -767,10 +827,7 @@ fn supervise(mode: &str, activate: bool, cpu: bool) -> Result<()> {
         if first && activate {
             command.arg("--activate");
         }
-        if cpu {
-            command.arg("--cpu");
-        }
-        Ok(command.status()?.code())
+        Ok(command.args(flags).status()?.code())
     })?;
     std::process::exit(code)
 }
@@ -795,24 +852,22 @@ pub fn entry() -> Result<()> {
                 [flag, args @ ..] if flag == "--supervised" => (args, true),
                 _ => (rest, false),
             };
-            let (rest, cpu) = match rest {
-                [args @ .., flag] if flag == "--cpu" && mode == "--farm-worker" => (args, true),
-                _ => (rest, false),
-            };
-            let activate = match rest {
-                [resume, flag] if resume == "--resume" && flag == "--activate" => true,
-                [resume] if resume == "--resume" => false,
-                [] => false,
-                _ => bail!("invalid broker arguments"),
+            // Only the validated option suffix survives broker replacement.
+            // The bootstrap pipe belongs exclusively to the first activation.
+            let (resume, activate, flags) = match rest {
+                [r, a, flags @ ..] if r == "--resume" && a == "--activate" => (true, true, flags),
+                [r, flags @ ..] if r == "--resume" => (true, false, flags),
+                _ => (false, false, rest),
             };
             let role = if mode == "--farm-home" {
                 Role::Home
             } else {
                 Role::Worker
             };
+            let options = BrokerOptions::parse(role, flags)?;
             #[cfg(windows)]
             if !supervised {
-                return supervise(mode, activate, cpu);
+                return supervise(mode, activate, flags);
             }
             let upgrade = Arc::new(Upgrade {
                 running: farm::upgrade::Broker::running()?,
@@ -823,8 +878,8 @@ pub fn entry() -> Result<()> {
             let restart = if !activate && upgrade.pending() {
                 true
             } else {
-                match run(role, activate, cpu, upgrade.clone()) {
-                    Err(e) if !activate && !rest.is_empty() && e.is::<Permanent>() => {
+                match run(role, activate, options, upgrade.clone()) {
+                    Err(e) if !activate && resume && e.is::<Permanent>() => {
                         eprintln!("ba-daemon: {e:#}");
                         std::process::exit(farm::service::EXIT_STOPPED);
                     }
@@ -838,10 +893,7 @@ pub fn entry() -> Result<()> {
                 {
                     let target = upgrade.target.get().context("missing replacement")?;
                     let mut cmd = std::process::Command::new(target);
-                    cmd.args([mode, "--resume"]);
-                    if cpu {
-                        cmd.arg("--cpu");
-                    }
+                    cmd.args([mode, "--resume"]).args(flags);
                     use std::os::unix::process::CommandExt;
                     return Err(cmd.exec().into());
                 }
@@ -853,12 +905,100 @@ pub fn entry() -> Result<()> {
 }
 
 #[test]
+fn edit_projects_are_opt_in_and_do_not_grant_control() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let peer = ba_farm::iroh::SecretKey::from_bytes(&[7; 32]).public();
+    let first = dir.path().join("first project");
+    let second = dir.path().join("second");
+    let flags = [
+        "--edit-project".into(),
+        first.to_str().unwrap().into(),
+        "--read-only".into(),
+        "--edit-project".into(),
+        second.to_str().unwrap().into(),
+    ];
+    for role in [Role::Home, Role::Worker] {
+        let policy = Policy::load(dir.path())?;
+        assert!(policy.edit_projects.is_empty());
+        let policy = policy.with_options(BrokerOptions::parse(role, &flags)?);
+        assert_eq!(policy.edit_projects, [first.clone(), second.clone()]);
+        assert!(policy.read_only);
+        assert!(!policy.control_peers.contains(peer));
+    }
+    Ok(())
+}
+
+#[test]
+fn edit_options_replace_roots_and_can_only_tighten_read_only() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let peer = ba_farm::iroh::SecretKey::from_bytes(&[7; 32]).public();
+    let path = dir.path().join("farm-policy.json");
+    let saved = dir.path().join("saved");
+    let selected = dir.path().join("selected");
+    fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "edit_projects": [saved],
+            "control_peers": [peer.to_string()],
+            "read_only": true
+        }))?,
+    )?;
+    let policy = Policy::load(dir.path())?.with_options(BrokerOptions::parse(
+        Role::Worker,
+        &[
+            "--edit-project".into(),
+            selected.to_str().unwrap().into(),
+            "--cpu".into(),
+        ],
+    )?);
+    assert_eq!(policy.edit_projects, [selected]);
+    assert!(policy.read_only);
+    assert!(policy.control_peers.contains(peer));
+    assert_eq!(policy.device.as_deref(), Some("CPU"));
+
+    fs::write(
+        path,
+        serde_json::to_vec(&serde_json::json!({"edit_projects": [saved]}))?,
+    )?;
+    let policy = Policy::load(dir.path())?
+        .with_options(BrokerOptions::parse(Role::Home, &["--read-only".into()])?);
+    assert!(policy.read_only);
+    assert_eq!(policy.edit_projects, [saved]);
+    Ok(())
+}
+
+#[test]
+fn malformed_broker_flags_and_ambiguous_project_paths_are_rejected() -> Result<()> {
+    for flags in [
+        &["--edit-project"][..],
+        &["--edit-project", "--read-only"],
+        &["--edit-project", "relative"],
+        &["--read-only", "--read-only"],
+        &["--activate"],
+        &["--cpu"],
+    ] {
+        let args = flags.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(BrokerOptions::parse(Role::Home, &args).is_err());
+    }
+    let dir = tempfile::tempdir()?;
+    for root in [PathBuf::from("relative"), dir.path().join("a/../b")] {
+        fs::write(
+            dir.path().join("farm-policy.json"),
+            serde_json::to_vec(&serde_json::json!({"edit_projects": [root]}))?,
+        )?;
+        assert!(Policy::load(dir.path()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn auto_prefers_hardware_but_never_probes_after_opt_out() {
     let policy = Policy::default();
     let cfg = BaConfig::default();
     assert_eq!(cfg.gpu, ba_protocol::GpuMode::Auto);
     assert!(cfg.gpu_slots > 0);
-    let cpu = Policy::default().with_cpu_override(true);
+    let cpu = Policy::default()
+        .with_options(BrokerOptions::parse(Role::Worker, &["--cpu".into()]).unwrap());
     assert_eq!(
         cpu.candidates(&cfg, || panic!("--cpu")).unwrap(),
         [Device::Cpu]
