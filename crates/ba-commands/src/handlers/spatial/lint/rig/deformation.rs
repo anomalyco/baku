@@ -33,12 +33,12 @@ pub(super) fn check(
             != posed.ptr("loops")?.ints("vertex_index", 1)?
     {
         report.issue(
-"rig_topology_changed",
-false,
-1.,
-"Inspect the stable skin cage without topology-changing modifiers; strain and self-crossings were skipped.",
-json!({"rest_vertices":n,"posed_vertices":m}),
-);
+            "rig_topology_changed",
+            false,
+            1.,
+            "Inspect the stable skin cage without topology-changing modifiers; strain and self-crossings were skipped.",
+            json!({"rest_vertices":n,"posed_vertices":m}),
+        );
         return Ok(());
     }
     let a = points(rest)?;
@@ -90,33 +90,56 @@ struct Peak {
     edge: Option<[usize; 2]>,
 }
 
-// An unsigned area cannot distinguish a flipped patch. Comparing rest and
-// posed normals directly would also flag a rigid half-turn. Instead compare
-// with the surrounding one-ring in each pose, excluding the face itself.
-fn neighborhood(points: &[DVec3], faces: &[[usize; 3]]) -> Vec<DVec3> {
-    let mut sums = vec![DVec3::ZERO; points.len()];
+// Compare signed dihedrals around the same oriented edge in each pose.
+// This detects the boundary of a flipped strip even on a coarse cylinder.
+// A hinge can legitimately fold this far, so report a possible inversion,
+// not a claim about which side moved. Bucket by the lower vertex ID and
+// use the higher ID as scratch: no pairwise search at high-valence poles.
+fn reversals(
+    a: &[DVec3],
+    b: &[DVec3],
+    faces: &[[usize; 3]],
+    mut emit: impl FnMut(usize, usize, [usize; 2]),
+) {
+    const END: usize = usize::MAX;
+    let mut heads = vec![END; a.len()];
+    let mut next = Vec::with_capacity(3 * faces.len());
+    let mut normals = Vec::with_capacity(faces.len());
     for &face in faces {
-        let [a, b, c] = face.map(|i| points[i]);
-        let n = (b - a).cross(c - a);
-        for i in face {
-            sums[i] += n;
+        let normal = |p: &[DVec3]| {
+            let [u, v, w] = face.map(|i| p[i]);
+            (v - u).cross(w - u).normalize_or_zero()
+        };
+        normals.push((normal(a), normal(b)));
+        for k in 0..3 {
+            let lo = face[k].min(face[(k + 1) % 3]);
+            next.push(std::mem::replace(&mut heads[lo], next.len()));
         }
     }
-    sums
+    let mut seen = vec![(END, END); a.len()];
+    for (lo, mut link) in heads.into_iter().enumerate() {
+        while link != END {
+            let (i, k) = (link / 3, link % 3);
+            link = next[link];
+            let hi = faces[i][k].max(faces[i][(k + 1) % 3]);
+            let (tag, j) = std::mem::replace(&mut seen[hi], (lo, i));
+            if tag != lo || i == j {
+                continue;
+            }
+            let ((u, v), (x, y)) = (normals[i], normals[j]);
+            let (c, d) = (u.dot(x), v.dot(y));
+            // If cos(a)+cos(b)>1, the shortest angular change is <120°.
+            if c + d > 1. {
+                continue;
+            }
+            let sin_rest = u.cross(x).dot((a[hi] - a[lo]).normalize_or_zero());
+            let sin_pose = v.cross(y).dot((b[hi] - b[lo]).normalize_or_zero());
+            if c * d + sin_rest * sin_pose < -0.5 {
+                emit(i, j, [lo, hi]);
+            }
+        }
+    }
 }
-
-fn reversed(face: [usize; 3], old: DVec3, new: DVec3, rest: &[DVec3], posed: &[DVec3]) -> bool {
-    // Require agreement at two corners, with cosines >0.9 then <-0.9.
-    let aligned = |a: DVec3, b: DVec3| {
-        let dot = a.dot(b);
-        dot > 0. && dot * dot > 0.81 * a.length_squared() * b.length_squared()
-    };
-    face.into_iter()
-        .filter(|&i| aligned(-new, posed[i] - new) && aligned(old, rest[i] - old))
-        .count()
-        >= 2
-}
-
 fn analyze(
     a: &[DVec3],
     b: &[DVec3],
@@ -148,10 +171,27 @@ fn analyze(
         ),
     ];
     let mut stats = BTreeMap::new();
-    let mut sums = vec![0.; weights.groups()];
-    let rest_normals = neighborhood(a, faces);
-    let posed_normals = neighborhood(b, faces);
+    let mut sums = if weights.attribution_budget(faces) {
+        vec![0.; weights.groups()]
+    } else {
+        report.issue(
+            "rig_attribution_budget",
+            false,
+            1.,
+            "Bone attribution skipped; reduce dense skin weights near high-valence vertices.",
+            json!({}),
+        );
+        Vec::new()
+    };
     let mut flipped = BTreeMap::new();
+    reversals(a, b, faces, |i, j, edge| {
+        let left = weights.dominant(faces[i], &mut sums);
+        let right = weights.dominant(faces[j], &mut sums);
+        let entry = flipped
+            .entry(left.or(right))
+            .or_insert((0usize, i, j, edge, right));
+        entry.0 += 1;
+    });
     for &face in faces {
         let edges = |p: &[DVec3]| {
             let [x, y, z] = face.map(|i| p[i]);
@@ -166,12 +206,6 @@ fn analyze(
             continue;
         }
         let mut bone = None;
-        if reversed(face, old, new, &rest_normals, &posed_normals) {
-            let name = weights.dominant(face, &mut sums);
-            bone = Some(name);
-            let entry = flipped.entry(name).or_insert((0usize, face));
-            entry.0 += 1;
-        }
         let mut sample = |k: usize, ratio: f64, edge| {
             let low = k % 2 == 1;
             if if low {
@@ -206,12 +240,12 @@ fn analyze(
             sample(1, ratio, edge);
         }
     }
-    for (bone, (count, triangle)) in flipped {
+    for (joint, (count, i, j, edge, other)) in flipped {
         report.issue("rig_local_inversion",false,count as f64,
-            "Inspect this possible fold-over against its neighboring faces; adjust weights or add a corrective.",
-            json!({"bone":bone,"count":count,"triangle":triangle}));
+            "Inspect both sides of this possible fold-over; check the hinge, weights and corrective shapes.",
+            json!({"bone":joint.map(|p|p.1),"armature":joint.map(|p|p.0),"count":count,"edge":edge,"triangles":[faces[i],faces[j]],"neighbor_bone":other.map(|p|p.1)}));
     }
-    for ((k, bone), peak) in stats {
+    for ((k, joint), peak) in stats {
         let (kind, limit, hint) = limits[k];
         let error = k != 1 || peak.ratio < 0.25;
         let severity = if k % 2 == 1 {
@@ -219,7 +253,7 @@ fn analyze(
         } else {
             peak.ratio
         };
-        let mut details = json!({"bone":bone,"ratio":peak.ratio,"limit":limit,"count":peak.count,"triangle":peak.triangle});
+        let mut details = json!({"bone":joint.map(|p|p.1),"armature":joint.map(|p|p.0),"ratio":peak.ratio,"limit":limit,"count":peak.count,"triangle":peak.triangle});
         if let Some(edge) = peak.edge {
             details["edge"] = json!(edge);
         }
@@ -231,9 +265,10 @@ fn analyze(
             .examples
             .iter()
             .map(|pair| {
+                let joints=pair.map(|i|weights.dominant(faces[i],&mut sums));
                 json!({
                     "triangles":pair,"vertices":pair.map(|i|faces[i]),
-                    "bones":pair.map(|i|weights.dominant(faces[i],&mut sums))
+                    "bones":joints.map(|joint|joint.map(|p|p.1)),"armatures":joints.map(|joint|joint.map(|p|p.0))
                 })
             })
             .collect();
@@ -247,12 +282,12 @@ fn analyze(
     }
     if hits.incomplete {
         report.issue(
-"rig_crossing_budget",
-false,
-1.,
-"Self-crossing scan incomplete: check for coincident faces or split dense overlapping geometry.",
-json!({}),
-);
+            "rig_crossing_budget",
+            false,
+            1.,
+            "Self-crossing scan incomplete: check for coincident faces or split dense overlapping geometry.",
+            json!({}),
+        );
     }
 }
 
@@ -261,25 +296,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_reversal_is_not_a_rigid_turn() {
-        let a = [DVec3::ZERO, DVec3::X, DVec3::Y, -DVec3::Y];
-        let mut b = a.map(|p| DVec3::new(p.x, -p.y, -p.z));
+    fn coarse_hinge_detects_signed_change_not_a_rigid_half_turn() {
+        let p = |angle: f64| {
+            [
+                DVec3::ZERO,
+                DVec3::X,
+                DVec3::Y,
+                DVec3::new(0., -angle.cos(), angle.sin()),
+            ]
+        };
+        let a = p(0.9);
         let faces = [[0, 1, 2], [1, 0, 3]];
-        let rest = neighborhood(&a, &faces);
-        assert!(!reversed(
-            faces[0],
-            DVec3::Z,
-            -DVec3::Z,
-            &rest,
-            &neighborhood(&b, &faces)
-        ));
-        b[3] = -DVec3::Y;
-        assert!(reversed(
-            faces[0],
-            DVec3::Z,
-            -DVec3::Z,
-            &rest,
-            &neighborhood(&b, &faces)
-        ));
+        let mut hits = vec![];
+        let rotated = a.map(|p| DVec3::new(p.x, -p.y, -p.z));
+        reversals(&a, &rotated, &faces, |_, _, edge| hits.push(edge));
+        reversals(&a, &p(1.5), &faces, |_, _, edge| hits.push(edge));
+        assert!(hits.is_empty());
+        reversals(&a, &p(-1.6), &faces, |_, _, edge| hits.push(edge));
+        assert_eq!(hits, [[0, 1]]);
+    }
+
+    #[test]
+    fn connected_flipped_strip_reports_boundary_once() {
+        let a = [
+            DVec3::ZERO,
+            DVec3::X,
+            DVec3::Y,
+            -DVec3::Y,
+            DVec3::X - DVec3::Y,
+        ];
+        let mut b = a;
+        b[3].y = 0.7;
+        b[4].y = 0.7;
+        let mut hits = vec![];
+        reversals(&a, &b, &[[0, 1, 2], [1, 0, 3], [1, 3, 4]], |_, _, edge| {
+            hits.push(edge)
+        });
+        assert_eq!(hits, [[0, 1]]);
     }
 }

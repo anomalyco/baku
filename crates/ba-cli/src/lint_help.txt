@@ -19,6 +19,8 @@ Static kitbashing and parent attachments are skipped unless --include-static.
 Select meshes with --objects to include their armatures, or an armature for bone checks.
 Ratios compare the evaluated stack to mesh data in object space. Topology changes
 skip deformation checks with a warning. Edge counts are per triangle edge.
+Bone attribution uses normalized weights per armature scaled by modifier masks.
+Envelope coverage is unknown. A change in signed fold angle over 120 degrees warns.
 Save a baseline before editing, then repeat with --baseline to include static edits
 and report only new or worse findings per frame. Use identical frame selections.
 Active UVs: anisotropy >1.5/2.5 and density deviation >sqrt(2)/2 warn/error.

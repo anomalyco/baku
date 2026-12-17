@@ -20,10 +20,14 @@ impl Report<'_> {
     fn issue(&mut self, kind: &str, error: bool, value: f64, hint: &str, mut details: Value) {
         // Reuse the baseline's optional sub-object identity. Two joints on
         // the same mesh must never mask each other in a sweep or baseline.
-        let layer = ["modifier", "bone"]
-            .iter()
-            .find_map(|k| details[*k].as_str())
-            .map(String::from);
+        let layer = details["modifier"].as_str().map(String::from).or_else(|| {
+            details["bone"]
+                .as_str()
+                .map(|bone| match details["armature"].as_str() {
+                    Some(armature) => json!([armature, bone]).to_string(),
+                    None => bone.to_owned(),
+                })
+        });
         details["fix_hint"] = json!(hint);
         self.hits.push(Hit {
             samples: 1,
@@ -57,12 +61,12 @@ impl Report<'_> {
             || uneven(&scale.iter().copied().map(f64::from).collect::<Vec<_>>())
         {
             self.issue(
-"rig_scale",
-false,
-1.,
-"Check parent scale and apply scale consistently to the mesh and rig before binding.",
-json!({"scale":scale,"world_axis_lengths":axes}),
-);
+                "rig_scale",
+                false,
+                1.,
+                "Check parent scale and apply scale consistently to the mesh and rig before binding.",
+                json!({"scale":scale,"world_axis_lengths":axes}),
+            );
         }
         Ok(world)
     }
@@ -191,12 +195,12 @@ impl Armature {
                 && (!self.bound || self.weighted.contains(name))
             {
                 report.issue(
-"rig_twist",
-false,
-angle.abs(),
-"Distribute local Y roll across weighted twist bones or reduce rotation to avoid a candy-wrapper pinch.",
-json!({"bone":name,"twist_deg":angle,"limit_deg":90}),
-);
+                    "rig_twist",
+                    false,
+                    angle.abs(),
+                    "Distribute local Y roll across weighted twist bones or reduce rotation to avoid a candy-wrapper pinch.",
+                    json!({"bone":name,"twist_deg":angle,"limit_deg":90}),
+                );
             }
         }
     }
@@ -312,13 +316,26 @@ pub(super) fn check(
             if !enabled {
                 continue;
             }
-            if m.boolean("use_vertex_groups")? {
+            let groups = m.boolean("use_vertex_groups")?;
+            let envelopes = m.boolean("use_bone_envelopes")?;
+            if !groups && !envelopes {
+                report.issue(
+                    "rig_no_binding",
+                    true,
+                    1.,
+                    "Enable vertex groups or bone envelopes on the armature modifier.",
+                    json!({"modifier":modifier}),
+                );
+                continue;
+            }
+            arms.get_mut(&target_name).unwrap().bound = true;
+            if groups {
                 skin.push(weights::Binding {
                     target: target_name.clone(),
                     modifier: modifier.clone(),
                     mask: m.string("vertex_group")?,
                     inverted: m.boolean("invert_vertex_group")?,
-                    envelopes: m.boolean("use_bone_envelopes")?,
+                    envelopes,
                 });
             }
             targets.push((modifier, target_name));
@@ -334,12 +351,12 @@ pub(super) fn check(
             let offset = arms[target].world.inverse() * world;
             if !offset.abs_diff_eq(DMat4::IDENTITY, 1e-5) {
                 report.issue(
-"rig_bind_offset",
-false,
-1.,
-"Verify the relative bind transform before export; apply unintended offsets in rest pose.",
-json!({"modifier":modifier,"armature":target,"mesh_to_armature":offset.to_cols_array()}),
-);
+                    "rig_bind_offset",
+                    false,
+                    1.,
+                    "Verify the relative bind transform before export; apply unintended offsets in rest pose.",
+                    json!({"modifier":modifier,"armature":target,"mesh_to_armature":offset.to_cols_array()}),
+                );
             }
         }
         let rest = original.ptr("data")?;
