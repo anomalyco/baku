@@ -15,8 +15,10 @@ fn world_space_mesh_edits() {
     let registry = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("mesh-remesh");
+    let slots = tempfile::tempdir().unwrap();
     let mut cfg = BaConfig {
         gpu: GpuMode::On,
+        gpu_slot_prefix: Some(slots.path().join("test-gpu-slot")),
         gpu_min_free_mib: 0,
         ..Default::default()
     };
@@ -42,6 +44,10 @@ for(const [name,x] of [["Left",0],["Right",0.05]]) {
   const ob=C.object;
   ob.name=name;
   ob.data.materials.append(D.materials.new(name));
+  if(name=="Right"){
+    ob.material_slots[0].link="OBJECT";
+    ob.material_slots[0].material=D.materials.new("Override");
+  }
 }
 C.view_layer.update();
 return true;
@@ -58,7 +64,7 @@ return true;
 C.view_layer.update();
 const ob=D.objects.get("Left");
 const mesh=ob.data;
-return [ob.dimensions[0],mesh.materials.length,mesh.uv_layers.length,D.objects.get("Right").data.polygons.length];
+return [ob.dimensions[0],mesh.materials.length,mesh.uv_layers.length,D.objects.get("Right").data.polygons.length,mesh.materials[1].name];
 "#}),
     );
     let info = &probe["result"];
@@ -66,6 +72,7 @@ return [ob.dimensions[0],mesh.materials.length,mesh.uv_layers.length,D.objects.g
     assert_eq!(info[1], 2);
     assert_eq!(info[2], 1);
     assert_eq!(info[3], 6);
+    assert_eq!(info[4], "Override");
     let remeshed = call(
         "mesh.remesh",
         json!({"object":"Left","voxel_size_mm":5.0,"mode":"surface_nets","transfer_attributes":false,"adaptivity":0.1}),
@@ -95,4 +102,18 @@ return [remeshed.triangles,lod.triangles];
     );
     let counts = &lod["result"];
     assert!(counts[1].as_u64().unwrap() < counts[0].as_u64().unwrap());
+    let locked = call("mesh.decimate", json!({"object":"Right","ratio":0.01}));
+    assert_eq!(locked["triangles"], 12);
+    let identity = call(
+        "script.run",
+        json!({"code":r#"
+const empty=D.objects.new("EmptyMesh",D.meshes.new("Empty"));
+C.scene.collection.objects.link(empty);
+const original=D.objects.get("Right");
+original.data.uv_layers.new({name:"Extra"});
+await ba.mesh.boolean({a:"Right",b:"EmptyMesh",op:"difference"});
+return [original.data.polygons.length,original.data.uv_layers.length];
+"#}),
+    );
+    assert_eq!(identity["result"], json!([6, 2]));
 }

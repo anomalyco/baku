@@ -140,6 +140,28 @@ fn surfaces() -> anyhow::Result<()> {
             .triangles
             .is_empty()
     );
+    let mut inner = cube(0., 9);
+    for p in &mut inner.positions {
+        for c in p {
+            *c = 0.003 + *c * 0.994;
+        }
+    }
+    let union = boolean(&d, &q, &a, &inner, Op::Union, s)?;
+    assert!(
+        union.materials.iter().all(|m| *m == 2),
+        "buried material leaked"
+    );
+    let coarse = Settings {
+        voxel_size: 0.25,
+        ..s
+    };
+    let adaptive = remesh_adaptive(&d, &q, &a, coarse, 0.9, true)?;
+    check_closed(&adaptive)?;
+    let mut sheet = a.clone();
+    sheet.triangles.truncate(2);
+    sheet.uvs.truncate(2);
+    sheet.materials.truncate(2);
+    assert!(remesh(&d, &q, &sheet, s).is_err());
     let mut crack = a.clone();
     let mut p = crack.positions[0];
     p[2] += 0.0001;

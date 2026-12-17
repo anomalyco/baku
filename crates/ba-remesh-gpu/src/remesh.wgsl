@@ -1,8 +1,9 @@
 // One workgroup owns 8³ cells. Re-evaluating the 9³ halo with identical integer
 // coordinates avoids cross-page synchronization and missing neighbor reads.
 struct Params {
-    split:u32, end:u32, op:u32, open:u32,
+    split:u32, end:u32, op:u32, cap_start:u32,
     radius:f32, dual:u32, count:u32, width:u32,
+    cap_split:u32, cap_end:u32, pad:vec2u,
 }
 struct Node { lo:vec3f, index:u32, hi:vec3f, count:u32 }
 struct Tri { a:vec3f, face:u32, b:vec3f, source:u32, c:vec3f, pad:u32 }
@@ -15,6 +16,7 @@ struct Output { count:atomic<u32>, cells:array<Cell> }
 @group(0) @binding(4) var<storage,read_write> output:Output;
 var<workgroup> prefix:array<u32,64>;
 var<workgroup> allocation:u32;
+var<workgroup> dominance:array<f32,729>;
 var<workgroup> field:array<vec4f,729>;
 
 fn segment(p:vec3f,a:vec3f,b:vec3f)->vec3f{
@@ -46,7 +48,12 @@ fn owns(a:vec2f,b:vec2f,s:f32)->bool{
     let d=(b-a)*s;
     return area>0. || (area==0. && (d.y>0. || (d.y==0. && d.x<0.)));
 }
-fn sdf(p:vec3f,start:u32,end:u32,general:bool)->vec4f{
+fn ray_count(a:vec3f,b:vec3f,c:vec3f,n:vec3f)->f32{
+    let s=sign(n.x);
+    if n.x!=0. && dot(n,a)*s>0. && owns(a.yz,b.yz,s) && owns(b.yz,c.yz,s) && owns(c.yz,a.yz,s) {return s;}
+    return 0.;
+}
+fn sdf(p:vec3f,start:u32,end:u32,first:u32,last:u32)->vec4f{
     var i=start;
     var winding=0.;
     let band=1.01+cfg.radius;
@@ -58,7 +65,7 @@ fn sdf(p:vec3f,start:u32,end:u32,general:bool)->vec4f{
         let d=p-clamp(p,node.lo,node.hi);
         let near=dot(d,d)<=best;
         let ray=node.hi.x>=p.x && all(p.yz>=node.lo.yz) && all(p.yz<=node.hi.yz);
-        if !general && !near && !ray {
+        if !near && !ray {
             if node.count==0u {i=node.index;}
             continue;
         }
@@ -73,23 +80,29 @@ fn sdf(p:vec3f,start:u32,end:u32,general:bool)->vec4f{
             let a=t.a-p;
             let b=t.b-p;
             let c=t.c-p;
-            if general {
-                winding+=angle(a,b,c);
-            } else if ray && n.x!=0. && dot(n,a)*sign(n.x)>0. {
-                let s=sign(n.x);
-                if owns(a.yz,b.yz,s) && owns(b.yz,c.yz,s) && owns(c.yz,a.yz,s) {winding+=s;}
-            }
+            if ray {winding+=ray_count(a,b,c,n);}
         }
     }
-    let inside=abs(winding)>select(0.5,3.14159265,general);
+    for(var k=first;k<last;k++){
+        let cap=faces[k];
+        let n=cross(cap.b-cap.a,cap.c-cap.a);
+        if dot(n,n)>0. {
+            let a=cap.a-p;
+            let b=cap.b-p;
+            let c=cap.c-p;
+            winding+=ray_count(a,b,c,n)-angle(a,b,c)/6.283185307;
+        }
+    }
+    let inside=abs(winding)>0.5;
     return vec4f(normal,select(1.,-1.,inside)*sqrt(best));
 }
-fn sample_at(p:vec3f)->vec4f{
-    let a=sdf(p,0u,cfg.split,(cfg.open&1u)!=0u);
+fn sample_at(p:vec3f,id:u32)->vec4f{
+    let a=sdf(p,0u,cfg.split,cfg.cap_start,cfg.cap_split);
     if cfg.op==0u{return a;}
-    var b=sdf(p,cfg.split,cfg.end,(cfg.open&2u)!=0u);
+    var b=sdf(p,cfg.split,cfg.end,cfg.cap_split,cfg.cap_end);
     let lower=cfg.op==1u || cfg.op==4u;
     if cfg.op==2u || cfg.op==5u {b=-b;}
+    dominance[id]=select(b.w-a.w,a.w-b.w,lower);
     var r=select(b,a,select(a.w>=b.w,a.w<=b.w,lower));
     if cfg.op>=4u && cfg.radius>0. {
         let h=max(0.,1.-abs(a.w-b.w)/cfg.radius);
@@ -116,8 +129,11 @@ fn cell_pos(c:vec3u)->Cell{
             let a=field[start+lattice(delta)];
             let b=field[start+lattice(delta+axis)];
             if (a.w<0.)==(b.w<0.) {continue;}
-            if q==0u { flags|=1u<<k; }
             let t=a.w/(a.w-b.w);
+            if q==0u {
+                flags|=1u<<k;
+                if cfg.op!=0u && mix(dominance[start],dominance[start+lattice(axis)],t)>0. {flags|=16u<<k;}
+            }
             let p=vec3f(delta)+t*vec3f(axis);
             let n=select(b.xyz,a.xyz,t<=0.5);
             m+=mat3x3f(n*n.x,n*n.y,n*n.z);
@@ -142,7 +158,7 @@ fn cell_pos(c:vec3u)->Cell{
         let d=cross(m[0],m[1]);
         x=vec3f(dot(a,rhs),dot(b,rhs),dot(d,rhs))/dot(m[0],a);
     }
-    return Cell(clamp(x,vec3f(0.002),vec3f(0.998)),flags|16u);
+    return Cell(clamp(x,vec3f(0.002),vec3f(0.998)),flags|128u);
 }
 @compute @workgroup_size(64)
 fn extract(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
@@ -151,7 +167,7 @@ fn extract(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) l
     let base=bricks[page].xyz;
     for(var i=lane;i<729u;i+=64u){
         let xyz=vec3i(i32(i%9u),i32(i/9u%9u),i32(i/81u));
-        field[i]=sample_at(vec3f(base+xyz));
+        field[i]=sample_at(vec3f(base+xyz),i);
     }
     workgroupBarrier();
     // Compact active cells with a 64-lane inclusive scan, one global
@@ -163,7 +179,7 @@ fn extract(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) l
         let cell=cell_pos(xyz);
         if cell.flags!=0u {
             let id=page*512u+i;
-            local[n]=Cell(cell.p,(id<<4u)|(cell.flags&15u));
+            local[n]=Cell(cell.p,(id<<7u)|(cell.flags&127u));
             n++;
         }
     }

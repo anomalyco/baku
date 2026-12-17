@@ -526,7 +526,7 @@ fn decimate() -> CommandSpec {
         name: "mesh.decimate".into(),
         category: "mesh".into(),
         summary: "Reduce a mesh's triangle count while keeping its shape.".into(),
-        description: "Give exactly one of ratio (fraction of triangles to keep) or target_tris (desired triangle count). preserve_uv_seams keeps UV seam edges; preserve_boundaries keeps open borders.".into(),
+        description: "Give exactly one of ratio (fraction of triangles to keep, best effort under constraints) or target_tris (exact, reachable triangle count). preserve_uv_seams keeps UV seam edges; preserve_boundaries keeps open borders.".into(),
         side_effects: "Rewrites the object's mesh geometry; modifiers, materials and the object transform stay unchanged.".into(),
         cost_hint: "Grows with input triangle count times the simplification work.".into(),
         params_schema: json!({
@@ -538,6 +538,7 @@ fn decimate() -> CommandSpec {
                 "object": {"type": "string", "minLength": 1, "description": "Mesh object to decimate."},
                 "ratio": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0, "description": "Fraction of triangles to keep, in (0, 1]."},
                 "target_tris": {"type": "integer", "minimum": 1, "description": "Desired triangle count."},
+                "preserve_sharp": {"type": "boolean", "default": true, "description": "Protect sharp dihedral edges during reduction."},
                 "preserve_uv_seams": {"type": "boolean", "default": true, "description": "Keep UV seam edges from collapsing."},
                 "preserve_boundaries": {"type": "boolean", "default": true, "description": "Keep open boundary edges in place."}
             }

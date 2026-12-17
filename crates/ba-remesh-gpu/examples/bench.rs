@@ -552,3 +552,32 @@ fn main() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a hardware compute adapter"]
+fn a_single_crack_does_not_disable_bvh_pruning() -> Result<()> {
+    let Gpu { device, queue } = init_gpu()?;
+    let mut mesh = generate_sculpt_sphere()?;
+    let index = mesh.triangles[50_000][0];
+    let mut displaced = mesh.positions[index as usize];
+    displaced[0] += 1.0e-7;
+    mesh.triangles[50_000][0] = mesh.positions.len() as u32;
+    mesh.positions.push(displaced);
+    let start = Instant::now();
+    let out = remesh(
+        &device,
+        &queue,
+        &mesh,
+        Settings {
+            voxel_size: 0.001,
+            ..Default::default()
+        },
+    )?;
+    eprintln!("200k sculpt with 0.1 µm seam: {:?}", start.elapsed());
+    ba_remesh_gpu::check_closed(&out)?;
+    ensure!(
+        (signed_volume_m3(&out) / signed_volume_m3(&mesh) - 1.).abs() < 0.02,
+        "cracked sphere volume drift"
+    );
+    Ok(())
+}

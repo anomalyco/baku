@@ -5,8 +5,7 @@ use anyhow::{Result, ensure};
 /// The check runs in near-linear time using flat arrays: duplicate faces and
 /// directed half-edges are detected by sorting, half-edge pairing is verified
 /// against the reverse direction, and the face fan around every vertex must be
-/// a single cycle. Both orientations of a closed surface (including an inward
-/// facing cavity) are accepted as long as the signed volume is non-zero.
+/// a single cycle. Outer shells must wind outward and nested cavities inward.
 pub fn check_closed(mesh: &crate::Mesh) -> Result<()> {
     mesh.validate()?;
 
@@ -98,48 +97,88 @@ pub fn check_closed(mesh: &crate::Mesh) -> Result<()> {
         ensure!(*count == 1, "disconnected vertex fan");
     }
 
-    // Signed volume, translated near the mesh to limit cancellation.
-    let mut center = [0.0f64; 3];
-    for &p in positions {
-        for axis in 0..3 {
-            center[axis] += f64::from(p[axis]);
+    ensure!(
+        cycles_per_vertex.iter().all(|&n| n == 1),
+        "unreferenced vertex"
+    );
+    // Sum around a different local origin for each edge-connected shell.
+    // A cavity has negative signed volume, a disconnected outer solid may not.
+    use glam::DVec3;
+    struct Shell {
+        faces: Vec<usize>,
+        lo: DVec3,
+        hi: DVec3,
+        outward: bool,
+    }
+    let points = |i: usize| triangles[i].map(|v| DVec3::from(positions[v as usize].map(f64::from)));
+    let mut visited = vec![false; tri_count];
+    let mut shells = Vec::new();
+    for start in 0..tri_count {
+        if visited[start] {
+            continue;
         }
+        let origin = points(start)[0];
+        let mut lo = origin;
+        let mut hi = origin;
+        let mut volume = 0.;
+        let mut absolute = 0.;
+        let mut faces = vec![start];
+        visited[start] = true;
+        let mut head = 0;
+        while head < faces.len() {
+            let i = faces[head];
+            head += 1;
+            let [a, b, c] = points(i);
+            lo = lo.min(a).min(b).min(c);
+            hi = hi.max(a).max(b).max(c);
+            let term = (a - origin).dot((b - origin).cross(c - origin));
+            volume += term;
+            absolute += term.abs();
+            for &corner in &next_corner[i * 3..i * 3 + 3] {
+                let other = corner as usize / 3;
+                if !visited[other] {
+                    visited[other] = true;
+                    faces.push(other);
+                }
+            }
+        }
+        ensure!(
+            volume.is_finite() && volume.abs() > 256. * f64::EPSILON * absolute,
+            "zero signed volume"
+        );
+        shells.push(Shell {
+            faces,
+            lo,
+            hi,
+            outward: volume > 0.,
+        });
     }
-    let inv = 1.0 / positions.len() as f64;
-    for value in &mut center {
-        *value *= inv;
+    // Only bounding boxes containing a whole shell can be its parents.
+    // Test actual enclosure by solid angle; AABBs alone fail for torus holes.
+    shells.sort_unstable_by(|x, y| x.lo.x.total_cmp(&y.lo.x));
+    for (i, shell) in shells.iter().enumerate() {
+        let p = points(shell.faces[0])[0];
+        let mut outer = true;
+        for parent in &shells[..i] {
+            if !parent.lo.cmple(shell.lo).all() || !parent.hi.cmpge(shell.hi).all() {
+                continue;
+            }
+            let half_angle = parent
+                .faces
+                .iter()
+                .map(|&f| {
+                    let [a, b, c] = points(f).map(|v| v - p);
+                    let (x, y, z) = (a.length(), b.length(), c.length());
+                    a.dot(b.cross(c))
+                        .atan2(x * y * z + a.dot(b) * z + b.dot(c) * x + c.dot(a) * y)
+                })
+                .sum::<f64>();
+            if half_angle.abs() > std::f64::consts::PI {
+                outer = !outer;
+            }
+        }
+        ensure!(shell.outward == outer, "inverted shell winding");
     }
-
-    let mut volume6 = 0.0f64;
-    let mut absolute6 = 0.0f64;
-    for &[ia, ib, ic] in triangles {
-        let a = positions[ia as usize];
-        let b = positions[ib as usize];
-        let c = positions[ic as usize];
-        let ax = f64::from(a[0]) - center[0];
-        let ay = f64::from(a[1]) - center[1];
-        let az = f64::from(a[2]) - center[2];
-        let bx = f64::from(b[0]) - center[0];
-        let by = f64::from(b[1]) - center[1];
-        let bz = f64::from(b[2]) - center[2];
-        let cx = f64::from(c[0]) - center[0];
-        let cy = f64::from(c[1]) - center[1];
-        let cz = f64::from(c[2]) - center[2];
-        let crx = by * cz - bz * cy;
-        let cry = bz * cx - bx * cz;
-        let crz = bx * cy - by * cx;
-        let term = ax * crx + ay * cry + az * crz;
-        volume6 += term;
-        absolute6 += term.abs();
-    }
-    ensure!(
-        volume6.is_finite() && absolute6.is_finite(),
-        "non-finite signed volume"
-    );
-    ensure!(
-        absolute6 > 0.0 && volume6.abs() > 256.0 * f64::EPSILON * absolute6,
-        "zero signed volume"
-    );
     Ok(())
 }
 
@@ -247,7 +286,18 @@ mod tests {
         for tri in &mut mesh.triangles {
             tri.swap(1, 2);
         }
-        check_closed(&mesh).unwrap();
+        assert!(check_closed(&mesh).is_err());
+        let mut loose = cube();
+        loose.positions.push([1e8, 3e7, 7e7]);
+        assert!(check_closed(&loose).is_err());
+        let mut mixed = cube();
+        mixed
+            .positions
+            .extend(mesh.positions.iter().map(|p| [p[0] + 5., p[1], p[2]]));
+        mixed
+            .triangles
+            .extend(mesh.triangles.iter().map(|tri| tri.map(|i| i + 8)));
+        assert!(check_closed(&mixed).is_err());
 
         // A hollow solid: outward outer shell plus inward inner shell.
         let outer = cube();

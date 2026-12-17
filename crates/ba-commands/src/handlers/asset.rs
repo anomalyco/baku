@@ -17,7 +17,7 @@ pub(crate) use scene::{
     Handles,
     animation::action_fcurves,
     guard::{MeshScope, ObjectModeGuard},
-    rna, shader,
+    resolve_material_slot, rna, shader,
     skeleton::read_vertex_weights,
     unit_scale_cm,
 };

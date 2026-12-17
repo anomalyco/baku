@@ -14,7 +14,6 @@ use super::asset::{
 use crate::CommandContext;
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
-use blender_sys::rna as sys_rna;
 use glam::{DMat4, DVec3};
 use serde_json::{Map, Value, json};
 
@@ -248,20 +247,19 @@ fn readable_operand(ob: R, name: &str, cmd: &str) -> Result<R, CommandError> {
     Ok(mesh)
 }
 
-fn read_slots(mesh: R, cmd: &str) -> Result<Vec<Option<R>>, CommandError> {
-    let collection = mesh
-        .ptr("materials")
-        .map_err(|error| rna_error(cmd, "mesh.materials", error))?;
-    let len = collection
-        .len()
-        .map_err(|error| rna_error(cmd, "mesh.materials", error))?;
-    let mut slots = Vec::with_capacity(len);
-    for index in 0..len {
-        let handle = sys_rna::coll_get(collection.0, index as i32, None)
-            .map_err(|error| rna_error(cmd, "mesh.materials", error.message))?;
-        slots.push(handle.map(R));
-    }
-    Ok(slots)
+fn read_slots(ob: R, mesh: R, cmd: &str) -> Result<Vec<Option<R>>, CommandError> {
+    let len = |id: R, key: &str| {
+        id.ptr(key)
+            .and_then(|c| c.len())
+            .map_err(|e| rna_error(cmd, key, e))
+    };
+    let n = len(mesh, "materials")?.max(len(ob, "material_slots")?);
+    (0..n)
+        .map(|i| {
+            super::asset::resolve_material_slot(ob, mesh, i)
+                .map_err(|e| rna_error(cmd, "material slot", e))
+        })
+        .collect()
 }
 
 fn read_operand(
@@ -284,6 +282,9 @@ fn read_operand(
     }
     let inverse = world.inverse() * DMat4::from_scale(DVec3::splat(mm_per_bu.recip()));
 
+    if !inverse.is_finite() {
+        return Err(state_error(cmd, "inverse transform is non-finite"));
+    }
     let coords = mesh
         .ptr("vertices")
         .and_then(|vertices| vertices.floats("co", 3))
@@ -337,18 +338,8 @@ fn read_operand(
         ));
     }
 
-    let slots = read_slots(mesh, cmd)?;
+    let slots = read_slots(ob, mesh, cmd)?;
     let mut triangles = Vec::with_capacity(triangle_count);
-    if !slots.is_empty()
-        && let Some(index) = tri_materials
-            .iter()
-            .find(|&&index| index < 0 || index as usize >= slots.len())
-    {
-        return Err(internal_error(
-            cmd,
-            format!("Object '{name}' has an out-of-range material index {index}"),
-        ));
-    }
     let mut materials = Vec::with_capacity(triangle_count);
     for (index, chunk) in tri_vertices.as_chunks::<3>().0.iter().enumerate() {
         let mut triangle = [0u32; 3];
@@ -362,14 +353,8 @@ fn read_operand(
             triangle[corner] = vertex as u32;
         }
         triangles.push(triangle);
-        let material = tri_materials[index];
-        if material < 0 {
-            return Err(internal_error(
-                cmd,
-                format!("Object '{name}' has a negative material index {material}"),
-            ));
-        }
-        materials.push(material as u32);
+        let material = tri_materials[index].max(0) as usize;
+        materials.push(material.min(slots.len().saturating_sub(1)) as u32);
     }
 
     if triangles.is_empty() && !allow_empty {
@@ -748,13 +733,13 @@ pub fn handle_remesh(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     let preserve_sharp = optional_bool(map, "preserve_sharp", true, CMD)?;
     let transfer_attributes = optional_bool(map, "transfer_attributes", true, CMD)?;
 
-    let mm_per_bu = scene_mm_per_bu(CMD)?;
     let mut mode_guard = ObjectModeGuard::enter(ctx.engine, Some(&name)).map_err(|error| {
         state_error(
             CMD,
             format!("cannot switch '{name}' to Object mode: {error}"),
         )
     })?;
+    let mm_per_bu = scene_mm_per_bu(CMD)?;
     let object = find_object(&name, CMD)?;
     let mesh = editable_target(object, &name, CMD)?;
     let input = read_operand(object, mesh, &name, mm_per_bu, false, CMD)?;
@@ -844,13 +829,13 @@ pub fn handle_boolean(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     let voxel_size_mm = positive_mm(map, "voxel_size_mm", Some(1.0), CMD)?;
     let smooth_radius_mm = nonnegative_mm(map, "smooth_radius_mm", 2.0, CMD)?;
 
-    let mm_per_bu = scene_mm_per_bu(CMD)?;
     let mut mode_guard = ObjectModeGuard::enter(ctx.engine, Some(&a_name)).map_err(|error| {
         state_error(
             CMD,
             format!("cannot switch '{a_name}' to Object mode: {error}"),
         )
     })?;
+    let mm_per_bu = scene_mm_per_bu(CMD)?;
     let a_ob = find_object(&a_name, CMD)?;
     let a_mesh = editable_target(a_ob, &a_name, CMD)?;
     let b_ob = find_object(&b_name, CMD)?;
@@ -860,6 +845,14 @@ pub fn handle_boolean(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
 
     let a_empty = a.mesh.triangles.is_empty();
     let b_empty = b.mesh.triangles.is_empty();
+    if b_empty && op != ba_remesh_gpu::Op::Intersect {
+        mode_guard.restore().map_err(|e| state_error(CMD, e))?;
+        return Ok(response(
+            &a_name,
+            a.mesh.positions.len(),
+            a.mesh.triangles.len(),
+        ));
+    }
     let uv_name = a
         .uv_name
         .clone()
@@ -873,7 +866,15 @@ pub fn handle_boolean(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
                 ba_remesh_gpu::Mesh::default()
             }
             ba_remesh_gpu::Op::Union | ba_remesh_gpu::Op::SmoothUnion if a_empty => {
-                let (appended, _, map_b) = combine_slots(&a.slots, &b.slots, CMD)?;
+                let (appended, _, map_b) = if a.slots.is_empty() {
+                    (
+                        b.slots.clone(),
+                        Vec::new(),
+                        (0..b.slots.len().max(1)).collect(),
+                    )
+                } else {
+                    combine_slots(&a.slots, &b.slots, CMD)?
+                };
                 remap_materials(&mut b.mesh, &map_b, CMD)?;
                 append_slots = appended;
                 b.mesh
@@ -987,13 +988,13 @@ pub fn handle_decimate(
     let preserve_uv_seams = optional_bool(map, "preserve_uv_seams", true, CMD)?;
     let preserve_boundaries = optional_bool(map, "preserve_boundaries", true, CMD)?;
 
-    let mm_per_bu = scene_mm_per_bu(CMD)?;
     let mut mode_guard = ObjectModeGuard::enter(ctx.engine, Some(&name)).map_err(|error| {
         state_error(
             CMD,
             format!("cannot switch '{name}' to Object mode: {error}"),
         )
     })?;
+    let mm_per_bu = scene_mm_per_bu(CMD)?;
     let object = find_object(&name, CMD)?;
     let mesh = editable_target(object, &name, CMD)?;
     let input = read_operand(object, mesh, &name, mm_per_bu, false, CMD)?;
@@ -1006,14 +1007,14 @@ pub fn handle_decimate(
     let input_tris = input.mesh.triangles.len();
     let target = match (ratio, target_tris) {
         (Some(ratio), None) => {
-            let requested = (input_tris as f64 * ratio).round() as usize;
+            let requested = ((input_tris as f64 * ratio).round() as usize).max(1);
             // A fixed boundary implies interior collapses only. Nearest legal
             // parity for ratios; explicit requests below remain exact.
             if preserve_boundaries || ba_remesh_gpu::check_closed(&input.mesh).is_ok() {
                 let remove = input_tris.saturating_sub(requested);
                 input_tris.saturating_sub(remove & !1)
             } else {
-                requested.max(1)
+                requested
             }
         }
         (None, Some(target)) => {
@@ -1021,13 +1022,18 @@ pub fn handle_decimate(
         }
         _ => unreachable!(),
     };
-    let result = ba_remesh_gpu::decimate(
+    let simplify = if ratio.is_some() {
+        ba_remesh_gpu::decimate_best_effort
+    } else {
+        ba_remesh_gpu::decimate
+    };
+    let result = simplify(
         &input.mesh,
         ba_remesh_gpu::Decimate {
             target_tris: target,
             preserve_uv_seams,
             preserve_boundaries,
-            preserve_sharp: true,
+            preserve_sharp: optional_bool(map, "preserve_sharp", true, CMD)?,
         },
     )
     .map_err(|error| state_error(CMD, format!("mesh decimation failed: {error}")))?;
@@ -1036,6 +1042,10 @@ pub fn handle_decimate(
             CMD,
             format!("decimation produced an empty mesh for '{name}'"),
         ));
+    }
+    if result.triangles.len() == input_tris {
+        mode_guard.restore().map_err(|e| state_error(CMD, e))?;
+        return Ok(response(&name, input.mesh.positions.len(), input_tris));
     }
     validate_result(&result, input.slots.len(), CMD)?;
     let uv_name = input.uv_name.unwrap_or_else(|| "UVMap".to_string());

@@ -36,7 +36,7 @@ pub(crate) struct Scene<'a> {
     triangles: Vec<Triangle>,
     pub bricks: Vec<[i32; 4]>,
     pub split: u32,
-    pub open: u32,
+    pub caps: [u32; 3],
     pub inputs: [&'a Mesh; 2],
 }
 
@@ -122,9 +122,10 @@ fn cover(p: [Vec3; 3], margin: f32, keys: &mut HashSet<IVec3>, cap: usize) -> Re
     Ok(())
 }
 
-// A closed oriented chain can use integer ray winding. Otherwise integrate all
-// solid angles: a single missed crossing at a crack mustn't cut a long slit.
-fn open(mesh: &Mesh) -> bool {
+// The algebraic boundary is usually empty. For a small crack, complete it
+// with a triangle fan for integer ray winding, then subtract the fan's exact
+// solid angle. The fan is never used for distances or attribute transfer.
+fn boundary(mesh: &Mesh) -> Result<Vec<(u32, u32)>> {
     let mut edges = Vec::with_capacity(mesh.triangles.len() * 3);
     for &[a, b, c] in &mesh.triangles {
         for (u, v) in [(a, b), (b, c), (c, a)] {
@@ -132,9 +133,24 @@ fn open(mesh: &Mesh) -> bool {
         }
     }
     edges.sort_unstable();
-    !edges.len().is_multiple_of(2) || edges.as_chunks::<2>().0.iter().any(|e| e[0] ^ 1 != e[1])
+    let mut result = Vec::new();
+    let mut i = 0;
+    while i < edges.len() {
+        let e = edges[i];
+        if i + 1 < edges.len() && edges[i + 1] == (e ^ 1) {
+            i += 2;
+            continue;
+        }
+        let (a, b) = ((e >> 32) as u32, (e as u32) >> 1);
+        result.push(if e & 1 == 1 { (b, a) } else { (a, b) });
+        ensure!(
+            result.len() <= 256,
+            "too many unmatched edges; close or weld the mesh first"
+        );
+        i += 1;
+    }
+    Ok(result)
 }
-
 impl<'a> Scene<'a> {
     pub fn new(a: &'a Mesh, b: Option<(&'a Mesh, Op)>, s: Settings, offset: Vec3) -> Result<Self> {
         ensure!(
@@ -176,15 +192,37 @@ impl<'a> Scene<'a> {
             triangles: Vec::with_capacity(n as usize),
             bricks: Vec::new(),
             split: 0,
-            open: 0,
+            caps: [n as u32; 3],
             inputs,
         };
         let mut keys = HashSet::new();
-        let cap = ((s.budget_bytes - n * 112) / 16400).min(524287) as usize;
+        let cap = ((s.budget_bytes - n * 112) / 16400).min(65535) as usize;
+        let mut fan = Vec::new();
         for (j, mesh) in meshes.iter().enumerate() {
-            if open(mesh) {
-                scene.open |= 1 << j;
+            let boundary = boundary(mesh)?;
+            let point = |i: u32| (Vec3::from(mesh.positions[i as usize]) - origin) / s.voxel_size;
+            if !boundary.is_empty() {
+                let anchor =
+                    boundary.iter().map(|&(u, _)| point(u)).sum::<Vec3>() / boundary.len() as f32;
+                let mut gap = Vec3::ZERO;
+                for (u, v) in boundary {
+                    let (a, b) = (point(u), point(v));
+                    gap += (a - anchor).cross(b - anchor);
+                    fan.push(Triangle {
+                        a: a.to_array(),
+                        b: b.to_array(),
+                        c: anchor.to_array(),
+                        face: 0,
+                        source: j as u32,
+                        pad: 0,
+                    });
+                }
+                ensure!(
+                    gap.length() <= 2.0,
+                    "open surface exceeds a voxel of missing area"
+                );
             }
+            scene.caps[j + 1] = (n as usize + fan.len()) as u32;
             let base = scene.triangles.len();
             for (face, &tri) in mesh.triangles.iter().enumerate() {
                 let p =
@@ -196,7 +234,7 @@ impl<'a> Scene<'a> {
                 );
                 let [a, b, c] = p;
                 ensure!(
-                    (b - a).cross(c - a).length_squared() > 0.,
+                    (b - a).cross(c - a).length_squared() >= f32::MIN_POSITIVE,
                     "triangle below grid precision"
                 );
                 cover(p, 0.01 + radius * 0.25, &mut keys, cap)?;
@@ -214,6 +252,11 @@ impl<'a> Scene<'a> {
                 scene.split = scene.nodes.len() as u32;
             }
         }
+        ensure!(
+            fan.len() as u64 * keys.len() as u64 <= 262144,
+            "open boundary winding exceeds compute budget"
+        );
+        scene.triangles.extend(fan);
         scene.bricks = keys
             .into_iter()
             .map(|v| (v * 8).extend(0).to_array())
@@ -230,6 +273,7 @@ impl<'a> Scene<'a> {
         use rayon::prelude::*;
         let materials = self.inputs.iter().any(|m| !m.materials.is_empty());
         let uv = self.inputs.iter().any(|m| !m.uvs.is_empty());
+        let owners = std::mem::take(&mut out.materials);
         if !materials && !uv {
             return;
         }
@@ -257,11 +301,15 @@ impl<'a> Scene<'a> {
         let attrs = out
             .triangles
             .par_iter()
-            .map(|tri| {
+            .enumerate()
+            .map(|(index, tri)| {
                 let p =
                     tri.map(|i| (Vec3::from(out.positions[i as usize]) - self.origin) / self.pitch);
                 let center = (p[0] + p[1] + p[2]) / 3.;
-                let t = self.nearest(center);
+                let t = match owners.get(index) {
+                    Some(&id) => self.query(center, Some(id)),
+                    None => self.nearest(center),
+                };
                 let m = self.inputs[t.source as usize];
                 let f = t.face as usize;
                 let mat = m.materials.get(f).copied().unwrap_or_default();
@@ -289,8 +337,7 @@ impl<'a> Scene<'a> {
                         {
                             return tex.to_array();
                         }
-                        let weights = bary(q, [a, b, c]);
-                        (u * weights.x + v * weights.y + w * weights.z).to_array()
+                        (mid + project(q - center)).to_array()
                     })
                 });
                 (mat, coords)
@@ -311,16 +358,28 @@ impl<'a> Scene<'a> {
     }
 
     fn nearest(&self, p: Vec3) -> Triangle {
+        self.query(p, None)
+    }
+    fn query(&self, p: Vec3, owner: Option<u32>) -> Triangle {
         // A near-surface bound prunes the far side of the BVH even when
         // it is stored first. Retry unbounded for broad smooth fillets.
-        self.within(p, 1.)
-            .or_else(|| self.within(p, f32::INFINITY))
+        self.within(p, 1., owner)
+            .or_else(|| self.within(p, f32::INFINITY, owner))
             .expect("nonempty validated BVH")
     }
-    fn within(&self, p: Vec3, mut best: f32) -> Option<Triangle> {
-        let mut i = 0;
+    fn within(&self, p: Vec3, mut best: f32, owner: Option<u32>) -> Option<Triangle> {
+        let mut i = if owner == Some(1) {
+            self.split as usize
+        } else {
+            0
+        };
+        let end = if owner == Some(0) {
+            self.split as usize
+        } else {
+            self.nodes.len()
+        };
         let mut result = None;
-        while i < self.nodes.len() {
+        while i < end {
             let node = self.nodes[i];
             i += 1;
             if p.distance_squared(p.clamp(node.lo.into(), node.hi.into())) > best {

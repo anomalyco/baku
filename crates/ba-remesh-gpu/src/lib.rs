@@ -85,7 +85,7 @@ impl Mesh {
     }
 }
 mod qem;
-pub use qem::decimate;
+pub use qem::{decimate, decimate_best_effort};
 mod topology;
 pub use topology::check_closed;
 

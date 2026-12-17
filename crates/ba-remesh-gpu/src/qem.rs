@@ -659,11 +659,6 @@ fn eval_edge(ctx: &EvalCtx<'_>, edge: &EdgeInfo) -> Option<Candidate> {
     None
 }
 
-fn vertex_uv(topo: &Topology, faces: &[Face], v: u32) -> Option<[f64; 2]> {
-    let fi = *topo.vertex_faces(v).first()?;
-    uv_at(&faces[fi as usize], v)
-}
-
 fn apply_collapses(
     selected: &[Candidate],
     topo: &Topology,
@@ -678,26 +673,40 @@ fn apply_collapses(
         let vi = v as usize;
         let pu = v3(pos[ui]);
         let pv = v3(pos[vi]);
-        let uv_new = if has_uvs {
-            if let (Some(uvu), Some(uvv)) = (vertex_uv(topo, faces, u), vertex_uv(topo, faces, v)) {
-                let xf = v3(c.pos);
-                let d = sub(pv, pu);
-                let l2 = dot(d, d);
-                let t = if l2 > 0.0 {
-                    ((xf[0] - pu[0]) * d[0] + (xf[1] - pu[1]) * d[1] + (xf[2] - pu[2]) * d[2]) / l2
-                } else {
-                    0.5
-                }
-                .clamp(0.0, 1.0);
-                Some([
-                    (uvu[0] + (uvv[0] - uvu[0]) * t) as f32,
-                    (uvu[1] + (uvv[1] - uvu[1]) * t) as f32,
-                ])
+        // Each side of a seam has its own pair of corner UVs. When unlocking
+        // seams interpolate only the matching wedge, never an arbitrary face
+        // from the endpoint's one-ring.
+        let mut wedges = [None; 2];
+        if has_uvs {
+            let xf = v3(c.pos);
+            let d = sub(pv, pu);
+            let l2 = dot(d, d);
+            let t = if l2 > 0. {
+                (dot(sub(xf, pu), d) / l2).clamp(0., 1.)
             } else {
-                None
+                0.5
+            };
+            for (slot, &fi) in wedges.iter_mut().zip(
+                topo.vertex_faces(u)
+                    .iter()
+                    .filter(|&&fi| faces[fi as usize].verts.contains(&v)),
+            ) {
+                let face = &faces[fi as usize];
+                if let (Some(a), Some(b)) = (uv_at(face, u), uv_at(face, v)) {
+                    let uv = std::array::from_fn(|i| (a[i] + (b[i] - a[i]) * t) as f32);
+                    *slot = Some(([a, b], uv));
+                }
             }
-        } else {
-            None
+        }
+        let interpolate = |face: &mut Face, index: usize, side: usize| {
+            let current = face.uvs[index].map(f64::from);
+            if let Some((_, uv)) = wedges
+                .iter()
+                .flatten()
+                .find(|(pair, _)| !uv_differs(pair[side], current))
+            {
+                face.uvs[index] = *uv;
+            }
         };
 
         for &fi in topo.vertex_faces(u) {
@@ -709,10 +718,8 @@ fn apply_collapses(
             let has_v = tri[0] == v || tri[1] == v || tri[2] == v;
             if has_v {
                 face.alive = false;
-            } else if let Some(uv) = uv_new
-                && let Some(corner) = corner_of(face, u)
-            {
-                face.uvs[corner] = uv;
+            } else if has_uvs && let Some(corner) = corner_of(face, u) {
+                interpolate(face, corner, 0);
             }
         }
 
@@ -723,8 +730,8 @@ fn apply_collapses(
             }
             if let Some(corner) = corner_of(face, v) {
                 face.verts[corner] = u;
-                if let Some(uv) = uv_new {
-                    face.uvs[corner] = uv;
+                if has_uvs {
+                    interpolate(face, corner, 1);
                 }
             }
         }
@@ -735,6 +742,14 @@ fn apply_collapses(
 }
 
 pub fn decimate(mesh: &Mesh, settings: Decimate) -> Result<Mesh> {
+    simplify(mesh, settings, true)
+}
+/// For ratios and adaptivity, keep the last legal mesh if constraints
+/// prevent reaching the requested reduction. Explicit targets stay exact.
+pub fn decimate_best_effort(mesh: &Mesh, settings: Decimate) -> Result<Mesh> {
+    simplify(mesh, settings, false)
+}
+fn simplify(mesh: &Mesh, settings: Decimate, exact: bool) -> Result<Mesh> {
     mesh.validate()?;
     let input_tris = mesh.triangles.len();
     let target = settings.target_tris;
@@ -776,7 +791,7 @@ pub fn decimate(mesh: &Mesh, settings: Decimate) -> Result<Mesh> {
             build_quadrics(&pos, &geom, &topo, !settings.preserve_boundaries)
         });
         ensure!(
-            !closed || target.is_multiple_of(2),
+            !exact || !closed || target.is_multiple_of(2),
             "a closed mesh requires an even triangle target"
         );
         let locked = compute_locked(&faces, &geom, &topo, nverts, &settings, has_uvs);
@@ -829,6 +844,9 @@ pub fn decimate(mesh: &Mesh, settings: Decimate) -> Result<Mesh> {
             }
         }
         if selected.is_empty() {
+            if !exact {
+                break;
+            }
             bail!(
                 "cannot decimate to exact target_tris {target}: stopped at {current_tris} triangles"
             );
@@ -842,6 +860,10 @@ pub fn decimate(mesh: &Mesh, settings: Decimate) -> Result<Mesh> {
         current_tris -= reduction_sum;
     }
 
+    if current_tris == input_tris {
+        return Ok(mesh.clone());
+    }
+    let target = if exact { target } else { current_tris };
     let mut alive_faces = Vec::with_capacity(target);
     let mut used_vertex = vec![false; nverts];
     for (fi, face) in faces.iter().enumerate() {
@@ -1142,5 +1164,20 @@ mod tests {
         let mut mesh = tetrahedron();
         mesh.positions[0] = [f32::NAN, 0.0, 0.0];
         assert!(decimate(&mesh, settings(2, true, true, true)).is_err());
+    }
+    #[test]
+    fn unlocking_a_seam_keeps_each_surviving_corner_on_its_chart() {
+        let mut mesh = grid(6, 6);
+        for (i, tri) in mesh.triangles.iter().enumerate() {
+            if triangle_centroid(&mesh, tri)[0] >= 3. {
+                for uv in &mut mesh.uvs[i] {
+                    uv[0] += 10.;
+                }
+            }
+        }
+        let out = decimate(&mesh, settings(40, false, true, false)).unwrap();
+        for corners in out.uvs {
+            assert!(corners.iter().all(|p| p[0] < 5.) || corners.iter().all(|p| p[0] > 5.));
+        }
     }
 }

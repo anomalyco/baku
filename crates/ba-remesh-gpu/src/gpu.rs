@@ -18,20 +18,36 @@ fn dispatch(
     s: Settings,
     op: u32,
 ) -> Result<Vec<(IVec3, Cell)>> {
+    // Bound the amount of work submitted to the shared daemon device at
+    // once. Complete and release each batch before allocating its successor.
+    let mut cells = Vec::new();
+    for bricks in scene.bricks.chunks(2048) {
+        cells.extend(dispatch_batch(device, queue, scene, s, op, bricks)?);
+    }
+    Ok(cells)
+}
+fn dispatch_batch(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &Scene<'_>,
+    s: Settings,
+    op: u32,
+    bricks: &[[i32; 4]],
+) -> Result<Vec<(IVec3, Cell)>> {
     let limits = device.limits();
-    let count = scene.bricks.len() as u32;
+    let count = bricks.len() as u32;
     let width = count.min(limits.max_compute_workgroups_per_dimension);
     let mut capacity = u64::from(count) * 128;
     let data: [&[u8]; 3] = [
         bytemuck::cast_slice(&scene.nodes),
         scene.triangle_data(),
-        bytemuck::cast_slice(&scene.bricks),
+        bytemuck::cast_slice(bricks),
     ];
     let input = data.iter().map(|d| d.len() as u64).sum::<u64>();
 
     ensure!(
         limits.max_storage_buffers_per_shader_stage >= 4
-            && limits.max_compute_workgroup_storage_size >= 729 * 16 + 272
+            && limits.max_compute_workgroup_storage_size >= 729 * 20 + 272
             && limits.max_compute_invocations_per_workgroup >= 64
             && limits.max_compute_workgroup_size_x >= 64
             && width > 0
@@ -54,11 +70,15 @@ fn dispatch(
         scene.split,
         scene.nodes.len() as u32,
         op,
-        scene.open,
+        scene.caps[0],
         radius.to_bits(),
         u32::from(s.mode == Mode::DualContour),
         count,
         width,
+        scene.caps[1],
+        scene.caps[2],
+        0,
+        0,
     ];
     let init = |contents: &[u8], usage| {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -70,7 +90,7 @@ fn dispatch(
     loop {
         let size = (capacity + 1) * 16;
         ensure!(
-            size <= limit && input + size * 2 + 32 <= s.budget_bytes,
+            size <= limit && input + size * 2 + 48 <= s.budget_bytes,
             "GPU output exceeds memory budget or binding limit"
         );
         let alloc = |usage| {
@@ -82,7 +102,7 @@ fn dispatch(
             })
         };
         let config = init(bytemuck::cast_slice(&params), Usage::UNIFORM);
-        let [nodes, triangles, bricks] = data.map(|d| init(d, Usage::STORAGE));
+        let [nodes, triangles, brick_buffer] = data.map(|d| init(d, Usage::STORAGE));
         let output = alloc(Usage::STORAGE | Usage::COPY_SRC);
         let staging = alloc(Usage::COPY_DST | Usage::MAP_READ);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -97,7 +117,7 @@ fn dispatch(
             compilation_options: Default::default(),
             cache: None,
         });
-        let buffers = [&config, &nodes, &triangles, &bricks, &output];
+        let buffers = [&config, &nodes, &triangles, &brick_buffer, &output];
         let entries: [_; 5] = std::array::from_fn(|i| wgpu::BindGroupEntry {
             binding: i as u32,
             resource: buffers[i].as_entire_binding(),
@@ -142,8 +162,8 @@ fn dispatch(
         packed.sort_unstable_by_key(|c| c.flags);
         let mut active = Vec::with_capacity(packed.len());
         for cell in packed {
-            let i = (cell.flags >> 4) as usize;
-            let base = IVec3::from_slice(&scene.bricks[i / 512]);
+            let i = (cell.flags >> 7) as usize;
+            let base = IVec3::from_slice(&bricks[i / 512]);
             let id = i as i32;
             let key = base + IVec3::new(id & 7, (id >> 3) & 7, (id >> 6) & 7);
             active.push((key, cell));
@@ -189,6 +209,11 @@ fn stitch(scene: &Scene<'_>, active: &[(IVec3, Cell)]) -> Result<Mesh> {
             }
             let [a, b, c, d] = quad;
             mesh.triangles.extend([[a, b, c], [a, c, d]]);
+            if scene.split as usize != scene.nodes.len() {
+                // Until transfer, the material column holds the operand
+                // that contributed this crossing, not the nearest shell.
+                mesh.materials.extend([(cell.flags >> (4 + k)) & 1; 2]);
+            }
         }
     }
     check_closed(&mesh)?;
@@ -320,7 +345,7 @@ pub(crate) fn compute(
                 if adaptivity > 0. {
                     let pairs = (mesh.triangles.len() / 2) as f64;
                     let target_tris = 2 * ((pairs * (1. - adaptivity)).round() as usize).max(2);
-                    mesh = crate::decimate(
+                    mesh = crate::decimate_best_effort(
                         &mesh,
                         crate::Decimate {
                             target_tris,
@@ -333,6 +358,8 @@ pub(crate) fn compute(
                 }
                 if s.transfer_attributes {
                     scene.transfer(&mut mesh);
+                } else {
+                    mesh.materials.clear();
                 }
                 return Ok(mesh);
             }
