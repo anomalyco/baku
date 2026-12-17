@@ -7,12 +7,23 @@ export async function report(root) {
   const pairs = data.filter((p) => p.vote);
   const wins = (arm) =>
     pairs.filter((p) => p.rows[["A", "B"].indexOf(p.vote.winner)]?.treatment === arm).length;
+  const totals = [false, true]
+    .map((arm) => {
+      const rows = data.flatMap((p) => p.rows).filter((r) => r.treatment === arm && r.turns);
+      const done = rows.filter((r) => r.complete);
+      const total = (list, key) => list.reduce((n, r) => n + r[key], 0);
+      return `<tr><td>${arm ? "Directed" : "Solo"}</td><td>${done.length}/${rows.length}</td><td>${done.length ? total(done, "errors") : "—"}</td><td>${done.length ? total(done, "gaps") : "—"}</td><td>${total(rows, "seconds").toFixed(1)}</td><td>${total(rows, "turns")}</td><td>${total(rows, "output")}</td><td>${total(rows, "input") + total(rows, "output") + total(rows, "reasoning") + total(rows, "cache")}</td></tr>`;
+    })
+    .join("");
   const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Baku • focused asset handoffs</title>
 <style>body{font:16px/1.55 system-ui;background:#15171b;color:#eee;margin:4vw auto;padding:0 4vw;max-width:1350px}h1{font-size:clamp(32px,4vw,70px);line-height:1.1}section{border-top:1px solid #456;margin-top:40px}aside,summary{color:#7cedcf}article{display:flex;gap:10px}figure{flex:1;margin:0;min-width:0;background:#23272b;padding:10px}img{width:100%;display:block}small{opacity:.7}summary{cursor:pointer;margin:12px 0}table{border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{padding:6px;text-align:right;border-bottom:1px solid #333}details{overflow:auto}</style>
 <aside>BAKU 0.7.4 / MULTI-AGENT TRIALS</aside><h1>One studio, four departments</h1>
-<p>Cold OpenCode trials. Solo vs director with four concurrent artists. ${data.flatMap((p) => p.rows).filter((r) => r.complete).length}/${data.length * 2} reopened nonblank renders. ${pairs.length}/${data.length} judged pairs. Blind wins: solo ${wins(false)}, directed ${wins(true)}. Missing pairs are unscored.</p>
-<p>Order randomized per pair. Judge: opencode/gemini-4-carbon#high. CPU Cycles 640×480, 12 samples. Geometry evaluated on saved files. Static lint enabled, gaps 0.5–5 mm (≥ if capped). PBR counts distinct Principled base/metallic/roughness tuples. Black/white: % luma &lt;3 or &gt;252. Time excludes independent scoring. OpenCode step finishes and tokens include every artist.</p>
+<p>Cold OpenCode trials. Solo vs director with four concurrent artists. ${data.flatMap((p) => p.rows).filter((r) => r.complete).length}/${data.length * 2} reopened nonblank renders. ${pairs.length}/${data.length} judged pairs. ${pairs.length ? `Blind wins: solo ${wins(false)}, directed ${wins(true)}.` : "No visual winner available."} Missing pairs are unscored.</p>
+<p>Blind sides randomized per pair; build order alternates by scene. Judge: opencode/gemini-4-carbon#high. CPU Cycles 640×480, 12 samples. Geometry evaluated on saved files. Static lint enabled, gaps 0.5–5 mm (≥ if capped). PBR counts distinct Principled base/metallic/roughness tuples. Black/white: % luma &lt;3 or &gt;252. Time excludes independent scoring. OpenCode step finishes and tokens include every artist.</p>
+<details><summary>Aggregate results across started arms</summary>
+<p>Excludes model requests with no completed steps. Geometry totals include only finished scenes. All tokens = input + output + reasoning + cache reads and writes. Totals across unmatched scenes are not paired estimates.</p>
+<table><tr><th>Method</th><th>Delivered</th><th>Errors</th><th>Gaps</th><th>Seconds</th><th>Turns</th><th>Output</th><th>All tokens</th></tr>${totals}</table></details>
 ${data
   .map(
     (p) => `<section><h2>${escape(p.scene)}</h2><small>${escape(p.model)}</small>
