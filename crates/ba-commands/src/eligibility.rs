@@ -264,7 +264,7 @@ impl Rna {
         Ok(None)
     }
 
-    fn collections(&mut self, handle: f64) -> Result<Vec<String>, String> {
+    pub(crate) fn collections(&mut self, handle: f64) -> Result<Vec<String>, String> {
         let ty = type_id(handle);
         let mut out = Vec::new();
         for (name, kind) in &self.info(ty)?.kinds {

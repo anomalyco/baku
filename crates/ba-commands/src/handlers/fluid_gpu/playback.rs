@@ -428,6 +428,38 @@ fn visibility(object: R, first: u32, after: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// A keyed import's owner is a collection label. A render-time external
+/// proxy instead needs a transient binding before its mesh is meaningful.
+pub(crate) fn external_path(ob: R) -> Result<Option<String>, String> {
+    let prop = |key: &str| {
+        let value = rna::idprop_get(ob.0, key).ok()?;
+        (value.tag == rna::STRING)
+            .then(|| value.text().into_owned())
+            .filter(|s| !s.is_empty())
+    };
+    if let Some(path) = [
+        "baku_fluid_sequence_dir",
+        "baku_fluid_path",
+        "baku_fluid_bfluid_dir",
+        "baku_fluid_dir",
+        "baku_fluid_sequence_path",
+    ]
+    .into_iter()
+    .find_map(prop)
+    {
+        return Ok(Some(path));
+    }
+    let Some(path) = prop(OWNER) else {
+        return Ok(None);
+    };
+    if let Some(group) = R::data()?.ptr("collections")?.named(&path)?
+        && owned(group, &path)
+    {
+        return Ok(None);
+    }
+    Ok(Some(path))
+}
+
 fn owned(id: R, base: &str) -> bool {
     rna::idprop_get(id.0, OWNER).is_ok_and(|v| v.tag == rna::STRING && v.text() == base)
 }

@@ -40,7 +40,7 @@ fn scene_watch() {
                     name.clone(),
                     json!({"name":name,"mesh_hash":hash,"matrix_world":[x],"visible":true}),
                 );
-                next.meshes.insert(hash, vec![mesh]);
+                next.meshes.insert(hash, Arc::new(vec![mesh]));
             }
             let expected: Vec<_> = next
                 .meshes
@@ -78,5 +78,62 @@ fn scene_watch() {
     .seed(0x5343_454e_4501)
     .property_id("P-SCENE-WATCH")
     .title("scene patches reconstruct exactly and send each visible mesh once")
+    .check();
+}
+
+/// A slow observer skips arbitrary commits; a fresh subscriber must still
+/// get a complete scene even when all its buffers were reused by the actor.
+#[tear_pbt::test(profile = "pr")]
+fn playback_cursors() {
+    property(r#gen::vec(r#gen::u8_range(0..=255), 8..=80), |_, ops| {
+        let mut slow = Cursor::default();
+        let mut seen = BTreeSet::new();
+        let mut last = None;
+        let mut layout = Arc::new(vec![json!({"name":"Rigid"})]);
+        let mut mesh = Arc::new(vec![0]);
+        for (frame, op) in ops.into_iter().enumerate() {
+            if op & 1 != 0 {
+                mesh = Arc::new(vec![op % 9]); // edit or revisit a prior shape
+            }
+            if op & 2 != 0 {
+                layout = Arc::new(vec![json!({"name":"Rigid","parent":op % 3})]);
+            }
+            let hash = blake3::hash(&mesh).to_hex().to_string();
+            let mut next = Snapshot {
+                scene: json!({"frame":frame}),
+                outliner: layout.clone(),
+                ..Default::default()
+            };
+            next.objects.insert(
+                "Rigid".into(),
+                json!({
+                    "name":"Rigid","mesh_hash":hash,"matrix_world":[frame]
+                }),
+            );
+            next.meshes.insert(hash.clone(), mesh.clone());
+            let next = Arc::new(next);
+            let full = Cursor::default().advance(next.clone()).unwrap().unwrap();
+            assert_eq!(full["outliner"], json!(*layout));
+            assert_eq!(full["meshes"][0]["mesh_hash"], hash);
+            if op & 4 == 0 {
+                continue;
+            }
+            let patch = slow.advance_after(next, true).unwrap().unwrap();
+            assert_eq!(patch["frame"], frame);
+            assert_eq!(patch["objects"][0]["matrix_world"], json!([frame]));
+            assert_eq!(
+                patch.get("outliner").is_some(),
+                last.as_ref() != Some(&layout)
+            );
+            assert_eq!(
+                patch["meshes"].as_array().unwrap().len(),
+                usize::from(seen.insert(hash))
+            );
+            last = Some(layout.clone());
+        }
+    })
+    .seed(0x504c_4159)
+    .property_id("P-WATCH-PLAYBACK")
+    .title("coalesced frames preserve late and slow subscribers' independent histories")
     .check();
 }

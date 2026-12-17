@@ -136,26 +136,7 @@ fn sources(volumes: bool) -> Result<Vec<Source>, String> {
         if !matches!(kind.as_str(), "MESH" | "POINTCLOUD") {
             continue;
         }
-        // Keyed imports use baku_fluid_sequence as a collection label, not a path.
-        let raw = if let Some(path) = [
-            "baku_fluid_sequence_dir",
-            "baku_fluid_path",
-            "baku_fluid_bfluid_dir",
-            "baku_fluid_dir",
-            "baku_fluid_sequence_path",
-        ]
-        .iter()
-        .find_map(|key| prop(ob, key))
-        {
-            path
-        } else if let Some(path) = prop(ob, "baku_fluid_sequence") {
-            if let Some(group) = data.ptr("collections")?.named(&path)?
-                && prop(group, "baku_fluid_sequence").as_ref() == Some(&path)
-            {
-                continue;
-            }
-            path
-        } else {
+        let Some(raw) = playback::external_path(ob)? else {
             continue;
         };
         if ob.opt("library")?.is_some() || ob.ptr("data")?.opt("library")?.is_some() {

@@ -181,6 +181,21 @@ a top-level `error` is terminal. An inspect peer attempting a write gets
   returning `{"frame":24}`. Both successful writes wake subscriptions immediately,
   even at long sampling intervals. Multiple edits before a sample can coalesce.
 
+For playback, keep one `session.watch` stream open while sending
+`scene.set_frame` controls. A seek receipt acknowledges evaluation; the
+watch frame carries the latest sampled state. Treat omitted fields as
+unchanged. Reconnecting starts a new mesh history and sends a full scene.
+
+Across pure seeks the actor reuses rigid geometry and the outliner while
+a subscriber holds the previous snapshot. It still samples visibility,
+transforms, materials, cameras and potentially deforming geometry. Other
+actor commands and jobs invalidate reuse, including edits that fail or
+roll back. Deformation and Blender evaluation can still dominate frame
+time. Native fluid modifiers and imported keyed meshes are evaluated;
+external render-only fluid proxies require a sequence import. Exit dyntopo
+or multires sculpting before observing: those modes may have unflushed
+geometry outside the evaluated mesh.
+
 `scene.snapshot` and the first watch frame also contain `frame_start`,
 `frame_end`, `fps` (render fps / fps_base), and `cameras`: each camera has
 `name`, `matrix_world`, `lens_mm`, `sensor_width_mm`, `ortho_scale`, `is_ortho`,

@@ -734,4 +734,50 @@ fn scene_watch(socket: &Path, writer: &mut ba_protocol::transport::Stream) {
         "script.run",
         json!({"code":"D.objects['Cube'].hide_render=false;"}),
     );
+    // A long fallback interval makes a missed commit notification fail.
+    // A same-cardinality vertex edit between seeks must evict the old hash.
+    let mut live = connect(socket);
+    write_frame(
+        &mut live,
+        &Request::new("session.watch", json!({"interval_ms":60000})),
+    )
+    .unwrap();
+    let initial = next(&mut live);
+    let seek = |frame: i32| {
+        let mut control = connect(socket);
+        write_frame(
+            &mut control,
+            &Request::new("scene.set_frame", json!({"frame":frame})),
+        )
+        .unwrap();
+        let receipt: Value = ba_protocol::read_frame(&mut control).unwrap().unwrap();
+        assert_eq!(receipt["frame"], frame);
+    };
+    seek(8);
+    let only_frame = next(&mut live);
+    assert_eq!(only_frame.header["frame"], 8);
+    assert!(only_frame.buffers.is_empty());
+    ok(
+        writer,
+        "script.run",
+        json!({"code":"D.objects['Cube'].data.vertices[0].co.x=-5;"}),
+    );
+    seek(9);
+    let edited = next(&mut live);
+    assert_eq!(edited.header["frame"], 9);
+    assert_eq!(edited.buffers.len(), 1);
+    assert!(!initial.buffers.contains(&edited.buffers[0]));
+    // Force an independent cold read on the actor.
+    ok(writer, "session.info", json!({}));
+    let mut cold = connect(socket);
+    write_frame(&mut cold, &Request::new("scene.snapshot", json!({}))).unwrap();
+    let cold = next(&mut cold);
+    assert!(cold.buffers.contains(&edited.buffers[0]));
+    let cube = cold.header["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["name"] == "Cube")
+        .unwrap();
+    assert_eq!(edited.header["objects"][0]["mesh_hash"], cube["mesh_hash"]);
 }

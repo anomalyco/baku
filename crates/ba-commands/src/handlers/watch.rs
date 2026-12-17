@@ -23,7 +23,196 @@ pub fn scene_write(method: &str) -> Option<ba_spec::schema::SceneWrite> {
 pub struct Snapshot {
     pub scene: Value,
     pub objects: BTreeMap<String, Value>,
-    pub meshes: BTreeMap<String, Vec<u8>>,
+    pub meshes: BTreeMap<String, Arc<Vec<u8>>>,
+    pub outliner: Arc<Vec<Value>>,
+    pub rigid: BTreeMap<String, RigidStamp>,
+    pub local_animation: bool,
+}
+
+/// The last *published* snapshot is owned by the consumers. Keep a weak
+/// reference so an idle actor never pins a scene's binary payloads.
+#[derive(Default)]
+pub struct Playback {
+    previous: std::sync::Weak<Snapshot>,
+    geometry_epoch: u64,
+    frame_changed: bool,
+}
+
+impl Playback {
+    /// Call before entering any other command, even if it fails or rolls
+    /// back. Restoring a file can replace IDs without changing their names.
+    pub fn invalidate(&mut self) {
+        self.geometry_epoch = self.geometry_epoch.wrapping_add(1);
+        self.previous = Default::default();
+    }
+
+    pub fn frame_changed(&mut self) {
+        self.frame_changed = true;
+    }
+
+    pub fn sample(&mut self) -> Result<Arc<Snapshot>, String> {
+        let previous = self.previous.upgrade();
+        if !self.frame_changed
+            && let Some(scene) = previous
+        {
+            return Ok(scene);
+        }
+        let scene = Arc::new(capture_after(previous.as_deref(), self.geometry_epoch)?);
+        self.previous = Arc::downgrade(&scene);
+        self.frame_changed = false;
+        Ok(scene)
+    }
+}
+
+/// Session UIDs identify original datablocks, unlike ephemeral RNA handles
+/// or the evaluated copy's address. Only plain, owned values survive a tick.
+#[derive(PartialEq)]
+pub struct RigidStamp {
+    epoch: u64,
+    object: i32,
+    data: i32,
+    vertices: usize,
+    loops: usize,
+    polygons: usize,
+}
+
+// F-curves and drivers can be owned by a *different* ID than the value
+// they write (e.g. parent.modifiers["Bevel"].width). Check the entire
+// file, including unused action slots, NLA actions and embedded node
+// trees, once per edit generation. Unknown nested paths disable reuse.
+fn local_path(path: &str) -> bool {
+    // Match complete shapes, not just the leaf: e.g. a bevel profile
+    // point's "location" is not an object transform.
+    fn indexed<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+        let (index, tail) = path
+            .strip_prefix(prefix)?
+            .strip_prefix('[')?
+            .split_once(']')?;
+        if !index.is_empty() && index.bytes().all(|c| c.is_ascii_digit()) {
+            return Some(tail);
+        }
+        let name = index.strip_prefix('"')?.strip_suffix('"')?;
+        (!name.contains(['"', '\\'])).then_some(tail)
+    }
+    if !path.contains(['.', '[']) || indexed(path, "") == Some("") {
+        return true;
+    }
+    if let Some(tail) = indexed(path, "pose.bones") {
+        return matches!(
+            tail,
+            ".location"
+                | ".rotation_euler"
+                | ".rotation_quaternion"
+                | ".rotation_axis_angle"
+                | ".scale"
+                | ".ik_stretch"
+        ) || indexed(tail, ".constraints") == Some(".influence");
+    }
+    matches!(
+        path,
+        "data.ortho_scale" | "data.dof.aperture_fstop" | "dof.focus_distance"
+    ) || indexed(path, "key_blocks") == Some(".value")
+        || indexed(path, "nodes").and_then(|tail| indexed(tail, ".inputs"))
+            == Some(".default_value")
+}
+
+fn action_paths(action: R, allowed: fn(&str) -> bool) -> Result<bool, String> {
+    for layer in action.ptr("layers")?.items()? {
+        for strip in layer.ptr("strips")?.items()? {
+            for bag in strip.ptr("channelbags")?.items()? {
+                for curve in bag.ptr("fcurves")?.items()? {
+                    if !allowed(&curve.string("data_path")?) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn local_animation() -> Result<bool, String> {
+    let data = R::data()?;
+    for action in data.ptr("actions")?.items()? {
+        if !action_paths(action, local_path)? {
+            return Ok(false);
+        }
+    }
+    let mut rna = crate::eligibility::Rna::default();
+    for collection in rna.collections(data.0)? {
+        for id in rna.items(data.0, &collection)? {
+            let tree = rna.optional_pointer(id, "node_tree")?;
+            for owner in std::iter::once(id).chain(tree) {
+                if let Some(anim) = rna.optional_pointer(owner, "animation_data")? {
+                    for driver in rna.items(anim, "drivers")? {
+                        if !local_path(&rna.text(driver, "data_path")?) {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn transform_only(ob: R) -> Result<bool, String> {
+    let Some(anim) = ob.opt("animation_data")? else {
+        return Ok(true);
+    };
+    if anim.ptr("drivers")?.len()? != 0 || anim.ptr("nla_tracks")?.len()? != 0 {
+        return Ok(false);
+    }
+    let Some(action) = anim.opt("action")? else {
+        return Ok(true);
+    };
+    action_paths(action, |path| {
+        matches!(
+            path,
+            "location"
+                | "rotation_euler"
+                | "rotation_axis_angle"
+                | "rotation_quaternion"
+                | "scale"
+                | "delta_location"
+                | "hide_render"
+                | "hide_viewport"
+                | "delta_rotation_euler"
+                | "delta_rotation_quaternion"
+                | "delta_scale"
+        )
+    })
+}
+
+fn rigid_stamp(ob: R, data: R, mesh: R, epoch: u64) -> Result<Option<RigidStamp>, String> {
+    if ob.string("mode")? != "OBJECT"
+        || data.opt("shape_keys")?.is_some()
+        || data.opt("animation_data")?.is_some()
+        || !matches!(ob.string("parent_type")?.as_str(), "OBJECT" | "BONE")
+    {
+        return Ok(None);
+    }
+    // Only local, time-independent operations. Even a disabled deformer
+    // disqualifies the object; new modifier types are dynamic by default.
+    for modifier in ob.ptr("modifiers")?.items()? {
+        if !matches!(
+            modifier.string("type")?.as_str(),
+            "BEVEL" | "WEIGHTED_NORMAL"
+        ) {
+            return Ok(None);
+        }
+    }
+    if !transform_only(ob)? {
+        return Ok(None);
+    }
+    Ok(Some(RigidStamp {
+        epoch,
+        object: ob.int("session_uid")?,
+        data: data.int("session_uid")?,
+        vertices: mesh.ptr("vertices")?.len()?,
+        loops: mesh.ptr("loops")?.len()?,
+        polygons: mesh.ptr("polygons")?.len()?,
+    }))
 }
 
 fn geometry(mesh: R) -> Result<Vec<u8>, String> {
@@ -43,8 +232,19 @@ fn geometry(mesh: R) -> Result<Vec<u8>, String> {
     for n in [v, t] {
         bytes.extend((n as u32).to_le_bytes());
     }
-    for attr in ["co", "normal"] {
-        for f in vertices.floats(attr, 3)? {
+    // Both collections use the shim's contiguous float3 read. Asking
+    // MeshVertex.normal instead invokes an RNA getter per vertex.
+    for values in [
+        vertices.floats("co", 3)?,
+        mesh.ptr("vertex_normals")?.floats("vector", 3)?,
+    ] {
+        if values.len() != v * 3 {
+            return Err("invalid vertex data".into());
+        }
+        #[cfg(target_endian = "little")]
+        bytes.extend_from_slice(bytemuck::cast_slice(&values));
+        #[cfg(target_endian = "big")]
+        for f in values {
             bytes.extend(f.to_le_bytes());
         }
     }
@@ -118,6 +318,51 @@ fn memberships(root: R) -> Result<BTreeMap<String, Vec<String>>, String> {
 }
 
 pub fn capture() -> Result<Snapshot, String> {
+    capture_after(None, 0)
+}
+
+// A hidden object or a point cloud can feed a visible Boolean or node
+// tree. Check sources before visibility filtering, including dependencies
+// outside the scene collection. Neither binding render-only proxies nor
+// flushing live sculpt sessions is a read-only operation.
+fn check_sources(graph: R, entries: &[(R, String, String)]) -> Result<(), String> {
+    let mut pending = graph.ptr("objects")?.items()?;
+    pending.extend(entries.iter().map(|e| e.0));
+    let mut seen = BTreeSet::new();
+    while let Some(ob) = pending.pop() {
+        if !seen.insert(ob.int("session_uid")?) {
+            continue;
+        }
+        // Depsgraph.objects omits indirectly linked collection instances.
+        if ob.string("instance_type")? == "COLLECTION"
+            && let Some(collection) = ob.opt("instance_collection")?
+        {
+            pending.extend(collection.ptr("all_objects")?.items()?);
+        }
+        let kind = ob.string("type")?;
+        if matches!(kind.as_str(), "MESH" | "POINTCLOUD")
+            && super::fluid_gpu::playback::external_path(ob)?.is_some()
+        {
+            return Err(format!(
+                "{}: import the sequence before watching an external fluid proxy",
+                ob.string("name_full")?
+            ));
+        }
+        if kind == "MESH" && ob.string("mode")? == "SCULPT" {
+            if ob.boolean("use_dynamic_topology_sculpting")? {
+                return Err("exit dynamic topology sculpting before watching".into());
+            }
+            for modifier in ob.ptr("modifiers")?.items()? {
+                if modifier.string("type")? == "MULTIRES" {
+                    return Err("exit multires sculpting before watching".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn capture_after(previous: Option<&Snapshot>, epoch: u64) -> Result<Snapshot, String> {
     let _handles = Handles::acquire()?;
     let context = R::context()?;
     let scene = context.ptr("scene")?;
@@ -148,19 +393,44 @@ pub fn capture() -> Result<Snapshot, String> {
         return Err("too many objects".into());
     }
     let mut cameras = Vec::new();
-    let mut outliner = Vec::new();
-    let mut membership = memberships(scene.ptr("collection")?)?;
-    for ob in objects.items()? {
-        let kind = ob.string("type")?;
-        let name = ob.string("name_full")?;
-        let parent = ob
-            .opt("parent")?
-            .map(|p| p.string("name_full"))
-            .transpose()?;
-        let collections = membership.remove(&name).unwrap_or_default();
-        outliner.push(
-            json!({"name":name,"object_type":kind,"parent":parent,"collections":collections}),
-        );
+    let objects = objects.items()?;
+    let mut entries = Vec::with_capacity(objects.len());
+    for ob in objects {
+        entries.push((ob, ob.string("type")?, ob.string("name_full")?));
+    }
+    // Frame evaluation cannot edit collection links or parenting. Verify
+    // the ordered object list before reusing its immutable metadata.
+    let previous = previous.filter(|old| {
+        old.outliner.len() == entries.len()
+            && old
+                .outliner
+                .iter()
+                .zip(&entries)
+                .all(|(row, (_, kind, name))| row["name"] == *name && row["object_type"] == *kind)
+    });
+    out.local_animation = previous.map_or_else(
+        || local_animation().unwrap_or(false),
+        |old| old.local_animation,
+    );
+    out.outliner = if let Some(old) = previous {
+        old.outliner.clone()
+    } else {
+        check_sources(graph, &entries)?;
+        let mut membership = memberships(scene.ptr("collection")?)?;
+        let mut rows = Vec::with_capacity(entries.len());
+        for (ob, kind, name) in &entries {
+            let parent = ob
+                .opt("parent")?
+                .map(|p| p.string("name_full"))
+                .transpose()?;
+            let collections = membership.remove(name).unwrap_or_default();
+            rows.push(
+                json!({"name":name,"object_type":kind,"parent":parent,"collections":collections}),
+            );
+        }
+        Arc::new(rows)
+    };
+    for ((ob, kind, name), row) in entries.into_iter().zip(out.outliner.iter()) {
         if kind == "CAMERA" {
             let eval = ob.call("evaluated_get", &[graph])?;
             let data = eval.ptr("data")?;
@@ -183,7 +453,8 @@ pub fn capture() -> Result<Snapshot, String> {
         // Edit meshes keep live geometry in the BMesh. The evaluated
         // object's data can be empty, and a cleared temporary's handle
         // may be reused, so never cache temporary meshes by handle.
-        let editing = ob.ptr("data")?.boolean("is_editmode")?;
+        let data = ob.ptr("data")?;
+        let editing = data.boolean("is_editmode")?;
         let mut scope = MeshScope::new();
         let mesh = if editing {
             let mesh = eval.call("to_mesh", &[])?;
@@ -192,11 +463,36 @@ pub fn capture() -> Result<Snapshot, String> {
         } else {
             eval.ptr("data")?
         };
+        let stamp = if editing || !out.local_animation {
+            None
+        } else {
+            // Failure to prove invariance is a cache miss, never a stale hit.
+            rigid_stamp(ob, data, mesh, epoch).unwrap_or(None)
+        };
         let hash = if !editing && let Some(hash) = by_handle.get(&mesh.0.to_bits()) {
             hash.clone()
         } else {
-            let bytes = geometry(mesh)?;
-            let hash = blake3::hash(&bytes).to_hex().to_string();
+            let prior = previous.and_then(|old| {
+                let hash = old.objects.get(&name)?["mesh_hash"].as_str()?;
+                Some((hash, old.meshes.get(hash)?, old.rigid.get(&name)))
+            });
+            let (hash, bytes) = match prior {
+                Some((hash, bytes, Some(old))) if stamp.as_ref() == Some(old) => {
+                    (hash.to_owned(), bytes.clone())
+                }
+                _ => {
+                    // A deformer can hold its pose. Still read every byte,
+                    // but don't hash and retain another identical buffer.
+                    let bytes = geometry(mesh)?;
+                    if let Some((hash, old, _)) = prior
+                        && **old == bytes
+                    {
+                        (hash.to_owned(), old.clone())
+                    } else {
+                        (blake3::hash(&bytes).to_hex().to_string(), Arc::new(bytes))
+                    }
+                }
+            };
             if !out.meshes.contains_key(&hash) {
                 total += bytes.len();
                 if total > TOTAL {
@@ -209,7 +505,13 @@ pub fn capture() -> Result<Snapshot, String> {
             }
             hash
         };
-        let poly_count = mesh.ptr("polygons")?.len()?;
+        let poly_count = if let Some(stamp) = stamp {
+            let count = stamp.polygons;
+            out.rigid.insert(name.clone(), stamp);
+            count
+        } else {
+            mesh.ptr("polygons")?.len()?
+        };
         scope.finish()?;
         let rgba = match eval.opt("active_material")? {
             Some(mat) => mat.array("diffuse_color")?,
@@ -217,12 +519,11 @@ pub fn capture() -> Result<Snapshot, String> {
         };
         out.objects.insert(
             name.clone(),
-            json!({"name":name,"visible":true,"object_type":kind,"parent":parent,"collections":collections,
+            json!({"name":name,"visible":true,"object_type":kind,"parent":row["parent"],"collections":row["collections"],
             "matrix_world":eval.matrix("matrix_world")?.to_cols_array(),"mesh_hash":hash,
             "material_rgba":rgba,"poly_count":poly_count}),
         );
     }
-    out.scene["outliner"] = Value::Array(outliner);
     out.scene["cameras"] = Value::Array(cameras);
     Ok(out)
 }
@@ -273,7 +574,11 @@ impl Cursor {
             .flat_map(|s| s.objects.keys())
             .filter(|n| !next.objects.contains_key(*n))
             .collect();
+        let layout_changed = prev.is_none_or(|p| {
+            !Arc::ptr_eq(&p.outliner, &next.outliner) && p.outliner != next.outliner
+        });
         if !committed
+            && !layout_changed
             && changed.is_empty()
             && removed.is_empty()
             && prev.is_some_and(|p| p.scene == next.scene)
@@ -283,7 +588,8 @@ impl Cursor {
         }
         let mut meshes = vec![];
         for (hash, data) in &next.meshes {
-            if self.seen.insert(hash.clone()) {
+            if !self.seen.contains(hash) {
+                self.seen.insert(hash.clone());
                 if self.seen.len() > 65536 {
                     return Err("subscription history full".into());
                 }
@@ -292,6 +598,9 @@ impl Cursor {
         }
         self.revision += 1;
         let mut header = json!({"schema":SCHEMA,"revision":self.revision,"objects":changed,"removed":removed,"meshes":meshes});
+        if layout_changed {
+            header["outliner"] = Value::Array((*next.outliner).clone());
+        }
         for (k, v) in next.scene.as_object().ok_or("invalid scene")? {
             if prev.is_none_or(|p| p.scene[k] != *v) {
                 header[k] = v.clone();
@@ -299,5 +608,38 @@ impl Cursor {
         }
         self.previous = Some(next);
         Ok(Some(header))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreign_animation_paths_are_not_rigid() {
+        for path in [
+            r#"parent.modifiers["Bevel"].width"#,
+            "parent.data.vertices[0].co",
+            "parent.modifiers.active.custom_profile.points[1].location",
+            "data.attributes[0].data[2].vector",
+        ] {
+            assert!(!local_path(path));
+        }
+    }
+
+    #[test]
+    fn playback_drops_the_entire_generation_even_if_a_reader_still_holds_it() {
+        let scene = Arc::new(Snapshot::default());
+        let mut playback = Playback {
+            previous: Arc::downgrade(&scene),
+            ..Default::default()
+        };
+        assert!(Arc::ptr_eq(&playback.sample().unwrap(), &scene));
+        playback.frame_changed();
+        playback.frame_changed();
+        assert!(playback.previous.upgrade().is_some());
+        playback.invalidate();
+        assert_eq!(playback.geometry_epoch, 1);
+        assert!(playback.previous.upgrade().is_none());
     }
 }

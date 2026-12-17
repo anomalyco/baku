@@ -43,7 +43,7 @@ struct Upgrade {
 
 struct Actor {
     upgrade: Option<Upgrade>,
-    observed: std::sync::Weak<handlers::watch::Snapshot>,
+    playback: handlers::watch::Playback,
     engine: BlenderEngine,
     handlers: HandlerRegistry,
     specs: SpecRegistry,
@@ -146,7 +146,7 @@ impl Actor {
     /// `admitted` was validated as the request arrived (`server::admit`); nothing here checks it
     /// again.
     fn dispatch(&mut self, req: &Request, admitted: &Admitted) -> Response {
-        self.observed = Default::default();
+        self.playback.invalidate();
         let started = Instant::now();
         let prev_ext = std::mem::replace(
             &mut self.state.extensions_project,
@@ -240,7 +240,7 @@ impl Actor {
     }
 
     fn run_job(&mut self, job: JobRecord) {
-        self.observed = Default::default();
+        self.playback.invalidate();
         let job_id = job.id.clone();
         let cancel = self
             .queue
@@ -389,20 +389,19 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         Response::err(req.id.clone(), error.to_body(), 0.0)
     } else {
         cmd_jobs::with_request_cancel(gone, || match &work {
-            Work::Command(admitted) | Work::Invoke(admitted) => actor.dispatch(&req, admitted),
-            Work::Panel(admitted) => {
-                let previous = actor.observed.clone();
-                let response = actor.dispatch(&req, admitted);
-                if response.ok {
-                    actor.observed = previous;
-                }
-                response
+            Work::Command(admitted) | Work::Invoke(admitted) | Work::Panel(admitted) => {
+                actor.dispatch(&req, admitted)
             }
             Work::SetFrame(frame) => {
-                actor.observed = Default::default();
                 match handlers::watch::set_frame(&actor.engine, &mut actor.state, *frame) {
-                    Ok(()) => Response::ok(None, json!({"frame":frame}), 0.0),
-                    Err(e) => Response::err(None, e.to_body(), 0.0),
+                    Ok(()) => {
+                        actor.playback.frame_changed();
+                        Response::ok(None, json!({"frame":frame}), 0.0)
+                    }
+                    Err(e) => {
+                        actor.playback.invalidate();
+                        Response::err(None, e.to_body(), 0.0)
+                    }
                 }
             }
         })
@@ -458,7 +457,7 @@ pub(crate) fn run(
 
     let mut actor = Actor {
         upgrade: None,
-        observed: Default::default(),
+        playback: Default::default(),
         engine,
         handlers: HandlerRegistry::new(),
         specs: SpecRegistry::load_all(),
@@ -675,6 +674,7 @@ impl Actor {
         use ba_commands::render_executor::{self, Operation};
         ba_commands::eval::flush(&self.engine, &mut self.state).map_err(|e| e.to_string())?;
         if let Some(samples) = samples {
+            self.playback.invalidate();
             let names = self.handlers.names();
             let mut ctx = CommandContext {
                 engine: &self.engine,
@@ -696,11 +696,6 @@ impl Actor {
             .map_err(|e| e.to_string())?;
             return Ok(Sample::Png(png));
         }
-        if let Some(scene) = self.observed.upgrade() {
-            return Ok(Sample::Scene(scene, revision));
-        }
-        let scene = Arc::new(handlers::watch::capture()?);
-        self.observed = Arc::downgrade(&scene);
-        Ok(Sample::Scene(scene, revision))
+        Ok(Sample::Scene(self.playback.sample()?, revision))
     }
 }
