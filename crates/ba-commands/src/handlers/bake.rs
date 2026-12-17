@@ -6,10 +6,12 @@
 //! BKE_ptcache_* / BKE_fluid_* / simulation caches directly
 //! (`bake_physics_via_blender`, `bake_clear_via_blender`).
 //! kind=FLUID with solver="GPU" skips Mantaflow and runs the pure-Rust ba-fluid-gpu
-//! solver instead (see `super::fluid_gpu`).
+//! solver instead (see `super::fluid_gpu`). kind=CLOTH and kind=SOFT_BODY with
+//! solver="AUTO" or "GPU" use the GPU XPBD/tetrahedral solvers when supported (see
+//! `super::cloth_gpu`), and fall back to Blender with solver="AUTO".
 //!
 //! Parameter contract (ba-spec bake.physics / bake.clear):
-//!   bake.physics: {kind: AUTO|POINT_CACHE|RIGIDBODY|CLOTH|FLUID|PARTICLE|GEONODES,
+//!   bake.physics: {kind: AUTO|POINT_CACHE|RIGIDBODY|CLOTH|SOFT_BODY|FLUID|PARTICLE|GEONODES,
 //!                  objects: [string], frame_start: int, frame_end: int, step: int >= 1,
 //!                  overwrite: bool}
 //!   bake.clear:   {kind, objects: [string], all: bool}
@@ -39,9 +41,10 @@ use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 use std::time::Instant;
 
-const BAKE_TYPES: [&str; 6] = [
+const BAKE_TYPES: [&str; 7] = [
     "point_cache",
     "cloth",
+    "softbody",
     "rigidbody",
     "fluid",
     "particle",
@@ -56,7 +59,8 @@ fn pt_types(types: &[&str]) -> Option<Vec<i64>> {
     let mut ids = Vec::new();
     for ty in types {
         ids.extend_from_slice(match *ty {
-            "cloth" => &[2][..],
+            "softbody" => &[0][..],
+            "cloth" => &[2],
             "rigidbody" => &[6],
             "particle" => &[1, 7],
             _ => &[],
@@ -68,6 +72,7 @@ fn pt_types(types: &[&str]) -> Option<Vec<i64>> {
 /// The spec's kind (BAKE_KINDS) for a Blender PTCACHE_TYPE_* id.
 fn kind_of_pt_type(pt_type: i64) -> &'static str {
     match pt_type {
+        0 => "SOFT_BODY",
         1 | 7 => "PARTICLE",
         2 => "CLOTH",
         3 | 4 => "FLUID",
@@ -155,10 +160,10 @@ fn int_param(params: &Value, key: &str, default: i64) -> Result<i64, CommandErro
 fn canonical_bake_type(raw: &str) -> Option<&'static str> {
     let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
     match normalized.as_str() {
-        "point_cache" | "pointcache" | "cache" | "caches" | "softbody" | "soft_body"
-        | "dynamic_paint" => Some("point_cache"),
+        "point_cache" | "pointcache" | "cache" | "caches" | "dynamic_paint" => Some("point_cache"),
         "particle" | "particles" => Some("particle"),
         "cloth" => Some("cloth"),
+        "softbody" | "soft_body" => Some("softbody"),
         "rigidbody" | "rigid_body" | "rb" => Some("rigidbody"),
         "fluid" | "liquid" | "smoke" | "gas" => Some("fluid"),
         "geometry_nodes" | "geonodes" | "geometry_node" | "simulation" | "simulation_zone" => {
@@ -172,7 +177,7 @@ fn canonical_bake_type(raw: &str) -> Option<&'static str> {
 fn resolve_types(params: &Value) -> Result<Vec<&'static str>, CommandError> {
     let hint = || {
         format!(
-            "Use kind: \"AUTO\" or one of POINT_CACHE, RIGIDBODY, CLOTH, FLUID, PARTICLE, GEONODES (older aliases {:?} are accepted).",
+            "Use kind: \"AUTO\" or one of POINT_CACHE, RIGIDBODY, CLOTH, SOFT_BODY, FLUID, PARTICLE, GEONODES (older aliases {:?} are accepted).",
             BAKE_TYPES
         )
     };
@@ -1578,16 +1583,16 @@ fn bake_clear_via_blender(
 }
 
 /// Select the backend without opening a device.
-fn bake_solver(params: &Value, cloth: bool) -> Result<String, CommandError> {
+fn bake_solver(params: &Value, gpu_family: bool) -> Result<String, CommandError> {
     match params.get("solver") {
-        None | Some(Value::Null) => Ok(if cloth { "AUTO" } else { "MANTAFLOW" }.to_string()),
+        None | Some(Value::Null) => Ok(if gpu_family { "AUTO" } else { "MANTAFLOW" }.to_string()),
         Some(Value::String(raw)) => {
             let solver = raw.trim().to_ascii_uppercase();
             match solver.as_str() {
                 "MANTAFLOW" | "AUTO" | "BLENDER" | "GPU" => Ok(solver),
                 other => Err(invalid(
                     format!("Unknown bake solver '{other}'"),
-                    "Use AUTO or BLENDER for cloth, MANTAFLOW for fluid, or GPU for either.",
+                    "Use AUTO or BLENDER for cloth and soft body, MANTAFLOW for fluid, or GPU for cloth, soft body, fluid and rigid bodies.",
                 )
                 .with_details(json!({"fix": {"param": "solver", "accepted": ["MANTAFLOW", "AUTO", "BLENDER", "GPU"]}}))),
             }
@@ -1757,23 +1762,40 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         .with_details(json!({"fix": {"param": "kind", "accepted": ["RIGIDBODY"]}})));
     }
     let rigid_only = types == ["rigidbody"];
+    let cloth_only = types == ["cloth"];
+    let softbody_only = types == ["softbody"];
     let preset = parse_rigid_preset(params)?;
-    if rigid_only && params.get("gpu_cloth").is_some() {
-        return Err(invalid("gpu_cloth needs GPU cloth", "Use kind: \"CLOTH\"."));
+    if params.get("gpu_cloth").is_some() && !cloth_only {
+        return Err(invalid(
+            "gpu_cloth needs GPU cloth",
+            "Use kind: \"CLOTH\", solver: \"AUTO\" or \"GPU\".",
+        ));
+    }
+    if params.get("gpu_softbody").is_some() && !softbody_only {
+        return Err(invalid(
+            "gpu_softbody needs GPU soft body",
+            "Use kind: \"SOFT_BODY\", solver: \"AUTO\" or \"GPU\".",
+        ));
     }
     let mut fallback = None;
     let rigid_solver = if rigid_only {
         Some(parse_rigid_solver(params)?)
     } else {
         // A GPU bake must select a single supported simulation family.
-        let solver = bake_solver(params, types == ["cloth"])?;
-        if solver == "BLENDER" && types != ["cloth"] {
+        let solver = bake_solver(params, cloth_only || softbody_only)?;
+        if solver == "MANTAFLOW" && softbody_only {
             return Err(invalid(
-                "BLENDER selects native cloth",
-                "Use kind: \"CLOTH\".",
+                "MANTAFLOW bakes fluid only",
+                "Use solver: \"AUTO\", \"BLENDER\" or \"GPU\" for soft body.",
             ));
         }
-        if matches!(solver.as_str(), "AUTO" | "GPU") && types == ["cloth"] {
+        if solver == "BLENDER" && !cloth_only && !softbody_only {
+            return Err(invalid(
+                "BLENDER selects native cloth or soft body",
+                "Use kind: \"CLOTH\" or \"SOFT_BODY\".",
+            ));
+        }
+        if matches!(solver.as_str(), "AUTO" | "GPU") && cloth_only {
             if params.get("gpu_fluid").is_some() {
                 return Err(invalid(
                     "gpu_fluid is incompatible with cloth",
@@ -1797,17 +1819,53 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
                 _ => {}
             }
         }
+        if matches!(solver.as_str(), "AUTO" | "GPU") && softbody_only {
+            if params.get("gpu_fluid").is_some() {
+                return Err(invalid(
+                    "gpu_fluid is incompatible with soft body",
+                    "Use gpu_softbody options.",
+                ));
+            }
+            fallback = if frame_step != 1 {
+                Some("GPU soft body requires frame_step: 1".into())
+            } else {
+                super::cloth_gpu::softbody::unsupported(ctx, &objects)
+                    .map_err(|e| CommandError::new(ErrorCode::InvalidState, e))?
+            };
+            match &fallback {
+                None => {
+                    return super::cloth_gpu::softbody::bake(
+                        ctx,
+                        &objects,
+                        frame_start,
+                        frame_end,
+                        params,
+                    );
+                }
+                Some(reason) if solver == "GPU" => {
+                    return Err(CommandError::new(ErrorCode::InvalidState, reason.clone())
+                        .with_hint("Use solver: BLENDER for native soft body."));
+                }
+                _ => {}
+            }
+        }
         if fallback.is_none() && params.get("gpu_cloth").is_some() {
             return Err(invalid(
                 "gpu_cloth needs GPU cloth",
                 "Use kind: \"CLOTH\", solver: \"GPU\".",
             ));
         }
+        if fallback.is_none() && params.get("gpu_softbody").is_some() {
+            return Err(invalid(
+                "gpu_softbody needs GPU soft body",
+                "Use kind: \"SOFT_BODY\", solver: \"GPU\".",
+            ));
+        }
         if solver == "GPU" {
             // The fluid path bakes liquid/smoke/fire only. AUTO (and `all`, or a mixed `types`
-            // list) also selects cloth, rigidbody, particle and geometry-nodes caches, which the
-            // GPU path would drop without a word — so a bake that asked for them is refused
-            // instead of reporting a success that baked less than the request named.
+            // list) also selects cloth, soft body, rigidbody, particle and geometry-nodes caches,
+            // which the GPU path would drop without a word — so a bake that asked for them is
+            // refused instead of reporting a success that baked less than the request named.
             if types != ["fluid"] {
                 return Err(invalid(
                     format!(
@@ -1818,10 +1876,10 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
                             types.join(", ")
                         }
                     ),
-                    "Pass kind: \"FLUID\", \"CLOTH\" or \"RIGIDBODY\" with solver: \"GPU\", or omit solver for native caches.",
+                    "Pass kind: \"FLUID\", \"CLOTH\", \"SOFT_BODY\" or \"RIGIDBODY\" with solver: \"GPU\", or omit solver for native caches.",
                 )
                 .with_details(json!({
-                    "fix": {"param": "kind", "accepted": ["FLUID", "CLOTH", "RIGIDBODY"]},
+                    "fix": {"param": "kind", "accepted": ["FLUID", "CLOTH", "SOFT_BODY", "RIGIDBODY"]},
                     "selected": types,
                 })));
             }
@@ -1950,7 +2008,7 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     if let Some(obj) = result.as_object_mut() {
         obj.insert("types".to_string(), json!(types));
         obj.insert("requested_objects".to_string(), json!(objects));
-        if types == ["cloth"] {
+        if types == ["cloth"] || types == ["softbody"] {
             obj.insert("solver_used".into(), json!("BLENDER"));
             if let Some(reason) = fallback {
                 obj.insert("fallback_reason".into(), json!(reason));

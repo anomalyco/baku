@@ -103,6 +103,13 @@ fn dispatch(argv: &[String]) -> i32 {
             output::print_json(&serde_json::json!(ba_cloth_gpu::PRESETS), globals.pretty);
             0
         }
+        Invocation::SoftbodyPresets => {
+            output::print_json(
+                &serde_json::json!(ba_cloth_gpu::softbody::PRESETS),
+                globals.pretty,
+            );
+            0
+        }
         Invocation::Fluid(list) => fluid_cmd::run(&globals, &list),
         #[cfg(feature = "farm")]
         Invocation::Worker(list) => worker::run(&globals, &list),

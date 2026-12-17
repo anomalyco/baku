@@ -48,7 +48,7 @@ impl super::Solver {
         if self.skin.is_some() || self.transfers != 0 || self.queued != 0 {
             return Err("bind colliders before stepping".into());
         }
-        let n = self.topology.rest.len();
+        let n = self.model.inv.len();
         if vertices.is_empty()
             || vertices.len() > self.motion.len() - n
             || initial.is_empty()

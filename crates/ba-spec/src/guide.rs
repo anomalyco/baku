@@ -116,6 +116,19 @@ pub fn search_help(query: &str) -> Option<String> {
     ) {
         return Some("rigid.solve\trigid\tRigid-body solve with AUTO, BULLET or GPU; see ba rigid presets and ba describe rigid.solve.".into());
     }
+    if matches!(
+        q.as_str(),
+        "softbody"
+            | "soft body"
+            | "softbody solve"
+            | "softbody.solve"
+            | "ba softbody"
+            | "ba soft body"
+            | "softbody presets"
+            | "softbody.presets"
+    ) {
+        return Some("softbody.solve\tsoftbody\tSoft-body solve with AUTO, GPU or BLENDER; see ba softbody presets and ba describe softbody.solve.".into());
+    }
     let title = if q.contains("render base differs") || q.contains("reload_digest_mismatch") {
         "  render base differs after load:"
     } else if q.split_whitespace().any(|word| word == "compositor") {

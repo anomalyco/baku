@@ -1,6 +1,6 @@
 # ba-cloth-gpu
 
-Experimental fixed-topology, world-space XPBD for mesh garments.
+Experimental fixed-topology, world-space XPBD for mesh garments and [volumetric soft bodies](#volumetric-soft-bodies).
 
 `ba bake.physics --kind CLOTH` defaults to `AUTO`. It selects GPU on an enabled
 daemon with a compatible adapter unless preflight rejects the request (for
@@ -168,3 +168,76 @@ cargo test --release -p ba-cloth-gpu -- --include-ignored --test-threads=1
 cargo test -p ba-commands --features script --test integration cloth_gpu:: -- --ignored
 cargo test --manifest-path tear/Cargo.toml --test pbt_cloth_gpu
 ```
+
+## Volumetric soft bodies
+
+`ba bake.physics --kind SOFT_BODY` selects the GPU for supported mesh
+modifiers on a GPU daemon. `AUTO` falls back to Blender at preflight (GPU
+off, no adapter, non-unit step, self-collision, stiff quads or unsupported
+object type). `BLENDER` selects native point caches. `GPU` fails explicitly.
+Use `solver_used` and `fallback_reason` to check. As with cloth, **save a
+copy**: successful GPU publication replaces the modifier with absolute
+shape keys, disables the upstream stack and retains downstream modifiers.
+`bake.clear` clears native caches; it cannot undo this conversion.
+
+```sh
+ba softbody presets
+ba describe softbody.solve
+ba softbody solve --objects '["Seat"]' --solver GPU \
+  --gpu_softbody '{"preset":"cushion_foam","resolution":10,"iterations":2}'
+```
+
+```js
+return await ba.softbody.solve({
+  objects: ["Thigh"], frames: 120, solver: "GPU",
+  preset: "muscle", resolution: 18, iterations: 6, goal_stiffness: 0.95
+});
+```
+
+- Use a closed, fixed-topology surface. Triangle/box overlap and exterior
+  flood fill select occupied voxels. Each cell center connects to twelve
+  matching face triangles on a body-centered lattice. Interior cavities
+  fill, close surfaces may bridge, and thin details below the cell size
+  follow a coarse proxy. `resolution` (1–40, default 6) counts cells on
+  the longest axis. Rust callers can supply their own nodes, tetrahedra
+  and embedding or use `Cage::explicit` to sample the nodes directly.
+- Four barycentric weights transfer every render point from its containing
+  tet. With `use_goal`, a named `vertex_group_goal` supplies painted
+  weights, otherwise `goal_default` applies. The normalized transpose of
+  the embedding lifts animated displacements to the cage. Weight 1 follows
+  the evaluated surface exactly; softer goals use `goal_spring` or the
+  override. Hard targets take precedence over collision.
+- The six presets are passive isotropic estimates in SI units. Density
+  is kg/m³, Young's modulus Pa, Poisson ratio 0–0.495, damping s⁻¹,
+  friction dimensionless. Without a preset, per-vertex mass determines
+  density, pull/push/bend scale stiffness and damping/friction come from
+  the modifier. These are approximations, not a spring-by-spring match.
+- The coupled stable Neo-Hookean XPBD solve uses signed `J = det(F)`,
+  `‖F‖` and rest-volume-scaled compliances (Macklin & Müller, 2021).
+  With physical Lamé coefficients λ and μ, the determinant coefficient
+  is λ + μ and its offset is 1 + μ/(λ + μ). A separate geometric repair
+  handles mirrored and rank-deficient elements. Greedy colors assign all
+  four vertices exclusively. The same eight storage bindings serve cloth
+  and solids. Gravity, damping, moving triangle contact and Coulomb friction
+  are evaluated at each substep. Each submitted frame ends with one GPU
+  surface transfer; up to 16 independent frames share a readback.
+- Increase `iterations` (1–8, default 4) for heavy indentation or near-incompressible
+  materials. Use closed outward-wound obstacles and enough substeps (8–20, default 16)
+  for their speed. Contact tests cage nodes against triangles, not every
+  embedded point or edge. Open borders, large per-step motion and
+  inconsistent targets can allow penetration. Volume accuracy depends
+  on load, resolution, material and iteration budget. Reproducibility
+  is measured on the same device/driver, not between different GPUs.
+
+Reproduce the compression and replay audit, the Blender drop and cold
+reopen tests, and the property checks:
+
+```sh
+cargo run --release -p ba-cloth-gpu --example indent
+cargo test --release -p ba-commands --features script --test integration softbody_gpu:: -- --ignored --nocapture --test-threads=1
+cargo test --manifest-path tear/Cargo.toml --test pbt_softbody_gpu
+```
+
+`examples/soft_studio.js` clears the scene and bakes the 96-frame jelly
+and cushion shot in a fresh GPU session. Use `ba render.sequence` for
+frames 1–96 at 24 fps.

@@ -14,6 +14,7 @@ const BAKE_KINDS: &[&str] = &[
     "RIGIDBODY",
     "RIGID_BODY",
     "CLOTH",
+    "SOFT_BODY",
     "FLUID",
     "PARTICLE",
     "GEONODES",
@@ -31,7 +32,7 @@ fn kind_schema() -> Value {
         "type": "string",
         "enum": BAKE_KINDS,
         "default": "AUTO",
-        "description": "Simulation family. AUTO: every simulation the objects own. POINT_CACHE: any bakeable point cache. RIGIDBODY: the scene rigid-body world (RIGID_BODY is accepted as an alias). CLOTH, PARTICLE: per-object simulations. FLUID: fluid domains; flow and effector objects resolve through their domain, INVALID_STATE without one. GEONODES: geometry-nodes simulation zones."
+        "description": "Simulation family. AUTO: every simulation the objects own. POINT_CACHE: any bakeable point cache. RIGIDBODY: the scene rigid-body world (RIGID_BODY is accepted as an alias). CLOTH, SOFT_BODY, PARTICLE: per-object simulations. FLUID: fluid domains; flow and effector objects resolve through their domain, INVALID_STATE without one. GEONODES: geometry-nodes simulation zones."
     })
 }
 
@@ -85,6 +86,7 @@ pub(crate) fn result_schema() -> Value {
             "solver": {"type": "string", "enum": BAKE_SOLVERS},
             "rigid_preset": {"type": "string", "enum": RIGID_PRESETS, "description": "Rigid-body solver preset applied; present when a rigid solve or bake used one (or the GPU solver)."},
             "gpu_cloth": {"type":"object"},
+            "gpu_softbody": {"type":"object"},
             "solver_used":{"type":"string","enum":["GPU","BLENDER"]},
             "fallback_reason":{"type":"string"},
             "gpu_fluid": {"type": "object"},
@@ -163,9 +165,10 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "string",
                         "enum": BAKE_SOLVERS,
                         "default": "MANTAFLOW",
-                        "description": "Backend. kind=CLOTH: AUTO (default) uses GPU when supported, otherwise BLENDER. GPU replaces CLOTH with absolute keys in layer order. kind=FLUID: MANTAFLOW (default) or GPU (Baku pure-Rust + standalone WGSL 3D GPU liquid/smoke/fire solver with real wall adhesion, surface tension, viscosity, anisotropic Marching Cubes, OpenVDB .vdb). kind=RIGIDBODY or RIGID_BODY: AUTO (default), BULLET or GPU. GPU requires to_keyframes:true. AUTO uses Bullet for native caches and unsupported scenes."
+                        "description": "Backend. kind=CLOTH: AUTO (default) uses GPU when supported, otherwise BLENDER. GPU replaces CLOTH with absolute keys in layer order. kind=SOFT_BODY: AUTO (default) uses GPU when supported, otherwise BLENDER; GPU or BLENDER forces that backend. kind=FLUID: MANTAFLOW (default) or GPU (Baku pure-Rust + standalone WGSL 3D GPU liquid/smoke/fire solver with real wall adhesion, surface tension, viscosity, anisotropic Marching Cubes, OpenVDB .vdb). kind=RIGIDBODY or RIGID_BODY: AUTO (default), BULLET or GPU. GPU requires to_keyframes:true. AUTO uses Bullet for native caches and unsupported scenes."
                     },
                     "gpu_cloth": cloth_options(),
+                    "gpu_softbody": softbody_options(),
                     "rigid_preset": rigid_preset_schema(),
                     "gpu_fluid": {
                         "type": "object",
@@ -437,6 +440,62 @@ fn cloth_options() -> Value {
         "self_distance":{"type":"number","description":"Particle spacing in metres; zero disables self contact."},
         "budget_mb":{"type":"integer","description":"Combined GPU buffer budget in MiB."}
     }})
+}
+
+fn softbody_options() -> Value {
+    json!({"type":"object","additionalProperties":false,
+    "description":"Use ba.softbody.solve({objects,frames,preset}) or ba softbody solve; see softbody.presets. Solver AUTO (default) uses GPU when supported, otherwise BLENDER; GPU or BLENDER forces that backend. Bakes soft-body motion to absolute keys, disables upstream modifiers and removes SOFT_BODY for portable rendering. Save the result as a new file.",
+    "properties":{
+        "preset":{"type":"string","enum":["flesh","muscle","cushion_foam","silicone_rubber","jelly","firm_rubber"]},
+        "density":{"type":"number","description":"Material density in kg/m³."},
+        "youngs_modulus":{"type":"number","description":"Young's modulus in Pa."},
+        "poisson_ratio":{"type":"number","description":"Poisson ratio."},
+        "damping":{"type":"number","description":"Velocity damping."},
+        "friction":{"type":"number","description":"Surface friction coefficient."},
+        "goal_stiffness":{"type":"number","minimum":0,"maximum":1,"description":"Goal stiffness from 0 to 1."},
+        "resolution":{"type":"integer","minimum":1,"maximum":40},
+        "thickness":{"type":"number","description":"Total external contact gap in metres."},
+        "substeps":{"type":"integer","minimum":8,"maximum":20},
+        "iterations":{"type":"integer","minimum":1,"maximum":8},
+        "budget_mb":{"type":"integer","description":"Combined GPU buffer budget in MiB."}
+    }})
+}
+
+pub fn softbody_functions() -> Vec<CommandSpec> {
+    let mut solve = specs().remove(0);
+    solve.name = "softbody.solve".into();
+    solve.category = "softbody".into();
+    solve.summary="Bake soft bodies such as flesh, muscle, foam and rubber in layer order. ba softbody solve --objects '[\"Blob\"]' or ba.softbody.solve({objects:['Blob'],preset:'flesh'}).".into();
+    solve.description = softbody_options()["description"].as_str().unwrap().into();
+    let mut schema = softbody_options();
+    schema["properties"]["solver"] = json!({"type":"string","enum":["AUTO","GPU","BLENDER"],"default":"AUTO","description":"Soft-body backend. AUTO (default) uses GPU when supported, otherwise BLENDER; GPU or BLENDER forces that backend."});
+    schema["properties"]["frames"] = json!({"type":"integer","minimum":1,"maximum":10000,"description":"Number of frames from frame_start, or the start of the scene. Use instead of frame_end."});
+    for key in ["frame_start", "frame_end", "objects", "overwrite"] {
+        schema["properties"][key] = solve.params_schema["properties"][key].clone();
+    }
+    solve.params_schema = schema;
+    solve.side_effects =
+        "Adds shape keys, disables upstream modifiers and removes SOFT_BODY.".into();
+    solve.examples = vec![CommandExample {
+        params: json!({"objects":["Blob"],"preset":"flesh"}),
+        note: "Soft body preset".into(),
+    }];
+    let presets = CommandSpec {
+        name: "softbody.presets".into(),
+        category: "softbody".into(),
+        summary: "List physical soft-body presets without opening a GPU.".into(),
+        description: "ba softbody presets or ba.softbody.presets()".into(),
+        side_effects: "None.".into(),
+        cost_hint: "Constant.".into(),
+        params_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+        result_schema: json!({"type":"array","items":{"type":"object"}}),
+        examples: vec![],
+        mutating: false,
+        scene_write: crate::schema::SceneWrite::Never,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    };
+    vec![solve, presets]
 }
 
 pub fn cloth_functions() -> Vec<CommandSpec> {

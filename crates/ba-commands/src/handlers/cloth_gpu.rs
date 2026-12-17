@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use std::time::Instant;
 
 mod colliders;
+pub(super) mod softbody;
 
 type Result<T> = std::result::Result<T, String>;
 #[derive(serde::Deserialize)]
@@ -223,6 +224,47 @@ impl Mesh {
     fn append(&self, faces: &mut Vec<Face>, offset: usize) {
         faces.extend(self.triangles.iter().map(|f| f.map(|i| i + offset as u32)));
     }
+    fn publish(
+        &mut self,
+        samples: &mut [Vec<Point>],
+        start: i32,
+        guard: &mut Restore,
+        label: &str,
+    ) -> Result<()> {
+        let ob = self.object;
+        let source = ob.ptr("data")?;
+        if source.opt("shape_keys")?.is_some() || source.int("users")? > 1 {
+            let copy = source.call("copy", &[])?;
+            guard
+                .originals
+                .push((ob, source, source.boolean("use_fake_user")?));
+            ob.set_ptr("data", Some(copy))?;
+            if copy.opt("shape_keys")?.is_some() {
+                ob.invoke("shape_key_clear")?;
+            }
+        }
+        ob.make("shape_key_add", &[Arg::Str("Basis"), Arg::Bool(false)])?;
+        guard.created.push(ob);
+        let data = ob.ptr("data")?;
+        let keys = data.ptr("shape_keys")?;
+        keys.set_bool("use_relative", false)?;
+        for (i, frame) in samples.iter_mut().enumerate() {
+            if jobs::is_cancelled() {
+                return Err(format!("{label} bake cancelled"));
+            }
+            let f = start + i as i32;
+            let key = ob.make(
+                "shape_key_add",
+                &[Arg::Str(&format!("Baku {label} {f}")), Arg::Bool(false)],
+            )?;
+            key.set_str("interpolation", "KEY_LINEAR")?;
+            key.ptr("data")?.put("co", frame.as_flattened_mut())?;
+            keys.write("eval_time", Arg::Num(key.num("frame")? as f64))?;
+            blender_sys::rna::keyframe_insert(keys.0, "eval_time", -1, Some(f as f64))
+                .map_err(|e| e.message)?;
+        }
+        data.invoke("update")
+    }
 }
 struct Layer {
     modifier: R,
@@ -268,41 +310,6 @@ impl Layer {
                 .collect(),
         );
         self.previous_sample = p;
-    }
-    fn publish(&mut self, start: i32, guard: &mut Restore) -> Result<()> {
-        let ob = self.mesh.object;
-        let source = ob.ptr("data")?;
-        if source.opt("shape_keys")?.is_some() || source.int("users")? > 1 {
-            let copy = source.call("copy", &[])?;
-            guard
-                .originals
-                .push((ob, source, source.boolean("use_fake_user")?));
-            ob.set_ptr("data", Some(copy))?;
-            if copy.opt("shape_keys")?.is_some() {
-                ob.invoke("shape_key_clear")?;
-            }
-        }
-        ob.make("shape_key_add", &[Arg::Str("Basis"), Arg::Bool(false)])?;
-        guard.created.push(ob);
-        let data = ob.ptr("data")?;
-        let keys = data.ptr("shape_keys")?;
-        keys.set_bool("use_relative", false)?;
-        for (i, frame) in self.samples.iter_mut().enumerate() {
-            if jobs::is_cancelled() {
-                return Err("Cloth bake cancelled".into());
-            }
-            let f = start + i as i32;
-            let key = ob.make(
-                "shape_key_add",
-                &[Arg::Str(&format!("Baku Cloth {f}")), Arg::Bool(false)],
-            )?;
-            key.set_str("interpolation", "KEY_LINEAR")?;
-            key.ptr("data")?.put("co", frame.as_flattened_mut())?;
-            keys.write("eval_time", Arg::Num(key.num("frame")? as f64))?;
-            blender_sys::rna::keyframe_insert(keys.0, "eval_time", -1, Some(f as f64))
-                .map_err(|e| e.message)?;
-        }
-        data.invoke("update")
     }
 }
 
@@ -612,7 +619,9 @@ fn run(
     let mut metrics = vec![];
     for layer in &mut layers {
         let write = Instant::now();
-        layer.publish(start, &mut guard)?;
+        layer
+            .mesh
+            .publish(&mut layer.samples, start, &mut guard, "Cloth")?;
         output_ms += write.elapsed().as_secs_f64() * 1000.;
         baked.push(json!({
             "object":layer.name, "objects":[layer.name], "kind":"CLOTH",

@@ -85,6 +85,7 @@ pub enum Invocation {
     /// answered locally so it never needs a Blender daemon or `libbaku.so`.
     Fluid(Vec<String>),
     ClothPresets,
+    SoftbodyPresets,
     /// "ba worker join|host|revoke": the render-farm pairing verbs (feature `farm`),
     /// answered before registry dispatch because they are not `ba-spec` commands.
     #[cfg(feature = "farm")]
@@ -421,6 +422,38 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
                 }
             }
         }
+        "softbody" | "softbody.solve" | "softbody.presets" => {
+            let sub = if command == "softbody" {
+                if rest.is_empty() {
+                    String::new()
+                } else {
+                    rest.remove(0)
+                }
+            } else {
+                command[9..].to_string()
+            };
+            match sub.as_str() {
+                "presets" if rest.is_empty() => Invocation::SoftbodyPresets,
+                "solve" => {
+                    rest.extend(["--kind".into(), "SOFT_BODY".into()]);
+                    if !rest
+                        .iter()
+                        .any(|a| a == "--solver" || a.starts_with("--solver="))
+                    {
+                        rest.extend(["--solver".into(), "AUTO".into()]);
+                    }
+                    Invocation::Run {
+                        cmd: "bake.physics".into(),
+                        args: rest,
+                    }
+                }
+                _ => {
+                    return Err(CliError::parse(
+                        "Usage: ba softbody presets | solve [--objects '[\"Blob\"]'] [--gpu_softbody '{\"preset\":\"flesh\"}'] [--solver AUTO|GPU|BLENDER]",
+                    ));
+                }
+            }
+        }
         "fluid" => Invocation::Fluid(rest),
         "rigid" => match rest.first().map(String::as_str) {
             None => Invocation::SubHelp(RIGID_USAGE),
@@ -582,6 +615,9 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
         ),
         "cloth" => {
             "Usage: ba cloth presets | solve [bake.physics options]. See ba describe cloth.solve and ba describe bake.physics.\n"
+        }
+        "softbody" => {
+            "Usage: ba softbody presets | solve [bake.physics options]. See ba describe softbody.solve and ba describe bake.physics.\n"
         }
         "fluid" => concat!(
             "Usage: ba fluid <presets|solve|bench> [OPTIONS]\n\n",

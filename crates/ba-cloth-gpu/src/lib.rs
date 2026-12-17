@@ -1,6 +1,7 @@
 //! World-space cloth, SI units. Samples include the supplied rest frame.
 //! Uses Baku's lazy, shared GPU device; topology and materials need no adapter.
 mod gpu;
+pub mod softbody;
 mod topology;
 pub use gpu::{BindVertex, PaletteMatrix, Solver};
 use serde::{Deserialize, Serialize};
@@ -91,9 +92,10 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, solid: bool) -> Result<()> {
+        let max_iterations = if solid { 8 } else { 2 };
         if !(8..=20).contains(&self.substeps)
-            || !(1..=2).contains(&self.iterations)
+            || !(1..=max_iterations).contains(&self.iterations)
             || !(1.0..=1000.).contains(&self.fps)
             || !(0.00001..=10.).contains(&self.thickness)
             || !(0.0..=10.).contains(&self.self_distance)
@@ -107,7 +109,9 @@ impl Settings {
                 .chain(&self.gravity)
                 .all(|x| x.abs() <= 1e4)
         {
-            return Err("invalid cloth settings (8–20 substeps, 1–2 iterations, SI units)".into());
+            return Err(format!(
+                "invalid XPBD settings (8–20 substeps, 1–{max_iterations} iterations, SI units)"
+            ));
         }
         Ok(())
     }

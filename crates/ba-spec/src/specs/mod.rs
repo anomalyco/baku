@@ -61,6 +61,7 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
 pub fn script_functions() -> Vec<CommandSpec> {
     let mut functions = bulk::specs();
     functions.extend(bake::cloth_functions());
+    functions.extend(bake::softbody_functions());
     functions
 }
 

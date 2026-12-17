@@ -22,7 +22,54 @@ struct Step {
     counts: [u32; 4],
     batch: [u32; 4],
 }
-const SHADER: &str = include_str!("cloth.wgsl");
+const FABRIC: &str = concat!(include_str!("cloth.wgsl"), include_str!("fabric.wgsl"));
+const SOLID: &str = concat!(
+    include_str!("cloth.wgsl"),
+    include_str!("softbody/tet.wgsl")
+);
+
+pub(crate) struct Model {
+    pub inv: Vec<f32>,
+    pub batches: Vec<crate::topology::Batch>,
+    pub air: Point,
+    pub embedded: usize,
+}
+impl Model {
+    fn output_len(&self) -> usize {
+        if self.embedded == 0 {
+            self.inv.len()
+        } else {
+            self.embedded
+        }
+    }
+}
+
+pub(crate) struct Input<'a> {
+    pub model: Model,
+    pub initial: &'a [Point],
+    pub pins: &'a [f32],
+    pub rules: &'a [u8],
+    pub incident: &'a [u8],
+}
+struct Kernels {
+    predict: wgpu::ComputePipeline,
+    project: wgpu::ComputePipeline,
+    scatter: wgpu::ComputePipeline,
+
+    finish: wgpu::ComputePipeline,
+    transfer: Option<wgpu::ComputePipeline>,
+    cloth: Option<ClothKernels>,
+}
+struct ClothKernels {
+    resolve: wgpu::ComputePipeline,
+    freeze: wgpu::ComputePipeline,
+    hinge: wgpu::ComputePipeline,
+    strain: wgpu::ComputePipeline,
+    accelerate: wgpu::ComputePipeline,
+    refresh: wgpu::ComputePipeline,
+    polish: wgpu::ComputePipeline,
+    curvature: wgpu::ComputePipeline,
+}
 pub struct Solver {
     capture: wgpu::Buffer,
     capacity: usize,
@@ -31,7 +78,7 @@ pub struct Solver {
     pub readback_ms: f64,
     pub transfers: usize,
     context: Arc<GpuContext>,
-    topology: Topology,
+    model: Model,
     settings: Settings,
     faces: Vec<Face>,
     indices: wgpu::Buffer,
@@ -42,7 +89,7 @@ pub struct Solver {
     uniform: wgpu::Buffer,
     grid: wgpu::Buffer,
     bindings: wgpu::BindGroup,
-    pipelines: [wgpu::ComputePipeline; 12],
+    pipelines: Kernels,
     buckets: u32,
     stride: usize,
     pub bytes: u64,
@@ -55,38 +102,66 @@ impl Solver {
         body: &[Point],
         triangles: &[Face],
     ) -> Result<Self> {
-        settings.validate()?;
+        let f = topology.fabric;
+        Self::build(
+            Input {
+                model: Model {
+                    inv: topology.inv,
+                    batches: topology.batches,
+                    air: [f.drag, f.lift, f.friction],
+                    embedded: 0,
+                },
+                initial: &topology.rest,
+                pins: &topology.pins,
+                rules: cast_slice(&topology.constraints),
+                incident: cast_slice(&topology.incident),
+            },
+            settings,
+            body,
+            triangles,
+        )
+    }
+    pub(crate) fn build(
+        input: Input<'_>,
+        settings: Settings,
+        body: &[Point],
+        triangles: &[Face],
+    ) -> Result<Self> {
+        let model = input.model;
+        let solid = model.embedded != 0;
+        settings.validate(solid)?;
+        let output = model.output_len();
         if body.len() > 2_000_000 || triangles.len() > 4_000_000 {
             return Err("collider too large".into());
         }
         points(body, body.len())?;
         faces(triangles, body.len())?;
-        let n = topology.rest.len();
+        let n = model.inv.len();
         let m = triangles.len();
         let buckets = (n.max(m) * 2).next_power_of_two();
         let grid_words = 3 * buckets + n + 8 * m;
         let steps = settings.substeps as usize
-            * (1 + settings.iterations as usize * topology.batches.len());
+            * (1 + settings.iterations.min(2) as usize * model.batches.len());
         let sizes = [
             n * 48,
-            topology.constraints.len() * size_of::<crate::topology::Constraint>(),
+            input.rules.len(),
             (n + body.len()) * 32,
-            topology.incident.len() * 4,
+            input.incident.len(),
             m.max(1) * 16,
             grid_words * 4,
-            n * 16,
+            n.max(output) * 16,
             n * 16,
         ];
         let budget = u64::from(settings.budget_mb.min(2048)) << 20;
         // Stage compact positions plus the validity flag. Limit any single
         // readback to 16 MiB and account for both GPU and staging copies.
-        let capacity = (16 * 1024 * 1024 / (16 * n)).clamp(1, 16);
-        let capture_bytes = capacity * 16 * n;
+        let capacity = (16 * 1024 * 1024 / (16 * output)).clamp(1, 16);
+        let capture_bytes = capacity * 16 * output;
         let required = |stride: usize| {
             (sizes.iter().sum::<usize>() + steps * stride + 2 * capture_bytes) as u64
         };
         if required(256) > budget {
-            return Err("cloth VRAM budget exceeded".into());
+            return Err("XPBD VRAM budget exceeded".into());
         }
         let context = GpuContext::acquire().map_err(|e| e.to_string())?;
         let device = &context.device;
@@ -94,7 +169,7 @@ impl Solver {
         let stride =
             size_of::<Step>().next_multiple_of(limit.min_uniform_buffer_offset_alignment as usize);
         let bytes = required(stride);
-        if n.max(m).div_ceil(128) > limit.max_compute_workgroups_per_dimension as usize
+        if n.max(m).max(output).div_ceil(128) > limit.max_compute_workgroups_per_dimension as usize
             || bytes > budget
             || limit.max_storage_buffers_per_shader_stage < 8
             || sizes.iter().any(|&s| {
@@ -105,20 +180,20 @@ impl Solver {
             })
             || (steps * stride) as u64 > limit.max_buffer_size
         {
-            return Err("cloth allocation exceeds GPU limits".into());
+            return Err("XPBD allocation exceeds GPU limits".into());
         }
-        let particles: Vec<_> = topology
-            .rest
+        let particles: Vec<_> = input
+            .initial
             .iter()
             .enumerate()
-            .map(|(i, &p)| [pack(p, topology.inv[i]), pack(p, 0.), [0.; 4]])
+            .map(|(i, &p)| [pack(p, model.inv[i]), pack(p, 0.), [0.; 4]])
             .collect();
-        let motion: Vec<_> = topology
-            .rest
+        let motion: Vec<_> = input
+            .initial
             .iter()
             .chain(body)
             .enumerate()
-            .map(|(i, &p)| [pack(p, topology.pins.get(i).copied().unwrap_or(0.)); 2])
+            .map(|(i, &p)| [pack(p, input.pins.get(i).copied().unwrap_or(0.)); 2])
             .collect();
         let mut indices: Vec<_> = triangles.iter().map(|&[a, b, c]| [a, b, c, 0]).collect();
         if indices.is_empty() {
@@ -132,9 +207,9 @@ impl Solver {
             })
         };
         let particles = init("cloth vertices", cast_slice(&particles));
-        let rules = init("cloth constraints", cast_slice(&topology.constraints));
+        let rules = init("XPBD constraints", input.rules);
         let animation = init("cloth motion", cast_slice(&motion));
-        let incident = init("one ring", cast_slice(&topology.incident));
+        let incident = init("mesh connectivity", input.incident);
         let collider = init("body triangles", cast_slice(&indices));
         let alloc = |size, usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -194,22 +269,8 @@ impl Solver {
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
-        let shader = context.create_shader("cloth", SHADER);
-        let pipelines = [
-            "freeze",
-            "predict",
-            "distance_rule",
-            "hinge",
-            "scatter",
-            "resolve",
-            "strain",
-            "finish",
-            "accelerate",
-            "refresh",
-            "polish",
-            "curvature",
-        ]
-        .map(|name| {
+        let shader = context.create_shader("XPBD", if solid { SOLID } else { FABRIC });
+        let kernel = |name| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(name),
                 layout: Some(&layout),
@@ -218,7 +279,25 @@ impl Solver {
                 compilation_options: Default::default(),
                 cache: None,
             })
-        });
+        };
+        let pipelines = Kernels {
+            predict: kernel("predict"),
+            project: kernel(if solid { "tetra" } else { "distance_rule" }),
+            scatter: kernel("scatter"),
+
+            finish: kernel("finish"),
+            transfer: solid.then(|| kernel("embed")),
+            cloth: (!solid).then(|| ClothKernels {
+                resolve: kernel("resolve"),
+                freeze: kernel("freeze"),
+                hinge: kernel("hinge"),
+                strain: kernel("strain"),
+                accelerate: kernel("accelerate"),
+                refresh: kernel("refresh"),
+                polish: kernel("polish"),
+                curvature: kernel("curvature"),
+            }),
+        };
         Ok(Self {
             capture,
             capacity,
@@ -227,7 +306,7 @@ impl Solver {
             readback_ms: 0.,
             transfers: 0,
             context,
-            topology,
+            model,
             settings,
             faces: triangles.to_vec(),
             indices: collider,
@@ -265,7 +344,7 @@ impl Solver {
         self.enqueue(targets, body)?;
         let mut frame = self.drain()?.remove(0);
         if !self.settings.relax_pins {
-            for (i, &inv) in self.topology.inv.iter().enumerate() {
+            for (i, &inv) in self.model.inv.iter().enumerate() {
                 // Backends may flush subnormal coordinates in arithmetic.
                 if inv == 0. {
                     frame[i] = targets[i];
@@ -311,9 +390,10 @@ impl Solver {
         if self.queued >= self.capacity {
             return Err("Cloth capture window full".into());
         }
-        let n = self.topology.rest.len();
+        let n = self.model.inv.len();
         let s = self.settings;
-        let f = self.topology.fabric;
+        let [drag, lift, friction] = self.model.air;
+        let embedded = self.model.embedded as u32;
         points(targets, n)?;
         let skin_count = self.skin.as_ref().map_or(0, |s| s.vertices);
         let tail = n + skin_count;
@@ -344,7 +424,8 @@ impl Solver {
         }
         let steps = s.substeps as f32;
         let dt = 1. / (s.fps * steps);
-        let band = s.thickness * 2. + travel / steps;
+        let band =
+            s.thickness * 2. + travel / steps + if embedded > 0 { dt * s.speed_limit } else { 0. };
         let pitch = 1.001 * (span + 2. * band);
         let q = &self.context.queue;
         let now = std::time::Instant::now();
@@ -381,7 +462,7 @@ impl Solver {
             let mut step = Step {
                 gravity: pack(s.gravity, dt),
                 wind: pack(s.wind, (-dt * s.damping).exp()),
-                air: [f.drag, f.lift, f.friction, s.speed_limit],
+                air: [drag, lift, friction, s.speed_limit],
                 distances: [s.thickness, s.self_distance, s.pin_compliance, pitch],
                 time: [
                     (k + 1) as f32 / steps,
@@ -390,7 +471,7 @@ impl Solver {
                     if s.relax_pins { 1. } else { 0. },
                 ],
                 counts: [count, bodies, self.buckets - 1, 0],
-                batch: [0; 4],
+                batch: [0, 0, embedded, 0],
             };
             encoder.clear_buffer(&self.grid, 0, Some(12 * u64::from(self.buckets)));
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -399,57 +480,77 @@ impl Solver {
             });
             let base = push(&step);
             pass.set_bind_group(0, &self.bindings, &[base]);
-            for p in &self.pipelines[..2] {
-                pass.set_pipeline(p);
+            if let Some(c) = &self.pipelines.cloth {
+                pass.set_pipeline(&c.freeze);
                 pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
             }
+            pass.set_pipeline(&self.pipelines.predict);
+            pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
             let first_batch = base + self.stride as u32;
             for sweep in 0..s.iterations {
                 step.counts[3] = sweep;
                 let mut current = None;
-                for b in &self.topology.batches {
+                for (index, b) in self.model.batches.iter().enumerate() {
                     if current != Some(b.bend) {
-                        let stage = match (b.bend, s.relax_pins) {
-                            (false, _) => 2,
-                            (true, false) => 3,
-                            (true, true) => 11,
+                        let kernel = match (&self.pipelines.cloth, b.bend, s.relax_pins) {
+                            (Some(c), true, true) => &c.curvature,
+                            (Some(c), true, false) => &c.hinge,
+                            _ => &self.pipelines.project,
                         };
-                        pass.set_pipeline(&self.pipelines[stage]);
+                        pass.set_pipeline(kernel);
                         current = Some(b.bend);
                     }
-                    step.batch = [b.start, b.count, 0, 0];
-                    pass.set_bind_group(0, &self.bindings, &[push(&step)]);
+                    step.batch = [b.start, b.count, embedded, 0];
+                    // All sweeps after multiplier reset share uniforms.
+                    let offset = if sweep < 2 {
+                        push(&step)
+                    } else {
+                        first_batch + ((self.model.batches.len() + index) * self.stride) as u32
+                    };
+                    pass.set_bind_group(0, &self.bindings, &[offset]);
                     pass.dispatch_workgroups(b.count.div_ceil(128), 1, 1);
                 }
             }
-            pass.set_pipeline(&self.pipelines[4]);
-            pass.dispatch_workgroups(count.max(bodies).div_ceil(128), 1, 1);
-            pass.set_pipeline(&self.pipelines[5]);
-            pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
-            if s.relax_pins {
-                pass.set_pipeline(&self.pipelines[6]);
+            // Solids need only the moving triangle grid. There are no
+            // neighbor reads: resolve each contact directly in finish.
+            let grid_count = if embedded != 0 {
+                bodies
+            } else {
+                count.max(bodies)
+            };
+            if grid_count != 0 {
+                pass.set_pipeline(&self.pipelines.scatter);
+                pass.dispatch_workgroups(grid_count.div_ceil(128), 1, 1);
+            }
+            if let Some(c) = &self.pipelines.cloth {
+                pass.set_pipeline(&c.resolve);
+                pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
+            }
+            if let Some(c) = &self.pipelines.cloth
+                && s.relax_pins
+            {
+                pass.set_pipeline(&c.strain);
                 // Only the output pose needs a converged envelope. Between
                 // substeps a few local sweeps are enough to bound predictor drift.
                 let final_step = k + 1 == s.substeps;
                 let rounds = if final_step { 920 } else { 6 };
                 for j in 0..rounds {
                     if final_step && j == rounds - 80 {
-                        pass.set_pipeline(&self.pipelines[10]);
+                        pass.set_pipeline(&c.polish);
                     } else if final_step && j < rounds - 84 {
                         // Restart momentum at a refreshed contact plane.
-                        let stage = if j == 0 {
-                            0
+                        pass.set_pipeline(if j == 0 {
+                            &c.freeze
                         } else if j % 64 == 0 && bodies > 0 {
-                            9
+                            &c.refresh
                         } else {
-                            8
-                        };
-                        pass.set_pipeline(&self.pipelines[stage]);
+                            &c.accelerate
+                        });
                         pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
-                        pass.set_pipeline(&self.pipelines[6]);
+                        pass.set_pipeline(&c.strain);
                     }
                     for (idx, b) in self
-                        .topology
+                        .model
                         .batches
                         .iter()
                         .take_while(|b| !b.bend)
@@ -464,10 +565,16 @@ impl Solver {
                     }
                 }
             }
-            pass.set_pipeline(&self.pipelines[7]);
+            pass.set_pipeline(&self.pipelines.finish);
             pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
+            if k + 1 == s.substeps
+                && let Some(kernel) = &self.pipelines.transfer
+            {
+                pass.set_pipeline(kernel);
+                pass.dispatch_workgroups(embedded.div_ceil(128), 1, 1);
+            }
         }
-        let size = (n * 16) as u64;
+        let size = (self.model.output_len() * 16) as u64;
         encoder.copy_buffer_to_buffer(
             &self.snapshot,
             0,
@@ -487,7 +594,7 @@ impl Solver {
             return Ok(vec![]);
         }
         let now = std::time::Instant::now();
-        let n = self.topology.rest.len();
+        let n = self.model.output_len();
         let data = self
             .context
             .read_buffer_typed::<V>(&self.capture, n * self.queued)
@@ -497,11 +604,11 @@ impl Solver {
         self.transfers += 1;
         if data.iter().any(|p| p[3] == 2.) {
             return Err(
-                "Cloth contact grid overloaded; split dense or overlapping colliders".into(),
+                "XPBD contact grid overloaded; split dense or overlapping colliders".into(),
             );
         }
         if data.iter().any(|p| p[3] != 0.) {
-            return Err("unstable cloth state; refusing to bake".into());
+            return Err("unstable XPBD state; refusing to bake".into());
         }
         Ok(data
             .chunks_exact(n)

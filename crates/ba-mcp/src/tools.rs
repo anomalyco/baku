@@ -491,13 +491,14 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
         // backend controls are discoverable through ba_describe / ba_exec.
         if matches!(spec.name.as_str(), "bake.physics" | "bake.clear") {
             if let Some(kinds) = props.get_mut("kind").and_then(|p| p["enum"].as_array_mut()) {
-                kinds.retain(|k| k != "RIGID_BODY");
+                kinds.retain(|k| k != "RIGID_BODY" && k != "SOFT_BODY");
             }
             if let Some(solver) = props.get_mut("solver") {
                 solver["enum"] = json!(["MANTAFLOW", "GPU"]);
             }
             props.remove("rigid_preset");
             props.remove("gpu_cloth");
+            props.remove("gpu_softbody");
         }
         // Full ba_describe documents custom perspectives and opt-in policies.
         // The open schema accepts them without growing every tools/list.
@@ -582,6 +583,7 @@ pub fn output_schema(spec: &CommandSpec) -> Value {
         }
         if spec.name == "bake.physics" {
             props.remove("gpu_cloth");
+            props.remove("gpu_softbody");
             props.remove("solver_used");
             props.remove("fallback_reason");
         }

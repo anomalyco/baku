@@ -7,14 +7,12 @@ struct Step {
     distances: vec4f, // outer, self, pin compliance, collider cell
     time: vec4f, // current and previous fraction, collider band, unused
     counts: vec4u, // cloth count, collider face count, hash mask, sweep
-    batch: vec4u, // offset, length
+    batch: vec4u, // offset, length, embedded vertex count (zero for cloth)
 }
 struct Particle { p: vec4f, prev: vec4f, vel: vec4f }
 struct Motion { a: vec4f, b: vec4f }
-struct Constraint { ids: vec4u, fit:vec4f, data: vec4f }
 @group(0) @binding(0) var<uniform> u: Step;
 @group(0) @binding(1) var<storage,read_write> particles: array<Particle>;
-@group(0) @binding(2) var<storage,read_write> rules: array<Constraint>;
 @group(0) @binding(3) var<storage,read> motion: array<Motion>;
 @group(0) @binding(4) var<storage,read> incident: array<u32>;
 @group(0) @binding(5) var<storage,read> faces: array<vec4u>;
@@ -53,12 +51,14 @@ fn predict(@builtin(global_invocation_id) gid:vec3u){
     let vel=particles[i].vel.xyz;
     let rel=u.wind.xyz-vel;
     var force=vec3f(0.);
-    for(var k=incident[i];k<incident[i+1u];k+=2u){
-        let area=cross(snap[incident[k]].xyz-p.xyz,snap[incident[k+1u]].xyz-p.xyz);
-        let normal=unit(area);
-        let vn=dot(rel,normal);
-        // Half air density * one third of the triangle's area.
-        force+=0.102*length(area)*abs(vn)*(u.air.x*rel+u.air.y*(vn*normal-rel));
+    if u.batch.z==0u {
+        for(var k=incident[i];k<incident[i+1u];k+=2u){
+            let area=cross(snap[incident[k]].xyz-p.xyz,snap[incident[k+1u]].xyz-p.xyz);
+            let normal=unit(area);
+            let vn=dot(rel,normal);
+            // Half air density * one third of the triangle's area.
+            force+=0.102*length(area)*abs(vn)*(u.air.x*rel+u.air.y*(vn*normal-rel));
+        }
     }
     let v=vel*u.wind.w+dt*u.gravity.xyz+cap(dt*p.w*force,length(rel));
     let pin=motion[i].a.w;
@@ -66,6 +66,7 @@ fn predict(@builtin(global_invocation_id) gid:vec3u){
     let blend=weight/max(weight+u.distances.z*(1.-pin),1e-20);
     let inertial=p.xyz+dt*cap(v,u.air.w);
     var predicted=inertial+cap(blend*(goal-inertial),select(1e6,0.000125,u.time.w>0.));
+    if u.batch.z!=0u {put(i,predicted);return;}
     let tether=incident[u.counts.x]+2u*i;
     let fixed=incident[tether];
     if fixed!=0xffffffffu && u.time.w==0. {
@@ -74,82 +75,6 @@ fn predict(@builtin(global_invocation_id) gid:vec3u){
     }
     put(i,predicted);
 }
-fn multiplier(i:u32,c:f32,w:f32,compliance:f32)->f32 {
-    let alpha=compliance/(u.gravity.w*u.gravity.w);
-    let prior=select(rules[i].data.z,0.,u.counts.w==0u);
-    let dl=(-c-alpha*prior)/max(w+alpha,1e-20);
-    rules[i].data.z=prior+dl;
-    return dl;
-}
-@compute @workgroup_size(128)
-fn distance_rule(@builtin(global_invocation_id) gid:vec3u){
-    if gid.x>=u.batch.y {return;}
-    let i=gid.x+u.batch.x;
-    let ids=rules[i].ids;
-    let a=particles[ids.x].p;
-    let b=particles[ids.y].p;
-    let d=a.xyz-b.xyz;
-    let len=length(d);
-    if len<1e-9 || a.w+b.w==0. {rules[i].data.z=0.;return;}
-    let delta=d*(multiplier(i,len-rules[i].data.x,a.w+b.w,rules[i].data.y)/len);
-    put(ids.x,a.xyz+a.w*delta);
-    put(ids.y,b.xyz-b.w*delta);
-}
-@compute @workgroup_size(128)
-fn hinge(@builtin(global_invocation_id) gid:vec3u){
-    if gid.x>=u.batch.y {return;}
-    let i=gid.x+u.batch.x;
-    let ids=rules[i].ids;
-    let a=particles[ids.x].p;
-    let b=particles[ids.y].p;
-    let c=particles[ids.z].p;
-    let d=particles[ids.w].p;
-    let edge=b.xyz-a.xyz;
-    let l=cross(edge,c.xyz-a.xyz);
-    let r=cross(d.xyz-a.xyz,edge);
-    let e2=dot(edge,edge);
-    if min(dot(l,l),dot(r,r))<1e-22 || e2<1e-16 {rules[i].data.z=0.;return;}
-    let len=sqrt(e2);
-    let angle=atan2(dot(edge/len,cross(l,r)),dot(l,r));
-    var err=angle-rules[i].data.x;
-    err-=6.283185307*round(err*0.159154943);
-    let gc=-len*l/dot(l,l);
-    let gd=-len*r/dot(r,r);
-    let gb=-(dot(c.xyz-a.xyz,edge)*gc+dot(d.xyz-a.xyz,edge)*gd)/e2;
-    let ga=-gb-gc-gd;
-    let w=a.w*dot(ga,ga)+b.w*dot(gb,gb)+c.w*dot(gc,gc)+d.w*dot(gd,gd);
-    if w==0. {return;}
-    let dl=multiplier(i,err,w,rules[i].data.y);
-    put(ids.x,a.xyz+a.w*dl*ga);
-    put(ids.y,b.xyz+b.w*dl*gb);
-    put(ids.z,c.xyz+c.w*dl*gc);
-    put(ids.w,d.xyz+d.w*dl*gd);
-}
-
-// The angular gradient is ill-conditioned at folded, nearly flat
-// triangles. On a yielding fit use the norm of the rest stencil instead.
-@compute @workgroup_size(128)
-fn curvature(@builtin(global_invocation_id) gid:vec3u){
-    if gid.x>=u.batch.y {return;}
-    let i=gid.x+u.batch.x;
-    let ids=rules[i].ids;
-    let a=particles[ids.x].p;
-    let b=particles[ids.y].p;
-    let c=particles[ids.z].p;
-    let d=particles[ids.w].p;
-    let fit=rules[i].fit;
-    let w=vec4f(-1.-fit.x,fit.x,fit.y,1.-fit.y);
-    let delta=w.y*(b.xyz-a.xyz)+w.z*(c.xyz-a.xyz)+w.w*(d.xyz-a.xyz);
-    let len=length(delta);
-    let denom=dot(vec4f(a.w,b.w,c.w,d.w),w*w);
-    if len<1e-9 || denom==0. {rules[i].data.z=0.;return;}
-    let change=(multiplier(i,len-fit.w,denom,fit.z)/len)*delta;
-    put(ids.x,a.xyz+(a.w*w.x)*change);
-    put(ids.y,b.xyz+(b.w*w.y)*change);
-    put(ids.z,c.xyz+(c.w*w.z)*change);
-    put(ids.w,d.xyz+(d.w*w.w)*change);
-}
-
 // Zero terminates a chain. Scatter order is arbitrary; reductions below
 // choose one closest feature with a stable integer tie-break, never a sum.
 fn hash(cell:vec3i)->u32 {
@@ -165,7 +90,7 @@ fn link(idx:u32)->u32 {return 3u*(u.counts.z+1u)+idx;}
 @compute @workgroup_size(128)
 fn scatter(@builtin(global_invocation_id) gid:vec3u){
     let i=gid.x;
-    if i<u.counts.x {
+    if i<u.counts.x && u.batch.z==0u {
         let p=particles[i].p;
         snap[i]=p;
         if u.distances.y>0. {
@@ -341,6 +266,7 @@ fn contact(i:u32,p:vec3f,prev:vec3f)->vec3f{
     if depth<=0. {return p;}
     let dir=axis;
     let correction=dir*depth-slip(diff-(prev-old),dir,depth);
+    if u.batch.z!=0u {return p+correction;}
     return p+cap(correction,0.8*u.distances.x);
 }
 @compute @workgroup_size(128)
@@ -360,29 +286,15 @@ fn project(i:u32,p:vec3f)->vec3f{
     let plane=planes[i];
     return p+plane.xyz*max(0.,plane.w-dot(plane.xyz,p));
 }
-// Unilateral envelope. The endpoints have equal mobility even across a
-// kinematic seam; otherwise two prescribed targets can make it infeasible.
-@compute @workgroup_size(128)
-fn strain(@builtin(global_invocation_id) gid:vec3u){
-    if gid.x>=u.batch.y {return;}
-    let rule=rules[gid.x+u.batch.x];
-    let a=particles[rule.ids.x].p.xyz;
-    let b=particles[rule.ids.y].p.xyz;
-    let d=b-a;
-    let limit=rule.data.x*1.037;
-    if dot(d,d)>limit*limit {
-        let offset=d*(0.5*(1.-limit*inverseSqrt(dot(d,d))));
-        put(rule.ids.x,project(rule.ids.x,a+offset));
-        put(rule.ids.y,project(rule.ids.y,b-offset));
-    }
-}
-
 @compute @workgroup_size(128)
 fn finish(@builtin(global_invocation_id) gid:vec3u){
     let i=gid.x;
     if i>=u.counts.x {return;}
     let prev=particles[i].prev.xyz;
     var p=particles[i].p.xyz;
+    if u.batch.z!=0u && u.counts.y>0u && particles[i].p.w>0. {
+        p=contact(i,p,prev);
+    }
     let valid=all(abs(p)<vec3f(1e7));
     p=select(prev,p,valid);
     var v=cap((p-prev)/u.gravity.w,u.air.w);
@@ -392,7 +304,10 @@ fn finish(@builtin(global_invocation_id) gid:vec3u){
         v=cap(support+cap(v-support,0.60),u.air.w);
     }
     particles[i].vel=vec4f(v,select(1.,particles[i].vel.w,valid));
-    snap[i]=vec4f(p,particles[i].vel.w);
+    if u.batch.z!=0u && particles[i].vel.w!=0. {
+        atomicMax(&grid[0],u32(particles[i].vel.w));
+    }
+    if u.batch.z==0u {snap[i]=vec4f(p,particles[i].vel.w);}
     put(i,p);
 }
 @compute @workgroup_size(128)
@@ -424,18 +339,4 @@ fn refresh(@builtin(global_invocation_id) gid:vec3u){
     let v=project(i,p);
     put(i,v);
     snap[i]=vec4f(v,particles[i].p.w);
-}
-@compute @workgroup_size(128)
-fn polish(@builtin(global_invocation_id) gid:vec3u){
-    if gid.x>=u.batch.y {return;}
-    let rule=rules[gid.x+u.batch.x];
-    let a=particles[rule.ids.x].p.xyz;
-    let b=particles[rule.ids.y].p.xyz;
-    let d=b-a;
-    let limit=rule.data.x*1.042;
-    if dot(d,d)>limit*limit {
-        let offset=d*(0.75*(1.-limit*inverseSqrt(dot(d,d))));
-        put(rule.ids.x,a+offset);
-        put(rule.ids.y,b-offset);
-    }
 }

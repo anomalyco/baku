@@ -548,3 +548,7 @@ fn all_test_files_are_registered_in_integration_rs() {
 #[cfg(feature = "script")]
 #[path = "cloth_gpu.rs"]
 mod cloth_gpu;
+
+#[cfg(feature = "script")]
+#[path = "softbody_gpu.rs"]
+mod softbody_gpu;

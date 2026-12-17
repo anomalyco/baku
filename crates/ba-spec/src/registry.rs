@@ -86,7 +86,9 @@ impl SpecRegistry {
 
     /// CLI aliases backed by script functions, not additional wire commands.
     pub fn cli_aliases(&self) -> impl Iterator<Item = &CommandSpec> {
-        self.functions.values().filter(|s| s.category == "cloth")
+        self.functions
+            .values()
+            .filter(|s| matches!(s.category.as_str(), "cloth" | "softbody"))
     }
 
     pub fn by_category(&self) -> BTreeMap<String, Vec<&CommandSpec>> {
