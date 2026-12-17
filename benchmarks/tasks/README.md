@@ -101,3 +101,17 @@ use `agent()` so the judge can open both images via `tools.read`; a text-only
 call with paths cannot see the images. Record the mapping privately before
 judging. Do not silently swap models, tally missing votes, or mix partial runs
 into a completed pair.
+
+### Reading the outcome
+
+Check **submissions**, not just assignment or time spent. In a failed directed
+arm, compare `task show` cards with the elapsed budget and each worker's last
+saved scene. A worker that keeps polishing until timeout cannot be reviewed.
+Reserve time for assembly in the brief; use a first-delivery deadline shorter
+than the worker lease. Compare scale and contact in the combined shot, not only
+the isolated previews. Higher triangle and material counts are not a visual win.
+
+After recovery an automatically restarted daemon may contain the factory cube.
+The scorer checks the saved file and PID before trusting render and lint
+measurements. An unavailable lint measurement is reported separately from a
+valid render, never as zero findings.
