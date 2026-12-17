@@ -635,10 +635,11 @@ fn ref_set(root: &mut Value, path: &[&str], value: Value) -> bool {
 
 /// The params `--json base` followed by `flags` mean, or None when they are an error.
 fn ref_params(
-    schema: &Value,
+    spec: &CommandSpec,
     base: Option<&Map<String, Value>>,
     flags: &[FlagUse],
 ) -> Option<Value> {
+    let schema = &spec.params_schema;
     let mut root = Value::Object(base.cloned().unwrap_or_default());
     for flag in flags {
         let slot = ref_slot(schema, &flag.path);
@@ -646,6 +647,16 @@ fn ref_params(
             Form::Bare if is_bool_slot(&slot) => Value::Bool(true),
             Form::Bare => return None,
             Form::Space if !is_bool_slot(&slot) && flag.raw.starts_with("--") => return None,
+            // `ba lint --help` accepts comma-separated issue codes as well as JSON arrays.
+            _ if spec.name == "scene.lint"
+                && flag.path == "suppress"
+                && !flag.raw.trim_start().starts_with('[') =>
+            {
+                flag.raw
+                    .split(',')
+                    .map(|code| Value::from(code.trim()))
+                    .collect()
+            }
             _ => ref_coerce(&flag.raw, &slot)?,
         };
         let path: Vec<&str> = flag.path.split('.').collect();
@@ -1903,7 +1914,7 @@ fn p_cli_3_typed_flag_coercion_every_command() {
         for case in &cases {
             let spec = spec_named(&case.command);
             let tokens = case.tokens();
-            let expected = ref_params(&spec.params_schema, case.base.as_ref(), &case.flags);
+            let expected = ref_params(spec, case.base.as_ref(), &case.flags);
             if sources(spec).len() == 1
                 && case
                     .flags
@@ -2490,7 +2501,7 @@ fn p_cli_4_json_base_and_typed_flags_merge_per_key() {
         let mut failures = Vec::new();
         for case in cases.iter().flatten() {
             let spec = spec_named(&case.command);
-            let expected = ref_params(&spec.params_schema, Some(&case.base), &case.flags);
+            let expected = ref_params(spec, Some(&case.base), &case.flags);
             cx.collect(if case.json_at < case.flags.len() {
                 "json before a flag"
             } else {
