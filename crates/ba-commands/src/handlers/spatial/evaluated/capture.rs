@@ -324,3 +324,37 @@ impl Geometry {
         Some(part.separated_gap(other.surface()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pose_error_envelope_keeps_the_true_nearest_triangle() {
+        // A deliberately wrong prediction puts the nearest face outside
+        // the radius seeded by its neighbour. Loose vertices aren't valid
+        // witnesses; distant triangles should still be removed.
+        let mesh = |xs: &[f64]| {
+            let mut g = Geometry::default();
+            for &x in xs {
+                let start = g.points.len();
+                g.points.extend([
+                    DVec3::new(x, 0., 0.),
+                    DVec3::new(x, 1., 0.),
+                    DVec3::new(x, 0., 1.),
+                ]);
+                g.faces.push([start, start + 1, start + 2]);
+            }
+            g
+        };
+        let mut rig = mesh(&[0.002, 0.003, 2., 3., 4., 5.]);
+        let target = mesh(&[0.]);
+        let mut prediction = rig.points.clone();
+        for p in &mut prediction[..3] {
+            p.x += 0.002;
+        }
+        rig.forecast = Forecast::new(prediction, &rig.points);
+        assert_eq!(rig.clipped_gap(&target), Some(0.002));
+        assert_eq!(rig.clipped_gap(&mesh(&[0.004])), None);
+    }
+}
