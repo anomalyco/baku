@@ -18,7 +18,8 @@
  */
 import { Vector, Matrix, Euler, Quaternion } from "mathutils";
 
-const __bl_specs = new Map();
+let __bl_specs;
+const __bl_parse = JSON.parse;
 const __bl_impls = new Map();
 let __bl_bpy = null;
 let __bl_frozen = false;
@@ -79,9 +80,7 @@ function __bl_install_specs(specs) {
   if (__bl_frozen) {
     throw new Error("bl_ops: the operator registry is closed; install_specs() runs once, at module evaluation");
   }
-  for (const spec of specs) {
-    __bl_specs.set(spec.id, spec);
-  }
+  __bl_specs = specs;
   __bl_frozen = true;
 }
 
@@ -123,6 +122,13 @@ function __bl_spec(id) {
   const spec = __bl_specs.get(id);
   if (spec === undefined) {
     throw new Error("bl_ops: no metadata for '" + id + "'");
+  }
+  // The registry is closed before user code runs. Decode each entry once
+  // with the original intrinsic, even if a program later replaces JSON.parse.
+  if (typeof spec === "string") {
+    const decoded = __bl_parse(spec);
+    __bl_specs.set(id, decoded);
+    return decoded;
   }
   return spec;
 }

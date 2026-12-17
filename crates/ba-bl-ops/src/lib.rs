@@ -1437,9 +1437,17 @@ pub fn js_module_source() -> String {
             out.push('\n');
         }
     }
-    out.push_str("__bl_install_specs(");
-    out.push_str(&specs_json());
-    out.push_str(");\n");
+    // Keep metadata out of the module's instruction stream. A run only needs to
+    // materialize the specs of the JS operators it actually calls.
+    out.push_str("__bl_install_specs(new Map([");
+    for spec in js_ops() {
+        out.push('[');
+        push_json_string(&mut out, spec.id);
+        out.push(',');
+        push_json_string(&mut out, &spec_json(spec));
+        out.push_str("],");
+    }
+    out.push_str("]));\n");
     let roots = installed_datafiles();
     out.push_str("__bl_install_datafiles([");
     for (i, root) in roots.iter().enumerate() {
@@ -1491,7 +1499,7 @@ fn installed_datafiles() -> Vec<String> {
         .collect()
 }
 
-/// The operator table as the JSON the JavaScript runtime installs: defaults, ranges and enum
+/// The complete operator table as JSON, including host operators: defaults, ranges and enum
 /// items included, so bpy.ops applies exactly stock's defaults.
 pub fn specs_json() -> String {
     let mut out = String::from("[");
@@ -1499,90 +1507,95 @@ pub fn specs_json() -> String {
         if index > 0 {
             out.push(',');
         }
-        out.push_str("{\"id\":");
-        push_json_string(&mut out, spec.id);
-        if spec.context_requirement == ContextRequirement::ObjectMode {
-            out.push_str(",\"object_mode\":true");
+        out.push_str(&spec_json(spec));
+    }
+    out.push(']');
+    out
+}
+
+fn spec_json(spec: &OpSpec) -> String {
+    let mut out = String::from("{\"id\":");
+    push_json_string(&mut out, spec.id);
+    if spec.context_requirement == ContextRequirement::ObjectMode {
+        out.push_str(",\"object_mode\":true");
+    }
+    out.push_str(",\"label\":");
+    push_json_string(&mut out, spec.label);
+    out.push_str(",\"description\":");
+    push_json_string(&mut out, spec.description);
+    out.push_str(",\"options\":[");
+    for (i, option) in spec.options.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
         }
+        push_json_string(&mut out, option);
+    }
+    out.push_str("],\"props\":[");
+    for (i, prop) in spec.props.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"name\":");
+        push_json_string(&mut out, prop.name);
         out.push_str(",\"label\":");
-        push_json_string(&mut out, spec.label);
+        push_json_string(&mut out, prop.label);
         out.push_str(",\"description\":");
-        push_json_string(&mut out, spec.description);
+        push_json_string(&mut out, prop.description);
+        out.push_str(",\"kind\":");
+        push_json_string(
+            &mut out,
+            match prop.kind {
+                PropKind::Bool => "bool",
+                PropKind::Int => "int",
+                PropKind::Float => "float",
+                PropKind::String => "string",
+                PropKind::Enum => "enum",
+                PropKind::Collection => "collection",
+            },
+        );
+        out.push_str(",\"subtype\":");
+        push_json_string(&mut out, prop.subtype);
+        out.push_str(&format!(
+            ",\"array_length\":{},\"is_enum_flag\":{},\"is_hidden\":{},\"is_required\":{}",
+            prop.array_length, prop.is_enum_flag, prop.is_hidden, prop.is_required
+        ));
+        out.push_str(",\"default\":");
+        push_json_default(&mut out, &prop.default);
+        for (key, value) in [
+            ("min", prop.min),
+            ("max", prop.max),
+            ("soft_min", prop.soft_min),
+            ("soft_max", prop.soft_max),
+        ] {
+            out.push_str(&format!(",\"{key}\":"));
+            match value {
+                Some(number) => out.push_str(&format!("{number}")),
+                None => out.push_str("null"),
+            }
+        }
         out.push_str(",\"options\":[");
-        for (i, option) in spec.options.iter().enumerate() {
+        for (i, option) in prop.options.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
             push_json_string(&mut out, option);
         }
-        out.push_str("],\"props\":[");
-        for (i, prop) in spec.props.iter().enumerate() {
+        out.push_str("],\"items\":[");
+        for (i, item) in prop.items.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str("{\"name\":");
-            push_json_string(&mut out, prop.name);
+            out.push_str("{\"id\":");
+            push_json_string(&mut out, item.id);
             out.push_str(",\"label\":");
-            push_json_string(&mut out, prop.label);
+            push_json_string(&mut out, item.label);
             out.push_str(",\"description\":");
-            push_json_string(&mut out, prop.description);
-            out.push_str(",\"kind\":");
-            push_json_string(
-                &mut out,
-                match prop.kind {
-                    PropKind::Bool => "bool",
-                    PropKind::Int => "int",
-                    PropKind::Float => "float",
-                    PropKind::String => "string",
-                    PropKind::Enum => "enum",
-                    PropKind::Collection => "collection",
-                },
-            );
-            out.push_str(",\"subtype\":");
-            push_json_string(&mut out, prop.subtype);
-            out.push_str(&format!(
-                ",\"array_length\":{},\"is_enum_flag\":{},\"is_hidden\":{},\"is_required\":{}",
-                prop.array_length, prop.is_enum_flag, prop.is_hidden, prop.is_required
-            ));
-            out.push_str(",\"default\":");
-            push_json_default(&mut out, &prop.default);
-            for (key, value) in [
-                ("min", prop.min),
-                ("max", prop.max),
-                ("soft_min", prop.soft_min),
-                ("soft_max", prop.soft_max),
-            ] {
-                out.push_str(&format!(",\"{key}\":"));
-                match value {
-                    Some(number) => out.push_str(&format!("{number}")),
-                    None => out.push_str("null"),
-                }
-            }
-            out.push_str(",\"options\":[");
-            for (i, option) in prop.options.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                push_json_string(&mut out, option);
-            }
-            out.push_str("],\"items\":[");
-            for (i, item) in prop.items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str("{\"id\":");
-                push_json_string(&mut out, item.id);
-                out.push_str(",\"label\":");
-                push_json_string(&mut out, item.label);
-                out.push_str(",\"description\":");
-                push_json_string(&mut out, item.description);
-                out.push('}');
-            }
-            out.push_str("]}");
+            push_json_string(&mut out, item.description);
+            out.push('}');
         }
         out.push_str("]}");
     }
-    out.push(']');
+    out.push_str("]}");
     out
 }
 

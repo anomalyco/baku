@@ -406,7 +406,7 @@ impl R {
 
     /// The number of typed values `width` per item covers, checked against the shim's `u32`
     /// count.
-    fn bulk_len(self, attr: &str, width: usize) -> Result<usize> {
+    pub(crate) fn bulk_len(self, attr: &str, width: usize) -> Result<usize> {
         let len = self.len()?;
         let count = len
             .checked_mul(width)

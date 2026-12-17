@@ -1130,3 +1130,31 @@ fn evaluated_reads_follow_same_script_moves_and_files_rollback() {
         assert!(!tmp.path().join("rejected").exists());
     });
 }
+
+#[test]
+fn repeated_entry_has_fresh_globals_parameters_and_operator_defaults() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let code = r#"
+            import {call} from 'bl_ops';
+            if (ba.bulk.marker || __rna.marker) throw Error('stale host bindings');
+            ba.bulk.marker = __rna.marker = true;
+            const parse = JSON.parse;
+            JSON.parse = () => { throw Error('user parser'); };
+            try {
+                call('mesh.primitive_torus_add', C, D, {unknown: 1});
+                throw Error('accepted unknown keyword');
+            } catch (e) {
+                if (!e.message.includes('unexpected keyword')) throw e;
+            } finally {
+                JSON.parse = parse;
+            }
+            bpy.ops.mesh.primitive_torus_add({major_segments: params.n, minor_segments: 4});
+            return C.active_object.data.vertices.length;
+        "#;
+        for n in [6, 8] {
+            let out = s.ok("script.run", json!({"code": code, "params": {"n": n}}));
+            assert_eq!(out["result"], json!(n * 4));
+        }
+    });
+}

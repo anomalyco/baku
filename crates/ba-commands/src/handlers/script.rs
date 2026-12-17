@@ -922,7 +922,7 @@ mod vm {
         LimitNames, Limits, Outcome, ProgramOptions, RunOutcome, Runtime, Suspender, TypedArray,
         TypedKind, Val,
     };
-    use psychoscript_std::modules::{ModuleError, Modules};
+    use psychoscript_std::modules::{ModuleError, Modules, PreparedEntry};
     use serde_json::{Map, json};
     use std::cell::Cell;
     use std::collections::BTreeMap;
@@ -1245,7 +1245,6 @@ mod vm {
 import { Vector as __Vector, Matrix as __Matrix, Euler as __Euler, Quaternion as __Quaternion, Color as __Color } from "mathutils";
 import { bind as __blops_bind, has as __blops_has, poll as __blops_poll, call as __blops_call, warnings as __blops_take_warnings, report_warning as __blops_report_warning } from "bl_ops";
 const __T = [];
-const __VP = new Map();
 const __CK = [];
 const __CG = function (k) { const n = +k; const e = Number.isInteger(n) && n >= -2147483648 && n <= 2147483647 && String(n) === k ? __rna.at(this.__h, n) : __rna.key(this.__h, k); return e < 0 ? undefined : __wrap(e); };
 const __CS = function (k, v) { if (/^[-]?\d+$/.test(String(k))) { __rna.cset(this.__h, Number(k), __unwrap(v)); return; } const e = new TypeError(this.__type + "['" + k + "'] = ...: collections are changed through their functions (new, link, remove, ...)"); e.code = "RNA_TYPE"; throw e; };
@@ -1376,7 +1375,7 @@ function __vmath(p, len, sub, rmode) {
     Object.defineProperty(p, "v", { configurable: true, get() { return __Color(this.toArray()).v; }, set(x) { const c = __Color(this.toArray()); c.v = x; write(this, c, 3); } });
   }
 }
-function __vec(o, i, len, key, sub, rmode) { let p = __VP.get(key); if (p === undefined) { p = Object.create(__VB); for (let n = 0; n < len; n++) { Object.defineProperty(p, n, { get() { return __rna.geti(this.__o, this.__i, n); }, set(v) { __rna.seti(this.__o, this.__i, n, v); } }); } if (sub !== "v") { Object.defineProperty(p, "length", { value: len }); } if (sub !== undefined) { __vmath(p, len, sub, rmode); } __VP.set(key, p); } const v = Object.create(p); v.__o = o; v.__i = i; if (sub === "u") { v.__u = undefined; } return Object.preventExtensions(v); }
+function __vec_proto(len, sub, rmode) { const p = Object.create(__VB); for (let n = 0; n < len; n++) { Object.defineProperty(p, n, { get() { return __rna.geti(this.__o, this.__i, n); }, set(v) { __rna.seti(this.__o, this.__i, n, v); } }); } if (sub !== "v") { Object.defineProperty(p, "length", { value: len }); } if (sub !== undefined) { __vmath(p, len, sub, rmode); } return p; }
 const __DB = {
   toArray() { return __rna.get(this.__o, this.__i); },
   [Symbol.iterator]() { return this.toArray()[Symbol.iterator](); },
@@ -1434,7 +1433,7 @@ function __args(name, names, args) {
 }
 function __proto(t) {
   const known = __T[t]; if (known !== undefined) { return known; }
-  const info = JSON.parse(__rna.type(t));
+  const info = __info(t);
   const p = Object.create(info.coll ? __CB : __SB);
   __CK[t] = info.coll;
   p.__names = info.props.map((d) => d[0]);
@@ -1444,7 +1443,18 @@ function __proto(t) {
     const kind = d[1]; const len = d[2]; const sub = d[4]; let get;
     if (kind === "p" || kind === "c") { get = function () { return __wrap(__rna.get(this.__h, i)); }; }
     else if (sub === "m") { get = function () { const h = this.__h; return __Matrix.__owned(() => __Matrix(__rna.get(h, i)).m, (a) => __rna.set(h, i, Array.from(a))); }; }
-    else if (len > 0) { const key = t * 65536 + i; get = function () { return __vec(this.__h, i, len, key, sub, rmode); }; }
+    else if (len > 0) {
+      // One lazy prototype per property, but a fresh live view on every read.
+      let proto;
+      get = function () {
+        if (proto === undefined) proto = __vec_proto(len, sub, rmode);
+        const v = Object.create(proto);
+        v.__o = this.__h;
+        v.__i = i;
+        if (sub === "u") v.__u = undefined;
+        return Object.preventExtensions(v);
+      };
+    }
     else if (len < 0) { get = function () { return __dvec(this.__h, i); }; }
     else { get = function () { return __rna.get(this.__h, i); }; }
     Object.defineProperty(p, d[0], { configurable: true, get, set(v) { __rna.set(this.__h, i, __unwrap(v)); } });
@@ -2556,6 +2566,38 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         })
     }
 
+    // The stub and the program form a single compilation unit. Only cache
+    // immutable bytecode for the last small entry, never a VM or a loader.
+    // prepare_entry still resolves and verifies every import on every run.
+    // Match both texts: equal lowered code alone need not have the same
+    // original source positions. Limits are installed afresh in execute.
+    fn compile_entry(
+        code: &str,
+        prepared: &PreparedEntry,
+        limits: Limits,
+    ) -> Result<Compiled, psychoscript::Diagnostic> {
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<(String, Compiled)>> = const { std::cell::RefCell::new(None) };
+        }
+        let compile = || prepared.compile(&Runtime::make().limits(limits));
+        if code.len() > 16 * 1024 || prepared.code().len() > 32 * 1024 {
+            return compile();
+        }
+        LAST.with_borrow_mut(|last| {
+            if let Some((source, cached)) = last
+                && source == code
+                && cached.code() == prepared.code()
+                && cached.line_offset() == prepared.line_offset()
+                && cached.is_typescript() == prepared.is_typescript()
+            {
+                return Ok(cached.clone());
+            }
+            let compiled = compile()?;
+            *last = Some((code.to_owned(), compiled.clone()));
+            Ok(compiled)
+        })
+    }
+
     pub(super) fn run(
         ctx: &mut CommandContext<'_>,
         params: &Value,
@@ -2810,17 +2852,15 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         };
         // Compiling prepared.code() as fresh source loses the PositionMap for
         // rewritten imports. PreparedEntry also carries the entry's TS mode.
-        let compiled = prepared
-            .compile(&Runtime::make().limits(limits))
-            .map_err(|diagnostic| {
-                prepare_error(
-                    ModuleError::Compile {
-                        name: "<program>".into(),
-                        diagnostic,
-                    },
-                    &shape,
-                )
-            })?;
+        let compiled = compile_entry(&code, &prepared, limits).map_err(|diagnostic| {
+            prepare_error(
+                ModuleError::Compile {
+                    name: "<program>".into(),
+                    diagnostic,
+                },
+                &shape,
+            )
+        })?;
         let prep_ms = started.elapsed();
         // Every command with a handler, except those that need the socket or would recurse, and
         // except what this origin may not run: a program a file carries gets the closed profile,
@@ -3663,8 +3703,13 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     ) -> Result<Option<Outcome>, CommandError> {
         let ext = ext_host_object(ext_binding.0, ext_binding.1, fs.0.clone());
         let fs = fs_object(fs.0, fs.1, &limits);
-        let fluid = fluid_host_object();
-        let bulk = bulk();
+        // These callbacks capture no per-run state. Their JS wrappers still
+        // belong to the fresh VM; policy, handles and budget come from ACTIVE.
+        static RNA: OnceLock<HostValue> = OnceLock::new();
+        static FLUID: OnceLock<HostValue> = OnceLock::new();
+        static BULK: OnceLock<HostValue> = OnceLock::new();
+        let fluid = FLUID.get_or_init(fluid_host_object);
+        let bulk = BULK.get_or_init(bulk);
         let mut ba = namespace("", commands);
         // Also ba.bulk: agents look for everything under ba.
         if let HostValue::Object(entries) = &mut ba {
@@ -3672,14 +3717,13 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             entries.push(("describe".into(), HostValue::Function(describe_fn())));
             entries.push(("search".into(), HostValue::Function(search_fn())));
         }
-        let data = HostValue::from_json(&data);
-        let rna = rna_functions();
+        let rna = RNA.get_or_init(rna_functions);
         let program = Runtime::make()
             .globals(move |_| {
                 [
                     ("ba", ba.clone()),
                     ("bulk", bulk.clone()),
-                    ("params", data.clone()),
+                    ("params", HostValue::from_json(&data)),
                     ("__rna", rna.clone()),
                     ("__ext", ext.clone()),
                     ("__fluid", fluid.clone()),
@@ -4665,6 +4709,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// The `ba` global: `ba.<category>.<command>(params)` for every callable command, as
     /// plain objects, so a name that is not a command reads as undefined.
     fn namespace(prefix: &str, commands: &[String]) -> HostValue {
+        // SpecRegistry lists its BTreeMap keys in order; filtering preserves it.
         let mut keys: Vec<&str> = commands
             .iter()
             .filter_map(|name| name.strip_prefix(prefix)?.split('.').next())
@@ -4674,7 +4719,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             keys.into_iter()
                 .map(|key| {
                     let name = format!("{prefix}{key}");
-                    let value = if commands.contains(&name) {
+                    let value = if commands.binary_search(&name).is_ok() {
                         HostValue::Function(command_fn(name))
                     } else {
                         namespace(&format!("{name}."), commands)
@@ -5971,11 +6016,12 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             return Ok(rna::Value::text_of(rna::STRING, text));
         }
         if cx.is_array(value) || cx.bytes(value).is_some() {
-            let len = cx
-                .get(value, "length")
-                .ok()
-                .and_then(Val::as_f64)
-                .unwrap_or(0.0) as u32;
+            let len = cx.array_len(value).map(|n| n as u32).unwrap_or_else(|| {
+                cx.get(value, "length")
+                    .ok()
+                    .and_then(Val::as_f64)
+                    .unwrap_or(0.0) as u32
+            });
             let mut numbers = Vec::with_capacity(len as usize);
             let mut names: Vec<String> = Vec::new();
             for i in 0..len {
@@ -7685,10 +7731,11 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 
     fn rna_key<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
         let h = number(cx, &args, 0)?;
-        let name = text_arg(cx, &args, 1)?;
-        Ok(Val::num(
-            shim(cx, rna::coll_get(h, 0, Some(&name)))?.unwrap_or(-1.0),
-        ))
+        let Some(name) = cx.text(args.get(1)) else {
+            return Err(rna_error(cx, "RNA binding: expected a string argument"));
+        };
+        let item = rna::coll_get(h, 0, Some(&name));
+        Ok(Val::num(shim(cx, item)?.unwrap_or(-1.0)))
     }
 
     fn rna_items<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {

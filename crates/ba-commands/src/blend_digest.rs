@@ -41,6 +41,7 @@ use sha2::{Digest as _, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hasher};
+use std::sync::{Arc, OnceLock};
 
 /// Datablocks whose content never reaches a render (window manager, screens, workspaces).
 const UI_CODES: [&[u8; 2]; 3] = [b"WM", b"SR", b"WS"];
@@ -1080,7 +1081,7 @@ impl<'a> Canon<'a> {
 /// The .blend structures both digests share: its blocks, SDNA and datablock grouping.
 struct Parsed<'a> {
     blocks: Vec<Block<'a>>,
-    dna: Sdna,
+    dna: Arc<Sdna>,
     groups: Vec<Group>,
     /// Datablock each block belongs to; usize::MAX for the SDNA and other loose blocks.
     owner: Vec<usize>,
@@ -1091,12 +1092,30 @@ struct Parsed<'a> {
     local_by_old: Vec<HashMap<u64, (usize, usize)>>,
 }
 
+// Exact saves made by one Blender build repeat the same type table. Share
+// just that immutable schema, never addresses, layouts with scene state, or
+// digests. A different DNA1 always takes the ordinary parser, even if the
+// header/version matches. Keep at most one normal-sized schema per process.
+fn shared_dna(bytes: &[u8]) -> Option<Arc<Sdna>> {
+    static CACHE: OnceLock<(Box<[u8]>, Arc<Sdna>)> = OnceLock::new();
+    if let Some((key, dna)) = CACHE.get()
+        && key.as_ref() == bytes
+    {
+        return Some(Arc::clone(dna));
+    }
+    let dna = Arc::new(Sdna::parse(bytes)?);
+    if bytes.len() <= 512 * 1024 && CACHE.get().is_none() {
+        let _ = CACHE.set((bytes.into(), Arc::clone(&dna)));
+    }
+    Some(dna)
+}
+
 fn parse_scene<'a>(bytes: &'a ExactSave<'_>) -> Result<Parsed<'a>, String> {
     let blocks = parse_blocks(bytes)?;
     let dna = blocks
         .iter()
         .find(|b| &b.code == b"DNA1")
-        .and_then(|b| Sdna::parse(&b.data))
+        .and_then(|b| shared_dna(&b.data))
         .ok_or("the .blend has no readable SDNA")?;
     let (name_off, name_len) = dna.member("ID", &["name"]).ok_or("SDNA lacks ID.name")?;
     let (flag_off, _) = dna.member("ID", &["flag"]).ok_or("SDNA lacks ID.flag")?;
