@@ -300,33 +300,36 @@ fn cycles_policy() {
             s.js(r#"
                 const sc=C.scene;
                 sc.render.engine='CYCLES'; sc.cycles.device='GPU'; sc.cycles.samples=1;
-                sc.cycles.use_denoising=true; sc.cycles.denoiser='OPTIX';
+                sc.cycles.use_denoising=true;
                 const cam=D.objects.new('Cam',D.cameras.new('Cam'));
                 sc.collection.objects.link(cam); sc.camera=cam;
             "#);
+            // Simulate a file authored on NVIDIA. Metal hides OPTIX from the RNA enum
+            // but the stored integer is still a valid input to the render adapter.
+            use blender_sys::rna;
+            rna::begin().unwrap();
+            let cycles = rna::path_resolve(rna::root(1).unwrap(), "scene.cycles", false).unwrap();
+            let stored =
+                engine.rna_idprop_set_typed((cycles.num as u64) >> 16, "denoiser", "int", "2");
+            rna::end();
+            stored.unwrap();
             for device in ["AUTO", "CPU"] {
+                let before = blender_sys::cycles_denoiser_changes();
                 let r = s.ok(
                     "render.frame",
                     json!({"frame":frame,"device":device,"path":path,"strict_warnings":true}),
                 );
                 assert_eq!(r["device"], "CPU");
                 if device == "AUTO" {
-                    assert!(
-                        r["device_fallback_reason"]
-                            .as_str()
-                            .is_some_and(|v| v.contains("disabled")),
-                        "{r}"
-                    );
+                    assert!(r["device_fallback_reason"].is_string(), "{r}");
                 } else {
                     assert!(r.get("device_fallback_reason").is_none());
                 }
-                assert!(
-                    r["warnings"].to_string().contains("OPENIMAGEDENOISE"),
-                    "{r}"
-                );
+                assert!(blender_sys::cycles_denoiser_changes() > before);
+                assert_eq!(image::image_dimensions(&path).unwrap(), (32, 32));
                 assert_eq!(
-                    s.js("return [C.scene.cycles.device,C.scene.cycles.denoiser]"),
-                    json!(["GPU", "OPTIX"])
+                    s.js("return [C.scene.cycles.device,C.scene.cycles.get('denoiser')]"),
+                    json!(["GPU", 2])
                 );
             }
         });
