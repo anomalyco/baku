@@ -1,4 +1,4 @@
-use crate::{Mesh, Mode, Modifier, Pass, Plan, armature, gpu, shrink};
+use crate::{Mesh, Mode, Modifier, Pass, Plan, TargetSpace, armature, gpu, shrink};
 use anyhow::{Result, ensure};
 use glam::Mat4;
 
@@ -8,9 +8,8 @@ pub struct Pose {
     /// Bone palette and rig-to-mesh transform per Armature. Use identity for
     /// palettes already expressed in mesh space.
     pub armatures: Vec<(Vec<Mat4>, Mat4)>,
-    /// Rigid transforms from each Shrinkwrap target's initial mesh-local
-    /// coordinates to its current mesh-local coordinates (initially identity).
-    pub targets: Vec<Mat4>,
+    /// Both directions of each Shrinkwrap target's rigid space transform.
+    pub targets: Vec<TargetSpace>,
 }
 
 #[derive(Default)]
@@ -44,7 +43,15 @@ impl Streams {
             palette.pack(bones, *space)?;
         }
         for (i, transform) in pose.targets.iter().enumerate() {
-            armature::validate_rigid(transform, 0, i)
+            let mut rigid = transform.to_mesh;
+            if rigid.determinant() < 0. {
+                rigid.x_axis = -rigid.x_axis;
+            }
+            ensure!(
+                transform.to_target.is_finite(),
+                "singular shrinkwrap target"
+            );
+            armature::validate_rigid(&rigid, 0, i)
                 .map_err(|_| anyhow::anyhow!("shrinkwrap target {i} requires a rigid transform"))?;
         }
         Ok(())
@@ -108,6 +115,19 @@ impl Resident {
     /// the supplied queue before encoding another pose for this instance:
     /// queue writes take effect at the start of the next submission.
     pub fn encode(&mut self, encoder: &mut wgpu::CommandEncoder, pose: &Pose) -> Result<()> {
+        if let Some(status) = self.ambiguity_status() {
+            encoder.clear_buffer(status, 0, None);
+        }
+        self.encode_accumulating(encoder, pose)
+    }
+
+    /// Like encode, but retain any earlier ambiguity in this admission batch.
+    /// Start each batch with encode and submit each pose separately.
+    pub fn encode_accumulating(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        pose: &Pose,
+    ) -> Result<()> {
         self.streams.pack(pose)?;
         for (table, palette) in &self.streams.armatures {
             self.batch
@@ -117,7 +137,10 @@ impl Resident {
             self.batch.write(
                 table,
                 offset,
-                bytemuck::bytes_of(&transform.to_cols_array()),
+                bytemuck::bytes_of(&[
+                    transform.to_target.to_cols_array(),
+                    transform.to_mesh.to_cols_array(),
+                ]),
             );
         }
         self.batch.encode(encoder, true);
@@ -162,7 +185,7 @@ mod tests {
         let scale = Mat4::from_scale(Vec3::splat(2.));
         let mut pose = Pose {
             armatures: vec![(vec![scale], Mat4::IDENTITY), (vec![Mat4::IDENTITY], scale)],
-            targets: vec![Mat4::from_rotation_y(0.2)],
+            targets: vec![Mat4::from_rotation_y(0.2).into()],
         };
         streams.pack(&pose).unwrap();
         for (table, palette) in &streams.armatures {
@@ -172,11 +195,11 @@ mod tests {
                 pass.data.len() as u64 * 4
             );
         }
-        for invalid in [scale, Mat4::NAN, Mat4::from_scale(Vec3::new(-1., 1., 1.))] {
-            pose.targets[0] = invalid;
+        for invalid in [scale, Mat4::NAN, Mat4::ZERO] {
+            pose.targets[0] = invalid.into();
             assert!(streams.pack(&pose).is_err());
         }
-        pose.targets[0] = Mat4::IDENTITY;
+        pose.targets[0] = Mat4::IDENTITY.into();
         pose.armatures[1].0[0] = scale;
         assert!(streams.pack(&pose).is_err());
         pose.armatures[1].0[0] = Mat4::IDENTITY;

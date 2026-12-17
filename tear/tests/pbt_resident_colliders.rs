@@ -73,7 +73,7 @@ fn moving_stack() {
             for dz in [0.0625, -0.125, 0.0625] {
                 let pose = Pose {
                     armatures: vec![(vec![bone], Mat4::IDENTITY)],
-                    targets: vec![Mat4::from_translation(Vec3::Z * dz)],
+                    targets: vec![Mat4::from_translation(Vec3::Z * dz).into()],
                 };
                 gpu.evaluate(pose, world, true).unwrap();
                 let result = gpu.read_positions().unwrap();
@@ -197,5 +197,61 @@ fn mixed_queued_sweeps() {
     .slow_case_ms(Some(20_000))
     .total_generation_timeout_ms(Some(240_000))
     .runs(12)
+    .check();
+}
+
+#[test]
+fn sticky_shrinkwrap_admission() {
+    if !ba_fluid_gpu::gpu_context::gpu_available() {
+        return;
+    }
+    let _hold = ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap();
+    property(r#gen::u32_range(1..=11), |_cx, late| {
+        let mut mesh = plane();
+        mesh.positions.truncate(3);
+        mesh.faces = vec![vec![0, 1, 2]];
+        mesh.edges = vec![[0, 1], [1, 2], [2, 0]];
+        let tri = |z| [[-4., -4., z], [4., -4., z], [0., 4., z]];
+        let stack = [Modifier::Shrinkwrap {
+            triangles: vec![tri(-0.0625), tri(0.0625)],
+            offset: 0.,
+        }];
+        let mut collider = Collider::new(3, Some((&mesh, &stack)), LIMIT).unwrap();
+        let pose = |z| Pose {
+            armatures: vec![],
+            targets: vec![Mat4::from_translation(Vec3::Z * z).into()],
+        };
+        let good = pose(0.03125);
+        let id = Mat4::IDENTITY;
+        collider.evaluate(good.clone(), id, true).unwrap();
+        let expected = collider.read_positions().unwrap();
+        let mut poses = vec![good.clone(); 12];
+        // The only near-tie may be followed by many clear frames.
+        poses[late as usize] = pose(1e-7);
+        let err = collider
+            .admit_take(poses, id, &expected, LIMIT)
+            .unwrap_err();
+        prop_assert!(err.contains("ambiguous SHRINKWRAP"));
+        prop_assert_eq!(collider.read_positions().unwrap(), expected.clone());
+        let mut wrong = expected.clone();
+        wrong[0][2] += 2e-6;
+        prop_assert!(
+            collider
+                .admit_take(vec![good.clone(); 12], id, &wrong, LIMIT)
+                .is_err()
+        );
+        collider
+            .admit_take(vec![good.clone(); 12], id, &expected, LIMIT)
+            .unwrap();
+        for _ in 0..11 {
+            collider.evaluate(good.clone(), id, true).unwrap();
+        }
+        prop_assert!(collider.evaluate(pose(0.), id, true).is_err());
+        prop_assert_eq!(collider.read_positions().unwrap(), expected);
+    })
+    .property_id("P-COLLIDER-3")
+    .title("A single ambiguous pose rejects a whole take without advancing the sweep")
+    .seed(0xc011_1de3)
+    .runs(16)
     .check();
 }

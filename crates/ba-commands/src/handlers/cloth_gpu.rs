@@ -494,6 +494,11 @@ fn run(
             ob.set_bool("hide_viewport", true)?;
         }
     }
+    let preflight = bodies.needs_admission();
+    if preflight {
+        bodies.mute(&mut guard, &live)?;
+        bodies.prepare(end, options.budget_mb)?;
+    }
     let graph = context.call("evaluated_depsgraph_get", &[])?;
     let mut layers = vec![];
     let mut bytes = bodies.bytes;
@@ -566,7 +571,9 @@ fn run(
         layer.store(local, rest.clone(), &rest);
         layers.push(layer);
     }
-    bodies.mute(&mut guard, &live)?;
+    if !preflight {
+        bodies.mute(&mut guard, &live)?;
+    }
     let mut evaluate_ms = 0.;
     let mut inputs_ms = 0.;
     let mut output_ms = 0.;

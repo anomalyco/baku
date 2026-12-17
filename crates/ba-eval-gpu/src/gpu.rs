@@ -320,9 +320,6 @@ impl Batch {
     }
 
     pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, single: bool) {
-        if let Some(status) = &self.ambiguity {
-            encoder.clear_buffer(status, 0, None);
-        }
         if self.steps.is_empty() {
             return;
         }
@@ -388,7 +385,7 @@ impl Batch {
 
 #[test]
 #[ignore = "requires a hardware compute adapter"]
-fn resident_matches_rebuilt_targets_across_submissions() -> Result<()> {
+fn resident_matches_target_space_snap_across_submissions() -> Result<()> {
     use crate::{DEFAULT_BUDGET, Mesh, Modifier, Pose, Resident, evaluate};
     use glam::{Mat4, Vec3, Vec4};
 
@@ -436,7 +433,7 @@ fn resident_matches_rebuilt_targets_across_submissions() -> Result<()> {
     ] {
         let pose = Pose {
             armatures: vec![(vec![bone], space)],
-            targets: vec![target],
+            targets: vec![target.into()],
         };
         let mut encoder = device.create_command_encoder(&Default::default());
         resident.encode(&mut encoder, &pose)?;
@@ -449,7 +446,18 @@ fn resident_matches_rebuilt_targets_across_submissions() -> Result<()> {
         device.poll(wgpu::PollType::wait_indefinitely())?;
         let bytes = rx.recv()??;
         let points: &[[f32; 4]] = bytemuck::cast_slice(&bytes);
-        let expected = evaluate(&mesh, &stack(target, bone, space), 1, DEFAULT_BUDGET)?;
+        // Blender blends the offset near contact *before* leaving target
+        // space. Baking the translation into the triangle changes epsilon.
+        let mut local = mesh.clone();
+        let map = |mesh: &mut Mesh, m: Mat4| {
+            for p in &mut mesh.positions {
+                *p = m.transform_point3((*p).into()).to_array();
+            }
+        };
+        map(&mut local, target.inverse());
+        local.positions = evaluate(&local, &initial[..1], 1, DEFAULT_BUDGET)?.positions;
+        map(&mut local, target);
+        let expected = evaluate(&local, &stack(id, bone, space)[1..], 1, DEFAULT_BUDGET)?;
         assert_eq!(points.len(), resident.len());
         for (&got, want) in points.iter().zip(expected.positions) {
             assert!(

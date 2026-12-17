@@ -7,8 +7,8 @@
 //   data[4 .. 4 + 9*T] = triangles, 9 f32 bits per triangle (a.xyz, b.xyz, c.xyz)
 //   data[4 + 9*T ..] = BVH nodes, 8 words each:
 //       bbox min.xyz, bbox max.xyz (f32 bits), a (u32), b (u32)
-//       leaf:     a = first triangle in ordered list, b = count (high bit clear)
-//       internal: a = left node, b = right node | 0x80000000
+//       leaf:     a = original looptri, b = 1
+//       internal: a = left node | (axis << 28), b = right node | 0x80000000
 
 struct ShrinkTri {
   a: vec3<f32>,
@@ -17,7 +17,7 @@ struct ShrinkTri {
 };
 
 fn shrink_u(k: u32) -> u32 {
-  return bitcast<u32>(f(k));
+  return data[k];
 }
 
 fn shrink_tri(t: u32) -> ShrinkTri {
@@ -119,145 +119,103 @@ fn shrink_tri_normal(v1: vec3<f32>, v2: vec3<f32>, v3: vec3<f32>) -> vec3<f32> {
 }
 
 fn shrink_epsilon(goal: f32, hit: vec3<f32>) -> f32 {
-  return (abs(goal) + abs(hit.x) + abs(hit.y) + abs(hit.z)) * 1.0e-4;
+  return (abs(goal) + (abs(hit.x) + abs(hit.y) + abs(hit.z))) * 1.0e-4;
 }
 
-fn evaluate(i: u32, frame: u32, base: u32) -> vec3<f32> {
+fn shrink_transform(k: u32, p: vec3f) -> vec3f {
+  return vec3f(f(k), f(k+1u), f(k+2u)) * p.x
+       + vec3f(f(k+4u), f(k+5u), f(k+6u)) * p.y
+       + vec3f(f(k+8u), f(k+9u), f(k+10u)) * p.z
+       + vec3f(f(k+12u), f(k+13u), f(k+14u));
+}
+
+fn shrink_snap(p: vec3f, hit: vec3f, normal: vec3f, goal: f32) -> vec3f {
+  let d = p - hit;
+  let dist = length(d);
+  if (goal == 0.0 || dist < 1.192092896e-7) { return hit; }
+  let side = shrink_signf(dot(d, normal));
+  var delta = d * (side / dist);
+  let eps = shrink_epsilon(goal, hit);
+  if (dist < eps) { delta = mix(normal, delta, dist / eps); }
+  return hit + delta * (goal * side);
+}
+
+fn evaluate(i: u32, frame: u32, base: u32) -> vec3f {
   let query = point(base, i);
-  var p = query;
   let transform = data[3u];
-  var rotation: mat3x3<f32>;
-  var translation: vec3<f32>;
+  var p = query;
+  var magnitude = abs(query);
   if (transform != 0u) {
-    let k = transform;
-    rotation = mat3x3<f32>(
-      vec3<f32>(f(k), f(k+1u), f(k+2u)),
-      vec3<f32>(f(k+4u), f(k+5u), f(k+6u)),
-      vec3<f32>(f(k+8u), f(k+9u), f(k+10u))
-    );
-    translation = vec3<f32>(f(k+12u), f(k+13u), f(k+14u));
-    // Rigid motion preserves distances and leaves the initial BVH valid.
-    p = transpose(rotation) * (query - translation);
+    p = shrink_transform(transform, query);
+    // Account for cancellation in either direction of the space transform.
+    for (var j = transform+12u; j <= transform+28u; j += 16u) {
+      magnitude = max(magnitude, abs(vec3f(f(j), f(j+1u), f(j+2u))));
+    }
+    magnitude = max(magnitude, abs(p));
   }
-
-  let goal = f(2u);
-  let first_node_base = 4u + 9u * shrink_u(0u);
-
+  let tolerance = 2.0e-6 * max(1.0,max(magnitude.x,max(magnitude.y,magnitude.z)));
   var best_d2 = 3.4028234e38;
   var best_idx = 0xffffffffu;
-  var best_hit = vec3<f32>(0.0);
-  var best_no = vec3<f32>(0.0);
-  // Competing projections onto separated sheets can trade places with
-  // sub-micron input noise. Keep the closest distinct alternative.
+  var best_hit = vec3f(0.0);
   var other_d2 = 3.4028234e38;
-  // Subtracting a large translation can erase the query displacement.
-  // Bound the distance uncertainty using both sides of that subtraction.
-  let magnitude = max(abs(p),max(abs(query),abs(translation)));
-  let tolerance = 2.0e-6 * max(1.0,max(magnitude.x,max(magnitude.y,magnitude.z)));
 
-  var stack: array<u32, 64>;
+  // BLI skips boxes at >= best_d2. For streamed poses only, visit
+  // nearby pruned branches for ambiguity detection. Mark the entire
+  // subtree so it cannot change the strict nearest result.
+  let guard = 0x80000000u;
+  var stack: array<u32, 32>;
   var sp = 1u;
-  stack[0u] = 0u;
-
+  stack[0] = 0u;
   loop {
-    if (sp == 0u) {
-      break;
+    if (sp == 0u) { break; }
+    sp -= 1u;
+    let entry = stack[sp];
+    let nb = shrink_node_base(entry & ~guard);
+    let mn = vec3f(f(nb), f(nb+1u), f(nb+2u));
+    let mx = vec3f(f(nb+3u), f(nb+4u), f(nb+5u));
+    let bound = shrink_box_d2(p, mn, mx);
+    var mark = entry & guard;
+    if (bound >= best_d2) {
+      let reach = sqrt(best_d2) + tolerance;
+      if (transform == 0u || bound > reach * reach * 1.00001 + 1.0e-12) { continue; }
+      mark = guard;
     }
-    sp = sp - 1u;
-    let ni = stack[sp];
-    let nb = first_node_base + 8u * ni;
-    let mn = vec3<f32>(f(nb), f(nb + 1u), f(nb + 2u));
-    let mx = vec3<f32>(f(nb + 3u), f(nb + 4u), f(nb + 5u));
-    let a = shrink_u(nb + 6u);
-    let b = shrink_u(nb + 7u);
-
-    // Conservative tolerance keeps pruning exact under f32 rounding.
-    let reach = sqrt(best_d2) + tolerance;
-    if (shrink_box_d2(p, mn, mx) > reach * reach * 1.00001 + 1.0e-12) {
-      continue;
-    }
-
-    if ((b & 0x80000000u) != 0u) {
-      let left = a;
-      let right = b & 0x7fffffffu;
-      let lb = first_node_base + 8u * left;
-      let rb = first_node_base + 8u * right;
-      let lmn = vec3<f32>(f(lb), f(lb + 1u), f(lb + 2u));
-      let lmx = vec3<f32>(f(lb + 3u), f(lb + 4u), f(lb + 5u));
-      let rmn = vec3<f32>(f(rb), f(rb + 1u), f(rb + 2u));
-      let rmx = vec3<f32>(f(rb + 3u), f(rb + 4u), f(rb + 5u));
-      let dl = shrink_box_d2(p, lmn, lmx);
-      let dr = shrink_box_d2(p, rmn, rmx);
-      if (dl <= dr) {
-        stack[sp] = right;
-        sp = sp + 1u;
-        stack[sp] = left;
-        sp = sp + 1u;
-      } else {
-        stack[sp] = left;
-        sp = sp + 1u;
-        stack[sp] = right;
-        sp = sp + 1u;
-      }
+    let a = data[nb+6u];
+    let b = data[nb+7u];
+    if ((b & guard) != 0u) {
+      let axis = a >> 28u;
+      let left = a & 0x0fffffffu;
+      let right = b & ~guard;
+      let forward = p[axis] <= f(shrink_node_base(left) + 3u + axis);
+      stack[sp] = select(left, right, forward) | mark;
+      stack[sp+1u] = select(right, left, forward) | mark;
+      sp += 2u;
     } else {
-      let first = a;
-      let count = b;
-      for (var t = first; t < first + count; t = t + 1u) {
-        let tri = shrink_tri(t);
-        let q = shrink_closest_on_tri(p, tri.a, tri.b, tri.c);
-        let d = p - q;
-        let d2 = dot(d, d);
-        if (transform != 0u && best_idx != 0xffffffffu && distance(q,best_hit) > 1.0e-6) {
-          other_d2 = min(other_d2, max(d2,best_d2));
-        }
-        if (d2 < best_d2 || (d2 == best_d2 && t < best_idx)) {
-          best_d2 = d2;
-          best_idx = t;
-          best_hit = q;
-          best_no = shrink_tri_normal(tri.a, tri.b, tri.c);
-        }
+      let tri = shrink_tri(a);
+      let q = shrink_closest_on_tri(p, tri.a, tri.b, tri.c);
+      let d = p - q;
+      let d2 = dot(d, d);
+      if (transform != 0u && best_idx != 0xffffffffu && distance(q,best_hit) > 1.0e-6) {
+        other_d2 = min(other_d2, max(d2,best_d2));
+      }
+      if (mark == 0u && d2 < best_d2) {
+        best_d2 = d2;
+        best_idx = a;
+        best_hit = q;
       }
     }
   }
 
+  if (best_idx == 0xffffffffu) { ambiguous_hit(); return query; }
+  let goal = f(2u);
+  var result = best_hit;
+  if (goal != 0.0) {
+    let tri = shrink_tri(best_idx);
+    result = shrink_snap(p, best_hit, shrink_tri_normal(tri.a, tri.b, tri.c), goal);
+  }
   if (transform != 0u) {
-    if (sqrt(other_d2) <= sqrt(best_d2) + tolerance) {ambiguous_hit();}
-    // Blender near-contact blend depends on the absolute coordinates of
-    // the hit. Apply it in current mesh space, including the rotated normal.
-    best_hit = rotation * best_hit + translation;
-    best_no = rotation * best_no;
+    if (sqrt(other_d2) <= sqrt(best_d2) + tolerance) { ambiguous_hit(); }
+    result = shrink_transform(transform+16u, result);
   }
-  // Near contact, a few ulps of round-trip error can flip the offset side
-  // or turn a zero-distance hit into a full offset. Refine just the winning
-  // triangle in the same coordinates as a freshly transformed target.
-  if (goal != 0.0 && best_idx != 0xffffffffu &&
-        distance(query, best_hit) <= max(1.0e-6, shrink_epsilon(goal, best_hit))) {
-    var tri = shrink_tri(best_idx);
-    if (transform != 0u) {
-      tri.a = rotation * tri.a + translation;
-      tri.b = rotation * tri.b + translation;
-      tri.c = rotation * tri.c + translation;
-    }
-    best_hit = shrink_closest_on_tri(query, tri.a, tri.b, tri.c);
-    best_no = shrink_tri_normal(tri.a, tri.b, tri.c);
-  }
-
-  if (goal == 0.0) {
-    return best_hit;
-  }
-
-  // Blender shrinkwrap_snap_with_side(goal, forcesign=0, forcesnap=true):
-  // On Surface leaves the vertex goal distance from the hit toward its original point.
-  let delta0 = query - best_hit;
-  let dist = length(delta0);
-  if (dist < 1.192092896e-7) {
-    return best_hit;
-  }
-  var forcesign = shrink_signf(dot(delta0, best_no));
-  var delta = delta0 * (forcesign / dist);
-  let dist_eps = shrink_epsilon(goal, best_hit);
-  if (dist < dist_eps) {
-    delta = mix(best_no, delta, dist / dist_eps);
-  }
-  return best_hit + delta * (goal * forcesign);
+  return result;
 }

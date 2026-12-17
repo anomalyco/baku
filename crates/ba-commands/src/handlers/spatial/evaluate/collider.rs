@@ -1,7 +1,7 @@
 //! Fixed geometry and live pose bindings for a frame-by-frame collider sweep.
 use super::{Mode, R, Result, armature, geometry, relative_transform, stack};
 use crate::handlers::asset::action_fcurves;
-use ba_eval_gpu::{Mesh, Modifier, Pose};
+use ba_eval_gpu::{Mesh, Modifier, Pose, TargetSpace};
 use glam::Mat4;
 
 /// Valid under the caller's RNA Handles scope. The only retained handles are
@@ -75,22 +75,21 @@ impl Collider {
         for &(target, initial) in &self.targets {
             let evaluated = target.call("evaluated_get", &[graph])?;
             let current = relative_transform(self.object, evaluated, graph)?;
-            targets.push(target_motion(initial, current)?);
+            if initial.determinant().is_sign_negative() != current.determinant().is_sign_negative()
+            {
+                return Err("SHRINKWRAP target changed handedness".into());
+            }
+            let world = self
+                .object
+                .call("evaluated_get", &[graph])?
+                .matrix("matrix_world")?;
+            targets.push(TargetSpace::from_world(
+                world,
+                evaluated.matrix("matrix_world")?,
+            ));
         }
         Ok(Pose { armatures, targets })
     }
-}
-
-// Transform the fixed BVH basis (identity or reflected X) into mesh space.
-fn target_motion(initial: Mat4, current: Mat4) -> Result<Mat4> {
-    if initial == current {
-        return Ok(Mat4::IDENTITY);
-    }
-    let delta = current * initial.inverse();
-    if !delta.is_finite() || delta.determinant() <= 0. {
-        return Err("SHRINKWRAP target changed handedness or became singular".into());
-    }
-    Ok(delta)
 }
 
 fn local(id: R) -> Result<()> {
@@ -218,25 +217,5 @@ pub(super) fn can_mute(m: R, kind: &str) -> Result<bool> {
                     .any(|path| path == "hide_viewport"))
         }
         _ => Ok(true),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use glam::Vec3;
-
-    #[test]
-    fn moves_baked_triangles_in_mesh_space() -> Result<()> {
-        let mirror = Mat4::from_scale(Vec3::new(-1., 1., 1.));
-        let initial = Mat4::from_translation(Vec3::Y) * mirror;
-        let current = Mat4::from_rotation_z(0.7) * Mat4::from_translation(Vec3::X) * mirror;
-        let vertex = Vec3::new(0.3, 0.6, 0.2);
-        let baked = initial.transform_point3(vertex);
-        assert_eq!(target_motion(initial, initial)?, Mat4::IDENTITY);
-        let moved = target_motion(initial, current)?.transform_point3(baked);
-        assert!(moved.distance(current.transform_point3(vertex)) < 1e-6);
-        assert!(target_motion(initial, Mat4::IDENTITY).is_err());
-        Ok(())
     }
 }

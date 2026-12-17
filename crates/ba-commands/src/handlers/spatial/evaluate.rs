@@ -111,14 +111,9 @@ fn shrinkwrap(obj: R, m: R, graph: R, mode: Mode) -> Result<Option<(Modifier, Ma
     }
     let xyz = mesh.ptr("vertices")?.floats("co", 3)?;
     let coords = xyz.as_chunks::<3>().0;
-    // The streaming BVH stays in target space, like Blender. Factor a
-    // fixed reflection out of the live matrix to retain a proper rotation.
-    let relative = match mode {
-        Mode::Evaluate => relative,
-        Mode::Collider if relative.determinant() < 0. => Mat4::from_scale(Vec3::new(-1., 1., 1.)),
-        Mode::Collider => Mat4::IDENTITY,
-    };
-    let mirrored = relative.determinant() < 0.;
+    // The resident BVH must preserve Blender's target-space bounds and
+    // looptri winding, including for reflected object transforms.
+    let mirrored = mode == Mode::Evaluate && relative.determinant() < 0.;
     let triangles = mesh
         .ptr("loop_triangles")?
         .ints("vertices", 3)?
@@ -126,6 +121,9 @@ fn shrinkwrap(obj: R, m: R, graph: R, mode: Mode) -> Result<Option<(Modifier, Ma
         .0
         .iter()
         .map(|&indices| {
+            if mode == Mode::Collider {
+                return indices.map(|i| coords[i as usize]);
+            }
             // Keep target-space normal orientation for the near-contact offset blend.
             let mut tri = indices;
             if mirrored {

@@ -7,7 +7,6 @@
 use crate::{Mesh, Pass};
 use anyhow::{Result, bail};
 
-const LEAF_SIZE: usize = 4;
 const HEADER_WORDS: usize = 4;
 const TRI_WORDS: usize = 9;
 const NODE_WORDS: usize = 8;
@@ -50,7 +49,7 @@ pub(crate) fn build(mesh: &Mesh, triangles: &[[[f32; 3]; 3]], offset: f32) -> Re
         .checked_mul(2)
         .and_then(|n| n.checked_sub(1))
         .ok_or_else(|| anyhow::anyhow!("shrink: target triangle count overflow"))?;
-    if max_nodes >= INTERNAL_FLAG as usize {
+    if max_nodes >= 1 << 28 {
         bail!("shrink: too many BVH nodes");
     }
     let tri_words = tri_count
@@ -67,18 +66,26 @@ pub(crate) fn build(mesh: &Mesh, triangles: &[[[f32; 3]; 3]], offset: f32) -> Re
         bail!("shrink: BVH data exceeds u32 addressing");
     }
 
-    let mut centroids = Vec::with_capacity(tri_count);
-    for tri in triangles {
-        let mut c = [0.0f32; 3];
-        for k in 0..3 {
-            c[k] = tri[0][k] / 3.0 + tri[1][k] / 3.0 + tri[2][k] / 3.0;
-        }
-        centroids.push(c);
-    }
-
-    let mut order: Vec<u32> = (0..tri_count as u32).collect();
-    let mut nodes: Vec<Node> = Vec::with_capacity(max_nodes.min(1 << 20));
-    build_node(&mut order, 0, triangles, &centroids, &mut nodes)?;
+    let mut leaves: Vec<_> = triangles
+        .iter()
+        .enumerate()
+        .map(|(i, tri)| {
+            let mut min = tri[0];
+            let mut max = tri[0];
+            for k in 0..3 {
+                min[k] = min[k].min(tri[1][k]).min(tri[2][k]) - f32::EPSILON;
+                max[k] = max[k].max(tri[1][k]).max(tri[2][k]) + f32::EPSILON;
+            }
+            Node {
+                min,
+                max,
+                a: i as u32,
+                b: 1,
+            }
+        })
+        .collect();
+    let mut nodes = Vec::with_capacity(max_nodes);
+    build_node(&mut leaves, &mut nodes);
 
     let mut data = Vec::with_capacity(HEADER_WORDS + tri_words + nodes.len() * NODE_WORDS);
     data.push(tri_count as u32);
@@ -86,8 +93,8 @@ pub(crate) fn build(mesh: &Mesh, triangles: &[[[f32; 3]; 3]], offset: f32) -> Re
     data.push(offset.to_bits());
     data.push(0);
 
-    for &ti in &order {
-        for p in triangles[ti as usize] {
+    for &tri in triangles {
+        for p in tri {
             for c in p {
                 data.push(c.to_bits());
             }
@@ -120,94 +127,75 @@ fn ambiguous_hit(){ atomicStore(&ambiguous,1u); }
 "#
 );
 
-/// Append a single initial-to-current target transform after the static BVH.
+/// Append mesh-to-target and target-to-mesh matrices after the static BVH.
 pub(super) fn add_transform(pass: &mut Pass) -> Result<u64> {
     pass.shader = STREAM;
     let start = pass.data.len();
-    u32::try_from(start + 16)?;
+    u32::try_from(start + 32)?;
     pass.data[3] = start as u32;
-    pass.data
-        .extend(glam::Mat4::IDENTITY.to_cols_array().map(f32::to_bits));
+    pass.data.resize(start + 32, 0);
     Ok(4 * start as u64)
 }
 
-fn build_node(
-    order: &mut [u32],
-    start: usize,
-    triangles: &[[[f32; 3]; 3]],
-    centroids: &[[f32; 3]],
-    nodes: &mut Vec<Node>,
-) -> Result<u32> {
-    let node_index = nodes.len();
-    if node_index >= INTERNAL_FLAG as usize {
-        bail!("shrink: too many BVH nodes");
+// BLI_kdopbvh partitions by upper bound along the longest side. Equal keys
+// are common: the median-of-three partition's swaps decide which looptri
+// wins a tie. A full sort or Rust's select_nth_unstable changes the result.
+fn partition(leaves: &mut [Node], nth: usize, axis: usize) {
+    let (mut lo, mut hi) = (0, leaves.len());
+    while hi - lo > 3 {
+        let x = leaves[lo].max[axis];
+        let y = leaves[(lo + hi) / 2].max[axis];
+        let z = leaves[hi - 1].max[axis];
+        let pivot = z.clamp(x.min(y), x.max(y));
+        let (mut i, mut j) = (lo, hi - 1);
+        loop {
+            while leaves[i].max[axis] < pivot {
+                i += 1;
+            }
+            while leaves[j].max[axis] > pivot {
+                j -= 1;
+            }
+            if i >= j {
+                break;
+            }
+            leaves.swap(i, j);
+            i += 1;
+            j -= 1;
+        }
+        if i <= nth {
+            lo = i;
+        } else {
+            hi = i;
+        }
     }
-    nodes.push(Node {
-        min: [0.0; 3],
-        max: [0.0; 3],
-        a: 0,
-        b: 0,
-    });
+    leaves[lo..hi].sort_by(|a, b| a.max[axis].partial_cmp(&b.max[axis]).unwrap());
+}
 
-    let mut mn = [f32::INFINITY; 3];
-    let mut mx = [f32::NEG_INFINITY; 3];
-    for &ti in order.iter() {
-        for p in triangles[ti as usize] {
+fn build_node(leaves: &mut [Node], nodes: &mut Vec<Node>) -> u32 {
+    let index = nodes.len();
+    let mut node = leaves[0];
+    nodes.push(node);
+    if leaves.len() > 1 {
+        for leaf in &leaves[1..] {
             for k in 0..3 {
-                mn[k] = mn[k].min(p[k]);
-                mx[k] = mx[k].max(p[k]);
+                node.min[k] = node.min[k].min(leaf.min[k]);
+                node.max[k] = node.max[k].max(leaf.max[k]);
             }
         }
+        let extent = |k: usize| node.max[k] - node.min[k];
+        let axis = (0..3)
+            .max_by(|&a, &b| extent(a).partial_cmp(&extent(b)).unwrap())
+            .unwrap();
+        // Complete binary tree: populate the last level from the left.
+        let capacity = leaves.len().next_power_of_two() / 2;
+        let mid = capacity.min(leaves.len() - capacity / 2);
+        partition(leaves, mid, axis);
+        let (left, right) = leaves.split_at_mut(mid);
+        node.a = build_node(left, nodes) | ((axis as u32) << 28);
+        node.b = build_node(right, nodes) | INTERNAL_FLAG;
+        nodes[index] = node;
     }
-
-    let len = order.len();
-    if len <= LEAF_SIZE {
-        nodes[node_index] = Node {
-            min: mn,
-            max: mx,
-            a: start as u32,
-            b: len as u32,
-        };
-        return Ok(node_index as u32);
-    }
-
-    let mut cmn = [f32::INFINITY; 3];
-    let mut cmx = [f32::NEG_INFINITY; 3];
-    for &ti in order.iter() {
-        let c = centroids[ti as usize];
-        for k in 0..3 {
-            cmn[k] = cmn[k].min(c[k]);
-            cmx[k] = cmx[k].max(c[k]);
-        }
-    }
-    let mut axis = 0usize;
-    let mut best_extent = cmx[0] - cmn[0];
-    for k in 1..3 {
-        let extent = cmx[k] - cmn[k];
-        if extent > best_extent {
-            best_extent = extent;
-            axis = k;
-        }
-    }
-
-    order.sort_unstable_by(|&a, &b| {
-        centroids[a as usize][axis]
-            .total_cmp(&centroids[b as usize][axis])
-            .then_with(|| a.cmp(&b))
-    });
-
-    let mid = len / 2;
-    let (left_order, right_order) = order.split_at_mut(mid);
-    let left = build_node(left_order, start, triangles, centroids, nodes)?;
-    let right = build_node(right_order, start + mid, triangles, centroids, nodes)?;
-
-    nodes[node_index] = Node {
-        min: mn,
-        max: mx,
-        a: left,
-        b: right | INTERNAL_FLAG,
-    };
-    Ok(node_index as u32)
+    index as u32
 }
 
 #[cfg(test)]
@@ -386,21 +374,15 @@ mod tests {
             let mx = [rf(nb + 3), rf(nb + 4), rf(nb + 5)];
             let a = ru(nb + 6);
             let b = ru(nb + 7);
-            if box_d2(mn, mx) > best_d2 * 1.00001 + 1.0e-12 {
+            if box_d2(mn, mx) >= best_d2 {
                 continue;
             }
             if (b & INTERNAL_FLAG) != 0 {
-                let left = a;
+                let left = a & 0x0fff_ffff;
                 let right = b & !INTERNAL_FLAG;
                 let lb = first_node_base + 8 * left as usize;
-                let rb = first_node_base + 8 * right as usize;
-                let lmn = [rf(lb), rf(lb + 1), rf(lb + 2)];
-                let lmx = [rf(lb + 3), rf(lb + 4), rf(lb + 5)];
-                let rmn = [rf(rb), rf(rb + 1), rf(rb + 2)];
-                let rmx = [rf(rb + 3), rf(rb + 4), rf(rb + 5)];
-                let dl = box_d2(lmn, lmx);
-                let dr = box_d2(rmn, rmx);
-                if dl <= dr {
+                let axis = (a >> 28) as usize;
+                if p[axis] <= rf(lb + 3 + axis) {
                     stack.push(right);
                     stack.push(left);
                 } else {
@@ -416,7 +398,7 @@ mod tests {
                     let tc = [rf(tb + 6), rf(tb + 7), rf(tb + 8)];
                     let q = closest(p, ta, tbb, tc);
                     let d2 = (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2);
-                    if d2 < best_d2 || (d2 == best_d2 && t < best_idx) {
+                    if d2 < best_d2 {
                         best_d2 = d2;
                         best_idx = t;
                         best_hit = q;

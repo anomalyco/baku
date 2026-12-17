@@ -452,6 +452,11 @@ fn run(
             ob.set_bool("hide_viewport", true)?;
         }
     }
+    let preflight = colliders.needs_admission();
+    if preflight {
+        colliders.mute(&mut guard, &live)?;
+        colliders.prepare(end, options.budget_mb)?;
+    }
     let graph = context.call("evaluated_depsgraph_get", &[])?;
     let resolution = options.resolution.unwrap_or(6);
     let mut layers = vec![];
@@ -504,7 +509,9 @@ fn run(
         layer.store(local, rest.clone(), &rest);
         layers.push(layer);
     }
-    colliders.mute(&mut guard, &live)?;
+    if !preflight {
+        colliders.mute(&mut guard, &live)?;
+    }
     let mut evaluate_ms = 0.;
     let mut inputs_ms = 0.;
     let mut output_ms = 0.;

@@ -6,6 +6,8 @@ mod gpu;
 mod normals;
 mod resident;
 mod shrink;
+mod space;
+pub use space::TargetSpace;
 mod smooth;
 mod subdiv;
 

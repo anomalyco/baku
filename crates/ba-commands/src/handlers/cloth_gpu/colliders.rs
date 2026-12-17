@@ -23,6 +23,19 @@ struct Track {
     object: R,
     capture: Option<Capture>,
     muted: Vec<R>,
+    reference: Option<(glam::Mat4, Vec<Point>)>,
+}
+
+impl Track {
+    fn fallback(&mut self, row: &mut Value, reason: String) -> Result<()> {
+        self.capture = None;
+        row["sampling"] = json!("EVALUATED");
+        row["reason"] = json!(reason);
+        for m in self.muted.drain(..) {
+            m.set_bool("show_viewport", true)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -119,23 +132,20 @@ impl Colliders {
             // binding the motion buffers. Use the first visible evaluated pose.
             let mirrored = classify_shells && mesh.sample(graph, positions)?.determinant() < 0.;
             let remaining = budget - result.bytes;
+            let mut reference = None;
             let compiled = Capture::read(object, graph).and_then(|(capture, base, stack)| {
-                let mut source = Collider::new(mesh.n, Some((&base, &stack)), remaining)?;
+                let source = Collider::new(mesh.n, Some((&base, &stack)), remaining)?;
                 if stack
                     .iter()
                     .any(|m| matches!(m, Modifier::Shrinkwrap { .. }))
                 {
-                    // At a medial axis, sub-micron rounding can select a
-                    // different triangle millimetres away. Test the initial
-                    // projection on-device; never download its vertex array.
                     if !classify_shells {
                         mesh.sample(graph, positions)?;
                     }
                     let world = object
                         .call("evaluated_get", &[graph])?
                         .matrix("matrix_world")?;
-                    source.evaluate(capture.pose(graph)?, world, true)?;
-                    source.check_bind_pose(&positions[first..], remaining)?;
+                    reference = Some((world, positions[first..].to_vec()));
                 }
                 let sampling = match stack.as_slice() {
                     [] => "GPU_RIGID",
@@ -177,6 +187,7 @@ impl Colliders {
                 object,
                 capture,
                 muted: vec![],
+                reference,
             });
         }
         if scene.int("frame_current")? != start {
@@ -184,8 +195,85 @@ impl Colliders {
             graph = context.call("evaluated_depsgraph_get", &[])?;
         }
         result.setup_ms = ms(begin);
-        result.sample(graph)?;
+        if !result.needs_admission() {
+            result.sample(graph)?;
+        }
         Ok(result)
+    }
+
+    pub fn needs_admission(&self) -> bool {
+        self.tracks.iter().any(|t| t.reference.is_some())
+    }
+
+    /// Collect only visible poses in one scene sweep. Decide every guarded
+    /// object before even the initial endpoints are sampled. A late rejection
+    /// therefore cannot leak a prefix of GPU frames to any solver/layer.
+    pub fn prepare(&mut self, end: i32, budget_mb: Option<u32>) -> Result<()> {
+        let begin = Instant::now();
+        let context = R::context()?;
+        let scene = context.ptr("scene")?;
+        let start = scene.int("frame_current")?;
+        let budget = u64::from(budget_mb.unwrap_or(512).min(2048)) << 20;
+        let mut available = budget;
+        let mut pending: Vec<_> = self
+            .tracks
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, t)| t.reference.take().map(|points| (i, points, Ok(Vec::new()))))
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        for frame in start..=end {
+            if super::jobs::is_cancelled() {
+                return Err("Collider sampling cancelled".into());
+            }
+            if frame != start {
+                scene.frame_set(frame, 0.)?;
+            }
+            let graph = context.call("evaluated_depsgraph_get", &[])?;
+            for (i, _, poses) in &mut pending {
+                let track = &self.tracks[*i];
+                if poses.is_err() || !active(track.object, graph)? {
+                    continue;
+                }
+                let pose = track.capture.as_ref().unwrap().pose(graph);
+                match pose {
+                    Ok(p) => {
+                        // Bound the host palette cache independently of VRAM.
+                        let bytes = p
+                            .armatures
+                            .iter()
+                            .map(|(bones, _)| bones.len() * 64 + 96)
+                            .sum::<usize>()
+                            + p.targets.len() * 128
+                            + std::mem::size_of::<ba_eval_gpu::Pose>();
+                        if bytes as u64 > available {
+                            *poses = Err("SHRINKWRAP pose cache exceeds budget".into());
+                        } else {
+                            available -= bytes as u64;
+                            poses.as_mut().unwrap().push(p);
+                        }
+                    }
+                    Err(reason) => *poses = Err(reason),
+                }
+            }
+        }
+        scene.frame_set(start, 0.)?;
+        for (i, (world, points), poses) in pending {
+            let source = &mut self.sources[i];
+            let remaining = budget - self.bytes + source.bytes();
+            if let Err(reason) = poses.and_then(|p| source.admit_take(p, world, &points, remaining))
+            {
+                self.tracks[i].fallback(&mut self.receipt[i], reason)?;
+                let old = source.bytes();
+                *source = Collider::new(points.len(), None, remaining)?;
+                self.bytes = self.bytes - old + source.bytes();
+            }
+        }
+        self.setup_ms += ms(begin);
+        self.sample(context.call("evaluated_depsgraph_get", &[])?)?;
+        Ok(())
     }
 
     // Only dependencies reachable from simulation inputs must survive
@@ -201,7 +289,9 @@ impl Colliders {
         let mut visited = std::collections::HashSet::new();
         let mut animated = std::collections::HashSet::new();
         for collection in R::data()?.ptr("collections")?.items()? {
-            if collection.opt("animation_data")?.is_some() {
+            // Collection has no animation_data property in Blender 5.3.
+            // Use the same optional lookup as the initial visibility scan.
+            if collection.opt("animation_data").is_ok_and(|a| a.is_some()) {
                 for ob in collection.ptr("all_objects")?.items()? {
                     animated.insert(ob.string("name_full")?);
                 }
@@ -362,12 +452,7 @@ impl Colliders {
                     Err(reason) => {
                         // A DQ bone can acquire scale mid-take. Restore the
                         // complete stack before reading this very same frame.
-                        track.capture = None;
-                        row["sampling"] = json!("EVALUATED");
-                        row["reason"] = json!(reason);
-                        for m in track.muted.drain(..) {
-                            m.set_bool("show_viewport", true)?;
-                        }
+                        track.fallback(row, reason)?;
                         graph = R::context()?.call("evaluated_depsgraph_get", &[])?;
                         if !active(object, graph)? {
                             source.hide()?;
@@ -450,6 +535,7 @@ fn scene_parity() -> Result<()> {
         None,
         false,
     )?;
+    bodies.prepare(scene.int("frame_end")?, None)?;
     let mut worst = 0f64;
     let mut sum = 0f64;
     let mut count = 0u64;
@@ -512,5 +598,96 @@ fn scene_parity() -> Result<()> {
         (sum / count as f64).sqrt()
     );
     assert!(worst <= 0.001, "collider parity failed: {worst} mm");
+    Ok(())
+}
+
+#[cfg(feature = "script")]
+#[test]
+#[ignore = "requires Blender and a compute adapter"]
+fn shrinkwrap_looptri_stress() -> Result<()> {
+    use crate::{
+        CommandContext, HandlerRegistry, SessionState,
+        handlers::{asset::Handles, script},
+    };
+    use ba_protocol::BaConfig;
+    use ba_spec::SpecRegistry;
+    use glam::{Mat4, Vec3};
+    let engine = blender_sys::BlenderEngine::init_default(false).unwrap();
+    let mut ctx = CommandContext {
+        engine: &engine,
+        config: &mut BaConfig::default(),
+        state: &mut SessionState::new("proof"),
+        registry: &SpecRegistry::load_all(),
+        registered_commands: &HandlerRegistry::new().names(),
+    };
+    engine.file_reset(320, 180, 4, 24).unwrap();
+    script::handle_run(&mut ctx,&json!({"atomic":false,"code":r#"
+const p=[],v=[],t=[];
+function tri(a,b,c){let n=v.length;v.push(a,b,c);t.push([n,n+1,n+2]);}
+let seed=1248;
+function rand(){seed=(seed*16807)%2147483647;return seed/2147483647;}
+for(let i=0;i<1000;i++){
+ const x=((i%32)-16)/16,y=(Math.floor(i/32)-16)/16;
+ const a=0.0234375;
+ if(i<400){
+   p.push([x+0.012*(rand()-.5),y+0.012*(rand()-.5),0.02*(rand()-.5)]);
+   tri([x-a,y-a,rand()*.01],[x+a,y-a,rand()*.01],[x,y+a,rand()*.01]);
+ }else if(i<800){
+   p.push([x+0.018*(rand()-.5),y+0.018*(rand()-.5),.012+rand()*.006]);
+   for(let j=0;j<8;j++){
+     function rim(k){let q=k*Math.PI/4;return [x+a*Math.cos(q),y+a*Math.sin(q),0];}
+     tri([x,y,.009],rim(j),rim(j+1));
+   }
+ }else{
+   p.push([x,y,0]);
+   for(const z of [-.0078125,.0078125])tri([x-a,y-a,z],[x+a,y-a,z],[x,y+a,z]);
+ }
+}
+function mesh(n,v,t){const d=D.meshes.new(n);d.from_pydata(v,[],t);d.update();const o=D.objects.new(n,d);C.scene.collection.objects.link(o);return o;}
+const q=mesh("Queries",p,[]),s=mesh("Target",v,t);q.modifiers.new("SW","SHRINKWRAP").target=s;
+C.scene.frame_set(1);return true;
+"#})).unwrap();
+    let _h = Handles::acquire()?;
+    let context = R::context()?;
+    let ob = context
+        .ptr("scene")?
+        .ptr("objects")?
+        .named("Queries")?
+        .unwrap();
+    let graph = context.call("evaluated_depsgraph_get", &[])?;
+    let (cap, base, stack) = Capture::read(ob, graph)?;
+    let mut src = Collider::new(1000, Some((&base, &stack)), 512 << 20)?;
+    let pose = cap.pose(graph)?;
+    // The resident guard must reject the symmetric pairs. Compare raw
+    // traversal separately via the static evaluator in identical space.
+    assert!(
+        src.evaluate(pose, Mat4::IDENTITY, true)
+            .unwrap_err()
+            .contains("ambiguous")
+    );
+
+    let e = ob.call("evaluated_get", &[graph])?;
+    let mesh = e.evaluated_mesh(graph)?;
+    let coords = mesh.ptr("vertices")?.floats("co", 3)?;
+    e.invoke("to_mesh_clear")?;
+    let gpu = ba_eval_gpu::evaluate(&base, &stack, 1, 512 << 20)
+        .map_err(|e| e.to_string())?
+        .positions;
+    for r in [0..400, 400..800, 800..1000] {
+        let mut max = 0f64;
+        let mut miss = 0;
+        for i in r.clone() {
+            let q = Vec3::from_slice(&coords[i * 3..]);
+            let d = Vec3::from(gpu[i]).as_dvec3().distance(q.as_dvec3()) * 1000.;
+            assert!(d.is_finite());
+            max = max.max(d);
+            if d > 0.001 {
+                miss += 1;
+            }
+        }
+        println!("STRESS {r:?} max_mm={max} misses={miss}");
+        assert_eq!(miss, 0);
+    }
+
     Ok(())
 }

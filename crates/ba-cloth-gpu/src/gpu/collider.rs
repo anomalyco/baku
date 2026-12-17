@@ -11,6 +11,7 @@ use wgpu::{Buffer, BufferUsages as Usage};
 pub struct Collider {
     context: Arc<GpuContext>,
     eval: Option<Resident>,
+    admitted: std::collections::VecDeque<Pose>,
     local: Buffer,
     transform: Buffer,
     pipeline: wgpu::ComputePipeline,
@@ -76,6 +77,7 @@ impl Collider {
         Ok(Self {
             context,
             eval,
+            admitted: Default::default(),
             local,
             transform,
             pipeline,
@@ -119,6 +121,57 @@ impl Collider {
         )
     }
 
+    /// Preflight all visible poses, without touching either sweep endpoint.
+    /// The bind comparison and every Shrinkwrap pass set the same sticky
+    /// word. Keep only admitted input palettes, never a take of vertex data.
+    pub fn admit_take(
+        &mut self,
+        poses: Vec<Pose>,
+        world: Mat4,
+        expected: &[Point],
+        budget: u64,
+    ) -> Result<()> {
+        self.admitted.clear();
+        let (first, rest) = poses.split_first().ok_or("empty collider take")?;
+        if !world.inverse().is_finite() {
+            return Err("singular collider transform".into());
+        }
+        let d = &self.context.device;
+        let q = &self.context.queue;
+        let mut encoder = d.create_command_encoder(&Default::default());
+        let eval = self.eval.as_mut().ok_or("expected a resident collider")?;
+        eval.encode(&mut encoder, first)
+            .map_err(|e| e.to_string())?;
+        let status = eval
+            .ambiguity_status()
+            .ok_or("expected a Shrinkwrap collider")?
+            .clone();
+        q.write_buffer(
+            &self.transform,
+            0,
+            bytemuck::bytes_of(&world.to_cols_array()),
+        );
+        self.verify(&mut encoder, expected, budget, &status)?;
+        q.submit([encoder.finish()]);
+        let eval = self.eval.as_mut().unwrap();
+        for pose in rest {
+            let mut encoder = d.create_command_encoder(&Default::default());
+            eval.encode_accumulating(&mut encoder, pose)
+                .map_err(|e| e.to_string())?;
+            q.submit([encoder.finish()]);
+        }
+        if self
+            .context
+            .read_buffer_typed::<u32>(&status, 1)
+            .map_err(|e| e.to_string())?[0]
+            != 0
+        {
+            return Err("ambiguous SHRINKWRAP nearest surfaces or bind projection".into());
+        }
+        self.admitted = poses.into();
+        Ok(())
+    }
+
     /// No vertex readback. Submit before returning so a following frame cannot
     /// overwrite an unsubmitted pose, even when multiple solvers are queued.
     pub fn evaluate(&mut self, pose: Pose, world: Mat4, visible: bool) -> Result<()> {
@@ -133,6 +186,17 @@ impl Collider {
             .device
             .create_command_encoder(&Default::default());
         let eval = self.eval.as_mut().ok_or("expected a resident collider")?;
+        // Never authorize an unseen pose (visibility changes, drivers, etc.).
+        // Replay the exact preflight inputs, even for signed zero.
+        if let Some(approved) = self.admitted.pop_front() {
+            if approved != pose {
+                self.admitted.clear();
+                return Err("SHRINKWRAP pose changed after admission".into());
+            }
+            eval.encode(&mut encoder, &approved)
+                .map_err(|e| e.to_string())?;
+            return self.submit(encoder, world, true);
+        }
         eval.encode(&mut encoder, &pose)
             .map_err(|e| e.to_string())?;
         if let Some(status) = eval.ambiguity_status() {
@@ -165,6 +229,7 @@ impl Collider {
         }
         points(local, (self.motion.size() / 32) as usize)?;
         let d = &self.context.device;
+        self.admitted.clear();
         if self.eval.take().is_some() {
             self.local = d.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Blender fallback"),
@@ -231,6 +296,34 @@ impl Collider {
     /// Reject a discontinuous Shrinkwrap projection before muting Blender.
     /// This checks the bind pose only; it cannot certify unseen future poses.
     pub fn check_bind_pose(&self, expected: &[Point], budget: u64) -> Result<()> {
+        let d = &self.context.device;
+        let status = d.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("collider rejection"),
+            size: 4,
+            usage: Usage::STORAGE | Usage::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let mut encoder = d.create_command_encoder(&Default::default());
+        self.verify(&mut encoder, expected, budget, &status)?;
+        self.context.queue.submit([encoder.finish()]);
+        if self
+            .context
+            .read_buffer_typed::<u32>(&status, 1)
+            .map_err(|e| e.to_string())?[0]
+            != 0
+        {
+            return Err("ambiguous SHRINKWRAP bind projection".into());
+        }
+        Ok(())
+    }
+
+    fn verify(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        expected: &[Point],
+        budget: u64,
+        status: &Buffer,
+    ) -> Result<()> {
         use wgpu::util::DeviceExt;
         points(expected, (self.motion.size() / 32) as usize)?;
         if self.bytes + self.motion.size() / 2 + 8 > budget {
@@ -246,12 +339,6 @@ impl Collider {
             contents: bytemuck::cast_slice(&packed),
             usage: Usage::STORAGE,
         });
-        let worst = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("collider max error"),
-            size: 4,
-            usage: Usage::STORAGE | Usage::COPY_SRC,
-            mapped_at_creation: false,
-        });
         let module = self
             .context
             .create_shader("collider admission", include_str!("parity.wgsl"));
@@ -263,24 +350,20 @@ impl Collider {
             compilation_options: Default::default(),
             cache: None,
         });
-        let bindings = Self::bind(d, &pipeline, &self.motion, &reference, &worst);
-        let mut encoder = d.create_command_encoder(&Default::default());
+        let buffers = [&self.local, &reference, status, &self.transform];
+        let bindings = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("collider admission"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &std::array::from_fn::<_, 4, _>(|i| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: buffers[i].as_entire_binding(),
+            }),
+        });
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bindings, &[]);
             pass.dispatch_workgroups((expected.len() as u32).div_ceil(128), 1, 1);
-        }
-        self.context.queue.submit([encoder.finish()]);
-        let delta = self
-            .context
-            .read_buffer_typed::<f32>(&worst, 1)
-            .map_err(|e| e.to_string())?[0];
-        if !delta.is_finite() || delta > 1e-6 {
-            return Err(format!(
-                "ambiguous SHRINKWRAP bind projection: {} mm",
-                delta * 1000.
-            ));
         }
         Ok(())
     }

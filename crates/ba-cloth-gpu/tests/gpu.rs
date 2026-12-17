@@ -388,11 +388,20 @@ fn late_medial_axis_rejects_before_advancing_motion() {
     let mut body = Collider::new(3, Some((&mesh, &stack)), 1 << 20).unwrap();
     let pose = |dz| Pose {
         armatures: vec![],
-        targets: vec![Mat4::from_translation(Vec3::Z * dz)],
+        targets: vec![Mat4::from_translation(Vec3::Z * dz).into()],
     };
     body.evaluate(pose(0.002), Mat4::IDENTITY, true).unwrap();
     let initial = body.read_positions().unwrap();
     assert!((initial[0][2] + 0.008).abs() < 1e-6);
+    // A single near-tie surrounded by clear poses rejects the whole batch.
+    // The second sheet's inflated box is outside the strict nearest radius.
+    let take = vec![pose(0.002), pose(5e-7), pose(-0.002)];
+    assert!(
+        body.admit_take(take, Mat4::IDENTITY, &initial, 1 << 20)
+            .unwrap_err()
+            .contains("ambiguous SHRINKWRAP")
+    );
+    assert_eq!(body.read_positions().unwrap(), initial);
     // Only the later pose is ambiguous. A partial write would poison
     // the previous endpoint for the Blender upload on this same frame.
     let error = body.evaluate(pose(1e-7), Mat4::IDENTITY, true).unwrap_err();
@@ -425,7 +434,7 @@ fn shrinkwrap_large_translation_cancellation() {
     let mut body = Collider::new(3, Some((&mesh, &stack)), 1 << 20).unwrap();
     let pose = Pose {
         armatures: vec![],
-        targets: vec![Mat4::from_translation(Vec3::Z * 1024.)],
+        targets: vec![Mat4::from_translation(Vec3::Z * 1024.).into()],
     };
     // The gap after subtraction is just one input ulp. Computing the
     // tolerance from that small residual alone would miss this ambiguity.

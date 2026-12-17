@@ -118,16 +118,24 @@ in the bake receipt. The two script solve helpers use the same paths.
 
 Blender supplies the first visible loop triangles after subdivision. Cloth
 uses the matching evaluated pose once to identify outward closed shells
-for overlap recovery. For Shrinkwrap, both solvers compare that first pose
-with the GPU output, reducing the maximum world-space error on-device.
-Only a scalar is mapped. If it exceeds 0.001 mm, that object falls back.
-On subsequent Shrinkwrap poses, the BVH checks for competing projections
-within a small distance tolerance. The CPU checks one four-byte status word
-before committing the sweep; ambiguous frames switch the object to Blender
-for the rest of the take. This synchronizes Shrinkwrap submissions but does
-not download vertex arrays. The tie check is conservative, not a guarantee
-that every subsequent frame agrees with Blender. The GPU
-producer retains immutable weights, subdivision tables and target BVHs.
+for overlap recovery. For each Shrinkwrap object, both solvers first collect
+visible poses with the supported stack muted where possible. A GPU preflight
+compares the first visible pose to Blender (0.001 mm world-space threshold)
+and checks every pose for competing projections within a small tolerance.
+Both checks set one sticky word: **one four-byte read per object per take**.
+Rejection restores the full Blender stack before sampling the first endpoint.
+The solver never consumes a rejected prefix. Other resident stacks require
+no admission readback.
+
+Accepted poses are replayed from their input palettes, without retaining a
+take of vertex buffers. Changed poses switch to Blender. This trades an
+extra scene sweep and GPU evaluation for fewer synchronization points.
+Target-space projection and traversal follow Blender's binary loop-triangle
+BVH; the guard remains necessary because upstream floating-point arithmetic
+and Blender's previous-vertex seed can change the nearest hit. The distance
+tolerance is a heuristic, not a guarantee of exact parity on arbitrary meshes.
+
+The GPU producer retains immutable weights, subdivision tables and target BVHs.
 Each frame's final local positions feed a world-space endpoint kernel on
 the XPBD device. The solver copies those endpoint pairs device-to-device
 before reducing triangle span and travel for the spatial hash. Each layer
@@ -139,8 +147,8 @@ The garment's own upstream geometry still supplies its pin targets.
 `collider_eval` counts `gpu` and `cpu_fallback` objects and `cpu_mesh_reads`
 (fallback frames only, excluding setup reference geometry).
 Milliseconds here are host timings:
-setup, pose capture, GPU command submission and Blender fallback. Submission
-includes the Shrinkwrap status wait. Other GPU work can overlap solver work; it is not a GPU timestamp. `evaluate_ms` measures
+setup, pose capture, GPU command submission and Blender fallback. Setup
+includes Shrinkwrap preflight and the status wait. Other GPU work can overlap solver work; it is not a GPU timestamp. `evaluate_ms` measures
 the whole dependency graph update separately. For numerical diagnostics:
 
 ```sh
