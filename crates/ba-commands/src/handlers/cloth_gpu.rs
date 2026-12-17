@@ -473,18 +473,6 @@ fn run(
     {
         colliders.clear();
     }
-    let live = crate::handlers::cloth_gpu::colliders::Colliders::live_targets(
-        colliders
-            .iter()
-            .copied()
-            .chain(garments.iter().map(|g| g.1)),
-    )?;
-    for ob in presentation {
-        if !live.needs(ob)? && !ob.boolean("hide_viewport")? {
-            guard.hidden.push(ob);
-            ob.set_bool("hide_viewport", true)?;
-        }
-    }
     garments.sort_by_key(|g| names.iter().position(|n| n == &g.0));
     scene.frame_set(start, 0.)?;
     let graph = context.call("evaluated_depsgraph_get", &[])?;
@@ -498,6 +486,13 @@ fn run(
         &mut faces,
         options.budget_mb,
     )?;
+    let live = bodies.live_targets(garments.iter().map(|g| g.1))?;
+    for ob in presentation {
+        if !live.needs(ob)? && !ob.boolean("hide_viewport")? {
+            guard.hidden.push(ob);
+            ob.set_bool("hide_viewport", true)?;
+        }
+    }
     let graph = context.call("evaluated_depsgraph_get", &[])?;
     let mut layers = vec![];
     let mut bytes = bodies.bytes;

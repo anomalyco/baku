@@ -150,7 +150,10 @@ fn evaluate(i: u32, frame: u32, base: u32) -> vec3<f32> {
   // Competing projections onto separated sheets can trade places with
   // sub-micron input noise. Keep the closest distinct alternative.
   var other_d2 = 3.4028234e38;
-  let tolerance = 2.0e-6 * max(1.0, max(abs(p.x),max(abs(p.y),abs(p.z))));
+  // Subtracting a large translation can erase the query displacement.
+  // Bound the distance uncertainty using both sides of that subtraction.
+  let magnitude = max(abs(p),max(abs(query),abs(translation)));
+  let tolerance = 2.0e-6 * max(1.0,max(magnitude.x,max(magnitude.y,magnitude.z)));
 
   var stack: array<u32, 64>;
   var sp = 1u;

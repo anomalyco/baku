@@ -179,9 +179,13 @@ impl Colliders {
     // Only dependencies reachable from simulation inputs must survive
     // presentation hiding. A finishing Surface Deform or a hair node tree
     // elsewhere in the scene must not force all collider stacks to run.
-    pub(super) fn live_targets(roots: impl IntoIterator<Item = R>) -> Result<Dependencies> {
+    pub(super) fn live_targets(&self, roots: impl IntoIterator<Item = R>) -> Result<Dependencies> {
         let mut live = Dependencies::default();
-        let mut queue: Vec<_> = roots.into_iter().collect();
+        // Only tracks with a visible frame were admitted by read().
+        let mut queue: Vec<_> = roots
+            .into_iter()
+            .chain(self.tracks.iter().map(|t| t.object))
+            .collect();
         let mut visited = std::collections::HashSet::new();
         let mut animated = std::collections::HashSet::new();
         for collection in R::data()?.ptr("collections")?.items()? {
@@ -222,8 +226,34 @@ impl Colliders {
             }
             for owner in owners {
                 for con in owner.ptr("constraints")?.items()? {
-                    if let Ok(Some(target)) = con.opt("target") {
-                        follow(target, true)?;
+                    for key in ["target", "pole_target", "space_object"] {
+                        if let Ok(Some(target)) = con.opt(key) {
+                            follow(target, true)?;
+                        }
+                    }
+                    if con.string("type")? == "ARMATURE" {
+                        for arm in con.ptr("targets")?.items()? {
+                            if let Some(target) = arm.opt("target")? {
+                                follow(target, true)?;
+                            }
+                        }
+                    }
+                }
+            }
+            // Driver paths can read evaluated geometry even when there is
+            // no explicit modifier reference to the object.
+            for id in [Some(ob), ob.opt("data")?].into_iter().flatten() {
+                if let Some(anim) = id.opt("animation_data")? {
+                    for curve in anim.ptr("drivers")?.items()? {
+                        for var in curve.ptr("driver")?.ptr("variables")?.items()? {
+                            for target in var.ptr("targets")?.items()? {
+                                if target.string("id_type")? == "OBJECT"
+                                    && let Some(id) = target.opt("id")?
+                                {
+                                    follow(id, true)?;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -247,6 +277,11 @@ impl Colliders {
                     }
                     _ => {
                         let keys: &[&str] = match kind.as_str() {
+                            "ARRAY" => &["curve", "offset_object", "start_cap", "end_cap"],
+                            "MIRROR" => &["mirror_object"],
+                            "SIMPLE_DEFORM" => &["origin"],
+                            "CURVE" | "CAST" => &["object"],
+                            "NORMAL_EDIT" => &["target"],
                             "WARP" => &["object_from", "object_to"],
                             "SHRINKWRAP" => &["target", "auxiliary_target"],
                             "SURFACE_DEFORM" | "VERTEX_WEIGHT_PROXIMITY" => &["target"],

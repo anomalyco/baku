@@ -256,6 +256,10 @@ fn animated_shrinkwrap_uses_resident_endpoints() {
         const display=mesh("Display",[[-2,-2,0],[2,-2,0],[2,2,0],[-2,2,0]],quad);
         display.modifiers.new("Follow","SHRINKWRAP").target=floor;
         display.modifiers.new("Hair","NODES");
+        const hidden=mesh("HiddenProp",[[-1,-1,0],[1,-1,0],[1,1,0],[-1,1,0]],quad);
+        hidden.modifiers.new("Geometry","NODES");
+        hidden.modifiers.new("Contact","COLLISION");
+        hidden.hide_viewport=true;
     "#,
         )
         .replace(

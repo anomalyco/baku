@@ -401,3 +401,37 @@ fn late_medial_axis_rejects_before_advancing_motion() {
     body.evaluate(pose(-0.002), Mat4::IDENTITY, true).unwrap();
     assert!((body.read_positions().unwrap()[0][2] - 0.008).abs() < 1e-6);
 }
+
+#[test]
+#[ignore = "requires GPU"]
+fn shrinkwrap_large_translation_cancellation() {
+    use ba_cloth_gpu::Collider;
+    use ba_eval_gpu::{Mesh, Modifier, Pose};
+    use glam::{Mat4, Vec3};
+    let plane = |z| [[-1., -1., z], [1., -1., z], [0., 1., z]];
+    let mesh = Mesh {
+        positions: vec![
+            [0., 0., 1024.0001],
+            [0.1, 0., 1024.0001],
+            [0., 0.1, 1024.0001],
+        ],
+        faces: vec![vec![0, 1, 2]],
+        edges: vec![[0, 1], [1, 2], [2, 0]],
+    };
+    let stack = [Modifier::Shrinkwrap {
+        triangles: vec![plane(-0.01), plane(0.01)],
+        offset: 0.,
+    }];
+    let mut body = Collider::new(3, Some((&mesh, &stack)), 1 << 20).unwrap();
+    let pose = Pose {
+        armatures: vec![],
+        targets: vec![Mat4::from_translation(Vec3::Z * 1024.)],
+    };
+    // The gap after subtraction is just one input ulp. Computing the
+    // tolerance from that small residual alone would miss this ambiguity.
+    assert!(
+        body.evaluate(pose, Mat4::IDENTITY, true)
+            .unwrap_err()
+            .contains("ambiguous SHRINKWRAP")
+    );
+}
