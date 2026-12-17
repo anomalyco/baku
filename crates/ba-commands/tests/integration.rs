@@ -269,6 +269,9 @@ mod persistent_render_scene_ops;
 #[path = "pilot_bugs.rs"]
 mod pilot_bugs;
 #[cfg(feature = "script")]
+#[path = "qa_views.rs"]
+mod qa_views;
+#[cfg(feature = "script")]
 #[path = "raw_image.rs"]
 mod raw_image;
 #[cfg(feature = "script")]

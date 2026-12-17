@@ -17,8 +17,10 @@ use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
 use serde_json::{Map, Value, json};
 
+mod suppression;
 use super::health::health_facts;
 use super::session::map_shim_err;
+pub(crate) use suppression::Suppression;
 
 // ---------------------------------------------------------------------------
 // Shared helpers (also used by the objects and mesh handler modules)
@@ -1576,6 +1578,8 @@ pub fn handle_validate(
         );
     }
 
+    let mut policy = Suppression::new(params);
+    issues.retain(|issue| policy.keep(issue["code"].as_str().unwrap_or_default()));
     let error_count = issues
         .iter()
         .filter(|i| i.get("severity").and_then(Value::as_str) == Some("error"))
@@ -1592,6 +1596,7 @@ pub fn handle_validate(
         "info_count": info_count,
         "issues": issues,
     });
+    policy.receipt(&mut out);
     if params.get("targets").is_some() {
         out["targets"] = Value::Array(targets);
     }

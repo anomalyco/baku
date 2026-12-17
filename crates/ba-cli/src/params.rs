@@ -138,6 +138,10 @@ pub fn coerce_params_with_stdin(
         let is_bool =
             matches!(&slot, Slot::Known(schema) if flag_types(schema).first() == Some(&"boolean"));
         let flag = |raw: &str| {
+            if spec.name == "scene.lint" && key == "suppress" && !raw.trim_start().starts_with('[')
+            {
+                return Ok(json!(raw.split(',').map(str::trim).collect::<Vec<_>>()));
+            }
             coerce_value(
                 ba_spec::deprecated::canonical_value(&spec.name, &key, raw),
                 &slot,
@@ -961,6 +965,25 @@ mod tests {
 
     fn tokens(list: &[&str]) -> Vec<String> {
         list.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn lint_policy_accepts_csv_or_json() {
+        let spec = ba_spec::SpecRegistry::find_command("scene.lint").unwrap();
+        for arg in ["no_material, uv_density", r#"["no_material","uv_density"]"#] {
+            let p = coerce_params(
+                &spec,
+                &tokens(&["--profile", "geometry_only", "--suppress", arg]),
+            )
+            .unwrap();
+            assert_eq!(
+                p,
+                json!({"profile":"geometry_only","suppress":["no_material","uv_density"]})
+            );
+        }
+        for args in [["--profile", "bogus"], ["--suppress", "a,,b"]] {
+            assert!(coerce_params(&spec, &tokens(&args)).is_err());
+        }
     }
 
     #[test]

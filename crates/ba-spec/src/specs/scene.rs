@@ -850,6 +850,8 @@ pub fn specs() -> Vec<CommandSpec> {
             side_effects: "".into(),
             cost_hint: "Cheap; grows with drivers, F-curves and objects. Each target reads its objects' evaluated meshes.".into(),
             params_schema: json!({"type": "object", "properties": {
+                "profile":{"type":"string","enum":["default","geometry_only"],"default":"default","description":"geometry_only omits no_material and missing_image while preserving scale, empty mesh and target diagnostics."},
+                "suppress":{"type":"array","items":{"type":"string","minLength":1},"description":"Omit these issue codes before computing counts and ok, e.g. no_material or missing_image (alias missing_texture)."},
                 "targets": {"type": "array", "maxItems": 16, "items": {"type": "object", "properties": {
                     "subject": {"type": "string"}, "support": {"type": "string"}, "light": {"type": "string"},
                     "tolerance": {"type": "number", "minimum": 0}
@@ -862,6 +864,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "error_count": {"type": "integer", "minimum": 0},
                     "warning_count": {"type": "integer", "minimum": 0},
                     "info_count": {"type": "integer", "minimum": 0, "description": "Issues with severity info; zero_scale and no_material count only here."},
+                    "suppressed_count":{"type":"integer","description":"Number of issues removed."},
+                    "suppressed_codes":{"type":"array","items":{"type":"string"},"description":"Distinct matching codes."},
                     "issues": {"type": "array", "items": issue()},
                     "targets": {"type": "array", "items": target(), "description": "Present when targets are given: one entry per target, in order."}
                 },

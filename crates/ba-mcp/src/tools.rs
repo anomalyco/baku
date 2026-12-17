@@ -490,9 +490,10 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
         // Full ba_describe documents custom perspectives and opt-in policies.
         // The open schema accepts them without growing every tools/list.
         let advanced: &[&str] = match spec.name.as_str() {
+            "scene.validate" => &["profile", "suppress"],
             "image.save" => &["raw", "bit_depth"],
-            "render.frame" => &["view", "strict_warnings", "bloom"],
-            "render.contact_sheet" => &["views", "targets", "stats_overlay"],
+            "render.frame" => &["view", "strict_warnings", "bloom", "isolate"],
+            "render.contact_sheet" => &["views", "targets", "stats_overlay", "isolate"],
             "render.sequence" => &["strict_warnings", "farm_calibration", "bloom"],
             "session.open" => &[
                 "no_default_extensions",
@@ -563,6 +564,10 @@ pub fn output_schema(spec: &CommandSpec) -> Value {
     // Optional diagnostics remain discoverable in ba_describe. The projected
     // schema is open, so calls can still return them without growing tools/list.
     if let Some(Value::Object(props)) = root.get_mut("properties") {
+        if spec.name == "scene.validate" {
+            props.remove("suppressed_count");
+            props.remove("suppressed_codes");
+        }
         props.remove("kernel_compile_ms");
         props.remove("device_fallback_reason");
         props.remove("degraded_warnings");

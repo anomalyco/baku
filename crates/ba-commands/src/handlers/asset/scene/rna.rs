@@ -312,6 +312,26 @@ impl R {
         Ok(())
     }
 
+    /// Blender's own projection, including lens shift, sensor fit and pixel aspect.
+    pub fn camera_projection(self, graph: Self, size: [u32; 2], render: Self) -> Result<Mat4> {
+        let args = [
+            Arg::Ptr(graph),
+            Arg::Num(size[0].into()),
+            Arg::Num(size[1].into()),
+            Arg::Num(render.num("pixel_aspect_x")?.into()),
+            Arg::Num(render.num("pixel_aspect_y")?.into()),
+        ];
+        arguments(&args, |args| {
+            let v = self.run("calc_matrix_camera", args)?;
+            if v.tag != rna::ARRAY || v.numbers().len() != 16 {
+                return Err(type_error("calc_matrix_camera", "a 4x4 matrix", v.tag));
+            }
+            Ok(Mat4::from_cols_array(&std::array::from_fn(|i| {
+                v.numbers()[i] as f32
+            })))
+        })
+    }
+
     pub fn split_normals(self) -> Result<Vec<f32>> {
         let value = self.run("normals_split_get", &[])?;
         if value.tag != rna::ARRAY {

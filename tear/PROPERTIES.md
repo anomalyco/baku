@@ -35,6 +35,14 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
 
 ## P: native properties
 
+### P-QA isolated renders and policies
+- **P-QA-1** Vary aspect, field of view, literal/glob selection and prior visibility.
+  A hidden or occluded subject fills the center. Replaying its recorded view matrix
+  and vertical FOV reproduces every RGB pixel. Restore flags after success and failure.
+- **P-QA-2** For N bare meshes and a missing texture UV, suppressing no_material
+  accounts for N rows. Adding geometry_only accounts for N+1 and removes the UV
+  error before escalation even when the result limit is zero.
+
 ### P-LINT evaluated scene diagnostics
 - **P-LINT-1** Inject four known defects in each of 100 scenes: a buried mesh (both
   name orders), an animated crossing of known depth and outline, an anisotropic

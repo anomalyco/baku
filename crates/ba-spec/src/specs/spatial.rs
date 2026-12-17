@@ -225,6 +225,8 @@ pub(super) fn lint_spec() -> CommandSpec {
         cost_hint: "Mesh analysis per sampled frame; optional renders for visible findings.".into(),
         params_schema: json!({
             "type":"object","additionalProperties":false,"properties":{
+                "profile":{"type":"string","enum":["default","geometry_only"],"default":"default","description":"geometry_only filters material, missing image and UV codes, preserving geometry, near gaps and rig checks."},
+                "suppress":{"type":"array","items":{"type":"string","minLength":1},"description":"Additional exact issue codes or finding kinds, e.g. no_material, missing_image (alias missing_texture), uv_density. Filter before counts, --top and --fail-on. Receipt includes matching material health issues."},
                 "objects":names("Limit to these meshes. With rig, selected meshes include their armatures; name an armature alone for bone checks. Defaults to renderable meshes and (with rig) scene armatures."),
                 "rig":{"type":"boolean","default":false,"description":"Also check scale, bindings, bones (under 0.1 mm, non-finite matrices, local Y twist over 90 degrees), deform weights (sum tolerance 0.02), posed strain by dominant bone, possible fold-overs (signed dihedral change over 120 degrees) and new proper self-crossings. Attribution uses normalized deform weights scaled by modifier masks; envelope coverage is unknown. Compares original mesh data to the evaluated modifier stack at each sample; changed topology or incomplete checks emit warnings. Rig findings include fix_hint."},
                 "rig_max_influences":{"type":"integer","minimum":1,"default":4,"description":"With rig, warn above this many positive deform weights per vertex."},
@@ -248,6 +250,8 @@ pub(super) fn lint_spec() -> CommandSpec {
         result_schema: json!({"type":"object","required":["ok","frames","errors","warnings","findings"],"properties":{
             "ok":{"type":"boolean"},"frames":{"type":"array","items":{"type":"integer"}},
             "errors":{"type":"integer"},"warnings":{"type":"integer"},
+            "suppressed_count":{"type":"integer","description":"Matching rows before truncation, including material health issues."},
+            "suppressed_codes":{"type":"array","items":{"type":"string"},"description":"Distinct matching codes."},
             "seams":{"type":"array","items":{"type":"object"}},
             "findings":{"type":"array","items":{"type":"object"}}
         }}),
