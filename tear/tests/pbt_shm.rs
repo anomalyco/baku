@@ -241,7 +241,7 @@ fn any_mesh() -> Gen<MeshBuffers> {
 #[tear_pbt::test]
 fn p_shm_1_valid_mesh_roundtrip() {
     property(valid_mesh(), |cx, mesh| {
-        cx.collect(&format!(
+        cx.collect(format!(
             "{} verts, {} faces",
             mesh.vertex_count(),
             mesh.face_count()

@@ -1392,7 +1392,7 @@ fn m_fluid_v6_replay() {
             .chain(program)
             .chain([Reset, Inspect, Step, Inspect])
         {
-            cx.collect(&format!("{op:?}"));
+            cx.collect(format!("{op:?}"));
             match op {
                 Step if cancelled => {
                     prop_assert!(matches!(s.step_frame(), Err(FluidError::Cancelled)))

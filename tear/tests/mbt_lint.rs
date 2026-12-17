@@ -19,7 +19,7 @@ fn live_history() {
         r#gen::vec(r#gen::constant_from(ACTIONS.to_vec()), 15),
         |cx, program| {
             for op in &program {
-                cx.collect(&format!("{op:?}"));
+                cx.collect(format!("{op:?}"));
             }
             shared_engine(move |engine| {
                 let dir = tempfile::tempdir().unwrap();

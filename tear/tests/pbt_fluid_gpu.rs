@@ -340,8 +340,7 @@ fn assert_clean_process_probe() {
 fn p_fluid_config_validation_and_vram_guardrails() {
     assert_clean_process_probe();
     property(config_case(), |cx, case| {
-        let label = format!("{:?}", case.fault);
-        cx.collect(&label);
+        cx.collect(format!("{:?}", case.fault));
         match case.fault {
             ConfigFault::None => {
                 prop_assert!(
@@ -558,7 +557,7 @@ impl MeshCase {
 #[tear_pbt::test]
 fn p_fluid_malformed_mesh_and_collider_rejection() {
     property(mesh_case(), |cx, case| {
-        cx.collect(&format!("{:?}", case.fault));
+        cx.collect(format!("{:?}", case.fault));
         let mesh = case.mesh();
         let shape = LiquidEmitterShape::MeshSurface {
             vertices: mesh.vertices.clone(),
@@ -839,8 +838,8 @@ fn p_fluid_emitter_conservation_and_determinism() {
         domain.max_speed = case.max_speed;
         let emitter = case.emitter();
         prop_assert!(emitter.validate().is_ok());
-        cx.collect(&format!("shape{}", case.shape_index));
-        cx.collect(&format!("max_speed{:.1}", case.max_speed));
+        cx.collect(format!("shape{}", case.shape_index));
+        cx.collect(format!("max_speed{:.1}", case.max_speed));
 
         let particles = emitter
             .emit_particles(&domain, case.frame, case.seed, case.max_to_emit)
@@ -1128,7 +1127,7 @@ fn same_whitewater(a: &GpuWhitewater, b: &GpuWhitewater) -> bool {
 #[tear_pbt::test]
 fn p_fluid_bfluid_roundtrip_and_fuzz_rejection() {
     property(bfluid_case(), |cx, case| {
-        cx.collect(&format!("{:?}", case.mutation));
+        cx.collect(format!("{:?}", case.mutation));
         let mesh = case.mesh();
         prop_assert!(validate_mesh(&mesh).is_ok());
         let frame = BfluidFrame {
@@ -1650,7 +1649,7 @@ fn expected_grid_table(include_velocity: bool) -> Vec<(&'static str, &'static st
 #[tear_pbt::test]
 fn p_fluid_vdb_binary_invariants() {
     property(vdb_case(), |cx, case| {
-        cx.collect(&format!("{:?}", case.fault));
+        cx.collect(format!("{:?}", case.fault));
         let mut frame = vdb_frame(&case);
         match case.fault {
             VdbFault::None => {}
@@ -1972,7 +1971,7 @@ fn p_fluid_gpu_physics_invariants() {
             probe.meshing.max_triangles = 200_000;
             prop_assert!(probe.validate().is_ok(), "GPU config must validate");
         }
-        cx.collect(&format!("res{}", case.resolution));
+        cx.collect(format!("res{}", case.resolution));
         executed += 1;
 
         let first = run_gpu_scene(&domain, &emitters, &colliders, case.frames)

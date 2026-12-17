@@ -223,7 +223,7 @@ fn p_farm_13_join_and_identity() {
                     model = Pair::None;
                 }
             }
-            cx.collect(&format!("{model:?}"));
+            cx.collect(format!("{model:?}"));
             model.check(&w, id);
             assert_eq!(home.allowed(peer, [1; 16]), model == Pair::Joined);
         }

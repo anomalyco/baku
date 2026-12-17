@@ -84,7 +84,7 @@ fn m_farm_5() {
                 b += 1;
                 publication[b - 1]
             };
-            cx.collect(&format!("{step:?}"));
+            cx.collect(format!("{step:?}"));
             match step {
                 Pin => {
                     ticket = Some(lane.invite());
