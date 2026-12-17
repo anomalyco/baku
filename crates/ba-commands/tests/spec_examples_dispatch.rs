@@ -156,14 +156,16 @@ fn documented_examples_are_not_rejected_as_invalid_params() {
                 assert!(!out["files"].as_array().unwrap().is_empty());
                 continue;
             }
-            if let Err(error) = handlers.dispatch(
-                &spec.name,
-                &example.params,
-                &engine,
-                &mut state,
-                &mut cfg,
-                &specs,
-            ) && error.code == ErrorCode::ValidationError
+            let mut params = example.params.clone();
+            if spec.name == "script.run" && params["post"]["preview"]["reference"] == "//target.png"
+            {
+                params["root"] = json!(dir);
+                params["post"]["preview"]["reference"] = json!(photo);
+                params["post"]["save"] = json!(dir.join("take01.blend"));
+            }
+            if let Err(error) =
+                handlers.dispatch(&spec.name, &params, &engine, &mut state, &mut cfg, &specs)
+                && error.code == ErrorCode::ValidationError
             {
                 failures.push(format!(
                     "{} example {index} {}: {}",

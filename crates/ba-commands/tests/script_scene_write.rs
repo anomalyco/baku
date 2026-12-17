@@ -170,6 +170,11 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
         );
         command("cloth.presets", json!({}));
         command("cloth.solve", json!({"objects":["Cloth"],"frames":2}));
+        command("softbody.presets", json!({}));
+        command(
+            "softbody.solve",
+            json!({"objects":["Cube"],"frames":2,"solver":"GPU"}),
+        );
         command("rigid.presets", json!({}));
         command(
             "rigid.solve",
@@ -347,7 +352,7 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
                 .or_else(|| s.specs.script_function(name))
                 .unwrap();
             let writes = spec.writes_scene(params);
-            if *name == "cloth.solve" {
+            if matches!(*name, "cloth.solve" | "softbody.solve") {
                 // The shared Blender engine deliberately has its GPU disabled.
                 let before = fresh(&mut s);
                 let error = s.run(js).unwrap_err();

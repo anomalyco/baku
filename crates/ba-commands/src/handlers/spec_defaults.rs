@@ -15,6 +15,11 @@ use serde_json::{Value, json};
 fn effective_default(command: &str, param: &str, config: &BaConfig) -> Option<Value> {
     let none = json!({});
     Some(match (command, param) {
+        // Compare the shortest round-trippable decimal, not a widened f32.
+        ("bake.maps", "max_ray_distance") => {
+            let distance = ba_bake_gpu::Settings::default().max_ray_distance;
+            serde_json::from_str(&distance.to_string()).unwrap()
+        }
         ("job.list", "limit") => json!(jobs::JobFilter::from_params(&none).limit),
         ("schema.search", "limit") => json!(schema::search_limit(&none).unwrap()),
         ("scene.lint", "rig_max_influences") => json!(spatial::RIG_MAX_INFLUENCES),
