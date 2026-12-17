@@ -66,6 +66,15 @@ impl DeprecatedParam {
     }
 }
 
+/// Blender engine aliases accepted at ingress without advertising extra
+/// enum variants on the MCP wire.
+pub fn canonical_value<'a>(command: &str, key: &str, raw: &'a str) -> &'a str {
+    match (command, key, raw) {
+        ("render.frame", "engine", "BLENDER_EEVEE_NEXT" | "EEVEE") => "BLENDER_EEVEE",
+        _ => raw,
+    }
+}
+
 /// Rewrite the deprecated keys of `params` to their canonical names in place and return
 /// one warning per rewritten key. Err when an old key and its canonical key are both given.
 pub fn canonicalize(command: &str, params: &mut Value) -> Result<Vec<String>, String> {
@@ -75,13 +84,11 @@ pub fn canonicalize(command: &str, params: &mut Value) -> Result<Vec<String>, St
     };
     // Historical Blender engine spellings denote an explicit request,
     // never permission to change engines on a GPU-free daemon.
-    if command == "render.frame"
-        && matches!(
-            object.get("engine").and_then(Value::as_str),
-            Some("EEVEE" | "BLENDER_EEVEE_NEXT")
-        )
-    {
-        object.insert("engine".to_string(), json!("BLENDER_EEVEE"));
+    if let Some(Value::String(value)) = object.get_mut("engine") {
+        let canonical = canonical_value(command, "engine", value);
+        if canonical != value.as_str() {
+            *value = canonical.to_owned();
+        }
     }
     for entry in for_command(command) {
         warnings.extend(entry.apply(object)?);

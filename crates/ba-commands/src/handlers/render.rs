@@ -1096,7 +1096,11 @@ fn activate_cycles_gpu_device(eng: &BlenderEngine) -> Result<String, CommandErro
 
 fn frame_engine(requested: Option<&str>, fallback: bool) -> Option<&str> {
     match requested {
-        Some("BLENDER_EEVEE_NEXT" | "EEVEE") => Some("BLENDER_EEVEE"),
+        Some(raw) => Some(ba_spec::deprecated::canonical_value(
+            "render.frame",
+            "engine",
+            raw,
+        )),
         None if fallback => Some("CYCLES"),
         engine => engine,
     }

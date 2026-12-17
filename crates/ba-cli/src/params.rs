@@ -137,8 +137,15 @@ pub fn coerce_params_with_stdin(
 
         let is_bool =
             matches!(&slot, Slot::Known(schema) if flag_types(schema).first() == Some(&"boolean"));
+        let flag = |raw: &str| {
+            coerce_value(
+                ba_spec::deprecated::canonical_value(&spec.name, &key, raw),
+                &slot,
+                &key,
+            )
+        };
         let (value, extra) = match inline {
-            Some(raw) => (coerce_value(&raw, &slot, &key)?, 0),
+            Some(raw) => (flag(&raw)?, 0),
             None if is_bool => match tokens.get(i + 1) {
                 Some(next) if !next.starts_with("--") && parse_bool(next).is_some() => {
                     (Value::Bool(parse_bool(next).unwrap()), 1)
@@ -155,7 +162,7 @@ pub fn coerce_params_with_stdin(
                             spec.name
                         ))
                     })?;
-                (coerce_value(next, &slot, &key)?, 1)
+                (flag(next)?, 1)
             }
         };
         flags.push((path, value, key));
@@ -985,6 +992,20 @@ mod tests {
                 "dof": {"enabled": false, "fstop": 2.8}
             })
         );
+    }
+
+    #[test]
+    fn explicit_eevee_aliases_reach_device_admission() {
+        let spec = ba_spec::SpecRegistry::find_command("render.frame").unwrap();
+        for args in [
+            tokens(&["--engine", "EEVEE"]),
+            tokens(&["--engine=BLENDER_EEVEE_NEXT"]),
+        ] {
+            assert_eq!(
+                coerce_params(&spec, &args).unwrap()["engine"],
+                "BLENDER_EEVEE"
+            );
+        }
     }
 
     #[test]
