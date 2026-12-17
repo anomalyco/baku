@@ -233,6 +233,27 @@ impl<'a> Scene<'a> {
         if !materials && !uv {
             return;
         }
+        // Project a shared vertex once. Clamping every corner to its output
+        // face's source triangle creates artificial seams after coarsening:
+        // even an ordinary UV sphere then has no legal QEM collapses.
+        let samples = if uv {
+            out.positions
+                .par_iter()
+                .map(|&v| {
+                    let q = (Vec3::from(v) - self.origin) / self.pitch;
+                    let t = self.nearest(q);
+                    let source = self.inputs[t.source as usize];
+                    let tex = source.uvs.get(t.face as usize).map(|corners| {
+                        let [a, b, c] = corners.map(glam::Vec2::from);
+                        let w = bary(q, t.points());
+                        a * w.x + b * w.y + c * w.z
+                    });
+                    (t.source, tex)
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let attrs = out
             .triangles
             .par_iter()
@@ -245,10 +266,31 @@ impl<'a> Scene<'a> {
                 let f = t.face as usize;
                 let mat = m.materials.get(f).copied().unwrap_or_default();
                 let coords = m.uvs.get(f).map_or([[0.; 2]; 3], |corners| {
-                    let [a, b, c] = corners.map(glam::Vec2::from);
-                    p.map(|q| {
-                        let w = bary(q, t.points());
-                        (a * w.x + b * w.y + c * w.z).to_array()
+                    let [u, v, w] = corners.map(glam::Vec2::from);
+                    let [a, b, c] = t.points();
+                    let ab = b - a;
+                    let ac = c - a;
+                    let n = ab.cross(ac);
+                    // The local linear UV map estimates the expected footprint.
+                    // On a chart discontinuity or operand switch use this
+                    // face's side of the seam instead of wrapping across it.
+                    let project = |d: Vec3| {
+                        ((v - u) * d.cross(ac).dot(n) + (w - u) * ab.cross(d).dot(n))
+                            / n.length_squared()
+                    };
+                    let mid = u + project(center - a);
+                    std::array::from_fn(|i| {
+                        let q = p[i];
+                        let (source, tex) = samples[tri[i] as usize];
+                        if source == t.source
+                            && let Some(tex) = tex
+                            && tex.distance_squared(mid)
+                                <= 4. * project(q - center).length_squared() + 1e-10
+                        {
+                            return tex.to_array();
+                        }
+                        let weights = bary(q, [a, b, c]);
+                        (u * weights.x + v * weights.y + w * weights.z).to_array()
                     })
                 });
                 (mat, coords)
@@ -348,9 +390,7 @@ pub fn sampled_chamfer(a: &Mesh, b: &Mesh, pitch: f32) -> Result<f64> {
             .par_iter()
             .map(|&v| {
                 let p = (Vec3::from(v) - scene.origin) / pitch;
-                let [a, b, c] = scene.nearest(p).points();
-                let w = bary(p, [a, b, c]);
-                f64::from(p.distance(a * w.x + b * w.y + c * w.z))
+                f64::from(scene.distance(p))
             })
             .sum::<f64>();
         Ok(sum / from.positions.len() as f64)
@@ -359,3 +399,4 @@ pub fn sampled_chamfer(a: &Mesh, b: &Mesh, pitch: f32) -> Result<f64> {
     b.validate()?;
     Ok((directed(a, b)? + directed(b, a)?) * 0.5)
 }
+

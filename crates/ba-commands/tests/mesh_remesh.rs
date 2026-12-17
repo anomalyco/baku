@@ -82,4 +82,18 @@ return [ob.dimensions[0],mesh.materials.length,mesh.uv_layers.length,D.objects.g
         json!({"objects":["Left"],"profile":"geometry_only","frames":[1],"fail_on":"warning"}),
     );
     assert_eq!(lint["ok"], true, "{lint}");
+    let lod = call(
+        "script.run",
+        json!({"code":r#"
+bpy.ops.mesh.primitive_uv_sphere_add({segments:64,ring_count:32,radius:0.05});
+C.object.name="UVSphere";
+C.view_layer.update();
+const remeshed=await ba.mesh.remesh({object:"UVSphere",voxel_size_mm:5});
+const lod=await ba.mesh.decimate({object:"UVSphere",ratio:0.75});
+return [remeshed.triangles,lod.triangles];
+"#}),
+    );
+    let counts = &lod["result"];
+    assert!(counts[1].as_u64().unwrap() < counts[0].as_u64().unwrap());
 }
+

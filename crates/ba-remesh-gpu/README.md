@@ -37,10 +37,10 @@ mesh without shape keys.
   source distances. Invalid topology is rejected. Paired directed edges,
   finite nondegenerate faces, single vertex fans and signed volume are checked;
   this does not constitute a global triangle self-intersection test.
-- `adaptivity` simplifies before nearest-face attribute projection. UVs are
-  barycentrically sampled on the source triangle nearest the output face
-  centroid. A triangle spanning multiple UV islands cannot reproduce all of
-  them exactly.
+- `adaptivity` simplifies before nearest-face attribute projection. UVs use a
+  shared nearest-triangle sample per output vertex. At a detected chart or
+  operand discontinuity, the face uses its own side of the seam. A triangle
+  spanning multiple UV islands cannot reproduce all of them exactly.
 - QEM runs on CPU with Rayon, ordered independent batches, link and normal
   checks, and accumulated plane quadrics. Material discontinuities, UV seams,
   sharp dihedrals and borders can limit reduction. Explicit targets must be
@@ -72,13 +72,14 @@ validation and attributes, excluding device creation and Blender scene I/O.
 
 | Case | Apple M4 · CPU / P1 / P2 | Ryzen 9950X3D + RTX 5090 · CPU / P1 / P2 |
 |---|---:|---:|
-| 200k sculpt, 2 mm | 551 / 787 / 122 | 290 / 303 / 77 |
-| 200k sculpt, 1 mm | 899 / 4085 / 197 | 250 / 756 / 153 |
-| 2 × 100k gears, Exact vs 1 mm union | 1675 / 2563 / 250 | 1232 / 720 / 121 |
-| 1 mm smooth union, 2 mm radius | — / 2496 / 315 | — / 609 / 199 |
-| 200k → 20k, CPU decimation | 2761 / 1753 / 771 | 2717 / 1237 / 628 |
+| 200k sculpt, 2 mm | 551 / 787 / 121 | 290 / 303 / 238 |
+| 200k sculpt, 1 mm | 899 / 4085 / 229 | 250 / 756 / 220 |
+| 2 × 100k gears, Exact vs 1 mm union | 1675 / 2563 / 247 | 1232 / 720 / 126 |
+| 1 mm smooth union, 2 mm radius | — / 2496 / 283 | — / 609 / 147 |
+| 200k → 20k, CPU decimation | 2761 / 1753 / 284 | 2717 / 1237 / 776 |
 
 The 1 mm dual contour sculpt had 129,624 triangles, 0.0046% absolute
 volume error and 0.00236 voxels symmetric mean vertex-to-surface distance.
 The 2 mm result had 32,424 triangles, 0.0184% error and 0.00441 voxels
 or less. These are fixture measurements, not universal error bounds.
+
