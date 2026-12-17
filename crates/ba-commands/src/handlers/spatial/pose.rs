@@ -132,11 +132,11 @@ fn camera_at(base: &Camera, pose: &Pose) -> Camera {
     let sz = length([base.matrix[0][2], base.matrix[1][2], base.matrix[2][2]]);
     let s = [sx, sy, sz];
     let mut matrix = [[0.0; 4]; 4];
-    for r in 0..3 {
-        for c in 0..3 {
-            matrix[r][c] = pose.axes[r][c] * s[c];
+    for (r, row) in matrix.iter_mut().take(3).enumerate() {
+        for (c, scale) in s.iter().enumerate() {
+            row[c] = pose.axes[r][c] * scale;
         }
-        matrix[r][3] = pose.location[r];
+        row[3] = pose.location[r];
     }
     matrix[3][3] = 1.0;
     let zoomed = base.zoomed(pose.lens / base.lens);
@@ -275,10 +275,9 @@ fn symmetric_eigen(a: &[Vec<f64>]) -> (Vec<f64>, Vec<Vec<f64>>) {
                     row[p] = c * mkp - s * mkq;
                     row[q] = s * mkp + c * mkq;
                 }
-                for k in 0..n {
-                    let (mpk, mqk) = (m[p][k], m[q][k]);
-                    m[p][k] = c * mpk - s * mqk;
-                    m[q][k] = s * mpk + c * mqk;
+                let (before, after) = m.split_at_mut(q);
+                for (mpk, mqk) in before[p].iter_mut().zip(&mut after[0]) {
+                    (*mpk, *mqk) = (c * *mpk - s * *mqk, s * *mpk + c * *mqk);
                 }
                 for row in v.iter_mut() {
                     let (vkp, vkq) = (row[p], row[q]);
@@ -324,8 +323,9 @@ fn solve_linear(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
         b.swap(col, pivot);
         for r in col + 1..n {
             let f = a[r][col] / a[col][col];
-            for c in col..n {
-                a[r][c] -= f * a[col][c];
+            let (before, after) = a.split_at_mut(r);
+            for (value, coefficient) in after[0][col..].iter_mut().zip(&before[col][col..]) {
+                *value -= f * coefficient;
             }
             b[r] -= f * b[col];
         }

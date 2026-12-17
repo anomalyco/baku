@@ -88,11 +88,11 @@ fn with_mesh(
     };
     let ob = R::data()
         .and_then(|d| d.ptr("objects")?.named(name))
-        .map_err(&failed)?
+        .map_err(failed)?
         .ok_or_else(|| {
             CommandError::new(ErrorCode::NotFound, format!("No object named '{name}'"))
         })?;
-    if ob.string("type").map_err(&failed)? != "MESH" {
+    if ob.string("type").map_err(failed)? != "MESH" {
         return Err(CommandError::new(
             ErrorCode::ValidationError,
             format!("'{name}' is not a mesh object"),
@@ -103,8 +103,8 @@ fn with_mesh(
     let source = if evaluated {
         let graph = R::context()
             .and_then(|c| c.call("evaluated_depsgraph_get", &[]))
-            .map_err(&failed)?;
-        ob.call("evaluated_get", &[graph]).map_err(&failed)?
+            .map_err(failed)?;
+        ob.call("evaluated_get", &[graph]).map_err(failed)?
     } else {
         ob
     };
