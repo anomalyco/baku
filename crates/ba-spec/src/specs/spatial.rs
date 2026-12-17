@@ -164,7 +164,7 @@ pub(super) fn clearance_spec() -> CommandSpec {
     CommandSpec {
         name: "spatial.clearance".into(),
         category: "spatial".into(),
-        summary: "Measure exact mesh gaps. Batch all pairs and animation frames in one call.".into(),
+        summary: "Measure exact mesh gaps for all pairs and frames in one call.".into(),
         description: "World points in scene units, distances in millimetres. Crossing or containment gives zero gap. A negative signed distance denotes penetration; for complex solids it measures a witnessed interior depth, not minimum translation. Use closed solids for containment. Pass a,b or pairs. Choose frame, frames or frame_start and frame_end (inclusive). Batch results are frame-major, pair indices zero-based; failing_frames lists intersections only. min_distance_mm is the minimum nonnegative gap; deepest intersection wins, ties use input order.".into(),
         side_effects: "Restores the playhead; seeking can update simulation caches.".into(),
         cost_hint: "BVH pair search on evaluated triangles.".into(),
@@ -186,7 +186,7 @@ pub(super) fn clearance_spec() -> CommandSpec {
             "closest_a":vec3("World point on a."),"closest_b":vec3("World point on b.")
         }},{"required":["pairs","worst_frame","worst_pair","worst_state","min_distance_mm","failing_frames","results"],"properties":{
             "pairs":{"type":"array","items":{"type":"array","items":name}},
-            "gpu":{"type":"array","items":name,"description":"Meshes evaluated in GPU batches with Blender verification."},
+            "gpu":{"type":"array","items":name,"description":"Meshes evaluated on GPU (unit-weight, translation-only triangle rigs); all others use Blender."},
             "worst_frame":frame,"worst_pair":{"type":"integer"},"worst_state":state,
             "min_distance_mm":{"type":"number","minimum":0},"failing_frames":{"type":"array","items":frame},
             "results":{"type":"array","items":{"type":"object","required":["frame","pair","state","gap_mm","signed_distance_mm"],"properties":{
@@ -194,8 +194,8 @@ pub(super) fn clearance_spec() -> CommandSpec {
             }}}
         }}]}),
         examples: vec![
-            CommandExample{params:json!({"a":"Foot","b":"Floor"}),note:"Check whether the foot floats.".into()},
             CommandExample{params:json!({"pairs":[{"a":"Foot","b":"Floor"},{"a":"Foot","b":"Pipe"}],"frame_start":1,"frame_end":36}),note:"Check all contacts in one sweep; inspect failing_frames.".into()},
+            CommandExample{params:json!({"a":"Foot","b":"Floor"}),note:"Check whether the foot floats.".into()},
         ],
         mutating: false,
         scene_write: crate::schema::SceneWrite::Never,

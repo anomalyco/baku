@@ -1,7 +1,7 @@
 //! Capture once per (object, frame) on Blender's thread. Only owned mesh
 //! snapshots reach Rayon; indexed collection preserves the caller's order.
 use super::{Geometry, capture::Source, classify, measure, mesh, unit_scale_cm, validation};
-use crate::handlers::{gpu, jobs};
+use crate::handlers::jobs;
 use crate::{CommandContext, handlers::asset::rna::R};
 use ba_protocol::{CommandError, ErrorCode, GpuMode};
 use rayon::prelude::*;
@@ -134,60 +134,65 @@ pub(super) fn run(
                 // Bound resident triangle/BVH storage even on long, dense shots.
                 let mut samples = Vec::new();
                 let mut elements = 0;
-                let mut sources = Vec::new();
-                for &f in frames[cursor..].iter().take(64) {
+                let chunk = &frames[cursor..(cursor + 64).min(frames.len())];
+                if req.frames.is_some() {
+                    sweep.seek(chunk[0]).map_err(validation)?;
+                }
+                let allow_gpu = !matches!(ctx.config.gpu, GpuMode::Off) && chunk.len() > 1;
+                let mut sources =
+                    crate::handlers::scene::with_viewport_enabled(ctx.engine, &req.names, || {
+                        Ok(req
+                            .names
+                            .iter()
+                            .map(|name| {
+                                Source::prepare(scene, name, allow_gpu).unwrap_or(Source::Blender)
+                            })
+                            .collect::<Vec<_>>())
+                    })?;
+                let solved =
+                    super::capture::try_poses(ctx, scene, sweep, &req.names, &mut sources, chunk)?;
+                for (name, src) in req.names.iter().zip(&mut sources) {
+                    if matches!(src, Source::Poses(_)) {
+                        if solved {
+                            gpu_meshes.insert(name);
+                        } else {
+                            *src = Source::Blender;
+                        }
+                    }
+                }
+                for (index, &f) in chunk.iter().enumerate() {
                     if cancelled() {
                         return Err(CommandError::new(
                             ErrorCode::JobCancelled,
                             "Clearance cancelled",
                         ));
                     }
-                    if req.frames.is_some() {
+                    if !solved && index > 0 {
                         sweep.seek(f).map_err(validation)?;
                     }
-                    if sources.is_empty() {
-                        let allow_gpu =
-                            !matches!(ctx.config.gpu, GpuMode::Off) && frames.len() - cursor > 1;
-                        sources = req
-                            .names
-                            .iter()
-                            .map(|name| {
-                                Source::prepare(scene, name, allow_gpu).unwrap_or(Source::Blender)
-                            })
-                            .collect::<Vec<_>>();
-                    }
-                    let mut meshes = Vec::with_capacity(sources.len());
-                    for (source, name) in sources.iter_mut().zip(&req.names) {
-                        let g = source.read(scene, name)?;
-                        elements += match source {
-                            Source::Rig(rig) => rig.elements(),
-                            Source::Fixed { geometry, .. }
-                                if !samples.is_empty() && Arc::ptr_eq(geometry, &g) =>
-                            {
-                                0
+                    let sample = crate::handlers::scene::with_viewport_enabled(
+                        ctx.engine,
+                        &req.names,
+                        || {
+                            let mut meshes = Vec::with_capacity(sources.len());
+                            for (source, name) in sources.iter().zip(&req.names) {
+                                let g = source.read(scene, name, index)?;
+                                if index == 0
+                                    || !matches!(source,Source::Fixed{geometry,..} if Arc::ptr_eq(geometry,&g))
+                                {
+                                    elements += g.points.len() + g.faces.len();
+                                }
+                                meshes.push(g);
                             }
-                            _ => g.points.len() + g.faces.len(),
-                        };
-                        meshes.push(g);
-                    }
-                    samples.push(Sample {
-                        meshes,
-                        mm: unit_scale_cm(scene) * 10.,
-                    });
-                    if elements >= 2_000_000 {
+                            Ok(Sample {
+                                meshes,
+                                mm: unit_scale_cm(scene) * 10.,
+                            })
+                        },
+                    )?;
+                    samples.push(sample);
+                    if !solved && elements >= 2_000_000 {
                         break;
-                    }
-                }
-                for (j, source) in sources.iter_mut().enumerate() {
-                    if let Source::Rig(rig) = source {
-                        let slot = gpu::opportunistic_slot(ctx.config);
-                        let (meshes, used) = rig.finish(slot.is_ok());
-                        if used {
-                            gpu_meshes.insert(&req.names[j]);
-                        }
-                        for (sample, mesh) in samples.iter_mut().zip(meshes) {
-                            sample.meshes[j] = mesh;
-                        }
                     }
                 }
                 let n = req.pairs.len();
@@ -207,13 +212,7 @@ pub(super) fn run(
                         }
                         let x = &s.meshes[a];
                         let y = &s.meshes[b];
-                        let (d, hit) =
-                            if let Some(distance) = x.clipped_gap(y).or_else(|| y.clipped_gap(x)) {
-                                (distance, false)
-                            } else {
-                                let (d, _, _, hit) = measure(x, y);
-                                (d, hit)
-                            };
+                        let (d, _, _, hit) = measure(x, y);
                         Ok((d * s.mm, hit))
                     })
                     .collect::<Result<Vec<_>, _>>()?;

@@ -23,7 +23,6 @@ pub(super) struct Geometry {
     pub points: Vec<DVec3>,
     pub faces: Vec<[usize; 3]>,
     surface: OnceLock<Surface>,
-    forecast: Option<capture::Forecast>,
 }
 
 // Cache only owned geometry. A datablock or frame number is not a
@@ -90,7 +89,6 @@ impl Geometry {
                 })
                 .collect(),
             surface: OnceLock::new(),
-            forecast: None,
         });
         if cacheable {
             RECENT.with_borrow_mut(|entries| {
@@ -251,11 +249,17 @@ pub(super) fn read<const N: usize>(
             let scene = R::context()
                 .and_then(|c| c.ptr("scene"))
                 .map_err(validation)?;
-            let mut meshes = std::array::from_fn(|_| Arc::default());
-            for (name, out) in names.into_iter().zip(&mut meshes) {
-                *out = snapshot(scene, name)?;
-            }
-            Ok((meshes, unit_scale_cm(scene) * 10.))
+            crate::handlers::scene::with_viewport_enabled(
+                ctx.engine,
+                &names.map(str::to_owned),
+                || {
+                    let mut meshes = std::array::from_fn(|_| Arc::default());
+                    for (name, out) in names.into_iter().zip(&mut meshes) {
+                        *out = snapshot(scene, name)?;
+                    }
+                    Ok((meshes, unit_scale_cm(scene) * 10.))
+                },
+            )
         })
     })
 }

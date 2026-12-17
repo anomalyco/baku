@@ -173,6 +173,7 @@ pub(crate) fn with_viewport_enabled<T>(
         f()
     })();
     // Even a partial setup or failed restore must unwind the remaining flags.
+    let changed = !hidden.is_empty();
     for name in hidden {
         if object_type(engine, name).is_some()
             && let Err(e) = engine.rna_set_bool(&format!("{}.hide_viewport", rna_key(name)), true)
@@ -180,6 +181,12 @@ pub(crate) fn with_viewport_enabled<T>(
         {
             result = Err(shim_err(e));
         }
+    }
+    if changed
+        && let Err(e) = engine.depsgraph_update()
+        && result.is_ok()
+    {
+        result = Err(shim_err(e));
     }
     result
 }

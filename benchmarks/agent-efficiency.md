@@ -33,13 +33,17 @@ above are abbreviated. The playhead started at 7. This is a derived pose
 test, not the full production scene or a replay of the reported 65 s.
 
 Pass 1 uses one Blender sweep, shared per-frame meshes and Rayon.
-Pass 2 also shares static BVHs across frames. GPU pose batches predict
-which triangles can be pruned for separated bounds. Blender supplies
-the exact evaluated coordinates and loop triangles and certifies the
-prediction error. Overlapping bounds retain the full mesh for signed
-penetration witnesses. `gpu` names evaluated batches, not a count of
-pruned triangles. A busy GPU, unsupported stack or device error can use
-the CPU path. Timings measure the combination, not a GPU-only speedup.
+Pass 2 also shares static BVHs across frames. For a GPU-specific run,
+track a triangulated copy of the nail with a unit-weight translation
+bone using the 36 sampled fingertip offsets. Keep the coat stationary in
+world space and test that pair. This lets the sweep mute the source
+modifier, sample only palettes, then submit the poses together. The GPU
+path deliberately excludes arbitrary rotations, blended weights and
+changing polygon diagonals: even small rounding differences can flip the
+state or the penetration witness. These inputs use Blender's evaluated
+mesh, as does a busy GPU. The returned `gpu` list names meshes actually
+evaluated on device. Timings measure the combination of sharing, fewer
+seeks, BVH parallelism and eligible GPU work, not a GPU-only speedup.
 
 ## Cold production brief
 
