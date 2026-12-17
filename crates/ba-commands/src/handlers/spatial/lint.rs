@@ -2,6 +2,7 @@
 //! measurement, policy, baseline comparison and top-N selection.
 mod atlas;
 mod baseline;
+mod fitted;
 pub(super) mod geometry;
 pub(super) mod mesh;
 mod output;
@@ -440,8 +441,11 @@ impl Scan {
                     || !a.bounds.overlaps(b.bounds)
                     || self.exempt(a, b)
                     || ancestors.as_ref().is_some_and(|chains| {
-                        chains[ids.0].contains(&b.name.as_str())
-                            || chains[ids.1].contains(&a.name.as_str())
+                        // A direct head attachment needs the same depth check as
+                        // a sibling mounted on the head bone.
+                        (chains[ids.0].contains(&b.name.as_str())
+                            || chains[ids.1].contains(&a.name.as_str()))
+                            && !fitted::direct_pair(a, b)
                     })
                 {
                     continue;
@@ -686,7 +690,7 @@ impl Scan {
             row["objects"] = json!(objects);
             row["severity"] = json!(if hit.error {
                 "error"
-            } else if kind == "seam" && hit.value == 0. {
+            } else if kind == "fitted_attachment" || (kind == "seam" && hit.value == 0.) {
                 "info"
             } else {
                 "warning"
@@ -747,6 +751,16 @@ fn pair(
     } else {
         "clipping"
     };
+    let mut details = json!({"intersecting_tris":crossings,"depth_mm":{"max":m.max,"p95":m.p95},"outline_mm":m.outline_mm,"a_in_b":m.a_in_b,"b_in_a":m.b_in_a});
+    // A separate key keeps the fitted pose out of both the actionable
+    // sweep peak and the baseline for a later, unseated crossing.
+    let fitted = !m.contacts.is_empty() && m.max.is_some_and(|d| fitted::seated(a, b, d / mm));
+    let kind = if fitted {
+        details["contact_kind"] = json!(kind);
+        "fitted_attachment"
+    } else {
+        kind
+    };
     Some(Hit {
         samples: 1,
         key: Key {
@@ -758,9 +772,9 @@ fn pair(
         },
         probes: m.contacts,
         value: m.max.unwrap_or(0.),
-        error: kind != "seam",
+        error: !fitted && kind != "seam",
         bounds,
-        details: json!({"intersecting_tris":crossings,"depth_mm":{"max":m.max,"p95":m.p95},"outline_mm":m.outline_mm,"a_in_b":m.a_in_b,"b_in_a":m.b_in_a}),
+        details,
     })
 }
 
@@ -870,6 +884,7 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
                 };
                 let geometry = sweep
                     .read(
+                        ctx.engine,
                         scan.old.is_some(),
                         scan.old.is_none() && scan.save.is_none(),
                         rig,
@@ -907,11 +922,19 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     let frames = scan.samples.clone();
     // Flush joints are useful for review, but never count as defects,
     // consume the findings budget or trip --fail-on warning.
-    let (mut seams, mut findings): (Vec<_>, Vec<_>) = scan
+    let (info, mut findings): (Vec<_>, Vec<_>) = scan
         .findings()
         .into_iter()
-        .filter(|row| policy.keep(row["kind"].as_str().unwrap_or_default()))
+        .filter(|row| {
+            policy.keep(row["kind"].as_str().unwrap_or_default())
+                && row["contact_kind"]
+                    .as_str()
+                    .is_none_or(|kind| policy.keep(kind))
+        })
         .partition(|row| row["severity"] == "info");
+    let (mut fitted, mut seams): (Vec<_>, Vec<_>) = info
+        .into_iter()
+        .partition(|row| row["kind"] == "fitted_attachment");
     let errors = findings.iter().filter(|r| r["severity"] == "error").count();
     let warnings = findings.len() - errors;
     let ok = match params["fail_on"].as_str() {
@@ -931,6 +954,11 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     let mut result =
         json!({"ok":ok,"errors":errors,"warnings":warnings,"frames":frames,"findings":findings});
     policy.receipt(&mut result);
+    if !fitted.is_empty() {
+        result["fitted_attachment_count"] = json!(fitted.len());
+        fitted.truncate(top);
+        result["fitted_attachments"] = Value::Array(fitted);
+    }
     if !seams.is_empty() {
         result["seams"] = Value::Array(seams);
     }

@@ -253,6 +253,8 @@ pub(super) fn lint_spec() -> CommandSpec {
             "suppressed_count":{"type":"integer","description":"Matching rows before truncation, including material health issues."},
             "suppressed_codes":{"type":"array","items":{"type":"string"},"description":"Distinct matching codes."},
             "seams":{"type":"array","items":{"type":"object"}},
+            "fitted_attachment_count":{"type":"integer","description":"Confirmed head attachments before top-N truncation."},
+            "fitted_attachments":{"type":"array","items":{"type":"object"},"description":"Informational fitted head contacts with original contact_kind and measurements."},
             "findings":{"type":"array","items":{"type":"object"}}
         }}),
         examples: vec![CommandExample{params:json!({"frames":"1:48","step":2}),note:"Check a shot every other frame.".into()}],

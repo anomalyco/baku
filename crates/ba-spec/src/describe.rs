@@ -138,7 +138,13 @@ pub fn signature(spec: &CommandSpec, budget: usize) -> String {
             } else if spec.name == "render.frame" {
                 usize::from(!matches!(name.as_str(), "view" | "isolate" | "path"))
             } else if spec.name == "scene.lint" {
-                usize::from(!matches!(name.as_str(), "profile" | "suppress"))
+                match name.as_str() {
+                    "profile" | "suppress" => 0,
+                    "frames" | "step" => 1,
+                    "rig" => 2,
+                    key if key.starts_with("rig_") => 2,
+                    _ => 3,
+                }
             } else {
                 0
             },

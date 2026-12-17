@@ -16,11 +16,16 @@ suppressed_count and suppressed_codes before --top, --fail-on and crops.
 Sweeps restore the playhead. Bake simulations first: seeking can update live caches.
 Crossings use the exact triangle BVH; depth_mm (max/p95) samples both surfaces
 inside closed solids. Outline length is in mm. Measured clipping up to 0.5 mm is a seam warning;
-flush faces appear separately in seams (info, never fail). Allowlist pairs match either
-order; * matches any string and ? one character (case-sensitive).
+flush faces appear separately in seams (info, never fail).
+Shallow facial details and hair rigidly seated on their own head appear in
+fitted_attachments (info, original contact_kind and depth retained);
+fitted_attachment_count counts these before --top. Mixed skinning, ambiguous
+contacts and deep crossings remain actionable.
+Allowlist pairs match either order; * matches any string and ? one character (case-sensitive).
 --near-gap-mm MM also warns on gaps above 0.5 mm through MM (disabled by default).
 Includes stationary props; closest_a and closest_b are world points in scene units.
-Static kitbashing and parent attachments are skipped unless --include-static.
+Static kitbashing and parent attachments are skipped unless --include-static,
+except animated head details which are checked for deep crossings.
 --rig adds armature, binding, deform weight, strain and new self-crossing checks.
 Select meshes with --objects to include their armatures, or an armature for bone checks.
 Ratios compare the evaluated stack to mesh data in object space. Topology changes

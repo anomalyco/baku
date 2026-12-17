@@ -10,6 +10,7 @@ use std::{
 };
 
 pub(super) struct Mesh {
+    pub part: Option<super::fitted::Part>,
     pub name: String,
     // Index in the immutable sweep selection. Only set on a verified cache entry.
     pub static_id: Option<usize>,
@@ -147,6 +148,7 @@ impl Pending {
             hasher.finalize()
         });
         let mut out = Mesh {
+            part: None,
             static_id: None,
             name: src.name.clone(),
             bounds: Bounds::of(&points),
@@ -701,6 +703,7 @@ impl Sweep {
 
     pub(super) fn read(
         &mut self,
+        engine: &blender_sys::BlenderEngine,
         comparing: bool,
         compact: bool,
         rig: bool,
@@ -731,7 +734,7 @@ impl Sweep {
                 local = Local::read(mesh, rig)?;
             }
             if let Some(local) = &local {
-                let data = Pending::read(
+                let mut data = Pending::read(
                     src,
                     evaluated,
                     local,
@@ -740,6 +743,9 @@ impl Sweep {
                     self.multiple,
                     &mut materials,
                 )?;
+                data.mesh.part = super::fitted::Part::read(engine, src.object, &src.name, world)
+                    .ok()
+                    .flatten();
                 pending.push((id, stamp, data));
             }
         }
