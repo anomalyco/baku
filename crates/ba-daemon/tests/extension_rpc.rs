@@ -242,7 +242,7 @@ async fn extension_session_round_trip() -> Result<()> {
         json!({"loopback":true,"control_peers":[control.id().to_string()]}).to_string(),
     )?;
     let state = root.join("state");
-    let _broker = Broker(
+    let mut broker = Broker(
         Command::new(BIN)
             .args(["--farm-home", "--resume"])
             .env("BAKU_CONFIG", config.join("config.json"))
@@ -253,7 +253,18 @@ async fn extension_session_round_trip() -> Result<()> {
             .spawn()?,
     );
     let port = farm::private_dir(&state)?.join("home.port");
-    assert!(common::wait_for(Duration::from_secs(20), || port.exists()));
+    // home.port is published before the proxy binds. Wait for both parts
+    // of the fixture, including the cold render-cohort fingerprint on boot.
+    let mut cap = farm::watch_path(&rt).into_os_string();
+    cap.push(".cap");
+    let ready = common::wait_for(Duration::from_secs(60), || {
+        (port.exists() && Path::new(&cap).exists())
+            || broker.0.try_wait().is_ok_and(|status| status.is_some())
+    });
+    anyhow::ensure!(ready, "broker did not publish the session endpoints");
+    if let Some(status) = broker.0.try_wait()? {
+        anyhow::bail!("broker exited during startup: {status}");
+    }
     let addr = EndpointAddr::new(id)
         .with_ip_addr(format!("127.0.0.1:{}", fs::read_to_string(port)?.trim()).parse()?);
     assert_eq!(remote(&inspect, &addr, &list).await?, inventory);

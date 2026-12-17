@@ -1,7 +1,10 @@
 //! `baku.bin-rpc/1` (BKU1). All integers and IEEE floats little endian, packed,
 //! no implicit padding. One request per stream, any number of replies with the
 //! same id. After any existing transport authentication (32-byte capability on
-//! the local broker), client sends `BKU1` once (`BAKU` + byte 1 also accepted). Each frame in either direction:
+//! the local broker), client sends `BKU1` once (`BAKU` + byte 1 also accepted).
+//!
+//! ```text
+//! Frame in either direction:
 //! op:u8 flags:u8 reserved:u16=0 id:u32 body_bytes:u32 body. No end marker.
 //! Only requests may have flags: 1 prepends a direct session token (str);
 //! 2 prepends a local broker destination peer (str); neither travels over QUIC.
@@ -12,10 +15,16 @@
 //! elements per array/map, 262144 aggregate; dynamic values <=32 levels.
 //!
 //! Request op hex (s = session:str):
-//! 01 empty; 02 s interval_ms:u32; 03 s (snapshot); 04 s width:u32 height:u32
-//! camera:str?; 05 s frame:i32; 06 s start:i32? end:i32? include_skin:bool?;
-//! 07 s; 08 s extension:str selection:[str]; 09 s extension:str operation:str
-//! input:V; 0a s include_static:bool top:u32 rig:bool.
+//! 01 SessionList       empty
+//! 02 SessionWatch      s interval_ms:u32
+//! 03 SceneSnapshot     s
+//! 04 ScenePreview      s width:u32 height:u32 camera:str?
+//! 05 SceneSetFrame     s frame:i32
+//! 06 ScenePlaybackPack s start:i32? end:i32? include_skin:bool?
+//! 07 ExtList           s
+//! 08 ExtPanel          s extension:str selection:[str]
+//! 09 ExtInvoke         s extension:str operation:str input:V
+//! 0a SceneLint         s include_static:bool top:u32 rig:bool
 //! V = tag:u8 + 0 nothing, 1 bool, 2 i64, 3 f64, 4 str, 5 u32 byte count
 //! + raw bytes, 6 [V], 7 [(key:str,V)] (unique keys).
 //!
@@ -55,6 +64,7 @@
 //! 89 ok:bool revision:u64 output:V. 8a errors:u32 warnings:u32 strings:[str]
 //! [(severity:u8 (0 error,1 warning,2 info) code:sid message:sid
 //! triangle:i32 (-1 none) objects:[sid])].
+//! ```
 use ba_protocol::watch::{CHUNK, HEADER, PNG, TOTAL, playback};
 use std::io::{self, Read, Result, Write};
 
