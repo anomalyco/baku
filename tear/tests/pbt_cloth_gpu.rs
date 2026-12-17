@@ -165,29 +165,31 @@ fn free_hem_responds_to_wind() {
     }
     let _context = ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap();
     property(r#gen::f64_range(3.0..=7.0), |_cx, speed| {
-        let rest = [[0., 0., 0.], [0., 0., 0.2], [0., 0.2, 0.], [0., 0.2, 0.2]];
-        for relax_pins in [false, true] {
-            let cloth = Topology::new(
-                &rest,
-                &[[0, 2, 1], [1, 2, 3]],
-                &[],
-                &[1., 1., 0., 0.],
-                PRESETS[0],
-            )
-            .unwrap();
-            let s = Settings {
-                relax_pins,
-                wind: [speed as f32, 0., 0.],
-                gravity: [0.; 3],
-                ..Default::default()
-            };
-            let mut solver = Solver::new(cloth, s, &[], &[]).unwrap();
-            let mut peak = 0f32;
-            for _ in 0..6 {
-                let p = solver.advance(&rest, &[]).unwrap();
-                peak = peak.max(p[2][0] - p[0][0]);
+        for speed in [3., speed] {
+            let rest = [[0., 0., 0.], [0., 0., 0.2], [0., 0.2, 0.], [0., 0.2, 0.2]];
+            for relax_pins in [false, true] {
+                let cloth = Topology::new(
+                    &rest,
+                    &[[0, 2, 1], [1, 2, 3]],
+                    &[],
+                    &[1., 1., 0., 0.],
+                    PRESETS[0],
+                )
+                .unwrap();
+                let s = Settings {
+                    relax_pins,
+                    wind: [speed as f32, 0., 0.],
+                    gravity: [0.; 3],
+                    ..Default::default()
+                };
+                let mut solver = Solver::new(cloth, s, &[], &[]).unwrap();
+                let mut peak = 0f32;
+                for _ in 0..6 {
+                    let p = solver.advance(&rest, &[]).unwrap();
+                    peak = peak.max(p[2][0] - p[0][0]);
+                }
+                prop_assert!((0.05..0.215).contains(&peak), "hem travel {peak}");
             }
-            prop_assert!((0.05..0.215).contains(&peak), "hem travel {peak}");
         }
     })
     .runs(4)

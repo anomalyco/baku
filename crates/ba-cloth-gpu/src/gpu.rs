@@ -99,7 +99,7 @@ pub struct Solver {
 // Only closed, consistently oriented components can unambiguously
 // recover a vertex which starts behind the surface. Open garments keep
 // the moving crossing test. The fourth index is unused by skinning.
-fn collider_indices(faces: &[Face], n: usize, solid: bool) -> Vec<[u32; 4]> {
+fn collider_indices(faces: &[Face], body: &[Point], solid: bool) -> Vec<[u32; 4]> {
     if faces.is_empty() {
         return vec![[0; 4]];
     }
@@ -107,6 +107,7 @@ fn collider_indices(faces: &[Face], n: usize, solid: bool) -> Vec<[u32; 4]> {
     if solid {
         return out;
     }
+    let n = body.len();
     let mut parents: Vec<_> = (0..n).collect();
     fn root(parents: &mut [usize], mut v: usize) -> usize {
         while parents[v] != v {
@@ -132,8 +133,18 @@ fn collider_indices(faces: &[Face], n: usize, solid: bool) -> Vec<[u32; 4]> {
             closed[root(&mut parents, a as usize)] = false;
         }
     }
+    // Positive signed volume distinguishes an outward shell from
+    // reversed winding or a double-sided sheet. Use a local origin.
+    let mut volume = vec![0f64; n];
+    for &[a, b, c] in faces {
+        let id = root(&mut parents, a as usize);
+        let origin = Vec3::from(body[id]).as_dvec3();
+        let [x, y, z] = [a, b, c].map(|i| Vec3::from(body[i as usize]).as_dvec3() - origin);
+        volume[id] += x.dot(y.cross(z));
+    }
     for f in &mut out {
-        f[3] = u32::from(closed[root(&mut parents, f[0] as usize)]);
+        let id = root(&mut parents, f[0] as usize);
+        f[3] = u32::from(closed[id] && volume[id] > 1e-12);
     }
     out
 }
@@ -192,7 +203,7 @@ impl Solver {
             m.max(1) * 16,
             grid_words * 4,
             n.max(output) * 16,
-            n * if solid { 16 } else { 32 },
+            n * if solid { 16 } else { 48 },
         ];
         let budget = u64::from(settings.budget_mb.min(2048)) << 20;
         // Stage compact positions plus the validity flag. Limit any single
@@ -237,7 +248,7 @@ impl Solver {
             .enumerate()
             .map(|(i, &p)| [pack(p, input.pins.get(i).copied().unwrap_or(0.)); 2])
             .collect();
-        let indices = collider_indices(triangles, body.len(), solid);
+        let indices = collider_indices(triangles, body, solid);
         let init = |label, contents| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
@@ -366,6 +377,7 @@ impl Solver {
     /// Switch to finite attachment strength when animated anchors would
     /// prescribe an infeasible upper bound. Keep this policy for the take.
     pub fn relax_pins(&mut self) {
+        self.first_frame |= !self.settings.relax_pins;
         self.settings.relax_pins = true;
     }
     pub fn adapter(&self) -> String {
@@ -645,4 +657,20 @@ impl Solver {
             .map(|sample| sample.iter().map(|p| [p[0], p[1], p[2]]).collect())
             .collect())
     }
+}
+
+#[test]
+fn only_outward_closed_components_support_initial_recovery() {
+    let body = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    let faces = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+    let flags = |faces: &[Face]| {
+        collider_indices(faces, &body, false)
+            .into_iter()
+            .map(|f| f[3])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(flags(&faces), [1; 4]);
+    assert_eq!(flags(&faces.map(|[a, b, c]| [a, c, b])), [0; 4]);
+    assert_eq!(flags(&faces[..3]), [0; 3]);
+    assert_eq!(flags(&[[0, 1, 2], [0, 2, 1]]), [0; 2]);
 }

@@ -57,10 +57,10 @@ fn predict(@builtin(global_invocation_id) gid:vec3u){
         for(var t=incident[i];t<incident[i+1u];t++){
             let j=incident[t];
             let degree=max(incident[i+1u]-incident[i],incident[j+1u]-incident[j]);
-            let share=p.w/(p.w+snap[j].w);
+            let share=select(p.w/(p.w+snap[j].w),0.5,snap[j].w==0.);
             viscous+=share*(particles[j].vel.xyz-vel)/f32(degree);
         }
-        vel+=0.85*viscous;
+        vel+=(1.-exp(-630.*dt))*viscous;
     }
     let rel=u.wind.xyz-vel;
     var force=vec3f(0.);
@@ -253,7 +253,6 @@ fn repel(i:u32,p:vec3f,prev:vec3f)->vec3f{
 }
 fn contact(i:u32,p:vec3f,prev:vec3f)->vec3f{
     let history=planes[i];
-    if u.time.w>0. {planes[u.counts.x+i]=vec4f(0.);}
     planes[i]=vec4f(0.);
     var best=u.time.z*u.time.z;
     var hit=0xffffffffu;
@@ -267,6 +266,8 @@ fn contact(i:u32,p:vec3f,prev:vec3f)->vec3f{
     var closedBary=bary;
     var closedDiff=diff;
     var closedNormal=normal;
+    var bestBin=0xffffffffu;
+    var alignment=0.;
     for(var tier=1u;tier<=2u;tier++) {
         var next=atomicLoad(&grid[tier*(1u+u.counts.z)+hash(body_cell(p,tier))]);
         // Refuse overfull buckets instead of silently ignoring triangles.
@@ -289,7 +290,13 @@ fn contact(i:u32,p:vec3f,prev:vec3f)->vec3f{
             let d2=dot(d,d);
             if d2>=u.time.z*u.time.z {continue;}
             if f.w!=0u && u.time.w>0. {
-                if d2<closedBest || (d2==closedBest && j<closedHit) {
+                // Bucket sub-micron ties before choosing the best aligned
+                // face of a ridge. A pairwise epsilon is order dependent.
+                let bin=bitcast<u32>(d2)>>4u;
+                let facing=dot(d,unit(n));
+                let score=abs(facing);
+                if bin<bestBin || (bin==bestBin && (score>alignment || (score==alignment && j<closedHit))) {
+                    bestBin=bin;alignment=score;
                     closedBest=d2;closedHit=j;closedBary=w;closedDiff=d;closedNormal=unit(n);
                 }
                 continue;
@@ -329,8 +336,13 @@ fn contact(i:u32,p:vec3f,prev:vec3f)->vec3f{
     let correction=axis*depth-slip(diff-(prev-old),axis,load);
     if u.batch.z!=0u {return p+correction;}
     let surface=(p-diff)-old;
-    impact(i,surface,axis,1.);
-    if u.time.w>0. {planes[u.counts.x+i]=vec4f(surface,1.);}
+    if u.time.w==0. || planes[u.counts.x+i].w==0. {
+        impact(i,surface,axis,1.);
+    }
+    if u.time.w>0. {
+        planes[u.counts.x+i]=vec4f(surface,1.);
+        planes[2u*u.counts.x+i]=vec4f(axis,0.);
+    }
     return p+correction;
 }
 @compute @workgroup_size(128)
@@ -339,6 +351,9 @@ fn resolve(@builtin(global_invocation_id) gid:vec3u){
     if i>=u.counts.x {return;}
     let prev=particles[i].prev.xyz;
     var p=snap[i].xyz;
+    // Clear the impact once per substep. Plane refreshes can return a
+    // positive gap after rounding and must not erase an earlier hit.
+    if u.time.w>0. {planes[u.counts.x+i]=vec4f(0.);}
     // Capture the physical XPBD displacement before geometric repairs.
     particles[i].vel=vec4f(p-prev,particles[i].vel.w);
     if snap[i].w>0. && u.distances.y>0. {p=repel(i,p,prev);}
@@ -378,7 +393,7 @@ fn finish(@builtin(global_invocation_id) gid:vec3u){
         let frame=select(support,wall.xyz,wall.w>0.);
         var rel=cap((p-prev)-frame,length(delta-frame));
         if wall.w>0. {
-            let axis=planes[i].xyz;
+            let axis=planes[2u*u.counts.x+i].xyz;
             let vn=dot(axis,rel);
             rel+=axis*(clamp(vn,0.,max(0.,dot(axis,delta-frame)))-vn);
         }
@@ -416,6 +431,6 @@ fn accelerate(@builtin(global_invocation_id) gid:vec3u){
     if i>=u.counts.x{return;}
     let p=particles[i].p;
     let tangent=p.xyz-snap[i].xyz;
-    put(i,project(i,p.xyz+cap(0.85*tangent,0.25*u.distances.x)));
+    put(i,project(i,p.xyz+cap(0.72*tangent,0.25*u.distances.x)));
     snap[i]=p;
 }

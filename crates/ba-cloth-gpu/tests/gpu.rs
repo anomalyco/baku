@@ -232,3 +232,66 @@ fn contact_repair_does_not_launch_a_free_sheet() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires GPU"]
+fn sliding_repair_preserves_tangent_without_normal_launch() {
+    let rest = [[0., 0., 0.0001], [0.1, 0., 0.0001], [0., 0.1, 0.0001]];
+    let wall = [[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]];
+    let mut fabric = PRESETS[0];
+    fabric.friction = 0.;
+    let cloth = Topology::new(&rest, &[[0, 1, 2]], &[], &[0.; 3], fabric).unwrap();
+    let mut solver = Solver::new(
+        cloth,
+        Settings {
+            gravity: [4., 0., 0.],
+            relax_pins: true,
+            ..Default::default()
+        },
+        &wall,
+        &[[0, 1, 2]],
+    )
+    .unwrap();
+    let p = solver.advance(&rest, &wall).unwrap();
+    for (q, start) in p.iter().zip(rest) {
+        assert!((q[2] - 0.003).abs() < 2e-6, "normal launch: {q:?}");
+        assert!(q[0] - start[0] > 0.002, "lost sliding motion: {q:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires GPU"]
+fn acute_ridge_repels_from_the_exterior_in_both_face_orders() {
+    // The closest point lies on the shared vertical edge. Only one of
+    // its two adjacent normals sees these exterior points as front-facing.
+    let body = [
+        [0., 0., -0.1],
+        [0., 0., 0.1],
+        [0.1, 0., 0.],
+        [0.05, 0.04, 0.],
+    ];
+    let mut faces = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+    let rest = [
+        [-0.001, 0.0002, 0.],
+        [-0.001, 0.0002, 0.01],
+        [-0.001, 0.0003, 0.],
+    ];
+    for _ in 0..2 {
+        let cloth = Topology::new(&rest, &[[0, 1, 2]], &[], &[0.; 3], PRESETS[0]).unwrap();
+        let mut solver = Solver::new(
+            cloth,
+            Settings {
+                gravity: [0.; 3],
+                relax_pins: true,
+                ..Default::default()
+            },
+            &body,
+            &faces,
+        )
+        .unwrap();
+        for p in solver.advance(&rest, &body).unwrap() {
+            assert!(p[0] < -0.002, "incorrect side: {p:?}");
+        }
+        faces.swap(0, 1);
+    }
+}
