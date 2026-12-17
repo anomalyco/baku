@@ -95,9 +95,12 @@ fn hash(cell:vec3i)->u32 {
     return (v.x^v.y^v.z)&u.counts.z;
 }
 fn self_cell(p:vec3f)->vec3i {return vec3i(floor(p/(2.*u.distances.y)));}
+// Keep dense triangles in tight cells and expand
+// the query instead. A full recovery band on every small triangle makes
+// bucket occupancy depend on the single fastest collider in the scene.
 fn body_cell(p:vec3f,tier:u32)->vec3i {
-    let fine=min(u.distances.w,0.016+2.*u.time.z);
-    return vec3i(floor(p/select(fine,u.distances.w,tier==2u)));
+    let fine=max(0.016,1.001*u.time.z);
+    return vec3i(floor(p/select(min(fine,u.distances.w),u.distances.w,tier==2u)));
 }
 fn link(idx:u32)->u32 {return 3u*(u.counts.z+1u)+idx;}
 @compute @workgroup_size(128)
@@ -117,16 +120,16 @@ fn scatter(@builtin(global_invocation_id) gid:vec3u){
     let a=body(f.x,u.time.x);
     let b=body(f.y,u.time.x);
     let c=body(f.z,u.time.x);
-    let first=min(a,min(b,c))-vec3f(u.time.z);
-    let last=max(a,max(b,c))+vec3f(u.time.z);
+    let first=min(a,min(b,c));
+    let last=max(a,max(b,c));
     // Large outliers must not set the pitch for every face in the scene.
     var tier=1u;
     var lo=body_cell(first,tier);
     var hi=body_cell(last,tier);
     if any(hi-lo>vec3i(1)) {
         tier=2u;
-        lo=body_cell(first,tier);
-        hi=body_cell(last,tier);
+        lo=body_cell(first-vec3f(u.time.z),tier);
+        hi=body_cell(last+vec3f(u.time.z),tier);
     }
     // CPU bounds max component span + twice the contact band by one cell.
     for(var k=0u;k<8u;k++){
@@ -270,53 +273,61 @@ fn contact(i:u32,p:vec3f,prev:vec3f)->vec3f{
     var bestBin=0xffffffffu;
     var alignment=0.;
     for(var tier=1u;tier<=2u;tier++) {
-        var next=atomicLoad(&grid[tier*(1u+u.counts.z)+hash(body_cell(p,tier))]);
-        // Refuse overfull buckets instead of silently ignoring triangles.
-        var probes=0u;
-        while next!=0u {
-            probes++;
-            if probes>8192u {particles[i].vel.w=2.;return p;}
-            let slot=next-1u;
-            next=atomicLoad(&grid[link(u.counts.x+slot)]);
-            let j=slot/8u;
-            let f=faces[j];
-            let a=body(f.x,u.time.x);let b=body(f.y,u.time.x);let c=body(f.z,u.time.x);
-            let winding=select(1.,-1.,motion[u.counts.x+f.x].b.w<0.);
-            let n=winding*cross(b-a,c-a);
-            if dot(n,n)<1e-22 {continue;}
-            // Hash alias and far-corner rejection before the triangle feature test.
-            let delta=max(min(a,min(b,c))-p,p-max(a,max(b,c)));
-            if any(delta>vec3f(u.time.z)){continue;}
-            let w=closest(p,a,b,c);
-            let d=p-(a*w.x+b*w.y+c*w.z);
-            let d2=dot(d,d);
-            if d2>=u.time.z*u.time.z {continue;}
-            if f.w!=0u && u.time.w>0. {
-                // Bucket sub-micron ties before choosing the best aligned
-                // face of a ridge. A pairwise epsilon is order dependent.
-                let bin=bitcast<u32>(d2)>>4u;
-                let facing=dot(d,unit(n));
-                let score=abs(facing);
-                if bin<bestBin || (bin==bestBin && (score>alignment || (score==alignment && j<closedHit))) {
-                    bestBin=bin;alignment=score;
-                    closedBest=d2;closedHit=j;closedBary=w;closedDiff=d;closedNormal=unit(n);
+        // At most three cells per axis: fine pitch >= query radius.
+        // Coarse faces already carry the full band.
+        let radius=vec3f(select(0.,u.time.z,tier==1u));
+        let lo=body_cell(p-radius,tier);
+        let size=body_cell(p+radius,tier)-lo+vec3i(1);
+        for(var k=0;k<size.x*size.y*size.z;k++){
+            let cell=lo+vec3i(k%size.x,(k/size.x)%size.y,k/(size.x*size.y));
+            var next=atomicLoad(&grid[tier*(1u+u.counts.z)+hash(cell)]);
+            // Refuse overfull buckets instead of silently ignoring triangles.
+            var probes=0u;
+            while next!=0u {
+                probes++;
+                if probes>8192u {particles[i].vel.w=2.;return p;}
+                let slot=next-1u;
+                next=atomicLoad(&grid[link(u.counts.x+slot)]);
+                let j=slot/8u;
+                let f=faces[j];
+                let a=body(f.x,u.time.x);let b=body(f.y,u.time.x);let c=body(f.z,u.time.x);
+                let winding=select(1.,-1.,motion[u.counts.x+f.x].b.w<0.);
+                let n=winding*cross(b-a,c-a);
+                if dot(n,n)<1e-22 {continue;}
+                // Hash alias and far-corner rejection before the triangle feature test.
+                let delta=max(min(a,min(b,c))-p,p-max(a,max(b,c)));
+                if any(delta>vec3f(u.time.z)){continue;}
+                let w=closest(p,a,b,c);
+                let d=p-(a*w.x+b*w.y+c*w.z);
+                let d2=dot(d,d);
+                if d2>=u.time.z*u.time.z {continue;}
+                if f.w!=0u && u.time.w>0. {
+                    // Bucket sub-micron ties before choosing the best aligned
+                    // face of a ridge. A pairwise epsilon is order dependent.
+                    let bin=bitcast<u32>(d2)>>4u;
+                    let facing=dot(d,unit(n));
+                    let score=abs(facing);
+                    if bin<bestBin || (bin==bestBin && (score>alignment || (score==alignment && j<closedHit))) {
+                        bestBin=bin;alignment=score;
+                        closedBest=d2;closedHit=j;closedBary=w;closedDiff=d;closedNormal=unit(n);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if d2<best || (d2==best && j<hit) {
-                // Compare both endpoints in the moving triangle's frame.
-                if dot(d,n)<0. {
-                    let oa=body(f.x,u.time.y);let ob=body(f.y,u.time.y);let oc=body(f.z,u.time.y);
-                    let old_normal=winding*unit(cross(ob-oa,oc-oa));
-                    let old_height=dot(prev-oa,old_normal);
-                    if old_height< -0.0001 && dot(history.xyz,old_normal)<0.7 {continue;}
-                    let t=clamp(old_height/max(old_height-dot(d,unit(n)),1e-9),0.,1.);
-                    let crossing=mix(prev,p,t);
-                    let x=mix(oa,a,t);let y=mix(ob,b,t);let z=mix(oc,c,t);
-                    let coord=closest(crossing,x,y,z);
-                    if length(crossing-(x*coord.x+y*coord.y+z*coord.z))>u.distances.x{continue;}
+                if d2<best || (d2==best && j<hit) {
+                    // Compare both endpoints in the moving triangle's frame.
+                    if dot(d,n)<0. {
+                        let oa=body(f.x,u.time.y);let ob=body(f.y,u.time.y);let oc=body(f.z,u.time.y);
+                        let old_normal=winding*unit(cross(ob-oa,oc-oa));
+                        let old_height=dot(prev-oa,old_normal);
+                        if old_height< -0.0001 && dot(history.xyz,old_normal)<0.7 {continue;}
+                        let t=clamp(old_height/max(old_height-dot(d,unit(n)),1e-9),0.,1.);
+                        let crossing=mix(prev,p,t);
+                        let x=mix(oa,a,t);let y=mix(ob,b,t);let z=mix(oc,c,t);
+                        let coord=closest(crossing,x,y,z);
+                        if length(crossing-(x*coord.x+y*coord.y+z*coord.z))>u.distances.x{continue;}
+                    }
+                    best=d2;hit=j;bary=w;diff=d;normal=unit(n);
                 }
-                best=d2;hit=j;bary=w;diff=d;normal=unit(n);
             }
         }
     }
@@ -375,12 +386,6 @@ fn finish(@builtin(global_invocation_id) gid:vec3u){
     if i>=u.counts.x {return;}
     let prev=particles[i].prev.xyz;
     var p=particles[i].p.xyz;
-    // A long tangential fit can outgrow its cached plane. Refresh
-    // from actual moving triangles before committing the substep.
-    if u.time.w>0. && u.counts.y>0u {
-        _=contact(i,p,prev);
-        p=project(i,p);
-    }
     if u.batch.z!=0u && u.counts.y>0u && particles[i].p.w>0. {
         p=contact(i,p,prev);
     }

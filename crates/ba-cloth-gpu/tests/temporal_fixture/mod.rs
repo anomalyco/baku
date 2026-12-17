@@ -1,7 +1,10 @@
 use ba_cloth_gpu::{PRESETS, Point, Settings, Solver, Topology};
 use glam::Vec3;
 pub fn sleeve(relax_pins: bool, amplitude: f32, lateral: bool) -> Vec<Vec<Point>> {
-    const N: u32 = 32;
+    cylinder::<32>(relax_pins, amplitude, lateral)
+}
+
+pub fn cylinder<const N: u32>(relax_pins: bool, amplitude: f32, lateral: bool) -> Vec<Vec<Point>> {
     const ROWS: u32 = 9;
     let mut rest = vec![];
     let mut pins = vec![];

@@ -200,3 +200,138 @@ fn free_hem_responds_to_wind() {
     .seed(0x3e08_646c)
     .check();
 }
+
+// A closed, densely tessellated slab. The first recovery sweep used to
+// insert both skins into a single chain of >8192 entries. The sparse
+// version isolates the other failure: a seam straddling the medial plane
+// gets pulled apart by opposing normals even with stationary targets.
+fn fitted_layers(n: u32, start: i32, substeps: u32, offset: f32) -> Vec<Vec<[f32; 3]>> {
+    use glam::Vec3;
+    let mut body = Vec::new();
+    let mut faces = Vec::new();
+    let side = n + 1;
+    let top = side * side;
+    for z in [-0.001, 0.001] {
+        for y in 0..=n {
+            for x in 0..=n {
+                let pos = |v: u32| 0.12 * v as f32 / n as f32 - 0.036;
+                body.push([pos(x), pos(y), z]);
+            }
+        }
+    }
+    for y in 0..n {
+        for x in 0..n {
+            let a = y * side + x;
+            let b = a + 1;
+            let c = a + side;
+            let d = c + 1;
+            for [i, j, k] in [[a, b, c], [b, d, c]] {
+                faces.extend([[i, k, j], [i + top, j + top, k + top]]);
+            }
+            for (boundary, i, j) in [
+                (x == 0, c, a),
+                (y == 0, a, b),
+                (x + 1 == n, b, d),
+                (y + 1 == n, d, c),
+            ] {
+                if boundary {
+                    faces.extend([[i, j, j + top], [i, j + top, i + top]]);
+                }
+            }
+        }
+    }
+    let settings = Settings {
+        fps: if start == -16 { 192. } else { 24. },
+        substeps,
+        iterations: 2,
+        relax_pins: true,
+        gravity: [0.; 3],
+        thickness: 0.004,
+        self_distance: 0.001,
+        ..Default::default()
+    };
+    let patch = [
+        [0, 1, 4],
+        [0, 4, 3],
+        [1, 2, 4],
+        [2, 5, 4],
+        [3, 4, 6],
+        [4, 7, 6],
+        [4, 5, 8],
+        [4, 8, 7],
+    ];
+    let inner: [[f32; 3]; 9] = std::array::from_fn(|i| {
+        [
+            0.02 + 0.003 * (i % 3) as f32,
+            0.02 + 0.003 * (i / 3) as f32,
+            if i == 4 { -offset } else { offset },
+        ]
+    });
+    let outer = inner.map(|[x, y, _]| [x, y, 0.008]);
+    let mesh = |rest: &[[f32; 3]]| {
+        Topology::new(
+            rest,
+            &patch,
+            &[],
+            &[1., 1., 1., 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+            PRESETS[1],
+        )
+        .unwrap()
+    };
+    let mut first = Solver::new(mesh(&inner), settings, &body, &faces).unwrap();
+    let count = body.len();
+    faces.extend(patch.map(|face| face.map(|i| i + count as u32)));
+    body.extend(inner);
+    let mut second = Solver::new(mesh(&outer), settings, &body, &faces).unwrap();
+    let mut samples = Vec::new();
+    for frame in start + 1..=8 {
+        let x = (frame - start) as f32 * 0.0001;
+        let shift = |[a, b, c]: [f32; 3]| [a + x, b, c];
+        let mut wall: Vec<_> = body[..count].iter().copied().map(shift).collect();
+        let a = first.advance(&inner.map(shift), &wall).unwrap();
+        wall.extend_from_slice(&a);
+        let b = second.advance(&outer.map(shift), &wall).unwrap();
+        for (rest, actual) in [(&inner, &a), (&outer, &b)] {
+            for [i, j] in patch
+                .into_iter()
+                .flat_map(|[a, b, c]| [[a, b], [b, c], [c, a]])
+            {
+                let (i, j) = (i as usize, j as usize);
+                let length = |p: &[[f32; 3]]| Vec3::from(p[i]).distance(Vec3::from(p[j]));
+                assert!(
+                    length(actual) < 1.1 * length(rest),
+                    "frame {frame}: {actual:?}"
+                );
+            }
+        }
+        if frame > 0 {
+            assert!(a.iter().all(|p| p[2] > 0.001), "inside slab: {a:?}");
+            samples.push([a, b].concat());
+        }
+    }
+    samples
+}
+
+#[test]
+fn dense_yielding_preroll() {
+    if !ba_fluid_gpu::gpu_context::gpu_available() {
+        return;
+    }
+    let _context = ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap();
+    property(r#gen::f64_range(0.0001..=0.0003), |_cx, offset| {
+        for (n, start, steps) in [(4, -9, 14), (72, -16, 20)] {
+            let run = || fitted_layers(n, start, steps, offset as f32);
+            let frames = run();
+            let (rms, flip) = temporal_fixture::jitter(&frames);
+            prop_assert!(rms < 0.00025 && flip < 0.20, "rms={rms}, flip={flip}");
+            prop_assert_eq!(frames, run());
+        }
+    })
+    .runs(2)
+    .slow_case_ms(Some(120_000))
+    .total_generation_timeout_ms(Some(300_000))
+    .property_id("P-CLOTH-GPU-6")
+    .title("Dense moving layers survive negative preroll without seam explosion or chatter")
+    .seed(0xac60_0514)
+    .check();
+}

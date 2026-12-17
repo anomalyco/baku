@@ -67,6 +67,7 @@ struct ClothKernels {
     freeze: wgpu::ComputePipeline,
     hinge: wgpu::ComputePipeline,
     polish: wgpu::ComputePipeline,
+    recover: wgpu::ComputePipeline,
     strain: wgpu::ComputePipeline,
     accelerate: wgpu::ComputePipeline,
     refresh: wgpu::ComputePipeline,
@@ -344,6 +345,7 @@ impl Solver {
                 freeze: kernel("freeze"),
                 hinge: kernel("hinge"),
                 polish: kernel("polish"),
+                recover: kernel("recover"),
                 strain: kernel("strain"),
                 accelerate: kernel("accelerate"),
                 refresh: kernel("refresh"),
@@ -578,7 +580,7 @@ impl Solver {
                 // Distribute convergence over physical substeps. Never
                 // extrapolate past a contact or kick the next frame with
                 // a frame-end fit residual.
-                for j in 0..80 {
+                for j in 0..112 {
                     if j == 36 {
                         pass.set_pipeline(&c.polish);
                     } else if j < 32 {
@@ -606,6 +608,12 @@ impl Solver {
                         );
                         pass.dispatch_workgroups(b.count.div_ceil(128), 1, 1);
                     }
+                }
+                if bodies > 0 {
+                    pass.set_pipeline(&c.freeze);
+                    pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
+                    pass.set_pipeline(&c.recover);
+                    pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
                 }
             }
             pass.set_pipeline(&self.pipelines.finish);

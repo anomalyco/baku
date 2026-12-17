@@ -62,9 +62,14 @@ the previous garments as moving surfaces, with no feedback to lower layers.
   envelope with local contact planes and restarts its momentum on refresh.
   Yielding fits use a four-point rest-curvature stencil instead of the signed
   angle gradient near folds. Their projected writes use a binary grid of
-  2⁻²⁰ m to keep small rounding errors out of the feedback loop. An extra
-  set of projected sweeps targets extreme seam outliers; it does not
-  prove a global strain bound. The same schedule runs every small step.
+  2⁻²⁰ m to keep small rounding errors out of the feedback loop. After
+  the projected sweeps, the solver reconciles residual edge stretch
+  across the entire garment before re-querying contact. Each endpoint
+  can use half the remaining slack to 109% of rest length on its
+  tightest incident edge. This limits how far opposing contact planes
+  can pull a seam apart. It is not a global strain bound or a guarantee
+  of clearance when the garment is trapped inside intersecting surfaces.
+  The same schedule runs every small step.
   A mass-weighted one-ring damper acts on relative velocities in yielding
   fits. Playback uses the solved samples directly, including during holds
   (`damped_samples` remains zero).
@@ -75,16 +80,19 @@ the previous garments as moving surfaces, with no feedback to lower layers.
   overridden. Scene fps and gravity apply. `wind` is a uniform velocity.
 - The shared lazy wgpu device uses eight storage bindings. Separate grids
   use integer atomic linked lists and stable nearest-feature tie breaks.
-  Moving body triangles insert expanded AABBs into at most eight cells;
-  exact barycentric closest points supply normal distance and tangential
-  surface motion. Back-face tests compare against the previous moving face and
+  Small moving triangles insert their unpadded bounds into at most eight
+  fine cells. The query covers the contact band (at most three cells
+  per axis), so a wide initial search does not scatter each triangle
+  across a large shared bucket. Larger faces use a coarse grid with
+  padded bounds and a single-cell query. Exact barycentric closest
+  points supply normal distance and tangential surface motion.
+  Back-face tests compare against the previous moving face and
   the estimated segment crossing. Yielding fits additionally recover initial
   overlaps against consistently oriented closed shells within the search
   band, prioritizing body clearance where two margins cannot fit.
   Contact cancels approaching normal velocity relative to the moving
   feature and bounds friction by the normal impulse. Penetration repair
   and fit projection do not supply additional launch speed.
-  A coarser hash tier handles oversized faces without coarsening every cell.
   The gap defaults to cloth distance plus the largest active
   collider margin. Self contact examines nearby vertices and their incident
   faces in a 27-cell stencil, excluding connected neighbors. On a single

@@ -78,27 +78,64 @@ fn curvature(@builtin(global_invocation_id) gid:vec3u){
 
 // Unilateral envelope. The endpoints have equal mobility even across a
 // kinematic seam; otherwise two prescribed targets can make it infeasible.
-fn envelope(idx:u32,margin:f32,weight:f32){
+fn envelope(idx:u32,polishing:bool){
     let rule=rules[idx];
     let a=particles[rule.ids.x].p.xyz;
     let b=particles[rule.ids.y].p.xyz;
     let d=b-a;
+    // Short seam edges amplify the residual from much longer neighbors.
+    // Leave extra strain headroom on those edges during over-relaxation.
+    let margin=select(0.037,mix(0.037,0.072,smoothstep(0.0006,0.003,rule.data.x)),polishing);
     let limit=rule.data.x*(1.+margin);
     if dot(d,d)>limit*limit {
-        let offset=d*(weight*(1.-limit*inverseSqrt(dot(d,d))));
-        put(rule.ids.x,project(rule.ids.x,a+offset));
-        put(rule.ids.y,project(rule.ids.y,b-offset));
+        let weight=select(0.5,0.92,polishing);
+        // Both ends move. Even a grossly stretched edge must retain at
+        // least 30% of its direction vector after this pair correction.
+        let offset=d*min(0.35,weight*(1.-limit*inverseSqrt(dot(d,d))));
+        let x=a+offset;
+        let y=b-offset;
+        if polishing {
+            // Reconcile the connected set before restoring contact:
+            // independently snapping each endpoint back onto a plane
+            // can undo the previous color's entire correction.
+            put(rule.ids.x,x);
+            put(rule.ids.y,y);
+        } else {
+            put(rule.ids.x,project(rule.ids.x,x));
+            put(rule.ids.y,project(rule.ids.y,y));
+        }
     }
 }
 @compute @workgroup_size(128)
 fn strain(@builtin(global_invocation_id) gid:vec3u){
     if gid.x>=u.batch.y {return;}
-    envelope(gid.x+u.batch.x,0.037,0.5);
+    envelope(gid.x+u.batch.x,false);
 }
 @compute @workgroup_size(128)
 fn polish(@builtin(global_invocation_id) gid:vec3u){
     if gid.x>=u.batch.y {return;}
-    // Focus the remaining iterations on large outliers (typically
-    // sub-millimetre seam edges), still respecting the contact plane.
-    envelope(gid.x+u.batch.x,0.09,0.7);
+    envelope(gid.x+u.batch.x,true);
+}
+
+// Re-query after the tangential fit. Share the remaining edge slack
+// between endpoints using a frozen snapshot. By the triangle inequality
+// simultaneous repairs cannot stretch a satisfied edge past the envelope,
+// even when two nearest surfaces pull in opposite directions.
+@compute @workgroup_size(128)
+fn recover(@builtin(global_invocation_id) gid:vec3u){
+    let i=gid.x;
+    if i>=u.counts.x {return;}
+    let p=snap[i].xyz;
+    _=contact(i,p,particles[i].prev.xyz);
+    let correction=project(i,p)-p;
+    var budget=length(correction);
+    if budget>0. {
+        let origin=rest(i);
+        for(var t=incident[i];t<incident[i+1u];t++){
+            let j=incident[t];
+            let slack=1.09*distance(origin,rest(j))-distance(p,snap[j].xyz);
+            budget=min(budget,0.5*max(0.,slack));
+        }
+        put(i,p+cap(correction,budget));
+    }
 }
