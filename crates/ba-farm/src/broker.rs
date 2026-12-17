@@ -292,6 +292,7 @@ pub(crate) struct Peer {
     pub cohort: Cohort,
     pub state: &'static str,
     pub reason: Option<&'static str>,
+    pub refusal: Option<Value>,
     pub leased: Vec<i32>,
     pub hits: u64,
     pub input: u64,
@@ -604,12 +605,16 @@ impl Home {
         ];
         for (id, p) in &s.peers {
             let (path, rtt) = p.conn.path();
-            workers.push(json!({
+            let mut worker = json!({
                 "id":id.to_string(), "state":p.state, "cycles":p.cohort.device.backend(),
                 "path":path,"rtt_ms":rtt.map(|d|d.as_millis()),"rtt_us":rtt.map(|d|d.as_micros()),
                 "reason":p.reason, "leased":p.leased,
                 "cache_hit_bytes":p.hits, "input_bytes_sent":p.input
-            }));
+            });
+            if let Some(refusal) = &p.refusal {
+                worker["ineligibility"] = refusal.clone();
+            }
+            workers.push(worker);
         }
         for id in s.trust.peers() {
             if !s.peers.contains_key(&id) {

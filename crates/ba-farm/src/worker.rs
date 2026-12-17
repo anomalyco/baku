@@ -24,6 +24,11 @@ use std::{
 };
 use tokio::time::{sleep_until, timeout};
 
+pub(crate) fn render_refusal(reason: Reason) -> Option<Value> {
+    let (code, detail) = reason.render_failure()?;
+    Some(json!({"reason":"worker_render_failed", "error_code":code, "detail":detail}))
+}
+
 /// Implemented by the local trusted launcher. It must kill and reap the
 /// disposable child on cancellation, including when its future is dropped.
 pub trait Renderer: Send + Sync + 'static {
@@ -786,6 +791,7 @@ impl<R: Renderer> Worker<R> {
                         return Ok(None);
                     }
                     Err(reason)=>{
+                        self.status.lock().unwrap().refusal = render_refusal(reason);
                         link.send(Message::Failed{attempt,reason}).await?;
                         return Ok(None);
                     }

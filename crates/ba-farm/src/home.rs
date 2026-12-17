@@ -248,6 +248,7 @@ impl Home {
                 cohort,
                 state: "warming",
                 reason: None,
+                refusal: None,
                 leased: vec![],
                 hits: 0,
                 input: 0,
@@ -323,6 +324,7 @@ impl Home {
             let p = s.peers.get_mut(&peer).context("fenced")?;
             p.state = "warming";
             p.reason = None;
+            p.refusal = None;
             return Ok(Some(offer));
         }
         Ok(None)
@@ -561,7 +563,7 @@ impl Home {
             Reason::NoSandbox => "no_sandbox",
             Reason::CacheFull => "cache_full",
             Reason::RelayBudget => "relay_budget",
-            Reason::Failed => "worker_render_failed",
+
             Reason::Timeout => "worker_timeout",
             Reason::Invalid => "invalid_result",
             Reason::Cancelled => "cancelled",
@@ -570,11 +572,18 @@ impl Home {
             Reason::Warming => "warming",
             Reason::AssetOutsideRoot => "asset_outside_root",
             Reason::LocalOnly => "local_only",
+            _ => "worker_render_failed",
         };
+        let failure = crate::worker::render_refusal(reason);
         if let Some(r) = s.runs.get_mut(&o.scope.run) {
-            r.refusal.get_or_insert_with(
-                || serde_json::json!({"reason":code,"worker":o.peer.to_string()}),
-            );
+            if let Some(mut refusal) = failure.clone() {
+                refusal["worker"] = o.peer.to_string().into();
+                r.refusal = Some(refusal);
+            } else {
+                r.refusal.get_or_insert_with(
+                    || serde_json::json!({"reason":code,"worker":o.peer.to_string()}),
+                );
+            }
             r.release(o.owner);
             if !matches!(reason, Reason::LocalPriority) {
                 r.declined.insert(o.owner.peer);
@@ -584,6 +593,7 @@ impl Home {
             p.leased.clear();
             p.state = "yielded";
             p.reason = Some(code);
+            p.refusal = failure;
         }
         self.0.changed.notify_waiters();
     }

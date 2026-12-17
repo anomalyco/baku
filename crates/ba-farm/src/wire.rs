@@ -184,12 +184,82 @@ pub enum Reason {
     AssetOutsideRoot = 11,
     /// The lane is still warming and cannot accept work yet.
     Warming = 12,
+    // Scene diagnostics are only sent after matching the render ABI.
+    // Never send child stderr, exception text, scene names or paths.
+    SceneInput = 80,
+    SceneOpen = 81,
+    SceneIneligible = 82,
+    SceneSave = 83,
+    SceneDigest = 84,
+    ReloadMismatch = 85,
+    DeviceInit = 86,
+    DeviceActivation = 87,
+    Kernels = 88,
+    CyclesRender = 89,
+    FrameOutput = 90,
+    FrameAssets = 91,
+    RenderState = 92,
+    RenderTimeout = 93,
+    RenderCrash = 94,
 }
 
 impl Reason {
     /// Stable on-wire code, matching the postcard variant index.
     pub const fn code(self) -> u8 {
         self as u8
+    }
+
+    /// The only diagnostics allowed across the child and peer boundaries.
+    pub fn render_failure(self) -> Option<(&'static str, &'static str)> {
+        Some(match self {
+            Self::Failed => ("render_child_failed", "Render child refused the unit"),
+            Self::SceneInput => (
+                "scene_input_failed",
+                "Cannot read or digest the sealed scene bundle",
+            ),
+            Self::SceneOpen => ("scene_open_failed", "Cannot open the sealed scene"),
+            Self::SceneIneligible => (
+                "scene_ineligible",
+                "Reopened scene is not eligible for remote rendering",
+            ),
+            Self::SceneSave => ("scene_resave_failed", "Cannot re-save the reopened scene"),
+            Self::SceneDigest => ("scene_digest_failed", "Cannot digest the reopened scene"),
+            Self::ReloadMismatch => (
+                "scene_digest_mismatch",
+                "Reopened scene digest differs from the sealed input",
+            ),
+            Self::DeviceInit => (
+                "device_init_failed",
+                "Cannot initialize Blender on the requested device",
+            ),
+            Self::DeviceActivation => (
+                "cycles_device_failed",
+                "Cannot activate or verify the requested Cycles backend",
+            ),
+            Self::Kernels => (
+                "cycles_kernel_failed",
+                "Cycles kernels failed or are not ready",
+            ),
+            Self::CyclesRender => (
+                "cycles_render_failed",
+                "Cycles failed to render the requested frame",
+            ),
+            Self::FrameOutput => (
+                "frame_output_failed",
+                "Cannot validate or write the rendered frame",
+            ),
+            Self::FrameAssets => ("frame_assets_failed", "Cannot bind or restore frame assets"),
+            Self::RenderState => (
+                "render_state_invalid",
+                "Invalid scene or device state during render",
+            ),
+            Self::RenderTimeout => ("render_timeout", "Render child exceeded its time limit"),
+            Self::RenderCrash => (
+                "render_child_terminated",
+                "Render child terminated abnormally",
+            ),
+            _ => return None,
+        })
     }
 
     /// Decode a reason code.
@@ -208,6 +278,21 @@ impl Reason {
             10 => Self::LocalOnly,
             11 => Self::AssetOutsideRoot,
             12 => Self::Warming,
+            80 => Self::SceneInput,
+            81 => Self::SceneOpen,
+            82 => Self::SceneIneligible,
+            83 => Self::SceneSave,
+            84 => Self::SceneDigest,
+            85 => Self::ReloadMismatch,
+            86 => Self::DeviceInit,
+            87 => Self::DeviceActivation,
+            88 => Self::Kernels,
+            89 => Self::CyclesRender,
+            90 => Self::FrameOutput,
+            91 => Self::FrameAssets,
+            92 => Self::RenderState,
+            93 => Self::RenderTimeout,
+            94 => Self::RenderCrash,
             _ => return None,
         })
     }
@@ -1293,22 +1378,10 @@ fn kind_from_code(code: u32) -> Result<Kind> {
 }
 
 fn reason_from_code(code: u32) -> Result<Reason> {
-    match code {
-        0 => Ok(Reason::Cancelled),
-        1 => Ok(Reason::AbiMismatch),
-        2 => Ok(Reason::LocalPriority),
-        3 => Ok(Reason::Failed),
-        4 => Ok(Reason::NoSandbox),
-        5 => Ok(Reason::CacheFull),
-        6 => Ok(Reason::Invalid),
-        7 => Ok(Reason::Timeout),
-        8 => Ok(Reason::Revoked),
-        9 => Ok(Reason::RelayBudget),
-        10 => Ok(Reason::LocalOnly),
-        11 => Ok(Reason::AssetOutsideRoot),
-        12 => Ok(Reason::Warming),
-        _ => bail!("unknown reason code {code}"),
-    }
+    u8::try_from(code)
+        .ok()
+        .and_then(Reason::from_code)
+        .with_context(|| format!("unknown reason code {code}"))
 }
 
 struct Enc {

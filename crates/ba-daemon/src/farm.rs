@@ -842,7 +842,14 @@ pub fn entry() -> Result<()> {
                 eprintln!("ba-daemon: {error:#}");
                 std::process::exit(child::BACKEND_UNAVAILABLE)
             }
-            result => result,
+            Err(error) => {
+                if let Some(failure) = error.downcast_ref::<child::Failure>() {
+                    eprintln!("ba-daemon: {failure}");
+                    std::process::exit(i32::from(failure.0.code()));
+                }
+                Err(error)
+            }
+            Ok(()) => Ok(()),
         },
         [mode] if mode == "--farm-verify" => launcher::verify(),
         [mode, rest @ ..] if mode == "--farm-admin" => admin::run(rest),

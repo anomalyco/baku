@@ -148,15 +148,13 @@ impl Lane {
             self.input.write_all(&request).await?;
             let len = match self.output.read_u32().await {
                 Ok(len) => len,
-                Err(error) => {
-                    if task.probe
-                        && self.child.wait().await?.code()
-                            == Some(super::child::BACKEND_UNAVAILABLE)
-                    {
-                        return Err(anyhow::anyhow!(super::child::BackendUnavailable));
-                    }
-                    return Err(error.into());
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Err(super::child::exit_error(
+                        self.child.wait().await?.code(),
+                        task.probe,
+                    ));
                 }
+                Err(error) => return Err(error.into()),
             };
             ensure!((1..=2048).contains(&len), "bad Metal reply");
             let mut body = vec![0; len as usize];
@@ -172,7 +170,7 @@ impl Lane {
             biased;
             _ = stop.cancelled() => Ok(None),
             _ = pressure => Ok(None),
-            _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Metal render timeout")),
+            _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!(super::child::Failure(Reason::RenderTimeout))),
             result = exchange => result.map(Some),
         };
         if !matches!(result, Ok(Some(_))) {
@@ -240,7 +238,9 @@ impl Pool {
                     Err(error) if task.probe && !error.is::<super::child::BackendUnavailable>() => {
                         Reason::NoSandbox
                     }
-                    Err(_) => Reason::Failed,
+                    Err(error) => error
+                        .downcast_ref::<super::child::Failure>()
+                        .map_or(Reason::Failed, |f| f.0),
                     Ok(_) => Reason::LocalPriority,
                 })
             }

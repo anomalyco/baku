@@ -18,6 +18,7 @@ use ba_commands::handlers::render::{
 };
 use ba_commands::render_export::fluids::Bundle;
 use ba_commands::shots::MAX_FRAME;
+use ba_farm::wire::Reason;
 use ba_protocol::farm::{Device, Recipe, Unit};
 use blender_sys::BlenderEngine;
 use serde::{Deserialize, Serialize};
@@ -103,6 +104,36 @@ impl std::fmt::Display for BackendUnavailable {
     }
 }
 
+// Only an allowlisted child exit status crosses the process boundary. In
+// particular, never forward the underlying exception (it may contain paths).
+#[derive(Debug)]
+pub(super) struct Failure(pub Reason);
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            self.0
+                .render_failure()
+                .map_or("render failed", |(_, detail)| detail),
+        )
+    }
+}
+
+pub(super) fn exit_error(code: Option<i32>, probe: bool) -> anyhow::Error {
+    if probe && code == Some(BACKEND_UNAVAILABLE) {
+        return anyhow!(BackendUnavailable);
+    }
+    let reason = match code {
+        None => Reason::RenderCrash,
+        Some(code) => u8::try_from(code)
+            .ok()
+            .and_then(Reason::from_code)
+            .filter(|r| r.render_failure().is_some())
+            .unwrap_or(Reason::Failed),
+    };
+    anyhow!(Failure(reason))
+}
+
 fn render_failure(task: &Task, error: ba_protocol::CommandError, kernels: &str) -> anyhow::Error {
     let message = error.message.to_ascii_lowercase();
     let kernel = kernels == "failed"
@@ -114,11 +145,18 @@ fn render_failure(task: &Task, error: ba_protocol::CommandError, kernels: &str) 
         && task.recipe.device != Device::Cpu
         && error.code == ba_protocol::ErrorCode::BlenderError
         && kernel;
+    let reason = if kernel {
+        Reason::Kernels
+    } else if error.code == ba_protocol::ErrorCode::InvalidState {
+        Reason::RenderState
+    } else {
+        Reason::CyclesRender
+    };
     let error = anyhow!("farm render failed: {error}");
     if failed {
         error.context(BackendUnavailable)
     } else {
-        error
+        error.context(Failure(reason))
     }
 }
 
@@ -215,7 +253,7 @@ pub(super) fn serve() -> Result<()> {
         }
         None
     } else {
-        Some(input_digest(prepared.input())?)
+        Some(input_digest(prepared.input()).context(Failure(Reason::SceneInput))?)
     };
 
     let gpu = !matches!(task.recipe.device, Device::Cpu);
@@ -227,7 +265,7 @@ pub(super) fn serve() -> Result<()> {
         }
     };
     let engine = BlenderEngine::init_default(gpu)
-        .context("cannot initialise Blender")
+        .context(Failure(Reason::DeviceInit))
         .map_err(backend)?;
 
     // Baku always compiles auto-run off, but verify what this library reports
@@ -237,11 +275,12 @@ pub(super) fn serve() -> Result<()> {
     if let Some(digest) = &expected_digest {
         engine
             .file_open_copy(prepared.input())
-            .context("cannot open the sealed scene")?;
+            .context(Failure(Reason::SceneOpen))?;
         digest
             .0
             .eligible(&engine)
-            .map_err(|why| anyhow!("scene is not eligible for remote rendering: {why}"))?;
+            .map_err(anyhow::Error::msg)
+            .context(Failure(Reason::SceneIneligible))?;
         verify_reload(&engine, prepared.input(), digest)?;
     } else {
         // The bundled factory document has a camera and geometry. No peer
@@ -249,25 +288,30 @@ pub(super) fn serve() -> Result<()> {
         engine.rna_set_str("scene.render.engine", "CYCLES")?;
         engine.rna_set_str("scene.cycles.device", if gpu { "GPU" } else { "CPU" })?;
     }
-    ensure_backend(&engine, task.recipe).map_err(backend)?;
+    ensure_backend(&engine, task.recipe)
+        .context(Failure(Reason::DeviceActivation))
+        .map_err(backend)?;
 
     #[cfg(target_os = "macos")]
     let started = super::timestamp_us();
     let bound = expected_digest
         .as_ref()
         .map(|(bundle, _)| bundle.bind(&engine, task.unit.frame, prepared.scratch()))
-        .transpose()?;
+        .transpose()
+        .context(Failure(Reason::FrameAssets))?;
     let frame = task
         .render(|| render_farm_unit(&engine, task.recipe, task.unit, prepared.scratch()))
         .map_err(|e| render_failure(&task, e, blender_sys::cycles_kernels_state()))?;
     if let Some(bound) = bound {
-        bound.finish()?;
+        bound.finish().context(Failure(Reason::FrameAssets))?;
     }
     if gpu && !matches!(blender_sys::cycles_kernels_state(), "none" | "ready") {
-        return Err(backend(anyhow!("Cycles kernels not ready")));
+        return Err(backend(anyhow!(Failure(Reason::Kernels))));
     }
-    validate_frame(&frame, dimensions)?;
-    prepared.write_frame(&frame)?;
+    validate_frame(&frame, dimensions).context(Failure(Reason::FrameOutput))?;
+    prepared
+        .write_frame(&frame)
+        .context(Failure(Reason::FrameOutput))?;
     #[cfg(target_os = "macos")]
     if task.retain {
         return control.finish(&engine, &prepared, &task, started);
@@ -351,28 +395,39 @@ mod metal {
                 if let Some((recipe, _)) = &sealed {
                     ensure!(*recipe == task.recipe, "the recipe changed");
                 } else {
-                    let digest = input_digest(prepared.input())?;
-                    engine.file_open_copy(prepared.input())?;
+                    let digest =
+                        input_digest(prepared.input()).context(Failure(Reason::SceneInput))?;
+                    engine
+                        .file_open_copy(prepared.input())
+                        .context(Failure(Reason::SceneOpen))?;
                     require_autorun_disabled()?;
-                    digest.0.eligible(engine).map_err(anyhow::Error::msg)?;
+                    digest
+                        .0
+                        .eligible(engine)
+                        .map_err(anyhow::Error::msg)
+                        .context(Failure(Reason::SceneIneligible))?;
                     verify_reload(engine, prepared.input(), &digest)?;
-                    ensure_backend(engine, task.recipe)?;
+                    ensure_backend(engine, task.recipe)
+                        .context(Failure(Reason::DeviceActivation))?;
                     sealed = Some((task.recipe, digest.0));
                 }
                 fs::remove_dir_all(prepared.scratch())?;
                 fs::create_dir(prepared.scratch())?;
                 let started = super::super::timestamp_us();
-                let bound = sealed.as_ref().context("missing scene")?.1.bind(
-                    engine,
-                    task.unit.frame,
-                    prepared.scratch(),
-                )?;
+                let bound = sealed
+                    .as_ref()
+                    .context("missing scene")?
+                    .1
+                    .bind(engine, task.unit.frame, prepared.scratch())
+                    .context(Failure(Reason::FrameAssets))?;
                 let png = task
                     .render(|| render_farm_unit(engine, task.recipe, task.unit, prepared.scratch()))
-                    .map_err(|e| anyhow!(e.message))?;
-                bound.finish()?;
-                validate_frame(&png, dimensions)?;
-                prepared.write_frame(&png)?;
+                    .map_err(|e| render_failure(&task, e, blender_sys::cycles_kernels_state()))?;
+                bound.finish().context(Failure(Reason::FrameAssets))?;
+                validate_frame(&png, dimensions).context(Failure(Reason::FrameOutput))?;
+                prepared
+                    .write_frame(&png)
+                    .context(Failure(Reason::FrameOutput))?;
                 self.reply(task.unit, started)?;
             }
         }
@@ -438,12 +493,12 @@ fn verify_reload(
 ) -> Result<()> {
     let saved = engine
         .file_save_exact_against(input, bundle.blend())
-        .context("cannot re-save the reopened scene")?;
-    let digest = blend_digest::digest_exact(&saved, &[], false).map_err(|why| {
-        anyhow!("cannot digest the reopened scene although the sealed input was readable: {why}")
-    })?;
+        .context(Failure(Reason::SceneSave))?;
+    let digest = blend_digest::digest_exact(&saved, &[], false)
+        .map_err(anyhow::Error::msg)
+        .context(Failure(Reason::SceneDigest))?;
     if digest.global != *expected {
-        bail!("reopened scene digest differs from the sealed input");
+        bail!(Failure(Reason::ReloadMismatch));
     }
     Ok(())
 }

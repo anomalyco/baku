@@ -272,7 +272,8 @@ impl Launcher {
         // A dropped connection cancels the task, but never drops its kernel
         // admission handles while the child might still be alive.
         let _cancel = stop.clone().drop_guard();
-        let failure = if task.probe {
+        let probe = task.probe;
+        let failure = if probe {
             Reason::NoSandbox
         } else {
             Reason::Failed
@@ -285,6 +286,9 @@ impl Launcher {
                 Ok(None) => Err(Reason::LocalPriority),
                 Err(e) if disk_full(&e) => Err(Reason::CacheFull),
                 Err(e) if e.is::<child::BackendUnavailable>() => Err(Reason::Failed),
+                Err(e) if !probe => {
+                    Err(e.downcast_ref::<child::Failure>().map_or(failure, |f| f.0))
+                }
                 Err(_) => Err(failure),
             }
         })
@@ -400,14 +404,19 @@ async fn render(
         let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
         loop {
             if let Some(success) = job.try_wait()? {
-                if task.probe && job.exit_code() == Some(child::BACKEND_UNAVAILABLE as u32) {
-                    return Err(anyhow::anyhow!(child::BackendUnavailable));
+                if !success {
+                    return Err(child::exit_error(
+                        job.exit_code().and_then(|v| i32::try_from(v).ok()),
+                        task.probe,
+                    ));
                 }
-                ensure!(success, "render child refused unit");
                 break;
             }
+            if tokio::time::Instant::now() >= deadline {
+                job.kill()?;
+                return Err(anyhow::anyhow!(child::Failure(Reason::RenderTimeout)));
+            }
             if stop.is_cancelled()
-                || tokio::time::Instant::now() >= deadline
                 || permit
                     .as_ref()
                     .is_some_and(|p| p.contended() || p.requested())
@@ -475,13 +484,13 @@ async fn render(
             biased;
             _ = stop.cancelled() => { process.kill().await?; false }
             _ = pressure, if gpu => { process.kill().await?; return Ok(None); }
-            _ = tokio::time::sleep(Duration::from_secs(600)) => { process.kill().await?; false }
+            _ = tokio::time::sleep(Duration::from_secs(600)) => { process.kill().await?; return Err(anyhow::anyhow!(child::Failure(Reason::RenderTimeout))); }
             result = process.wait() => {
                 let status = result?;
-                if task.probe && status.code() == Some(child::BACKEND_UNAVAILABLE) {
-                    return Err(anyhow::anyhow!(child::BackendUnavailable));
+                if !status.success() {
+                    return Err(child::exit_error(status.code(),task.probe));
                 }
-                status.success()
+                true
             },
         };
         drop(slot);
