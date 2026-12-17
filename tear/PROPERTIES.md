@@ -196,6 +196,7 @@ The glass test shares its fixture with the legacy P-FLUID-GPU-15.
 - **P-BAKE-5** Repeating a bake over every map and padded texels is bit-identical, with finite values and matching coverage.
 - **P-BAKE-6** Settings defaults, snake_case Map names, Format names/extensions, validation bounds and rejected unknown fields match the public contract.
 - **P-BAKE-7** Open sky and enclosed receivers yield exact AO, known interior thickness and a finite fully occluded bent normal.
+- **P-BAKE-8** An invalid second command restores overwritten map bytes, removes new files and rolls back Blender image creation.
 
 ### P-IMG imaging (`ba-imaging`)
 - **P-IMG-1** Contact sheet: `auto_cols` and sheet dimensions follow the documented formula, every

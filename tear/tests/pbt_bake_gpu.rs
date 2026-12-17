@@ -705,3 +705,62 @@ fn visibility_enclosure() {
     .runs(8)
     .check();
 }
+
+#[path = "support/scene.rs"]
+mod scene;
+
+/// Force a failure *after* both replacement and creation, then verify the
+/// original contents and the Blender image collection, not just the receipt.
+#[tear_pbt::test(profile = "pr")]
+fn image_set_rollback() {
+    use serde_json::json;
+    use std::fs;
+    let probe = Settings {
+        resolution: 1,
+        ..Default::default()
+    };
+    if try_bake(&plane(0., 1., [0.; 2], [1.; 2]), None, None, &probe).is_none() {
+        return;
+    }
+    property(
+        r#gen::tuple((r#gen::bool(), r#gen::u32_range(2..=31))),
+        |_, (pack, side)| {
+            blender_sys::shared_engine(move |engine| {
+                let mut scene = scene::Scene::new(engine);
+                let root = tempfile::tempdir().unwrap();
+                let previous = root.path().join("normal.png");
+                let other = root.path().join("ao.png");
+                let bytes = side.to_le_bytes();
+                fs::write(&previous, bytes).unwrap();
+                let before =
+                    scene.js("await bpy.ops.mesh.primitive_plane_add(); return D.images.length;");
+                let err = scene
+                    .call(
+                        "script.run",
+                        json!({
+                            "root":root.path(), "params":{"pack":pack,"side":side},
+                            "code":r#"
+const opts={low:"Plane",maps:["normal","ao"],directory:".",pack:params.pack,resolution:params.side};
+const out=await ba.bake.maps(opts);
+if(out.metrics.covered!==params.side*params.side) throw Error("incomplete first bake");
+await ba.bake.maps({...opts,aa:3});"#
+                        }),
+                    )
+                    .expect_err("invalid AA should abort the atomic run");
+                assert!(
+                    err.message.contains("aa") || err.message.contains("enum"),
+                    "{err:?}"
+                );
+                assert_eq!(fs::read(&previous).unwrap(), bytes);
+                assert!(!other.exists());
+                assert_eq!(scene.js("return D.images.length;"), before);
+            });
+        },
+    )
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-BAKE-8")
+    .title("An invalid second bake restores replaced files, new files and packed images")
+    .runs(4)
+    .seed(0x0BA4_E008)
+    .check();
+}
