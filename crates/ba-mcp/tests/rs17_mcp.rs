@@ -1858,7 +1858,10 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
             // Per-request extension restrictions are advanced parameters:
             // documented by full describe, accepted by the open wire schema.
             if matches!(spec.name.as_str(), "script.run" | "session.open")
-                && matches!(key.as_str(), "disable_extension" | "no_default_extensions")
+                && matches!(
+                    key.as_str(),
+                    "disable_extension" | "no_default_extensions" | "offline_assets"
+                )
             {
                 assert!(props.get(&key).is_none());
                 assert_ne!(schema["additionalProperties"], false);
