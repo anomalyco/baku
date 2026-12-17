@@ -174,3 +174,16 @@ fn preview_uses_scene_engine_and_sample_count() {
         assert_eq!(before, RenderState::capture(&eng));
     }
 }
+
+#[test]
+fn linked_duplicate_reads_the_shared_edit_mesh() {
+    shared_engine(|eng| {
+        let code = r#"bpy.ops.mesh.primitive_cube_add({});
+            C.scene.collection.objects.link(D.objects.new("Linked", C.object.data));
+            bpy.ops.object.mode_set({mode:"EDIT"}); bpy.ops.mesh.subdivide({});"#;
+        setup(eng, code);
+        let objects = watch::capture().unwrap().objects;
+        assert_eq!(objects["Linked"]["poly_count"], 24);
+        assert_eq!(objects["Linked"]["mesh_hash"], objects["Cube"]["mesh_hash"]);
+    });
+}

@@ -113,7 +113,7 @@ pub fn capture() -> Result<Snapshot, String> {
         // Edit meshes keep live geometry in the BMesh. The evaluated
         // object's data can be empty, and a cleared temporary's handle
         // may be reused, so never cache temporary meshes by handle.
-        let editing = ob.string("mode")? == "EDIT";
+        let editing = ob.ptr("data")?.boolean("is_editmode")?;
         let mut scope = MeshScope::new();
         let mesh = if editing {
             let mesh = eval.call("to_mesh", &[])?;
