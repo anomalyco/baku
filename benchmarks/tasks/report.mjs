@@ -11,7 +11,8 @@ export async function report(root) {
     .map((arm) => {
       const rows = data.flatMap((p) => p.rows).filter((r) => r.treatment === arm && r.turns);
       const done = rows.filter((r) => r.complete);
-      const total = (list, key) => list.reduce((n, r) => n + r[key], 0);
+      const total = (list, key) =>
+        list.every((r) => Number.isFinite(r[key])) ? list.reduce((n, r) => n + r[key], 0) : "—";
       return `<tr><td>${arm ? "Directed" : "Solo"}</td><td>${done.length}/${rows.length}</td><td>${done.length ? total(done, "errors") : "—"}</td><td>${done.length ? total(done, "gaps") : "—"}</td><td>${total(rows, "seconds").toFixed(1)}</td><td>${total(rows, "turns")}</td><td>${total(rows, "output")}</td><td>${total(rows, "input") + total(rows, "output") + total(rows, "reasoning") + total(rows, "cache")}</td></tr>`;
     })
     .join("");
@@ -32,7 +33,7 @@ ${data
 <details><summary>Reveal methods and measurements</summary>
 <table><tr>${["Side", "Method", "Errors", "Gaps", "Triangles", "Meshes", "PBR", "Luma p10/50/90", "Black/white %", "s", "Turns", "Input", "Output", "Reasoning", "Cached"].map((x) => `<th>${x}</th>`).join("")}</tr>
 ${p.rows.map((r, i) => `<tr>${["AB"[i], r.treatment ? "Directed" : "Solo", r.errors, r.capped ? "≥" + r.gaps : r.gaps, r.triangles, r.meshes, r.pbr, r.luma && [r.luma.p10, r.luma.p50, r.luma.p90].join("/"), r.luma && [r.black, r.white].join("/"), r.seconds.toFixed(1), r.turns, r.input, r.output, r.reasoning, r.cache].map((v) => `<td>${escape(v ?? "—")}</td>`).join("")}</tr>`).join("")}</table>
-${p.rows.map((r, i) => (r.error ? `<p>${"AB"[i]} · ${escape(r.error.split("\n")[0].slice(0, 100))}</p>` : "")).join("")}</details></section>`,
+${p.rows.map((r, i) => (r.error || r.lintError ? `<p>${"AB"[i]} · ${r.error ? escape(r.error.split("\n")[0].slice(0, 100)) : ""}${r.lintError ? " · lint unavailable" : ""}</p>` : "")).join("")}</details></section>`,
   )
   .join("")}`;
   await Bun.write(join(root, "site", "index.html"), html);
