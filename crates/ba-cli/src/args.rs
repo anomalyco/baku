@@ -413,7 +413,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "mesh"
             if rest
                 .first()
-                .is_some_and(|s| matches!(s.as_str(), "from_buffers" | "compare")) =>
+                .is_some_and(|s| matches!(s.as_str(), "from_buffers" | "compare" | "evaluate")) =>
         {
             Invocation::Run {
                 cmd: format!("mesh.{}", rest[0]),
