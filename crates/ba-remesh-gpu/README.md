@@ -82,4 +82,3 @@ The 1 mm dual contour sculpt had 129,624 triangles, 0.0046% absolute
 volume error and 0.00236 voxels symmetric mean vertex-to-surface distance.
 The 2 mm result had 32,424 triangles, 0.0184% error and 0.00441 voxels
 or less. These are fixture measurements, not universal error bounds.
-

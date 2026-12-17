@@ -96,4 +96,3 @@ return [remeshed.triangles,lod.triangles];
     let counts = &lod["result"];
     assert!(counts[1].as_u64().unwrap() < counts[0].as_u64().unwrap());
 }
-

@@ -399,4 +399,3 @@ pub fn sampled_chamfer(a: &Mesh, b: &Mesh, pitch: f32) -> Result<f64> {
     b.validate()?;
     Ok((directed(a, b)? + directed(b, a)?) * 0.5)
 }
-
