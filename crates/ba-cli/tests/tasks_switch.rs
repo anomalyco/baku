@@ -47,6 +47,17 @@ impl Runtime {
         self.command(args).output().unwrap()
     }
 
+    fn run_stdin(&self, args: &[&str], input: &str) -> Output {
+        let mut child = self.command(args).spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
     fn tasks_dir(&self) -> PathBuf {
         self.dir.join("tasks")
     }
@@ -281,6 +292,126 @@ fn switched_on_the_cli_records_wakes_and_reports() {
     assert_eq!(
         error["code"], "VALIDATION_ERROR",
         "a write without --as: {error}"
+    );
+}
+
+#[test]
+fn switched_on_add_batch_is_atomic_and_ready_frontier_has_hints() {
+    let runtime = Runtime::new("batch", None);
+    let batch = json!([
+        {"title": "cut shot 1", "origin": "use the opening"},
+        {"title": "render shot 1", "to": "edit", "needs": ["t1"]},
+        {"title": "paint Hero", "to": "clay", "deliver": "Hero.blend"}
+    ]);
+    let added = ok(&runtime.run_stdin(
+        &["task", "add-batch", "--as", "director", "--to", "ink"],
+        &batch.to_string(),
+    ));
+    let cards = added["tasks"].as_array().unwrap();
+    assert_eq!(cards.len(), 3, "{added}");
+    assert_eq!(cards[0]["id"], "t1");
+    assert_eq!(cards[0]["to"], "ink", "flag defaults apply when omitted");
+    assert_eq!(cards[0]["origins"][0]["origin"], "use the opening");
+    assert_eq!(cards[1]["to"], "edit", "object field overrides default");
+    assert_eq!(cards[1]["needs"], json!(["t1 open"]));
+    assert_eq!(cards[2]["handoff"]["deliver"], "Hero.blend");
+    let log = runtime.tasks_dir().join("log.jsonl");
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().lines().count(),
+        1,
+        "the batch is one atomic log event"
+    );
+
+    // Exact frontier: t2 waits on t1 while t3 is independently ready.
+    let status = ok(&runtime.run(&["status"]));
+    assert_eq!(status["ready"], json!(["t1", "t3"]), "{status}");
+    let ready = ok(&runtime.run(&["task", "ready"]));
+    assert_eq!(ready["ready"], json!(["t1", "t3"]), "{ready}");
+    assert_eq!(ready["tasks"][0]["id"], "t1", "{ready}");
+    ok(&runtime.run(&["task", "set", "t1", "--as", "director", "--state", "done"]));
+    assert_eq!(ok(&runtime.run(&["status"]))["ready"], json!(["t2", "t3"]));
+
+    // One bad item rejects the whole batch and leaves the store and log unchanged.
+    let lines_before = std::fs::read_to_string(&log).unwrap().lines().count();
+    let failed = runtime.run_stdin(
+        &["task", "add-batch", "--as", "director"],
+        &json!([{"title": "would be t4"}, {"title": "bad", "needs": ["t99"]}]).to_string(),
+    );
+    let failed = error(&failed);
+    assert!(!failed["message"].as_str().unwrap().is_empty(), "{failed}");
+    assert!(failed["fix_hint"].is_string(), "{failed}");
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().lines().count(),
+        lines_before,
+        "no partial batch reached the log"
+    );
+    let status = ok(&runtime.run(&["status"]));
+    assert_eq!(status["tasks"].as_array().unwrap().len(), 2, "{status}");
+    assert!(
+        !runtime.run(&["task", "show", "t4"]).status.success(),
+        "the rejected batch created no task"
+    );
+
+    // Malformed stdin and empty stdin explain the expected JSON array on stdin.
+    for input in ["", "{\"title\":\"x\"}", "[1]"] {
+        let failure = error(&runtime.run_stdin(&["task", "add-batch", "--as", "director"], input));
+        assert_eq!(failure["code"], "VALIDATION_ERROR", "{input}: {failure}");
+        assert!(
+            failure["fix_hint"].as_str().unwrap().contains("add-batch"),
+            "{input}: {failure}"
+        );
+    }
+
+    // CLI hints name the next command/flag for common mistakes.
+    let no_as = error(&runtime.run(&["task", "add", "x"]));
+    assert!(
+        no_as["fix_hint"].as_str().unwrap().contains("--as"),
+        "{no_as}"
+    );
+    let no_change = error(&runtime.run(&["task", "set", "t1", "--as", "director"]));
+    assert!(
+        no_change["fix_hint"].as_str().unwrap().contains("--state"),
+        "{no_change}"
+    );
+    let missing = error(&runtime.run(&["task", "show", "t99"]));
+    assert!(
+        missing["fix_hint"]
+            .as_str()
+            .unwrap()
+            .contains("ready frontier"),
+        "{missing}"
+    );
+    let bad_verb = error(&runtime.run(&["task", "nosuch"]));
+    assert!(
+        bad_verb["fix_hint"].as_str().unwrap().contains("add-batch"),
+        "{bad_verb}"
+    );
+    let no_needs = error(&runtime.run(&["task", "add", "x", "--as", "director", "--needs"]));
+    assert!(no_needs["fix_hint"].as_str().unwrap().contains("--needs"));
+
+    // @N is relative to the batch's first new id, resolved under the log lock.
+    let relative = ok(&runtime.run_stdin(
+        &["task", "add-batch", "--as", "director"],
+        &json!([
+            {"title": "batch base"},
+            {"title": "batch child", "needs": ["@0"], "parent": "@0"}
+        ])
+        .to_string(),
+    ));
+    let cards = relative["tasks"].as_array().unwrap();
+    assert_eq!(cards[0]["id"], "t4", "{relative}");
+    assert_eq!(cards[1]["id"], "t5", "{relative}");
+    assert_eq!(cards[1]["needs"], json!(["t4 open"]), "{relative}");
+    assert_eq!(cards[1]["parent"], "t4", "{relative}");
+
+    let unknown = error(&runtime.run_stdin(
+        &["task", "add-batch", "--as", "director"],
+        &json!([{"title": "bad key", "bogus": 1}]).to_string(),
+    ));
+    assert_eq!(unknown["code"], "VALIDATION_ERROR", "{unknown}");
+    assert!(
+        unknown["message"].as_str().unwrap().contains("bogus"),
+        "{unknown}"
     );
 }
 

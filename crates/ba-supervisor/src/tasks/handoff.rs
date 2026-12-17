@@ -114,13 +114,19 @@ impl Store {
                     if task.by == by || !task.needs.iter().all(|n| state.done(*n)) {
                         return Err(invalid(
                             "needs must be done; the creator reviews independently",
+                        )
+                        .with_hint(
+                            "Finish the task's dependencies first (ba status lists the ready frontier); the creator cannot claim work.",
                         ));
                     }
                     if op == "claim" {
                         if !((task.state == "open" && (task.to.is_none() || worker))
                             || (task.state == "doing" && !live))
                         {
-                            return Err(invalid("task is assigned, already claimed or closed"));
+                            return Err(invalid("task is assigned, already claimed or closed")
+                                .with_hint(
+                                    "ba task show tN prints the current state and handoff; a creator can reopen or cancel closed work.",
+                                ));
                         }
                         h.lease = Some(seq);
                         to = Some(by.to_string());
@@ -129,7 +135,9 @@ impl Store {
                         || !live
                         || args["lease"].as_u64() != h.lease
                     {
-                        return Err(invalid("no matching live lease"));
+                        return Err(invalid("no matching live lease").with_hint(
+                            "Claim first (or heartbeat) as the assigned worker and pass the current handoff.lease with --lease N.",
+                        ));
                     }
                     if let (Some(path), Some((temp, blake3))) = (source, staged) {
                         if path.extension() != Path::new(&h.deliver).extension() {
@@ -166,11 +174,17 @@ impl Store {
                         || by != task.by
                         || h.submission.as_ref().map(|s| s.receipt) != args["receipt"].as_u64()
                     {
-                        return Err(invalid("only the creator can review the current receipt"));
+                        return Err(
+                            invalid("only the creator can review the current receipt").with_hint(
+                                "Use --as the creator role and the current handoff.submission.receipt; ba task show tN prints it.",
+                            ),
+                        );
                     }
                     if op == "review" {
                         if !task.needs.iter().all(|n| state.done(*n)) {
-                            return Err(invalid("a dependency is no longer done"));
+                            return Err(invalid("a dependency is no longer done").with_hint(
+                                "Finish the dependency before reviewing; ba status lists the ready frontier.",
+                            ));
                         }
                         h.verify()?;
                         "done"

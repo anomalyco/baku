@@ -10,7 +10,12 @@ use serde_json::{Map, Value, json};
 
 const USAGE: &str = "Usage:
   ba task add \"<title>\" --as ROLE [--origin TEXT | --origin-file FILE] [--deliver NAME.blend|NAME.glb] [--parent tN] [--to ROLE] [--needs tN...]
+  ba task add-batch --as ROLE [--origin TEXT | --origin-file FILE] [--deliver NAME.blend|NAME.glb] [--parent tN] [--to ROLE] [--needs tN...] < tasks.json
+      stdin is a JSON array of task objects: [{\"title\":\"...\",\"to\":\"...\",\"needs\":[\"tN\"]}]
+      flags are defaults for objects that omit that field; all items are validated and appended atomically.
+      Use @0, @1, ... in needs or parent for items relative to this batch; tN stays absolute.
   ba task show tN
+  ba task ready
   ba task claim tN --as WORKER [--seconds 900]
   ba task heartbeat tN --as WORKER --lease N [--seconds 900]
   ba task submit tN PATH --as WORKER --lease N
@@ -23,6 +28,7 @@ const USAGE: &str = "Usage:
   ba --session NAME put NAME PATH --as ROLE --from NAME... --recipe SPEC [--record KEY] [--task tN]
   ba wait --as ROLE [--job SESSION:JOB_ID] [--timeout_ms N]
   ba status";
+const BATCH_HINT: &str = "Pipe a JSON array on stdin, e.g. printf '[{\"title\":\"cut shot 1\",\"to\":\"ink\"}]' | ba task add-batch --as director.";
 
 /// The words this module answers, when config `tasks` is on.
 pub fn is_tasks_word(word: &str) -> bool {
@@ -52,6 +58,10 @@ fn split(tokens: &[String], flags: &[&str]) -> Result<(Vec<String>, Map<String, 
     let mut i = 0;
     while i < tokens.len() {
         let token = &tokens[i];
+        if token == "--" {
+            positionals.extend(tokens[i + 1..].iter().cloned());
+            break;
+        }
         let Some(flag) = token.strip_prefix("--") else {
             positionals.push(token.clone());
             i += 1;
@@ -71,7 +81,16 @@ fn split(tokens: &[String], flags: &[&str]) -> Result<(Vec<String>, Map<String, 
                 values.push(json!(tokens[i]));
                 i += 1;
             }
-            params.insert(name.to_string(), Value::Array(values));
+            if values.is_empty() {
+                return Err(
+                    CliError::parse(format!("--{name} needs at least one value")).with_hint(USAGE),
+                );
+            }
+            if let Some(Value::Array(existing)) = params.get_mut(name) {
+                existing.extend(values);
+            } else {
+                params.insert(name.to_string(), Value::Array(values));
+            }
             continue;
         }
         let value = match inline {
@@ -90,9 +109,13 @@ fn split(tokens: &[String], flags: &[&str]) -> Result<(Vec<String>, Map<String, 
             "origin-file" => {
                 // cmd.exe does not expand ~; the CLI does so every platform reads it alike.
                 let file = ba_protocol::platform::expand_home(&value);
-                let text = std::fs::read_to_string(&file).map_err(|e| {
-                    CliError::validation(format!("--origin-file {}: {e}", file.display()))
-                })?;
+                let text = std::fs::read_to_string(&file)
+                    .map_err(|e| {
+                        CliError::validation(format!("--origin-file {}: {e}", file.display()))
+                            .with_hint(
+                                "Pass a readable file path, or put a short origin inline with --origin TEXT.",
+                            )
+                    })?;
                 params.insert("origin".into(), json!(text));
                 i += 1;
                 continue;
@@ -121,6 +144,51 @@ fn too_many(positionals: &[String], expected: usize) -> Result<(), CliError> {
     }
 }
 
+/// Parse stdin for `add-batch`, merging CLI flags as defaults into each task object.
+fn parse_batch(input: &str, params: &Map<String, Value>) -> Result<Vec<Value>, CliError> {
+    if input.trim().is_empty() {
+        return Err(CliError::validation(
+            "add-batch stdin was empty: expected a JSON array of task objects",
+        )
+        .with_hint(BATCH_HINT));
+    }
+    let value: Value = serde_json::from_str(input).map_err(|e| {
+        CliError::validation(format!(
+            "add-batch stdin: expected a JSON array of task objects: {e}"
+        ))
+        .with_hint(BATCH_HINT)
+    })?;
+    let items = value.as_array().ok_or_else(|| {
+        CliError::validation("add-batch stdin: expected a JSON array of task objects")
+            .with_hint(BATCH_HINT)
+    })?;
+    let defaults: Vec<(&String, &Value)> = params
+        .iter()
+        .filter(|(key, _)| {
+            matches!(
+                key.as_str(),
+                "origin" | "parent" | "to" | "needs" | "deliver"
+            )
+        })
+        .collect();
+    let mut tasks = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let mut object = item.as_object().cloned().ok_or_else(|| {
+            CliError::validation(format!(
+                "params.tasks[{index}]: expected a JSON task object"
+            ))
+            .with_hint(BATCH_HINT)
+        })?;
+        for (key, value) in &defaults {
+            if object.get(*key).is_none_or(Value::is_null) {
+                object.insert((*key).clone(), (*value).clone());
+            }
+        }
+        tasks.push(Value::Object(object));
+    }
+    Ok(tasks)
+}
+
 fn run_inner(
     globals: &Globals,
     word: &str,
@@ -142,19 +210,22 @@ fn run_inner(
                 return store
                     .card(
                         rest.first()
-                            .ok_or_else(|| CliError::parse("missing task id"))?,
+                            .ok_or_else(|| CliError::parse("missing task id").with_hint(USAGE))?,
                     )
                     .map_err(command_error);
             }
+            if op == "ready" {
+                too_many(rest, 0)?;
+                return store.ready().map_err(command_error);
+            }
             if op == "assemble" {
-                let session = globals
-                    .session
-                    .as_deref()
-                    .ok_or_else(|| CliError::validation("assemble requires --session NAME"))?;
+                let session = globals.session.as_deref().ok_or_else(|| {
+                    CliError::validation("assemble requires --session NAME").with_hint(USAGE)
+                })?;
                 let link = rest.iter().any(|s| s == "--link");
                 let ids: Vec<_> = rest.iter().filter(|s| *s != "--link").cloned().collect();
                 if ids.is_empty() {
-                    return Err(CliError::parse("assemble needs task ids"));
+                    return Err(CliError::parse("assemble needs task ids").with_hint(USAGE));
                 }
                 let assets = store.manifest(&ids).map_err(command_error)?;
                 if link && assets.iter().any(|a| a["glb"] == true) {
@@ -175,7 +246,7 @@ fn run_inner(
                 "review" => split(rest, &["as", "receipt"])?,
                 "reopen" => split(rest, &["as", "receipt", "reason"])?,
 
-                "add" => split(
+                "add" | "add-batch" => split(
                     rest,
                     &[
                         "as",
@@ -200,6 +271,22 @@ fn run_inner(
                 "add" => {
                     params.insert("title".into(), positional(&positionals, 0, "the title")?);
                     too_many(&positionals, 1)?;
+                }
+                "add-batch" => {
+                    too_many(&positionals, 0)?;
+                    let input = std::io::read_to_string(std::io::stdin()).map_err(|e| {
+                        CliError::validation(format!("cannot read add-batch JSON from stdin: {e}"))
+                            .with_hint(BATCH_HINT)
+                    })?;
+                    let tasks = parse_batch(&input, &params)?;
+                    let mut request = Map::new();
+                    request.insert("op".into(), json!("add-batch"));
+                    request.insert(
+                        "as".into(),
+                        params.get("as").cloned().unwrap_or(Value::Null),
+                    );
+                    request.insert("tasks".into(), Value::Array(tasks));
+                    return store.task(&Value::Object(request)).map_err(command_error);
                 }
                 "submit" => {
                     params.insert("id".into(), positional(&positionals, 0, "the task id")?);

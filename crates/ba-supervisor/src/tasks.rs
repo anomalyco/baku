@@ -57,6 +57,23 @@ pub struct Event {
     pub what: What,
 }
 
+/// One task in an atomic `add_batch` log event.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewTask {
+    pub task: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<Handoff>,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum What {
@@ -73,6 +90,10 @@ pub enum What {
         to: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         needs: Vec<u64>,
+    },
+    /// Tasks created together by `add-batch`: one JSONL line, so readers see all or none.
+    AddBatch {
+        tasks: Vec<NewTask>,
     },
     Set {
         task: u64,
@@ -134,7 +155,7 @@ struct Artifact {
 }
 
 /// The log replayed.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct State {
     tasks: BTreeMap<u64, Task>,
     artifacts: BTreeMap<String, Vec<Artifact>>,
@@ -143,6 +164,37 @@ struct State {
 impl State {
     fn done(&self, id: u64) -> bool {
         self.tasks.get(&id).is_some_and(|t| t.state == "done")
+    }
+
+    /// The exact independent ready frontier: open tasks whose needs are all done.
+    /// Parent is provenance only and never blocks a task. Ready tasks cannot depend on
+    /// each other, and every ready open task is included. Deterministic in task-id order.
+    fn ready(&self) -> Vec<u64> {
+        self.tasks
+            .values()
+            .filter(|task| task.state == "open")
+            .filter(|task| task.needs.iter().all(|need| self.done(*need)))
+            .map(|task| task.id)
+            .collect()
+    }
+
+    fn check_needs(&self, needs: &[u64], own: u64) -> Result<(), CommandError> {
+        for &need in needs {
+            self.task(need)?;
+            let mut pending = vec![need];
+            let mut seen = std::collections::BTreeSet::new();
+            while let Some(id) = pending.pop() {
+                if id == own {
+                    return Err(invalid(format!("dependency cycle at t{own}")).with_hint(
+                        "A task cannot need itself, directly or through another task; remove one dependency.",
+                    ));
+                }
+                if seen.insert(id) {
+                    pending.extend(&self.task(id)?.needs);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Who `event` wakes, by the five rules, given the state just before it ([`apply`] after).
@@ -158,6 +210,13 @@ impl State {
         match &event.what {
             // 1. Work assigned to me.
             What::Add { to: Some(to), .. } => wake(to),
+            What::AddBatch { tasks } => {
+                for task in tasks {
+                    if let Some(to) = &task.to {
+                        wake(to);
+                    }
+                }
+            }
             What::Set {
                 task, to, state, ..
             } => {
@@ -233,6 +292,26 @@ impl State {
                         notes: Vec::new(),
                     },
                 );
+            }
+            What::AddBatch { tasks } => {
+                for task in tasks {
+                    self.tasks.insert(
+                        task.task,
+                        Task {
+                            id: task.task,
+                            revision: event.seq,
+                            handoff: task.handoff.clone(),
+                            title: task.title.clone(),
+                            origin: task.origin.clone(),
+                            by: event.by.clone(),
+                            parent: task.parent,
+                            to: task.to.clone(),
+                            state: "open".into(),
+                            needs: task.needs.clone(),
+                            notes: Vec::new(),
+                        },
+                    );
+                }
             }
             What::Set {
                 task,
@@ -353,8 +432,9 @@ impl State {
 
     fn task(&self, id: u64) -> Result<&Task, CommandError> {
         self.tasks.get(&id).ok_or_else(|| {
-            CommandError::new(ErrorCode::NotFound, format!("no task t{id}"))
-                .with_hint("ba status lists the open tasks.")
+            CommandError::new(ErrorCode::NotFound, format!("no task t{id}")).with_hint(
+                "ba status lists tasks and the ready frontier; ba task show tN reads one card.",
+            )
         })
     }
 
@@ -547,22 +627,36 @@ fn line(t: &Task) -> String {
 }
 
 /// What an event says, for a wait's result.
-fn event_view(event: &Event) -> Value {
+fn format_event_ids(object: &mut serde_json::Map<String, Value>) {
+    for key in ["task", "parent"] {
+        if let Some(id) = object.get(key).and_then(Value::as_u64) {
+            object.insert(key.into(), json!(format!("t{id}")));
+        }
+    }
+    if let Some(needs) = object.get("needs").and_then(Value::as_array) {
+        let needs: Vec<Value> = needs
+            .iter()
+            .filter_map(Value::as_u64)
+            .map(|n| json!(format!("t{n}")))
+            .collect();
+        object.insert("needs".into(), Value::Array(needs));
+    }
+}
+
+fn event_view(event: &Event, role: &str) -> Value {
     let mut view = serde_json::to_value(event).unwrap_or(Value::Null);
     if let Some(object) = view.as_object_mut() {
         object.remove("ts");
-        for key in ["task", "parent"] {
-            if let Some(id) = object.get(key).and_then(Value::as_u64) {
-                object.insert(key.into(), json!(format!("t{id}")));
+        format_event_ids(object);
+        if let Some(tasks) = object.get_mut("tasks").and_then(Value::as_array_mut) {
+            if matches!(&event.what, What::AddBatch { .. }) {
+                tasks.retain(|task| task.get("to").and_then(Value::as_str) == Some(role));
             }
-        }
-        if let Some(needs) = object.get("needs").and_then(Value::as_array) {
-            let needs: Vec<Value> = needs
-                .iter()
-                .filter_map(Value::as_u64)
-                .map(|n| json!(format!("t{n}")))
-                .collect();
-            object.insert("needs".into(), Value::Array(needs));
+            for task in tasks {
+                if let Some(task) = task.as_object_mut() {
+                    format_event_ids(task);
+                }
+            }
         }
     }
     view
@@ -588,7 +682,8 @@ fn io_error(what: &str, path: &Path, error: io::Error) -> CommandError {
 /// `t3` or `3` as a task id.
 pub fn task_id(raw: &str) -> Result<u64, CommandError> {
     raw.trim().trim_start_matches('t').parse().map_err(|_| {
-        invalid(format!("'{raw}' is not a task id")).with_hint("Task ids look like t3.")
+        invalid(format!("'{raw}' is not a task id"))
+            .with_hint("Task ids look like t3; ba status lists tasks and the ready frontier.")
     })
 }
 
@@ -599,7 +694,29 @@ fn str_param<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str, CommandError> {
-    str_param(args, key).ok_or_else(|| invalid(format!("params.{key}: missing required parameter")))
+    str_param(args, key).ok_or_else(|| {
+        let error = invalid(format!("params.{key}: missing required parameter"));
+        match key {
+            "as" => error.with_hint(
+                "Every write names a role: pass --as ROLE on the CLI or as in MCP params.",
+            ),
+            "title" => error.with_hint(
+                "Give the task a title: ba task add \"<title>\" --as ROLE, or include title in each add-batch JSON object.",
+            ),
+            "id" => error.with_hint(
+                "Give a task id like t3; ba status lists tasks and the ready frontier.",
+            ),
+            "text" => error.with_hint("Pass the note text: ba task note tN \"<text>\" --as ROLE."),
+            "name" => error.with_hint("Give the artifact a name: ba put NAME PATH --as ROLE."),
+            "path" => error.with_hint("Pass a file or folder path: ba put NAME PATH --as ROLE."),
+            "reason" => error.with_hint(
+                "reopen needs a reason: ba task reopen tN --as CREATOR --receipt N --reason \"TEXT\".",
+            ),
+            "recipe" => error.with_hint("Pass the recipe spec, or omit --recipe."),
+            "record" => error.with_hint("Pass the record key from the hit:false reply, or omit --record."),
+            _ => error,
+        }
+    })
 }
 
 fn task_param(args: &Value, key: &str) -> Result<Option<u64>, CommandError> {
@@ -619,8 +736,137 @@ fn list_param(args: &Value, key: &str) -> Result<Option<Vec<String>>, CommandErr
             .collect::<Result<Vec<_>, _>>()
             .map(Some),
         Some(Value::String(s)) => Ok(Some(vec![s.clone()])),
-        Some(_) => Err(invalid(format!("params.{key}: expected a list of strings"))),
+        Some(_) => Err(invalid(format!("params.{key}: expected a list of strings"))
+            .with_hint(format!("Pass --{key} NAME... or a JSON array of strings."))),
     }
+}
+
+/// A task id written absolutely (`t3`) or relative to this batch's first new id (`@0`).
+enum TaskRef {
+    Absolute(u64),
+    Relative(usize),
+}
+
+/// One validated item of an add-batch JSON array.
+struct PreparedAdd {
+    title: String,
+    origin: Option<String>,
+    parent: Option<TaskRef>,
+    to: Option<String>,
+    needs: Vec<TaskRef>,
+    handoff: Option<Handoff>,
+}
+
+fn batch_field<'a>(
+    item: &'a Value,
+    key: &str,
+    path: &str,
+) -> Result<Option<&'a str>, CommandError> {
+    match item.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if !value.trim().is_empty() => Ok(Some(value)),
+        Some(Value::String(_)) => Err(invalid(format!("{path}.{key}: must not be empty"))),
+        Some(_) => Err(invalid(format!("{path}.{key}: expected a string"))),
+    }
+}
+
+fn batch_task_ref(raw: &str, path: &str, key: &str) -> Result<TaskRef, CommandError> {
+    let raw = raw.trim();
+    if let Some(index) = raw.strip_prefix('@') {
+        return index.parse::<usize>().map(TaskRef::Relative).map_err(|_| {
+            invalid(format!("{path}.{key}: '{raw}' is not a batch-relative task id")).with_hint(
+                "Batch-relative ids look like @0 for the first task in this batch, @1 for the second; absolute ids look like t3.",
+            )
+        });
+    }
+    task_id(raw).map(TaskRef::Absolute).map_err(|error| {
+        invalid(format!("{path}.{key}: {}", error.message))
+            .with_hint("Use an absolute task id like t3 or a batch-relative id like @0.")
+    })
+}
+
+fn batch_task_ref_field(
+    item: &Value,
+    key: &str,
+    path: &str,
+) -> Result<Option<TaskRef>, CommandError> {
+    let Some(raw) = batch_field(item, key, path)? else {
+        return Ok(None);
+    };
+    batch_task_ref(raw, path, key).map(Some)
+}
+
+fn parse_add_item(item: &Value, path: &str) -> Result<PreparedAdd, CommandError> {
+    if !item.is_object() {
+        return Err(invalid(format!("{path}: expected a task object")).with_hint(
+            "Each array element is an object with title and optional origin, parent, to, needs, deliver.",
+        ));
+    }
+    const ALLOWED: [&str; 6] = ["title", "origin", "parent", "to", "needs", "deliver"];
+    if let Some(unknown) = item
+        .as_object()
+        .unwrap()
+        .keys()
+        .find(|key| !ALLOWED.contains(&key.as_str()))
+    {
+        return Err(invalid(format!("{path}: unknown parameter '{unknown}'"))
+            .with_hint("Allowed task keys: title, origin, parent, to, needs, deliver."));
+    }
+    let title = batch_field(item, "title", path)?
+        .ok_or_else(|| {
+            invalid(format!("{path}.title: missing required parameter"))
+                .with_hint("Every add-batch object needs a nonempty title.")
+        })?
+        .to_string();
+    let origin = match item.get("origin") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return Err(invalid(format!("{path}.origin: expected a string"))),
+    };
+    let parent = batch_task_ref_field(item, "parent", path)?;
+    let to = batch_field(item, "to", path)?.map(str::to_string);
+    let mut needs = Vec::new();
+    match item.get("needs") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(raw)) => needs.push(batch_task_ref(raw, path, "needs")?),
+        Some(Value::Array(values)) => {
+            for value in values {
+                let raw = value.as_str().ok_or_else(|| {
+                    invalid(format!("{path}.needs: expected task ids as strings"))
+                        .with_hint("Pass needs as [\"t1\", \"@0\"] or --needs t1 @0.")
+                })?;
+                needs.push(batch_task_ref(raw, path, "needs")?);
+            }
+        }
+        Some(_) => {
+            return Err(
+                invalid(format!("{path}.needs: expected a list of task ids"))
+                    .with_hint("Pass needs as [\"t1\", \"@0\"]."),
+            );
+        }
+    }
+    let handoff = match item.get("deliver") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) if !name.trim().is_empty() => {
+            Some(Handoff::new(name).map_err(|error| {
+                let mut wrapped = invalid(format!("{path}.deliver: {}", error.message));
+                wrapped.fix_hint = error.fix_hint;
+                wrapped
+            })?)
+        }
+        Some(Value::String(_)) => {
+            return Err(invalid(format!("{path}.deliver: must not be empty")));
+        }
+        Some(_) => return Err(invalid(format!("{path}.deliver: expected a string"))),
+    };
+    Ok(PreparedAdd {
+        title,
+        origin,
+        parent,
+        to,
+        needs,
+        handoff,
+    })
 }
 
 /// A `wait` job reference, `session:job_id`, both components validated: exactly one colon, a
@@ -828,22 +1074,6 @@ impl Store {
                     .collect::<Result<Vec<_>, _>>()
             })
             .transpose()?;
-        let check_needs = |state: &State, needs: &Option<Vec<u64>>, own: u64| {
-            for n in needs.iter().flatten() {
-                state.task(*n)?;
-                let mut pending = vec![*n];
-                let mut seen = std::collections::BTreeSet::new();
-                while let Some(id) = pending.pop() {
-                    if id == own {
-                        return Err(invalid(format!("dependency cycle at t{own}")));
-                    }
-                    if seen.insert(id) {
-                        pending.extend(&state.task(id)?.needs);
-                    }
-                }
-            }
-            Ok(())
-        };
         match op {
             "claim" | "heartbeat" | "submit" | "review" | "reopen" => self.transition(args, by, op),
             "add" => {
@@ -863,9 +1093,11 @@ impl Store {
                         state.task(parent)?;
                     }
                     let id = state.tasks.keys().last().map_or(1, |l| l + 1);
-                    check_needs(state, &needs, id)?;
+                    state.check_needs(needs.as_deref().unwrap_or(&[]), id)?;
                     if handoff.is_some() && to.as_deref() == Some(by) {
-                        return Err(invalid("worker and reviewer must differ"));
+                        return Err(invalid("worker and reviewer must differ").with_hint(
+                            "Assign scoped work to a --to ROLE different from the creator --as ROLE; the creator reviews independently.",
+                        ));
                     }
                     Ok(What::Add {
                         handoff,
@@ -882,6 +1114,131 @@ impl Store {
                 };
                 Ok(state.card(task))
             }
+            "add-batch" | "add_batch" => {
+                let items = args
+                    .get("tasks")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        invalid("params.tasks: expected a JSON array of task objects").with_hint(
+                            "Pipe an array to ba task add-batch --as ROLE, e.g. [{\"title\":\"cut shot 1\",\"to\":\"ink\"}].",
+                        )
+                    })?;
+                if items.is_empty() {
+                    return Err(invalid("params.tasks: expected at least one task").with_hint(
+                        "Pipe a nonempty JSON array of task objects to ba task add-batch --as ROLE.",
+                    ));
+                }
+                let mut parsed = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    let path = format!("params.tasks[{index}]");
+                    parsed.push((index, parse_add_item(item, &path)?));
+                }
+                let (event, state) = self.append(by, |state, seq| {
+                    let mut working = state.clone();
+                    let base_id = working.tasks.keys().last().map_or(1, |l| l + 1);
+                    let count = parsed.len();
+                    let mut tasks = Vec::with_capacity(count);
+                    let mut indexes = Vec::with_capacity(count);
+                    for (offset, (index, add)) in parsed.into_iter().enumerate() {
+                        let PreparedAdd {
+                            title,
+                            origin,
+                            parent,
+                            to,
+                            needs,
+                            handoff,
+                        } = add;
+                        let id = base_id + offset as u64;
+                        let resolve =
+                            |reference: TaskRef, field: &str| -> Result<u64, CommandError> {
+                                match reference {
+                                    TaskRef::Absolute(id) => Ok(id),
+                                    TaskRef::Relative(item) => {
+                                        if item >= count {
+                                            return Err(invalid(format!(
+                                                "params.tasks[{index}].{field}: @{item} is out of range for this {count}-task batch"
+                                            ))
+                                            .with_hint(
+                                                "Use @0 for the first task in this batch, @1 for the second, up to @<batch length - 1>.",
+                                            ));
+                                        }
+                                        Ok(base_id + item as u64)
+                                    }
+                                }
+                            };
+                        let parent = parent
+                            .map(|reference| resolve(reference, "parent"))
+                            .transpose()?;
+                        let needs = needs
+                            .into_iter()
+                            .map(|reference| resolve(reference, "needs"))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        tasks.push(NewTask {
+                            handoff,
+                            task: id,
+                            title,
+                            origin,
+                            parent,
+                            to,
+                            needs,
+                        });
+                        indexes.push(index);
+                    }
+                    // Insert the whole batch provisionally so @N can name any item and
+                    // cycles through later items are caught before the durable append.
+                    let provisional = Event {
+                        seq,
+                        ts: 0.0,
+                        by: by.to_string(),
+                        what: What::AddBatch {
+                            tasks: tasks.clone(),
+                        },
+                    };
+                    working.apply(&provisional);
+                    for (index, task) in indexes.iter().zip(&tasks) {
+                        if let Some(parent) = task.parent {
+                            if !working.tasks.contains_key(&parent) {
+                                let mut error = working.task(parent).unwrap_err();
+                                error.message =
+                                    format!("params.tasks[{index}].parent: {}", error.message);
+                                return Err(error);
+                            }
+                            let mut cursor = Some(parent);
+                            let mut seen = std::collections::BTreeSet::new();
+                            while let Some(id) = cursor {
+                                if id == task.task || !seen.insert(id) {
+                                    return Err(invalid(format!(
+                                        "params.tasks[{index}].parent: parent cycle at t{}",
+                                        task.task
+                                    ))
+                                    .with_hint(
+                                        "Parent is provenance; a task cannot descend from itself.",
+                                    ));
+                                }
+                                cursor = working.tasks.get(&id).and_then(|t| t.parent);
+                            }
+                        }
+                        working.check_needs(&task.needs, task.task).map_err(|mut error| {
+                            error.message = format!("params.tasks[{index}]: {}", error.message);
+                            error
+                        })?;
+                        if task.handoff.is_some() && task.to.as_deref() == Some(by) {
+                            return Err(invalid(format!(
+                                "params.tasks[{index}]: worker and reviewer must differ"
+                            ))
+                            .with_hint(
+                                "Assign scoped work to a to role different from the batch creator --as; the creator reviews independently.",
+                            ));
+                        }
+                    }
+                    Ok(What::AddBatch { tasks })
+                })?;
+                let What::AddBatch { tasks } = &event.what else {
+                    unreachable!()
+                };
+                let cards: Vec<Value> = tasks.iter().map(|task| state.card(task.task)).collect();
+                Ok(json!({"tasks": cards}))
+            }
             "set" => {
                 let id = task_id(required(args, "id")?)?;
                 let to = str_param(args, "to").map(str::to_string);
@@ -892,10 +1249,13 @@ impl Store {
                     return Err(invalid(format!(
                         "params.state: '{s}' is not one of {}",
                         STATES.join(", ")
-                    )));
+                    ))
+                    .with_hint("Use --state open, doing, blocked, review, done or cancelled."));
                 }
                 if to.is_none() && state_name.is_none() && needs.is_none() {
-                    return Err(invalid("task set needs to, state or needs"));
+                    return Err(invalid("task set needs to, state or needs").with_hint(
+                        "Pass --to ROLE, --state STATE or --needs tN..., e.g. ba task set t3 --as lead --state doing.",
+                    ));
                 }
                 let (_, state) = self.append(by, |state, _| {
                     let task = state.task(id)?;
@@ -908,9 +1268,12 @@ impl Store {
                     {
                         return Err(invalid(
                             "use claim, heartbeat, submit, review or reopen for scoped work",
+                        )
+                        .with_hint(
+                            "Use ba task claim/heartbeat/submit/review/reopen for scoped work; the creator may cancel with ba task set tN --as CREATOR --state cancelled.",
                         ));
                     }
-                    check_needs(state, &needs, id)?;
+                    state.check_needs(needs.as_deref().unwrap_or(&[]), id)?;
                     Ok(What::Set {
                         handoff: None,
                         task: id,
@@ -930,7 +1293,9 @@ impl Store {
                 })?;
                 Ok(state.card(id))
             }
-            other => Err(invalid(format!("unknown task operation: {other}"))),
+            other => Err(invalid(format!("unknown task operation: {other}")).with_hint(
+                "Use add, add-batch, set or note (scoped: claim, heartbeat, submit, review, reopen).",
+            )),
         }
     }
 
@@ -1076,11 +1441,25 @@ impl Store {
             .filter(|t| t.handoff.is_some() && !matches!(t.state.as_str(), "done" | "cancelled"))
             .map(|t| state.card(t.id))
             .collect();
-        let mut result = json!({"tasks":tasks,"artifacts":artifacts,"stale":stale});
+        let ready: Vec<String> = state
+            .ready()
+            .into_iter()
+            .map(|id| format!("t{id}"))
+            .collect();
+        let mut result = json!({"tasks":tasks,"artifacts":artifacts,"stale":stale,"ready":ready});
         if !scoped.is_empty() {
             result["scoped"] = json!(scoped);
         }
         Ok(result)
+    }
+
+    /// The exact independent ready frontier as task ids and cards, in task-id order.
+    pub fn ready(&self) -> Result<Value, CommandError> {
+        let (state, _) = self.state()?;
+        let ready = state.ready();
+        let ids: Vec<String> = ready.iter().map(|id| format!("t{id}")).collect();
+        let cards: Vec<Value> = ready.iter().map(|id| state.card(*id)).collect();
+        Ok(json!({"ready": ids, "tasks": cards}))
     }
 
     /// The events that wake `role`: the job event of `job` (`session` and id, from
@@ -1227,6 +1606,15 @@ impl Store {
                                     cards.push(*task);
                                 }
                             }
+                            What::AddBatch { tasks } => {
+                                for task in tasks {
+                                    if task.to.as_deref() == Some(role.as_str())
+                                        && !cards.contains(&task.task)
+                                    {
+                                        cards.push(task.task);
+                                    }
+                                }
+                            }
                             What::Job {
                                 session, job_id, ..
                             } => {
@@ -1238,7 +1626,7 @@ impl Store {
                     self.mark_delivered_jobs(&role, &ended)?;
                     self.mark_seen(&role, last)?;
                     return Ok(json!({
-                        "events": woke.iter().map(event_view).collect::<Vec<_>>(),
+                        "events": woke.iter().map(|event| event_view(event, &role)).collect::<Vec<_>>(),
                         "tasks": cards.iter().map(|id| state.card(*id)).collect::<Vec<_>>(),
                         "timed_out": false,
                     }));
@@ -1715,6 +2103,416 @@ mod tests {
         assert_eq!(out["cancelled"], true, "{out}");
         assert_eq!(out["timed_out"], false, "{out}");
         assert_eq!(checks, 3, "it returned at the check that saw the cancel");
+    }
+
+    #[test]
+    fn add_batch_is_atomic_and_can_reference_earlier_items() {
+        let (s, t) = store("addbatch");
+        let added = task(
+            &s,
+            json!({
+                "as": "director",
+                "op": "add-batch",
+                "tasks": [
+                    {"title": "cut shot 1", "origin": "use the opening", "to": "ink"},
+                    {"title": "render shot 1", "to": "edit", "needs": ["t1"], "parent": "t1"},
+                    {"title": "paint Hero", "to": "clay", "deliver": "Hero.blend"}
+                ]
+            }),
+        );
+        let cards = added["tasks"].as_array().unwrap();
+        assert_eq!(cards.len(), 3, "{added}");
+        assert_eq!(cards[0]["id"], "t1");
+        assert_eq!(cards[0]["origins"][0]["origin"], "use the opening");
+        assert_eq!(cards[1]["id"], "t2");
+        assert_eq!(cards[1]["parent"], "t1");
+        assert_eq!(cards[1]["needs"], json!(["t1 open"]));
+        assert_eq!(cards[2]["id"], "t3");
+        assert_eq!(cards[2]["handoff"]["deliver"], "Hero.blend");
+        let log = t.0.join("tasks").join("log.jsonl");
+        let lines = std::fs::read_to_string(&log).unwrap().lines().count();
+        assert_eq!(lines, 1, "the whole batch is one atomic log line");
+
+        // A later invalid item rejects the whole batch, including the valid prefix.
+        for bad in [
+            json!([
+                {"title": "valid"},
+                {"title": "missing need", "needs": ["t99"]}
+            ]),
+            json!([
+                {"title": "valid"},
+                {"title": "cycle", "needs": ["t5"]}
+            ]),
+            json!([
+                {"title": "valid"},
+                {"title": "bad parent", "parent": "t99"}
+            ]),
+            json!([
+                {"title": "valid"},
+                {"title": "same role", "to": "director", "deliver": "Nope.glb"}
+            ]),
+            json!([
+                {"title": "valid"},
+                {"title": ""}
+            ]),
+            json!([
+                {"title": "valid"},
+                {"title": "typo", "neeed": ["t1"]}
+            ]),
+        ] {
+            let error = s
+                .task(&json!({"as": "director", "op": "add-batch", "tasks": bad}))
+                .unwrap_err();
+            assert!(
+                matches!(error.code, ErrorCode::ValidationError | ErrorCode::NotFound),
+                "{bad}: {error:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap().lines().count(),
+                lines
+            );
+            assert_eq!(s.status().unwrap()["tasks"].as_array().unwrap().len(), 3);
+        }
+        // Empty and non-array inputs are rejected without touching the log.
+        assert!(
+            s.task(&json!({"as": "a", "op": "add-batch", "tasks": []}))
+                .is_err()
+        );
+        assert!(
+            s.task(&json!({"as": "a", "op": "add-batch", "tasks": {}}))
+                .is_err()
+        );
+
+        // Wake selection sees every event in the batch, in order.
+        let woke = s
+            .wait(&json!({"as": "ink", "timeout_ms": 0}), &mut || {})
+            .unwrap();
+        assert_eq!(woke["events"].as_array().unwrap().len(), 1, "{woke}");
+        assert_eq!(
+            woke["events"][0]["tasks"].as_array().unwrap().len(),
+            1,
+            "{woke}"
+        );
+        assert_eq!(woke["events"][0]["tasks"][0]["task"], "t1", "{woke}");
+        assert_eq!(woke["tasks"].as_array().unwrap().len(), 1, "{woke}");
+        assert_eq!(woke["tasks"][0]["id"], "t1", "{woke}");
+        let wake = task(
+            &s,
+            json!({
+                "as": "director",
+                "op": "add-batch",
+                "tasks": [
+                    {"title": "a", "to": "sound"},
+                    {"title": "b", "to": "sound"}
+                ]
+            }),
+        );
+        assert_eq!(wake["tasks"][0]["id"], "t4");
+        let woke = s
+            .wait(&json!({"as": "sound", "timeout_ms": 0}), &mut || {})
+            .unwrap();
+        assert_eq!(woke["events"].as_array().unwrap().len(), 1, "{woke}");
+        assert_eq!(woke["events"][0]["kind"], "add_batch", "{woke}");
+        assert_eq!(woke["tasks"].as_array().unwrap().len(), 2, "{woke}");
+    }
+
+    #[test]
+    fn concurrent_batches_append_under_one_lock_without_interleaving() {
+        let (_s, t) = store("batchlock");
+        let dir = t.0.clone();
+        let mut handles = Vec::new();
+        for worker in 0..3 {
+            let dir = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                let items: Vec<Value> = (0..4)
+                    .map(|i| json!({"title": format!("w{worker}-{i}")}))
+                    .collect();
+                Store::new(&dir)
+                    .task(
+                        &json!({"as": format!("role{worker}"), "op": "add-batch", "tasks": items}),
+                    )
+                    .unwrap()
+            }));
+        }
+        let mut batch_ids: Vec<Vec<u64>> = handles
+            .into_iter()
+            .map(|handle| {
+                handle.join().unwrap()["tasks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|card| task_id(card["id"].as_str().unwrap()).unwrap())
+                    .collect()
+            })
+            .collect();
+        let log = std::fs::read_to_string(t.0.join("tasks").join("log.jsonl")).unwrap();
+        let events: Vec<Event> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 3, "each batch is one log line");
+        let mut seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
+        seqs.sort();
+        assert_eq!(seqs, (1..=3).collect::<Vec<_>>());
+        let mut all_ids: Vec<u64> = batch_ids.iter().flatten().copied().collect();
+        all_ids.sort();
+        assert_eq!(all_ids, (1..=12).collect::<Vec<_>>());
+        for ids in &mut batch_ids {
+            ids.sort();
+            assert!(
+                ids.windows(2).all(|pair| pair[1] == pair[0] + 1),
+                "one batch got non-contiguous ids: {ids:?}"
+            );
+        }
+        for event in &events {
+            let What::AddBatch { tasks } = &event.what else {
+                panic!("unexpected event {:?}", event.what);
+            };
+            assert_eq!(tasks.len(), 4, "no partial batch in the log");
+            let ids: Vec<u64> = tasks.iter().map(|task| task.task).collect();
+            assert!(
+                ids.windows(2).all(|pair| pair[1] == pair[0] + 1),
+                "batch event ids are contiguous: {ids:?}"
+            );
+            let prefix = tasks[0].title.split('-').next().unwrap();
+            assert!(tasks.iter().all(|task| task.title.starts_with(prefix)));
+        }
+    }
+
+    #[test]
+    fn a_torn_batch_tail_is_invisible_and_repaired_without_partial_tasks() {
+        let (s, t) = store("batchtorn");
+        task(
+            &s,
+            json!({
+                "as": "director",
+                "op": "add-batch",
+                "tasks": [{"title": "one"}, {"title": "two"}, {"title": "three"}]
+            }),
+        );
+        let log = t.0.join("tasks").join("log.jsonl");
+        let bytes = std::fs::read(&log).unwrap();
+        assert_eq!(bytes.iter().filter(|b| **b == b'\n').count(), 1);
+        // Cut the last line before its newline: readers see no tasks, never a prefix.
+        std::fs::write(&log, &bytes[..bytes.len() / 2]).unwrap();
+        assert_eq!(s.status().unwrap()["tasks"], json!([]));
+        assert_eq!(s.status().unwrap()["ready"], json!([]));
+        // The next appender repairs the tail, then publishes its own complete event.
+        let card = task(&s, json!({"as": "director", "op": "add", "title": "after"}));
+        assert_eq!(card["id"], "t1");
+        assert_eq!(s.status().unwrap()["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(s.status().unwrap()["ready"], json!(["t1"]));
+    }
+
+    #[test]
+    fn wait_filters_batch_event_and_cards_to_the_woken_assignee() {
+        let (s, _t) = store("batchwake");
+        task(
+            &s,
+            json!({
+                "as": "director",
+                "op": "add-batch",
+                "tasks": [
+                    {"title": "for ink", "to": "ink"},
+                    {"title": "for edit", "to": "edit"},
+                    {"title": "unassigned"},
+                    {"title": "for other", "to": "other"}
+                ]
+            }),
+        );
+        for (role, id) in [("ink", "t1"), ("edit", "t2"), ("other", "t4")] {
+            let woke = s
+                .wait(&json!({"as": role, "timeout_ms": 0}), &mut || {})
+                .unwrap();
+            let events = woke["events"].as_array().unwrap();
+            assert_eq!(events.len(), 1, "{role}: {woke}");
+            assert_eq!(events[0]["kind"], "add_batch", "{role}: {woke}");
+            let event_tasks = events[0]["tasks"].as_array().unwrap();
+            assert_eq!(event_tasks.len(), 1, "{role}: {woke}");
+            assert_eq!(event_tasks[0]["task"], id, "{role}: {woke}");
+            let cards = woke["tasks"].as_array().unwrap();
+            assert_eq!(cards.len(), 1, "{role}: {woke}");
+            assert_eq!(cards[0]["id"], id, "{role}: {woke}");
+        }
+        let none = s
+            .wait(&json!({"as": "nobody", "timeout_ms": 0}), &mut || {})
+            .unwrap();
+        assert_eq!(none["timed_out"], true, "{none}");
+        assert_eq!(none["events"], json!([]), "{none}");
+        assert_eq!(none["tasks"], json!([]), "{none}");
+    }
+
+    #[test]
+    fn add_batch_resolves_relative_refs_under_lock_with_competing_writers() {
+        let (s, _t) = store("batchrelative");
+        let added = task(
+            &s,
+            json!({
+                "as": "lead",
+                "op": "add-batch",
+                "tasks": [
+                    {"title": "base"},
+                    {"title": "child", "needs": ["@0"], "parent": "@0"}
+                ]
+            }),
+        );
+        assert_eq!(added["tasks"][0]["id"], "t1");
+        assert_eq!(added["tasks"][1]["id"], "t2");
+        assert_eq!(added["tasks"][1]["needs"], json!(["t1 open"]));
+        assert_eq!(added["tasks"][1]["parent"], "t1");
+        // Absolute ids still name the existing task, not a batch offset.
+        task(&s, json!({"as": "lead", "op": "add", "title": "existing"}));
+        let absolute = task(
+            &s,
+            json!({
+                "as": "lead",
+                "op": "add-batch",
+                "tasks": [
+                    {"title": "a"},
+                    {"title": "b", "needs": ["t3", "@0"]},
+                    {"title": "c", "parent": "@1"}
+                ]
+            }),
+        );
+        assert_eq!(absolute["tasks"][0]["id"], "t4");
+        assert_eq!(absolute["tasks"][1]["id"], "t5");
+        assert_eq!(absolute["tasks"][1]["needs"], json!(["t3 open", "t4 open"]));
+        assert_eq!(absolute["tasks"][2]["id"], "t6");
+        assert_eq!(absolute["tasks"][2]["parent"], "t5");
+
+        let log = _t.0.join("tasks").join("log.jsonl");
+        let before = std::fs::read_to_string(&log).unwrap().lines().count();
+        for bad in [
+            json!([{"title": "a"}, {"title": "b", "needs": ["@2"]}]),
+            json!([{"title": "a", "parent": "@0"}]),
+            json!([{"title": "a", "parent": "@1"}, {"title": "b", "parent": "@0"}]),
+            json!([{"title": "a"}, {"title": "b", "needs": ["@1"]}]),
+        ] {
+            let error = s
+                .task(&json!({"as": "lead", "op": "add-batch", "tasks": bad}))
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationError, "{bad}: {error:?}");
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap().lines().count(),
+                before
+            );
+        }
+
+        // Two writers starting together resolve @0 to their own locked base id.
+        let dir = _t.0.clone();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|worker| {
+                let dir = dir.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    Store::new(&dir)
+                        .task(&json!({
+                            "as": format!("role{worker}"),
+                            "op": "add-batch",
+                            "tasks": [
+                                {"title": format!("w{worker}-base")},
+                                {"title": format!("w{worker}-child"), "needs": ["@0"], "parent": "@0"}
+                            ]
+                        }))
+                        .unwrap()
+                })
+            })
+            .collect();
+        let mut bases = Vec::new();
+        for handle in handles {
+            let out = handle.join().unwrap();
+            let cards = out["tasks"].as_array().unwrap();
+            let base = task_id(cards[0]["id"].as_str().unwrap()).unwrap();
+            let child = task_id(cards[1]["id"].as_str().unwrap()).unwrap();
+            assert_eq!(child, base + 1);
+            assert_eq!(cards[1]["needs"], json!([format!("t{base} open")]));
+            assert_eq!(cards[1]["parent"], format!("t{base}"));
+            bases.push(base);
+        }
+        bases.sort();
+        assert_eq!(bases, vec![7, 9]);
+    }
+
+    #[test]
+    fn ready_frontier_is_exact_and_independent() {
+        let (s, _t) = store("ready");
+        task(&s, json!({"as": "lead", "op": "add", "title": "root"}));
+        task(
+            &s,
+            json!({"as": "lead", "op": "add", "title": "child", "needs": ["t1"]}),
+        );
+        task(&s, json!({"as": "lead", "op": "add", "title": "other"}));
+        task(
+            &s,
+            json!({"as": "lead", "op": "add", "title": "join", "needs": ["t1", "t3"]}),
+        );
+        assert_eq!(s.status().unwrap()["ready"], json!(["t1", "t3"]));
+        assert_eq!(s.ready().unwrap()["ready"], json!(["t1", "t3"]));
+        task(
+            &s,
+            json!({"as": "lead", "op": "set", "id": "t1", "state": "done"}),
+        );
+        assert_eq!(s.status().unwrap()["ready"], json!(["t2", "t3"]));
+        task(
+            &s,
+            json!({"as": "lead", "op": "set", "id": "t3", "state": "done"}),
+        );
+        assert_eq!(s.status().unwrap()["ready"], json!(["t2", "t4"]));
+        task(
+            &s,
+            json!({"as": "lead", "op": "set", "id": "t2", "state": "done"}),
+        );
+        assert_eq!(s.status().unwrap()["ready"], json!(["t4"]));
+
+        // Parent is provenance only: it neither blocks the parent nor strands its child.
+        task(&s, json!({"as": "lead", "op": "add", "title": "group"}));
+        task(
+            &s,
+            json!({"as": "lead", "op": "add", "title": "leaf", "parent": "t5"}),
+        );
+        assert_eq!(s.status().unwrap()["ready"], json!(["t4", "t5", "t6"]));
+        task(
+            &s,
+            json!({"as": "lead", "op": "set", "id": "t5", "state": "cancelled"}),
+        );
+        assert_eq!(s.status().unwrap()["ready"], json!(["t4", "t6"]));
+        task(
+            &s,
+            json!({"as": "lead", "op": "set", "id": "t6", "state": "doing"}),
+        );
+        assert_eq!(s.status().unwrap()["ready"], json!(["t4"]));
+        task(
+            &s,
+            json!({"as": "lead", "op": "set", "id": "t4", "state": "done"}),
+        );
+        assert_eq!(s.status().unwrap()["ready"], json!([]));
+    }
+
+    #[test]
+    fn task_errors_carry_next_step_hints() {
+        let (s, _t) = store("hints");
+        let missing_as = s.task(&json!({"op": "add", "title": "x"})).unwrap_err();
+        assert!(missing_as.fix_hint.unwrap().contains("--as"));
+        let unknown = s
+            .task(&json!({"as": "a", "op": "set", "id": "t9", "state": "done"}))
+            .unwrap_err();
+        assert!(unknown.fix_hint.unwrap().contains("ready frontier"));
+        task(&s, json!({"as": "a", "op": "add", "title": "x"}));
+        let no_change = s
+            .task(&json!({"as": "a", "op": "set", "id": "t1"}))
+            .unwrap_err();
+        assert!(no_change.fix_hint.unwrap().contains("--state"));
+        let bad_op = s.task(&json!({"as": "a", "op": "nosuch"})).unwrap_err();
+        assert!(bad_op.fix_hint.unwrap().contains("add-batch"));
+        let same_role = s
+            .task(&json!({
+                "as": "a", "op": "add", "title": "x",
+                "to": "a", "deliver": "Thing.blend"
+            }))
+            .unwrap_err();
+        assert!(same_role.fix_hint.unwrap().contains("--to ROLE"));
     }
 }
 
