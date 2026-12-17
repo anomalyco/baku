@@ -6,8 +6,6 @@
 //! `support::in_fresh_process` under `cargo test` (and run inline under `cargo nextest`).
 
 mod support;
-#[cfg(feature = "script")]
-mod mesh_evaluate;
 
 #[cfg(feature = "script")]
 #[path = "addon_bvh.rs"]
@@ -240,6 +238,9 @@ mod matrix_normalize_matches_stock;
 #[cfg(feature = "script")]
 #[path = "mesh_buffers.rs"]
 mod mesh_buffers;
+#[cfg(feature = "script")]
+#[path = "mesh_evaluate.rs"]
+mod mesh_evaluate;
 #[cfg(feature = "script")]
 #[path = "mirror_fences.rs"]
 mod mirror_fences;

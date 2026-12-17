@@ -1116,9 +1116,6 @@ fn layout_loops_special(
     let n = face.len();
     let ptex_res = ptex_face_resolution(n, resolution);
     let ptex_inner_res = (ptex_res - 2) as isize;
-    let inv = 1.0f32 / (ptex_res - 1) as f32;
-    let du = inv;
-    let dv = inv;
     let num_inner_per_ptex = (ptex_res - 1) * (ptex_res - 2);
     let nv = resolution - 2;
     let center = layout.inner_verts_start + layout.inner_vert_offsets[face_index];
@@ -1148,12 +1145,9 @@ fn layout_loops_special(
         let mut v1 = next_path;
         current_patch += ptex_inner_res as usize + 1;
         next_path += 1;
-        for row in 1..ptex_inner_res {
+        for _ in 1..ptex_inner_res {
             let v2 = next_path;
             let v3 = current_patch;
-            let u = row as f32 * du;
-            let v = 1.0 - dv;
-            let _ = (u, v);
             push_rotated_loop(out, 3, v0, v1, v2, v3);
             current_patch += ptex_inner_res as usize + 1;
             next_path += 1;
@@ -1206,9 +1200,6 @@ fn layout_loops_special(
             } else {
                 center
             };
-            let u = du * i as f32;
-            let v = 0.0f32;
-            let _ = (u, v);
             push_rotated_loop(out, 0, v0, v1, v2, v3);
             v0 = v1;
             v3 = v2;
@@ -1229,9 +1220,6 @@ fn layout_loops_special(
                 v0 + ptex_inner_res as usize + 1
             };
             let v2 = if flip_prev { v3 - 1 } else { v3 + 1 };
-            let u = 0.0f32;
-            let v = du * (i + 1) as f32;
-            let _ = (u, v);
             push_rotated_loop(out, 1, v0, v1, v2, v3);
             v0 = v1;
             v3 = v2;
