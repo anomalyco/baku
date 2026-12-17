@@ -61,6 +61,8 @@ impl SpecRegistry {
                 | "image.diff"
                 | "export.glb"
                 | "mesh.sculpt_strokes"
+                | "mesh.from_buffers"
+                | "mesh.compare"
                 | "spatial.clearance"
                 | "spatial.section"
                 | "scene.lint"

@@ -13,6 +13,7 @@ pub(crate) mod health;
 pub mod image;
 pub mod jobs;
 pub mod mesh;
+mod mesh_buffers;
 mod mesh_sculpt;
 pub mod playback;
 pub mod render;

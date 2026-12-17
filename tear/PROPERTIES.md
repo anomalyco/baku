@@ -487,3 +487,14 @@ length projection, swept segment checks and repeatable output on one device.
 - `P-SCENE-WATCH` (`tests/pbt_scene_watch.rs`): reconstruct visible scene state through adds, transforms, deformations, removals and visibility changes; each distinct mesh appears on the wire once per subscription.
 - `P-PLAYBACK-PACK` (`tests/pbt_scene_watch.rs`): random chunk boundaries, transform and visibility reconstruction, padding and malformed section offsets.
 - `P-WATCH-PLAYBACK` (`tests/pbt_scene_watch.rs`): late and slow cursors see complete geometry and current layout across reused buffers and coalesced seeks.
+
+### Indexed meshes and evaluated comparisons (`tests/pbt_mesh_buffers.rs`)
+
+- **P-MESH-BUFFERS-1**: randomized triangle soups, Uint16 and Uint32 indexing,
+  axis changes, normals, UV expansion, byte colors and typed attributes agree
+  with Blender bulk readback. Invalid buffers leave the ID counts unchanged
+  with the outer script transaction disabled.
+- **P-MESH-COMPARE-1**: identity, symmetry, plane-normal translations, exact
+  orthographic pixel shifts and timeline restoration.
+- **P-MESH-COMPARE-2**: isolated displacement and threshold / transverse
+  crossing transitions for POINT and FACE regions, including pre-existing events.

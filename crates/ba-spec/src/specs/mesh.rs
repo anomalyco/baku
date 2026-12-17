@@ -356,6 +356,7 @@ pub fn specs() -> Vec<CommandSpec> {
             plane: CommandPlane::Scene
         },
         sculpt_strokes(),
+        from_buffers(), compare(),
     ]
 }
 
@@ -420,6 +421,96 @@ fn sculpt_strokes() -> CommandSpec {
         }],
         mutating: true,
         scene_write: crate::schema::SceneWrite::Always,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
+fn from_buffers() -> CommandSpec {
+    CommandSpec {
+        name: "mesh.from_buffers".into(),
+        category: "mesh".into(),
+        summary: "Build a triangle mesh from flat vertex buffers.".into(),
+        description: "Code Mode accepts Float32Array columns, Uint16Array or Uint32Array indices and RGB(A) Uint8Array colors. Omit indices for triangle soup. Y-up rotates positions and normals to (x,-z,y). UVs are per point and expanded to loops. Attributes use {data,domain?,type?} or a bare column; domains POINT (default), CORNER, FACE; types INT, FLOAT, FLOAT2, FLOAT_VECTOR, FLOAT_COLOR, QUATERNION. Integer vectors split into numbered INT columns.".into(),
+        side_effects: "Links a new object or, with replace, swaps a local mesh object's data.".into(),
+        cost_hint: "Linear in buffer sizes plus Blender edge construction.".into(),
+        params_schema: json!({
+            "type":"object","required":["name","positions"],"additionalProperties":false,
+            "properties": {
+                "name": {"type":"string","minLength":1},
+                "positions": {"type":"array","items":{"type":"number"},"description":"XYZ triples."},
+                "indices": {"type":"array","items":{"type":"integer"},"description":"Triangle corner indices, zero based."},
+                "normals": {"type":"array","items":{"type":"number"}},
+                "uvs": {"oneOf":[{"type":"array"},{"type":"object"}],"description":"UV pairs or a map of named UV layers."},
+                "colors": {"type":"array","items":{"type":"number"}},
+                "attributes": {"type":"object","additionalProperties":true},
+                "up_axis": {"type":"string","enum":["Z","Y"],"default":"Z"},
+                "collection": {"type":"string","minLength":1},
+                "material": {"type":"string","minLength":1},
+                "replace": {"type":"boolean","default":false}
+            }
+        }),
+
+        result_schema: json!({
+            "type":"object","required":["object","mesh","vertices","triangles","up_axis","has_normals","uv_layers","color_layers","attributes","bounds_min","bounds_max","elapsed_ms"],
+            "properties": {
+                "object": {"type":"string"},
+                "mesh": {"type":"string"},
+                "vertices": {"type":"integer"},
+                "triangles": {"type":"integer"},
+                "up_axis": {"type":"string"},
+                "has_normals": {"type":"boolean"},
+                "uv_layers": {"type":"array"},
+                "color_layers": {"type":"array"},
+                "attributes": {"type":"array"},
+                "bounds_min": {"type":"array"},
+                "bounds_max": {"type":"array"},
+                "elapsed_ms": {"type":"number"}
+            }
+        }),
+
+        examples: vec![CommandExample {params:json!({"name":"Triangle","positions":[0,0,0,1,0,0,0,1,0]}),note:"One non-indexed triangle.".into()}],
+        mutating: true,
+        scene_write: crate::schema::SceneWrite::Always,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
+fn compare() -> CommandSpec {
+    CommandSpec {
+        name: "mesh.compare".into(),
+        category: "mesh".into(),
+        summary: "Compare evaluated mesh surfaces, region clearances and silhouettes.".into(),
+        description: "Bidirectional world-space vertex-to-triangle distances (mm), pooled nearest-rank quantiles and pixel-center silhouettes. Auto regions use regionId, dominant vertex groups or material slots. Views accept location/target/up or column-major view_matrix with fov_v in degrees or ortho_scale. Default: front, side, quarter fit jointly. Heatmap rows are frames; columns are views.".into(),
+        side_effects: "Restores timeline; optionally writes a PNG.".into(),
+        cost_hint: "Two surface BVHs per frame plus region pairs and linear image distance transforms.".into(),
+        params_schema: json!({
+            "type":"object","additionalProperties":false,"required":["a","b"],
+            "properties": {
+                "a": {"type":"string","minLength":1},
+                "b": {"type":"string","minLength":1},
+                "frames": {"type":"array","items":{"type":"integer","minimum":-1048574,"maximum":1048574},"minItems":1,"maxItems":256},
+                "regions": {"oneOf":[{"type":"string","enum":["auto","none"]},{"type":"array","items":{"type":"string"},"minItems":1}]},
+                "views": {"type":"array","items":{"type":"object","additionalProperties":true},"minItems":1,"maxItems":16},
+                "resolution": {"type":"integer","minimum":8,"maximum":4096,"default":512},
+                "gap_threshold_mm": {"type":"number","minimum":0,"default":2},
+                "heatmap_out": {"type":"string","minLength":1}
+            }
+        }),
+        result_schema: json!({
+            "type":"object","required":["frames","summary","elapsed_ms"],
+            "properties": {
+                "frames": {"type":"array"},
+                "summary": {"type":"object"},
+                "heatmap_out": {"type":"string"},
+                "elapsed_ms": {"type":"number"}
+            }
+        }),
+
+        examples: vec![CommandExample {params:json!({"a":"Base","b":"Pose","frames":[1,10]}),note:"Compare two poses.".into()}],
+        mutating: false,
+        scene_write: crate::schema::SceneWrite::Never,
         returns_image: false,
         plane: CommandPlane::Scene,
     }

@@ -538,3 +538,5 @@ fn all_test_files_are_registered_in_integration_rs() {
         unregistered
     );
 }
+#[cfg(feature = "script")]
+mod mesh_buffers;

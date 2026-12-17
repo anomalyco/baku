@@ -91,3 +91,50 @@ impl Files {
         Ok(dest)
     }
 }
+
+impl Files {
+    pub(super) fn publish(
+        &self,
+        ctx: &mut crate::CommandContext<'_>,
+        _op: &str,
+        path: &Path,
+        data: &[u8],
+    ) -> Result<PathBuf, CommandError> {
+        let mut tracked = None;
+        let mut before = |dest: &Path| {
+            tracked = ctx
+                .state
+                .before_file_write(dest, ctx.config.file_rollback_max_bytes)?;
+            Ok(())
+        };
+        let result = (|| {
+            #[cfg(feature = "script")]
+            if let Some(roots) = &self.roots {
+                return roots.write_data(
+                    _op,
+                    path.to_str()
+                        .ok_or_else(|| invalid("invalid output path"))?,
+                    data,
+                    &mut before,
+                );
+            }
+            before(path)?;
+            std::fs::create_dir_all(
+                path.parent()
+                    .ok_or_else(|| invalid("missing output directory"))?,
+            )
+            .map_err(invalid)?;
+            use std::io::Write;
+            let mut tmp =
+                tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(invalid)?;
+            tmp.write_all(data).map_err(invalid)?;
+            let staging = tmp.into_temp_path();
+            ba_protocol::platform::replace_file(&staging, path).map_err(invalid)?;
+            Ok(path.to_owned())
+        })();
+        if let Some(key) = tracked {
+            ctx.state.after_file_write(&key)
+        }
+        result
+    }
+}

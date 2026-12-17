@@ -563,6 +563,31 @@ impl Drop for ViewCamera<'_> {
     }
 }
 
+/// Reuse the renderer's pose validation and vertical FOV convention without
+/// allocating a Blender camera. Square rasters use sensor width for AUTO fit.
+pub(in crate::handlers) fn software_view(
+    v: &Value,
+) -> Result<(DMat4, f64, f64, f64), CommandError> {
+    let view = View::parse(v, "views")?;
+    let world = match view.pose {
+        Pose::Matrix(cols) => DMat4::from_cols_array(&cols.map(f64::from)),
+        Pose::LookAt {
+            location,
+            rotation: [w, x, y, z],
+            ..
+        } => DMat4::from_rotation_translation(
+            DQuat::from_xyzw(x as f64, y as f64, z as f64, w as f64).normalize(),
+            DVec3::from_array(location.map(f64::from)),
+        ),
+    };
+    Ok((
+        world.inverse(),
+        view.lens as f64 / if view.vertical { SENSOR_HEIGHT } else { 36. },
+        view.near as f64,
+        view.far as f64,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -385,6 +385,7 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("texture.delight", "out"),
     ("texture.extract", "image"),
     ("texture.extract", "out"),
+    ("mesh.compare", "heatmap_out"),
     ("texture.project", "mesh"),
     ("texture.project", "mask"),
     ("texture.project", "views"),

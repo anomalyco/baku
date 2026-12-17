@@ -391,6 +391,16 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "script" => script_invocation(rest)?,
         "mcp" => Invocation::Mcp(parse_mcp_args(&rest)?),
         "version" => Invocation::Version,
+        "mesh"
+            if rest
+                .first()
+                .is_some_and(|s| matches!(s.as_str(), "from_buffers" | "compare")) =>
+        {
+            Invocation::Run {
+                cmd: format!("mesh.{}", rest[0]),
+                args: rest[1..].to_vec(),
+            }
+        }
         "job" => {
             let (sub, tail) = rest.split_first().ok_or_else(|| {
                 CliError::parse(format!("'ba {command}' needs a subcommand"))

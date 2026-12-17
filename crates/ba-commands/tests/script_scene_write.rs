@@ -162,6 +162,14 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
         command("camera.project", cube(json!({})));
         command("config.get", json!({}));
         command(
+            "mesh.from_buffers",
+            json!({"name":"Ingested","positions":[0,0,0,1,0,0,0,1,0]}),
+        );
+        command(
+            "mesh.compare",
+            json!({"a":"Cube","b":"Cube","resolution":32}),
+        );
+        command(
             "config.set",
             json!({"log_level": config_log_level, "persist": false}),
         );

@@ -25,7 +25,7 @@
 
 mod bloom;
 mod isolate;
-mod views;
+pub(super) mod views;
 pub mod window;
 use super::render_console::{self, run_captured};
 use crate::{CommandContext, HandlerRegistry};

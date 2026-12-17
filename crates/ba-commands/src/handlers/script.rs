@@ -1129,6 +1129,8 @@ mod vm {
                         | "texture.extract"
                         | "mesh.bmesh_ops"
                         | "mesh.sculpt_strokes"
+                        | "mesh.from_buffers"
+                        | "mesh.compare"
                         | "scene.inspect"
                         | "scene.object_inspect"
                         | "scene.overlaps"
@@ -1820,6 +1822,30 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// them after the modules' top levels ran would orphan every wrapper a module made there.
     pub(super) const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __ba_mathutils from "mathutils"; for (const [__ba_name, __ba_value] of [["D", __ba_bpy.data], ["C", __ba_bpy.context], ["bpy", __ba_bpy.default], ["mathutils", __ba_mathutils.default], ["Vector", __ba_mathutils.Vector], ["Matrix", __ba_mathutils.Matrix], ["Euler", __ba_mathutils.Euler], ["Quaternion", __ba_mathutils.Quaternion], ["Color", __ba_mathutils.Color]]) { __rna.global(__ba_name, __ba_value); } ba.extensions = Object.freeze({ asset: (s, name) => __ext.asset(s, name), list: (o) => __ext.list(o), describe: (s, o) => __ext.describe(s, o), load: async (s) => { if (typeof s !== "string" || !s.startsWith("ext:")) throw new TypeError("ba.extensions.load: expected ext:<32hex>"); return await import(s); }, use: async (p, input) => { if (typeof p === "string") { const api = await import(p.startsWith("ext:") ? p : __ext.selector(p)); return (await api.submit(input === undefined ? {} : input)).output; } if (p && typeof p.id === "string" && typeof p.op === "string" && p.module === undefined) { const api = await import(__ext.selector(p.id + '#' + p.op)); return await api.submit(p.input === undefined ? {} : p.input); } if (!p || typeof p !== "object" || typeof p.module !== "string" || !p.module.startsWith("ext:")) throw new TypeError("ba.extensions.use: expected id#operation, {id,op,input} or {module,input}"); const m = await import(p.module); return await m.submit(p.input); } }); ba.fluid = Object.freeze({ solve: (cfg) => __fluid.solve(cfg), load_sequence_frame: (cfg) => __fluid.solve({...cfg, action:'load_sequence_frame'}), import_sequence: (cfg) => __fluid.solve({...cfg, action:'import_sequence'}), presets: () => __fluid.presets(), shaderPreset: (name) => __fluid.shaderPreset(name) }); __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#;
 
+    const BYTE_VIEWS: &str = r#"
+// Psychoscript 0.10 passes Uint8Array by value. DataView borrows the
+// same byte range, including offsets in interleaved engine buffers.
+if (ba.mesh && ba.mesh.from_buffers) {
+  const upload = ba.mesh.from_buffers;
+  const view = v => new DataView(v.buffer, v.byteOffset, v.byteLength);
+  ba.mesh.from_buffers = p => {
+    if (p && p.colors instanceof Uint8Array) p = {...p, colors:view(p.colors)};
+    if (p && p.attributes) {
+      let attrs;
+      for (const k of Object.keys(p.attributes)) {
+        const a = p.attributes[k];
+        if (a instanceof Uint8Array || (a && a.data instanceof Uint8Array)) {
+          if (!attrs) attrs = {...p.attributes};
+          attrs[k] = a instanceof Uint8Array ? view(a) : {...a, data:view(a.data)};
+        }
+      }
+      if (attrs) p = {...p, attributes:attrs};
+    }
+    return upload(p);
+  };
+}
+"#;
+
     /// fs, made by "bpy" (the first module a run evaluates, before any import binds fs): reading a
     /// member fs does not have throws a TypeError naming its methods, at the read, and for an append
     /// (appendFileSync, append, ...) the read-modify-write that does it. then and toJSON, which
@@ -1834,7 +1860,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         static SOURCES: OnceLock<Vec<(&'static str, String)>> = OnceLock::new();
         SOURCES.get_or_init(|| {
             vec![
-                ("bpy", [BPY, FS].concat()),
+                ("bpy", [BPY, FS, BYTE_VIEWS].concat()),
                 ("mathutils", MATHUTILS.to_string()),
                 (
                     "bpy_extras.object_utils",
@@ -3370,6 +3396,16 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             );
             return Err(error);
         }
+        if cmd == "mesh.compare"
+            && params.get("heatmap_out").is_some()
+            && let Some(p) = policy().filter(|p| p.origin.is_file_carried())
+        {
+            return Err(super::denied(
+                "write a mesh heatmap",
+                p.origin,
+                "a file program can compare in memory only",
+            ));
+        }
         if cmd == "scene.lint"
             && let Some(confined) = policy().filter(|p| p.confined())
             && ["baseline", "save_baseline", "crops"]
@@ -4739,7 +4775,11 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// gets a promise of its result.
     fn command_fn(cmd: String) -> HostFunction {
         HostFunction::new(move |args, call| {
+            let mut columns = crate::handlers::mesh_buffers::Columns::default();
             let params = match args.first() {
+                Some(value) if cmd == "mesh.from_buffers" => {
+                    crate::handlers::mesh_buffers::metadata(value, &mut columns)
+                }
                 None | Some(HostValue::Undefined) | Some(HostValue::Null) => json!({}),
                 Some(value) => value.to_json().unwrap_or(Value::Null),
             };
@@ -4782,7 +4822,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     // The command sees the script's RNA writes; a mutating one may change or
                     // free anything the script holds handles to.
                     note_rna_writes(ctx);
-                    let result = self::call(ctx, &cmd, params, location, stats);
+                    let result = crate::handlers::mesh_buffers::with_columns(columns, || {
+                        self::call(ctx, &cmd, params, location, stats)
+                    });
                     if writes {
                         // These replace the file: a handle the program holds into the old one is
                         // stale, so every later use says so instead of reading the new file.

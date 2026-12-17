@@ -49,49 +49,6 @@ impl Files {
         }
         Ok(out)
     }
-    fn publish(
-        &self,
-        ctx: &mut CommandContext<'_>,
-        path: &Path,
-        data: &[u8],
-    ) -> Result<PathBuf, CommandError> {
-        let mut tracked = None;
-        let mut before = |dest: &Path| {
-            tracked = ctx
-                .state
-                .before_file_write(dest, ctx.config.file_rollback_max_bytes)?;
-            Ok(())
-        };
-        let result = (|| {
-            #[cfg(feature = "script")]
-            if let Some(roots) = &self.roots {
-                return roots.write_data(
-                    "texture",
-                    path.to_str()
-                        .ok_or_else(|| invalid("invalid output path"))?,
-                    data,
-                    &mut before,
-                );
-            }
-            before(path)?;
-            std::fs::create_dir_all(
-                path.parent()
-                    .ok_or_else(|| invalid("missing output directory"))?,
-            )
-            .map_err(invalid)?;
-            use std::io::Write;
-            let mut tmp =
-                tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(invalid)?;
-            tmp.write_all(data).map_err(invalid)?;
-            let staging = tmp.into_temp_path();
-            ba_protocol::platform::replace_file(&staging, path).map_err(invalid)?;
-            Ok(path.to_owned())
-        })();
-        if let Some(key) = tracked {
-            ctx.state.after_file_write(&key)
-        }
-        result
-    }
 }
 
 fn run(ctx: &mut CommandContext<'_>, p: &Value, op: &str) -> Result<Value, CommandError> {
@@ -171,7 +128,7 @@ fn run(ctx: &mut CommandContext<'_>, p: &Value, op: &str) -> Result<Value, Comma
         destinations
             .iter()
             .zip(&maps)
-            .map(|(dest, (_, bytes))| files.publish(ctx, dest, bytes))
+            .map(|(dest, (_, bytes))| files.publish(ctx, "texture", dest, bytes))
             .collect::<Result<Vec<_>, _>>()
     })?;
     result["files"] = json!(written);

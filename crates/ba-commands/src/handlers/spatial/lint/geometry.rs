@@ -238,7 +238,10 @@ fn coplanar_overlap(a: Tri, b: Tri) -> bool {
     overlaps(a, b, n) && overlaps(b, a, m)
 }
 
-fn distance_squared(t: Tri, p: Point) -> f64 {
+pub(in crate::handlers::spatial) fn distance_squared(t: Tri, p: Point) -> f64 {
+    if t.contains(&p) {
+        return 0.;
+    }
     let n = normal(t);
     if n.length_squared() > 0.
         && edges(t)
@@ -251,6 +254,9 @@ fn distance_squared(t: Tri, p: Point) -> f64 {
         .into_iter()
         .map(|(a, b)| {
             let d = b - a;
+            if d == Point::ZERO {
+                return p.distance_squared(a);
+            }
             let u = ((p - a).dot(d) / d.length_squared()).clamp(0., 1.);
             p.distance_squared(a + d * u)
         })
@@ -353,15 +359,23 @@ fn closed(points: usize, faces: &[[usize; 3]]) -> bool {
 
 impl Surface {
     pub fn new(points: &[Point], faces: &[[usize; 3]]) -> Self {
+        Self::build(points, faces, true)
+    }
+
+    pub(in crate::handlers::spatial) fn build(
+        points: &[Point],
+        faces: &[[usize; 3]],
+        classify: bool,
+    ) -> Self {
         let mut tris: Vec<_> = faces.iter().map(|face| face.map(|i| points[i])).collect();
-        let closed = || closed(points.len(), faces);
+        let closed = || classify && closed(points.len(), faces);
         let mut nodes = vec![Node::default(); Node::capacity(tris.len())];
         let mut build = || {
             let bounds = Bounds::of(tris.as_flattened());
             Node::build(&mut nodes, &mut tris, 0, bounds, true);
             bounds
         };
-        let (bounds, closed) = if faces.len() >= 32768 {
+        let (bounds, closed) = if classify && faces.len() >= 32768 {
             std::thread::scope(|s| {
                 let check = s.spawn(closed);
                 (build(), check.join().unwrap())
@@ -452,9 +466,17 @@ impl Surface {
     }
 
     fn nearest_squared(&self, p: Point) -> f64 {
-        let mut d = f64::INFINITY;
-        Node::nearest(&self.nodes, &self.tris, &self.tris, p, &mut d);
-        d
+        self.nearest_below(p, f64::INFINITY)
+    }
+
+    /// Return min(limit, squared point-to-surface distance). A point on
+    /// another part of a partition is also a valid global upper bound.
+    pub(in crate::handlers::spatial) fn nearest_below(&self, p: Point, mut limit: f64) -> f64 {
+        let delta = (self.bounds.0 - p).max(p - self.bounds.1).max(Point::ZERO);
+        if delta.length_squared() < limit {
+            Node::nearest(&self.nodes, &self.tris, &self.tris, p, &mut limit);
+        }
+        limit
     }
 
     pub fn signed_distance(&self, p: Point) -> f64 {
