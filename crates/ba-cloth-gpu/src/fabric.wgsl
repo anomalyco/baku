@@ -78,32 +78,27 @@ fn curvature(@builtin(global_invocation_id) gid:vec3u){
 
 // Unilateral envelope. The endpoints have equal mobility even across a
 // kinematic seam; otherwise two prescribed targets can make it infeasible.
-@compute @workgroup_size(128)
-fn strain(@builtin(global_invocation_id) gid:vec3u){
-    if gid.x>=u.batch.y {return;}
-    let rule=rules[gid.x+u.batch.x];
+fn envelope(idx:u32,margin:f32,weight:f32){
+    let rule=rules[idx];
     let a=particles[rule.ids.x].p.xyz;
     let b=particles[rule.ids.y].p.xyz;
     let d=b-a;
-    let limit=rule.data.x*1.037;
+    let limit=rule.data.x*(1.+margin);
     if dot(d,d)>limit*limit {
-        let offset=d*(0.5*(1.-limit*inverseSqrt(dot(d,d))));
+        let offset=d*(weight*(1.-limit*inverseSqrt(dot(d,d))));
         put(rule.ids.x,project(rule.ids.x,a+offset));
         put(rule.ids.y,project(rule.ids.y,b-offset));
     }
 }
-
+@compute @workgroup_size(128)
+fn strain(@builtin(global_invocation_id) gid:vec3u){
+    if gid.x>=u.batch.y {return;}
+    envelope(gid.x+u.batch.x,0.037,0.5);
+}
 @compute @workgroup_size(128)
 fn polish(@builtin(global_invocation_id) gid:vec3u){
     if gid.x>=u.batch.y {return;}
-    let rule=rules[gid.x+u.batch.x];
-    let a=particles[rule.ids.x].p.xyz;
-    let b=particles[rule.ids.y].p.xyz;
-    let d=b-a;
-    let limit=rule.data.x*1.042;
-    if dot(d,d)>limit*limit {
-        let offset=d*(0.75*(1.-limit*inverseSqrt(dot(d,d))));
-        put(rule.ids.x,a+offset);
-        put(rule.ids.y,b-offset);
-    }
+    // Focus the remaining iterations on large outliers (typically
+    // sub-millimetre seam edges), still respecting the contact plane.
+    envelope(gid.x+u.batch.x,0.09,0.7);
 }

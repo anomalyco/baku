@@ -151,9 +151,7 @@ fn constrained_seam_yields_only_when_requested() {
     // A hard pair spanning 20cm cannot also respect its 10cm edge.
     goals[1][0] = 0.2;
     solver.enqueue(&goals, &floor).unwrap();
-    assert_eq!(solver.playback_weight(), 1.);
     solver.enqueue(&goals, &floor).unwrap();
-    assert_eq!(solver.playback_weight(), 0.25);
     let samples = solver.drain().unwrap();
     assert_eq!(samples.len(), 2);
     assert_eq!(solver.transfers, 1);
@@ -204,5 +202,33 @@ fn mixed_palette_and_evaluated_colliders() {
     assert!(a[7][3][2] >= 0.01099);
     for (p, q) in a.iter().flatten().zip(b.iter().flatten()) {
         assert!(Vec3::from(*p).distance((*q).into()) < 1e-5, "{p:?} {q:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires GPU"]
+fn contact_repair_does_not_launch_a_free_sheet() {
+    // With zero external force a position-only correction should do no work,
+    // even when it is large compared to a substep of physical travel.
+    let p = [[0., 0., 0.0001], [0.1, 0., 0.0001], [0., 0.1, 0.0001]];
+    let wall = [[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]];
+    for relax_pins in [false, true] {
+        let cloth = Topology::new(&p, &[[0, 1, 2]], &[], &[0.; 3], PRESETS[0]).unwrap();
+        let mut solver = Solver::new(
+            cloth,
+            Settings {
+                relax_pins,
+                gravity: [0.; 3],
+                ..Default::default()
+            },
+            &wall,
+            &[[0, 1, 2]],
+        )
+        .unwrap();
+        for _ in 0..3 {
+            for v in solver.advance(&p, &wall).unwrap() {
+                assert!((v[2] - 0.003).abs() < 2e-6, "unexpected lift {v:?}");
+            }
+        }
     }
 }

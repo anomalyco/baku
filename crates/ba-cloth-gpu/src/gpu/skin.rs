@@ -28,8 +28,7 @@ pub type PaletteMatrix = [f32; 16];
 
 pub(super) struct Animation {
     pub(super) vertices: usize,
-    previous: Vec<PaletteMatrix>,
-    pub stationary: bool,
+    joints: usize,
     palette: wgpu::Buffer,
     bounds: wgpu::Buffer,
     bindings: wgpu::BindGroup,
@@ -166,8 +165,7 @@ impl super::Solver {
         });
         self.skin = Some(Animation {
             vertices: vertices.len(),
-            previous: initial.to_vec(),
-            stationary: false,
+            joints: initial.len(),
             palette,
             bounds,
             bindings,
@@ -191,13 +189,9 @@ impl Animation {
         queue: &wgpu::Queue,
         matrices: &[PaletteMatrix],
     ) -> Result<()> {
-        if self.previous.len() != matrices.len()
-            || matrices.iter().flatten().any(|x| !x.is_finite())
-        {
+        if self.joints != matrices.len() || matrices.iter().flatten().any(|x| !x.is_finite()) {
             return Err("invalid collider bone palette".into());
         }
-        self.stationary = self.previous == matrices;
-        self.previous.copy_from_slice(matrices);
         queue.write_buffer(&self.palette, 0, cast_slice(matrices));
         encoder.clear_buffer(&self.bounds, 0, None);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {

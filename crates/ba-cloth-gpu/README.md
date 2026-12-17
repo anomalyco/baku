@@ -63,12 +63,11 @@ the previous garments as moving surfaces, with no feedback to lower layers.
   Yielding fits use a four-point rest-curvature stencil instead of the signed
   angle gradient near folds. Their projected writes use a binary grid of
   2⁻²⁰ m to keep small rounding errors out of the feedback loop. An extra
-  attraction term shares the residual of pins that drift far from their goals.
-  Its extra sweeps are expensive; they do not prove a global strain bound.
-  When every target and collider vertex is stationary on a yielding fit,
-  keyed playback uses a 125 ms low-pass filter to damp contact chatter.
-  The integrator keeps running. The receipt reports `damped_samples`; measure
-  clearance on the keyed surface, since damping can change contact.
+  set of projected sweeps targets extreme seam outliers; it does not
+  prove a global strain bound. The same schedule runs every small step.
+  A mass-weighted one-ring damper acts on relative velocities in yielding
+  fits. Playback uses the solved samples directly, including during holds
+  (`damped_samples` remains zero).
 - The seven presets are estimates. Without a preset, per-point mass is
   converted to area density and stiffnesses scale reference compliances
   inversely. This is an approximation, not Blender parameter parity.
@@ -79,11 +78,18 @@ the previous garments as moving surfaces, with no feedback to lower layers.
   Moving body triangles insert expanded AABBs into at most eight cells;
   exact barycentric closest points supply normal distance and tangential
   surface motion. Back-face tests compare against the previous moving face and
-  the estimated segment crossing. The correction is capped per substep.
+  the estimated segment crossing. Yielding fits additionally recover initial
+  overlaps against consistently oriented closed shells within the search
+  band, prioritizing body clearance where two margins cannot fit.
+  Contact cancels approaching normal velocity relative to the moving
+  feature and bounds friction by the normal impulse. Penetration repair
+  and fit projection do not supply additional launch speed.
   A coarser hash tier handles oversized faces without coarsening every cell.
   The gap defaults to cloth distance plus the largest active
   collider margin. Self contact examines nearby vertices and their incident
-  faces in a 27-cell stencil, excluding connected neighbors. A snapshot keeps
+  faces in a 27-cell stencil, excluding connected neighbors. On a single
+  connected panel the gap is limited to 90% of rest separation; disconnected
+  panels keep the requested gap even if initially too close. A snapshot keeps
   neighbor reads independent of correction writes.
 - `budget_mb` limits estimated device buffer allocations (512 MiB default,
   2048 MiB maximum); pipelines, driver allocations and host playback are

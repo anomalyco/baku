@@ -5,7 +5,7 @@ struct Step {
     wind: vec4f, // .w = velocity decay
     air: vec4f, // drag, lift, friction, speed cap
     distances: vec4f, // outer, self, pin compliance, collider cell
-    time: vec4f, // current and previous fraction, collider band, unused
+    time: vec4f, // current and previous fraction, collider band, yielding fit
     counts: vec4u, // cloth count, collider face count, hash mask, sweep
     batch: vec4u, // offset, length, embedded vertex count (zero for cloth)
 }
@@ -48,7 +48,20 @@ fn predict(@builtin(global_invocation_id) gid:vec3u){
         return;
     }
     let dt=u.gravity.w;
-    let vel=particles[i].vel.xyz;
+    var vel=particles[i].vel.xyz;
+    if u.time.w>0. {
+        // Symmetric one-ring dashpots damp relative motion, leaving
+        // translation unchanged. Frozen inverse masses, common pair
+        // degree and opposite impulses conserve free-pair momentum.
+        var viscous=vec3f(0.);
+        for(var t=incident[i];t<incident[i+1u];t++){
+            let j=incident[t];
+            let degree=max(incident[i+1u]-incident[i],incident[j+1u]-incident[j]);
+            let share=p.w/(p.w+snap[j].w);
+            viscous+=share*(particles[j].vel.xyz-vel)/f32(degree);
+        }
+        vel+=0.85*viscous;
+    }
     let rel=u.wind.xyz-vel;
     var force=vec3f(0.);
     if u.batch.z==0u {
@@ -154,13 +167,33 @@ fn closest(p:vec3f,a:vec3f,b:vec3f,c:vec3f)->vec3f{
     }
     return vec3f(x,y,z)/max(x+y+z,1e-30);
 }
+fn material(i:u32)->u32 {return incident[u.counts.x]+2u*u.counts.x+4u*i;}
+fn rest(i:u32)->vec3f{
+    let k=material(i);
+    return bitcast<vec3f>(vec3u(incident[k],incident[k+1u],incident[k+2u]));
+}
+fn clearance(i:u32,j:u32,q:vec3f)->f32{
+    let radius=u.distances.y;
+    if incident[material(i)+3u]!=incident[material(j)+3u] {return radius;}
+    return min(radius,0.9*distance(rest(i),q));
+}
+// Work in displacements over dt. The normal impulse cancels only
+// approach speed in the moving surface frame. Positional repair isn't
+// momentum and cannot increase the Coulomb impulse.
+fn impact(i:u32,surface:vec3f,normal:vec3f,share:f32){
+    let d=particles[i].vel;
+    let rel=d.xyz-surface;
+    let approach=max(0.,-dot(rel,normal));
+    let impulse=normal*approach-slip(rel,normal,approach);
+    particles[i].vel=vec4f(d.xyz+share*impulse,d.w);
+}
 // Examine each candidate vertex and its incident triangles. A face reached
 // through multiple corners has a fixed CSR tie-break; no atomics on positions.
 // This is a discrete local search, not edge-edge CCD.
 fn repel(i:u32,p:vec3f,prev:vec3f)->vec3f{
     let cell=self_cell(p);
     let radius=u.distances.y;
-    var best=radius*radius;
+    var depth=0.;
     var hit=0xffffffffu;
     var normal=vec3f(0.);
     var surface=vec3f(0.);
@@ -179,11 +212,14 @@ fn repel(i:u32,p:vec3f,prev:vec3f)->vec3f{
             if any(self_cell(a.xyz)!=search) || adjacent(i,j) {continue;}
             let diff=p-a.xyz;
             let d2=dot(diff,diff);
-            if d2<best || (d2==best && j<hit){
-                best=d2;hit=j;
-                normal=select(unit(diff),vec3f(0.,0.,select(-1.,1.,i<j)),best<1e-20);
-                surface=a.xyz-particles[j].prev.xyz;
-                share=snap[i].w/(snap[i].w+a.w);
+            if d2<radius*radius {
+                let overlap=clearance(i,j,rest(j))-sqrt(d2);
+                if overlap>depth || (overlap==depth && j<hit){
+                    depth=overlap;hit=j;
+                    normal=select(unit(diff),vec3f(0.,0.,select(-1.,1.,i<j)),d2<1e-20);
+                    surface=a.xyz-particles[j].prev.xyz;
+                    share=snap[i].w/(snap[i].w+a.w);
+                }
             }
             for(var t=incident[j];t<incident[j+1u];t+=2u){
                 let b=incident[t];
@@ -196,11 +232,14 @@ fn repel(i:u32,p:vec3f,prev:vec3f)->vec3f{
                 let delta=p-(w.x*a.xyz+w.y*y.xyz+w.z*z.xyz);
                 let dist=dot(delta,delta);
                 let id=t+u.counts.x;
-                if dist>best || (dist==best && id>=hit) || adjacent(i,b) || adjacent(i,c) {continue;}
+                if dist>=radius*radius || adjacent(i,b) || adjacent(i,c) {continue;}
+                let q=w.x*rest(j)+w.y*rest(b)+w.z*rest(c);
+                let overlap=clearance(i,j,q)-sqrt(dist);
+                if overlap<depth || (overlap==depth && id>=hit) {continue;}
                 let n=cross(y.xyz-a.xyz,z.xyz-a.xyz);
                 if dot(n,n)<1e-22 {continue;}
                 let prior=w.x*particles[j].prev.xyz+w.y*particles[b].prev.xyz+w.z*particles[c].prev.xyz;
-                best=dist;hit=id;
+                depth=overlap;hit=id;
                 normal=select(unit(delta),unit(n)*select(-1.,1.,dot(prev-prior,n)>=0.),dist<1e-18);
                 surface=(p-delta)-prior;
                 let inv=dot(w*w,vec3f(a.w,y.w,z.w));
@@ -208,17 +247,26 @@ fn repel(i:u32,p:vec3f,prev:vec3f)->vec3f{
             }
         }
     }
-    let depth=radius-sqrt(best);
+    if depth<=0. {return p;}
+    impact(i,surface,normal,share);
     return p+share*(normal*depth-slip((p-prev)-surface,normal,depth));
 }
 fn contact(i:u32,p:vec3f,prev:vec3f)->vec3f{
     let history=planes[i];
+    if u.time.w>0. {planes[u.counts.x+i]=vec4f(0.);}
     planes[i]=vec4f(0.);
     var best=u.time.z*u.time.z;
     var hit=0xffffffffu;
     var bary=vec3f(0.);
     var diff=vec3f(0.);
     var normal=vec3f(0.);
+    // Reduce each class separately: deciding whether to recover an
+    // overlap before finding the nearest face misclassifies silhouettes.
+    var closedBest=best;
+    var closedHit=hit;
+    var closedBary=bary;
+    var closedDiff=diff;
+    var closedNormal=normal;
     for(var tier=1u;tier<=2u;tier++) {
         var next=atomicLoad(&grid[tier*(1u+u.counts.z)+hash(body_cell(p,tier))]);
         // Refuse overfull buckets instead of silently ignoring triangles.
@@ -239,6 +287,13 @@ fn contact(i:u32,p:vec3f,prev:vec3f)->vec3f{
             let w=closest(p,a,b,c);
             let d=p-(a*w.x+b*w.y+c*w.z);
             let d2=dot(d,d);
+            if d2>=u.time.z*u.time.z {continue;}
+            if f.w!=0u && u.time.w>0. {
+                if d2<closedBest || (d2==closedBest && j<closedHit) {
+                    closedBest=d2;closedHit=j;closedBary=w;closedDiff=d;closedNormal=unit(n);
+                }
+                continue;
+            }
             if d2<best || (d2==best && j<hit) {
                 // Compare both endpoints in the moving triangle's frame.
                 if dot(d,n)<0. {
@@ -256,18 +311,27 @@ fn contact(i:u32,p:vec3f,prev:vec3f)->vec3f{
             }
         }
     }
+    // In a gap too narrow for two margins the body takes priority.
+    let twoMargins=2.*u.distances.x;
+    if closedHit!=0xffffffffu && (closedBest<best || dot(closedDiff,closedNormal)<0. ||
+        closedBest<twoMargins*twoMargins) {
+        best=closedBest;hit=closedHit;bary=closedBary;diff=closedDiff;normal=closedNormal;
+    }
     if hit==0xffffffffu {return p;}
     let f=faces[hit];
     let old=bary.x*body(f.x,u.time.y)+bary.y*body(f.y,u.time.y)+bary.z*body(f.z,u.time.y);
     let sign_d=select(-1.,1.,dot(diff,normal)>=0.);
     let depth=u.distances.x-sign_d*sqrt(best);
     let axis=select(sign_d*unit(diff),normal,best<1e-14);
-    planes[i]=vec4f(axis,dot(axis,p-diff)+u.distances.x*0.80);
+    planes[i]=vec4f(axis,dot(axis,p-diff)+u.distances.x);
     if depth<=0. {return p;}
-    let dir=axis;
-    let correction=dir*depth-slip(diff-(prev-old),dir,depth);
+    let load=select(depth,min(depth,u.distances.x),u.time.w>0.);
+    let correction=axis*depth-slip(diff-(prev-old),axis,load);
     if u.batch.z!=0u {return p+correction;}
-    return p+cap(correction,0.8*u.distances.x);
+    let surface=(p-diff)-old;
+    impact(i,surface,axis,1.);
+    if u.time.w>0. {planes[u.counts.x+i]=vec4f(surface,1.);}
+    return p+correction;
 }
 @compute @workgroup_size(128)
 fn resolve(@builtin(global_invocation_id) gid:vec3u){
@@ -275,6 +339,8 @@ fn resolve(@builtin(global_invocation_id) gid:vec3u){
     if i>=u.counts.x {return;}
     let prev=particles[i].prev.xyz;
     var p=snap[i].xyz;
+    // Capture the physical XPBD displacement before geometric repairs.
+    particles[i].vel=vec4f(p-prev,particles[i].vel.w);
     if snap[i].w>0. && u.distances.y>0. {p=repel(i,p,prev);}
     if snap[i].w>0. || u.time.w>0. {
         if u.counts.y>0u {p=contact(i,p,prev);}
@@ -292,17 +358,33 @@ fn finish(@builtin(global_invocation_id) gid:vec3u){
     if i>=u.counts.x {return;}
     let prev=particles[i].prev.xyz;
     var p=particles[i].p.xyz;
+    // A long tangential fit can outgrow its cached plane. Refresh
+    // from actual moving triangles before committing the substep.
+    if u.time.w>0. && u.counts.y>0u {
+        _=contact(i,p,prev);
+        p=project(i,p);
+    }
     if u.batch.z!=0u && u.counts.y>0u && particles[i].p.w>0. {
         p=contact(i,p,prev);
     }
     let valid=all(abs(p)<vec3f(1e7));
     p=select(prev,p,valid);
-    var v=cap((p-prev)/u.gravity.w,u.air.w);
-    // Do not turn the frame-end fit residual into a one-substep impulse.
+    var delta=select(particles[i].vel.xyz,p-prev,u.batch.z!=0u);
     if u.time.w>0. {
-        let support=(anchor(i,u.time.x)-anchor(i,u.time.y))/u.gravity.w;
-        v=cap(support+cap(v-support,0.60),u.air.w);
+        // Strain can turn or arrest motion, but cannot create kinetic
+        // energy in the frame of the surface (or prescribed support).
+        let wall=planes[u.counts.x+i];
+        let support=select(vec3f(0.),anchor(i,u.time.x)-anchor(i,u.time.y),motion[i].a.w>0.);
+        let frame=select(support,wall.xyz,wall.w>0.);
+        var rel=cap((p-prev)-frame,length(delta-frame));
+        if wall.w>0. {
+            let axis=planes[i].xyz;
+            let vn=dot(axis,rel);
+            rel+=axis*(clamp(vn,0.,max(0.,dot(axis,delta-frame)))-vn);
+        }
+        delta=frame+rel;
     }
+    let v=cap(delta/u.gravity.w,u.air.w);
     particles[i].vel=vec4f(v,select(1.,particles[i].vel.w,valid));
     if u.batch.z!=0u && particles[i].vel.w!=0. {
         atomicMax(&grid[0],u32(particles[i].vel.w));
@@ -316,21 +398,6 @@ fn freeze(@builtin(global_invocation_id) gid:vec3u){
 }
 
 @compute @workgroup_size(128)
-fn accelerate(@builtin(global_invocation_id) gid:vec3u){
-    let i=gid.x;
-    if i>=u.counts.x{return;}
-    let p=particles[i].p;
-    var candidate=p.xyz+cap(0.975*(p.xyz-snap[i].xyz),0.002);
-    if p.w==0. {
-        // A weak proximal term shares the residual over neighboring pins.
-        let delta=anchor(i,u.time.x)-candidate;
-        candidate+=0.00055*(delta-cap(delta,0.078));
-    }
-    put(i,project(i,candidate));
-    snap[i]=p;
-}
-
-@compute @workgroup_size(128)
 fn refresh(@builtin(global_invocation_id) gid:vec3u){
     let i=gid.x;
     if i>=u.counts.x{return;}
@@ -339,4 +406,16 @@ fn refresh(@builtin(global_invocation_id) gid:vec3u){
     let v=project(i,p);
     put(i,v);
     snap[i]=vec4f(v,particles[i].p.w);
+}
+
+// Restart at every contact refresh. Never extrapolate across the
+// supporting plane or by more than a fraction of the contact margin.
+@compute @workgroup_size(128)
+fn accelerate(@builtin(global_invocation_id) gid:vec3u){
+    let i=gid.x;
+    if i>=u.counts.x{return;}
+    let p=particles[i].p;
+    let tangent=p.xyz-snap[i].xyz;
+    put(i,project(i,p.xyz+cap(0.85*tangent,0.25*u.distances.x)));
+    snap[i]=p;
 }

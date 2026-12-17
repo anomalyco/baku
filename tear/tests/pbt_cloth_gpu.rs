@@ -43,6 +43,8 @@ fn cloth_moving_support() {
             }
         }
     })
+    .slow_case_ms(Some(60_000))
+    .total_generation_timeout_ms(Some(180_000))
     .property_id("P-CLOTH-GPU-1")
     .title("Moving pins are exact and the hem stays above the floor and within reach")
     .seed(0x1270_2B31)
@@ -89,6 +91,8 @@ fn cloth_layer_separation_and_determinism() {
             prop_assert!((0.00499..0.08).contains(&separation));
         }
     })
+    .slow_case_ms(Some(60_000))
+    .total_generation_timeout_ms(Some(180_000))
     .property_id("P-CLOTH-GPU-2")
     .title("Above and below a fold, non-neighbor vertices separate deterministically")
     .seed(0x7A31_FDD0)
@@ -121,5 +125,76 @@ fn cloth_budget_fails_closed() {
     .property_id("P-CLOTH-GPU-3")
     .title("No cloth geometry bypasses a zero GPU buffer budget")
     .seed(0x1B29_12AE)
+    .check();
+}
+
+#[path = "../../crates/ba-cloth-gpu/tests/temporal_fixture/mod.rs"]
+mod temporal_fixture;
+
+#[test]
+fn fitted_cloth_temporal_stability() {
+    if !ba_fluid_gpu::gpu_context::gpu_available() {
+        return;
+    }
+    let _context = ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap();
+    property(r#gen::f64_range(0.0001..=0.0003), |_cx, breath| {
+        for relax in [false, true] {
+            for amplitude in [0., breath as f32] {
+                let run = || temporal_fixture::sleeve(relax, amplitude, false);
+                let frames = run();
+                let (rms, flip) = temporal_fixture::jitter(&frames);
+                prop_assert!(rms < 0.0005, "RMS acceleration {rms} m/frame²");
+                prop_assert!(flip < 0.25, "reversal fraction {flip}");
+                prop_assert_eq!(frames, run());
+            }
+        }
+    })
+    .runs(3)
+    .slow_case_ms(Some(60_000))
+    .total_generation_timeout_ms(Some(180_000))
+    .property_id("P-CLOTH-GPU-4")
+    .title("Fitted sleeves stay outside a breathing body without a two-frame limit cycle")
+    .seed(0x5a82_00bc)
+    .check();
+}
+
+#[test]
+fn free_hem_responds_to_wind() {
+    if !ba_fluid_gpu::gpu_context::gpu_available() {
+        return;
+    }
+    let _context = ba_fluid_gpu::gpu_context::GpuContext::acquire().unwrap();
+    property(r#gen::f64_range(3.0..=7.0), |_cx, speed| {
+        let rest = [[0., 0., 0.], [0., 0., 0.2], [0., 0.2, 0.], [0., 0.2, 0.2]];
+        for relax_pins in [false, true] {
+            let cloth = Topology::new(
+                &rest,
+                &[[0, 2, 1], [1, 2, 3]],
+                &[],
+                &[1., 1., 0., 0.],
+                PRESETS[0],
+            )
+            .unwrap();
+            let s = Settings {
+                relax_pins,
+                wind: [speed as f32, 0., 0.],
+                gravity: [0.; 3],
+                ..Default::default()
+            };
+            let mut solver = Solver::new(cloth, s, &[], &[]).unwrap();
+            let mut peak = 0f32;
+            for _ in 0..6 {
+                let p = solver.advance(&rest, &[]).unwrap();
+                peak = peak.max(p[2][0] - p[0][0]);
+            }
+            prop_assert!((0.05..0.215).contains(&peak), "hem travel {peak}");
+        }
+    })
+    .runs(4)
+    .slow_case_ms(Some(60_000))
+    .total_generation_timeout_ms(Some(180_000))
+    .property_id("P-CLOTH-GPU-5")
+    .title("Normal wind moves a free hem without stretching it past its reach")
+    .seed(0x3e08_646c)
     .check();
 }

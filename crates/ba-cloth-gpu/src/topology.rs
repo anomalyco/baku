@@ -216,6 +216,29 @@ impl Topology {
         for (distance, index) in paths {
             incident.extend([index, distance.to_bits()]);
         }
+        // Material coordinates for self contact. Keep disconnected panels
+        // independent: they may start overlapped and need the full clearance.
+        let mut component = vec![u32::MAX; n];
+        let mut stack = Vec::new();
+        for root in 0..n {
+            if component[root] != u32::MAX {
+                continue;
+            }
+            component[root] = root as u32;
+            stack.push(root);
+            while let Some(i) = stack.pop() {
+                for &j in &incident[incident[i] as usize..incident[i + 1] as usize] {
+                    if component[j as usize] == u32::MAX {
+                        component[j as usize] = root as u32;
+                        stack.push(j as usize);
+                    }
+                }
+            }
+        }
+        for (p, id) in rest.iter().zip(component) {
+            incident.extend(p.map(f32::to_bits));
+            incident.push(id);
+        }
         let mut inv = Vec::with_capacity(n);
         for (&m, &p) in mass.iter().zip(pins) {
             if m <= 0. {

@@ -64,10 +64,10 @@ struct ClothKernels {
     resolve: wgpu::ComputePipeline,
     freeze: wgpu::ComputePipeline,
     hinge: wgpu::ComputePipeline,
+    polish: wgpu::ComputePipeline,
     strain: wgpu::ComputePipeline,
     accelerate: wgpu::ComputePipeline,
     refresh: wgpu::ComputePipeline,
-    polish: wgpu::ComputePipeline,
     curvature: wgpu::ComputePipeline,
 }
 pub struct Solver {
@@ -90,11 +90,53 @@ pub struct Solver {
     grid: wgpu::Buffer,
     bindings: wgpu::BindGroup,
     pipelines: Kernels,
+    first_frame: bool,
     buckets: u32,
     stride: usize,
     pub bytes: u64,
 }
 
+// Only closed, consistently oriented components can unambiguously
+// recover a vertex which starts behind the surface. Open garments keep
+// the moving crossing test. The fourth index is unused by skinning.
+fn collider_indices(faces: &[Face], n: usize, solid: bool) -> Vec<[u32; 4]> {
+    if faces.is_empty() {
+        return vec![[0; 4]];
+    }
+    let mut out: Vec<_> = faces.iter().map(|&[a, b, c]| [a, b, c, 0]).collect();
+    if solid {
+        return out;
+    }
+    let mut parents: Vec<_> = (0..n).collect();
+    fn root(parents: &mut [usize], mut v: usize) -> usize {
+        while parents[v] != v {
+            parents[v] = parents[parents[v]];
+            v = parents[v];
+        }
+        v
+    }
+    let mut edges = std::collections::HashMap::<(u32, u32), (u32, i32)>::new();
+    for &[a, b, c] in faces {
+        for (x, y) in [(a, b), (b, c), (c, a)] {
+            let u = root(&mut parents, x as usize);
+            let v = root(&mut parents, y as usize);
+            parents[u] = v;
+            let edge = edges.entry((x.min(y), x.max(y))).or_default();
+            edge.0 += 1;
+            edge.1 += if x < y { 1 } else { -1 };
+        }
+    }
+    let mut closed = vec![true; n];
+    for ((a, _), pair) in edges {
+        if pair != (2, 0) {
+            closed[root(&mut parents, a as usize)] = false;
+        }
+    }
+    for f in &mut out {
+        f[3] = u32::from(closed[root(&mut parents, f[0] as usize)]);
+    }
+    out
+}
 impl Solver {
     pub fn new(
         topology: Topology,
@@ -150,7 +192,7 @@ impl Solver {
             m.max(1) * 16,
             grid_words * 4,
             n.max(output) * 16,
-            n * 16,
+            n * if solid { 16 } else { 32 },
         ];
         let budget = u64::from(settings.budget_mb.min(2048)) << 20;
         // Stage compact positions plus the validity flag. Limit any single
@@ -195,10 +237,7 @@ impl Solver {
             .enumerate()
             .map(|(i, &p)| [pack(p, input.pins.get(i).copied().unwrap_or(0.)); 2])
             .collect();
-        let mut indices: Vec<_> = triangles.iter().map(|&[a, b, c]| [a, b, c, 0]).collect();
-        if indices.is_empty() {
-            indices.push([0; 4])
-        }
+        let indices = collider_indices(triangles, body.len(), solid);
         let init = |label, contents| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
@@ -291,10 +330,10 @@ impl Solver {
                 resolve: kernel("resolve"),
                 freeze: kernel("freeze"),
                 hinge: kernel("hinge"),
+                polish: kernel("polish"),
                 strain: kernel("strain"),
                 accelerate: kernel("accelerate"),
                 refresh: kernel("refresh"),
-                polish: kernel("polish"),
                 curvature: kernel("curvature"),
             }),
         };
@@ -318,6 +357,7 @@ impl Solver {
             grid,
             bindings,
             pipelines,
+            first_frame: true,
             buckets: buckets as u32,
             stride,
             bytes,
@@ -353,21 +393,6 @@ impl Solver {
         }
         Ok(frame)
     }
-    /// A yielding fit can chatter when adjacent moving contacts come to
-    /// rest. A 125 ms implicit damping time is appropriate only during a
-    /// hold, never while the driver or any collider is still in motion.
-    pub fn playback_weight(&self) -> f32 {
-        if self.settings.relax_pins
-            && !self.faces.is_empty()
-            && self.skin.as_ref().is_none_or(|s| s.stationary)
-            && self.motion.iter().all(|[old, new]| old == new)
-        {
-            1. / (1. + 0.125 * self.settings.fps)
-        } else {
-            1.
-        }
-    }
-
     pub fn capacity(&self) -> usize {
         self.capacity
     }
@@ -424,8 +449,14 @@ impl Solver {
         }
         let steps = s.substeps as f32;
         let dt = 1. / (s.fps * steps);
-        let band =
-            s.thickness * 2. + travel / steps + if embedded > 0 { dt * s.speed_limit } else { 0. };
+        let reach = if self.first_frame && s.relax_pins {
+            4.
+        } else {
+            2.
+        };
+        let band = s.thickness * reach
+            + travel / steps
+            + if embedded > 0 { dt * s.speed_limit } else { 0. };
         let pitch = 1.001 * (span + 2. * band);
         let q = &self.context.queue;
         let now = std::time::Instant::now();
@@ -530,18 +561,16 @@ impl Solver {
                 && s.relax_pins
             {
                 pass.set_pipeline(&c.strain);
-                // Only the output pose needs a converged envelope. Between
-                // substeps a few local sweeps are enough to bound predictor drift.
-                let final_step = k + 1 == s.substeps;
-                let rounds = if final_step { 920 } else { 6 };
-                for j in 0..rounds {
-                    if final_step && j == rounds - 80 {
+                // Distribute convergence over physical substeps. Never
+                // extrapolate past a contact or kick the next frame with
+                // a frame-end fit residual.
+                for j in 0..80 {
+                    if j == 36 {
                         pass.set_pipeline(&c.polish);
-                    } else if final_step && j < rounds - 84 {
-                        // Restart momentum at a refreshed contact plane.
+                    } else if j < 32 {
                         pass.set_pipeline(if j == 0 {
                             &c.freeze
-                        } else if j % 64 == 0 && bodies > 0 {
+                        } else if j % 12 == 0 && bodies > 0 {
                             &c.refresh
                         } else {
                             &c.accelerate
@@ -586,6 +615,7 @@ impl Solver {
         q.write_buffer(&self.uniform, 0, &params);
         self.upload_ms += now.elapsed().as_secs_f64() * 1000.;
         q.submit([encoder.finish()]);
+        self.first_frame = false;
         self.queued += 1;
         Ok(())
     }
