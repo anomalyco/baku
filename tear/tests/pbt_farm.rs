@@ -1180,3 +1180,69 @@ fn scaled_output_fits_the_result_envelope() {
     .seed(0x0510_0214)
     .check();
 }
+
+#[path = "../../crates/ba-commands/src/blend_digest/fixture.rs"]
+mod blend_fixture;
+
+#[tear_pbt::test(profile = "pr")]
+fn p_farm_15_pose_reload_and_failure_detail() {
+    use ba_commands::blend_digest::{digest_blend, digest_exact};
+    use blend_fixture::pose_scene;
+    use blender_sys::ExactSave;
+    let word = r#gen::u32_range(0..=u32::MAX);
+    property(
+        r#gen::tuple((
+            id_gen(),
+            word,
+            r#gen::usize_range(0..=4),
+            r#gen::u8_range(0..=31),
+        )),
+        |_, (attempt, bits, field, bit)| {
+            let mut inputs = [bits, !bits];
+            let sealed = digest_blend(&pose_scene(inputs, [bits; 5]), &[])
+                .unwrap()
+                .global;
+            let mut cached = [bits; 5];
+            cached[field] ^= 1 << bit;
+            let reopened = |inputs| {
+                let bytes = pose_scene(inputs, cached);
+                digest_exact(&ExactSave::from(bytes.as_slice()), &[], false)
+                    .unwrap()
+                    .global
+            };
+            assert_eq!(sealed, reopened(inputs));
+            inputs[field % 2] ^= 1 << bit;
+            assert_ne!(sealed, reopened(inputs));
+
+            let msg = Message::Failed {
+                attempt,
+                reason: Reason::ReloadMismatch,
+            };
+            let mut bytes = encode(&msg);
+            let Message::Failed {
+                attempt: received,
+                reason,
+            } = decode(&msg, &bytes).unwrap()
+            else {
+                panic!("lost failure")
+            };
+            assert_eq!(received, attempt);
+            assert_eq!(
+                reason.render_failure(),
+                Some((
+                    "scene_digest_mismatch",
+                    "Reopened scene digest differs from the sealed input"
+                ))
+            );
+            // An unrecognized numeric failure cannot introduce a diagnostic.
+            *bytes.last_mut().unwrap() = 100 + bit % 28;
+            assert!(decode(&msg, &bytes).is_err());
+        },
+    )
+    .seed(0x4641_524d_0015)
+    .property_id("P-FARM-15")
+    .title(
+        "pose evaluation drift survives reload; authored changes and closed failures stay visible",
+    )
+    .check();
+}

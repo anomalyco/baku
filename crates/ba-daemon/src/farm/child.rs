@@ -161,6 +161,41 @@ fn render_failure(task: &Task, error: ba_protocol::CommandError, kernels: &str) 
 }
 
 #[test]
+fn scene_failure_exports_only_the_allowlisted_code() {
+    let mut task = Task::probe(Device::Optix);
+    task.probe = false;
+    let raw = ba_protocol::CommandError::new(
+        ba_protocol::ErrorCode::BlenderError,
+        "OptiX kernel failed: sensitive scene and operator text",
+    );
+    let failure = render_failure(&task, raw, "failed")
+        .downcast::<Failure>()
+        .unwrap();
+    let decoded = exit_error(Some(failure.0.code().into()), false)
+        .downcast::<Failure>()
+        .unwrap();
+    assert_eq!(decoded.0, Reason::Kernels);
+    assert_eq!(
+        decoded.to_string(),
+        "Cycles kernels failed or are not ready"
+    );
+    // A unit cannot manufacture a warmup refusal or policy outcome.
+    for code in [
+        BACKEND_UNAVAILABLE,
+        Reason::LocalPriority.code().into(),
+        341,
+    ] {
+        assert_eq!(
+            exit_error(Some(code), false)
+                .downcast::<Failure>()
+                .unwrap()
+                .0,
+            Reason::Failed
+        );
+    }
+}
+
+#[test]
 fn cold_metal_kernel_retries_before_probe_or_unit_failure() {
     use ba_protocol::{CommandError, ErrorCode};
     for device in [Device::Metal, Device::Optix, Device::Cpu] {

@@ -472,7 +472,7 @@ impl Sdna {
 }
 
 /// Fields that only cache evaluation results or process identity: (struct, member, bits kept).
-const EVALUATION_FIELDS: [(&str, &str, u8); 12] = [
+const EVALUATION_FIELDS: [(&str, &str, u8); 17] = [
     // Linked objects are written as bare ID stubs. Blender assigns these
     // a new session_uid on load; their identity is the ID name and library.
     ("ID", "session_uid", 0),
@@ -486,6 +486,14 @@ const EVALUATION_FIELDS: [(&str, &str, u8); 12] = [
     ("Base", "local_view_bits", 0),
     ("Base", "local_collections_bits", 0),
     ("LayerCollection", "runtime_flag", 0),
+    // Blender recomputes these pose and constraint results from the rig on
+    // load. ARM and x86 evaluation can differ in the low bits. Keep authored
+    // transforms, IK limits, constraints and rest bones byte-exact.
+    ("bPoseChannel", "chan_mat", 0),
+    ("bPoseChannel", "pose_mat", 0),
+    ("bPoseChannel", "constinv", 0),
+    ("bPoseChannel", "pose_head", 0),
+    ("bPoseChannel", "pose_tail", 0),
     ("ChannelDriver", "curval", 0),
     ("DriverVar", "curval", 0),
     // ME/CU_TEXSPACE_FLAG_AUTO_EVALUATED; the file SDNA still calls texspace_flag texflag
@@ -1715,6 +1723,9 @@ pub fn diff_id_digests(
 }
 
 #[cfg(test)]
+mod fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1850,75 +1861,37 @@ mod tests {
         assert_eq!(&a[16..], &[0, 0, 0, 0]);
     }
 
-    /// Build a minimal legacy 64-bit little-endian `.blend` containing one SDNA block and the
-    /// given `(code, sdna_index, old_addr, nr, payload)` blocks, for pure-Rust digest unit tests.
-    type SynthBlock<'a> = ([u8; 4], usize, u64, usize, &'a [u8]);
+    use super::fixture::{pose_scene, synthetic_blend};
 
-    fn synthetic_blend(
-        types: &[(&str, u16)],
-        structs: &[(usize, &[(&str, usize)])],
-        blocks: &[SynthBlock<'_>],
-    ) -> Vec<u8> {
-        let mut names: Vec<&str> = Vec::new();
-        for (_, members) in structs {
-            for (name, _) in *members {
-                if !names.contains(name) {
-                    names.push(name);
-                }
-            }
-        }
-        let mut dna = Vec::new();
-        dna.extend_from_slice(b"SDNA");
-        let push_names = |buf: &mut Vec<u8>, tag: &[u8; 4], items: &[&str]| {
-            buf.extend_from_slice(tag);
-            buf.extend_from_slice(&(items.len() as u32).to_le_bytes());
-            for item in items {
-                buf.extend_from_slice(item.as_bytes());
-                buf.push(0);
-            }
-            while !buf.len().is_multiple_of(4) {
-                buf.push(0);
-            }
+    #[test]
+    fn pose_reload_ignores_evaluation_but_rejects_authored_changes() {
+        let inputs = [1.0f32.to_bits(), 0];
+        let before = pose_scene(inputs, [0; 5]);
+        let after = pose_scene(inputs, [0.000_215_77f32.to_bits(); 5]);
+        let sealed = digest_blend(&before, &[]).unwrap().global;
+        let reopened = |bytes: &[u8]| {
+            digest_exact(&ExactSave::from(bytes), &[], false)
+                .unwrap()
+                .global
         };
-        push_names(&mut dna, b"NAME", &names);
-        let type_names: Vec<&str> = types.iter().map(|(n, _)| *n).collect();
-        push_names(&mut dna, b"TYPE", &type_names);
-        dna.extend_from_slice(b"TLEN");
-        for (_, sz) in types {
-            dna.extend_from_slice(&sz.to_le_bytes());
+        assert_eq!(sealed, reopened(&after));
+        assert!(first_render_difference(&before, &after).unwrap().is_none());
+        for (index, field) in ["bPoseChannel.loc", "bPoseChannel.limitmin"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut changed = inputs;
+            changed[index] ^= 1;
+            let edit = pose_scene(changed, [0; 5]);
+            assert_ne!(sealed, reopened(&edit));
+            assert_eq!(
+                first_render_difference(&before, &edit)
+                    .unwrap()
+                    .unwrap()
+                    .section,
+                field
+            );
         }
-        while dna.len() % 4 != 0 {
-            dna.push(0);
-        }
-        dna.extend_from_slice(b"STRC");
-        dna.extend_from_slice(&(structs.len() as u32).to_le_bytes());
-        for (ti, members) in structs {
-            dna.extend_from_slice(&(*ti as u16).to_le_bytes());
-            dna.extend_from_slice(&(members.len() as u16).to_le_bytes());
-            for (mname, mt) in *members {
-                let ni = names.iter().position(|n| n == mname).unwrap();
-                dna.extend_from_slice(&(*mt as u16).to_le_bytes());
-                dna.extend_from_slice(&(ni as u16).to_le_bytes());
-            }
-        }
-
-        let mut out = Vec::new();
-        out.extend_from_slice(b"BLENDER-v503");
-        let push_block =
-            |buf: &mut Vec<u8>, code: [u8; 4], sdna: usize, old: u64, nr: usize, data: &[u8]| {
-                buf.extend_from_slice(&code);
-                buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
-                buf.extend_from_slice(&old.to_le_bytes());
-                buf.extend_from_slice(&(sdna as u32).to_le_bytes());
-                buf.extend_from_slice(&(nr as u32).to_le_bytes());
-                buf.extend_from_slice(data);
-            };
-        for &(code, sdna, old, nr, data) in blocks {
-            push_block(&mut out, code, sdna, old, nr, data);
-        }
-        push_block(&mut out, *b"DNA1", 0, 0, 1, &dna);
-        push_block(&mut out, *b"ENDB", 0, 0, 0, &[]);
-        out
     }
 
     fn fixed_str(text: &[u8], cap: usize) -> Vec<u8> {

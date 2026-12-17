@@ -592,6 +592,7 @@ async fn resume_reopens_the_store_but_never_reuses_an_attempt() -> Result<()> {
 struct Candidate {
     pressure: AtomicBool,
     reject_optix: bool,
+    failure: Option<(usize, Reason)>,
     drift: bool,
     calls: AtomicUsize,
 }
@@ -618,10 +619,83 @@ impl Renderer for Gpu {
         _: CancellationToken,
     ) -> Result<Vec<u8>, Reason> {
         assert_eq!(recipe.device, self.1);
-        self.0.calls.fetch_add(1, SeqCst);
+        let call = self.0.calls.fetch_add(1, SeqCst);
+        if let Some((at, reason)) = self.0.failure
+            && at == call
+        {
+            return Err(reason);
+        }
         sleep(Duration::from_millis(8)).await;
         Ok(pixels(if self.0.drift { 240 } else { unit.ordinal }))
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn render_failures_reach_job_and_both_lane_snapshots() -> Result<()> {
+    // First calibration, then the first production slice after a good calibration.
+    for (call, reason, code) in [
+        (0, Reason::ReloadMismatch, "scene_digest_mismatch"),
+        (1, Reason::Kernels, "cycles_kernel_failed"),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let home = Home::new(
+            trust(dir.path(), "host", Role::Home)?,
+            dir.path().join("journal"),
+            vec![Cohort {
+                device: Device::Metal,
+                ..CPU
+            }],
+        )?
+        .with_mixed_gpu_profiles(true);
+        let server = home.listen(LAN).await?;
+        let candidate = Arc::new(Candidate {
+            pressure: AtomicBool::new(false),
+            reject_optix: false,
+            failure: Some((call, reason)),
+            drift: false,
+            calls: AtomicUsize::new(0),
+        });
+        let worker = Arc::new(
+            Worker::bind(
+                trust(dir.path(), "worker", Role::Worker)?,
+                LAN,
+                dir.path().join("cache"),
+                Cohort {
+                    device: Device::Optix,
+                    profile: [7; 32],
+                    ..CPU
+                },
+                Gpu(candidate.clone(), Device::Optix),
+            )
+            .await?,
+        );
+        let invite = home
+            .host(worker.id(), GENERATION, server.address()?)?
+            .unwrap();
+        let session = worker.connect(Some(&invite.encode())).await?;
+        let w = worker.clone();
+        let task = tokio::spawn(async move { w.serve(session).await });
+        wait(|| home.ready(GENERATION, Device::Metal)).await?;
+        let mut run = spec();
+        run.recipe.device = Device::Metal;
+        finish(home.start(run, GENERATION, scene())?.unwrap()).await?;
+        let status = home.snapshot();
+        let job = &status["jobs"][0];
+        assert_eq!(job["calibration"].as_array().unwrap().len(), call);
+        assert_eq!(job["home_frames"], 24);
+        let remote = worker.snapshot();
+        for report in [job, &status["workers"][1], &remote["workers"][0]] {
+            let refusal = &report["ineligibility"];
+            assert_eq!(refusal["reason"], "worker_render_failed");
+            assert_eq!(refusal["error_code"], code);
+            assert_eq!(refusal["detail"], reason.render_failure().unwrap().1);
+        }
+        task.abort();
+        let _ = task.await;
+        worker.shutdown().await?;
+        server.shutdown().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -657,6 +731,7 @@ async fn mixed_gpu_needs_a_matching_abi_and_an_accepted_real_frame() -> Result<(
         let server = home.listen(LAN).await?;
         let candidate = Arc::new(Candidate {
             pressure: AtomicBool::new(false),
+            failure: None,
             reject_optix: device == Device::Cuda,
             drift,
             calls: AtomicUsize::new(0),
@@ -879,6 +954,7 @@ async fn contended_factory_probe_keeps_gpu_identity_and_resumes_credit() -> Resu
         let server = home.listen(LAN).await?;
         let lane = Arc::new(Candidate {
             pressure: AtomicBool::new(true),
+            failure: None,
             reject_optix: false,
             drift: false,
             calls: AtomicUsize::new(0),
