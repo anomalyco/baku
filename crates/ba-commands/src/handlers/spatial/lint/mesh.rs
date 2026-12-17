@@ -57,7 +57,7 @@ impl Mesh {
 // Reuse bulk buffers for adjacent instances of the same evaluated
 // datablock. The RNA handle identifies the actual mesh, not its original
 // (which can evaluate differently per object). Drop it before each seek.
-struct Local {
+pub(super) struct Local {
     mesh: R,
     coords: Vec<f32>,
     indices: Vec<i32>,
@@ -646,6 +646,7 @@ impl Stamp {
 }
 
 struct Source {
+    rigid_skin: OnceLock<bool>,
     name: String,
     object: R,
     immutable: bool,
@@ -670,6 +671,7 @@ impl Sweep {
                 .named(&obj.name)?
                 .ok_or_else(|| format!("Missing mesh {}", obj.name))?;
             self.sources.push(Source {
+                rigid_skin: OnceLock::new(),
                 name: obj.name.clone(),
                 object,
                 immutable: multiple && immutable(object)?,
@@ -743,9 +745,17 @@ impl Sweep {
                     self.multiple,
                     &mut materials,
                 )?;
-                data.mesh.part = super::fitted::Part::read(engine, src.object, &src.name, world)
-                    .ok()
-                    .flatten();
+                data.mesh.part = super::fitted::Part::read(
+                    engine,
+                    src.object,
+                    evaluated,
+                    &src.name,
+                    world,
+                    local,
+                    &src.rigid_skin,
+                )
+                .ok()
+                .flatten();
                 pending.push((id, stamp, data));
             }
         }
@@ -819,4 +829,76 @@ pub(in crate::handlers::spatial) fn with_sweep<T>(
     let result = scan(&mut sweep);
     sweep.finish().map_err(failed)?;
     result
+}
+
+impl Local {
+    pub(super) fn unchanged_shape(&self, ob: R) -> Result<bool, String> {
+        Ok(self.coords == ob.ptr("data")?.ptr("vertices")?.floats("co", 3)?)
+    }
+
+    // Procedural overlays may subdivide the head and append open strands.
+    // Require every original vertex in-place in ONE closed evaluated
+    // component. A global bound alone could mistake an open neck for skin.
+    pub(super) fn preserved_cage(&self, ob: R) -> Result<Option<std::ops::Range<usize>>, String> {
+        let base = ob.ptr("data")?;
+        let coords = base.ptr("vertices")?.floats("co", 3)?;
+        let Some(first) = coords.first_chunk::<3>() else {
+            return Ok(None);
+        };
+        let Some(start) = self
+            .coords
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .position(|p| p == first)
+        else {
+            return Ok(None);
+        };
+        if !self.coords[3 * start..].starts_with(&coords) {
+            return Ok(None);
+        }
+        base.invoke("calc_loop_triangles")?;
+        let indices = base.ptr("loop_triangles")?.ints("vertices", 3)?;
+        let faces = indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|f| f.map(|i| i as usize))
+            .collect::<Vec<_>>();
+        if faces.is_empty() || !super::geometry::closed(coords.len() / 3, &faces) {
+            return Ok(None);
+        }
+        let range = start..start + coords.len() / 3;
+        let n = self.coords.len() / 3;
+        if n > 4_000_000 || self.faces.len() > 8_000_000 {
+            return Ok(None);
+        }
+
+        fn root(parents: &mut [usize], mut v: usize) -> usize {
+            while parents[v] != v {
+                parents[v] = parents[parents[v]];
+                v = parents[v];
+            }
+            v
+        }
+        let mut parents: Vec<_> = (0..n).collect();
+        for &[a, b, c] in self.faces.iter() {
+            let r = root(&mut parents, a);
+            for v in [b, c] {
+                let other = root(&mut parents, v);
+                parents[other] = r;
+            }
+        }
+        let r = root(&mut parents, start);
+        if !range.clone().all(|v| root(&mut parents, v) == r) {
+            return Ok(None);
+        }
+        let shell: Vec<_> = self
+            .faces
+            .iter()
+            .copied()
+            .filter(|f| root(&mut parents, f[0]) == r)
+            .collect();
+        Ok((!shell.is_empty() && super::geometry::closed(n, &shell)).then_some(range))
+    }
 }

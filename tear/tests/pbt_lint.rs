@@ -629,6 +629,15 @@ C.view_layer.update();
                 let only=s.ok("scene.lint",json!({"objects":["A.Head","A.Curls"],"include_static":true,"top":0,"fail_on":"warning"}));
                 assert_eq!(only["fitted_attachment_count"],1,"{only}");
                 assert_eq!(only["ok"],true);
+                // The object transform is unchanged when the head joint nods.
+                // The rigid skin and the bone-parented case must agree.
+                s.js(&format!(r#"
+const b=D.objects["Rig"].pose.bones["head"];
+b.rotation_mode="XYZ"; b.rotation_euler=[.785398,{},-.27];
+C.view_layer.update();
+"#,f64::from(angle).to_radians()/3.));
+                let posed=s.ok("scene.lint",json!({"include_static":true,"objects":["C.Head","C.Beard"]}));
+                assert_eq!(posed["fitted_attachment_count"],1,"skin={skin}, {posed}");
             });
         },
     )
@@ -735,5 +744,185 @@ C.view_layer.update();
         let hit = finding(&out, "clipping");
         assert_eq!(hit["severity"], "error");
         near(&hit["depth_mm"]["max"], 5., 0.001);
+    });
+}
+
+#[test]
+fn open_neck_is_not_a_seating_plane() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(r#"
+const m=D.meshes.new("Open"),head=D.objects.new("Head",m);
+C.scene.collection.objects.link(head);
+const v=[];
+for(const z of [-1,1]) for(const [x,y] of [[-1,-1],[1,-1],[1,1],[-1,1]]) v.push([x,y,z]);
+m.from_pydata(v,[],[[4,5,6,7],[0,1,5,4],[5,1,2,6],[2,3,7,6],[3,0,4,7]]);
+await bpy.ops.mesh.primitive_cube_add({size:1});
+const hair=C.view_layer.objects.active; hair.name="Hair"; hair.parent=head;
+hair.location=[0,0,-.97]; hair.scale=[3,.01,.08];
+C.view_layer.update();
+"#);
+        let out = s.ok(
+            "scene.lint",
+            json!({"include_static":true,"profile":"geometry_only"}),
+        );
+        assert_eq!(finding(&out, "clipping")["severity"], "error");
+    });
+}
+
+#[test]
+fn untrusted_attachments_keep_their_crossings() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(r#"
+await bpy.ops.mesh.primitive_cube_add({size:2});
+const head=C.view_layer.objects.active; head.name="Head";
+head.keyframe_insert("location",{frame:1});
+for(const name of ["Brow.l","Eye.Left","Glass_Eye","Band_Hair","Hair","Beard","Curls","Lashes"]) {
+    await bpy.ops.mesh.primitive_cube_add({size:1});
+    const o=C.view_layer.objects.active; o.name=name; o.parent=head; o.location.z=1.49;
+    if(name==="Hair") {
+        o.modifiers.new("Hook","HOOK");
+        o.location.z=.8;
+    }
+    if(name==="Beard") {
+        const t=D.objects.new("Target",null); C.scene.collection.objects.link(t);
+        t.location.z=1.49; o.constraints.new("COPY_LOCATION").target=t;
+    }
+    if(name==="Curls") o.modifiers.new("Cloth","CLOTH");
+    if(name==="Lashes") o.modifiers.new("Smoothing","SUBSURF");
+}
+C.view_layer.update();
+"#);
+        for name in [
+            "Brow.l",
+            "Eye.Left",
+            "Glass_Eye",
+            "Band_Hair",
+            "Hair",
+            "Beard",
+            "Curls",
+        ] {
+            let out=s.ok("scene.lint",json!({"objects":["Head",name],"profile":"geometry_only","include_static":name!="Hair"}));
+            if matches!(name, "Brow.l" | "Eye.Left") {
+                assert_eq!(out["fitted_attachment_count"], 1, "{name}: {out}");
+            } else {
+                assert_eq!(out["errors"], 1, "{name}: {out}");
+            }
+        }
+        s.js(r#"D.objects["Lashes"].location.z=.9; C.view_layer.update();"#);
+        let deep = s.ok(
+            "scene.lint",
+            json!({"objects":["Head","Lashes"],"profile":"geometry_only"}),
+        );
+        assert_eq!(deep["errors"], 1, "{deep}");
+    });
+}
+
+#[test]
+fn object_children_do_not_inherit_skin_deformation() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(r#"
+const data=D.armatures.new("Rig"),rig=D.objects.new("Rig",data);
+C.scene.collection.objects.link(rig); C.view_layer.objects.active=rig; rig.select_set(true);
+await bpy.ops.object.mode_set({mode:"EDIT"},{object:rig});
+data.edit_bones.new("head").tail=[0,1,0];
+await bpy.ops.object.mode_set({mode:"OBJECT"},{object:rig});
+await bpy.ops.mesh.primitive_cube_add({size:2});
+const h=C.view_layer.objects.active; h.name="Head";
+await bulk.vertex_groups({object:"Head",groups:[{name:"head",indices:new Int32Array([0,1,2,3,4,5,6,7]),weights:1}]});
+h.modifiers.new("Skin","ARMATURE").object=rig;
+await bpy.ops.mesh.primitive_cube_add({size:1});
+const o=C.view_layer.objects.active; o.name="Hair"; o.parent=h; o.location.z=1.49;
+rig.pose.bones["head"].location.z=.01;
+C.view_layer.update();
+"#);
+        let out = s.ok("scene.lint", json!({"include_static":true}));
+        assert_eq!(finding(&out, "clipping")["severity"], "error");
+    });
+}
+
+#[test]
+fn curved_temple_distinguishes_brow_from_deep_cut() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(r#"
+await bpy.ops.mesh.primitive_uv_sphere_add({radius:1,segments:48,ring_count:32});
+const h=C.view_layer.objects.active; h.name="Head";
+await bpy.ops.mesh.primitive_uv_sphere_add({radius:.1});
+const b=C.view_layer.objects.active; b.name="Brow.R"; b.parent=h;
+b.location=[.63,.63,.63]; C.view_layer.update();
+"#);
+        let out = s.ok(
+            "scene.lint",
+            json!({"include_static":true,"profile":"geometry_only"}),
+        );
+        assert_eq!(out["fitted_attachment_count"], 1, "{out}");
+        s.js(r#"D.objects["Brow.R"].location=[.56,.56,.56]; C.view_layer.update();"#);
+        let cut = s.ok(
+            "scene.lint",
+            json!({"include_static":true,"profile":"geometry_only"}),
+        );
+        assert_eq!(finding(&cut, "clipping")["severity"], "error");
+    });
+}
+
+#[test]
+fn active_morph_breaks_an_otherwise_rigid_socket() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(r#"
+await bpy.ops.mesh.primitive_cube_add({size:2});
+const h=C.view_layer.objects.active; h.name="Head";
+h.shape_key_add({name:"Basis",from_mix:false});
+const key=h.shape_key_add({name:"Bulge",from_mix:false});
+for(const p of key.data) if(p.co.z>0) p.co.z+=.01;
+key.value=0; h.active_shape_key_index=0;
+await bpy.ops.mesh.primitive_cube_add({size:1});
+const b=C.view_layer.objects.active; b.name="Brow"; b.parent=h; b.location.z=1.49;
+C.view_layer.update();
+"#);
+        let params = json!({"include_static":true,"profile":"geometry_only"});
+        let before = s.ok("scene.lint", params.clone());
+        assert_eq!(before["fitted_attachment_count"], 1, "{before}");
+        s.js(r#"D.objects["Head"].data.shape_keys.key_blocks["Bulge"].value=1; C.view_layer.update();"#);
+        let after = s.ok("scene.lint", params);
+        assert_eq!(after["errors"], 1, "{after}");
+    });
+}
+
+/// A subdivided skull plus a separate open sheet is globally open. Only
+/// the component retaining the original skull vertices proves a socket.
+#[test]
+fn subdivided_cage_with_procedural_overlay() {
+    shared_engine(|engine| {
+        let mut s = Scene::new(engine);
+        s.js(r#"
+await bpy.ops.mesh.primitive_cube_add({size:2});
+const head=C.view_layer.objects.active; head.name="Head";
+const g=D.node_groups.new("Overlay","GeometryNodeTree");
+for(const dir of ["INPUT","OUTPUT"])
+    g.interface.new_socket("Geometry",{in_out:dir,socket_type:"NodeSocketGeometry"});
+const input=g.nodes.new("NodeGroupInput"),output=g.nodes.new("NodeGroupOutput");
+const sub=g.nodes.new("GeometryNodeSubdivideMesh"),join=g.nodes.new("GeometryNodeJoinGeometry");
+const grid=g.nodes.new("GeometryNodeMeshGrid");
+grid.inputs["Size X"].default_value=.2;
+grid.inputs["Size Y"].default_value=.2;
+g.links.new(input.outputs[0],sub.inputs[0]);
+g.links.new(sub.outputs[0],join.inputs[0]);
+g.links.new(grid.outputs[0],join.inputs[0]);
+g.links.new(join.outputs[0],output.inputs[0]);
+head.modifiers.new("Overlay","NODES").node_group=g;
+await bpy.ops.mesh.primitive_cube_add({size:1});
+const b=C.view_layer.objects.active; b.name="Brow"; b.parent=head; b.location.z=1.49;
+C.view_layer.update();
+"#);
+        let params = json!({"include_static":true,"profile":"geometry_only"});
+        let fitted = s.ok("scene.lint", params.clone());
+        assert_eq!(fitted["fitted_attachment_count"], 1, "{fitted}");
+        s.js(r#"D.node_groups["Overlay"].nodes.get("Grid").inputs["Size X"].default_value=5; C.view_layer.update();"#);
+        let changed = s.ok("scene.lint", params);
+        assert_eq!(changed["errors"], 1, "{changed}");
     });
 }

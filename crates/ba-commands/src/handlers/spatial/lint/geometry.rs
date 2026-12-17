@@ -314,13 +314,13 @@ pub(in crate::handlers::spatial) struct Surface {
     bounds: Bounds,
     nodes: Vec<Node>,
     tris: Vec<Tri>,
-    closed: bool,
+    pub(super) closed: bool,
 }
 
 /// Bucket by the smaller vertex first. The other endpoint only needs
 /// sorting within one vertex's fan (usually a handful of neighbours).
 /// Keep the packed sort for small meshes and very sparse point clouds.
-fn closed(points: usize, faces: &[[usize; 3]]) -> bool {
+pub(super) fn closed(points: usize, faces: &[[usize; 3]]) -> bool {
     let edges = || {
         faces
             .iter()
@@ -358,6 +358,32 @@ fn closed(points: usize, faces: &[[usize; 3]]) -> bool {
 }
 
 impl Surface {
+    // Supporting planes for fitted parts. Skip an entire subtree if its
+    // furthest AABB corner cannot advance the plane.
+    pub(super) fn support(&self, dir: Point) -> f64 {
+        let best = std::cell::Cell::new(f64::NEG_INFINITY);
+        Node::visit(
+            &self.nodes,
+            &self.tris,
+            &self.tris,
+            &|node| {
+                let extent = |i: usize| {
+                    let corner = if dir[i] > 0. { node.hi[i] } else { node.lo[i] };
+                    corner * dir[i]
+                };
+                (extent(0) + extent(1) + extent(2))
+                    .cmpgt(DVec4::splat(best.get()))
+                    .bitmask()
+            },
+            &mut |leaf| {
+                for p in leaf.as_flattened() {
+                    best.set(best.get().max(dir.dot(*p)));
+                }
+            },
+        );
+        best.get()
+    }
+
     pub fn new(points: &[Point], faces: &[[usize; 3]]) -> Self {
         Self::build(points, faces, true)
     }
