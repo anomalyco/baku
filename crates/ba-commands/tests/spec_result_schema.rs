@@ -37,6 +37,7 @@ const SIDE_EFFECTING: &[&str] = &[
     "asset.library",
     "asset.load",
     "bake.physics",
+    "rigid.solve",
     "texture.delight",
     "texture.extract",
     "texture.project",

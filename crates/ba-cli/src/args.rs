@@ -108,6 +108,10 @@ pub struct McpArgs {
 
 const MCP_USAGE: &str = "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--edit DIR] [--extensions DIR] [--no-output-schema]";
 
+/// Usage of "ba rigid <presets|solve>": the rigid-body solve verbs route to rigid.solve and
+/// rigid.presets through the session daemon.
+pub const RIGID_USAGE: &str = "Usage: ba rigid <presets|solve> [OPTIONS]\n\nRigid-body solve: same as bake.physics with kind forced to RIGIDBODY (alias RIGID_BODY), to_keyframes true by default.\n  presets                                      list solver quality presets (preview, balanced, quality)\n  solve [--objects NAMES] [--frame_start N] [--frame_end N] [--frame_step N]\n        [--solver AUTO|BULLET|GPU] [--rigid_preset preview|balanced|quality]\n        [--to_keyframes true|false] [--overwrite true|false]\n\nExamples:\n  ba rigid presets\n  ba rigid solve --frame_start 1 --frame_end 48 --solver GPU --rigid_preset preview\n";
+
 /// Usage of `ba worker` (feature `farm`): pairing verbs answered before registry dispatch.
 /// The ticket itself is never a command-line value, so none of these forms takes one.
 #[cfg(feature = "farm")]
@@ -386,6 +390,21 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "session.list" => Invocation::SessionList(rest),
         "extension" | "ext" => Invocation::Extension(rest),
         "fluid" => Invocation::Fluid(rest),
+        "rigid" => match rest.first().map(String::as_str) {
+            None => Invocation::SubHelp(RIGID_USAGE),
+            Some("solve") => Invocation::Run {
+                cmd: "rigid.solve".into(),
+                args: rest[1..].to_vec(),
+            },
+            Some("presets") => Invocation::Run {
+                cmd: "rigid.presets".into(),
+                args: rest[1..].to_vec(),
+            },
+            Some(_) => Invocation::Run {
+                cmd: "rigid".into(),
+                args: rest,
+            },
+        },
         #[cfg(feature = "farm")]
         "worker" => Invocation::Worker(rest),
         "script" => script_invocation(rest)?,
@@ -503,6 +522,7 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
         "gpu" => {
             "Usage: ba gpu status | ba [--session NAME] gpu run -- PROGRAM [ARG...]\nRun an external GPU workload in the host queue. Baku renders and fluid solves already queue.\n"
         }
+        "rigid" => RIGID_USAGE,
         "fluid.solve" | "ba.fluid.solve" => concat!(
             "ba fluid solve --scene blood --frames 24 --out-dir /tmp/fluid\n",
             "  Standalone GPU simulation; prints JSON. Choose --preset, --recipe JSON, --res,\n",
@@ -1245,6 +1265,51 @@ mod tests {
     fn worker_is_unknown_without_the_farm_feature() {
         let parsed = parsed_for(&["worker", "join"]);
         assert!(matches!(parsed.invocation, Invocation::Run { ref cmd, .. } if cmd == "worker"));
+    }
+
+    /// "ba rigid ..." routes solve/presets to their registry commands; bare and --help stay
+    /// local usage, and the bare word adds no registry command.
+    #[test]
+    fn rigid_verbs_route_to_registry_commands() {
+        match parsed_for(&["rigid", "presets"]).invocation {
+            Invocation::Run { cmd, args } => {
+                assert_eq!(cmd, "rigid.presets");
+                assert!(args.is_empty());
+            }
+            other => panic!("expected rigid.presets, got {other:?}"),
+        }
+        let solve = [
+            "solve",
+            "--frame_start",
+            "1",
+            "--frame_end",
+            "48",
+            "--solver",
+            "GPU",
+            "--rigid_preset",
+            "preview",
+        ];
+        let mut argv = vec!["rigid"];
+        argv.extend_from_slice(&solve);
+        match parsed_for(&argv).invocation {
+            Invocation::Run { cmd, args } => {
+                assert_eq!(cmd, "rigid.solve");
+                let expected: Vec<String> = solve[1..].iter().map(|s| s.to_string()).collect();
+                assert_eq!(args, expected);
+            }
+            other => panic!("expected rigid.solve, got {other:?}"),
+        }
+        match parsed_for(&["rigid"]).invocation {
+            Invocation::SubHelp(text) => assert!(text.contains("Usage: ba rigid")),
+            other => panic!("expected rigid usage, got {other:?}"),
+        }
+        for help in [&["rigid", "--help"][..], &["rigid", "solve", "--help"][..]] {
+            match parsed_for(help).invocation {
+                Invocation::SubHelp(text) => assert!(text.contains("Usage: ba rigid")),
+                other => panic!("expected rigid help, got {other:?}"),
+            }
+        }
+        assert!(ba_spec::SpecRegistry::find_command("rigid").is_none());
     }
 
     /// "ba fluid ..." is its own invocation, so its verbs never reach registry dispatch: the

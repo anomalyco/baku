@@ -157,6 +157,11 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
             "bake.physics",
             json!({"kind": "CLOTH", "objects": ["Cloth"], "frame_start": 1, "frame_end": 2}),
         );
+        command("rigid.presets", json!({}));
+        command(
+            "rigid.solve",
+            json!({"objects": ["Cube"], "frame_start": 1, "frame_end": 2, "to_keyframes": false, "solver": "BULLET"}),
+        );
         command("camera.fit", cube(json!({})));
         command("camera.fit", cube(json!({"apply": true})));
         command("camera.project", cube(json!({})));

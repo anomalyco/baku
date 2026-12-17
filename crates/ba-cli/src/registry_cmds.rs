@@ -28,6 +28,9 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str(
         "  ba extension  searchable domain packs: list --query <q> [--limit 1..3], install <dir>\n",
     );
+    text.push_str(
+        "  ba rigid      rigid-body solve and presets: ba rigid presets | ba rigid solve\n",
+    );
     text.push_str("  previews      render.frame --preset workbench|wireframe, or render.contact_sheet, before\n                an expensive Cycles render\n\n");
     text.push_str(&ba_spec::guide::guide());
     text.push_str("\nUsage:\n");

@@ -364,6 +364,7 @@ physics
   Fluid: bake.physics {kind:"FLUID", solver:"GPU", gpu_fluid:{...}} runs Baku's pure-Rust +
   standalone WGSL 3D MAC liquid + 2D thin-film/shallow-water + sparse gas/fire solver; omit solver for Mantaflow.
   Psychoscript: ba.fluid.solve(cfg), ba.fluid.presets(). CLI, no Blender: ba fluid solve|bench|presets.
+  Rigid: ba rigid solve / rigid.solve bakes RIGIDBODY (or RIGID_BODY) with to_keyframes true and solver AUTO|BULLET|GPU; ba rigid presets / rigid.presets lists rigid_preset preview|balanced|quality.
   V5 preset = editable raw physics + meshing + Cycles optics. Choose water, blood (alias
   arterial_blood), thick_blood, slime, goo (alias ooze), honey, oil, milk, mercury or custom.
   ba.fluid.solve({scenario:"blood_spray",preset:"blood",viscosity:.012,surface_tension:.045,

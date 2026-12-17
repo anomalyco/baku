@@ -45,6 +45,8 @@ const COMMANDS: &[&str] = &[
     "texture.delight",
     "bake.physics",
     "bake.clear",
+    "rigid.solve",
+    "rigid.presets",
     "snapshot.save",
     "snapshot.restore",
     "snapshot.diff",

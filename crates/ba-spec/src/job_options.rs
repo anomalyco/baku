@@ -21,6 +21,7 @@ pub const LONG_RUNNING_COMMANDS: &[&str] = &[
     "render.contact_sheet",
     "render.sequence",
     "bake.physics",
+    "rigid.solve",
     "asset.export",
     "asset.import",
     "session.open",

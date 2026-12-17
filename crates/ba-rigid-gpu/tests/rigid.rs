@@ -1,0 +1,150 @@
+use ba_rigid_gpu::{Body, Settings, Shape, estimate_bytes, solve};
+use glam::Vec3;
+
+fn floor() -> Body {
+    Body::new(
+        Shape::Box {
+            half: Vec3::new(20., 20., 0.01),
+        },
+        -Vec3::Z * 0.01,
+        0.,
+    )
+}
+fn ball(z: f32) -> Body {
+    Body::new(Shape::Sphere { radius: 0.25 }, Vec3::Z * z, 1.)
+}
+#[test]
+fn budget_and_limits() {
+    let mut s = Settings::default();
+    let objects = [ball(3.)];
+    let bytes = estimate_bytes(&objects, s).unwrap();
+    s.budget_bytes = bytes - 1;
+    assert!(estimate_bytes(&objects, s).is_err());
+    s.frames = u32::MAX;
+    assert!(estimate_bytes(&objects, s).is_err());
+}
+#[test]
+#[ignore = "requires a hardware GPU"]
+fn trajectories() -> anyhow::Result<()> {
+    let (d, q) = gpu();
+    let s = Settings {
+        frames: 25,
+        ..Default::default()
+    };
+    let mut fast = ball(1.);
+    fast.velocity = -Vec3::Z * 500.;
+    fast.position.x = 2.;
+    let mut bounce = ball(1.25);
+    bounce.velocity = -Vec3::Z * 6.;
+    bounce.restitution = 1.;
+    let mut ground = floor();
+    ground.restitution = 1.;
+    let mut free = ball(10.);
+    free.position.x = 4.;
+    let bodies = [ground, fast, bounce, free];
+    let rows = solve(&d, &q, &bodies, s)?;
+    assert_eq!(rows, solve(&d, &q, &bodies, s)?);
+    for (frame, row) in rows.iter().enumerate() {
+        let t = frame as f32 / s.fps;
+        assert!((row[3].position.z - (10. - 4.905 * t * t)).abs() < 0.0001);
+        assert!(row[1].position.z >= 0.2499, "{:?}", row[1]);
+    }
+    let v = (rows[6][2].position.z - rows[5][2].position.z) * s.fps;
+    assert!((v - 6.7).abs() < 0.2, "bounce {v}");
+    Ok(())
+}
+#[test]
+#[ignore = "requires a hardware GPU"]
+fn mesh_and_hull() -> anyhow::Result<()> {
+    let (d, q) = gpu();
+    let mesh = Shape::Mesh {
+        vertices: vec![
+            Vec3::new(-10., -10., 0.),
+            Vec3::new(10., -10., 0.),
+            Vec3::new(0., 10., 0.),
+        ],
+        faces: vec![[0, 1, 2]],
+    };
+    let tetra = Shape::Hull {
+        vertices: vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z],
+        faces: vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
+    };
+    let objects = [
+        Body::new(mesh, Vec3::ZERO, 0.),
+        ball(1.),
+        Body::new(tetra, Vec3::new(3., 0., 1.), 1.),
+    ];
+    let rows = solve(
+        &d,
+        &q,
+        &objects,
+        Settings {
+            frames: 25,
+            ..Default::default()
+        },
+    )?;
+    assert!((rows[24][1].position.z - 0.25).abs() < 0.002);
+    assert!(rows[24][2].position.z.abs() < 0.2, "{:?}", rows[24][2]);
+    Ok(())
+}
+
+mod common;
+use common::gpu;
+#[test]
+#[ignore = "requires a hardware GPU"]
+fn ten_box_stack_and_incline() -> anyhow::Result<()> {
+    let (d, q) = gpu();
+    let mut bodies = vec![floor()];
+    for i in 0..10 {
+        bodies.push(Body::new(
+            Shape::Box {
+                half: Vec3::splat(0.25),
+            },
+            Vec3::Z * (0.25 + 0.5 * i as f32),
+            1.0,
+        ));
+    }
+    let rows = solve(&d, &q, &bodies, Settings::default())?;
+    for row in rows {
+        for (pose, body) in row.iter().zip(&bodies) {
+            assert!(
+                pose.position.distance(body.position) < 0.005,
+                "stack displacement: {pose:?} vs {:?}",
+                body.position
+            );
+            assert!(pose.rotation.abs_diff_eq(body.rotation, 1e-5));
+        }
+    }
+    for (slope, slides) in [(0.3_f32, false), (0.7, true)] {
+        let qrot = glam::Quat::from_rotation_y(slope.atan());
+        let mut ramp = floor();
+        ramp.position = qrot * ramp.position;
+        ramp.rotation = qrot;
+        let mut block = Body::new(
+            Shape::Box {
+                half: Vec3::new(0.6, 0.4, 0.1),
+            },
+            qrot * (Vec3::Z * 0.1),
+            1.,
+        );
+        block.rotation = qrot;
+        let rows = solve(
+            &d,
+            &q,
+            &[ramp, block],
+            Settings {
+                frames: 25,
+                ..Default::default()
+            },
+        )?;
+        let local = qrot.inverse() * rows[24][1].position;
+        eprintln!("tan(theta)={slope}, mu=0.5: {local:?}");
+        assert!((local.z - 0.1).abs() < 0.005);
+        if slides {
+            assert!(local.x > 0.5);
+        } else {
+            assert!(local.x.abs() < 0.005);
+        }
+    }
+    Ok(())
+}

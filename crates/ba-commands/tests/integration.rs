@@ -339,6 +339,9 @@ mod renderer_drift;
 #[path = "rig_armature.rs"]
 mod rig_armature;
 #[cfg(feature = "script")]
+#[path = "rigid_gpu.rs"]
+mod rigid_gpu;
+#[cfg(feature = "script")]
 #[path = "rigidbody_bake.rs"]
 mod rigidbody_bake;
 #[cfg(feature = "script")]

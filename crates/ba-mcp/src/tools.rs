@@ -487,6 +487,17 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
                 }
             }
         }
+        // Keep the existing bake tools byte-stable. The rigid alias and
+        // backend controls are discoverable through ba_describe / ba_exec.
+        if matches!(spec.name.as_str(), "bake.physics" | "bake.clear") {
+            if let Some(kinds) = props.get_mut("kind").and_then(|p| p["enum"].as_array_mut()) {
+                kinds.retain(|k| k != "RIGID_BODY");
+            }
+            if let Some(solver) = props.get_mut("solver") {
+                solver["enum"] = json!(["MANTAFLOW", "GPU"]);
+            }
+            props.remove("rigid_preset");
+        }
         // Full ba_describe documents custom perspectives and opt-in policies.
         // The open schema accepts them without growing every tools/list.
         let advanced: &[&str] = match spec.name.as_str() {
@@ -588,6 +599,7 @@ pub fn output_schema(spec: &CommandSpec) -> Value {
             }
         }
         if matches!(spec.name.as_str(), "bake.physics" | "script.run") {
+            props.remove("rigid_preset");
             props.remove("gpu_wait_ms");
             props.remove("gpu_slot");
         }

@@ -12,18 +12,99 @@ const BAKE_KINDS: &[&str] = &[
     "AUTO",
     "POINT_CACHE",
     "RIGIDBODY",
+    "RIGID_BODY",
     "CLOTH",
     "FLUID",
     "PARTICLE",
     "GEONODES",
 ];
 
+/// Backends accepted by bake.physics: fluid backends plus rigid-body backends.
+const BAKE_SOLVERS: &[&str] = &["AUTO", "MANTAFLOW", "BULLET", "GPU"];
+/// Backends accepted by rigid.solve.
+const RIGID_SOLVERS: &[&str] = &["AUTO", "BULLET", "GPU"];
+/// Rigid-body solver quality presets.
+const RIGID_PRESETS: &[&str] = &["preview", "balanced", "quality"];
+
 fn kind_schema() -> Value {
     json!({
         "type": "string",
         "enum": BAKE_KINDS,
         "default": "AUTO",
-        "description": "Simulation family. AUTO: every simulation the objects own. POINT_CACHE: any bakeable point cache. RIGIDBODY: the scene rigid-body world. CLOTH, PARTICLE: per-object simulations. FLUID: fluid domains; flow and effector objects resolve through their domain, INVALID_STATE without one. GEONODES: geometry-nodes simulation zones."
+        "description": "Simulation family. AUTO: every simulation the objects own. POINT_CACHE: any bakeable point cache. RIGIDBODY: the scene rigid-body world (RIGID_BODY is accepted as an alias). CLOTH, PARTICLE: per-object simulations. FLUID: fluid domains; flow and effector objects resolve through their domain, INVALID_STATE without one. GEONODES: geometry-nodes simulation zones."
+    })
+}
+
+pub(crate) fn rigid_preset_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": RIGID_PRESETS,
+        "default": "balanced",
+        "description": "Rigid-body solver quality preset: preview (fast), balanced (default) or quality (most accurate). Used by RIGIDBODY/RIGID_BODY bakes and rigid.solve."
+    })
+}
+
+pub(crate) fn rigid_solver_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": RIGID_SOLVERS,
+        "default": "AUTO",
+        "description": "Rigid-body backend. AUTO (default): GPU when available, else BULLET. BULLET: Blender's rigid-body engine. GPU: Baku pure-Rust + standalone WGSL GPU rigid-body solver."
+    })
+}
+
+/// The result schema shared by bake.physics and rigid.solve.
+pub(crate) fn result_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "count": {"type": "integer", "minimum": 0},
+            "baked": {"type": "array", "items": baked_item_schema(), "description": "One row per baked point cache, fluid domain or geometry-nodes simulation."},
+            "skipped": {
+                "type": "array",
+                "description": "Matched caches left as they were.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "object": {"type": "string"},
+                        "kind": {"type": "string", "enum": BAKE_KINDS},
+                        "reason": {"type": "string", "enum": ["already_baked"]}
+                    },
+                    "required": ["object", "kind", "reason"],
+                    "additionalProperties": false
+                }
+            },
+            "errors": {"type": "array", "items": {"type": "string"}, "description": "Caches that matched but did not bake; when nothing baked or was skipped and this is non-empty the call fails with BLENDER_ERROR instead."},
+            "frame_start": {"type": "integer"},
+            "frame_end": {"type": "integer", "description": "Last frame of the requested range, inclusive."},
+            "frame_step": {"type": "integer", "minimum": 1},
+            "total_frames": {"type": "integer", "minimum": 0, "description": "Sum of frame_count over baked rows."},
+            "elapsed_ms": {"type": "number", "minimum": 0},
+            "types": {"type": "array", "items": {"type": "string"}, "description": "Simulation families kind selected, as lowercase internal names."},
+            "requested_objects": {"type": "array", "items": {"type": "string"}, "description": "Object filter from the request; empty means every object."},
+            "solver": {"type": "string", "enum": BAKE_SOLVERS},
+            "rigid_preset": {"type": "string", "enum": RIGID_PRESETS, "description": "Rigid-body solver preset applied; present when a rigid solve or bake used one (or the GPU solver)."},
+            "gpu_fluid": {"type": "object"},
+            "keys_inserted": {"type": "integer", "minimum": 0, "description": "Keys written by to_keyframes."},
+            "keyed_frames": {"type": "integer", "minimum": 0, "description": "Frames sampled by to_keyframes."},
+            "keyed": {
+                "type": "array",
+                "description": "One row per object keyed by to_keyframes.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "object": {"type": "string"},
+                        "rotation_mode": {"type": "string"},
+                        "channels": {"type": "integer", "minimum": 0, "description": "F-curves written: 3 location + 3 or 4 rotation components."},
+                        "keys": {"type": "integer", "minimum": 0}
+                    },
+                    "required": ["object", "rotation_mode", "channels", "keys"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["count", "baked", "skipped", "errors", "frame_start", "frame_end", "frame_step", "total_frames", "elapsed_ms", "types", "requested_objects"],
+        "additionalProperties": false
     })
 }
 
@@ -50,7 +131,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "bake.physics".into(),
             category: "bake".into(),
             summary: "Bakes rigid-body, cloth, fluid, particle, point-cache and geometry-nodes simulations over a frame range. → bake.clear: free them.".into(),
-            description: "The rigid-body world is one scene-level cache shared by every body in it: baked once, with its owners listed in the row's objects.\nInspect baked results with scene.object_inspect (objects/frames).\nFor kind=FLUID with solver=\"GPU\", prefer a high-level gpu_fluid.scenario (\"wall_splat_rivulets\", \"lake_splash\", \"swamp_plunge\", \"blood_spray\", \"fireball\", \"smoke_plume\") which automatically couples 3D MAC liquid + 2D thin-film rivulets / 2D shallow-water waves / sparse gas. For mixing, use disjoint emitters with phase:{preset:\"honey\",viscosity:1.2,color:[1,0.5,0.05]}; mixing_rate (s⁻¹) controls blending. Tune foam:{edge_affinity:2,trapped_air_rate:18,dissolve_rate_s:0.8} or disable with foam:false. For single-liquid custom setups use 1 clean emitter strictly OUTSIDE all solid colliders (never stack overlapping spheres; overlap fails closed with a fix_hint).\nGPU liquid V4: preset fills raw physics, meshing and optics. water, blood (arterial_blood), thick_blood, slime, goo (ooze), honey, oil, milk, custom. Try {preset:'blood',viscosity:0.012,surface_tension:0.045,optics:{roughness:0.031}}. Only supplied fields change, including inside adhesion, whitewater, meshing and optics. Omit preset and scenario or choose custom for raw controls: rest_density, viscosity, shear_thinning_index, yield_stress, surface_tension, flip_ratio. optics supports absorption:[r,g,b] in m⁻¹, ior, specular, subsurface, flow-advected micro_ripple_scale (m), micro_ripple_strength and foam_strength. Caches carry resolved optics. Narrow-Band FLIP keeps a 3–4-voxel collar at ≥1M slots (max_particles default 4M; 10M for large shots). Set narrow_band:true|false or surface_particles_per_cell:12. Half-pitch meshing defaults to three curvature/bilateral passes and two Taubin pairs; check surface_scale and surface_mm for VRAM fallback.\nFor independent waves use shallow_water:{resolution:[512,512],origin_xy:[-.256,-.256],size_xy:[.512,.512],surface_z:.003,base_depth_m:.003,capillary:{pool:{center:[0,0],radii:[.12,.09]},grout:{spacing:[.12,.09],width_m:.007,depth_m:.002},yield_pa:3,driver:'blade',drops:[{frame:6,center:[0,0],radius_m:.004,impulse_m_s:-.06,volume_ml:.05}]}}. driver is an optional keyed upright Box collider. bed holds signed row-major height offsets in metres; drops use increasing one-based solver steps including preroll. thin_film supports the same sheet in local UV metres. Up to 1024², no FLIP emitter needed.\nUse ≤25 mm voxels (tighten bounds or increase resolution; allow_coarse:true for diagnostic previews). Supply visible solids explicitly, including lintel, jambs and both leaves. A rigid analytic collider accepts keyframes:[{frame:12,translation:[0,0,0]},{frame:35,translation:[1,0,0]}] in source frames and metres from rest; optional rotation:[x,y,z,w] about pivot. Use the same world-space keys in Blender. Set sticky:true on each collider that should catch wet blood or water trails, including inner walls. receivers:\"auto\" (liquid default) binds all six Box faces, planes, outward mesh faces and curved surfaces. Trails follow keyed solids. An explicit box-face list replaces auto selection; receivers:[] disables it. No thin_film configuration needed. meshing:{surface_scale:2} doubles sampling in sparse surface tiles. New spray_####.bfluid tracks play as instanced drops. Cycles Beer–Lambert optics bind on solve/import unless materials override the layer or auto_material:false. Set dry_witness:{min:[-2,-3,0],max:[2,0,3],through:12} for a downstream hold. Check scene.overlaps exact:true against the evaluated set every opening frame.".into(),
+            description: "The rigid-body world is one scene-level cache shared by every body in it: baked once, with its owners listed in the row's objects. RIGID_BODY is accepted as an alias of RIGIDBODY; rigid solvers are AUTO (default for rigid kinds), BULLET or GPU, with rigid_preset preview|balanced|quality; rigid.solve is the same bake with to_keyframes defaulting to true.\nInspect baked results with scene.object_inspect (objects/frames).\nFor kind=FLUID with solver=\"GPU\", prefer a high-level gpu_fluid.scenario (\"wall_splat_rivulets\", \"lake_splash\", \"swamp_plunge\", \"blood_spray\", \"fireball\", \"smoke_plume\") which automatically couples 3D MAC liquid + 2D thin-film rivulets / 2D shallow-water waves / sparse gas. For mixing, use disjoint emitters with phase:{preset:\"honey\",viscosity:1.2,color:[1,0.5,0.05]}; mixing_rate (s⁻¹) controls blending. Tune foam:{edge_affinity:2,trapped_air_rate:18,dissolve_rate_s:0.8} or disable with foam:false. For single-liquid custom setups use 1 clean emitter strictly OUTSIDE all solid colliders (never stack overlapping spheres; overlap fails closed with a fix_hint).\nGPU liquid V4: preset fills raw physics, meshing and optics. water, blood (arterial_blood), thick_blood, slime, goo (ooze), honey, oil, milk, custom. Try {preset:'blood',viscosity:0.012,surface_tension:0.045,optics:{roughness:0.031}}. Only supplied fields change, including inside adhesion, whitewater, meshing and optics. Omit preset and scenario or choose custom for raw controls: rest_density, viscosity, shear_thinning_index, yield_stress, surface_tension, flip_ratio. optics supports absorption:[r,g,b] in m⁻¹, ior, specular, subsurface, flow-advected micro_ripple_scale (m), micro_ripple_strength and foam_strength. Caches carry resolved optics. Narrow-Band FLIP keeps a 3–4-voxel collar at ≥1M slots (max_particles default 4M; 10M for large shots). Set narrow_band:true|false or surface_particles_per_cell:12. Half-pitch meshing defaults to three curvature/bilateral passes and two Taubin pairs; check surface_scale and surface_mm for VRAM fallback.\nFor independent waves use shallow_water:{resolution:[512,512],origin_xy:[-.256,-.256],size_xy:[.512,.512],surface_z:.003,base_depth_m:.003,capillary:{pool:{center:[0,0],radii:[.12,.09]},grout:{spacing:[.12,.09],width_m:.007,depth_m:.002},yield_pa:3,driver:'blade',drops:[{frame:6,center:[0,0],radius_m:.004,impulse_m_s:-.06,volume_ml:.05}]}}. driver is an optional keyed upright Box collider. bed holds signed row-major height offsets in metres; drops use increasing one-based solver steps including preroll. thin_film supports the same sheet in local UV metres. Up to 1024², no FLIP emitter needed.\nUse ≤25 mm voxels (tighten bounds or increase resolution; allow_coarse:true for diagnostic previews). Supply visible solids explicitly, including lintel, jambs and both leaves. A rigid analytic collider accepts keyframes:[{frame:12,translation:[0,0,0]},{frame:35,translation:[1,0,0]}] in source frames and metres from rest; optional rotation:[x,y,z,w] about pivot. Use the same world-space keys in Blender. Set sticky:true on each collider that should catch wet blood or water trails, including inner walls. receivers:\"auto\" (liquid default) binds all six Box faces, planes, outward mesh faces and curved surfaces. Trails follow keyed solids. An explicit box-face list replaces auto selection; receivers:[] disables it. No thin_film configuration needed. meshing:{surface_scale:2} doubles sampling in sparse surface tiles. New spray_####.bfluid tracks play as instanced drops. Cycles Beer–Lambert optics bind on solve/import unless materials override the layer or auto_material:false. Set dry_witness:{min:[-2,-3,0],max:[2,0,3],through:12} for a downstream hold. Check scene.overlaps exact:true against the evaluated set every opening frame.".into(),
             side_effects: "Writes point-cache files next to the .blend or under the Blender cache directory, may clear prior caches, evaluates the dependency graph and marks the scene dirty.".into(),
             cost_hint: "Expensive; grows with frame count, substeps and simulation complexity, and blocks the session until the bake finishes.".into(),
             params_schema: json!({
@@ -73,14 +154,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     "to_keyframes": {
                         "type": "boolean",
                         "default": false,
-                        "description": "kind=RIGIDBODY only: after baking, write the ACTIVE bodies' motion as LINEAR location/rotation keys, one per sampled frame in each object's rotation mode and parent space, and remove those rigid bodies. PASSIVE bodies keep their own animation. VALIDATION_ERROR with another kind, INVALID_STATE without an ACTIVE body."
+                        "description": "kind=RIGIDBODY or RIGID_BODY only: after baking, write the ACTIVE bodies' motion as LINEAR location/rotation keys, one per sampled frame in each object's rotation mode and parent space, and remove those rigid bodies. PASSIVE bodies keep their own animation. VALIDATION_ERROR with another kind, INVALID_STATE without an ACTIVE body."
                     },
                     "solver": {
                         "type": "string",
-                        "enum": ["MANTAFLOW", "GPU"],
+                        "enum": BAKE_SOLVERS,
                         "default": "MANTAFLOW",
-                        "description": "Fluid backend for kind=FLUID. MANTAFLOW: Blender Mantaflow. GPU: Baku pure-Rust + standalone WGSL 3D GPU liquid/smoke/fire solver (real wall adhesion, surface tension, viscosity, anisotropic Marching Cubes, OpenVDB .vdb)."
+                        "description": "Backend. kind=FLUID: MANTAFLOW (default) or GPU (Baku pure-Rust + standalone WGSL 3D GPU liquid/smoke/fire solver with real wall adhesion, surface tension, viscosity, anisotropic Marching Cubes, OpenVDB .vdb). kind=RIGIDBODY or RIGID_BODY: AUTO (default), BULLET or GPU."
                     },
+                    "rigid_preset": rigid_preset_schema(),
                     "gpu_fluid": {
                         "type": "object",
                         "description": "GPU: scenario, mode, preset, resolution:[x,y,z], domain_min/max, fps, gravity, max_particles, emitters, gas_emitters, colliders. Mark wettable colliders sticky:true; receivers:\"auto\" (default) covers every face. thin_film and shallow_water accept true, false or a partial grid config (e.g. {resolution:[128,128]}). sequence_dir writes sequence.json + every enabled layer. Optional layers:[\"liquid\",\"thin_film\"] selects a subset. liquid = .bfluid (custom_normal, velocity), spray = point-only .bfluid (radius, velocity, kind, slot, lifetime, age), wetting = receiver-local .ba_mseq, thin_film = closed rivulets (thickness in m, wet_mask), shallow_water = displaced waves (height in m, foam crest mask); both 2D tracks are lossless .ba_mseq grids. format:obj|ply adds mesh sidecars. vdb = gas/fire .vdb with include_velocity (default true); vdb_dir and bfluid_dir still work. preroll: warm-up steps; stride: sample every N, hold between samples. playback:keyed (default for multi-frame layered, animated or sequence_dir) creates a self-contained collection output_object (default FluidGPU) with <name>.<layer>.<frame:04> meshes, visibility keys and optional materials:{liquid:'Water',shallow_water:'Foam'} by existing material name. playback:last uploads the last nonempty mesh per layer; none writes only the cache. In script.run: ba.fluid.solve({scenario:'lake_splash',frames:24,sequence_dir:'lake'}); render.sequence can render the range directly. Import a CLI bake with ba.fluid.import_sequence({sequence_dir:'lake'}); seek into one mesh with ba.fluid.load_sequence_frame({sequence_dir:'lake',layer:'liquid',object:'Splash',frame:4})."
@@ -88,56 +170,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 },
                 "additionalProperties": false
             }),
-            result_schema: json!({
-                "type": "object",
-                "properties": {
-                    "count": {"type": "integer", "minimum": 0},
-                    "baked": {"type": "array", "items": baked_item_schema(), "description": "One row per baked point cache, fluid domain or geometry-nodes simulation."},
-                    "skipped": {
-                        "type": "array",
-                        "description": "Matched caches left as they were.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "object": {"type": "string"},
-                                "kind": {"type": "string", "enum": BAKE_KINDS},
-                                "reason": {"type": "string", "enum": ["already_baked"]}
-                            },
-                            "required": ["object", "kind", "reason"],
-                            "additionalProperties": false
-                        }
-                    },
-                    "errors": {"type": "array", "items": {"type": "string"}, "description": "Caches that matched but did not bake; when nothing baked or was skipped and this is non-empty the call fails with BLENDER_ERROR instead."},
-                    "frame_start": {"type": "integer"},
-                    "frame_end": {"type": "integer", "description": "Last frame of the requested range, inclusive."},
-                    "frame_step": {"type": "integer", "minimum": 1},
-                    "total_frames": {"type": "integer", "minimum": 0, "description": "Sum of frame_count over baked rows."},
-                    "elapsed_ms": {"type": "number", "minimum": 0},
-                    "types": {"type": "array", "items": {"type": "string"}, "description": "Simulation families kind selected, as lowercase internal names."},
-                    "requested_objects": {"type": "array", "items": {"type": "string"}, "description": "Object filter from the request; empty means every object."},
-                    "solver": {"type": "string", "enum": ["MANTAFLOW", "GPU"]},
-                    "gpu_fluid": {"type": "object"},
-                    "keys_inserted": {"type": "integer", "minimum": 0, "description": "Keys written by to_keyframes."},
-                    "keyed_frames": {"type": "integer", "minimum": 0, "description": "Frames sampled by to_keyframes."},
-                    "keyed": {
-                        "type": "array",
-                        "description": "One row per object keyed by to_keyframes.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "object": {"type": "string"},
-                                "rotation_mode": {"type": "string"},
-                                "channels": {"type": "integer", "minimum": 0, "description": "F-curves written: 3 location + 3 or 4 rotation components."},
-                                "keys": {"type": "integer", "minimum": 0}
-                            },
-                            "required": ["object", "rotation_mode", "channels", "keys"],
-                            "additionalProperties": false
-                        }
-                    }
-                },
-                "required": ["count", "baked", "skipped", "errors", "frame_start", "frame_end", "frame_step", "total_frames", "elapsed_ms", "types", "requested_objects"],
-                "additionalProperties": false
-            }),
+            result_schema: result_schema(),
             examples: vec![
                 CommandExample {
                     params: json!({"kind":"FLUID","solver":"GPU","frame_end":24,"gpu_fluid":{"scenario":"lake_splash","sequence_dir":"lake"}}),
@@ -158,6 +191,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 CommandExample {
                     params: json!({"kind": "RIGIDBODY", "frame_start": 1, "frame_end": 48, "to_keyframes": true}),
                     note: "Bake the rigid-body world to location/rotation keys and remove the bodies".into()
+                },
+                CommandExample {
+                    params: json!({"kind": "RIGID_BODY", "solver": "AUTO", "rigid_preset": "balanced", "frame_start": 1, "frame_end": 48}),
+                    note: "Bake a rigid-body world with an explicit solver preset".into()
                 }
             ],
             mutating: true,

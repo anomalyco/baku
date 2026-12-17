@@ -110,6 +110,12 @@ pub fn search_help(query: &str) -> Option<String> {
     ) {
         return Some("fluid.solve\tphysics\tGPU liquid and shallow_water sheets. See ba describe fluid.solve for parameters.".into());
     }
+    if matches!(
+        q.as_str(),
+        "rigid" | "rigid solve" | "rigid.solve" | "ba rigid" | "rigid presets" | "rigid.presets"
+    ) {
+        return Some("rigid.solve\trigid\tRigid-body solve with AUTO, BULLET or GPU; see ba rigid presets and ba describe rigid.solve.".into());
+    }
     let title = if q.contains("render base differs") || q.contains("reload_digest_mismatch") {
         "  render base differs after load:"
     } else if q.split_whitespace().any(|word| word == "compositor") {
