@@ -121,8 +121,14 @@ pub fn commands(globals: &Globals, args: &[String]) -> i32 {
     }
 
     let registry = SpecRegistry::load_all();
-    let groups: Vec<(String, Vec<&CommandSpec>)> = registry
-        .by_category()
+    let mut categories = registry.by_category();
+    for spec in registry.cli_aliases() {
+        categories
+            .entry(spec.category.clone())
+            .or_default()
+            .push(spec);
+    }
+    let groups: Vec<(String, Vec<&CommandSpec>)> = categories
         .into_iter()
         .filter(|(name, _)| category.as_ref().is_none_or(|wanted| wanted == name))
         .collect();
@@ -160,11 +166,6 @@ pub fn commands(globals: &Globals, args: &[String]) -> i32 {
                     one_line(&spec.summary)
                 ));
             }
-            output::print_text(&text);
-        }
-        (false, false) if category.is_none() => {
-            let mut text = ba_spec::guide::commands(&registry);
-            text.push_str("ba describe <command> for one; ba commands --full for every summary\n");
             output::print_text(&text);
         }
         (false, false) => {

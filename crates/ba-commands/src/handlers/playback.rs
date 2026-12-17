@@ -12,7 +12,7 @@ use blender_sys::BlenderEngine;
 use glam::Mat4;
 use serde_json::{Value, json};
 
-mod skin;
+pub(super) mod skin;
 type Result<T> = std::result::Result<T, String>;
 const TOO_LARGE: &str = "playback pack too large; request a shorter range";
 
@@ -124,15 +124,15 @@ struct Track {
     lenses: Vec<[f32; 2]>,
 }
 
-struct Rig {
-    object: R,
+pub(super) struct Rig {
+    pub(super) object: R,
     name: String,
-    bones: Vec<String>,
+    pub(super) bones: Vec<String>,
     indices: Vec<usize>,
 }
 
 impl Rig {
-    fn read(object: R, name: String) -> Result<Self> {
+    pub(super) fn read(object: R, name: String) -> Result<Self> {
         let mut bones = vec![];
         let mut indices = vec![];
         for (i, p) in object
@@ -157,7 +157,7 @@ impl Rig {
             indices,
         })
     }
-    fn sample(&self, graph: R, out: &mut Vec<Mat4>) -> Result<()> {
+    pub(super) fn sample(&self, graph: R, out: &mut Vec<Mat4>) -> Result<()> {
         let eval = self.object.call("evaluated_get", &[graph])?;
         let world = eval.matrix("matrix_world")?;
         let pose = eval.ptr("pose")?.ptr("bones")?.items()?;

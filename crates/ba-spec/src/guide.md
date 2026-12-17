@@ -361,6 +361,7 @@ farm
   Pack other external assets; stills, previews and bakes stay local.
 
 physics
+  Garments, capes, mesh necklaces and curtains: ba bake.physics --kind CLOTH automatically uses GPU keys when supported; ba.cloth.solve({objects,frames,preset}) forces GPU.
   Start with ba fluid presets or ba.fluid.presets() instead of a custom harness.
   Fluid: bake.physics {kind:"FLUID", solver:"GPU", gpu_fluid:{...}} runs Baku's pure-Rust +
   standalone WGSL 3D MAC liquid + 2D thin-film/shallow-water + sparse gas/fire solver; omit solver for Mantaflow.

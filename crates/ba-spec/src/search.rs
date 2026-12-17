@@ -28,6 +28,7 @@ pub fn search<'a>(registry: &'a SpecRegistry, query: &str) -> Vec<&'a CommandSpe
     if let Some(spec) = registry
         .get(bare)
         .or_else(|| registry.get_by_mcp_name(bare))
+        .or_else(|| registry.script_function(bare))
     {
         return vec![spec];
     }
@@ -38,6 +39,7 @@ pub fn search<'a>(registry: &'a SpecRegistry, query: &str) -> Vec<&'a CommandSpe
     let documents: Vec<(&CommandSpec, [Vec<String>; 4])> = registry
         .all()
         .into_iter()
+        .chain(registry.cli_aliases())
         .map(|spec| (spec, fields(spec)))
         .collect();
     let count = documents.len() as f64;

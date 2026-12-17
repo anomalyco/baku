@@ -84,6 +84,7 @@ pub enum Invocation {
     /// "ba fluid <presets|solve|bench>": the standalone pure-Rust + WGSL GPU fluid CLI,
     /// answered locally so it never needs a Blender daemon or `libbaku.so`.
     Fluid(Vec<String>),
+    ClothPresets,
     /// "ba worker join|host|revoke": the render-farm pairing verbs (feature `farm`),
     /// answered before registry dispatch because they are not `ba-spec` commands.
     #[cfg(feature = "farm")]
@@ -389,6 +390,37 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         }
         "session.list" => Invocation::SessionList(rest),
         "extension" | "ext" => Invocation::Extension(rest),
+        "cloth" | "cloth.solve" | "cloth.presets" => {
+            let sub = if command == "cloth" {
+                if rest.is_empty() {
+                    String::new()
+                } else {
+                    rest.remove(0)
+                }
+            } else {
+                command[6..].to_string()
+            };
+            match sub.as_str() {
+                "presets" if rest.is_empty() => Invocation::ClothPresets,
+                "solve" => {
+                    rest.extend([
+                        "--kind".into(),
+                        "CLOTH".into(),
+                        "--solver".into(),
+                        "GPU".into(),
+                    ]);
+                    Invocation::Run {
+                        cmd: "bake.physics".into(),
+                        args: rest,
+                    }
+                }
+                _ => {
+                    return Err(CliError::parse(
+                        "Usage: ba cloth presets | solve [--objects '[\"Coat\"]'] [--gpu_cloth '{\"preset\":\"denim\"}']",
+                    ));
+                }
+            }
+        }
         "fluid" => Invocation::Fluid(rest),
         "rigid" => match rest.first().map(String::as_str) {
             None => Invocation::SubHelp(RIGID_USAGE),
@@ -548,6 +580,9 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "  wetting.bake_uv: {out_dir,format,resolution:8..4096,collider,object} for automatic\n",
             "    liquid receivers; corner_uvs can supply UV triples in collider triangle order.\n"
         ),
+        "cloth" => {
+            "Usage: ba cloth presets | solve [bake.physics options]. See ba describe cloth.solve and ba describe bake.physics.\n"
+        }
         "fluid" => concat!(
             "Usage: ba fluid <presets|solve|bench> [OPTIONS]\n\n",
             "Run the standalone pure-Rust + WGSL GPU fluid solver: no Blender daemon, no Python.\n",

@@ -20,7 +20,7 @@ const BAKE_KINDS: &[&str] = &[
 ];
 
 /// Backends accepted by bake.physics: fluid backends plus rigid-body backends.
-const BAKE_SOLVERS: &[&str] = &["AUTO", "MANTAFLOW", "BULLET", "GPU"];
+const BAKE_SOLVERS: &[&str] = &["AUTO", "MANTAFLOW", "BULLET", "GPU", "BLENDER"];
 /// Backends accepted by rigid.solve.
 const RIGID_SOLVERS: &[&str] = &["AUTO", "BULLET", "GPU"];
 /// Rigid-body solver quality presets.
@@ -84,6 +84,9 @@ pub(crate) fn result_schema() -> Value {
             "requested_objects": {"type": "array", "items": {"type": "string"}, "description": "Object filter from the request; empty means every object."},
             "solver": {"type": "string", "enum": BAKE_SOLVERS},
             "rigid_preset": {"type": "string", "enum": RIGID_PRESETS, "description": "Rigid-body solver preset applied; present when a rigid solve or bake used one (or the GPU solver)."},
+            "gpu_cloth": {"type":"object"},
+            "solver_used":{"type":"string","enum":["GPU","BLENDER"]},
+            "fallback_reason":{"type":"string"},
             "gpu_fluid": {"type": "object"},
             "keys_inserted": {"type": "integer", "minimum": 0, "description": "Keys written by to_keyframes."},
             "keyed_frames": {"type": "integer", "minimum": 0, "description": "Frames sampled by to_keyframes."},
@@ -160,8 +163,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "string",
                         "enum": BAKE_SOLVERS,
                         "default": "MANTAFLOW",
-                        "description": "Backend. kind=FLUID: MANTAFLOW (default) or GPU (Baku pure-Rust + standalone WGSL 3D GPU liquid/smoke/fire solver with real wall adhesion, surface tension, viscosity, anisotropic Marching Cubes, OpenVDB .vdb). kind=RIGIDBODY or RIGID_BODY: AUTO (default), BULLET or GPU. GPU requires to_keyframes:true. AUTO uses Bullet for native caches and unsupported scenes."
+                        "description": "Backend. kind=CLOTH: AUTO (default) uses GPU when supported, otherwise BLENDER. GPU replaces CLOTH with absolute keys in layer order. kind=FLUID: MANTAFLOW (default) or GPU (Baku pure-Rust + standalone WGSL 3D GPU liquid/smoke/fire solver with real wall adhesion, surface tension, viscosity, anisotropic Marching Cubes, OpenVDB .vdb). kind=RIGIDBODY or RIGID_BODY: AUTO (default), BULLET or GPU. GPU requires to_keyframes:true. AUTO uses Bullet for native caches and unsupported scenes."
                     },
+                    "gpu_cloth": cloth_options(),
                     "rigid_preset": rigid_preset_schema(),
                     "gpu_fluid": {
                         "type": "object",
@@ -178,7 +182,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 },
                 CommandExample {
                     params: json!({"objects": ["HeroCloth"], "kind": "CLOTH", "frame_start": 1, "frame_end": 48}),
-                    note: "Bake 48 frames of cloth on one garment".into()
+                    note: "Cloth: GPU keys if supported; BLENDER otherwise".into()
                 },
                 CommandExample {
                     params: json!({"kind": "RIGIDBODY"}),
@@ -418,4 +422,54 @@ fn maps_spec() -> CommandSpec {
         returns_image: false,
         plane: CommandPlane::Scene,
     }
+}
+
+fn cloth_options() -> Value {
+    json!({"type":"object","additionalProperties":false,
+    "description":"Fixed topology. Use ba.cloth.solve({objects,frames,preset}) or ba cloth solve; see cloth.presets. Keyed or shared meshes are copied for playback; the source mesh is retained. Uses scene gravity, fps, Pin or vertex_group_mass and modifier values unless overridden. Bakes absolute keys, disables upstream modifiers and removes CLOTH for portable rendering. Save the result as a new file.",
+    "properties":{
+        "relax_pins":{"type":"boolean","description":"Allow prescribed anchors to yield to the strain limit and contact. Omit for automatic release when fully pinned edges exceed 105% rest length."},
+        "preset":{"type":"string","enum":["cotton_twill","denim","wool_coat","silk","leather","jersey","linen"]},
+        "substeps":{"type":"integer","minimum":8,"maximum":20},
+        "iterations":{"type":"integer","minimum":1,"maximum":2},
+        "wind":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+        "thickness":{"type":"number","description":"Total external contact gap in metres."},
+        "self_distance":{"type":"number","description":"Particle spacing in metres; zero disables self contact."},
+        "budget_mb":{"type":"integer","description":"Combined GPU buffer budget in MiB."}
+    }})
+}
+
+pub fn cloth_functions() -> Vec<CommandSpec> {
+    let mut solve = specs().remove(0);
+    solve.name = "cloth.solve".into();
+    solve.category = "cloth".into();
+    solve.summary="Bake garments, capes, mesh necklaces and curtains on GPU in layer order. ba cloth solve --objects '[\"Coat\"]' or ba.cloth.solve({objects:['Coat'],preset:'wool_coat'}).".into();
+    solve.description = cloth_options()["description"].as_str().unwrap().into();
+    let mut schema = cloth_options();
+    schema["properties"]["frames"] = json!({"type":"integer","minimum":1,"maximum":10000,"description":"Number of frames from frame_start, or the start of the scene. Use instead of frame_end."});
+    for key in ["frame_start", "frame_end", "objects", "overwrite"] {
+        schema["properties"][key] = solve.params_schema["properties"][key].clone();
+    }
+    solve.params_schema = schema;
+    solve.side_effects = "Adds shape keys, disables upstream modifiers and removes CLOTH.".into();
+    solve.examples = vec![CommandExample {
+        params: json!({"objects":["Shirt","Coat"],"preset":"wool_coat"}),
+        note: "Inner garment first".into(),
+    }];
+    let presets = CommandSpec {
+        name: "cloth.presets".into(),
+        category: "cloth".into(),
+        summary: "List physical cloth presets without opening a GPU.".into(),
+        description: "ba cloth presets or ba.cloth.presets()".into(),
+        side_effects: "None.".into(),
+        cost_hint: "Constant.".into(),
+        params_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+        result_schema: json!({"type":"array","items":{"type":"object"}}),
+        examples: vec![],
+        mutating: false,
+        scene_write: crate::schema::SceneWrite::Never,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    };
+    vec![solve, presets]
 }

@@ -497,6 +497,7 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
                 solver["enum"] = json!(["MANTAFLOW", "GPU"]);
             }
             props.remove("rigid_preset");
+            props.remove("gpu_cloth");
         }
         // Full ba_describe documents custom perspectives and opt-in policies.
         // The open schema accepts them without growing every tools/list.
@@ -578,6 +579,11 @@ pub fn output_schema(spec: &CommandSpec) -> Value {
         if spec.name == "scene.validate" {
             props.remove("suppressed_count");
             props.remove("suppressed_codes");
+        }
+        if spec.name == "bake.physics" {
+            props.remove("gpu_cloth");
+            props.remove("solver_used");
+            props.remove("fallback_reason");
         }
         props.remove("kernel_compile_ms");
         props.remove("device_fallback_reason");
