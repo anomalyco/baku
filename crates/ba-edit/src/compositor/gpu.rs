@@ -35,11 +35,13 @@ impl Drop for Pending<'_> {
             && let Some(pool) = pool.as_mut()
         {
             pool.free.push(self.readback.clone());
+            self.gpu.available.notify_all();
         }
     }
 }
 
 pub struct Gpu {
+    available: std::sync::Condvar,
     pool: std::sync::Mutex<Option<Pool>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -137,6 +139,7 @@ impl Gpu {
             )
         });
         Ok(Self {
+            available: Default::default(),
             pool: Default::default(),
             device,
             queue,
@@ -263,16 +266,35 @@ impl Gpu {
     /// Two slots permit the next upload and dispatch before the previous
     /// readback is consumed. A resolution/grade change requires draining both.
     pub fn submit(&self, plan: &Plan, f: &Frame<'_>, cap: u64) -> Result<Pending<'_>> {
+        self.enqueue(plan, f, cap, false)
+    }
+
+    // Export may have more decode workers than slots. Queue pressure must
+    // not pick a different rounding path for the same plate on each run.
+    // Only the internal callers have a separate consumer or finish immediately;
+    // public submit remains nonblocking when a caller owns both tickets.
+    pub(super) fn enqueue(
+        &self,
+        plan: &Plan,
+        f: &Frame<'_>,
+        cap: u64,
+        wait: bool,
+    ) -> Result<Pending<'_>> {
         plan.validate(f)?;
         plan.check_budget(cap)?;
-        let mut guard = self
-            .pool
-            .lock()
-            .map_err(|_| anyhow::anyhow!("compositor unavailable"))?;
-        if guard
-            .as_ref()
-            .is_none_or(|p| p.key != (plan.src, plan.dst, plan.grade))
-        {
+        let unavailable = |_| anyhow::anyhow!("compositor unavailable");
+        let mut guard = self.pool.lock().map_err(unavailable)?;
+        let key = (plan.src, plan.dst, plan.grade);
+        if wait {
+            guard = self
+                .available
+                .wait_while(guard, |pool| {
+                    pool.as_ref()
+                        .is_some_and(|p| p.free.is_empty() || (p.key != key && p.free.len() != 2))
+                })
+                .map_err(unavailable)?;
+        }
+        if guard.as_ref().is_none_or(|p| p.key != key) {
             ensure!(
                 guard.as_ref().is_none_or(|p| p.free.len() == 2),
                 "compositor busy"
@@ -366,5 +388,46 @@ impl Pending<'_> {
             out.copy_from_slice(&px[..3]);
         }
         Ok(Output { image, kernel_ms })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires native wgpu hardware"]
+    fn concurrent_export_workers_share_two_slots() -> Result<()> {
+        let gpu = Gpu::new()?;
+        let plans = [
+            Plan::new([13, 7], [25, 9], Grade::default())?,
+            Plan::new([13, 7], [7, 3], Grade::default())?,
+        ];
+        let frame = Frame {
+            a: &[[0.18, 0.04, 0.01, 1.]; 91],
+            b: &[],
+            blend: Blend::Single,
+        };
+        let gate = std::sync::Barrier::new(6);
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..6)
+                .map(|i| {
+                    let plan = &plans[i % 2];
+                    let (gpu, frame, gate) = (&gpu, &frame, &gate);
+                    scope.spawn(move || -> Result<()> {
+                        gate.wait();
+                        let first = gpu.enqueue(plan, frame, 1 << 20, true)?.finish()?.image;
+                        let second = gpu.enqueue(plan, frame, 1 << 20, true)?.finish()?.image;
+                        assert_eq!(first, second);
+                        assert_eq!([first.width(), first.height()], plan.dst);
+                        Ok(())
+                    })
+                })
+                .collect();
+            for job in jobs {
+                job.join().unwrap()?;
+            }
+            Ok(())
+        })
     }
 }

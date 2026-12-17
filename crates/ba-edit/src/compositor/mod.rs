@@ -329,7 +329,7 @@ impl Prepared {
             GPU.get_or_init(|| Gpu::new().ok())
                 .as_ref()
                 .and_then(|gpu| {
-                    gpu.submit(
+                    gpu.enqueue(
                         &plan,
                         &Frame {
                             a: &a,
@@ -337,6 +337,7 @@ impl Prepared {
                             blend,
                         },
                         1536 << 20,
+                        true,
                     )
                     .ok()
                 })
