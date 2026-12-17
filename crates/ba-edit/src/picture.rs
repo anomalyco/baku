@@ -4,6 +4,7 @@
 use crate::{
     Project, cache,
     codec::{self, Packets, Video},
+    compositor::{Blend, Plan, Prepared},
     model::*,
     paint,
 };
@@ -14,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Read,
     path::Path,
+    sync::Arc,
 };
 
 pub type Renderer<'a> = dyn FnMut(&Frozen, &[i32], &Path) -> Result<()> + 'a;
@@ -32,6 +35,7 @@ pub(crate) struct Cut<'a> {
     // Plate paths must stay readable after lookup, through the last GOP.
     _store_read: Option<fs::File>,
     timeline: &'a Timeline,
+    linear: bool,
     spans: Vec<Span>,
     plates: BTreeMap<String, BTreeMap<i32, Receipt>>,
     images: BTreeMap<String, crate::Blob>,
@@ -69,6 +73,10 @@ impl<'a> Cut<'a> {
         versions: &ba_frames::Versions,
     ) -> Result<Self> {
         let spans = t.spans()?;
+        let mut linear = t.grade.linear()
+            || t.clips
+                .iter()
+                .any(|c| c.transition.is_some_and(|t| matches!(t.kind, Effect::Over)));
         let mut images = BTreeMap::new();
         let mut needed: BTreeMap<&str, BTreeSet<i32>> = BTreeMap::new();
         for s in &spans {
@@ -78,7 +86,12 @@ impl<'a> Cut<'a> {
                     && !images.contains_key(asset_hash)
                 {
                     let a: crate::Asset = project.get_page("media", asset_hash)?;
-                    project.check_blob(&a.blob)?;
+                    let path = project.check_blob(&a.blob)?;
+                    if !linear && a.blob.bytes >= 4 {
+                        let mut header = [0; 4];
+                        fs::File::open(path)?.read_exact(&mut header)?;
+                        linear = header == [0x76, 0x2f, 0x31, 0x01];
+                    }
                     images.insert(asset_hash.clone(), a.blob);
                 }
                 if matches!(
@@ -173,6 +186,7 @@ impl<'a> Cut<'a> {
             project,
             _store_read: store_read,
             timeline: t,
+            linear,
             spans,
             plates,
             images,
@@ -221,7 +235,11 @@ impl<'a> Cut<'a> {
             ordered.push(hash);
         }
         let id = key(
-            "closed-gop:v2",
+            if self.linear {
+                "linear-gop:v1"
+            } else {
+                "closed-gop:v2"
+            },
             &(
                 codec::identity()?,
                 self.timeline.canvas,
@@ -237,7 +255,56 @@ impl<'a> Cut<'a> {
         &self.spans
     }
 
+    fn plan(&self, dst: [u32; 2]) -> Result<Arc<Plan>> {
+        Ok(Arc::new(Plan::new(
+            self.timeline.canvas,
+            dst,
+            self.timeline.grade,
+        )?))
+    }
+
+    fn prepare(&self, s: Span, frame: u32, plan: &Arc<Plan>) -> Result<Prepared> {
+        let src = self.timeline.canvas;
+        let current = self.cell(s.clip, frame)?.linear(self.project, src)?;
+        let (a, b, blend) = if s.join {
+            let t = self.timeline.clips[s.clip]
+                .transition
+                .context("missing join")?;
+            let i = frame - s.at[0];
+            let n = t.left + t.right - 1;
+            let weight = i as f32 / n as f32;
+            let blend = match t.kind {
+                Effect::Dissolve => Blend::Dissolve(weight),
+                Effect::Dip => Blend::Dip(weight),
+                Effect::Wipe => {
+                    Blend::Wipe((u64::from(i) * u64::from(src[0]) / u64::from(n)) as u32)
+                }
+                Effect::Over => Blend::Over,
+            };
+            (
+                self.cell(s.clip - 1, frame)?.linear(self.project, src)?,
+                current,
+                blend,
+            )
+        } else {
+            (current, Vec::new(), Blend::Single)
+        };
+        Ok(Prepared::new(plan.clone(), a, b, blend, self.project.gpu))
+    }
+
     pub(crate) fn source_image(&self, shot: &str, source: i32) -> Result<RgbImage> {
+        if self.linear {
+            let src = self.timeline.canvas;
+            let a = self.source_cell(shot, source)?.linear(self.project, src)?;
+            return Prepared::new(
+                self.plan(src)?,
+                a,
+                Vec::new(),
+                Blend::Single,
+                self.project.gpu,
+            )
+            .finish();
+        }
         let mut image = self
             .source_cell(shot, source)?
             .draw(self.project, self.timeline.canvas)?;
@@ -246,6 +313,9 @@ impl<'a> Cut<'a> {
     }
 
     pub(crate) fn image(&self, s: Span, frame: u32, v: Video) -> Result<RgbImage> {
+        if self.linear {
+            return self.prepare(s, frame, &self.plan(v.size)?)?.finish();
+        }
         let draw = |idx| {
             self.cell(idx, frame)?
                 .draw(self.project, self.timeline.canvas)
@@ -276,10 +346,49 @@ impl<'a> Cut<'a> {
         key("resolved-plates:v1", &self.plates)
     }
 
+    fn linear_segment(
+        &self,
+        s: Span,
+        video: Video,
+        pixels: &[String],
+        plan: &Arc<Plan>,
+    ) -> Result<Packets> {
+        // A rendezvous bounds live source pairs at two. Once the consumer
+        // owns a job the producer can decode and dispatch the next while
+        // readback, conversion to planes and codec submission run in order.
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            let producer = std::thread::Builder::new().spawn_scoped(scope, move || {
+                for i in 0..pixels.len() {
+                    let hold = i > 0 && pixels[i] == pixels[i - 1];
+                    let job = (!hold)
+                        .then(|| self.prepare(s, s.at[0] + i as u32, plan))
+                        .transpose();
+                    if tx.send(job).is_err() {
+                        break;
+                    }
+                }
+            })?;
+            let result = codec::picture_planes(video, pixels.len(), |_| {
+                rx.recv()??
+                    .map(|job| codec::planes(video, &job.finish()?))
+                    .transpose()
+            });
+            drop(rx);
+            producer.join().unwrap();
+            result
+        })
+    }
+
     pub fn playlist(&self, v: Video) -> Result<(Vec<Packets>, Vec<Segment>)> {
         let [w, h] = v.size;
         // Each encoder has its own workers and reference surfaces.
-        let limit = (crate::parallel::workers(u64::from(w) * u64::from(h)) / 2).max(1);
+        let plan = self.linear.then(|| self.plan(v.size)).transpose()?;
+        let limit = if self.linear {
+            1
+        } else {
+            (crate::parallel::workers(u64::from(w) * u64::from(h)) / 2).max(1)
+        };
         let mut recipes = BTreeMap::new();
         let mut jobs = Vec::new();
         let mut indices = Vec::new();
@@ -295,6 +404,9 @@ impl<'a> Cut<'a> {
             let (s, recipe, pixels) = &jobs[i];
             let count = (s.at[1] - s.at[0]) as usize;
             let video = cache::cached(&self.project.state, recipe, || {
+                if let Some(plan) = &plan {
+                    return self.linear_segment(*s, v, pixels, plan);
+                }
                 let draw = |i: usize| {
                     if i > 0 && pixels[i] == pixels[i - 1] {
                         return Ok(None);
@@ -364,6 +476,74 @@ impl Cell<'_> {
             Self::Card(text, ink, bg, closed) => key("font8x8:v1", &(text, ink, bg, closed)),
             Self::Plate(r) => Ok(r.pixels.clone()),
         }
+    }
+
+    fn linear(self, p: &Project, size: [u32; 2]) -> Result<Vec<[f32; 4]>> {
+        use image::DynamicImage;
+        let image = match self {
+            Self::Image(blob) => {
+                let data = fs::read(p.media(&blob.path)?)?;
+                ensure!(
+                    blake3::hash(&data).to_hex().as_str() == blob.blake3,
+                    "changed bin image"
+                );
+                image::load_from_memory(&data)?
+            }
+            Self::Plate(r) => {
+                let data = fs::read(p.store.blob(r)?)?;
+                ensure!(
+                    sha256(&data) == r.blob,
+                    "source frame changed during encode"
+                );
+                image::load_from_memory_with_format(&data, image::ImageFormat::Png)?
+            }
+            other => DynamicImage::ImageRgb8(other.draw(p, size)?),
+        };
+        ensure!(
+            [image.width(), image.height()] == size,
+            "source raster differs from sequence"
+        );
+        let exr = matches!(
+            image,
+            DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_)
+        );
+        if !exr && image.color().bits_per_pixel() <= u16::from(image.color().channel_count()) * 8 {
+            let dec = &paint::tables().0;
+            return Ok(image
+                .into_rgba8()
+                .pixels()
+                .map(|p| {
+                    let [r, g, b, a] = p.0;
+                    let a = f32::from(a) / 255.;
+                    [
+                        dec[r as usize] * a,
+                        dec[g as usize] * a,
+                        dec[b as usize] * a,
+                        a,
+                    ]
+                })
+                .collect());
+        }
+        let mut data = image.into_rgba32f().into_raw();
+        for pixel in data.as_chunks_mut::<4>().0 {
+            if exr {
+                // OpenEXR stores associated RGB (including possible emission at alpha zero).
+                ensure!(
+                    pixel.iter().all(|v| v.is_finite()) && (0.0..=1.).contains(&pixel[3]),
+                    "invalid EXR pixel"
+                );
+            } else {
+                let a = pixel[3];
+                for v in &mut pixel[..3] {
+                    *v = a * if *v <= 0.04045 {
+                        *v / 12.92
+                    } else {
+                        ((*v + 0.055) / 1.055).powf(2.4)
+                    };
+                }
+            }
+        }
+        Ok(bytemuck::allocation::cast_slice_box(data.into_boxed_slice()).into_vec())
     }
 
     fn draw(self, p: &Project, size: [u32; 2]) -> Result<RgbImage> {

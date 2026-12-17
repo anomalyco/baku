@@ -6,6 +6,11 @@ license.workspace = true
 
 [dependencies]
 exr.workspace = true
+wgpu = "30"
+bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
+glam = "0.30"
+pollster = "0.4"
+rayon = "1"
 ba-frames = { path = "../ba-frames" }
 ba-imaging = { path = "../ba-imaging" }
 serde.workspace = true
@@ -14,7 +19,7 @@ anyhow.workspace = true
 blake3 = "1"
 sha2.workspace = true
 tempfile.workspace = true
-image.workspace = true
+image = { workspace = true, features = ["exr"] }
 libloading = "0.9"
 libc.workspace = true
 ebur128 = "0.1.11"

@@ -10,6 +10,7 @@ use std::path::Path;
 #[serde(deny_unknown_fields)]
 struct Request {
     action: String,
+    gpu: Option<bool>,
     rev: Option<u64>,
     id: Option<String>,
     #[serde(default = "empty")]
@@ -189,6 +190,7 @@ fn operation(op: &str) -> Result<Value> {
 
 pub fn request(project: &Path, input: Value) -> Result<Value> {
     let Request {
+        gpu,
         action,
         rev,
         id,
@@ -214,7 +216,7 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
         }
         return Ok(help());
     }
-    let p = Project::open(project)?;
+    let p = Project::open(project)?.with_gpu(gpu.unwrap_or(true));
     match action.as_str() {
         "summary" | "project.open" | "project.summary" => {
             let Inspect { scene, media } = from_value(args)?;

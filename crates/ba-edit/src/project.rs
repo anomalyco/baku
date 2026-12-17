@@ -248,6 +248,7 @@ enum Action {
 
 #[derive(Clone, Debug)]
 pub struct Project {
+    pub(crate) gpu: bool,
     pub(crate) root: PathBuf,
     pub(crate) state: PathBuf,
     pub(crate) store: ba_frames::Store,
@@ -274,9 +275,19 @@ impl Project {
         let state = root.join(".baku-edit");
         let store = ba_frames::Store::from_env()
             .unwrap_or_else(|| ba_frames::Store::new(state.join("source")));
-        let project = Self { root, state, store };
+        let project = Self {
+            root,
+            state,
+            store,
+            gpu: true,
+        };
         project.check_layout()?;
         Ok(project)
+    }
+    /// Disable hardware probing for CPU-only workers. This is not persisted.
+    pub fn with_gpu(mut self, enabled: bool) -> Self {
+        self.gpu = enabled;
+        self
     }
     pub fn with_store(mut self, store: ba_frames::Store) -> Self {
         self.store = store;

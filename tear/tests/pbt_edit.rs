@@ -18,6 +18,7 @@ fn grade(n: i32) -> Op {
     Op::Grade {
         grade: Grade {
             exposure_milli_ev: n,
+            ..Default::default()
         },
     }
 }

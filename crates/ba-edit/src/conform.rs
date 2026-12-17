@@ -15,6 +15,8 @@ use std::{collections::BTreeMap, fs, path::Path};
 pub(crate) struct Conform {
     #[serde(default)]
     rate: Rate,
+    #[serde(default)]
+    grade: crate::Grade,
     canvas: Option<[u32; 2]>,
     clips: Vec<Placement>,
     audio: Option<Audio>,
@@ -166,6 +168,7 @@ impl Conform {
     pub(crate) fn timeline(self, project: &Project) -> Result<Timeline> {
         let mut cut = Timeline {
             rate: self.rate,
+            grade: self.grade,
             canvas: self.canvas.unwrap_or([1920, 1080]),
             ..Default::default()
         };

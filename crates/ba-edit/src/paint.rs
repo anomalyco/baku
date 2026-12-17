@@ -78,6 +78,9 @@ pub fn transition(a: RgbImage, b: RgbImage, kind: Effect, i: u32, n: u32) -> Res
     ensure!(n >= 2, "transition length {n} < 2");
     ensure!(i < n, "frame {i} outside 0..{n}");
     ensure!(a.dimensions() == b.dimensions(), "frame size mismatch");
+    if matches!(kind, Effect::Over) {
+        return Ok(b);
+    }
     if i == 0 || i == n - 1 {
         return Ok(if i == 0 { a } else { b });
     }
@@ -85,6 +88,7 @@ pub fn transition(a: RgbImage, b: RgbImage, kind: Effect, i: u32, n: u32) -> Res
     let t = i as f32 / (n - 1) as f32;
     let mut out = RgbImage::new(w, h);
     match kind {
+        Effect::Over => unreachable!(),
         Effect::Dissolve => blend(&mut out, &a, &b, 1.0 - t, t),
         Effect::Dip if t <= 0.5 => blend(&mut out, &a, &b, 1.0 - 2.0 * t, 0.0),
         Effect::Dip => blend(&mut out, &a, &b, 0.0, 2.0 * t - 1.0),
@@ -112,7 +116,7 @@ fn blend(out: &mut RgbImage, a: &RgbImage, b: &RgbImage, wa: f32, wb: f32) {
     }
 }
 
-fn tables() -> &'static ([f32; 256], [u8; LUT]) {
+pub(crate) fn tables() -> &'static ([f32; 256], [u8; LUT]) {
     static TABLES: OnceLock<([f32; 256], [u8; LUT])> = OnceLock::new();
     TABLES.get_or_init(|| {
         let mut dec = [0.0; 256];

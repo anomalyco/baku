@@ -333,6 +333,13 @@ each (`FARM_CASES` and `MBT_RUNS` override the counts). No physical GPU is neede
   a valid legacy `initialize` still negotiates without metadata, keeps metadata-free calls, and
   a malformed modern request never changes the era.
 
+### P-EDIT-GPU linear mastering (`tests/pbt_edit_gpu.rs`)
+
+- **P-EDIT-GPU-1** Every sRGB code round trips. Dissolves and dips preserve endpoints; invalid budgets and rasters fail.
+- **P-EDIT-GPU-2** Neutral AgX ramps are monotone. Normalized bloom preserves constant radiance and a high threshold is a no-op.
+- **P-EDIT-GPU-3** Two native readbacks in reverse order match CPU to one code across grades and odd sizes; repeating each frame is exact. Skips without hardware.
+
+
 ### P-EDIT portable editing, frame reuse and delivery (`tests/pbt_edit.rs`)
 
 From the repository root, set `BAKU_LIB_DIR` to the matching Blender SDK and

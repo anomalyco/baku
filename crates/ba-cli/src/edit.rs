@@ -23,7 +23,7 @@ Each stem starts at record sample zero."#;
 const USAGE: &str = "Usage: ba edit <action> [flags]
 Actions: conform, init, summary, get (show), apply, undo, redo, snapshot.save, snapshot.restore,
   snapshot.diff, deltas, build, verify, sheet, index, export
-Flags: --project DIR|project.json (.), --rev N, --id KEY, --ops JSON|@FILE|-, --args JSON|@FILE|-,
+Flags: --gpu auto|true|false (build, conform, export), --project DIR|project.json (.), --rev N, --id KEY, --ops JSON|@FILE|-, --args JSON|@FILE|-,
   --rate NUM/DEN, --size WxH, --range START:END, --timeline JSON|@FILE|-, --limit N, --after N,
   --cursor TOKEN, --shot ID, --sequence NAME, --media ID, --scene ID, --name LABEL, --other LABEL
 Open take: ba edit export --project reel --out DIR [--format take] [--rev N]
@@ -89,7 +89,9 @@ fn request(tokens: &[String]) -> Result<Option<(PathBuf, Value)>, CliError> {
             return Err(bad(format!("unexpected argument '{token}'")));
         };
         let (name, inline) = flag.split_once('=').unwrap_or((flag, ""));
-        let value = if action == "export" && name == "audio-only" {
+        let value = if flag == "gpu" && tokens.get(i + 1).is_none_or(|s| s.starts_with("--")) {
+            Some("true".to_owned())
+        } else if action == "export" && name == "audio-only" {
             if flag != name {
                 return Err(bad("--audio-only takes no value"));
             }
@@ -168,7 +170,18 @@ fn request(tokens: &[String]) -> Result<Option<(PathBuf, Value)>, CliError> {
     if first.eq_ignore_ascii_case("conform") {
         args = json!({"conform": args});
     }
+    let gpu = match flags.remove("gpu").as_deref() {
+        None => None,
+        Some(_) if !matches!(action.as_str(), "build" | "export") => {
+            return Err(bad("--gpu requires build, conform or export"));
+        }
+        Some(s) if s.eq_ignore_ascii_case("auto") => None,
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => return Err(bad("--gpu requires auto, true or false")),
+    };
     let input = compact(json!({
+        "gpu":gpu,
         "action": action,
         "rev": flags.remove("rev").map(|v| number(&v, "rev")).transpose()?,
         "id": flags.remove("id"),
@@ -242,7 +255,9 @@ fn export(project: PathBuf, mut input: Value) -> Result<Value, CliError> {
     if !args.audio_only && !args.stems.is_empty() {
         return Err(bad("--stem and --stems require --audio-only"));
     }
-    let p = ba_edit::Project::open(project).map_err(failure)?;
+    let p = ba_edit::Project::open(project)
+        .map_err(failure)?
+        .with_gpu(input["gpu"].as_bool().unwrap_or(true));
     let rev = input["rev"].as_u64();
     if args.audio_only {
         p.export_audio(&args.out, rev, &args.stems)
