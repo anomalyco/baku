@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, Read, Write};
 
+pub mod playback;
+
 pub const ALPN: &[u8] = b"baku/session-watch/1";
 pub const SCHEMA: &str = "baku.scene-delta/1";
 pub const HEADER: usize = 4 << 20;
@@ -42,6 +44,16 @@ pub enum Query {
     },
     #[serde(rename = "scene.set_frame")]
     SetFrame { session: String, frame: i32 },
+    #[serde(rename = "scene.playback_pack")]
+    PlaybackPack {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_start: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_end: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_skin: Option<bool>,
+    },
     #[serde(rename = "scene.preview")]
     Preview {
         session: String,
@@ -58,6 +70,7 @@ impl Query {
             | Self::ExtList { session }
             | Self::ExtPanel { session, .. }
             | Self::ExtInvoke { session, .. }
+            | Self::PlaybackPack { session, .. }
             | Self::Watch { session, .. }
             | Self::Preview { session, .. } => Some(session),
         }
@@ -73,6 +86,17 @@ impl Query {
 
     pub fn valid(&self) -> bool {
         match self {
+            Self::PlaybackPack {
+                frame_start,
+                frame_end,
+                include_skin,
+                ..
+            } => playback::Range {
+                frame_start: *frame_start,
+                frame_end: *frame_end,
+                include_skin: *include_skin,
+            }
+            .valid(),
             Self::SetFrame { frame, .. } => (-1_048_574..=1_048_574).contains(frame),
             Self::List {} | Self::ExtList { .. } => true,
             Self::ExtPanel { id, selection, .. } => {
@@ -120,6 +144,19 @@ impl Frame {
             || (header.get("meshes").is_some() && header.get("png_bytes").is_some())
         {
             return Err(invalid());
+        }
+        if header.get("binary_bytes").is_some() || header["schema"] == playback::SCHEMA {
+            if ["meshes", "png_bytes", "idle", "error"]
+                .iter()
+                .any(|k| header.get(k).is_some())
+            {
+                return Err(invalid());
+            }
+            return Ok(vec![
+                playback::Layout::from_header(header)
+                    .ok_or_else(invalid)?
+                    .bytes,
+            ]);
         }
         let mut lengths = vec![];
         let mut total = 0;
@@ -172,7 +209,11 @@ pub fn method(cmd: &str) -> bool {
     session_call(cmd)
         || matches!(
             cmd,
-            "session.list" | "session.watch" | "scene.snapshot" | "scene.preview"
+            "session.list"
+                | "session.watch"
+                | "scene.snapshot"
+                | "scene.preview"
+                | "scene.playback_pack"
         )
 }
 

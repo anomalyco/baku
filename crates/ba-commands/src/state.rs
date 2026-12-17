@@ -91,6 +91,11 @@ pub fn session_dir(scratch: &std::path::Path, session_id: &str) -> PathBuf {
 }
 
 impl SessionState {
+    /// Compare before and after a dispatch to invalidate playback on ordinary scene writes too.
+    pub fn producer_generation(&self) -> u64 {
+        self.producer_generation
+    }
+
     /// A session whose snapshot dir is [`session_dir`] in this process's scratch folder
     /// (`ba_protocol::platform::scratch_dir`).
     pub fn new(session_id: impl Into<String>) -> Self {

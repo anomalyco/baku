@@ -92,6 +92,10 @@ fn scene(stream: &mut ba_protocol::transport::Stream) -> Result<Frame> {
 }
 
 async fn remote(ep: &Endpoint, addr: &EndpointAddr, q: &Query) -> Result<Value> {
+    Ok(remote_frame(ep, addr, q).await?.header)
+}
+
+async fn remote_frame(ep: &Endpoint, addr: &EndpointAddr, q: &Query) -> Result<Frame> {
     let conn = ep.connect(addr.clone(), ba_protocol::watch::ALPN).await?;
     let (mut tx, mut rx) = conn.open_bi().await?;
     tx.write_all(&serde_json::to_vec(q)?).await?;
@@ -99,8 +103,8 @@ async fn remote(ep: &Endpoint, addr: &EndpointAddr, q: &Query) -> Result<Value> 
     let bytes = rx.read_to_end(ba_protocol::watch::HEADER).await?;
     let mut data = &bytes[..];
     loop {
-        let h = Frame::read(&mut data)?.header;
-        if h["idle"] != true {
+        let h = Frame::read(&mut data)?;
+        if h.header["idle"] != true {
             return Ok(h);
         }
     }
@@ -262,6 +266,27 @@ async fn extension_session_round_trip() -> Result<()> {
     .await?;
     assert_eq!(snapshot["cameras"], first.header["cameras"]);
     assert_eq!(snapshot["outliner"], first.header["outliner"]);
+    let pack = Query::PlaybackPack {
+        session: SESSION.into(),
+        frame_start: None,
+        frame_end: Some(3),
+        include_skin: None,
+    };
+    let direct = ba_ui_rpc::playback_pack(&rt, None, &pack)?;
+    assert_eq!(
+        direct.header["schema"],
+        ba_ui_rpc::playback::SCHEMA,
+        "{}",
+        direct.header
+    );
+    assert_eq!(direct.header["scene_revision"], snapshot["scene_revision"]);
+    assert_eq!(direct.header["frame_count"], 3);
+    assert!(!direct.buffers[0].is_empty());
+    for peer in [&inspect, &control] {
+        let via_peer = remote_frame(peer, &addr, &pack).await?;
+        assert_eq!(via_peer.header, direct.header);
+        assert_eq!(via_peer.buffers, direct.buffers);
+    }
     // Existing local observer capabilities still authorize reads only.
     use std::io::Write;
     let path = farm::watch_path(&rt);
@@ -320,6 +345,15 @@ async fn extension_session_round_trip() -> Result<()> {
     let moved = scene(&mut watch)?;
     assert_eq!(moved.header["frame"], 17);
     assert_eq!(moved.header["revision"], 3);
+    let current = ba_ui_rpc::playback_pack(&rt, None, &pack)?;
+    assert_eq!(
+        current.header["scene_revision"],
+        moved.header["scene_revision"]
+    );
+    assert_ne!(
+        current.header["scene_revision"],
+        direct.header["scene_revision"]
+    );
     let brief = |text: &str| Query::ExtInvoke {
         session: SESSION.into(),
         id: ID.into(),

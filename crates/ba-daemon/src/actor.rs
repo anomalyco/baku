@@ -307,9 +307,18 @@ fn drain_jobs(actor: &mut Actor, shared: &Shared) {
             break;
         };
         actor.refresh_config(shared);
+        let before = actor.state.producer_generation();
         actor.run_job(job);
+        if actor.state.producer_generation() != before {
+            scene_changed(shared);
+        }
         shared.publish_config(&actor.config);
     }
+}
+
+fn scene_changed(shared: &Shared) {
+    *shared.scene_revision.lock().unwrap() += 1;
+    shared.changed.notify_all();
 }
 
 fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
@@ -380,6 +389,7 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         command: req.cmd.clone(),
         since: Instant::now(),
     });
+    let before = actor.state.producer_generation();
     let resp = if gone.load(Ordering::SeqCst) {
         let error = CommandError::new(
             ErrorCode::JobCancelled,
@@ -416,9 +426,10 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         })
     };
     *shared.running.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    if resp.ok && matches!(work, Work::Invoke(_) | Work::SetFrame(_)) {
-        *shared.scene_revision.lock().unwrap() += 1;
-        shared.changed.notify_all();
+    if (resp.ok && matches!(work, Work::Invoke(_) | Work::SetFrame(_)))
+        || (matches!(work, Work::Command(_)) && before != actor.state.producer_generation())
+    {
+        scene_changed(shared);
     }
     shared.publish_config(&actor.config);
     let _ = reply.send(resp);
@@ -520,7 +531,7 @@ pub(crate) fn run(
         {
             let revision = *shared.scene_revision.lock().unwrap();
             let result = cmd_jobs::with_request_cancel(request.gone, || {
-                actor.observe(request.samples, revision)
+                actor.observe(request.read, revision)
             });
             let _ = request.reply.send(result);
         }
@@ -676,13 +687,18 @@ pub(crate) fn run(
 impl Actor {
     fn observe(
         &mut self,
-        samples: Option<u8>,
+        read: crate::observe::Read,
         revision: u64,
     ) -> Result<crate::observe::Sample, String> {
         use crate::observe::Sample;
         use ba_commands::render_executor::{self, Operation};
         ba_commands::eval::flush(&self.engine, &mut self.state).map_err(|e| e.to_string())?;
-        if let Some(samples) = samples {
+        if let crate::observe::Read::Pack(range) = read {
+            self.playback.invalidate();
+            let (header, bytes) = handlers::playback::capture(&self.engine, range, revision)?;
+            return Ok(Sample::Pack(header, bytes));
+        }
+        if let crate::observe::Read::Preview(samples) = read {
             self.playback.invalidate();
             let names = self.handlers.names();
             let mut ctx = CommandContext {

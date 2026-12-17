@@ -137,3 +137,74 @@ fn playback_cursors() {
     .title("coalesced frames preserve late and slow subscribers' independent histories")
     .check();
 }
+
+/// Every chunk is independently addressable. Reconstruct the full transform
+/// and visibility streams across arbitrary split points and padding lengths.
+#[tear_pbt::test(profile = "pr")]
+fn playback_pack_chunks() {
+    use ba_protocol::watch::{
+        Frame,
+        playback::{Layout, Range, SCHEMA},
+    };
+    fn check(ops: Vec<u8>) {
+        let frames = ops.len();
+        let n = usize::from(ops[0] % 7) + 1;
+        let split = 1 + usize::from(ops[1]) % (frames - 1);
+        let mut actual = vec![];
+        for (start, end) in [(0, split), (split, frames)] {
+            let range = Range {
+                frame_start: Some(start as i32 + 1),
+                frame_end: Some(end as i32),
+                include_skin: None,
+            };
+            assert_eq!(range.resolve(1, frames as i32).unwrap().2, start == 0);
+            let layout = Layout::new(end - start, n, 0, 0, 0).unwrap();
+            assert_eq!(layout.camera_lenses % 4, 0);
+            let mut bytes = vec![0; layout.bytes];
+            for (f, &v) in ops[start..end].iter().enumerate() {
+                for i in 0..n {
+                    let p = f * n + i;
+                    bytes[p * 64 + 48..p * 64 + 52]
+                        .copy_from_slice(&(v as f32 + i as f32).to_le_bytes());
+                    bytes[layout.visibility + p] = v & 1;
+                }
+            }
+            let objects: Vec<_> = (0..n)
+                .map(|i| json!({"name":i.to_string(),"index":i}))
+                .collect();
+            let mut h = json!({"schema":SCHEMA,"frame_start":start+1,"frame_end":end,"frame_count":end-start,
+                "animated_objects":objects,"animated_cameras":[],"armatures":[],"skinned_meshes":[],
+                "offsets":layout,"binary_bytes":bytes.len()});
+            let mut wire = Vec::new();
+            Frame {
+                header: h.clone(),
+                buffers: vec![bytes],
+            }
+            .write(&mut wire)
+            .unwrap();
+            let decoded = Frame::read(&mut &wire[..]).unwrap();
+            let b = &decoded.buffers[0];
+            for p in 0..(end - start) * n {
+                let off = p * 64 + 48;
+                actual.push((
+                    f32::from_le_bytes(b[off..off + 4].try_into().unwrap()),
+                    b[64 * n * (end - start) + p],
+                ));
+            }
+            h["offsets"]["visibility"] = json!(layout.visibility + 1);
+            assert!(Frame::lengths(&h).is_err());
+        }
+        let expected = ops
+            .iter()
+            .flat_map(|&v| (0..n).map(move |i| (v as f32 + i as f32, v & 1)))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
+    property(r#gen::vec(r#gen::u8_range(0..=255), 3..=90), |_, ops| {
+        check(ops)
+    })
+    .seed(0x5041_434b_0001)
+    .property_id("P-PLAYBACK-PACK")
+    .title("aligned playback chunks preserve samples and reject invalid offsets")
+    .check();
+}

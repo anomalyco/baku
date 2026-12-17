@@ -403,3 +403,168 @@ fn panel_probe_epoch_distinguishes_reads_from_rolled_back_writes() {
         }
     });
 }
+
+#[test]
+fn playback_pack_matches_evaluated_skin_and_bone_parent() {
+    use ba_commands::handlers::{jobs, playback};
+    use ba_protocol::watch::playback::{Layout, Range};
+    use glam::{Mat4, Vec3};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    fn row<const N: usize>(bytes: &[u8], at: usize) -> [f32; N] {
+        std::array::from_fn(|i| {
+            f32::from_le_bytes(bytes[at + 4 * i..at + 4 * i + 4].try_into().unwrap())
+        })
+    }
+    shared_engine(|eng| {
+        setup(
+            eng,
+            r#"
+            C.scene.frame_end=20;
+            bpy.ops.object.armature_add({location:[2,-1,0.5],rotation:[0.1,0.2,0.3]});
+            const rig=C.object;
+            bpy.ops.object.mode_set({mode:"EDIT"});
+            const second=rig.data.edit_bones.new("Second");
+            second.head=[0.5,0,1];second.tail=[1,0.4,2];
+            bpy.ops.object.mode_set({mode:"OBJECT"});
+            for (let p of rig.pose.bones) {
+                p.rotation_mode="XYZ";
+                p.keyframe_insert("rotation_euler",{frame:1});
+                p.rotation_euler.y=p.name=="Second"?-0.8:1.4;
+                p.rotation_euler.x=0.3;
+                p.keyframe_insert("rotation_euler",{frame:20});
+            }
+            bpy.ops.mesh.primitive_cube_add({location:[-0.7,0.6,1.5],rotation:[-0.3,0.2,0.6]});
+            const skin=C.object;skin.name="Skin";
+            skin.vertex_groups.new({name:"Bone"});skin.vertex_groups.new({name:"Second"});
+            bulk.vertex_groups({object:"Skin",groups:[
+                {name:"Bone",weights:new Float32Array([1,1,0.7,0.5,0.3,0.2,0.1,0])},
+                {name:"Second",weights:new Float32Array([0,0,0.3,0.5,0.7,0.8,0.9,1])}
+            ]});
+            skin.modifiers.new("Armature","ARMATURE").object=rig;
+            skin.modifiers.new("Off","BEVEL").show_viewport=false;
+            bpy.ops.mesh.primitive_cube_add({});
+            const prop=C.object;prop.name="Prop";
+            prop.parent=rig;prop.parent_type="BONE";prop.parent_bone="Second";
+            prop.modifiers.new("On","BEVEL");
+            bpy.ops.object.camera_add({});
+            C.object.data.keyframe_insert("lens",{frame:1});
+            C.object.data.lens=75;C.object.data.keyframe_insert("lens",{frame:20});
+            C.scene.frame_set(7);
+        "#,
+        );
+        eng.rna_set_f64("scene.frame_subframe", 0.25).unwrap();
+        eng.depsgraph_update().unwrap();
+        let state = || {
+            [
+                "scene.frame_current",
+                "scene.frame_subframe",
+                r#"scene.objects["Skin"].modifiers["Armature"].show_viewport"#,
+                r#"scene.objects["Skin"].modifiers["Off"].show_viewport"#,
+                r#"scene.objects["Prop"].modifiers["On"].show_viewport"#,
+            ]
+            .map(|p| eng.rna_get_json(p).unwrap())
+        };
+        let original = state();
+        let before = watch::capture().unwrap();
+        let (h, b) = playback::capture(eng, Range::default(), 42).unwrap();
+        assert_eq!(original, state());
+        assert_eq!(h["scene_revision"], 42);
+        assert_eq!(h["frame_count"], 20);
+        let layout = Layout::from_header(&h).unwrap();
+        assert_eq!(layout.bytes, b.len());
+        assert_eq!(h["armatures"][0]["bone_count"], 2);
+        let skin = &h["skinned_meshes"][0];
+        assert_eq!(skin["mesh_hash"], before.objects["Skin"]["mesh_hash"]);
+        assert_eq!(skin["vertex_count"], 8);
+        assert_eq!(before.meshes, watch::capture().unwrap().meshes);
+        for (start, end) in [(1, 10), (11, 20)] {
+            let (ch, cb) = playback::capture(
+                eng,
+                Range {
+                    frame_start: Some(start),
+                    frame_end: Some(end),
+                    include_skin: None,
+                },
+                42,
+            )
+            .unwrap();
+            assert_eq!(ch["include_skin"], start == 1);
+            assert_eq!(
+                ch["skinned_meshes"].as_array().unwrap().len(),
+                usize::from(start == 1)
+            );
+            let c = Layout::from_header(&ch).unwrap();
+            let at = layout.bone_palettes + (start - 1) as usize * 128;
+            assert_eq!(&cb[c.bone_palettes..c.skin_joints], &b[at..at + 1280]);
+        }
+        assert!(
+            playback::capture(
+                eng,
+                Range {
+                    frame_start: Some(21),
+                    ..Default::default()
+                },
+                42
+            )
+            .is_err()
+        );
+        // Cancel after the modifiers have been disabled, before sampling.
+        let err = jobs::with_request_cancel(Arc::new(AtomicBool::new(true)), || {
+            playback::capture(
+                eng,
+                Range {
+                    include_skin: Some(false),
+                    ..Default::default()
+                },
+                42,
+            )
+        })
+        .unwrap_err();
+        assert!(err.contains("cancelled"));
+        assert_eq!(original, state());
+        let objects = h["animated_objects"].as_array().unwrap();
+        let prop = objects.iter().position(|o| o["name"] == "Prop").unwrap();
+        let mut max_error = 0f32;
+        for frame in [1, 10, 20] {
+            eng.scene_set_frame(frame).unwrap();
+            let evaluated = watch::capture().unwrap();
+            let f = (frame - 1) as usize;
+            let matrix = |name: &str| {
+                Mat4::from_cols_array(
+                    &serde_json::from_value(evaluated.objects[name]["matrix_world"].clone())
+                        .unwrap(),
+                )
+            };
+            assert_eq!(
+                row::<16>(&b, 64 * (f * objects.len() + prop)),
+                matrix("Prop").to_cols_array()
+            );
+            assert_eq!(
+                row::<2>(&b, layout.camera_lenses + 8 * f)[0],
+                evaluated.scene["cameras"][0]["lens_mm"].as_f64().unwrap() as f32
+            );
+            let mesh = &evaluated.meshes[evaluated.objects["Skin"]["mesh_hash"].as_str().unwrap()];
+            for i in 0..8 {
+                let mut m = Mat4::ZERO;
+                for (k, w) in row::<4>(&b, layout.skin_weights + i * 16)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let off = layout.skin_joints + i * 8 + k * 2;
+                    let joint = u16::from_le_bytes(b[off..off + 2].try_into().unwrap()) as usize;
+                    m += Mat4::from_cols_array(&row(
+                        &b,
+                        layout.bone_palettes + 64 * (2 * f + joint),
+                    )) * w;
+                }
+                let p = Vec3::from_array(row(&b, layout.rest_positions + i * 12));
+                let expected =
+                    matrix("Skin").transform_point3(Vec3::from_array(row(mesh, 8 + 12 * i)));
+                max_error = max_error.max(m.transform_point3(p).distance(expected));
+            }
+        }
+        eprintln!("Max world vertex error {} mm", max_error * 1000.);
+        assert!(max_error < 1e-3);
+    });
+}

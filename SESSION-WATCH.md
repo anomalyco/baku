@@ -206,6 +206,81 @@ geometry outside the evaluated mesh.
 appear on the visible meshes in `objects`; mesh deltas keep their original
 semantics. Replace `outliner` and `cameras` as whole arrays when present.
 
+## Offline timeline sampling: `baku.playback-pack/1`
+
+Use `scene.playback_pack` to drive a viewer from memory without a frame RPC
+on each tick. It uses the snapshot socket and inspect grant (including paired
+peers with control). Rust clients can use `ba_ui_rpc::playback_pack` with
+`Query::PlaybackPack`. Each request returns one self-contained time range;
+the client decides when to request the next range.
+
+```json
+{"cmd":"scene.playback_pack","params":{"session":"shot","frame_start":1,"frame_end":60,"include_skin":true}}
+{"cmd":"scene.playback_pack","params":{"session":"shot","frame_start":61,"frame_end":120}}
+```
+
+Endpoints are inclusive and default independently to the scene endpoints.
+Request at most 4,096 frames within the scene per call. `include_skin`
+defaults to true when starting at the scene start, false otherwise. Explicitly
+set it for a cold start in the middle. The actor samples a request as a unit;
+use smaller chunks for interactivity. Closing the connection cancels sampling.
+
+Start with a snapshot. Match its `scene_revision` to the pack and to each
+subsequent chunk. This is the session's scene change counter, distinct from
+the subscription-local `revision`. Discard cached packs after a change or
+reconnect. No seek receipt or delta is generated for the temporary samples.
+
+Read the usual JSON frame, skipping `idle`, then exactly `binary_bytes` bytes
+(max 128 MiB). The header gives `schema`, `scene_revision`, `frame_start`,
+`frame_end`, `frame_count` F, `fps`, `include_skin`, `offsets` and these tables:
+
+* `animated_objects` (O): `{name,index}`. Includes cameras, armatures,
+  bone children and any transform or visibility differing from the snapshot.
+  Start each chunk from the snapshot and resolve by `name`, not the index
+  from a previous chunk. A constant track can be absent in one chunk.
+* `animated_cameras` (C): `{name,index}` in lens order. `index` points to the
+  **object** transform. Projection type and sensor metadata are in the snapshot.
+* `armatures`: `{name,bone_count,bone_names}` in palette order. B is the sum
+  of deform bone counts. Joint numbers are local to the indicated armature.
+* `skinned_meshes` (empty when skin omitted): `{object_name,mesh_hash,
+  armature_index,vertex_count,bind_world_matrix,mesh_to_armature,joints_offset,
+  weights_offset,positions_offset,normals_offset,preserve_volume}`. Match name
+  and hash against the current visible snapshot. V is the total vertex count
+  across these records. All offsets are **bytes from the beginning of the
+  binary payload**. `offsets.bytes == binary_bytes`.
+
+| `offsets` key | Little-endian data in order |
+| --- | --- |
+| `transforms` | `f32[F][O][16]` world matrices, column-major |
+| `visibility` | `u8[F][O]` (1 visible), then zero padding to 4 bytes |
+| `camera_lenses` | `f32[F][C][2]` lens mm, ortho scale |
+| `bone_palettes` | `f32[F][B][16]` column-major world skin matrices |
+| `skin_joints` | `u16[V][4]` |
+| `skin_weights` | `f32[V][4]` normalized strongest four deform groups |
+| `rest_positions` | `f32[V][3]` XYZ in armature-local bind space |
+| `rest_normals` | `f32[V][3]` normals in the same space |
+
+Use the snapshot's triangle indices, **not** a loop-expanded vertex stream.
+Rest geometry is evaluated with Armature disabled. `mesh_to_armature` is
+`inverse(armature_world) * bind_world_matrix` at capture. It is baked into
+the local positions (inverse transpose for normals) so meshes with different
+origins share one palette. Each matrix is `armature_world * matrix_channel`,
+including the inverse bone rest transform. Append the armature world matrix
+to a rig's palette at local slot `bone_count` for unweighted vertices. Then
+`world_position = sum(weights[i] * palette[joints[i]]) * vec4(rest_position,1)`.
+If a mesh moves independently of its rig, first transform the rest position
+by `inverse(rig_world(t)) * mesh_world(t) * inverse(mesh_to_armature)`.
+
+This is linear blend playback of the snapshot's geometry. It does not bake
+per-frame geometry, simulation, shape key or modifier changes. Preserve-volume
+(`preserve_volume:true`), segmented bones and more than four influences are
+approximations. Changing topology across the bind read, multiple armatures,
+modifier masks and envelopes are rejected. Use `include_skin:false` for
+transform and palette sampling alone. Keep using evaluated snapshots for
+exact non-linear geometry.
+
+## Extension panel details
+
 ### `baku.panel/1`
 
 Optional `extension.json` member:

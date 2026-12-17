@@ -16,7 +16,9 @@ pub mod uv_layout;
 pub(crate) use scene::{
     Handles,
     guard::{MeshScope, ObjectModeGuard},
-    rna, shader, unit_scale_cm,
+    rna, shader,
+    skeleton::read_vertex_weights,
+    unit_scale_cm,
 };
 
 use super::asset_gltf::{GltfFile, Staging};

@@ -702,6 +702,26 @@ fn scene_watch(socket: &Path, writer: &mut ba_protocol::transport::Stream) {
     let mut snapshot = connect(socket);
     write_frame(&mut snapshot, &Request::new("scene.snapshot", json!({}))).unwrap();
     assert_eq!(next(&mut snapshot).buffers, first.buffers);
+    let pack = |params| {
+        let mut stream = connect(socket);
+        write_frame(&mut stream, &Request::new("scene.playback_pack", params)).unwrap();
+        loop {
+            let frame = Frame::read(&mut stream).unwrap();
+            if frame.header["idle"] != true {
+                break frame;
+            }
+        }
+    };
+    let invalid = pack(json!({"frame_start":2,"frame_end":1}));
+    assert!(invalid.header.get("error").is_some());
+    assert!(invalid.buffers.is_empty());
+    let sampled = pack(json!({"frame_start":2,"frame_end":3}));
+    assert_eq!(
+        sampled.header["scene_revision"],
+        first.header["scene_revision"]
+    );
+    assert_eq!(sampled.header["include_skin"], false);
+    assert_eq!(sampled.header["frame_count"], 2);
     assert_eq!(ok(writer, "session.info", json!({}))["dirty"], false);
 
     ok(
@@ -762,9 +782,15 @@ fn scene_watch(socket: &Path, writer: &mut ba_protocol::transport::Stream) {
         "script.run",
         json!({"code":"D.objects['Cube'].data.vertices[0].co.x=-5;"}),
     );
-    seek(9);
     let edited = next(&mut live);
-    assert_eq!(edited.header["frame"], 9);
+    assert_ne!(
+        edited.header["scene_revision"],
+        only_frame.header["scene_revision"]
+    );
+    seek(9);
+    let moved = next(&mut live);
+    assert_eq!(moved.header["frame"], 9);
+    assert!(moved.buffers.is_empty());
     assert_eq!(edited.buffers.len(), 1);
     assert!(!initial.buffers.contains(&edited.buffers[0]));
     // Force an independent cold read on the actor.

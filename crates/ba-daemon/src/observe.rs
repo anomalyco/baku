@@ -5,7 +5,7 @@ use crate::server::{ActorMsg, Shared, peer_closed};
 use ba_commands::handlers::watch::{Cursor, Snapshot};
 use ba_protocol::{
     transport::Stream,
-    watch::{HEADER, Query},
+    watch::{HEADER, Query, playback},
     write_frame_with_limit,
 };
 use serde_json::{Value, json};
@@ -26,9 +26,16 @@ use std::{
 pub enum Sample {
     Scene(Arc<Snapshot>, u64),
     Png(Vec<u8>),
+    Pack(Value, Vec<u8>),
+}
+#[derive(Clone, Copy)]
+pub enum Read {
+    Watch,
+    Preview(u8),
+    Pack(playback::Range),
 }
 pub struct Pending {
-    pub samples: Option<u8>,
+    pub read: Read,
     pub reply: mpsc::Sender<Result<Sample, String>>,
     pub gone: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -85,9 +92,22 @@ pub fn serve(
     if query.session() != Some(&shared.session_id) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let (interval, samples) = match query {
-        Query::Watch { interval_ms, .. } => (Duration::from_millis(interval_ms), None),
-        Query::Preview { samples, .. } => (Duration::ZERO, Some(samples)),
+    let (interval, read) = match query {
+        Query::Watch { interval_ms, .. } => (Duration::from_millis(interval_ms), Read::Watch),
+        Query::Preview { samples, .. } => (Duration::ZERO, Read::Preview(samples)),
+        Query::PlaybackPack {
+            frame_start,
+            frame_end,
+            include_skin,
+            ..
+        } => (
+            Duration::ZERO,
+            Read::Pack(playback::Range {
+                frame_start,
+                frame_end,
+                include_skin,
+            }),
+        ),
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
     let count = shared.subscriptions.fetch_add(1, Ordering::Relaxed);
@@ -110,7 +130,7 @@ pub fn serve(
                 return Err(io::Error::other("too many observers"));
             }
             q.push_back(Pending {
-                samples,
+                read,
                 reply,
                 gone: gone.clone(),
             });
@@ -137,6 +157,7 @@ pub fn serve(
             }
         };
         match sample {
+            Sample::Pack(header, bytes) => return s.frame(&header, |out| out.write_all(&bytes)),
             Sample::Png(png) => {
                 return s.frame(&json!({"png_bytes":png.len()}), |out| out.write_all(&png));
             }
@@ -145,7 +166,8 @@ pub fn serve(
                     .advance_after(next.clone(), revision != seen)
                     .map_err(io::Error::other)?;
                 seen = revision;
-                if let Some(header) = delta {
+                if let Some(mut header) = delta {
+                    header["scene_revision"] = revision.into();
                     s.frame(&header, |out| {
                         for descriptor in header["meshes"].as_array().unwrap() {
                             out.write_all(&next.meshes[descriptor["mesh_hash"].as_str().unwrap()])?;

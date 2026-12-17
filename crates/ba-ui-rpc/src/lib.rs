@@ -1,7 +1,7 @@
 //! Renderer-independent client. The same typed queries and frames work on
 //! the direct session socket and through the local broker's authenticated peer.
 use ba_protocol::transport::Stream;
-pub use ba_protocol::watch::{Frame, Query, SCHEMA};
+pub use ba_protocol::watch::{Frame, Query, SCHEMA, playback};
 use std::{
     io::{self, Write},
     path::Path,
@@ -33,6 +33,24 @@ pub fn connect(root: &Path, peer: Option<&str>, query: &Query) -> io::Result<Str
     stream.write_all(&key)?;
     ba_protocol::write_frame(&mut stream, &query.request(peer.map(str::to_owned)))?;
     Ok(stream)
+}
+
+/// Read a single playback header and its aligned buffer, skipping heartbeats.
+pub fn playback_pack(root: &Path, peer: Option<&str>, query: &Query) -> io::Result<Frame> {
+    if !matches!(query, Query::PlaybackPack { .. }) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut stream = connect(root, peer, query)?;
+    loop {
+        let frame = Frame::read(&mut stream)?;
+        if frame.header["idle"] == true {
+            continue;
+        }
+        if frame.header.get("error").is_none() && frame.header["schema"] != playback::SCHEMA {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        return Ok(frame);
+    }
 }
 
 /// Read one complete session response, ignoring progress heartbeats.

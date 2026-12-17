@@ -222,7 +222,7 @@ fn rigid_stamp(ob: R, data: R, mesh: R, epoch: u64) -> Result<Option<RigidStamp>
     }))
 }
 
-fn geometry(mesh: R) -> Result<Vec<u8>, String> {
+pub(super) fn geometry(mesh: R) -> Result<Vec<u8>, String> {
     let vertices = mesh.ptr("vertices")?;
     let v = vertices.len()?;
     let loops = mesh.ptr("loops")?;
@@ -332,7 +332,7 @@ pub fn capture() -> Result<Snapshot, String> {
 // tree. Check sources before visibility filtering, including dependencies
 // outside the scene collection. Neither binding render-only proxies nor
 // flushing live sculpt sessions is a read-only operation.
-fn check_sources(graph: R, entries: &[(R, String, String)]) -> Result<(), String> {
+pub(super) fn check_sources(graph: R, entries: &[(R, String, String)]) -> Result<(), String> {
     // Depsgraph.objects filters indirect dependencies (Boolean operands,
     // node inputs, etc.). Evaluated IDs can have zero UIDs, so always
     // deduplicate using the original object within this handle scope.
