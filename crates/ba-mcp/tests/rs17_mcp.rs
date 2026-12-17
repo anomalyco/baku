@@ -3514,6 +3514,7 @@ fn spatial_diagnostics_use_exec_without_publishing_tools() {
         ("spatial.clearance", json!({"a":"A","b":"B"})),
         ("spatial.section", json!({"object":"A"})),
         ("scene.lint", json!({"near_gap_mm":5})),
+        ("scene.lint", json!({"rig":true,"rig_max_influences":6})),
     ] {
         let envelope = json!({"command":command,"params":params});
         let mut routed = envelope.clone();

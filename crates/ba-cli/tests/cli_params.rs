@@ -573,3 +573,47 @@ fn sculpt_recipe_accepts_pin_or_curve() {
         );
     }
 }
+
+#[test]
+fn rig_lint_flags_are_opt_in_and_typed() {
+    assert_eq!(run("scene.lint", &[]).unwrap(), json!({}));
+    assert_eq!(
+        run(
+            "scene.lint",
+            &[
+                "--rig",
+                "--rig-max-influences",
+                "6",
+                "--rig-min-area-ratio",
+                "0.12",
+                "--objects",
+                r#"["Body"]"#
+            ]
+        )
+        .unwrap(),
+        json!({"rig":true,"rig_max_influences":6,"rig_min_area_ratio":0.12,"objects":["Body"]})
+    );
+    for (key, value) in [
+        ("rig_max_influences", "0"),
+        ("rig_min_area_ratio", "1.1"),
+        ("rig_max_edge_strain", "0.5"),
+    ] {
+        rejected(run("scene.lint", &[&format!("--{key}"), value]), Some(key));
+    }
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+        .args(["describe", "scene.lint", "--json"])
+        .output()
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let sig = doc["signature"].as_str().unwrap();
+    for field in [
+        "rig=false",
+        "rig_max_influences=4",
+        "rig_min_area_ratio=0.25",
+        "rig_max_area_ratio=2.2",
+        "rig_min_edge_ratio=0.45",
+        "rig_max_edge_strain=1.65",
+    ] {
+        assert!(sig.contains(field), "{sig}");
+    }
+}

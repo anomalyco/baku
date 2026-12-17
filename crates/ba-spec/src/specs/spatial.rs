@@ -219,13 +219,19 @@ pub(super) fn lint_spec() -> CommandSpec {
     CommandSpec {
         name: "scene.lint".into(),
         category: "scene".into(),
-        summary: "Rank crossings, buried objects, optional near gaps and UV distortion, optionally against a baseline.".into(),
+        summary: "Rank crossings, containment and UV distortion; optionally check rigs, near gaps or a baseline.".into(),
         description: "Evaluated meshes. Closed solids for parity and sampled max/p95 inward distance. Clipping through 0.5 mm warns as seam; flush faces appear separately in seams (info). Baseline comparison includes static edits. Density is linear UV scale relative to the mesh median. See ba lint --help.".into(),
         side_effects: "Optional baseline and crop files. Restores the playhead; seeking can update unbaked simulation caches.".into(),
         cost_hint: "Mesh analysis per sampled frame; optional renders for visible findings.".into(),
         params_schema: json!({
             "type":"object","additionalProperties":false,"properties":{
-                "objects":names("Limit to these meshes. Defaults to renderable meshes."),
+                "objects":names("Limit to these meshes. With rig, selected meshes include their armatures; name an armature alone for bone checks. Defaults to renderable meshes and (with rig) scene armatures."),
+                "rig":{"type":"boolean","default":false,"description":"Also check scale, bindings, bones (under 0.1 mm, non-finite matrices, local Y twist over 90 degrees), deform weights (sum tolerance 0.02), posed strain by dominant bone and new proper self-crossings. Compares original mesh data to the evaluated modifier stack at each sample; changed topology or incomplete checks emit warnings. Rig findings include fix_hint."},
+                "rig_max_influences":{"type":"integer","minimum":1,"default":4,"description":"With rig, warn above this many positive deform weights per vertex."},
+                "rig_max_edge_strain":{"type":"number","minimum":1,"default":1.65,"description":"With rig, maximum posed/rest edge length ratio."},
+                "rig_min_edge_ratio":{"type":"number","minimum":0,"maximum":1,"default":0.45,"description":"With rig, minimum posed/rest edge length ratio."},
+                "rig_max_area_ratio":{"type":"number","minimum":1,"default":2.2,"description":"With rig, maximum posed/rest triangle area ratio."},
+                "rig_min_area_ratio":{"type":"number","minimum":0,"maximum":1,"default":0.25,"description":"With rig, minimum posed/rest triangle area ratio."},
                 "camera":{"type":"string","minLength":1,"description":"Camera for visibility and crops; defaults to shot or active camera."},
                 "frames":{"type":["array","integer","string"],"items":{"type":"integer"},"minItems":1,"maxItems":10000,"description":"Inclusive start:end, one frame, or explicit frame array."},
                 "step":{"type":"integer","minimum":1,"maximum":1048574,"description":"Stride for a start:end range."},

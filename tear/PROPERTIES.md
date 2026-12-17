@@ -57,6 +57,9 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
 - **P-LINT-6** Advisory and strict results count before truncation. Check process
   exits (0/6) in the host; compare decoded still, sequence and sheet pixels before
   and after lint in the native property.
+- **P-LINT-7** Compare posed edge and area ratios with an analytic local scale under
+  random world rotations and loop permutations. A non-deforming mask must not
+  count toward skin weight sums, influence limits or dominant bone attribution.
 
 ### P-FR framing (`ba-protocol::framing`, messages)
 - **P-FR-1** `read_frame(encode_frame(v)) == Some(v)` for any JSON value under the limit

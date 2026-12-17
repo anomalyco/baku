@@ -499,3 +499,53 @@ fn diagonal_switch_requires_both_old_halves() {
         assert_eq!(hit["change"], "new");
     });
 }
+
+/// P-LINT-7. A deform group scales one triangle in local X; the other
+/// group is a non-deforming mask. The same strain must survive arbitrary
+/// world motion and winding-preserving vertex permutations.
+#[tear_pbt::test(profile = "pr")]
+fn rig_local_strain() {
+    property(
+        r#gen::tuple((r#gen::i32_range(0..=48), r#gen::i32_range(-180..=180), r#gen::i32_range(0..=2))),
+        |_,(k,angle,shift)| {
+            shared_engine(move |engine| {
+                let mut s=Scene::new(engine);
+                let factor = f64::from(k)/16.;
+                s.ok("script.run",json!({"params":{"scale":factor,"angle":f64::from(angle).to_radians(),"shift":shift},"code":r#"
+const data=D.armatures.new("Data"),rig=D.objects.new("Rig",data);
+C.scene.collection.objects.link(rig); C.view_layer.objects.active=rig; rig.select_set(true);
+await bpy.ops.object.mode_set({mode:"EDIT"},{object:rig});
+for(const name of ["custom","mask"]) {
+    const b=data.edit_bones.new(name); b.tail=[0,1,0]; b.use_deform=name==="custom";
+}
+await bpy.ops.object.mode_set({mode:"OBJECT"},{object:rig});
+const m=D.meshes.new("Triangle"),o=D.objects.new("Skin",m);
+C.scene.collection.objects.link(o);
+m.from_pydata([[0,0,0],[1,0,0],[0,1,0]],[],[[0,1,2].map(i=>(i+params.shift)%3)]);
+await bulk.vertex_groups({object:"Skin",groups:["custom","mask"].map(name=>({name,indices:new Int32Array([0,1,2]),weights:1}))});
+o.modifiers.new("Arm","ARMATURE").object=rig;
+rig.pose.bones.get("custom").scale=[params.scale,1,1];
+for(const ob of [o,rig]) { ob.rotation_euler=[.15,params.angle,.2]; ob.location=[3,0,0]; }
+C.view_layer.update();
+"#}));
+                let out=s.ok("scene.lint",json!({"rig":true,"rig_max_influences":1}));
+                let rows=out["findings"].as_array().unwrap();
+                for (kind,expected) in [
+                    ("rig_edge_stretch",factor>1.65),("rig_edge_compression",factor<0.45),
+                    ("rig_area_expansion",factor>2.2),("rig_area_collapse",factor<0.25),
+                    ("rig_unweighted",false),("rig_unnormalized",false),("rig_influences",false),
+                ] {
+                    // At exactly 1/4 a round trip through two f32 object
+                    // transforms can land on either side of the boundary.
+                    if k==4 && kind=="rig_area_collapse" { continue; }
+                    let row=rows.iter().find(|r|r["kind"]==kind);
+                    assert_eq!(row.is_some(),expected,"{kind} scale={factor}: {out}");
+                    if let Some(r)=row {
+                        assert_eq!(r["bone"],"custom");
+                        near(&r["ratio"],factor,1e-5);
+                    }
+                }
+            });
+        },
+    ).suppress_health_check(HealthCheck::TooSlow).property_id("P-LINT-7").seed(0xBA_11_07).check();
+}

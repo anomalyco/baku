@@ -1,6 +1,8 @@
 ba lint [--frames 1:48] [--step 2] [--include-static] [--top 20] [--fail-on error|warning]
         [--near-gap-mm MM] [--objects '["Hand","Torso"]'] [--camera Cam] [--crops DIR]
         [--save-baseline FILE] [--baseline FILE]
+        [--rig] [--rig-max-influences 4] [--rig-max-edge-strain 1.65]
+        [--rig-min-edge-ratio 0.45] [--rig-min-area-ratio 0.25] [--rig-max-area-ratio 2.2]
         [--allowlist '[{"a":"Glass_*","b":"Frame_?","reason":"sash"}]']
 
 Check the current session's evaluated meshes (scene.lint). Default: current frame.
@@ -13,6 +15,10 @@ order; * matches any string and ? one character (case-sensitive).
 --near-gap-mm MM also warns on gaps above 0.5 mm through MM (disabled by default).
 Includes stationary props; closest_a and closest_b are world points in scene units.
 Static kitbashing and parent attachments are skipped unless --include-static.
+--rig adds armature, binding, deform weight, strain and new self-crossing checks.
+Select meshes with --objects to include their armatures, or an armature for bone checks.
+Ratios compare the evaluated stack to mesh data in object space. Topology changes
+skip deformation checks with a warning. Edge counts are per triangle edge.
 Save a baseline before editing, then repeat with --baseline to include static edits
 and report only new or worse findings per frame. Use identical frame selections.
 Active UVs: anisotropy >1.5/2.5 and density deviation >sqrt(2)/2 warn/error.

@@ -5,6 +5,7 @@ mod baseline;
 pub(super) mod geometry;
 pub(super) mod mesh;
 mod output;
+mod rig;
 mod uv;
 mod visibility;
 
@@ -201,7 +202,7 @@ impl Scan {
         Ok(before)
     }
 
-    fn observe(
+    fn observe<const RIG: bool>(
         &mut self,
         mut hit: Hit,
         before: Option<(f64, bool)>,
@@ -215,10 +216,17 @@ impl Scan {
         } else {
             before
         };
+        // Rig rows are joint/modifier summaries, not local crop targets.
+        // Preserve their public kind while tracking each subject separately.
         let key = &hit.key;
+        let track_kind = if RIG && let Some(id) = &key.layer {
+            format!("{}:{id}", key.kind)
+        } else {
+            key.kind.clone()
+        };
         let track = self
             .tracks
-            .entry((key.objects.clone(), key.kind.clone()))
+            .entry((key.objects.clone(), track_kind))
             .or_default();
         if track.last_contact != Some(key.frame) {
             track.first_contact.get_or_insert(key.frame);
@@ -243,6 +251,12 @@ impl Scan {
             track.frames.push(key.frame);
         }
         track.count += hit.samples;
+        if RIG {
+            if track.peak.as_ref().is_none_or(|p| hit.value > p.value) {
+                track.peak = Some(hit);
+            }
+            return Ok(());
+        }
         // Avoid projecting every affected triangle of a dense UV island.
         if key.triangle.is_some()
             && track.peak.as_ref().is_some_and(|p| {
@@ -577,7 +591,7 @@ impl Scan {
                 layer: None,
             };
             if m.missing {
-                self.observe(
+                self.observe::<false>(
                     Hit {
                         samples: 1,
                         key: key("uv_missing", None),
@@ -619,7 +633,7 @@ impl Scan {
                     if matches!(i.kind, "uv_density" | "uv_anisotropy") {
                         details["ratio"] = json!(i.value);
                     }
-                    self.observe(
+                    self.observe::<false>(
                         Hit {
                             samples: i.samples,
                             key: key.clone(),
@@ -644,17 +658,18 @@ impl Scan {
             }
         }
         for hit in hits {
-            self.observe(hit, None, ctx.engine, frame, size, &visible)?;
+            self.observe::<false>(hit, None, ctx.engine, frame, size, &visible)?;
         }
         self.flush(ctx.engine, frame)
     }
 
     fn findings(self) -> Vec<Value> {
         let mut ranked = vec![];
-        for ((objects, kind), track) in self.tracks {
+        for ((objects, _), track) in self.tracks {
             let Some(hit) = track.peak else {
                 continue;
             };
+            let kind = hit.key.kind;
             let pair = objects.len() == 2;
             let moving = objects.iter().any(|n| self.moving.contains(n));
             let constant = track.contact_frames == self.samples.len() && !track.changed;
@@ -821,6 +836,7 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         HashMap::new()
     };
     let names = hierarchy.nodes.keys().cloned().collect::<Vec<_>>();
+    let rig = params["rig"] == true;
     crate::handlers::scene::with_viewport_enabled(ctx.engine, &names, || {
         mesh::with_sweep(|sweep| {
             let selection = gathered
@@ -855,6 +871,7 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
                     .read(
                         scan.old.is_some(),
                         scan.old.is_none() && scan.save.is_none(),
+                        rig,
                     )
                     .map_err(mesh::failed)?;
                 scan.frame(
@@ -865,6 +882,20 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
                     [gathered.width, gathered.height],
                     geometry,
                 )?;
+                if rig {
+                    let hits = rig::check(ctx.engine, params, &hierarchy, selection, number)
+                        .map_err(mesh::failed)?;
+                    for hit in hits {
+                        scan.observe::<true>(
+                            hit,
+                            None,
+                            ctx.engine,
+                            frame,
+                            [gathered.width, gathered.height],
+                            &HashSet::new(),
+                        )?;
+                    }
+                }
             }
             Ok(())
         })

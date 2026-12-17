@@ -1,7 +1,9 @@
 //! The shim reports crossing counts and bounds, not segments or distances.
 //! Index the same evaluated triangles lazily for those measurements.
 mod clearance;
+mod folds;
 mod open;
+pub(super) use folds::new_crossings;
 use glam::{DVec3 as Point, DVec4};
 
 pub(super) type Tri = [Point; 3];
@@ -41,11 +43,28 @@ struct Node {
     ranges: [(usize, usize); 4],
 }
 
-fn split(tris: &mut [Tri], bounds: Bounds) -> (&mut [Tri], &mut [Tri]) {
+// Self queries need stable face IDs through partitioning. Keep ordinary
+// surfaces packed as before, without an index side table or indirection.
+trait Primitive: Send {
+    fn bounds(slice: &[Self]) -> Bounds
+    where
+        Self: Sized;
+    fn key(&self, axis: usize) -> f64;
+}
+
+impl Primitive for Tri {
+    fn bounds(slice: &[Self]) -> Bounds {
+        Bounds::of(slice.as_flattened())
+    }
+    fn key(&self, axis: usize) -> f64 {
+        self[0][axis] + self[1][axis] + self[2][axis]
+    }
+}
+
+fn split<T: Primitive>(tris: &mut [T], bounds: Bounds) -> (&mut [T], &mut [T]) {
     let axis = (bounds.1 - bounds.0).max_position();
     let mid = tris.len() / 2;
-    let key = |t: &Tri| t[0][axis] + t[1][axis] + t[2][axis];
-    tris.select_nth_unstable_by(mid, |a, b| key(a).total_cmp(&key(b)));
+    tris.select_nth_unstable_by(mid, |a, b| a.key(axis).total_cmp(&b.key(axis)));
     tris.split_at_mut(mid)
 }
 
@@ -61,7 +80,13 @@ impl Node {
         }
     }
 
-    fn build(nodes: &mut [Self], tris: &mut [Tri], start: usize, bounds: Bounds, parallel: bool) {
+    fn build<T: Primitive>(
+        nodes: &mut [Self],
+        tris: &mut [T],
+        start: usize,
+        bounds: Bounds,
+        parallel: bool,
+    ) {
         let Some((node, rest)) = nodes.split_first_mut() else {
             return;
         };
@@ -73,33 +98,32 @@ impl Node {
         let (l, r) = rest.split_at_mut(half);
         let (ln, rn) = node.ranges.split_at_mut(2);
         let mid = start + left.len();
-        let build =
-            |slice: &mut [Tri], nodes: &mut [Node], first, ranges: &mut [(usize, usize)]| {
-                let bounds = Bounds::of(slice.as_flattened());
-                if slice.len() <= 8 {
-                    ranges[0] = (first, slice.len());
-                    return [bounds, bounds];
-                }
-                let (a, b) = split(slice, bounds);
-                let (an, bn) = nodes.split_at_mut(nodes.len() / 2);
-                let ab = Bounds::of(a.as_flattened());
-                let bb = Bounds::of(b.as_flattened());
-                ranges[0] = (first, a.len());
-                ranges[1] = (first + a.len(), b.len());
-                let next = first + a.len();
-                // The four subtrees occupy disjoint ranges. Split large
-                // jobs once more without changing traversal or peak ties.
-                if parallel && a.len() >= 16384 {
-                    std::thread::scope(|s| {
-                        s.spawn(|| Self::build(an, a, first, ab, false));
-                        Self::build(bn, b, next, bb, false);
-                    });
-                } else {
-                    Self::build(an, a, first, ab, false);
+        let build = |slice: &mut [T], nodes: &mut [Node], first, ranges: &mut [(usize, usize)]| {
+            let bounds = T::bounds(slice);
+            if slice.len() <= 8 {
+                ranges[0] = (first, slice.len());
+                return [bounds, bounds];
+            }
+            let (a, b) = split(slice, bounds);
+            let (an, bn) = nodes.split_at_mut(nodes.len() / 2);
+            let ab = T::bounds(a);
+            let bb = T::bounds(b);
+            ranges[0] = (first, a.len());
+            ranges[1] = (first + a.len(), b.len());
+            let next = first + a.len();
+            // The four subtrees occupy disjoint ranges. Split large
+            // jobs once more without changing traversal or peak ties.
+            if parallel && a.len() >= 16384 {
+                std::thread::scope(|s| {
+                    s.spawn(|| Self::build(an, a, first, ab, false));
                     Self::build(bn, b, next, bb, false);
-                }
-                [ab, bb]
-            };
+                });
+            } else {
+                Self::build(an, a, first, ab, false);
+                Self::build(bn, b, next, bb, false);
+            }
+            [ab, bb]
+        };
         let parallel = left.len() >= 32768 && parallel;
         let mut lhs = || build(left, l, start, ln);
         let mut rhs = || build(right, r, mid, rn);
@@ -117,7 +141,7 @@ impl Node {
         node.hi = std::array::from_fn(|k| DVec4::from(bounds.map(|b| b.1[k])));
     }
 
-    fn child<'a>(&self, rest: &'a [Self], tris: &'a [Tri], i: usize) -> (&'a [Self], &'a [Tri]) {
+    fn child<'a, T>(&self, rest: &'a [Self], tris: &'a [T], i: usize) -> (&'a [Self], &'a [T]) {
         let (start, len) = self.ranges[i];
         let width = rest.len() / 4;
         let nodes = if len <= 8 {

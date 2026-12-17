@@ -66,7 +66,7 @@ struct Local {
 }
 
 impl Local {
-    fn read(mesh: R) -> Result<Option<Self>, String> {
+    fn read(mesh: R, rig: bool) -> Result<Option<Self>, String> {
         mesh.invoke("calc_loop_triangles")?;
         let corners = mesh.ptr("loop_triangles")?.ints("loops", 3)?;
         if corners.is_empty() {
@@ -74,6 +74,12 @@ impl Local {
         }
         let coords = mesh.ptr("vertices")?.floats("co", 3)?;
         let indices = mesh.ptr("loops")?.ints("vertex_index", 1)?;
+        if rig
+            && (corners.iter().any(|&i| i as usize >= indices.len())
+                || indices.iter().any(|&i| i as usize >= coords.len() / 3))
+        {
+            return Err("Invalid evaluated loop or vertex index; repair mesh topology".into());
+        }
         let faces = corners
             .as_chunks::<3>()
             .0
@@ -697,6 +703,7 @@ impl Sweep {
         &mut self,
         comparing: bool,
         compact: bool,
+        rig: bool,
     ) -> Result<(Vec<Arc<Mesh>>, f64), String> {
         let graph = R::context()?.call("evaluated_depsgraph_get", &[])?;
         let mut meshes = Vec::with_capacity(self.sources.len());
@@ -721,7 +728,7 @@ impl Sweep {
                 continue;
             }
             if local.as_ref().is_none_or(|l| l.mesh.0 != mesh.0) {
-                local = Local::read(mesh)?;
+                local = Local::read(mesh, rig)?;
             }
             if let Some(local) = &local {
                 let data = Pending::read(

@@ -249,3 +249,141 @@ return true;"#,
     );
     assert_eq!(pairs(&o), vec![pair("Body", "Desk")]);
 }
+
+#[test]
+fn rig_lint_tracks_the_evaluated_cage_and_only_new_crossings() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
+    let mut t = T {
+        eng: BlenderEngine::init_default(false).expect("ba_init failed"),
+        handlers: HandlerRegistry::new(),
+        specs: SpecRegistry::load_all(),
+        state: SessionState::new("rig-lint"),
+        cfg: BaConfig::default(),
+    };
+    t.ok("session.reset", json!({}));
+    t.script(
+        r#"
+const arm=D.armatures.new("Skeleton"), r=D.objects.new("Rig",arm);
+C.scene.collection.objects.link(r); C.view_layer.objects.active=r; r.select_set(true);
+await bpy.ops.object.mode_set({mode:"EDIT"},{object:r});
+for(const name of ["shoulder","elbow","wrist","mid","tip","mask"]) {
+    const b=arm.edit_bones.new(name); b.head=[0,0,0]; b.tail=[0,1,0];
+    b.use_deform=name!=="mask";
+}
+await bpy.ops.object.mode_set({mode:"OBJECT"},{object:r});
+const m=D.meshes.new("Cage"), o=D.objects.new("Skin",m);
+C.scene.collection.objects.link(o);
+m.from_pydata([[0,0,0],[4,0,0],[0,4,0],
+ [1,.3,-1],[1,.3,1],[1,1,1], [2,.3,2],[2,.3,4],[2,1,4],
+ [8,1,0],[8,0,0],[9,0,0], [12,0,3],[12,0,0],[13,0,0]],
+ [],[[0,1,2],[3,4,5],[6,7,8],[9,10,11],[12,13,14]]);
+await bulk.vertex_groups({object:"Skin",groups:[
+ {name:"shoulder",indices:new Int32Array([0,1,2,3,4,5,10,11,13,14]),weights:1},
+ {name:"elbow",indices:new Int32Array([6,7,8,9,12]),weights:1}]});
+o.modifiers.new("Skinning","ARMATURE").object=r;
+C.view_layer.update();
+"#,
+    );
+    let plain = t.ok("scene.lint", json!({}));
+    assert_eq!(plain["errors"], 0);
+    assert_eq!(plain["warnings"], 0);
+    assert_eq!(t.ok("scene.lint", json!({"rig":true})), plain);
+    let out = t.script(
+        r#"
+D.objects.get("Rig").pose.bones.get("elbow").location=[0,0,-3];
+C.view_layer.update();
+return await ba.scene.lint({rig:true,objects:["Skin"],fail_on:"error"});
+"#,
+    );
+    let get = |out: &Value, kind: &str| {
+        out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["kind"] == kind)
+            .unwrap_or_else(|| panic!("Missing {kind}: {out}"))
+            .clone()
+    };
+    assert_eq!(out["ok"], false);
+    let crossing = get(&out, "rig_self_intersection");
+    assert_eq!(crossing["new_pairs"], 1);
+    assert_eq!(crossing["examples"][0]["triangles"], json!([0, 2]));
+    assert_eq!(get(&out, "rig_edge_stretch")["bone"], "shoulder");
+    close(
+        &get(&out, "rig_area_expansion")["ratio"],
+        10f64.sqrt(),
+        1e-5,
+        "expansion",
+    );
+    assert_eq!(get(&out, "rig_area_collapse")["ratio"], 0.);
+    assert_eq!(get(&out, "rig_edge_compression")["severity"], "error");
+    let custom=t.ok("scene.lint",json!({"rig":true,"rig_max_edge_strain":4,"rig_max_area_ratio":4,"rig_min_edge_ratio":0,"rig_min_area_ratio":0}));
+    assert_eq!(custom["errors"], 1, "{custom}");
+    assert_eq!(t.ok("scene.lint", json!({"rig":false})), plain);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("base.json");
+    t.ok("scene.lint", json!({"rig":true,"save_baseline":path}));
+    let unchanged = t.ok("scene.lint", json!({"rig":true,"baseline":path}));
+    assert_eq!(unchanged["findings"], json!([]));
+    t.script(
+        r#"
+const r=D.objects.get("Rig"), o=D.objects.get("Skin");
+r.scale=[2,1,1];
+const wrist=r.pose.bones.get("wrist");
+wrist.rotation_mode="XYZ"; wrist.rotation_euler=[0,2,0];
+o.vertex_groups.get("shoulder").remove([0]);
+await bulk.vertex_groups({object:"Skin",groups:[
+ {name:"mask",indices:new Int32Array([0,1]),weights:1},
+ ...["wrist","mid","tip","elbow"].map(name=>({name,indices:new Int32Array([1]),weights:.25}))]});
+o.modifiers.new("Orphan","ARMATURE");
+o.modifiers.new("Subdivision","SUBSURF");
+C.view_layer.update();
+"#,
+    );
+    let damaged = t.ok("scene.lint", json!({"objects":["Skin"],"rig":true}));
+    for kind in [
+        "rig_scale",
+        "rig_bind_offset",
+        "rig_topology_changed",
+        "rig_missing_target",
+        "rig_unused_groups",
+        "rig_unnormalized",
+    ] {
+        assert!(get(&damaged, kind)["fix_hint"].is_string());
+    }
+    assert_eq!(get(&damaged, "rig_twist")["bone"], "wrist");
+    assert_eq!(get(&damaged, "rig_unweighted")["vertices"], json!([0]));
+    let excess = get(&damaged, "rig_influences");
+    assert_eq!(excess["worst_vertex"], 1);
+    assert_eq!(excess["influences"], 5);
+    assert_eq!(excess["top_groups"][0]["group"], "shoulder");
+    let masked = t.script(
+        r#"
+const m=D.objects.get("Skin").modifiers.get("Skinning");
+m.vertex_group="mask";
+m.invert_vertex_group=true;
+C.view_layer.update();
+return await ba.scene.lint({rig:true,objects:["Skin"]});
+"#,
+    );
+    assert!(
+        masked["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| !matches!(
+                r["kind"].as_str(),
+                Some("rig_unweighted" | "rig_influences" | "rig_unnormalized")
+            )),
+        "{masked}"
+    );
+    let bones = t.ok("scene.lint", json!({"objects":["Rig"],"rig":true}));
+    assert_eq!(get(&bones, "rig_twist")["bone"], "wrist");
+    assert_eq!(bones["errors"], 0);
+    assert_eq!(
+        t.ok("scene.lint", json!({"rig":true,"top":0,"fail_on":"error"}))["ok"],
+        false
+    );
+}
