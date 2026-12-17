@@ -236,6 +236,16 @@ pub(crate) fn prepare(
     if s.maps.contains(&Map::Curvature) {
         // Average signed normal variation over the vertex one-ring. Weld
         // coincident corners so UV cuts do not introduce a false crease.
+        // Flat-shaded faces have zero within-triangle variation. Use the
+        // welded normal field for this derivative only, preserving split
+        // shading normals for projection, tangent and visibility results.
+        let mut field = HashMap::new();
+        for v in source.iter().flat_map(|t| t.corners) {
+            *field.entry(key(v)).or_insert(Vec3::ZERO) += Vec3::from(v.normal);
+        }
+        for n in field.values_mut() {
+            *n = n.normalize_or_zero();
+        }
         for tri in source {
             for v in tri.corners {
                 let a = curvature.entry(key(v)).or_insert((0., 0u32));
@@ -244,7 +254,7 @@ pub(crate) fn prepare(
                     else {
                         continue;
                     };
-                    a.0 += d.dot(Vec3::from(w.normal) - Vec3::from(v.normal));
+                    a.0 += d.dot(field[&key(w)] - field[&key(v)]);
                     a.1 += 1;
                 }
             }

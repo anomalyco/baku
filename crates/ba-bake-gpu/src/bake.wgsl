@@ -130,8 +130,9 @@ fn main(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_id) lane:ve
         let p=a.p.xyz*w.x+b.p.xyz*w.y+c.p.xyz*w.z;
         let n=unit(a.n.xyz*w.x+b.n.xyz*w.y+c.n.xyz*w.z,a.n.xyz);
         let t0=a.t.xyz*w.x+b.t.xyz*w.y+c.t.xyz*w.z;
-        let t=unit(t0-n*dot(t0,n),vec3f(1,0,0));
-        let bitan=cross(n,t)*a.t.w*select(1.,-1.,(cfg.flags&2u)!=0u);
+        let fallback_axis=select(vec3f(1,0,0),vec3f(0,1,0),abs(n.x)>.9);
+        let t=unit(t0-n*dot(t0,n),normalize(cross(fallback_axis,n)));
+        let bitan=cross(n,t)*select(1.,-1.,a.t.w<0.)*select(1.,-1.,(cfg.flags&2u)!=0u);
         var h=Hit(u32(a.cage.w),0.,w);
         var height=0.;
         if (cfg.flags&1u)==0u {

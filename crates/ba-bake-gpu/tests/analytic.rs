@@ -41,6 +41,23 @@ fn visibility_and_thickness() -> anyhow::Result<()> {
         margin_px: 0,
         ..Default::default()
     };
+    // Odd resolutions need four alignment bytes before the 16 query
+    // timestamps of a 64-pixel margin. Keep only one active UV tile.
+    let mut tiny = low;
+    for c in tiny.iter_mut().flat_map(|t| &mut t.corners) {
+        c.uv = c.uv.map(|x| x * 0.01);
+    }
+    let padded = bake(
+        &tiny,
+        None,
+        None,
+        &Settings {
+            resolution: 33,
+            margin_px: 64,
+            ..Default::default()
+        },
+    )?;
+    assert!(padded.pixel(Map::Normal, 32, 32).is_some());
     let sky = bake(&low, None, None, &settings)?;
     eprintln!("{}", sky.metrics.adapter);
     assert_eq!(sky.metrics.covered, 23 * 23);

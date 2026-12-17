@@ -286,7 +286,7 @@ fn maps_spec() -> CommandSpec {
                     "uniqueItems": true,
                     "items": {"type": "string", "enum": ["normal", "object_normal", "ao", "bent_normal", "curvature", "thickness", "height", "material_id", "vertex_color"]},
                     "default": ["normal"],
-                    "description": "One or more distinct maps to bake, in file and path order: normal, object_normal, ao, bent_normal, curvature, thickness, height, material_id, vertex_color."
+                    "description": "One or more distinct maps in output order: normal, object_normal, ao, bent_normal, curvature, thickness, height, material_id, vertex_color."
                 },
                 "format": {
                     "type": "string",

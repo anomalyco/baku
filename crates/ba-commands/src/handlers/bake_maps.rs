@@ -14,8 +14,6 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-const COMMAND_KEYS: [&str; 5] = ["low", "high", "cage", "directory", "pack"];
-
 fn invalid(message: impl Into<String>, hint: impl Into<String>) -> CommandError {
     CommandError::new(ErrorCode::ValidationError, message).with_hint(hint)
 }
@@ -60,12 +58,32 @@ fn parse_settings(params: &Value) -> Result<Settings, CommandError> {
     let Some(object) = params.as_object() else {
         return Err(invalid("'bake.maps' expects an object", settings_hint()));
     };
-    let mut settings_value = Value::Object(object.clone());
-    if let Value::Object(map) = &mut settings_value {
-        for key in COMMAND_KEYS {
-            map.remove(key);
+    let mut values = serde_json::Map::new();
+    for key in ["resolution", "aa", "ao_samples", "margin_px"] {
+        if let Some(raw) = object.get(key) {
+            // The command validator admits integral JSON floats.
+            let n = raw
+                .as_f64()
+                .filter(|n| (0.0..=u32::MAX as f64).contains(n) && n.fract() == 0.)
+                .ok_or_else(|| {
+                    invalid(format!("Expected an integer for {key}"), settings_hint())
+                })?;
+            values.insert(key.into(), json!(n as u32));
         }
     }
+    for key in [
+        "maps",
+        "format",
+        "directx",
+        "ao_distance",
+        "cage_extrusion",
+        "max_ray_distance",
+    ] {
+        if let Some(v) = object.get(key) {
+            values.insert(key.into(), v.clone());
+        }
+    }
+    let settings_value = Value::Object(values);
     let settings: Settings = serde_json::from_value(settings_value).map_err(|error| {
         invalid(
             format!("Invalid bake.maps settings: {error}"),
@@ -97,7 +115,14 @@ fn validate_destinations(
     let mut seen = HashSet::new();
     let mut resolved = Vec::with_capacity(destinations.len());
     for destination in destinations {
-        let destination = files.destination(destination)?;
+        let resolved_path = files.destination(destination)?;
+        if resolved_path != *destination {
+            return Err(invalid(
+                "Map destinations must not redirect individual files",
+                "Use a directory of regular files.",
+            ));
+        }
+        let destination = resolved_path;
         let key = file_rollback::file_key(&destination)
             .map_err(|error| invalid(error, "Use a writable destination path."))?;
         // Conservative case folding also catches absent aliases on case-insensitive filesystems.
@@ -114,7 +139,11 @@ fn validate_destinations(
 
 /// Load distinct data-blocks even for paths previously used in this file.
 /// A failed pack must not leave any of the newly added images in the scene.
-fn pack_images(paths: &[PathBuf]) -> Result<(), String> {
+fn pack_images(
+    paths: &[PathBuf],
+    final_paths: &[PathBuf],
+    publish: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     use super::asset::{
         Handles,
         rna::{Arg, R},
@@ -123,7 +152,7 @@ fn pack_images(paths: &[PathBuf]) -> Result<(), String> {
     let images = R::data()?.ptr("images")?;
     let mut created = Vec::new();
     let result = (|| {
-        for path in paths {
+        for (path, final_path) in paths.iter().zip(final_paths) {
             let path = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
             let image = images.make(
                 "load",
@@ -137,11 +166,15 @@ fn pack_images(paths: &[PathBuf]) -> Result<(), String> {
                 .ptr("colorspace_settings")?
                 .write("name", Arg::Str("Non-Color"))?;
             image.exec("pack", &[])?;
+            image.write(
+                "filepath_raw",
+                Arg::Str(final_path.to_str().ok_or("invalid output path")?),
+            )?;
             if image.opt("packed_file")?.is_none() {
                 return Err("image packing failed".into());
             }
         }
-        Ok(())
+        publish()
     })();
     if result.is_err() {
         for image in created.into_iter().rev() {
@@ -169,91 +202,38 @@ fn publish_maps(
     bake: &Bake,
     pack: bool,
 ) -> Result<(), CommandError> {
-    let mut dirs = CreatedDirs::default();
-    dirs.create(directory)
-        .map_err(|error| write_io_error(directory, error))?;
-
-    let staging = tempfile::tempdir_in(directory).map_err(|e| write_io_error(directory, e))?;
-    let temps: Vec<PathBuf> = destinations
-        .iter()
-        .map(|p| staging.path().join(p.file_name().unwrap()))
-        .collect();
-    if let Err(error) = bake.write(&temps) {
-        return Err(CommandError::new(
-            ErrorCode::BlenderError,
-            format!("bake.maps failed while writing images: {error:#}"),
-        )
-        .with_hint("Check that the output directory is writable and has free space."));
-    }
-
-    let point = ctx.state.files.next_seq();
-    let outer = ctx.state.file_run.replace(point);
-    let mut keys = Vec::new();
-    let mut result = (|| -> Result<(), CommandError> {
+    file_rollback::publication(ctx, |ctx, tracked| {
+        // Capture the missing ancestors before mkdir, and let publication
+        // discard these events without adopting stamps on any refusal.
         for destination in destinations {
             if let Some(key) = ctx
                 .state
                 .before_file_write(destination, ctx.config.file_rollback_max_bytes)?
             {
-                keys.push(key);
+                tracked.push(key);
             }
         }
-
-        for (temp, destination) in temps.iter().zip(destinations) {
-            if let Err(error) = ba_protocol::platform::replace_file(temp, destination) {
-                return Err(write_io_error(destination, error));
-            }
-        }
+        let mut dirs = CreatedDirs::default();
+        dirs.create(directory)
+            .map_err(|e| write_io_error(directory, e))?;
+        let main = &destinations[0];
+        let staging = super::asset_gltf::Staging::new(main).map_err(|e| write_io_error(main, e))?;
+        let temps: Vec<_> = destinations
+            .iter()
+            .map(|p| staging.file().with_file_name(p.file_name().unwrap()))
+            .collect();
+        bake.write(&temps)
+            .map_err(|e| write_io_error(directory, e))?;
+        let publish = || staging.publish(main);
         if pack {
-            pack_images(destinations).map_err(|e| {
-                CommandError::new(
-                    ErrorCode::BlenderError,
-                    format!("Could not pack images: {e}"),
-                )
-            })?;
+            pack_images(&temps, destinations, publish)
+        } else {
+            publish()
         }
-        Ok(())
-    })();
-    // Whatever happened, what is at each destination now is Baku's last state for the journal.
-    for key in &keys {
-        ctx.state.after_file_write(key);
-    }
-
-    if let Err(original) = result {
-        let mut failure = original;
-        match ctx
-            .state
-            .plan_files(point, ctx.config.file_rollback_max_bytes, true, false)
-        {
-            Ok(plan) => {
-                let report = ctx.state.apply_files(plan);
-                if !report.not_restored.is_empty() || !report.changed_outside.is_empty() {
-                    failure = CommandError::new(
-                        ErrorCode::InvalidState,
-                        format!("{}; map rollback incomplete", failure.message),
-                    )
-                    .with_details(report.to_json());
-                }
-            }
-            Err(error) => {
-                failure = CommandError::new(
-                    ErrorCode::InvalidState,
-                    format!(
-                        "{}; map rollback failed: {}",
-                        failure.message, error.message
-                    ),
-                )
-                .with_details(error.details.unwrap_or_default());
-            }
-        }
-        result = Err(failure);
-    }
-    ctx.state.file_run = outer;
-    ctx.state.forget_files();
-    if result.is_ok() {
+        .map_err(|e| write_io_error(directory, e))?;
         dirs.commit();
-    }
-    result
+        Ok(())
+    })
 }
 
 /// bake.maps: bake UV-space maps of a low mesh (against an optional high mesh and cage).

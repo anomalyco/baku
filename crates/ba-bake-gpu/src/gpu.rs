@@ -139,7 +139,11 @@ impl Gpu {
         let bytes = (len * 4) as u64;
         encoder.copy_buffer_to_buffer(src, 0, staging, 0, bytes);
         let offset = bytes.next_multiple_of(8);
-        let size = u64::from(queries) * 8;
+        let size = if self.clock.is_some() {
+            u64::from(queries) * 8
+        } else {
+            0
+        };
         if let Some((query, buf)) = &self.clock
             && queries > 0
         {
@@ -199,7 +203,7 @@ impl Gpu {
         let pixels = buffer(d, bytes, usage);
         let staging = buffer(
             d,
-            bytes.max(seed_bytes) + 128,
+            bytes.max(seed_bytes).next_multiple_of(8) + 128,
             Usage::MAP_READ | Usage::COPY_DST,
         );
         let mut data = Vec::with_capacity(scene.tiles.len() * 64 * stride);

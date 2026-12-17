@@ -7,7 +7,7 @@
 //! same triangle corners as the low mesh; cage triangles and corners are matched
 //! to the low triangle order so the baker can pair them index for index.
 
-use super::asset::{Handles, rna::R};
+use super::asset::{ObjectModeGuard, rna::R};
 use ba_bake_gpu::{Corner, Triangle};
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
@@ -414,19 +414,34 @@ pub(super) fn geometry(
     high: Option<&str>,
     cage: Option<&str>,
 ) -> Result<Geometry> {
+    let names: Vec<_> = [Some(low), high, cage]
+        .into_iter()
+        .flatten()
+        .map(str::to_owned)
+        .collect();
+    super::scene::with_viewport_enabled(engine, &names, || {
+        let mut guard =
+            ObjectModeGuard::enter(engine, Some(low)).map_err(|e| failed("low", low, e))?;
+        let result = read_evaluated(engine, low, high, cage);
+        guard.restore().map_err(|e| failed("low", low, e))?;
+        result
+    })
+}
+
+fn read_evaluated(
+    engine: &BlenderEngine,
+    low: &str,
+    high: Option<&str>,
+    cage: Option<&str>,
+) -> Result<Geometry> {
     engine.depsgraph_update().map_err(|error| {
         CommandError::new(
             ErrorCode::BlenderError,
             format!("Updating the depsgraph before bake: {}", error.message),
         )
     })?;
-    let _handles = Handles::acquire().map_err(|error| {
-        CommandError::new(
-            ErrorCode::BlenderError,
-            format!("Starting RNA access for bake geometry: {error}"),
-        )
-    })?;
-    let objects = R::data()
+    let objects = R::context()
+        .and_then(|c| c.ptr("scene"))
         .and_then(|data| data.ptr("objects"))
         .map_err(|error| failed("scene", low, error))?;
     let graph = R::context()

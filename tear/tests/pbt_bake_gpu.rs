@@ -167,7 +167,7 @@ fn closed_box_coverage_and_normals() {
     property(r#gen::u32_range(8..=24).map(|n| n * 2), |_, res| {
         let settings = Settings {
             resolution: res,
-            maps: vec![Map::Normal, Map::ObjectNormal],
+            maps: vec![Map::Normal, Map::ObjectNormal, Map::Curvature],
             margin_px: 0,
             ..Settings::default()
         };
@@ -218,6 +218,10 @@ fn closed_box_coverage_and_normals() {
                     0.5 * (face.uv_min[1] + face.uv_max[1]),
                 ],
                 res,
+            );
+            prop_assert!(
+                bake.pixel(Map::Curvature, x, y).unwrap()[0] > 0.5,
+                "flat-shaded cube has convex edges"
             );
             let object = bake
                 .pixel(Map::ObjectNormal, x, y)
@@ -743,6 +747,7 @@ fn image_set_rollback() {
 const opts={low:"Plane",maps:["normal","ao"],directory:".",pack:params.pack,resolution:params.side};
 const out=await ba.bake.maps(opts);
 if(out.metrics.covered!==params.side*params.side) throw Error("incomplete first bake");
+await ba.bake.maps({...opts, directory:"nested/maps",pack:false});
 await ba.bake.maps({...opts,aa:3});"#
                         }),
                     )
@@ -753,6 +758,7 @@ await ba.bake.maps({...opts,aa:3});"#
                 );
                 assert_eq!(fs::read(&previous).unwrap(), bytes);
                 assert!(!other.exists());
+                assert!(!root.path().join("nested").exists());
                 assert_eq!(scene.js("return D.images.length;"), before);
             });
         },

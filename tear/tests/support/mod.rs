@@ -522,9 +522,7 @@ pub fn apply(params: &Value, mutation: &Mutation) -> Value {
     match &mutation.op {
         Op::Replace(v) => *node = v.clone(),
         Op::Remove(k) => {
-            node.as_object_mut()
-                .expect("remove from object")
-                .shift_remove(k);
+            node.as_object_mut().expect("remove from object").remove(k);
         }
         Op::Insert(k, v) => {
             node.as_object_mut()
