@@ -57,6 +57,8 @@ pub struct ExtensionManifest {
     pub packs: BTreeMap<String, String>,
     #[serde(default)]
     pub assets: BTreeMap<String, AssetSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel: Option<crate::panel::PanelSpec>,
     #[serde(default)]
     pub workers: BTreeMap<String, Value>,
     #[serde(default)]
@@ -111,6 +113,12 @@ pub struct AssetSpec {
     pub kind: String,
     pub bytes: u64,
     pub blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
 }
 
 /// One file entry inside `integrity.json`.
@@ -395,6 +403,9 @@ impl ExtensionManifest {
         for rel in self.packs.values() {
             validate_rel_path(rel)?;
         }
+        if let Some(panel) = &self.panel {
+            panel.validate(&self.operations)?;
+        }
         // Validate asset digests.
         for (asset_name, asset) in &self.assets {
             if asset_name.is_empty() || asset.kind.is_empty() {
@@ -403,7 +414,7 @@ impl ExtensionManifest {
                     format!("invalid asset descriptor '{asset_name}'"),
                 ));
             }
-            decode_hex32(&asset.blake3)?;
+            asset.validate()?;
         }
         // Validate dependencies syntax & prevent self-dependency.
         for (dep_id, range) in &self.dependencies {

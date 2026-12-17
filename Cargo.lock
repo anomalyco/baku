@@ -173,6 +173,7 @@ dependencies = [
  "ba-spec",
  "ba-supervisor",
  "ba-test-support",
+ "ba-ui-rpc",
  "base64 0.22.1",
  "ed25519-dalek",
  "hound",
@@ -254,6 +255,7 @@ dependencies = [
  "ba-spec",
  "ba-supervisor",
  "ba-test-support",
+ "ba-ui-rpc",
  "base64 0.22.1",
  "blender-sys",
  "image",
@@ -314,11 +316,14 @@ version = "0.7.4"
 dependencies = [
  "blake3",
  "flate2",
+ "http",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "unicode-normalization",
+ "ureq",
 ]
 
 [[package]]
@@ -507,6 +512,15 @@ version = "0.7.4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ba-ui-rpc"
+version = "0.7.4"
+dependencies = [
+ "ba-protocol",
+ "ba-supervisor",
+ "serde_json",
 ]
 
 [[package]]

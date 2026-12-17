@@ -23,7 +23,7 @@
 
 use crate::ServerOptions;
 use crate::jobs::{JobKind, JobOutcome, JobQueue, JobRecord};
-use crate::server::{ActorMsg, Shared};
+use crate::server::{ActorMsg, Shared, Work};
 use ba_commands::handlers::{self, jobs as cmd_jobs};
 use ba_commands::{Admitted, CommandContext, HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode, Request, Response};
@@ -325,7 +325,7 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
 fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
     let ActorMsg::Dispatch {
         req,
-        admitted,
+        work,
         reply,
         gone,
         scene_replace,
@@ -363,9 +363,22 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         );
         Response::err(req.id.clone(), error.to_body(), 0.0)
     } else {
-        cmd_jobs::with_request_cancel(gone, || actor.dispatch(&req, &admitted))
+        cmd_jobs::with_request_cancel(gone, || match &work {
+            Work::Command(admitted) | Work::Invoke(admitted) => actor.dispatch(&req, admitted),
+            Work::SetFrame(frame) => {
+                actor.observed = Default::default();
+                match handlers::watch::set_frame(&actor.engine, &mut actor.state, *frame) {
+                    Ok(()) => Response::ok(None, json!({"frame":frame}), 0.0),
+                    Err(e) => Response::err(None, e.to_body(), 0.0),
+                }
+            }
+        })
     };
     *shared.running.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if resp.ok && matches!(work, Work::Invoke(_) | Work::SetFrame(_)) {
+        *shared.scene_revision.lock().unwrap() += 1;
+        shared.changed.notify_all();
+    }
     shared.publish_config(&actor.config);
     let _ = reply.send(resp);
 }
@@ -463,8 +476,10 @@ pub(crate) fn run(
         if let Some(request) = pending
             && !request.gone.load(Ordering::Acquire)
         {
-            let result =
-                cmd_jobs::with_request_cancel(request.gone, || actor.observe(request.samples));
+            let revision = *shared.scene_revision.lock().unwrap();
+            let result = cmd_jobs::with_request_cancel(request.gone, || {
+                actor.observe(request.samples, revision)
+            });
             let _ = request.reply.send(result);
         }
         if let Some(reason) = actor.unclaimed_exit(&shared) {
@@ -581,7 +596,11 @@ pub(crate) fn run(
 }
 
 impl Actor {
-    fn observe(&mut self, samples: Option<u8>) -> Result<crate::observe::Sample, String> {
+    fn observe(
+        &mut self,
+        samples: Option<u8>,
+        revision: u64,
+    ) -> Result<crate::observe::Sample, String> {
         use crate::observe::Sample;
         use ba_commands::render_executor::{self, Operation};
         ba_commands::eval::flush(&self.engine, &mut self.state).map_err(|e| e.to_string())?;
@@ -608,10 +627,10 @@ impl Actor {
             return Ok(Sample::Png(png));
         }
         if let Some(scene) = self.observed.upgrade() {
-            return Ok(Sample::Scene(scene));
+            return Ok(Sample::Scene(scene, revision));
         }
         let scene = Arc::new(handlers::watch::capture()?);
         self.observed = Arc::downgrade(&scene);
-        Ok(Sample::Scene(scene))
+        Ok(Sample::Scene(scene, revision))
     }
 }

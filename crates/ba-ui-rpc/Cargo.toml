@@ -1,0 +1,12 @@
+[package]
+name = "ba-ui-rpc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Session RPC client for local and paired Baku sessions"
+
+[dependencies]
+ba-protocol = { path = "../ba-protocol" }
+ba-supervisor = { path = "../ba-supervisor", features = ["farm"] }
+serde_json.workspace = true

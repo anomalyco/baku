@@ -10,12 +10,12 @@ use crate::error::CliError;
 use crate::output;
 use std::path::PathBuf;
 
-const USAGE: &str = "Usage: ba extension <install|list|describe|verify|remove|enable|disable> ... (see `ba extension --help`)";
+const USAGE: &str = "Usage: ba extension <install|fetch|list|describe|verify|remove|enable|disable> ... (see `ba extension --help`)";
 
 pub fn run(globals: &Globals, args: &[String]) -> i32 {
     let Some((sub, rest)) = args.split_first() else {
         let error = CliError::parse(
-            "ba extension needs a subcommand: install, list, describe, verify, remove, enable or disable",
+            "ba extension needs a subcommand: install, fetch, list, describe, verify, remove, enable or disable",
         )
         .with_hint(USAGE);
         output::print_error(&error, globals.pretty);
@@ -25,6 +25,7 @@ pub fn run(globals: &Globals, args: &[String]) -> i32 {
     let result = match sub.as_str() {
         "enable" | "disable" => toggle(rest, sub == "enable"),
         "install" => run_install(rest),
+        "fetch" => run_fetch(rest),
         "list" => run_list(rest),
         "describe" => run_describe(rest),
         "verify" => run_verify(rest),
@@ -75,12 +76,16 @@ fn take_flag_value(args: &[String], i: &mut usize, flag: &str) -> Result<String,
 pub fn run_install(args: &[String]) -> Result<serde_json::Value, CliError> {
     let mut source: Option<PathBuf> = None;
     let mut project: Option<PathBuf> = None;
+    let mut fetch = false;
     let mut grants: Option<Vec<String>> = None;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         if a == "--project" || a.starts_with("--project=") {
             project = Some(PathBuf::from(take_flag_value(args, &mut i, "--project")?));
+        } else if a == "--fetch-assets" {
+            fetch = true;
+            i += 1;
         } else if a == "--grant" || a.starts_with("--grant=") {
             let raw = take_flag_value(args, &mut i, "--grant")?;
             let list = grants.get_or_insert_with(Vec::new);
@@ -110,8 +115,21 @@ pub fn run_install(args: &[String]) -> Result<serde_json::Value, CliError> {
             .with_hint("Usage: ba extension install <dir|archive> [--project DIR]")
     })?;
     let project_dir = resolve_project(project)?;
-    let receipt = ba_ext::install(&project_dir, &source, grants.as_deref()).map_err(ext_to_cli)?;
-    serde_json::to_value(receipt).map_err(|e| CliError::internal(e.to_string()))
+    let mut assets = vec![];
+    let receipt =
+        ba_ext::lock::install_with(&project_dir, &source, grants.as_deref(), |manifest| {
+            if fetch {
+                assets = ba_ext::assets::stage_assets(&project_dir, manifest)?;
+            }
+            Ok(())
+        })
+        .map_err(ext_to_cli)?;
+    let mut receipt =
+        serde_json::to_value(receipt).map_err(|e| CliError::internal(e.to_string()))?;
+    if fetch {
+        receipt["assets"] = assets.into();
+    }
+    Ok(receipt)
 }
 
 fn toggle(args: &[String], enabled: bool) -> Result<serde_json::Value, CliError> {
@@ -310,4 +328,24 @@ fn ext_to_cli(err: ba_ext::ExtError) -> CliError {
         ba_ext::ExtErrorCode::IoError => ba_mcp::result::EXIT_FAILURE,
     };
     cli
+}
+
+fn run_fetch(args: &[String]) -> Result<serde_json::Value, CliError> {
+    let mut project = None;
+    let mut id = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if (a == "--project" || a.starts_with("--project=")) && project.is_none() {
+            project = Some(PathBuf::from(take_flag_value(args, &mut i, "--project")?));
+        } else if a == "--json" {
+            i += 1
+        } else if !a.starts_with('-') && id.is_none() {
+            id = Some(a);
+            i += 1
+        } else {
+            return Err(CliError::parse("Usage: ba ext fetch [ID] [--project DIR]"));
+        }
+    }
+    ba_ext::assets::fetch_assets(&resolve_project(project)?, id).map_err(ext_to_cli)
 }

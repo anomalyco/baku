@@ -7,7 +7,11 @@ authors.workspace = true
 description = "Baku generic, domain-agnostic, 1-turn searchable extensions host (manifest, JCS+BLAKE3 integrity, lockfile, offline inverted index, verified ESM closure resolver)"
 
 [dependencies]
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+tempfile.workspace = true
 blake3.workspace = true
+http = "1"
+sha2.workspace = true
 flate2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -16,6 +20,8 @@ unicode-normalization.workspace = true
 
 [build-dependencies]
 blake3.workspace = true
+http = "1"
+sha2.workspace = true
 flate2.workspace = true
 serde.workspace = true
 serde_json.workspace = true

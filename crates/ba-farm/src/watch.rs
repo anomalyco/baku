@@ -5,6 +5,17 @@ use anyhow::{Context, Result, ensure};
 use iroh::{EndpointAddr, EndpointId};
 use std::sync::{Arc, Mutex};
 
+/// Explicit, full identity keys only. This narrows live pairing/session grants,
+/// never substitutes for them. An absent entry always means inspect.
+#[derive(Clone, Default, serde::Deserialize)]
+#[serde(transparent)]
+pub struct ControlGrants(std::collections::BTreeSet<String>);
+impl ControlGrants {
+    pub fn contains(&self, id: EndpointId) -> bool {
+        self.0.contains(&id.to_string())
+    }
+}
+
 #[derive(Clone)]
 pub struct Peers(Source);
 

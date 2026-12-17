@@ -421,6 +421,10 @@ fn regression_1_and_4_cached_facade_survives_generation_bump_and_blocks_cross_ex
             .unwrap();
         assert_eq!(out1["result"]["output"]["object"], "G1");
 
+        let named = "const a=await ba.extensions.use('acme.scene_kit#scene.count', {}); const b=await ba.extensions.use({id:'acme.scene_kit',op:'scene.count',input:{}}); return [a.objects,b.output.objects];";
+        let first = s.call("script.run", json!({"code":named})).unwrap();
+        assert_eq!(first["result"], json!([1, 1]));
+
         // Gen 2: install a completely unrelated second extension (bumps lock generation!).
         let mut beta_files = BTreeMap::new();
         beta_files.insert(
@@ -460,6 +464,10 @@ fn regression_1_and_4_cached_facade_survives_generation_bump_and_blocks_cross_ex
         let h2 = search_project(&proj, "place marker", 3).unwrap();
         let sel2 = h2.items[0].module.clone();
         assert_ne!(sel1, sel2);
+        assert_eq!(
+            s.call("script.run", json!({"code":named})).unwrap()["result"],
+            first["result"]
+        );
         let out2 = s
             .call(
                 "script.run",

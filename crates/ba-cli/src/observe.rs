@@ -25,11 +25,8 @@ pub fn run(g: &Globals, args: &[String]) -> i32 {
 
 #[cfg(feature = "farm")]
 fn proxy(root: &Path, peer: Option<String>, query: Query) -> Result<Option<Stream>> {
-    use ba_supervisor::farm;
-    use std::time::Duration;
-    let path = farm::watch_path(root);
-    let mut stream = match ba_protocol::transport::connect(&path) {
-        Ok(stream) => stream,
+    match ba_ui_rpc::connect(root, peer.as_deref(), &query) {
+        Ok(stream) => Ok(Some(stream)),
         Err(e)
             if peer.is_none()
                 && matches!(
@@ -37,20 +34,10 @@ fn proxy(root: &Path, peer: Option<String>, query: Query) -> Result<Option<Strea
                     std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
                 ) =>
         {
-            return Ok(None);
+            Ok(None)
         }
-        Err(e) => return Err(e).context("paired farm broker not running"),
-    };
-    stream.set_read_timeout(Some(Duration::from_secs(45)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let mut cap = path.into_os_string();
-    cap.push(".cap");
-    let key = std::fs::read(cap)?;
-    ensure!(key.len() == 32, "invalid broker capability");
-    stream.write_all(&key)?;
-    let request = query.request(peer);
-    ba_protocol::write_frame(&mut stream, &request)?;
-    Ok(Some(stream))
+        Err(e) => Err(e).context("paired farm broker not running"),
+    }
 }
 
 #[cfg(not(feature = "farm"))]

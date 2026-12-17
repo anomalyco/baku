@@ -110,6 +110,47 @@ impl Registry {
         Ok(json!({"items":items}))
     }
 
+    /// A panel refresh only needs its own package, even in a large registry.
+    pub fn panel(&self, id: &str) -> ExtResult<Option<crate::PanelSpec>> {
+        crate::manifest::validate_extension_id(id)?;
+        if let Some(dir) = &self.project
+            && let Some(lock) = self.project_lock()?
+            && let Some(pin) = lock.extensions.get(id)
+        {
+            self.policy.require(id, false)?;
+            return Ok(lock::load_verified_package(dir, pin)?.manifest.panel);
+        }
+        self.policy.require(id, true)?;
+        defaults()?
+            .lock
+            .extensions
+            .get(id)
+            .map(load_default)
+            .transpose()
+            .map(|p| p.and_then(|p| p.manifest.panel))
+    }
+
+    /// Only user-enabled, verified manifests, with the same shadowing as resolution.
+    pub fn manifests(&self) -> ExtResult<Vec<crate::ExtensionManifest>> {
+        let bound = self.project_lock()?.unwrap_or_default();
+        let mut out = vec![];
+        if let Some(dir) = &self.project {
+            for pin in bound
+                .extensions
+                .values()
+                .filter(|p| self.policy.enabled(&p.id, false))
+            {
+                out.push(lock::load_verified_package(dir, pin)?.manifest);
+            }
+        }
+        for pin in defaults()?.lock.extensions.values() {
+            if !bound.extensions.contains_key(&pin.id) && self.policy.enabled(&pin.id, true) {
+                out.push(load_default(pin)?.manifest);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn search(&self, query: &str, limit: usize) -> ExtResult<SearchReply> {
         crate::validate_query(query)?;
         let store = defaults()?;
@@ -141,21 +182,17 @@ impl Registry {
             Some(lock) => &project_index(self.project.as_deref().unwrap(), lock)?,
             None => &defaults()?.index,
         };
-        let mut ops = index.ops.iter().filter(|o| o.id == id);
-        let first = ops.next().ok_or_else(|| {
+        let names = index.by_id.get(id).ok_or_else(|| {
             ExtError::new(
                 ExtErrorCode::ExtNotInstalled,
                 format!("extension '{id}' is not installed"),
             )
         })?;
-        if operation.is_none() && ops.next().is_none() {
-            return Ok(first.selector.clone());
-        }
         let name = operation.unwrap_or("api");
-        index
-            .ops
+        names
             .iter()
-            .find(|o| o.id == id && o.op == name)
+            .filter_map(|&i| index.ops.get(i))
+            .find(|op| op.id == id && ((operation.is_none() && names.len() == 1) || op.op == name))
             .map(|o| o.selector.clone())
             .ok_or_else(|| {
                 ExtError::new(
@@ -244,4 +281,45 @@ fn project_index(dir: &Path, lock: &Lockfile) -> ExtResult<ExtensionIndex> {
         ));
     }
     Ok(index)
+}
+
+/// Per-VM name lookup. Only names are memoized; the loader still verifies the
+/// selector, package and grants on every invocation, including compiled hits.
+pub struct Names {
+    registry: Registry,
+    cache: std::sync::Mutex<NameCache>,
+}
+#[derive(Default)]
+struct NameCache {
+    lock: Option<crate::assets::Stamp>,
+    selectors: std::collections::HashMap<String, String>,
+}
+impl Names {
+    pub fn new(registry: Registry) -> Self {
+        Self {
+            registry,
+            cache: Default::default(),
+        }
+    }
+    pub fn lookup(&self, name: &str) -> ExtResult<String> {
+        let mut cache = self.cache.lock().unwrap();
+        let stamp = self
+            .registry
+            .project
+            .as_deref()
+            .and_then(|dir| crate::assets::Stamp::at(&lock::lockfile_path(dir)).ok());
+        if cache.lock != stamp {
+            cache.selectors.clear();
+            cache.lock = stamp;
+        }
+        if let Some(selector) = cache.selectors.get(name) {
+            return Ok(selector.clone());
+        }
+        let (id, op) = name
+            .split_once('#')
+            .map_or((name, None), |(id, op)| (id, Some(op)));
+        let selector = self.registry.selector(id, op)?;
+        cache.selectors.insert(name.to_owned(), selector.clone());
+        Ok(selector)
+    }
 }

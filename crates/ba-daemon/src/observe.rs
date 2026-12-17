@@ -20,12 +20,11 @@ impl Drop for Subscription<'_> {
 use std::{
     io::{self, Write},
     sync::{Arc, Mutex, mpsc},
-    thread,
     time::{Duration, Instant},
 };
 
 pub enum Sample {
-    Scene(Arc<Snapshot>),
+    Scene(Arc<Snapshot>, u64),
     Png(Vec<u8>),
 }
 pub struct Pending {
@@ -98,6 +97,7 @@ pub fn serve(
     }
     let mut cursor = Cursor::default();
     let mut heartbeat = Instant::now();
+    let mut seen = 0;
     loop {
         if shared.stopping() || shared.parking() || peer_closed(s.socket) {
             return Ok(());
@@ -140,8 +140,12 @@ pub fn serve(
             Sample::Png(png) => {
                 return s.frame(&json!({"png_bytes":png.len()}), |out| out.write_all(&png));
             }
-            Sample::Scene(next) => {
-                if let Some(header) = cursor.advance(next.clone()).map_err(io::Error::other)? {
+            Sample::Scene(next, revision) => {
+                let delta = cursor
+                    .advance_after(next.clone(), revision != seen)
+                    .map_err(io::Error::other)?;
+                seen = revision;
+                if let Some(header) = delta {
                     s.frame(&header, |out| {
                         for descriptor in header["meshes"].as_array().unwrap() {
                             out.write_all(&next.meshes[descriptor["mesh_hash"].as_str().unwrap()])?;
@@ -157,11 +161,17 @@ pub fn serve(
         }
         let deadline = Instant::now() + interval;
         while Instant::now() < deadline {
-            thread::sleep(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(200)),
-            );
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(200));
+            let (current, _) = shared
+                .changed
+                .wait_timeout_while(shared.scene_revision.lock().unwrap(), wait, |r| *r == seen)
+                .unwrap();
+            if *current != seen {
+                break;
+            }
+            drop(current);
             if shared.stopping() || peer_closed(s.socket) {
                 return Ok(());
             }

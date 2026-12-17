@@ -1,0 +1,163 @@
+//! Session-only RPC. Clients supply JSON inputs, never script source or execution flags.
+use super::*;
+use crate::observe::Reply;
+use ba_protocol::watch::Query;
+
+pub(super) fn serve(
+    out: &mut Reply<'_>,
+    shared: &Shared,
+    tx: &Sender<ActorMsg>,
+    req: Request,
+) -> io::Result<()> {
+    // The direct authenticated socket can use the normal explicit binding.
+    // A broker only forwards a typed Query, so it always uses the daemon's binding.
+    let project = req
+        .extensions
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("BAKU_SESSION_EXTENSIONS")
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_absolute())
+        })
+        .or_else(ba_ext::env_extensions_project);
+    let (_, q) = Query::parse(req, Some(&shared.session_id))?;
+    if q.session() != Some(&shared.session_id) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let _guard = InFlight::new(shared).map_err(io::Error::other)?;
+    if let Query::SetFrame { frame, .. } = q {
+        return dispatch(
+            out,
+            shared,
+            tx,
+            Request::new("scene.set_frame", json!({"frame":frame})),
+            Work::SetFrame(frame),
+            None,
+        );
+    }
+    let registry =
+        ba_ext::Registry::new(project.clone(), &Value::Null).map_err(io::Error::other)?;
+    let (id, operation, input, read) = match q {
+        Query::ExtList { .. } => {
+            let mut items = vec![];
+            for m in registry.manifests().map_err(io::Error::other)? {
+                let mut item = json!({"id":m.id,"version":m.version,"summary":m.summary,"operations":m.operations.keys().collect::<Vec<_>>()});
+                if let Some(spec) = m.panel {
+                    item["panel"] = json!(spec);
+                }
+                items.push(item);
+            }
+            return out.json(&json!({"extensions":items}));
+        }
+        Query::ExtPanel { id, selection, .. } => {
+            let spec = registry
+                .panel(&id)
+                .map_err(io::Error::other)?
+                .ok_or_else(|| io::Error::other("no enabled panel"))?;
+            (
+                id,
+                spec.state_op,
+                selection.map_or_else(|| json!({}), |names| json!({"selection":names})),
+                true,
+            )
+        }
+        Query::ExtInvoke {
+            id,
+            operation,
+            input,
+            ..
+        } => (id, operation, input, false),
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    let selector = registry
+        .selector(&id, Some(&operation))
+        .map_err(io::Error::other)?;
+    let op = registry.resolve(&selector).map_err(io::Error::other)?;
+    let panel = op.package.manifest.panel.as_ref();
+    if op.id != id || op.op != operation || read && panel.is_none_or(|p| p.state_op != operation) {
+        return Err(io::Error::other("INDEX_CHANGED"));
+    }
+    op.validate_input(&input).map_err(io::Error::other)?;
+    let mut script = Request::new(
+        "script.run",
+        json!({
+            "code":"return (await ba.extensions.use(params)).output;",
+            "params":{"module":selector,"input":input},"atomic":true,"rollback":read,"max_result_mb":1,
+        }),
+    );
+    script.extensions = project.map(|p| p.to_string_lossy().into_owned());
+    let admitted = admit(&script).map_err(io::Error::other)?;
+    let work = if read {
+        Work::Command(admitted)
+    } else {
+        Work::Invoke(admitted)
+    };
+    dispatch(out, shared, tx, script, work, panel.filter(|_| read))
+}
+
+fn dispatch(
+    out: &mut Reply<'_>,
+    shared: &Shared,
+    tx: &Sender<ActorMsg>,
+    req: Request,
+    work: Work,
+    panel: Option<&ba_ext::PanelSpec>,
+) -> io::Result<()> {
+    let frame = matches!(work, Work::SetFrame(_));
+    let (reply, rx) = mpsc::channel();
+    let gone = Arc::new(AtomicBool::new(false));
+    {
+        let _gate = shared.job_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.stopping() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if panel.is_none() {
+            shared.claim(&req.cmd);
+        }
+        tx.send(ActorMsg::Dispatch {
+            req: Box::new(req),
+            work,
+            reply,
+            gone: gone.clone(),
+            scene_replace: false,
+        })
+        .map_err(|_| io::ErrorKind::BrokenPipe)?;
+    }
+    let mut last = Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(response) => {
+                if let Some(error) = response.error {
+                    return out.json(&json!({"error":error}));
+                }
+                let mut receipt = response
+                    .result
+                    .ok_or_else(|| io::Error::other("missing operation result"))?;
+                if frame {
+                    return out.json(&receipt);
+                }
+                let result = receipt["result"].take();
+                if let Some(spec) = panel {
+                    ba_ext::validate_panel(spec, &result).map_err(io::Error::other)?;
+                    return out.json(&result);
+                }
+                return out.json(&json!({"result":result}));
+            }
+            Err(RecvTimeoutError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
+            Err(RecvTimeoutError::Timeout) => {
+                if peer_closed(out.socket)
+                    || last.elapsed() >= KEEPALIVE_INTERVAL
+                        && out.json(&json!({"idle":true})).is_err()
+                {
+                    shared.client_gone(&gone);
+                    return Ok(());
+                }
+                if last.elapsed() >= KEEPALIVE_INTERVAL {
+                    last = Instant::now();
+                }
+            }
+        }
+    }
+}

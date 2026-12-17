@@ -1,4 +1,4 @@
-//! One read-only RPC vocabulary, never a tunnel to the daemon or broker admin.
+//! One closed RPC vocabulary, never a tunnel to the daemon or broker admin.
 //! QUIC carries a single typed query, then only the response flows back.
 use super::ipc;
 use crate::observe::Reply;
@@ -28,6 +28,7 @@ const LIMIT: usize = 4096;
 pub(super) struct Service {
     root: PathBuf,
     peers: Peers,
+    control: ba_farm::watch::ControlGrants,
     incoming: Arc<Semaphore>,
 }
 
@@ -42,9 +43,15 @@ impl Service {
         Self {
             root,
             peers,
+            control: Default::default(),
             incoming: Arc::new(Semaphore::new(4)),
         }
     }
+    pub fn with_control(mut self, control: ba_farm::watch::ControlGrants) -> Self {
+        self.control = control;
+        self
+    }
+
     pub fn register(self, r: RouterBuilder) -> RouterBuilder {
         r.accept(ALPN, self)
     }
@@ -77,10 +84,24 @@ impl Service {
     /// This is a separate capability from broker administration. It works
     /// for local subscriptions even when there is no current route to a peer.
     pub fn proxy(self, endpoint: Endpoint, names: BTreeMap<String, String>) -> Result<()> {
-        let listener = ipc::Listener::bind(farm::watch_path(&self.root), ba_farm::random())?;
+        let watch = ipc::Listener::bind(farm::watch_path(&self.root), ba_farm::random())?;
+        let control = ipc::Listener::bind(farm::control_path(&self.root), ba_farm::random())?;
+        let names = Arc::new(names);
+        self.clone()
+            .listen(watch, false, endpoint.clone(), names.clone());
+        self.listen(control, true, endpoint, names);
+        Ok(())
+    }
+
+    fn listen(
+        self,
+        listener: ipc::Listener,
+        control: bool,
+        endpoint: Endpoint,
+        names: Arc<BTreeMap<String, String>>,
+    ) {
         let slots = Arc::new(Semaphore::new(8));
         let rt = Handle::current();
-        let names = Arc::new(names);
         std::thread::spawn(move || {
             loop {
                 let Ok(mut stream) = listener.accept() else {
@@ -93,11 +114,10 @@ impl Service {
                     (self.clone(), endpoint.clone(), rt.clone(), names.clone());
                 std::thread::spawn(move || {
                     let _slot = slot;
-                    service.answer(&mut stream, ep, &rt, &names);
+                    service.answer(&mut stream, ep, &rt, &names, control);
                 });
             }
         });
-        Ok(())
     }
 
     fn answer(
@@ -106,9 +126,10 @@ impl Service {
         ep: Endpoint,
         rt: &Handle,
         names: &BTreeMap<String, String>,
+        control: bool,
     ) {
         let mut reply = Reply::new(stream);
-        if self.client(&mut reply, ep, rt, names).is_err() {
+        if self.client(&mut reply, ep, rt, names, control).is_err() {
             reply.fail("session unavailable or peer denied");
         }
     }
@@ -119,10 +140,15 @@ impl Service {
         ep: Endpoint,
         rt: &Handle,
         names: &BTreeMap<String, String>,
+        control: bool,
     ) -> Result<()> {
         let req =
             ba_protocol::read_frame_with_limit(&mut reply.socket, LIMIT)?.context("closed")?;
         let (peer, q) = Query::parse(req, None)?;
+        if q.requires_control() && !control {
+            reply.fail("PERMISSION_DENIED");
+            return Ok(());
+        }
         let Some(peer) = peer else {
             if q.session().is_none() {
                 reply.json(&self.list(None)?)?;
@@ -196,7 +222,18 @@ impl Service {
         let query: Query = serde_json::from_slice(&bytes)?;
         ensure!(query.valid() && self.peers.admitted(id), "denied");
         if let Some(name) = query.session() {
-            ensure!(self.allowed(id, name), "denied");
+            if !self.allowed(id, name) || query.requires_control() && !self.control.contains(id) {
+                let mut bytes = vec![];
+                write_frame_with_limit(
+                    &mut bytes,
+                    &serde_json::json!({"error":"PERMISSION_DENIED"}),
+                    HEADER,
+                )?;
+                timeout(OPEN, send.write_all(&bytes)).await??;
+                send.finish()?;
+                timeout(OPEN, send.stopped()).await??;
+                return Ok(());
+            }
             let source = Arc::new(session::observe(&self.root, &query)?);
             // A stopped QUIC stream interrupts the blocking local read too.
             let mut buffer = vec![0; 65536];
@@ -317,7 +354,7 @@ mod tests {
         ba_protocol::write_frame(&mut read, &query.request(Some(server.id().to_string())))?;
         let rt = Handle::current();
         let proxy = tokio::task::spawn_blocking(move || {
-            service.answer(&mut write, client, &rt, &BTreeMap::new())
+            service.answer(&mut write, client, &rt, &BTreeMap::new(), false)
         });
         let conn = timeout(OPEN, server.accept())
             .await?

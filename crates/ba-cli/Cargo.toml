@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 test-hooks = []
 default = ["farm"]
-farm = ["ba-protocol/farm", "ba-supervisor/farm", "ba-mcp/farm", "dep:rpassword"]
+farm = ["ba-protocol/farm", "ba-supervisor/farm", "ba-mcp/farm", "dep:rpassword", "dep:ba-ui-rpc"]
 
 [dependencies.rpassword]
 version = "7"
@@ -18,6 +18,7 @@ name = "ba"
 path = "src/main.rs"
 
 [dependencies]
+ba-ui-rpc = { path = "../ba-ui-rpc", optional = true }
 base64.workspace = true
 semver = "1"
 ba-imaging = { path = "../ba-imaging" }

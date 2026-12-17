@@ -64,6 +64,7 @@ pub(crate) fn install(root: &Path, session: &str) {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Policy {
+    control_peers: ba_farm::watch::ControlGrants,
     peer_names: std::collections::BTreeMap<String, String>,
     relay: bool,
     mdns: bool,
@@ -384,7 +385,8 @@ impl Broker {
             .with_upgrade_check(move || upgrade.pending())
             .with_decoder(launcher::decode);
         let reads =
-            watch::Service::new(self.root.clone(), ba_farm::watch::Peers::home(home.clone()));
+            watch::Service::new(self.root.clone(), ba_farm::watch::Peers::home(home.clone()))
+                .with_control(self.policy.control_peers.clone());
         let server = listen(
             &home,
             self.policy.network(),
@@ -492,7 +494,8 @@ impl Broker {
             .with_scene_quota(self.policy.max_scene_bytes)
             .with_probe_retry(devices.len() > 0),
         );
-        let reads = watch::Service::new(self.root.clone(), worker.session_peers());
+        let reads = watch::Service::new(self.root.clone(), worker.session_peers())
+            .with_control(self.policy.control_peers.clone());
         let endpoint = worker.endpoint();
         let _router = reads
             .clone()

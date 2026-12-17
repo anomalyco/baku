@@ -42,12 +42,20 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod session_rpc;
+
+pub(crate) enum Work {
+    Command(Admitted),
+    Invoke(Admitted),
+    SetFrame(i32),
+}
+
 /// Messages the main-thread actor understands.
 pub(crate) enum ActorMsg {
     /// Run an admitted command on the actor thread and answer on `reply`.
     Dispatch {
         req: Box<Request>,
-        admitted: Admitted,
+        work: Work,
         reply: Sender<Response>,
         /// Set when the request's client disconnects before the reply.
         gone: Arc<AtomicBool>,
@@ -61,6 +69,8 @@ pub(crate) enum ActorMsg {
 
 /// State shared between the accept loop, connection threads and the actor.
 pub(crate) struct Shared {
+    pub scene_revision: Mutex<u64>,
+    pub changed: std::sync::Condvar,
     pub observers: crate::observe::Mailbox,
     pub subscriptions: AtomicUsize,
     pub queue: Arc<crate::jobs::JobQueue>,
@@ -124,6 +134,8 @@ impl Shared {
             queue,
             shutdown: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
+            scene_revision: Default::default(),
+            changed: Default::default(),
             observers: Default::default(),
             subscriptions: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
@@ -652,6 +664,14 @@ fn connection_loop(
             continue;
         }
 
+        if ba_protocol::watch::session_call(&req.cmd) {
+            let mut reply = crate::observe::Reply::new(&writer);
+            if let Err(e) = session_rpc::serve(&mut reply, &shared, &tx, req) {
+                reply.fail(&e.to_string());
+            }
+            break;
+        }
+
         if handlers::watch::scene_write(&req.cmd) == Some(ba_spec::schema::SceneWrite::Never) {
             let mut reply = crate::observe::Reply::new(&writer);
             if let Err(e) = crate::observe::serve(&mut reply, &shared, &tx, req, &opts.runtime_root)
@@ -783,7 +803,7 @@ fn connection_loop(
                 let actor_gone = tx
                     .send(ActorMsg::Dispatch {
                         req: Box::new(req),
-                        admitted,
+                        work: Work::Command(admitted),
                         reply: reply_tx,
                         gone: Arc::clone(&gone),
                         scene_replace,

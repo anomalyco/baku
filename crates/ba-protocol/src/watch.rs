@@ -1,4 +1,4 @@
-//! Read-only session protocol. A frame is a length-prefixed JSON header followed
+//! Typed session protocol. A frame is a length-prefixed JSON header followed
 //! by the raw buffers in descriptor order. Each descriptor supplies its byte length.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,6 +24,24 @@ pub enum Query {
         #[serde(default)]
         once: bool,
     },
+    #[serde(rename = "ext.list")]
+    ExtList { session: String },
+    #[serde(rename = "ext.panel")]
+    ExtPanel {
+        session: String,
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection: Option<Vec<String>>,
+    },
+    #[serde(rename = "ext.invoke")]
+    ExtInvoke {
+        session: String,
+        id: String,
+        operation: String,
+        input: Value,
+    },
+    #[serde(rename = "scene.set_frame")]
+    SetFrame { session: String, frame: i32 },
     #[serde(rename = "scene.preview")]
     Preview {
         session: String,
@@ -36,8 +54,17 @@ impl Query {
     pub fn session(&self) -> Option<&str> {
         match self {
             Self::List {} => None,
-            Self::Watch { session, .. } | Self::Preview { session, .. } => Some(session),
+            Self::SetFrame { session, .. }
+            | Self::ExtList { session }
+            | Self::ExtPanel { session, .. }
+            | Self::ExtInvoke { session, .. }
+            | Self::Watch { session, .. }
+            | Self::Preview { session, .. } => Some(session),
         }
+    }
+
+    pub fn requires_control(&self) -> bool {
+        matches!(self, Self::ExtInvoke { .. } | Self::SetFrame { .. })
     }
 
     pub fn continuous(&self) -> bool {
@@ -46,7 +73,15 @@ impl Query {
 
     pub fn valid(&self) -> bool {
         match self {
-            Self::List {} => true,
+            Self::SetFrame { frame, .. } => (-1_048_574..=1_048_574).contains(frame),
+            Self::List {} | Self::ExtList { .. } => true,
+            Self::ExtPanel { id, selection, .. } => {
+                !id.is_empty()
+                    && selection.as_ref().is_none_or(|items| {
+                        items.iter().all(|n| !n.is_empty() && !n.contains('\0'))
+                    })
+            }
+            Self::ExtInvoke { id, operation, .. } => !id.is_empty() && !operation.is_empty(),
             Self::Watch { interval_ms, .. } => (16..=60_000).contains(interval_ms),
             Self::Preview { samples, .. } => (1..=16).contains(samples),
         }
@@ -126,11 +161,19 @@ fn samples() -> u8 {
     4
 }
 
-pub fn method(cmd: &str) -> bool {
+pub fn session_call(cmd: &str) -> bool {
     matches!(
         cmd,
-        "session.list" | "session.watch" | "scene.snapshot" | "scene.preview"
+        "ext.list" | "ext.panel" | "ext.invoke" | "scene.set_frame"
     )
+}
+
+pub fn method(cmd: &str) -> bool {
+    session_call(cmd)
+        || matches!(
+            cmd,
+            "session.list" | "session.watch" | "scene.snapshot" | "scene.preview"
+        )
 }
 
 impl Query {
@@ -188,6 +231,9 @@ mod tests {
     fn closed_vocabulary_and_bounds() {
         for bad in [
             r#"{"cmd":"script.run","params":{}}"#,
+            r#"{"cmd":"ext.invoke","params":{"session":"shot","id":"example.unit","operation":"go","input":{},"atomic":false}}"#,
+            r#"{"cmd":"ext.panel","params":{"session":"shot","id":"example.unit","state_op":"go"}}"#,
+            r#"{"cmd":"scene.set_frame","params":{"session":"shot","frame":1,"code":"go"}}"#,
             r#"{"cmd":"session.list","params":{"path":"/"}}"#,
             r#"{"cmd":"scene.preview","params":{"session":"a","samples":4,"out":"x"}}"#,
         ] {

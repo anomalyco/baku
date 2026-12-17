@@ -79,7 +79,7 @@ pub enum Invocation {
     /// "ba session.list": the logical view (live and pending) of this runtime root.
     SessionList(Vec<String>),
     Observe(Vec<String>),
-    /// "ba extension <install|list|describe|verify|remove>": generic extension host CLI.
+    /// "ba extension <install|fetch|list|describe|verify|remove>": generic extension host CLI.
     Extension(Vec<String>),
     /// "ba fluid <presets|solve|bench>": the standalone pure-Rust + WGSL GPU fluid CLI,
     /// answered locally so it never needs a Blender daemon or `libbaku.so`.
@@ -481,7 +481,8 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
         "extension" | "ext" => concat!(
             "Usage: ba ext <install|list|describe|verify|remove|enable|disable> [OPTIONS]\n\n",
             "Manage verified, BLAKE3-locked Baku extensions for a project:\n",
-            "  install <dir|archive> [--project DIR] [--grant e1,e2]  verify & lock a package\n",
+            "  install <dir|archive> [--project DIR] [--grant e1,e2] [--fetch-assets]  verify & lock a package\n",
+            "  fetch [ID] [--project DIR]                             stage verified remote assets\n",
             "  list [--project DIR]                                   origin, enabled and shadow status\n",
             "  enable|disable ID|--all-defaults [--project DIR]        persist user or project policy\n",
             "  list --query <q> [--limit 1..3] [--project DIR]        1-turn ranked search (max 3)\n",

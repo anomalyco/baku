@@ -133,6 +133,7 @@ impl ResolvedOperation {
                 "    extension: meta,\n",
                 "    grants: Object.freeze([...meta.grants]),\n",
                 "    readOnly: true,\n",
+                "    asset: (name) => __ext.asset(\"{selector}\", name),\n",
                 "  }});\n",
                 "  const __plan = await __op(__planCtx);\n",
                 "  __ext.check_plan(\"{selector}\", __plan);\n",
@@ -280,7 +281,7 @@ impl ResolvedOperation {
                     ),
                 )
             })?;
-        verify_asset_blob(project_dir, asset_name, &asset.blake3, asset.bytes)
+        verify_asset_blob(project_dir, asset_name, asset)
     }
 }
 

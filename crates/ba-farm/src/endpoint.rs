@@ -1,5 +1,5 @@
 //! QUIC transport. Discovery only supplies routes for an already pinned key.
-//! The worker accepts only paired session reads. The CAS is never an iroh service.
+//! Session control requires an additional explicit grant. The CAS is never an iroh service.
 use anyhow::{Result, ensure};
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey, TransportAddr,

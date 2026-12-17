@@ -507,3 +507,21 @@ fn p_ext_7_default_exclusions_match_on_named_pinned_and_search_paths() {
     .seed(0xdefa017)
     .check();
 }
+
+#[tear_pbt::test(profile = "pr")]
+fn pinned_asset_and_panel_vocabulary() {
+    property(r#gen::vec(r#gen::u8_range(0..=127),0..=18),|_,bytes|{
+        let token=String::from_utf8(bytes).unwrap();
+        let expected=(1..=12).contains(&token.len())&&token.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit());
+        let asset:ba_ext::AssetSpec=serde_json::from_value(json!({"type":token,"blake3":blake3_hex(b"x"),"bytes":1})).unwrap();
+        assert_eq!(asset.validate().is_ok(),expected);
+        let spec:ba_ext::PanelSpec=serde_json::from_value(json!({"schema":"baku.panel/1","title":"Demo","state_op":"state","actions":["set"]})).unwrap();
+        let mut tree=json!({"schema":"baku.panel/1","sections":[{"id":"s","title":"Demo","controls":[{"type":"button","id":"b","label":"Set","op":"set"}]}]});
+        assert!(ba_ext::validate_panel(&spec,&tree).is_ok());
+        tree["sections"][0]["controls"][0]["op"]=json!(token);
+        assert_eq!(ba_ext::validate_panel(&spec,&tree).is_ok(),token=="set");
+        tree["sections"][0]["controls"][0]["op"]=json!("set");
+        tree["sections"][0]["controls"][0][format!("unknown-{token}")]=json!(true);
+        assert!(ba_ext::validate_panel(&spec,&tree).is_err());
+    }).seed(0x4153_5345_5453).property_id("P-EXT-8").title("asset suffixes and panel operations are closed vocabularies").check();
+}

@@ -9,7 +9,14 @@ use std::sync::Arc;
 /// These transport-only reads are not registered commands. Only Never
 /// operations can be routed to the observation mailbox.
 pub fn scene_write(method: &str) -> Option<ba_spec::schema::SceneWrite> {
-    ba_protocol::watch::method(method).then_some(ba_spec::schema::SceneWrite::Never)
+    use ba_spec::schema::SceneWrite;
+    ba_protocol::watch::method(method).then_some(
+        if matches!(method, "ext.invoke" | "scene.set_frame") {
+            SceneWrite::Always
+        } else {
+            SceneWrite::Never
+        },
+    )
 }
 
 #[derive(Default)]
@@ -72,6 +79,44 @@ fn geometry(mesh: R) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Apply a transport frame edit on the same actor as scene commands.
+pub fn set_frame(
+    engine: &blender_sys::BlenderEngine,
+    state: &mut crate::SessionState,
+    frame: i32,
+) -> Result<(), ba_protocol::CommandError> {
+    crate::eval::flush(engine, state)?;
+    engine.scene_set_frame(frame).map_err(|e| {
+        ba_protocol::CommandError::new(ba_protocol::ErrorCode::BlenderError, e.message)
+    })?;
+    state.mirror.invalidate();
+    state.producer_generation = state.producer_generation.wrapping_add(1);
+    state.dirty = true;
+    state.command_count += 1;
+    Ok(())
+}
+
+/// Traverse scene collections once rather than scanning all collections per object.
+fn memberships(root: R) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let mut stack = vec![root];
+    let mut seen = BTreeSet::new();
+    let mut by_object = BTreeMap::<String, Vec<String>>::new();
+    while let Some(c) = stack.pop() {
+        let name = c.string("name_full")?;
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        for ob in c.ptr("objects")?.items()? {
+            by_object
+                .entry(ob.string("name_full")?)
+                .or_default()
+                .push(name.clone());
+        }
+        stack.extend(c.ptr("children")?.items()?);
+    }
+    Ok(by_object)
+}
+
 pub fn capture() -> Result<Snapshot, String> {
     let _handles = Handles::acquire()?;
     let context = R::context()?;
@@ -91,7 +136,9 @@ pub fn capture() -> Result<Snapshot, String> {
     } else {
         Value::Null
     };
-    out.scene = json!({"camera":camera,"frame":scene.int("frame_current")?,"blend_path":R::data()?.string("filepath")?});
+    let render = scene.ptr("render")?;
+    let fps = render.num("fps")? / render.num("fps_base")?;
+    out.scene = json!({"camera":camera,"frame":scene.int("frame_current")?,"frame_start":scene.int("frame_start")?,"frame_end":scene.int("frame_end")?,"fps":fps,"blend_path":R::data()?.string("filepath")?});
     // A shared evaluated datablock needs just one extraction within this
     // handle scope. Never cache by original ID: modifiers can differ.
     let mut by_handle = BTreeMap::<u64, String>::new();
@@ -100,8 +147,31 @@ pub fn capture() -> Result<Snapshot, String> {
     if objects.len()? > 32768 {
         return Err("too many objects".into());
     }
+    let mut cameras = Vec::new();
+    let mut outliner = Vec::new();
+    let mut membership = memberships(scene.ptr("collection")?)?;
     for ob in objects.items()? {
-        if ob.string("type")? != "MESH"
+        let kind = ob.string("type")?;
+        let name = ob.string("name_full")?;
+        let parent = ob
+            .opt("parent")?
+            .map(|p| p.string("name_full"))
+            .transpose()?;
+        let collections = membership.remove(&name).unwrap_or_default();
+        outliner.push(
+            json!({"name":name,"object_type":kind,"parent":parent,"collections":collections}),
+        );
+        if kind == "CAMERA" {
+            let eval = ob.call("evaluated_get", &[graph])?;
+            let data = eval.ptr("data")?;
+            cameras.push(json!({"name":name,"is_active":camera["name"]==name,
+                "matrix_world":eval.matrix("matrix_world")?.to_cols_array(),
+                "lens_mm":data.num("lens")?,"sensor_width_mm":data.num("sensor_width")?,
+                "ortho_scale":data.num("ortho_scale")?,"is_ortho":data.string("type")?=="ORTHO",
+                "clip_start":data.num("clip_start")?,"clip_end":data.num("clip_end")?}));
+            continue;
+        }
+        if kind != "MESH"
             || ob.boolean("hide_viewport")?
             || ob.boolean("hide_render")?
             || matches!(ob.string("display_type")?.as_str(), "WIRE" | "BOUNDS")
@@ -145,14 +215,15 @@ pub fn capture() -> Result<Snapshot, String> {
             Some(mat) => mat.array("diffuse_color")?,
             None => eval.array("color")?,
         };
-        let name = ob.string("name_full")?;
         out.objects.insert(
             name.clone(),
-            json!({"name":name,"visible":true,
+            json!({"name":name,"visible":true,"object_type":kind,"parent":parent,"collections":collections,
             "matrix_world":eval.matrix("matrix_world")?.to_cols_array(),"mesh_hash":hash,
             "material_rgba":rgba,"poly_count":poly_count}),
         );
     }
+    out.scene["outliner"] = Value::Array(outliner);
+    out.scene["cameras"] = Value::Array(cameras);
     Ok(out)
 }
 
@@ -167,8 +238,17 @@ pub struct Cursor {
 
 impl Cursor {
     pub fn advance(&mut self, next: Arc<Snapshot>) -> Result<Option<Value>, String> {
+        self.advance_after(next, false)
+    }
+
+    /// A successful operation is an observable commit even for non-mesh edits.
+    pub fn advance_after(
+        &mut self,
+        next: Arc<Snapshot>,
+        committed: bool,
+    ) -> Result<Option<Value>, String> {
         let prev = self.previous.as_deref();
-        if prev.is_some_and(|old| std::ptr::eq(old, next.as_ref())) {
+        if !committed && prev.is_some_and(|old| std::ptr::eq(old, next.as_ref())) {
             return Ok(None);
         }
         let mut changed = vec![];
@@ -193,7 +273,11 @@ impl Cursor {
             .flat_map(|s| s.objects.keys())
             .filter(|n| !next.objects.contains_key(*n))
             .collect();
-        if changed.is_empty() && removed.is_empty() && prev.is_some_and(|p| p.scene == next.scene) {
+        if !committed
+            && changed.is_empty()
+            && removed.is_empty()
+            && prev.is_some_and(|p| p.scene == next.scene)
+        {
             self.previous = Some(next);
             return Ok(None);
         }

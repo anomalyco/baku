@@ -1,4 +1,4 @@
-# Read-only session RPC
+# Session RPC
 
 A native client can list sessions, subscribe to evaluated geometry, or request
 a GPU preview over a local stream socket. No CLI subprocess, MCP registration,
@@ -86,7 +86,7 @@ Names use Blender `name_full` to distinguish linked and local objects.
 Apply `removed` names, then merge `objects` by name. Missing fields retain
 their previous value, including unchanged camera, frame and blend path.
 `camera:null` explicitly clears the camera. A transform-only change needs
-just `name` and `matrix_world` in its object patch. No change means no delta.
+just `name` and `matrix_world` in its object patch. Without an edit or a committed control request there is no delta.
 
 `meshes` is an ordered array of `{mesh_hash,bytes}`. Read exactly `bytes`
 raw bytes for each entry in order, **no extra prefix or padding**. Cache by
@@ -120,7 +120,7 @@ controls direct routes, mDNS and relay use. The broker reuses its Ed25519
 identity, verified iroh paths and trust table. No public listener is started
 by an ordinary session daemon.
 
-A worker can read only home sessions whose current generation it was granted.
+A worker can access only home sessions whose current generation it was granted.
 A paired home can inspect sessions on its worker. Pair only machines trusted
 with those scenes, including blend paths. Pending invitations, unknown keys
 and revoked peers are denied. The QUIC stream carries only the closed
@@ -129,3 +129,118 @@ request FIN and the same reply frames. It cannot chain proxies. Authority is
 checked at admission and during transfer. Socket backpressure and delta
 comparison run off the actor; the actor services snapshots between writes
 and jobs. Observation does not extend the session's idle lease.
+
+## Session edits and extension panels
+
+`ba-ui-rpc` is the engine-independent Rust client. Use `connect(root, peer, &query)`
+for streams and `call(root, peer, &query)` for the single responses below. Local
+calls use the session token. For a paired destination the local proxy uses
+`watch.sock` for reads and **`control.sock`** with its own `.cap` for writes
+(the same short-path rules with `control` in place of `watch`). Only the
+destination authorizes the authenticated peer. A watch capability cannot be
+used to submit edits. The existing pairing and generation checks always apply.
+
+Pairing grants **inspect**. To grant control, add `control_peers` to the
+destination's `farm-policy.json` and restart its broker. Values are exact
+full public IDs, never names or prefixes:
+
+```json
+{"control_peers":["<64 lowercase hex digits>"]}
+```
+
+Set `BAKU_SESSION_EXTENSIONS` to an absolute installed project directory **before
+starting the session** or bind it in the user extensions config. This is
+separate from a single caller's `--extensions` binding. No peer can supply a
+project path. A direct client may use the normal local request `extensions`
+field. Embedded defaults and explicit project pins follow the usual enable,
+shadow, grant and integrity rules.
+
+Each example is one typed query (add `protocol`, local `token` or proxy
+`params.peer` as above). Replies have no binary payload. Skip `idle` frames;
+a top-level `error` is terminal. An inspect peer attempting a write gets
+`{"error":"PERMISSION_DENIED"}`.
+
+```json
+{"cmd":"ext.list","params":{"session":"shot"}}
+{"cmd":"ext.panel","params":{"session":"shot","id":"example.layout","selection":["Cube"]}}
+{"cmd":"ext.invoke","params":{"session":"shot","id":"example.layout","operation":"move","input":{"x":2}}}
+{"cmd":"scene.set_frame","params":{"session":"shot","frame":24}}
+```
+
+* `ext.list` returns `{"extensions":[...]}` with `id`, `version`, `summary`,
+  operation names in `operations` and optional `panel` metadata.
+* `ext.panel` runs the pinned `state_op` with `{}` or `{selection:[...]}`.
+  The sandbox always rolls the scene back, including on success. Only the
+  validated panel tree is returned.
+* `ext.invoke` requires control. It runs a named, schema-checked operation
+  through atomic `script.run`, returning `{"result":<operation output>}`.
+  Panel controls can only reference declared actions; control clients can
+  also invoke installed operations without panels.
+* `scene.set_frame` requires control and evaluates the native scene directly,
+  returning `{"frame":24}`. Both successful writes wake subscriptions immediately,
+  even at long sampling intervals. Multiple edits before a sample can coalesce.
+
+`scene.snapshot` and the first watch frame also contain `frame_start`,
+`frame_end`, `fps` (render fps / fps_base), and `cameras`: each camera has
+`name`, `matrix_world`, `lens_mm`, `sensor_width_mm`, `ortho_scale`, `is_ortho`,
+`clip_start`, `clip_end`, `is_active`. `camera` retains its original shape.
+`outliner` describes **all** scene objects with `name`, `object_type`, `parent`
+(name or null) and `collections` (direct memberships). Those fields also
+appear on the visible meshes in `objects`; mesh deltas keep their original
+semantics. Replace `outliner` and `cameras` as whole arrays when present.
+
+### `baku.panel/1`
+
+Optional `extension.json` member:
+
+```json
+{"panel":{"schema":"baku.panel/1","title":"Layout","icon":"sliders","state_op":"state","actions":["move"]}}
+```
+
+`title` is at most 48 UTF-8 bytes. `state` must be a declared operation with
+only `read` effects or none. Return a tree like this (256 KiB maximum):
+
+```json
+{"schema":"baku.panel/1","sections":[{"id":"position","title":"Position","collapsible":true,"controls":[
+  {"type":"slider","id":"x","label":"X","op":"move","param":"x","value":0,"min":-10,"max":10,"step":0.1,"unit":"m"}
+]}]}
+```
+
+Use unique section and control IDs. Every control has `type`, `id`, `label`.
+Sliders have an optional `unit`. `toggle` (boolean), `select` (string, plus
+`options:[{value,label}]`) and `color` (RGB triple) have `op`, `param` and
+`value`. Send a change as `{[param]:newValue}`. A `button` has `op` and an
+optional `input` object. A `readonly` has a scalar `value`. Render labels as
+text and treat input as JSON, never markup or executable code.
+
+### Named operations and pinned assets
+
+```js
+const result = await ba.extensions.use("example.layout#move", {x: 2});
+const receipt = await ba.extensions.use({id: "example.layout", op: "move", input: {x: 3}});
+```
+
+The string form returns output; the object form returns the usual
+`{selected,plan,output}` receipt. Named calls resolve against the current
+lock generation. Pinned `{module:"ext:…",input}` calls retain stale-selector
+checks.
+
+An asset under `assets` requires `type` (1–12 lowercase ASCII letters/digits),
+`bytes` and lowercase hex `blake3`. Optional `url` must be public HTTPS,
+without credentials or redirects. Optional `sha256` adds an upstream digest;
+`license` is shown in fetch receipts. Both phases may call `ctx.asset(name)`
+or `ba.extensions.asset(selector,name)` to obtain a read-only verified
+`asset-views/<blake3>.<type>` path. The host handles missing pinned downloads
+on demand, sharing `$XDG_DATA_HOME/baku/assets` (default `~/.local/share/baku/assets`)
+across projects. Scripts cannot supply the URL. Prewarm before going offline:
+
+```sh
+ba ext install ./package --project ./project --fetch-assets
+ba ext fetch example.layout --project ./project  # omit ID for all pins
+ba ext verify --project ./project
+```
+
+`BA_OFFLINE=1` permits local and cached assets only. A missing uncached pack
+returns `PACK_MISSING`. Length or digest mismatches return `HASH_MISMATCH`.
+Warm access checks file metadata. `verify` rehashes staged project blobs and
+views without downloading optional packs.

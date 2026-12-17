@@ -651,3 +651,154 @@ fn default_policy_is_scoped_to_each_client_on_one_daemon() {
     invoke(&script, None, true);
     invoke(&["session.shutdown"], None, true);
 }
+
+#[cfg(feature = "farm")]
+#[test]
+fn offline_prewarm_and_load_png_in_headless_session() {
+    let tmp = TempDir::new("png");
+    let dir = tmp.path();
+    let project = dir.join("project");
+    let package = dir.join("pkg");
+    let runtime = dir.join("rt");
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(2, 3, image::Rgba([31, 47, 63, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = png.into_inner();
+    let hash = blake3_hex(&png);
+    let data = dir.join("data");
+    let shared = data.join("baku/assets/blobs").join(&hash[..2]).join(&hash);
+    let mut files = sample_pkg("demo.image", "image.load", "image");
+    let mut manifest: Value =
+        serde_json::from_slice(&files.remove("extension.json").unwrap()).unwrap();
+    manifest["assets"] = json!({"pixel":{"type":"png","url":"https://assets.example.org/test.png","bytes":png.len(),"blake3":hash,"license":"MIT"}});
+    files.remove("integrity.json");
+    files.insert(
+        "esm/index.js".into(),
+        br#"import bpy from 'bpy';
+export async function run(ctx){
+    if(ctx.phase==='plan') return {kind:'load'};
+    const path=ctx.asset('pixel');
+    const im=bpy.data.images.load(path);
+    return {path,width:im.size[0],height:im.size[1]};
+}"#
+        .to_vec(),
+    );
+    let integrity = build_integrity_table(&files).unwrap();
+    files.insert(
+        "integrity.json".into(),
+        serde_json::to_vec(&integrity).unwrap(),
+    );
+    files.insert(
+        "extension.json".into(),
+        serde_json::to_vec(&manifest).unwrap(),
+    );
+    for (rel, bytes) in files {
+        let path = package.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let run = |args: &[&str]| {
+        Command::new(ba_bin())
+            .env("XDG_DATA_HOME", &data)
+            .env("BA_OFFLINE", "1")
+            .env("BAKU_SESSION_EXTENSIONS", &project)
+            .env("BAKU_GPU", "0")
+            .args([
+                "--runtime-dir",
+                runtime.to_str().unwrap(),
+                "--session",
+                "teartest-png",
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let install = [
+        "ext",
+        "install",
+        package.to_str().unwrap(),
+        "--project",
+        project.to_str().unwrap(),
+        "--fetch-assets",
+    ];
+    let missing = run(&install);
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("PACK_MISSING"),
+        "{missing:?}"
+    );
+    assert!(ba_ext::load_lockfile(&project).unwrap().is_none());
+    fs::create_dir_all(shared.parent().unwrap()).unwrap();
+    fs::write(shared, &png).unwrap();
+    let installed = run(&install);
+    assert!(installed.status.success(), "{installed:?}");
+    let receipt: Value = serde_json::from_slice(&installed.stdout).unwrap();
+    assert_eq!(receipt["assets"][0]["license"], "MIT");
+    let fetched = run(&[
+        "ext",
+        "fetch",
+        "demo.image",
+        "--project",
+        project.to_str().unwrap(),
+    ]);
+    assert!(fetched.status.success(), "{fetched:?}");
+    // Start the session with a second, cold pin. Only the user cache is
+    // available. The same operation must stage and load it without a retry.
+    let cold = dir.join("cold");
+    let ordinary = run(&[
+        "ext",
+        "install",
+        package.to_str().unwrap(),
+        "--project",
+        cold.to_str().unwrap(),
+    ]);
+    assert!(ordinary.status.success(), "{ordinary:?}");
+    let cold_blob = ba_ext::lock::blob_path(&cold, &hash).unwrap();
+    assert!(!cold_blob.exists());
+    let start = run(&["daemon", "start"]);
+    assert!(start.status.success(), "{start:?}");
+    let out = ba_ui_rpc::call(
+        &runtime,
+        None,
+        &ba_ui_rpc::Query::ExtInvoke {
+            session: "teartest-png".into(),
+            id: "demo.image".into(),
+            operation: "image.load".into(),
+            input: json!({}),
+        },
+    );
+    let lazy = (|| -> std::io::Result<Value> {
+        let query = ba_ui_rpc::Query::ExtInvoke {
+            session: "teartest-png".into(),
+            id: "demo.image".into(),
+            operation: "image.load".into(),
+            input: json!({}),
+        };
+        let manager = ba_supervisor::SessionManager::new(Some(runtime.clone()), Default::default());
+        let record = manager.read_record("teartest-png").unwrap();
+        let mut stream = ba_protocol::transport::connect(&record.socket_path)?;
+        let req = query
+            .request(None)
+            .with_token(record.token)
+            .with_extensions(cold.to_str().unwrap());
+        ba_protocol::write_frame(&mut stream, &req)?;
+        loop {
+            let reply = ba_ui_rpc::Frame::read(&mut stream)?.header;
+            if reply["idle"] != true {
+                return Ok(reply);
+            }
+        }
+    })();
+    run(&["daemon", "stop"]);
+    let lazy = lazy.unwrap();
+    assert_eq!(lazy["result"]["width"], 2, "{lazy}");
+    assert_eq!(fs::read(cold_blob).unwrap(), png);
+    let out = out.unwrap();
+    assert_eq!(out["result"]["width"], 2, "{out}");
+    assert_eq!(out["result"]["height"], 3);
+    assert!(
+        Path::new(out["result"]["path"].as_str().unwrap())
+            .ends_with(format!("asset-views/{hash}.png"))
+    );
+}

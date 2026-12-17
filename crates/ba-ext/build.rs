@@ -3,6 +3,8 @@
 //! Do not embed the build machine's paths (or its project-bound selectors).
 #[path = "src/archive.rs"]
 pub mod archive;
+#[path = "src/assets.rs"]
+pub mod assets;
 #[path = "src/error.rs"]
 pub mod error;
 #[path = "src/esm_scan.rs"]
@@ -15,6 +17,8 @@ pub mod jcs;
 pub mod lock;
 #[path = "src/manifest.rs"]
 pub mod manifest;
+#[path = "src/panel.rs"]
+pub mod panel;
 #[path = "src/path_hygiene.rs"]
 pub mod path_hygiene;
 #[path = "src/runtime.rs"]
@@ -22,6 +26,12 @@ pub mod runtime;
 #[path = "src/semver.rs"]
 pub mod semver;
 
+// Embedded packages must be self-contained; the build has no transport.
+mod transport {
+    pub fn download(_: &str) -> crate::error::ExtResult<Box<dyn std::io::Read>> {
+        unreachable!("embedded packages cannot fetch assets")
+    }
+}
 use std::{collections::BTreeSet, fs, path::PathBuf};
 
 #[derive(serde::Deserialize)]

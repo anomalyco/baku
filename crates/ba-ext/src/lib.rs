@@ -13,6 +13,10 @@
 //!   metadata and pre-invocation gates, not an in-realm JS sandbox.
 
 pub mod archive;
+pub mod assets;
+pub mod panel;
+mod transport;
+pub use panel::{MAX_PANEL_BYTES, PanelSpec, validate_panel};
 pub mod error;
 pub mod esm_scan;
 pub mod index;

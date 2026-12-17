@@ -981,3 +981,50 @@ fn bundled_package_uses_the_project_verifier_and_never_rescues_a_broken_pin() {
         ExtErrorCode::HashMismatch
     );
 }
+
+#[test]
+fn local_asset_views_are_fast_and_verify_audits_staged_bytes() {
+    let project = TempDir::new("views");
+    let dir = project.path();
+    let mut files = make_pkg_files(
+        "demo.views",
+        "1.0.0",
+        "Read a data file.",
+        &[],
+        &[],
+        "asset.read",
+        "asset.read",
+        "Read asset.",
+        &[],
+    );
+    let (_, hash) = ba_ext::write_blob(dir, &vec![7; 8 << 20]).unwrap();
+    let mut manifest: Value = serde_json::from_slice(&files["extension.json"]).unwrap();
+    manifest["assets"] = json!({"file":{"type":"glb","blake3":hash,"bytes":8<<20}});
+    files.insert(
+        "extension.json".into(),
+        serde_json::to_vec(&manifest).unwrap(),
+    );
+    install_from_map(dir, &files, None).unwrap();
+    let registry = ba_ext::Registry::new(Some(dir.into()), &Value::Null).unwrap();
+    let selector = registry.selector("demo.views", Some("asset.read")).unwrap();
+    let op = registry.resolve(&selector).unwrap();
+    let path = op.resolve_asset(dir, "file").unwrap();
+    assert!(path.ends_with(format!("asset-views/{hash}.glb")));
+    let start = std::time::Instant::now();
+    for _ in 0..100 {
+        std::hint::black_box(op.resolve_asset(dir, "file").unwrap());
+    }
+    eprintln!("100 hot resolve_asset calls: {:?}", start.elapsed());
+    verify_project(dir).unwrap();
+    // A legacy writable blob must have an independent, read-only view.
+    let blob = ba_ext::lock::blob_path(dir, &hash).unwrap();
+    fs::write(&blob, vec![8; 8 << 20]).unwrap();
+    assert_eq!(
+        verify_project(dir).unwrap_err().code,
+        ExtErrorCode::HashMismatch
+    );
+    assert_eq!(
+        op.resolve_asset(dir, "file").unwrap_err().code,
+        ExtErrorCode::HashMismatch
+    );
+}

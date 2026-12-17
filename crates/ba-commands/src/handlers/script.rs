@@ -1807,7 +1807,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// The builtins are module sources like a program's own modules: each run evaluates them
     /// once, so their caches (`__T`, `__WC`) start empty and nothing here clears them. Clearing
     /// them after the modules' top levels ran would orphan every wrapper a module made there.
-    pub(super) const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __ba_mathutils from "mathutils"; for (const [__ba_name, __ba_value] of [["D", __ba_bpy.data], ["C", __ba_bpy.context], ["bpy", __ba_bpy.default], ["mathutils", __ba_mathutils.default], ["Vector", __ba_mathutils.Vector], ["Matrix", __ba_mathutils.Matrix], ["Euler", __ba_mathutils.Euler], ["Quaternion", __ba_mathutils.Quaternion], ["Color", __ba_mathutils.Color]]) { __rna.global(__ba_name, __ba_value); } ba.extensions = Object.freeze({ list: (o) => __ext.list(o), describe: (s, o) => __ext.describe(s, o), load: async (s) => { if (typeof s !== "string" || !s.startsWith("ext:")) throw new TypeError("ba.extensions.load: expected ext:<32hex>"); return await import(s); }, use: async (p) => { if (typeof p === "string") { const api = await import(__ext.selector(p)); return (await api.submit({})).output; } if (!p || typeof p !== "object" || typeof p.module !== "string" || !p.module.startsWith("ext:")) throw new TypeError("ba.extensions.use: expected {module:'ext:<32hex>',input}"); const m = await import(p.module); return await m.submit(p.input); } }); ba.fluid = Object.freeze({ solve: (cfg) => __fluid.solve(cfg), load_sequence_frame: (cfg) => __fluid.solve({...cfg, action:'load_sequence_frame'}), import_sequence: (cfg) => __fluid.solve({...cfg, action:'import_sequence'}), presets: () => __fluid.presets(), shaderPreset: (name) => __fluid.shaderPreset(name) }); __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#;
+    pub(super) const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __ba_mathutils from "mathutils"; for (const [__ba_name, __ba_value] of [["D", __ba_bpy.data], ["C", __ba_bpy.context], ["bpy", __ba_bpy.default], ["mathutils", __ba_mathutils.default], ["Vector", __ba_mathutils.Vector], ["Matrix", __ba_mathutils.Matrix], ["Euler", __ba_mathutils.Euler], ["Quaternion", __ba_mathutils.Quaternion], ["Color", __ba_mathutils.Color]]) { __rna.global(__ba_name, __ba_value); } ba.extensions = Object.freeze({ asset: (s, name) => __ext.asset(s, name), list: (o) => __ext.list(o), describe: (s, o) => __ext.describe(s, o), load: async (s) => { if (typeof s !== "string" || !s.startsWith("ext:")) throw new TypeError("ba.extensions.load: expected ext:<32hex>"); return await import(s); }, use: async (p, input) => { if (typeof p === "string") { const api = await import(p.startsWith("ext:") ? p : __ext.selector(p)); return (await api.submit(input === undefined ? {} : input)).output; } if (p && typeof p.id === "string" && typeof p.op === "string" && p.module === undefined) { const api = await import(__ext.selector(p.id + '#' + p.op)); return await api.submit(p.input === undefined ? {} : p.input); } if (!p || typeof p !== "object" || typeof p.module !== "string" || !p.module.startsWith("ext:")) throw new TypeError("ba.extensions.use: expected id#operation, {id,op,input} or {module,input}"); const m = await import(p.module); return await m.submit(p.input); } }); ba.fluid = Object.freeze({ solve: (cfg) => __fluid.solve(cfg), load_sequence_frame: (cfg) => __fluid.solve({...cfg, action:'load_sequence_frame'}), import_sequence: (cfg) => __fluid.solve({...cfg, action:'import_sequence'}), presets: () => __fluid.presets(), shaderPreset: (name) => __fluid.shaderPreset(name) }); __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#;
 
     /// fs, made by "bpy" (the first module a run evaluates, before any import binds fs): reading a
     /// member fs does not have throws a TypeError naming its methods, at the read, and for an append
@@ -1883,6 +1883,11 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// rolls back to and the datablock hashes that say what it changed.
     #[derive(Default)]
     struct RunState {
+        /// Only reuse verified pins within this invocation, never across VM runs.
+        asset_pins: std::collections::HashMap<
+            String,
+            std::collections::BTreeMap<String, ba_ext::AssetSpec>,
+        >,
         atomic: bool,
         location: Option<LocationEdit>,
         prerun: Option<std::path::PathBuf>,
@@ -3758,14 +3763,14 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         registry: ba_ext::Registry,
         unbound_lockfile: Option<std::path::PathBuf>,
     ) -> HostValue {
-        let named = registry.clone();
+        let named = ba_ext::registry::Names::new(registry.clone());
         let selector_fn = HostFunction::new(move |args, _| {
             let id = args
                 .first()
                 .and_then(HostValue::to_json)
                 .unwrap_or(Value::Null);
             let selector = named
-                .selector(id.as_str().unwrap_or_default(), None)
+                .lookup(id.as_str().unwrap_or_default())
                 .map_err(|e| ext_err_val("ba.extensions.use", &e))?;
             Ok(HostValue::from_json(&json!(selector)))
         });
@@ -3841,6 +3846,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             resolved
                 .validate_input(&input)
                 .map_err(|e| ext_err_val("ba.extensions.use", &e))?;
+            with_run(|_, run| {
+                run.asset_pins
+                    .insert(selector, resolved.package.manifest.assets);
+            });
             Ok(HostValue::from_json(&input))
         });
 
@@ -3873,9 +3882,6 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
                 _ => String::new(),
             };
-            let resolved = asset_registry
-                .resolve(&selector)
-                .map_err(|e| ext_err_val("ba.extensions.asset", &e))?;
             let dir = asset_registry.project.as_deref().ok_or_else(|| {
                 ext_err_val(
                     "ba.extensions.asset",
@@ -3885,9 +3891,16 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     ),
                 )
             })?;
-            let path = resolved
-                .resolve_asset(dir, &name)
-                .map_err(|e| ext_err_val("ba.extensions.asset", &e))?;
+            let cached =
+                with_run(|_, run| run.asset_pins.get(&selector)?.get(&name).cloned()).flatten();
+            let path = if let Some(spec) = cached {
+                ba_ext::assets::verify_asset_blob(dir, &name, &spec)
+            } else {
+                asset_registry
+                    .resolve(&selector)
+                    .and_then(|op| op.resolve_asset(dir, &name))
+            }
+            .map_err(|e| ext_err_val("ba.extensions.asset", &e))?;
             Ok(HostValue::from_json(&json!(path.display().to_string())))
         });
 

@@ -15,7 +15,6 @@ use crate::manifest::{
 use crate::path_hygiene::{check_no_collisions, validate_rel_path};
 use crate::semver::SemVer;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
@@ -46,6 +45,14 @@ impl Default for HostPin {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockedAsset {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
     pub bytes: u64,
     pub blake3: String,
 }
@@ -307,38 +314,7 @@ pub(crate) fn verify_blob(
     Ok(bytes)
 }
 
-/// Read an external immutable asset blob from CAS, returning `PACK_MISSING` if absent
-/// or `HASH_MISMATCH` if corrupted.
-pub fn verify_asset_blob(
-    project_dir: &Path,
-    asset_name: &str,
-    expected_b3: &str,
-    expected_bytes: u64,
-) -> ExtResult<PathBuf> {
-    let path = blob_path(project_dir, expected_b3)?;
-    let bytes = match fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ExtError::new(
-                ExtErrorCode::PackMissing,
-                format!("asset '{asset_name}' blob '{expected_b3}' ({expected_bytes} bytes) is not staged in project CAS"),
-            )
-            .with_details(json!({
-                "asset": asset_name,
-                "blake3": expected_b3,
-                "bytes": expected_bytes
-            })));
-        }
-        Err(e) => return Err(ExtError::io(format!("reading asset '{asset_name}'"), e)),
-    };
-    if bytes.len() as u64 != expected_bytes || blake3_hex(&bytes) != expected_b3 {
-        return Err(ExtError::new(
-            ExtErrorCode::HashMismatch,
-            format!("asset '{asset_name}' CAS blob '{expected_b3}' failed integrity check"),
-        ));
-    }
-    Ok(path)
-}
+pub use crate::assets::verify_asset_blob;
 
 /// Load and strictly parse `baku.extensions.lock`. Returns `Ok(None)` if the file does not exist.
 pub fn load_lockfile(project_dir: &Path) -> ExtResult<Option<Lockfile>> {
@@ -543,6 +519,24 @@ pub(crate) fn load_package(
         ));
     }
 
+    if manifest.assets.len() != locked.asset_roots.len()
+        || manifest.assets.iter().any(|(name, s)| {
+            locked.asset_roots.get(name).is_none_or(|a| {
+                a.bytes != s.bytes
+                    || a.blake3 != s.blake3
+                    || (!a.kind.is_empty() && a.kind != s.kind)
+                    || a.url != s.url
+                    || a.sha256 != s.sha256
+                    || a.license != s.license
+            })
+        })
+    {
+        return Err(ExtError::new(
+            ExtErrorCode::HashMismatch,
+            "asset pins disagree with manifest",
+        ));
+    }
+
     // 2. Read & verify integrity blob.
     let integrity_bytes = read(
         &locked.integrity_b3,
@@ -604,6 +598,16 @@ pub fn install(
     source: &Path,
     explicit_grants: Option<&[String]>,
 ) -> ExtResult<InstallReceipt> {
+    install_with(project_dir, source, explicit_grants, |_| Ok(()))
+}
+
+/// Stage optional assets before committing the new lock generation.
+pub fn install_with(
+    project_dir: &Path,
+    source: &Path,
+    explicit_grants: Option<&[String]>,
+    stage: impl FnOnce(&ExtensionManifest) -> ExtResult<()>,
+) -> ExtResult<InstallReceipt> {
     let files = if source.is_dir() {
         read_package_dir(source)?
     } else if source.is_file() {
@@ -616,7 +620,7 @@ pub fn install(
             format!("extension source '{}' does not exist", source.display()),
         ));
     };
-    install_from_map(project_dir, &files, explicit_grants)
+    install_staged(project_dir, &files, explicit_grants, stage)
 }
 
 /// Install an extension directly from an in-memory map of normalized relative paths -> bytes.
@@ -624,6 +628,15 @@ pub fn install_from_map(
     project_dir: &Path,
     files: &BTreeMap<String, Vec<u8>>,
     explicit_grants: Option<&[String]>,
+) -> ExtResult<InstallReceipt> {
+    install_staged(project_dir, files, explicit_grants, |_| Ok(()))
+}
+
+fn install_staged(
+    project_dir: &Path,
+    files: &BTreeMap<String, Vec<u8>>,
+    explicit_grants: Option<&[String]>,
+    stage: impl FnOnce(&ExtensionManifest) -> ExtResult<()>,
 ) -> ExtResult<InstallReceipt> {
     fs::create_dir_all(project_dir).map_err(|e| {
         ExtError::io(
@@ -703,6 +716,10 @@ pub fn install_from_map(
             (
                 k.clone(),
                 LockedAsset {
+                    kind: v.kind.clone(),
+                    url: v.url.clone(),
+                    sha256: v.sha256.clone(),
+                    license: v.license.clone(),
                     bytes: v.bytes,
                     blake3: v.blake3.clone(),
                 },
@@ -749,6 +766,7 @@ pub fn install_from_map(
     // Build and atomically write the immutable inverted index for this generation,
     // validating all precomputed cards (<=512B) and zero selector collisions!
     let index = ExtensionIndex::build(project_dir, &lock, &packages)?;
+    stage(&manifest)?;
     index.save(project_dir)?;
 
     // Atomically commit the lockfile last!
@@ -873,6 +891,9 @@ pub fn verify_project(project_dir: &Path) -> ExtResult<VerifyReceipt> {
     let mut files_verified = 0usize;
     let mut summaries = Vec::with_capacity(packages.len());
     for pkg in &packages {
+        for spec in pkg.manifest.assets.values() {
+            crate::assets::audit(project_dir, spec)?;
+        }
         files_verified += pkg.integrity.len();
         summaries.push(VerifiedExtSummary {
             id: pkg.locked.id.clone(),
