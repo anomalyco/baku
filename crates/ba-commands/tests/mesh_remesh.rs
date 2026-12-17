@@ -1,0 +1,85 @@
+//! Exercise the complete registry → native RNA → GPU → RNA path on real objects.
+use ba_commands::{HandlerRegistry, SessionState};
+use ba_protocol::{BaConfig, GpuMode};
+use ba_spec::SpecRegistry;
+use blender_sys::BlenderEngine;
+use serde_json::{Value, json};
+
+#[test]
+#[ignore = "requires Blender and a hardware compute adapter"]
+fn world_space_mesh_edits() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
+    let engine = BlenderEngine::init_default(true).unwrap();
+    let registry = HandlerRegistry::new();
+    let specs = SpecRegistry::load_all();
+    let mut state = SessionState::new("mesh-remesh");
+    let mut cfg = BaConfig {
+        gpu: GpuMode::On,
+        gpu_min_free_mib: 0,
+        ..Default::default()
+    };
+    let mut call = |name: &str, p: Value| {
+        let result = registry
+            .dispatch(name, &p, &engine, &mut state, &mut cfg, &specs)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        if name.starts_with("mesh.") {
+            assert!(
+                ba_spec::validate_params(&result, &specs.get(name).unwrap().result_schema)
+                    .is_empty(),
+                "{result}"
+            );
+        }
+        result
+    };
+    call("session.reset", json!({}));
+    call(
+        "script.run",
+        json!({"code":r#"
+for(const [name,x] of [["Left",0],["Right",0.05]]) {
+  bpy.ops.mesh.primitive_cube_add({size:0.1,location:[x,0,0]});
+  const ob=C.object;
+  ob.name=name;
+  ob.data.materials.append(D.materials.new(name));
+}
+C.view_layer.update();
+return true;
+"#}),
+    );
+    let result = call(
+        "mesh.boolean",
+        json!({"a":"Left","b":"Right","op":"union","voxel_size_mm":5.0}),
+    );
+    assert!(result["triangles"].as_u64().unwrap() > 1000);
+    let probe = call(
+        "script.run",
+        json!({"code":r#"
+C.view_layer.update();
+const ob=D.objects.get("Left");
+const mesh=ob.data;
+return [ob.dimensions[0],mesh.materials.length,mesh.uv_layers.length,D.objects.get("Right").data.polygons.length];
+"#}),
+    );
+    let info = &probe["result"];
+    assert!((info[0].as_f64().unwrap() - 0.15).abs() < 0.003, "{probe}");
+    assert_eq!(info[1], 2);
+    assert_eq!(info[2], 1);
+    assert_eq!(info[3], 6);
+    let remeshed = call(
+        "mesh.remesh",
+        json!({"object":"Left","voxel_size_mm":5.0,"mode":"surface_nets","transfer_attributes":false,"adaptivity":0.1}),
+    );
+    assert_eq!(remeshed["triangles"], 5760);
+    let target = (remeshed["triangles"].as_u64().unwrap() / 4) * 2;
+    let result = call(
+        "mesh.decimate",
+        json!({"object":"Left","target_tris":target}),
+    );
+    assert_eq!(result["triangles"], target);
+    let lint = call(
+        "scene.lint",
+        json!({"objects":["Left"],"profile":"geometry_only","frames":[1],"fail_on":"warning"}),
+    );
+    assert_eq!(lint["ok"], true, "{lint}");
+}

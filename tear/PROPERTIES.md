@@ -198,6 +198,17 @@ The glass test shares its fixture with the legacy P-FLUID-GPU-15.
 - **P-BAKE-7** Open sky and enclosed receivers yield exact AO, known interior thickness and a finite fully occluded bent normal.
 - **P-BAKE-8** An invalid second command restores overwritten map bytes, removes new files and rolls back Blender image creation.
 
+### P-REMESH GPU remeshing and QEM (`tests/pbt_remesh_gpu.rs`)
+- **P-REMESH-GPU-1** Remeshing closed boxes and spheres in dual-contour and surface-nets modes yields finite, valid, outward-wound closed 2-manifolds.
+- **P-REMESH-GPU-2** Remeshing preserves enclosed volume within voxel-scaled error.
+- **P-REMESH-GPU-3** Symmetric Chamfer distance and maximum surface deviation between input and remesh stay within voxel-scaled bounds.
+- **P-REMESH-GPU-4** Boolean union, difference and intersection match analytic box volumes; union and intersection commute, inclusion-exclusion holds, and smooth union/difference stay within their sharp counterparts' volume bounds.
+- **P-REMESH-GPU-5** Empty boolean results (self/contained difference, disjoint intersection) return `Ok` with an empty mesh.
+- **P-REMESH-GPU-6** Over-budget settings are rejected by remesh and boolean while the default budget succeeds.
+- **P-REMESH-GPU-7** QEM decimation reaches `target_tris` while keeping corner UVs and every UV seam edge.
+- **P-REMESH-GPU-8** Boundary-preserving QEM decimation reaches `target_tris` and keeps the open mesh's boundary edge set.
+- **P-REMESH-GPU-9** Repeated remesh, boolean and decimate calls are bit-identical.
+
 ### P-IMG imaging (`ba-imaging`)
 - **P-IMG-1** Contact sheet: `auto_cols` and sheet dimensions follow the documented formula, every
   tile lands in its cell (solid tiles probed by pixel), labels stay inside their tile, the pixel

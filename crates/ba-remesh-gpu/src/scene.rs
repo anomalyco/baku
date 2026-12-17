@@ -1,0 +1,361 @@
+//! Stackless depth-first BVHs. Triangle indices survive reordering for attribute transfer.
+use crate::{Mesh, Op, Settings};
+use anyhow::{Result, ensure};
+use bytemuck::{Pod, Zeroable};
+use glam::{IVec3, Vec3};
+use std::collections::HashSet;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct Node {
+    lo: [f32; 3],
+    index: u32,
+    hi: [f32; 3],
+    count: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Triangle {
+    a: [f32; 3],
+    face: u32,
+    b: [f32; 3],
+    source: u32,
+    c: [f32; 3],
+    pad: u32,
+}
+impl Triangle {
+    fn points(self) -> [Vec3; 3] {
+        [self.a, self.b, self.c].map(Vec3::from)
+    }
+}
+
+pub(crate) struct Scene<'a> {
+    pub origin: Vec3,
+    pub pitch: f32,
+    pub nodes: Vec<Node>,
+    triangles: Vec<Triangle>,
+    pub bricks: Vec<[i32; 4]>,
+    pub split: u32,
+    pub open: u32,
+    pub inputs: [&'a Mesh; 2],
+}
+
+fn build(nodes: &mut Vec<Node>, tris: &mut [Triangle], start: u32) {
+    let mut lo = Vec3::INFINITY;
+    let mut hi = Vec3::NEG_INFINITY;
+    for tri in tris.iter() {
+        for p in tri.points() {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+    }
+    let idx = nodes.len();
+    nodes.push(Node {
+        lo: lo.to_array(),
+        index: start,
+        hi: hi.to_array(),
+        count: tris.len() as u32,
+    });
+    if tris.len() > 6 {
+        let k = (hi - lo).max_position();
+        let mid = tris.len() / 2;
+        tris.select_nth_unstable_by(mid, |x, y| {
+            let center = |t: &Triangle| t.a[k] + t.b[k] + t.c[k];
+            center(x).total_cmp(&center(y))
+        });
+        let (left, right) = tris.split_at_mut(mid);
+        build(nodes, left, start);
+        build(nodes, right, start + mid as u32);
+        nodes[idx].index = nodes.len() as u32;
+        nodes[idx].count = 0;
+    }
+}
+
+// Triangle-box SAT: coordinate axes have already been tested by the AABB loop.
+// A hard CSG zero lies on either input; a smooth zero is at most radius/4 away.
+fn touches(p: [Vec3; 3], key: IVec3, margin: f32) -> bool {
+    let center = (key * 8 + IVec3::splat(4)).as_vec3();
+    let [a, b, c] = p.map(|v| v - center);
+    let separates = |axis: Vec3| {
+        let r = (4. + margin) * axis.abs().element_sum();
+        let s = Vec3::new(a.dot(axis), b.dot(axis), c.dot(axis));
+        s.min_element() > r || s.max_element() < -r
+    };
+    !separates((b - a).cross(c - a))
+        && ![b - a, c - b, a - c]
+            .into_iter()
+            .any(|e| Vec3::AXES.into_iter().any(|v| separates(e.cross(v))))
+}
+
+// Splitting oversized triangles avoids a cubic bounding-box walk for long oblique faces.
+fn cover(p: [Vec3; 3], margin: f32, keys: &mut HashSet<IVec3>, cap: usize) -> Result<()> {
+    let [a, b, c] = p;
+    let lo = ((a.min(b).min(c) - margin) / 8.).floor().as_ivec3();
+    let hi = ((a.max(b).max(c) + margin) / 8.).floor().as_ivec3();
+    if (hi - lo).max_element() > 4 && (a.max(b).max(c) - a.min(b).min(c)).max_element() > 16. {
+        let mut v = p;
+        let lengths = Vec3::new(
+            a.distance_squared(b),
+            b.distance_squared(c),
+            c.distance_squared(a),
+        );
+        v.rotate_left(lengths.max_position());
+        let mid = (v[0] + v[1]) * 0.5;
+        cover([v[0], mid, v[2]], margin, keys, cap)?;
+        return cover([mid, v[1], v[2]], margin, keys, cap);
+    }
+    ensure!(
+        (hi - lo + IVec3::ONE).as_dvec3().element_product() <= cap as f64,
+        "brick budget exceeded"
+    );
+    for z in lo.z..=hi.z {
+        for y in lo.y..=hi.y {
+            for x in lo.x..=hi.x {
+                let key = IVec3::new(x, y, z);
+                if !keys.contains(&key) && touches(p, key, margin) {
+                    keys.insert(key);
+                }
+                ensure!(keys.len() <= cap, "brick budget exceeded");
+            }
+        }
+    }
+    Ok(())
+}
+
+// A closed oriented chain can use integer ray winding. Otherwise integrate all
+// solid angles: a single missed crossing at a crack mustn't cut a long slit.
+fn open(mesh: &Mesh) -> bool {
+    let mut edges = Vec::with_capacity(mesh.triangles.len() * 3);
+    for &[a, b, c] in &mesh.triangles {
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            edges.push((u64::from(u.min(v)) << 32) | (u64::from(u.max(v)) << 1) | u64::from(u < v));
+        }
+    }
+    edges.sort_unstable();
+    !edges.len().is_multiple_of(2) || edges.as_chunks::<2>().0.iter().any(|e| e[0] ^ 1 != e[1])
+}
+
+impl<'a> Scene<'a> {
+    pub fn new(a: &'a Mesh, b: Option<(&'a Mesh, Op)>, s: Settings, offset: Vec3) -> Result<Self> {
+        ensure!(
+            s.voxel_size.is_finite() && s.voxel_size > 0.,
+            "invalid voxel size"
+        );
+        ensure!(
+            s.smooth_radius.is_finite() && s.smooth_radius >= 0.,
+            "invalid radius"
+        );
+        let radius = if matches!(b, Some((_, Op::SmoothUnion | Op::SmoothDifference))) {
+            s.smooth_radius / s.voxel_size
+        } else {
+            0.
+        };
+        ensure!(
+            radius.is_finite() && radius <= 65536.,
+            "smooth radius exceeds grid range"
+        );
+        let inputs = [a, b.map_or(a, |p| p.0)];
+        let meshes = &inputs[..1 + usize::from(b.is_some())];
+        let n = meshes.iter().map(|m| m.triangles.len() as u64).sum::<u64>();
+        ensure!(
+            n < 1 << 29 && n * 112 + 16384 <= s.budget_bytes,
+            "mesh exceeds memory budget"
+        );
+        let mut origin = Vec3::INFINITY;
+        for mesh in meshes {
+            mesh.validate()?;
+            for &p in &mesh.positions {
+                origin = origin.min(Vec3::from(p));
+            }
+        }
+        origin -= offset * s.voxel_size;
+        let mut scene = Self {
+            origin,
+            pitch: s.voxel_size,
+            nodes: Vec::new(),
+            triangles: Vec::with_capacity(n as usize),
+            bricks: Vec::new(),
+            split: 0,
+            open: 0,
+            inputs,
+        };
+        let mut keys = HashSet::new();
+        let cap = ((s.budget_bytes - n * 112) / 16400).min(524287) as usize;
+        for (j, mesh) in meshes.iter().enumerate() {
+            if open(mesh) {
+                scene.open |= 1 << j;
+            }
+            let base = scene.triangles.len();
+            for (face, &tri) in mesh.triangles.iter().enumerate() {
+                let p =
+                    tri.map(|i| (Vec3::from(mesh.positions[i as usize]) - origin) / s.voxel_size);
+                ensure!(
+                    p.iter()
+                        .all(|v| v.is_finite() && v.abs().max_element() < 1_000_000.),
+                    "grid out of range"
+                );
+                let [a, b, c] = p;
+                ensure!(
+                    (b - a).cross(c - a).length_squared() > 0.,
+                    "triangle below grid precision"
+                );
+                cover(p, 0.01 + radius * 0.25, &mut keys, cap)?;
+                scene.triangles.push(Triangle {
+                    a: a.to_array(),
+                    b: b.to_array(),
+                    c: c.to_array(),
+                    face: face as u32,
+                    source: j as u32,
+                    pad: 0,
+                });
+            }
+            build(&mut scene.nodes, &mut scene.triangles[base..], base as u32);
+            if j == 0 {
+                scene.split = scene.nodes.len() as u32;
+            }
+        }
+        scene.bricks = keys
+            .into_iter()
+            .map(|v| (v * 8).extend(0).to_array())
+            .collect();
+        scene.bricks.sort_unstable();
+        Ok(scene)
+    }
+
+    pub fn triangle_data(&self) -> &[u8] {
+        bytemuck::cast_slice(&self.triangles)
+    }
+
+    pub fn transfer(&self, out: &mut Mesh) {
+        use rayon::prelude::*;
+        let materials = self.inputs.iter().any(|m| !m.materials.is_empty());
+        let uv = self.inputs.iter().any(|m| !m.uvs.is_empty());
+        if !materials && !uv {
+            return;
+        }
+        let attrs = out
+            .triangles
+            .par_iter()
+            .map(|tri| {
+                let p =
+                    tri.map(|i| (Vec3::from(out.positions[i as usize]) - self.origin) / self.pitch);
+                let center = (p[0] + p[1] + p[2]) / 3.;
+                let t = self.nearest(center);
+                let m = self.inputs[t.source as usize];
+                let f = t.face as usize;
+                let mat = m.materials.get(f).copied().unwrap_or_default();
+                let coords = m.uvs.get(f).map_or([[0.; 2]; 3], |corners| {
+                    let [a, b, c] = corners.map(glam::Vec2::from);
+                    p.map(|q| {
+                        let w = bary(q, t.points());
+                        (a * w.x + b * w.y + c * w.z).to_array()
+                    })
+                });
+                (mat, coords)
+            })
+            .collect::<Vec<_>>();
+        if materials {
+            out.materials = attrs.iter().map(|v| v.0).collect();
+        }
+        if uv {
+            out.uvs = attrs.into_iter().map(|v| v.1).collect();
+        }
+    }
+
+    pub fn distance(&self, p: Vec3) -> f32 {
+        let [a, b, c] = self.nearest(p).points();
+        let w = bary(p, [a, b, c]);
+        p.distance(a * w.x + b * w.y + c * w.z)
+    }
+
+    fn nearest(&self, p: Vec3) -> Triangle {
+        // A near-surface bound prunes the far side of the BVH even when
+        // it is stored first. Retry unbounded for broad smooth fillets.
+        self.within(p, 1.)
+            .or_else(|| self.within(p, f32::INFINITY))
+            .expect("nonempty validated BVH")
+    }
+    fn within(&self, p: Vec3, mut best: f32) -> Option<Triangle> {
+        let mut i = 0;
+        let mut result = None;
+        while i < self.nodes.len() {
+            let node = self.nodes[i];
+            i += 1;
+            if p.distance_squared(p.clamp(node.lo.into(), node.hi.into())) > best {
+                if node.count == 0 {
+                    i = node.index as usize;
+                }
+                continue;
+            }
+            for j in node.index..node.index + node.count {
+                let t = self.triangles[j as usize];
+                let [a, b, c] = t.points();
+                let w = bary(p, [a, b, c]);
+                let d = p.distance_squared(a * w.x + b * w.y + c * w.z);
+                if d < best {
+                    best = d;
+                    result = Some(t);
+                }
+            }
+        }
+        result
+    }
+}
+
+// Closest point in barycentric coordinates (including edge and vertex regions).
+fn bary(p: Vec3, [a, b, c]: [Vec3; 3]) -> Vec3 {
+    let ab = b - a;
+    let ac = c - a;
+    let n = ab.cross(ac);
+    let v = (p - a).cross(ac).dot(n);
+    let w = ab.cross(p - a).dot(n);
+    let det = n.length_squared();
+    if v >= 0. && w >= 0. && v + w <= det {
+        return Vec3::new(det - v - w, v, w) / det;
+    }
+    let mut d = f32::INFINITY;
+    let mut result = Vec3::X;
+    for (x, y, i, j) in [
+        (a, b, Vec3::X, Vec3::Y),
+        (b, c, Vec3::Y, Vec3::Z),
+        (c, a, Vec3::Z, Vec3::X),
+    ] {
+        let t = ((p - x).dot(y - x) / (y - x).length_squared()).clamp(0., 1.);
+        let dd = p.distance_squared(x.lerp(y, t));
+        if dd < d {
+            d = dd;
+            result = i.lerp(j, t);
+        }
+    }
+    result
+}
+/// Symmetric, unsquared vertex-to-opposite-triangle Chamfer in units of `pitch`.
+/// Vertices are sampled uniformly by index, not weighted by incident area.
+pub fn sampled_chamfer(a: &Mesh, b: &Mesh, pitch: f32) -> Result<f64> {
+    use rayon::prelude::*;
+    let directed = |from: &Mesh, to: &Mesh| -> Result<f64> {
+        let scene = Scene::new(
+            to,
+            None,
+            Settings {
+                voxel_size: pitch,
+                ..Default::default()
+            },
+            Vec3::ZERO,
+        )?;
+        let sum = from
+            .positions
+            .par_iter()
+            .map(|&v| {
+                let p = (Vec3::from(v) - scene.origin) / pitch;
+                let [a, b, c] = scene.nearest(p).points();
+                let w = bary(p, [a, b, c]);
+                f64::from(p.distance(a * w.x + b * w.y + c * w.z))
+            })
+            .sum::<f64>();
+        Ok(sum / from.positions.len() as f64)
+    };
+    a.validate()?;
+    b.validate()?;
+    Ok((directed(a, b)? + directed(b, a)?) * 0.5)
+}

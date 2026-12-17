@@ -17,6 +17,7 @@ pub mod image;
 pub mod jobs;
 pub mod mesh;
 mod mesh_buffers;
+pub mod mesh_remesh;
 mod mesh_sculpt;
 pub mod playback;
 pub mod render;
@@ -68,6 +69,7 @@ pub fn register_all(reg: &mut HandlerRegistry) {
     snapshot::register(reg);
     scene::register(reg);
     mesh::register(reg);
+    mesh_remesh::register(reg);
     render::register(reg);
     bake::register(reg);
     rigid_gpu::register(reg);
