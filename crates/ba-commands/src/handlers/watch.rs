@@ -1,6 +1,6 @@
 //! Only owned, evaluated data crosses the actor boundary. Never retain RNA
 //! handles between requests or switch frames, visibility or modifier settings.
-use super::asset::{Handles, rna::R};
+use super::asset::{Handles, MeshScope, rna::R};
 use ba_protocol::watch::{CHUNK, SCHEMA, TOTAL};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -78,13 +78,15 @@ pub fn capture() -> Result<Snapshot, String> {
     let scene = context.ptr("scene")?;
     let graph = context.call("evaluated_depsgraph_get", &[])?;
     let mut out = Snapshot::default();
-    let camera = if let Some(cam) = scene.opt("camera")? {
+    let camera = if let Some(cam) = scene.opt("camera")?
+        && cam.string("type").as_deref() == Ok("CAMERA")
+    {
         let eval = cam.call("evaluated_get", &[graph])?;
         let world = eval.matrix("matrix_world")?;
         let r = scene.ptr("render")?;
         let aspect = r.num("resolution_x")? * r.num("pixel_aspect_x")?
             / (r.num("resolution_y")? * r.num("pixel_aspect_y")?);
-        json!({"name":cam.string("name")?,"lens_mm":eval.ptr("data")?.num("lens")?,
+        json!({"name":cam.string("name_full")?,"lens_mm":eval.ptr("data")?.num("lens")?,
             "aspect":aspect,"location":world.w_axis.truncate().to_array(),"matrix_world":world.to_cols_array()})
     } else {
         Value::Null
@@ -108,8 +110,19 @@ pub fn capture() -> Result<Snapshot, String> {
             continue;
         }
         let eval = ob.call("evaluated_get", &[graph])?;
-        let mesh = eval.ptr("data")?;
-        let hash = if let Some(hash) = by_handle.get(&mesh.0.to_bits()) {
+        // Edit meshes keep live geometry in the BMesh. The evaluated
+        // object's data can be empty, and a cleared temporary's handle
+        // may be reused, so never cache temporary meshes by handle.
+        let editing = ob.string("mode")? == "EDIT";
+        let mut scope = MeshScope::new();
+        let mesh = if editing {
+            let mesh = eval.call("to_mesh", &[])?;
+            scope.temporary_mesh(eval);
+            mesh
+        } else {
+            eval.ptr("data")?
+        };
+        let hash = if !editing && let Some(hash) = by_handle.get(&mesh.0.to_bits()) {
             hash.clone()
         } else {
             let bytes = geometry(mesh)?;
@@ -121,19 +134,23 @@ pub fn capture() -> Result<Snapshot, String> {
                 }
                 out.meshes.insert(hash.clone(), bytes);
             }
-            by_handle.insert(mesh.0.to_bits(), hash.clone());
+            if !editing {
+                by_handle.insert(mesh.0.to_bits(), hash.clone());
+            }
             hash
         };
+        let poly_count = mesh.ptr("polygons")?.len()?;
+        scope.finish()?;
         let rgba = match eval.opt("active_material")? {
             Some(mat) => mat.array("diffuse_color")?,
             None => eval.array("color")?,
         };
-        let name = ob.string("name")?;
+        let name = ob.string("name_full")?;
         out.objects.insert(
             name.clone(),
             json!({"name":name,"visible":true,
             "matrix_world":eval.matrix("matrix_world")?.to_cols_array(),"mesh_hash":hash,
-            "material_rgba":rgba,"poly_count":mesh.ptr("polygons")?.len()?}),
+            "material_rgba":rgba,"poly_count":poly_count}),
         );
     }
     Ok(out)

@@ -5269,18 +5269,24 @@ fn dispatch_render(
             return render_executor::dispatch(ctx, op, p);
         }
     }
+    preserve_subframe(ctx.engine, || local(ctx, p))
+}
+
+fn preserve_subframe<T>(
+    eng: &BlenderEngine,
+    render: impl FnOnce() -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
     // Blender renders at an integral frame and restores cfra but not
     // subframe. It isn't covered by the tile digest. Put it back on both
     // success and error before a mirror can accept another patch.
-    let subframe = rna_f64(ctx.engine, "scene.frame_subframe").filter(|v| *v != 0.);
-    let result = local(ctx, p);
+    let subframe = rna_f64(eng, "scene.frame_subframe").filter(|v| *v != 0.);
+    let result = render();
     if let Some(old) = subframe
-        && rna_f64(ctx.engine, "scene.frame_subframe") != Some(old)
+        && rna_f64(eng, "scene.frame_subframe") != Some(old)
     {
-        ctx.engine
-            .rna_set_f64("scene.frame_subframe", old)
+        eng.rna_set_f64("scene.frame_subframe", old)
             .map_err(map_err)?;
-        ctx.engine.depsgraph_update().map_err(map_err)?;
+        eng.depsgraph_update().map_err(map_err)?;
     }
     result
 }
@@ -5315,6 +5321,17 @@ pub fn register(reg: &mut HandlerRegistry) {
     });
 }
 
+// Round up to the next available Workbench multisample preset.
+fn workbench_aa(samples: u8) -> &'static str {
+    match samples {
+        1 => "OFF",
+        2..=5 => "5",
+        6..=8 => "8",
+        9..=11 => "11",
+        _ => "16",
+    }
+}
+
 /// Private in-memory preview. No paths, scene scripts, compositor outputs,
 /// frame changes, render farm delegation, or disk fallback.
 pub fn watch_preview(
@@ -5344,11 +5361,47 @@ pub fn watch_preview(
                 "preview unavailable for Freestyle, sequencer or compositor scenes",
             ));
         }
-        let engine = Some("BLENDER_WORKBENCH");
-        ensure_render_device(eng, engine)?;
-        let (data, res) = eng
-            .render_result_pixels(engine, None, 640, 360, samples.into(), 0)
-            .map_err(render_err)?;
+        let engine = rna_str(eng, "scene.render.engine")
+            .filter(|engine| ALLOWED_ENGINES.contains(&engine.as_str()))
+            .ok_or_else(|| {
+                CommandError::new(ErrorCode::InvalidState, "unsupported preview engine")
+            })?;
+        ensure_render_device(eng, Some(&engine))?;
+        let (data, res) = preserve_subframe(eng, || {
+            // The shim scopes Cycles and EEVEE samples. Workbench instead
+            // uses an enum on SceneDisplay, outside that settings guard.
+            let aa = "scene.display.render_aa";
+            let previous = if engine == "BLENDER_WORKBENCH" {
+                let old = rna_str(eng, aa).ok_or_else(|| {
+                    CommandError::new(ErrorCode::InvalidState, "cannot read Workbench AA")
+                })?;
+                let requested = workbench_aa(samples);
+                if old != requested {
+                    eng.rna_set_str(aa, requested).map_err(map_err)?;
+                    Some(old)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let pixels = eng.render_result_pixels(
+                Some(&engine),
+                None,
+                640,
+                360,
+                if engine == "BLENDER_WORKBENCH" {
+                    0
+                } else {
+                    samples.into()
+                },
+                0,
+            );
+            if let Some(old) = previous {
+                eng.rna_set_str(aa, &old).map_err(map_err)?;
+            }
+            pixels.map_err(render_err)
+        })?;
         png = ba_imaging::encode_png_rgba8(
             res.width as u32,
             res.height as u32,

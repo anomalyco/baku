@@ -764,6 +764,7 @@ impl RenderState {
             "scene.render.image_settings.file_format",
             "scene.render.image_settings.color_mode",
             "scene.view_settings.view_transform",
+            "scene.display.render_aa",
             "scene.eevee.taa_render_samples",
             "scene.cycles.samples",
             "scene.cycles.device",

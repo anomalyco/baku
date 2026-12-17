@@ -9,16 +9,12 @@ use std::{io::Write, path::Path};
 pub fn run(g: &Globals, args: &[String]) -> i32 {
     if args[0] == "list" && !args.iter().any(|a| a == "--peer") {
         // Local discovery must also work before pairing and without a running broker.
-        #[cfg(feature = "farm")]
-        let proxy = ba_supervisor::farm::watch_path(&session::runtime_root(g)).exists();
-        #[cfg(not(feature = "farm"))]
-        let proxy = false;
-        if !proxy || g.socket.is_some() || g.session.is_some() {
+        if !cfg!(feature = "farm") || g.socket.is_some() || g.session.is_some() {
             return crate::run_session_list(g, &args[1..]);
         }
     }
     match execute(g, args) {
-        Ok(()) => 0,
+        Ok(code) => code,
         Err(e) => {
             let error = CliError::validation(format!("{e:#}"));
             output::print_error(&error, g.pretty);
@@ -28,12 +24,23 @@ pub fn run(g: &Globals, args: &[String]) -> i32 {
 }
 
 #[cfg(feature = "farm")]
-fn proxy(root: &Path, peer: Option<String>, query: Query) -> Result<Stream> {
+fn proxy(root: &Path, peer: Option<String>, query: Query) -> Result<Option<Stream>> {
     use ba_supervisor::farm;
     use std::time::Duration;
     let path = farm::watch_path(root);
-    let mut stream =
-        ba_protocol::transport::connect(&path).context("paired farm broker not running")?;
+    let mut stream = match ba_protocol::transport::connect(&path) {
+        Ok(stream) => stream,
+        Err(e)
+            if peer.is_none()
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e).context("paired farm broker not running"),
+    };
     stream.set_read_timeout(Some(Duration::from_secs(45)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut cap = path.into_os_string();
@@ -43,21 +50,21 @@ fn proxy(root: &Path, peer: Option<String>, query: Query) -> Result<Stream> {
     stream.write_all(&key)?;
     let request = query.request(peer);
     ba_protocol::write_frame(&mut stream, &request)?;
-    Ok(stream)
+    Ok(Some(stream))
 }
 
 #[cfg(not(feature = "farm"))]
-fn proxy(_: &Path, _: Option<String>, _: Query) -> Result<Stream> {
+fn proxy(_: &Path, _: Option<String>, _: Query) -> Result<Option<Stream>> {
     bail!("peer support disabled")
 }
 
-fn execute(g: &Globals, args: &[String]) -> Result<()> {
+fn execute(g: &Globals, tokens: &[String]) -> Result<i32> {
     ensure!(
         g.socket.is_none() && g.session.is_none(),
         "use a session name, not --socket or --session"
     );
-    let op = args[0].as_str();
-    let mut args = args[1..].iter();
+    let op = tokens[0].as_str();
+    let mut args = tokens[1..].iter();
     let mut peer = None;
     let mut session = None;
     let mut out = None;
@@ -112,7 +119,10 @@ fn execute(g: &Globals, args: &[String]) -> Result<()> {
     );
     let root = session::runtime_root(g);
     let mut stream = if peer.is_some() || op == "list" {
-        proxy(&root, peer, query)?
+        let Some(stream) = proxy(&root, peer, query)? else {
+            return Ok(crate::run_session_list(g, &tokens[1..]));
+        };
+        stream
     } else {
         ba_supervisor::session::observe(&root, &query)?
     };
@@ -131,7 +141,7 @@ fn execute(g: &Globals, args: &[String]) -> Result<()> {
                 "invalid list"
             );
             output::print_json(h, g.pretty);
-            return Ok(());
+            return Ok(0);
         }
         if let Some(path) = out {
             ensure!(
@@ -141,7 +151,7 @@ fn execute(g: &Globals, args: &[String]) -> Result<()> {
             let png = frame.buffers.first().context("missing PNG")?;
             ensure!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "invalid PNG");
             ba_supervisor::durable::write_atomic(Path::new(path), png)?;
-            return Ok(());
+            return Ok(0);
         }
         ensure!(
             h["schema"] == SCHEMA && h["meshes"].is_array(),
@@ -161,7 +171,7 @@ fn execute(g: &Globals, args: &[String]) -> Result<()> {
             frame.write(&mut stdout)?
         }
         if once {
-            return Ok(());
+            return Ok(0);
         }
     }
 }

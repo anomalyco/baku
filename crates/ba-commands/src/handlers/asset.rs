@@ -13,7 +13,7 @@ pub mod svg;
 pub mod uv_layout;
 
 /// Share the script's existing handle table with native scene edits.
-pub(crate) use scene::{Handles, rna, shader, unit_scale_cm};
+pub(crate) use scene::{Handles, guard::MeshScope, rna, shader, unit_scale_cm};
 
 use super::asset_gltf::{GltfFile, Staging};
 use crate::handlers::session::map_shim_err;

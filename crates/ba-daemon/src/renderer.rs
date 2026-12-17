@@ -720,20 +720,10 @@ impl Replica {
         }
         self.config = task.config;
         let cmd = match task.op {
-            Operation::Preview => {
-                let samples = task.params["samples"]
-                    .as_u64()
-                    .and_then(|n| u8::try_from(n).ok())
-                    .unwrap_or_default();
-                let png = render::watch_preview(&self.engine, &self.config, samples)?;
-                return Ok(Message::Done(
-                    json!({"png":base64::Engine::encode(&base64::engine::general_purpose::STANDARD,png)}),
-                    self.status(),
-                ));
-            }
-            Operation::Frame => "render.frame",
-            Operation::Sequence => "render.sequence",
-            Operation::Sheet => "render.contact_sheet",
+            Operation::Preview => None,
+            Operation::Frame => Some("render.frame"),
+            Operation::Sequence => Some("render.sequence"),
+            Operation::Sheet => Some("render.contact_sheet"),
             Operation::Bake | Operation::BakeImage => {
                 self.revision = None;
                 let op = if matches!(task.op, Operation::Bake) {
@@ -757,14 +747,27 @@ impl Replica {
         // Only this closed operation set can reach the engine. The worker
         // itself takes the fair render slot and measures its actual VRAM.
         let guard = ba_commands::mirror::RenderState::capture(&self.engine);
-        let result = self.commands.dispatch(
-            cmd,
-            &task.params,
-            &self.engine,
-            &mut self.state,
-            &mut self.config,
-            &self.specs,
-        );
+        let result = if let Some(cmd) = cmd {
+            self.commands.dispatch(
+                cmd,
+                &task.params,
+                &self.engine,
+                &mut self.state,
+                &mut self.config,
+                &self.specs,
+            )
+        } else {
+            // Keep previews inside the same revision fence, even on error.
+            let samples = task.params["samples"]
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .unwrap_or_default();
+            render::watch_preview(&self.engine, &self.config, samples).map(|png| {
+                json!({
+                    "png":base64::Engine::encode(&base64::engine::general_purpose::STANDARD,png)
+                })
+            })
+        };
         if guard != ba_commands::mirror::RenderState::capture(&self.engine) {
             // A handler failed to put back a render override. The pixels
             // already produced cannot be retried; fence the next revision.

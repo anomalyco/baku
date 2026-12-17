@@ -62,7 +62,9 @@ the request. Discard incomplete frames. Reconnect for a fresh snapshot.
   Only live sessions can stream. No binary data.
 * `scene.preview`: `{"png_bytes":N}` then exactly N PNG bytes (max 4 MiB).
   This uses the isolated GPU renderer, the current frame and active camera,
-  a 640×360 Workbench preset and an in-memory pixel readback. Freestyle,
+  the scene engine and an in-memory 640×360 pixel readback. Cycles and EEVEE
+  use the requested sample count. Workbench uses OFF for one sample, otherwise
+  rounding up to 5, 8, 11 or 16 AA samples. Freestyle,
   compositor node trees and active sequencer strips are refused. The CLI's
   `--out` is interpreted only by the requesting machine.
 * `session.watch` / `scene.snapshot`: the first header is a complete
@@ -80,6 +82,7 @@ local. The color is the active material's diffuse RGBA or the object color.
 The stream includes evaluated mesh objects visible in the current view layer,
 excluding hidden viewport/render objects and WIRE/BOUNDS display modes.
 
+Names use Blender `name_full` to distinguish linked and local objects.
 Apply `removed` names, then merge `objects` by name. Missing fields retain
 their previous value, including unchanged camera, frame and blend path.
 `camera:null` explicitly clears the camera. A transform-only change needs

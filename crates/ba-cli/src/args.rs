@@ -307,8 +307,12 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
 
         // Keep payload-bearing command flags paired with their value so a raw
         // JSON payload or path is never scanned as a global flag.
-        if matches!(arg.as_str(), "--params" | "--file" | "-f")
-            || (arg == "--json" && !matches!(command.as_deref(), Some("changelog" | "update")))
+        let json_switch = matches!(
+            command.as_deref(),
+            Some("changelog" | "update" | "session.list")
+        ) || (command.as_deref() == Some("session")
+            && rest.first().is_some_and(|s| s == "list"));
+        if matches!(arg.as_str(), "--params" | "--file" | "-f") || (arg == "--json" && !json_switch)
         {
             rest.push(arg.clone());
             if let Some(next) = argv.get(i + 1) {

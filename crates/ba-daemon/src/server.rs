@@ -653,10 +653,10 @@ fn connection_loop(
         }
 
         if handlers::watch::scene_write(&req.cmd) == Some(ba_spec::schema::SceneWrite::Never) {
-            if let Err(e) =
-                crate::observe::serve(&mut writer, &shared, &tx, req, &opts.runtime_root)
+            let mut reply = crate::observe::Reply::new(&writer);
+            if let Err(e) = crate::observe::serve(&mut reply, &shared, &tx, req, &opts.runtime_root)
             {
-                let _ = write_frame(&mut writer, &json!({"error":e.to_string()}));
+                reply.fail(&e.to_string());
             }
             break;
         }

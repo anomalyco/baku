@@ -1,6 +1,7 @@
 //! One read-only RPC vocabulary, never a tunnel to the daemon or broker admin.
 //! QUIC carries a single typed query, then only the response flows back.
 use super::ipc;
+use crate::observe::Reply;
 use anyhow::{Context, Result, ensure};
 use ba_farm::{
     iroh::{
@@ -16,7 +17,7 @@ use ba_protocol::{
     write_frame_with_limit,
 };
 use ba_supervisor::{farm, logical, session};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{collections::BTreeMap, io::Read, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{runtime::Handle, sync::Semaphore, time::timeout};
 
@@ -92,33 +93,42 @@ impl Service {
                     (self.clone(), endpoint.clone(), rt.clone(), names.clone());
                 std::thread::spawn(move || {
                     let _slot = slot;
-                    if service.client(&mut stream, ep, &rt, &names).is_err() {
-                        let _ = ba_protocol::write_frame(
-                            &mut stream,
-                            &json!({"error":"session unavailable or peer denied"}),
-                        );
-                    }
+                    service.answer(&mut stream, ep, &rt, &names);
                 });
             }
         });
         Ok(())
     }
 
-    fn client(
+    fn answer(
         &self,
         stream: &mut Stream,
         ep: Endpoint,
         rt: &Handle,
         names: &BTreeMap<String, String>,
+    ) {
+        let mut reply = Reply::new(stream);
+        if self.client(&mut reply, ep, rt, names).is_err() {
+            reply.fail("session unavailable or peer denied");
+        }
+    }
+
+    fn client(
+        &self,
+        reply: &mut Reply<'_>,
+        ep: Endpoint,
+        rt: &Handle,
+        names: &BTreeMap<String, String>,
     ) -> Result<()> {
-        let req = ba_protocol::read_frame_with_limit(stream, LIMIT)?.context("closed")?;
+        let req =
+            ba_protocol::read_frame_with_limit(&mut reply.socket, LIMIT)?.context("closed")?;
         let (peer, q) = Query::parse(req, None)?;
         let Some(peer) = peer else {
             if q.session().is_none() {
-                write_frame_with_limit(stream, &self.list(None)?, HEADER)?;
+                reply.json(&self.list(None)?)?;
             } else {
                 let mut source = session::observe(&self.root, &q)?;
-                std::io::copy(&mut source, stream)?;
+                Self::relay(reply, &mut source, q.continuous())?;
             }
             return Ok(());
         };
@@ -152,25 +162,31 @@ impl Service {
         let mut source = RemoteReader {
             recv,
             rt,
-            client: stream,
+            client: reply.socket,
             peers: &self.peers,
             id,
         };
-        let mut writer = &*stream;
-        while let Some(header) =
-            ba_protocol::read_frame_with_limit::<_, Value>(&mut source, HEADER)?
-        {
+        let result = Self::relay(reply, &mut source, q.continuous());
+        conn.close(0u32.into(), b"done");
+        result
+    }
+
+    fn relay(reply: &mut Reply<'_>, source: &mut impl Read, continuous: bool) -> Result<()> {
+        while let Some(header) = ba_protocol::read_frame_with_limit::<_, Value>(source, HEADER)? {
             let lengths = ba_protocol::watch::Frame::lengths(&header)?;
-            write_frame_with_limit(&mut writer, &header, HEADER)?;
-            for n in lengths {
-                let copied = std::io::copy(&mut source.by_ref().take(n as u64), &mut writer)?;
-                ensure!(copied == n as u64, "truncated payload");
-            }
-            if header.get("error").is_some() || (!q.continuous() && header["idle"] != true) {
+            reply.frame(&header, |writer| {
+                for n in lengths {
+                    let copied = std::io::copy(&mut source.by_ref().take(n as u64), writer)?;
+                    if copied != n as u64 {
+                        return Err(std::io::ErrorKind::UnexpectedEof.into());
+                    }
+                }
+                Ok(())
+            })?;
+            if header.get("error").is_some() || (!continuous && header["idle"] != true) {
                 break;
             }
         }
-        conn.close(0u32.into(), b"done");
         Ok(())
     }
 
@@ -273,7 +289,56 @@ mod tests {
         iroh::{SecretKey, protocol::Router},
         trust::{Role, Trust},
     };
+    use serde_json::json;
     use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn truncated_png_never_consumes_an_error_frame() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut trust = Trust::open(&dir.path().join("worker"), Role::Worker)?;
+        let net = Network {
+            loopback: true,
+            ..Default::default()
+        };
+        let server = net.bind(SecretKey::from_bytes(&ba_farm::random())).await?;
+        server.set_alpns(vec![ALPN.to_vec()]);
+        trust.pin(net.address(&server)?)?;
+        trust.paired(server.id())?;
+        let client = net.bind(trust.key()).await?;
+        let service = Service::new(
+            dir.path().into(),
+            Peers::worker(Arc::new(Mutex::new(trust)), net),
+        );
+        let (mut read, mut write) = transport::pair()?;
+        let query = Query::Preview {
+            session: "shot".into(),
+            samples: 4,
+        };
+        ba_protocol::write_frame(&mut read, &query.request(Some(server.id().to_string())))?;
+        let rt = Handle::current();
+        let proxy = tokio::task::spawn_blocking(move || {
+            service.answer(&mut write, client, &rt, &BTreeMap::new())
+        });
+        let conn = timeout(OPEN, server.accept())
+            .await?
+            .context("no client")?
+            .await?;
+        let (mut tx, mut rx) = conn.accept_bi().await?;
+        rx.read_to_end(LIMIT).await?;
+        let mut bytes = Vec::new();
+        ba_protocol::write_frame(&mut bytes, &json!({"png_bytes":12}))?;
+        bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        tx.write_all(&bytes).await?;
+        tx.finish()?;
+        timeout(OPEN, proxy).await??;
+        let result = ba_protocol::watch::Frame::read(&mut read);
+        assert_eq!(
+            result.err().expect("truncated PNG accepted").kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        server.close().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn only_completed_pairings_can_read_over_quic() -> Result<()> {

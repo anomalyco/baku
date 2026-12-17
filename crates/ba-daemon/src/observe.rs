@@ -6,9 +6,9 @@ use ba_commands::handlers::watch::{Cursor, Snapshot};
 use ba_protocol::{
     transport::Stream,
     watch::{HEADER, Query},
-    write_frame, write_frame_with_limit,
+    write_frame_with_limit,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Subscription<'a>(&'a AtomicUsize);
@@ -35,8 +35,45 @@ pub struct Pending {
 }
 pub type Mailbox = Mutex<std::collections::VecDeque<Pending>>;
 
+/// Error JSON is legal only between complete frames. Once any part of a
+/// header or payload may have reached the reader, a failed write/copy must
+/// end with EOF, never bytes from a subsequent frame.
+pub(crate) struct Reply<'a> {
+    pub socket: &'a Stream,
+    partial: bool,
+}
+
+impl<'a> Reply<'a> {
+    pub fn new(socket: &'a Stream) -> Self {
+        Self {
+            socket,
+            partial: false,
+        }
+    }
+
+    pub fn frame(
+        &mut self,
+        header: &Value,
+        payload: impl FnOnce(&mut &Stream) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.partial = true;
+        write_frame_with_limit(&mut self.socket, header, HEADER)?;
+        payload(&mut self.socket)?;
+        self.partial = false;
+        Ok(())
+    }
+    pub fn json(&mut self, header: &Value) -> io::Result<()> {
+        self.frame(header, |_| Ok(()))
+    }
+    pub fn fail(&mut self, message: &str) {
+        if !self.partial {
+            let _ = self.json(&json!({"error":message}));
+        }
+    }
+}
+
 pub fn serve(
-    s: &mut Stream,
+    s: &mut Reply<'_>,
     shared: &Shared,
     tx: &mpsc::Sender<ActorMsg>,
     req: ba_protocol::Request,
@@ -44,11 +81,7 @@ pub fn serve(
 ) -> io::Result<()> {
     let (_, query) = Query::parse(req, Some(&shared.session_id))?;
     if matches!(query, Query::List {}) {
-        return write_frame_with_limit(
-            s,
-            &ba_supervisor::logical::list(root).map_err(io::Error::other)?,
-            HEADER,
-        );
+        return s.json(&ba_supervisor::logical::list(root).map_err(io::Error::other)?);
     }
     if query.session() != Some(&shared.session_id) {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -66,7 +99,7 @@ pub fn serve(
     let mut cursor = Cursor::default();
     let mut heartbeat = Instant::now();
     loop {
-        if shared.stopping() || shared.parking() || peer_closed(s) {
+        if shared.stopping() || shared.parking() || peer_closed(s.socket) {
             return Ok(());
         }
         let (reply, rx) = mpsc::channel();
@@ -88,13 +121,13 @@ pub fn serve(
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(result) => break result.map_err(io::Error::other)?,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-                Err(_) if shared.stopping() || peer_closed(s) => {
+                Err(_) if shared.stopping() || peer_closed(s.socket) => {
                     gone.store(true, std::sync::atomic::Ordering::Release);
                     return Ok(());
                 }
                 Err(_) if heartbeat.elapsed() >= Duration::from_secs(1) => {
                     // Long scripts and cold GPU admission do not imply a dead actor.
-                    if let Err(e) = write_frame(s, &json!({"idle":true})) {
+                    if let Err(e) = s.json(&json!({"idle":true})) {
                         gone.store(true, Ordering::Release);
                         return Err(e);
                     }
@@ -105,15 +138,16 @@ pub fn serve(
         };
         match sample {
             Sample::Png(png) => {
-                write_frame(s, &json!({"png_bytes":png.len()}))?;
-                return s.write_all(&png);
+                return s.frame(&json!({"png_bytes":png.len()}), |out| out.write_all(&png));
             }
             Sample::Scene(next) => {
                 if let Some(header) = cursor.advance(next.clone()).map_err(io::Error::other)? {
-                    write_frame_with_limit(s, &header, HEADER)?;
-                    for descriptor in header["meshes"].as_array().unwrap() {
-                        s.write_all(&next.meshes[descriptor["mesh_hash"].as_str().unwrap()])?;
-                    }
+                    s.frame(&header, |out| {
+                        for descriptor in header["meshes"].as_array().unwrap() {
+                            out.write_all(&next.meshes[descriptor["mesh_hash"].as_str().unwrap()])?;
+                        }
+                        Ok(())
+                    })?;
                     heartbeat = Instant::now();
                 }
             }
@@ -128,11 +162,11 @@ pub fn serve(
                     .saturating_duration_since(Instant::now())
                     .min(Duration::from_millis(200)),
             );
-            if shared.stopping() || peer_closed(s) {
+            if shared.stopping() || peer_closed(s.socket) {
                 return Ok(());
             }
             if heartbeat.elapsed() >= Duration::from_secs(1) {
-                write_frame(s, &json!({"idle":true}))?;
+                s.json(&json!({"idle":true}))?;
                 heartbeat = Instant::now();
             }
         }

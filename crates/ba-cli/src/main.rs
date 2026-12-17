@@ -430,7 +430,6 @@ fn run_session_list(globals: &Globals, args: &[String]) -> i32 {
     for arg in args {
         match arg.as_str() {
             "--json" => {}
-            // `--json` takes the word after it as its value, so a following --pretty lands here.
             "--pretty" | "-p" => pretty = true,
             other => {
                 let error = CliError::parse(format!("unknown argument '{other}' for session.list"))
