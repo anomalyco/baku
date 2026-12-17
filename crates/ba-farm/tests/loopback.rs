@@ -403,6 +403,27 @@ async fn direct_worker_owns_even_the_last_frame_and_revoke_never_falls_back() ->
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_cancellation_stops_the_only_remote_lane() -> Result<()> {
+    let rig = Rig::new().await?;
+    let a = rig.pair("selected").await?;
+    let b = rig.pair("other").await?;
+    a.lane.hold.store(true, SeqCst);
+    let mut direct = spec();
+    direct.worker = Some(a.worker.id().to_string());
+    let mut run = rig.home.start(direct, GENERATION, scene())?.unwrap();
+    wait(|| a.lane.active.load(SeqCst) == 1).await?;
+    run.cancel();
+    assert!(timeout(WAIT, run.next()).await?.is_err());
+    drop(run);
+    wait(|| a.lane.stopped.load(SeqCst) == 1).await?;
+    assert_eq!(b.lane.calls.load(SeqCst), 0);
+    assert_eq!(rig.home.snapshot()["jobs"][0]["home_frames"], 0);
+    a.stop().await?;
+    b.stop().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disconnect_mid_lease_only_reissues_unfinished_frames() -> Result<()> {
     let rig = Rig::new().await?;
     let a = rig.pair("a").await?;

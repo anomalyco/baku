@@ -149,11 +149,15 @@ pub struct Roster {
     pub aliases: std::collections::BTreeMap<String, String>,
 }
 
+pub fn is_home(selector: &str) -> bool {
+    selector.eq_ignore_ascii_case("home") || selector.eq_ignore_ascii_case("local")
+}
+
 impl Roster {
     /// Configured names remain reserved even when the named peer is offline.
     /// Never let a self-advertised hostname silently take over a pinned alias.
     pub fn resolve(&self, selector: &str) -> Result<Option<&Worker>, CommandError> {
-        if selector.eq_ignore_ascii_case("home") || selector.eq_ignore_ascii_case("local") {
+        if is_home(selector) {
             return Ok(None);
         }
         let prefix = selector.len() >= 8 && selector.bytes().all(|b| b.is_ascii_hexdigit());
@@ -167,15 +171,19 @@ impl Roster {
             .workers
             .iter()
             .filter(|w| {
+                // A name must never impersonate a disconnected key or a configured alias.
+                if prefix {
+                    return w
+                        .id
+                        .get(..selector.len())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(selector));
+                }
+                if !aliases.is_empty() {
+                    return aliases.iter().any(|id| id.eq_ignore_ascii_case(&w.id));
+                }
                 !selector.is_empty()
-                    && (aliases.iter().any(|id| id.eq_ignore_ascii_case(&w.id))
-                        || (aliases.is_empty()
-                            && (w.hostname.eq_ignore_ascii_case(selector)
-                                || w.label.eq_ignore_ascii_case(selector)))
-                        || (prefix
-                            && w.id
-                                .get(..selector.len())
-                                .is_some_and(|p| p.eq_ignore_ascii_case(selector))))
+                    && (w.hostname.eq_ignore_ascii_case(selector)
+                        || w.label.eq_ignore_ascii_case(selector))
             })
             .collect();
         match matches.as_slice() {
@@ -193,7 +201,16 @@ impl Roster {
         ids.extend(self.workers.iter().map(|w| w.id.as_str()));
         detail["available_workers"] = serde_json::json!(ids);
         let reason = detail["reason"].as_str().unwrap_or("worker_unavailable");
-        let message = detail["detail"].as_str().unwrap_or(reason);
+        let message = detail["detail"].as_str().unwrap_or(match reason {
+            "unknown_offline_or_unauthorized" => {
+                "unknown, offline or not authorized for this session"
+            }
+            "ambiguous_worker" => "ambiguous worker name or ID prefix",
+            "strict_requires_home_comparison" => "strict calibration would require a home frame",
+            "session_not_granted" => "no worker grant for this session",
+            "local_priority" => "worker yielded to local work",
+            _ => reason,
+        });
         CommandError::new(
             crate::ErrorCode::InvalidState,
             format!(
@@ -247,4 +264,37 @@ fn scaled_sides_fit_the_result_protocol() {
             None
         );
     }
+}
+
+#[test]
+fn configured_and_hex_selectors_cannot_be_redirected_by_advertised_names() {
+    let id = "a".repeat(64);
+    let mut roster = Roster {
+        workers: vec![Worker {
+            id: id.clone(),
+            hostname: "deadbeef".into(),
+            label: "linux".into(),
+            state: "idle".into(),
+            device: Device::Optix,
+        }],
+        aliases: [
+            ("Linux".into(), "b".repeat(64)),
+            ("Studio".into(), id.clone()),
+        ]
+        .into(),
+    };
+    assert_eq!(roster.resolve("STUDIO").unwrap().unwrap().id, id);
+    for input in ["linux", "DEADBEEF", "/private/path", "bakuwrk-secret"] {
+        let error = roster.resolve(input).unwrap_err();
+        assert!(!error.message.contains(input));
+        assert_eq!(
+            error.details.unwrap()["available_workers"],
+            serde_json::json!(["home", id])
+        );
+    }
+    roster.workers[0].state = "rendering".into();
+    assert_eq!(
+        roster.resolve("studio").unwrap_err().details.unwrap()["reason"],
+        "worker_busy"
+    );
 }

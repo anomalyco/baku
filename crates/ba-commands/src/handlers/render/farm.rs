@@ -678,16 +678,14 @@ impl SequenceFarm {
                     .unwrap_or_else(|| json!({"reason":"worker_unavailable"})),
             )
         })?;
-        if self.worker.is_some() {
-            match outcome {
-                Outcome::Local(reason) => return Err(worker_error(json!({"reason":reason}))),
-                Outcome::HomeOnly(detail) => return Err(worker_error(detail)),
-                Outcome::Complete | Outcome::Mixed(_) => {}
-            }
-        } else if matches!(outcome, Outcome::Mixed(_)) {
+        if self.worker.is_none() && matches!(outcome, Outcome::Mixed(_)) {
             self.provenance = ba_frames::Provenance::Mixed;
         }
         match outcome {
+            Outcome::Local(reason) if self.worker.is_some() => {
+                return Err(worker_error(json!({"reason":reason})));
+            }
+            Outcome::HomeOnly(detail) if self.worker.is_some() => return Err(worker_error(detail)),
             Outcome::Local(reason) => {
                 render_plan::local_only(&self.session, reason);
                 report.local(reason, render_plan::local_warning(reason));
@@ -695,7 +693,13 @@ impl SequenceFarm {
                 return Ok(());
             }
             Outcome::Complete => {}
-            Outcome::Mixed(_) if self.worker.is_some() => {}
+            Outcome::Mixed(device) if self.worker.is_some() => {
+                // A different native profile rendered the entire take. Report
+                // the verified backend even if it changed after preflight.
+                if let Some(worker) = &mut self.worker {
+                    worker.device = device;
+                }
+            }
             Outcome::HomeOnly(detail) => report.home_only(detail),
             Outcome::Mixed(other) if calibration == Calibration::Off => {
                 self.mixed = self.recipe.device != other;
@@ -771,7 +775,7 @@ pub(super) fn prepare_sequence(
 ) -> Result<Option<SequenceFarm>, CommandError> {
     let session = &ctx.state.session_id;
     let worker = if let Some(selector) = selector {
-        if selector.eq_ignore_ascii_case("home") || selector.eq_ignore_ascii_case("local") {
+        if ba_protocol::farm::is_home(selector) {
             return Ok(None);
         }
         let peers = roster().map_err(|reason| Roster::default().error(json!({"reason":reason})))?;
