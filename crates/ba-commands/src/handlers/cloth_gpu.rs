@@ -233,11 +233,22 @@ struct Layer {
     pins: Vec<f32>,
     max_pin_delta: f32,
     auto_fit: bool,
+    previous_sample: Vec<Point>,
+    damped_samples: usize,
     stretch: f32,
     ms: f64,
 }
 impl Layer {
-    fn store(&mut self, local: Mat4, p: &[Point], targets: &[Point]) {
+    // Use one weight for the entire surface: the length of any interpolated
+    // edge cannot exceed the larger of the two source lengths. Keep the
+    // integration state separate. This is damping of keyed motion only.
+    fn store(&mut self, local: Mat4, mut p: Vec<Point>, targets: &[Point], weight: f32) {
+        if weight < 1. {
+            self.damped_samples += 1;
+            for (q, old) in p.iter_mut().zip(&self.previous_sample) {
+                *q = Vec3::from(*old).lerp((*q).into(), weight).to_array();
+            }
+        }
         for (i, &pin) in self.pins.iter().enumerate() {
             if pin == 1. {
                 self.max_pin_delta = self
@@ -247,13 +258,14 @@ impl Layer {
         }
         for &[a, b] in &self.mesh.sides {
             let length = |v: &[Point]| Vec3::from(v[a as usize]).distance(v[b as usize].into());
-            self.stretch = self.stretch.max(length(p) / length(&self.rest) - 1.);
+            self.stretch = self.stretch.max(length(&p) / length(&self.rest) - 1.);
         }
         self.samples.push(
             p.iter()
                 .map(|p| local.transform_point3((*p).into()).to_array())
                 .collect(),
         );
+        self.previous_sample = p;
     }
     fn publish(&mut self, start: i32, guard: &mut Restore) -> Result<()> {
         let ob = self.mesh.object;
@@ -524,11 +536,13 @@ fn run(
             pins,
             max_pin_delta: 0.,
             auto_fit: options.relax_pins.is_none(),
+            previous_sample: rest.clone(),
+            damped_samples: 0,
             samples: vec![],
             stretch: 0.,
             ms: 0.,
         };
-        layer.store(local, &rest, &rest);
+        layer.store(local, rest.clone(), &rest, 1.);
         layers.push(layer);
     }
     let mut evaluate_ms = 0.;
@@ -571,17 +585,19 @@ fn run(
             layer
                 .solver
                 .enqueue(&targets, if layer.contact { &positions } else { &[] })?;
+            let weight = layer.solver.playback_weight();
             // An inner layer must feed the next collider immediately.
             // Only the outermost layer is independent of host feedback.
             if index < last {
                 let p = layer.solver.drain()?.remove(0);
-                layer.store(local, &p, &targets);
-                positions.extend(p);
+                layer.store(local, p, &targets, weight);
+                positions.extend_from_slice(&layer.previous_sample);
             } else {
-                locals.push((local, targets));
+                locals.push((local, targets, weight));
                 if locals.len() == layer.solver.capacity() || frame == end {
-                    for ((matrix, goals), p) in locals.drain(..).zip(layer.solver.drain()?) {
-                        layer.store(matrix, &p, &goals);
+                    for ((matrix, goals, weight), p) in locals.drain(..).zip(layer.solver.drain()?)
+                    {
+                        layer.store(matrix, p, &goals, weight);
                     }
                 }
             }
@@ -602,7 +618,7 @@ fn run(
         }));
         metrics.push(json!({
             "object":layer.name, "vertices":layer.mesh.n, "triangles":layer.mesh.triangles.len(),
-            "max_pin_displacement_m":layer.max_pin_delta,"max_extension_percent":100.*layer.stretch, "solver_ms":layer.ms,
+            "damped_samples":layer.damped_samples,"max_pin_displacement_m":layer.max_pin_delta,"max_extension_percent":100.*layer.stretch, "solver_ms":layer.ms,
             "upload_ms":layer.solver.upload_ms,"readback_ms":layer.solver.readback_ms,"readbacks":layer.solver.transfers
         }));
     }

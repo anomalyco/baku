@@ -61,6 +61,10 @@ the previous garments as moving surfaces, with no feedback to lower layers.
   with yielding attachments. This path alternates a unilateral stretch
   envelope with local contact planes and restarts its momentum on refresh.
   Its extra sweeps are expensive; they do not prove a global strain bound.
+  When every target and collider vertex is stationary on a yielding fit,
+  keyed playback uses a 125 ms low-pass filter to damp contact chatter.
+  The integrator keeps running. The receipt reports `damped_samples`; measure
+  clearance on the keyed surface, since damping can change contact.
 - The seven presets are estimates. Without a preset, per-point mass is
   converted to area density and stiffnesses scale reference compliances
   inversely. This is an approximation, not Blender parameter parity.

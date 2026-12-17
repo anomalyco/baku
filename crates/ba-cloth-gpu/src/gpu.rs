@@ -267,6 +267,20 @@ impl Solver {
         }
         Ok(frame)
     }
+    /// A yielding fit can chatter when adjacent moving contacts come to
+    /// rest. A 125 ms implicit damping time is appropriate only during a
+    /// hold, never while the driver or any collider is still in motion.
+    pub fn playback_weight(&self) -> f32 {
+        if self.settings.relax_pins
+            && !self.faces.is_empty()
+            && self.motion.iter().all(|[old, new]| old == new)
+        {
+            1. / (1. + 0.125 * self.settings.fps)
+        } else {
+            1.
+        }
+    }
+
     pub fn capacity(&self) -> usize {
         self.capacity
     }

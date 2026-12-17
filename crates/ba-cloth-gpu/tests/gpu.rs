@@ -137,20 +137,23 @@ fn constrained_seam_yields_only_when_requested() {
         [0., 0.1, 0.02],
         [0.1, 0.1, 0.02],
     ];
+    let floor = [[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]];
     let mut solver = Solver::new(
         sheet(),
         Settings {
             relax_pins: true,
             ..Default::default()
         },
-        &[],
-        &[],
+        &floor,
+        &[[0, 1, 2]],
     )
     .unwrap();
     // A hard pair spanning 20cm cannot also respect its 10cm edge.
     goals[1][0] = 0.2;
-    solver.enqueue(&goals, &[]).unwrap();
-    solver.enqueue(&goals, &[]).unwrap();
+    solver.enqueue(&goals, &floor).unwrap();
+    assert_eq!(solver.playback_weight(), 1.);
+    solver.enqueue(&goals, &floor).unwrap();
+    assert_eq!(solver.playback_weight(), 0.25);
     let samples = solver.drain().unwrap();
     assert_eq!(samples.len(), 2);
     assert_eq!(solver.transfers, 1);
