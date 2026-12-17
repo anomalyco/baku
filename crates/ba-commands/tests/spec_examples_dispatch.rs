@@ -109,6 +109,26 @@ fn documented_examples_are_not_rejected_as_invalid_params() {
                 continue;
             }
             checked += 1;
+            // The spatial examples require named meshes even to validate.
+            if matches!(spec.name.as_str(), "spatial.clearance" | "spatial.section") {
+                handlers
+                    .dispatch(
+                        "script.run",
+                        &json!({"code": r#"
+                    for (const name of ["Floor","Foot","Pipe"]) {
+                        if (!D.objects.get(name)) {
+                            bpy.ops.mesh.primitive_cube_add();
+                            C.active_object.name = name;
+                        }
+                    }
+                "#}),
+                        &engine,
+                        &mut state,
+                        &mut cfg,
+                        &specs,
+                    )
+                    .expect("spatial example meshes");
+            }
             if spec.category == "texture" {
                 let mut p = example.params.clone();
                 p["out"] = json!(dir.join(&spec.name));

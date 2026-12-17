@@ -1255,6 +1255,13 @@ D.objects.get("Cube").constraints.new("COPY_LOCATION");
 out.polls.constrained = polls();
 bpy.ops.object.mode_set({{mode: "EDIT"}});
 out.polls.edit = polls();
+// The implicit context can now scope an Object-mode call (#314). An
+// explicit context still polls the actual mode, as stock Blender does.
+for (const id of ["object.quick_smoke", "object.quick_explode", "object.quick_fur"]) {{
+  if (out.polls.edit[id] !== out.polls.constrained[id]) throw Error("scoped poll: " + id);
+  out.polls.edit[id] = bl_ops.poll(id, C, D, {{active_object:C.active_object}});
+}}
+if (C.mode !== "EDIT_MESH") throw Error("poll changed mode");
 bpy.ops.object.mode_set({{mode: "OBJECT"}});
 try {{ bpy.ops.object.quick_smoke({{nope: 1}}); out.bad_kwarg = "none"; }}
 catch (error) {{ out.bad_kwarg = error.constructor.name + ": " + error.message; }}

@@ -40,6 +40,8 @@ fn main_test(eng: &BlenderEngine) {
         handlers.dispatch(cmd, &params, eng, &mut state, &mut cfg, &specs)
     };
     call("session.reset", json!({})).expect("reset");
+    // Render admission validates the camera before queuing for a slot.
+    call("script.run", json!({"code": "const cam = D.objects.new('Cam', D.cameras.new('Cam')); C.scene.collection.objects.link(cam); C.scene.camera = cam;"})).expect("camera");
     let held = ba_supervisor::gpu_slot::try_acquire(&prefix, 1)
         .expect("slot file")
         .expect("the test holds the only slot");

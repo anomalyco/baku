@@ -99,7 +99,7 @@ function cube(name, loc) {
 }
 const cubes = ["ArmL","ArmR","Body","Cube","Head","HeroBody","HeroCloth","HeroHead",
                "Hero_Jaw","Hero_Eye","OldCube","Statue","Suzanne","Terrain","Wing",
-               "Ball","Paddle","Floor","Wall","Hero","Villain"];
+               "Ball","Paddle","Floor","Wall","Hero","Villain","Foot","Pipe"];
 for (let i = 0; i < cubes.length; i++) cube(cubes[i], [(i % 5) * 3, Math.floor(i / 5) * 3, 0]);
 for (const name of ["CameraRig","Controls_Column","Controls_Hero","Empty"]) {
   const ob = D.objects.new(name, null);

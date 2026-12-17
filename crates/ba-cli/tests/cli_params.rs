@@ -600,7 +600,9 @@ fn rig_lint_flags_are_opt_in_and_typed() {
     ] {
         rejected(run("scene.lint", &[&format!("--{key}"), value]), Some(key));
     }
+    let config = tempfile::tempdir().unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
+        .env("BAKU_CONFIG", config.path().join("config.json"))
         .args(["describe", "scene.lint", "--json"])
         .output()
         .unwrap();

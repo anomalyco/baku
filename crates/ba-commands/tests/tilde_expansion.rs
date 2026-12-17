@@ -306,6 +306,9 @@ fn dispatch_expands_home_for_every_path_parameter() {
             catalog["file"],
             json!(probe.home("lib/blender_assets.cats.txt"))
         );
+        // A missing parent is now created. A file in its place still
+        // exercises the expanded error path.
+        fs::write(probe.abs("nodir"), b"blocked").unwrap();
         let text = failed!(
             "asset.catalog",
             json!({"path": probe.tilde("nodir/characters.blend"), "create": ["a/b"]})

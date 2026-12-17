@@ -139,10 +139,18 @@ fn client_scenario(socket: &Path, root: &Path) {
         "script.run",
         json!({"code": "C.scene.render.engine = 'BLENDER_EEVEE';\nreturn C.scene.render.engine;"}),
     );
-    let hint = expect_gpu_free_error(
+    // Inherited EEVEE can fall back to the CPU; an explicit request cannot.
+    let fallback = ok(
         &mut stream,
         "render.frame",
         json!({"path": out, "width": 32, "height": 18}),
+    );
+    assert_eq!(fallback["fallback_engine"], "CYCLES");
+    assert_eq!(fallback["device"], "CPU");
+    let hint = expect_gpu_free_error(
+        &mut stream,
+        "render.frame",
+        json!({"path": out, "width": 32, "height": 18, "engine":"BLENDER_EEVEE"}),
     );
     assert!(
         hint.starts_with("Retry this call with {\"engine\": \"CYCLES\"}"),
