@@ -403,7 +403,7 @@ impl Project {
         Ok(serde_json::from_slice(&self.read_local(path, limit)?)?)
     }
 
-    fn stored_head(&self) -> Result<Summary> {
+    pub(crate) fn stored_head(&self) -> Result<Summary> {
         self.load_local(&self.document(), HEAD_LIMIT)
     }
 
@@ -752,7 +752,12 @@ impl Project {
                 // read or commit during a large ingest, then check both
                 // idempotency and the exact base again before publishing.
                 drop(lease);
-                head.catalog = self.edit(&base.catalog, head.revision, &mut batch)?;
+                head.catalog = self.edit(
+                    &base.catalog,
+                    head.revision,
+                    &mut batch,
+                    wire_request.is_none(),
+                )?;
                 lease = self.lease()?;
                 let now = self.read_locked()?;
                 if let Some(receipt) = self.replayed(id, &request, now.revision)? {

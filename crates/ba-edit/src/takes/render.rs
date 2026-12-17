@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Op, PROJECT_SCHEMA, Summary, blob::content_id};
+use crate::{Op, PROJECT_SCHEMA, blob::content_id};
 use std::fs::File;
 
 struct Target {
@@ -24,7 +24,7 @@ fn target(dir: &Path, still: Option<&Path>) -> Result<Target> {
                 !doc.metadata()?.permissions().readonly(),
                 "read-only project"
             );
-            let head: Summary = crate::project::load(&doc)?;
+            let head = project.stored_head()?;
             ensure!(head.schema == PROJECT_SCHEMA, "not an edit project");
             let suffix = dir.strip_prefix(root)?;
             project.local(project.root.join(suffix))?;

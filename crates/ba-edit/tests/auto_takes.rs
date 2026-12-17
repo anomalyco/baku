@@ -291,3 +291,24 @@ fn registered_movie_discovery_uses_its_sealed_length_without_decoding() -> Resul
     );
     Ok(())
 }
+
+#[test]
+fn resolved_remote_picks_cannot_implicitly_import_local_files() -> Result<()> {
+    let (_tmp, p) = fixture()?;
+    image(&p.directory().join("shots/s/frames/alt/frame_0001.png"), 5)?;
+    let op = ba_edit::Op::Pick {
+        shot: "s".into(),
+        take: "alt".into(),
+    };
+    let remote = p.clone().for_remote()?;
+    assert!(
+        remote
+            .apply_resolved(0, "remote", b"pick", vec![op.clone()], || true)
+            .is_err()
+    );
+    assert_eq!(p.summary()?.revision, 0);
+    p.apply(0, "local", vec![op.clone()])?;
+    remote.apply_resolved(1, "published", b"pick", vec![op], || true)?;
+    assert_eq!(p.snapshot()?.shots["s"].pick, "alt");
+    Ok(())
+}

@@ -336,7 +336,13 @@ impl Project {
 
     /// Only an actual content edit resolves and revalidates placements.
     /// Undo/redo and named snapshots operate directly on catalog references.
-    pub(crate) fn edit(&self, old: &Catalog, rev: u64, ops: &mut Vec<Op>) -> Result<Catalog> {
+    pub(crate) fn edit(
+        &self,
+        old: &Catalog,
+        rev: u64,
+        ops: &mut Vec<Op>,
+        local_imports: bool,
+    ) -> Result<Catalog> {
         let mut index = old.clone();
         ensure!(
             old.timelines.contains_key(&old.active),
@@ -361,6 +367,7 @@ impl Project {
                 .context("missing active timeline")?;
             match &mut op {
                 Op::Path(input) => {
+                    ensure!(local_imports, "expected a resolved take");
                     self.import_path(input, active, &mut shots, ops)?;
                     continue;
                 }
@@ -484,6 +491,8 @@ impl Project {
                 }
                 Op::Pick { shot, take } => {
                     if !shots.get(shot).is_some_and(|s| s.takes.contains_key(take)) {
+                        // Paired clients can only pick already published takes.
+                        ensure!(local_imports, "unknown take {shot}/{take}");
                         let path = self
                             .find_take(shot, take)
                             .with_context(|| format!("unknown take {shot}/{take}"))?;

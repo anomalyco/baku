@@ -43,7 +43,7 @@ impl Project {
             for hint in &d.files {
                 let file = self.media(hint)?;
                 ensure!(file.is_file(), "expected regular file");
-                let bytes = fs::read(file)?;
+                let bytes = self.read_local(&file, 128 << 20)?;
                 let format = ImageFormat::from_path(hint)?;
                 if format == ImageFormat::Png
                     && bytes.get(16..24)
