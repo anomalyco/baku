@@ -29,8 +29,11 @@ export function runtime(dir) {
     return JSON.parse(out);
   }
   const session = (name, ...args) => ba("--session", name, ...args);
-  const js = async (name, code, params = {}) =>
-    (await session(name, "script.run", "--json", JSON.stringify({ code, params }))).result;
+  const js = async (name, code, params = {}) => {
+    const reply = await session(name, "script.run", "--json", JSON.stringify({ code, params }));
+    if (reply.truncated) throw Error("incomplete measurement");
+    return reply.result_file ? Bun.file(reply.result_file).json() : reply.result;
+  };
   const lint = (name) =>
     session(name, "lint", "--include-static", "--near-gap-mm", "5.0", "--top", "1000");
   const render = (name, path, width, samples) =>
