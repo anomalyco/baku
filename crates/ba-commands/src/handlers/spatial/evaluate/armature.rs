@@ -112,6 +112,9 @@ pub(super) fn read(obj: R, modifier: R, graph: R) -> Result<Skin> {
     }
 
     let target_eval = target.call("evaluated_get", &[graph])?;
+    if target_eval.ptr("data")?.opt("animation_data")?.is_some() {
+        return Err("animated armature data can change bone membership; requires Blender".into());
+    }
     if target_eval.ptr("data")?.boolean("is_editmode")? {
         return Ok(no_deform());
     }

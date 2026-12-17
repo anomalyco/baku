@@ -148,7 +148,7 @@ fn bn_weighted_normal(base: u32, vert: u32) -> vec3<f32> {
   let start = data[oi];
   let end = data[oi + 1u];
   if (start == end) {
-    return vec3<f32>(0.0);
+    return bn_normalize_math(point(base, vert));
   }
   let entries_off = data[6u];
   let mode = data[1u];

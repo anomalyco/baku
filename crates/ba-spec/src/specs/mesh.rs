@@ -504,6 +504,7 @@ fn evaluate() -> CommandSpec {
                         "solver":{"type":"string","enum":["GPU","BLENDER"]},
                         "positions":{"type":"array","items":vec3("Vertex position in object-local metres.")},
                         "normals":{"type":"array","items":vec3("Vertex normal in object-local space.")},
+                        "corner_normals":{"type":"array","items":vec3("Split normal in face-corner order when custom normals differ across a vertex.")},
                         "faces":{"type":"array","items":{"type":"array","items":{"type":"integer","minimum":0},"minItems":3}},
                         "fallback":{"type":"string","description":"Why AUTO fell back to Blender."},
                         "created":{"type":"string","description":"Name of the new object with the evaluated mesh snapshot when apply is true."}

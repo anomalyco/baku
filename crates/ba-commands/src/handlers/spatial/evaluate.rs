@@ -327,7 +327,7 @@ fn batch(
         .map_err(|e| BatchError::Fallback(e.to_string()))
 }
 
-fn blender(name: &str, graph: R) -> Result<Output> {
+fn blender(name: &str, graph: R) -> Result<(Output, Option<Vec<f32>>)> {
     let eval = object(name)?.call("evaluated_get", &[graph])?;
     // Borrow the evaluated mesh. Never clear a caller's temporary to_mesh().
     let data = eval.ptr("data")?;
@@ -340,21 +340,47 @@ fn blender(name: &str, graph: R) -> Result<Output> {
         .as_chunks::<3>()
         .0
         .to_vec();
+    // A single smooth fan has a well-defined custom normal per vertex.
+    // When the loops disagree, retain Blender's geometric vertex normal and
+    // return the original corner column rather than choosing the last loop.
+    let mut corner_normals = None;
     if data.boolean("has_custom_normals")? {
         let split = data.ptr("corner_normals")?.floats("vector", 3)?;
+        let mut first = vec![None; positions.len()];
+        let mut different = vec![false; positions.len()];
         for (&i, &normal) in faces.iter().flatten().zip(split.as_chunks::<3>().0) {
-            normals[i as usize] = normal;
+            let vertex = i as usize;
+            let reference = first[vertex].get_or_insert(normal);
+            different[vertex] |= *reference != normal;
+        }
+        for (i, normal) in first.into_iter().enumerate() {
+            if let Some(normal) = normal
+                && !different[i]
+            {
+                normals[i] = normal;
+            }
+        }
+        if different.contains(&true) {
+            corner_normals = Some(split);
         }
     }
-    Ok(Output {
-        positions,
-        normals,
-        faces,
-        adapter: String::new(),
-    })
+    Ok((
+        Output {
+            positions,
+            normals,
+            faces,
+            adapter: String::new(),
+        },
+        corner_normals,
+    ))
 }
 
-fn snapshot(ctx: &mut CommandContext<'_>, name: &str, out: &Output) -> Result<String> {
+fn snapshot(
+    ctx: &mut CommandContext<'_>,
+    name: &str,
+    out: &Output,
+    split: Option<&[f32]>,
+) -> Result<String> {
     let graph = R::context()?.call("evaluated_depsgraph_get", &[])?;
     let matrix = object(name)?
         .call("evaluated_get", &[graph])?
@@ -385,10 +411,14 @@ fn snapshot(ctx: &mut CommandContext<'_>, name: &str, out: &Output) -> Result<St
                 true,
             )
             .map_err(|e| e.message)?;
-        data.exec(
-            "normals_split_custom_set_from_vertices",
-            &[Arg::Array(out.normals.as_flattened())],
-        )?;
+        if let Some(normals) = split {
+            data.exec("normals_split_custom_set", &[Arg::Array(normals)])?;
+        } else {
+            data.exec(
+                "normals_split_custom_set_from_vertices",
+                &[Arg::Array(out.normals.as_flattened())],
+            )?;
+        }
         obj.write("matrix_world", Arg::Array(&matrix))?;
         R::context()?
             .ptr("scene")?
@@ -473,27 +503,34 @@ pub(super) fn handle(
             };
             for (index, &frame) in frames.iter().enumerate() {
                 let cpu;
-                let (out, n, start) = if let Some(out) = &gpu {
+                let (out, n, start, split) = if let Some(out) = &gpu {
                     let n = out.positions.len() / frames.len();
-                    (out, n, index * n)
+                    (out, n, index * n, None)
                 } else {
                     let graph = seek(sweep, frame, explicit).map_err(validation)?;
                     cpu = blender(name, graph).map_err(validation)?;
-                    (&cpu, cpu.positions.len(), 0)
+                    (&cpu.0, cpu.0.positions.len(), 0, cpu.1.as_deref())
                 };
                 remaining = remaining
-                    .checked_sub(2 * n + out.faces.iter().map(Vec::len).sum::<usize>())
+                    .checked_sub(
+                        2 * n
+                            + split.map_or(0, |s| s.len() / 3)
+                            + out.faces.iter().map(Vec::len).sum::<usize>(),
+                    )
                     .ok_or_else(|| {
                         validation(
                             "mesh.evaluate result too large; request fewer objects or frames",
                         )
                     })?;
                 let mut row = json!({"object":name,"frame":frame,"solver":if gpu.is_some(){"GPU"}else{"BLENDER"},"positions":out.positions[start..start+n],"normals":out.normals[start..start+n],"faces":out.faces});
+                if let Some(values) = split {
+                    row["corner_normals"] = json!(values.as_chunks::<3>().0);
+                }
                 if let Some(reason) = &fallback {
                     row["fallback"] = json!(reason);
                 }
                 if apply {
-                    row["created"] = json!(snapshot(ctx, name, out).map_err(validation)?);
+                    row["created"] = json!(snapshot(ctx, name, out, split).map_err(validation)?);
                 }
                 results.push(row);
             }

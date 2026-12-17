@@ -401,14 +401,14 @@ fn p_eval_lbs() {
             };
             check_layout(&out, 2, vertices);
             prop_assert_eq!(&out.faces, &geometry.faces);
-            for frame in 0..2 {
+            for (frame, palette) in poses.iter().enumerate() {
                 for (i, position) in geometry.positions.iter().enumerate() {
                     let p = Vec3::from_array(*position);
                     let expected = if i == 0 {
                         p
                     } else {
-                        w * poses[frame][0].transform_point3(p)
-                            + (1.0 - w) * poses[frame][1].transform_point3(p)
+                        w * palette[0].transform_point3(p)
+                            + (1.0 - w) * palette[1].transform_point3(p)
                     };
                     let actual = out.positions[frame * vertices + i];
                     prop_assert!(

@@ -22,10 +22,10 @@ const list=[];
 for(const mod of ["SUBSURF","DISPLACE","SMOOTH","CORRECTIVE_SMOOTH","WEIGHTED_NORMAL","SHRINKWRAP"]){
   for(let i=0;i<(mod==="SUBSURF"?6:1);i++){
     const name=mod+i;
-    const obj=mk(name),m=obj.modifiers.new(mod,mod);
+    const obj=mod==="WEIGHTED_NORMAL"?mk(name,v.concat([[2,0,0]]),f):mk(name),m=obj.modifiers.new(mod,mod);
     list.push(name);
     if(mod==="SUBSURF"){m.levels=1+i%3;m.use_limit_surface=i>2;}
-    if(mod==="SHRINKWRAP"){m.target=target;m.offset=0.01;}
+    if(mod==="SHRINKWRAP"){m.target=target;m.offset=0.01;m.invert_vertex_group=true;}
   }
 }
 const arm=D.armatures.new("RigData"),rig=D.objects.new("Rig",arm);
@@ -173,4 +173,47 @@ fn mesh_evaluate_parity() {
     let created = &applied["results"][0]["created"];
     let check=call("script.run",json!({"code":"return [C.scene.frame_current,D.objects[params.created].data.vertices.length,D.objects['DQ'].modifiers[0].show_viewport]","params":{"created":created}})).unwrap();
     assert_eq!(check["result"], json!([7, 8, true]));
+
+    // A keyed Bone.use_deform changes which palette slots are live.
+    // Never reuse the frame-1 binding for frame 3.
+    let animate = r#"
+    const bone=D.objects.get("Rig").data.bones.get("A");
+    bone.use_deform=true; bone.keyframe_insert("use_deform",{frame:1});
+    bone.use_deform=false; bone.keyframe_insert("use_deform",{frame:3});
+    return true;
+    "#;
+    call("script.run", json!({"code":animate,"atomic":false})).unwrap();
+    let frames = json!({"objects":["DQ"],"frames":[1,3]});
+    let fallback = call("mesh.evaluate", frames).unwrap();
+    assert_eq!(fallback["results"][1]["solver"], "BLENDER");
+    assert!(
+        call(
+            "mesh.evaluate",
+            json!({"objects":["DQ"],"frames":[1,3],"solver":"GPU"})
+        )
+        .is_err()
+    );
+
+    // Preserve distinct custom corner normals through the snapshot.
+    let split_scene = r#"
+    const me=D.meshes.new('Split');
+    me.from_pydata([[0,0,0],[1,0,0],[0,1,0],[0,0,1]],[],[[0,1,2],[0,3,1]]);
+    const o=D.objects.new('Split',me);C.scene.collection.objects.link(o);
+    me.normals_split_custom_set([[0,0,1],[0,0,1],[0,0,1],[0,1,0],[0,1,0],[0,1,0]]);
+    return true;
+    "#;
+    call("script.run", json!({"code":split_scene,"atomic":false})).unwrap();
+    let result = call("mesh.evaluate", json!({"objects":["Split"],"apply":true})).unwrap();
+    let row = &result["results"][0];
+    assert_eq!(row["solver"], "BLENDER");
+    let snapshot = call(
+        "mesh.evaluate",
+        json!({"objects":[row["created"]],"solver":"BLENDER"}),
+    )
+    .unwrap();
+    for r in [row, &snapshot["results"][0]] {
+        let normals: Vec<[f32; 3]> = serde_json::from_value(r["corner_normals"].clone()).unwrap();
+        assert_eq!(normals.len(), 6);
+        assert!(normals[0][2] > 0.999 && normals[3][1] > 0.999);
+    }
 }

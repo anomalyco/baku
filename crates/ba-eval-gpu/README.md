@@ -17,15 +17,16 @@ resource limit or unavailable adapter. Each fallback row carries a reason. `GPU`
 errors instead. `BLENDER` reads the evaluated viewport mesh. `apply:true` links
 one detached, smooth-shaded geometry snapshot at the current frame and returns
 its name. It keeps the source stack intact. The snapshot is a geometry-only
-mesh; materials, attributes, UVs, loose edges and split normal fans are not
-part of this API.
+mesh; materials, attributes, UVs and loose edges are not part of this API.
+Blender fallback reports differing custom normals in `corner_normals` in
+polygon-corner order and preserves them on the snapshot.
 
 ## Coverage
 
 - Armature: vertex-group LBS, or preserve-volume dual quaternions for rigid
   bone transforms. Influences are not truncated. Ordinary stacked armatures
-  run in sequence. Envelopes, B-Bones, masks and multi-modifier blending
-  require Blender.
+  run in sequence. Envelopes, B-Bones, animated bone flags, masks and
+  multi-modifier blending require Blender.
 - One uncreased Catmull-Clark Subsurf, levels 1–3, finite refinement or
   default-quality limit positions. Boundary interpolation can preserve corners.
 - Constant local Displace (X/Y/Z or normal); nearest-surface Shrinkwrap

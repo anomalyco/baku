@@ -402,7 +402,7 @@ mod tests {
             let start = data_at(oi) as usize;
             let end = data_at(oi + 1) as usize;
             if start == end {
-                return [0.0; 3];
+                return norm_math(point(vert));
             }
             let mode = data[HDR_MODE];
             let weight = rf(HDR_WEIGHT);
@@ -840,7 +840,7 @@ mod tests {
         let pass = build(&m, Some((50, 0.01, 0))).unwrap();
         assert!(close(
             packed_eval(&pass.data, &m.positions, 0, 0),
-            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
             1e-6
         ));
     }
