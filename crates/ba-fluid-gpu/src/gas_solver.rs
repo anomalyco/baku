@@ -1199,7 +1199,10 @@ impl GpuGasSolver {
         let needed = prims.len().max(1);
         let (capacity, collider_growth_bytes) = self.collider_growth(needed);
         let snapshot_bytes = if animated && mesh_band.is_some() {
-            self.grid.obs_sdf.size().saturating_mul(2)
+            self.grid
+                .obs_sdf
+                .size()
+                .saturating_add(self.grid.obs_vel.size())
         } else {
             0
         };
@@ -1264,6 +1267,150 @@ impl GpuGasSolver {
         Ok(())
     }
 
+    /// Validates one frame of gas inputs without mutating solver or GPU state.
+    ///
+    /// [`FluidSession::step_frame`] calls this before its liquid phase in
+    /// `Coupled` mode so configuration, wall-CFL, substep-primitive-cap and
+    /// VRAM-budget errors are reported before any liquid particle or grid
+    /// buffer advances.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same input-dependent errors as [`GpuGasSolver::step_frame`]:
+    /// [`FluidError::InvalidConfig`], [`FluidError::InvalidGeometry`],
+    /// [`FluidError::InvalidState`] and [`FluidError::MemoryBudgetExceeded`].
+    pub fn prevalidate_step(
+        &self,
+        frame_index: u32,
+        time_s: f32,
+        emitters: &[GasEmitter],
+        colliders: &[Collider],
+    ) -> FluidResult<()> {
+        self.prepare_step(frame_index, time_s, emitters, colliders)
+            .map(|_| ())
+    }
+
+    fn prepare_step(
+        &self,
+        frame_index: u32,
+        time_s: f32,
+        emitters: &[GasEmitter],
+        colliders: &[Collider],
+    ) -> FluidResult<(f32, u32, Vec<GpuGasEmitter>)> {
+        if !time_s.is_finite() {
+            return Err(FluidError::InvalidConfig(format!(
+                "time_s={time_s} must be finite"
+            )));
+        }
+        let signature_changed = collider_signature(colliders) != self.collider_signature;
+        let upload_projection = if signature_changed {
+            let prims = pack_colliders(colliders)?;
+            let animated = colliders.iter().any(|c| c.enabled && c.keyframes.len() > 1);
+            let has_mesh = colliders
+                .iter()
+                .any(|c| c.enabled && matches!(c.shape, ColliderShape::TriangleMesh(_)));
+            let needed = prims.len().max(1);
+            let (capacity, collider_growth_bytes) = self.collider_growth(needed);
+            let snapshot_bytes = if animated && has_mesh {
+                self.grid
+                    .obs_sdf
+                    .size()
+                    .saturating_add(self.grid.obs_vel.size())
+            } else {
+                0
+            };
+            let requested_bytes = self
+                .resident_bytes
+                .saturating_add(collider_growth_bytes)
+                .saturating_add(snapshot_bytes);
+            let context = if snapshot_bytes > 0 {
+                format!("gas animated colliders ({needed} primitives) with triangle SDF band")
+            } else {
+                format!("gas collider primitives ({needed} primitives)")
+            };
+            ensure_vram_budget(
+                requested_bytes,
+                self.domain.memory_budget.max_vram_bytes,
+                context,
+            )?;
+            Some((
+                capacity,
+                requested_bytes.saturating_sub(snapshot_bytes),
+                animated,
+                snapshot_bytes,
+            ))
+        } else {
+            None
+        };
+
+        let packed = pack_emitters(emitters, frame_index, self.domain.seed)?;
+        let frame_dt = self.domain.frame_dt();
+        if !frame_dt.is_finite() || frame_dt <= 0.0 {
+            return Err(FluidError::InvalidConfig(format!(
+                "frame delta {frame_dt} must be finite and > 0"
+            )));
+        }
+        let sweep = colliders
+            .iter()
+            .map(|c| c.sweep_distance(frame_index, &self.domain))
+            .fold(0.0_f32, f32::max);
+        let wall_steps = (sweep / (0.25 * self.dx)).ceil() as u32;
+        if wall_steps > self.max_substeps {
+            return Err(FluidError::InvalidConfig(format!(
+                "collider sweep requires {wall_steps} substeps at frame {} (limit {}); increase max_substeps or slow the keyframes",
+                frame_index + 1,
+                self.max_substeps
+            )));
+        }
+        let substeps = self.substep_count(frame_dt).max(wall_steps);
+        let (projected_capacity, projected_resident, projected_animated, projected_mesh_bytes) =
+            match upload_projection {
+                Some((capacity, resident, animated, snapshot_bytes)) => {
+                    (capacity, resident, animated, snapshot_bytes)
+                }
+                None => (
+                    self.collider_capacity as usize,
+                    self.resident_bytes,
+                    self.animated,
+                    self.mesh_band_bytes(),
+                ),
+            };
+        if projected_animated {
+            let prims = pack_animated_colliders(colliders, frame_index, substeps, frame_dt)?;
+            let substep_count = usize::try_from(substeps).unwrap_or(usize::MAX);
+            let per_substep = prims.len().checked_div(substep_count).unwrap_or(0);
+            if per_substep.saturating_mul(substep_count) != prims.len() {
+                return Err(FluidError::InvalidState(format!(
+                    "animated gas colliders packed {} primitives for {substeps} substeps",
+                    prims.len()
+                )));
+            }
+            let _ = u32::try_from(per_substep).map_err(|_| {
+                FluidError::InvalidConfig(format!(
+                    "animated gas collider count {per_substep} exceeds a 32-bit uniform field"
+                ))
+            })?;
+            let needed = prims.len().max(1);
+            if needed > projected_capacity {
+                let capacity = needed.next_power_of_two();
+                let collider_growth_bytes = collider_capacity_bytes(capacity)
+                    .saturating_sub(collider_capacity_bytes(projected_capacity));
+                let requested_bytes = projected_resident
+                    .saturating_add(projected_mesh_bytes)
+                    .saturating_add(collider_growth_bytes);
+                ensure_vram_budget(
+                    requested_bytes,
+                    self.domain.memory_budget.max_vram_bytes,
+                    format!(
+                        "animated gas colliders ({} substep primitives over {substeps} substeps)",
+                        prims.len()
+                    ),
+                )?;
+            }
+        }
+        Ok((frame_dt, substeps, packed))
+    }
+
     /// Advances the simulation by one frame.
     ///
     /// The frame is split into `min_substeps..=max_substeps` CFL-clamped
@@ -1294,41 +1441,12 @@ impl GpuGasSolver {
         colliders: &[Collider],
     ) -> FluidResult<GasStepStats> {
         let started = Instant::now();
-        if !time_s.is_finite() {
-            return Err(FluidError::InvalidConfig(format!(
-                "time_s={time_s} must be finite"
-            )));
-        }
+        let (frame_dt, substeps, packed) =
+            self.prepare_step(frame_index, time_s, emitters, colliders)?;
         if collider_signature(colliders) != self.collider_signature {
             self.upload_colliders(colliders)?;
         }
-
-        let packed = pack_emitters(emitters, frame_index, self.domain.seed)?;
         self.write_emitters(&packed)?;
-
-        let frame_dt = self.domain.frame_dt();
-        if !frame_dt.is_finite() || frame_dt <= 0.0 {
-            return Err(FluidError::InvalidConfig(format!(
-                "frame delta {frame_dt} must be finite and > 0"
-            )));
-        }
-        // A moving collider must be voxelized at least every quarter voxel, or
-        // a fast wall can jump past a cell between substeps. This mirrors the
-        // liquid solver's wall CFL; an overly fast keyframe fails with the same
-        // actionable error instead of tunnelling silently.
-        let sweep = colliders
-            .iter()
-            .map(|c| c.sweep_distance(frame_index, &self.domain))
-            .fold(0.0_f32, f32::max);
-        let wall_steps = (sweep / (0.25 * self.dx)).ceil() as u32;
-        if wall_steps > self.max_substeps {
-            return Err(FluidError::InvalidConfig(format!(
-                "collider sweep requires {wall_steps} substeps at frame {} (limit {}); increase max_substeps or slow the keyframes",
-                frame_index + 1,
-                self.max_substeps
-            )));
-        }
-        let substeps = self.substep_count(frame_dt).max(wall_steps);
         let dt = frame_dt / substeps as f32;
 
         // `counters[max_speed_fixed]` carries the per-frame max temperature; it
@@ -2228,6 +2346,13 @@ fn collider_signature(colliders: &[Collider]) -> u64 {
             hash,
             &[u8::from(collider.enabled), u8::from(collider.sticky)],
         );
+        match collider.pivot {
+            Some(pivot) => {
+                hash = fnv_bytes(hash, &[1]);
+                hash = fnv_bytes(hash, cast_slice(&pivot));
+            }
+            None => hash = fnv_bytes(hash, &[0]),
+        }
         for v in [collider.adhesion_override, collider.friction_override] {
             hash = fnv_bytes(hash, &v.unwrap_or(-1.0).to_le_bytes());
         }
@@ -2893,6 +3018,10 @@ mod tests {
         let mut sticky = a.clone();
         sticky.sticky = true;
         assert_ne!(base, collider_signature(&[sticky]));
+
+        let mut pivoted = a.clone();
+        pivoted.pivot = Some([0.25, 0.0, 0.0]);
+        assert_ne!(base, collider_signature(&[pivoted]));
 
         let mut friction = a;
         friction.friction_override = Some(0.25);

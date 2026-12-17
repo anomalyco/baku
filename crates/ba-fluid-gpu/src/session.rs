@@ -648,6 +648,12 @@ impl FluidSession {
         let mut liquid_tel = None;
         let mut gas_tel = None;
 
+        if domain.mode == SolverMode::Coupled
+            && let Some(solver) = self.gas.as_ref()
+        {
+            solver.prevalidate_step(frame_idx, time_s, &self.gas_emitters, &self.colliders)?;
+        }
+
         if self.liquid.is_some() {
             if self.is_cancelled() {
                 return Err(FluidError::Cancelled);
