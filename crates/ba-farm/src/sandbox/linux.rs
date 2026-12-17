@@ -762,7 +762,7 @@ fn seccomp_program() -> Vec<libc::sock_filter> {
 }
 
 fn denied_syscalls() -> Vec<u32> {
-    let mut numbers: Vec<u32> = [
+    [
         libc::SYS_ptrace,
         libc::SYS_process_vm_readv,
         libc::SYS_process_vm_writev,
@@ -806,6 +806,8 @@ fn denied_syscalls() -> Vec<u32> {
         libc::SYS_personality,
         libc::SYS_name_to_handle_at,
         libc::SYS_open_by_handle_at,
+        // arm64 has only the *at variant.
+        #[cfg(not(target_arch = "aarch64"))]
         libc::SYS_mknod,
         libc::SYS_mknodat,
         libc::SYS_chroot,
@@ -813,16 +815,14 @@ fn denied_syscalls() -> Vec<u32> {
         libc::SYS_io_uring_setup,
         libc::SYS_io_uring_enter,
         libc::SYS_io_uring_register,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_iopl,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_ioperm,
     ]
     .iter()
     .map(|number| *number as u32)
-    .collect();
-    #[cfg(target_arch = "x86_64")]
-    {
-        numbers.push(libc::SYS_iopl as u32);
-        numbers.push(libc::SYS_ioperm as u32);
-    }
-    numbers
+    .collect()
 }
 
 /// Test-only seam: same containment around an arbitrary program, so sentinel
