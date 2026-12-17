@@ -18,6 +18,7 @@ ba-frames = { path = "../ba-frames" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 ba-rigid-gpu = { path = "../ba-rigid-gpu" }
 ba-eval-gpu = { path = "../ba-eval-gpu" }
+rayon = "1.12"
 ba-remesh-gpu = { path = "../ba-remesh-gpu" }
 ba-bake-gpu = { path = "../ba-bake-gpu" }
 ba-cloth-gpu = { path = "../ba-cloth-gpu" }

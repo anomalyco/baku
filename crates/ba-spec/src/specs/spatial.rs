@@ -158,24 +158,40 @@ fn surface_filter_props() -> serde_json::Map<String, Value> {
 }
 
 pub(super) fn clearance_spec() -> CommandSpec {
+    let frame = json!({"type":"integer","minimum":-1048574,"maximum":1048574});
+    let name = json!({"type":"string","minLength":1});
+    let state = json!({"type":"string","enum":["INTERSECTING","CONTACT","NEAR_GAP","DISJOINT"]});
     CommandSpec {
         name: "spatial.clearance".into(),
         category: "spatial".into(),
-        summary: "Measure the closest points of two evaluated meshes and classify the gap.".into(),
-        description: "World points in scene units, distances in millimetres. Crossing or containment gives zero gap. A negative signed distance denotes penetration; for complex solids it measures a witnessed interior depth, not minimum translation. Use closed solids for containment.".into(),
+        summary: "Measure exact mesh gaps. Batch all pairs and animation frames in one call.".into(),
+        description: "World points in scene units, distances in millimetres. Crossing or containment gives zero gap. A negative signed distance denotes penetration; for complex solids it measures a witnessed interior depth, not minimum translation. Use closed solids for containment. Pass a,b or pairs. Choose frame, frames or frame_start and frame_end (inclusive). Batch results are frame-major, pair indices zero-based; failing_frames lists intersections only. min_distance_mm is the minimum nonnegative gap; deepest intersection wins, ties use input order.".into(),
         side_effects: "Restores the playhead; seeking can update simulation caches.".into(),
         cost_hint: "BVH pair search on evaluated triangles.".into(),
-        params_schema: json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{
-            "a":{"type":"string","minLength":1},"b":{"type":"string","minLength":1},
+        params_schema: json!({"type":"object","additionalProperties":false,"oneOf":[{"required":["a","b"]},{"required":["pairs"]}],"properties":{
+            "a":name,"b":name,
+            "pairs":{"type":"array","minItems":1,"maxItems":64,"items":{"oneOf":[
+                {"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":name,"b":name}},
+                {"type":"array","minItems":2,"maxItems":2,"items":name}
+            ]}},
+            "frames":{"type":"array","minItems":1,"maxItems":256,"items":frame},
+            "frame_start":frame,"frame_end":frame,"frame_step":{"type":"integer","minimum":1,"default":1},
             "contact_mm":{"type":"number","minimum":0,"default":0.5,"description":"Inclusive contact threshold."},
             "near_gap_mm":{"type":"number","minimum":0,"default":5,"description":"Inclusive near-gap threshold, at least contact_mm."},
-            "frame":{"type":"integer","minimum":-1048574,"maximum":1048574}
+            "frame":frame
         }}),
-        result_schema: json!({"type":"object","required":["a","b","state","gap_mm","signed_distance_mm","closest_a","closest_b"],"properties":{
-            "a":{"type":"string"},"b":{"type":"string"},"state":{"type":"string","enum":["INTERSECTING","CONTACT","NEAR_GAP","DISJOINT"]},
+        result_schema: json!({"type":"object","oneOf":[{"required":["a","b","state","gap_mm","signed_distance_mm","closest_a","closest_b"],"properties":{
+            "a":{"type":"string"},"b":{"type":"string"},"state":state,
             "gap_mm":{"type":"number","minimum":0},"signed_distance_mm":{"type":"number"},
             "closest_a":vec3("World point on a."),"closest_b":vec3("World point on b.")
-        }}),
+        }},{"required":["pairs","worst_frame","worst_pair","worst_state","min_distance_mm","failing_frames","results"],"properties":{
+            "pairs":{"type":"array","items":{"type":"array","items":name}},
+            "worst_frame":frame,"worst_pair":{"type":"integer"},"worst_state":state,
+            "min_distance_mm":{"type":"number","minimum":0},"failing_frames":{"type":"array","items":frame},
+            "results":{"type":"array","items":{"type":"object","required":["frame","pair","state","gap_mm","signed_distance_mm"],"properties":{
+                "frame":frame,"pair":{"type":"integer"},"state":state,"gap_mm":{"type":"number","minimum":0},"signed_distance_mm":{"type":"number"}
+            }}}
+        }}]}),
         examples: vec![CommandExample{params:json!({"a":"Foot","b":"Floor"}),note:"Check whether the foot floats.".into()}],
         mutating: false,
         scene_write: crate::schema::SceneWrite::Never,
