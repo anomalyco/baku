@@ -85,6 +85,8 @@ pub(crate) fn result_schema() -> Value {
             "solver": {"type": "string", "enum": BAKE_SOLVERS},
             "rigid_preset": {"type": "string", "enum": RIGID_PRESETS, "description": "Rigid-body solver preset applied; present when a rigid solve or bake used one (or the GPU solver)."},
             "gpu_cloth": {"type":"object"},
+            "solver_used":{"type":"string","enum":["GPU","BLENDER"]},
+            "fallback_reason":{"type":"string"},
             "gpu_fluid": {"type": "object"},
             "keys_inserted": {"type": "integer", "minimum": 0, "description": "Keys written by to_keyframes."},
             "keyed_frames": {"type": "integer", "minimum": 0, "description": "Frames sampled by to_keyframes."},
@@ -161,7 +163,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "string",
                         "enum": BAKE_SOLVERS,
                         "default": "MANTAFLOW",
-                        "description": "Backend. kind=CLOTH: BLENDER (default) or GPU. kind=FLUID: MANTAFLOW (default) or GPU (Baku pure-Rust + standalone WGSL 3D GPU liquid/smoke/fire solver with real wall adhesion, surface tension, viscosity, anisotropic Marching Cubes, OpenVDB .vdb). kind=RIGIDBODY or RIGID_BODY: AUTO (default), BULLET or GPU. GPU requires to_keyframes:true. AUTO uses Bullet for native caches and unsupported scenes."
+                        "description": "Backend. kind=CLOTH: AUTO (default) uses GPU when supported, otherwise BLENDER. GPU replaces CLOTH with absolute keys in layer order. kind=FLUID: MANTAFLOW (default) or GPU (Baku pure-Rust + standalone WGSL 3D GPU liquid/smoke/fire solver with real wall adhesion, surface tension, viscosity, anisotropic Marching Cubes, OpenVDB .vdb). kind=RIGIDBODY or RIGID_BODY: AUTO (default), BULLET or GPU. GPU requires to_keyframes:true. AUTO uses Bullet for native caches and unsupported scenes."
                     },
                     "gpu_cloth": cloth_options(),
                     "rigid_preset": rigid_preset_schema(),
@@ -180,7 +182,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 },
                 CommandExample {
                     params: json!({"objects": ["HeroCloth"], "kind": "CLOTH", "frame_start": 1, "frame_end": 48}),
-                    note: "Bake 48 frames of cloth on one garment".into()
+                    note: "Cloth: GPU keys if supported; BLENDER otherwise".into()
                 },
                 CommandExample {
                     params: json!({"kind": "RIGIDBODY"}),
@@ -424,8 +426,9 @@ fn maps_spec() -> CommandSpec {
 
 fn cloth_options() -> Value {
     json!({"type":"object","additionalProperties":false,
-    "description":"Fixed topology. Keyed or shared meshes are copied for playback; the source mesh is retained. Uses scene gravity, fps, Pin or vertex_group_mass and modifier values unless overridden. Bakes absolute keys, disables upstream modifiers and removes CLOTH for portable rendering. Save the result as a new file.",
+    "description":"Fixed topology. Use ba.cloth.solve({objects,frames,preset}) or ba cloth solve; see cloth.presets. Keyed or shared meshes are copied for playback; the source mesh is retained. Uses scene gravity, fps, Pin or vertex_group_mass and modifier values unless overridden. Bakes absolute keys, disables upstream modifiers and removes CLOTH for portable rendering. Save the result as a new file.",
     "properties":{
+        "relax_pins":{"type":"boolean","description":"Allow prescribed anchors to yield to the strain limit and contact. Omit for automatic release when fully pinned edges exceed 105% rest length."},
         "preset":{"type":"string","enum":["cotton_twill","denim","wool_coat","silk","leather","jersey","linen"]},
         "substeps":{"type":"integer","minimum":8,"maximum":20},
         "iterations":{"type":"integer","minimum":1,"maximum":2},
@@ -440,9 +443,10 @@ pub fn cloth_functions() -> Vec<CommandSpec> {
     let mut solve = specs().remove(0);
     solve.name = "cloth.solve".into();
     solve.category = "cloth".into();
-    solve.summary="Bake GPU cloth in layer order. ba cloth solve --objects '[\"Coat\"]' or ba.cloth.solve({objects:['Coat'],preset:'wool_coat'}).".into();
+    solve.summary="Bake garments, capes, mesh necklaces and curtains on GPU in layer order. ba cloth solve --objects '[\"Coat\"]' or ba.cloth.solve({objects:['Coat'],preset:'wool_coat'}).".into();
     solve.description = cloth_options()["description"].as_str().unwrap().into();
     let mut schema = cloth_options();
+    schema["properties"]["frames"] = json!({"type":"integer","minimum":1,"maximum":10000,"description":"Number of frames from frame_start, or the start of the scene. Use instead of frame_end."});
     for key in ["frame_start", "frame_end", "objects", "overwrite"] {
         schema["properties"][key] = solve.params_schema["properties"][key].clone();
     }

@@ -1,8 +1,16 @@
 # ba-cloth-gpu
 
-Experimental fixed-topology, world-space XPBD for mesh garments. The default
-`bake.physics` cloth path is still Blender. Use a **copy** of a scene for GPU
-playback: a successful solve replaces CLOTH with absolute shape keys, disables
+Experimental fixed-topology, world-space XPBD for mesh garments.
+
+`ba bake.physics --kind CLOTH` defaults to `AUTO`. It selects GPU on an enabled
+daemon with a compatible adapter unless preflight rejects the request (for
+example pressure, sewing, internal springs, dynamic rest mesh or a non-unit
+frame step). Check `solver_used` and, on fallback, `fallback_reason`.
+`--solver BLENDER` forces native baking. `--solver GPU` and `ba.cloth.solve`
+surface errors instead of switching solvers. Once sampling or publication
+starts, errors are not retried through a different backend.
+
+Use a **copy** of the scene for GPU playback: a successful solve replaces CLOTH with absolute shape keys, disables
 the baked upstream modifiers and keeps the finishing stack. This is a scene
 conversion, not a point cache that `bake.clear` can reverse. Save to a new
 `.blend`; reopen the input to change simulation settings.
@@ -21,7 +29,7 @@ ba cloth solve --objects '["Shirt","Coat"]' --gpu_cloth '{"preset":"wool_coat"}'
 ```js
 const fabrics = ba.cloth.presets();
 return await ba.cloth.solve({
-    objects: ["Shirt", "Coat"], preset: "wool_coat", iterations: 2,
+    objects: ["Shirt", "Coat"], frames: 190, preset: "wool_coat", iterations: 2,
     wind: [0.2, 0, 0], thickness: 0.004, self_distance: 0.003
 });
 ```
@@ -45,16 +53,27 @@ the previous garments as moving surfaces, with no feedback to lower layers.
   damping and shortest-path limits to hard anchors run alongside these
   constraints. `vertex_group_mass` takes precedence over a group named `Pin`.
   Weight 1 follows the evaluated position; partial weights use soft pins.
+  **Conflicting targets:** if two full pins prescribe an edge longer than 105%
+  of its rest length, the garment switches to yielding attachments for the
+  rest of the take. This can move pins substantially. Check
+  `gpu_cloth.layers[].max_pin_displacement_m` and `max_extension_percent`.
+  Set `relax_pins:false` to insist on the original tracks, or true to start
+  with yielding attachments. This path alternates a unilateral stretch
+  envelope with local contact planes and restarts its momentum on refresh.
+  Its extra sweeps are expensive; they do not prove a global strain bound.
 - The seven presets are estimates. Without a preset, per-point mass is
   converted to area density and stiffnesses scale reference compliances
   inversely. This is an approximation, not Blender parameter parity.
   `use_self_collision` and `self_distance_min` control self contact unless
   overridden. Scene fps and gravity apply. `wind` is a uniform velocity.
-- The shared lazy wgpu device uses seven storage bindings. Two flat hashes
+- The shared lazy wgpu device uses eight storage bindings. Separate grids
   use integer atomic linked lists and stable nearest-feature tie breaks.
   Moving body triangles insert expanded AABBs into at most eight cells;
   exact barycentric closest points supply normal distance and tangential
-  surface motion. The gap defaults to cloth distance plus the largest active
+  surface motion. Back-face tests compare against the previous moving face and
+  the estimated segment crossing. The correction is capped per substep.
+  A coarser hash tier handles oversized faces without coarsening every cell.
+  The gap defaults to cloth distance plus the largest active
   collider margin. Self contact examines nearby vertices and their incident
   faces in a 27-cell stencil, excluding connected neighbors. A snapshot keeps
   neighbor reads independent of correction writes.
@@ -71,15 +90,20 @@ manifold cloth mesh. Topology changes, sewing, pressure, wind effectors,
 animated material settings, per-collection collision filtering and exact
 Blender rest-key behavior are not supported. Discrete contact can miss fast
 crossings, edge-edge contact and large triangles spanning the self stencil.
-A crowded hash cell can become quadratic. Hard pins can prescribe intersections.
-Check the result on the target motion, including the shortest edges. Repeatability
-is for the same device and driver, not cross-vendor floating-point identity.
+Overfull contact chains fail the solve. Hard pins can prescribe intersections.
+Check the result on the target motion, including the shortest edges. Integer-frame playback
+does not imply that a fresh simulation reproduces its inputs or its result bit
+for bit. In particular, the Vulkan coat stress test has shown run-to-run drift.
 
 ## Reproduce
 
 In separate fresh sessions, use the same setup for each backend. The setup
 script clears the current scene. Compare `elapsed_ms` on the complete bake;
-`gpu_cloth.layers[].solver_ms` only times advances including readback.
+GPU admission is reported separately in `gpu_wait_ms`. `gpu_cloth` breaks
+out scene evaluation, bulk reads and key writes. `layers[].solver_ms` times
+host submission and capture (including upload, readback and conversion).
+These overlap GPU work. Up to 16 outer-layer samples are read per transfer;
+an inner garment must feed the next collider before advancing the scene.
 
 ```sh
 ba script crates/ba-cloth-gpu/examples/studio.js --atomic false

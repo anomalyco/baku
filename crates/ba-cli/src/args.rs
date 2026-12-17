@@ -390,27 +390,37 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         }
         "session.list" => Invocation::SessionList(rest),
         "extension" | "ext" => Invocation::Extension(rest),
-        "cloth" => match rest.first().map(String::as_str) {
-            Some("presets") if rest.len() == 1 => Invocation::ClothPresets,
-            Some("solve") => {
-                let mut args = vec![
-                    "--kind".into(),
-                    "CLOTH".into(),
-                    "--solver".into(),
-                    "GPU".into(),
-                ];
-                args.extend(rest.into_iter().skip(1));
-                Invocation::Run {
-                    cmd: "bake.physics".into(),
-                    args,
+        "cloth" | "cloth.solve" | "cloth.presets" => {
+            let sub = if command == "cloth" {
+                if rest.is_empty() {
+                    String::new()
+                } else {
+                    rest.remove(0)
+                }
+            } else {
+                command[6..].to_string()
+            };
+            match sub.as_str() {
+                "presets" if rest.is_empty() => Invocation::ClothPresets,
+                "solve" => {
+                    rest.extend([
+                        "--kind".into(),
+                        "CLOTH".into(),
+                        "--solver".into(),
+                        "GPU".into(),
+                    ]);
+                    Invocation::Run {
+                        cmd: "bake.physics".into(),
+                        args: rest,
+                    }
+                }
+                _ => {
+                    return Err(CliError::parse(
+                        "Usage: ba cloth presets | solve [--objects '[\"Coat\"]'] [--gpu_cloth '{\"preset\":\"denim\"}']",
+                    ));
                 }
             }
-            _ => {
-                return Err(CliError::parse(
-                    "Usage: ba cloth presets | solve [--objects '[\"Coat\"]'] [--gpu_cloth '{\"preset\":\"denim\"}']",
-                ));
-            }
-        },
+        }
         "fluid" => Invocation::Fluid(rest),
         "rigid" => match rest.first().map(String::as_str) {
             None => Invocation::SubHelp(RIGID_USAGE),

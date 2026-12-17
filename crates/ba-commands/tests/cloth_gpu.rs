@@ -37,6 +37,42 @@ fn layered_keys_survive_reopen() {
     }
     C.scene.frame_set(3);return ba.cloth.presets().length;"#;
     assert_eq!(js(&mut ctx, setup), 7);
+    // Model the daemon's lazy renderer: the Blender author itself is CPU
+    // only. The solver still runs on an actual compute device.
+    ba_commands::handlers::gpu::renderer_state(json!({"enabled":true,"backend":"lazy"}), None);
+    ctx.config.gpu = ba_protocol::GpuMode::Off;
+    let automatic = json!({"kind":"CLOTH","objects":["Inner"],"frame_end":3});
+    let off = bake::handle_physics(&mut ctx, &automatic).unwrap();
+    assert_eq!(off["solver_used"], "BLENDER");
+    assert!(
+        off["fallback_reason"]
+            .as_str()
+            .unwrap()
+            .contains("disabled")
+    );
+    assert!(bake::handle_physics(&mut ctx, &json!({"kind":"CLOTH","solver":"GPU"})).is_err());
+    ctx.config.gpu = ba_protocol::GpuMode::On;
+    js(
+        &mut ctx,
+        "D.objects.Inner.modifiers.Hold.settings.use_pressure=true;",
+    );
+    let native = bake::handle_physics(&mut ctx, &automatic).unwrap();
+    assert_eq!(native["solver_used"], "BLENDER");
+    assert!(
+        native["fallback_reason"]
+            .as_str()
+            .unwrap()
+            .contains("pressure")
+    );
+    assert!(bake::handle_physics(&mut ctx, &json!({"kind":"CLOTH","solver":"GPU"})).is_err());
+    js(
+        &mut ctx,
+        "D.objects.Inner.modifiers.Hold.settings.use_pressure=false;",
+    );
+    let automatic_result = bake::handle_physics(&mut ctx, &automatic).unwrap();
+    assert_eq!(automatic_result["solver_used"], "GPU");
+    engine.file_reset(320, 180, 4, 24).unwrap();
+    assert_eq!(js(&mut ctx, setup), 7);
     let params = json!({"kind":"CLOTH","solver":"GPU","objects":["Inner","Outer"],"gpu_cloth":{"budget_mb":0}});
     assert!(bake::handle_physics(&mut ctx, &params).is_err());
     assert_eq!(
@@ -48,7 +84,7 @@ fn layered_keys_survive_reopen() {
     );
     let receipt = js(
         &mut ctx,
-        r#"return ba.cloth.solve({objects:["Inner","Outer"],preset:"linen"})"#,
+        r#"return ba.cloth.solve({objects:["Inner","Outer"],frames:8,preset:"linen"})"#,
     );
     assert_eq!(receipt["baked"][0]["object"], "Inner");
     assert_eq!(receipt["total_frames"], 16);

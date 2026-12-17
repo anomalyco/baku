@@ -1578,23 +1578,23 @@ fn bake_clear_via_blender(
 }
 
 /// Select the backend without opening a device.
-fn bake_solver(params: &Value) -> Result<String, CommandError> {
+fn bake_solver(params: &Value, cloth: bool) -> Result<String, CommandError> {
     match params.get("solver") {
-        None | Some(Value::Null) => Ok("MANTAFLOW".to_string()),
+        None | Some(Value::Null) => Ok(if cloth { "AUTO" } else { "MANTAFLOW" }.to_string()),
         Some(Value::String(raw)) => {
             let solver = raw.trim().to_ascii_uppercase();
             match solver.as_str() {
-                "MANTAFLOW" | "BLENDER" | "GPU" => Ok(solver),
+                "MANTAFLOW" | "AUTO" | "BLENDER" | "GPU" => Ok(solver),
                 other => Err(invalid(
                     format!("Unknown bake solver '{other}'"),
-                    "Use BLENDER for native cloth, MANTAFLOW for native fluid, or GPU for either.",
+                    "Use AUTO or BLENDER for cloth, MANTAFLOW for fluid, or GPU for either.",
                 )
-                .with_details(json!({"fix": {"param": "solver", "accepted": ["MANTAFLOW", "BLENDER", "GPU"]}}))),
+                .with_details(json!({"fix": {"param": "solver", "accepted": ["MANTAFLOW", "AUTO", "BLENDER", "GPU"]}}))),
             }
         }
         Some(other) => Err(invalid(
             format!("'solver' must be a string, got {other}"),
-            "Use BLENDER, MANTAFLOW or GPU.",
+            "Use AUTO, BLENDER, MANTAFLOW or GPU.",
         )),
     }
 }
@@ -1761,27 +1761,43 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     if rigid_only && params.get("gpu_cloth").is_some() {
         return Err(invalid("gpu_cloth needs GPU cloth", "Use kind: \"CLOTH\"."));
     }
+    let mut fallback = None;
     let rigid_solver = if rigid_only {
         Some(parse_rigid_solver(params)?)
     } else {
         // A GPU bake must select a single supported simulation family.
-        let solver = bake_solver(params)?;
+        let solver = bake_solver(params, types == ["cloth"])?;
         if solver == "BLENDER" && types != ["cloth"] {
             return Err(invalid(
                 "BLENDER selects native cloth",
                 "Use kind: \"CLOTH\".",
             ));
         }
-        if solver == "GPU" && types == ["cloth"] {
-            if frame_step != 1 || params.get("gpu_fluid").is_some() {
+        if matches!(solver.as_str(), "AUTO" | "GPU") && types == ["cloth"] {
+            if params.get("gpu_fluid").is_some() {
                 return Err(invalid(
-                    "GPU cloth samples every frame",
-                    "Use frame_step: 1 and gpu_cloth options.",
+                    "gpu_fluid is incompatible with cloth",
+                    "Use gpu_cloth options.",
                 ));
             }
-            return super::cloth_gpu::bake(ctx, &objects, frame_start, frame_end, params);
+            fallback = if frame_step != 1 {
+                Some("GPU cloth requires frame_step: 1".into())
+            } else {
+                super::cloth_gpu::unsupported(ctx, &objects)
+                    .map_err(|e| CommandError::new(ErrorCode::InvalidState, e))?
+            };
+            match &fallback {
+                None => {
+                    return super::cloth_gpu::bake(ctx, &objects, frame_start, frame_end, params);
+                }
+                Some(reason) if solver == "GPU" => {
+                    return Err(CommandError::new(ErrorCode::InvalidState, reason.clone())
+                        .with_hint("Use solver: BLENDER for native cloth."));
+                }
+                _ => {}
+            }
         }
-        if params.get("gpu_cloth").is_some() {
+        if fallback.is_none() && params.get("gpu_cloth").is_some() {
             return Err(invalid(
                 "gpu_cloth needs GPU cloth",
                 "Use kind: \"CLOTH\", solver: \"GPU\".",
@@ -1934,6 +1950,12 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     if let Some(obj) = result.as_object_mut() {
         obj.insert("types".to_string(), json!(types));
         obj.insert("requested_objects".to_string(), json!(objects));
+        if types == ["cloth"] {
+            obj.insert("solver_used".into(), json!("BLENDER"));
+            if let Some(reason) = fallback {
+                obj.insert("fallback_reason".into(), json!(reason));
+            }
+        }
         if rigid_only && !used_gpu {
             obj.insert("solver".to_string(), json!("BULLET"));
         }

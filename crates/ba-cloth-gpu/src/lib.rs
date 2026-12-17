@@ -69,6 +69,8 @@ pub struct Settings {
     pub pin_compliance: f32,
     pub speed_limit: f32,
     pub budget_mb: u32,
+    /// Let contradictory kinematic targets yield to cloth strain/contact.
+    pub relax_pins: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -84,6 +86,7 @@ impl Default for Settings {
             pin_compliance: 0.0001,
             speed_limit: 20.,
             budget_mb: 512,
+            relax_pins: false,
         }
     }
 }

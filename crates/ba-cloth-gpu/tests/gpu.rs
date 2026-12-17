@@ -127,3 +127,35 @@ fn interior_contact_without_close_vertex() {
     let q = solver.advance(&p, &[]).unwrap();
     assert!(q[3][2] >= 0.00599, "{q:?}");
 }
+
+#[test]
+#[ignore = "requires GPU"]
+fn constrained_seam_yields_only_when_requested() {
+    let mut goals = [
+        [0., 0., 0.02],
+        [0.1, 0., 0.02],
+        [0., 0.1, 0.02],
+        [0.1, 0.1, 0.02],
+    ];
+    let mut solver = Solver::new(
+        sheet(),
+        Settings {
+            relax_pins: true,
+            ..Default::default()
+        },
+        &[],
+        &[],
+    )
+    .unwrap();
+    // A hard pair spanning 20cm cannot also respect its 10cm edge.
+    goals[1][0] = 0.2;
+    solver.enqueue(&goals, &[]).unwrap();
+    solver.enqueue(&goals, &[]).unwrap();
+    let samples = solver.drain().unwrap();
+    assert_eq!(samples.len(), 2);
+    assert_eq!(solver.transfers, 1);
+    for q in samples {
+        let edge = glam::Vec3::from(q[1]).distance(q[0].into());
+        assert!(edge <= 0.105, "{q:?}");
+    }
+}

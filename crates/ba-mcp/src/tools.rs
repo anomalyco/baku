@@ -582,6 +582,8 @@ pub fn output_schema(spec: &CommandSpec) -> Value {
         }
         if spec.name == "bake.physics" {
             props.remove("gpu_cloth");
+            props.remove("solver_used");
+            props.remove("fallback_reason");
         }
         props.remove("kernel_compile_ms");
         props.remove("device_fallback_reason");

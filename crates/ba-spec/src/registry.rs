@@ -84,6 +84,11 @@ impl SpecRegistry {
         self.specs.keys().cloned().collect()
     }
 
+    /// CLI aliases backed by script functions, not additional wire commands.
+    pub fn cli_aliases(&self) -> impl Iterator<Item = &CommandSpec> {
+        self.functions.values().filter(|s| s.category == "cloth")
+    }
+
     pub fn by_category(&self) -> BTreeMap<String, Vec<&CommandSpec>> {
         let mut grouped: BTreeMap<String, Vec<&CommandSpec>> = BTreeMap::new();
         for s in self.specs.values() {

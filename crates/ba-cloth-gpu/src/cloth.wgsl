@@ -19,6 +19,7 @@ struct Constraint { ids: vec4u, data: vec4f }
 @group(0) @binding(4) var<storage,read> incident: array<u32>;
 @group(0) @binding(5) var<storage,read> faces: array<vec4u>;
 @group(0) @binding(6) var<storage,read_write> grid: array<atomic<u32>>;
+@group(0) @binding(8) var<storage,read_write> planes: array<vec4f>;
 @group(0) @binding(7) var<storage,read_write> snap: array<vec4f>;
 
 fn cap(v:vec3f, limit:f32)->vec3f {
@@ -35,7 +36,12 @@ fn predict(@builtin(global_invocation_id) gid:vec3u){
     let p=particles[i].p;
     particles[i].prev=p;
     let goal=anchor(i,u.time.x);
-    if p.w==0. {put(i,goal);return;}
+    if p.w==0. {
+        if u.time.w==0. {put(i,goal);return;}
+        let advected=p.xyz+(goal-anchor(i,u.time.y));
+        put(i,advected+cap(goal-advected,0.00005));
+        return;
+    }
     let dt=u.gravity.w;
     let vel=particles[i].vel.xyz;
     let rel=u.wind.xyz-vel;
@@ -51,10 +57,11 @@ fn predict(@builtin(global_invocation_id) gid:vec3u){
     let pin=motion[i].a.w;
     let weight=p.w*dt*dt*pin;
     let blend=weight/max(weight+u.distances.z*(1.-pin),1e-20);
-    var predicted=mix(p.xyz+dt*cap(v,u.air.w),goal,blend);
+    let inertial=p.xyz+dt*cap(v,u.air.w);
+    var predicted=inertial+cap(blend*(goal-inertial),select(1e6,0.000125,u.time.w>0.));
     let tether=incident[u.counts.x]+2u*i;
     let fixed=incident[tether];
-    if fixed!=0xffffffffu {
+    if fixed!=0xffffffffu && u.time.w==0. {
         let origin=anchor(fixed,u.time.x);
         predicted=origin+cap(predicted-origin,bitcast<f32>(incident[tether+1u]));
     }
@@ -119,8 +126,11 @@ fn hash(cell:vec3i)->u32 {
     return (v.x^v.y^v.z)&u.counts.z;
 }
 fn self_cell(p:vec3f)->vec3i {return vec3i(floor(p/(2.*u.distances.y)));}
-fn body_cell(p:vec3f)->vec3i {return vec3i(floor(p/u.distances.w));}
-fn link(idx:u32)->u32 {return 2u*(u.counts.z+1u)+idx;}
+fn body_cell(p:vec3f,tier:u32)->vec3i {
+    let fine=min(u.distances.w,0.016+2.*u.time.z);
+    return vec3i(floor(p/select(fine,u.distances.w,tier==2u)));
+}
+fn link(idx:u32)->u32 {return 3u*(u.counts.z+1u)+idx;}
 @compute @workgroup_size(128)
 fn scatter(@builtin(global_invocation_id) gid:vec3u){
     let i=gid.x;
@@ -137,14 +147,23 @@ fn scatter(@builtin(global_invocation_id) gid:vec3u){
     let a=body(f.x,u.time.x);
     let b=body(f.y,u.time.x);
     let c=body(f.z,u.time.x);
-    let lo=body_cell(min(a,min(b,c))-vec3f(u.time.z));
-    let hi=body_cell(max(a,max(b,c))+vec3f(u.time.z));
+    let first=min(a,min(b,c))-vec3f(u.time.z);
+    let last=max(a,max(b,c))+vec3f(u.time.z);
+    // Large outliers must not set the pitch for every face in the scene.
+    var tier=1u;
+    var lo=body_cell(first,tier);
+    var hi=body_cell(last,tier);
+    if any(hi-lo>vec3i(1)) {
+        tier=2u;
+        lo=body_cell(first,tier);
+        hi=body_cell(last,tier);
+    }
     // CPU bounds max component span + twice the contact band by one cell.
     for(var k=0u;k<8u;k++){
         let cell=lo+vec3i(i32(k&1u),i32((k>>1u)&1u),i32(k>>2u));
         if any(cell>hi){continue;}
         let slot=i*8u+k;
-        let head=atomicExchange(&grid[1u+u.counts.z+hash(cell)],slot+1u);
+        let head=atomicExchange(&grid[tier*(1u+u.counts.z)+hash(cell)],slot+1u);
         atomicStore(&grid[link(u.counts.x+slot)],head);
     }
 }
@@ -193,7 +212,10 @@ fn repel(i:u32,p:vec3f,prev:vec3f)->vec3f{
     for(var k=0;k<27;k++){
         let search=cell+vec3i(k%3,(k/3)%3,k/9)-vec3i(1);
         var next=atomicLoad(&grid[hash(search)]);
+        var probes=0u;
         while next!=0u {
+            probes++;
+            if probes>2048u {particles[i].vel.w=2.;return p;}
             let j=next-1u;
             next=atomicLoad(&grid[link(j)]);
             if j==i {continue;}
@@ -233,26 +255,49 @@ fn repel(i:u32,p:vec3f,prev:vec3f)->vec3f{
     let depth=radius-sqrt(best);
     return p+share*(normal*depth-slip((p-prev)-surface,normal,depth));
 }
-fn contact(p:vec3f,prev:vec3f)->vec3f{
+fn contact(i:u32,p:vec3f,prev:vec3f)->vec3f{
+    let history=planes[i];
+    planes[i]=vec4f(0.);
     var best=u.time.z*u.time.z;
     var hit=0xffffffffu;
     var bary=vec3f(0.);
     var diff=vec3f(0.);
     var normal=vec3f(0.);
-    var next=atomicLoad(&grid[1u+u.counts.z+hash(body_cell(p))]);
-    while next!=0u {
-        let slot=next-1u;
-        next=atomicLoad(&grid[link(u.counts.x+slot)]);
-        let j=slot/8u;
-        let f=faces[j];
-        let a=body(f.x,u.time.x);let b=body(f.y,u.time.x);let c=body(f.z,u.time.x);
-        let n=cross(b-a,c-a);
-        if dot(n,n)<1e-22 {continue;}
-        let w=closest(p,a,b,c);
-        let d=p-(a*w.x+b*w.y+c*w.z);
-        let d2=dot(d,d);
-        if d2<best || (d2==best && j<hit) {
-            best=d2;hit=j;bary=w;diff=d;normal=unit(n);
+    for(var tier=1u;tier<=2u;tier++) {
+        var next=atomicLoad(&grid[tier*(1u+u.counts.z)+hash(body_cell(p,tier))]);
+        // Refuse overfull buckets instead of silently ignoring triangles.
+        var probes=0u;
+        while next!=0u {
+            probes++;
+            if probes>8192u {particles[i].vel.w=2.;return p;}
+            let slot=next-1u;
+            next=atomicLoad(&grid[link(u.counts.x+slot)]);
+            let j=slot/8u;
+            let f=faces[j];
+            let a=body(f.x,u.time.x);let b=body(f.y,u.time.x);let c=body(f.z,u.time.x);
+            let n=cross(b-a,c-a);
+            if dot(n,n)<1e-22 {continue;}
+            // Hash alias and far-corner rejection before the triangle feature test.
+            let delta=max(min(a,min(b,c))-p,p-max(a,max(b,c)));
+            if any(delta>vec3f(u.time.z)){continue;}
+            let w=closest(p,a,b,c);
+            let d=p-(a*w.x+b*w.y+c*w.z);
+            let d2=dot(d,d);
+            if d2<best || (d2==best && j<hit) {
+                // Compare both endpoints in the moving triangle's frame.
+                if dot(d,n)<0. {
+                    let oa=body(f.x,u.time.y);let ob=body(f.y,u.time.y);let oc=body(f.z,u.time.y);
+                    let old_normal=unit(cross(ob-oa,oc-oa));
+                    let old_height=dot(prev-oa,old_normal);
+                    if old_height< -0.0001 && dot(history.xyz,old_normal)<0.7 {continue;}
+                    let t=clamp(old_height/max(old_height-dot(d,unit(n)),1e-9),0.,1.);
+                    let crossing=mix(prev,p,t);
+                    let x=mix(oa,a,t);let y=mix(ob,b,t);let z=mix(oc,c,t);
+                    let coord=closest(crossing,x,y,z);
+                    if length(crossing-(x*coord.x+y*coord.y+z*coord.z))>u.distances.x{continue;}
+                }
+                best=d2;hit=j;bary=w;diff=d;normal=unit(n);
+            }
         }
     }
     if hit==0xffffffffu {return p;}
@@ -260,9 +305,12 @@ fn contact(p:vec3f,prev:vec3f)->vec3f{
     let old=bary.x*body(f.x,u.time.y)+bary.y*body(f.y,u.time.y)+bary.z*body(f.z,u.time.y);
     let sign_d=select(-1.,1.,dot(diff,normal)>=0.);
     let depth=u.distances.x-sign_d*sqrt(best);
+    let axis=select(sign_d*unit(diff),normal,best<1e-14);
+    planes[i]=vec4f(axis,dot(axis,p-diff)+u.distances.x*0.80);
     if depth<=0. {return p;}
-    let dir=select(sign_d*unit(diff),normal,best<1e-16);
-    return p+dir*depth-slip(diff-(prev-old),dir,depth);
+    let dir=axis;
+    let correction=dir*depth-slip(diff-(prev-old),dir,depth);
+    return p+cap(correction,0.8*u.distances.x);
 }
 @compute @workgroup_size(128)
 fn resolve(@builtin(global_invocation_id) gid:vec3u){
@@ -270,17 +318,87 @@ fn resolve(@builtin(global_invocation_id) gid:vec3u){
     if i>=u.counts.x {return;}
     let prev=particles[i].prev.xyz;
     var p=snap[i].xyz;
-    if snap[i].w>0. {
-        if u.distances.y>0. {p=repel(i,p,prev);}
-        if u.counts.y>0u {p=contact(p,prev);}
+    if snap[i].w>0. && u.distances.y>0. {p=repel(i,p,prev);}
+    if snap[i].w>0. || u.time.w>0. {
+        if u.counts.y>0u {p=contact(i,p,prev);}
     }
+    put(i,p);
+}
+
+fn project(i:u32,p:vec3f)->vec3f{
+    let plane=planes[i];
+    return p+plane.xyz*max(0.,plane.w-dot(plane.xyz,p));
+}
+// Unilateral envelope. The endpoints have equal mobility even across a
+// kinematic seam; otherwise two prescribed targets can make it infeasible.
+@compute @workgroup_size(128)
+fn strain(@builtin(global_invocation_id) gid:vec3u){
+    if gid.x>=u.batch.y {return;}
+    let rule=rules[gid.x+u.batch.x];
+    let a=particles[rule.ids.x].p.xyz;
+    let b=particles[rule.ids.y].p.xyz;
+    let d=b-a;
+    let limit=rule.data.x*1.037;
+    if dot(d,d)>limit*limit {
+        let offset=d*(0.5*(1.-limit*inverseSqrt(dot(d,d))));
+        put(rule.ids.x,project(rule.ids.x,a+offset));
+        put(rule.ids.y,project(rule.ids.y,b-offset));
+    }
+}
+
+@compute @workgroup_size(128)
+fn finish(@builtin(global_invocation_id) gid:vec3u){
+    let i=gid.x;
+    if i>=u.counts.x {return;}
+    let prev=particles[i].prev.xyz;
+    var p=particles[i].p.xyz;
     let valid=all(abs(p)<vec3f(1e7));
     p=select(prev,p,valid);
-    let v=cap((p-prev)/u.gravity.w,u.air.w);
+    var v=cap((p-prev)/u.gravity.w,u.air.w);
+    // Do not turn the frame-end fit residual into a one-substep impulse.
+    if u.time.w>0. {
+        let support=(anchor(i,u.time.x)-anchor(i,u.time.y))/u.gravity.w;
+        v=cap(support+cap(v-support,0.60),u.air.w);
+    }
     particles[i].vel=vec4f(v,select(1.,particles[i].vel.w,valid));
+    snap[i]=vec4f(p,particles[i].vel.w);
     put(i,p);
 }
 @compute @workgroup_size(128)
 fn freeze(@builtin(global_invocation_id) gid:vec3u){
     if gid.x<u.counts.x {snap[gid.x]=particles[gid.x].p;}
+}
+
+@compute @workgroup_size(128)
+fn accelerate(@builtin(global_invocation_id) gid:vec3u){
+    let i=gid.x;
+    if i>=u.counts.x{return;}
+    let p=particles[i].p;
+    put(i,project(i,p.xyz+cap(0.975*(p.xyz-snap[i].xyz),0.002)));
+    snap[i]=p;
+}
+
+@compute @workgroup_size(128)
+fn refresh(@builtin(global_invocation_id) gid:vec3u){
+    let i=gid.x;
+    if i>=u.counts.x{return;}
+    let p=particles[i].p.xyz;
+    _=contact(i,p,particles[i].prev.xyz);
+    let v=project(i,p);
+    put(i,v);
+    snap[i]=vec4f(v,particles[i].p.w);
+}
+@compute @workgroup_size(128)
+fn polish(@builtin(global_invocation_id) gid:vec3u){
+    if gid.x>=u.batch.y {return;}
+    let rule=rules[gid.x+u.batch.x];
+    let a=particles[rule.ids.x].p.xyz;
+    let b=particles[rule.ids.y].p.xyz;
+    let d=b-a;
+    let limit=rule.data.x*1.042;
+    if dot(d,d)>limit*limit {
+        let offset=d*(0.75*(1.-limit*inverseSqrt(dot(d,d))));
+        put(rule.ids.x,a+offset);
+        put(rule.ids.y,b-offset);
+    }
 }

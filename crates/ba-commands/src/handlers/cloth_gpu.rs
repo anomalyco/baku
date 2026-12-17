@@ -28,6 +28,49 @@ struct Options {
     thickness: Option<f32>,
     self_distance: Option<f32>,
     budget_mb: Option<u32>,
+    relax_pins: Option<bool>,
+}
+
+// Called before any frame change, modifier mute or GPU admission. Do not
+// retry native after a failed GPU publication: that can mix two bakes.
+pub(super) fn unsupported(ctx: &CommandContext<'_>, names: &[String]) -> Result<Option<String>> {
+    if matches!(ctx.config.gpu, ba_protocol::GpuMode::Off)
+        || !gpu::state(ctx.engine.gpu_enabled(), true)["enabled"]
+            .as_bool()
+            .unwrap_or(false)
+    {
+        return Ok(Some("GPU disabled for this daemon".into()));
+    }
+    let _handles = Handles::acquire()?;
+    for ob in R::context()?.ptr("scene")?.ptr("objects")?.items()? {
+        let name = ob.string("name")?;
+        if !names.is_empty() && !names.contains(&name) {
+            continue;
+        }
+        let mut found = false;
+        for m in ob.ptr("modifiers")?.items()? {
+            if m.string("type")? != "CLOTH" {
+                continue;
+            }
+            if found || ob.string("type")? != "MESH" {
+                return Ok(Some(format!("{name}: expected one mesh CLOTH modifier")));
+            }
+            found = true;
+            let settings = m.ptr("settings")?;
+            for property in [
+                "use_pressure",
+                "use_sewing_springs",
+                "use_internal_springs",
+                "use_dynamic_mesh",
+            ] {
+                if settings.boolean(property)? {
+                    return Ok(Some(format!("{name}: {property} requires Blender cloth")));
+                }
+            }
+        }
+    }
+    Ok((!ba_fluid_gpu::gpu_context::gpu_available())
+        .then(|| "No compatible compute adapter".to_string()))
 }
 
 pub(super) fn bake(
@@ -69,6 +112,7 @@ struct Restore {
     flags: Vec<(R, bool, bool, bool)>,
     created: Vec<R>,
     originals: Vec<(R, R, bool)>,
+    hidden: Vec<R>,
     done: bool,
 }
 impl Restore {
@@ -86,6 +130,11 @@ impl Restore {
                 errors.push(e)
             }
             if let Err(e) = data.set_bool("use_fake_user", commit || keep) {
+                errors.push(e)
+            }
+        }
+        for ob in &self.hidden {
+            if let Err(e) = ob.set_bool("hide_viewport", false) {
                 errors.push(e)
             }
         }
@@ -181,11 +230,21 @@ struct Layer {
     solver: Solver,
     samples: Vec<Vec<Point>>,
     rest: Vec<Point>,
+    pins: Vec<f32>,
+    max_pin_delta: f32,
+    auto_fit: bool,
     stretch: f32,
     ms: f64,
 }
 impl Layer {
-    fn store(&mut self, local: Mat4, p: &[Point]) {
+    fn store(&mut self, local: Mat4, p: &[Point], targets: &[Point]) {
+        for (i, &pin) in self.pins.iter().enumerate() {
+            if pin == 1. {
+                self.max_pin_delta = self
+                    .max_pin_delta
+                    .max(Vec3::from(p[i]).distance(targets[i].into()));
+            }
+        }
         for &[a, b] in &self.mesh.sides {
             let length = |v: &[Point]| Vec3::from(v[a as usize]).distance(v[b as usize].into());
             self.stretch = self.stretch.max(length(p) / length(&self.rest) - 1.);
@@ -277,6 +336,7 @@ fn material(
         thickness: outer + collision.num("distance_min")?,
         ..Default::default()
     };
+    s.relax_pins = options.relax_pins.unwrap_or(false);
     if let Some(x) = options.thickness {
         s.thickness = x
     }
@@ -317,13 +377,18 @@ fn run(
         flags: vec![],
         created: vec![],
         originals: vec![],
+        hidden: vec![],
         done: false,
     };
     let mut garments = vec![];
     let mut colliders = vec![];
     let mut outer = 0f32;
     let mut total = 0usize;
+    let mut presentation = vec![];
     for ob in scene.ptr("objects")?.items()? {
+        if ob.string("type")? == "CURVES" {
+            presentation.push(ob);
+        }
         if ob.string("type")? != "MESH" {
             continue;
         }
@@ -368,6 +433,8 @@ fn run(
         } else if body {
             outer = outer.max(ob.ptr("collision")?.num("thickness_outer")?);
             colliders.push(ob);
+        } else {
+            presentation.push(ob);
         }
     }
     if garments.is_empty()
@@ -375,6 +442,15 @@ fn run(
         || names.iter().any(|n| !garments.iter().any(|g| &g.0 == n))
     {
         return Err("Select distinct mesh objects with CLOTH modifiers".into());
+    }
+    // Hidden dependents (e.g. a subdivision and surface-deform finishing
+    // stack) need not run during input sampling. Blender still evaluates
+    // hidden objects required by a visible dependency.
+    for ob in presentation {
+        if !ob.boolean("hide_viewport")? {
+            guard.hidden.push(ob);
+            ob.set_bool("hide_viewport", true)?;
+        }
     }
     garments.sort_by_key(|g| names.iter().position(|n| n == &g.0));
     scene.frame_set(start, 0.)?;
@@ -445,39 +521,80 @@ fn run(
             name,
             solver,
             rest: rest.clone(),
+            pins,
+            max_pin_delta: 0.,
+            auto_fit: options.relax_pins.is_none(),
             samples: vec![],
             stretch: 0.,
             ms: 0.,
         };
-        layer.store(local, &rest);
+        layer.store(local, &rest, &rest);
         layers.push(layer);
     }
+    let mut evaluate_ms = 0.;
+    let mut inputs_ms = 0.;
+    let mut output_ms = 0.;
+    let mut locals = vec![];
+    let last = layers.len() - 1;
     for frame in start + 1..=end {
         if jobs::is_cancelled() {
             return Err("Cloth bake cancelled".into());
         }
+        let before = Instant::now();
         scene.frame_set(frame, 0.)?;
         let graph = context.call("evaluated_depsgraph_get", &[])?;
+        evaluate_ms += before.elapsed().as_secs_f64() * 1000.;
+        let mut input_start = Instant::now();
         positions.clear();
         for body in &bodies {
             body.sample(graph, &mut positions)?;
         }
-        for layer in &mut layers {
+        for (index, layer) in layers.iter_mut().enumerate() {
             let mut targets = vec![];
             let local = layer.mesh.sample(graph, &mut targets)?;
+            inputs_ms += input_start.elapsed().as_secs_f64() * 1000.;
+            if layer.auto_fit
+                && layer.mesh.sides.iter().any(|&[a, b]| {
+                    let (a, b) = (a as usize, b as usize);
+                    layer.pins[a] == 1.
+                        && layer.pins[b] == 1.
+                        && Vec3::from(targets[a]).distance_squared(targets[b].into())
+                            > 1.05
+                                * 1.05
+                                * Vec3::from(layer.rest[a]).distance_squared(layer.rest[b].into())
+                })
+            {
+                layer.solver.relax_pins();
+                layer.auto_fit = false;
+            }
             let now = Instant::now();
-            let p = layer
+            layer
                 .solver
-                .advance(&targets, if layer.contact { &positions } else { &[] })?;
+                .enqueue(&targets, if layer.contact { &positions } else { &[] })?;
+            // An inner layer must feed the next collider immediately.
+            // Only the outermost layer is independent of host feedback.
+            if index < last {
+                let p = layer.solver.drain()?.remove(0);
+                layer.store(local, &p, &targets);
+                positions.extend(p);
+            } else {
+                locals.push((local, targets));
+                if locals.len() == layer.solver.capacity() || frame == end {
+                    for ((matrix, goals), p) in locals.drain(..).zip(layer.solver.drain()?) {
+                        layer.store(matrix, &p, &goals);
+                    }
+                }
+            }
             layer.ms += now.elapsed().as_secs_f64() * 1000.;
-            layer.store(local, &p);
-            positions.extend(p);
+            input_start = Instant::now();
         }
     }
     let mut baked = vec![];
     let mut metrics = vec![];
     for layer in &mut layers {
+        let write = Instant::now();
         layer.publish(start, &mut guard)?;
+        output_ms += write.elapsed().as_secs_f64() * 1000.;
         baked.push(json!({
             "object":layer.name, "objects":[layer.name], "kind":"CLOTH",
             "frame_start":start, "frame_end":end, "frame_count":frames,
@@ -485,7 +602,8 @@ fn run(
         }));
         metrics.push(json!({
             "object":layer.name, "vertices":layer.mesh.n, "triangles":layer.mesh.triangles.len(),
-            "max_extension_percent":100.*layer.stretch, "solver_ms":layer.ms
+            "max_pin_displacement_m":layer.max_pin_delta,"max_extension_percent":100.*layer.stretch, "solver_ms":layer.ms,
+            "upload_ms":layer.solver.upload_ms,"readback_ms":layer.solver.readback_ms,"readbacks":layer.solver.transfers
         }));
     }
     guard.finish(true)?;
@@ -502,9 +620,10 @@ fn run(
     Ok(json!({
         "baked":baked, "skipped":[], "errors":[], "count":layers.len(),
         "frame_start":start, "frame_end":end, "frame_step":1, "total_frames":frames*layers.len(),
-        "types":["cloth"], "requested_objects":names, "solver":"GPU",
+        "types":["cloth"], "requested_objects":names, "solver":"GPU", "solver_used":"GPU",
         "elapsed_ms":begin.elapsed().as_secs_f64()*1000.,
         "gpu_cloth":{
+            "evaluate_ms":evaluate_ms, "bulk_read_ms":inputs_ms, "writeback_ms":output_ms,
             "layers":metrics, "adapter":layers[0].solver.adapter(),
             "allocated_bytes":bytes, "playback":"shape_keys"
         }
