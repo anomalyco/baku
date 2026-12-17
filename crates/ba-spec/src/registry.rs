@@ -64,6 +64,7 @@ impl SpecRegistry {
                 | "bake.maps"
                 | "mesh.from_buffers"
                 | "mesh.compare"
+                | "mesh.evaluate"
                 | "spatial.clearance"
                 | "spatial.section"
                 | "scene.lint"

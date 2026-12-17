@@ -220,6 +220,7 @@ dependencies = [
  "ba-bl-ops",
  "ba-commands",
  "ba-edit",
+ "ba-eval-gpu",
  "ba-ext",
  "ba-fluid",
  "ba-fluid-gpu",
@@ -327,6 +328,17 @@ dependencies = [
  "image",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "ba-eval-gpu"
+version = "0.7.4"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "glam",
+ "pollster",
+ "wgpu",
 ]
 
 [[package]]

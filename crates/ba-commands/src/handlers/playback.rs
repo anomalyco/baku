@@ -18,7 +18,7 @@ const TOO_LARGE: &str = "playback pack too large; request a shorter range";
 
 /// Keep original (not evaluated) RNA handles under the caller's Handles scope.
 /// Record before writing, and attempt *all* restores even after the first error.
-struct Restore<'a> {
+pub(super) struct Restore<'a> {
     engine: &'a BlenderEngine,
     scene: R,
     frame: i32,
@@ -28,7 +28,7 @@ struct Restore<'a> {
 }
 
 impl<'a> Restore<'a> {
-    fn capture(engine: &'a BlenderEngine, scene: R) -> Result<Self> {
+    pub(super) fn capture(engine: &'a BlenderEngine, scene: R) -> Result<Self> {
         Ok(Self {
             engine,
             scene,
@@ -38,7 +38,7 @@ impl<'a> Restore<'a> {
             pending: true,
         })
     }
-    fn mute(&mut self, modifier: R) -> Result<()> {
+    pub(super) fn mute(&mut self, modifier: R) -> Result<()> {
         let enabled = modifier.boolean("show_viewport")?;
         self.flags.push((modifier, enabled));
         if enabled {
@@ -47,7 +47,7 @@ impl<'a> Restore<'a> {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<()> {
+    pub(super) fn finish(&mut self) -> Result<()> {
         let mut errors = Vec::new();
         // Return to the requested time while the expensive stacks are still
         // muted. Re-evaluate the restored stacks only once.

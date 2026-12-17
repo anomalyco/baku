@@ -1132,6 +1132,7 @@ mod vm {
                         | "mesh.sculpt_strokes"
                         | "mesh.from_buffers"
                         | "mesh.compare"
+                        | "mesh.evaluate"
                         | "scene.inspect"
                         | "scene.object_inspect"
                         | "scene.overlaps"

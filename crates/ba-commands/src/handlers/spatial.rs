@@ -22,6 +22,7 @@ use super::scene::{
 };
 
 mod compare;
+mod evaluate;
 mod evaluated;
 mod lint;
 mod pose;
@@ -3186,6 +3187,7 @@ pub fn handle_overlaps(
 
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("mesh.compare", compare::handle);
+    reg.register("mesh.evaluate", evaluate::handle);
     reg.register("camera.project", handle_project);
     reg.register("camera.fit", handle_fit);
     reg.register("scene.lint", lint::handle);

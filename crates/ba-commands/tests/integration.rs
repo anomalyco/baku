@@ -6,6 +6,8 @@
 //! `support::in_fresh_process` under `cargo test` (and run inline under `cargo nextest`).
 
 mod support;
+#[cfg(feature = "script")]
+mod mesh_evaluate;
 
 #[cfg(feature = "script")]
 #[path = "addon_bvh.rs"]

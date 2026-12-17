@@ -20,7 +20,7 @@ ba-spec = { path = "../crates/ba-spec" }
 ba-supervisor = { path = "../crates/ba-supervisor" }
 ba-imaging = { path = "../crates/ba-imaging" }
 ba-test-support = { path = "../crates/ba-test-support" }
-tear-host = { git = "https://github.com/anomalyco/tear.git", rev = "974a6a72904368a886b8c4140e9c131edb335712" }
+tear-host = { git = "https://github.com/anomalyco/tear.git", rev = "2819cc4306fc6b4ab7eed94ee475fbc4493043df" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
@@ -33,6 +33,7 @@ ba-edit = { path = "../crates/ba-edit" }
 ba-fluid-gpu = { path = "../crates/ba-fluid-gpu", features = ["test-hooks"] }
 ba-hair-gpu = { path = "../crates/ba-hair-gpu" }
 ba-rigid-gpu = { path = "../crates/ba-rigid-gpu" }
+ba-eval-gpu = { path = "../crates/ba-eval-gpu" }
 ba-bake-gpu = { path = "../crates/ba-bake-gpu" }
 glam = "0.30"
 ba-frames = { path = "../crates/ba-frames" }
@@ -55,7 +56,7 @@ ba-mcp = { path = "../crates/ba-mcp" }
 psychoscript-std = { version = "=0.8.0", default-features = false, features = ["modules"] }
 ba-cli = { path = "../crates/ba-cli", features = ["test-hooks"] }
 sha2 = "0.10"
-tear-pbt = { git = "https://github.com/anomalyco/tear.git", rev = "974a6a72904368a886b8c4140e9c131edb335712" }
+tear-pbt = { git = "https://github.com/anomalyco/tear.git", rev = "2819cc4306fc6b4ab7eed94ee475fbc4493043df" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 regex-lite = "0.1"
 ufbx-write = { path = "../crates/ufbx-write" }

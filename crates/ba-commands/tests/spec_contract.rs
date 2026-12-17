@@ -61,6 +61,7 @@ const COMMANDS: &[&str] = &[
     "mesh.sculpt_strokes",
     "mesh.from_buffers",
     "mesh.compare",
+    "mesh.evaluate",
     "config.get",
     "config.set",
 ];

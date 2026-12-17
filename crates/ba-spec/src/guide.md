@@ -191,6 +191,7 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
                     list to reach. They also reach the run's result.warnings, as a
                     host-dispatched operator's (exporter, importer) do, so reading them is
                     optional: use it when the program must branch on one.
+  ba.mesh.evaluate({objects:["Cube"],frames:[1,10]}) returns local geometry; AUTO falls back to Blender, GPU refuses unsupported stacks.
   Replayable sculpting:
     Save a base snapshot, then keep the ordered recipe with the shot. Restore the same base before
     replaying. Pin coordinates and curve points are in metres, object-local by default. For world

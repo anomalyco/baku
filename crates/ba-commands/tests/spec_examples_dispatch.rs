@@ -114,13 +114,13 @@ fn documented_examples_are_not_rejected_as_invalid_params() {
             // The spatial examples require named meshes even to validate.
             if matches!(
                 spec.name.as_str(),
-                "spatial.clearance" | "spatial.section" | "mesh.compare"
+                "spatial.clearance" | "spatial.section" | "mesh.compare" | "mesh.evaluate"
             ) {
                 handlers
                     .dispatch(
                         "script.run",
                         &json!({"code": r#"
-                    for (const name of ["Floor","Foot","Pipe","Base","Pose"]) {
+                    for (const name of ["Floor","Foot","Pipe","Base","Pose","Cube"]) {
                         if (!D.objects.get(name)) {
                             bpy.ops.mesh.primitive_cube_add();
                             C.active_object.name = name;

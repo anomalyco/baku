@@ -182,6 +182,14 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
             json!({"a":"Cube","b":"Cube","resolution":32}),
         );
         command(
+            "mesh.evaluate",
+            json!({"objects":["Cube"],"solver":"BLENDER"}),
+        );
+        command(
+            "mesh.evaluate",
+            json!({"objects":["Cube"],"solver":"BLENDER","apply":true}),
+        );
+        command(
             "config.set",
             json!({"log_level": config_log_level, "persist": false}),
         );

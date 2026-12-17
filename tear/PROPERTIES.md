@@ -188,6 +188,11 @@ The glass test shares its fixture with the legacy P-FLUID-GPU-15.
 - **P-TEX-6** Periodic quilts preserve ramp continuity at the cut and both borders.
 - **P-TEX-7** Tangent normals have unit length within quantization, upward +Y and neutral transparent boundaries.
 
+### P-EVAL-GPU Modifier stack evaluation (`tests/eval_gpu.rs`)
+- **P-EVAL-GPU-1–3** Planar and weighted normals, normalized LBS and rigid dual-quaternion deformation.
+- **P-EVAL-GPU-4–5** Nearest surface projection with signed offset and Catmull-Clark level 1–3 refinement.
+- **P-EVAL-GPU-6–7** Bit-identical frame batches and fail-closed device buffer budgets.
+
 ### P-BAKE GPU mesh-map baking (`tests/pbt_bake_gpu.rs`)
 - **P-BAKE-1** A closed box unwrapped into six UV cells covers every texel, with flat tangent normals and outward axis-aligned object normals at each face centre.
 - **P-BAKE-2** Margin padding includes every pixel within the requested px distance of the covered island, never extends past that band, and leaves distant corners uncovered.

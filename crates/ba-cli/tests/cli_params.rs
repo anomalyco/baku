@@ -619,3 +619,35 @@ fn rig_lint_flags_are_opt_in_and_typed() {
         assert!(sig.contains(field), "{sig}");
     }
 }
+
+#[test]
+fn mesh_evaluate_flags_are_typed() {
+    let params = run(
+        "mesh.evaluate",
+        &[
+            "--objects",
+            r#"["Cube","Skin"]"#,
+            "--frames",
+            "[1,10]",
+            "--solver",
+            "GPU",
+            "--apply",
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        params,
+        json!({"objects":["Cube","Skin"],"frames":[1,10],"solver":"GPU","apply":true})
+    );
+    rejected(
+        run("mesh.evaluate", &["--objects", "[]"]),
+        Some("--objects"),
+    );
+    rejected(
+        run(
+            "mesh.evaluate",
+            &["--objects", r#"["Cube"]"#, "--solver", "CPU"],
+        ),
+        Some("--solver"),
+    );
+}

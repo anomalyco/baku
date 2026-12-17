@@ -356,7 +356,7 @@ pub fn specs() -> Vec<CommandSpec> {
             plane: CommandPlane::Scene
         },
         sculpt_strokes(),
-        from_buffers(), compare(),
+        from_buffers(), compare(), evaluate(),
     ]
 }
 
@@ -472,6 +472,48 @@ fn from_buffers() -> CommandSpec {
         examples: vec![CommandExample {params:json!({"name":"Triangle","positions":[0,0,0,1,0,0,0,1,0]}),note:"One non-indexed triangle.".into()}],
         mutating: true,
         scene_write: crate::schema::SceneWrite::Always,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
+fn evaluate() -> CommandSpec {
+    CommandSpec {
+        name: "mesh.evaluate".into(),
+        category: "mesh".into(),
+        summary: "Evaluate mesh modifiers in object-local space on GPU or Blender.".into(),
+        description: "Returns evaluated vertex positions, vertex normals and polygon faces in object-local space, without the object transform. solver AUTO uses the GPU when every modifier in the stack is supported and falls back to Blender with fallback naming the reason; GPU refuses unsupported stacks; BLENDER always uses Blender's modifier evaluator. Frames default to the current frame. apply true requires exactly one object and evaluates at the current frame (omit frames or pass only the current frame), creating a new object with the evaluated mesh snapshot and returning its name in created.".into(),
+        side_effects: "Temporarily sets the scene frame and restores it; evaluates the depsgraph. With apply true, links a new object with an evaluated mesh snapshot at the current frame.".into(),
+        cost_hint: "One modifier-stack evaluation per object and frame; GPU evaluation uploads base geometry and runs vertex passes.".into(),
+        params_schema: json!({
+            "type":"object","additionalProperties":false,"required":["objects"],
+            "properties":{
+                "objects":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"description":"Mesh objects to evaluate."},
+                "frames":{"type":"array","items":{"type":"integer","minimum":-1048574,"maximum":1048574},"minItems":1,"maxItems":256,"description":"Frames to evaluate; defaults to the current frame."},
+                "solver":{"type":"string","enum":["AUTO","GPU","BLENDER"],"default":"AUTO","description":"AUTO tries the GPU and falls back to Blender; GPU refuses unsupported stacks; BLENDER uses Blender's evaluator."},
+                "apply":{"type":"boolean","default":false,"description":"Create a new object holding the evaluated mesh snapshot at the current frame. Requires exactly one object."}
+            }
+        }),
+        result_schema: json!({
+            "type":"object","required":["results"],"properties":{
+                "results":{"type":"array","items":{
+                    "type":"object","required":["object","frame","solver","positions","normals","faces"],
+                    "properties":{
+                        "object":{"type":"string"},
+                        "frame":{"type":"integer"},
+                        "solver":{"type":"string","enum":["GPU","BLENDER"]},
+                        "positions":{"type":"array","items":vec3("Vertex position in object-local metres.")},
+                        "normals":{"type":"array","items":vec3("Vertex normal in object-local space.")},
+                        "faces":{"type":"array","items":{"type":"array","items":{"type":"integer","minimum":0},"minItems":3}},
+                        "fallback":{"type":"string","description":"Why AUTO fell back to Blender."},
+                        "created":{"type":"string","description":"Name of the new object with the evaluated mesh snapshot when apply is true."}
+                    }
+                }}
+            }
+        }),
+        examples: vec![CommandExample {params:json!({"objects":["Cube"],"frames":[1,10]}),note:"Evaluate a modified mesh at two frames.".into()}],
+        mutating: true,
+        scene_write: crate::schema::SceneWrite::When("apply".into()),
         returns_image: false,
         plane: CommandPlane::Scene,
     }
