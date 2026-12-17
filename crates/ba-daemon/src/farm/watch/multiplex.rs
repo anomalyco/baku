@@ -74,6 +74,7 @@ impl Pair {
             .send(
                 &mut tx,
                 &Message::Caps {
+                    names: None,
                     abi: cohort.abi,
                     profile: cohort.profile,
                     device: cohort.device,
@@ -427,6 +428,7 @@ async fn denied_watch_still_renders_on_the_same_link() -> Result<()> {
             tokio::task::yield_now().await;
         }
         let spec = RunSpec {
+            worker: None,
             calibration: Default::default(),
             session: "shot".into(),
             job: None,

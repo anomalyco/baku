@@ -264,3 +264,83 @@ fn p_farm_5_ticket_legal_and_malformed_inputs() {
     .title("a signed invitation admits exactly the named identity once")
     .check();
 }
+
+#[tear_pbt::test(profile = "pr")]
+fn p_farm_16_direct_worker_selection() {
+    let cases = r#gen::tuple((
+        r#gen::u8_range(1..=80),
+        r#gen::usize_range(8..=64),
+        r#gen::bool(),
+    ));
+    property(cases, |_, (tag, len, revoke)| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut driver = super::farm_fixture::broker(dir.path());
+        let generation = super::farm_fixture::GENERATION;
+        let mut a = peer(tag, COHORT);
+        let mut b = peer(tag + 1, COHORT);
+        let id = a.id.to_string();
+        let prefix = id[..len].to_ascii_uppercase();
+        for lane in [&mut a, &mut b] {
+            let ticket = driver
+                .home
+                .host(lane.id, generation, address(driver.home.id()))
+                .unwrap()
+                .unwrap();
+            assert!(driver.connect(lane, Some(&ticket.encode())).unwrap());
+        }
+        let roster = driver.home.roster(generation);
+        for name in ["hOmE", "LOCAL"] {
+            assert!(roster.resolve(name).unwrap().is_none());
+        }
+        for name in ["", "unknown", "FiXtUrE", "linux", &id[..7]] {
+            assert!(roster.resolve(name).is_err());
+        }
+        assert_eq!(roster.resolve(&prefix).unwrap().unwrap().id, id);
+        assert!(driver.home.roster([0; 16]).resolve(&prefix).is_err());
+        let mut collision = roster;
+        let same = collision.workers[0].id[..8].to_owned();
+        collision.workers[1].id.replace_range(..8, &same);
+        assert!(collision.resolve(&collision.workers[0].id[..8]).is_err());
+        let mut run = sequence(vec![1]);
+        run.worker = Some(id.clone());
+        let active = driver
+            .home
+            .start(run.clone(), generation, vec![42; 128])
+            .unwrap()
+            .unwrap();
+        assert!(driver.offer(b).unwrap().is_none());
+        let offer = driver.offer(a).unwrap().unwrap();
+        assert_eq!(driver.fetch(&offer).unwrap(), vec![42; 128]);
+        assert_eq!(driver.take(&offer).unwrap().unwrap().units.len(), 1);
+        if revoke {
+            assert!(driver.home.revoke(&id).unwrap());
+        } else {
+            driver.disconnect(a);
+        }
+        assert!(driver.fetch(&offer).is_err());
+        assert!(driver.offer(b).unwrap().is_none());
+        drop(active);
+        let remaining = driver.home.roster(generation);
+        assert!(remaining.resolve(&prefix).is_err());
+        assert_eq!(
+            remaining.resolve("FiXtUrE").unwrap().unwrap().id,
+            b.id.to_string()
+        );
+        assert_eq!(
+            remaining.resolve("LINUX").unwrap().unwrap().id,
+            b.id.to_string()
+        );
+        assert!(
+            driver
+                .home
+                .start(run, generation, vec![42; 128])
+                .unwrap()
+                .is_none()
+        );
+    })
+    .seed(0x4641_524d_0016)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-FARM-16")
+    .title("direct selection resolves one live grant and cannot fail over")
+    .check();
+}

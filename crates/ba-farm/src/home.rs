@@ -165,6 +165,7 @@ impl Home {
         hello.writer.send(&mut hello.send, &reply).await?;
         let mut link = hello.finish(epoch);
         let Message::Caps {
+            names,
             abi,
             profile,
             device,
@@ -179,7 +180,13 @@ impl Home {
             profile,
             device,
         };
-        if self.register(peer, owner, cohort, PeerLink::Quic(conn))? {
+        if self.register(
+            peer,
+            owner,
+            cohort,
+            PeerLink::Quic(conn),
+            names.unwrap_or_default(),
+        )? {
             link.multiplex(&self.lock().trust, true);
             return Ok((link, owner, cohort));
         }
@@ -221,6 +228,7 @@ impl Home {
         owner: Owner,
         cohort: Cohort,
         conn: PeerLink,
+        (hostname, label): (String, String),
     ) -> Result<bool> {
         let mut s = self.lock();
         ensure!(s.trust.admitted(peer), "revoked");
@@ -243,6 +251,8 @@ impl Home {
         s.peers.insert(
             peer,
             Peer {
+                hostname,
+                label,
                 owner,
                 conn,
                 cohort,
@@ -296,7 +306,7 @@ impl Home {
                 + 3.0 * rtt.unwrap_or_default().as_secs_f64();
             let local = (r.scheduler.pending() + r.scheduler.in_flight()) as f64
                 * r.scheduler.frame_seconds(Some(Owner::HOME));
-            if first > local {
+            if r.direct.is_none() && first > local {
                 let run = s.runs.get_mut(&id).expect("active run");
                 run.refusal.get_or_insert_with(|| serde_json::json!({
                     "reason":"transfer_slower_than_local", "worker":peer.to_string(),
@@ -305,7 +315,8 @@ impl Home {
                 continue;
             }
             let offer = Offer {
-                calibrate: !self.exact(cohort, r.spec.recipe.device)
+                calibrate: r.direct.is_none()
+                    && !self.exact(cohort, r.spec.recipe.device)
                     && r.spec.calibration != ba_protocol::farm::Calibration::Off,
                 source: r.bundle.digest,
                 relay: r.relay.clone(),

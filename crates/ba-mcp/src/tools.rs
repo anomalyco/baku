@@ -507,7 +507,7 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
             "image.save" => &["raw", "bit_depth"],
             "render.frame" => &["view", "strict_warnings", "bloom", "isolate"],
             "render.contact_sheet" => &["views", "targets", "stats_overlay", "isolate"],
-            "render.sequence" => &["strict_warnings", "farm_calibration", "bloom"],
+            "render.sequence" => &["strict_warnings", "farm_calibration", "worker", "bloom"],
             "session.open" => &[
                 "no_default_extensions",
                 "disable_extension",

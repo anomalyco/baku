@@ -5031,6 +5031,15 @@ fn render_sequence(
             ));
         }
     };
+    let worker = get_str(params, "worker")?;
+    #[cfg(not(feature = "farm"))]
+    if worker.is_some_and(|w| !w.eq_ignore_ascii_case("local") && !w.eq_ignore_ascii_case("home")) {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "Farm unavailable. Available workers: home",
+        )
+        .with_details(json!({"reason":"farm_unavailable","available_workers":["home"]})));
+    }
     #[cfg(feature = "farm")]
     let mut farm = farm::prepare_sequence(
         ctx,
@@ -5038,6 +5047,7 @@ fn render_sequence(
         resolution,
         effective_samples,
         audio.as_deref(),
+        worker,
         &mut farm_report,
     )?;
     #[cfg(feature = "farm")]
@@ -5062,12 +5072,14 @@ fn render_sequence(
     let sealed = farm.as_ref().map(|f| f.scene.blend());
     #[cfg(not(feature = "farm"))]
     let sealed = None;
-    let store = if external {
+    // An explicit lane promises newly rendered pixels, even on a full cache hit.
+    let store = if external || worker.is_some() {
         None
     } else {
         ba_frames::Store::from_env()
     };
     let mut cache_off = match (&store, size) {
+        _ if worker.is_some() => Some("single_worker".to_owned()),
         _ if external => Some("external_fluid".to_owned()),
         (None, _) => Some("frame_store_disabled".to_owned()),
         (_, None) => Some("cropped_border".to_owned()),
@@ -5301,7 +5313,13 @@ fn render_sequence(
     let device = match farm {
         Some(f) => {
             f.publish(&frames, &out_dir, video_path.as_str())?;
-            if f.mixed { "MIXED".to_owned() } else { device }
+            if let Some(worker) = f.worker {
+                worker.device.backend().to_owned()
+            } else if f.mixed {
+                "MIXED".to_owned()
+            } else {
+                device
+            }
         }
         None => device,
     };

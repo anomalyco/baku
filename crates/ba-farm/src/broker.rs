@@ -122,6 +122,8 @@ pub(crate) struct Run {
     pub id: Id,
     pub generation: Id,
     pub spec: RunSpec,
+    /// Pin both the authenticated endpoint and this connection epoch.
+    pub direct: Option<Owner>,
     pub bundle: Arc<Bundle>,
     pub scheduler: Scheduler,
     pub cancel: CancellationToken,
@@ -246,7 +248,8 @@ impl Run {
             "relay_bytes":self.relay.load(std::sync::atomic::Ordering::Relaxed),
             "ineligibility":self.refusal, "last_committed_frame":self.last_committed,
             "home_frames":self.local_count,"lanes":lanes,
-            "cycles":self.spec.recipe.device.backend(), "calibration":probes,"farm_calibration":self.spec.calibration,
+            "cycles":self.mixed.filter(|_|self.direct.is_some()).unwrap_or(self.spec.recipe.device).backend(),
+            "calibration":probes, "calibration_mode":self.direct.map(|_|"single_worker"),"farm_calibration":self.spec.calibration,
             "provenance":self.trace,
         })
     }
@@ -287,6 +290,8 @@ impl PeerLink {
 }
 
 pub(crate) struct Peer {
+    pub hostname: String,
+    pub label: String,
     pub owner: Owner,
     pub conn: PeerLink,
     pub cohort: Cohort,
@@ -317,6 +322,7 @@ pub(crate) struct Shared {
     state: Mutex<State>,
     dir: PathBuf,
     pub cohorts: Vec<Cohort>,
+    aliases: BTreeMap<String, String>,
     mixed_cpu: bool,
     mixed_gpu: bool,
     pub changed: Notify,
@@ -360,6 +366,7 @@ impl Home {
             }),
             dir,
             cohorts,
+            aliases: BTreeMap::new(),
             mixed_cpu: false,
             mixed_gpu: false,
             changed: Notify::new(),
@@ -370,6 +377,32 @@ impl Home {
             #[cfg(feature = "test-hooks")]
             clock: None,
         })))
+    }
+
+    pub fn with_peer_names(mut self, names: BTreeMap<String, String>) -> Self {
+        Arc::get_mut(&mut self.0).expect("before listening").aliases = names;
+        self
+    }
+
+    /// Unlike status, a selector must only see live grants for this document.
+    pub fn roster(&self, generation: Id) -> ba_protocol::farm::Roster {
+        let s = self.lock();
+        let workers = s
+            .peers
+            .iter()
+            .filter(|(id, p)| p.conn.open() && s.trust.allowed(**id, generation))
+            .map(|(id, p)| ba_protocol::farm::Worker {
+                id: id.to_string(),
+                hostname: p.hostname.clone(),
+                label: p.label.clone(),
+                state: p.state.into(),
+                device: p.cohort.device,
+            })
+            .collect();
+        ba_protocol::farm::Roster {
+            workers,
+            aliases: self.0.aliases.clone(),
+        }
     }
 
     pub(crate) fn now(&self) -> Instant {
@@ -606,7 +639,7 @@ impl Home {
         for (id, p) in &s.peers {
             let (path, rtt) = p.conn.path();
             let mut worker = json!({
-                "id":id.to_string(), "state":p.state, "cycles":p.cohort.device.backend(),
+                "id":id.to_string(), "hostname":p.hostname, "label":p.label, "state":p.state, "cycles":p.cohort.device.backend(),
                 "path":path,"rtt_ms":rtt.map(|d|d.as_millis()),"rtt_us":rtt.map(|d|d.as_micros()),
                 "reason":p.reason, "leased":p.leased,
                 "cache_hit_bytes":p.hits, "input_bytes_sent":p.input
@@ -645,6 +678,7 @@ impl Home {
     /// connection. A destroyed session name never reactivates its old grant.
     pub(crate) fn allowed(&self, s: &State, id: EndpointId, owner: Owner, run: &Run) -> bool {
         !run.cancel.is_cancelled()
+            && run.direct.is_none_or(|target| target == owner)
             && s.peers.get(&id).is_some_and(|p| {
                 p.owner == owner
                     && self.matches(p.cohort, run.spec.recipe.device)
@@ -654,6 +688,15 @@ impl Home {
             })
             && s.trust.allowed(id, run.generation)
             && (self.0.check)(&run.spec.session, run.generation)
+    }
+
+    pub fn exact_worker(&self, id: &str, device: Device) -> bool {
+        id.parse::<EndpointId>().ok().is_some_and(|id| {
+            self.lock()
+                .peers
+                .get(&id)
+                .is_some_and(|p| self.exact(p.cohort, device))
+        })
     }
 
     pub fn ready(&self, generation: Id, device: Device) -> bool {
@@ -742,16 +785,35 @@ impl Home {
             s.runs.len() < MAX_RUNS && !s.runs.contains_key(&id),
             "farm saturated"
         );
-        let ready = s.peers.len() + 1;
-        let first = scheduler
-            .pull(LOCAL, ready, self.now())
-            .context("empty run")?;
+        let (direct, local) = if let Some(target) = &spec.worker {
+            let id: EndpointId = target.parse().context("invalid worker ID")?;
+            let Some(peer) = s.peers.get(&id) else {
+                return Ok(None);
+            };
+            if spec.recipe.product != crate::Product::Sequence
+                || !s.trust.allowed(id, generation)
+                || !peer.conn.open()
+                || peer.state != "idle"
+                || !self.matches(peer.cohort, spec.recipe.device)
+                || (spec.calibration == ba_protocol::farm::Calibration::Strict
+                    && !self.exact(peer.cohort, spec.recipe.device))
+            {
+                return Ok(None);
+            }
+            (Some(peer.owner), VecDeque::new())
+        } else {
+            let first = scheduler
+                .pull(LOCAL, s.peers.len() + 1, self.now())
+                .context("empty run")?;
+            (None, queue(first))
+        };
         s.runs.insert(
             id,
             Run {
                 id,
                 generation,
                 spec,
+                direct,
                 scheduler,
                 journal,
                 receipts: VecDeque::new(),
@@ -784,7 +846,7 @@ impl Home {
         Ok(Some(RunHandle {
             home: self.clone(),
             id,
-            local: queue(first),
+            local,
             delivered: 0,
         }))
     }
@@ -794,7 +856,10 @@ impl Home {
         if s.peers.get(&id).is_some_and(|p| p.owner == owner) {
             s.peers.remove(&id);
             for run in s.runs.values_mut() {
-                if !run.scheduler.complete() && !run.declined.contains(&owner.peer) {
+                if run.direct.is_none_or(|target| target == owner)
+                    && !run.scheduler.complete()
+                    && !run.declined.contains(&owner.peer)
+                {
                     run.refusal.get_or_insert_with(
                         || json!({"reason":"worker_offline","worker":id.to_string()}),
                     );
@@ -1010,6 +1075,10 @@ impl RunHandle {
         })
     }
 
+    pub fn refusal(&self) -> Option<Value> {
+        self.home.lock().runs.get(&self.id)?.refusal.clone()
+    }
+
     pub fn mixed(&self) -> Option<Device> {
         self.home.lock().runs.get(&self.id).and_then(|r| r.mixed)
     }
@@ -1048,6 +1117,18 @@ impl RunHandle {
             let receipt = {
                 let mut s = self.home.lock();
                 let ready = s.peers.len() + 1;
+                let r = s.runs.get(&self.id).context("run closed")?;
+                if let Some(target) = r.direct
+                    && !r.scheduler.complete()
+                {
+                    let id = EndpointId::from_bytes(&target.peer)?;
+                    ensure!(
+                        r.refusal.is_none()
+                            && self.home.allowed(&s, id, target, r)
+                            && !matches!(s.peers[&id].state, "yielded" | "unavailable"),
+                        "worker unavailable"
+                    );
+                }
                 let r = s.runs.get_mut(&self.id).context("run closed")?;
                 ensure!(!r.cancel.is_cancelled(), "cancelled");
                 ensure!(
@@ -1055,7 +1136,14 @@ impl RunHandle {
                     "generation closed"
                 );
                 let now = self.home.now();
-                r.scheduler.expire(now);
+                let expired = r.scheduler.expire(now);
+                if r.direct.is_some()
+                    && (!expired.is_empty()
+                        || (r.scheduler.pending() > 0 && !r.scheduler.can_delegate()))
+                {
+                    r.refusal = Some(json!({"reason":"worker_timeout"}));
+                    bail!("worker lease expired");
+                }
                 if let Some((n, elapsed_ms)) = r.receipts.pop_front() {
                     Some((r.journal.clone(), r.unit(n), elapsed_ms))
                 } else {
@@ -1065,7 +1153,8 @@ impl RunHandle {
                     if r.scheduler.failed() {
                         bail!("attempt limit exceeded");
                     }
-                    if self.local.is_empty()
+                    if r.direct.is_none()
+                        && self.local.is_empty()
                         && let Some(lease) = r.scheduler.pull(LOCAL, ready, now)
                     {
                         self.local = queue(lease);

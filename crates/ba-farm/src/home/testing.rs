@@ -76,9 +76,13 @@ impl Driver {
         self.home.authenticate(lane.id, message, Vec::new())?;
         self.epoch += 1;
         lane.owner.epoch = self.epoch;
-        let admitted =
-            self.home
-                .register(lane.id, lane.owner, lane.cohort, PeerLink::Controlled)?;
+        let admitted = self.home.register(
+            lane.id,
+            lane.owner,
+            lane.cohort,
+            PeerLink::Controlled,
+            ("fixture".into(), "linux".into()),
+        )?;
         if admitted {
             self.credit(*lane, true)?;
         }

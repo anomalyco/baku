@@ -17,7 +17,9 @@ use super::{
 use crate::CommandContext;
 use crate::render_export::fluids::Bundle;
 use crate::render_plan;
-use ba_protocol::farm::{Calibration, Device, Outcome, Product, Recipe, RenderLane, RunSpec, Unit};
+use ba_protocol::farm::{
+    Calibration, Device, Outcome, Product, Recipe, RenderLane, Roster, RunSpec, Unit, Worker,
+};
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
 use serde_json::json;
@@ -568,6 +570,7 @@ fn stay_local(session: &str, reason: &'static str, report: &mut Report) {
 /// run splitting, repair and verification. The broker sees the entire pending
 /// list once per attempt, even if the public chunk cap is one.
 pub(super) struct SequenceFarm {
+    pub worker: Option<Worker>,
     pub scene: Bundle,
     recipe: Recipe,
     session: String,
@@ -649,7 +652,7 @@ impl SequenceFarm {
         report: &mut Report,
     ) -> Result<(), CommandError> {
         self.batch = None;
-        if missing.len() < 2 {
+        if self.worker.is_none() && missing.len() < 2 {
             stay_local(&self.session, "single_frame", report);
             self.rendered_here = true;
             return Ok(());
@@ -658,6 +661,7 @@ impl SequenceFarm {
         let mut lane = FarmLane::new(eng, self.recipe, missing, stage.path().to_owned())?;
         lane.bundle = Some(&self.scene);
         let spec = RunSpec {
+            worker: self.worker.as_ref().map(|w| w.id.clone()),
             calibration,
             session: self.session.clone(),
             job: jobs::current_job_id(),
@@ -665,8 +669,22 @@ impl SequenceFarm {
             frames: lane.frames.clone(),
             chunk_size: chunk_size as u32,
         };
-        let outcome = render_plan::run(&spec, &self.scene.bytes, &mut lane)?;
-        if matches!(outcome, Outcome::Mixed(_)) {
+        let outcome = render_plan::run(&spec, &self.scene.bytes, &mut lane).map_err(|e| {
+            if self.worker.is_none() || e.code == ErrorCode::JobCancelled {
+                return e;
+            }
+            worker_error(
+                e.details
+                    .unwrap_or_else(|| json!({"reason":"worker_unavailable"})),
+            )
+        })?;
+        if self.worker.is_some() {
+            match outcome {
+                Outcome::Local(reason) => return Err(worker_error(json!({"reason":reason}))),
+                Outcome::HomeOnly(detail) => return Err(worker_error(detail)),
+                Outcome::Complete | Outcome::Mixed(_) => {}
+            }
+        } else if matches!(outcome, Outcome::Mixed(_)) {
             self.provenance = ba_frames::Provenance::Mixed;
         }
         match outcome {
@@ -677,6 +695,7 @@ impl SequenceFarm {
                 return Ok(());
             }
             Outcome::Complete => {}
+            Outcome::Mixed(_) if self.worker.is_some() => {}
             Outcome::HomeOnly(detail) => report.home_only(detail),
             Outcome::Mixed(other) if calibration == Calibration::Off => {
                 self.mixed = self.recipe.device != other;
@@ -733,21 +752,43 @@ impl SequenceFarm {
     }
 }
 
+fn roster() -> Result<Roster, &'static str> {
+    render_plan::with_client(|c| c.roster()).unwrap_or(Err("broker_unavailable"))
+}
+
+fn worker_error(detail: serde_json::Value) -> CommandError {
+    roster().unwrap_or_default().error(detail)
+}
+
 pub(super) fn prepare_sequence(
     ctx: &CommandContext<'_>,
     frames: &[i32],
     [width, height, percentage]: [i32; 3],
     samples: Option<i32>,
     audio: Option<&Path>,
+    selector: Option<&str>,
     report: &mut Report,
 ) -> Result<Option<SequenceFarm>, CommandError> {
     let session = &ctx.state.session_id;
-    if !ctx.config.farm || !report.ready(session) {
-        return Ok(None);
-    }
+    let worker = if let Some(selector) = selector {
+        if selector.eq_ignore_ascii_case("home") || selector.eq_ignore_ascii_case("local") {
+            return Ok(None);
+        }
+        let peers = roster().map_err(|reason| Roster::default().error(json!({"reason":reason})))?;
+        let worker = peers.resolve(selector)?.cloned();
+        if !ctx.config.farm {
+            return Err(peers.error(json!({"reason":"farm_disabled"})));
+        }
+        worker
+    } else {
+        if !ctx.config.farm || !report.ready(session) {
+            return Ok(None);
+        }
+        None
+    };
     let eng = ctx.engine;
     let recipe = (|| {
-        if frames.len() < 2 {
+        if worker.is_none() && frames.len() < 2 {
             return Err("single_frame");
         }
         if rna_str(eng, "scene.render.engine").as_deref() != Some("CYCLES") {
@@ -771,13 +812,14 @@ pub(super) fn prepare_sequence(
         )
         .ok_or("settings")?;
         let [w, h] = recipe.dimensions().ok_or("settings")?;
-        if u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
+        if worker.is_none() && u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
             return Err("small");
         }
         Ok(recipe)
     })();
     let recipe = match recipe {
         Ok(recipe) => recipe,
+        Err(reason) if worker.is_some() => return Err(worker_error(json!({"reason":reason}))),
         Err(reason) => {
             stay_local(session, reason, report);
             return Ok(None);
@@ -789,6 +831,10 @@ pub(super) fn prepare_sequence(
         .extend(crate::render_export::metal_texture_warnings());
     let scene = match Bundle::capture(eng, &ctx.state.scratch_dir, frames, true) {
         Ok(Some(bytes)) => bytes,
+        Ok(None) if worker.is_some() => {
+            return Err(worker_error(json!({"reason":"scene_unavailable"})));
+        }
+        Err(reason) if worker.is_some() => return Err(worker_error(json!({"reason":reason}))),
         Ok(None) => return Ok(None),
         Err(reason) => {
             render_plan::local_only(session, reason);
@@ -817,6 +863,7 @@ pub(super) fn prepare_sequence(
         })
         .transpose()?;
     Ok(Some(SequenceFarm {
+        worker,
         scene,
         recipe,
         session: session.clone(),
@@ -936,6 +983,7 @@ pub(crate) fn run_sheet(
     let stage = TempDir(unique_path(&ctx.state.scratch_dir, "ba-farm-sheet"));
     let mut lane = FarmLane::new(eng, recipe, frames.to_vec(), stage.path().to_path_buf())?;
     let spec = RunSpec {
+        worker: None,
         calibration: Calibration::Default,
         session: session.clone(),
         job: jobs::current_job_id(),
@@ -1081,8 +1129,16 @@ fn unsupported_png_settings_stay_local_before_export() {
                 .rna_set_str("scene.render.image_settings.color_mode", mode)
                 .unwrap();
             let mut report = Report::default();
-            let plan = prepare_sequence(ctx, &[1, 2], [256, 256, 100], Some(1), None, &mut report)
-                .unwrap();
+            let plan = prepare_sequence(
+                ctx,
+                &[1, 2],
+                [256, 256, 100],
+                Some(1),
+                None,
+                None,
+                &mut report,
+            )
+            .unwrap();
             assert!(plan.is_none());
             assert_eq!(report.ineligibility.unwrap()["reason"], "png_settings");
         }
@@ -1104,8 +1160,16 @@ fn farm_plan_names_oversized_texture_before_worker_dispatch() {
                 .unwrap();
         }
         let mut report = Report::default();
-        let _plan =
-            prepare_sequence(ctx, &[1, 2], [256, 256, 100], Some(1), None, &mut report).unwrap();
+        let _plan = prepare_sequence(
+            ctx,
+            &[1, 2],
+            [256, 256, 100],
+            Some(1),
+            None,
+            None,
+            &mut report,
+        )
+        .unwrap();
         assert!(report.warnings.iter().any(|warning|warning.contains("Earth (24000x2) exceeds Metal 16384 px texture limit; resize to <=16384 px for Mac GPU workers")), "{:?}",report.warnings);
     });
 }

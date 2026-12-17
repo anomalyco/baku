@@ -354,6 +354,7 @@ farm
   At home: ba --session NAME worker host <worker-id>; paste the printed ticket into that
   prompt. The grant shares the session's whole scene. ba status shows the lanes (idle: ready);
   renders then use them with no extra parameters. ba worker revoke <id> removes access.
+  render.sequence --worker linux pins all frames to one hostname, label or unique ID prefix (8+ hex); home/local pins here. No fallback.
   Workers prefer GPU. A CPU pin in farm-policy.json overrides AUTO; yielded means local work has priority.
   ba update restarts idle brokers; active workers finish their lease first.
   render.sequence --farm-calibration default compares mixed profiles on the first frame:

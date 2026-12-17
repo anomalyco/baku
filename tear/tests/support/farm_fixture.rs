@@ -40,6 +40,7 @@ pub fn address(home: EndpointId) -> EndpointAddr {
 
 pub fn sequence(frames: Vec<i32>) -> RunSpec {
     RunSpec {
+        worker: None,
         calibration: Default::default(),
         session: "shot".into(),
         job: Some("job-1-1".into()),

@@ -42,6 +42,7 @@ const WAIT: Duration = Duration::from_secs(20);
 
 fn spec() -> RunSpec {
     RunSpec {
+        worker: None,
         calibration: Default::default(),
         session: "film".into(),
         job: Some("job-1-3".into()),
@@ -365,6 +366,43 @@ async fn two_workers_and_home_share_a_stepped_sequence_and_warm_cas() -> Result<
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_worker_owns_even_the_last_frame_and_revoke_never_falls_back() -> Result<()> {
+    let rig = Rig::new().await?;
+    let a = rig.pair("selected").await?;
+    let b = rig.pair("other").await?;
+    let mut direct = spec();
+    let id = a.worker.id().to_string();
+    direct.worker = Some(id.clone());
+    let run = rig
+        .home
+        .start(direct.clone(), GENERATION, scene())?
+        .unwrap();
+    finish(run).await?;
+    assert_eq!(a.lane.calls.load(SeqCst), direct.frames.len());
+    let status = rig.home.snapshot();
+    let job = &status["jobs"][0];
+    assert_eq!(job["home_frames"], 0);
+    assert_eq!(job["calibration_mode"], "single_worker");
+    assert_eq!(job["lanes"][0]["id"], id);
+    wait(|| rig.home.roster(GENERATION).resolve(&id).is_ok()).await?;
+    direct.frames.truncate(1);
+    a.lane.hold.store(true, SeqCst);
+    let mut run = rig
+        .home
+        .start(direct.clone(), GENERATION, scene())?
+        .unwrap();
+    wait(|| a.lane.active.load(SeqCst) == 1).await?;
+    assert!(rig.home.revoke(&id)?);
+    assert!(timeout(WAIT, run.next()).await?.is_err());
+    assert!(rig.home.start(direct, GENERATION, scene())?.is_none());
+    assert_eq!(b.lane.calls.load(SeqCst), 0);
+    drop(run);
+    a.stop().await?;
+    b.stop().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disconnect_mid_lease_only_reissues_unfinished_frames() -> Result<()> {
     let rig = Rig::new().await?;
     let a = rig.pair("a").await?;
@@ -635,6 +673,7 @@ async fn render_failures_reach_job_and_both_lane_snapshots() -> Result<()> {
     // First calibration, then the first production slice after a good calibration.
     for (call, reason, code) in [
         (0, Reason::ReloadMismatch, "scene_digest_mismatch"),
+        (2, Reason::Kernels, "cycles_kernel_failed"),
         (1, Reason::Kernels, "cycles_kernel_failed"),
     ] {
         let dir = tempfile::tempdir()?;
@@ -678,11 +717,31 @@ async fn render_failures_reach_job_and_both_lane_snapshots() -> Result<()> {
         wait(|| home.ready(GENERATION, Device::Metal)).await?;
         let mut run = spec();
         run.recipe.device = Device::Metal;
-        finish(home.start(run, GENERATION, scene())?.unwrap()).await?;
+        let direct = call == 2;
+        if direct {
+            run.worker = Some(worker.id().to_string());
+            run.calibration = ba_protocol::farm::Calibration::Strict;
+            assert!(home.start(run.clone(), GENERATION, scene())?.is_none());
+            run.calibration = Default::default();
+            let mut handle = home.start(run, GENERATION, scene())?.unwrap();
+            for _ in 0..call {
+                assert!(matches!(
+                    timeout(WAIT, handle.next()).await??,
+                    Event::Verified { .. }
+                ));
+            }
+            assert!(timeout(WAIT, handle.next()).await?.is_err());
+            assert_eq!(handle.refusal().unwrap()["error_code"], code);
+        } else {
+            finish(home.start(run, GENERATION, scene())?.unwrap()).await?;
+        }
         let status = home.snapshot();
         let job = &status["jobs"][0];
-        assert_eq!(job["calibration"].as_array().unwrap().len(), call);
-        assert_eq!(job["home_frames"], 24);
+        assert_eq!(
+            job["calibration"].as_array().unwrap().len(),
+            if direct { 0 } else { call }
+        );
+        assert_eq!(job["home_frames"], if direct { 0 } else { 24 });
         let remote = worker.snapshot();
         for report in [job, &status["workers"][1], &remote["workers"][0]] {
             let refusal = &report["ineligibility"];

@@ -8,7 +8,7 @@ use ba_farm::{
 };
 use ba_protocol::{
     CommandError, ErrorCode,
-    farm::{FarmClient, Outcome, RenderLane, RunSpec},
+    farm::{FarmClient, Outcome, RenderLane, Roster, RunSpec},
     read_frame_with_limit,
     transport::{self, Stream},
     write_frame_with_limit,
@@ -33,6 +33,9 @@ const RENDER: Duration = Duration::from_secs(620);
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Open {
+    Workers {
+        session: String,
+    },
     Start {
         #[serde(default)]
         actor: Option<Actor>,
@@ -79,6 +82,8 @@ fn compatible(home: &Home, actor: Option<Actor>, device: ba_farm::Device) -> boo
 
 #[derive(Serialize, Deserialize)]
 enum Reply {
+    Workers(Roster),
+    Refused(serde_json::Value),
     Local,
     DiskFull {
         required: u64,
@@ -231,6 +236,12 @@ impl Drop for Listener {
 
 fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
     let (actor, spec, generation, size) = match read::<Open>(&mut s)? {
+        Open::Workers { session } => {
+            let roster = farm::generation(root, &session)?
+                .map(|g| home.roster(g))
+                .unwrap_or_default();
+            return write(&mut s, &Reply::Workers(roster));
+        }
         Open::LocalOnly { reason } => {
             home.local_only(&reason);
             return Ok(());
@@ -246,6 +257,16 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         farm::generation(root, &spec.session)? == Some(generation),
         "stale generation"
     );
+    let direct = spec.worker.is_some();
+    if let Some(id) = &spec.worker
+        && spec.calibration == ba_protocol::farm::Calibration::Strict
+        && !home.exact_worker(id, spec.recipe.device)
+    {
+        return write(
+            &mut s,
+            &Reply::Refused(serde_json::json!({"reason":"strict_requires_home_comparison"})),
+        );
+    }
     if !compatible(home, actor, spec.recipe.device) || !home.ready(generation, spec.recipe.device) {
         return write(&mut s, &Reply::Local);
     }
@@ -286,7 +307,13 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         }
         owner.cancel(id);
     });
-    let result = drive(&mut run, &mut s, &rx, rt);
+    let mut result = drive(&mut run, &mut s, &rx, rt);
+    if direct && result.is_err() {
+        let detail = run
+            .refusal()
+            .unwrap_or_else(|| serde_json::json!({"reason":"worker_unavailable"}));
+        result = write(&mut s, &Reply::Refused(detail));
+    }
     drop(run);
     transport::interrupt(&input, Shutdown::Both);
     let _ = pump.join();
@@ -380,6 +407,24 @@ fn broker_wait<T>(exchange: impl FnOnce() -> T) -> T {
 }
 
 impl FarmClient for Client {
+    fn roster(&self) -> Result<Roster, &'static str> {
+        if !matches!(farm::generation(&self.root, &self.session), Ok(Some(_))) {
+            return Err("session_not_granted");
+        }
+        let mut s = connect(&farm::session_path(&self.root)).map_err(|_| "broker_offline")?;
+        write(
+            &mut s,
+            &Open::Workers {
+                session: self.session.clone(),
+            },
+        )
+        .map_err(|_| "broker_offline")?;
+        match read(&mut s) {
+            Ok(Reply::Workers(workers)) => Ok(workers),
+            _ => Err("broker_unavailable"),
+        }
+    }
+
     fn available(&self, session: &str) -> bool {
         self.ineligible(session).is_none()
     }
@@ -440,6 +485,7 @@ impl FarmClient for Client {
         let Ok(mut socket) = connect(&farm::session_path(&self.root)) else {
             return Ok(Outcome::Local("broker_offline"));
         };
+        let direct = spec.worker.is_some();
         let mut spec = spec.clone();
         spec.session.clone_from(&self.session);
         // A synchronous GPU replica has a private progress scope but no
@@ -457,6 +503,7 @@ impl FarmClient for Client {
         write(&mut socket, &open).map_err(failed)?;
         match broker_wait(|| read::<Reply>(&mut socket)).map_err(failed)? {
             Reply::Upload => (),
+            Reply::Refused(detail) => return Err(failed("worker refused").with_details(detail)),
             Reply::Local => return Ok(Outcome::Local("no_compatible_worker")),
             Reply::DiskFull {
                 required,
@@ -501,7 +548,10 @@ impl FarmClient for Client {
                     Reply::Local if delivered == 0 => {
                         return Ok(Outcome::Local("worker_unavailable"));
                     }
-                    Reply::Render { attempt, unit } => {
+                    Reply::Refused(detail) => {
+                        return Err(failed("worker refused").with_details(detail));
+                    }
+                    Reply::Render { attempt, unit } if !direct => {
                         let start = Instant::now();
                         let started_us = super::timestamp_us();
                         let data = lane.render(unit)?;

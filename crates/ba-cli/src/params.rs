@@ -1159,10 +1159,18 @@ mod tests {
         for mode in ["default", "strict", "off"] {
             let p = coerce_params(
                 &spec,
-                &tokens(&["--out_dir", "test", "--farm-calibration", mode]),
+                &tokens(&[
+                    "--out_dir",
+                    "test",
+                    "--worker",
+                    "01234567",
+                    "--farm-calibration",
+                    mode,
+                ]),
             )
             .unwrap();
             assert_eq!(p["farm_calibration"], mode);
+            assert_eq!(p["worker"], "01234567");
         }
         assert!(
             coerce_params(

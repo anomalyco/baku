@@ -18,7 +18,7 @@
 //! initial `Pair`/`Resume` request; the reply assigns a fresh nonzero epoch,
 //! which a [`Reader`] adopts from `Paired`/`Welcome` at sequence one.
 use crate::{Device, Hash, Id, Unit};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The only ALPN for farm v1. A major version change means a new ALPN.
@@ -321,6 +321,8 @@ pub enum Message {
     },
     // 5..=8: capabilities, heartbeat and routes.
     Caps {
+        /// Optional bounded suffix; older workers are selectable by ID.
+        names: Option<(String, String)>,
         abi: Hash,
         profile: Hash,
         device: Device,
@@ -869,6 +871,14 @@ fn decode_bulk(body: &[u8]) -> Result<Bulk> {
     Ok(b)
 }
 
+pub(crate) fn valid_hostname(name: &str) -> bool {
+    name.len() <= 253
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+        && !name.to_ascii_lowercase().contains("bakuwrk")
+}
+
 fn validate(msg: &Message) -> Result<()> {
     match msg {
         Message::Paired {
@@ -885,6 +895,15 @@ fn validate(msg: &Message) -> Result<()> {
                 bail!("epoch assignment with a zero heartbeat or lease");
             }
             check_hints(route_hints)?;
+        }
+        Message::Caps {
+            names: Some((hostname, label)),
+            ..
+        } => {
+            ensure!(
+                valid_hostname(hostname) && matches!(label.as_str(), "linux" | "macos" | "windows"),
+                "invalid worker names"
+            );
         }
         Message::Routes { route_hints } => check_hints(route_hints)?,
         Message::Ping { active, .. } | Message::Pong { active, .. } => {
@@ -995,6 +1014,7 @@ fn encode_body(msg: &Message) -> Result<Vec<u8>> {
             e.bytes(route_hints);
         }
         Message::Caps {
+            names,
             abi,
             profile,
             device,
@@ -1006,6 +1026,10 @@ fn encode_body(msg: &Message) -> Result<Vec<u8>> {
             e.u32v(u32::from(device_code(*device)));
             e.u64v(*caps_rev);
             e.byte(*credit);
+            if let Some((hostname, label)) = names {
+                e.bytes(hostname.as_bytes());
+                e.bytes(label.as_bytes());
+            }
         }
         Message::Ping { nonce, active } | Message::Pong { nonce, active } => {
             e.u64v(*nonce);
@@ -1215,6 +1239,14 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<Message> {
             device: device_from_code(d.u32v()?)?,
             caps_rev: d.u64v()?,
             credit: d.byte()?,
+            names: if d.remaining() == 0 {
+                None
+            } else {
+                Some((
+                    String::from_utf8(d.bytes(253)?)?,
+                    String::from_utf8(d.bytes(16)?)?,
+                ))
+            },
         },
         6 => Message::Ping {
             nonce: d.u64v()?,
@@ -1677,6 +1709,7 @@ mod tests {
                 route_hints: vec![],
             },
             Message::Caps {
+                names: None,
                 abi: hash(4),
                 profile: hash(5),
                 device: Device::Cuda,
@@ -2070,6 +2103,7 @@ mod tests {
             ),
             (
                 Message::Caps {
+                    names: None,
                     abi: hash(4),
                     profile: hash(5),
                     device: Device::Cuda,
@@ -2471,6 +2505,7 @@ mod tests {
                 .send(
                     &mut sink,
                     &Message::Caps {
+                        names: None,
                         abi: hash(1),
                         profile: hash(2),
                         device: Device::Cpu,

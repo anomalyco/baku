@@ -94,6 +94,7 @@ struct Status {
 }
 
 pub struct Worker<R> {
+    hostname: String,
     net: Network,
     endpoint: Endpoint,
     trust: Arc<Mutex<Trust>>,
@@ -130,6 +131,7 @@ impl<R: Renderer> Worker<R> {
         let spool = cache.clone();
         let cache = Store::open(&cache).await?;
         Ok(Self {
+            hostname: String::new(),
             net,
             endpoint,
             trust: Arc::new(Mutex::new(trust)),
@@ -151,6 +153,13 @@ impl<R: Renderer> Worker<R> {
                 refusal: None,
             }),
         })
+    }
+
+    pub fn with_hostname(mut self, name: String) -> Self {
+        if crate::wire::valid_hostname(&name) {
+            self.hostname = name;
+        }
+        self
     }
 
     /// Optional per-offer logical byte limit, independent of CAS retention.
@@ -342,6 +351,7 @@ impl<R: Renderer> Worker<R> {
             device,
         } = self.cohort;
         link.send(Message::Caps {
+            names: Some((self.hostname.clone(), std::env::consts::OS.into())),
             abi,
             profile,
             device,

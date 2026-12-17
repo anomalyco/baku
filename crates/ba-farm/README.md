@@ -21,8 +21,7 @@ two internal broker modes own the network, not the editor or the MCP server.
    shell history, logs, task messages and environment variables.
 4. Check `ba status` on home. `warming` includes the contained reference
    render. `idle` means a peer can pull a lease. A normal `render.sequence`
-   or `render.contact_sheet` can now use that capacity. No shared filesystem
-   or per-render worker selection is involved.
+   or `render.contact_sheet` can now use that capacity. No shared filesystem is required.
 5. `ba worker revoke <public-id>` removes that machine's grants and fences
    its in-flight work. The invite ID also works before redemption. On a
    worker, revoke the home ID to remove the pairing and its local cache.
@@ -40,6 +39,18 @@ Direct installs follow the atomic `current` switch on `ba update`. Home finishes
 existing runs and the worker finishes its current lease before restarting.
 The update receipt reports `farm_restarted` or a `farm_deferred` reason.
 Brokers predating this handover need a one-time restart when idle.
+
+## One worker
+
+`ba render.sequence --worker linux --device GPU --out_dir shots/s01/frames/optix01`
+pins the whole sequence to one connected worker authorized for the session.
+Use the exact hostname or platform label from `ba status`, a home-configured
+`peer_names` alias, or at least eight hex digits of a unique ID. Matching
+ignores ASCII case. Use `home` or `local` for the submitting machine.
+Explicit routes bypass frame reuse and never switch lanes. Single-worker
+runs skip pixel comparison; strict requires an exact profile because the
+home lane cannot render a comparison frame. The home session verifies and
+publishes the PNGs and registers project takes as usual.
 
 ## What can run
 

@@ -1878,6 +1878,12 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
                 }
                 continue;
             }
+            if spec.name == "render.sequence" && key == "worker" {
+                assert!(props.get(&key).is_none());
+                assert_ne!(schema["additionalProperties"], false);
+                assert_eq!(value["type"], "string");
+                continue;
+            }
             if spec.name == "render.sequence" && key == "farm_calibration" {
                 assert!(props.get(&key).is_none());
                 assert_ne!(schema["additionalProperties"], false);

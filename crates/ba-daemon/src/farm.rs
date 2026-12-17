@@ -437,6 +437,7 @@ impl Broker {
         fs::create_dir_all(&journal)?;
         ba_farm::journal::Journal::sweep_abandoned(&journal)?;
         let home=Home::new(trust,journal,cohorts)?
+            .with_peer_names(self.policy.peer_names.clone())
             .with_mixed_profiles(self.policy.mixed(Device::Cpu))
             .with_mixed_gpu_profiles(self.policy.mixed(Device::Optix))
             .with_generation_check(move |name,generation|
@@ -549,6 +550,12 @@ impl Broker {
             )
             .await?
             .with_upgrade_check(move || upgrade.pending())
+            .with_hostname(
+                hostname::get()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+            )
             .with_runtime_bytes(runtime_bytes)
             .with_scene_quota(self.policy.max_scene_bytes)
             .with_probe_retry(devices.len() > 0),
