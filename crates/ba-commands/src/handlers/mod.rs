@@ -3,6 +3,8 @@ pub mod asset;
 pub mod asset_gltf;
 pub mod asset_library;
 pub mod bake;
+mod bake_geometry;
+pub mod bake_maps;
 #[cfg(feature = "script")]
 mod bulk;
 mod command_files;
@@ -68,6 +70,7 @@ pub fn register_all(reg: &mut HandlerRegistry) {
     render::register(reg);
     bake::register(reg);
     rigid_gpu::register(reg);
+    bake_maps::register(reg);
     asset::register(reg);
     asset_library::register(reg);
     image::register(reg);

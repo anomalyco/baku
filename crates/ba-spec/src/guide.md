@@ -445,6 +445,7 @@ physics
 CLI
   Texture: ba texture extract photo.png --box 20,30,400,410 --tileable --delight --pbr-out mat (or ba texture delight photo.png --pbr-out mat).
   Bake: ba texture project model.glb --material Skin --views cameras.json --delight --pbr-out face. Script with root: await ba.texture.project({mesh:"model.glb",views:"cameras.json",out:"face",pbr:true}); also texture.extract/delight. MCP: ba_describe {command:"texture.project"}.
+  Map bake: ba bake.maps --low HeroLow --high HeroHigh --directory maps --maps '["normal","ao"]' bakes scene mesh objects on the GPU to directory/{map}.{ext} and returns paths plus metrics; ba describe bake.maps lists maps and settings.
   Local QA: ba image stats frame.png --box 0,0,399,299 --luma-above 200 --mask 'r>80,g<25,b<40' (inclusive pixels).
   Compare two files with ba image diff A B or find freezes with ba image diff --sequence 'frame_*.exr' (clipped sRGB8).
   ba update --check verifies signed checksums and compares versions without installing.

@@ -188,6 +188,16 @@ The glass test shares its fixture with the legacy P-FLUID-GPU-15.
 - **P-TEX-6** Periodic quilts preserve ramp continuity at the cut and both borders.
 - **P-TEX-7** Tangent normals have unit length within quantization, upward +Y and neutral transparent boundaries.
 
+### P-BAKE GPU mesh-map baking (`tests/pbt_bake_gpu.rs`)
+- **P-BAKE-1** A closed box unwrapped into six UV cells covers every texel, with flat tangent normals and outward axis-aligned object normals at each face centre.
+- **P-BAKE-2** Margin padding includes every pixel within the requested px distance of the covered island, never extends past that band, and leaves distant corners uncovered.
+- **P-BAKE-3** Rigid rotations keep tangent normals flat and rotate object-space normals to the transformed face normal.
+- **P-BAKE-4** Positive and negative high surfaces bake signed EXR heights and PNG heights normalized by max(cage_extrusion, max_ray_distance) in the documented range.
+- **P-BAKE-5** Repeating a bake over every map and padded texels is bit-identical, with finite values and matching coverage.
+- **P-BAKE-6** Settings defaults, snake_case Map names, Format names/extensions, validation bounds and rejected unknown fields match the public contract.
+- **P-BAKE-7** Open sky and enclosed receivers yield exact AO, known interior thickness and a finite fully occluded bent normal.
+- **P-BAKE-8** An invalid second command restores overwritten map bytes, removes new files and rolls back Blender image creation.
+
 ### P-IMG imaging (`ba-imaging`)
 - **P-IMG-1** Contact sheet: `auto_cols` and sheet dimensions follow the documented formula, every
   tile lands in its cell (solid tiles probed by pixel), labels stay inside their tile, the pixel

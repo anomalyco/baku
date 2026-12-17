@@ -353,6 +353,7 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("asset.import", "path"),
     ("asset.library", "path"),
     ("asset.load", "path"),
+    ("bake.maps", "directory"),
     ("camera.fit", "reference"),
     ("camera.fit", "render"),
     ("config.set", "cache_dir"),

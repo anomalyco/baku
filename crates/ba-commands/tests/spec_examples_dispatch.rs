@@ -24,6 +24,7 @@ const SIDE_EFFECTING: &[&str] = &[
     "asset.load",
     "bake.physics",
     "rigid.solve",
+    "bake.maps",
     "image.save",
     "image.stats",
     "image.diff",

@@ -1124,6 +1124,7 @@ mod vm {
                         | "image.stats"
                         | "image.diff"
                         | "export.glb"
+                        | "bake.maps"
                         | "texture.project"
                         | "texture.delight"
                         | "texture.extract"
@@ -3351,8 +3352,9 @@ if (ba.mesh && ba.mesh.from_buffers) {
         if NOT_WRITTEN.contains(&cmd) {
             return;
         }
-        if cmd.starts_with("texture.")
-            && let Some(paths) = value["files"].as_array()
+        if (cmd.starts_with("texture.") || cmd == "bake.maps")
+            && let Some(paths) =
+                value[if cmd == "bake.maps" { "paths" } else { "files" }].as_array()
         {
             for path in paths.iter().filter_map(Value::as_str) {
                 if run.files.len() < MAX_FILES && !run.files.iter().any(|f| f == path) {

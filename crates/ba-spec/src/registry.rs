@@ -61,6 +61,7 @@ impl SpecRegistry {
                 | "image.diff"
                 | "export.glb"
                 | "mesh.sculpt_strokes"
+                | "bake.maps"
                 | "mesh.from_buffers"
                 | "mesh.compare"
                 | "spatial.clearance"
