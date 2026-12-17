@@ -24,7 +24,8 @@
 // device) plus pure-Rust imaging; no Python is involved.
 
 mod bloom;
-mod views;
+mod isolate;
+pub(super) mod views;
 pub mod window;
 use super::render_console::{self, run_captured};
 use crate::{CommandContext, HandlerRegistry};
@@ -2603,6 +2604,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "the scene's engine".to_string()
     };
     let device = DeviceOverride::apply(ctx, params, engine, &engine_source)?;
+    let _isolate = isolate::IsolateGuard::apply(params)?;
     let view = params
         .get("view")
         .map(|value| {
@@ -2927,6 +2929,17 @@ pub fn handle_contact_sheet(
 
     let scene_start = rna_i32(eng, "scene.frame_start").unwrap_or(1);
     let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
+    let isolation = isolate::IsolateGuard::apply(params)?;
+    let mut implicit;
+    let params = if let Some(guard) = &isolation
+        && auto_isolate(params)
+    {
+        implicit = params.clone();
+        implicit["targets"] = json!(guard.targets);
+        &implicit
+    } else {
+        params
+    };
     let (chosen, source, cameras) = sheet_source(eng, params, scene_start, scene_end)?;
     let params = chosen.as_ref().unwrap_or(params);
     let shot_plan = plan_shot_tiles(eng, params, scene_start, scene_end)?;
@@ -3083,7 +3096,7 @@ pub fn handle_contact_sheet(
             ctx,
             plan,
             &tile_options,
-            get_bool(params, "cache")?.unwrap_or(true),
+            isolation.is_none() && get_bool(params, "cache")?.unwrap_or(true),
         )),
         None => None,
     };
@@ -3107,7 +3120,7 @@ pub fn handle_contact_sheet(
     #[cfg(feature = "farm")]
     let mut farm_report = farm::Report::default();
     #[cfg(feature = "farm")]
-    let farm_render = if ctx.config.farm && views.is_none() {
+    let farm_render = if ctx.config.farm && views.is_none() && isolation.is_none() {
         farm::run_sheet(
             ctx,
             mode,
@@ -3139,6 +3152,8 @@ pub fn handle_contact_sheet(
     #[cfg(feature = "farm")]
     let mut farm_rendered_here = true;
 
+    let mut metadata = Vec::with_capacity(frames.len());
+    let size = [tile_width, tile_height];
     let render_result: Result<(), CommandError> = (|| {
         #[cfg(feature = "farm")]
         if let Some(farm) = farm_render {
@@ -3167,10 +3182,14 @@ pub fn handle_contact_sheet(
             )
         };
         let mut render = |index: usize, batch: &[i32]| -> Result<(), CommandError> {
+            if super::jobs::is_cancelled() {
+                return Err(cancelled_render());
+            }
             let _origin = if let (Some(camera), Some(views)) = (&view_camera, views) {
                 let view = &views[index];
                 let origin = views::TileOrigin::apply(camera, view)?;
                 camera.aim(view)?;
+                metadata.push(views::capture(batch[0], None, Some(view), size)?);
                 Some(origin)
             } else {
                 None
@@ -3210,6 +3229,19 @@ pub fn handle_contact_sheet(
     check_freestyle(eng)?;
     // Every tile is rendered: tiling, labelling and writing need no GPU.
     super::gpu::release_slot();
+
+    if views.is_none() {
+        for (i, &frame) in frames.iter().enumerate() {
+            if super::jobs::is_cancelled() {
+                return Err(cancelled_render());
+            }
+            let name = match cameras.get(i) {
+                Some(c) => Some(c.clone()),
+                None => camera_used(eng, params, frame)?.0,
+            };
+            metadata.push(views::capture(frame, name.as_deref(), None, size)?);
+        }
+    }
 
     let shot_images = match (&shot_plan, &mut shot_render) {
         (Some(plan), Some(sr)) => {
@@ -3259,6 +3291,7 @@ pub fn handle_contact_sheet(
                 .and_then(|plan| plan.tiles.get(index).map(|t| &plan.shots[t.shot]));
             Cell {
                 frame: Some(*frame),
+                metadata: Some(metadata[index].take()),
                 label: label
                     .clone()
                     .unwrap_or_else(|| ba_imaging::frame_label(*frame as i64)),
@@ -3374,6 +3407,7 @@ struct Cell {
     label: String,
     shot: Option<String>,
     camera: Option<String>,
+    metadata: Option<Value>,
 }
 
 /// Write `<sheet>.cells.json` next to the sheet: per cell its index, row and column, pixel
@@ -3419,6 +3453,16 @@ fn write_cells(
             }
             if let Some(camera) = &cell.camera {
                 row["camera"] = json!(camera);
+            }
+            if let Some(data) = &cell.metadata {
+                // Existing camera/shot rows have a string at camera. Never
+                // change its type; disk images have no evaluated pose.
+                let key = if cell.camera.is_some() {
+                    "camera_metadata"
+                } else {
+                    "camera"
+                };
+                row[key] = data.clone();
             }
             row
         })
@@ -3482,6 +3526,13 @@ fn fit_sheet_tiles(
 /// Frames of an automatic sheet of an animated range without shots or several cameras.
 const AUTO_SHEET_FRAMES: i32 = 8;
 
+fn auto_isolate(p: &Value) -> bool {
+    p.get("isolate").is_some()
+        && !explicit_sheet(p)
+        && p.get("frame_start").is_none()
+        && p.get("frame_end").is_none()
+}
+
 fn explicit_sheet(params: &Value) -> bool {
     [
         "views",
@@ -3499,7 +3550,7 @@ fn explicit_sheet(params: &Value) -> bool {
 // Only implicit shots default to a GPU preview in a CPU Cycles scene.
 // Do not build the camera list or choose tiles in the author for routing.
 fn sheet_preview(eng: &BlenderEngine, p: &Value) -> Result<bool, CommandError> {
-    if explicit_sheet(p) {
+    if explicit_sheet(p) || auto_isolate(p) {
         return Ok(get_bool(p, "shots")? == Some(true));
     }
     let start = get_i32(p, "frame_start")?
@@ -4202,6 +4253,7 @@ fn contact_sheet_from_images(
                 label: label.clone(),
                 shot,
                 camera,
+                metadata: None,
             }
         })
         .collect();

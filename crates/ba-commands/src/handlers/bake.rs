@@ -6,10 +6,12 @@
 //! BKE_ptcache_* / BKE_fluid_* / simulation caches directly
 //! (`bake_physics_via_blender`, `bake_clear_via_blender`).
 //! kind=FLUID with solver="GPU" skips Mantaflow and runs the pure-Rust ba-fluid-gpu
-//! solver instead (see `super::fluid_gpu`).
+//! solver instead (see `super::fluid_gpu`). kind=CLOTH and kind=SOFT_BODY with
+//! solver="AUTO" or "GPU" use the GPU XPBD/tetrahedral solvers when supported (see
+//! `super::cloth_gpu`), and fall back to Blender with solver="AUTO".
 //!
 //! Parameter contract (ba-spec bake.physics / bake.clear):
-//!   bake.physics: {kind: AUTO|POINT_CACHE|RIGIDBODY|CLOTH|FLUID|PARTICLE|GEONODES,
+//!   bake.physics: {kind: AUTO|POINT_CACHE|RIGIDBODY|CLOTH|SOFT_BODY|FLUID|PARTICLE|GEONODES,
 //!                  objects: [string], frame_start: int, frame_end: int, step: int >= 1,
 //!                  overwrite: bool}
 //!   bake.clear:   {kind, objects: [string], all: bool}
@@ -39,9 +41,10 @@ use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 use std::time::Instant;
 
-const BAKE_TYPES: [&str; 6] = [
+const BAKE_TYPES: [&str; 7] = [
     "point_cache",
     "cloth",
+    "softbody",
     "rigidbody",
     "fluid",
     "particle",
@@ -56,7 +59,8 @@ fn pt_types(types: &[&str]) -> Option<Vec<i64>> {
     let mut ids = Vec::new();
     for ty in types {
         ids.extend_from_slice(match *ty {
-            "cloth" => &[2][..],
+            "softbody" => &[0][..],
+            "cloth" => &[2],
             "rigidbody" => &[6],
             "particle" => &[1, 7],
             _ => &[],
@@ -68,6 +72,7 @@ fn pt_types(types: &[&str]) -> Option<Vec<i64>> {
 /// The spec's kind (BAKE_KINDS) for a Blender PTCACHE_TYPE_* id.
 fn kind_of_pt_type(pt_type: i64) -> &'static str {
     match pt_type {
+        0 => "SOFT_BODY",
         1 | 7 => "PARTICLE",
         2 => "CLOTH",
         3 | 4 => "FLUID",
@@ -76,17 +81,17 @@ fn kind_of_pt_type(pt_type: i64) -> &'static str {
     }
 }
 
-struct BakeRequest<'a> {
-    types: &'a [&'static str],
-    objects: &'a [String],
-    frame_start: i64,
-    frame_end: i64,
-    frame_step: i64,
-    overwrite: bool,
+pub(crate) struct BakeRequest<'a> {
+    pub(crate) types: &'a [&'static str],
+    pub(crate) objects: &'a [String],
+    pub(crate) frame_start: i64,
+    pub(crate) frame_end: i64,
+    pub(crate) frame_step: i64,
+    pub(crate) overwrite: bool,
 }
 
 /// Sampled frames of a request: frame_start, then every frame_step up to frame_end.
-fn request_frames(request: &BakeRequest<'_>) -> Vec<f64> {
+pub(crate) fn request_frames(request: &BakeRequest<'_>) -> Vec<f64> {
     let mut frames = Vec::new();
     let mut frame = request.frame_start;
     while frame <= request.frame_end {
@@ -155,10 +160,10 @@ fn int_param(params: &Value, key: &str, default: i64) -> Result<i64, CommandErro
 fn canonical_bake_type(raw: &str) -> Option<&'static str> {
     let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
     match normalized.as_str() {
-        "point_cache" | "pointcache" | "cache" | "caches" | "softbody" | "soft_body"
-        | "dynamic_paint" => Some("point_cache"),
+        "point_cache" | "pointcache" | "cache" | "caches" | "dynamic_paint" => Some("point_cache"),
         "particle" | "particles" => Some("particle"),
         "cloth" => Some("cloth"),
+        "softbody" | "soft_body" => Some("softbody"),
         "rigidbody" | "rigid_body" | "rb" => Some("rigidbody"),
         "fluid" | "liquid" | "smoke" | "gas" => Some("fluid"),
         "geometry_nodes" | "geonodes" | "geometry_node" | "simulation" | "simulation_zone" => {
@@ -172,7 +177,7 @@ fn canonical_bake_type(raw: &str) -> Option<&'static str> {
 fn resolve_types(params: &Value) -> Result<Vec<&'static str>, CommandError> {
     let hint = || {
         format!(
-            "Use kind: \"AUTO\" or one of POINT_CACHE, RIGIDBODY, CLOTH, FLUID, PARTICLE, GEONODES (older aliases {:?} are accepted).",
+            "Use kind: \"AUTO\" or one of POINT_CACHE, RIGIDBODY, CLOTH, SOFT_BODY, FLUID, PARTICLE, GEONODES (older aliases {:?} are accepted).",
             BAKE_TYPES
         )
     };
@@ -652,7 +657,7 @@ fn axis_angle_from_quat(q: [f64; 4]) -> [f64; 4] {
     }
 }
 
-fn decompose(m: [[f64; 4]; 4]) -> (V3, [f64; 4], V3) {
+pub(crate) fn decompose(m: [[f64; 4]; 4]) -> (V3, [f64; 4], V3) {
     let t = [m[0][3], m[1][3], m[2][3]];
     let mut c0 = [m[0][0], m[1][0], m[2][0]];
     let mut c1 = [m[0][1], m[1][1], m[2][1]];
@@ -1106,7 +1111,7 @@ fn bake_fluid(
 // ---------------------------------------------------------------------------
 
 /// Members of the scene's rigid-body world (empty when the scene has none).
-fn rigidbody_world_objects(engine: &BlenderEngine) -> Vec<String> {
+pub(crate) fn rigidbody_world_objects(engine: &BlenderEngine) -> Vec<String> {
     rna_value(engine, "scene.rigidbody_world.collection.objects")
         .as_array()
         .map(|names| {
@@ -1121,7 +1126,7 @@ fn rigidbody_world_objects(engine: &BlenderEngine) -> Vec<String> {
 /// Rigid bodies the filter selects whose body is ACTIVE. A PASSIVE body follows its own
 /// animation, so keying it would overwrite that animation; Blender's bake-to-keyframes drops
 /// those from the selection too.
-fn active_rigid_bodies(engine: &BlenderEngine, filter: &[String]) -> Vec<String> {
+pub(crate) fn active_rigid_bodies(engine: &BlenderEngine, filter: &[String]) -> Vec<String> {
     rigidbody_world_objects(engine)
         .into_iter()
         .filter(|name| filter.is_empty() || filter.iter().any(|o| o == name))
@@ -1193,10 +1198,10 @@ fn continuous_euler(q: [f64; 4], order: &str, prev: Option<[f64; 3]>) -> [f64; 3
 }
 
 /// Evaluated world matrices by object name, for one frame.
-type FrameMatrices = BTreeMap<String, [[f64; 4]; 4]>;
+pub(crate) type FrameMatrices = BTreeMap<String, [[f64; 4]; 4]>;
 
 /// Evaluated world matrices of `objects` at each frame, in frame order.
-fn world_matrices(
+pub(crate) fn world_matrices(
     engine: &BlenderEngine,
     objects: &[String],
     frames: &[f64],
@@ -1250,6 +1255,16 @@ fn write_keyframes(
 ) -> Result<Value, CommandError> {
     let frames = request_frames(request);
     // A key is in parent space, so each parent's evaluated matrix is needed per frame too.
+    let (parents, evaluated) = keyframe_hierarchy(engine, objects);
+    let sampled = world_matrices(engine, &evaluated, &frames)?;
+    write_keyframes_sampled(engine, request, objects, &parents, &sampled, true)
+}
+
+/// Objects to key plus their parents (needed for parent-space keys).
+fn keyframe_hierarchy(
+    engine: &BlenderEngine,
+    objects: &[String],
+) -> (BTreeMap<String, Option<String>>, Vec<String>) {
     let mut parents: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut evaluated: Vec<String> = objects.to_vec();
     for name in objects {
@@ -1263,8 +1278,55 @@ fn write_keyframes(
         }
         parents.insert(name.clone(), parent);
     }
-    let sampled = world_matrices(engine, &evaluated, &frames)?;
+    (parents, evaluated)
+}
 
+/// Write keys from world matrices already known for `provided` (used by the GPU rigid solver);
+/// any other required parent transform is evaluated through Blender.
+pub(crate) fn write_keyframes_from_samples(
+    engine: &BlenderEngine,
+    request: &BakeRequest<'_>,
+    objects: &[String],
+    provided: &BTreeMap<String, Vec<[[f64; 4]; 4]>>,
+    remove_bodies: bool,
+) -> Result<Value, CommandError> {
+    let frames = request_frames(request);
+    let (parents, evaluated) = keyframe_hierarchy(engine, objects);
+    let mut sampled: Vec<FrameMatrices> = vec![FrameMatrices::new(); frames.len()];
+    let mut missing: Vec<String> = Vec::new();
+    for name in &evaluated {
+        if let Some(rows) = provided.get(name)
+            && rows.len() == frames.len()
+        {
+            for (index, matrix) in rows.iter().enumerate() {
+                sampled[index].insert(name.clone(), *matrix);
+            }
+        } else {
+            missing.push(name.clone());
+        }
+    }
+    if !missing.is_empty() {
+        let extra = world_matrices(engine, &missing, &frames)?;
+        for (index, frame) in extra.into_iter().enumerate() {
+            for (name, matrix) in frame {
+                sampled[index].insert(name, matrix);
+            }
+        }
+    }
+    write_keyframes_sampled(engine, request, objects, &parents, &sampled, remove_bodies)
+}
+
+/// Shared RNA keyframe writer: LINEAR location and rotation keys for `objects` from sampled
+/// world matrices. Removes the keyed rigid bodies when `remove_bodies` is set.
+fn write_keyframes_sampled(
+    engine: &BlenderEngine,
+    request: &BakeRequest<'_>,
+    objects: &[String],
+    parents: &BTreeMap<String, Option<String>>,
+    sampled: &[FrameMatrices],
+    remove_bodies: bool,
+) -> Result<Value, CommandError> {
+    let frames = request_frames(request);
     let mut tracks: Vec<Value> = Vec::new();
     let mut keyed: Vec<Value> = Vec::new();
     for name in objects {
@@ -1361,17 +1423,25 @@ fn write_keyframes(
     }
 
     // The bodies must go before the keys can drive the objects; Blender's operator does the same.
-    engine
-        .op_call_json(
-            "RIGIDBODY_OT_objects_remove",
-            "{}",
-            Some(
-                &json!({"selected_objects": objects, "active_object": objects[0]}).to_string(),
-            ),
-        )
-        .map_err(|error| {
-            map_shim_err(error).with_hint("Rigid bodies could not be removed, so the keys would be overridden by the simulation; bake without to_keyframes to keep the cache instead.")
-        })?;
+    if remove_bodies {
+        let raw = engine
+            .op_call_json(
+                "RIGIDBODY_OT_objects_remove",
+                "{}",
+                Some(
+                    &json!({"selected_objects": objects, "active_object": objects[0]}).to_string(),
+                ),
+            )
+            .map_err(|error| {
+                map_shim_err(error).with_hint("Rigid bodies could not be removed, so the keys would be overridden by the simulation; bake without to_keyframes to keep the cache instead.")
+            })?;
+        if let Some(reason) = op_failed_because(&raw) {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                format!("Rigid-body removal failed: {reason}"),
+            ));
+        }
+    }
 
     let raw = engine
         .anim_op_json(
@@ -1512,27 +1582,157 @@ fn bake_clear_via_blender(
     }))
 }
 
-/// The `solver` parameter of a bake: MANTAFLOW (Blender's Mantaflow, the default) or GPU
-/// (the pure-Rust ba-fluid-gpu solver). Any other value is a VALIDATION_ERROR.
-fn fluid_solver(params: &Value) -> Result<String, CommandError> {
+/// Select the backend without opening a device.
+fn bake_solver(params: &Value, gpu_family: bool) -> Result<String, CommandError> {
     match params.get("solver") {
-        None | Some(Value::Null) => Ok("MANTAFLOW".to_string()),
+        None | Some(Value::Null) => Ok(if gpu_family { "AUTO" } else { "MANTAFLOW" }.to_string()),
         Some(Value::String(raw)) => {
             let solver = raw.trim().to_ascii_uppercase();
             match solver.as_str() {
-                "MANTAFLOW" | "GPU" => Ok(solver),
+                "MANTAFLOW" | "AUTO" | "BLENDER" | "GPU" => Ok(solver),
                 other => Err(invalid(
-                    format!("Unknown fluid solver '{other}'"),
-                    "Use solver: \"MANTAFLOW\" for Blender's Mantaflow, or \"GPU\" for the ba-fluid-gpu solver.",
+                    format!("Unknown bake solver '{other}'"),
+                    "Use AUTO or BLENDER for cloth and soft body, MANTAFLOW for fluid, or GPU for cloth, soft body, fluid and rigid bodies.",
                 )
-                .with_details(json!({"fix": {"param": "solver", "accepted": ["MANTAFLOW", "GPU"]}}))),
+                .with_details(json!({"fix": {"param": "solver", "accepted": ["MANTAFLOW", "AUTO", "BLENDER", "GPU"]}}))),
             }
         }
         Some(other) => Err(invalid(
             format!("'solver' must be a string, got {other}"),
-            "Use solver: \"MANTAFLOW\" (default) or \"GPU\".",
+            "Use AUTO, BLENDER, MANTAFLOW or GPU.",
         )),
     }
+}
+
+/// Rigid-body quality presets: name -> (substeps, iterations).
+const RIGID_PRESET_TABLE: [(&str, u32, u32); 3] =
+    [("preview", 3, 2), ("balanced", 6, 4), ("quality", 10, 8)];
+
+pub(crate) struct RigidPreset {
+    pub(crate) name: &'static str,
+    pub(crate) substeps: u32,
+    pub(crate) iterations: u32,
+}
+
+/// The optional `rigid_preset` parameter of rigid-body solves and bakes. The default is
+/// balanced (6 substeps, 4 iterations), matching ba-rigid-gpu's Settings default.
+pub(crate) fn parse_rigid_preset(params: &Value) -> Result<RigidPreset, CommandError> {
+    let raw = match params.get("rigid_preset") {
+        None | Some(Value::Null) => "balanced".to_string(),
+        Some(Value::String(raw)) => raw.trim().to_ascii_lowercase(),
+        Some(other) => {
+            return Err(invalid(
+                format!("'rigid_preset' must be a string, got {other}"),
+                "Use rigid_preset: \"preview\", \"balanced\" or \"quality\".",
+            )
+            .with_details(json!({
+                "fix": {"param": "rigid_preset", "accepted": ["preview", "balanced", "quality"]}
+            })));
+        }
+    };
+    for (name, substeps, iterations) in RIGID_PRESET_TABLE {
+        if raw == name {
+            return Ok(RigidPreset {
+                name,
+                substeps,
+                iterations,
+            });
+        }
+    }
+    Err(invalid(
+        format!("Unknown rigid preset '{}'", raw),
+        "Use rigid_preset: \"preview\" (3,2), \"balanced\" (6,4) or \"quality\" (10,8).",
+    )
+    .with_details(json!({
+        "fix": {"param": "rigid_preset", "accepted": ["preview", "balanced", "quality"]},
+        "accepted": ["preview", "balanced", "quality"],
+    })))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RigidSolver {
+    Auto,
+    Bullet,
+    Gpu,
+}
+
+fn parse_rigid_solver(params: &Value) -> Result<RigidSolver, CommandError> {
+    let raw = match params.get("solver") {
+        None | Some(Value::Null) => return Ok(RigidSolver::Auto),
+        Some(Value::String(raw)) => raw.trim().to_ascii_uppercase(),
+        Some(other) => {
+            return Err(invalid(
+                format!("'solver' must be a string, got {other}"),
+                "Use solver: \"AUTO\" (GPU when available, else Blender Bullet), \"BULLET\" or \"GPU\".",
+            )
+            .with_details(json!({
+                "fix": {"param": "solver", "accepted": ["AUTO", "BULLET", "GPU"]}
+            })));
+        }
+    };
+    match raw.as_str() {
+        "AUTO" => Ok(RigidSolver::Auto),
+        "BULLET" => Ok(RigidSolver::Bullet),
+        "GPU" => Ok(RigidSolver::Gpu),
+        other => Err(invalid(
+            format!("Unknown rigid-body solver '{other}'"),
+            "Use solver: \"AUTO\" (GPU when available, else Blender Bullet), \"BULLET\" for Blender's Bullet cache, or \"GPU\" to require the GPU solver.",
+        )
+        .with_details(json!({
+            "fix": {"param": "solver", "accepted": ["AUTO", "BULLET", "GPU"]}
+        }))),
+    }
+}
+
+/// Whether the daemon has a usable GPU for the pure-Rust rigid solver. The engine must have
+/// been started with the GPU and a wgpu adapter must exist; otherwise AUTO falls back to Bullet.
+fn rigid_gpu_supported(ctx: &CommandContext<'_>) -> bool {
+    ctx.engine.gpu_enabled() && ba_fluid_gpu::gpu_context::gpu_available()
+}
+
+/// Temporarily set the rigid-body world's Bullet tuning for a Blender cache bake, restoring it
+/// afterwards (also on failure) so a preset never becomes a destructive scene edit.
+fn with_rigid_world_tuning<T>(
+    engine: &BlenderEngine,
+    preset: &RigidPreset,
+    f: impl FnOnce() -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
+    let paths = [
+        (
+            "scene.rigidbody_world.substeps_per_frame",
+            preset.substeps as i64,
+        ),
+        (
+            "scene.rigidbody_world.solver_iterations",
+            preset.iterations as i64,
+        ),
+    ];
+    let mut old: Vec<(&str, Option<i64>)> = Vec::new();
+    for (path, _) in &paths {
+        old.push((*path, rna_value(engine, path).as_i64()));
+    }
+    let mut set_error = None;
+    for (path, value) in &paths {
+        if let Err(error) = engine.rna_set_i32(path, *value as i32) {
+            set_error = Some(map_shim_err(error));
+            break;
+        }
+    }
+    let outcome = if let Some(error) = set_error {
+        Err(error)
+    } else {
+        f()
+    };
+    for ((path, _), (_, previous)) in paths.iter().zip(old) {
+        if let Some(previous) = previous
+            && let Err(error) = engine.rna_set_i32(path, previous as i32)
+            && outcome.is_ok()
+        {
+            return Err(map_shim_err(error)
+                .with_hint("Restoring scene.rigidbody_world substeps/iterations failed."));
+        }
+    }
+    outcome
 }
 
 /// bake.physics - bake simulation caches for a frame range.
@@ -1561,46 +1761,146 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         )
         .with_details(json!({"fix": {"param": "kind", "accepted": ["RIGIDBODY"]}})));
     }
-    // solver picks the FLUID backend: MANTAFLOW (Blender's default) or GPU (ba-fluid-gpu).
-    let solver = fluid_solver(params)?;
-    if solver == "GPU" {
-        // The GPU solver bakes liquid/smoke/fire only. AUTO (and `all`, or a mixed `types`
-        // list) also selects cloth, rigidbody, particle and geometry-nodes caches, which the
-        // GPU path would drop without a word — so a bake that asked for them is refused
-        // instead of reporting a success that baked less than the request named.
-        if types != ["fluid"] {
-            return Err(invalid(
-                format!(
-                    "solver=GPU bakes fluid simulations only: this request selects {}",
-                    if types.is_empty() {
-                        "no simulation family".to_string()
-                    } else {
-                        types.join(", ")
-                    }
-                ),
-                "Pass kind: \"FLUID\" with solver: \"GPU\", or drop solver to bake cloth, rigidbody, particle and geometry-nodes caches with Mantaflow.",
-            )
-            .with_details(json!({
-                "fix": {"param": "kind", "accepted": ["FLUID"]},
-                "selected": types,
-            })));
-        }
-        let gpu_fluid = params
-            .get("gpu_fluid")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        // overwrite: false keeps a complete cache: the GPU bake then reports the object
-        // skipped (reason "already_baked") instead of rewriting its frames.
-        return super::fluid_gpu::run_gpu_fluid_bake(
-            ctx,
-            &objects,
-            frame_start,
-            frame_end,
-            &gpu_fluid,
-            request.overwrite,
-            &super::script::resolved_cache_dirs(params)?,
-        );
+    let rigid_only = types == ["rigidbody"];
+    let cloth_only = types == ["cloth"];
+    let softbody_only = types == ["softbody"];
+    let preset = parse_rigid_preset(params)?;
+    if params.get("gpu_cloth").is_some() && !cloth_only {
+        return Err(invalid(
+            "gpu_cloth needs GPU cloth",
+            "Use kind: \"CLOTH\", solver: \"AUTO\" or \"GPU\".",
+        ));
     }
+    if params.get("gpu_softbody").is_some() && !softbody_only {
+        return Err(invalid(
+            "gpu_softbody needs GPU soft body",
+            "Use kind: \"SOFT_BODY\", solver: \"AUTO\" or \"GPU\".",
+        ));
+    }
+    let mut fallback = None;
+    let rigid_solver = if rigid_only {
+        Some(parse_rigid_solver(params)?)
+    } else {
+        // A GPU bake must select a single supported simulation family.
+        let solver = bake_solver(params, cloth_only || softbody_only)?;
+        if solver == "MANTAFLOW" && softbody_only {
+            return Err(invalid(
+                "MANTAFLOW bakes fluid only",
+                "Use solver: \"AUTO\", \"BLENDER\" or \"GPU\" for soft body.",
+            ));
+        }
+        if solver == "BLENDER" && !cloth_only && !softbody_only {
+            return Err(invalid(
+                "BLENDER selects native cloth or soft body",
+                "Use kind: \"CLOTH\" or \"SOFT_BODY\".",
+            ));
+        }
+        if matches!(solver.as_str(), "AUTO" | "GPU") && cloth_only {
+            if params.get("gpu_fluid").is_some() {
+                return Err(invalid(
+                    "gpu_fluid is incompatible with cloth",
+                    "Use gpu_cloth options.",
+                ));
+            }
+            fallback = if frame_step != 1 {
+                Some("GPU cloth requires frame_step: 1".into())
+            } else {
+                super::cloth_gpu::unsupported(ctx, &objects)
+                    .map_err(|e| CommandError::new(ErrorCode::InvalidState, e))?
+            };
+            match &fallback {
+                None => {
+                    return super::cloth_gpu::bake(ctx, &objects, frame_start, frame_end, params);
+                }
+                Some(reason) if solver == "GPU" => {
+                    return Err(CommandError::new(ErrorCode::InvalidState, reason.clone())
+                        .with_hint("Use solver: BLENDER for native cloth."));
+                }
+                _ => {}
+            }
+        }
+        if matches!(solver.as_str(), "AUTO" | "GPU") && softbody_only {
+            if params.get("gpu_fluid").is_some() {
+                return Err(invalid(
+                    "gpu_fluid is incompatible with soft body",
+                    "Use gpu_softbody options.",
+                ));
+            }
+            fallback = if frame_step != 1 {
+                Some("GPU soft body requires frame_step: 1".into())
+            } else {
+                super::cloth_gpu::softbody::unsupported(ctx, &objects)
+                    .map_err(|e| CommandError::new(ErrorCode::InvalidState, e))?
+            };
+            match &fallback {
+                None => {
+                    return super::cloth_gpu::softbody::bake(
+                        ctx,
+                        &objects,
+                        frame_start,
+                        frame_end,
+                        params,
+                    );
+                }
+                Some(reason) if solver == "GPU" => {
+                    return Err(CommandError::new(ErrorCode::InvalidState, reason.clone())
+                        .with_hint("Use solver: BLENDER for native soft body."));
+                }
+                _ => {}
+            }
+        }
+        if fallback.is_none() && params.get("gpu_cloth").is_some() {
+            return Err(invalid(
+                "gpu_cloth needs GPU cloth",
+                "Use kind: \"CLOTH\", solver: \"GPU\".",
+            ));
+        }
+        if fallback.is_none() && params.get("gpu_softbody").is_some() {
+            return Err(invalid(
+                "gpu_softbody needs GPU soft body",
+                "Use kind: \"SOFT_BODY\", solver: \"GPU\".",
+            ));
+        }
+        if solver == "GPU" {
+            // The fluid path bakes liquid/smoke/fire only. AUTO (and `all`, or a mixed `types`
+            // list) also selects cloth, soft body, rigidbody, particle and geometry-nodes caches,
+            // which the GPU path would drop without a word — so a bake that asked for them is
+            // refused instead of reporting a success that baked less than the request named.
+            if types != ["fluid"] {
+                return Err(invalid(
+                    format!(
+                        "solver=GPU requires a single supported simulation family: this request selects {}",
+                        if types.is_empty() {
+                            "no simulation family".to_string()
+                        } else {
+                            types.join(", ")
+                        }
+                    ),
+                    "Pass kind: \"FLUID\", \"CLOTH\", \"SOFT_BODY\" or \"RIGIDBODY\" with solver: \"GPU\", or omit solver for native caches.",
+                )
+                .with_details(json!({
+                    "fix": {"param": "kind", "accepted": ["FLUID", "CLOTH", "SOFT_BODY", "RIGIDBODY"]},
+                    "selected": types,
+                })));
+            }
+            let gpu_fluid = params
+                .get("gpu_fluid")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            // overwrite: false keeps a complete cache: the GPU bake then reports the object
+            // skipped (reason "already_baked") instead of rewriting its frames.
+            return super::fluid_gpu::run_gpu_fluid_bake(
+                ctx,
+                &objects,
+                frame_start,
+                frame_end,
+                &gpu_fluid,
+                request.overwrite,
+                &super::script::resolved_cache_dirs(params)?,
+            );
+        }
+        None
+    };
     let keyed_objects = if to_keyframes {
         let found = active_rigid_bodies(ctx.engine, &objects);
         if found.is_empty() {
@@ -1618,18 +1918,105 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     } else {
         Vec::new()
     };
-    let mut result = bake_physics_via_blender(ctx.engine, &request)?;
-    if to_keyframes {
-        let keys = write_keyframes(ctx.engine, &request, &keyed_objects)?;
-        if let (Some(obj), Some(keys)) = (result.as_object_mut(), keys.as_object()) {
-            for (name, value) in keys {
-                obj.insert(name.clone(), value.clone());
+    let rigid_solver = rigid_solver.unwrap_or(RigidSolver::Bullet);
+    let mut gpu_result: Option<Value> = None;
+    if rigid_only {
+        match rigid_solver {
+            RigidSolver::Gpu => {
+                if !to_keyframes {
+                    return Err(CommandError::new(
+                        ErrorCode::InvalidState,
+                        "solver=GPU rigid-body bakes write keyframes and require to_keyframes: true",
+                    )
+                    .with_hint("Pass to_keyframes: true for the GPU rigid solver, or use solver: \"BULLET\"/\"AUTO\" for a non-destructive Blender point-cache bake.")
+                    .with_details(json!({
+                        "fix": {"param": "to_keyframes", "value": true}
+                    })));
+                }
+                if !rigid_gpu_supported(ctx) {
+                    return Err(CommandError::new(
+                        ErrorCode::InvalidState,
+                        "solver=GPU requested, but this daemon has no usable GPU for the rigid-body solver",
+                    )
+                    .with_hint("Run the daemon with config gpu enabled (and a working wgpu adapter), or use solver: \"AUTO\"/\"BULLET\" to fall back to Blender's Bullet.")
+                    .with_details(json!({
+                        "solver": "GPU",
+                        "engine_gpu": ctx.engine.gpu_enabled(),
+                    })));
+                }
+                gpu_result = Some(super::rigid_gpu::run_rigid_gpu_bake(
+                    ctx,
+                    &request,
+                    &keyed_objects,
+                    &preset,
+                )?);
             }
+            RigidSolver::Auto => {
+                // AUTO prefers the GPU for keyframe bakes on a GPU daemon, but falls back to
+                // Blender's Bullet cache (non-destructively) when the GPU or a feature is
+                // unsupported. Nothing is mutated until the GPU solve has succeeded.
+                if to_keyframes && rigid_gpu_supported(ctx) {
+                    match super::rigid_gpu::run_rigid_gpu_bake(
+                        ctx,
+                        &request,
+                        &keyed_objects,
+                        &preset,
+                    ) {
+                        Ok(result) => gpu_result = Some(result),
+                        Err(error)
+                            if error.code == ErrorCode::JobCancelled
+                                || error
+                                    .details
+                                    .as_ref()
+                                    .and_then(|details| details.get("mutated"))
+                                    .and_then(Value::as_bool)
+                                    == Some(true) =>
+                        {
+                            return Err(error);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            RigidSolver::Bullet => {}
         }
     }
+    let used_gpu = gpu_result.is_some();
+    let mut result = if let Some(result) = gpu_result {
+        result
+    } else {
+        let preset_explicit = params
+            .get("rigid_preset")
+            .is_some_and(|value| !value.is_null());
+        let mut baked = if rigid_only && preset_explicit {
+            with_rigid_world_tuning(ctx.engine, &preset, || {
+                bake_physics_via_blender(ctx.engine, &request)
+            })?
+        } else {
+            bake_physics_via_blender(ctx.engine, &request)?
+        };
+        if to_keyframes {
+            let keys = write_keyframes(ctx.engine, &request, &keyed_objects)?;
+            if let (Some(obj), Some(keys)) = (baked.as_object_mut(), keys.as_object()) {
+                for (name, value) in keys {
+                    obj.insert(name.clone(), value.clone());
+                }
+            }
+        }
+        baked
+    };
     if let Some(obj) = result.as_object_mut() {
         obj.insert("types".to_string(), json!(types));
         obj.insert("requested_objects".to_string(), json!(objects));
+        if types == ["cloth"] || types == ["softbody"] {
+            obj.insert("solver_used".into(), json!("BLENDER"));
+            if let Some(reason) = fallback {
+                obj.insert("fallback_reason".into(), json!(reason));
+            }
+        }
+        if rigid_only && !used_gpu {
+            obj.insert("solver".to_string(), json!("BULLET"));
+        }
         obj.insert(
             "elapsed_ms".to_string(),
             json!(round_ms(started.elapsed().as_secs_f64() * 1000.0)),

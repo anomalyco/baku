@@ -70,11 +70,19 @@ impl Default for Timeline {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Grade {
     /// Linear exposure offset in thousandths of a stop.
     pub exposure_milli_ev: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub look: Option<crate::compositor::Look>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bloom: Option<crate::compositor::Bloom>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correction: Option<crate::compositor::Correction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter: Option<crate::compositor::Filter>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -316,6 +324,8 @@ pub enum Effect {
     Dissolve,
     Wipe,
     Dip,
+    /// Composite the incoming source over the outgoing handle for this join.
+    Over,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -451,10 +461,7 @@ impl Timeline {
                     .is_none_or(|l| (-60.0..=0.).contains(&l) && gain > 0),
             "invalid master gain, loudness_lufs or true_peak_dbtp (use one ceiling unit)"
         );
-        ensure!(
-            (-8000..=8000).contains(&self.grade.exposure_milli_ev),
-            "grade must be within eight stops"
-        );
+        self.grade.check()?;
         let Rate { num, den } = self.rate;
         ensure!(
             num >= den && num <= 1_000_000 && u64::from(num) <= u64::from(den) * 240,

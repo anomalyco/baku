@@ -75,6 +75,21 @@ fn op(name: &str, description: &str, props: Value) -> Value {
     })
 }
 
+fn mesh_result_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["object", "vertices", "triangles"],
+        "properties": {
+            "object": {"type": "string", "description": "Resulting mesh object."},
+            "vertices": {"type": "integer", "minimum": 0, "description": "Vertex count after the operation."},
+            "triangles": {"type": "integer", "minimum": 0, "description": "Triangle count after the operation."},
+            "gpu_wait_ms": {"type": "number", "minimum": 0},
+            "gpu_slot": {"type": "object"}
+        },
+        "additionalProperties": false
+    })
+}
+
 fn bbox_schema() -> Value {
     json!({
         "type": "object",
@@ -356,6 +371,10 @@ pub fn specs() -> Vec<CommandSpec> {
             plane: CommandPlane::Scene
         },
         sculpt_strokes(),
+        remesh(),
+        boolean_op(),
+        decimate(),
+        from_buffers(), compare(), evaluate(),
     ]
 }
 
@@ -420,6 +439,256 @@ fn sculpt_strokes() -> CommandSpec {
         }],
         mutating: true,
         scene_write: crate::schema::SceneWrite::Always,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
+fn remesh() -> CommandSpec {
+    CommandSpec {
+        name: "mesh.remesh".into(),
+        category: "mesh".into(),
+        summary: "Voxel remesh a mesh object into clean, manifold triangles.".into(),
+        description: "Samples the surface on a voxel grid and extracts a new triangle mesh. dual_contour preserves sharp detail; surface_nets is faster and follows the surface directly. adaptivity 0 is uniform, higher values use fewer triangles in flat regions. All sizes are millimetres.".into(),
+        side_effects: "Replaces the object's mesh with the remeshed geometry; modifiers, materials and the object transform stay unchanged.".into(),
+        cost_hint: "Grows with surface area divided by voxel_size_mm squared.".into(),
+        params_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["object", "voxel_size_mm"],
+            "properties": {
+                "object": {"type": "string", "minLength": 1, "description": "Mesh object to remesh."},
+                "voxel_size_mm": {"type": "number", "exclusiveMinimum": 0.0, "description": "Voxel edge length in millimetres; smaller keeps more detail."},
+                "mode": {"type": "string", "enum": ["dual_contour", "surface_nets"], "default": "dual_contour", "description": "Surface extraction method."},
+                "adaptivity": {"type": "number", "minimum": 0.0, "exclusiveMaximum": 1.0, "default": 0.0, "description": "0 is uniform; toward 1 simplifies flat regions more."},
+                "preserve_sharp": {"type": "boolean", "default": true, "description": "Keep sharp corners and creases where the voxel grid allows."},
+                "transfer_attributes": {"type": "boolean", "default": true, "description": "Reproject the active UV layer and material indices. Other mesh attributes are discarded."}
+            }
+        }),
+        result_schema: mesh_result_schema(),
+        examples: vec![
+            CommandExample {
+                params: json!({"object": "Hero", "voxel_size_mm": 1.0}),
+                note: "Remesh a sculpt at 1 mm voxels.".into(),
+            },
+            CommandExample {
+                params: json!({"object": "Hero", "voxel_size_mm": 2.0, "mode": "surface_nets", "adaptivity": 0.3}),
+                note: "Faster remesh with adaptive triangle density.".into(),
+            },
+        ],
+        mutating: true,
+        scene_write: crate::schema::SceneWrite::Always,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
+fn boolean_op() -> CommandSpec {
+    CommandSpec {
+        name: "mesh.boolean".into(),
+        category: "mesh".into(),
+        summary: "Combine two closed meshes with a voxel boolean or smooth blend.".into(),
+        description: "a is the primary solid and b the second operand. difference is a minus b; smooth_union and smooth_difference round the join by smooth_radius_mm. Voxel size and smooth radius are millimetres.".into(),
+        side_effects: "Replaces a’s mesh, including with an empty mesh for an empty result. Leaves b intact.".into(),
+        cost_hint: "Grows with the sampled surface area and mesh complexity.".into(),
+        params_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["a", "b", "op"],
+            "properties": {
+                "a": {"type": "string", "minLength": 1, "description": "Primary mesh object."},
+                "b": {"type": "string", "minLength": 1, "description": "Second mesh object or cutter."},
+                "op": {"type": "string", "enum": ["union", "difference", "intersect", "smooth_union", "smooth_difference"], "description": "Boolean operation."},
+                "voxel_size_mm": {"type": "number", "exclusiveMinimum": 0.0, "default": 1.0, "description": "Voxel edge length in millimetres."},
+                "smooth_radius_mm": {"type": "number", "minimum": 0.0, "default": 2.0, "description": "Blend radius for smooth_union and smooth_difference, in millimetres."}
+            }
+        }),
+        result_schema: mesh_result_schema(),
+        examples: vec![
+            CommandExample {
+                params: json!({"a": "Body", "b": "Cutter", "op": "difference"}),
+                note: "Cut a shape out of a mesh.".into(),
+            },
+            CommandExample {
+                params: json!({"a": "Head", "b": "Nose", "op": "smooth_union", "voxel_size_mm": 0.5, "smooth_radius_mm": 3.0}),
+                note: "Fuse two parts with a rounded join.".into(),
+            },
+        ],
+        mutating: true,
+        scene_write: crate::schema::SceneWrite::Always,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
+fn decimate() -> CommandSpec {
+    CommandSpec {
+        name: "mesh.decimate".into(),
+        category: "mesh".into(),
+        summary: "Reduce a mesh's triangle count while keeping its shape.".into(),
+        description: "Give exactly one of ratio (fraction of triangles to keep, best effort under constraints) or target_tris (exact, reachable triangle count). preserve_uv_seams keeps UV seam edges; preserve_boundaries keeps open borders.".into(),
+        side_effects: "Rewrites the object's mesh geometry; modifiers, materials and the object transform stay unchanged.".into(),
+        cost_hint: "Grows with input triangle count times the simplification work.".into(),
+        params_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["object"],
+            "oneOf": [{"required": ["ratio"]}, {"required": ["target_tris"]}],
+            "properties": {
+                "object": {"type": "string", "minLength": 1, "description": "Mesh object to decimate."},
+                "ratio": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0, "description": "Fraction of triangles to keep, in (0, 1]."},
+                "target_tris": {"type": "integer", "minimum": 1, "description": "Desired triangle count."},
+                "preserve_sharp": {"type": "boolean", "default": true, "description": "Protect sharp dihedral edges during reduction."},
+                "preserve_uv_seams": {"type": "boolean", "default": true, "description": "Keep UV seam edges from collapsing."},
+                "preserve_boundaries": {"type": "boolean", "default": true, "description": "Keep open boundary edges in place."}
+            }
+        }),
+        result_schema: mesh_result_schema(),
+        examples: vec![
+            CommandExample {
+                params: json!({"object": "Hero", "ratio": 0.5}),
+                note: "Keep half the triangles.".into(),
+            },
+            CommandExample {
+                params: json!({"object": "Hero", "target_tris": 12000}),
+                note: "Decimate to a triangle budget.".into(),
+            },
+        ],
+        mutating: true,
+        scene_write: crate::schema::SceneWrite::Always,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
+fn from_buffers() -> CommandSpec {
+    CommandSpec {
+        name: "mesh.from_buffers".into(),
+        category: "mesh".into(),
+        summary: "Build a triangle mesh from flat vertex buffers.".into(),
+        description: "Code Mode accepts Float32Array columns, Uint16Array or Uint32Array indices and RGB(A) Uint8Array colors. Omit indices for triangle soup. Y-up rotates positions and normals to (x,-z,y). UVs are per point and expanded to loops. Attributes use {data,domain?,type?} or a bare column; domains POINT (default), CORNER, FACE; types INT, FLOAT, FLOAT2, FLOAT_VECTOR, FLOAT_COLOR, QUATERNION. Integer vectors split into numbered INT columns.".into(),
+        side_effects: "Links a new object or, with replace, swaps a local mesh object's data.".into(),
+        cost_hint: "Linear in buffer sizes plus Blender edge construction.".into(),
+        params_schema: json!({
+            "type":"object","required":["name","positions"],"additionalProperties":false,
+            "properties": {
+                "name": {"type":"string","minLength":1},
+                "positions": {"type":"array","items":{"type":"number"},"description":"XYZ triples."},
+                "indices": {"type":"array","items":{"type":"integer"},"description":"Triangle corner indices, zero based."},
+                "normals": {"type":"array","items":{"type":"number"}},
+                "uvs": {"oneOf":[{"type":"array"},{"type":"object"}],"description":"UV pairs or a map of named UV layers."},
+                "colors": {"type":"array","items":{"type":"number"}},
+                "attributes": {"type":"object","additionalProperties":true},
+                "up_axis": {"type":"string","enum":["Z","Y"],"default":"Z"},
+                "collection": {"type":"string","minLength":1},
+                "material": {"type":"string","minLength":1},
+                "replace": {"type":"boolean","default":false}
+            }
+        }),
+
+        result_schema: json!({
+            "type":"object","required":["object","mesh","vertices","triangles","up_axis","has_normals","uv_layers","color_layers","attributes","bounds_min","bounds_max","elapsed_ms"],
+            "properties": {
+                "object": {"type":"string"},
+                "mesh": {"type":"string"},
+                "vertices": {"type":"integer"},
+                "triangles": {"type":"integer"},
+                "up_axis": {"type":"string"},
+                "has_normals": {"type":"boolean"},
+                "uv_layers": {"type":"array"},
+                "color_layers": {"type":"array"},
+                "attributes": {"type":"array"},
+                "bounds_min": {"type":"array"},
+                "bounds_max": {"type":"array"},
+                "elapsed_ms": {"type":"number"}
+            }
+        }),
+
+        examples: vec![CommandExample {params:json!({"name":"Triangle","positions":[0,0,0,1,0,0,0,1,0]}),note:"One non-indexed triangle.".into()}],
+        mutating: true,
+        scene_write: crate::schema::SceneWrite::Always,
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
+fn evaluate() -> CommandSpec {
+    CommandSpec {
+        name: "mesh.evaluate".into(),
+        category: "mesh".into(),
+        summary: "Evaluate mesh modifiers in object-local space on GPU or Blender.".into(),
+        description: "Returns evaluated vertex positions, vertex normals and polygon faces in object-local space, without the object transform. solver AUTO uses the GPU when every modifier in the stack is supported and falls back to Blender with fallback naming the reason; GPU refuses unsupported stacks; BLENDER always uses Blender's modifier evaluator. Frames default to the current frame. apply true requires exactly one object and evaluates at the current frame (omit frames or pass only the current frame), creating a new object with the evaluated mesh snapshot and returning its name in created.".into(),
+        side_effects: "Temporarily sets the scene frame and restores it; evaluates the depsgraph. With apply true, links a new object with an evaluated mesh snapshot at the current frame.".into(),
+        cost_hint: "One modifier-stack evaluation per object and frame; GPU evaluation uploads base geometry and runs vertex passes.".into(),
+        params_schema: json!({
+            "type":"object","additionalProperties":false,"required":["objects"],
+            "properties":{
+                "objects":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"description":"Mesh objects to evaluate."},
+                "frames":{"type":"array","items":{"type":"integer","minimum":-1048574,"maximum":1048574},"minItems":1,"maxItems":256,"description":"Frames to evaluate; defaults to the current frame."},
+                "solver":{"type":"string","enum":["AUTO","GPU","BLENDER"],"default":"AUTO","description":"AUTO tries the GPU and falls back to Blender; GPU refuses unsupported stacks; BLENDER uses Blender's evaluator."},
+                "apply":{"type":"boolean","default":false,"description":"Create a new object holding the evaluated mesh snapshot at the current frame. Requires exactly one object."}
+            }
+        }),
+        result_schema: json!({
+            "type":"object","required":["results"],"properties":{
+                "results":{"type":"array","items":{
+                    "type":"object","required":["object","frame","solver","positions","normals","faces"],
+                    "properties":{
+                        "object":{"type":"string"},
+                        "frame":{"type":"integer"},
+                        "solver":{"type":"string","enum":["GPU","BLENDER"]},
+                        "positions":{"type":"array","items":vec3("Vertex position in object-local metres.")},
+                        "normals":{"type":"array","items":vec3("Vertex normal in object-local space.")},
+                        "corner_normals":{"type":"array","items":vec3("Split normal in face-corner order when custom normals differ across a vertex.")},
+                        "faces":{"type":"array","items":{"type":"array","items":{"type":"integer","minimum":0},"minItems":3}},
+                        "fallback":{"type":"string","description":"Why AUTO fell back to Blender."},
+                        "created":{"type":"string","description":"Name of the new object with the evaluated mesh snapshot when apply is true."}
+                    }
+                }}
+            }
+        }),
+        examples: vec![CommandExample {params:json!({"objects":["Cube"],"frames":[1,10]}),note:"Evaluate a modified mesh at two frames.".into()}],
+        mutating: true,
+        scene_write: crate::schema::SceneWrite::When("apply".into()),
+        returns_image: false,
+        plane: CommandPlane::Scene,
+    }
+}
+
+fn compare() -> CommandSpec {
+    CommandSpec {
+        name: "mesh.compare".into(),
+        category: "mesh".into(),
+        summary: "Compare evaluated mesh surfaces, region clearances and silhouettes.".into(),
+        description: "Bidirectional world-space vertex-to-triangle distances (mm), pooled nearest-rank quantiles and pixel-center silhouettes. Auto regions use regionId, dominant vertex groups or material slots. Views accept location/target/up or column-major view_matrix with fov_v in degrees or ortho_scale. Default: front, side, quarter fit jointly. Heatmap rows are frames; columns are views.".into(),
+        side_effects: "Restores timeline; optionally writes a PNG.".into(),
+        cost_hint: "Two surface BVHs per frame plus region pairs and linear image distance transforms.".into(),
+        params_schema: json!({
+            "type":"object","additionalProperties":false,"required":["a","b"],
+            "properties": {
+                "a": {"type":"string","minLength":1},
+                "b": {"type":"string","minLength":1},
+                "frames": {"type":"array","items":{"type":"integer","minimum":-1048574,"maximum":1048574},"minItems":1,"maxItems":256},
+                "regions": {"oneOf":[{"type":"string","enum":["auto","none"]},{"type":"array","items":{"type":"string"},"minItems":1}]},
+                "views": {"type":"array","items":{"type":"object","additionalProperties":true},"minItems":1,"maxItems":16},
+                "resolution": {"type":"integer","minimum":8,"maximum":4096,"default":512},
+                "gap_threshold_mm": {"type":"number","minimum":0,"default":2},
+                "heatmap_out": {"type":"string","minLength":1,"description":"Output PNG path for the frame × view silhouette differences."}
+            }
+        }),
+        result_schema: json!({
+            "type":"object","required":["frames","summary","elapsed_ms"],
+            "properties": {
+                "frames": {"type":"array"},
+                "summary": {"type":"object"},
+                "heatmap_out": {"type":"string"},
+                "elapsed_ms": {"type":"number"}
+            }
+        }),
+
+        examples: vec![CommandExample {params:json!({"a":"Base","b":"Pose","frames":[1,10]}),note:"Compare two poses.".into()}],
+        mutating: false,
+        scene_write: crate::schema::SceneWrite::Never,
         returns_image: false,
         plane: CommandPlane::Scene,
     }

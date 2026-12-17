@@ -1,0 +1,618 @@
+mod skin;
+use crate::{Face, Point, Result, Settings, Topology, faces, points};
+use ba_fluid_gpu::gpu_context::GpuContext;
+use bytemuck::{Pod, Zeroable, cast_slice};
+use glam::Vec3;
+pub use skin::{BindVertex, PaletteMatrix};
+use std::sync::Arc;
+use wgpu::{BufferUsages as Usage, util::DeviceExt};
+
+type V = [f32; 4];
+fn pack(p: Point, w: f32) -> V {
+    [p[0], p[1], p[2], w]
+}
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Step {
+    gravity: V,
+    wind: V,
+    air: V,
+    distances: V,
+    time: V,
+    counts: [u32; 4],
+    batch: [u32; 4],
+}
+const FABRIC: &str = concat!(include_str!("cloth.wgsl"), include_str!("fabric.wgsl"));
+const SOLID: &str = concat!(
+    include_str!("cloth.wgsl"),
+    include_str!("softbody/tet.wgsl")
+);
+
+pub(crate) struct Model {
+    pub inv: Vec<f32>,
+    pub batches: Vec<crate::topology::Batch>,
+    pub air: Point,
+    pub embedded: usize,
+}
+impl Model {
+    fn output_len(&self) -> usize {
+        if self.embedded == 0 {
+            self.inv.len()
+        } else {
+            self.embedded
+        }
+    }
+}
+
+pub(crate) struct Input<'a> {
+    pub model: Model,
+    pub initial: &'a [Point],
+    pub pins: &'a [f32],
+    pub rules: &'a [u8],
+    pub incident: &'a [u8],
+}
+struct Kernels {
+    predict: wgpu::ComputePipeline,
+    project: wgpu::ComputePipeline,
+    scatter: wgpu::ComputePipeline,
+
+    finish: wgpu::ComputePipeline,
+    transfer: Option<wgpu::ComputePipeline>,
+    cloth: Option<ClothKernels>,
+}
+struct ClothKernels {
+    resolve: wgpu::ComputePipeline,
+    freeze: wgpu::ComputePipeline,
+    hinge: wgpu::ComputePipeline,
+    strain: wgpu::ComputePipeline,
+    accelerate: wgpu::ComputePipeline,
+    refresh: wgpu::ComputePipeline,
+    polish: wgpu::ComputePipeline,
+    curvature: wgpu::ComputePipeline,
+}
+pub struct Solver {
+    capture: wgpu::Buffer,
+    capacity: usize,
+    queued: usize,
+    pub upload_ms: f64,
+    pub readback_ms: f64,
+    pub transfers: usize,
+    context: Arc<GpuContext>,
+    model: Model,
+    settings: Settings,
+    faces: Vec<Face>,
+    indices: wgpu::Buffer,
+    skin: Option<skin::Animation>,
+    motion: Vec<[V; 2]>,
+    snapshot: wgpu::Buffer,
+    animation: wgpu::Buffer,
+    uniform: wgpu::Buffer,
+    grid: wgpu::Buffer,
+    bindings: wgpu::BindGroup,
+    pipelines: Kernels,
+    buckets: u32,
+    stride: usize,
+    pub bytes: u64,
+}
+
+impl Solver {
+    pub fn new(
+        topology: Topology,
+        settings: Settings,
+        body: &[Point],
+        triangles: &[Face],
+    ) -> Result<Self> {
+        let f = topology.fabric;
+        Self::build(
+            Input {
+                model: Model {
+                    inv: topology.inv,
+                    batches: topology.batches,
+                    air: [f.drag, f.lift, f.friction],
+                    embedded: 0,
+                },
+                initial: &topology.rest,
+                pins: &topology.pins,
+                rules: cast_slice(&topology.constraints),
+                incident: cast_slice(&topology.incident),
+            },
+            settings,
+            body,
+            triangles,
+        )
+    }
+    pub(crate) fn build(
+        input: Input<'_>,
+        settings: Settings,
+        body: &[Point],
+        triangles: &[Face],
+    ) -> Result<Self> {
+        let model = input.model;
+        let solid = model.embedded != 0;
+        settings.validate(solid)?;
+        let output = model.output_len();
+        if body.len() > 2_000_000 || triangles.len() > 4_000_000 {
+            return Err("collider too large".into());
+        }
+        points(body, body.len())?;
+        faces(triangles, body.len())?;
+        let n = model.inv.len();
+        let m = triangles.len();
+        let buckets = (n.max(m) * 2).next_power_of_two();
+        let grid_words = 3 * buckets + n + 8 * m;
+        let steps = settings.substeps as usize
+            * (1 + settings.iterations.min(2) as usize * model.batches.len());
+        let sizes = [
+            n * 48,
+            input.rules.len(),
+            (n + body.len()) * 32,
+            input.incident.len(),
+            m.max(1) * 16,
+            grid_words * 4,
+            n.max(output) * 16,
+            n * 16,
+        ];
+        let budget = u64::from(settings.budget_mb.min(2048)) << 20;
+        // Stage compact positions plus the validity flag. Limit any single
+        // readback to 16 MiB and account for both GPU and staging copies.
+        let capacity = (16 * 1024 * 1024 / (16 * output)).clamp(1, 16);
+        let capture_bytes = capacity * 16 * output;
+        let required = |stride: usize| {
+            (sizes.iter().sum::<usize>() + steps * stride + 2 * capture_bytes) as u64
+        };
+        if required(256) > budget {
+            return Err("XPBD VRAM budget exceeded".into());
+        }
+        let context = GpuContext::acquire().map_err(|e| e.to_string())?;
+        let device = &context.device;
+        let limit = device.limits();
+        let stride =
+            size_of::<Step>().next_multiple_of(limit.min_uniform_buffer_offset_alignment as usize);
+        let bytes = required(stride);
+        if n.max(m).max(output).div_ceil(128) > limit.max_compute_workgroups_per_dimension as usize
+            || bytes > budget
+            || limit.max_storage_buffers_per_shader_stage < 8
+            || sizes.iter().any(|&s| {
+                s as u64
+                    > limit
+                        .max_storage_buffer_binding_size
+                        .min(limit.max_buffer_size)
+            })
+            || (steps * stride) as u64 > limit.max_buffer_size
+        {
+            return Err("XPBD allocation exceeds GPU limits".into());
+        }
+        let particles: Vec<_> = input
+            .initial
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| [pack(p, model.inv[i]), pack(p, 0.), [0.; 4]])
+            .collect();
+        let motion: Vec<_> = input
+            .initial
+            .iter()
+            .chain(body)
+            .enumerate()
+            .map(|(i, &p)| [pack(p, input.pins.get(i).copied().unwrap_or(0.)); 2])
+            .collect();
+        let mut indices: Vec<_> = triangles.iter().map(|&[a, b, c]| [a, b, c, 0]).collect();
+        if indices.is_empty() {
+            indices.push([0; 4])
+        }
+        let init = |label, contents| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage: Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC,
+            })
+        };
+        let particles = init("cloth vertices", cast_slice(&particles));
+        let rules = init("XPBD constraints", input.rules);
+        let animation = init("cloth motion", cast_slice(&motion));
+        let incident = init("mesh connectivity", input.incident);
+        let collider = init("body triangles", cast_slice(&indices));
+        let alloc = |size, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cloth scratch"),
+                size: size as u64,
+                usage: usage | Usage::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let capture = alloc(capture_bytes, Usage::COPY_SRC);
+        let grid = alloc(sizes[5], Usage::STORAGE);
+        let snap = alloc(sizes[6], Usage::STORAGE | Usage::COPY_SRC);
+        let planes = alloc(sizes[7], Usage::STORAGE);
+        let uniform = alloc(steps * stride, Usage::UNIFORM | Usage::STORAGE);
+        let buffers = [
+            &uniform, &particles, &rules, &animation, &incident, &collider, &grid, &snap, &planes,
+        ];
+        let layout_entries: [_; 9] = std::array::from_fn(|i| wgpu::BindGroupLayoutEntry {
+            binding: i as u32,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: if i == 0 {
+                    wgpu::BufferBindingType::Uniform
+                } else {
+                    wgpu::BufferBindingType::Storage {
+                        read_only: (3..=5).contains(&i),
+                    }
+                },
+                has_dynamic_offset: i == 0,
+                min_binding_size: None,
+            },
+            count: None,
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cloth"),
+            entries: &layout_entries,
+        });
+        let entries: [_; 9] = std::array::from_fn(|i| wgpu::BindGroupEntry {
+            binding: i as u32,
+            resource: if i == 0 {
+                wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniform,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(size_of::<Step>() as u64),
+                })
+            } else {
+                buffers[i].as_entire_binding()
+            },
+        });
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cloth"),
+            layout: &bgl,
+            entries: &entries,
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("cloth"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let shader = context.create_shader("XPBD", if solid { SOLID } else { FABRIC });
+        let kernel = |name| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(name),
+                layout: Some(&layout),
+                module: &shader,
+                entry_point: Some(name),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let pipelines = Kernels {
+            predict: kernel("predict"),
+            project: kernel(if solid { "tetra" } else { "distance_rule" }),
+            scatter: kernel("scatter"),
+
+            finish: kernel("finish"),
+            transfer: solid.then(|| kernel("embed")),
+            cloth: (!solid).then(|| ClothKernels {
+                resolve: kernel("resolve"),
+                freeze: kernel("freeze"),
+                hinge: kernel("hinge"),
+                strain: kernel("strain"),
+                accelerate: kernel("accelerate"),
+                refresh: kernel("refresh"),
+                polish: kernel("polish"),
+                curvature: kernel("curvature"),
+            }),
+        };
+        Ok(Self {
+            capture,
+            capacity,
+            queued: 0,
+            upload_ms: 0.,
+            readback_ms: 0.,
+            transfers: 0,
+            context,
+            model,
+            settings,
+            faces: triangles.to_vec(),
+            indices: collider,
+            skin: None,
+            motion,
+            snapshot: snap,
+            animation,
+            uniform,
+            grid,
+            bindings,
+            pipelines,
+            buckets: buckets as u32,
+            stride,
+            bytes,
+        })
+    }
+    /// Switch to finite attachment strength when animated anchors would
+    /// prescribe an infeasible upper bound. Keep this policy for the take.
+    pub fn relax_pins(&mut self) {
+        self.settings.relax_pins = true;
+    }
+    pub fn adapter(&self) -> String {
+        format!(
+            "{} ({})",
+            self.context.summary.name, self.context.summary.backend
+        )
+    }
+
+    /// Advance one frame. Pin and body endpoints are interpolated in world
+    /// space. No per-color host synchronization or intermediate readback.
+    pub fn advance(&mut self, targets: &[Point], body: &[Point]) -> Result<Vec<Point>> {
+        if self.queued != 0 {
+            return Err("Drain pending frames before synchronous advance".into());
+        }
+        self.enqueue(targets, body)?;
+        let mut frame = self.drain()?.remove(0);
+        if !self.settings.relax_pins {
+            for (i, &inv) in self.model.inv.iter().enumerate() {
+                // Backends may flush subnormal coordinates in arithmetic.
+                if inv == 0. {
+                    frame[i] = targets[i];
+                }
+            }
+        }
+        Ok(frame)
+    }
+    /// A yielding fit can chatter when adjacent moving contacts come to
+    /// rest. A 125 ms implicit damping time is appropriate only during a
+    /// hold, never while the driver or any collider is still in motion.
+    pub fn playback_weight(&self) -> f32 {
+        if self.settings.relax_pins
+            && !self.faces.is_empty()
+            && self.skin.as_ref().is_none_or(|s| s.stationary)
+            && self.motion.iter().all(|[old, new]| old == new)
+        {
+            1. / (1. + 0.125 * self.settings.fps)
+        } else {
+            1.
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Encode all substeps without waiting for GPU completion. The next
+    /// scene update can run concurrently with this submission.
+    pub fn enqueue(&mut self, targets: &[Point], body: &[Point]) -> Result<()> {
+        self.enqueue_palette(targets, body, &[])
+    }
+
+    pub fn enqueue_palette(
+        &mut self,
+        targets: &[Point],
+        body: &[Point],
+        palette: &[PaletteMatrix],
+    ) -> Result<()> {
+        if self.skin.is_none() && !palette.is_empty() {
+            return Err("unexpected collider palette".into());
+        }
+        if self.queued >= self.capacity {
+            return Err("Cloth capture window full".into());
+        }
+        let n = self.model.inv.len();
+        let s = self.settings;
+        let [drag, lift, friction] = self.model.air;
+        let embedded = self.model.embedded as u32;
+        points(targets, n)?;
+        let skin_count = self.skin.as_ref().map_or(0, |s| s.vertices);
+        let tail = n + skin_count;
+        points(body, self.motion.len() - tail)?;
+        let mut travel = 0f32;
+        let (cloth, colliders) = self.motion.split_at_mut(n);
+        for (i, (pair, &p)) in cloth
+            .iter_mut()
+            .chain(&mut colliders[skin_count..])
+            .zip(targets.iter().chain(body))
+            .enumerate()
+        {
+            pair[0] = pair[1];
+            if i >= n && skin_count == 0 {
+                travel = travel.max(Vec3::from_slice(&pair[0]).distance(p.into()));
+            }
+            pair[1] = pack(p, pair[0][3]);
+        }
+        // Linear interpolation cannot exceed either endpoint's max span.
+        let mut span = 0f32;
+        if skin_count == 0 {
+            for face in &self.faces {
+                for k in [0, 1] {
+                    let [a, b, c] = face.map(|i| Vec3::from_slice(&self.motion[n + i as usize][k]));
+                    span = span.max((a.max(b).max(c) - a.min(b).min(c)).max_element());
+                }
+            }
+        }
+        let steps = s.substeps as f32;
+        let dt = 1. / (s.fps * steps);
+        let band =
+            s.thickness * 2. + travel / steps + if embedded > 0 { dt * s.speed_limit } else { 0. };
+        let pitch = 1.001 * (span + 2. * band);
+        let q = &self.context.queue;
+        let now = std::time::Instant::now();
+
+        let mut encoder = self
+            .context
+            .device
+            .create_command_encoder(&Default::default());
+        if let Some(skin) = &mut self.skin {
+            skin.encode(&mut encoder, q, palette)?;
+            q.write_buffer(&self.animation, 0, cast_slice(&self.motion[..n]));
+            if tail < self.motion.len() {
+                q.write_buffer(
+                    &self.animation,
+                    (tail * size_of::<[V; 2]>()) as u64,
+                    cast_slice(&self.motion[tail..]),
+                );
+            }
+        } else {
+            q.write_buffer(&self.animation, 0, cast_slice(&self.motion));
+        }
+        self.upload_ms += now.elapsed().as_secs_f64() * 1000.;
+        let mut params = vec![0u8; self.uniform.size() as usize];
+        let mut cursor = 0;
+        let mut push = |step: &Step| {
+            let offset = cursor;
+            params[offset..offset + size_of::<Step>()].copy_from_slice(bytemuck::bytes_of(step));
+            cursor += self.stride;
+            offset as u32
+        };
+        let count = n as u32;
+        let bodies = self.faces.len() as u32;
+        for k in 0..s.substeps {
+            let mut step = Step {
+                gravity: pack(s.gravity, dt),
+                wind: pack(s.wind, (-dt * s.damping).exp()),
+                air: [drag, lift, friction, s.speed_limit],
+                distances: [s.thickness, s.self_distance, s.pin_compliance, pitch],
+                time: [
+                    (k + 1) as f32 / steps,
+                    k as f32 / steps,
+                    band,
+                    if s.relax_pins { 1. } else { 0. },
+                ],
+                counts: [count, bodies, self.buckets - 1, 0],
+                batch: [0, 0, embedded, 0],
+            };
+            encoder.clear_buffer(&self.grid, 0, Some(12 * u64::from(self.buckets)));
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("XPBD substep"),
+                timestamp_writes: None,
+            });
+            let base = push(&step);
+            pass.set_bind_group(0, &self.bindings, &[base]);
+            if let Some(c) = &self.pipelines.cloth {
+                pass.set_pipeline(&c.freeze);
+                pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
+            }
+            pass.set_pipeline(&self.pipelines.predict);
+            pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
+            let first_batch = base + self.stride as u32;
+            for sweep in 0..s.iterations {
+                step.counts[3] = sweep;
+                let mut current = None;
+                for (index, b) in self.model.batches.iter().enumerate() {
+                    if current != Some(b.bend) {
+                        let kernel = match (&self.pipelines.cloth, b.bend, s.relax_pins) {
+                            (Some(c), true, true) => &c.curvature,
+                            (Some(c), true, false) => &c.hinge,
+                            _ => &self.pipelines.project,
+                        };
+                        pass.set_pipeline(kernel);
+                        current = Some(b.bend);
+                    }
+                    step.batch = [b.start, b.count, embedded, 0];
+                    // All sweeps after multiplier reset share uniforms.
+                    let offset = if sweep < 2 {
+                        push(&step)
+                    } else {
+                        first_batch + ((self.model.batches.len() + index) * self.stride) as u32
+                    };
+                    pass.set_bind_group(0, &self.bindings, &[offset]);
+                    pass.dispatch_workgroups(b.count.div_ceil(128), 1, 1);
+                }
+            }
+            // Solids need only the moving triangle grid. There are no
+            // neighbor reads: resolve each contact directly in finish.
+            let grid_count = if embedded != 0 {
+                bodies
+            } else {
+                count.max(bodies)
+            };
+            if grid_count != 0 {
+                pass.set_pipeline(&self.pipelines.scatter);
+                pass.dispatch_workgroups(grid_count.div_ceil(128), 1, 1);
+            }
+            if let Some(c) = &self.pipelines.cloth {
+                pass.set_pipeline(&c.resolve);
+                pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
+            }
+            if let Some(c) = &self.pipelines.cloth
+                && s.relax_pins
+            {
+                pass.set_pipeline(&c.strain);
+                // Only the output pose needs a converged envelope. Between
+                // substeps a few local sweeps are enough to bound predictor drift.
+                let final_step = k + 1 == s.substeps;
+                let rounds = if final_step { 920 } else { 6 };
+                for j in 0..rounds {
+                    if final_step && j == rounds - 80 {
+                        pass.set_pipeline(&c.polish);
+                    } else if final_step && j < rounds - 84 {
+                        // Restart momentum at a refreshed contact plane.
+                        pass.set_pipeline(if j == 0 {
+                            &c.freeze
+                        } else if j % 64 == 0 && bodies > 0 {
+                            &c.refresh
+                        } else {
+                            &c.accelerate
+                        });
+                        pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
+                        pass.set_pipeline(&c.strain);
+                    }
+                    for (idx, b) in self
+                        .model
+                        .batches
+                        .iter()
+                        .take_while(|b| !b.bend)
+                        .enumerate()
+                    {
+                        pass.set_bind_group(
+                            0,
+                            &self.bindings,
+                            &[first_batch + idx as u32 * self.stride as u32],
+                        );
+                        pass.dispatch_workgroups(b.count.div_ceil(128), 1, 1);
+                    }
+                }
+            }
+            pass.set_pipeline(&self.pipelines.finish);
+            pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
+            if k + 1 == s.substeps
+                && let Some(kernel) = &self.pipelines.transfer
+            {
+                pass.set_pipeline(kernel);
+                pass.dispatch_workgroups(embedded.div_ceil(128), 1, 1);
+            }
+        }
+        let size = (self.model.output_len() * 16) as u64;
+        encoder.copy_buffer_to_buffer(
+            &self.snapshot,
+            0,
+            &self.capture,
+            self.queued as u64 * size,
+            size,
+        );
+        let now = std::time::Instant::now();
+        q.write_buffer(&self.uniform, 0, &params);
+        self.upload_ms += now.elapsed().as_secs_f64() * 1000.;
+        q.submit([encoder.finish()]);
+        self.queued += 1;
+        Ok(())
+    }
+    pub fn drain(&mut self) -> Result<Vec<Vec<Point>>> {
+        if self.queued == 0 {
+            return Ok(vec![]);
+        }
+        let now = std::time::Instant::now();
+        let n = self.model.output_len();
+        let data = self
+            .context
+            .read_buffer_typed::<V>(&self.capture, n * self.queued)
+            .map_err(|e| e.to_string())?;
+        self.queued = 0;
+        self.readback_ms += now.elapsed().as_secs_f64() * 1000.;
+        self.transfers += 1;
+        if data.iter().any(|p| p[3] == 2.) {
+            return Err(
+                "XPBD contact grid overloaded; split dense or overlapping colliders".into(),
+            );
+        }
+        if data.iter().any(|p| p[3] != 0.) {
+            return Err("unstable XPBD state; refusing to bake".into());
+        }
+        Ok(data
+            .chunks_exact(n)
+            .map(|sample| sample.iter().map(|p| [p[0], p[1], p[2]]).collect())
+            .collect())
+    }
+}

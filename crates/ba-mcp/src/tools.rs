@@ -487,12 +487,26 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
                 }
             }
         }
+        // Keep the existing bake tools byte-stable. The rigid alias and
+        // backend controls are discoverable through ba_describe / ba_exec.
+        if matches!(spec.name.as_str(), "bake.physics" | "bake.clear") {
+            if let Some(kinds) = props.get_mut("kind").and_then(|p| p["enum"].as_array_mut()) {
+                kinds.retain(|k| k != "RIGID_BODY" && k != "SOFT_BODY");
+            }
+            if let Some(solver) = props.get_mut("solver") {
+                solver["enum"] = json!(["MANTAFLOW", "GPU"]);
+            }
+            props.remove("rigid_preset");
+            props.remove("gpu_cloth");
+            props.remove("gpu_softbody");
+        }
         // Full ba_describe documents custom perspectives and opt-in policies.
         // The open schema accepts them without growing every tools/list.
         let advanced: &[&str] = match spec.name.as_str() {
+            "scene.validate" => &["profile", "suppress"],
             "image.save" => &["raw", "bit_depth"],
-            "render.frame" => &["view", "strict_warnings", "bloom"],
-            "render.contact_sheet" => &["views", "targets", "stats_overlay"],
+            "render.frame" => &["view", "strict_warnings", "bloom", "isolate"],
+            "render.contact_sheet" => &["views", "targets", "stats_overlay", "isolate"],
             "render.sequence" => &["strict_warnings", "farm_calibration", "bloom"],
             "session.open" => &[
                 "no_default_extensions",
@@ -563,6 +577,16 @@ pub fn output_schema(spec: &CommandSpec) -> Value {
     // Optional diagnostics remain discoverable in ba_describe. The projected
     // schema is open, so calls can still return them without growing tools/list.
     if let Some(Value::Object(props)) = root.get_mut("properties") {
+        if spec.name == "scene.validate" {
+            props.remove("suppressed_count");
+            props.remove("suppressed_codes");
+        }
+        if spec.name == "bake.physics" {
+            props.remove("gpu_cloth");
+            props.remove("gpu_softbody");
+            props.remove("solver_used");
+            props.remove("fallback_reason");
+        }
         props.remove("kernel_compile_ms");
         props.remove("device_fallback_reason");
         props.remove("degraded_warnings");
@@ -583,6 +607,7 @@ pub fn output_schema(spec: &CommandSpec) -> Value {
             }
         }
         if matches!(spec.name.as_str(), "bake.physics" | "script.run") {
+            props.remove("rigid_preset");
             props.remove("gpu_wait_ms");
             props.remove("gpu_slot");
         }

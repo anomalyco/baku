@@ -15,8 +15,9 @@ pub mod uv_layout;
 /// Share the script's existing handle table with native scene edits.
 pub(crate) use scene::{
     Handles,
+    animation::action_fcurves,
     guard::{MeshScope, ObjectModeGuard},
-    rna, shader,
+    resolve_material_slot, rna, shader,
     skeleton::read_vertex_weights,
     unit_scale_cm,
 };

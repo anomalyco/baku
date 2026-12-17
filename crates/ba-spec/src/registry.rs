@@ -61,9 +61,18 @@ impl SpecRegistry {
                 | "image.diff"
                 | "export.glb"
                 | "mesh.sculpt_strokes"
+                | "mesh.remesh"
+                | "mesh.boolean"
+                | "mesh.decimate"
+                | "bake.maps"
+                | "mesh.from_buffers"
+                | "mesh.compare"
+                | "mesh.evaluate"
                 | "spatial.clearance"
                 | "spatial.section"
                 | "scene.lint"
+                | "rigid.solve"
+                | "rigid.presets"
         )
     }
 
@@ -77,6 +86,13 @@ impl SpecRegistry {
 
     pub fn names(&self) -> Vec<String> {
         self.specs.keys().cloned().collect()
+    }
+
+    /// CLI aliases backed by script functions, not additional wire commands.
+    pub fn cli_aliases(&self) -> impl Iterator<Item = &CommandSpec> {
+        self.functions
+            .values()
+            .filter(|s| matches!(s.category.as_str(), "cloth" | "softbody"))
     }
 
     pub fn by_category(&self) -> BTreeMap<String, Vec<&CommandSpec>> {

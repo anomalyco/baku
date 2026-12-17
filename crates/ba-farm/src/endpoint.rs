@@ -43,11 +43,11 @@ impl Network {
             .secret_key(key)
             .transport_config(
                 QuicTransportConfig::builder()
-                    .max_concurrent_bidi_streams(1u32.into())
-                    .max_concurrent_uni_streams(2u32.into())
+                    .max_concurrent_bidi_streams(16u32.into())
+                    .max_concurrent_uni_streams(8u32.into())
                     .stream_receive_window((2u32 << 20u32).into())
-                    .receive_window((5u32 << 20u32).into())
-                    .send_window(5 << 20)
+                    .receive_window((16u32 << 20u32).into())
+                    .send_window(16 << 20)
                     .datagram_receive_buffer_size(None)
                     .build(),
             )

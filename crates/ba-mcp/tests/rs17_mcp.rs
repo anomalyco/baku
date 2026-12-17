@@ -1802,6 +1802,38 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
                 );
                 continue;
             }
+            // Advanced controls are covered by full describe. The compact
+            // schema must stay open to them without growing tools/list.
+            let advanced = match (spec.name.as_str(), key.as_str()) {
+                ("bake.physics", "gpu_cloth") => {
+                    Some(json!({"kind":"CLOTH","gpu_cloth":{"preset":"denim"}}))
+                }
+                ("bake.physics", "gpu_softbody") => {
+                    Some(json!({"gpu_softbody":{"preset":"muscle","resolution":6}}))
+                }
+                ("bake.physics", "rigid_preset") => {
+                    Some(json!({"kind":"RIGIDBODY","rigid_preset":"balanced"}))
+                }
+                ("render.frame" | "render.contact_sheet", "isolate") => {
+                    Some(json!({"isolate":["Cube"]}))
+                }
+                ("scene.validate", "profile" | "suppress") => {
+                    Some(json!({"profile":"geometry_only","suppress":["example"]}))
+                }
+                _ => None,
+            };
+            if let Some(args) = advanced {
+                assert!(props.get(&key).is_none());
+                assert_ne!(schema["additionalProperties"], false);
+                for contract in [&schema, &spec.params_schema] {
+                    assert!(
+                        validate_params(&args, contract).is_empty(),
+                        "{}.{key}",
+                        spec.name
+                    );
+                }
+                continue;
+            }
             if spec.name == "render.contact_sheet"
                 && matches!(key.as_str(), "targets" | "stats_overlay")
             {

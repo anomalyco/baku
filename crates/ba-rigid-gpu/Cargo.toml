@@ -1,0 +1,17 @@
+[package]
+name = "ba-rigid-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "GPU rigid body baking for Baku"
+publish = false
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.30"
+anyhow.workspace = true
+wgpu = "30"
+
+[dev-dependencies]
+pollster = "0.4"

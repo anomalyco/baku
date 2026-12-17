@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 ba-ui-rpc = { path = "../ba-ui-rpc" }
+hostname = { version = "0.4", optional = true }
+ba-remote-edit = { path = "../ba-remote-edit", optional = true }
 base64.workspace = true
 memmap2 = { version = "0.9", optional = true }
 ba-farm = { path = "../ba-farm", optional = true }
@@ -30,7 +32,7 @@ serde_json = { workspace = true }
 [features]
 test-hooks = []
 farm = [
-    "dep:memmap2", "dep:ba-farm", "dep:anyhow", "dep:tokio", "dep:tempfile", "dep:sha2",
+    "dep:hostname", "dep:ba-remote-edit", "dep:memmap2", "dep:ba-farm", "dep:anyhow", "dep:tokio", "dep:tempfile", "dep:sha2",
     "ba-protocol/farm", "ba-supervisor/farm", "ba-commands/farm",
 ]
 default = ["script", "farm"]
@@ -38,6 +40,7 @@ default = ["script", "farm"]
 script = ["ba-commands/script"]
 
 [dev-dependencies]
+ba-edit = { path = "../ba-edit" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu", features = ["test-hooks"] }
 ba-test-support = { path = "../ba-test-support" }
 ba-mcp = { path = "../ba-mcp" }

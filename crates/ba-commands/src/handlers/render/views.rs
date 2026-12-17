@@ -1,6 +1,7 @@
 //! Ad hoc perspectives. Use one camera per call (including a whole sheet),
 //! on the renderer replica for GPU work. Never edit a user's camera.
 mod geometry;
+mod metadata;
 use super::{CameraOverride, invalid};
 use crate::handlers::asset::{
     Handles,
@@ -8,23 +9,79 @@ use crate::handlers::asset::{
 };
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
-use glam::{DMat3, DQuat, DVec3};
+use glam::{DMat3, DMat4, DQuat, DVec3};
+pub(super) use metadata::capture;
 use serde_json::Value;
+
+const SENSOR_HEIGHT: f64 = 24.;
 
 #[derive(Debug)]
 pub(super) struct View {
-    location: [f32; 3],
-    rotation: [f32; 4],
-    origin: DVec3,
-    instance_sources: std::collections::HashSet<String>,
-    shared_instancer: Option<String>,
+    pose: Pose,
+    vertical: bool,
     lens: f32,
     near: f32,
     far: f32,
+    origin: DVec3,
+    instance_sources: std::collections::HashSet<String>,
+    shared_instancer: Option<String>,
 }
 
-impl View {
-    pub(super) fn parse(value: &Value, path: &str) -> Result<Self, CommandError> {
+#[derive(Debug)]
+enum Pose {
+    Matrix([f32; 16]),
+    LookAt {
+        location: [f32; 3],
+        target: DVec3,
+        rotation: [f32; 4],
+    },
+}
+
+impl Pose {
+    fn parse(value: &Value, path: &str) -> Result<Self, CommandError> {
+        if value.get("matrix_world").is_some() || value.get("view_matrix").is_some() {
+            let bad = || {
+                invalid(
+                    format!("{path}: invalid or conflicting camera matrix"),
+                    "Use one finite, invertible column-major affine matrix_world or view_matrix (16 numbers), without location, target or up.",
+                )
+            };
+            if ["location", "target", "up"]
+                .iter()
+                .any(|k| value.get(k).is_some())
+                || (value.get("matrix_world").is_some() && value.get("view_matrix").is_some())
+            {
+                return Err(bad());
+            }
+            let inverse = value.get("view_matrix").is_some();
+            let cols = serde_json::from_value::<[f64; 16]>(
+                value[if inverse {
+                    "view_matrix"
+                } else {
+                    "matrix_world"
+                }]
+                .clone(),
+            )
+            .map_err(|_| bad())?;
+            let matrix = DMat4::from_cols_array(&cols);
+            if !matrix.is_finite()
+                || matrix.determinant() == 0.
+                || !matrix.row(3).abs_diff_eq(glam::DVec4::W, 1e-8)
+            {
+                return Err(bad());
+            }
+            let world = if inverse { matrix.inverse() } else { matrix };
+            let world = world.as_mat4();
+            if !world.is_finite() || world.determinant() == 0. || !world.inverse().is_finite() {
+                return Err(bad());
+            }
+            Ok(Self::Matrix(world.to_cols_array()))
+        } else {
+            Self::look_at(value, path)
+        }
+    }
+
+    fn look_at(value: &Value, path: &str) -> Result<Self, CommandError> {
         let vector = |key: &str| {
             serde_json::from_value::<[f64; 3]>(value[key].clone())
                 .ok()
@@ -83,13 +140,42 @@ impl View {
         }
         .normalize();
         let q = DQuat::from_mat3(&DMat3::from_cols(x, z.cross(x), z)).normalize();
+        Ok(Self::LookAt {
+            location: location.as_vec3().to_array(),
+            target,
+            rotation: [q.w, q.x, q.y, q.z].map(|n| n as f32),
+        })
+    }
+}
+
+impl View {
+    pub(super) fn parse(value: &Value, path: &str) -> Result<Self, CommandError> {
+        let pose = Pose::parse(value, path)?;
         let number = |key: &str, default: f64| {
             value
                 .get(key)
                 .map_or(default, |v| v.as_f64().unwrap_or(f64::NAN)) as f32
         };
-        let lens = number("lens", 50.);
+        let vertical = value.get("fov_v").is_some();
+        let lens = if vertical {
+            let angle = value["fov_v"].as_f64().unwrap_or(f64::NAN);
+            if value.get("lens").is_some() || !(0. < angle && angle < 180.) {
+                return Err(invalid(
+                    format!("{path}.fov_v must be between 0 and 180 degrees and replaces lens"),
+                    "Pass fov_v:45 without lens.",
+                ));
+            }
+            (SENSOR_HEIGHT / (2. * (angle.to_radians() * 0.5).tan())) as f32
+        } else {
+            number("lens", 50.)
+        };
         if !lens.is_finite() || lens < 1. {
+            if vertical {
+                return Err(invalid(
+                    format!("{path}.fov_v produces an unsupported lens"),
+                    "Use a vertical FOV above 0 and at most 170.47 degrees (1 mm minimum lens).",
+                ));
+            }
             return Err(invalid(
                 format!("{path}.lens must be at least 1 mm"),
                 format!(
@@ -106,11 +192,12 @@ impl View {
             ));
         }
         Ok(Self {
-            location: location.as_vec3().to_array(),
+            pose,
+            vertical,
             origin: DVec3::ZERO,
             instance_sources: Default::default(),
             shared_instancer: None,
-            rotation: [q.w, q.x, q.y, q.z].map(|n| n as f32),
+
             lens,
             near,
             far,
@@ -317,13 +404,22 @@ impl Drop for TileOrigin {
 }
 
 pub(super) fn validate(p: &Value) -> Result<(), CommandError> {
+    if p.get("isolate").is_some() && p.get("images").is_some() {
+        return Err(invalid(
+            "images cannot be isolated",
+            "Pass isolate only when rendering scene objects.",
+        ));
+    }
     if p.get("targets").is_some() && p.get("views").is_some() {
         return Err(invalid(
             "targets and views are mutually exclusive",
             "Pass one list of target names or explicit views.",
         ));
     }
-    if p["stats_overlay"] == true && (p.get("targets").is_none() || p["label_position"] == "none") {
+    if p["stats_overlay"] == true
+        && ((p.get("targets").is_none() && !super::auto_isolate(p))
+            || p["label_position"] == "none")
+    {
         return Err(invalid(
             "stats_overlay requires targets and visible labels",
             "Pass targets and use label_position above or over.",
@@ -418,9 +514,23 @@ impl<'a> ViewCamera<'a> {
     pub(super) fn aim(&self, view: &View) -> Result<(), CommandError> {
         let ob = self.object.expect("view camera created");
         let cam = self.data.expect("view data created");
-        ob.write("location", Arg::Array(&view.location))
-            .map_err(failed)?;
-        ob.write("rotation_quaternion", Arg::Array(&view.rotation))
+        match &view.pose {
+            Pose::LookAt {
+                location, rotation, ..
+            } => {
+                ob.write("scale", Arg::Array(&[1.; 3])).map_err(failed)?;
+                ob.write("location", Arg::Array(location)).map_err(failed)?;
+                ob.write("rotation_quaternion", Arg::Array(rotation))
+                    .map_err(failed)?;
+            }
+            Pose::Matrix(cols) => ob.write("matrix_world", Arg::Array(cols)).map_err(failed)?,
+        }
+        cam.write(
+            "sensor_fit",
+            Arg::Str(if view.vertical { "VERTICAL" } else { "AUTO" }),
+        )
+        .map_err(failed)?;
+        cam.write("sensor_height", Arg::Num(SENSOR_HEIGHT))
             .map_err(failed)?;
         cam.write("lens", Arg::Num(view.lens.into()))
             .map_err(failed)?;
@@ -453,6 +563,31 @@ impl Drop for ViewCamera<'_> {
     }
 }
 
+/// Reuse the renderer's pose validation and vertical FOV convention without
+/// allocating a Blender camera. Square rasters use sensor width for AUTO fit.
+pub(in crate::handlers) fn software_view(
+    v: &Value,
+) -> Result<(DMat4, f64, f64, f64), CommandError> {
+    let view = View::parse(v, "views")?;
+    let world = match view.pose {
+        Pose::Matrix(cols) => DMat4::from_cols_array(&cols.map(f64::from)),
+        Pose::LookAt {
+            location,
+            rotation: [w, x, y, z],
+            ..
+        } => DMat4::from_rotation_translation(
+            DQuat::from_xyzw(x as f64, y as f64, z as f64, w as f64).normalize(),
+            DVec3::from_array(location.map(f64::from)),
+        ),
+    };
+    Ok((
+        world.inverse(),
+        view.lens as f64 / if view.vertical { SENSOR_HEIGHT } else { 36. },
+        view.near as f64,
+        view.far as f64,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,7 +607,13 @@ mod tests {
                 "view",
             )
             .unwrap();
-            let [w, x, y, z] = view.rotation;
+            let Pose::LookAt {
+                rotation: [w, x, y, z],
+                ..
+            } = view.pose
+            else {
+                panic!()
+            };
             let q = Quat::from_xyzw(x, y, z, w);
             let back = Vec3::from_array(location).normalize();
             assert!((q * Vec3::Z - back).length() < 1e-6);
@@ -482,6 +623,39 @@ mod tests {
                 .unwrap_or(Vec3::Y);
             assert!((q * Vec3::Y - expected).length() < 1e-6);
             assert_eq!((view.lens, view.near, view.far), (50., 0.1, 1000.));
+        }
+    }
+
+    #[test]
+    fn matrix_views_are_finite_invertible_and_unambiguous() {
+        let world = DMat4::from_translation(DVec3::new(1., -5., 2.));
+        for view in [
+            json!({"matrix_world":world.to_cols_array(),"fov_v":60.}),
+            json!({"view_matrix":world.inverse().to_cols_array(),"fov_v":60.}),
+        ] {
+            let view = View::parse(&view, "view").unwrap();
+            let Pose::Matrix(m) = view.pose else { panic!() };
+            assert_eq!(m, world.as_mat4().to_cols_array());
+            assert!((view.lens - 12. * 3_f32.sqrt()).abs() < 1e-5);
+        }
+        let m = world.to_cols_array();
+        for bad in [
+            json!({"matrix_world":[1,2,3]}),
+            json!({"view_matrix":DMat4::ZERO.to_cols_array()}),
+            json!({"view_matrix":DMat4::from_scale(DVec3::new(1.,0.,1.)).to_cols_array()}),
+            json!({"matrix_world":DMat4::from_translation(DVec3::splat(1e100)).to_cols_array()}),
+            json!({"matrix_world":m,"view_matrix":m}),
+            json!({"matrix_world":m,"up":[0,1,0]}),
+            json!({"view_matrix":m,"lens":35,"fov_v":65}),
+            json!({"view_matrix":m,"fov_v":180}),
+            json!({"view_matrix":m,"fov_v":0}),
+            json!({"view_matrix":m,"fov_v":179}),
+        ] {
+            let err = validate(&json!({"views":[bad]})).unwrap_err();
+            assert!(
+                err.message.contains("views[0]") && err.fix_hint.is_some(),
+                "{err:?}"
+            );
         }
     }
 

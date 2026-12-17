@@ -41,6 +41,13 @@ fn usage() {
            -h, --help               Show this help\n",
         env!("BA_BUILD_VERSION")
     );
+    #[cfg(feature = "farm")]
+    println!(
+        "\nFarm broker: ba-daemon (--farm-home | --farm-worker) --resume [OPTIONS]\n\
+           --edit-project DIR       Allow an absolute project directory (repeat to replace the policy list)\n\
+           --read-only              Disable remote project writes for this run\n\
+           --cpu                    Use CPU only (worker only)"
+    );
 }
 
 fn main() {

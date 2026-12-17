@@ -84,6 +84,8 @@ pub enum Invocation {
     /// "ba fluid <presets|solve|bench>": the standalone pure-Rust + WGSL GPU fluid CLI,
     /// answered locally so it never needs a Blender daemon or `libbaku.so`.
     Fluid(Vec<String>),
+    ClothPresets,
+    SoftbodyPresets,
     /// "ba worker join|host|revoke": the render-farm pairing verbs (feature `farm`),
     /// answered before registry dispatch because they are not `ba-spec` commands.
     #[cfg(feature = "farm")]
@@ -107,6 +109,10 @@ pub struct McpArgs {
 }
 
 const MCP_USAGE: &str = "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--edit DIR] [--extensions DIR] [--no-output-schema]";
+
+/// Usage of "ba rigid <presets|solve>": the rigid-body solve verbs route to rigid.solve and
+/// rigid.presets through the session daemon.
+pub const RIGID_USAGE: &str = "Usage: ba rigid <presets|solve> [OPTIONS]\n\nRigid-body solve: same as bake.physics with kind forced to RIGIDBODY (alias RIGID_BODY), to_keyframes true by default.\n  presets                                      list solver quality presets (preview, balanced, quality)\n  solve [--objects NAMES] [--frame_start N] [--frame_end N] [--frame_step N]\n        [--solver AUTO|BULLET|GPU] [--rigid_preset preview|balanced|quality]\n        [--to_keyframes true|false] [--overwrite true|false]\n\nExamples:\n  ba rigid presets\n  ba rigid solve --frame_start 1 --frame_end 48 --solver GPU --rigid_preset preview\n";
 
 /// Usage of `ba worker` (feature `farm`): pairing verbs answered before registry dispatch.
 /// The ticket itself is never a command-line value, so none of these forms takes one.
@@ -385,12 +391,103 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         }
         "session.list" => Invocation::SessionList(rest),
         "extension" | "ext" => Invocation::Extension(rest),
+        "cloth" | "cloth.solve" | "cloth.presets" => {
+            let sub = if command == "cloth" {
+                if rest.is_empty() {
+                    String::new()
+                } else {
+                    rest.remove(0)
+                }
+            } else {
+                command[6..].to_string()
+            };
+            match sub.as_str() {
+                "presets" if rest.is_empty() => Invocation::ClothPresets,
+                "solve" => {
+                    rest.extend([
+                        "--kind".into(),
+                        "CLOTH".into(),
+                        "--solver".into(),
+                        "GPU".into(),
+                    ]);
+                    Invocation::Run {
+                        cmd: "bake.physics".into(),
+                        args: rest,
+                    }
+                }
+                _ => {
+                    return Err(CliError::parse(
+                        "Usage: ba cloth presets | solve [--objects '[\"Coat\"]'] [--gpu_cloth '{\"preset\":\"denim\"}']",
+                    ));
+                }
+            }
+        }
+        "softbody" | "softbody.solve" | "softbody.presets" => {
+            let sub = if command == "softbody" {
+                if rest.is_empty() {
+                    String::new()
+                } else {
+                    rest.remove(0)
+                }
+            } else {
+                command[9..].to_string()
+            };
+            match sub.as_str() {
+                "presets" if rest.is_empty() => Invocation::SoftbodyPresets,
+                "solve" => {
+                    rest.extend(["--kind".into(), "SOFT_BODY".into()]);
+                    if !rest
+                        .iter()
+                        .any(|a| a == "--solver" || a.starts_with("--solver="))
+                    {
+                        rest.extend(["--solver".into(), "AUTO".into()]);
+                    }
+                    Invocation::Run {
+                        cmd: "bake.physics".into(),
+                        args: rest,
+                    }
+                }
+                _ => {
+                    return Err(CliError::parse(
+                        "Usage: ba softbody presets | solve [--objects '[\"Blob\"]'] [--gpu_softbody '{\"preset\":\"flesh\"}'] [--solver AUTO|GPU|BLENDER]",
+                    ));
+                }
+            }
+        }
         "fluid" => Invocation::Fluid(rest),
+        "rigid" => match rest.first().map(String::as_str) {
+            None => Invocation::SubHelp(RIGID_USAGE),
+            Some("solve") => Invocation::Run {
+                cmd: "rigid.solve".into(),
+                args: rest[1..].to_vec(),
+            },
+            Some("presets") => Invocation::Run {
+                cmd: "rigid.presets".into(),
+                args: rest[1..].to_vec(),
+            },
+            Some(_) => Invocation::Run {
+                cmd: "rigid".into(),
+                args: rest,
+            },
+        },
         #[cfg(feature = "farm")]
         "worker" => Invocation::Worker(rest),
         "script" => script_invocation(rest)?,
         "mcp" => Invocation::Mcp(parse_mcp_args(&rest)?),
         "version" => Invocation::Version,
+        "mesh"
+            if rest.first().is_some_and(|s| {
+                matches!(
+                    s.as_str(),
+                    "from_buffers" | "compare" | "evaluate" | "remesh" | "boolean" | "decimate"
+                )
+            }) =>
+        {
+            Invocation::Run {
+                cmd: format!("mesh.{}", rest[0]),
+                args: rest[1..].to_vec(),
+            }
+        }
         "job" => {
             let (sub, tail) = rest.split_first().ok_or_else(|| {
                 CliError::parse(format!("'ba {command}' needs a subcommand"))
@@ -493,6 +590,7 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
         "gpu" => {
             "Usage: ba gpu status | ba [--session NAME] gpu run -- PROGRAM [ARG...]\nRun an external GPU workload in the host queue. Baku renders and fluid solves already queue.\n"
         }
+        "rigid" => RIGID_USAGE,
         "fluid.solve" | "ba.fluid.solve" => concat!(
             "ba fluid solve --scene blood --frames 24 --out-dir /tmp/fluid\n",
             "  Standalone GPU simulation; prints JSON. Choose --preset, --recipe JSON, --res,\n",
@@ -518,6 +616,12 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "  wetting.bake_uv: {out_dir,format,resolution:8..4096,collider,object} for automatic\n",
             "    liquid receivers; corner_uvs can supply UV triples in collider triangle order.\n"
         ),
+        "cloth" => {
+            "Usage: ba cloth presets | solve [bake.physics options]. See ba describe cloth.solve and ba describe bake.physics.\n"
+        }
+        "softbody" => {
+            "Usage: ba softbody presets | solve [bake.physics options]. See ba describe softbody.solve and ba describe bake.physics.\n"
+        }
         "fluid" => concat!(
             "Usage: ba fluid <presets|solve|bench> [OPTIONS]\n\n",
             "Run the standalone pure-Rust + WGSL GPU fluid solver: no Blender daemon, no Python.\n",
@@ -1235,6 +1339,51 @@ mod tests {
     fn worker_is_unknown_without_the_farm_feature() {
         let parsed = parsed_for(&["worker", "join"]);
         assert!(matches!(parsed.invocation, Invocation::Run { ref cmd, .. } if cmd == "worker"));
+    }
+
+    /// "ba rigid ..." routes solve/presets to their registry commands; bare and --help stay
+    /// local usage, and the bare word adds no registry command.
+    #[test]
+    fn rigid_verbs_route_to_registry_commands() {
+        match parsed_for(&["rigid", "presets"]).invocation {
+            Invocation::Run { cmd, args } => {
+                assert_eq!(cmd, "rigid.presets");
+                assert!(args.is_empty());
+            }
+            other => panic!("expected rigid.presets, got {other:?}"),
+        }
+        let solve = [
+            "solve",
+            "--frame_start",
+            "1",
+            "--frame_end",
+            "48",
+            "--solver",
+            "GPU",
+            "--rigid_preset",
+            "preview",
+        ];
+        let mut argv = vec!["rigid"];
+        argv.extend_from_slice(&solve);
+        match parsed_for(&argv).invocation {
+            Invocation::Run { cmd, args } => {
+                assert_eq!(cmd, "rigid.solve");
+                let expected: Vec<String> = solve[1..].iter().map(|s| s.to_string()).collect();
+                assert_eq!(args, expected);
+            }
+            other => panic!("expected rigid.solve, got {other:?}"),
+        }
+        match parsed_for(&["rigid"]).invocation {
+            Invocation::SubHelp(text) => assert!(text.contains("Usage: ba rigid")),
+            other => panic!("expected rigid usage, got {other:?}"),
+        }
+        for help in [&["rigid", "--help"][..], &["rigid", "solve", "--help"][..]] {
+            match parsed_for(help).invocation {
+                Invocation::SubHelp(text) => assert!(text.contains("Usage: ba rigid")),
+                other => panic!("expected rigid help, got {other:?}"),
+            }
+        }
+        assert!(ba_spec::SpecRegistry::find_command("rigid").is_none());
     }
 
     /// "ba fluid ..." is its own invocation, so its verbs never reach registry dispatch: the

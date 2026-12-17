@@ -18,6 +18,7 @@ fn grade(n: i32) -> Op {
     Op::Grade {
         grade: Grade {
             exposure_milli_ev: n,
+            ..Default::default()
         },
     }
 }
@@ -151,7 +152,7 @@ fn p_edit_2_revision_races() {
     property(
         r#gen::tuple((r#gen::usize_range(2..=5), r#gen::i32_range(-500..=500))),
         |cx, (n, ev)| {
-            cx.collect(&format!("{n} writers"));
+            cx.collect(format!("{n} writers"));
             let tmp = tempfile::tempdir().unwrap();
             let p = Project::open(tmp.path()).unwrap();
             p.init(Timeline::default()).unwrap();
@@ -287,7 +288,7 @@ fn p_edit_4_frame_closure() {
         r#gen::i32_range(1..=4),
     ));
     property(cases, |cx, (version, first, step)| {
-        cx.collect(&format!("step {step}"));
+        cx.collect(format!("step {step}"));
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path());
         let times: Vec<_> = (0..4).map(|i| first + i * step).collect();

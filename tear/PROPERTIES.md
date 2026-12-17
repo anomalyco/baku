@@ -35,6 +35,14 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
 
 ## P: native properties
 
+### P-QA isolated renders and policies
+- **P-QA-1** Vary aspect, field of view, literal/glob selection and prior visibility.
+  A hidden or occluded subject fills the center. Replaying its recorded view matrix
+  and vertical FOV reproduces every RGB pixel. Restore flags after success and failure.
+- **P-QA-2** For N bare meshes and a missing texture UV, suppressing no_material
+  accounts for N rows. Adding geometry_only accounts for N+1 and removes the UV
+  error before escalation even when the result limit is zero.
+
 ### P-LINT evaluated scene diagnostics
 - **P-LINT-1** Inject four known defects in each of 100 scenes: a buried mesh (both
   name orders), an animated crossing of known depth and outline, an anisotropic
@@ -180,6 +188,32 @@ The glass test shares its fixture with the legacy P-FLUID-GPU-15.
 - **P-TEX-6** Periodic quilts preserve ramp continuity at the cut and both borders.
 - **P-TEX-7** Tangent normals have unit length within quantization, upward +Y and neutral transparent boundaries.
 
+### P-EVAL-GPU Modifier stack evaluation (`tests/eval_gpu.rs`)
+- **P-EVAL-GPU-1–3** Planar and weighted normals, normalized LBS and rigid dual-quaternion deformation.
+- **P-EVAL-GPU-4–5** Nearest surface projection with signed offset and Catmull-Clark level 1–3 refinement.
+- **P-EVAL-GPU-6–7** Bit-identical frame batches and fail-closed device buffer budgets.
+
+### P-BAKE GPU mesh-map baking (`tests/pbt_bake_gpu.rs`)
+- **P-BAKE-1** A closed box unwrapped into six UV cells covers every texel, with flat tangent normals and outward axis-aligned object normals at each face centre.
+- **P-BAKE-2** Margin padding includes every pixel within the requested px distance of the covered island, never extends past that band, and leaves distant corners uncovered.
+- **P-BAKE-3** Rigid rotations keep tangent normals flat and rotate object-space normals to the transformed face normal.
+- **P-BAKE-4** Positive and negative high surfaces bake signed EXR heights and PNG heights normalized by max(cage_extrusion, max_ray_distance) in the documented range.
+- **P-BAKE-5** Repeating a bake over every map and padded texels is bit-identical, with finite values and matching coverage.
+- **P-BAKE-6** Settings defaults, snake_case Map names, Format names/extensions, validation bounds and rejected unknown fields match the public contract.
+- **P-BAKE-7** Open sky and enclosed receivers yield exact AO, known interior thickness and a finite fully occluded bent normal.
+- **P-BAKE-8** An invalid second command restores overwritten map bytes, removes new files and rolls back Blender image creation.
+
+### P-REMESH GPU remeshing and QEM (`tests/pbt_remesh_gpu.rs`)
+- **P-REMESH-GPU-1** Remeshing closed boxes and spheres in dual-contour and surface-nets modes yields finite, valid, outward-wound closed 2-manifolds.
+- **P-REMESH-GPU-2** Remeshing preserves enclosed volume within voxel-scaled error.
+- **P-REMESH-GPU-3** Symmetric Chamfer distance and maximum surface deviation between input and remesh stay within voxel-scaled bounds.
+- **P-REMESH-GPU-4** Boolean union, difference and intersection match analytic box volumes; union and intersection commute, inclusion-exclusion holds, and smooth union/difference stay within their sharp counterparts' volume bounds.
+- **P-REMESH-GPU-5** Empty boolean results (self/contained difference, disjoint intersection) return `Ok` with an empty mesh.
+- **P-REMESH-GPU-6** Over-budget settings are rejected by remesh and boolean while the default budget succeeds.
+- **P-REMESH-GPU-7** QEM decimation reaches `target_tris` while keeping corner UVs and every UV seam edge.
+- **P-REMESH-GPU-8** Boundary-preserving QEM decimation reaches `target_tris` and keeps the open mesh's boundary edge set.
+- **P-REMESH-GPU-9** Repeated remesh, boolean and decimate calls are bit-identical.
+
 ### P-IMG imaging (`ba-imaging`)
 - **P-IMG-1** Contact sheet: `auto_cols` and sheet dimensions follow the documented formula, every
   tile lands in its cell (solid tiles probed by pixel), labels stay inside their tile, the pixel
@@ -298,6 +332,40 @@ each (`FARM_CASES` and `MBT_RUNS` override the counts). No physical GPU is neede
   successes carry `resultType:"complete"` (discover/list also `ttlMs:0`/`cacheScope:"private"`);
   a valid legacy `initialize` still negotiates without metadata, keeps metadata-free calls, and
   a malformed modern request never changes the era.
+
+### BKU1 remote editing (`tests/pbt_remote_edit.rs`)
+
+Run `cargo test --locked --manifest-path tear/Cargo.toml --test pbt_remote_edit` with the
+same native libraries as P-EDIT. The tests run in-process on CPU. Programs shrink as vectors;
+use `PBT_SEED` or the printed `PBT_REPLAY` token to reproduce a failure.
+
+- **P-REMOTE-WIRE** All eight edit calls and replies, including every edit operation, nested
+  views and signed source frames, preserve typed values, routing and control requirements.
+  Relay changes the correlation ID and preserves the payload. Truncated streams and wrong IDs fail.
+- **P-REMOTE-LIMITS** Bound names in UTF-8 bytes, project counts, poster sizes, dimensions,
+  pixel count and encoded bytes. Reject unknown operation tags and inconsistent raw lengths.
+  Exercise the largest legal RGBA frame with metadata alone.
+- **P-REMOTE-ROOT** Duplicate nested layouts in two roots, exact byte budgets, regular files,
+  and on Unix replacing a directory with a link. The competing-writers regression checks
+  one commit, one conflict, idempotent replay and withdrawal at the final lease.
+- **M-REMOTE-SLOTS** Compare every acceptance and preemption with four independent high-water
+  marks (two connections × two slots), including zero, duplicates, invalid slots and `u64::MAX`.
+- **M-REMOTE-LRU** Compare hits and final contents with an ordered list, recomputing retained
+  bytes after every step. Vary one cache-key field at a time, replace entries, refresh hits,
+  skip oversized writes and evict multiple frames.
+- **M-REMOTE-EDIT** Eight generated histories plus a pinned trace drive `Registry::handle` via
+  BKU1 with two temporary 32×16 projects sharing shot and take names. After each step compare
+  both snapshots and both on-disk heads with independent revision, pick and retake models.
+  Check replayed receipts, revision conflicts, viewer and read-only denials, conditional
+  snapshots, prefetch and duplicate generations. Compare decoded source pictures pixel by
+  pixel (exact RGB, RGBA and PNG; JPEG within three codes).
+
+### P-EDIT-GPU linear mastering (`tests/pbt_edit_gpu.rs`)
+
+- **P-EDIT-GPU-1** Every sRGB code round trips. Dissolves and dips preserve endpoints; invalid budgets and rasters fail.
+- **P-EDIT-GPU-2** Neutral AgX ramps are monotone. Normalized bloom preserves constant radiance and a high threshold is a no-op.
+- **P-EDIT-GPU-3** Two native readbacks in reverse order match CPU to one code across grades and odd sizes; repeating each frame is exact. Skips without hardware.
+
 
 ### P-EDIT portable editing, frame reuse and delivery (`tests/pbt_edit.rs`)
 
@@ -479,3 +547,14 @@ length projection, swept segment checks and repeatable output on one device.
 - `P-SCENE-WATCH` (`tests/pbt_scene_watch.rs`): reconstruct visible scene state through adds, transforms, deformations, removals and visibility changes; each distinct mesh appears on the wire once per subscription.
 - `P-PLAYBACK-PACK` (`tests/pbt_scene_watch.rs`): random chunk boundaries, transform and visibility reconstruction, padding and malformed section offsets.
 - `P-WATCH-PLAYBACK` (`tests/pbt_scene_watch.rs`): late and slow cursors see complete geometry and current layout across reused buffers and coalesced seeks.
+
+### Indexed meshes and evaluated comparisons (`tests/pbt_mesh_buffers.rs`)
+
+- **P-MESH-BUFFERS-1**: randomized triangle soups, Uint16 and Uint32 indexing,
+  axis changes, normals, UV expansion, byte colors and typed attributes agree
+  with Blender bulk readback. Invalid buffers leave the ID counts unchanged
+  with the outer script transaction disabled.
+- **P-MESH-COMPARE-1**: identity, symmetry, plane-normal translations, exact
+  orthographic pixel shifts and timeline restoration.
+- **P-MESH-COMPARE-2**: isolated displacement and threshold / transverse
+  crossing transitions for POINT and FACE regions, including pre-existing events.

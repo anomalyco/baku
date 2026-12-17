@@ -901,6 +901,8 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
             Ok(())
         })
     })?;
+    let mut policy = crate::handlers::scene::Suppression::new(params);
+    policy.count_materials(ctx.engine, params)?;
     let snapshot = scan.save.take();
     let frames = scan.samples.clone();
     // Flush joints are useful for review, but never count as defects,
@@ -908,6 +910,7 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     let (mut seams, mut findings): (Vec<_>, Vec<_>) = scan
         .findings()
         .into_iter()
+        .filter(|row| policy.keep(row["kind"].as_str().unwrap_or_default()))
         .partition(|row| row["severity"] == "info");
     let errors = findings.iter().filter(|r| r["severity"] == "error").count();
     let warnings = findings.len() - errors;
@@ -927,6 +930,7 @@ pub(super) fn handle(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     }
     let mut result =
         json!({"ok":ok,"errors":errors,"warnings":warnings,"frames":frames,"findings":findings});
+    policy.receipt(&mut result);
     if !seams.is_empty() {
         result["seams"] = Value::Array(seams);
     }

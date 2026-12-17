@@ -145,6 +145,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "ba-bake-gpu"
+version = "0.7.4"
+dependencies = [
+ "anyhow",
+ "bevy_mikktspace",
+ "bytemuck",
+ "exr",
+ "glam",
+ "png",
+ "pollster",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "wgpu",
+]
+
+[[package]]
 name = "ba-bench"
 version = "0.7.4"
 dependencies = [
@@ -164,6 +181,7 @@ name = "ba-cli"
 version = "0.7.4"
 dependencies = [
  "anyhow",
+ "ba-cloth-gpu",
  "ba-edit",
  "ba-ext",
  "ba-fluid-gpu",
@@ -195,13 +213,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "ba-cloth-gpu"
+version = "0.7.4"
+dependencies = [
+ "ba-fluid-gpu",
+ "bytemuck",
+ "glam",
+ "serde",
+ "wgpu",
+]
+
+[[package]]
 name = "ba-commands"
 version = "0.7.4"
 dependencies = [
  "anyhow",
+ "ba-bake-gpu",
  "ba-bl-ops",
+ "ba-cloth-gpu",
  "ba-commands",
  "ba-edit",
+ "ba-eval-gpu",
  "ba-ext",
  "ba-fluid",
  "ba-fluid-gpu",
@@ -210,6 +242,8 @@ dependencies = [
  "ba-imaging",
  "ba-mcp",
  "ba-protocol",
+ "ba-remesh-gpu",
+ "ba-rigid-gpu",
  "ba-spec",
  "ba-supervisor",
  "base64 0.22.1",
@@ -246,18 +280,21 @@ version = "0.7.4"
 dependencies = [
  "anyhow",
  "ba-commands",
+ "ba-edit",
  "ba-ext",
  "ba-farm",
  "ba-fluid-gpu",
  "ba-imaging",
  "ba-mcp",
  "ba-protocol",
+ "ba-remote-edit",
  "ba-spec",
  "ba-supervisor",
  "ba-test-support",
  "ba-ui-rpc",
  "base64 0.22.1",
  "blender-sys",
+ "hostname",
  "image",
  "libc",
  "memmap2",
@@ -277,15 +314,19 @@ dependencies = [
  "ba-frames",
  "ba-imaging",
  "blake3",
+ "bytemuck",
  "ebur128",
  "exr",
  "flate2",
  "font8x8",
+ "glam",
  "hound",
  "image",
  "libc",
  "libloading 0.9.1",
  "libm",
+ "pollster",
+ "rayon",
  "realfft",
  "rustfft",
  "serde",
@@ -293,7 +334,9 @@ dependencies = [
  "sha2 0.10.9",
  "symphonia",
  "tempfile",
+ "wgpu",
  "wide",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -308,6 +351,17 @@ dependencies = [
  "image",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "ba-eval-gpu"
+version = "0.7.4"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "glam",
+ "pollster",
+ "wgpu",
 ]
 
 [[package]]
@@ -483,6 +537,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "ba-remesh-gpu"
+version = "0.7.4"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "glam",
+ "pollster",
+ "rayon",
+ "wgpu",
+]
+
+[[package]]
+name = "ba-remote-edit"
+version = "0.7.4"
+dependencies = [
+ "anyhow",
+ "ba-edit",
+ "ba-ui-rpc",
+ "blake3",
+ "bytes",
+ "exr",
+ "hound",
+ "image",
+ "jpeg-encoder",
+ "png",
+ "rayon",
+ "serde",
+ "serde_json",
+ "symphonia",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "ba-rigid-gpu"
+version = "0.7.4"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "glam",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "ba-spec"
 version = "0.7.4"
 dependencies = [
@@ -577,6 +676,12 @@ name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
+name = "bevy_mikktspace"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bff34eb29ff4b8a8688bc7299f14fb6b597461ca80fec03ed7d22939ab33e48f"
 
 [[package]]
 name = "binary-merge"
@@ -1831,6 +1936,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hostname"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "617aaa3557aef3810a6369d0a99fac8a080891b68bd9f9812a1eeda0c0730cbd"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "windows-link",
+]
+
+[[package]]
 name = "hound"
 version = "3.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2111,6 +2227,7 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "exr",
  "image-webp",
  "moxcms",
  "num-traits",
@@ -2562,6 +2679,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "jpeg-encoder"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b454d911ac55068f53495488d8ccd0646eaa540c033a28ee15b07838afafb01f"
 
 [[package]]
 name = "js-sys"

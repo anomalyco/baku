@@ -1,0 +1,15 @@
+[package]
+name = "ba-eval-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "GPU mesh evaluation for Baku"
+publish = false
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.30"
+anyhow.workspace = true
+wgpu = "30"
+pollster = "0.4"

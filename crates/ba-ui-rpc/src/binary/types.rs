@@ -2,6 +2,14 @@ use super::*;
 use std::collections::BTreeMap;
 
 variants!(Call {
+    0x20 => EditPeers {},
+    0x21 => EditListProjects {},
+    0x22 => EditSnapshot { project_id: String, since_rev: Option<u64> },
+    0x23 => EditFrame { project_id: String, shot: String, take: String, source_frame: i32, max_width: u32, max_height: u32, format: u8, slot: u8, generation: u64, prefetch: bool, client_id:u64 },
+    0x24 => EditApply { project_id: String, expected_rev: u64, client_op_id: String, op: EditOp },
+    0x25 => EditBuild { project_id: String, expected_rev: u64 },
+    0x26 => EditBuildStatus { project_id: String },
+    0x27 => EditPeerNames {},
     1 => List{},
     2 => Watch { session: String, interval_ms: u32 },
     3 => Snapshot { session: String },
@@ -16,7 +24,15 @@ variants!(Call {
 impl Call {
     pub fn session(&self) -> Option<&str> {
         match self {
-            Self::List {} => None,
+            Self::List {}
+            | Self::EditPeers {}
+            | Self::EditPeerNames {}
+            | Self::EditListProjects {}
+            | Self::EditSnapshot { .. }
+            | Self::EditFrame { .. }
+            | Self::EditApply { .. }
+            | Self::EditBuild { .. }
+            | Self::EditBuildStatus { .. } => None,
             Self::Watch { session, .. }
             | Self::Snapshot { session }
             | Self::Preview { session, .. }
@@ -29,9 +45,18 @@ impl Call {
         }
     }
     pub fn requires_control(&self) -> bool {
-        matches!(self, Self::SetFrame { .. } | Self::ExtInvoke { .. })
+        matches!(
+            self,
+            Self::SetFrame { .. }
+                | Self::ExtInvoke { .. }
+                | Self::EditApply { .. }
+                | Self::EditBuild { .. }
+        )
     }
     pub(super) fn valid(&self) -> bool {
+        if self.is_edit() {
+            return self.valid_edit();
+        }
         if self
             .session()
             .is_some_and(|s| s.is_empty() || s.contains('\0'))
@@ -119,6 +144,14 @@ impl Wire for Control {
     }
 }
 variants!(Response {
+    0xa0 => EditPeers { peers: Vec<String> },
+    0xa1 => EditListProjects { projects: Vec<EditCard> },
+    0xa2 => EditSnapshot { snapshot: Option<EditView> },
+    0xa3 => EditFrame { width: u32, height: u32, format: u8, source_frame: i32, slot: u8, generation: u64, byte_len:u32 },
+    0xa4 => EditApply { new_rev: u64, op: EditOp },
+    0xa5 => EditBuild { job: EditJob },
+    0xa6 => EditBuildStatus { job: EditJob },
+    0xa7 => EditPeerNames { names: Vec<EditPeer> },
     0x80 => Error { code: String, message: String, fix_hint: String },
     0x81 => Heartbeat{},
     0x82 => List { sessions: Vec<Session> },

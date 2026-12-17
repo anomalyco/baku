@@ -269,5 +269,6 @@ fn round_bbox(bbox: &Value) -> Value {
 
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("mesh.bmesh_ops", handle_bmesh_ops);
+    reg.register("mesh.from_buffers", super::mesh_buffers::handle);
     reg.register("mesh.sculpt_strokes", super::mesh_sculpt::handle);
 }

@@ -6,9 +6,8 @@ license = "GPL-3.0-or-later"
 publish = false
 description = "tear tests of Baku: model-based tests of real ba-daemon sessions (the host binary) and tear-pbt properties (cargo test)"
 
-# Not in the root workspace: tear-host and tear-pbt come from the tear repository, and
-# tear-pbt turns on serde_json's preserve_order, which would change the root workspace's test
-# builds against production. Run with tear/run.sh (MBT) and tear/check.sh (PBT + a short MBT run).
+# Keep Tear's git dependencies out of the production workspace.
+# Run with tear/run.sh (MBT) and tear/check.sh (PBT + a short MBT run).
 [workspace]
 
 [[bin]]
@@ -21,7 +20,7 @@ ba-spec = { path = "../crates/ba-spec" }
 ba-supervisor = { path = "../crates/ba-supervisor" }
 ba-imaging = { path = "../crates/ba-imaging" }
 ba-test-support = { path = "../crates/ba-test-support" }
-tear-host = { git = "https://github.com/anomalyco/tear.git", rev = "3b20f144e30b6e1313cbc2bce7d91d046167411c" }
+tear-host = { git = "https://github.com/anomalyco/tear.git", rev = "2819cc4306fc6b4ab7eed94ee475fbc4493043df" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
@@ -30,9 +29,15 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # Crates that link libbaku.so are test-only so the host binary stays small.
 [dev-dependencies]
 ba-ui-rpc = { path = "../crates/ba-ui-rpc" }
+ba-remote-edit = { path = "../crates/ba-remote-edit" }
 ba-edit = { path = "../crates/ba-edit" }
 ba-fluid-gpu = { path = "../crates/ba-fluid-gpu", features = ["test-hooks"] }
 ba-hair-gpu = { path = "../crates/ba-hair-gpu" }
+ba-rigid-gpu = { path = "../crates/ba-rigid-gpu" }
+ba-eval-gpu = { path = "../crates/ba-eval-gpu" }
+ba-bake-gpu = { path = "../crates/ba-bake-gpu" }
+ba-cloth-gpu = { path = "../crates/ba-cloth-gpu" }
+ba-remesh-gpu = { path = "../crates/ba-remesh-gpu" }
 glam = "0.30"
 ba-frames = { path = "../crates/ba-frames" }
 blender-sys = { path = "../crates/blender-sys" }
@@ -54,7 +59,7 @@ ba-mcp = { path = "../crates/ba-mcp" }
 psychoscript-std = { version = "=0.8.0", default-features = false, features = ["modules"] }
 ba-cli = { path = "../crates/ba-cli", features = ["test-hooks"] }
 sha2 = "0.10"
-tear-pbt = { git = "https://github.com/anomalyco/tear.git", rev = "3b20f144e30b6e1313cbc2bce7d91d046167411c" }
+tear-pbt = { git = "https://github.com/anomalyco/tear.git", rev = "2819cc4306fc6b4ab7eed94ee475fbc4493043df" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 regex-lite = "0.1"
 ufbx-write = { path = "../crates/ufbx-write" }

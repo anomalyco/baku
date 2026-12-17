@@ -236,6 +236,15 @@ mod library_paths;
 #[path = "matrix_normalize_matches_stock.rs"]
 mod matrix_normalize_matches_stock;
 #[cfg(feature = "script")]
+#[path = "mesh_buffers.rs"]
+mod mesh_buffers;
+#[cfg(feature = "script")]
+#[path = "mesh_evaluate.rs"]
+mod mesh_evaluate;
+#[cfg(feature = "script")]
+#[path = "mesh_remesh.rs"]
+mod mesh_remesh;
+#[cfg(feature = "script")]
 #[path = "mirror_fences.rs"]
 mod mirror_fences;
 #[cfg(feature = "script")]
@@ -268,6 +277,9 @@ mod persistent_render_scene_ops;
 #[cfg(feature = "script")]
 #[path = "pilot_bugs.rs"]
 mod pilot_bugs;
+#[cfg(feature = "script")]
+#[path = "qa_views.rs"]
+mod qa_views;
 #[cfg(feature = "script")]
 #[path = "raw_image.rs"]
 mod raw_image;
@@ -332,6 +344,9 @@ mod renderer_drift;
 #[cfg(feature = "script")]
 #[path = "rig_armature.rs"]
 mod rig_armature;
+#[cfg(feature = "script")]
+#[path = "rigid_gpu.rs"]
+mod rigid_gpu;
 #[cfg(feature = "script")]
 #[path = "rigidbody_bake.rs"]
 mod rigidbody_bake;
@@ -535,3 +550,11 @@ fn all_test_files_are_registered_in_integration_rs() {
         unregistered
     );
 }
+
+#[cfg(feature = "script")]
+#[path = "cloth_gpu.rs"]
+mod cloth_gpu;
+
+#[cfg(feature = "script")]
+#[path = "softbody_gpu.rs"]
+mod softbody_gpu;

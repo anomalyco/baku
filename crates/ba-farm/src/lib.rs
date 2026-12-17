@@ -4,6 +4,7 @@
 use {log as _, tracing as _};
 
 pub mod broker;
+pub mod channels;
 pub mod endpoint;
 pub mod home;
 pub mod invite;

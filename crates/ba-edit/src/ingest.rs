@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ba_frames::{key, sha256};
 use hound::WavReader;
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{BufRead, BufReader, Cursor, Read, Seek},
     path::Path,
 };
@@ -66,7 +66,7 @@ pub(crate) fn inspect(p: &Project, file: &Path) -> Result<Wave> {
 }
 
 pub(crate) fn pinned(p: &Project, file: &Path, hash: &str) -> Result<Vec<f32>> {
-    let bytes = fs::read(file)?;
+    let bytes = p.read_local(file, usize::MAX)?;
     ensure!(sha256(&bytes) == hash, "changed audio: {}", file.display());
     if let Some(wav) = native(&mut Cursor::new(&bytes))? {
         return Ok(sound::decode_with_channels(wav)?.pcm);

@@ -99,6 +99,17 @@ fn dispatch(argv: &[String]) -> i32 {
         Invocation::SessionList(list) => run_session_list(&globals, &list),
         Invocation::Observe(args) => observe::run(&globals, &args),
         Invocation::Extension(list) => extension_cmd::run(&globals, &list),
+        Invocation::ClothPresets => {
+            output::print_json(&serde_json::json!(ba_cloth_gpu::PRESETS), globals.pretty);
+            0
+        }
+        Invocation::SoftbodyPresets => {
+            output::print_json(
+                &serde_json::json!(ba_cloth_gpu::softbody::PRESETS),
+                globals.pretty,
+            );
+            0
+        }
         Invocation::Fluid(list) => fluid_cmd::run(&globals, &list),
         #[cfg(feature = "farm")]
         Invocation::Worker(list) => worker::run(&globals, &list),

@@ -8,9 +8,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 pub const PROJECT_SCHEMA: &str = "baku.project/1";
+
+const HEAD_LIMIT: usize = 16 << 20;
+const RECORD_LIMIT: usize = 64 << 20;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", deny_unknown_fields)]
@@ -81,6 +85,10 @@ pub enum Op {
     Grade { grade: Grade },
     #[serde(rename = "mastering.set")]
     Mastering { mastering: Mastering },
+    /// A cut-local flag stored as the reserved note `retake:<shot>`.
+    /// Anchored to the first placement or `u32::MAX` for unplaced shots.
+    #[serde(rename = "retake")]
+    Retake { shot: String, flagged: bool },
     #[serde(rename = "note.add")]
     Note {
         id: String,
@@ -248,7 +256,10 @@ enum Action {
 
 #[derive(Clone, Debug)]
 pub struct Project {
+    pub(crate) gpu: bool,
     pub(crate) root: PathBuf,
+    pub(crate) root_handle: Arc<File>,
+    pub(crate) read_limit: u64,
     pub(crate) state: PathBuf,
     pub(crate) store: ba_frames::Store,
 }
@@ -274,9 +285,29 @@ impl Project {
         let state = root.join(".baku-edit");
         let store = ba_frames::Store::from_env()
             .unwrap_or_else(|| ba_frames::Store::new(state.join("source")));
-        let project = Self { root, state, store };
+        let project = Self {
+            root_handle: Arc::new(scoped::open_root(&root)?),
+            read_limit: u64::MAX,
+            root,
+            state,
+            store,
+            gpu: true,
+        };
         project.check_layout()?;
         Ok(project)
+    }
+    /// Broker bindings keep build caches inside the registered directory.
+    /// Limit scoped reads even in downstream native audio and picture code.
+    pub fn for_remote(mut self) -> Result<Self> {
+        self.store = ba_frames::Store::new(self.local(self.state.join("source"))?);
+        self.read_limit = 64 << 20;
+        Ok(self)
+    }
+
+    /// Disable hardware probing for CPU-only workers. This is not persisted.
+    pub fn with_gpu(mut self, enabled: bool) -> Self {
+        self.gpu = enabled;
+        self
     }
     pub fn with_store(mut self, store: ba_frames::Store) -> Self {
         self.store = store;
@@ -365,8 +396,16 @@ impl Project {
         self.root.join("history/prepared.json")
     }
 
+    fn load_local<T: DeserializeOwned>(&self, path: &Path, limit: usize) -> Result<T> {
+        Ok(serde_json::from_slice(&self.read_local(path, limit)?)?)
+    }
+
+    fn stored_head(&self) -> Result<Summary> {
+        self.load_local(&self.document(), HEAD_LIMIT)
+    }
+
     fn record(&self, revision: u64) -> Result<Record> {
-        let record: Record = load(&self.revision_file(revision)?)?;
+        let record: Record = self.load_local(&self.revision_file(revision)?, RECORD_LIMIT)?;
         ensure!(
             record.head.revision == revision
                 && record.head.schema == PROJECT_SCHEMA
@@ -390,7 +429,8 @@ impl Project {
                 return Err(e.into());
             }
             ensure!(
-                fs::read(&file)? == fs::read(self.pending())?,
+                self.read_local(&file, RECORD_LIMIT)?
+                    == self.read_local(&self.pending(), RECORD_LIMIT)?,
                 "committed revision collision"
             );
         }
@@ -399,7 +439,7 @@ impl Project {
             let replay = self.replay(&rev.op_id)?;
             if replay.try_exists()? {
                 ensure!(
-                    load::<u64>(&replay)? == rev.revision,
+                    self.load_local::<u64>(&replay, 32)? == rev.revision,
                     "operation index collision"
                 );
             } else {
@@ -413,14 +453,15 @@ impl Project {
     /// The single replacement of project.json is the commit point. A crash
     /// either leaves the old head or installs the exact prepared head.
     fn lease(&self) -> Result<File> {
+        self.verify_root()?;
         let lock = ba_frames::lock(&self.local(self.state.join("lock"))?)?;
         // A handle can outlive a relocation, or wait for another writer.
         // Recheck journal paths with the lease held, before recovery.
         self.check_layout()?;
         if self.pending().try_exists()? {
-            let record: Record = load(&self.pending())?;
+            let record: Record = self.load_local(&self.pending(), RECORD_LIMIT)?;
             let head = if self.document().try_exists()? {
-                Some(load::<Summary>(&self.document())?)
+                Some(self.stored_head()?)
             } else {
                 None
             };
@@ -436,7 +477,7 @@ impl Project {
     }
 
     fn read_locked(&self) -> Result<Summary> {
-        let mut head: Summary = load(&self.document())?;
+        let mut head = self.stored_head()?;
         ensure!(
             head == self.record(head.revision)?.head,
             "project modified outside revision authority"
@@ -457,7 +498,7 @@ impl Project {
             head = step.head;
         }
         if saved != head.revision {
-            json(&self.document(), &head)?;
+            ba_frames::atomic(&self.document(), &Self::encode_head(&head)?)?;
         }
         Ok(head)
     }
@@ -468,6 +509,19 @@ impl Project {
     pub fn catalog(&self) -> Result<Catalog> {
         Ok(self.summary()?.catalog)
     }
+    /// Resolve just the active cut named by the stored project.json. This
+    /// never takes a writer lease, replays history, repairs or writes files.
+    /// The catalog and immutable pages are content-checked; this is not a
+    /// check that the stored revision is the latest journal entry.
+    pub fn inspect(&self) -> Result<Timeline> {
+        let head = self.stored_head()?;
+        ensure!(
+            head.schema == PROJECT_SCHEMA && head.root == content_id(&head.catalog)?,
+            "invalid project head"
+        );
+        self.resolve(&head.catalog, &head.catalog.active, head.revision)
+    }
+
     pub fn snapshot(&self) -> Result<Timeline> {
         let h = self.summary()?;
         self.resolve(&h.catalog, &h.catalog.active, h.revision)
@@ -555,21 +609,68 @@ impl Project {
         })
     }
 
+    fn encode_head(head: &Summary) -> Result<Vec<u8>> {
+        let data = serde_json::to_vec_pretty(head)?;
+        ensure!(data.len() <= HEAD_LIMIT, "project head exceeds byte limit");
+        Ok(data)
+    }
+
     fn commit(&self, record: Record) -> Result<Revision> {
         ensure!(
             !self.revision_file(record.head.revision)?.try_exists()?,
             "revision already committed"
         );
-        json(&self.pending(), &record)?;
-        json(&self.document(), &record.head)?;
+        // Do not install metadata a subsequent bounded read would reject.
+        let head = Self::encode_head(&record.head)?;
+        let prepared = serde_json::to_vec_pretty(&record)?;
+        ensure!(
+            prepared.len() <= RECORD_LIMIT,
+            "revision exceeds byte limit"
+        );
+        ba_frames::atomic(&self.pending(), &prepared)?;
+        ba_frames::atomic(&self.document(), &head)?;
         self.finish(&record)?;
         Ok(record.delta.committed)
     }
 
     pub fn apply(&self, expected_revision: u64, op_id: &str, ops: Vec<Op>) -> Result<Revision> {
-        ensure!(!ops.is_empty(), "empty batch");
-        self.transact(expected_revision, op_id, Action::Apply(ops))
+        self.apply_while(expected_revision, op_id, ops, || true)
     }
+
+    /// Re-check a live grant under the final writer lease, after any
+    /// expensive page construction and before the journal commit point.
+    pub fn apply_while(
+        &self,
+        expected_revision: u64,
+        op_id: &str,
+        ops: Vec<Op>,
+        allowed: impl Fn() -> bool,
+    ) -> Result<Revision> {
+        ensure!(!ops.is_empty(), "empty batch");
+        self.transact_while(expected_revision, op_id, Action::Apply(ops), None, allowed)
+    }
+
+    /// Apply operations resolved from a stable wire request. The caller must
+    /// include the entire edit in `request`: a retry can resolve a loose take
+    /// to its sealed reel, so the resolved operations do not identify it.
+    pub fn apply_resolved(
+        &self,
+        expected_revision: u64,
+        op_id: &str,
+        request: &[u8],
+        ops: Vec<Op>,
+        allowed: impl Fn() -> bool,
+    ) -> Result<Revision> {
+        ensure!(!ops.is_empty(), "empty batch");
+        self.transact_while(
+            expected_revision,
+            op_id,
+            Action::Apply(ops),
+            Some(request),
+            allowed,
+        )
+    }
+
     pub fn undo(&self, expected_revision: u64, op_id: &str) -> Result<Revision> {
         self.transact(expected_revision, op_id, Action::Undo)
     }
@@ -598,7 +699,7 @@ impl Project {
         if !replay.try_exists()? {
             return Ok(None);
         }
-        let revision = load(&replay)?;
+        let revision: u64 = self.load_local(&replay, 32)?;
         ensure!(revision <= tip, "operation beyond committed history");
         let old = self.record(revision)?;
         ensure!(
@@ -612,8 +713,22 @@ impl Project {
     /// revisions, not a mutable cursor. A bookmark doesn't consume a Cmd+Z
     /// or discard redo. Restoring one is a normal, undoable branch edit.
     fn transact(&self, expected: u64, id: &str, action: Action) -> Result<Revision> {
+        self.transact_while(expected, id, action, None, || true)
+    }
+    fn transact_while(
+        &self,
+        expected: u64,
+        id: &str,
+        action: Action,
+        wire_request: Option<&[u8]>,
+        allowed: impl Fn() -> bool,
+    ) -> Result<Revision> {
+        ensure!(allowed(), "project access revoked");
         catalog::valid_id(id)?;
-        let request = content_id(&(expected, id, &action))?;
+        let request = match wire_request {
+            Some(bytes) => content_id(&("baku.edit/apply-resolved/1", expected, id, bytes))?,
+            None => content_id(&(expected, id, &action))?,
+        };
         let mut lease = self.lease()?;
         let base = self.read_locked()?;
         if let Some(receipt) = self.replayed(id, &request, base.revision)? {
@@ -702,6 +817,7 @@ impl Project {
             target,
             ops,
         };
+        ensure!(allowed(), "project access revoked");
         let result = self.commit(Record {
             before: Some(content_id(&base)?),
             request,
@@ -772,5 +888,170 @@ impl Project {
             .take(limit)
             .map(|rev| Ok(self.record(rev + 1)?.delta))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn project() -> Result<(tempfile::TempDir, Project)> {
+        let dir = tempfile::tempdir()?;
+        let project = Project::open(dir.path())?;
+        project.init(serde_json::from_value(json!({
+            "schema": SCHEMA, "rate": [24, 1], "canvas": [64, 64],
+            "shots": {
+                "s": {"pick":"a","takes":{
+                    "a":{"available":[0,20],"source":{"kind":"solid","rgb":[0,0,0]}},
+                    "b":{"available":[0,20],"source":{"kind":"solid","rgb":[1,2,3]}}
+                }},
+                "unused":{"pick":"a","takes":{
+                    "a":{"available":[-4,5],"source":{"kind":"solid","rgb":[0,0,0]}}
+                }}
+            },
+            "clips":[{"id":"first","shot":"s","at":[0,4],"source_in":2},
+                     {"id":"repeat","shot":"s","at":[4,9]}]
+        }))?)?;
+        Ok((dir, project))
+    }
+
+    #[test]
+    fn inspect_reads_only_the_stored_cut_and_immutable_pages() -> Result<()> {
+        let (_dir, p) = project()?;
+        p.apply(
+            0,
+            "second-cut",
+            serde_json::from_value(json!([
+                {"op":"timeline.add","id":"other","copy_from":"main"},
+                {"op":"timeline.select","id":"other"},
+                {"op":"take.pick","shot":"s","take":"b"}
+            ]))?,
+        )?;
+        let stored = fs::read(p.document())?;
+        let head = p.stored_head()?;
+        p.apply(1, "newer", vec![Op::Select { id: "main".into() }])?;
+        fs::write(p.document(), &stored)?;
+        fs::rename(&p.state, p.root.join("offline"))?;
+        fs::write(p.pending(), b"not a journal entry")?;
+        let read = Project::open(p.document())?.inspect()?;
+        assert_eq!((read.revision, read.name.as_str()), (1, "other"));
+        assert_eq!(read.shots["s"].pick, "b");
+        assert!(!p.state.exists());
+        assert_eq!(fs::read(p.pending())?, b"not a journal entry");
+        assert_eq!(fs::read(p.document())?, stored);
+
+        let shot = p
+            .root
+            .join(format!("history/shots/{}.json", head.catalog.shots["s"]));
+        fs::write(shot, serde_json::to_vec(&read.shots["s"])?)?;
+        assert!(
+            p.inspect()
+                .unwrap_err()
+                .to_string()
+                .contains("damaged shots")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_take_add_replays_after_sealing() -> Result<()> {
+        let (dir, p) = project()?;
+        image::RgbImage::new(64, 64).save(dir.path().join("review.png"))?;
+        let mut loose = p.inspect()?.shots["s"].takes["a"].clone();
+        loose.available = [0, 1];
+        loose.source = Source::Png {
+            images: PngImages::List(vec!["review.png".into()]),
+            range: None,
+        };
+        let add = |media| {
+            vec![Op::Add {
+                shot: "s".into(),
+                take: "review".into(),
+                media,
+            }]
+        };
+        let request = b"take.add:s:review:review";
+        let receipt = p.apply_resolved(0, "add", request, add(loose), || true)?;
+
+        let p = Project::open(dir.path())?;
+        let sealed = p.inspect()?.shots["s"].takes["review"].clone();
+        assert!(matches!(sealed.source, Source::Reel { .. }));
+        let retry = |wire: &[u8]| p.apply_resolved(0, "add", wire, add(sealed.clone()), || true);
+        assert_eq!(retry(request)?, receipt);
+        assert_eq!(
+            retry(b"take.add:s:review:other").unwrap_err().to_string(),
+            "idempotency key reused with different request"
+        );
+        assert_eq!(p.summary()?.revision, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_reads_cover_inspection_and_apply() -> Result<()> {
+        let (_dir, p) = project()?;
+        let mut head = p.stored_head()?;
+        head.root.clear();
+        json(&p.document(), &head)?;
+        assert!(p.inspect().is_err());
+        File::create(p.document())?.set_len(HEAD_LIMIT as u64 + 1)?;
+        let op = Op::Select { id: "main".into() };
+        for e in [
+            p.inspect().unwrap_err(),
+            p.apply(0, "oversize", vec![op]).unwrap_err(),
+        ] {
+            assert!(e.to_string().contains("byte limit"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retake_is_an_undoable_cut_local_marker() -> Result<()> {
+        let (_dir, p) = project()?;
+        let mark = |shot: &str, flagged| Op::Retake {
+            shot: shot.into(),
+            flagged,
+        };
+        assert!(p.apply(0, "missing", vec![mark("no", true)]).is_err());
+        let note = |id: &str| Op::Note {
+            id: id.into(),
+            record_frame: 1,
+            text: "review".into(),
+        };
+        assert!(p.apply(0, "reserved", vec![note("retake:s")]).is_err());
+        let ops = vec![
+            Op::TimelineAdd {
+                id: "alt".into(),
+                copy_from: Some("main".into()),
+            },
+            Op::Select { id: "alt".into() },
+            Op::Pick {
+                shot: "s".into(),
+                take: "b".into(),
+            },
+            note("ordinary"),
+            mark("s", true),
+            mark("s", true),
+            mark("unused", true),
+        ];
+        let receipt = p.apply(0, "mark", ops.clone())?;
+        assert_eq!(p.apply(0, "mark", ops)?, receipt);
+        assert!(p.timeline("main")?.notes.is_empty());
+        let cut = Project::open(&p.root)?.inspect()?;
+        assert_eq!(cut.notes.len(), 3);
+        let marker = |id: &str| cut.notes.iter().find(|n| n.id == id).unwrap();
+        let flag = marker("retake:s");
+        assert_eq!(flag.shot, "s");
+        assert_eq!((flag.record_frame, flag.source_frame), (0, 2));
+        assert_eq!(flag.take_hash, cut.selected("s")?.digest()?);
+        assert_eq!(marker("retake:unused").record_frame, u32::MAX);
+
+        p.apply(1, "clear", vec![mark("s", false), mark("unused", false)])?;
+        let cleared = p.inspect()?;
+        assert_eq!(cleared.notes.len(), 1);
+        assert_eq!(cleared.notes[0].id, "ordinary");
+        assert_eq!(p.undo(2, "restore")?.root, receipt.root);
+        assert_eq!(p.inspect()?.notes.len(), 3);
+        Ok(())
     }
 }

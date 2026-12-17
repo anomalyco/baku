@@ -1,11 +1,17 @@
 ba lint [--frames 1:48] [--step 2] [--include-static] [--top 20] [--fail-on error|warning]
         [--near-gap-mm MM] [--objects '["Hand","Torso"]'] [--camera Cam] [--crops DIR]
+        [--profile default|geometry_only] [--suppress no_material,uv_density]
         [--save-baseline FILE] [--baseline FILE]
         [--rig] [--rig-max-influences 4] [--rig-max-edge-strain 1.65]
         [--rig-min-edge-ratio 0.45] [--rig-min-area-ratio 0.25] [--rig-max-area-ratio 2.2]
         [--allowlist '[{"a":"Glass_*","b":"Frame_?","reason":"sash"}]']
 
 Check the current session's evaluated meshes (scene.lint). Default: current frame.
+--profile geometry_only omits material, missing image and UV diagnostics; geometry,
+clipping, near gaps and --rig checks still run. Default: default (all checks).
+--suppress accepts comma-separated issue codes or a JSON array, in addition to the
+profile. Filtered rows (including matching scene material health issues) appear in
+suppressed_count and suppressed_codes before --top, --fail-on and crops.
 --frames accepts inclusive START:END, a single frame or a JSON array of explicit frames.
 Sweeps restore the playhead. Bake simulations first: seeking can update live caches.
 Crossings use the exact triangle BVH; depth_mm (max/p95) samples both surfaces

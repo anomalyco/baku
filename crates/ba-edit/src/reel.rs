@@ -5,7 +5,7 @@ use crate::{Blob, Project, Source, Take};
 use anyhow::{Context, Result, ensure};
 use ba_frames::{Frozen, Manifest, Receipt, sha256, verify};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs};
+use std::collections::BTreeMap;
 
 /// One immutable take: the shared dependency proof and its pinned frames.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -123,7 +123,7 @@ impl Project {
             let hint = path(f);
             let file = self.media(&hint)?;
             ensure!(file.is_file(), "not a PNG file: {hint}");
-            let bytes = fs::read(file)?;
+            let bytes = self.read_local(&file, 128 << 20)?;
             let hash = match hashes.get((i64::from(f) - i64::from(a)) as usize) {
                 Some(h) => {
                     ensure!(sha256(&bytes) == *h, "changed plate {hint}");
@@ -147,7 +147,7 @@ impl Project {
         pin: &str,
     ) -> Result<Reel> {
         let hint = format!("{directory}/frames.json");
-        let bytes = fs::read(self.media(&hint)?)?;
+        let bytes = self.read_local(&self.media(&hint)?, 128 << 20)?;
         let digest = sha256(&bytes);
         let pin = if pin.is_empty() { digest.as_str() } else { pin };
         ensure!(
@@ -166,7 +166,7 @@ impl Project {
                 .remove(&f)
                 .with_context(|| format!("{directory} missing frame {f}"))?;
             let hint = format!("{directory}/frame_{f:04}.png");
-            let bytes = fs::read(self.media(&hint)?)?;
+            let bytes = self.read_local(&self.media(&hint)?, 128 << 20)?;
             ensure!(
                 verify(&manifest.frozen, f, &bytes)? == receipt,
                 "receipt mismatch at {hint}"

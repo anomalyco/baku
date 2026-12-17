@@ -9,7 +9,7 @@ use crate::{
     mix::{self, MixState, Stem},
 };
 use anyhow::{Context, Result, bail, ensure};
-use ba_frames::{file_hash, key, sha256};
+use ba_frames::{key, sha256};
 use hound::{SampleFormat, WavReader};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -128,8 +128,19 @@ impl Payload for Block {
     }
 }
 
+fn stem_path(project: &Project, s: &Stem) -> Result<std::path::PathBuf> {
+    ensure!(
+        !s.source.contains(['\\', ':', '\0'])
+            && s.source
+                .split('/')
+                .all(|part| !matches!(part, "" | "." | "..")),
+        "expected a project-relative stem"
+    );
+    project.local(project.root.join(&s.source))
+}
+
 pub(crate) fn wave(project: &Project, s: &Stem) -> Result<Vec<f32>> {
-    crate::ingest::pinned(project, &project.media(&s.source)?, &s.sha256)
+    crate::ingest::pinned(project, &stem_path(project, s)?, &s.sha256)
 }
 
 #[cfg(test)]
@@ -327,10 +338,19 @@ pub(crate) fn check_inputs(
         .collect();
     crate::parallel::map(stems.len(), crate::parallel::workers(0), |i| {
         let s = stems[i];
-        let path = project.media(&s.source)?;
+        let path = stem_path(project, s)?;
         versions.verify(&path, &s.sha256, || {
-            ensure!(file_hash(&path)? == s.sha256, "changed stem: {}", s.id);
-            Ok(())
+            project.with_file(&path, u64::MAX, |input| {
+                use sha2::{Digest, Sha256};
+                let mut hash = Sha256::new();
+                std::io::copy(input, &mut hash)?;
+                ensure!(
+                    format!("{:x}", hash.finalize()) == s.sha256,
+                    "changed stem: {}",
+                    s.id
+                );
+                Ok(())
+            })
         })
     })?;
     Ok(())

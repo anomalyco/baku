@@ -198,9 +198,24 @@ fn beats(t: &Timeline) -> Result<Vec<BeatCheck>> {
 
 impl Project {
     pub fn build(&self, expected_revision: Option<u64>) -> Result<Build> {
-        self.build_with(expected_revision, |_, run, _| {
-            bail!("missing scene frames {run:?}; render this take to the shared frame store")
-        })
+        self.build_with_progress(expected_revision, |_| Ok(()))
+    }
+
+    /// Report stage progress in thousandths. Returning an error cancels the
+    /// build. Before publishing, a checkpoint runs under the lease, so the
+    /// callback must not reenter the project. Only success means completion.
+    pub fn build_with_progress(
+        &self,
+        expected_revision: Option<u64>,
+        progress: impl FnMut(u32) -> Result<()>,
+    ) -> Result<Build> {
+        self.build_inner(
+            expected_revision,
+            |_, run, _| {
+                bail!("missing scene frames {run:?}; render this take to the shared frame store")
+            },
+            progress,
+        )
     }
 
     /// A host may supply a renderer for sealed scene misses. It receives the
@@ -208,7 +223,16 @@ impl Project {
     pub fn build_with(
         &self,
         expected_revision: Option<u64>,
+        render: impl FnMut(&ba_frames::Frozen, &[i32], &Path) -> Result<()>,
+    ) -> Result<Build> {
+        self.build_inner(expected_revision, render, |_| Ok(()))
+    }
+
+    fn build_inner(
+        &self,
+        expected_revision: Option<u64>,
         mut render: impl FnMut(&ba_frames::Frozen, &[i32], &Path) -> Result<()>,
+        mut progress: impl FnMut(u32) -> Result<()>,
     ) -> Result<Build> {
         let head = self.summary()?;
         let t = self.resolve(&head.catalog, &head.catalog.active, head.revision)?;
@@ -218,6 +242,7 @@ impl Project {
             t.revision
         );
         ensure!(t.end() > 0, "empty cut");
+        progress(100)?;
         let root = &head.root;
         let masters = self.root.join("masters");
         fs::create_dir_all(&masters)?;
@@ -238,21 +263,28 @@ impl Project {
                     .map(|hit| hit.value)
             })
             .unwrap_or_default();
+        progress(200)?;
         let cut = Cut::resolve(self, &t, &mut render, false, &versions)?;
         let pictures = cut.fingerprint()?;
         let (mut build, deps) = match previous.context("no prior generation").and_then(|prior| {
             self.reuse(prior, &t, &pictures, &cut.sources, stage.path(), &versions)
         }) {
-            Ok(Reuse::Current(build)) => return Ok(build),
+            Ok(Reuse::Current(build)) => {
+                progress(990)?;
+                return Ok(build);
+            }
             Ok(Reuse::Staged(build, deps)) => (build, deps),
             // Missing, old-version or changed artifacts must go through the
             // normal repair, mux, full decode and calibration path.
             Err(_) => {
-                let (b, deps) = self.compile_movies(&head, &t, &cut, stage.path())?;
+                let (b, deps) =
+                    self.compile_movies(&head, &t, &cut, stage.path(), &mut progress)?;
+                progress(850)?;
                 self.check_dependencies(&t, &b, &deps, &versions)?;
                 (b, deps)
             }
         };
+        progress(900)?;
         for m in &build.movies {
             versions.published(
                 &stage.path().join(&m.file),
@@ -273,6 +305,7 @@ impl Project {
         cache::cached(&self.state, &id, || Ok(deps))?;
         cache::cached(&self.state, &versions_key(&current.proof)?, || Ok(versions))?;
         self.promote(&t, || {
+            progress(990)?;
             fs::rename(stage.path(), masters.join(&generation))?;
             ba_frames::sync_dir(&masters)?;
             json(&masters.join("current.json"), &current)
@@ -286,7 +319,9 @@ impl Project {
         t: &Timeline,
         cut: &Cut<'_>,
         stage: &Path,
+        progress: &mut impl FnMut(u32) -> Result<()>,
     ) -> Result<(Build, Dependencies)> {
+        progress(250)?;
         let mut calibration = master::Calibration::default();
         let (mut sound, first) = std::thread::scope(|scope| -> Result<_> {
             let mix = scope.spawn(|| sound::render(self, t, calibration));
@@ -295,19 +330,27 @@ impl Project {
         })?;
         let mut first = Some(first);
         let mut movies = Vec::new();
-        for &profile in &t.profiles {
+        for (i, &profile) in t.profiles.iter().enumerate() {
+            // Split 250..850 evenly across profiles: encode, mux, QA, hash.
+            let mut phase =
+                |step: usize| progress(250 + ((4 * i + step) * 150 / t.profiles.len()) as u32);
             let v = profile.video(t);
             let (playlist, segments) = match first.take() {
                 Some(first) => first,
-                None => cut.playlist(v)?,
+                None => {
+                    phase(0)?;
+                    cut.playlist(v)?
+                }
             };
             let file = format!("{}.mp4", profile.name());
             let path = stage.join(&file);
             // Calibrate against the actual delivery codec, not a predicted
             // AAC overshoot. Only the first profile can change the print.
             let mut attempts = 0;
+            phase(1)?;
             let qa = loop {
                 codec::mux(&path, v, &playlist, &sound.audio, t.samples()?)?;
+                phase(2)?;
                 let qa = aligned(
                     decode_movie(t, &path, profile, &segments, sound.pcm.len() / 2)?,
                     &sound.pcm,
@@ -322,11 +365,13 @@ impl Project {
                     qa.decoded_sound.true_peak_dbtp
                 );
                 attempts += 1;
+                phase(2)?;
                 let mut retry = sound::render(self, t, calibration)?;
                 retry.remixed = sound.remixed;
                 sound = retry;
             };
             drop(playlist);
+            phase(3)?;
             fs::OpenOptions::new().write(true).open(&path)?.sync_all()?;
             let (blake3, sha256, bytes) = blob::digest(&path)?;
             movies.push(Movie {

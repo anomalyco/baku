@@ -6,6 +6,7 @@ pub mod image;
 pub mod jobs;
 pub mod mesh;
 pub mod render;
+pub mod rigid;
 pub mod scene;
 pub mod schema;
 pub mod script;
@@ -39,6 +40,7 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
         "mesh" => mesh::specs(),
         "render" => render::specs(),
         "bake" => bake::specs(),
+        "rigid" => rigid::specs(),
         "asset" => asset::specs(),
         "export" => vec![asset::glb()],
         "image" => image::specs(),
@@ -57,7 +59,10 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
 /// script.run's functions with an argument schema (bulk.*): described like commands, never
 /// dispatched as one.
 pub fn script_functions() -> Vec<CommandSpec> {
-    bulk::specs()
+    let mut functions = bulk::specs();
+    functions.extend(bake::cloth_functions());
+    functions.extend(bake::softbody_functions());
+    functions
 }
 
 pub fn all_specs() -> Vec<CommandSpec> {
@@ -70,6 +75,7 @@ pub fn all_specs() -> Vec<CommandSpec> {
     out.extend(mesh::specs());
     out.extend(render::specs());
     out.extend(bake::specs());
+    out.extend(rigid::specs());
     out.extend(asset::specs());
     out.push(asset::glb());
     out.extend(image::specs());
@@ -90,6 +96,7 @@ pub const GPU_SLOT_COMMANDS: &[&str] = &[
     "render.contact_sheet",
     "render.sequence",
     "bake.physics",
+    "rigid.solve",
     "script.run",
 ];
 

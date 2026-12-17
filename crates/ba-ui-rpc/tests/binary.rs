@@ -118,3 +118,36 @@ fn length_and_index_checks() {
     *b.last_mut().unwrap() = 1; // padding
     assert!(decode(&b).is_err());
 }
+
+#[test]
+fn edit_chooser_and_conditional_golden_frames() {
+    let id = 0x01020304;
+    let chooser = Call::EditListProjects {}
+        .request(id, None, Some("desk"))
+        .unwrap();
+    assert_eq!(
+        chooser,
+        b"BKU1\x21\x02\0\0\x04\x03\x02\x01\x08\0\0\0\x04\0\0\0desk"
+    );
+    let no_change = Response::EditSnapshot { snapshot: None }
+        .prefix(id, 0)
+        .unwrap();
+    assert_eq!(no_change, b"\xa2\0\0\0\x04\x03\x02\x01\x01\0\0\0\0");
+    let pixels = Frame {
+        response: Response::EditFrame {
+            width: 1,
+            height: 1,
+            format: 0,
+            source_frame: -2,
+            slot: 1,
+            generation: 7,
+            byte_len: 3,
+        },
+        meshes: vec![],
+        buffers: vec![vec![1, 2, 3]],
+    };
+    let mut wire = vec![];
+    pixels.write(&mut wire, id).unwrap();
+    assert_eq!(wire,b"\xa3\0\0\0\x04\x03\x02\x01\x1d\0\0\0\x01\0\0\0\x01\0\0\0\0\xfe\xff\xff\xff\x01\x07\0\0\0\0\0\0\0\x03\0\0\0\x01\x02\x03");
+    assert_eq!(decode(&wire).unwrap(), pixels);
+}

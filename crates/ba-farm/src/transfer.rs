@@ -115,7 +115,9 @@ impl Traffic {
         self.charge(link, credit.kind, chunk.len)?;
         let header = credit.header(link.epoch, chunk);
         timeout(STREAM_BUDGET, async {
+            let _slot = link.control.peer.credited(credit.kind).await?;
             let mut stream = link.conn.open_uni().await?;
+            credit.kind.class().apply(&stream)?;
             wire::write_bulk_header(&mut stream, &header).await?;
             stream.write_all(data).await?;
             stream.finish()?;
@@ -134,6 +136,7 @@ impl Traffic {
         expected: Expected,
     ) -> Result<Vec<u8>> {
         timeout(STREAM_BUDGET, async {
+            let _slot = link.control.peer.credited(credit.kind).await?;
             let mut stream = link.conn.accept_uni().await?;
             let header = wire::read_bulk_header(&mut stream).await?;
             let chunk = match expected {
@@ -179,6 +182,77 @@ pub(crate) enum Expected {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn credited_transfers_wait_for_preview_and_playback_slots() -> Result<()> {
+        use crate::{
+            channels::{ChannelLimiter, loopback},
+            link::Hello,
+        };
+        use futures_lite::future::poll_once;
+        use std::sync::Arc;
+        let (_a, _b, client, server) = loopback().await?;
+        let left = Arc::new(ChannelLimiter::default());
+        let right = Arc::new(ChannelLimiter::default());
+        let mut a = Hello::new(client.clone(), true, left.render(&client)?).await?;
+        a.writer
+            .send(
+                &mut a.send,
+                &Message::Resume {
+                    client_nonce: [7; 16],
+                },
+            )
+            .await?;
+        let mut b = Hello::new(server.clone(), false, right.render(&server)?).await?;
+        b.reader.recv(&mut b.recv).await?;
+        let mut tx = a.finish(1);
+        let rx = b.finish(1);
+        let mut sender = Traffic::default();
+        let mut receiver = Traffic::default();
+        let scope = Scope {
+            run: [1; 16],
+            offer: [2; 16],
+            attempt: None,
+            ordinal: None,
+        };
+        let data = b"credited payload";
+        for credit in [
+            scope.at(Kind::Input, 0, 1),
+            scope.result([3; 16], 0).at(Kind::Output, 0, 2),
+        ] {
+            // Hold four uncompleted UI streams and their matching permits on both ends.
+            let class = credit.kind.class();
+            let mut calls = Vec::new();
+            for _ in 0..4 {
+                let (mut send, recv) = client.open_bi().await?;
+                class.apply(&send)?;
+                send.write_all(b"BKU1").await?;
+                let (reply, request) = server.accept_bi().await?;
+                class.apply(&reply)?;
+                calls.push((
+                    left.acquire(class)?,
+                    right.acquire(class)?,
+                    send,
+                    recv,
+                    reply,
+                    request,
+                ));
+            }
+            let send = sender.send(&mut tx, credit, data);
+            let receive = receiver.receive(&rx, credit, Expected::Chunk(Chunk::new(data)));
+            tokio::pin!(send, receive);
+            assert!(poll_once(&mut send).await.is_none());
+            assert!(poll_once(&mut receive).await.is_none());
+            drop(calls.pop());
+            let ((), received) = timeout(crate::link::HELLO, async {
+                tokio::try_join!(send, receive)
+            })
+            .await??;
+            assert_eq!(received, data);
+            assert!(client.close_reason().is_none() && server.close_reason().is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn transfer_scope_is_part_of_the_receipt() {

@@ -37,6 +37,10 @@ const SIDE_EFFECTING: &[&str] = &[
     "asset.library",
     "asset.load",
     "bake.physics",
+    "rigid.solve",
+    "bake.maps",
+    "mesh.remesh",
+    "mesh.boolean",
     "texture.delight",
     "texture.extract",
     "texture.project",
@@ -99,7 +103,7 @@ function cube(name, loc) {
 }
 const cubes = ["ArmL","ArmR","Body","Cube","Head","HeroBody","HeroCloth","HeroHead",
                "Hero_Jaw","Hero_Eye","OldCube","Statue","Suzanne","Terrain","Wing",
-               "Ball","Paddle","Floor","Wall","Hero","Villain","Foot","Pipe"];
+               "Ball","Paddle","Floor","Wall","Hero","Villain","Foot","Pipe","Base","Pose"];
 for (let i = 0; i < cubes.length; i++) cube(cubes[i], [(i % 5) * 3, Math.floor(i / 5) * 3, 0]);
 for (const name of ["CameraRig","Controls_Column","Controls_Hero","Empty"]) {
   const ob = D.objects.new(name, null);

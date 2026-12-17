@@ -255,11 +255,12 @@ impl<R: Renderer> Worker<R> {
     /// Store the pinned ID before Pair. A lost acknowledgement can only
     /// resume the same authenticated home, never fall back to first use.
     pub async fn connect(&self, ticket: Option<&str>) -> Result<Session> {
-        let (addr, message, pairing) = {
+        let (addr, message, pairing, channels) = {
             let mut t = self.trust.lock().unwrap();
             if let Some(text) = ticket {
                 let invite = Invite::decode(text, self.id())?;
                 t.pin(invite.addr.clone())?;
+                let channels = t.channels.peer(invite.addr.id);
                 (
                     invite.addr,
                     Message::Pair {
@@ -267,20 +268,34 @@ impl<R: Renderer> Worker<R> {
                         token: invite.token,
                     },
                     true,
+                    channels,
                 )
             } else {
+                let addr = t.home().context("not paired")?;
+                let channels = t.channels.peer(addr.id);
                 (
-                    t.home().context("not paired")?,
+                    addr,
                     Message::Resume {
                         client_nonce: random(),
                     },
                     false,
+                    channels,
                 )
             }
         };
         let peer = addr.id;
         let conn = self.net.connect(&self.endpoint, addr).await?;
-        let mut hello = Hello::new(conn.clone(), true).await?;
+        let control = {
+            let trust = self.trust.lock().unwrap();
+            if trust.home().is_none_or(|a| a.id != peer)
+                || !Arc::ptr_eq(&channels, &trust.channels.peer(peer))
+            {
+                conn.close(2u32.into(), b"revoked");
+                bail!("revoked");
+            }
+            channels.render(&conn)?
+        };
+        let mut hello = Hello::new(conn.clone(), true, control).await?;
         let (epoch, hints) = timeout(HELLO, async {
             hello.writer.send(&mut hello.send, &message).await?;
             match hello.reader.recv(&mut hello.recv).await?.1 {
@@ -300,6 +315,7 @@ impl<R: Renderer> Worker<R> {
         .await??;
         {
             let mut trust = self.trust.lock().unwrap();
+            ensure!(!channels.revoked(), "revoked");
             trust.paired(peer)?;
             if !hints.is_empty() {
                 let ticket = EndpointTicket::decode_bytes(&hints)?;
@@ -314,7 +330,7 @@ impl<R: Renderer> Worker<R> {
                 }
             }
         }
-        let link = hello.finish(epoch);
+        let mut link = hello.finish(epoch);
         let Cohort {
             abi,
             profile,
@@ -328,6 +344,7 @@ impl<R: Renderer> Worker<R> {
             credit: 0,
         })
         .await?;
+        link.multiplex(&self.trust.lock().unwrap(), false);
         self.status.lock().unwrap().conn = Some(conn);
         Ok(Session(link))
     }

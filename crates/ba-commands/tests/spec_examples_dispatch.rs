@@ -23,6 +23,10 @@ const SIDE_EFFECTING: &[&str] = &[
     "asset.library",
     "asset.load",
     "bake.physics",
+    "rigid.solve",
+    "bake.maps",
+    "mesh.remesh",
+    "mesh.boolean",
     "image.save",
     "image.stats",
     "image.diff",
@@ -110,12 +114,15 @@ fn documented_examples_are_not_rejected_as_invalid_params() {
             }
             checked += 1;
             // The spatial examples require named meshes even to validate.
-            if matches!(spec.name.as_str(), "spatial.clearance" | "spatial.section") {
+            if matches!(
+                spec.name.as_str(),
+                "spatial.clearance" | "spatial.section" | "mesh.compare" | "mesh.evaluate"
+            ) {
                 handlers
                     .dispatch(
                         "script.run",
                         &json!({"code": r#"
-                    for (const name of ["Floor","Foot","Pipe"]) {
+                    for (const name of ["Floor","Foot","Pipe","Base","Pose","Cube"]) {
                         if (!D.objects.get(name)) {
                             bpy.ops.mesh.primitive_cube_add();
                             C.active_object.name = name;

@@ -119,7 +119,10 @@ fn p_mcp_1_tools_commands_bijection() {
             .filter(|n| !matches!(
                 n.as_str(),
                 "scene.lint"
+                    | "bake.maps"
                     | "mesh.sculpt_strokes"
+                    | "mesh.from_buffers"
+                    | "mesh.compare"
                     | "spatial.clearance"
                     | "spatial.section"
                     | "texture.project"

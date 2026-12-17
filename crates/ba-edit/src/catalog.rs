@@ -12,6 +12,18 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 pub type Pages = BTreeMap<String, String>;
 
+// A head can refer to the same large page many times. Bound total decoded
+// input as well as individual files when resolving cuts and their shots.
+const CATALOG_LIMIT: usize = 128 << 20;
+
+fn page_limit(kind: &str) -> usize {
+    match kind {
+        "reels" => 256 << 20,
+        "media" => 1 << 20,
+        _ => 32 << 20,
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
     pub active: String,
@@ -79,7 +91,21 @@ impl Project {
     }
 
     pub(crate) fn put_page(&self, kind: &str, value: &impl Serialize) -> Result<String> {
+        self.write_page(kind, value, &mut page_limit(kind))
+    }
+
+    fn write_page(
+        &self,
+        kind: &str,
+        value: &impl Serialize,
+        remaining: &mut usize,
+    ) -> Result<String> {
         let data = serde_json::to_vec(value)?;
+        ensure!(
+            data.len() <= page_limit(kind).min(*remaining),
+            "{kind} page exceeds byte limit"
+        );
+        *remaining -= data.len();
         let id = blake3::hash(&data).to_hex().to_string();
         let path = self.page_path(kind, &id)?;
         if !path.try_exists()? {
@@ -89,17 +115,27 @@ impl Project {
                 ba_frames::sync_dir(&self.root.join("history/timelines"))?;
             }
         } else {
-            ensure!(std::fs::read(&path)? == data, "damaged {kind} page {id}");
+            ensure!(
+                self.read_local(&path, data.len())? == data,
+                "damaged {kind} page {id}"
+            );
         }
         Ok(id)
     }
 
-    pub(crate) fn get_page<T: DeserializeOwned + Serialize>(
+    pub(crate) fn get_page<T: DeserializeOwned>(&self, kind: &str, id: &str) -> Result<T> {
+        self.read_page(kind, id, &mut page_limit(kind))
+    }
+
+    fn read_page<T: DeserializeOwned>(
         &self,
         kind: &str,
         id: &str,
+        remaining: &mut usize,
     ) -> Result<T> {
-        let bytes = std::fs::read(self.page_path(kind, id)?)?;
+        let bytes =
+            self.read_local(&self.page_path(kind, id)?, page_limit(kind).min(*remaining))?;
+        *remaining -= bytes.len();
         ensure!(
             blake3::hash(&bytes).to_hex().as_str() == id,
             "damaged {kind} page {id}"
@@ -135,19 +171,21 @@ impl Project {
             .collect()
     }
     pub(crate) fn resolve(&self, index: &Catalog, name: &str, revision: u64) -> Result<Timeline> {
-        let mut t: Timeline = self.get_page(
+        let mut remaining = CATALOG_LIMIT;
+        let mut t: Timeline = self.read_page(
             "timelines",
             index.timelines.get(name).context("unknown timeline")?,
+            &mut remaining,
         )?;
         t.name = name.to_owned();
-        materialize(t, self.load_shots(index)?, revision)
+        materialize(t, self.load_shots(index, &mut remaining)?, revision)
     }
 
-    fn load_shots(&self, index: &Catalog) -> Result<BTreeMap<String, Shot>> {
+    fn load_shots(&self, index: &Catalog, remaining: &mut usize) -> Result<BTreeMap<String, Shot>> {
         index
             .shots
             .iter()
-            .map(|(id, hash)| Ok((id.clone(), self.get_page("shots", hash)?)))
+            .map(|(id, hash)| Ok((id.clone(), self.read_page("shots", hash, remaining)?)))
             .collect()
     }
 
@@ -300,11 +338,21 @@ impl Project {
     /// Undo/redo and named snapshots operate directly on catalog references.
     pub(crate) fn edit(&self, old: &Catalog, rev: u64, ops: &mut [Op]) -> Result<Catalog> {
         let mut index = old.clone();
-        let mut shots = self.load_shots(old)?;
+        ensure!(
+            old.timelines.contains_key(&old.active),
+            "unknown active timeline"
+        );
+        let mut remaining = CATALOG_LIMIT;
+        let mut shots = self.load_shots(old, &mut remaining)?;
         let mut cuts: BTreeMap<String, Timeline> = old
             .timelines
             .iter()
-            .map(|(id, key)| Ok((id.clone(), self.get_page("timelines", key)?)))
+            .map(|(id, key)| {
+                Ok((
+                    id.clone(),
+                    self.read_page("timelines", key, &mut remaining)?,
+                ))
+            })
             .collect::<Result<_>>()?;
         let mut new_notes = Vec::new();
         for op in ops {
@@ -414,11 +462,18 @@ impl Project {
                         .picks
                         .insert(shot.clone(), take.clone());
                 }
+                Op::Retake { shot, flagged } => {
+                    let cut = cuts
+                        .get_mut(&index.active)
+                        .context("unknown active timeline")?;
+                    retake(cut, &shots, shot, *flagged, rev)?;
+                }
                 Op::Note {
                     id,
                     record_frame,
                     text,
                 } => {
+                    ensure!(!id.starts_with("retake:"), "reserved retake note ID");
                     if !old.timelines.contains_key(&index.active) {
                         // There is no previous review frame for a cut being
                         // created in this batch. Anchor it to the final cut.
@@ -461,19 +516,68 @@ impl Project {
         mut cuts: BTreeMap<String, Timeline>,
         revision: u64,
     ) -> Result<Catalog> {
+        let mut remaining = CATALOG_LIMIT;
         for (id, s) in &shots {
-            index.shots.insert(id.clone(), self.put_page("shots", s)?);
+            index
+                .shots
+                .insert(id.clone(), self.write_page("shots", s, &mut remaining)?);
         }
         index.timelines.clear();
         for (name, t) in &mut cuts {
             t.revision = 0;
             materialize(t.clone(), shots.clone(), revision)?;
-            index
-                .timelines
-                .insert(name.clone(), self.put_page("timelines", t)?);
+            index.timelines.insert(
+                name.clone(),
+                self.write_page("timelines", t, &mut remaining)?,
+            );
         }
         Ok(index)
     }
+}
+
+/// One marker per shot on this cut. Preserve the original review anchor
+/// across repeated sets, subsequent picks and changes to the placement.
+fn retake(
+    cut: &mut Timeline,
+    shots: &BTreeMap<String, Shot>,
+    shot: &str,
+    flagged: bool,
+    rev: u64,
+) -> Result<()> {
+    valid_id(shot)?;
+    let registered = shots.get(shot).context("unknown retake shot")?;
+    let id = format!("retake:{shot}");
+    if let Some(i) = cut.notes.iter().position(|n| n.id == id) {
+        let note = &cut.notes[i];
+        ensure!(
+            note.shot == shot && note.text == "Retake",
+            "retake note ID in use"
+        );
+        if !flagged {
+            cut.notes.remove(i);
+        }
+    } else if flagged {
+        let pick = cut.picks.get(shot).unwrap_or(&registered.pick);
+        let take = registered.takes.get(pick).context("unknown retake pick")?;
+        // The shot registry includes unplaced shots, which have no record
+        // frame. Keep these markers out of every frame-window query.
+        let (record_frame, source_frame) =
+            if let Some(clip) = cut.clips.iter().find(|c| c.shot == shot) {
+                (clip.at[0], clip.source_at(clip.at[0])?)
+            } else {
+                (u32::MAX, take.available[0])
+            };
+        cut.notes.push(Note {
+            id,
+            rev,
+            shot: shot.into(),
+            take_hash: take.digest()?,
+            record_frame,
+            source_frame,
+            text: "Retake".into(),
+        });
+    }
+    Ok(())
 }
 
 fn bind(s: &mut Stem, id: &str, a: &Asset) -> Result<()> {

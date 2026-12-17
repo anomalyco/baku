@@ -25,6 +25,8 @@
 //! 08 ExtPanel          s extension:str selection:[str]
 //! 09 ExtInvoke         s extension:str operation:str input:V
 //! 0a SceneLint         s include_static:bool top:u32 rig:bool
+//! 20..27 EditPeers, EditListProjects, EditSnapshot, EditFrame, EditApply,
+//! EditBuild, EditBuildStatus, EditPeerNames; a0..a7 replies. See REMOTE-EDIT.md.
 //! V = tag:u8 + 0 nothing, 1 bool, 2 i64, 3 f64, 4 str, 5 u32 byte count
 //! + raw bytes, 6 [V], 7 [(key:str,V)] (unique keys).
 //!
@@ -68,6 +70,7 @@
 use ba_protocol::watch::{CHUNK, HEADER, PNG, TOTAL, playback};
 use std::io::{self, Read, Result, Write};
 
+pub mod bridge;
 mod value;
 pub use scene::*;
 pub use value::{from_header, hash};
@@ -269,6 +272,8 @@ macro_rules! variants {
         }
     }
 }
+mod edit;
+pub use edit::*;
 mod scene;
 mod types;
 pub use types::*;
@@ -362,10 +367,63 @@ pub struct Metadata {
     remaining: usize,
     meshes: usize,
 }
+impl EditJob {
+    fn valid(&self) -> bool {
+        self.state <= 3 && self.progress <= 1000
+    }
+}
 impl Response {
     fn payloads(&self, n: usize, metadata: usize) -> Result<usize> {
         let meshes = match self {
             Self::Scene { delta } => delta.meshes as usize,
+            Self::EditFrame {
+                width,
+                height,
+                format,
+                slot,
+                byte_len,
+                ..
+            } => {
+                check(
+                    *slot < 2
+                        && n == *byte_len as usize
+                        && edit::frame_size(*width, *height, *format, n),
+                )?;
+                0
+            }
+            Self::EditPeers { peers } => {
+                check(n == 0 && peers.iter().all(|peer| !peer.is_empty()))?;
+                0
+            }
+            Self::EditPeerNames { names } => {
+                check(n == 0 && names.iter().all(|entry| !entry.peer.is_empty()))?;
+                0
+            }
+            Self::EditListProjects { projects } => {
+                check(
+                    n == 0
+                        && projects.len() <= 64
+                        && projects.iter().all(|p| {
+                            p.project_id.len() == 32
+                                && p.project_id.bytes().all(|b| b.is_ascii_hexdigit())
+                                && p.fps_num > 0
+                                && p.fps_den > 0
+                                && p.upgraded_count <= p.shot_count
+                                && p.poster.len() <= 16384
+                        }),
+                )?;
+                0
+            }
+            Self::EditSnapshot {
+                snapshot: Some(view),
+            } => {
+                check(n == 0 && view.fps_num > 0 && view.fps_den > 0 && view.job.valid())?;
+                0
+            }
+            Self::EditBuild { job } | Self::EditBuildStatus { job } => {
+                check(n == 0 && job.valid())?;
+                0
+            }
             Self::Preview { mime } => {
                 check(*mime < 2 && (1..=PNG).contains(&n))?;
                 0
@@ -468,7 +526,7 @@ impl Metadata {
             check(self.remaining == 0)?;
         } else if matches!(
             self.response,
-            Response::Preview { .. } | Response::PlaybackPack { .. }
+            Response::Preview { .. } | Response::PlaybackPack { .. } | Response::EditFrame { .. }
         ) {
             copy(r, None, self.remaining)?;
         }
@@ -551,7 +609,9 @@ impl Frame {
                 check(self.meshes.len() == delta.meshes as usize)?;
                 self.meshes.len()
             }
-            Response::PlaybackPack { .. } | Response::Preview { .. } => 1,
+            Response::PlaybackPack { .. }
+            | Response::Preview { .. }
+            | Response::EditFrame { .. } => 1,
             _ => 0,
         };
         check(
@@ -621,4 +681,115 @@ pub fn connect(
     let mut stream = crate::broker(root, call.requires_control())?;
     stream.write_all(&call.request(id, None, peer)?)?;
     Ok(stream)
+}
+
+/// One request/response exchange via the local broker. The caller chooses
+/// the correlation id and owns the per-pane generation sequence.
+pub fn exchange(root: &std::path::Path, peer: Option<&str>, id: u32, call: &Call) -> Result<Frame> {
+    check(!matches!(call, Call::Watch { .. }))?;
+    let mut input = io::BufReader::new(connect(root, peer, id, call)?);
+    loop {
+        let frame = Frame::read(&mut input, id)?;
+        check(call.accepts(frame.response.op()))?;
+        if !matches!(frame.response, Response::Heartbeat {}) {
+            return Ok(frame);
+        }
+    }
+}
+
+// Discovery calls use separate broker streams. With id 0, even an older
+// broker rejecting an unknown opcode before decoding the id can send its
+// error envelope. Keep exchange's structured errors for other callers.
+fn chooser_response(root: &std::path::Path, peer: Option<&str>, call: Call) -> Result<Response> {
+    let frame = exchange(root, peer, 0, &call).map_err(|err| match err.kind() {
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::InvalidData => io::Error::new(
+            err.kind(),
+            format!("edit discovery unavailable or unsupported: {err}"),
+        ),
+        _ => err,
+    })?;
+    match frame.response {
+        Response::Error {
+            code,
+            message,
+            fix_hint,
+        } => {
+            let kind = match code.as_str() {
+                "Unsupported" | "UNSUPPORTED" | "UnknownMethod" => io::ErrorKind::Unsupported,
+                "PERMISSION_DENIED" => io::ErrorKind::PermissionDenied,
+                _ => io::ErrorKind::Other,
+            };
+            let mut detail = format!("{code}: {message}");
+            if !fix_hint.is_empty() {
+                detail.push_str("; ");
+                detail.push_str(&fix_hint);
+            } else if code == "SESSION_ERROR" {
+                detail.push_str("; check connectivity, pairing and remote edit support");
+            }
+            Err(io::Error::new(kind, detail))
+        }
+        response => Ok(response),
+    }
+}
+
+/// Optional local aliases for paired IDs. A broker without this extension
+/// can still serve [`project_chooser`]; fall back to the card's host label.
+pub fn peer_names(root: &std::path::Path) -> Result<Vec<EditPeer>> {
+    match chooser_response(root, None, Call::EditPeerNames {})? {
+        Response::EditPeerNames { names } => Ok(names),
+        _ => Err(invalid()),
+    }
+}
+
+/// Emit local and paired project lists (including empty lists and per-host
+/// errors) on the calling thread as they arrive. The empty peer ID denotes
+/// the local broker: pass `None` to [`exchange`] for that host.
+/// If pairing discovery fails, still emit the local result, then return the
+/// discovery error.
+pub fn project_chooser(
+    root: &std::path::Path,
+    mut emit: impl FnMut(String, Result<Vec<EditCard>>),
+) -> Result<()> {
+    let mut hosts = vec![String::new()];
+    let discovery = match chooser_response(root, None, Call::EditPeers {}) {
+        Ok(Response::EditPeers { peers }) => {
+            hosts.extend(peers);
+            Ok(())
+        }
+        Ok(_) => Err(invalid()),
+        Err(err) => Err(err),
+    };
+    let workers = hosts.len().min(6);
+    let hosts = std::sync::Mutex::new(hosts.into_iter());
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let hosts = &hosts;
+            scope.spawn(move || {
+                loop {
+                    let Some(peer) = hosts.lock().unwrap().next() else {
+                        break;
+                    };
+                    let route = (!peer.is_empty()).then_some(peer.as_str());
+                    let cards = chooser_response(root, route, Call::EditListProjects {}).and_then(
+                        |response| match response {
+                            Response::EditListProjects { projects } => Ok(projects),
+                            _ => Err(invalid()),
+                        },
+                    );
+                    if tx.send((peer, cards)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for (peer, cards) in rx {
+            emit(peer, cards)
+        }
+    });
+    discovery
 }

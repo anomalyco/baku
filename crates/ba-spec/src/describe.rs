@@ -125,6 +125,7 @@ pub fn signature(spec: &CommandSpec, budget: usize) -> String {
         "tile_width",
         "tile_height",
         "cols",
+        "isolate",
     ];
     names.sort_by_key(|(position, name)| {
         (
@@ -134,6 +135,10 @@ pub fn signature(spec: &CommandSpec, budget: usize) -> String {
                     .iter()
                     .position(|k| *k == name.as_str())
                     .unwrap_or(usize::MAX)
+            } else if spec.name == "render.frame" {
+                usize::from(!matches!(name.as_str(), "view" | "isolate" | "path"))
+            } else if spec.name == "scene.lint" {
+                usize::from(!matches!(name.as_str(), "profile" | "suppress"))
             } else {
                 0
             },
@@ -283,6 +288,9 @@ fn object_keys(property: &Value) -> String {
     let Some(properties) = property.get("properties").and_then(Value::as_object) else {
         return "{}".into();
     };
+    if properties.contains_key("view_matrix") && properties.contains_key("fov_v") {
+        return "{location+target|matrix_world|view_matrix,fov_v?,…}".into();
+    }
     let required = string_list(property.get("required"));
     let mut keys: Vec<&String> = properties.keys().collect();
     keys.sort_by_key(|key| !required.contains(key));

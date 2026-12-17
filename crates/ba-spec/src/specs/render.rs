@@ -325,13 +325,22 @@ fn preview_result() -> Value {
     })
 }
 
+fn isolate_schema() -> Value {
+    json!({"type":"array","minItems":1,"items":{"type":"string","minLength":1},
+        "description":"Temporarily show only matching geometry. Case-sensitive scene object names or * and ? globs. Lights, cameras and viewport visibility are untouched. With no sheet source, frame each match like targets. Not for disk images."})
+}
+
 fn view_schema(tile: bool) -> Value {
+    let matrix = json!({"type":"array","items":{"type":"number"},"minItems":16,"maxItems":16,"description":"Invertible affine 4x4, column-major (translation at 12..14), right-handed, camera looks down -Z, +Y up."});
     let vector = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
     let mut schema = json!({
-        "type":"object","required":["location","target"],"additionalProperties":false,
-        "description":"Ad hoc world-space perspective: location:[x,y,z] looks along camera -Z at target:[x,y,z]. Optional lens in mm (50), up (world +Z, +Y at the poles), clip_start and clip_end. No scene camera needed or retained. Omit camera.",
+        "type":"object","additionalProperties":false,
+        "oneOf":[{"required":["location","target"]},{"required":["matrix_world"]},{"required":["view_matrix"]}],
+        "description":"Ad hoc perspective: location and target (world XYZ), optional up (world +Z, +Y at poles), OR matrix_world OR view_matrix. Set lens in mm (50) or vertical fov_v (degrees, instead of lens); optional clip_start and clip_end. No scene camera needed or retained. Omit camera.",
         "properties":{
             "location":vector, "target":vector, "up":vector,
+            "matrix_world":matrix, "view_matrix":matrix,
+            "fov_v":{"type":"number","exclusiveMinimum":0,"exclusiveMaximum":180,"description":"Vertical FOV in degrees instead of lens. Vertical fit, 24 mm sensor height, minimum focal length 1 mm."},
             "lens":{"type":"number","minimum":1,"default":50},
             "clip_start":{"type":"number","minimum":0.000001,"default":0.1},
             "clip_end":{"type":"number","minimum":0.000001,"default":1000}
@@ -371,6 +380,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "samples": {"type": "integer", "minimum": 1, "maximum": 16777216, "description": "Render-samples override."},
                     "engine": {"type": "string", "enum": ["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES"], "description": "Engine override; preset scene only."},
                     "view": view_schema(false),
+                    "isolate":isolate_schema(),
                     "camera": {"type": "string", "minLength": 1, "description": "Camera object to render through; scene.camera and camera-bound markers are restored afterwards."},
                     "file_format": {"type": "string", "enum": ["PNG", "JPEG", "OPEN_EXR"], "description": "Output format override (default: the scene's, which must be one of these); preset scene only, as the preview presets always write PNG."},
                     "bloom": bloom_schema(),
@@ -456,11 +466,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "detail": crate::detail_param("render timings, the tile layout, sheet statistics, the shot report and the rest of the cache report; the path, preview, the cells.json sidecar, source, size, grid, frames, cache counts and warnings stay."),
+                    "isolate":isolate_schema(),
                     "targets":{"type":"array","minItems":1,"maxItems":512,"items":{"type":"string","minLength":1},"description":"One temporary perspective per named scene object, framed on its evaluated world bounds at the current frame. Alternative to views, images, shots or frame selection."},
                     "stats_overlay":{"type":"boolean","default":false,"description":"With targets, label each tile with mesh triangle count and XYZ world bounds size."},
                     "views": {
                         "type":"array","minItems":1,"maxItems":512,"items":view_schema(true),
-                        "description":"Inspect custom 3D viewpoints in order without editing the scene or creating cameras yourself. Each entry: {location:[x,y,z],target:[x,y,z],lens?,up?,clip_start?,clip_end?,label?,frame?}. Defaults: current frame, 50 mm, label above each tile. Replaces shots, frames, labels and images."
+                        "description":"Inspect custom 3D viewpoints in order without editing the scene or creating cameras yourself. Each entry: location + target (+ optional up), matrix_world or view_matrix; optionally lens or fov_v, clip_start, clip_end, label and frame. Defaults: current frame, 50 mm, label above each tile. Replaces shots, frames, labels and images."
                     },
                     "images": {
                         "title": "Existing PNG/JPEG files to tile instead of rendering",
@@ -571,7 +582,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     },
                     "cache": shot_cache_schema(),
                     "warnings": render_warnings_schema(),
-                    "cells": {"type": "string", "description": "Path of the cells.json sidecar next to the sheet: per cell its index, row, col, pixel rect [x, y, w, h], frame (null for a plain image), time in seconds from the scene start (with a frame), label, shot and camera when it has them, mean_luma (0..1), clipped (share of pixels with luma >= 250/255), near_black (share <= 5/255) and blank."},
+                    "cells": {"type": "string", "description": "Path of the cells.json sidecar. Rendered cells include camera (camera_metadata beside legacy camera names): location, target (one unit forward for matrices/scene cameras), up, projection, lens_mm, sensor dimensions, fov_v_deg/fov_h_deg (0 for ORTHO), ortho_scale, clip range and column-major right-handed matrix_world, view_matrix and OpenGL projection_matrix (NDC Z -1..1; remap for WebGPU). Replay unshifted perspective with view_matrix, fov_v and clip range. Also: per cell its index, row, col, pixel rect [x, y, w, h], frame (null for a plain image), time in seconds from the scene start (with a frame), label, shot and camera when it has them, mean_luma (0..1), clipped (share of pixels with luma >= 250/255), near_black (share <= 5/255) and blank."},
                     "more": crate::more_schema()
                 },
                 "required": ["path", "cells", "width", "height", "cols", "rows", "frames", "elapsed_ms", "preview"],

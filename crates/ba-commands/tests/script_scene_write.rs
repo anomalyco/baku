@@ -30,7 +30,11 @@ impl<'a> Session<'a> {
             handlers: HandlerRegistry::new(),
             specs: SpecRegistry::load_all(),
             state: SessionState::new(name),
-            cfg: BaConfig::default(),
+            cfg: BaConfig {
+                gpu_slot_prefix: Some(root.join("test-gpu-slot")),
+                gpu_min_free_mib: 0,
+                ..Default::default()
+            },
         }
     }
 
@@ -67,6 +71,7 @@ const mesh = (name, verts, faces, loc) => {
 };
 const cube = mesh("Cube", [[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1], [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]],
   [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]], [0, 0, 0]);
+cube.data.uv_layers.new({name:"UVMap"});
 cube.data.materials.append(D.materials.new("Paint"));
 D.images.new("Bake", 4, 4);
 const skin = mesh("Skin", [[0, 0, 0], [1, 0, 0], [0, 1, 0]], [[0, 1, 2]], [3, 0, 0]);
@@ -152,15 +157,56 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
             "asset.load",
             json!({"path": path("library.blend"), "datablocks": {"objects": ["LibObj"]}}),
         );
+        for pack in [false, true] {
+            command(
+                "bake.maps",
+                json!({"low":"Cube","resolution":16,"maps":["ao"],"directory":"maps","pack":pack}),
+            );
+        }
         command("bake.clear", json!({"kind": "CLOTH", "objects": ["Cloth"]}));
         command(
             "bake.physics",
             json!({"kind": "CLOTH", "objects": ["Cloth"], "frame_start": 1, "frame_end": 2}),
         );
+        command("cloth.presets", json!({}));
+        command("cloth.solve", json!({"objects":["Cloth"],"frames":2}));
+        command("rigid.presets", json!({}));
+        command(
+            "rigid.solve",
+            json!({"objects": ["Cube"], "frame_start": 1, "frame_end": 2, "to_keyframes": false, "solver": "BULLET"}),
+        );
         command("camera.fit", cube(json!({})));
         command("camera.fit", cube(json!({"apply": true})));
         command("camera.project", cube(json!({})));
         command("config.get", json!({}));
+        command(
+            "mesh.remesh",
+            json!({"object":"Cube","voxel_size_mm":200.0}),
+        );
+        command(
+            "mesh.boolean",
+            json!({"a":"Cube","b":"Cube","op":"union","voxel_size_mm":200.0}),
+        );
+        command(
+            "mesh.decimate",
+            json!({"object":"Cube","ratio":0.5,"preserve_sharp":false}),
+        );
+        command(
+            "mesh.from_buffers",
+            json!({"name":"Ingested","positions":[0,0,0,1,0,0,0,1,0]}),
+        );
+        command(
+            "mesh.compare",
+            json!({"a":"Cube","b":"Cube","resolution":32}),
+        );
+        command(
+            "mesh.evaluate",
+            json!({"objects":["Cube"],"solver":"BLENDER"}),
+        );
+        command(
+            "mesh.evaluate",
+            json!({"objects":["Cube"],"solver":"BLENDER","apply":true}),
+        );
         command(
             "config.set",
             json!({"log_level": config_log_level, "persist": false}),
@@ -301,6 +347,27 @@ fn a_script_run_keeps_its_pre_run_state_exactly_for_the_calls_that_change_the_sc
                 .or_else(|| s.specs.script_function(name))
                 .unwrap();
             let writes = spec.writes_scene(params);
+            if *name == "cloth.solve" {
+                // The shared Blender engine deliberately has its GPU disabled.
+                let before = fresh(&mut s);
+                let error = s.run(js).unwrap_err();
+                assert!(
+                    writes && error.message.contains("GPU disabled"),
+                    "{error:?}"
+                );
+                assert_eq!(error.details.unwrap()["rolled_back"], true);
+                assert_eq!(
+                    s.ok("script.run", json!({"code":FINGERPRINT}))["result"],
+                    before
+                );
+                continue;
+            }
+            if matches!(*name, "mesh.remesh" | "mesh.boolean")
+                && std::env::var_os("BAKU_TEST_GPU").is_none()
+            {
+                assert!(writes);
+                continue;
+            }
             let label = format!("{name} {params}");
             // Alone in a run: a copy is kept (and `changed` reported) exactly when it writes.
             fresh(&mut s);
