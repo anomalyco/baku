@@ -372,8 +372,8 @@ fn stiff_free_body_residual_and_momenta() {
             for x in 0..N {
                 let i = face(x, y, z);
                 g.v[i][3] = 1.;
-                for a in 0..3 {
-                    for j in [i, i + step[a]] {
+                for (a, offset) in step.iter().enumerate() {
+                    for j in [i, i + offset] {
                         g.v[j][a] = ((j * 19 + a * 11) % 67) as f32 / 33. - 1.;
                     }
                 }

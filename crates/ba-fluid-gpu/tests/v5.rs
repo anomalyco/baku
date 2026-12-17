@@ -339,8 +339,8 @@ fn symmetric_shear_mirrors_the_phase_interface() {
         assert!((mean[0] + mean[1]).abs() < 5e-6);
         results.push(mean);
     }
-    for j in 0..2 {
-        assert!((results[0][j] - results[1][j]).abs() < 1e-4);
+    for (left, right) in results[0].iter().zip(results[1]) {
+        assert!((left - right).abs() < 1e-4);
     }
 }
 
