@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use iroh::{EndpointId, endpoint::Connection, protocol::DynProtocolHandler};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, MutexGuard, Weak},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -34,7 +34,8 @@ impl Registry {
     }
 }
 
-/// Non-queuing: callers reject excess streams rather than spawning waiters.
+/// RPC admission never queues. Only the single credited farm transfer per
+/// direction may wait, under its existing transfer deadline.
 /// Both directions and all connections share the same four budgets.
 pub struct ChannelLimiter {
     slots: [Arc<Semaphore>; 4],
@@ -85,9 +86,29 @@ impl ChannelLimiter {
             .context("channel busy")
     }
 
+    pub(crate) async fn credited(&self, kind: crate::wire::Kind) -> Result<OwnedSemaphorePermit> {
+        self.slots[kind.class() as usize]
+            .clone()
+            .acquire_owned()
+            .await
+            .context("revoked")
+    }
+
+    // A dial may finish after its grant was withdrawn. Check and publish
+    // under the very same lock that marks the pairing closed and drains it.
+    fn registration(&self, conn: &Connection) -> Result<MutexGuard<'_, Routes>> {
+        let routes = self.routes.lock().unwrap();
+        if self.revoked() {
+            conn.close(2u32.into(), b"revoked");
+            anyhow::bail!("revoked");
+        }
+        ensure!(live(conn), "connection closed");
+        Ok(routes)
+    }
+
     pub(crate) fn render(self: &Arc<Self>, conn: &Connection) -> Result<Control> {
+        let mut routes = self.registration(conn)?;
         let slot = self.acquire(StreamClass::Control)?;
-        let mut routes = self.routes.lock().unwrap();
         routes.render = Some(conn.clone());
         routes.ready = false;
         Ok(Control {
@@ -97,12 +118,12 @@ impl ChannelLimiter {
     }
 
     pub(crate) fn enable(&self, conn: &Connection) -> Result<()> {
-        let mut routes = self.routes.lock().unwrap();
+        let mut routes = self.registration(conn)?;
         ensure!(
             routes
                 .render
                 .as_ref()
-                .is_some_and(|c| c.stable_id() == conn.stable_id() && live(c)),
+                .is_some_and(|c| c.stable_id() == conn.stable_id()),
             "stale render"
         );
         routes.ready = true;
@@ -119,7 +140,7 @@ impl ChannelLimiter {
     }
 
     pub(crate) fn session(&self, conn: &Connection, incoming: bool) -> Result<()> {
-        let mut routes = self.routes.lock().unwrap();
+        let mut routes = self.registration(conn)?;
         let slot = if incoming {
             &mut routes.incoming
         } else {
@@ -131,11 +152,14 @@ impl ChannelLimiter {
     }
 
     fn close(&self) {
-        self.opening.close();
-        for slot in &self.slots {
-            slot.close();
-        }
-        let routes = std::mem::take(&mut *self.routes.lock().unwrap());
+        let routes = {
+            let mut routes = self.routes.lock().unwrap();
+            self.opening.close();
+            for slot in &self.slots {
+                slot.close();
+            }
+            std::mem::take(&mut *routes)
+        };
         for conn in [routes.render, routes.incoming, routes.outgoing]
             .into_iter()
             .flatten()
@@ -159,4 +183,43 @@ impl Drop for Control {
             conn.close(0u32.into(), b"end");
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn loopback() -> Result<(iroh::Endpoint, iroh::Endpoint, Connection, Connection)> {
+    use crate::{endpoint::Network, wire::ALPN};
+    let net = Network {
+        loopback: true,
+        ..Default::default()
+    };
+    let a = net.bind(iroh::SecretKey::generate()).await?;
+    let b = net.bind(iroh::SecretKey::generate()).await?;
+    b.set_alpns(vec![ALPN.to_vec()]);
+    let (client, server) = tokio::join!(a.connect(net.address(&b)?, ALPN), async {
+        b.accept()
+            .await
+            .context("closed")?
+            .await
+            .map_err(anyhow::Error::from)
+    });
+    Ok((a, b, client?, server?))
+}
+
+#[tokio::test]
+async fn late_registration_after_revocation_closes_the_dial() -> Result<()> {
+    let peer = Arc::new(ChannelLimiter::default());
+    peer.close();
+    for action in ["incoming", "outgoing", "render", "enable"] {
+        let (_a, _b, client, server) = loopback().await?;
+        let denied = match action {
+            "render" => peer.render(&client).map(drop),
+            "enable" => peer.enable(&client),
+            _ => peer.session(&client, action == "incoming"),
+        };
+        assert!(denied.is_err(), "{action}");
+        assert!(client.close_reason().is_some(), "{action}");
+        assert!(peer.route().is_none());
+        tokio::time::timeout(crate::link::HELLO, server.closed()).await?;
+    }
+    Ok(())
 }

@@ -203,10 +203,14 @@ Class comes from the validated operation or outstanding transfer credit.
 Limits span both directions and both routes. Each connection permits 16 bidi
 and 8 uni streams, with 2 MiB per-stream receive and 16 MiB connection
 receive/send windows. The service admits at most 16 concurrent incoming RPCs
-per peer and 64 globally, including incomplete requests. A rejected RPC
-ends its stream. Revoking a peer closes every registered route. Priority
-orders ready writes; it cannot undo packets in flight, congestion or
-connection-level flow control.
+per peer and 64 globally, including incomplete requests. Excess RPCs are
+rejected immediately. A credited render transfer waits for its class slot
+within the same 30-second transfer deadline. A watch denial or truncated
+payload resets only that stream on a shared render link. Revoking a peer
+closes all registered routes and rejects late dials from the old pairing.
+
+Priority orders ready writes; it cannot undo packets in flight, congestion
+or connection-level flow control.
 
 Reproduce the loopback measurement with
 `cargo test -p ba-daemon --lib saturated_render_connection -- --ignored --nocapture`.

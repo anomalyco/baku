@@ -365,49 +365,12 @@ impl Service {
                 Ok::<_, anyhow::Error>(LocalSource(Arc::new(query.open(&root)?)))
             })
             .await??;
-            // Keep the local read interruptible even if the entire link task
-            // is cancelled. Translate only metadata for legacy local clients.
-            let mut buffer = vec![0; 65536];
-            let mut remaining = 0;
-            loop {
-                let socket = source.0.clone();
-                let read = tokio::task::spawn_blocking(move || {
-                    let mut input = socket.as_ref();
-                    if bridge && remaining == 0 {
-                        let Some(header) =
-                            ba_protocol::read_frame_with_limit::<_, Value>(&mut input, HEADER)?
-                        else {
-                            return Ok::<_, std::io::Error>((buffer, 0, 0));
-                        };
-                        let n = ba_protocol::watch::Frame::lengths(&header)?
-                            .into_iter()
-                            .sum();
-                        let prefix = binary::bridge::prefix(&header)?;
-                        let len = prefix.len();
-                        return Ok((prefix, len, n));
-                    }
-                    let size = if bridge { remaining.min(65536) } else { 65536 };
-                    buffer.resize(size, 0);
-                    let n = input.read(&mut buffer)?;
-                    Ok((buffer, n, remaining.saturating_sub(n)))
-                });
-                let (bytes, n, left) = tokio::select! {
-                    result=read=>result??,
-                    _=send.stopped()=>return Ok(())
-                };
-                remaining = left;
-                if n == 0 {
-                    break;
-                }
-                ensure!(
-                    self.allowed(id, &session)
-                        && !channels.revoked()
-                        && (!mutable || self.control.contains(id)),
-                    "revoked"
-                );
-                timeout(OPEN, send.write_all(&bytes[..n])).await??;
-                buffer = bytes;
-            }
+            forward(&mut send, source, bridge, || {
+                self.allowed(id, &session)
+                    && !channels.revoked()
+                    && (!mutable || self.control.contains(id))
+            })
+            .await?;
         } else {
             let svc = self.clone();
             let mut view = tokio::task::spawn_blocking(move || svc.list(Some(id))).await??;
@@ -424,6 +387,68 @@ impl Service {
         timeout(OPEN, send.stopped()).await??;
         Ok(())
     }
+}
+
+/// Dropping an unfinished QUIC sender implicitly sends FIN. Reset instead
+/// on a failed local read, short body or failed authorization check.
+async fn forward(
+    send: &mut SendStream,
+    source: LocalSource,
+    bridge: bool,
+    allowed: impl Fn() -> bool,
+) -> Result<()> {
+    let result: Result<()> = async {
+        // Keep the local read interruptible even if the entire link task
+        // is cancelled. Translate only metadata for legacy local clients.
+        let mut buffer = vec![0; 65536];
+        let mut remaining = 0;
+        loop {
+            let socket = source.0.clone();
+            let read = tokio::task::spawn_blocking(move || {
+                let mut input = socket.as_ref();
+                if bridge && remaining == 0 {
+                    let Some(header) =
+                        ba_protocol::read_frame_with_limit::<_, Value>(&mut input, HEADER)?
+                    else {
+                        return Ok::<_, std::io::Error>((buffer, 0, 0));
+                    };
+                    let n = ba_protocol::watch::Frame::lengths(&header)?
+                        .into_iter()
+                        .sum();
+                    let prefix = binary::bridge::prefix(&header)?;
+                    let len = prefix.len();
+                    return Ok((prefix, len, n));
+                }
+                let size = if bridge { remaining.min(65536) } else { 65536 };
+                buffer.resize(size, 0);
+                let n = input.read(&mut buffer)?;
+                Ok((buffer, n, remaining.saturating_sub(n)))
+            });
+            let (bytes, n, left) = tokio::select! {
+                result=read=>result??,
+                _=send.stopped()=>return Ok(())
+            };
+            remaining = left;
+            if n == 0 {
+                if remaining != 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated session payload",
+                    )
+                    .into());
+                }
+                return Ok(());
+            }
+            ensure!(allowed(), "revoked");
+            timeout(OPEN, send.write_all(&bytes[..n])).await??;
+            buffer = bytes;
+        }
+    }
+    .await;
+    if result.is_err() {
+        let _ = send.reset(1u32.into());
+    }
+    result
 }
 
 struct LocalSource(Arc<Stream>);
@@ -468,17 +493,25 @@ impl Read for RemoteReader<'_> {
 impl ProtocolHandler for Service {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let id = conn.remote_id();
-        let Ok(channels) = self.peers.incoming(&conn) else {
+        let channels = self.peers.incoming(&conn);
+        if channels.is_err() && conn.alpn() != ba_farm::wire::ALPN {
             conn.close(2u32.into(), b"denied");
             return Ok(());
-        };
+        }
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 biased;
                 _ = tasks.join_next(), if !tasks.is_empty() => {},
                 streams = conn.accept_bi() => {
-                    let Ok((send, recv)) = streams else { break };
+                    let Ok((mut send, mut recv)) = streams else { break };
+                    // An optional service cannot close the shared render link.
+                    // Drain denied requests without spawning or reading a body.
+                    let Ok(channels) = &channels else {
+                        let _ = recv.stop(2u32.into());
+                        let _ = send.reset(2u32.into());
+                        continue;
+                    };
                     // Never queue behind a watch or wait for a partial request
                     // in the accept loop. Reject only the excess stream.
                     let Ok(slot) = self.incoming.clone().try_acquire_owned() else { continue };

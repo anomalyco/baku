@@ -101,13 +101,14 @@ impl Peers {
         }
         let conn = ep.connect(addr, ALPN).await?;
         self.with(|t| {
-            ensure!(
-                conn.remote_id() == id
-                    && conn.alpn() == ALPN
-                    && t.admitted(id)
-                    && Arc::ptr_eq(channels, &t.channels.peer(id)),
-                "peer denied"
-            );
+            if conn.remote_id() != id
+                || conn.alpn() != ALPN
+                || !t.admitted(id)
+                || !Arc::ptr_eq(channels, &t.channels.peer(id))
+            {
+                conn.close(2u32.into(), b"denied");
+                anyhow::bail!("peer denied");
+            }
             channels.session(&conn, false)?;
             Ok(conn)
         })

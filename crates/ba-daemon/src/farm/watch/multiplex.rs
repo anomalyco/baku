@@ -328,3 +328,187 @@ async fn saturated_render_connection() -> Result<()> {
     );
     p.server.shutdown().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn denied_watch_still_renders_on_the_same_link() -> Result<()> {
+    use ba_farm::iroh::endpoint::{ReadError, ReadToEndError};
+    use ba_farm::{
+        CancellationToken, Product, Recipe, Unit,
+        broker::Event,
+        wire::Reason,
+        worker::{Renderer, Worker},
+    };
+    use ba_protocol::farm::RunSpec;
+
+    struct Cpu(Vec<u8>);
+    impl Renderer for Cpu {
+        fn busy(&self) -> bool {
+            false
+        }
+        async fn render(
+            &self,
+            _: Arc<tempfile::TempPath>,
+            _: Recipe,
+            _: Unit,
+            _: CancellationToken,
+        ) -> Result<Vec<u8>, Reason> {
+            Ok(self.0.clone())
+        }
+    }
+    // Capture the worker's negotiated render connection, never a fallback dial.
+    #[derive(Debug)]
+    struct Capture(tokio::sync::mpsc::Sender<Connection>);
+    impl ProtocolHandler for Capture {
+        async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+            self.0.try_send(conn).unwrap();
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let net = Network {
+        loopback: true,
+        ..Default::default()
+    };
+    let cohort = Cohort {
+        abi: [4; 32],
+        profile: [6; 32],
+        device: Device::Cpu,
+    };
+    let trust = |name: &str, role| Trust::open(&dir.path().join(name), role);
+    let home = Home::new(
+        trust("home", Role::Home)?,
+        dir.path().join("jobs"),
+        vec![cohort],
+    )?;
+    // Model a service with a narrower allowlist than the render broker.
+    let restricted = Peers::worker(
+        Arc::new(std::sync::Mutex::new(trust("watch", Role::Worker)?)),
+        net,
+    );
+    let service = Arc::new(Service::new(dir.path().into(), restricted));
+    Peers::home(home.clone()).register(service.clone());
+    let server = home.listen(net).await?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(16, 16).write_to(&mut png, image::ImageFormat::Png)?;
+    let png = png.into_inner();
+    let worker = Arc::new(
+        Worker::bind(
+            trust("worker", Role::Worker)?,
+            net,
+            dir.path().join("cache"),
+            cohort,
+            Cpu(png.clone()),
+        )
+        .await?,
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let capture = Arc::new(Capture(tx));
+    worker.session_peers().register(capture.clone());
+    let generation = [7; 16];
+    let ticket = home
+        .host(worker.id(), generation, server.address()?)?
+        .context("invite")?;
+    let session = worker.connect(Some(&ticket.encode())).await?;
+    let peer = worker.clone();
+    let task = tokio::spawn(async move { peer.serve(session).await });
+    timeout(OPEN, async {
+        let conn = rx.recv().await.context("no multiplexed link")?;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        StreamClass::Interactive.apply(&send)?;
+        send.write_all(&Call::List {}.request(1, None, None)?)
+            .await?;
+        send.finish()?;
+        assert_eq!(
+            recv.read_to_end(HEADER).await,
+            Err(ReadToEndError::Read(ReadError::Reset(2u32.into())))
+        );
+        while !home.ready(generation, Device::Cpu) {
+            tokio::task::yield_now().await;
+        }
+        let spec = RunSpec {
+            calibration: Default::default(),
+            session: "shot".into(),
+            job: None,
+            // A two-frame run stays local: a cold lane costs a warm-up plus one frame.
+            frames: vec![1, 2, 3, 4],
+            chunk_size: 1,
+            recipe: Recipe {
+                device: Device::Cpu,
+                product: Product::Sequence,
+                width: 16,
+                height: 16,
+                percentage: 100,
+                samples: 8,
+            },
+        };
+        let mut run = home
+            .start(spec, generation, b"BLENDER scene")?
+            .context("no worker")?;
+        // The home already owns frame one. Wait for the worker's verified
+        // contribution before consuming the rest locally.
+        while run.home_only().is_some() {
+            tokio::task::yield_now().await;
+        }
+        let mut verified = 0;
+        loop {
+            match run.next().await? {
+                Event::Render { attempt, unit } => {
+                    run.rendered(attempt, unit, png.clone(), 1).await?
+                }
+                Event::Verified { .. } => verified += 1,
+                Event::Complete => break,
+            }
+        }
+        assert_eq!(verified, 4);
+        assert!(conn.close_reason().is_none());
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    task.abort();
+    let _ = task.await;
+    worker.shutdown().await?;
+    server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn truncated_local_bridge_resets_only_the_reply() -> Result<()> {
+    use ba_farm::iroh::endpoint::{ReadError, ReadToEndError};
+    use std::io::{ErrorKind, Write};
+    let mut p = timeout(OPEN, Pair::new()).await??;
+    let (mut source, input) = transport::pair()?;
+    let header = serde_json::json!({"png_bytes":12});
+    ba_protocol::write_frame(&mut source, &header)?;
+    source.write_all(b"short")?;
+    drop(source);
+    let (mut send, _back) = p.reverse.open_bi().await?;
+    StreamClass::Output.apply(&send)?;
+    let error = timeout(
+        OPEN,
+        forward(&mut send, LocalSource(Arc::new(input)), true, || true),
+    )
+    .await?
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        ErrorKind::UnexpectedEof
+    );
+    let (_reply, mut recv) = timeout(OPEN, p.render.accept_bi()).await??;
+    assert_eq!(
+        timeout(OPEN, recv.read_to_end(HEADER)).await?,
+        Err(ReadToEndError::Read(ReadError::Reset(1u32.into())))
+    );
+    p.ping(4).await?;
+
+    // A short FIN from an older peer must fail the IPC relay as well.
+    let mut bytes = binary::bridge::prefix(&header)?;
+    bytes.extend_from_slice(b"short");
+    let (out, _client) = transport::pair()?;
+    let err =
+        Service::relay(&mut Reply::new(&out), &mut bytes.as_slice(), false, true).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().kind(),
+        ErrorKind::UnexpectedEof
+    );
+    p.server.shutdown().await
+}
