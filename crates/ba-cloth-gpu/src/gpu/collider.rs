@@ -130,6 +130,7 @@ impl Collider {
         world: Mat4,
         expected: &[Point],
         budget: u64,
+        cancelled: impl Fn() -> bool,
     ) -> Result<()> {
         self.admitted.clear();
         let (first, rest) = poses.split_first().ok_or("empty collider take")?;
@@ -152,13 +153,25 @@ impl Collider {
             bytemuck::bytes_of(&world.to_cols_array()),
         );
         self.verify(&mut encoder, expected, budget, &status)?;
-        q.submit([encoder.finish()]);
+        let mut submitted = q.submit([encoder.finish()]);
         let eval = self.eval.as_mut().unwrap();
-        for pose in rest {
+        for (i, pose) in rest.iter().enumerate() {
+            // Bound pending writes/command buffers and the work in front
+            // of the final map. A fence neither clears nor reads status.
+            if (i + 1).is_multiple_of(128) {
+                d.poll(wgpu::PollType::Wait {
+                    submission_index: Some(submitted),
+                    timeout: Some(std::time::Duration::from_secs(30)),
+                })
+                .map_err(|e| e.to_string())?;
+            }
+            if cancelled() {
+                return Err("Collider sampling cancelled".into());
+            }
             let mut encoder = d.create_command_encoder(&Default::default());
             eval.encode_accumulating(&mut encoder, pose)
                 .map_err(|e| e.to_string())?;
-            q.submit([encoder.finish()]);
+            submitted = q.submit([encoder.finish()]);
         }
         if self
             .context

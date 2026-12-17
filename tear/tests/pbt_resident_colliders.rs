@@ -229,7 +229,7 @@ fn sticky_shrinkwrap_admission() {
         // The only near-tie may be followed by many clear frames.
         poses[late as usize] = pose(1e-7);
         let err = collider
-            .admit_take(poses, id, &expected, LIMIT)
+            .admit_take(poses, id, &expected, LIMIT, || false)
             .unwrap_err();
         prop_assert!(err.contains("ambiguous SHRINKWRAP"));
         prop_assert_eq!(collider.read_positions().unwrap(), expected.clone());
@@ -237,11 +237,11 @@ fn sticky_shrinkwrap_admission() {
         wrong[0][2] += 2e-6;
         prop_assert!(
             collider
-                .admit_take(vec![good.clone(); 12], id, &wrong, LIMIT)
+                .admit_take(vec![good.clone(); 12], id, &wrong, LIMIT, || false)
                 .is_err()
         );
         collider
-            .admit_take(vec![good.clone(); 12], id, &expected, LIMIT)
+            .admit_take(vec![good.clone(); 12], id, &expected, LIMIT, || false)
             .unwrap();
         for _ in 0..11 {
             collider.evaluate(good.clone(), id, true).unwrap();

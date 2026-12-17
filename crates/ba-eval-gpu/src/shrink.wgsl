@@ -151,9 +151,10 @@ fn evaluate(i: u32, frame: u32, base: u32) -> vec3f {
     for (var j = transform+12u; j <= transform+28u; j += 16u) {
       magnitude = max(magnitude, abs(vec3f(f(j), f(j+1u), f(j+2u))));
     }
-    magnitude = max(magnitude, abs(p));
+    magnitude = max(max(magnitude, abs(p)), vec3f(f(transform+15u)));
   }
   let tolerance = 2.0e-6 * max(1.0,max(magnitude.x,max(magnitude.y,magnitude.z)));
+  let goal = f(2u);
   var best_d2 = 3.4028234e38;
   var best_idx = 0xffffffffu;
   var best_hit = vec3f(0.0);
@@ -195,8 +196,16 @@ fn evaluate(i: u32, frame: u32, base: u32) -> vec3f {
       let q = shrink_closest_on_tri(p, tri.a, tri.b, tri.c);
       let d = p - q;
       let d2 = dot(d, d);
-      if (transform != 0u && best_idx != 0xffffffffu && distance(q,best_hit) > 1.0e-6) {
-        other_d2 = min(other_d2, max(d2,best_d2));
+      if (transform != 0u && best_idx != 0xffffffffu) {
+        var distinct = distance(q,best_hit) > 1.0e-6;
+        // A nonzero offset can amplify a sub-micron change in direction.
+        if (!distinct && goal != 0.0) {
+          let winner = shrink_tri(best_idx);
+          let n = shrink_tri_normal(tri.a, tri.b, tri.c);
+          let m = shrink_tri_normal(winner.a, winner.b, winner.c);
+          distinct = distance(shrink_snap(p,q,n,goal), shrink_snap(p,best_hit,m,goal)) > 1.0e-6;
+        }
+        if (distinct) { other_d2 = min(other_d2, max(d2,best_d2)); }
       }
       if (mark == 0u && d2 < best_d2) {
         best_d2 = d2;
@@ -207,11 +216,17 @@ fn evaluate(i: u32, frame: u32, base: u32) -> vec3f {
   }
 
   if (best_idx == 0xffffffffu) { ambiguous_hit(); return query; }
-  let goal = f(2u);
   var result = best_hit;
   if (goal != 0.0) {
     let tri = shrink_tri(best_idx);
-    result = shrink_snap(p, best_hit, shrink_tri_normal(tri.a, tri.b, tri.c), goal);
+    let normal = shrink_tri_normal(tri.a, tri.b, tri.c);
+    // Even coincident hits can snap in opposite directions at a crease.
+    // Reject the normal-blending region and the discontinuous zero-distance
+    // branch, including single-face contacts within query uncertainty.
+    if (transform != 0u && sqrt(best_d2) <= max(1.192092896e-7, shrink_epsilon(goal,best_hit)) + tolerance) {
+      ambiguous_hit();
+    }
+    result = shrink_snap(p, best_hit, normal, goal);
   }
   if (transform != 0u) {
     if (sqrt(other_d2) <= sqrt(best_d2) + tolerance) { ambiguous_hit(); }

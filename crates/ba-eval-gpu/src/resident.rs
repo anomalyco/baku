@@ -134,13 +134,14 @@ impl Resident {
                 .write(*table, palette.offset, bytemuck::cast_slice(&palette.words));
         }
         for (&(table, offset), transform) in self.streams.targets.iter().zip(&pose.targets) {
+            // The affine WGSL multiply ignores the final row. Carry the
+            // pre-cancellation translation scale in its last lane.
+            let mut forward = transform.to_target.to_cols_array();
+            forward[15] = transform.world_magnitude;
             self.batch.write(
                 table,
                 offset,
-                bytemuck::bytes_of(&[
-                    transform.to_target.to_cols_array(),
-                    transform.to_mesh.to_cols_array(),
-                ]),
+                bytemuck::bytes_of(&[forward, transform.to_mesh.to_cols_array()]),
             );
         }
         self.batch.encode(encoder, true);

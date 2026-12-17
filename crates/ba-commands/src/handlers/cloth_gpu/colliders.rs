@@ -246,7 +246,7 @@ impl Colliders {
                             .iter()
                             .map(|(bones, _)| bones.len() * 64 + 96)
                             .sum::<usize>()
-                            + p.targets.len() * 128
+                            + std::mem::size_of_val(p.targets.as_slice())
                             + std::mem::size_of::<ba_eval_gpu::Pose>();
                         if bytes as u64 > available {
                             *poses = Err("SHRINKWRAP pose cache exceeds budget".into());
@@ -263,8 +263,12 @@ impl Colliders {
         for (i, (world, points), poses) in pending {
             let source = &mut self.sources[i];
             let remaining = budget - self.bytes + source.bytes();
-            if let Err(reason) = poses.and_then(|p| source.admit_take(p, world, &points, remaining))
-            {
+            if let Err(reason) = poses.and_then(|p| {
+                source.admit_take(p, world, &points, remaining, super::jobs::is_cancelled)
+            }) {
+                if super::jobs::is_cancelled() {
+                    return Err(reason);
+                }
                 self.tracks[i].fallback(&mut self.receipt[i], reason)?;
                 let old = source.bytes();
                 *source = Collider::new(points.len(), None, remaining)?;

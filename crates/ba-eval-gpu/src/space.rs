@@ -7,6 +7,8 @@ use glam::{Mat2, Mat4, Vec4};
 pub struct TargetSpace {
     pub(super) to_target: Mat4,
     pub(super) to_mesh: Mat4,
+    // Relative translations alone can be tiny after cancellation.
+    pub(super) world_magnitude: f32,
 }
 
 impl TargetSpace {
@@ -23,6 +25,7 @@ impl TargetSpace {
         Self {
             to_target,
             to_mesh: inverse(to_target),
+            world_magnitude: mesh.w_axis.abs().max(target.w_axis.abs()).max_element(),
         }
     }
 }
@@ -30,6 +33,7 @@ impl TargetSpace {
 impl From<Mat4> for TargetSpace {
     fn from(to_mesh: Mat4) -> Self {
         Self {
+            world_magnitude: 0.,
             to_target: inverse(to_mesh),
             to_mesh,
         }

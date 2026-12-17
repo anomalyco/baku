@@ -94,7 +94,7 @@ fn probe(ctx: &mut CommandContext<'_>, vertices: usize) -> Vec<f32> {
     positions
 }
 
-fn check_receipt(detail: &Value, reference: bool) {
+fn check_receipt(detail: &Value, reference: bool, floor_frames: usize) {
     let rows = detail["colliders"].as_array().unwrap();
     assert_eq!(rows.len(), 2, "{detail}");
     let floor = if reference { "EVALUATED" } else { "GPU_EVAL" };
@@ -109,7 +109,11 @@ fn check_receipt(detail: &Value, reference: bool) {
     let gpu = usize::from(!reference);
     assert_eq!(counts["gpu"], gpu, "{detail}");
     assert_eq!(counts["cpu_fallback"], 2 - gpu, "{detail}");
-    assert_eq!(counts["cpu_mesh_reads"], (2 - gpu) * 8, "{detail}");
+    assert_eq!(
+        counts["cpu_mesh_reads"],
+        8 + (1 - gpu) * floor_frames,
+        "{detail}"
+    );
 }
 
 fn exercise(kind: &str, key: &str, options: Value, vertices: usize) {
@@ -140,7 +144,7 @@ fn exercise(kind: &str, key: &str, options: Value, vertices: usize) {
         )
         .unwrap();
         assert_eq!(receipt["solver_used"], "GPU");
-        check_receipt(&receipt[key], reference);
+        check_receipt(&receipt[key], reference, 8);
         probe(ctx, vertices)
     };
     let oracle = run(&mut ctx, true);
@@ -278,7 +282,7 @@ fn hidden_subsurf_skips_singular_pose_and_restores_flags() {
     )
     .unwrap();
     let result=bake::handle_physics(&mut ctx,&json!({"kind":"CLOTH","solver":"GPU","objects":["Body"],"gpu_cloth":{"preset":"linen","thickness":0.006}})).unwrap();
-    check_receipt(&result["gpu_cloth"], false);
+    check_receipt(&result["gpu_cloth"], false, 6);
     let flags=script::handle_run(&mut ctx,&json!({"code":"return [C.scene.frame_current,D.objects.Floor.hide_viewport,D.objects.Floor.modifiers.Refine.show_viewport]","atomic":false})).unwrap();
     assert_eq!(flags["result"], json!([3, false, true]));
 }
@@ -344,39 +348,40 @@ fn wrap_take(kind: &str, key: &str, options: Value, vertices: usize) {
         wrap.wrap_mode="ON_SURFACE";
         floor.modifiers.new("Contact""#,
         );
-    let run = |ctx: &mut CommandContext<'_>, code: &str, reference: bool, late: bool| {
-        engine.file_reset(320, 180, 4, 24).unwrap();
-        script::handle_run(
-            ctx,
-            &json!({"code":code,"params":{"kind":kind,"reference":reference},"atomic":false}),
-        )
-        .unwrap();
-        let result = bake::handle_physics(
-            ctx,
-            &json!({"kind":kind,"solver":"GPU","objects":["Body"],(key):options}),
-        )
-        .unwrap();
-        let detail = &result[key];
-        check_receipt(detail, reference || late);
-        if !reference && late {
-            let floor = detail["colliders"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|x| x["object"] == "Floor")
-                .unwrap();
-            assert!(
-                floor["reason"]
-                    .as_str()
+    let run =
+        |ctx: &mut CommandContext<'_>, code: &str, reference: bool, late: bool, visible: usize| {
+            engine.file_reset(320, 180, 4, 24).unwrap();
+            script::handle_run(
+                ctx,
+                &json!({"code":code,"params":{"kind":kind,"reference":reference},"atomic":false}),
+            )
+            .unwrap();
+            let result = bake::handle_physics(
+                ctx,
+                &json!({"kind":kind,"solver":"GPU","objects":["Body"],(key):options}),
+            )
+            .unwrap();
+            let detail = &result[key];
+            check_receipt(detail, reference || late, visible);
+            if !reference && late {
+                let floor = detail["colliders"]
+                    .as_array()
                     .unwrap()
-                    .contains("ambiguous SHRINKWRAP"),
-                "{floor}"
-            );
-        }
-        let muted = usize::from(!reference && !late);
-        assert_eq!(detail["collider_eval"]["muted_stacks"], muted);
-        playback(ctx)
-    };
+                    .iter()
+                    .find(|x| x["object"] == "Floor")
+                    .unwrap();
+                assert!(
+                    floor["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("ambiguous SHRINKWRAP"),
+                    "{floor}"
+                );
+            }
+            let muted = usize::from(!reference && !late);
+            assert_eq!(detail["collider_eval"]["muted_stacks"], muted);
+            playback(ctx)
+        };
     fn playback(ctx: &mut CommandContext<'_>) -> Vec<f32> {
         let script = r#"
             if(C.scene.frame_current!==3 || !D.objects.Floor.modifiers.Fit.show_viewport)
@@ -398,9 +403,20 @@ fn wrap_take(kind: &str, key: &str, options: Value, vertices: usize) {
         sheets.parent=lift;
         wrap.target=sheets;
     "#);
-    for (code, late) in [(&setup, false), (&crossing, true)] {
-        let oracle = run(&mut ctx, code, true, late);
-        let samples = run(&mut ctx, code, false, late);
+    // The first visible bind reference now belongs to frame three.
+    let hidden = crossing.replace(
+        "s.frame_set(3);",
+        r#"
+        for(const frame of [1,2,3,8]) {
+            floor.hide_viewport=frame<3;
+            floor.keyframe_insert("hide_viewport",{frame});
+        }
+        s.frame_set(3);
+    "#,
+    );
+    for (code, late, visible) in [(&setup, false, 8), (&crossing, true, 8), (&hidden, true, 6)] {
+        let oracle = run(&mut ctx, code, true, late, visible);
+        let samples = run(&mut ctx, code, false, late, visible);
         assert_eq!(samples.len(), 8 * vertices * 3);
         if !late && kind == "CLOTH" {
             for v in samples[..12].as_chunks::<3>().0 {
@@ -412,7 +428,7 @@ fn wrap_take(kind: &str, key: &str, options: Value, vertices: usize) {
         }
         assert_eq!(samples, oracle, "Blender collider oracle, late={late}");
         assert_eq!(
-            run(&mut ctx, code, false, late),
+            run(&mut ctx, code, false, late, visible),
             samples,
             "repeat, late={late}"
         );

@@ -122,7 +122,9 @@ for overlap recovery. For each Shrinkwrap object, both solvers first collect
 visible poses with the supported stack muted where possible. A GPU preflight
 compares the first visible pose to Blender (0.001 mm world-space threshold)
 and checks every pose for competing projections within a small tolerance.
-Both checks set one sticky word: **one four-byte read per object per take**.
+The guard includes offset-sensitive contacts and the scale of world translations
+before cancellation. Every 128 submissions a queue fence bounds outstanding
+work without reading or clearing the result. Both checks set one sticky word: **one four-byte read per object per take**.
 Rejection restores the full Blender stack before sampling the first endpoint.
 The solver never consumes a rejected prefix. Other resident stacks require
 no admission readback.

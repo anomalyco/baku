@@ -395,9 +395,11 @@ fn late_medial_axis_rejects_before_advancing_motion() {
     assert!((initial[0][2] + 0.008).abs() < 1e-6);
     // A single near-tie surrounded by clear poses rejects the whole batch.
     // The second sheet's inflated box is outside the strict nearest radius.
-    let take = vec![pose(0.002), pose(5e-7), pose(-0.002)];
+    let mut take = vec![pose(0.002); 130];
+    take[126] = pose(5e-7);
+    take[129] = pose(-0.002);
     assert!(
-        body.admit_take(take, Mat4::IDENTITY, &initial, 1 << 20)
+        body.admit_take(take, Mat4::IDENTITY, &initial, 1 << 20, || false)
             .unwrap_err()
             .contains("ambiguous SHRINKWRAP")
     );
@@ -443,4 +445,81 @@ fn shrinkwrap_large_translation_cancellation() {
             .unwrap_err()
             .contains("ambiguous SHRINKWRAP")
     );
+}
+
+#[test]
+#[ignore = "requires GPU"]
+fn shrinkwrap_offset_and_cancelling_world_motion() {
+    use ba_cloth_gpu::Collider;
+    use ba_eval_gpu::{Mesh, Modifier, Pose, TargetSpace};
+    use glam::{Mat4, Vec3};
+    let mesh = Mesh {
+        positions: vec![[0., 0., 0.], [0.125, 0., 0.], [-0.125, 0., 0.]],
+        edges: vec![],
+        faces: vec![],
+    };
+    let id = Mat4::IDENTITY;
+    let pose = |space| Pose {
+        armatures: vec![],
+        targets: vec![space],
+    };
+    let translated = |z| pose(Mat4::from_translation(Vec3::Z * z).into());
+    let plane = |z| [[-2., -2., z], [2., -2., z], [0., 2., z]];
+    let ridge = |side| [[-1., 0., 0.], [1., 0., 0.], [0., side, -1.]];
+    let make = |triangles, offset| {
+        Collider::new(
+            3,
+            Some((&mesh, &[Modifier::Shrinkwrap { triangles, offset }])),
+            1 << 20,
+        )
+        .unwrap()
+    };
+    for faces in [vec![plane(0.)], vec![ridge(1.), ridge(-1.)]] {
+        // The sheets meet at the very same hit. Their normals disagree.
+        // Even on one sheet, crossing epsilon can jump a whole offset.
+        let mut body = make(faces, 0.02);
+        let first = translated(-0.05);
+        body.evaluate(first.clone(), id, true).unwrap();
+        let expected = body.read_positions().unwrap();
+        let take = vec![first.clone(), translated(-5e-7), first];
+        assert!(
+            body.admit_take(take, id, &expected, 1 << 20, || false)
+                .unwrap_err()
+                .contains("ambiguous")
+        );
+        assert_eq!(body.read_positions().unwrap(), expected);
+    }
+    // Parallel edges half a micron apart are outside the normal blend
+    // at z=1mm, but their offset projections are ten microns apart.
+    let edge = |y| [[-1., y, 0.], [1., y, 0.], [0., y, -1.]];
+    let mut edges = make(vec![edge(-2.5e-7), edge(2.5e-7)], 0.02);
+    assert!(
+        edges
+            .evaluate(translated(-0.001), id, true)
+            .unwrap_err()
+            .contains("ambiguous")
+    );
+    let mut body = make(vec![plane(-0.01), plane(0.010005)], 0.);
+    let first = pose(TargetSpace::from_world(id, id));
+    body.evaluate(first.clone(), id, true).unwrap();
+    let expected = body.read_positions().unwrap();
+    // Equal world translations cancel in both relative matrices. Only the
+    // original operands reveal how much precision could have been lost.
+    let world = Mat4::from_translation(Vec3::new(300., -500., 1024.)) * Mat4::from_rotation_z(0.5);
+    let late = pose(TargetSpace::from_world(world, world));
+    let take = vec![first.clone(), late, first.clone()];
+    assert!(
+        body.admit_take(take, id, &expected, 1 << 20, || false)
+            .unwrap_err()
+            .contains("ambiguous")
+    );
+    let take = vec![first.clone(); 130];
+    assert!(
+        body.admit_take(take, id, &expected, 1 << 20, || true)
+            .unwrap_err()
+            .contains("cancelled")
+    );
+    assert_eq!(body.read_positions().unwrap(), expected);
+    body.admit_take(vec![first; 130], id, &expected, 1 << 20, || false)
+        .unwrap();
 }
