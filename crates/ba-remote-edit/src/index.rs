@@ -22,14 +22,61 @@ pub struct Index {
 
 type Signature = (SystemTime, u64);
 
+// Directory mtimes alone miss same-tick creates and producers that open an
+// empty placeholder, then fill it in place. Fingerprint the actual usable
+// names. Use exactly the listing fed to the index; never rescan between them.
 #[derive(Default, PartialEq)]
-pub struct Discovery(HashMap<String, Option<Signature>>);
-
+pub struct Discovery {
+    blobs: Option<Signature>,
+    lists: HashMap<String, (bool, blake3::Hash)>,
+}
+const MAX_ENTRIES: usize = 1_000_000;
+fn listing(
+    project: &Project,
+    hint: &str,
+    dirs: bool,
+    left: &mut usize,
+) -> Result<(Vec<String>, blake3::Hash)> {
+    let mut names = Vec::new();
+    let mut bytes = 8 << 20;
+    if let Some((path, _)) = directory(project, hint) {
+        for entry in fs::read_dir(path)? {
+            debit(left, 1)?;
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if dirs {
+                if !component(&name) || name.starts_with('.') || !entry.file_type()?.is_dir() {
+                    continue;
+                }
+            } else if !name.starts_with("frame_")
+                || !entry
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && (1..=FRAME_LIMIT).contains(&m.len()))
+            {
+                continue;
+            }
+            debit(&mut bytes, name.len() + size_of::<String>())?;
+            names.push(name);
+        }
+    }
+    names.sort_unstable();
+    let mut hash = blake3::Hasher::new();
+    for n in &names {
+        hash.update(n.as_bytes()).update(&[0]);
+    }
+    Ok((names, hash.finalize()))
+}
 impl Discovery {
     pub fn changed(&self, project: &Project) -> bool {
-        self.0
-            .iter()
-            .any(|(hint, signature)| directory(project, hint).map(|(_, stamp)| stamp) != *signature)
+        if directory(project, "media/blobs").map(|(_, stamp)| stamp) != self.blobs {
+            return true;
+        }
+        let mut left = MAX_ENTRIES;
+        self.lists.iter().any(|(hint, (dirs, old))| {
+            !matches!(listing(project, hint, *dirs, &mut left), Ok((_, hash)) if &hash == old)
+        })
     }
 }
 
@@ -101,20 +148,14 @@ fn debit(left: &mut usize, n: usize) -> Result<()> {
 }
 
 impl Scan<'_> {
-    // Record before listing so a concurrent addition triggers another scan.
-    // Missing roots and empty take directories must also be rechecked.
-    fn watch(&mut self, hint: &str) -> Result<Option<PathBuf>> {
+    fn watch(&mut self, hint: &str, dirs: bool) -> Result<Vec<String>> {
         if hint.len() > 1024 {
-            return Ok(None);
+            return Ok(vec![]);
         }
         debit(&mut self.strings, hint.len() + 64)?;
-        let dir = directory(self.project, hint);
-        self.index
-            .discovery
-            .0
-            .entry(hint.to_owned())
-            .or_insert_with(|| dir.as_ref().map(|(_, stamp)| *stamp));
-        Ok(dir.map(|(path, _)| path))
+        let (names, hash) = listing(self.project, hint, dirs, &mut self.entries)?;
+        self.index.discovery.lists.insert(hint.into(), (dirs, hash));
+        Ok(names)
     }
 
     fn page<T: serde::de::DeserializeOwned>(
@@ -200,16 +241,8 @@ impl Scan<'_> {
     }
 
     fn loose(&mut self, shot: &str, take: &mut EditTake, hint: &str) -> Result<()> {
-        let Some(dir) = self.watch(hint)?.and_then(|p| fs::read_dir(p).ok()) else {
-            return Ok(());
-        };
         let mut frames = BTreeMap::new();
-        for entry in dir {
-            debit(&mut self.entries, 1)?;
-            let Ok(entry) = entry else { continue };
-            let Ok(file) = entry.file_name().into_string() else {
-                continue;
-            };
+        for file in self.watch(hint, false)? {
             let Some((code, ext)) = file.strip_prefix("frame_").and_then(|s| s.rsplit_once('.'))
             else {
                 continue;
@@ -218,9 +251,6 @@ impl Scan<'_> {
             if !(take.start..take.end).contains(&n)
                 || !matches!(ext, "png" | "jpg" | "jpeg" | "exr")
                 || code != format!("{n:04}")
-                || !entry
-                    .metadata()
-                    .is_ok_and(|m| m.is_file() && (1..=FRAME_LIMIT).contains(&m.len()))
             {
                 continue;
             }
@@ -263,21 +293,9 @@ impl Scan<'_> {
         takes: &mut Vec<EditTake>,
     ) -> Result<()> {
         let root = format!("shots/{shot}/frames");
-        let Some(dir) = self.watch(&root)?.and_then(|p| fs::read_dir(p).ok()) else {
-            return Ok(());
-        };
         let first = takes.len();
-        for entry in dir {
-            debit(&mut self.entries, 1)?;
-            let Ok(entry) = entry else { continue };
-            let Ok(id) = entry.file_name().into_string() else {
-                continue;
-            };
-            if !component(&id)
-                || id.starts_with('.')
-                || registered.takes.contains_key(&id)
-                || !entry.file_type().is_ok_and(|kind| kind.is_dir())
-            {
+        for id in self.watch(&root, true)? {
+            if registered.takes.contains_key(&id) {
                 continue;
             }
             let hint = format!("{root}/{id}");
@@ -324,14 +342,17 @@ pub fn index(project: &Project, t: &Timeline) -> Result<Index> {
             files: HashMap::new(),
             discovery: Discovery::default(),
         },
-        entries: 1_000_000,
+        entries: MAX_ENTRIES,
         pages: 512 << 20,
         strings: 128 << 20,
         // Leave space for the rest of the snapshot. Charging at least
         // 16 bytes per item also bounds the BKU1 aggregate item count.
         metadata: 3 << 20,
     };
-    scan.blobs = scan.watch("media/blobs")?;
+    if let Some((path, stamp)) = directory(project, "media/blobs") {
+        scan.blobs = Some(path);
+        scan.index.discovery.blobs = Some(stamp);
+    }
     ensure!(t.notes.len() <= 65536, "too many edit notes");
     let retakes: HashSet<_> = t
         .notes
@@ -461,13 +482,33 @@ async fn discover_new_takes_and_frames_without_a_revision_change() -> Result<()>
     }
     let frame = |generation| test_frame(&id, "review", generation);
     assert_eq!(rpc(frame(1)).await.1.as_ref(), &[42; 32 * 16 * 3]);
+    // Overwrite just the existing file, with no sibling or parent change.
+    let plate = take.join("frame_0001.png");
+    let stamp = fs::metadata(&plate)?.modified()?;
     write(1, 81)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&plate)?
+        .set_modified(stamp)?;
+    assert_eq!(rpc(frame(2)).await.1.as_ref(), &[81; 32 * 16 * 3]);
+    fs::write(take.join("frame_0002.png"), [])?;
+    assert!(
+        matches!(rpc(poll()).await.0,Response::EditSnapshot{snapshot:Some(v)} if v.shots[0].takes[1].end==2)
+    );
     write(2, 97)?;
+    #[cfg(unix)]
+    fs::File::open(&take)?.set_modified(SystemTime::UNIX_EPOCH)?;
     assert!(matches!(
         rpc(poll()).await.0,
         Response::EditSnapshot { snapshot: Some(v) } if v.shots[0].takes[1].end == 3
     ));
-    assert_eq!(rpc(frame(2)).await.1.as_ref(), &[81; 32 * 16 * 3]);
+    assert_eq!(rpc(frame(3)).await.1.as_ref(), &[81; 32 * 16 * 3]);
+    write(3, 111)?;
+    #[cfg(unix)]
+    fs::File::open(&take)?.set_modified(SystemTime::UNIX_EPOCH)?;
+    assert!(
+        matches!(rpc(poll()).await.0,Response::EditSnapshot{snapshot:Some(v)} if v.shots[0].takes[1].end==4)
+    );
     Ok(())
 }
 

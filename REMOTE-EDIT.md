@@ -69,8 +69,10 @@ Op   = 00 shot:s take:s                 take.pick
    with alternatives. Neither the registry nor the protocol browses paths.
 2. Fetch `22` without a revision, then poll with the last seen revision.
    Loose takes can appear independently of the project revision. After a
-   directory change the broker returns a complete view for that revision
-   on each poll, so every connected client sees the change.
+   change to the set of available loose files the broker returns a complete view
+   on each poll at that revision, so every connected client sees the change.
+   Loose cache hits recheck the BLAKE3 of scoped source bytes. Only sealed
+   blobs use the immutable fast path.
    Times are half-open. Clip knots are local-record/source pairs. Available
    intervals describe indexed pictures, including holes in loose takes.
    Empty camera/object metadata means unavailable. Stems use 48 kHz samples,

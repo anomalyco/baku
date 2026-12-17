@@ -24,6 +24,14 @@ type Allowed = Arc<dyn Fn() -> bool + Send + Sync>;
 type Answer = (Response, Bytes);
 type Files = HashMap<(String, String, i32), String>;
 
+// Only sealed, content-addressed blobs can be served without reopening the
+// source. A loose render can change even when length and mtime are identical.
+fn loose(path: &str) -> bool {
+    !path
+        .strip_prefix("media/blobs/")
+        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 struct Cut {
     stamp: SystemTime,
     head: blake3::Hash,
@@ -401,7 +409,11 @@ impl Registry {
                         && let Ok(frame) = media::transcode(&input, key.width, key.height, 2)
                         && current()
                     {
-                        this.cache.lock().unwrap().insert(key.clone(), frame);
+                        let source = loose(&key.path).then(|| blake3::hash(&input));
+                        this.cache
+                            .lock()
+                            .unwrap()
+                            .insert_verified(key.clone(), frame, source);
                     }
                 }));
                 this.pending.lock().unwrap().remove(&key);
@@ -567,8 +579,12 @@ impl Registry {
                     height: max_height,
                     format,
                 };
-                let hit = self.cache.lock().unwrap().get(&key);
-                let (width, height, data) = if let Some(frame) = hit {
+                let sealed_hit = if loose(path) {
+                    None
+                } else {
+                    self.cache.lock().unwrap().get(&key)
+                };
+                let (width, height, data) = if let Some(frame) = sealed_hit {
                     frame
                 } else {
                     let pool = if prefetch { &self.output } else { &self.decode };
@@ -582,14 +598,23 @@ impl Registry {
                     if !valid()? {
                         return Ok(error("Superseded"));
                     }
-                    let frame = self
-                        .workers()
-                        .install(|| media::transcode(&source, max_width, max_height, format))?;
-                    if !valid()? {
-                        return Ok(error("Superseded"));
+                    let digest = loose(path).then(|| blake3::hash(&source));
+                    let hit = self.cache.lock().unwrap().get_verified(&key, digest);
+                    if let Some(frame) = hit {
+                        frame
+                    } else {
+                        let frame = self
+                            .workers()
+                            .install(|| media::transcode(&source, max_width, max_height, format))?;
+                        if !valid()? {
+                            return Ok(error("Superseded"));
+                        }
+                        self.cache
+                            .lock()
+                            .unwrap()
+                            .insert_verified(key, frame.clone(), digest);
+                        frame
                     }
-                    self.cache.lock().unwrap().insert(key, frame.clone());
-                    frame
                 };
                 if !valid()? {
                     return Ok(error("Superseded"));

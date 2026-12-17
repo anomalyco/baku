@@ -19,6 +19,8 @@ pub struct Key {
 }
 
 struct Entry {
+    // Loose takes can be overwritten without changing the project revision.
+    source: Option<blake3::Hash>,
     stamp: u64,
     frame: (u32, u32, Bytes),
 }
@@ -48,7 +50,17 @@ impl Cache {
     }
 
     pub fn get(&mut self, key: &Key) -> Option<(u32, u32, Bytes)> {
+        self.get_verified(key, None)
+    }
+    pub(crate) fn get_verified(
+        &mut self,
+        key: &Key,
+        source: Option<blake3::Hash>,
+    ) -> Option<(u32, u32, Bytes)> {
         let entry = self.entries.get_mut(key)?;
+        if entry.source != source {
+            return None;
+        }
         let key = self.recency.remove(&entry.stamp)?;
         self.clock += 1;
         entry.stamp = self.clock;
@@ -57,6 +69,14 @@ impl Cache {
     }
 
     pub fn insert(&mut self, key: Key, value: (u32, u32, Bytes)) {
+        self.insert_verified(key, value, None)
+    }
+    pub(crate) fn insert_verified(
+        &mut self,
+        key: Key,
+        value: (u32, u32, Bytes),
+        source: Option<blake3::Hash>,
+    ) {
         let size = value.2.len();
         if self.budget == 0 || size > self.budget {
             return;
@@ -78,6 +98,7 @@ impl Cache {
         self.entries.insert(
             key,
             Entry {
+                source,
                 stamp: self.clock,
                 frame: value,
             },
