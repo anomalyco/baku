@@ -260,7 +260,7 @@ fn glb_measures_exported_triangles_and_rolls_back() {
         ),
     ));
     let denied = s.script(&root, "return await ba.export.glb({path:'test.glb'})");
-    assert_eq!(failure(denied)["code"], "VALIDATION_ERROR");
+    assert_eq!(failure(denied)["code"], "BLENDER_ERROR");
     assert_eq!(fs::read(&path).unwrap(), b"original");
 }
 
