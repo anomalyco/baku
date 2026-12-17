@@ -90,32 +90,32 @@ fn layered_softbody_keys_survive_reopen() {
         &mut ctx,
         "D.objects.Inner.modifiers.Soft.settings.use_self_collision=false;",
     );
-    // Preserve the native path for a topology-changing input. The GPU
-    // preflight must not alter the modifier stack or install keys.
+    // An edge-only rope is a valid Blender soft body but has no volume.
     js(
         &mut ctx,
         r#"
-        const o=D.objects.Inner;
-        o.modifiers.remove(o.modifiers.Soft);
-        o.modifiers.new("Subdivision","SUBSURF");
+        const d=D.meshes.new("Rope");
+        d.from_pydata([[0,0,0],[0,0,1]],[[0,1]],[]);
+        d.update();
+        const o=D.objects.new("Rope",d);C.scene.collection.objects.link(o);
         o.modifiers.new("Soft","SOFT_BODY").settings.use_goal=false;
     "#,
     );
-    let subdivided = bake::handle_physics(&mut ctx, &automatic).unwrap();
-    assert_eq!(subdivided["solver_used"], "BLENDER");
+    let rope = bake::handle_physics(
+        &mut ctx,
+        &json!({"kind":"SOFT_BODY","objects":["Rope"],"frame_end":3}),
+    )
+    .unwrap();
+    assert_eq!(rope["solver_used"], "BLENDER");
     assert!(
-        subdivided["fallback_reason"]
+        rope["fallback_reason"]
             .as_str()
             .unwrap()
-            .contains("SUBSURF")
+            .contains("surface mesh")
     );
     js(
         &mut ctx,
-        r#"
-        const o=D.objects.Inner;
-        o.modifiers.remove(o.modifiers.Subdivision);
-        o.modifiers.Soft.settings.friction=40;
-    "#,
+        "D.objects.Inner.modifiers.Soft.settings.friction=40;",
     );
     let automatic_result = bake::handle_physics(&mut ctx, &automatic).unwrap();
     assert_eq!(automatic_result["solver_used"], "GPU");
