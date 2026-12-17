@@ -532,6 +532,8 @@ fn animated_clearance_batch() {
                     for(const [f,x] of [[1,1.95],[3,2.0002],[5,2.003],[7,2.1]]){
                         o.location=[x,(params.seed%133)/200,0];
                         o.keyframe_insert("location",{frame:f});
+                        o.hide_viewport=f===3;
+                        o.keyframe_insert("hide_viewport",{frame:f});
                     }
                 }
                 if(name==="Cuff") {
@@ -567,6 +569,9 @@ fn animated_clearance_batch() {
                 for (j, [a, b]) in pairs.iter().enumerate() {
                     let oracle = s.ok("spatial.clearance", json!({"a":a,"b":b,"frame":f}));
                     let actual = &got["results"][2 * i + j];
+                    if *f == 3 && j == 0 {
+                        assert_eq!(actual["state"], "CONTACT", "{got}");
+                    }
                     assert_eq!(actual["frame"], *f);
                     assert_eq!(actual["pair"], j);
                     assert_eq!(actual["state"], oracle["state"]);

@@ -62,3 +62,26 @@ shader values, title and camera. Count assistant messages, output tokens
 and tool runtime (ran to completed) from session events. Record concurrent
 edits, board use, batch clearance and Workbench from the calls themselves.
 A single paired trial is evidence of behavior, not a latency guarantee.
+
+### Observed cold runs (one pair per host)
+
+All four runs produced three independently verified scenes and previews,
+used Workbench, and issued concurrent edits in three sessions. Both
+control sessions looped over single-frame clearance. Both treatment
+sessions seeded the board, checked readiness and used a range query.
+The host harness allowed concurrent CLI calls and optional delegation;
+these sessions drove the three workers themselves.
+
+| Host / arm | Wall s | Tool s | Calls | Output tokens | Tasks + range | Pass |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| M5 Max / dev | 56.42 | 20.15 | 9 | 1,865 | no | 3/3 |
+| M5 Max / candidate | 63.86 | 15.41 | 9 | 2,749 | yes | 3/3 |
+| Linux / dev | 174.99 | 130.28 | 11 | 2,183 | no | 3/3 |
+| Linux / candidate | 455.65 | 379.89 | 18 | 3,093 | yes | 3/3 |
+
+The M5 pair ran concurrently against identical fixtures. The earlier Linux
+pair ran separately during production GPU contention. Both Linux sessions
+hit the harness's 120 s background threshold during preview work. The Linux
+candidate also spent 248 s in a follow-up call to its occupied session.
+The candidate builds used the new skill, task and range surfaces before
+final review fixes. These trials show uptake, **not** a wall-time win.
