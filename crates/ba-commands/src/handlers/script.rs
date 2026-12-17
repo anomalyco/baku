@@ -8577,13 +8577,15 @@ if (ba.mesh && ba.mesh.from_buffers) {
                 _ => None,
             };
         }
+        // This spelling is a diagnostic input, not an RNA path to recommend.
+        const LEGACY_SCENE_TREE: &str = "scene.node_tree";
         let hint = match first {
             // The VM names the next member of an undefined value, not the missing
             // property. Disambiguate it from material/world node trees.
             msg if (msg.starts_with("Scene.") && msg.contains("node_tree"))
                 || (msg.starts_with("TypeError: Cannot read properties of undefined")
                     && (msg.contains("'nodes'") || msg.contains("'links'"))
-                    && source.contains("scene.node_tree")) =>
+                    && source.contains(LEGACY_SCENE_TREE)) =>
             {
                 "Blender 5.3: use C.scene.compositing_node_group (a CompositorNodeTree with NodeGroupOutput), or await ba.render.frame({bloom:true}) for temporary glare."
             }

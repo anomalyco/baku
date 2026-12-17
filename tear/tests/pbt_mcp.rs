@@ -120,6 +120,8 @@ fn p_mcp_1_tools_commands_bijection() {
                 n.as_str(),
                 "scene.lint"
                     | "mesh.sculpt_strokes"
+                    | "mesh.from_buffers"
+                    | "mesh.compare"
                     | "spatial.clearance"
                     | "spatial.section"
                     | "texture.project"

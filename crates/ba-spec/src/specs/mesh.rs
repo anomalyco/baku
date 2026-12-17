@@ -495,7 +495,7 @@ fn compare() -> CommandSpec {
                 "views": {"type":"array","items":{"type":"object","additionalProperties":true},"minItems":1,"maxItems":16},
                 "resolution": {"type":"integer","minimum":8,"maximum":4096,"default":512},
                 "gap_threshold_mm": {"type":"number","minimum":0,"default":2},
-                "heatmap_out": {"type":"string","minLength":1}
+                "heatmap_out": {"type":"string","minLength":1,"description":"Output PNG path for the frame × view silhouette differences."}
             }
         }),
         result_schema: json!({
