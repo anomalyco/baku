@@ -616,6 +616,20 @@ fn export(ctx: &mut CommandContext<'_>, params: &Value, qa: bool) -> Result<Valu
     } else {
         super::command_files::Files::export()
     };
+    // Preserve the exporter's link semantics: follow an existing chain
+    // but never create a missing destination named by a dangling link.
+    if !qa {
+        let original = files.path(&path, false)?;
+        if original.is_symlink() && !original.exists() {
+            return Err(CommandError::new(
+                ErrorCode::BlenderError,
+                format!(
+                    "'{}' is a symbolic link to nothing; export to its target or remove it",
+                    original.display()
+                ),
+            ));
+        }
+    }
     let path = files.destination(&path)?;
     if qa && !matches!(AssetFormat::from_path(&path), Some(AssetFormat::Glb)) {
         return Err(invalid(
@@ -812,6 +826,12 @@ fn publish_export(
         let staging = Staging::new(path).map_err(failed)?;
         let result = write(ctx, staging.file())?;
         for output in staging.outputs(path).map_err(failed)? {
+            if output.is_dir() {
+                return Err(failed(format!(
+                    "'{}' is a directory where the export writes a file",
+                    output.display()
+                )));
+            }
             if files.destination(&output)? != output {
                 return Err(invalid(
                     "Export sidecar destination changed",
