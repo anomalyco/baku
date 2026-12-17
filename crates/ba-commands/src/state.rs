@@ -37,6 +37,8 @@ pub struct SnapshotMeta {
 }
 
 pub struct SessionState {
+    /// Render replicas publish files; the submitting session owns edit commits.
+    pub render_replica: bool,
     pub inputs: crate::render_inputs::Inputs,
     pub mirror: crate::mirror::Mirror,
     pub session_id: String,
@@ -113,6 +115,7 @@ impl SessionState {
     fn with_dir(session_id: String, scratch_dir: PathBuf, scratch_owner: Option<OwnedDir>) -> Self {
         Self {
             session_id,
+            render_replica: false,
             started_at: Instant::now(),
             scratch_dir,
             #[cfg(feature = "script")]

@@ -215,6 +215,7 @@ dependencies = [
  "ba-bake-gpu",
  "ba-bl-ops",
  "ba-cloth-gpu",
+ "ba-edit",
  "ba-eval-gpu",
  "ba-ext",
  "ba-fluid-gpu",

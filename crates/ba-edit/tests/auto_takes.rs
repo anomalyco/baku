@@ -1,0 +1,207 @@
+use anyhow::Result;
+use ba_edit::{Project, Timeline, discover_takes, register_render, request};
+use image::{Rgb, RgbImage};
+use serde_json::{Value, json};
+use std::{fs, path::Path};
+
+fn fixture() -> Result<(tempfile::TempDir, Project)> {
+    let tmp = tempfile::tempdir()?;
+    let p = Project::open(tmp.path())?;
+    p.init(Timeline {
+        canvas: [16, 16],
+        ..Default::default()
+    })?;
+    Ok((tmp, p))
+}
+
+fn apply(p: &Project, ops: Value) -> Result<Value> {
+    let rev = p.summary()?.revision;
+    request(
+        p.directory(),
+        json!({"action":"apply","id":format!("edit{rev}"),"rev":rev,"args":{"ops":ops}}),
+    )
+}
+
+fn image(path: &Path, red: u8) -> Result<()> {
+    fs::create_dir_all(path.parent().unwrap())?;
+    RgbImage::from_pixel(16, 16, Rgb([red, 0, 0])).save(path)?;
+    Ok(())
+}
+
+#[test]
+fn renders_version_changes_and_keep_the_original_bytes() -> Result<()> {
+    let (_tmp, p) = fixture()?;
+    let dir = p.directory().join("shots/s/frames/light");
+    let f = dir.join("frame_0001.png");
+    image(&f, 20)?;
+    let first = register_render(&dir, &[1]).unwrap();
+    assert_eq!(first["active_pick"], "light");
+    let old = fs::read(&f)?;
+    image(&f, 100)?;
+    for _ in 0..2 {
+        let r = register_render(&dir, &[1]).unwrap();
+        assert_eq!(r["active_pick"], "light");
+        assert_eq!(r["take"], "light~2");
+    }
+    image(&dir.join("frame_0002.png"), 200)?;
+    assert_eq!(register_render(&dir, &[1, 2]).unwrap()["take"], "light~3");
+    let t = p.snapshot()?;
+    assert_eq!(t.revision, 3);
+    let frame = &p.take_frames(&t.shots["s"].takes["light"], [1, 2])?[0];
+    assert_eq!(old, fs::read(p.check_blob(&frame.blob)?)?);
+    let sync = || {
+        request(
+            p.directory(),
+            json!({"action":"sync","args":{"pick_latest":true}}),
+        )
+    };
+    assert_eq!(sync()?["picked"], 1);
+    assert_eq!(p.snapshot()?.shots["s"].pick, "light~3");
+    assert_eq!(sync()?["changes"], 0);
+    let still = p.directory().join("delivery/s/camera/image.jpg");
+    image(&still, 90)?;
+    assert_eq!(register_render(&still, &[]).unwrap()["take"], "camera");
+    assert!(register_render(&dir, &[1, 3]).is_none());
+    Ok(())
+}
+
+#[test]
+fn probe_and_pick_with_handles_holds_and_incomplete_renders() -> Result<()> {
+    let (_tmp, p) = fixture()?;
+    let dir = p.directory().join("shots/s/frames");
+    for i in 101..104 {
+        image(&dir.join(format!("clean/pass.{i:06}.jpg")), i as u8)?;
+    }
+    apply(
+        &p,
+        json!([
+            {"op":"take.pick","shot":"s","take":"clean"},
+            {"op":"clip.set","clip":{"id":"c","shot":"s","at":[0,3],"source_in":101}}
+        ]),
+    )?;
+    assert_eq!(
+        p.snapshot()?.shots["s"].takes["clean"].available,
+        [101, 104]
+    );
+    image(&dir.join("wip/pass.0101.png"), 15)?;
+    image(&dir.join("alt/still.png"), 66)?;
+    assert_eq!(discover_takes(p.directory(), &p.snapshot()?)?.len(), 3);
+    let view = request(p.directory(), json!({"action":"get"}))?;
+    assert_eq!(view["shots"]["s"]["unregistered"]["wip"]["complete"], false);
+    assert_eq!(view["shots"]["s"]["unregistered"]["alt"]["frames"], 1);
+    let sync = || request(p.directory(), json!({"action":"sync"}));
+    assert_eq!(sync()?["registered"], 1);
+    assert_eq!(sync()?["changes"], 0);
+    assert_eq!(p.snapshot()?.shots["s"].pick, "clean");
+    apply(&p, json!([{"op":"take.pick","shot":"s","take":"alt"}]))?;
+    let t = p.snapshot()?;
+    let frames = p.take_frames(&t.shots["s"].takes["alt"], [101, 104])?;
+    assert_eq!(frames[0].blob, frames[2].blob);
+    assert!(!t.shots["s"].takes.contains_key("wip"));
+    Ok(())
+}
+
+#[test]
+fn image_bin_replacement_is_local_to_the_selected_cut() -> Result<()> {
+    let (_tmp, p) = fixture()?;
+    let file = p.directory().join("art.png");
+    image(&file, 10)?;
+    let set = json!({"op":"media.set","id":"art","kind":"image","path":"art.png"});
+    apply(
+        &p,
+        json!([set,
+            {"op":"take.add","shot":"s","take":"v1","media":{"available":[0,5],"source":{"kind":"image","media":"art"}}},
+            {"op":"timeline.add","id":"alt","copy_from":"main"}
+        ]),
+    )?;
+    let old = p.snapshot()?.shots["s"].takes["v1"].digest()?;
+    image(&file, 123)?;
+    apply(&p, json!([set, set]))?;
+    let t = p.snapshot()?;
+    assert_eq!(t.shots["s"].takes.len(), 2);
+    assert_eq!(t.shots["s"].pick, "v2");
+    assert_eq!(p.timeline("alt")?.shots["s"].pick, "v1");
+    assert_eq!(t.shots["s"].takes["v1"].digest()?, old);
+    assert_ne!(t.shots["s"].takes["v2"].digest()?, old);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn escaping_symlinks_are_not_discovered_picked_or_registered() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let (_tmp, p) = fixture()?;
+    let outside = tempfile::tempdir()?;
+    let dir = p.directory().join("shots/s/frames");
+    image(&dir.join("ok/frame_0001.png"), 3)?;
+    register_render(&dir.join("ok"), &[1]).unwrap();
+    let real = outside.path().join("frame_0001.png");
+    image(&real, 77)?;
+    symlink(outside.path(), dir.join("linked"))?;
+    fs::create_dir(dir.join("bad"))?;
+    symlink(&real, dir.join("bad/frame_0001.png"))?;
+    for name in ["linked", "bad", "../frames/ok"] {
+        assert!(register_render(&dir.join(name), &[1]).is_none());
+        assert!(apply(&p, json!([{"op":"take.pick","shot":"s","take":name}])).is_err());
+    }
+    assert_eq!(discover_takes(p.directory(), &p.snapshot()?)?.len(), 1);
+    assert_eq!(p.summary()?.revision, 1);
+    Ok(())
+}
+
+#[test]
+fn sync_handles_new_shots_and_skips_inflight_deliveries() -> Result<()> {
+    let (_tmp, p) = fixture()?;
+    let path = p.directory().join("shots/new/frames/alt");
+    image(&path.join("frame_0001.png"), 3)?;
+    let guard = ba_edit::render_lock(&path).unwrap();
+    let sync = || request(p.directory(), json!({"action":"sync"}));
+    assert_eq!(sync()?["changes"], 0);
+    assert!(apply(&p, json!([{"op":"take.pick","shot":"new","take":"alt"}])).is_err());
+    drop(guard);
+    assert_eq!(sync()?["registered"], 1);
+    assert_eq!(sync()?["changes"], 0);
+    let second = p.directory().join("shots/new/frames/second");
+    image(&second.join("frame_0001.png"), 4)?;
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(4);
+    fs::File::options()
+        .write(true)
+        .open(second.join("frame_0001.png"))?
+        .set_modified(later)?;
+    let latest = || {
+        request(
+            p.directory(),
+            json!({"action":"sync","args":{"pick_latest":true}}),
+        )
+    };
+    assert_eq!(latest()?["picked"], 1);
+    assert_eq!(latest()?["changes"], 0);
+    assert_eq!(p.snapshot()?.shots["new"].pick, "second");
+    Ok(())
+}
+
+#[test]
+fn switch_rebases_only_incompatible_source_origins() -> Result<()> {
+    let (_tmp, p) = fixture()?;
+    apply(
+        &p,
+        json!([
+            {"op":"take.add","shot":"s","take":"board","media":{"available":[0,3],"source":{"kind":"solid","rgb":[0,0,0]}}},
+            {"op":"clip.set","clip":{"id":"c","shot":"s","at":[0,3],"ramp":[[0,0],[3,3]]}}
+        ]),
+    )?;
+    for i in 1..4 {
+        image(
+            &p.directory()
+                .join(format!("shots/s/frames/new/a{i:04}.png")),
+            i,
+        )?;
+    }
+    for (take, start) in [("new", 1), ("board", 0)] {
+        apply(&p, json!([{"op":"take.pick","shot":"s","take":take}]))?;
+        let t = p.snapshot()?;
+        assert_eq!(t.clips[0].source_in, start);
+        assert_eq!(t.clips[0].ramp, [[0, start], [3, start + 3]]);
+    }
+    Ok(())
+}

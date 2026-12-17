@@ -7,7 +7,7 @@ use crate::{color, time::Rate};
 use anyhow::{Context, Result, ensure};
 use image::RgbImage;
 pub use movie::{decode, mux};
-pub(crate) use movie::{decode_black, decode_selected};
+pub(crate) use movie::{decode_black, decode_selected, import_movie, probe_movie};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::{CStr, CString},

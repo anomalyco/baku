@@ -57,6 +57,14 @@ fn stats_schema() -> Value {
 
 /// Result schema of render.frame, plus the command's own `extra`
 /// properties.
+fn edit_take_schema() -> Value {
+    json!({"type":"object","properties":{
+        "project":{"type":"string"},"shot":{"type":"string"},"take":{"type":"string"},
+        "frames":{"type":"integer"},"active_pick":{"type":"string"},
+        "takes":{"type":"array","items":{"type":"string"}}
+    },"required":["project","shot","take","frames","active_pick","takes"],"additionalProperties":false})
+}
+
 fn still_result_schema(extra: Value) -> Value {
     let mut props = serde_json::Map::new();
     props.insert(
@@ -420,6 +428,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "displayWindow": {"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4,"description":"OPEN_EXR: inclusive display bounds [xmin,ymin,xmax,ymax] in file coordinates."},
                     "sha256": {"type":"string","pattern":"^[0-9a-f]{64}$","description":"OPEN_EXR: SHA-256 digest of the file bytes."},
                     "reference": reference_result(),
+                    "edit_take": edit_take_schema(),
                 }),
             ),
             examples: vec![
@@ -730,6 +739,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "device": {"type": "string", "description": "Cycles compute backend (CPU, CUDA, OPTIX, ...), or GPU for EEVEE and Workbench."},
                     "warnings": render_warnings_schema(),
                     "degraded_warnings": degraded_warnings_schema(true),
+                    "edit_take": edit_take_schema(),
                     "blank_frames": {"type": "array", "items": {"type": "integer"}, "description": "Frames whose image has no variance (nothing rendered, or a flat frame): the ones worth looking at. Absent when none are."},
                     "more": {"type": "object", "description": "What the compact result left out and the call that returns it."}
                 },

@@ -302,6 +302,8 @@ edit
   configures full-gate HALF and named compositor groups. Linear import-take needs plate or --plate.
   Native film mix (ba edit help mix). Use ba edit alone, including inspection. No Python, ffprobe, external mixer or manual project-file edits.
   NEVER rm -rf an existing ba edit project between retakes. Keep project.json, history and caches.
+  render.sequence or render.frame into shots/SHOT/frames/TAKE/ seals a take (changes become TAKE~2). ba edit get lists picks and disk takes; ba edit sync imports complete ones (--pick-latest to switch).
+  Apply {"op":"take.pick","shot":"s","take":"alt"} even before sync. Use path instead of take to probe media; {"op":"media.set","shot":"s","path":"cuts/new"} keeps v1, v2, … and picks the new version.
   Check cleaned stems without pictures: ba edit export --project reel --out check --audio-only [--stem ID | --stems ID,ID]
   Only audio.json and aligned stereo 48 kHz PCM24 WAVs are written (post-FX and ducking, pre-master). Unselected keys still drive ducking.
   Use audio[].path from the receipt: ba edit get --project check --args '{"wav":"stem-0.wav"}'

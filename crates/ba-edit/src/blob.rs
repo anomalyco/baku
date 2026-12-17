@@ -69,11 +69,31 @@ impl Project {
     /// by content. The source is copied, never linked, so later edits are safe.
     pub(crate) fn ingest(&self, hint: &str) -> Result<Blob> {
         let source = self.media(hint)?;
-        let stage = self.local(self.state.join("blobs.tmp"))?;
-        fs::create_dir_all(&stage)?;
-        let mut temp = NamedTempFile::new_in(&stage)?;
+        let mut temp = self.blob_temp()?;
         let (blake3, sha256, bytes) =
             self.with_file(&source, u64::MAX, |input| stream(input, temp.as_file_mut()))?;
+        self.publish_blob(temp, blake3, sha256, bytes)
+    }
+
+    fn blob_temp(&self) -> Result<NamedTempFile> {
+        let stage = self.local(self.state.join("blobs.tmp"))?;
+        fs::create_dir_all(&stage)?;
+        Ok(NamedTempFile::new_in(stage)?)
+    }
+
+    pub(crate) fn ingest_bytes(&self, data: &[u8]) -> Result<Blob> {
+        let mut temp = self.blob_temp()?;
+        let (blake3, sha256, bytes) = stream(data, temp.as_file_mut())?;
+        self.publish_blob(temp, blake3, sha256, bytes)
+    }
+
+    fn publish_blob(
+        &self,
+        temp: NamedTempFile,
+        blake3: String,
+        sha256: String,
+        bytes: u64,
+    ) -> Result<Blob> {
         ensure!(bytes > 0, "refusing empty media");
         let blob = Blob {
             path: format!("{DIR}/{blake3}"),
@@ -88,7 +108,7 @@ impl Project {
             self.check_blob(&blob).context("blob store conflict")?;
             return Ok(blob);
         }
-        temp.as_file_mut().sync_all()?;
+        temp.as_file().sync_all()?;
         if let Err(err) = temp.persist_noclobber(&target) {
             if fs::symlink_metadata(&target).is_ok() {
                 self.check_blob(&blob).context("blob store conflict")?;

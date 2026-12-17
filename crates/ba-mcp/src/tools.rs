@@ -592,6 +592,7 @@ pub fn output_schema(spec: &CommandSpec) -> Value {
         props.remove("degraded_warnings");
         props.remove("farm_ineligibility");
         props.remove("frame_reuse");
+        props.remove("edit_take");
         if spec.name == "render.frame" {
             for key in [
                 "auto_camera",

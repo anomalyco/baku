@@ -382,6 +382,37 @@ pub struct Span {
 }
 
 impl Timeline {
+    pub(crate) fn source_bounds(&self, i: usize) -> Result<[i32; 2]> {
+        let c = &self.clips[i];
+        let [a, b] = c.at;
+        let head = c.transition.map_or(0, |t| t.left);
+        let tail = self
+            .clips
+            .get(i + 1)
+            .and_then(|n| n.transition)
+            .map_or(0, |t| t.right);
+        // Extrema occur at a knot or the first/last consumed sample.
+        let start = a.checked_sub(head).context("short incoming handle")?;
+        let end = b
+            .checked_add(tail)
+            .and_then(|v| v.checked_sub(1))
+            .context("handle overflow")?;
+        let mut lo = i32::MAX;
+        let mut hi = i32::MIN;
+        for f in [start, end].into_iter().chain(
+            c.ramp
+                .iter()
+                .skip(1)
+                .filter_map(|k| a.checked_add_signed(k[0]))
+                .filter(|&f| f < b),
+        ) {
+            let s = c.source_at(f)?;
+            lo = lo.min(s);
+            hi = hi.max(s);
+        }
+        Ok([lo, hi.checked_add(1).context("handle overflow")?])
+    }
+
     pub fn end(&self) -> u32 {
         self.clips.last().map_or(0, |c| c.at[1])
     }
@@ -602,8 +633,6 @@ impl Timeline {
             }
             let incoming = c.transition;
             let outgoing = self.clips.get(i + 1).and_then(|n| n.transition);
-            let head = incoming.map_or(0, |t| t.left);
-            let tail = outgoing.map_or(0, |t| t.right);
             ensure!(
                 incoming
                     .map_or(0, |t| t.right)
@@ -613,26 +642,12 @@ impl Timeline {
                 c.id
             );
             let [lo, hi] = self.selected(&c.shot)?.available;
-            // On each linear piece, extrema occur at the first and last
-            // consumed integer samples. The final boundary is not a sample.
-            let expanded = [
-                a.checked_sub(head).context("short incoming handle")?,
-                b.checked_add(tail).context("handle overflow")? - 1,
-            ];
-            for f in expanded.into_iter().chain(
-                c.ramp
-                    .iter()
-                    .skip(1)
-                    .map(|k| a + k[0] as u32)
-                    .filter(|&f| f < b),
-            ) {
-                let s = c.source_at(f)?;
-                ensure!(
-                    (lo..hi).contains(&s),
-                    "insufficient handles: {} reads {s} outside [{lo},{hi})",
-                    c.id
-                );
-            }
+            let [first, end] = self.source_bounds(i)?;
+            ensure!(
+                lo <= first && end <= hi,
+                "insufficient handles: {} reads [{first},{end}) outside [{lo},{hi})",
+                c.id
+            );
         }
         let mut notes = BTreeSet::new();
         for n in &self.notes {

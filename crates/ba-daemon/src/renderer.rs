@@ -901,6 +901,7 @@ pub fn serve() -> Result<(), String> {
             // The lane's own scene is nobody's: each task carries its author's trust bit and it
             // is applied for that render alone.
             let mut state = SessionState::new("render");
+            state.render_replica = true;
             state.freestyle_scripts_trusted = false;
             state
         },

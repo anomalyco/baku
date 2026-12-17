@@ -5350,13 +5350,52 @@ fn dispatch(
     op: crate::render_executor::Operation,
     local: crate::HandlerFn,
 ) -> Result<Value, CommandError> {
-    if p["strict_warnings"] == true {
+    use crate::render_executor::Operation;
+    // Lock a project delivery before dispatch (including GPU/farm work).
+    // Only the author, after publication and strict warning checks, seals it.
+    let dir = match op {
+        Operation::Sequence => p["out_dir"].as_str().map(abs_path),
+        Operation::Frame => p["path"]
+            .as_str()
+            .and_then(|s| abs_path(s).parent().map(Path::to_owned)),
+        _ => None,
+    };
+    let delivery = dir
+        .as_deref()
+        .filter(|_| !ctx.state.render_replica)
+        .and_then(ba_edit::render_lock);
+    let mut result = if p["strict_warnings"] == true {
         let mut request = p.clone();
         request["strict_warnings"] = json!(false);
         let result = dispatch_render(ctx, &request, op, local)?;
-        return render_console::strict(result, p);
+        render_console::strict(result, p)?
+    } else {
+        dispatch_render(ctx, p, op, local)?
+    };
+    if delivery.is_some() {
+        let take = match op {
+            Operation::Frame => result["path"]
+                .as_str()
+                .and_then(|s| ba_edit::register_render(Path::new(s), &[])),
+            Operation::Sequence if p["frame_step"].as_i64().unwrap_or(1) == 1 => {
+                let first = p["frame_start"]
+                    .as_i64()
+                    .map(|n| n as i32)
+                    .or_else(|| rna_i32(ctx.engine, "scene.frame_start"))
+                    .unwrap_or(1);
+                let count = result["frame_count"].as_u64().unwrap_or(0) as i32;
+                let frames: Vec<_> = (first..first + count).collect();
+                result["out_dir"]
+                    .as_str()
+                    .and_then(|s| ba_edit::register_render(Path::new(s), &frames))
+            }
+            _ => None,
+        };
+        if let Some(take) = take {
+            result["edit_take"] = take;
+        }
     }
-    dispatch_render(ctx, p, op, local)
+    Ok(result)
 }
 
 /// Choose a process without enumerating devices in the editor. Explicit

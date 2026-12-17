@@ -60,5 +60,30 @@ fn render_frame_results_match_their_result_schema() {
         assert!(result["elapsed_ms"].as_f64().is_some(), "{result}");
         assert!(result["preview"]["width"].is_u64(), "{result}");
     }
+    let project = ba_edit::Project::open(&dir).unwrap();
+    project
+        .init(ba_edit::Timeline {
+            canvas: [32, 18],
+            ..Default::default()
+        })
+        .unwrap();
+    let frames = dir.join("shots/open/frames");
+    let still = ok(
+        "render.frame",
+        json!({"file_format":"PNG","path":frames.join("board/still.png")}),
+    );
+    assert_eq!(still["edit_take"]["take"], "board");
+    assert!(ba_spec::validate_params(&still, &schema).is_empty());
+    let sequence = ok(
+        "render.sequence",
+        json!({"frame_start":1,"frame_end":2,"out_dir":frames.join("final")}),
+    );
+    assert_eq!(sequence["edit_take"]["frames"], 2);
+    assert_eq!(sequence["edit_take"]["active_pick"], "board");
+    assert_eq!(sequence["edit_take"]["takes"], json!(["board", "final"]));
+    assert_eq!(
+        project.snapshot().unwrap().shots["open"].takes["final"].available,
+        [1, 3]
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

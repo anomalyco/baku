@@ -97,6 +97,9 @@ pub enum Op {
     },
     #[serde(rename = "profiles.set")]
     Profiles { profiles: Vec<Profile> },
+    // Keep the original typed variants and their serialized identities.
+    #[serde(untagged)]
+    Path(PathOp),
 }
 
 pub(crate) fn change(t: &mut Timeline, op: Op) -> Result<()> {

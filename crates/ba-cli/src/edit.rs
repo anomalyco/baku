@@ -21,7 +21,7 @@ Render scene handles to the shared store first.
 Stereo 48 kHz PCM24 stems include fades, automation and ducking before mastering.
 Each stem starts at record sample zero."#;
 const USAGE: &str = "Usage: ba edit <action> [flags]
-Actions: conform, init, summary, get (show), apply, undo, redo, snapshot.save, snapshot.restore,
+Actions: conform, init, summary, get (show), sync [--pick-latest], apply, undo, redo, snapshot.save, snapshot.restore,
   snapshot.diff, deltas, build, verify, sheet, index, export
 Flags: --gpu auto|true|false (build, conform, export), --project DIR|project.json (.), --rev N, --id KEY, --ops JSON|@FILE|-, --args JSON|@FILE|-,
   --rate NUM/DEN, --size WxH, --range START:END, --timeline JSON|@FILE|-, --limit N, --after N,
@@ -69,6 +69,7 @@ fn request(tokens: &[String]) -> Result<Option<(PathBuf, Value)>, CliError> {
         i += 1;
     }
     let action = match action.as_str() {
+        "sync" | "--sync" => "sync".to_string(),
         "" | "help" | "-h" | "--help" => return Ok(None),
         "show" => "get".to_string(),
         "conform" => "build".to_string(),
@@ -89,7 +90,9 @@ fn request(tokens: &[String]) -> Result<Option<(PathBuf, Value)>, CliError> {
             return Err(bad(format!("unexpected argument '{token}'")));
         };
         let (name, inline) = flag.split_once('=').unwrap_or((flag, ""));
-        let value = if flag == "gpu" && tokens.get(i + 1).is_none_or(|s| s.starts_with("--")) {
+        let value = if flag == "pick-latest"
+            || flag == "gpu" && tokens.get(i + 1).is_none_or(|s| s.starts_with("--"))
+        {
             Some("true".to_owned())
         } else if action == "export" && name == "audio-only" {
             if flag != name {
@@ -139,6 +142,9 @@ fn request(tokens: &[String]) -> Result<Option<(PathBuf, Value)>, CliError> {
         "other":flags.remove("other"),
         "step":flags.remove("step").map(|v|number(&v,"step")).transpose()?,
     });
+    if action == "sync" && flags.remove("pick-latest").is_some() {
+        args["pick_latest"] = json!(true);
+    }
     if action == "export" {
         if flags.remove("audio-only").is_some() {
             args["audio_only"] = json!(true);

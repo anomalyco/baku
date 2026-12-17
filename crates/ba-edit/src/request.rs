@@ -104,6 +104,7 @@ fn help() -> Value {
         "help":"args: {op} gives one operation example; all paths are relative to project.json",
         "actions":{"init":"args: rate [p,q], canvas [w,h] or timeline",
             "summary":"project catalog; args?: scene or media ID for provenance",
+            "sync":"register complete disk takes; args?: pick_latest (default false)",
             "get":"args?: sequence, range [start,end), cursor, shot, limit; or {audio: path} (alias: wav) for levels; or {mix:true} for all cue and master settings",
             "apply":"rev, id, args: {ops:[...]} (atomic; replay by id)",
             "undo / redo":"rev, id → new project revision",
@@ -125,7 +126,7 @@ fn help() -> Value {
 fn operation(op: &str) -> Result<Value> {
     if matches!(
         op,
-        "build" | "verify" | "sheet" | "get" | "summary" | "init" | "apply"
+        "build" | "verify" | "sheet" | "get" | "summary" | "init" | "apply" | "sync"
     ) {
         let description = help()["actions"][op].clone();
         let suffix = if op == "apply" {
@@ -271,6 +272,16 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
             });
             Ok(to_value(p.init(t)?)?)
         }
+        "sync" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct SyncArgs {
+                #[serde(default)]
+                pick_latest: bool,
+            }
+            let options: SyncArgs = from_value(args)?;
+            p.sync_takes(options.pick_latest, rev)
+        }
         "get" | "edit.get" => {
             if args.get("wav").is_some() || args.get("audio").is_some() {
                 #[derive(Deserialize)]
@@ -345,7 +356,9 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
             loop {
                 let window = t.window(range, shot.as_deref(), cursor.as_deref(), n)?;
                 if n <= 1 || serde_json::to_vec(&window)?.len() <= 2048 {
-                    return Ok(to_value(window)?);
+                    let mut view = to_value(window)?;
+                    view["shots"] = p.awareness(&t, shot.as_deref())?;
+                    return Ok(view);
                 }
                 n /= 2;
             }

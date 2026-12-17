@@ -336,7 +336,7 @@ impl Project {
 
     /// Only an actual content edit resolves and revalidates placements.
     /// Undo/redo and named snapshots operate directly on catalog references.
-    pub(crate) fn edit(&self, old: &Catalog, rev: u64, ops: &mut [Op]) -> Result<Catalog> {
+    pub(crate) fn edit(&self, old: &Catalog, rev: u64, ops: &mut Vec<Op>) -> Result<Catalog> {
         let mut index = old.clone();
         ensure!(
             old.timelines.contains_key(&old.active),
@@ -355,10 +355,40 @@ impl Project {
             })
             .collect::<Result<_>>()?;
         let mut new_notes = Vec::new();
-        for op in ops {
-            match op {
+        for mut op in std::mem::take(ops) {
+            let active = cuts
+                .get_mut(&index.active)
+                .context("missing active timeline")?;
+            match &mut op {
+                Op::Path(input) => {
+                    self.import_path(input, active, &mut shots, ops)?;
+                    continue;
+                }
                 Op::Media { id, kind, path } => {
                     let asset = self.register_asset(&mut index, id, *kind, path, rev)?;
+                    if matches!(
+                        kind,
+                        MediaKind::Image | MediaKind::Title | MediaKind::Texture
+                    ) {
+                        // A bin update advances only placements using this image on
+                        // this cut. Other cuts keep their pinned asset revisions.
+                        for (shot, slot) in &mut shots {
+                            let pick = active.picks.get(shot).unwrap_or(&slot.pick);
+                            let mut media = slot.takes[pick].clone();
+                            if let Source::Image {
+                                media: source,
+                                asset_hash,
+                            } = &mut media.source
+                                && source == id
+                                && self.get_page::<Asset>("media", asset_hash)?.blob != asset.blob
+                            {
+                                asset_hash.clone_from(&index.media[id]);
+                                let (name, _) = crate::takes::version(Some(slot), None, &media)?;
+                                slot.takes.insert(name.clone(), media);
+                                active.picks.insert(shot.clone(), name);
+                            }
+                        }
+                    }
                     for stem in cuts
                         .values_mut()
                         .flat_map(|t| &mut t.stems)
@@ -453,14 +483,23 @@ impl Project {
                     slot.takes.insert(take.clone(), media.clone());
                 }
                 Op::Pick { shot, take } => {
-                    ensure!(
-                        shots.get(shot).is_some_and(|s| s.takes.contains_key(take)),
-                        "unknown take {shot}/{take}"
-                    );
-                    cuts.get_mut(&index.active)
-                        .unwrap()
-                        .picks
-                        .insert(shot.clone(), take.clone());
+                    if !shots.get(shot).is_some_and(|s| s.takes.contains_key(take)) {
+                        let path = self
+                            .find_take(shot, take)
+                            .with_context(|| format!("unknown take {shot}/{take}"))?;
+                        self.import_path(
+                            &PathOp::Pick {
+                                shot: shot.clone(),
+                                take: Some(take.clone()),
+                                path,
+                            },
+                            active,
+                            &mut shots,
+                            ops,
+                        )?;
+                        continue;
+                    }
+                    crate::takes::pick(active, shot, take, shots[shot].takes[take].available, ops)?;
                 }
                 Op::Retake { shot, flagged } => {
                     let cut = cuts
@@ -492,12 +531,13 @@ impl Project {
                         .push(before.anchor(id.clone(), *record_frame, text.clone())?);
                 }
                 _ => {
-                    if let Op::Stem { stem } = op {
+                    if let Op::Stem { stem } = &mut op {
                         self.pin_stem(&mut index, stem, rev)?;
                     }
                     project::change(cuts.get_mut(&index.active).unwrap(), op.clone())?;
                 }
             }
+            ops.push(op);
         }
         for (name, id, frame, text) in new_notes {
             let t = cuts
