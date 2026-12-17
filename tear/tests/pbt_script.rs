@@ -164,12 +164,10 @@ fn p_scr_3_fs_confinement_blocks_all_escapes_and_module_writes() {
             .unwrap();
     }
 
-    let fs_roots = FsRoots {
-        root: Some(fs::canonicalize(&root).unwrap()),
-        modules: vec![fs::canonicalize(&mods).unwrap()],
-        max_bytes: 1024 * 1024,
-        ext_project: None,
-    };
+    let mut fs_roots = FsRoots::default();
+    fs_roots.root = Some(fs::canonicalize(&root).unwrap());
+    fs_roots.modules.push(fs::canonicalize(&mods).unwrap());
+    fs_roots.max_bytes = 1024 * 1024;
 
     property(
         r#gen::tuple((seg_gen(), seg_gen(), r#gen::alphanumeric().max_len(32))),
