@@ -274,12 +274,13 @@ fn playback_deformers_match_cold_geometry_on_every_step() {
             bevel.width=0.1; bevel.keyframe_insert("width",{frame:1});
             bevel.width=0.4; bevel.keyframe_insert("width",{frame:3});
             C.object.name="AnimatedBevel";
+            bpy.ops.mesh.primitive_cube_add({}); C.object.name="Static";
             C.scene.frame_set(1);
         "#,
         );
         let mut playback = watch::Playback::default();
         let first = playback.sample().unwrap();
-        assert_eq!(first.objects.len(), 4);
+        assert_eq!(first.objects.len(), 5);
         let mut previous = first.clone();
         for frame in [2, 3, 1] {
             eng.scene_set_frame(frame).unwrap();
@@ -291,7 +292,8 @@ fn playback_deformers_match_cold_geometry_on_every_step() {
                 &incremental.outliner
             ));
             previous = incremental.clone();
-            assert!(incremental.rigid.is_empty());
+            assert_eq!(incremental.rigid.len(), 1);
+            assert!(incremental.rigid.contains_key("Static"));
             assert_eq!(incremental.objects, cold.objects);
             assert_eq!(incremental.meshes, cold.meshes);
             if frame == 3 {
@@ -360,5 +362,44 @@ fn playback_detects_foreign_curve_paths_and_unbound_proxies() {
         "#,
         );
         assert!(watch::capture().is_err_and(|e| e.contains("fluid proxy")));
+        setup(
+            eng,
+            r#"
+            bpy.ops.mesh.primitive_cube_add({});
+            const proxy=D.objects.new("Indirect",D.meshes.new("Proxy"));
+            proxy["baku_fluid_path"]="//take";
+            C.object.modifiers.new("Cut","BOOLEAN").object=proxy;
+        "#,
+        );
+        assert!(watch::capture().is_err_and(|e| e.contains("fluid proxy")));
+    });
+}
+
+#[test]
+fn panel_probe_epoch_distinguishes_reads_from_rolled_back_writes() {
+    shared_engine(|eng| {
+        setup(eng, "bpy.ops.mesh.primitive_cube_add({});");
+        let handlers = HandlerRegistry::new();
+        let specs = SpecRegistry::load_all();
+        let mut state = SessionState::new("teartest-watch-panel");
+        let mut config = BaConfig::default();
+        for (code, touched) in [
+            ("return C.object.location.x;", false),
+            ("C.object.data.vertices[0].co.x=5;", true),
+            ("return C.object.location.x;", false),
+        ] {
+            let before = state.script_touch_epoch;
+            handlers
+                .dispatch(
+                    "script.run",
+                    &json!({"code":code,"atomic":true,"rollback":true}),
+                    eng,
+                    &mut state,
+                    &mut config,
+                    &specs,
+                )
+                .unwrap();
+            assert_eq!(state.script_touch_epoch != before, touched);
+        }
     });
 }

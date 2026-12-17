@@ -52,6 +52,9 @@ pub struct SessionState {
     /// Changes on a scene write or restart. A producer that observed an intervening
     /// revision may not publish even if the final scene digest matches again.
     pub(crate) producer_generation: u64,
+    /// Counts scripts that touched the live scene, including rolled-back
+    /// writes. A read-only inspector can preserve the watch snapshot.
+    pub script_touch_epoch: u64,
     pub command_count: u64,
     pub dirty: bool,
     /// Whether the Freestyle style scripts this scene carries may run. It belongs to the scene,
@@ -114,6 +117,7 @@ impl SessionState {
                 &std::hash::RandomState::new(),
                 std::time::SystemTime::now(),
             ),
+            script_touch_epoch: 0,
             command_count: 0,
             inputs: Default::default(),
             mirror: Default::default(),

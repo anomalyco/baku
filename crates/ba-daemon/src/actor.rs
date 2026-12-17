@@ -146,7 +146,6 @@ impl Actor {
     /// `admitted` was validated as the request arrived (`server::admit`); nothing here checks it
     /// again.
     fn dispatch(&mut self, req: &Request, admitted: &Admitted) -> Response {
-        self.playback.invalidate();
         let started = Instant::now();
         let prev_ext = std::mem::replace(
             &mut self.state.extensions_project,
@@ -389,8 +388,18 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         Response::err(req.id.clone(), error.to_body(), 0.0)
     } else {
         cmd_jobs::with_request_cancel(gone, || match &work {
-            Work::Command(admitted) | Work::Invoke(admitted) | Work::Panel(admitted) => {
+            Work::Command(admitted) | Work::Invoke(admitted) => {
+                actor.playback.invalidate();
                 actor.dispatch(&req, admitted)
+            }
+            Work::Panel(admitted) => {
+                let before = actor.state.script_touch_epoch;
+                let response = actor.dispatch(&req, admitted);
+                // A successful panel can still have written and rolled back.
+                if !response.ok || actor.state.script_touch_epoch != before {
+                    actor.playback.invalidate();
+                }
+                response
             }
             Work::SetFrame(frame) => {
                 match handlers::watch::set_frame(&actor.engine, &mut actor.state, *frame) {

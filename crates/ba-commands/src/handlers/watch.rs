@@ -94,26 +94,33 @@ fn local_path(path: &str) -> bool {
         let name = index.strip_prefix('"')?.strip_suffix('"')?;
         (!name.contains(['"', '\\'])).then_some(tail)
     }
+    // A single leaf on these local records can't traverse another ID.
+    // The owning object (and its entire modifier stack) is still checked
+    // separately by rigid_stamp, so animating one prop doesn't evict others.
+    fn leaf(tail: &str) -> bool {
+        tail.strip_prefix('.').is_some_and(|field| {
+            !field.is_empty()
+                && field
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        }) || indexed(tail, "") == Some("")
+    }
     if !path.contains(['.', '[']) || indexed(path, "") == Some("") {
         return true;
     }
     if let Some(tail) = indexed(path, "pose.bones") {
-        return matches!(
-            tail,
-            ".location"
-                | ".rotation_euler"
-                | ".rotation_quaternion"
-                | ".rotation_axis_angle"
-                | ".scale"
-                | ".ik_stretch"
-        ) || indexed(tail, ".constraints") == Some(".influence");
+        return leaf(tail) || indexed(tail, ".constraints").is_some_and(leaf);
+    }
+    if let Some(tail) = indexed(path, "nodes") {
+        return indexed(tail, ".inputs").or_else(|| indexed(tail, ".outputs"))
+            == Some(".default_value");
     }
     matches!(
         path,
         "data.ortho_scale" | "data.dof.aperture_fstop" | "dof.focus_distance"
     ) || indexed(path, "key_blocks") == Some(".value")
-        || indexed(path, "nodes").and_then(|tail| indexed(tail, ".inputs"))
-            == Some(".default_value")
+        || indexed(path, "modifiers").is_some_and(leaf)
+        || indexed(path, "constraints").is_some_and(leaf)
 }
 
 fn action_paths(action: R, allowed: fn(&str) -> bool) -> Result<bool, String> {
@@ -326,11 +333,33 @@ pub fn capture() -> Result<Snapshot, String> {
 // outside the scene collection. Neither binding render-only proxies nor
 // flushing live sculpt sessions is a read-only operation.
 fn check_sources(graph: R, entries: &[(R, String, String)]) -> Result<(), String> {
-    let mut pending = graph.ptr("objects")?.items()?;
+    // Depsgraph.objects filters indirect dependencies (Boolean operands,
+    // node inputs, etc.). Evaluated IDs can have zero UIDs, so always
+    // deduplicate using the original object within this handle scope.
+    let mut pending = Vec::new();
+    let mut geometry = BTreeSet::new();
+    for id in graph.ptr("ids")?.items()? {
+        match id.string("id_type")?.as_str() {
+            "OBJECT" => pending.push(id.opt("original")?.unwrap_or(id)),
+            "MESH" | "POINTCLOUD" => {
+                geometry.insert(id.opt("original")?.unwrap_or(id).int("session_uid")?);
+            }
+            _ => {}
+        }
+    }
+    // Blender can include only the data ID of an unlinked operand (e.g.
+    // Boolean), even in depsgraph.ids. Check its original owners as well.
+    for ob in R::data()?.ptr("objects")?.items()? {
+        if matches!(ob.string("type")?.as_str(), "MESH" | "POINTCLOUD")
+            && geometry.contains(&ob.ptr("data")?.int("session_uid")?)
+        {
+            pending.push(ob);
+        }
+    }
     pending.extend(entries.iter().map(|e| e.0));
     let mut seen = BTreeSet::new();
     while let Some(ob) = pending.pop() {
-        if !seen.insert(ob.int("session_uid")?) {
+        if !seen.insert(ob.0.to_bits()) {
             continue;
         }
         // Depsgraph.objects omits indirectly linked collection instances.
@@ -617,6 +646,15 @@ mod tests {
 
     #[test]
     fn foreign_animation_paths_are_not_rigid() {
+        for path in [
+            r#"modifiers["Bevel"].width"#,
+            r#"modifiers["Nodes"]["Socket_2"]"#,
+            r#"pose.bones["Ctrl"]["ik_fk"]"#,
+            r#"constraints["Follow"].offset_factor"#,
+            r#"nodes["Value"].outputs[0].default_value"#,
+        ] {
+            assert!(local_path(path), "{path}");
+        }
         for path in [
             r#"parent.modifiers["Bevel"].width"#,
             "parent.data.vertices[0].co",

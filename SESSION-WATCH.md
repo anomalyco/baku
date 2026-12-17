@@ -190,7 +190,8 @@ Across pure seeks the actor reuses rigid geometry and the outliner while
 a subscriber holds the previous snapshot. It still samples visibility,
 transforms, materials, cameras and potentially deforming geometry. Other
 actor commands and jobs invalidate reuse, including edits that fail or
-roll back. Deformation and Blender evaluation can still dominate frame
+roll back. Successful panel reads preserve the cache only when the script
+left the scene untouched. Deformation and evaluation can still dominate frame
 time. Native fluid modifiers and imported keyed meshes are evaluated;
 external render-only fluid proxies require a sequence import. Exit dyntopo
 or multires sculpting before observing: those modes may have unflushed

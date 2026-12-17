@@ -2939,7 +2939,11 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             ctx.state.mirror.invalidate();
         }
         // Reloading images after a file-only rollback can itself touch RNA.
-        if rna::end() && !policy.rollback {
+        let rna_changed = rna::end();
+        if run.touched || run.prerun.is_some() || rna_changed {
+            ctx.state.script_touch_epoch = ctx.state.script_touch_epoch.wrapping_add(1);
+        }
+        if rna_changed && !policy.rollback {
             ctx.state.dirty = true;
             crate::eval::mark(ctx.state, Pending::Tagged);
         }
