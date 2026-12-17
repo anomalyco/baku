@@ -253,6 +253,9 @@ fn animated_shrinkwrap_uses_resident_endpoints() {
             r#"
         const guide=mesh("Guide",[[-2,-2,0],[2,-2,0],[2,2,0],[-2,2,0]],quad);
         guide.parent=lift;
+        const display=mesh("Display",[[-2,-2,0],[2,-2,0],[2,2,0],[-2,2,0]],quad);
+        display.modifiers.new("Follow","SHRINKWRAP").target=floor;
+        display.modifiers.new("Hair","NODES");
     "#,
         )
         .replace(
@@ -271,9 +274,35 @@ fn animated_shrinkwrap_uses_resident_endpoints() {
     .unwrap();
     let result=bake::handle_physics(&mut ctx,&json!({"kind":"CLOTH","solver":"GPU","objects":["Body"],"gpu_cloth":{"preset":"linen","thickness":0.006}})).unwrap();
     check_receipt(&result["gpu_cloth"], false);
+    assert_eq!(result["gpu_cloth"]["collider_eval"]["muted_stacks"], 1);
     let p=script::handle_run(&mut ctx,&json!({"code":"C.scene.frame_set(8);return Array.from(bulk.mesh_read({object:'Body'}).positions)","atomic":false})).unwrap();
     for v in p["result"].as_array().unwrap().as_chunks::<3>().0 {
         let z = v[2].as_f64().unwrap();
         assert!((0.03125..0.05).contains(&z), "missed moving target: {z}");
     }
+
+    // The final 31.25 mm lift puts the floor exactly halfway between
+    // two sheets. Switch only that frame to Blender, preserving the sweep.
+    engine.file_reset(320, 180, 4, 24).unwrap();
+    let crossing=setup.replace("wrap.target=guide;",r#"
+        const sheets=mesh("Sheets",[-.046875,-.015625].flatMap(z=>[[-2,-2,z],[2,-2,z],[2,2,z],[-2,2,z]]),[[0,1,2,3],[4,5,6,7]]);
+        sheets.parent=lift;
+        wrap.target=sheets;
+    "#);
+    script::handle_run(
+        &mut ctx,
+        &json!({"code":crossing,"params":{"kind":"CLOTH","reference":false},"atomic":false}),
+    )
+    .unwrap();
+    let result=bake::handle_physics(&mut ctx,&json!({"kind":"CLOTH","solver":"GPU","objects":["Body"],"gpu_cloth":{"preset":"linen","thickness":0.006}})).unwrap();
+    let detail = &result["gpu_cloth"];
+    let floor = detail["colliders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["object"] == "Floor")
+        .unwrap();
+    assert_eq!(floor["sampling"], "EVALUATED", "{detail}");
+    assert_eq!(floor["reason"], "ambiguous SHRINKWRAP nearest surfaces");
+    assert_eq!(detail["collider_eval"]["cpu_mesh_reads"], 9, "{detail}");
 }

@@ -116,6 +116,7 @@ pub(super) struct Batch {
     offset: u32,
     staging: Option<Buffer>,
     tables: Vec<Buffer>,
+    pub ambiguity: Option<Buffer>,
     pub total: u64,
 }
 
@@ -199,6 +200,14 @@ impl Batch {
             );
             total += size + 16 * p.repeats as u64;
         }
+        let guarded = passes.iter().any(|p| p.shader == crate::shrink::STREAM);
+        if guarded {
+            ensure!(
+                limits.max_storage_buffers_per_shader_stage >= 4,
+                "Shrinkwrap needs four storage bindings"
+            );
+            total += 8; // one shared status word and its staging copy
+        }
         ensure!(total <= budget, "VRAM budget exceeded: {total} > {budget}");
         let pipelines = passes
             .iter()
@@ -226,6 +235,8 @@ impl Batch {
             .map(|_| buffer(scratch, Usage::STORAGE | Usage::COPY_SRC))
             .collect();
         let staging = (!resident).then(|| buffer(readback, Usage::COPY_DST | Usage::MAP_READ));
+        let ambiguity =
+            guarded.then(|| buffer(4, Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST));
         let mut tables = Vec::new();
         let mut steps = Vec::new();
         let mut stride = if copies == frames { n } else { 0 };
@@ -246,8 +257,12 @@ impl Batch {
                     &[stride as u32, pass.count as u32, 128 * x, 0],
                     Usage::UNIFORM | Usage::COPY_DST,
                 );
+                let status = ambiguity
+                    .as_ref()
+                    .filter(|_| pass.shader == crate::shrink::STREAM);
                 let entries = [&src, dst, &table, &dims]
                     .into_iter()
+                    .chain(status)
                     .enumerate()
                     .map(|(i, b)| wgpu::BindGroupEntry {
                         binding: i as u32,
@@ -291,6 +306,7 @@ impl Batch {
             offset: 0,
             staging,
             tables,
+            ambiguity,
             total,
         })
     }
@@ -304,6 +320,9 @@ impl Batch {
     }
 
     pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, single: bool) {
+        if let Some(status) = &self.ambiguity {
+            encoder.clear_buffer(status, 0, None);
+        }
         if self.steps.is_empty() {
             return;
         }

@@ -98,6 +98,12 @@ impl Resident {
         self.batch.positions()
     }
 
+    /// Optional per-submission flag set by any streamed Shrinkwrap pass
+    /// that found distinct projections within its distance tolerance.
+    pub fn ambiguity_status(&self) -> Option<&wgpu::Buffer> {
+        self.batch.ambiguity.as_ref()
+    }
+
     /// Write only the pose ranges and record the position kernels. Submit on
     /// the supplied queue before encoding another pose for this instance:
     /// queue writes take effect at the start of the next submission.

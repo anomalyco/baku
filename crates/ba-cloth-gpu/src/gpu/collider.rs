@@ -119,7 +119,7 @@ impl Collider {
         )
     }
 
-    /// No readback. Submit before returning so a following frame cannot
+    /// No vertex readback. Submit before returning so a following frame cannot
     /// overwrite an unsubmitted pose, even when multiple solvers are queued.
     pub fn evaluate(&mut self, pose: Pose, world: Mat4, visible: bool) -> Result<()> {
         if !visible {
@@ -132,11 +132,25 @@ impl Collider {
             .context
             .device
             .create_command_encoder(&Default::default());
-        self.eval
-            .as_mut()
-            .ok_or("expected a resident collider")?
-            .encode(&mut encoder, &pose)
+        let eval = self.eval.as_mut().ok_or("expected a resident collider")?;
+        eval.encode(&mut encoder, &pose)
             .map_err(|e| e.to_string())?;
+        if let Some(status) = eval.ambiguity_status() {
+            // Commit motion only after admission. If this frame first crosses
+            // a medial axis, Blender must sweep from the last good endpoint.
+            self.context.queue.submit([encoder.finish()]);
+            let ambiguous = self
+                .context
+                .read_buffer_typed::<u32>(status, 1)
+                .map_err(|e| e.to_string())?[0];
+            if ambiguous != 0 {
+                return Err("ambiguous SHRINKWRAP nearest surfaces".into());
+            }
+            encoder = self
+                .context
+                .device
+                .create_command_encoder(&Default::default());
+        }
         self.submit(encoder, world, visible)
     }
 

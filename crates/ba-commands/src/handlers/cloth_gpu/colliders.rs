@@ -7,6 +7,18 @@ use ba_eval_gpu::Modifier;
 use serde_json::{Value, json};
 use std::time::Instant;
 
+#[derive(Default)]
+pub(super) struct Dependencies {
+    required: std::collections::HashSet<String>,
+    geometry: std::collections::HashSet<String>,
+    opaque: bool,
+}
+impl Dependencies {
+    pub fn needs(&self, ob: R) -> Result<bool> {
+        Ok(self.opaque || self.required.contains(&ob.string("name_full")?))
+    }
+}
+
 struct Track {
     object: R,
     capture: Option<Capture>,
@@ -164,74 +176,96 @@ impl Colliders {
         Ok(result)
     }
 
-    // A collider can also be a live deformation target of the garment or
-    // another evaluated mesh. Muting it in that case changes the input to
-    // the other modifier. Keep Blender's dependency alive while still
-    // uploading only the palette for the collider itself.
-    pub(super) fn live_targets(scene: R) -> Result<std::collections::HashSet<String>> {
-        let mut names = std::collections::HashSet::new();
+    // Only dependencies reachable from simulation inputs must survive
+    // presentation hiding. A finishing Surface Deform or a hair node tree
+    // elsewhere in the scene must not force all collider stacks to run.
+    pub(super) fn live_targets(roots: impl IntoIterator<Item = R>) -> Result<Dependencies> {
+        let mut live = Dependencies::default();
+        let mut queue: Vec<_> = roots.into_iter().collect();
+        let mut visited = std::collections::HashSet::new();
+        let mut animated = std::collections::HashSet::new();
         for collection in R::data()?.ptr("collections")?.items()? {
             if collection.opt("animation_data")?.is_some() {
-                names.insert(String::new());
+                for ob in collection.ptr("all_objects")?.items()? {
+                    animated.insert(ob.string("name_full")?);
+                }
             }
         }
-        for ob in scene.ptr("objects")?.items()? {
-            if matches!(ob.string("parent_type")?.as_str(), "VERTEX" | "VERTEX_3")
-                && let Some(parent) = ob.opt("parent")?
-            {
-                names.insert(parent.string("name")?);
+        while let Some(ob) = queue.pop() {
+            let name = ob.string("name_full")?;
+            if !visited.insert(name.clone()) {
+                continue;
             }
-            let inspect = |owner: R, names: &mut std::collections::HashSet<String>| -> Result<()> {
-                for con in owner.ptr("constraints")?.items()? {
-                    if let Ok(Some(target)) = con.opt("target") {
-                        names.insert(target.string("name")?);
-                    }
+            let mut follow = |target: R, geometry: bool| -> Result<()> {
+                let key = target.string("name_full")?;
+                if animated.contains(&key) {
+                    live.geometry.insert(name.clone());
                 }
+                if geometry {
+                    live.geometry.insert(key.clone());
+                }
+                live.required.insert(key);
+                queue.push(target);
                 Ok(())
             };
-            inspect(ob, &mut names)?;
+            if let Some(parent) = ob.opt("parent")? {
+                follow(
+                    parent,
+                    matches!(ob.string("parent_type")?.as_str(), "VERTEX" | "VERTEX_3"),
+                )?;
+            }
+            let mut owners = vec![ob];
             if ob.string("type")? == "ARMATURE"
                 && let Some(pose) = ob.opt("pose")?
             {
-                for bone in pose.ptr("bones")?.items()? {
-                    inspect(bone, &mut names)?;
+                owners.extend(pose.ptr("bones")?.items()?);
+            }
+            for owner in owners {
+                for con in owner.ptr("constraints")?.items()? {
+                    if let Ok(Some(target)) = con.opt("target") {
+                        follow(target, true)?;
+                    }
                 }
             }
             for m in ob.ptr("modifiers")?.items()? {
                 if !m.boolean("show_viewport")? {
                     continue;
                 }
-                let keys: &[&str] = match m.string("type")?.as_str() {
-                    // Node trees can read arbitrary object or collection geometry.
-                    "BOOLEAN" if m.string("operand_type")? == "COLLECTION" => {
-                        names.insert(String::new());
-                        continue;
-                    }
-                    "WARP" => &["object_from", "object_to"],
+                let kind = m.string("type")?;
+                match kind.as_str() {
+                    // A reachable node tree can query arbitrary geometry.
                     "NODES" => {
-                        names.insert(String::new());
-                        continue;
+                        live.opaque = true;
+                        return Ok(live);
                     }
-                    "SHRINKWRAP" => &["target", "auxiliary_target"],
-                    "SURFACE_DEFORM" | "VERTEX_WEIGHT_PROXIMITY" => &["target"],
-                    "MESH_DEFORM" | "DATA_TRANSFER" | "BOOLEAN" | "HOOK" => &["object"],
-                    _ => continue,
-                };
-                for key in keys {
-                    if let Some(target) = m.opt(key)? {
-                        names.insert(target.string("name")?);
+                    "BOOLEAN" if m.string("operand_type")? == "COLLECTION" => {
+                        if let Some(collection) = m.opt("collection")? {
+                            for target in collection.ptr("all_objects")?.items()? {
+                                follow(target, true)?;
+                            }
+                        }
+                    }
+                    _ => {
+                        let keys: &[&str] = match kind.as_str() {
+                            "WARP" => &["object_from", "object_to"],
+                            "SHRINKWRAP" => &["target", "auxiliary_target"],
+                            "SURFACE_DEFORM" | "VERTEX_WEIGHT_PROXIMITY" => &["target"],
+                            "MESH_DEFORM" | "DATA_TRANSFER" | "BOOLEAN" | "HOOK" | "ARMATURE"
+                            | "LATTICE" => &["object"],
+                            _ => continue,
+                        };
+                        for key in keys {
+                            if let Some(target) = m.opt(key)? {
+                                follow(target, true)?;
+                            }
+                        }
                     }
                 }
             }
         }
-        Ok(names)
+        Ok(live)
     }
-
-    pub fn mute(
-        &mut self,
-        guard: &mut Restore,
-        live: &std::collections::HashSet<String>,
-    ) -> Result<()> {
+    pub fn mute(&mut self, guard: &mut Restore, live: &Dependencies) -> Result<()> {
         if self.tracks.is_empty() {
             return Ok(());
         }
@@ -239,7 +273,7 @@ impl Colliders {
             let Some(capture) = &track.capture else {
                 continue;
             };
-            if live.contains("") || live.contains(&track.object.string("name")?) {
+            if live.opaque || live.geometry.contains(&track.object.string("name_full")?) {
                 continue;
             }
             for &m in &capture.mute {
@@ -310,7 +344,8 @@ impl Colliders {
     }
     pub fn statistics(&self) -> Value {
         let gpu = self.tracks.iter().filter(|t| t.capture.is_some()).count();
-        json!({"gpu":gpu,"cpu_fallback":self.tracks.len()-gpu,"cpu_mesh_reads":self.reads,
+        let muted = self.tracks.iter().filter(|t| !t.muted.is_empty()).count();
+        json!({"gpu":gpu,"muted_stacks":muted,"cpu_fallback":self.tracks.len()-gpu,"cpu_mesh_reads":self.reads,
             "setup_ms":self.setup_ms,"pose_capture_ms":self.pose_ms,"gpu_submit_ms":self.submit_ms,
             "fallback_ms":self.fallback_ms,"allocated_bytes":self.bytes,
             "total_ms":self.setup_ms+self.pose_ms+self.submit_ms+self.fallback_ms})
@@ -372,6 +407,20 @@ fn scene_parity() -> Result<()> {
     let mut count = 0u64;
     let gpu = bodies.tracks.iter().filter(|t| t.capture.is_some()).count();
     println!("colliders: {:?}", bodies.receipt);
+    let mut expected: Vec<String> = serde_json::from_str(
+        &std::env::var("BA_COLLIDER_FALLBACKS").unwrap_or_else(|_| "[]".into()),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut actual = bodies
+        .tracks
+        .iter()
+        .filter(|t| t.capture.is_none())
+        .map(|t| t.object.string("name"))
+        .collect::<Result<Vec<_>>>()?;
+    expected.sort();
+    actual.sort();
+    assert_eq!(actual, expected, "unexpected setup fallback");
+    assert!(gpu > 0, "no GPU colliders to compare");
     for f in start..=scene.int("frame_end")? {
         if f != start {
             scene.frame_set(f, 0.)?;

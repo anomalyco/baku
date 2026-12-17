@@ -147,6 +147,10 @@ fn evaluate(i: u32, frame: u32, base: u32) -> vec3<f32> {
   var best_idx = 0xffffffffu;
   var best_hit = vec3<f32>(0.0);
   var best_no = vec3<f32>(0.0);
+  // Competing projections onto separated sheets can trade places with
+  // sub-micron input noise. Keep the closest distinct alternative.
+  var other_d2 = 3.4028234e38;
+  let tolerance = 2.0e-6 * max(1.0, max(abs(p.x),max(abs(p.y),abs(p.z))));
 
   var stack: array<u32, 64>;
   var sp = 1u;
@@ -165,7 +169,8 @@ fn evaluate(i: u32, frame: u32, base: u32) -> vec3<f32> {
     let b = shrink_u(nb + 7u);
 
     // Conservative tolerance keeps pruning exact under f32 rounding.
-    if (shrink_box_d2(p, mn, mx) > best_d2 * 1.00001 + 1.0e-12) {
+    let reach = sqrt(best_d2) + tolerance;
+    if (shrink_box_d2(p, mn, mx) > reach * reach * 1.00001 + 1.0e-12) {
       continue;
     }
 
@@ -199,6 +204,9 @@ fn evaluate(i: u32, frame: u32, base: u32) -> vec3<f32> {
         let q = shrink_closest_on_tri(p, tri.a, tri.b, tri.c);
         let d = p - q;
         let d2 = dot(d, d);
+        if (transform != 0u && best_idx != 0xffffffffu && distance(q,best_hit) > 1.0e-6) {
+          other_d2 = min(other_d2, max(d2,best_d2));
+        }
         if (d2 < best_d2 || (d2 == best_d2 && t < best_idx)) {
           best_d2 = d2;
           best_idx = t;
@@ -210,7 +218,8 @@ fn evaluate(i: u32, frame: u32, base: u32) -> vec3<f32> {
   }
 
   if (transform != 0u) {
-    // Blender's near-contact blend depends on the absolute coordinates of
+    if (sqrt(other_d2) <= sqrt(best_d2) + tolerance) {ambiguous_hit();}
+    // Blender near-contact blend depends on the absolute coordinates of
     // the hit. Apply it in current mesh space, including the rotated normal.
     best_hit = rotation * best_hit + translation;
     best_no = rotation * best_no;

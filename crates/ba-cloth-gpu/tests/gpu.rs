@@ -368,3 +368,36 @@ fn resident_half_turn_visibility_and_late_fallback() {
     assert!(frames[6][2][2] >= 0.00499);
     assert!(frames[10][2][2] < 0.);
 }
+
+#[test]
+#[ignore = "requires GPU"]
+fn late_medial_axis_rejects_before_advancing_motion() {
+    use ba_cloth_gpu::Collider;
+    use ba_eval_gpu::{Mesh, Modifier, Pose};
+    use glam::{Mat4, Vec3};
+    let plane = |z| [[-1., -1., z], [1., -1., z], [0., 1., z]];
+    let mesh = Mesh {
+        positions: vec![[0., 0., 0.], [0.1, 0., 0.], [0., 0.1, 0.]],
+        faces: vec![vec![0, 1, 2]],
+        edges: vec![[0, 1], [1, 2], [2, 0]],
+    };
+    let stack = [Modifier::Shrinkwrap {
+        triangles: vec![plane(-0.01), plane(0.01)],
+        offset: 0.,
+    }];
+    let mut body = Collider::new(3, Some((&mesh, &stack)), 1 << 20).unwrap();
+    let pose = |dz| Pose {
+        armatures: vec![],
+        targets: vec![Mat4::from_translation(Vec3::Z * dz)],
+    };
+    body.evaluate(pose(0.002), Mat4::IDENTITY, true).unwrap();
+    let initial = body.read_positions().unwrap();
+    assert!((initial[0][2] + 0.008).abs() < 1e-6);
+    // Only the later pose is ambiguous. A partial write would poison
+    // the previous endpoint for the Blender upload on this same frame.
+    let error = body.evaluate(pose(1e-7), Mat4::IDENTITY, true).unwrap_err();
+    assert!(error.contains("ambiguous SHRINKWRAP"), "{error}");
+    assert_eq!(body.read_positions().unwrap(), initial);
+    body.evaluate(pose(-0.002), Mat4::IDENTITY, true).unwrap();
+    assert!((body.read_positions().unwrap()[0][2] - 0.008).abs() < 1e-6);
+}

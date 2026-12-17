@@ -431,12 +431,14 @@ fn run(
     // Hidden dependents (e.g. a subdivision and surface-deform finishing
     // stack) need not run during input sampling. Blender still evaluates
     // hidden objects required by a visible dependency.
-    let live = crate::handlers::cloth_gpu::colliders::Colliders::live_targets(scene)?;
+    let live = crate::handlers::cloth_gpu::colliders::Colliders::live_targets(
+        collider_objects
+            .iter()
+            .copied()
+            .chain(solids.iter().map(|g| g.1)),
+    )?;
     for ob in presentation {
-        if !live.contains("")
-            && !live.contains(&ob.string("name")?)
-            && !ob.boolean("hide_viewport")?
-        {
+        if !live.needs(ob)? && !ob.boolean("hide_viewport")? {
             guard.hidden.push(ob);
             ob.set_bool("hide_viewport", true)?;
         }
