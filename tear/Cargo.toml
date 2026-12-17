@@ -6,7 +6,7 @@ license = "GPL-3.0-or-later"
 publish = false
 description = "tear tests of Baku: model-based tests of real ba-daemon sessions (the host binary) and tear-pbt properties (cargo test)"
 
-# Keep Tear's git dependencies and test-only features out of the root workspace.
+# Keep Tear's git dependencies out of the production workspace.
 # Run with tear/run.sh (MBT) and tear/check.sh (PBT + a short MBT run).
 [workspace]
 
@@ -32,6 +32,7 @@ ba-ui-rpc = { path = "../crates/ba-ui-rpc" }
 ba-edit = { path = "../crates/ba-edit" }
 ba-fluid-gpu = { path = "../crates/ba-fluid-gpu", features = ["test-hooks"] }
 ba-hair-gpu = { path = "../crates/ba-hair-gpu" }
+ba-bake-gpu = { path = "../crates/ba-bake-gpu" }
 glam = "0.30"
 ba-frames = { path = "../crates/ba-frames" }
 blender-sys = { path = "../crates/blender-sys" }

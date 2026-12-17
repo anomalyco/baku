@@ -145,6 +145,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "ba-bake-gpu"
+version = "0.7.4"
+dependencies = [
+ "anyhow",
+ "bevy_mikktspace",
+ "bytemuck",
+ "exr",
+ "glam",
+ "png",
+ "pollster",
+ "serde",
+ "wgpu",
+]
+
+[[package]]
 name = "ba-bl-ops"
 version = "0.7.4"
 
@@ -185,6 +200,7 @@ name = "ba-commands"
 version = "0.7.4"
 dependencies = [
  "anyhow",
+ "ba-bake-gpu",
  "ba-bl-ops",
  "ba-ext",
  "ba-fluid-gpu",
@@ -452,6 +468,7 @@ name = "ba-tear"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ba-bake-gpu",
  "ba-cli",
  "ba-commands",
  "ba-daemon",
@@ -559,6 +576,12 @@ name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
+name = "bevy_mikktspace"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bff34eb29ff4b8a8688bc7299f14fb6b597461ca80fec03ed7d22939ab33e48f"
 
 [[package]]
 name = "binary-merge"
@@ -1062,7 +1085,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.10",
 ]
 
 [[package]]
