@@ -319,7 +319,10 @@ fn help_and_registry_commands() {
     // By default an index: each category with its command names.
     let index = stdout_json(&ba(runtime.path(), &["commands", "--json"]));
     let registry = ba_spec::SpecRegistry::load_all();
-    assert_eq!(index["count"].as_u64(), Some(registry.all().len() as u64));
+    assert_eq!(
+        index["count"].as_u64(),
+        Some((registry.all().len() + registry.cli_aliases().count()) as u64)
+    );
     assert!(
         index["categories"]["session"]
             .as_array()

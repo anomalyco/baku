@@ -132,7 +132,7 @@ pub fn search_help(query: &str) -> Option<String> {
     let title = if q.contains("render base differs") || q.contains("reload_digest_mismatch") {
         "  render base differs after load:"
     } else if q.split_whitespace().any(|word| word == "compositor") {
-        "  Compositor:"
+        "  Compositor ("
     } else {
         return None;
     };
