@@ -2082,20 +2082,26 @@ pub fn observe_bound(
     project: Option<&Path>,
 ) -> std::io::Result<Stream> {
     let name = query.session().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let (mut stream, token) = observe_socket(root, name)?;
+    let mut req = query.request(None);
+    req.extensions = project.map(|p| p.to_string_lossy().into_owned());
+    req.token = Some(token);
+    write_frame(&mut stream, &req)?;
+    Ok(stream)
+}
+
+/// Open only a validated running session. The selected codec sends its token.
+pub fn observe_socket(root: &Path, name: &str) -> std::io::Result<(Stream, String)> {
     validate_session_id(name).map_err(std::io::Error::other)?;
     let manager = SessionManager::new(Some(root.to_owned()), BaConfig::default());
     let record = manager
         .read_record(name)
         .filter(|r| r.session_id == name)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "session not running"))?;
-    let mut stream = transport::connect(&record.socket_path)?;
+    let stream = transport::connect(&record.socket_path)?;
     stream.set_read_timeout(Some(Duration::from_secs(35)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let mut req = query.request(None);
-    req.extensions = project.map(|p| p.to_string_lossy().into_owned());
-    req.token = Some(record.token);
-    write_frame(&mut stream, &req)?;
-    Ok(stream)
+    Ok((stream, record.token))
 }
 
 #[cfg(test)]

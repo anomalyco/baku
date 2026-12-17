@@ -390,7 +390,7 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         since: Instant::now(),
     });
     let before = actor.state.producer_generation();
-    let resp = if gone.load(Ordering::SeqCst) {
+    let mut resp = if gone.load(Ordering::SeqCst) {
         let error = CommandError::new(
             ErrorCode::JobCancelled,
             "Cancelled before it ran: the client disconnected",
@@ -430,6 +430,11 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         || (matches!(work, Work::Command(_)) && before != actor.state.producer_generation())
     {
         scene_changed(shared);
+        if matches!(work, Work::Invoke(_) | Work::SetFrame(_))
+            && let Some(result) = resp.result.as_mut()
+        {
+            result["scene_revision"] = (*shared.scene_revision.lock().unwrap()).into();
+        }
     }
     shared.publish_config(&actor.config);
     let _ = reply.send(resp);
@@ -698,7 +703,22 @@ impl Actor {
             let (header, bytes) = handlers::playback::capture(&self.engine, range, revision)?;
             return Ok(Sample::Pack(header, bytes));
         }
-        if let crate::observe::Read::Preview(samples) = read {
+        if let crate::observe::Read::Lint(params) = read {
+            self.playback.invalidate();
+            return self
+                .handlers
+                .dispatch(
+                    "scene.lint",
+                    &params,
+                    &self.engine,
+                    &mut self.state,
+                    &mut self.config,
+                    &self.specs,
+                )
+                .map(Sample::Lint)
+                .map_err(|e| e.to_string());
+        }
+        if let crate::observe::Read::Preview(params) = read {
             self.playback.invalidate();
             let names = self.handlers.names();
             let mut ctx = CommandContext {
@@ -708,12 +728,8 @@ impl Actor {
                 registry: &self.specs,
                 registered_commands: &names,
             };
-            let result = render_executor::dispatch(
-                &mut ctx,
-                Operation::Preview,
-                &json!({"samples":samples}),
-            )
-            .map_err(|e| e.to_string())?;
+            let result = render_executor::dispatch(&mut ctx, Operation::Preview, &params)
+                .map_err(|e| e.to_string())?;
             let png = base64::Engine::decode(
                 &base64::engine::general_purpose::STANDARD,
                 result["png"].as_str().ok_or("no preview")?,

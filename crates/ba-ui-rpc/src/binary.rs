@@ -1,0 +1,614 @@
+//! `baku.bin-rpc/1` (BKU1). All integers and IEEE floats little endian, packed,
+//! no implicit padding. One request per stream, any number of replies with the
+//! same id. After any existing transport authentication (32-byte capability on
+//! the local broker), client sends `BKU1` once (`BAKU` + byte 1 also accepted). Each frame in either direction:
+//! op:u8 flags:u8 reserved:u16=0 id:u32 body_bytes:u32 body. No end marker.
+//! Only requests may have flags: 1 prepends a direct session token (str);
+//! 2 prepends a local broker destination peer (str); neither travels over QUIC.
+//! Other flags, unknown tags, nonfinite numbers and trailing bytes are invalid.
+//! Body <= 4 MiB metadata + 128 MiB raw. Requests <= 4 MiB (broker: 4096
+//! bytes including handshake). str = u32 byte count + UTF-8; [T] = u32 count
+//! then packed T; T? = bool then T if true; bool = u8 0/1. At most 65536
+//! elements per array/map, 262144 aggregate; dynamic values <=32 levels.
+//!
+//! Request op hex (s = session:str):
+//! 01 empty; 02 s interval_ms:u32; 03 s (snapshot); 04 s width:u32 height:u32
+//! camera:str?; 05 s frame:i32; 06 s start:i32? end:i32? include_skin:bool?;
+//! 07 s; 08 s extension:str selection:[str]; 09 s extension:str operation:str
+//! input:V; 0a s include_static:bool top:u32 rig:bool.
+//! V = tag:u8 + 0 nothing, 1 bool, 2 i64, 3 f64, 4 str, 5 u32 byte count
+//! + raw bytes, 6 [V], 7 [(key:str,V)] (unique keys).
+//!
+//! Replies:
+//! 80 code:str message:str fix_hint:str; 81 empty heartbeat;
+//! 82 [(name:str peer:str blend_path:str dirty:bool frame:i32 readonly:bool)].
+//! 83 scene revision:u64 frame:i32 start:i32 end:i32 fps:f32 has_camera:bool
+//! sections:u32 strings:[str] (sid = zero-based u32 index). Section bits:
+//! 0 entities present, 1 frame, 2 start, 3 end, 4 fps, 5 active camera,
+//! 6 cameras, 7 blend path, 8 subscription revision. Absent fixed fields
+//! are zero and mean unchanged. Bit 5 with !has_camera clears the camera.
+//! Then active Camera if has_camera, [Camera] (empty unless bit 6), [Object],
+//! removed:[sid], [Entity] if bit 0, blend_path:sid if bit 7, subscription
+//! revision:u64 if bit 8, [mesh(hash:32 bytes length:u32 raw:length bytes)].
+//! Camera = name:sid world:f32x16 lens,sensor_width,ortho_scale,near,far:f32
+//! flags:u8 (bits 0 ortho,1 active). Matrices column major. Object = name:sid
+//! flags:u8 (bits 0 matrix,1 mesh,2 color,3 visible,4 polygon count) followed
+//! by present fields in order: f32x16, hash:32 bytes, rgba:f32x4, count:u32.
+//! Entity = name:sid type:u8 (mesh,camera,light,armature,curve,curves,empty,
+//! font,volume,other = 0..9), parent:sid (ffffffff none), collections:[sid].
+//! Mesh bytes unchanged: vertex & triangle counts u32, positions then normals
+//! f32x3/vertex, u32x3 indices then u8 edge mask/triangle.
+//! 84 mime:u8 (0 PNG,1 JPEG) + remaining bytes. 85 frame:i32 revision:u64.
+//! 86 revision:u64 start:i32 end:i32 fps:f32 frames:u32 strings:[str]
+//! objects:[sid] cameras:[u32 object index] rigs:[(name:sid bones:[sid])]
+//! skins:[(object:sid hash:32 bytes rig:u32 vertices:u32 bind:f32x16
+//! mesh_to_rig:f32x16 preserve_volume:bool)] include_skin:bool. Zero pad to
+//! multiple of four, then playback::Layout: frame-major world f32x16, visible
+//! u8 (pad to 4), camera optics f32x2 and bone palettes f32x16. In skin
+//! order, joint u16x4, weight f32x4, position f32x3, normal f32x3 sections.
+//! 87 [(id:str version:str summary:str operations:[str] panel:PanelSpec?)]
+//! PanelSpec = title:str icon:str? state_op:str actions:[str] (baku.panel/1).
+//! 88 [(id:str title:str collapsible:bool controls:[Control])]. Control =
+//! kind:u8 id:str label:str, op:str for 0..4, param:str for 0..3, then:
+//! 0 slider value,min,max,step:f32 unit:str?; 1 toggle bool; 2 select str
+//! [(value:str label:str)]; 3 color f32x3; 4 button input:V; 5 readonly V.
+//! 89 ok:bool revision:u64 output:V. 8a errors:u32 warnings:u32 strings:[str]
+//! [(severity:u8 (0 error,1 warning,2 info) code:sid message:sid
+//! triangle:i32 (-1 none) objects:[sid])].
+use ba_protocol::watch::{CHUNK, HEADER, PNG, TOTAL, playback};
+use std::io::{self, Read, Result, Write};
+
+mod value;
+pub use scene::*;
+pub use value::{from_header, hash};
+
+pub const MAGIC: [u8; 4] = *b"BKU1";
+pub const MAX_FRAME_BYTES: usize = HEADER + TOTAL;
+pub const MAX_DEPTH: usize = 32;
+const MAX_COUNT: usize = 65536;
+const MAX_ITEMS: usize = 262144;
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid baku.bin-rpc/1 frame")
+}
+fn check(ok: bool) -> Result<()> {
+    if ok { Ok(()) } else { Err(invalid()) }
+}
+
+// No length from a peer is used to reserve a collection. Debit both metadata
+// bytes and item budget, including nested containers, before reading children.
+struct Decoder<'a> {
+    input: &'a mut dyn Read,
+    left: usize,
+    items: usize,
+}
+impl Decoder<'_> {
+    fn take(&mut self, bytes: &mut [u8]) -> Result<()> {
+        self.left = self.left.checked_sub(bytes.len()).ok_or_else(invalid)?;
+        self.input.read_exact(bytes)
+    }
+    fn get<T: Wire>(&mut self) -> Result<T> {
+        T::read(self)
+    }
+    fn count(&mut self) -> Result<usize> {
+        let n = self.get::<u32>()? as usize;
+        check(n <= MAX_COUNT && n <= self.left)?;
+        self.items = self.items.checked_sub(n).ok_or_else(invalid)?;
+        Ok(n)
+    }
+    fn bytes(&mut self) -> Result<Vec<u8>> {
+        let n = self.get::<u32>()? as usize;
+        check(n <= self.left)?;
+        let mut bytes = vec![0; n];
+        self.take(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+#[derive(Default)]
+struct Encoder {
+    bytes: Vec<u8>,
+    items: usize,
+}
+impl Encoder {
+    fn put(&mut self, value: &impl Wire) -> Result<()> {
+        value.write(self)?;
+        check(self.bytes.len() <= HEADER)
+    }
+    fn count(&mut self, n: usize) -> Result<()> {
+        check(n <= MAX_COUNT)?;
+        self.items += n;
+        check(self.items <= MAX_ITEMS)?;
+        self.put(&(n as u32))
+    }
+    fn blob(&mut self, bytes: &[u8]) -> Result<()> {
+        check(bytes.len() <= HEADER)?;
+        self.put(&(bytes.len() as u32))?;
+        self.bytes.extend_from_slice(bytes);
+        check(self.bytes.len() <= HEADER)
+    }
+}
+trait Wire: Sized {
+    fn read(d: &mut Decoder<'_>) -> Result<Self>;
+    fn write(&self, e: &mut Encoder) -> Result<()>;
+}
+macro_rules! numbers {
+    ($($t:ty),*) => {$(
+        impl Wire for $t {
+            fn read(d: &mut Decoder<'_>) -> Result<Self> {
+                let mut b = [0; size_of::<Self>()];
+                d.take(&mut b)?;
+                let v = Self::from_le_bytes(b);
+                check((v as f64).is_finite())?;
+                Ok(v)
+            }
+            fn write(&self, e: &mut Encoder) -> Result<()> {
+                check((*self as f64).is_finite())?;
+                e.bytes.extend_from_slice(&self.to_le_bytes());
+                Ok(())
+            }
+        }
+    )*}
+}
+numbers!(u8, u32, i32, u64, i64, f32, f64);
+impl Wire for bool {
+    fn read(d: &mut Decoder<'_>) -> Result<Self> {
+        match d.get::<u8>()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(invalid()),
+        }
+    }
+    fn write(&self, e: &mut Encoder) -> Result<()> {
+        e.put(&u8::from(*self))
+    }
+}
+impl Wire for String {
+    fn read(d: &mut Decoder<'_>) -> Result<Self> {
+        String::from_utf8(d.bytes()?).map_err(|_| invalid())
+    }
+    fn write(&self, e: &mut Encoder) -> Result<()> {
+        e.blob(self.as_bytes())
+    }
+}
+impl<T: Wire> Wire for Vec<T> {
+    fn read(d: &mut Decoder<'_>) -> Result<Self> {
+        (0..d.count()?).map(|_| d.get()).collect()
+    }
+    fn write(&self, e: &mut Encoder) -> Result<()> {
+        e.count(self.len())?;
+        self.iter().try_for_each(|x| e.put(x))
+    }
+}
+impl<T: Wire> Wire for Option<T> {
+    fn read(d: &mut Decoder<'_>) -> Result<Self> {
+        d.get::<bool>()?.then(|| d.get()).transpose()
+    }
+    fn write(&self, e: &mut Encoder) -> Result<()> {
+        e.put(&self.is_some())?;
+        if let Some(v) = self {
+            e.put(v)?
+        }
+        Ok(())
+    }
+}
+impl Wire for [u8; 32] {
+    fn read(d: &mut Decoder<'_>) -> Result<Self> {
+        let mut bytes = [0; 32];
+        d.take(&mut bytes)?;
+        Ok(bytes)
+    }
+    fn write(&self, e: &mut Encoder) -> Result<()> {
+        e.bytes.extend_from_slice(self);
+        Ok(())
+    }
+}
+impl<const N: usize> Wire for [f32; N] {
+    fn read(d: &mut Decoder<'_>) -> Result<Self> {
+        let mut bytes = [[0; 4]; N];
+        d.take(bytes.as_flattened_mut())?;
+        let a = bytes.map(f32::from_le_bytes);
+        check(a.iter().all(|x| x.is_finite()))?;
+        Ok(a)
+    }
+    fn write(&self, e: &mut Encoder) -> Result<()> {
+        check(self.iter().all(|x| x.is_finite()))?;
+        e.bytes
+            .extend_from_slice(self.map(f32::to_le_bytes).as_flattened());
+        Ok(())
+    }
+}
+
+// Each record's field order is shared by both directions.
+macro_rules! record {
+    ($name:ident { $($field:ident: $ty:ty),+ $(,)? }) => {
+        #[derive(Debug, Clone, PartialEq)]
+        pub struct $name { $(pub $field: $ty),+ }
+
+        impl Wire for $name {
+            fn read(d: &mut Decoder<'_>) -> Result<Self> {
+                Ok(Self { $($field: d.get()?),+ })
+            }
+            fn write(&self, e: &mut Encoder) -> Result<()> {
+                $(e.put(&self.$field)?;)+
+                Ok(())
+            }
+        }
+    }
+}
+macro_rules! variants {
+    ($name:ident { $($tag:literal => $variant:ident { $($field:ident: $ty:ty),* $(,)? }),+ $(,)? }) => {
+        #[derive(Debug, Clone, PartialEq)]
+        pub enum $name { $($variant { $($field: $ty),* }),+ }
+
+        impl $name {
+            pub fn op(&self) -> u8 {
+                match self { $(Self::$variant { .. } => $tag),+ }
+            }
+            pub(super) fn decode(op: u8, d: &mut Decoder<'_>) -> Result<Self> {
+                match op {
+                    $($tag => Ok(Self::$variant { $($field: d.get()?),* }),)+
+                    _ => Err(invalid()),
+                }
+            }
+            pub(super) fn encode(&self, e: &mut Encoder) -> Result<()> {
+                match self {
+                    $(Self::$variant { $($field),* } => { $(e.put($field)?;)* }),+
+                }
+                Ok(())
+            }
+        }
+    }
+}
+mod scene;
+mod types;
+pub use types::*;
+
+#[derive(Clone, Copy, Debug)]
+struct Envelope {
+    op: u8,
+    flags: u8,
+    id: u32,
+    len: usize,
+}
+impl Envelope {
+    fn read(input: &mut dyn Read, limit: usize) -> Result<Self> {
+        let mut b = [0; 12];
+        input.read_exact(&mut b)?;
+        let len = u32::from_le_bytes(b[8..].try_into().unwrap()) as usize;
+        check(b[2..4] == [0, 0] && len <= limit.min(MAX_FRAME_BYTES))?;
+        Ok(Self {
+            op: b[0],
+            flags: b[1],
+            id: u32::from_le_bytes(b[4..8].try_into().unwrap()),
+            len,
+        })
+    }
+    fn write(self, out: &mut dyn Write) -> Result<()> {
+        check(self.len <= MAX_FRAME_BYTES)?;
+        let mut b = [self.op, self.flags, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        b[4..8].copy_from_slice(&self.id.to_le_bytes());
+        b[8..].copy_from_slice(&(self.len as u32).to_le_bytes());
+        out.write_all(&b)
+    }
+}
+
+/// One request; route credentials are transport-specific, never forwarded.
+#[derive(Debug, PartialEq)]
+pub struct Request {
+    pub id: u32,
+    pub token: Option<String>,
+    pub peer: Option<String>,
+    pub call: Call,
+}
+impl Request {
+    /// Called after the four magic bytes have selected this codec.
+    pub fn read(input: &mut impl Read, limit: usize) -> Result<Self> {
+        let h = Envelope::read(input, limit.min(HEADER))?;
+        let mut d = Decoder {
+            input,
+            left: h.len,
+            items: MAX_ITEMS,
+        };
+        check(h.flags <= 2)?;
+        let token = (h.flags == 1).then(|| d.get()).transpose()?;
+        let peer = (h.flags == 2).then(|| d.get()).transpose()?;
+        let call = Call::decode(h.op, &mut d)?;
+        check(d.left == 0 && call.valid())?;
+        Ok(Self {
+            id: h.id,
+            token,
+            peer,
+            call,
+        })
+    }
+}
+impl Call {
+    pub fn request(&self, id: u32, token: Option<&str>, peer: Option<&str>) -> Result<Vec<u8>> {
+        check(self.valid() && !(token.is_some() && peer.is_some()))?;
+        let mut e = Encoder::default();
+        if let Some(s) = token.or(peer) {
+            e.blob(s.as_bytes())?;
+        }
+        self.encode(&mut e)?;
+        let flags = u8::from(token.is_some()) | u8::from(peer.is_some()) << 1;
+        let mut bytes = MAGIC.to_vec();
+        Envelope {
+            op: self.op(),
+            flags,
+            id,
+            len: e.bytes.len(),
+        }
+        .write(&mut bytes)?;
+        bytes.extend(e.bytes);
+        Ok(bytes)
+    }
+}
+
+/// Metadata ends before the first mesh descriptor, preview or playback buffer.
+/// This split lets relays check lengths and copy large buffers without staging them.
+#[derive(Debug, PartialEq)]
+pub struct Metadata {
+    pub response: Response,
+    remaining: usize,
+    meshes: usize,
+}
+impl Response {
+    fn payloads(&self, n: usize, metadata: usize) -> Result<usize> {
+        let meshes = match self {
+            Self::Scene { delta } => delta.meshes as usize,
+            Self::Preview { mime } => {
+                check(*mime < 2 && (1..=PNG).contains(&n))?;
+                0
+            }
+            Self::PlaybackPack { pack } => {
+                check(pack.layout()?.bytes == n)?;
+                0
+            }
+            Self::Lint {
+                strings, findings, ..
+            } => {
+                let sid = |&id: &u32| (id as usize) < strings.len();
+                check(
+                    n == 0
+                        && findings.iter().all(|x| {
+                            x.severity <= 2
+                                && sid(&x.code)
+                                && sid(&x.message)
+                                && x.triangle >= -1
+                                && x.objects.iter().all(sid)
+                        }),
+                )?;
+                0
+            }
+            _ => {
+                check(n == 0)?;
+                0
+            }
+        };
+        let descriptors = meshes * 36;
+        check(
+            metadata + descriptors <= HEADER
+                && n >= descriptors + meshes
+                && n - descriptors <= TOTAL,
+        )?;
+        if matches!(self, Self::Scene { .. }) && meshes == 0 {
+            check(n == 0)?;
+        }
+        Ok(meshes)
+    }
+    /// `remaining` includes the 36-byte descriptor for each mesh.
+    pub fn prefix(&self, id: u32, remaining: usize) -> Result<Vec<u8>> {
+        check(remaining <= MAX_FRAME_BYTES)?;
+        let mut e = Encoder::default();
+        self.encode(&mut e)?;
+        if matches!(self, Self::PlaybackPack { .. }) {
+            e.bytes.resize(e.bytes.len().next_multiple_of(4), 0);
+        }
+        self.payloads(remaining, e.bytes.len())?;
+        let mut bytes = Vec::with_capacity(12 + e.bytes.len());
+        Envelope {
+            op: self.op(),
+            flags: 0,
+            id,
+            len: e.bytes.len() + remaining,
+        }
+        .write(&mut bytes)?;
+        bytes.extend(e.bytes);
+        Ok(bytes)
+    }
+}
+impl Metadata {
+    pub fn read(r: &mut impl Read, id: u32) -> Result<Self> {
+        let h = Envelope::read(r, MAX_FRAME_BYTES)?;
+        check(h.flags == 0 && h.id == id)?;
+        let limit = h.len.min(HEADER);
+        let mut d = Decoder {
+            input: r,
+            left: limit,
+            items: MAX_ITEMS,
+        };
+        let response = Response::decode(h.op, &mut d)?;
+        if matches!(response, Response::PlaybackPack { .. }) {
+            while !(limit - d.left).is_multiple_of(4) {
+                check(d.get::<u8>()? == 0)?;
+            }
+        }
+        let used = limit - d.left;
+        let remaining = h.len - used;
+        let meshes = response.payloads(remaining, used)?;
+        Ok(Self {
+            response,
+            remaining,
+            meshes,
+        })
+    }
+    fn consume(
+        mut self,
+        r: &mut impl Read,
+        mut copy: impl FnMut(&mut dyn Read, Option<Mesh>, usize) -> Result<()>,
+    ) -> Result<Response> {
+        if self.meshes > 0 {
+            for i in 0..self.meshes {
+                let m = Mesh::read(r)?;
+                let n = m.len as usize;
+                self.remaining = self.remaining.checked_sub(36 + n).ok_or_else(invalid)?;
+                check(self.remaining >= (self.meshes - i - 1) * 37)?;
+                copy(r, Some(m), n)?;
+            }
+            check(self.remaining == 0)?;
+        } else if matches!(
+            self.response,
+            Response::Preview { .. } | Response::PlaybackPack { .. }
+        ) {
+            copy(r, None, self.remaining)?;
+        }
+        Ok(self.response)
+    }
+    pub fn relay(self, id: u32, r: &mut impl Read, w: &mut impl Write) -> Result<()> {
+        w.write_all(&self.response.prefix(id, self.remaining)?)?;
+        self.consume(r, |r, m, n| {
+            if let Some(mesh) = m {
+                mesh.write(w)?;
+            }
+            let copied = io::copy(&mut r.take(n as u64), w)?;
+            if copied != n as u64 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            Ok(())
+        })?;
+        w.flush()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mesh {
+    pub hash: [u8; 32],
+    pub len: u32,
+}
+impl Mesh {
+    pub fn read(r: &mut impl Read) -> Result<Self> {
+        let mut bytes = [0; 36];
+        r.read_exact(&mut bytes)?;
+        let len = u32::from_le_bytes(bytes[32..].try_into().unwrap());
+        check((1..=CHUNK).contains(&(len as usize)))?;
+        Ok(Self {
+            hash: bytes[..32].try_into().unwrap(),
+            len,
+        })
+    }
+    pub fn write(&self, w: &mut impl Write) -> Result<()> {
+        check((1..=CHUNK).contains(&(self.len as usize)))?;
+        w.write_all(&self.hash)?;
+        w.write_all(&self.len.to_le_bytes())
+    }
+}
+#[derive(Debug, PartialEq)]
+pub struct Frame {
+    pub response: Response,
+    pub meshes: Vec<Mesh>,
+    pub buffers: Vec<Vec<u8>>,
+}
+impl Frame {
+    /// Keep one BufReader for the lifetime of the stream, including heartbeats.
+    pub fn read(r: &mut impl Read, id: u32) -> Result<Self> {
+        let mut meshes = vec![];
+        let mut buffers = vec![];
+        let response = Metadata::read(r, id)?.consume(r, |r, m, n| {
+            if let Some(mesh) = m {
+                meshes.push(mesh);
+            }
+            let mut data = Vec::new();
+            r.take(n as u64).read_to_end(&mut data)?;
+            if data.len() != n {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            buffers.push(data);
+            Ok(())
+        })?;
+        Ok(Self {
+            response,
+            meshes,
+            buffers,
+        })
+    }
+    pub fn write(&self, w: &mut impl Write, id: u32) -> Result<()> {
+        let mut n = 0usize;
+        for b in &self.buffers {
+            n = n.checked_add(b.len()).ok_or_else(invalid)?;
+        }
+        let count = match &self.response {
+            Response::Scene { delta } => {
+                check(self.meshes.len() == delta.meshes as usize)?;
+                self.meshes.len()
+            }
+            Response::PlaybackPack { .. } | Response::Preview { .. } => 1,
+            _ => 0,
+        };
+        check(
+            self.buffers.len() == count
+                && (self.meshes.is_empty() || matches!(self.response, Response::Scene { .. })),
+        )?;
+        for (m, b) in self.meshes.iter().zip(&self.buffers) {
+            check(m.len as usize == b.len() && (1..=CHUNK).contains(&b.len()))?;
+        }
+        w.write_all(&self.response.prefix(id, n + 36 * self.meshes.len())?)?;
+        for (i, b) in self.buffers.iter().enumerate() {
+            if let Some(m) = self.meshes.get(i) {
+                m.write(w)?;
+            }
+            w.write_all(b)?;
+        }
+        w.flush()
+    }
+}
+
+/// Select once, leaving the four length bytes available for the legacy reader.
+/// The long spelling BAKU followed by version byte 1 is also accepted.
+#[derive(Debug, PartialEq)]
+pub enum Preface {
+    Eof,
+    Legacy([u8; 4]),
+    Binary,
+}
+
+pub fn detect(r: &mut impl Read) -> Result<Preface> {
+    let mut first = [0; 4];
+    let n = loop {
+        match r.read(&mut first) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(0) => return Ok(Preface::Eof),
+            n => break n?,
+        }
+    };
+    r.read_exact(&mut first[n..])?;
+    if first == *b"BAKU" {
+        let mut v = [0];
+        r.read_exact(&mut v)?;
+        check(v == [1])?;
+        return Ok(Preface::Binary);
+    }
+    Ok(if first == MAGIC {
+        Preface::Binary
+    } else {
+        Preface::Legacy(first)
+    })
+}
+
+/// Open the direct session or the authenticated local broker as appropriate.
+pub fn connect(
+    root: &std::path::Path,
+    peer: Option<&str>,
+    id: u32,
+    call: &Call,
+) -> Result<ba_protocol::transport::Stream> {
+    if peer.is_none()
+        && let Some(name) = call.session()
+    {
+        let (mut stream, token) = ba_supervisor::session::observe_socket(root, name)?;
+        stream.write_all(&call.request(id, Some(&token), None)?)?;
+        return Ok(stream);
+    }
+    let mut stream = crate::broker(root, call.requires_control())?;
+    stream.write_all(&call.request(id, None, peer)?)?;
+    Ok(stream)
+}

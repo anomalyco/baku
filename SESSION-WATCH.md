@@ -32,6 +32,54 @@ read may split or combine frames.
   No capability prefix. Use this for a running local session. An observer
   never creates, resumes, or recovers a document.
 
+## Binary sessions (`baku.bin-rpc/1`)
+
+For a binary stream, use the same endpoint, capability and grants. In place
+of the JSON request below, send `BKU1` once and a little-endian frame. QUIC
+uses the existing ALPN and one bidirectional stream per request; finish the
+send side after the request. All replies, including heartbeats and denials,
+use the 12-byte binary envelope without another magic prefix. A binary stream
+never falls back to JSON. Keep using JSON for older hosts.
+
+See [the wire specification](crates/ba-ui-rpc/src/binary.rs) for opcodes,
+field order, limits, dynamic values, string ids and section flags. For example,
+a session list with request id 1 is `42 4b 55 31 01 00 00 00 01 00 00 00 00 00
+00 00` after the local broker capability, or directly on an authenticated
+QUIC stream. On a direct daemon connection set flag 1 and prepend the token
+string to the body. Flag 2 routes a local broker request by peer; the broker
+removes this field before forwarding. Remote peers cannot send either flag.
+The broker still uses separate watch and control capabilities.
+
+```rust
+use ba_ui_rpc::binary::{self, Call, Frame, Response};
+let call = Call::Snapshot { session: "shot".into() };
+let mut stream = std::io::BufReader::new(binary::connect(root, peer, 7, &call)?);
+loop {
+    let frame = Frame::read(&mut stream, 7)?;
+    if matches!(frame.response, Response::Heartbeat {}) { continue; }
+    // Consume the typed response and raw buffers before closing this stream.
+    break;
+}
+```
+
+* Snapshot and watch share a delta layout. String ids are local to one
+  frame. Apply optional sections only when present; an empty present list
+  clears the previous list. A changed object may carry just its transform.
+  `revision` is the actor's scene revision; `subscription` counts deltas.
+* Playback indices are implicit in track order. Derive the aligned sections
+  using `Pack::layout` and the same indexing as the JSON playback format below.
+* Binary previews use four samples, 4–2048 pixels per side, ≤1,000,000 pixels
+  total, and an optional camera name. Lint accepts only `include_static`,
+  `top` (0–1000) and `rig`. Both are inspect operations.
+* A session list is a projection of the logical inventory. Unavailable peer
+  and path are empty strings, unavailable frame and dirty are zero. A remote
+  session without a control grant or a non-running session is read-only.
+* `cargo run --release -p ba-ui-rpc --example wire -- header.json` compares
+  captured legacy metadata with the binary representation. Both byte counts
+  include framing and mesh descriptors, excluding unchanged raw data.
+
+## Legacy JSON requests
+
 Send **u32 big-endian JSON byte length**, then that many UTF-8 bytes, no
 newline. Maximum broker request: 4096 bytes. One request per connection.
 Keep the socket open for replies. Close to cancel. Examples:

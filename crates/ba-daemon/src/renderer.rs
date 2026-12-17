@@ -762,11 +762,13 @@ impl Replica {
                 .as_u64()
                 .and_then(|n| u8::try_from(n).ok())
                 .unwrap_or_default();
-            render::watch_preview(&self.engine, &self.config, samples).map(|png| {
-                json!({
-                    "png":base64::Engine::encode(&base64::engine::general_purpose::STANDARD,png)
-                })
-            })
+            render::watch_preview_options(&self.engine, &self.config, samples, &task.params).map(
+                |png| {
+                    json!({
+                        "png":base64::Engine::encode(&base64::engine::general_purpose::STANDARD,png)
+                    })
+                },
+            )
         };
         if guard != ba_commands::mirror::RenderState::capture(&self.engine) {
             // A handler failed to put back a render override. The pixels

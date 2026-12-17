@@ -5431,6 +5431,23 @@ pub fn watch_preview(
     config: &ba_protocol::BaConfig,
     samples: u8,
 ) -> Result<Vec<u8>, CommandError> {
+    watch_preview_options(eng, config, samples, &Value::Null)
+}
+
+pub fn watch_preview_options(
+    eng: &BlenderEngine,
+    config: &ba_protocol::BaConfig,
+    samples: u8,
+    params: &Value,
+) -> Result<Vec<u8>, CommandError> {
+    let width = params["width"].as_u64().unwrap_or(640);
+    let height = params["height"].as_u64().unwrap_or(360);
+    if !(4..=2048).contains(&width) || !(4..=2048).contains(&height) || width * height > 1_000_000 {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "invalid preview dimensions",
+        ));
+    }
     let mut png = Vec::new();
     super::gpu::run_command(super::gpu::settings(config, eng.gpu_enabled()), || {
         let safe = || -> Result<bool, String> {
@@ -5459,6 +5476,7 @@ pub fn watch_preview(
                 CommandError::new(ErrorCode::InvalidState, "unsupported preview engine")
             })?;
         ensure_render_device(eng, Some(&engine))?;
+        let _camera = CameraOverride::apply(eng, params)?;
         let (data, res) = preserve_subframe(eng, || {
             // The shim scopes Cycles and EEVEE samples. Workbench instead
             // uses an enum on SceneDisplay, outside that settings guard.
@@ -5480,8 +5498,8 @@ pub fn watch_preview(
             let pixels = eng.render_result_pixels(
                 Some(&engine),
                 None,
-                640,
-                360,
+                width as i32,
+                height as i32,
                 if engine == "BLENDER_WORKBENCH" {
                     0
                 } else {

@@ -9,6 +9,7 @@ name = "ba-daemon"
 path = "src/main.rs"
 
 [dependencies]
+ba-ui-rpc = { path = "../ba-ui-rpc" }
 base64.workspace = true
 memmap2 = { version = "0.9", optional = true }
 ba-farm = { path = "../ba-farm", optional = true }
@@ -37,7 +38,6 @@ default = ["script", "farm"]
 script = ["ba-commands/script"]
 
 [dev-dependencies]
-ba-ui-rpc = { path = "../ba-ui-rpc" }
 ba-fluid-gpu = { path = "../ba-fluid-gpu", features = ["test-hooks"] }
 ba-test-support = { path = "../ba-test-support" }
 ba-mcp = { path = "../ba-mcp" }

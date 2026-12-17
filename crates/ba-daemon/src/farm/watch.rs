@@ -17,12 +17,109 @@ use ba_protocol::{
     write_frame_with_limit,
 };
 use ba_supervisor::{farm, logical, session};
+use ba_ui_rpc::binary;
 use serde_json::Value;
 use std::{collections::BTreeMap, io::Read, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{runtime::Handle, sync::Semaphore, time::timeout};
 
 const OPEN: Duration = Duration::from_secs(10);
 const LIMIT: usize = 4096;
+
+/// Routing and authorization are shared; the route never accepts a raw
+/// daemon request or forwards a peer-supplied session token.
+enum Routed {
+    Legacy(Query),
+    Binary(u32, binary::Call),
+}
+impl Routed {
+    fn session(&self) -> Option<&str> {
+        match self {
+            Self::Legacy(q) => q.session(),
+            Self::Binary(_, q) => q.session(),
+        }
+    }
+    fn requires_control(&self) -> bool {
+        match self {
+            Self::Legacy(q) => q.requires_control(),
+            Self::Binary(_, q) => q.requires_control(),
+        }
+    }
+    fn open(&self, root: &std::path::Path) -> std::io::Result<Stream> {
+        match self {
+            Self::Legacy(q) => session::observe(root, q),
+            Self::Binary(id, q) => binary::connect(root, None, *id, q),
+        }
+    }
+    fn request(&self) -> Result<Vec<u8>> {
+        Ok(match self {
+            Self::Legacy(q) => serde_json::to_vec(q)?,
+            Self::Binary(id, q) => q.request(*id, None, None)?,
+        })
+    }
+    fn response(&self, header: &Value) -> Result<Vec<u8>> {
+        match self {
+            Self::Binary(id, _) => Ok(binary::from_header(header)?.prefix(*id, 0)?),
+            Self::Legacy(_) => {
+                let mut bytes = vec![];
+                write_frame_with_limit(&mut bytes, header, HEADER)?;
+                Ok(bytes)
+            }
+        }
+    }
+    fn remote(bytes: &[u8]) -> Result<Self> {
+        let mut input = bytes;
+        if binary::detect(&mut input)? == binary::Preface::Binary {
+            let r = binary::Request::read(&mut input, LIMIT)?;
+            ensure!(
+                input.is_empty() && r.peer.is_none() && r.token.is_none(),
+                "invalid route"
+            );
+            Ok(Self::Binary(r.id, r.call))
+        } else {
+            let q: Query = serde_json::from_slice(bytes)?;
+            ensure!(q.valid(), "invalid query");
+            Ok(Self::Legacy(q))
+        }
+    }
+    fn local(reply: &mut Reply<'_>) -> Result<(Option<String>, Self)> {
+        match binary::detect(&mut reply.socket)? {
+            binary::Preface::Eof => anyhow::bail!("closed"),
+            binary::Preface::Legacy(prefix) => {
+                let req = ba_protocol::read_frame_with_limit(
+                    &mut prefix.as_slice().chain(reply.socket),
+                    LIMIT,
+                )?
+                .context("closed")?;
+                let (peer, q) = Query::parse(req, None)?;
+                Ok((peer, Self::Legacy(q)))
+            }
+            binary::Preface::Binary => {
+                reply.binary = Some(0);
+                let r = binary::Request::read(&mut reply.socket, LIMIT - 16)?;
+                reply.binary = Some(r.id);
+                ensure!(r.token.is_none(), "invalid route");
+                Ok((r.peer, Self::Binary(r.id, r.call)))
+            }
+        }
+    }
+    fn relay(&self, reply: &mut Reply<'_>, source: &mut impl Read) -> Result<()> {
+        match self {
+            Self::Legacy(q) => Service::relay(reply, source, q.continuous()),
+            Self::Binary(id, q) => {
+                let mut source = std::io::BufReader::new(source);
+                loop {
+                    let meta = binary::Metadata::read(&mut source, *id)?;
+                    let op = meta.response.op();
+                    ensure!(q.accepts(op), "unexpected response");
+                    reply.send(|mut socket| meta.relay(*id, &mut source, &mut socket))?;
+                    if op == 0x80 || (op != 0x81 && !matches!(q, binary::Call::Watch { .. })) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Service {
@@ -142,19 +239,16 @@ impl Service {
         names: &BTreeMap<String, String>,
         control: bool,
     ) -> Result<()> {
-        let req =
-            ba_protocol::read_frame_with_limit(&mut reply.socket, LIMIT)?.context("closed")?;
-        let (peer, q) = Query::parse(req, None)?;
+        let (peer, q) = Routed::local(reply)?;
         if q.requires_control() && !control {
             reply.fail("PERMISSION_DENIED");
             return Ok(());
         }
         let Some(peer) = peer else {
             if q.session().is_none() {
-                reply.json(&self.list(None)?)?;
+                reply.message(&self.list(None)?)?;
             } else {
-                let mut source = session::observe(&self.root, &q)?;
-                Self::relay(reply, &mut source, q.continuous())?;
+                q.relay(reply, &mut q.open(&self.root)?)?;
             }
             return Ok(());
         };
@@ -167,7 +261,7 @@ impl Service {
         };
         let addr = self.peers.resolve(peer)?;
         let id = addr.id;
-        let request = serde_json::to_vec(&q)?;
+        let request = q.request()?;
         ensure!(request.len() <= LIMIT, "oversize request");
         let (conn, recv) = rt.block_on(async {
             timeout(OPEN, async {
@@ -192,7 +286,7 @@ impl Service {
             peers: &self.peers,
             id,
         };
-        let result = Self::relay(reply, &mut source, q.continuous());
+        let result = q.relay(reply, &mut source);
         conn.close(0u32.into(), b"done");
         result
     }
@@ -219,22 +313,17 @@ impl Service {
     async fn serve(&self, conn: &Connection, id: EndpointId) -> Result<()> {
         let (mut send, mut recv) = timeout(OPEN, conn.accept_bi()).await??;
         let bytes = timeout(OPEN, recv.read_to_end(LIMIT)).await??;
-        let query: Query = serde_json::from_slice(&bytes)?;
-        ensure!(query.valid() && self.peers.admitted(id), "denied");
+        let query = Routed::remote(&bytes)?;
+        ensure!(self.peers.admitted(id), "denied");
         if let Some(name) = query.session() {
             if !self.allowed(id, name) || query.requires_control() && !self.control.contains(id) {
-                let mut bytes = vec![];
-                write_frame_with_limit(
-                    &mut bytes,
-                    &serde_json::json!({"error":"PERMISSION_DENIED"}),
-                    HEADER,
-                )?;
+                let bytes = query.response(&serde_json::json!({"error":"PERMISSION_DENIED"}))?;
                 timeout(OPEN, send.write_all(&bytes)).await??;
                 send.finish()?;
                 timeout(OPEN, send.stopped()).await??;
                 return Ok(());
             }
-            let source = Arc::new(session::observe(&self.root, &query)?);
+            let source = Arc::new(query.open(&self.root)?);
             // A stopped QUIC stream interrupts the blocking local read too.
             let mut buffer = vec![0; 65536];
             loop {
@@ -253,15 +342,23 @@ impl Service {
                 if n == 0 {
                     break;
                 }
-                ensure!(self.allowed(id, name), "revoked");
+                ensure!(
+                    self.allowed(id, name)
+                        && (!query.requires_control() || self.control.contains(id)),
+                    "revoked"
+                );
                 timeout(OPEN, send.write_all(&bytes[..n])).await??;
                 buffer = bytes;
             }
         } else {
             let svc = self.clone();
-            let view = tokio::task::spawn_blocking(move || svc.list(Some(id))).await??;
-            let mut bytes = vec![];
-            write_frame_with_limit(&mut bytes, &view, HEADER)?;
+            let mut view = tokio::task::spawn_blocking(move || svc.list(Some(id))).await??;
+            if let Routed::Binary(..) = query {
+                for entry in view["entries"].as_array_mut().context("invalid view")? {
+                    entry["readonly"] = (!self.control.contains(id)).into();
+                }
+            }
+            let bytes = query.response(&view)?;
             ensure!(self.peers.admitted(id), "revoked");
             timeout(OPEN, send.write_all(&bytes)).await??;
         }
@@ -331,6 +428,14 @@ mod tests {
 
     #[tokio::test]
     async fn truncated_png_never_consumes_an_error_frame() -> Result<()> {
+        truncated_preview(false).await
+    }
+    #[tokio::test]
+    async fn truncated_binary_never_consumes_an_error_frame() -> Result<()> {
+        truncated_preview(true).await
+    }
+
+    async fn truncated_preview(is_binary: bool) -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut trust = Trust::open(&dir.path().join("worker"), Role::Worker)?;
         let net = Network {
@@ -351,7 +456,18 @@ mod tests {
             session: "shot".into(),
             samples: 4,
         };
-        ba_protocol::write_frame(&mut read, &query.request(Some(server.id().to_string())))?;
+        let call = binary::Call::Preview {
+            session: "shot".into(),
+            width: 640,
+            height: 360,
+            camera: None,
+        };
+        if is_binary {
+            use std::io::Write;
+            read.write_all(&call.request(42, None, Some(&server.id().to_string()))?)?;
+        } else {
+            ba_protocol::write_frame(&mut read, &query.request(Some(server.id().to_string())))?;
+        }
         let rt = Handle::current();
         let proxy = tokio::task::spawn_blocking(move || {
             service.answer(&mut write, client, &rt, &BTreeMap::new(), false)
@@ -361,16 +477,24 @@ mod tests {
             .context("no client")?
             .await?;
         let (mut tx, mut rx) = conn.accept_bi().await?;
-        rx.read_to_end(LIMIT).await?;
-        let mut bytes = Vec::new();
-        ba_protocol::write_frame(&mut bytes, &json!({"png_bytes":12}))?;
+        let request = rx.read_to_end(LIMIT).await?;
+        let mut bytes = if is_binary {
+            assert_eq!(request, call.request(42, None, None)?);
+            binary::Response::Preview { mime: 0 }.prefix(42, 12)?
+        } else {
+            ba_protocol::encode_frame(&json!({"png_bytes":12}))?
+        };
         bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
         tx.write_all(&bytes).await?;
         tx.finish()?;
         timeout(OPEN, proxy).await??;
-        let result = ba_protocol::watch::Frame::read(&mut read);
+        let error = if is_binary {
+            binary::Frame::read(&mut read, 42).err()
+        } else {
+            ba_protocol::watch::Frame::read(&mut read).err()
+        };
         assert_eq!(
-            result.err().expect("truncated PNG accepted").kind(),
+            error.expect("truncated PNG accepted").kind(),
             std::io::ErrorKind::UnexpectedEof
         );
         server.close().await;

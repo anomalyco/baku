@@ -29,6 +29,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 
 # Crates that link libbaku.so are test-only so the host binary stays small.
 [dev-dependencies]
+ba-ui-rpc = { path = "../crates/ba-ui-rpc" }
 ba-edit = { path = "../crates/ba-edit" }
 ba-fluid-gpu = { path = "../crates/ba-fluid-gpu", features = ["test-hooks"] }
 ba-hair-gpu = { path = "../crates/ba-hair-gpu" }

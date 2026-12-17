@@ -9,10 +9,21 @@ pub(super) fn serve(
     tx: &Sender<ActorMsg>,
     req: Request,
 ) -> io::Result<()> {
+    let extensions = req.extensions.clone();
+    let (_, q) = Query::parse(req, Some(&shared.session_id))?;
+    serve_query(out, shared, tx, q, extensions)
+}
+
+pub(super) fn serve_query(
+    out: &mut Reply<'_>,
+    shared: &Shared,
+    tx: &Sender<ActorMsg>,
+    q: Query,
+    extensions: Option<String>,
+) -> io::Result<()> {
     // The direct authenticated socket can use the normal explicit binding.
     // A broker only forwards a typed Query, so it always uses the daemon's binding.
-    let project = req
-        .extensions
+    let project = extensions
         .as_deref()
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
@@ -22,7 +33,7 @@ pub(super) fn serve(
                 .filter(|p| p.is_absolute())
         })
         .or_else(ba_ext::env_extensions_project);
-    let (_, q) = Query::parse(req, Some(&shared.session_id))?;
+
     if q.session() != Some(&shared.session_id) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -53,7 +64,7 @@ pub(super) fn serve(
                 }
                 items.push(item);
             }
-            return out.json(&json!({"extensions":items}));
+            return out.message(&json!({"extensions":items}));
         }
         Query::ExtPanel { id, selection, .. } => {
             let spec = registry
@@ -148,26 +159,34 @@ fn dispatch(
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(response) => {
                 if let Some(error) = response.error {
-                    return out.json(&json!({"error":error}));
+                    return out.message(&json!({"error":error}));
                 }
                 let mut receipt = response
                     .result
                     .ok_or_else(|| io::Error::other("missing operation result"))?;
                 if frame {
-                    return out.json(&receipt);
+                    if out.binary.is_none() {
+                        receipt.as_object_mut().unwrap().remove("scene_revision");
+                    }
+                    return out.message(&receipt);
                 }
                 let result = receipt["result"].take();
                 if let Some(spec) = panel {
                     ba_ext::validate_panel(spec, &result).map_err(io::Error::other)?;
-                    return out.json(&result);
+                    return out.message(&result);
                 }
-                return out.json(&json!({"result":result}));
+                if out.binary.is_some() {
+                    return out.message(
+                        &json!({"result":result,"scene_revision":receipt["scene_revision"]}),
+                    );
+                }
+                return out.message(&json!({"result":result}));
             }
             Err(RecvTimeoutError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
             Err(RecvTimeoutError::Timeout) => {
                 if peer_closed(out.socket)
                     || last.elapsed() >= KEEPALIVE_INTERVAL
-                        && out.json(&json!({"idle":true})).is_err()
+                        && out.message(&json!({"idle":true})).is_err()
                 {
                     shared.client_gone(&gone);
                     return Ok(());

@@ -1,5 +1,6 @@
 //! Renderer-independent client. The same typed queries and frames work on
 //! the direct session socket and through the local broker's authenticated peer.
+pub mod binary;
 use ba_protocol::transport::Stream;
 pub use ba_protocol::watch::{Frame, Query, SCHEMA, playback};
 use std::{
@@ -16,7 +17,13 @@ pub fn connect(root: &Path, peer: Option<&str>, query: &Query) -> io::Result<Str
     if peer.is_none() && query.session().is_some() {
         return ba_supervisor::session::observe(root, query);
     }
-    let path = if query.requires_control() {
+    let mut stream = broker(root, query.requires_control())?;
+    ba_protocol::write_frame(&mut stream, &query.request(peer.map(str::to_owned)))?;
+    Ok(stream)
+}
+
+fn broker(root: &Path, control: bool) -> io::Result<Stream> {
+    let path = if control {
         ba_supervisor::farm::control_path(root)
     } else {
         ba_supervisor::farm::watch_path(root)
@@ -31,7 +38,6 @@ pub fn connect(root: &Path, peer: Option<&str>, query: &Query) -> io::Result<Str
         return Err(io::ErrorKind::InvalidData.into());
     }
     stream.write_all(&key)?;
-    ba_protocol::write_frame(&mut stream, &query.request(peer.map(str::to_owned)))?;
     Ok(stream)
 }
 

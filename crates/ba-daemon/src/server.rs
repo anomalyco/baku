@@ -599,6 +599,74 @@ pub(crate) fn peer_closed(_stream: &Stream) -> bool {
     false
 }
 
+fn binary_session(
+    mut socket: &Stream,
+    shared: &Shared,
+    tx: &Sender<ActorMsg>,
+    opts: &ServerOptions,
+) {
+    use ba_protocol::watch::Query;
+    use ba_ui_rpc::binary::{Call, Request};
+    let mut out = crate::observe::Reply::new(socket);
+    out.binary = Some(0);
+    let result = (|| -> io::Result<()> {
+        let req = Request::read(
+            &mut io::BufReader::new(&mut socket),
+            ba_protocol::watch::HEADER,
+        )?;
+        out.binary = Some(req.id);
+        if req.peer.is_some()
+            || opts
+                .token
+                .as_ref()
+                .is_some_and(|t| req.token.as_ref() != Some(t))
+        {
+            out.fail("AUTH_ERROR");
+            return Ok(());
+        }
+        if req.call.session().is_some_and(|s| s != shared.session_id) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let query = match req.call {
+            Call::SetFrame { session, frame } => Query::SetFrame { session, frame },
+            Call::ExtList { session } => Query::ExtList { session },
+            Call::ExtPanel {
+                session,
+                id,
+                selection,
+            } => Query::ExtPanel {
+                session,
+                id,
+                selection: Some(selection),
+            },
+            Call::ExtInvoke {
+                session,
+                id,
+                operation,
+                input,
+            } => Query::ExtInvoke {
+                session,
+                id,
+                operation,
+                input: input.into_input(),
+            },
+            other => {
+                return crate::observe::binary_read(
+                    &mut out,
+                    shared,
+                    tx,
+                    other,
+                    &opts.runtime_root,
+                );
+            }
+        };
+        session_rpc::serve_query(&mut out, shared, tx, query, None)
+    })();
+    if let Err(err) = result {
+        out.fail(&err.to_string());
+    }
+}
+
 fn connection_loop(
     mut writer: Stream,
     shared: Arc<Shared>,
@@ -622,8 +690,26 @@ fn connection_loop(
         .unwrap_or_else(|e| e.into_inner())
         .insert(conn_id, Arc::clone(&reader));
 
+    use std::io::Read;
+    let mut first = true;
     while !shared.shutdown.load(Ordering::SeqCst) {
-        let mut req: Request = match read_frame(&mut reader.as_ref()) {
+        let request = if first {
+            first = false;
+            use ba_ui_rpc::binary::{self, Preface};
+            let mut input = reader.as_ref();
+            match binary::detect(&mut input) {
+                Ok(Preface::Eof) => break,
+                Ok(Preface::Binary) => {
+                    binary_session(&writer, &shared, &tx, &opts);
+                    break;
+                }
+                Ok(Preface::Legacy(bytes)) => read_frame(&mut bytes.as_slice().chain(input)),
+                Err(err) => Err(err),
+            }
+        } else {
+            read_frame(&mut reader.as_ref())
+        };
+        let mut req: Request = match request {
             Ok(Some(req)) => req,
             Ok(None) => break,
             // A frame that is not a valid request envelope (malformed JSON,

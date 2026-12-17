@@ -1,0 +1,220 @@
+use super::*;
+use std::collections::BTreeMap;
+
+variants!(Call {
+    1 => List{},
+    2 => Watch { session: String, interval_ms: u32 },
+    3 => Snapshot { session: String },
+    4 => Preview { session: String, width: u32, height: u32, camera: Option<String> },
+    5 => SetFrame { session: String, frame: i32 },
+    6 => PlaybackPack { session: String, frame_start: Option<i32>, frame_end: Option<i32>, include_skin: Option<bool> },
+    7 => ExtList { session: String },
+    8 => ExtPanel { session: String, id: String, selection: Vec<String> },
+    9 => ExtInvoke { session: String, id: String, operation: String, input: BinVal },
+    10 => Lint { session: String, include_static: bool, top: u32, rig: bool }
+});
+impl Call {
+    pub fn session(&self) -> Option<&str> {
+        match self {
+            Self::List {} => None,
+            Self::Watch { session, .. }
+            | Self::Snapshot { session }
+            | Self::Preview { session, .. }
+            | Self::SetFrame { session, .. }
+            | Self::PlaybackPack { session, .. }
+            | Self::ExtList { session }
+            | Self::ExtPanel { session, .. }
+            | Self::ExtInvoke { session, .. }
+            | Self::Lint { session, .. } => Some(session),
+        }
+    }
+    pub fn requires_control(&self) -> bool {
+        matches!(self, Self::SetFrame { .. } | Self::ExtInvoke { .. })
+    }
+    pub(super) fn valid(&self) -> bool {
+        if self
+            .session()
+            .is_some_and(|s| s.is_empty() || s.contains('\0'))
+        {
+            return false;
+        }
+        match self {
+            Self::Watch { interval_ms, .. } => (16..=60000).contains(interval_ms),
+            Self::Preview {
+                width,
+                height,
+                camera,
+                ..
+            } => {
+                (4..=2048).contains(width)
+                    && (4..=2048).contains(height)
+                    && width * height <= 1_000_000
+                    && camera
+                        .as_ref()
+                        .is_none_or(|c| !c.is_empty() && !c.contains('\0'))
+            }
+            Self::SetFrame { frame, .. } => (-1_048_574..=1_048_574).contains(frame),
+            Self::PlaybackPack {
+                frame_start,
+                frame_end,
+                include_skin,
+                ..
+            } => playback::Range {
+                frame_start: *frame_start,
+                frame_end: *frame_end,
+                include_skin: *include_skin,
+            }
+            .valid(),
+            Self::ExtPanel { id, selection, .. } => {
+                !id.is_empty() && selection.iter().all(|s| !s.is_empty() && !s.contains('\0'))
+            }
+            Self::ExtInvoke { id, operation, .. } => !id.is_empty() && !operation.is_empty(),
+            Self::Lint { top, .. } => (0..=1000).contains(top),
+            _ => true,
+        }
+    }
+    pub fn accepts(&self, op: u8) -> bool {
+        op == 0x80
+            || op == 0x81
+            || op
+                == match self {
+                    Self::List {} => 0x82,
+                    Self::Watch { .. } => 0x83,
+                    _ => self.op() | 0x80,
+                }
+    }
+}
+
+record!(Session {
+    name: String,
+    peer: String,
+    blend_path: String,
+    dirty: bool,
+    frame: i32,
+    readonly: bool
+});
+record!(PanelSpec { title: String, icon: Option<String>, state_op: String, actions: Vec<String> });
+record!(Extension { id: String, version: String, summary: String, operations: Vec<String>, panel: Option<PanelSpec> });
+record!(Section { id: String, title: String, collapsible: bool, controls: Vec<Control> });
+record!(Choice {
+    value: String,
+    label: String
+});
+record!(Finding { severity: u8, code: u32, message: u32, triangle: i32, objects: Vec<u32> });
+variants!(Control {
+    0 => Slider { id: String, label: String, op: String, param: String, value: f32, min: f32, max: f32, step: f32, unit: Option<String> },
+    1 => Toggle { id: String, label: String, op: String, param: String, value: bool },
+    2 => Select { id: String, label: String, op: String, param: String, value: String, options: Vec<Choice> },
+    3 => Color { id: String, label: String, op: String, param: String, value: [f32;3] },
+    4 => Button { id: String, label: String, op: String, input: BinVal },
+    5 => Readonly { id: String, label: String, value: BinVal }
+});
+impl Wire for Control {
+    fn read(d: &mut Decoder<'_>) -> Result<Self> {
+        Self::decode(d.get()?, d)
+    }
+    fn write(&self, e: &mut Encoder) -> Result<()> {
+        e.put(&self.op())?;
+        self.encode(e)
+    }
+}
+variants!(Response {
+    0x80 => Error { code: String, message: String, fix_hint: String },
+    0x81 => Heartbeat{},
+    0x82 => List { sessions: Vec<Session> },
+    0x83 => Scene { delta: Delta },
+    0x84 => Preview { mime: u8 },
+    0x85 => SetFrame { frame: i32, revision: u64 },
+    0x86 => PlaybackPack { pack: Pack },
+    0x87 => ExtList { extensions: Vec<Extension> },
+    0x88 => ExtPanel { sections: Vec<Section> },
+    0x89 => ExtInvoke { ok: bool, revision: u64, output: BinVal },
+    0x8a => Lint { errors: u32, warnings: u32, strings: Vec<String>, findings: Vec<Finding> }
+});
+
+#[derive(Debug, PartialEq, Clone)]
+pub enum BinVal {
+    Null,
+    Bool(bool),
+    I64(i64),
+    F64(f64),
+    Str(String),
+    Bytes(Vec<u8>),
+    Array(Vec<Self>),
+    Map(BTreeMap<String, Self>),
+}
+impl Wire for BinVal {
+    fn read(d: &mut Decoder<'_>) -> Result<Self> {
+        Self::decode(d, 1)
+    }
+    fn write(&self, e: &mut Encoder) -> Result<()> {
+        self.encode(e, 1)
+    }
+}
+impl BinVal {
+    fn decode(d: &mut Decoder<'_>, depth: usize) -> Result<Self> {
+        check(depth <= MAX_DEPTH)?;
+        Ok(match d.get::<u8>()? {
+            0 => Self::Null,
+            1 => Self::Bool(d.get()?),
+            2 => Self::I64(d.get()?),
+            3 => Self::F64(d.get()?),
+            4 => Self::Str(d.get()?),
+            5 => Self::Bytes(d.bytes()?),
+            6 => Self::Array(
+                (0..d.count()?)
+                    .map(|_| Self::decode(d, depth + 1))
+                    .collect::<Result<_>>()?,
+            ),
+            7 => {
+                let mut map = BTreeMap::new();
+                for _ in 0..d.count()? {
+                    let key = d.get()?;
+                    check(map.insert(key, Self::decode(d, depth + 1)?).is_none())?;
+                }
+                Self::Map(map)
+            }
+            _ => return Err(invalid()),
+        })
+    }
+    fn encode(&self, e: &mut Encoder, depth: usize) -> Result<()> {
+        check(depth <= MAX_DEPTH)?;
+        match self {
+            Self::Null => e.put(&0u8),
+            Self::Bool(v) => {
+                e.put(&1u8)?;
+                e.put(v)
+            }
+            Self::I64(v) => {
+                e.put(&2u8)?;
+                e.put(v)
+            }
+            Self::F64(v) => {
+                e.put(&3u8)?;
+                e.put(v)
+            }
+            Self::Str(v) => {
+                e.put(&4u8)?;
+                e.put(v)
+            }
+            Self::Bytes(v) => {
+                e.put(&5u8)?;
+                e.blob(v)
+            }
+            Self::Array(v) => {
+                e.put(&6u8)?;
+                e.count(v.len())?;
+                v.iter().try_for_each(|x| x.encode(e, depth + 1))
+            }
+            Self::Map(v) => {
+                e.put(&7u8)?;
+                e.count(v.len())?;
+                for (k, x) in v {
+                    e.put(k)?;
+                    x.encode(e, depth + 1)?
+                }
+                Ok(())
+            }
+        }
+    }
+}

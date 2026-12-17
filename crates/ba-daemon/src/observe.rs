@@ -8,6 +8,7 @@ use ba_protocol::{
     watch::{HEADER, Query, playback},
     write_frame_with_limit,
 };
+use ba_ui_rpc::binary::{self, Call};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -26,12 +27,14 @@ use std::{
 pub enum Sample {
     Scene(Arc<Snapshot>, u64),
     Png(Vec<u8>),
+    Lint(Value),
     Pack(Value, Vec<u8>),
 }
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Read {
     Watch,
-    Preview(u8),
+    Preview(Value),
+    Lint(Value),
     Pack(playback::Range),
 }
 pub struct Pending {
@@ -41,11 +44,12 @@ pub struct Pending {
 }
 pub type Mailbox = Mutex<std::collections::VecDeque<Pending>>;
 
-/// Error JSON is legal only between complete frames. Once any part of a
+/// An error frame is legal only between complete frames. Once any part of a
 /// header or payload may have reached the reader, a failed write/copy must
 /// end with EOF, never bytes from a subsequent frame.
 pub(crate) struct Reply<'a> {
     pub socket: &'a Stream,
+    pub binary: Option<u32>,
     partial: bool,
 }
 
@@ -53,6 +57,7 @@ impl<'a> Reply<'a> {
     pub fn new(socket: &'a Stream) -> Self {
         Self {
             socket,
+            binary: None,
             partial: false,
         }
     }
@@ -62,22 +67,89 @@ impl<'a> Reply<'a> {
         header: &Value,
         payload: impl FnOnce(&mut &Stream) -> io::Result<()>,
     ) -> io::Result<()> {
+        let prefix = if let Some(id) = self.binary {
+            let bytes = ba_protocol::watch::Frame::lengths(header)?
+                .into_iter()
+                .sum::<usize>();
+            let descriptors = header["meshes"].as_array().map_or(0, |m| m.len() * 36);
+            Some(binary::from_header(header)?.prefix(id, bytes + descriptors)?)
+        } else {
+            None
+        };
+        self.send(|mut socket| {
+            if let Some(prefix) = prefix {
+                socket.write_all(&prefix)?;
+            } else {
+                write_frame_with_limit(&mut socket, header, HEADER)?;
+            }
+            payload(&mut socket)
+        })
+    }
+    pub fn send(&mut self, write: impl FnOnce(&Stream) -> io::Result<()>) -> io::Result<()> {
         self.partial = true;
-        write_frame_with_limit(&mut self.socket, header, HEADER)?;
-        payload(&mut self.socket)?;
+        write(self.socket)?;
         self.partial = false;
         Ok(())
     }
-    pub fn json(&mut self, header: &Value) -> io::Result<()> {
+    pub fn message(&mut self, header: &Value) -> io::Result<()> {
         self.frame(header, |_| Ok(()))
     }
     pub fn fail(&mut self, message: &str) {
         if !self.partial {
-            let _ = self.json(&json!({"error":message}));
+            let _ = self.message(&json!({"error":message}));
         }
     }
 }
 
+pub fn binary_read(
+    s: &mut Reply<'_>,
+    shared: &Shared,
+    tx: &mpsc::Sender<ActorMsg>,
+    call: Call,
+    root: &std::path::Path,
+) -> io::Result<()> {
+    let mut interval = Duration::ZERO;
+    let read = match call {
+        Call::List {} => {
+            return s.message(&ba_supervisor::logical::list(root).map_err(io::Error::other)?);
+        }
+        Call::Watch { interval_ms, .. } => {
+            interval = Duration::from_millis(interval_ms.into());
+            Read::Watch
+        }
+        Call::Snapshot { .. } => Read::Watch,
+        Call::Preview {
+            width,
+            height,
+            camera,
+            ..
+        } => {
+            let mut p = json!({"width":width,"height":height,"samples":4});
+            if let Some(c) = camera {
+                p["camera"] = c.into();
+            }
+            Read::Preview(p)
+        }
+        Call::PlaybackPack {
+            frame_start,
+            frame_end,
+            include_skin,
+            ..
+        } => Read::Pack(playback::Range {
+            frame_start,
+            frame_end,
+            include_skin,
+        }),
+        Call::Lint {
+            include_static,
+            top,
+            rig,
+            ..
+        } => Read::Lint(json!({"include_static":include_static,"top":top,"rig":rig})),
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    observe(s, shared, tx, read, interval)
+}
 pub fn serve(
     s: &mut Reply<'_>,
     shared: &Shared,
@@ -87,14 +159,25 @@ pub fn serve(
 ) -> io::Result<()> {
     let (_, query) = Query::parse(req, Some(&shared.session_id))?;
     if matches!(query, Query::List {}) {
-        return s.json(&ba_supervisor::logical::list(root).map_err(io::Error::other)?);
+        return s.message(&ba_supervisor::logical::list(root).map_err(io::Error::other)?);
     }
     if query.session() != Some(&shared.session_id) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let (interval, read) = match query {
-        Query::Watch { interval_ms, .. } => (Duration::from_millis(interval_ms), Read::Watch),
-        Query::Preview { samples, .. } => (Duration::ZERO, Read::Preview(samples)),
+        Query::Watch {
+            interval_ms, once, ..
+        } => (
+            if once {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(interval_ms)
+            },
+            Read::Watch,
+        ),
+        Query::Preview { samples, .. } => {
+            (Duration::ZERO, Read::Preview(json!({"samples":samples})))
+        }
         Query::PlaybackPack {
             frame_start,
             frame_end,
@@ -110,6 +193,15 @@ pub fn serve(
         ),
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
+    observe(s, shared, tx, read, interval)
+}
+fn observe(
+    s: &mut Reply<'_>,
+    shared: &Shared,
+    tx: &mpsc::Sender<ActorMsg>,
+    read: Read,
+    interval: Duration,
+) -> io::Result<()> {
     let count = shared.subscriptions.fetch_add(1, Ordering::Relaxed);
     let _slot = Subscription(&shared.subscriptions);
     if count >= 8 {
@@ -130,7 +222,7 @@ pub fn serve(
                 return Err(io::Error::other("too many observers"));
             }
             q.push_back(Pending {
-                read,
+                read: read.clone(),
                 reply,
                 gone: gone.clone(),
             });
@@ -147,7 +239,7 @@ pub fn serve(
                 }
                 Err(_) if heartbeat.elapsed() >= Duration::from_secs(1) => {
                     // Long scripts and cold GPU admission do not imply a dead actor.
-                    if let Err(e) = s.json(&json!({"idle":true})) {
+                    if let Err(e) = s.message(&json!({"idle":true})) {
                         gone.store(true, Ordering::Release);
                         return Err(e);
                     }
@@ -157,6 +249,7 @@ pub fn serve(
             }
         };
         match sample {
+            Sample::Lint(header) => return s.message(&header),
             Sample::Pack(header, bytes) => return s.frame(&header, |out| out.write_all(&bytes)),
             Sample::Png(png) => {
                 return s.frame(&json!({"png_bytes":png.len()}), |out| out.write_all(&png));
@@ -168,8 +261,19 @@ pub fn serve(
                 seen = revision;
                 if let Some(mut header) = delta {
                     header["scene_revision"] = revision.into();
+                    let binary = s.binary.is_some();
+                    if binary && !header["camera"].is_null() && header.get("cameras").is_none() {
+                        header["cameras"] = next.scene["cameras"].clone();
+                    }
                     s.frame(&header, |out| {
                         for descriptor in header["meshes"].as_array().unwrap() {
+                            if binary {
+                                binary::Mesh {
+                                    hash: binary::hash(&descriptor["mesh_hash"])?,
+                                    len: descriptor["bytes"].as_u64().unwrap() as u32,
+                                }
+                                .write(out)?;
+                            }
                             out.write_all(&next.meshes[descriptor["mesh_hash"].as_str().unwrap()])?;
                         }
                         Ok(())
@@ -178,7 +282,7 @@ pub fn serve(
                 }
             }
         }
-        if !query.continuous() {
+        if interval.is_zero() {
             return Ok(());
         }
         let deadline = Instant::now() + interval;
@@ -198,7 +302,7 @@ pub fn serve(
                 return Ok(());
             }
             if heartbeat.elapsed() >= Duration::from_secs(1) {
-                s.json(&json!({"idle":true}))?;
+                s.message(&json!({"idle":true}))?;
                 heartbeat = Instant::now();
             }
         }

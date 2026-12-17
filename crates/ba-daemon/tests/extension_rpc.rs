@@ -8,7 +8,10 @@ use ba_farm::{
     trust::{Role, Trust},
 };
 use ba_supervisor::{DaemonLauncher, SessionManager, farm};
-use ba_ui_rpc::{Frame, Query};
+use ba_ui_rpc::{
+    Frame, Query,
+    binary::{self, Call, Response},
+};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -374,5 +377,200 @@ async fn extension_session_round_trip() -> Result<()> {
         })?["frame"],
         9
     );
+    let name = || SESSION.to_string();
+    let list = Call::List {};
+    assert!(
+        matches!(binary_local(&rt,&list)?.response,Response::List{sessions} if sessions.iter().any(|s|s.name==SESSION))
+    );
+    assert!(
+        matches!(paired(&inspect,&addr,&list).await?.response,Response::List{sessions} if sessions.iter().any(|s|s.name==SESSION && s.readonly))
+    );
+    let snapshot = Call::Snapshot { session: name() };
+    assert_eq!(
+        paired(&inspect, &addr, &snapshot).await?,
+        binary_local(&rt, &snapshot)?
+    );
+    let pack = Call::PlaybackPack {
+        session: name(),
+        frame_start: Some(1),
+        frame_end: Some(3),
+        include_skin: Some(true),
+    };
+    let direct = binary_local(&rt, &pack)?;
+    assert!(matches!(direct.response, Response::PlaybackPack { .. }));
+    assert_eq!(paired(&inspect, &addr, &pack).await?, direct);
+    let inventory = Call::ExtList { session: name() };
+    assert!(
+        matches!(paired(&inspect,&addr,&inventory).await?.response,Response::ExtList{extensions} if extensions[0].panel.as_ref().unwrap().title=="Transform")
+    );
+    let panel = Call::ExtPanel {
+        session: name(),
+        id: ID.into(),
+        selection: vec!["Cube".into()],
+    };
+    let before = binary_local(&rt, &panel)?;
+    assert!(matches!(before.response, Response::ExtPanel { .. }));
+    assert_eq!(paired(&inspect, &addr, &panel).await?, before);
+    let invoke = Call::ExtInvoke {
+        session: name(),
+        id: ID.into(),
+        operation: "scene.move".into(),
+        input: binary::BinVal::Map(BTreeMap::from([("x".into(), binary::BinVal::I64(10))])),
+    };
+    let seek = Call::SetFrame {
+        session: name(),
+        frame: 11,
+    };
+    for call in [&seek, &invoke] {
+        assert!(
+            matches!(paired(&inspect,&addr,call).await?.response,Response::Error{code,..} if code=="PERMISSION_DENIED")
+        );
+        let path = farm::watch_path(&rt);
+        let mut socket = ba_protocol::transport::connect(&path)?;
+        let mut cap = path.into_os_string();
+        cap.push(".cap");
+        socket.write_all(&fs::read(cap)?)?;
+        socket.write_all(&call.request(37, None, None)?)?;
+        assert!(
+            matches!(binary_result(&mut socket)?.response,Response::Error{code,..} if code=="PERMISSION_DENIED")
+        );
+    }
+    assert_eq!(binary_local(&rt, &panel)?, before);
+    assert!(matches!(
+        paired(&control, &addr, &seek).await?.response,
+        Response::SetFrame { frame: 11, .. }
+    ));
+    let result = paired(&control, &addr, &invoke).await?;
+    assert!(
+        matches!(result.response, Response::ExtInvoke { ok: true, .. }),
+        "{:?}",
+        result.response
+    );
+    assert_ne!(binary_local(&rt, &panel)?, before);
+    Ok(())
+}
+
+fn binary_result(r: &mut impl std::io::Read) -> Result<binary::Frame> {
+    loop {
+        let f = binary::Frame::read(r, 37)?;
+        if !matches!(f.response, Response::Heartbeat {}) {
+            return Ok(f);
+        }
+    }
+}
+async fn paired(ep: &Endpoint, addr: &EndpointAddr, call: &Call) -> Result<binary::Frame> {
+    let conn = ep.connect(addr.clone(), ba_protocol::watch::ALPN).await?;
+    let (mut tx, mut rx) = conn.open_bi().await?;
+    tx.write_all(&call.request(37, None, None)?).await?;
+    tx.finish()?;
+    let bytes = rx.read_to_end(ba_protocol::watch::HEADER).await?;
+    let mut input = bytes.as_slice();
+    let frame = binary_result(&mut input)?;
+    assert!(input.is_empty() && call.accepts(frame.response.op()));
+    Ok(frame)
+}
+fn binary_local(root: &Path, call: &Call) -> Result<binary::Frame> {
+    binary_result(&mut std::io::BufReader::new(binary::connect(
+        root, None, 37, call,
+    )?))
+}
+
+#[test]
+fn binary_session_socket() -> Result<()> {
+    use std::io::{BufReader, Write};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let mut manager = SessionManager::new(Some(root.clone()), Default::default());
+    manager.set_init_gpu(false);
+    manager.set_daemon_launcher(DaemonLauncher::new(BIN).env("BA_OFFLINE", "1"));
+    let session = Session(manager);
+    let client = session.0.ensure_running(SESSION)?;
+    client.call_simple("session.reset")?;
+    client.call("script.run",json!({"code":"bpy.ops.mesh.primitive_cube_add({}); bpy.ops.object.camera_add({}); C.scene.camera=C.object;"}))?;
+    let name = || SESSION.to_owned();
+    let seek = Call::SetFrame {
+        session: name(),
+        frame: 13,
+    };
+    let (mut untrusted, _) = ba_supervisor::session::observe_socket(&root, SESSION)?;
+    untrusted.write_all(&seek.request(37, None, None)?)?;
+    assert!(
+        matches!(binary_result(&mut untrusted)?.response,Response::Error{code,..} if code=="AUTH_ERROR")
+    );
+
+    let mut stream = BufReader::new(binary::connect(
+        &root,
+        None,
+        37,
+        &Call::Watch {
+            session: name(),
+            interval_ms: 60000,
+        },
+    )?);
+    let first = binary_result(&mut stream)?;
+    let snap = binary_local(&root, &Call::Snapshot { session: name() })?;
+    assert_eq!(first, snap);
+    assert_eq!(first.buffers.len(), 1);
+    assert_eq!(first.buffers[0].len(), 356);
+    assert!(
+        matches!(first.response,Response::Scene{delta} if delta.frame!=13 && delta.entities.len()==2 && delta.objects[0].hash==Some(first.meshes[0].hash))
+    );
+    let Response::SetFrame {
+        frame: 13,
+        revision,
+    } = binary_local(&root, &seek)?.response
+    else {
+        anyhow::bail!("seek failed")
+    };
+    let change = binary_result(&mut stream)?;
+    assert!(
+        matches!(change.response,Response::Scene{delta} if delta.frame==13 && delta.revision==revision && delta.meshes==0)
+    );
+    let lint = binary_local(
+        &root,
+        &Call::Lint {
+            session: name(),
+            top: 20,
+            rig: true,
+            include_static: true,
+        },
+    )?;
+    assert!(
+        matches!(lint.response, Response::Lint { .. }),
+        "{:?}",
+        lint.response
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "real GPU"]
+fn binary_preview_socket() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let mut manager = SessionManager::new(Some(root.clone()), Default::default());
+    manager.set_init_gpu(true);
+    manager.set_daemon_launcher(DaemonLauncher::new(BIN).env("BA_OFFLINE", "1"));
+    let session = Session(manager);
+    let client = session.0.ensure_running(SESSION)?;
+    client.call_simple("session.reset")?;
+    client.call("script.run",json!({"code":"bpy.ops.mesh.primitive_cube_add({}); bpy.ops.object.camera_add({location:[0,0,8]}); bpy.ops.object.camera_add({location:[0,0,9]}); C.scene.camera=C.object; C.scene.render.engine='BLENDER_WORKBENCH';"}))?;
+    let name = || SESSION.to_owned();
+    let preview = binary_local(
+        &root,
+        &Call::Preview {
+            session: name(),
+            width: 96,
+            height: 64,
+            camera: Some("Camera".into()),
+        },
+    )?;
+    assert!(
+        matches!(preview.response, Response::Preview { mime: 0 }),
+        "{:?}",
+        preview.response
+    );
+    let image = image::load_from_memory(&preview.buffers[0])?;
+    assert_eq!((image.width(), image.height()), (96, 64));
     Ok(())
 }
