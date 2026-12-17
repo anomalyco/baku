@@ -3,6 +3,11 @@ namespace baku
 @derive(std.Json)
 struct PickOp { op: str, shot: str, take: str }
 
+fn request_pick(mut s: Studio, take: str) {
+    s.pending = take.clone()
+    s.event = "take_pick"
+}
+
 pub fn arguments(s: Studio, nonce: str) -> Vec<str> {
     let rev = "${s.project.revision}"
     let root = s.project.dir.clone()
@@ -122,6 +127,7 @@ pub fn refresh(mut s: Studio) -> bool needs { std.sys.Fs } {
     s.linted = false
     s.object = ""
     s.ab = false
+    s.compare = Comparison {}
     review_state(mut s)
     seek(mut s, s.frame)
     s.event = "revision"

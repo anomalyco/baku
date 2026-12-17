@@ -9,6 +9,7 @@ pub enum Msg {
     Transport { action: str }, Search { change: ui.FieldChange }, Filter { kind:u64 }, Branch { i:u64 }, Entity { i:u64 },
     Panel { action:str, i:u64, choice:u64 },
     Play, Previous, Next, Back, Forward, In, Out, Fit, Ruler, Flag, Copy, Build, Cancel, Disarm, Lint, Analyze
+    CompareView { mode: CompareMode }, CompareTake { i: u64 }, PinB, Swap, PickB
     Confirm { deadline: u64 }, Compare, Reviewed, Reveal, Changes
     Mode { scene: bool }, Tab { i: u64 }, ClipAt { i: u64 }, StemAt { i: u64 }, Pick { i: u64 }
     Jump { i: u64 }, Select { i: u64 }, WorkerAt { i: u64 }, Session { i: u64 }, Note { change: ui.FieldChange }
@@ -39,7 +40,8 @@ pub struct Studio {
     span: u64 = 432, left: u64 = 0, phase: f64 = 0.0, dragging: bool = false
     desk: Workspace = Workspace {}, chat: Chat = Chat {}
     vp: SceneView = SceneView {}
-    surface: ViewportSurface = ViewportSurface {}
+    surface: ViewportSurface = ViewportSurface {}, surface_b: ViewportSurface = ViewportSurface {}
+    compare: Comparison = Comparison {}
     flags: Vec<Flag> = [], note: ui.TextField = ui.TextField {}
     event: str = "", pending: str = "", status: str = "", busy: str = ""
     operation: str = "", subject: str = "", report_shot: str = ""
@@ -76,7 +78,14 @@ pub fn seek(mut s: Studio, frame: u64) {
     if s.project.total == 0 { s.frame = 0; s.left = 0; s.span = 0; s.playing = false; return }
     let old = scene_index(s)
     s.frame = std.num.min(frame, s.project.total - 1)
-    if old != scene_index(s) { s.object = ""; s.ab = false; s.finding = NONE }
+    if old != scene_index(s) {
+        s.object = ""; s.finding = NONE
+        if s.compare.pinned == NONE {
+            s.compare.take = ""
+            s.ab = false
+            if s.compare.mode is .Flip { s.compare.mode = .Single }
+        }
+    }
     s.span = std.num.min(s.span, s.project.total)
     // Following the playhead turns a page with it a third of the way in, so what plays next is
     // already on screen; a scrub or a zoom never moves the view under the pointer.
@@ -212,7 +221,7 @@ impl ui.slab.App<Msg> for Studio {
                 s.event = "flag_retake"
             }
             .Note { change } => { let _ = s.note.apply_change(change) }
-            .Pick { i } => { s.pending = s.project.clips[ci].takes[i].clone(); s.event = "take_pick" }
+            .Pick { i } => request_pick(mut s,s.project.clips[ci].takes[i].clone())
             .Copy => { s.event = "copy" }
             .Build => { s.event = "build" }
             // The first press arms; only a second one inside the window reaches `ba job.cancel`.
@@ -231,8 +240,31 @@ impl ui.slab.App<Msg> for Studio {
             .Disarm => ()
             .Lint => { if live_view(s) { scene_action(mut s,"refresh"); s.vp.shading = 3 } else { s.event = "lint" } }
             .Analyze => { s.event = "analyze" }
-            // A/B is a look, never a pick: the other take's frame, until the playhead leaves the shot.
-            .Compare => { if rival(s.project.clips[ci]) != "" { s.ab = !s.ab; s.event = "compare" } }
+            // The original backtick shortcut still ignores a lone, unpinned take.
+            .Compare => {
+                if s.ab {
+                    // Keep both slots hot and the selected B intact for repeated flips.
+                    s.ab = false
+                    s.event = "compare"
+                } else if !(s.compare.mode is .Single) || rival(s.project.clips[ci]) != "" {
+                    compare_mode(mut s,.Flip)
+                }
+            }
+            .CompareView { mode } => compare_mode(mut s,mode)
+            .CompareTake { i } => {
+                if i < s.project.clips[ci].takes.len() {
+                    s.compare.take = s.project.clips[ci].takes[i].clone()
+                    s.compare.pinned = NONE
+                    if !paired(s) && !s.ab { compare_mode(mut s,.Pair) }
+                    s.event = "compare"
+                }
+            }
+            .PinB => pin_b(mut s)
+            .Swap => { if paired(s) { s.compare.swapped = !s.compare.swapped; s.event = "compare" } }
+            .PickB => {
+                let b = side_b(s)
+                if (paired(s) || s.ab) && can_pick_b(s,b) { request_pick(mut s,b.take.clone()) }
+            }
             .Reveal => { s.phase = 0.0; s.left = std.num.min(s.project.total - s.span, std.num.max(s.frame, s.span / 3) - s.span / 3) }
             .Changes => { s.scene = false; s.tab = 0; s.event = "inspector" }
             .Reviewed => { s.reviewed = s.project.revision; s.diff = Diff { base: s.reviewed }; s.event = "reviewed" }

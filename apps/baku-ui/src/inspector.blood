@@ -55,22 +55,24 @@ fn decimal(value: str) -> str {
     std.text.fmt_f64_fixed(n, 1)
 }
 
-fn takes(s: Studio, mut v: ui.slab.View<Msg>, c: Clip) {
+fn takes(s: Studio, mut v: ui.slab.View<Msg>, c: Clip, compare: bool) {
     let k = s.kit
-    let other = rival(c)
-    section(mut v, "takes", "TAKES", "${c.takes.len()}")
+    let b = side_b(s)
+    let key = if compare { "compare.take" } else { "inspector.take" }
+    section(mut v,key,if compare { "TAKE FOR B" } else { "TAKES" },if compare { "Preview only" } else { "${c.takes.len()}" })
     for i in 0..c.takes.len() {
         if i % 3 != 0 { continue }
-        let row = v.row("takes$i", .Fill, .Fixed(26.0), 6.0)
+        let row = v.row("$key$i", .Fill, .Fixed(26.0), 6.0)
         for j in i..i + 3 {
             if j >= c.takes.len() { v.spacer("pad$j", .Fill, .Fill); continue }
             let take = c.takes[j]
-            let picked = c.take == take
+            let preview = b.frame == s.frame && b.take == take
+            let picked = if compare { preview } else { c.take == take }
             button(mut v, k, Btn {
-                key: "inspector.take.$take", label: short(take, 6), value: "shot=${c.shot} take=$take selected=$picked"
+                key: "$key.$take", label: short(take, 9), value: "shot=${c.shot} take=$take selected=$picked"
                 symbol: if picked { "checkmark" } else { "" }, selected: picked, fill: true, height: 26.0
-                tint: if picked { Role.Ok.signal() } else if take == other && s.ab { Role.Warn.signal() } else { 0u32 }
-            }, .Pick { i: j })
+                tint: if picked && compare { ACCENT } else if picked { Role.Ok.signal() } else if preview && s.ab { Role.Warn.signal() } else { 0u32 }
+            }, if compare { .CompareTake { i:j } } else { .Pick { i:j } })
         }
         v.end(move row)
     }
@@ -203,7 +205,8 @@ fn shot_panel(s: Studio, mut v: ui.slab.View<Msg>) {
     fact(mut v, "source", "Source frame", "${source_frame(c, s.frame)}")
     fact(mut v, "camera", "Camera", if c.lens == "" { c.camera.clone() } else { "${c.camera}  ·  ${c.lens} mm" })
     v.end(move facts)
-    takes(s, mut v, c)
+    takes(s, mut v, c, false)
+    if !s.scene && (paired(s) || s.ab) && c.takes.len() > 1 { takes(s,mut v,c,true) }
     findings(s, mut v, c)
     if s.scene { outliner(s, mut v, c) } else { changes(s, mut v) }
 }

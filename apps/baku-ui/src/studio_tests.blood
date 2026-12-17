@@ -623,3 +623,58 @@ test "every ink reads on every ground it is set on: words 4.5:1, marks 3:1" {
         assert (grey >> 16) & 255u32 == (grey >> 8) & 255u32 && (grey >> 8) & 255u32 == grey & 255u32
     }
 }
+
+test "Compare controls preview a chosen take, flip, swap, and return to the program pick" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        let sh = ui.slab.FakeShell {}
+        let w = ui.slab.Window.open<Msg>(node_budget(s.project),1440.0,900.0)
+        w.prefer(.Instant)
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert s.compare.mode is .Single && !s.ab
+        assert press(mut w,mut s,"baku.compare.open")
+        assert s.compare.mode is .Pair && side_b(s).take == "p2" && side_b(s).frame == 142
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert press(mut w,mut s,"baku.compare.take.p1")
+        assert side_b(s).take == "p1" && s.pending == "" && s.project.clips[1].take == "p3"
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert press(mut w,mut s,"baku.compare.swap") && s.compare.swapped
+        let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+        assert centre(w,"baku.monitor.B").x < centre(w,"baku.monitor.A").x
+        assert press(mut w,mut s,"baku.compare.flip")
+        assert s.ab && !paired(s) && side_b(s).take == "p1"
+        let _ = ui.slab.App.on(mut s,Msg.Compare)
+        assert !s.ab && side_b(s).take == "p1"
+        let _ = ui.slab.App.on(mut s,Msg.Compare)
+        assert s.ab && side_b(s).take == "p1"
+        let tape = ui.slab.Tape { steps:[.Key { key:.Char { ch:50 } },.Key { key:.Right }] }
+        let _ = tape.run(mut w,mut s,mut sh,ui.slab.OutlineText {})
+        assert !s.ab && paired(s) && side_b(s).frame == 143 && s.frame == 143
+        assert press(mut w,mut s,"baku.compare.single")
+        assert !paired(s) && !s.ab && s.compare.take == "" && !s.compare.swapped
+    }
+}
+
+test "Compare holds either program or rival through a cut and releases to the neighboring shot" {
+    provide { std.sys.SystemFs } {
+        let s = sample()
+        let _ = ui.slab.App.on(mut s,Msg.PinB)
+        seek(mut s,8)
+        assert side_b(s).frame == 142 && side_b(s).take == "p3" && !can_pick_b(s,side_b(s))
+        let _ = ui.slab.App.on(mut s,Msg.PickB)
+        assert s.pending == "" && s.event != "take_pick"
+        let _ = ui.slab.App.on(mut s,Msg.PinB)
+        assert side_b(s).frame == 128 && side_b(s).take == "p3"
+        seek(mut s,142)
+        let _ = ui.slab.App.on(mut s,Msg.PinB)
+        seek(mut s,37)
+        assert side_b(s).frame == 142 && side_b(s).take == "p2"
+        assert target_path(s.project,side_b(s)) == "testdata/film/shots/s09b/p2-25.png"
+        let _ = ui.slab.App.on(mut s,Msg.PinB)
+        s.project.clips[1].takes = ["p3"]
+        s.project.clips[1].reels = [""]
+        s.project.clips[0].end = 28
+        seek(mut s,191)
+        assert side_b(s).frame == 27 && side_b(s).take == "a2"
+    }
+}

@@ -44,34 +44,81 @@ pub fn stage_view(surface: ViewportSurface, value: str, w: f32, h: f32, k: Kit, 
 
 fn pick_side(i: u64) -> Msg { Msg.Compare }
 
-/// What the monitor shows, in the order a note needs it: view, shot, take, camera, then compare and lint.
+fn pick_layout(i: u64) -> Msg {
+    Msg.CompareView { mode:match i { 1 => .Flip, 2 => .Pair, 3 => .Wipe, _ => .Single } }
+}
+
+fn pin_control(s: Studio, mut v: ui.slab.View<Msg>, wide: bool) {
+    let pinned = s.compare.pinned != NONE
+    button(mut v,s.kit,Btn {
+        key:"compare.pin", label:if pinned { "Unpin B" } else { "Pin B" }, height:26.0
+        value:if pinned { "frame=${s.compare.pinned}" } else if paired(s) || s.ab { "Hold B at this frame" } else { "Hold the current frame as B" }
+        symbol:if !wide { "" } else if pinned { "pin.fill" } else { "pin" }, selected:pinned, tint:if pinned { ACCENT } else { 0u32 }
+    },.PinB)
+}
+
+fn compare_head(s: Studio, mut v: ui.slab.View<Msg>, width: f32) {
+    let k = s.kit
+    let b = side_b(s)
+    let wide = width >= 700.0 && k.symbols
+    if width >= 800.0 { word(mut v,"title","COMPARE",11.0,MEDIUM,FAINT) }
+    segments(mut v,k,"compare",["single","flip","pair","wipe"],["1","Backtick","2","3"],
+        ["Single","Flip","2-Up","Wipe"],if s.compare.mode is .Wipe { 3u64 } else { 2u64 },
+        268.0,BASE,pick_layout)
+    if width >= 890.0 {
+        word(mut v,"sync",if s.compare.pinned != NONE { "B held at f${b.frame}" }
+            else if s.compare.mode is .Wipe { "Drag to reveal" } else { "Frames linked" },11.5,ui.FACE_REGULAR,MUTED)
+    }
+    v.spacer("push",.Fill,.Fill)
+    pin_control(s,mut v,wide)
+    button(mut v,k,Btn { key:"compare.swap",label:"Swap A and B",shown:"Swap",height:26.0,
+        symbol:if wide { "arrow.left.arrow.right" } else { "" }, selected:s.compare.swapped },.Swap)
+    if can_pick_b(s,b) {
+        button(mut v,k,Btn { key:"compare.pick",label:"Pick B",value:"take=${b.take}",height:26.0,
+            symbol:if wide { "checkmark" } else { "" },tone:Tone.Primary },.PickB)
+    }
+}
+
 pub fn monitor_head(s: Studio, mut v: ui.slab.View<Msg>, width: f32) {
     let k = s.kit
-    let c = s.project.clips[scene_index(s)]
-    let other = rival(c)
-    let shown = if s.ab && other != "" { other.clone() } else { c.take.clone() }
-    let head = v.aligned("hud", .Fill, .Fixed(MONITOR_HEAD), 10.0, .Center)
+    let head = v.aligned("hud", .Fill, .Fixed(MONITOR_HEAD), 8.0, .Center)
     paint(mut v, BASE, 0.0)
-    v.pad(ui.slab.Insets.xy(16.0, 0.0))
-    if width >= 690.0 { word(mut v, "source", "PROGRAM", 11.0, MEDIUM, FAINT) }
-    word(mut v, "shot", short(std.text.upper(c.shot), 10), 14.0, MEDIUM, TEXT)
-    pill(mut v, k, "take", short(shown, 12), if s.ab { Role.Warn } else { Role.Neutral }, false, BASE)
-    if s.ab && width >= 920.0 { word(mut v, "preview", "comparing, not picked", 11.0, ui.FACE_REGULAR, Role.Warn.ink()) }
-    if c.camera != "" && width >= 760.0 {
-        icon(mut v, k, "cam", "video", 16.0, 11.0, FAINT)
-        word(mut v, "camera", if c.lens == "" { short(c.camera, 16) } else { "${short(c.camera, 12)}  ·  ${c.lens} mm" }, 11.5, MONO, MUTED)
+    v.pad(ui.slab.Insets.xy(14.0, 0.0))
+    if paired(s) {
+        compare_head(s,mut v,width)
+        v.end(move head)
+        return
     }
-    if width >= 980.0 { word(mut v, "path", short(first(c.blend, "No linked scene"), 34), 11.0, MONO, FAINT) }
-    v.spacer("push", .Fill, .Fill)
-    if other != "" {
-        if width >= 750.0 { word(mut v, "ab", "COMPARE", 10.0, MEDIUM, FAINT) }
-        segments(mut v, k, "compare", ["A", "B"], ["take=${c.take} picked=true", "take=$other picked=false"],
-            ["A  ${short(c.take, 8)}", "B  ${short(other, 8)}"], if s.ab { 1u64 } else { 0u64 }, 0.0, BASE, pick_side)
+    let c = s.project.clips[scene_index(s)]
+    let b = side_b(s)
+    let shown = if s.ab { b } else { program(s) }
+    let shot = s.project.clips[clip_at(s.project,shown.frame)]
+    let compact = width < 790.0
+    if width >= 920.0 { word(mut v,"source","PROGRAM",11.0,MEDIUM,FAINT) }
+    word(mut v,"shot",short(std.text.upper(shot.shot),if compact { 7u64 } else { 10u64 }),14.0,MEDIUM,TEXT)
+    pill(mut v,k,"take",short(shown.take,if compact { 7u64 } else { 12u64 }),if s.ab { Role.Warn } else { Role.Neutral },false,BASE)
+    if s.ab && width >= 920.0 { word(mut v,"preview","comparing, not picked",11.0,ui.FACE_REGULAR,Role.Warn.ink()) }
+    else if c.camera != "" && width >= 1020.0 {
+        icon(mut v,k,"cam","video",16.0,11.0,FAINT)
+        word(mut v,"camera",if c.lens == "" { short(c.camera,16) } else { "${short(c.camera,12)}  ·  ${c.lens} mm" },11.5,MONO,MUTED)
     }
-    let found = lint_here(s)
-    let errors = found && s.findings.len() > 0
-    pill(mut v, k, "lint", if !found { "Lint  —" } else if errors { "${s.findings.len()} lint" } else { "Lint clear" },
-        if !found { Role.Muted } else if errors { worst(s) } else { Role.Ok }, found, BASE)
+    if width >= 1400.0 { word(mut v,"path",short(first(c.blend,"No linked scene"),34),11.0,MONO,FAINT) }
+    v.spacer("push",.Fill,.Fill)
+    if rival(c) != "" || s.ab || s.compare.mode is .Flip {
+        let n = if compact { 4u64 } else { 8u64 }
+        segments(mut v,k,"compare",["A","B"],["take=${c.take} picked=true","take=${b.take} picked=false"],
+            ["A  ${short(c.take,n)}","B  ${short(b.take,n)}"],if s.ab { 1u64 } else { 0u64 },
+            if compact { 144.0 } else { 224.0 },BASE,pick_side)
+    }
+    button(mut v,k,Btn { key:"compare.open",label:"Compare",value:"Side by side · 2",height:26.0,
+        symbol:if compact || !k.symbols { "" } else { "rectangle.split.2x1" } },.CompareView { mode:.Pair })
+    pin_control(s,mut v,!compact && k.symbols)
+    if !compact {
+        let found = lint_here(s)
+        let errors = found && s.findings.len() > 0
+        pill(mut v,k,"lint",if !found { "Lint  —" } else if errors { "${s.findings.len()} lint" } else { "Lint clear" },
+            if !found { Role.Muted } else if errors { worst(s) } else { Role.Ok },found,BASE)
+    }
     v.end(move head)
 }
 
@@ -127,6 +174,7 @@ pub fn transport(s: Studio, mut v: ui.slab.View<Msg>) {
 }
 
 fn decode_plate(path: str) -> Option<image.Image> needs { std.sys.Fs } {
+    if path == "" { return .None }
     let .Ok(pixels) = try std.sys.Fs.read(path) else { return .None }
     let .Ok(frame) = try image.decode(pixels.view_of(), image.Caps {}) else { return .None }
     .Some(frame)
@@ -147,4 +195,124 @@ fn upload_plate(frame: image.Image, mut sh: ui.WindowShell, raw: u32) -> Viewpor
         return ViewportSurface { image: ui.ImageId.external(slot), aspect: frame.w.to_f32() / frame.h.to_f32() }
     }
     ViewportSurface { image: sh.upload_image(frame.pixels.view_of(), frame.w.to_u64(), frame.h.to_u64()), aspect: frame.w.to_f32() / frame.h.to_f32() }
+}
+
+// One gate for both sides. Mixed-aspect sources are fitted inside it, never stretched.
+fn compare_gate(s: Studio, w: f32, h: f32) -> ui.Rect {
+    let wipe = s.compare.mode is .Wipe
+    let gap = if wipe { 0.0f32 } else { MATTE }
+    let count = if wipe { 1.0f32 } else { 2.0f32 }
+    let edge = 2.0*s.kit.hair
+    let room = ((w - 2.0*MATTE - gap)/count - edge).floor()
+    let aspect = if s.surface.image.is_none() || (wipe && s.compare.swapped) { s.surface_b.aspect } else { s.surface.aspect }
+    let fit = canvas_rect(std.num.max(1.0f32,room),std.num.max(1.0f32,h-2.0*MATTE-edge),aspect,true)
+    let iw = std.num.max(1.0f32,fit.w)
+    let ih = std.num.max(1.0f32,fit.h)
+    ui.Rect.new(((w-count*(iw+edge)-gap)/2.0).floor(),((h-ih-edge)/2.0).floor(),iw,ih)
+}
+
+fn compare_picture(s: Studio, mut v: ui.slab.View<Msg>, b: bool, gate: ui.Rect, visible: f32) {
+    let side = if b { "B" } else { "A" }
+    let t = if b { side_b(s) } else { program(s) }
+    let c = s.project.clips[clip_at(s.project,t.frame)]
+    let surface = if b { s.surface_b } else { s.surface }
+    let pane = v.col(side,.Fixed(visible),.Fixed(gate.h),0.0)
+    let front = s.compare.mode is .Wipe && b == s.compare.swapped
+    if front && surface.image.is_none() { v.style(ui.slab.Style { overlay:true,fill_color:.Some(rgb(DEEP)) }) }
+    v.clip()
+    ax(mut v,"monitor.$side","Compare $side","shot=${c.shot} take=${t.take} frame=${t.frame} source=${source_frame(c,t.frame)}")
+    if surface.image.is_none() {
+        let inset = if s.compare.mode is .Wipe && !front { (gate.w*s.compare.split).floor() } else { 0.0f32 }
+        if visible-inset >= 130.0 {
+            v.pad(ui.slab.Insets { left:inset,top:0.0,right:0.0,bottom:0.0 })
+            v.spacer("top",.Fill,.Fill)
+            label_at(mut v,"empty","Frame unavailable",0.0,20.0,12.0,MEDIUM,MUTED,.Center)
+            v.spacer("bottom",.Fill,.Fill)
+        }
+    } else {
+        let fit = if front { ui.Rect.new(0.0,0.0,gate.w,gate.h) } else { canvas_rect(gate.w,gate.h,surface.aspect,true) }
+        v.pad(ui.slab.Insets { left:fit.x,top:fit.y,right:0.0,bottom:0.0 })
+        v.image("picture",ui.slab.Size { w:fit.w,h:fit.h },surface.image)
+        v.decorative()
+    }
+    v.end(move pane)
+}
+
+fn compare_badge(s: Studio, mut v: ui.slab.View<Msg>, b: bool, width: f32) {
+    let t = if b { side_b(s) } else { program(s) }
+    let c = s.project.clips[clip_at(s.project,t.frame)]
+    let side = if b { "B" } else { "A" }
+    let badge = v.aligned("badge$side",.Hug,.Fixed(23.0),6.0,.Center)
+    v.style(ui.slab.Style { overlay:true,radius:R_SM,fill_color:.Some(ui.Color.srgb(16,16,18,0.96)),
+        pad:ui.slab.Insets.xy(8.0,0.0),border_w:s.kit.hair,border_color:.Some(rgb(L3)) })
+    word(mut v,"side",side,11.5,BOLD,if b { ACCENT } else { TEXT })
+    if width >= 205.0 {
+        let n = if width >= 320.0 { 12u64 } else { 7u64 }
+        word(mut v,"take","·  ${short(std.text.upper(c.shot),n)}  ·  ${short(t.take,n)}",11.5,MEDIUM,TEXT)
+    }
+    word(mut v,"frame","·  f${t.frame}",11.0,MONO,0xdadada)
+    v.end(move badge)
+}
+
+fn compare_panel(s: Studio, mut v: ui.slab.View<Msg>, gate: ui.Rect, b: bool, wipe: bool) {
+    let hair = s.kit.hair
+    let frame = v.stack(if b { "right" } else { "left" },.Fixed(gate.w+2.0*hair),.Fixed(gate.h+2.0*hair))
+    v.style(ui.slab.Style { fill_color:.Some(rgb(DEEP)),border_w:hair,border_color:.Some(rgb(L3)),pad:ui.slab.Insets.all(hair) })
+    let split = (gate.w*s.compare.split).floor()
+    if wipe { compare_picture(s,mut v,!b,gate,gate.w) }
+    compare_picture(s,mut v,b,gate,if wipe { split } else { gate.w })
+    if wipe {
+        let line = v.row("divider",.Fill,.Fill,0.0)
+        v.spacer("before",.Fixed(split-hair),.Fill)
+        let bar = v.row("bar",.Fixed(2.0*hair),.Fill,0.0)
+        v.style(ui.slab.Style { overlay:true })
+        block(mut v,"edge",.Fixed(hair),.Fill,BLACK,0.0)
+        block(mut v,"rule",.Fixed(hair),.Fill,WHITE,0.0)
+        v.end(move bar)
+        v.end(move line)
+    }
+    let labels = v.row("labels",.Fill,.Fill,0.0)
+    v.pad(ui.slab.Insets.all(9.0))
+    let room = if wipe { gate.w/2.0 } else { gate.w }
+    compare_badge(s,mut v,b,room)
+    if wipe {
+        v.spacer("push",.Fill,.Fill)
+        compare_badge(s,mut v,!b,room)
+    }
+    v.end(move labels)
+    v.end(move frame)
+}
+
+fn compare_stage(s: Studio, mut v: ui.slab.View<Msg>, w: f32, h: f32) {
+    let gate = compare_gate(s,w,h)
+    let wipe = s.compare.mode is .Wipe
+    let well = v.row("well",.Fill,.Fill,MATTE)
+    paint(mut v,DEEP,0.0)
+    ax(mut v,"monitor","Program monitor",monitor_value(s))
+    v.pad(ui.slab.Insets { left:gate.x,top:gate.y,right:0.0,bottom:0.0 })
+    compare_panel(s,mut v,gate,s.compare.swapped,wipe)
+    if !wipe { compare_panel(s,mut v,gate,!s.compare.swapped,false) }
+    v.end(move well)
+}
+
+fn wipe_input(mut s: Studio, input: ui.slab.Input, width: f32, height: f32) -> bool {
+    if s.scene || !(s.compare.mode is .Wipe) { return false }
+    let hair = s.kit.hair
+    let gate = compare_gate(s,width-SIDE-hair,height-HEADER-MONITOR_HEAD-TRANSPORT-FOOT-2.0*hair)
+    let left = gate.x + hair + (if s.desk.panel == WORKSPACES { SIDE+hair } else { 0.0 })
+    let top = gate.y + HEADER + MONITOR_HEAD + 2.0*hair
+    match input {
+        .Down { x,y } => {
+            if x < left || x >= left+gate.w || y < top || y >= top+gate.h { return false }
+            s.compare.dragging = true
+            s.compare.split = std.num.clamp((x-left)/gate.w,0.02f32,0.98f32)
+        }
+        .Move { x,.. } => {
+            if !s.compare.dragging { return false }
+            s.compare.split = std.num.clamp((x-left)/gate.w,0.02f32,0.98f32)
+        }
+        .Up { .. } | .Cancel => { s.compare.dragging = false; return false }
+        _ => { return false }
+    }
+    true
 }

@@ -6,7 +6,7 @@ pub fn option(args: Vec<str>, name: str, fallback: str) -> str {
 }
 
 pub fn main() -> u8 {
-    provide { SceneSocket, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Host, std.os.Libc, http.DnsLookup, tls.NativeAes } {
+    provide { PlateDecoder, SceneSocket, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Host, std.os.Libc, http.DnsLookup, tls.NativeAes } {
         let args = std.os.args()
         std.sys.Process.ignore_sigpipe()
         if args.contains("--rpc-bench") { return rpc_bench(args) }
@@ -14,11 +14,6 @@ pub fn main() -> u8 {
         if args.len() == 2 && args[0] == "--director-worker" { return director_worker(args[1]) }
         run(args)
     }
-}
-
-/// The frame on the monitor: the pick, or the rival take while A/B shows B.
-fn shown_path(s: Studio) -> str needs { std.sys.Fs } {
-    if s.ab { take_path(s.project, s.frame, rival(s.project.clips[scene_index(s)])) } else { frame_path(s.project, s.frame) }
 }
 
 // Presses the control Haunt knows as `id` in the frame on screen, as an assistive client would.
@@ -34,7 +29,7 @@ fn press(mut w: ui.slab.Window<Msg>, mut s: Studio, id: str) -> bool {
     false
 }
 
-fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Time, std.sys.Clock } {
+fn run(args: Vec<str>) -> u8 needs { PlateDecoder, SceneSocket, std.sys.Net, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Time, std.sys.Clock } {
     let launch = args.len() == 0 || args[0].starts_with("--")
     let home = option(args, "--home", "${std.os.env("HOME") ?? "."}/.baku")
     let hex = option(args, "--hex-out", "")
@@ -126,7 +121,8 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
     s.kit = Kit { symbols: std.os.target_os() == 1u8, hair: if dense { 0.5 } else { 1.0 } }
     s.gallery = args.contains("--gallery")
     let text = ui.slab.OutlineText {}
-    s.surface = plate(shown_path(s), mut sh)
+    let plates = Plates {}
+    let _ = plates.sync(mut s,mut sh,false,false)
     if output != "" { while warm(mut s, 8) {} }
     if output == "" && s.scene { connect(mut s,mut link) }
     let kind = w.step_host(s, mut sh)
@@ -139,7 +135,7 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
             s.event = ""
             let _ = w.step_host(s, mut sh)
         }
-        s.surface = plate(shown_path(s), mut sh)
+        let _ = plates.sync(mut s,mut sh,false,false)
         while warm(mut s, 8) {}
         w.invalidate()
         kind = w.step_host(s, mut sh)
@@ -147,6 +143,7 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
     if output != "" {
         let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), kind, false)
         let ok = sh.screenshot(output)
+        plates.close(mut s,mut sh)
         sh.close()
         return if ok { 0u8 } else { 4u8 }
     }
@@ -179,8 +176,6 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
                 else if s.playing || rolling { 4u64 } else { 30u64 }
             sh.poll_window(wait, mut batch, mut w, text)
         }
-        let old = s.frame
-        let side = s.ab
         if expire(mut s, std.sys.Clock.now()) { w.invalidate() }
         for i in 0..n {
             let e = ev.get(i)
@@ -202,6 +197,7 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
                     w.invalidate()
                     continue
                 }
+                if wipe_input(mut s,input,width,floor) { w.invalidate(); continue }
                 if scene_input(mut s,gpu,w,input,e.mods,width,floor) { w.invalidate() }
                 let rail = !s.scene && w.eph.pointer_x >= GUTTER && w.eph.pointer_x < width - RIGHT
                 match input {
@@ -271,12 +267,13 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
         let reload = s.desk.reload
         s.desk.reload = false
         if collect(mut s) { w.invalidate(); next_poll = 0 }
-        if now >= next_poll {
+        let retry = now >= next_poll
+        if retry {
             s.live = live(runtime,farm,session)
             if s.desk.detached { s.live.session = ""; s.live.jobs.clear(); s.live.job = "" }
             let _ = expire(mut s, now)
             s.wall_ms = (std.sys.Time.now().ns / 1000000).to_u64()
-            reload = refresh(mut s) || reload || s.surface.image.is_none()
+            reload = refresh(mut s) || reload
             // A revision that outgrew the window's reservation gets a new window state, not a trap.
             if node_budget(s.project) > reserved {
                 reserved = node_budget(s.project) * 2
@@ -287,12 +284,7 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
             next_poll = now + 2000000000
             w.invalidate()
         }
-        if reload || old != s.frame || side != s.ab {
-            let previous = s.surface.image
-            s.surface = plate(shown_path(s), mut sh)
-            if !previous.is_none() && !previous.is_external() { sh.release_image(previous) }
-            w.invalidate()
-        }
+        if plates.sync(mut s,mut sh,reload,retry) { w.invalidate() }
         if engine.HAS_SCENE && s.vp.session != (if s.scene { s.live.session.clone() } else { "" }) {
             sh.clear_external(SCENE_SLOT)
             connect(mut s,mut link)
@@ -385,6 +377,7 @@ fn run(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, OpenPanel, engine
         continue(client)
     }
     link.close()
+    plates.close(mut s,mut sh)
     sh.clear_external(SCENE_SLOT)
     gpu.close()
     sh.close()

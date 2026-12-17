@@ -1620,3 +1620,73 @@ test "P-UI-15 a miss holds the displayed time, coalesces drags and prioritizes t
         assert !control_method(cmd) && q.last == 1049 && q.skin
     }
 }
+
+test "P-UI-17 Compare a live take, a pin and a neighbor across scrubs and resizes" {
+    provide { std.sys.SystemFs } {
+        for seed in 1..129u64 {
+            let d = dice(seed)
+            let s = sample()
+            let width = if seed == 1 { 900.0f32 } else { 900.0f32 + draw(mut d,1661).to_f32() }
+            let height = 680.0f32 + draw(mut d,761).to_f32()
+            let at = 120 + draw(mut d,119)
+            s.kit.hair = if seed % 2 == 0 { 0.5 } else { 1.0 }
+            s.surface = ViewportSurface { image:ui.ImageId.external(ui.ExternalSlot { raw:1 }),aspect:1.77778 }
+            s.surface_b = ViewportSurface { image:ui.ImageId.external(ui.ExternalSlot { raw:4 }),aspect:1.5 }
+            let _ = ui.slab.App.on(mut s,Msg.CompareView { mode:.Pair })
+            scrub(mut s,GUTTER+(at.to_f32()+0.5)*rail_width(width)/240.0,width)
+            assert s.frame == at && side_b(s).frame == at && side_b(s).take == "p2"
+            let _ = ui.slab.App.on(mut s,Msg.Forward)
+            assert side_b(s).frame == at+1 && side_b(s).frame == s.frame
+            let index = draw(mut d,2)
+            let _ = ui.slab.App.on(mut s,Msg.CompareTake { i:index })
+            let expected = if index == 0 { "p1" } else { "p2" }
+            assert side_b(s).take == expected && can_pick_b(s,side_b(s))
+            let _ = ui.slab.App.on(mut s,Msg.PinB)
+            let sh = ui.slab.FakeShell {}
+            let w = ui.slab.Window.open<Msg>(node_budget(s.project),1440.0,900.0)
+            w.prefer(.Instant)
+            let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+            let frame = draw(mut d,120)
+            scrub(mut s,GUTTER+(frame.to_f32()+0.5)*rail_width(width)/240.0,width)
+            assert s.frame == frame && side_b(s).frame == at+1 && side_b(s).take == expected
+            assert !can_pick_b(s,side_b(s))
+            if seed % 3 == 0 { let _ = ui.slab.App.on(mut s,Msg.Swap) }
+            w.input(mut s,.Resize { width,height })
+            let _ = w.step(s,mut sh,ui.slab.OutlineText {})
+            let a = centre(w,"baku.monitor.A")
+            let b = centre(w,"baku.monitor.B")
+            assert a.w > 0.0 && a.h > 0.0 && b.w == a.w && b.h == a.h && a.y == b.y
+            assert std.num.min(a.x,b.x) >= a.w/2.0 && std.num.max(a.x,b.x)+a.w/2.0 <= width-SIDE
+            assert std.num.min(a.x,b.x)+a.w < std.num.max(a.x,b.x) && (a.x > b.x) == s.compare.swapped
+            let issue = check_frame(w,s,false)
+            if issue != "" { dbg("P-UI-17 seed=$seed $issue"); let _ = check_frame(w,s,true); assert false }
+            let _ = ui.slab.App.on(mut s,Msg.PinB)
+            assert side_b(s).frame == frame+120 && side_b(s).take == "p3"
+            let _ = ui.slab.App.on(mut s,Msg.CompareView { mode:.Wipe })
+            let gate = compare_gate(s,width-SIDE-s.kit.hair,height-HEADER-MONITOR_HEAD-TRANSPORT-FOOT-2.0*s.kit.hair)
+            let left = gate.x+s.kit.hair
+            assert wipe_input(mut s,.Down { x:left+gate.w*0.5,y:a.y },width,height)
+            assert wipe_input(mut s,.Move { x:left+gate.w*0.75,y:a.y },width,height)
+            assert s.compare.split == 0.75 && s.frame == frame
+            let _ = wipe_input(mut s,.Up { x:left,y:a.y },width,height)
+            assert !s.compare.dragging
+        }
+    }
+}
+
+test "P-UI-17 Compare Pick B applies exactly one revision through ba" {
+    provide { std.sys.SystemFs, std.sys.SystemTime, std.sys.SystemProcess } {
+        let path = "target/tear-compare-${std.sys.Time.now().ns}"
+        assert init_edit(path)
+        let s = Studio { project:load(path) }
+        seek(mut s,142)
+        let _ = ui.slab.App.on(mut s,Msg.CompareView { mode:.Pair })
+        assert side_b(s).take == "q" && s.project.clips[1].take == "p"
+        let _ = ui.slab.App.on(mut s,Msg.PickB)
+        assert s.event == "take_pick" && s.pending == "q"
+        assert ba_run(arguments(s,"compare")) && refresh(mut s)
+        assert s.project.revision == 1 && s.project.clips[1].take == "q" && s.project.clips[0].take == "p"
+        assert s.compare.mode is .Single && s.frame == 142
+        assert (try std.sys.Fs.remove_tree(path)).is_ok()
+    }
+}

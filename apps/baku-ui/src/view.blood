@@ -170,6 +170,13 @@ pub fn workspace(s: Studio, mut v: ui.slab.View<Msg>) {
             v.key(.Char { ch: 102 }, ui.slab.Mods {}, .View { action: "frame" })
             v.key(.Char { ch: 99 }, ui.slab.Mods {}, .View { action: "gate" })
         } else { v.key(.Char { ch: 48 }, ui.slab.Mods {}, .Fit) }
+        if !s.scene {
+            v.key(.Char { ch:49 },ui.slab.Mods {},.CompareView { mode:.Single })
+            v.key(.Char { ch:50 },ui.slab.Mods {},.CompareView { mode:.Pair })
+            v.key(.Char { ch:51 },ui.slab.Mods {},.CompareView { mode:.Wipe })
+            v.key(.Char { ch:112 },ui.slab.Mods {},.PinB)
+            v.key(.Char { ch:120 },ui.slab.Mods {},.Swap)
+        }
         v.key(.Char { ch: 96 }, ui.slab.Mods {}, .Compare)
     }
     // Escape only ever relaxes an armed Cancel Job. It never stops anything.
@@ -190,11 +197,13 @@ pub fn workspace(s: Studio, mut v: ui.slab.View<Msg>) {
     if live_view(s) {
         scene_canvas(s,mut v,width-SIDE-k.hair,height-HEADER-k.hair)
     } else if s.scene {
-        stage_view(s.surface,monitor_value(s),width-SIDE-k.hair,height-HEADER-k.hair,k,mut v)
+        stage_view(if s.ab { s.surface_b } else { s.surface },monitor_value(s),width-SIDE-k.hair,height-HEADER-k.hair,k,mut v)
     } else {
-        monitor_head(s, mut v, width - SIDE - 1.0)
-        let footer = FOOT + 1.0
-        stage_view(s.surface, monitor_value(s), width - SIDE - 1.0, height - HEADER - 1.0 - MONITOR_HEAD - TRANSPORT - footer, k, mut v)
+        let w = width - SIDE - k.hair
+        let h = height - HEADER - MONITOR_HEAD - TRANSPORT - FOOT - 2.0*k.hair
+        monitor_head(s,mut v,w)
+        if paired(s) { compare_stage(s,mut v,w,h) }
+        else { stage_view(if s.ab { s.surface_b } else { s.surface },monitor_value(s),w,h,k,mut v) }
         transport(s, mut v)
     }
     v.end(move main)

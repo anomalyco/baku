@@ -50,7 +50,7 @@ pub struct Clip {
     takes: Vec<str> = [], objects: Vec<str> = [], reel: str = ""
     ramp: Vec<std.json.Value> = [], still: str = "", directory: str = ""
     // The reel behind each entry of `takes`, empty for a slug or a still: what A/B compare reads.
-    reels: Vec<str> = []
+    reels: Vec<str> = [], stills: Vec<str> = [], directories: Vec<str> = []
 }
 
 pub struct Stem {
@@ -107,6 +107,12 @@ pub fn rival(c: Clip) -> str {
         if at >= d && at - d < c.reels.len() && c.reels[at - d] != "" { return c.takes[at - d].clone() }
         if at + d < c.reels.len() && c.reels[at + d] != "" { return c.takes[at + d].clone() }
     }
+    // Embedded edits may have stills or loose frame folders instead of sealed reels.
+    for i in 0..c.takes.len() {
+        if c.takes[i] != c.take && ((i < c.stills.len() && c.stills[i] != "") ||
+            (i < c.directories.len() && c.directories[i] != "")) { return c.takes[i].clone() }
+    }
+    for take in c.takes { if take != c.take { return take.clone() } }
     ""
 }
 
@@ -114,8 +120,17 @@ pub fn rival(c: Clip) -> str {
 pub fn take_path(p: Project, frame: u64, take: str) -> str needs { std.sys.Fs } {
     if p.clips.len() == 0 { return "" }
     let c = p.clips[clip_at(p, frame)]
-    for i in 0..std.num.min(c.takes.len(), c.reels.len()) {
-        if c.takes[i] == take { return reel_frame(p, c.reels[i], source_frame(c, frame)) }
+    let n = source_frame(c, frame)
+    for i in 0..c.takes.len() {
+        if c.takes[i] != take { continue }
+        if i < c.reels.len() {
+            let rendered = reel_frame(p,c.reels[i],n)
+            if rendered != "" { return rendered }
+        }
+        if i < c.stills.len() && c.stills[i] != "" { return "${p.dir}/${c.stills[i]}" }
+        let dir = if i < c.directories.len() { c.directories[i].clone() } else { "" }
+        let path = loose_frame(p.dir,c.shot,take,dir,n)
+        if std.sys.Fs.exists(path) ?? false { return path }
     }
     ""
 }
@@ -128,14 +143,18 @@ pub fn frame_path(p: Project, frame: u64) -> str needs { std.sys.Fs } {
     let rendered = reel_frame(p, c.reel, n)
     if rendered != "" { return rendered }
     if c.still != "" { return "${p.dir}/${c.still}" }
+    loose_frame(p.dir,c.shot,c.take,c.directory,n)
+}
+
+fn loose_frame(root: str, shot: str, take: str, directory: str, n: i64) -> str {
     let code = "$n"
     if n < 0 {
         code = code[1..code.len].clone()
         while code.len < 3 { code = "0$code" }
         code = "-$code"
     } else { while code.len < 4 { code = "0$code" } }
-    let dir = first(c.directory, "shots/${c.shot}/frames/${c.take}")
-    "${p.dir}/$dir/frame_$code.png"
+    let dir = first(directory, "shots/$shot/frames/$take")
+    "$root/$dir/frame_$code.png"
 }
 
 pub fn stem_sig(s: std.json.Value) -> str {
@@ -164,6 +183,13 @@ pub fn add_stems(mut p: Project, list: std.json.Value) {
     }
 }
 
+fn still_path(dir: str, src: std.json.Value, catalog: std.json.Value) -> str needs { std.sys.Fs } {
+    let asset = first(get(src, "asset_hash"), get(field(catalog, "media"), get(src, "media")))
+    if asset != "" {
+        get(field(read("$dir/history/media/$asset.json"), "blob"), "path")
+    } else { get(src, "path") }
+}
+
 fn listed_shot(dir: str, clip: std.json.Value, catalog: std.json.Value, picks: std.json.Value,
                embedded: std.json.Value, exported: std.json.Value) -> Clip needs { std.sys.Fs } {
     let shot = get(clip, "shot")
@@ -174,10 +200,7 @@ fn listed_shot(dir: str, clip: std.json.Value, catalog: std.json.Value, picks: s
     let chosen = field(takes, take)
     let src = field(chosen, "source")
     let folder = "shots/$shot"
-    let asset = first(get(src, "asset_hash"), get(field(catalog, "media"), get(src, "media")))
-    let still = if asset != "" {
-        get(field(read("$dir/history/media/$asset.json"), "blob"), "path")
-    } else { get(src, "path") }
+    let still = still_path(dir,src,catalog)
     let pin = first(get(chosen, "scene_hash"), get(field(catalog, "scenes"), get(chosen, "scene")))
     let scene = if pin != "" { read("$dir/history/scenes/$pin.json") } else { read("$dir/$folder/scene.json") }
     let blend = first(get(scene, "blend_path"), first(get(chosen, "blend_path"), get(src, "blend_path")))
@@ -195,13 +218,20 @@ fn listed_shot(dir: str, clip: std.json.Value, catalog: std.json.Value, picks: s
     }
     let at = field(clip, "at")
     let reels: Vec<str> = []
-    for key in keys_of(takes) { reels.push(get(field(field(takes, key), "source"), "index")) }
+    let stills: Vec<str> = []
+    let directories: Vec<str> = []
+    for key in keys_of(takes) {
+        let source = field(field(takes,key),"source")
+        reels.push(get(source,"index"))
+        stills.push(if key == take { still.clone() } else { still_path(dir,source,catalog) })
+        directories.push(get(source,"directory"))
+    }
     Clip {
         id: first(get(clip, "id"), shot), shot, take, start: nth(at, 0), end: nth(at, 1)
         source: std.num.parse_i64(get(clip, "source_in")) ?? 0, ramp: values(field(clip, "ramp"))
         blend, camera: scalar(camera, first(get(camera, "name"), first(get(chosen, "camera"), get(src, "camera"))))
         lens: first(get(camera, "lens_mm"), get(scene, "lens_mm")), takes: keys_of(takes), objects
-        reel: get(src, "index"), still, directory: get(src, "directory"), reels
+        reel: get(src, "index"), still, directory: get(src, "directory"), reels, stills, directories
     }
 }
 

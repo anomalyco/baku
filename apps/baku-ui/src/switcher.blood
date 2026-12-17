@@ -77,6 +77,7 @@ fn switch_film(mut s: Studio, dir: str, home: str) needs { std.sys.Fs } {
     if s.busy != "" { s.desk.error = "Wait for the current job to finish"; return }
     s.project = move next
     s.desk.standalone = false; s.desk.detached = true; s.desk.panel = 0
+    s.compare = Comparison {}
     s.scene = false; s.playing = false; s.ab = false; s.tab = 0; s.stem = 0
     s.armed = 0; s.live.session = ""; s.live.job = ""; s.live.jobs.clear()
     s.frame = 0; s.left = 0; s.span = std.num.min(432u64,s.project.total)

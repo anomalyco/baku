@@ -275,12 +275,18 @@ The connection form exposes `baku.director.server`, `baku.director.session`,
   The first press arms an inline question for four seconds. A second press
   confirms the same job. Escape, a different action or expiry disarms it.
   No key ever cancels a job.
-- **Monitor**: the picture on a neutral matte with nothing drawn over it. The
-  bar above names the shot, the take on screen, the camera and the lint count.
-  **Compare** shows the nearest other take of the shot at the same frame
-  (`A p3` / `B p2`, or the backtick key). It is a look, never a pick: the
-  context keeps naming the picked take, and it ends when the playhead leaves
-  the shot.
+- **Single** (`1`) shows the program pick. Click **Compare** (`2`) for **2-Up**
+  or press `3` for **Wipe** and drag across the picture. **Swap** (`X`)
+  exchanges the panes. **Flip** (backtick or the A/B buttons) shows one side
+  at a time; unpinned Flip ends at the cut.
+- **Take for B** in the Shot inspector previews any take. By default B follows
+  the same timeline frame on the nearest rival. With one take it follows the
+  previous shot (next at the start), holding the last frame on shorter clips.
+  **Pick B** commits a same-shot alternative through `ba edit apply`. Preview
+  and Swap leave the program pick, retake notes and agent context on A.
+- **Pin B** (`P`) in Single holds the current frame and opens 2-Up. In a
+  comparison it holds the displayed B instead. Scrub or jump to any shot for
+  A. **Unpin B** restores linked playback. Single clears the comparison.
 - **Transport**: Space plays/pauses picture, arrows step one frame, `[` / `]`
   jump shots. The readout pairs time (`MM:SS.CC`, the same string the context
   carries) with the frame. Playback follows the picture clock; this version
@@ -350,7 +356,9 @@ every control. macOS exposes `baku.monitor`, `baku.playhead`,
 `baku.inspector.take.<take>`, `baku.farm.worker.<id>` and `baku.action.*`
 as AX identifiers. Further uses of one shot append the placement ID.
 This revision adds, without renaming any of those: `baku.revision`,
-`baku.review.ack`, `baku.compare.A` / `.B`, `baku.transport.*`,
+`baku.review.ack`, `baku.compare.A` / `.B`, `baku.compare.open`,
+`baku.compare.take.<take>`, `baku.compare.pin`, `baku.compare.swap`,
+`baku.compare.pick`, `baku.monitor.A` / `.B`, `baku.transport.*`,
 `baku.zoom.*`, `baku.playhead.reveal`, `baku.track.<role>.solo` / `.mute` /
 `.fold`, `baku.lint.finding.<n>`, `baku.scene.object.<name>`,
 `baku.retake.<n>` and `baku.session.<id>`. `baku.action.cancel` keeps its

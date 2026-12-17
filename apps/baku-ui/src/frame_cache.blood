@@ -135,3 +135,98 @@ fn publish_delta(mut s: Studio, mut link: SceneLink, doc: SceneDelta) {
         if !s.vp.time.playing && !s.vp.time.dragging { s.event = "scene_delta" }
     }
 }
+
+// Film textures are separate from the scene pose cache. Slots 2 and 3 belong
+// to the live viewport and its render preview. Only the window owns the images.
+struct PlateSlot {
+    raw: u32, frame: u64 = NONE, take: str = "", path: str = ""
+}
+
+struct Plates {
+    a: PlateSlot = PlateSlot { raw:1 }, b: PlateSlot = PlateSlot { raw:4 }
+}
+
+fn PlateSlot.release(mut slot: PlateSlot, mut surface: ViewportSurface, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    if surface.image.is_external() { sh.clear_external(ui.ExternalSlot { raw:slot.raw }) }
+    else if !surface.image.is_none() { sh.release_image(surface.image) }
+    surface = ViewportSurface {}
+    slot.frame = NONE
+    slot.take = ""
+    slot.path = ""
+}
+
+fn PlateSlot.resolve(mut slot: PlateSlot, p: Project, t: Target, missing: bool, reload: bool) -> bool needs { std.sys.Fs } {
+    let path = target_path(p,t)
+    slot.frame = t.frame
+    slot.take = t.take.clone()
+    // Held frames and stills can run for a whole clip without another decode.
+    if !reload && !missing && slot.path == path { return false }
+    slot.path = path.clone()
+    true
+}
+
+fn PlateSlot.present(slot: PlateSlot, mut surface: ViewportSurface, move pixels: Option<image.Image>,
+                     mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    let previous = surface.image
+    surface = match move pixels {
+        .Some(frame) => upload_plate(frame,mut sh,slot.raw)
+        .None => ViewportSurface {}
+    }
+    if previous.is_external() {
+        if !surface.image.is_external() { sh.clear_external(ui.ExternalSlot { raw:slot.raw }) }
+    } else if !previous.is_none() { sh.release_image(previous) }
+}
+
+extern service PlateDecoder {
+    fn pair(a: [u8], mut left: [u8], aw: u32, b: [u8], mut right: [u8], bw: u32) -> u32 = "baku_decode_pair"
+}
+
+fn opaque_plate(bytes: [u8]) -> Option<image.Image> {
+    let .Some(h) = image.probe(bytes,image.Caps {}) else { return .None }
+    if h.has_alpha || !(h.format is .Jpeg || h.format is .Png) { return .None }
+    .Some(image.Image { w:h.w,h:h.h,pixels:Vec.filled(h.w.to_u64()*h.h.to_u64()*4,0u8) })
+}
+
+// The native decoder writes into two disjoint buffers. Texture replacement
+// and the single presentation of both sides stay on the window thread.
+fn decode_pair(a: str, b: str) -> (Option<image.Image>,Option<image.Image>) needs { std.sys.Fs, PlateDecoder } {
+    if std.os.macos() && a != "" && b != "" {
+        let first = std.sys.Fs.read(a) ?? []
+        let second = std.sys.Fs.read(b) ?? []
+        if opaque_plate(first.view_of()) is .Some(left) && opaque_plate(second.view_of()) is .Some(right) {
+            if PlateDecoder.pair(first.view_of(),mut left.pixels,left.w,second.view_of(),mut right.pixels,right.w) != 0 {
+                return (.Some(move left),.Some(move right))
+            }
+        }
+        return ((try image.decode(first.view_of(),image.Caps {})).ok(),(try image.decode(second.view_of(),image.Caps {})).ok())
+    }
+    (decode_plate(a),decode_plate(b))
+}
+
+fn Plates.sync(mut plates: Plates, mut s: Studio, mut sh: ui.WindowShell, reload: bool, retry: bool) -> bool needs { ui.WindowHost, std.sys.Fs, PlateDecoder } {
+    let a = false
+    let b = false
+    if reload || plates.a.frame != s.frame || (retry && s.surface.image.is_none()) {
+        a = plates.a.resolve(s.project,program(s),s.surface.image.is_none(),reload)
+    }
+    if s.ab || (!s.scene && !(s.compare.mode is .Single)) {
+        let t = side_b(s)
+        if reload || plates.b.frame != t.frame || plates.b.take != t.take || (retry && s.surface_b.image.is_none()) {
+            b = plates.b.resolve(s.project,t,s.surface_b.image.is_none(),reload)
+        }
+    } else if plates.b.frame != NONE {
+        plates.b.release(mut s.surface_b,mut sh)
+    }
+    if a && b {
+        let (left,right) = decode_pair(plates.a.path,plates.b.path)
+        plates.a.present(mut s.surface,move left,mut sh)
+        plates.b.present(mut s.surface_b,move right,mut sh)
+    } else if a { plates.a.present(mut s.surface,decode_plate(plates.a.path),mut sh) }
+    else if b { plates.b.present(mut s.surface_b,decode_plate(plates.b.path),mut sh) }
+    a || b
+}
+
+fn Plates.close(mut plates: Plates, mut s: Studio, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    plates.a.release(mut s.surface,mut sh)
+    plates.b.release(mut s.surface_b,mut sh)
+}
