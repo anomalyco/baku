@@ -195,12 +195,19 @@ async function trial(model, scene, treatment, dir) {
         lead.id,
       );
     }
-    row.seconds = (Date.now() - start) / 1000;
-    Object.assign(row, await score(dir));
   } catch (e) {
     row.error = e.message.slice(0, 400);
+  }
+  row.seconds = (Date.now() - start) / 1000;
+  // A timed-out agent may still have saved a useful scene. Measure it without
+  // turning the timeout into a completion or a win.
+  try {
+    const metrics = await score(dir);
+    if (row.error) Object.assign(metrics, { error: row.error, complete: false });
+    Object.assign(row, metrics);
+  } catch (e) {
+    row.error ??= e.message.slice(0, 400);
   } finally {
-    row.seconds ??= (Date.now() - start) / 1000;
     await stop();
   }
   console.log(row);
@@ -214,13 +221,13 @@ async function pair(model, scene, index) {
   const item = { model, scene: scene[0], rows };
   const files = [];
   for (const [k, row] of rows.entries())
-    if (row.complete) {
+    if (row.renderable) {
       row.image = `${index}-${"AB"[k]}.png`;
       const path = join(media, row.image);
       copyFileSync(join(row.dir, "score.png"), path);
       files.push(path);
     }
-  if (files.length === 2) {
+  if (files.length === 2 && rows.every((row) => row.complete)) {
     const evaluation = record(join(root, `judge${index}`));
     try {
       const result = await run(

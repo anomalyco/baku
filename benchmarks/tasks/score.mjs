@@ -20,7 +20,8 @@ return {triangles,meshes,pbr:materials.size};`;
 export async function score(dir) {
   const { ba, session, lint, js, render } = runtime(dir);
   const row = {};
-  assert.ok(await Bun.file(join(dir, "final.png")).exists(), "no render");
+  const delivered = await Bun.file(join(dir, "final.png")).exists();
+  assert.ok(await Bun.file(join(dir, "final.blend")).exists(), "no saved scene");
   await session("score", "session.open", "--path", join(dir, "final.blend"));
   const report = await lint("score");
   row.errors = report.errors;
@@ -33,7 +34,9 @@ export async function score(dir) {
   row.luma = stats.luma;
   row.black = stats.luma_below.pct;
   row.white = stats.luma_above.pct;
-  row.complete = row.triangles > 0 && stats.luma.max > stats.luma.min;
+  row.renderable = row.triangles > 0 && stats.luma.max > stats.luma.min;
+  row.complete = delivered && row.renderable;
+  if (!delivered) row.error = "no agent render; diagnostic re-render only";
 
   return row;
 }
@@ -42,6 +45,8 @@ if (import.meta.main) {
   try {
     console.log(JSON.stringify(await score(dir)));
   } finally {
-    await runtime(dir).session("score", "daemon", "stop");
+    await runtime(dir)
+      .session("score", "daemon", "stop")
+      .catch(() => {});
   }
 }

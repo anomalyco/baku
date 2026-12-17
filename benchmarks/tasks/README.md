@@ -48,7 +48,7 @@ One repair cycle is allowed. The director must accept every receipt and assemble
 the assets. Task creation does not launch processes. These are cooperative roles;
 the log is not an authentication boundary.
 
-Both arms must deliver `final.png` and `final.blend`. Independent scoring reopens
+Both arms must deliver `final.png` and `final.blend`. A timed-out arm with a saved blend gets diagnostic geometry and a re-render but remains incomplete and unjudged. Independent scoring reopens
 the blend and renders again with identical settings. Counts are evaluated mesh
 triangles and distinct Principled default color/metallic/roughness tuples, not a
 quality score. Near-gap counts are lower bounds at the 1000-finding cap. Wall
