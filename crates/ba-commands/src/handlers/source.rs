@@ -40,12 +40,22 @@ fn inputs(path: &Path, requested: Option<&[i32]>) -> Result<Inputs, String> {
     let _handles = Handles::acquire()?;
     let mut inputs = Inputs::default();
     let base = path.parent().ok_or("missing scene directory")?;
+    // Save-as-copy remaps Library.filepath only in the file it writes.
+    // Live RNA still uses Main's original directory, including while
+    // validating a save and after publishing a post.save milestone.
+    let data = R::data()?;
+    let live = data.string("filepath")?;
+    let owner = if live.is_empty() {
+        path
+    } else {
+        Path::new(&live)
+    };
     let mut r = crate::eligibility::Rna::default();
-    for lib in R::data()?.ptr("libraries")?.items()? {
+    for lib in data.ptr("libraries")?.items()? {
         if lib.opt("packed_file")?.is_none() {
             inputs
                 .libraries
-                .push(crate::render_inputs::library_file(&mut r, lib.0, path)?);
+                .push(crate::render_inputs::library_file(&mut r, lib.0, owner)?);
         }
     }
     let scene = R::context()?.ptr("scene")?;

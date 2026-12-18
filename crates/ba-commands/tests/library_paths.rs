@@ -189,6 +189,10 @@ fn master_resync_keeps_shot_controls_and_exact_copy_origin() {
     shared_engine(|eng| {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
+        ba_edit::Project::open(&root)
+            .unwrap()
+            .init(ba_edit::Timeline::default())
+            .unwrap();
         let dir = root.join("shots/s01");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir(root.join("assets")).unwrap();
@@ -221,6 +225,13 @@ fn master_resync_keeps_shot_controls_and_exact_copy_origin() {
         s.ok("session.save", json!({"path":shot}));
         let bytes = std::fs::read(&shot).unwrap();
         assert!(bytes.len() < 5_000_000);
+        let nested = dir.join("versions");
+        std::fs::create_dir(&nested).unwrap();
+        let saved = s.ok(
+            "session.save",
+            json!({"path":nested.join("take.blend"),"copy":true}),
+        );
+        assert!(saved.get("source_warnings").is_none(), "{saved}");
         s.script("C.scene.objects.get('Rig').location=[3,0,0]; return true;");
         ba_commands::render_flush::prepare(eng).unwrap();
         let copy = root.join(".render.blend");

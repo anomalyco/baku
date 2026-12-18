@@ -243,15 +243,20 @@ impl Mesh {
         let source = ob.ptr("data")?;
         // Playback keys belong to the shot. An override object can still
         // point directly at the library's single-user, read-only mesh.
-        if source.opt("library")?.is_some()
-            || source.opt("shape_keys")?.is_some()
-            || source.int("users")? > 1
-        {
+        let shared = source.opt("library")?.is_some() || source.opt("override_library")?.is_some();
+        if shared || source.opt("shape_keys")?.is_some() || source.int("users")? > 1 {
             let copy = source.call("copy", &[])?;
+            // ID.copy of an override retains its reference. Give only the
+            // playback mesh local ownership; the original rig drives the shot.
+            let copy = if copy.opt("override_library")?.is_some() {
+                copy.call("make_local", &[])?
+            } else {
+                copy
+            };
             guard.originals.push((
                 ob,
                 source,
-                if source.opt("library")?.is_none() {
+                if !shared {
                     Some(source.boolean("use_fake_user")?)
                 } else {
                     None

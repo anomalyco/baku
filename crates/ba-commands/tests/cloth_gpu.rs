@@ -179,3 +179,84 @@ s.frame_set(3);
         "{result}"
     );
 }
+
+#[test]
+#[ignore = "requires libbaku and a compute adapter"]
+fn shot_keys_survive_linked_and_driven_garment_reopen() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
+    let engine = BlenderEngine::init_default(false).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let master = tmp.path().join("garments.blend");
+    let shot = tmp.path().join("shot.blend");
+    let mut ctx = CommandContext {
+        engine: &engine,
+        config: &mut BaConfig::default(),
+        state: &mut SessionState::new("cloth-override"),
+        registry: &SpecRegistry::load_all(),
+        registered_commands: &HandlerRegistry::new().names(),
+    };
+    ctx.config.gpu = ba_protocol::GpuMode::On;
+    ba_commands::handlers::gpu::renderer_state(json!({"enabled":true,"backend":"lazy"}), None);
+    let js = |ctx: &mut CommandContext<'_>, code: &str| {
+        script::handle_run(
+            ctx,
+            &json!({"code":code,"params":{"master":master},"atomic":false}),
+        )
+        .unwrap()["result"]
+            .clone()
+    };
+    engine.file_reset(320, 180, 4, 24).unwrap();
+    js(
+        &mut ctx,
+        r#"
+        const c=D.collections.new("Cast"); C.scene.collection.children.link(c);
+        const root=D.objects.new("Rig",null); c.objects.link(root); root["fit"]=.1;
+        for (const [name,z] of [["Coat",.1],["Cape",.2]]) {
+            const m=D.meshes.new(name),o=D.objects.new(name,m);c.objects.link(o);
+            m.from_pydata([[0,0,z],[.1,0,z],[.1,.1,z],[0,.1,z]],[],[[0,1,2,3]]);
+            if(name==="Cape"){
+                o.shape_key_add({name:"Basis"});
+                const d=o.shape_key_add({name:"Fit"}).driver_add("value").driver;
+                d.type="AVERAGE";
+                const v=d.variables.new();v.type="SINGLE_PROP";v.targets[0].id=root;
+                v.targets[0].data_path='["fit"]';
+            }
+        }"#,
+    );
+    engine.file_save(&master, false, false).unwrap();
+    let original = std::fs::read(&master).unwrap();
+    engine.file_reset(320, 180, 4, 24).unwrap();
+    engine.file_save(&shot, false, false).unwrap();
+    let before = js(
+        &mut ctx,
+        r#"
+        D.libraries.load(params.master,{collections:["Cast"],link:true,relative:true,override:true});
+        return ["Coat","Cape"].map(name=>{
+            const o=C.scene.objects.get(name);o.modifiers.new("Shot","CLOTH");
+            return [!!o.data.library,!!o.data.override_library];
+        });"#,
+    );
+    assert_eq!(before, json!([[true, false], [false, true]]));
+    let receipt = js(
+        &mut ctx,
+        r#"return ba.cloth.solve({objects:["Coat","Cape"],frames:3,preset:"linen"})"#,
+    );
+    assert_eq!(receipt["total_frames"], 6);
+    engine.file_save(&shot, false, false).unwrap();
+    engine.file_open(&shot).unwrap();
+    let after = js(
+        &mut ctx,
+        r#"
+        return ["Coat","Cape"].map(name=>{
+            const o=C.scene.objects.get(name);
+            return [!!o.override_library,!!o.data.library,!!o.data.override_library,o.modifiers.length,o.data.shape_keys.key_blocks.length];
+        });"#,
+    );
+    assert_eq!(
+        after,
+        json!([[true, false, false, 0, 4], [true, false, false, 0, 4]])
+    );
+    assert_eq!(std::fs::read(master).unwrap(), original);
+}
