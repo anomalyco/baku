@@ -2773,6 +2773,11 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         out.parent().unwrap_or(Path::new(".")),
         ".baku-render",
     ));
+    #[cfg(feature = "farm")]
+    let fluid = super::source::local(eng, params)?
+        .map(|f| f.bind(eng, frame))
+        .transpose()
+        .map_err(super::source::error)?;
     let (image, render_ms, bytes, encoded) = if format == "PNG" {
         let (image, res) = render_frame_rgba(
             eng,
@@ -2865,6 +2870,10 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         }
     };
 
+    #[cfg(feature = "farm")]
+    if let Some(bound) = fluid {
+        bound.finish()?;
+    }
     // Always measure against the full display image. Encode only the one
     // picture going back to the caller; a numeric trial makes no preview.
     let (width_px, height_px) = (image.width, image.height);
@@ -3211,12 +3220,18 @@ pub fn handle_contact_sheet(
         tile_width,
         tile_height,
     };
+    #[cfg(feature = "farm")]
+    let fluid = super::source::local(eng, params)?;
+    #[cfg(feature = "farm")]
+    let external = fluid.is_some();
+    #[cfg(not(feature = "farm"))]
+    let external = false;
     let mut shot_render = match &shot_plan {
         Some(plan) => Some(prepare_shot_render(
             ctx,
             plan,
             &tile_options,
-            isolation.is_none() && get_bool(params, "cache")?.unwrap_or(true),
+            !external && isolation.is_none() && get_bool(params, "cache")?.unwrap_or(true),
         )),
         None => None,
     };
@@ -3241,7 +3256,7 @@ pub fn handle_contact_sheet(
     let mut farm_report = farm::Report::default();
     let fallback_start = denoise::fallbacks();
     #[cfg(feature = "farm")]
-    let farm_render = if ctx.config.farm && views.is_none() && isolation.is_none() {
+    let farm_render = if ctx.config.farm && !external && views.is_none() && isolation.is_none() {
         farm::run_sheet(
             ctx,
             mode,
@@ -3303,6 +3318,12 @@ pub fn handle_contact_sheet(
             )
         };
         let mut render = |index: usize, batch: &[i32]| -> Result<(), CommandError> {
+            #[cfg(feature = "farm")]
+            let bound = fluid
+                .as_ref()
+                .map(|f| f.bind(eng, batch[0]))
+                .transpose()
+                .map_err(super::source::error)?;
             if super::jobs::is_cancelled() {
                 return Err(cancelled_render());
             }
@@ -3325,11 +3346,15 @@ pub fn handle_contact_sheet(
                 warmup_render_ms = Some(ms_since(t0));
             }
             let (images, intervals) = tiles(batch)?;
+            #[cfg(feature = "farm")]
+            if let Some(bound) = bound {
+                bound.finish()?;
+            }
             rendered.extend(images);
             per_frame_times.extend(intervals);
             Ok(())
         };
-        if cameras.is_empty() && views.is_none() {
+        if !external && cameras.is_empty() && views.is_none() {
             render(0, &render_frames)?;
         } else {
             for (index, frame) in render_frames.iter().enumerate() {
@@ -5031,17 +5056,7 @@ pub fn handle_sequence(
     render_console::run_with_chunks(|console| render_sequence(ctx, params, console))
 }
 
-fn render_sequence(
-    ctx: &mut CommandContext<'_>,
-    params: &Value,
-    console: &mut render_console::Console,
-) -> Result<Value, CommandError> {
-    let started = Instant::now();
-    let eng = ctx.engine;
-    // One clear per command: a failure in one chunk's style modules stops the sequence.
-    clear_render_errors();
-    check_freestyle_script_supported(eng)?;
-
+fn sequence_frames(eng: &BlenderEngine, params: &Value) -> Result<(Vec<i32>, i32), CommandError> {
     let scene_start = rna_i32(eng, "scene.frame_start").unwrap_or(1);
     let scene_end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
     let frame_start = get_i32(params, "frame_start")?.unwrap_or(scene_start);
@@ -5080,6 +5095,21 @@ fn render_sequence(
         ));
     }
     let frames: Vec<i32> = (0..count).map(|i| frame_start + i as i32 * step).collect();
+    Ok((frames, step))
+}
+
+fn render_sequence(
+    ctx: &mut CommandContext<'_>,
+    params: &Value,
+    console: &mut render_console::Console,
+) -> Result<Value, CommandError> {
+    let started = Instant::now();
+    let eng = ctx.engine;
+    // One clear per command: a failure in one chunk's style modules stops the sequence.
+    clear_render_errors();
+    check_freestyle_script_supported(eng)?;
+
+    let (frames, step) = sequence_frames(eng, params)?;
 
     let out_dir_raw = get_str(params, "out_dir")?.unwrap_or("");
     if out_dir_raw.is_empty() {
@@ -5547,6 +5577,31 @@ fn render_sequence(
 // Registration
 // --------------------------------------------------------------------------- //
 
+/// Use the renderer's own shot/stride selection for source preflight.
+fn source_frames(
+    eng: &BlenderEngine,
+    p: &Value,
+    op: crate::render_executor::Operation,
+) -> Result<Vec<i32>, CommandError> {
+    use crate::render_executor::Operation;
+    let start = rna_i32(eng, "scene.frame_start").unwrap_or(1);
+    let end = rna_i32(eng, "scene.frame_end").unwrap_or(250);
+    match op {
+        Operation::Sheet => {
+            let (chosen, _, _) = sheet_source(eng, p, start, end)?;
+            let p = chosen.as_ref().unwrap_or(p);
+            if let Some(plan) = plan_shot_tiles(eng, p, start, end)? {
+                return Ok(plan.tiles.iter().map(|t| t.frame).collect());
+            }
+            resolve_frames(p, start, end)
+        }
+        Operation::Sequence => sequence_frames(eng, p).map(|(frames, _)| frames),
+        _ => Ok(vec![
+            get_i32(p, "frame")?.unwrap_or_else(|| current_frame(eng)),
+        ]),
+    }
+}
+
 /// Apply strictness once in the submitting session. The GPU worker returns its
 /// ordinary result: a completed but degraded image is not a failed worker.
 fn dispatch(
@@ -5556,6 +5611,12 @@ fn dispatch(
     local: crate::HandlerFn,
 ) -> Result<Value, CommandError> {
     use crate::render_executor::Operation;
+    let source =
+        if ctx.state.render_replica || (matches!(op, Operation::Sheet) && !p["images"].is_null()) {
+            None
+        } else {
+            super::source::Render::before(ctx, p, |eng| source_frames(eng, p, op))?
+        };
     // Lock a project delivery before dispatch (including GPU/farm work).
     // Only the author, after publication and strict warning checks, seals it.
     let delivery = match op {
@@ -5579,7 +5640,24 @@ fn dispatch(
     } else {
         dispatch_render(ctx, p, op, local)?
     };
+    if let Some(source) = source {
+        source.finish(&mut result)?;
+    }
     if delivery.is_some() {
+        let degraded =
+            result.get("stale_scene").is_some() || result.get("source_warnings").is_some();
+        if let Some(output) = result[if matches!(op, Operation::Sequence) {
+            "out_dir"
+        } else {
+            "path"
+        }]
+        .as_str()
+        {
+            ba_edit::mark_delivery(Path::new(output), degraded).map_err(super::source::error)?;
+        }
+        if degraded {
+            return Ok(result);
+        }
         let take = match op {
             Operation::Frame => result["path"]
                 .as_str()

@@ -1,0 +1,986 @@
+//! Shot sources are working files, not timeline revisions. Keep their pins beside
+//! the journal; only an author save (or the first render) can advance a pin.
+//! Never elect a source by mtime, directory order or a stale scene's render.
+use crate::{
+    PROJECT_SCHEMA, Project, SCHEMA,
+    takes::{component, relative},
+};
+use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    path::{Component, Path, PathBuf},
+};
+
+const LIMIT: usize = 16 << 20;
+const INDEX: &str = ".baku-edit/lineage.json";
+
+#[derive(Clone, Debug, Default)]
+pub struct Inputs {
+    pub libraries: Vec<PathBuf>,
+    pub caches: Vec<Fluid>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Fluid {
+    pub path: PathBuf,
+    pub spray: bool,
+    pub frames: Vec<i32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Cache {
+    dir: String,
+    #[serde(default)]
+    through: Option<i64>,
+    frames: BTreeMap<String, String>,
+    expected: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipe: Option<Recipe>,
+}
+
+// A recipe is data, never an entry point. Capture its content at author time,
+// so deleting a whole cache doesn't delete the only way to rebuild it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Recipe {
+    config: Value,
+    blake3: String,
+}
+
+impl Recipe {
+    fn capture(project: &Project, dir: &str) -> Result<Option<Self>> {
+        let mut name = format!("{dir}/recipe.json");
+        if !checked(project, &name)?.try_exists()? {
+            name = format!("{dir}/baku.recipe.json");
+        }
+        if !checked(project, &name)?.try_exists()? {
+            return Ok(None);
+        }
+        let data = project.read_scoped(&name, 1 << 20)?;
+        let Ok(config) = serde_json::from_slice::<Value>(&data) else {
+            return Ok(None);
+        };
+        if !safe_recipe(&config) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            blake3: crate::blob::content_id(&config)?,
+            config,
+        }))
+    }
+}
+
+// Only an output-free liquid recipe. No import paths, action selection,
+// secondary output trees, texture maps or caller-controlled playback.
+pub fn safe_recipe(config: &Value) -> bool {
+    fn safe(value: &Value) -> bool {
+        match value {
+            Value::Object(map) => map.iter().all(|(key, v)| {
+                !key.ends_with("_dir")
+                    && !matches!(
+                        key.as_str(),
+                        "path"
+                            | "action"
+                            | "textures"
+                            | "bake_uv"
+                            | "playback"
+                            | "overwrite"
+                            | "gpu_fluid"
+                            | "wetting"
+                            | "shallow_water"
+                    )
+                    && safe(v)
+            }),
+            Value::Array(items) => items.iter().all(safe),
+            Value::String(text) => !text.contains(['/', '\\', ':', '\0']) && text != "..",
+            _ => true,
+        }
+    }
+    config.as_object().is_some_and(|m| {
+        ["scenario", "scene", "preset", "emitters"]
+            .iter()
+            .any(|k| m.get(*k).is_some_and(|v| !v.is_null()))
+    }) && safe(config)
+}
+
+/// The solver stages this with its manifest. Preserve the numeric inputs,
+/// never the original output paths or scene mutation options.
+pub fn solve_recipe(dir: &Path, config: &Value) -> Result<Option<Value>> {
+    let path = std::path::absolute(dir)?.join("baku.recipe.json");
+    let Some((p, root, _)) = project_at(&path)? else {
+        return Ok(None);
+    };
+    checked(&p, &relative(path.strip_prefix(root)?)?)?;
+    let mut config = config.clone();
+    if let Some(map) = config.as_object_mut() {
+        for key in [
+            "sequence_dir",
+            "bfluid_dir",
+            "playback",
+            "overwrite",
+            "action",
+        ] {
+            map.remove(key);
+        }
+    }
+    Ok(safe_recipe(&config).then_some(config))
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Dependencies {
+    libraries: BTreeMap<String, String>,
+    caches: Vec<Cache>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Source {
+    path: String,
+    blake3: String,
+    dependencies: Dependencies,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Shot {
+    current: Source,
+    history: BTreeMap<String, Source>,
+}
+type Index = BTreeMap<String, Shot>;
+
+fn checked(project: &Project, name: &str) -> Result<PathBuf> {
+    ensure!(
+        !name.contains(['\\', ':', '\0']) && name.split('/').all(|s| !matches!(s, "" | "." | "..")),
+        "invalid lineage path: {name}"
+    );
+    project.local(project.root.join(name))
+}
+
+fn digest(project: &Project, name: &str) -> Result<String> {
+    let path = checked(project, name)?;
+    project
+        .with_file(&path, u64::MAX, |file| {
+            ensure!(file.limit() > 0, "empty file");
+            let mut hasher = blake3::Hasher::new();
+            hasher.update_reader(file)?;
+            Ok(hasher.finalize().to_hex().to_string())
+        })
+        .with_context(|| format!("missing or unreadable source: {name}"))
+}
+
+fn read(project: &Project) -> Result<Index> {
+    let file = checked(project, INDEX)?;
+    if !file.try_exists()? {
+        return Ok(Index::new());
+    }
+    Ok(serde_json::from_slice(&project.read_local(&file, LIMIT)?)?)
+}
+
+fn write(project: &Project, index: &Index) -> Result<()> {
+    project.verify_root()?;
+    let data = serde_json::to_vec(index)?;
+    ensure!(data.len() <= LIMIT, "lineage exceeds size limit");
+    ba_frames::atomic(&checked(project, INDEX)?, &data)
+}
+
+fn lock(project: &Project) -> Result<File> {
+    project.verify_root()?;
+    ba_frames::lock(&checked(project, ".baku-edit/lineage.lock")?)
+}
+
+// Project-relative portable names only. Blender libraries may be stored as
+// //../../rig.blend: resolve against the owner, never above the project.
+fn local_name(project: &Project, path: &Path) -> Result<String> {
+    // Windows canonical project roots use a verbatim prefix; Blender's
+    // absolute paths normally don't. Resolve just the volume/root, never
+    // canonicalize a child past a junction before the scoped checks.
+    #[cfg(windows)]
+    let windows_root = {
+        let root = project.root.to_string_lossy();
+        if let Some(unc) = root.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{unc}"))
+        } else {
+            PathBuf::from(root.strip_prefix(r"\\?\").unwrap_or(&root))
+        }
+    };
+    #[cfg(windows)]
+    let base = if path.starts_with(&project.root) {
+        &project.root
+    } else {
+        &windows_root
+    };
+    #[cfg(not(windows))]
+    let base = &project.root;
+    let mut out = PathBuf::new();
+    // /tmp and /var are aliases on macOS. Accept another spelling of the
+    // pinned root only, and still validate every component below it.
+    let tail = if let Ok(tail) = path.strip_prefix(base) {
+        tail
+    } else {
+        let alias = path
+            .ancestors()
+            .skip(1)
+            .find(|dir| dir.canonicalize().is_ok_and(|p| p == project.root))
+            .context("dependency outside project")?;
+        path.strip_prefix(alias)?
+    };
+    for part in tail.components() {
+        match part {
+            Component::Normal(s) => out.push(s),
+            Component::CurDir => (),
+            Component::ParentDir if out.pop() => (),
+            _ => bail!("dependency outside project"),
+        }
+    }
+    let name = relative(&out)?;
+    checked(project, &name)?;
+    Ok(name)
+}
+
+fn cache(project: &Project, input: &Fluid, pin: bool) -> Result<Cache> {
+    ensure!(
+        !input
+            .path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir)),
+        "parent traversal in fluid path"
+    );
+    let direct = input.path.extension().is_some_and(|v| v == "bfluid");
+    let dir = if direct || input.path.ends_with("sequence.json") {
+        input.path.parent().context("missing fluid directory")?
+    } else {
+        &input.path
+    };
+    let dir = local_name(project, dir)?;
+    let (prefix, width) = if direct {
+        let stem = input
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .context("fluid file")?;
+        let prefix = stem.trim_end_matches(|c: char| c.is_ascii_digit() || c == '#');
+        (prefix, stem.len() - prefix.len())
+    } else if input.spray {
+        ("spray_", 4)
+    } else {
+        ("frame_", 4)
+    };
+    ensure!((1..=18).contains(&width), "expected numbered .bfluid path");
+    let manifest = format!("{dir}/sequence.json");
+    let mut frames = BTreeMap::new();
+    let mut start = 1;
+    let mut stride = 1;
+    let mut through = None;
+    if matches!(prefix, "frame_" | "spray_") && checked(project, &manifest)?.try_exists()? {
+        let data = project.read_scoped(&manifest, LIMIT)?;
+        let doc: Value = serde_json::from_slice(&data).unwrap_or_default();
+        let index = doc.get("sequence").unwrap_or(&doc);
+        start = index["frame_start"].as_i64().unwrap_or(1);
+        through = Some(index["frame_end"].as_i64().unwrap_or(0));
+        stride = index["output"]["stride"].as_i64().unwrap_or(1);
+        ensure!(start > 0 && stride > 0, "invalid fluid sequence timing");
+        frames.insert(
+            "sequence.json".into(),
+            blake3::hash(&data).to_hex().to_string(),
+        );
+    }
+    let expected: BTreeSet<_> = input
+        .frames
+        .iter()
+        .map(|&f| {
+            let f = i64::from(f);
+            let sample = if f >= start {
+                start + (f - start) / stride * stride
+            } else {
+                f
+            };
+            format!("{prefix}{sample:0width$}.bfluid")
+        })
+        .collect();
+    if pin {
+        for file in &expected {
+            if let Ok(hash) = digest(project, &format!("{dir}/{file}")) {
+                frames.insert(file.clone(), hash);
+            }
+        }
+    }
+    Ok(Cache {
+        through,
+        recipe: if direct {
+            None
+        } else {
+            Recipe::capture(project, &dir)?
+        },
+        dir,
+        frames,
+        expected: expected.into_iter().collect(),
+    })
+}
+
+impl Dependencies {
+    fn capture(p: &Project, inputs: &Inputs, pin: bool) -> Result<Self> {
+        let mut result = Self::default();
+        for file in &inputs.libraries {
+            let name = local_name(p, file)?;
+            let hash = if pin {
+                digest(p, &name).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            result.libraries.insert(name, hash);
+        }
+        for input in &inputs.caches {
+            result.caches.push(cache(p, input, pin)?);
+        }
+        Ok(result)
+    }
+
+    // A tweak to the scene is not consent to accept a changed rig or cache.
+    fn retain_pins(&mut self, old: &Self) {
+        for (name, hash) in &mut self.libraries {
+            if let Some(pin) = old.libraries.get(name).filter(|v| !v.is_empty()) {
+                hash.clone_from(pin);
+            }
+        }
+        for cache in &mut self.caches {
+            for prior in old.caches.iter().filter(|c| c.dir == cache.dir) {
+                if prior.recipe.is_some() {
+                    cache.recipe.clone_from(&prior.recipe);
+                }
+                for (file, hash) in &prior.frames {
+                    if cache.expected.binary_search(file).is_ok() || file == "sequence.json" {
+                        cache.frames.insert(file.clone(), hash.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn warnings(
+        &self,
+        p: &Project,
+        shot: &str,
+        shared: Option<&BTreeMap<&str, Option<String>>>,
+    ) -> Vec<Value> {
+        let mut issues = vec![];
+        for (path, hash) in &self.libraries {
+            let actual = match shared.and_then(|map| map.get(path.as_str())) {
+                Some(v) => v.clone(),
+                None => digest(p, path).ok(),
+            };
+            let reason = match actual {
+                None => "missing_library",
+                Some(actual) if !hash.is_empty() && actual != *hash => "changed_library",
+                _ => continue,
+            };
+            issues.push(json!({"shot":shot,"path":path,"reason":reason,"fix_hint":"Restore the linked library and reopen the shot."}));
+        }
+        for cache in &self.caches {
+            let mut missing = Vec::new();
+            let mut changed = Vec::new();
+            for name in &cache.expected {
+                if let Some(end) = cache.through
+                    && let Some((_, number)) = name.trim_end_matches(".bfluid").rsplit_once('_')
+                    && number.parse::<i64>().is_ok_and(|f| f > end)
+                {
+                    missing.push(name);
+                    continue;
+                }
+                match digest(p, &format!("{}/{name}", cache.dir)) {
+                    Err(_) => missing.push(name),
+                    Ok(hash) if cache.frames.get(name).is_some_and(|v| v != &hash) => {
+                        changed.push(name)
+                    }
+                    _ => (),
+                }
+            }
+            let count = cache.expected.len() - missing.len();
+            let reason = if !checked(p, &cache.dir).is_ok_and(|d| d.is_dir()) {
+                "missing_bfluid_directory"
+            } else if count == 0 {
+                "empty_bfluid_cache"
+            } else if !missing.is_empty() {
+                "missing_bfluid_frames"
+            } else if !changed.is_empty()
+                || cache.frames.get("sequence.json").is_some_and(|hash| {
+                    digest(p, &format!("{}/sequence.json", cache.dir))
+                        .ok()
+                        .as_ref()
+                        != Some(hash)
+                })
+            {
+                "changed_bfluid_cache"
+            } else {
+                continue;
+            };
+            // Never overwrite a newly authored take or silently adopt a
+            // different recipe. A save explicitly accepts new dependencies.
+            let replaced = cache.frames.get("sequence.json").is_some_and(|hash| {
+                digest(p, &format!("{}/sequence.json", cache.dir)).is_ok_and(|v| v != *hash)
+            }) || cache.recipe.as_ref().is_some_and(|pin| {
+                Recipe::capture(p, &cache.dir)
+                    .is_ok_and(|v| v.is_some_and(|r| r.blake3 != pin.blake3))
+            });
+            let recoverable = !replaced
+                && cache.recipe.is_some()
+                && std::env::var_os("BAKU_NO_AUTO_BAKE").is_none_or(|s| s != "1");
+            let hint = if replaced {
+                "New fluid take detected. Save the scene to accept its current dependencies."
+            } else if recoverable {
+                "Render normally: Baku will bake the requested frames from the pinned recipe."
+            } else {
+                "Restore the active .bfluid frames; no approved automatic bake is available."
+            };
+            issues.push(json!({"shot":shot,"path":cache.dir,"reason":reason,"frames":count,"expected":cache.expected.len(),"first_missing":missing.first(),"first_changed":changed.first(),"auto_bake":recoverable,"fix_hint":hint}));
+        }
+        issues
+    }
+}
+
+fn project_at(path: &Path) -> Result<Option<(Project, PathBuf, Value)>> {
+    for root in path.ancestors().skip(1) {
+        let doc = root.join("project.json");
+        if doc.is_file() {
+            let project = Project::open(root)?;
+            let bytes = project.read_scoped("project.json", LIMIT)?;
+            if let Ok(head) = serde_json::from_slice::<Value>(&bytes)
+                && (head["schema"] == PROJECT_SCHEMA || head["schema"] == SCHEMA)
+            {
+                return Ok(Some((project, root.into(), head)));
+            }
+            ensure!(
+                !project.state.join("lineage.json").try_exists()?,
+                "invalid tracked edit project"
+            );
+        }
+        if root.join(".git").exists() {
+            break;
+        }
+    }
+    Ok(None)
+}
+
+/// Script file writes cannot impersonate a save or a project commit.
+pub fn managed(path: &Path) -> Result<bool> {
+    if path
+        .extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("blend"))
+    {
+        return Ok(Scene::find(path)?.is_some());
+    }
+    if !path
+        .components()
+        .any(|s| s.as_os_str().eq_ignore_ascii_case(".baku-edit"))
+        && !path
+            .file_name()
+            .is_some_and(|s| s.eq_ignore_ascii_case("project.json"))
+    {
+        return Ok(false);
+    }
+    Ok(project_at(&std::path::absolute(path)?)?.is_some())
+}
+
+fn shot_id(p: &Project, head: &Value, name: &str) -> Result<Option<String>> {
+    let parts: Vec<_> = name.split('/').collect();
+    let Some((file, dirs)) = parts.split_last() else {
+        return Ok(None);
+    };
+    if !file.to_ascii_lowercase().ends_with(".blend") {
+        return Ok(None);
+    }
+    if let ["shots", shot, ..] = dirs
+        && component(shot)
+        && !shot.starts_with('.')
+    {
+        return Ok(Some((*shot).into()));
+    }
+    let Some(&candidate) = dirs.last() else {
+        return Ok(None);
+    };
+    if !component(candidate) {
+        return Ok(None);
+    }
+    if head["catalog"]["shots"].get(candidate).is_some()
+        || head["shots"].get(candidate).is_some()
+        || head["clips"]
+            .as_array()
+            .is_some_and(|clips| clips.iter().any(|c| c["id"] == candidate))
+        || (head["schema"] == PROJECT_SCHEMA
+            && p.inspect()?.clips.iter().any(|c| c.id == candidate))
+    {
+        return Ok(Some(candidate.into()));
+    }
+    Ok(None)
+}
+
+/// Bound to a lexical shot location, independently of render output paths.
+pub struct Scene {
+    project: Project,
+    pub shot: String,
+    name: String,
+    pub strict: bool,
+    by_id: bool,
+}
+
+impl Scene {
+    pub fn find(path: &Path) -> Result<Option<Self>> {
+        if !path
+            .extension()
+            .is_some_and(|v| v.eq_ignore_ascii_case("blend"))
+        {
+            return Ok(None);
+        }
+        let path = std::path::absolute(path)?;
+        let Some((project, root, head)) = project_at(&path)? else {
+            return Ok(None);
+        };
+        let name = relative(path.strip_prefix(root)?)?;
+        checked(&project, &name)?;
+        let Some(shot) = shot_id(&project, &head, &name)? else {
+            return Ok(None);
+        };
+        Self::new(project, head, shot, name, false).map(Some)
+    }
+
+    fn new(project: Project, head: Value, shot: String, name: String, by_id: bool) -> Result<Self> {
+        let strict = head["canonical_lock"] == true
+            || std::env::var_os("BAKU_STRICT_CANONICAL").is_some_and(|s| s == "1");
+        Ok(Self {
+            project,
+            shot,
+            name,
+            strict,
+            by_id,
+        })
+    }
+
+    pub fn open(path: &Path, active: &Path) -> Result<Option<Self>> {
+        if path.is_file()
+            || path
+                .extension()
+                .is_some_and(|v| v.eq_ignore_ascii_case("blend"))
+        {
+            return Self::find(path);
+        }
+        ensure!(
+            !path.components().any(|c| matches!(c, Component::ParentDir)),
+            "invalid shot path"
+        );
+        let Some(id) = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| component(s))
+        else {
+            return Ok(None);
+        };
+        let mut location = project_at(&std::path::absolute(path)?)?;
+        if location.is_none() && path.components().count() == 1 && active.is_file() {
+            location = project_at(&std::path::absolute(active)?)?;
+        }
+        let Some((project, _, head)) = location else {
+            return Ok(None);
+        };
+        let index = read(&project)?;
+        let Some(slot) = index.get(id) else {
+            return Ok(None);
+        };
+        let name = slot.current.path.clone();
+        checked(&project, &name)?;
+        ensure!(
+            shot_id(&project, &head, &name)?.as_deref() == Some(id),
+            "invalid canonical shot path"
+        );
+        Self::new(project, head, id.into(), name, true).map(Some)
+    }
+
+    pub fn path(&self) -> PathBuf {
+        self.project.root.join(&self.name)
+    }
+
+    /// Hold across a save and its publication, never across GPU work.
+    pub fn begin_save(self, origin: &Path, loaded: Option<&str>) -> Result<Save> {
+        let lease = lock(&self.project)?;
+        let index = read(&self.project)?;
+        let dest = checked(&self.project, &self.name)?;
+        if let Some(slot) = index.get(&self.shot) {
+            let canonical = checked(&self.project, &slot.current.path)?;
+            let origin_name = Self::find(origin)?
+                .filter(|s| s.project.root == self.project.root)
+                .map(|s| s.name);
+            ensure!(
+                origin_name.as_ref() == Some(&slot.current.path),
+                "stale scene: reopen {} before saving",
+                canonical.display()
+            );
+            ensure!(
+                loaded.is_none_or(|h| h == slot.current.blake3)
+                    && digest(&self.project, &slot.current.path)? == slot.current.blake3,
+                "scene superseded in another session: reopen {}",
+                canonical.display()
+            );
+            ensure!(
+                dest == canonical
+                    || (!dest.try_exists()? && !slot.history.contains_key(&self.name)),
+                "refusing to promote historical scene; open {} or use ba edit resolve {} --source PATH",
+                canonical.display(),
+                self.shot
+            );
+        }
+        Ok(Save {
+            scene: self,
+            index,
+            _lease: lease,
+        })
+    }
+
+    pub fn check(&self, loaded: Option<&str>, live: Option<&Inputs>) -> Result<Value> {
+        let _guard = lock(&self.project)?;
+        self.inspect(loaded, live)
+    }
+
+    fn inspect(&self, loaded: Option<&str>, live: Option<&Inputs>) -> Result<Value> {
+        let index = read(&self.project)?;
+        let actual = digest(&self.project, &self.name)?;
+        let mut result = json!({"shot":self.shot,"blake3":actual});
+        let slot = index.get(&self.shot);
+        ensure!(
+            !self.by_id || slot.is_some(),
+            "lost canonical source for {}",
+            self.shot
+        );
+        if let Some(slot) = slot {
+            let pin = &slot.current;
+            let canonical = checked(&self.project, &pin.path)?;
+            result["canonical_path"] = json!(canonical);
+            let reason = if self.name != pin.path {
+                Some("superseded_by_newer_canonical")
+            } else if actual != pin.blake3 {
+                Some("canonical_hash_changed")
+            } else if loaded.is_some_and(|h| h != actual) {
+                Some("superseded_in_memory")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                result["stale_scene"] = json!({"shot":self.shot,"opened":self.path(),"canonical":canonical,"reason":reason,"fix_hint":format!("Open {} with session.open --path {} before editing or rendering.",canonical.display(),self.shot)});
+                ensure!(
+                    !self.by_id,
+                    "canonical source changed: {}; restore the verified file",
+                    canonical.display()
+                );
+            }
+            if self.by_id {
+                result["resolved_shot"] = json!(self.shot);
+            }
+        }
+        let pin = slot.and_then(|s| {
+            if s.current.path == self.name {
+                Some(&s.current)
+            } else {
+                s.history.get(&self.name)
+            }
+        });
+        let warnings = if let Some(inputs) = live {
+            // Only the exposures this render will read. Preserve the saved
+            // hashes even if a linked ID dropped out of Main on a failed load.
+            let mut deps = Dependencies::capture(&self.project, inputs, false)?;
+            for cache in &mut deps.caches {
+                cache.recipe = None;
+            }
+            if let Some(source) = pin {
+                deps.retain_pins(&source.dependencies);
+                deps.libraries.extend(source.dependencies.libraries.clone());
+            }
+            deps.warnings(&self.project, &self.shot, None)
+        } else {
+            pin.map(|s| s.dependencies.warnings(&self.project, &self.shot, None))
+                .unwrap_or_default()
+        };
+        if !warnings.is_empty() {
+            result["source_warnings"] = json!(warnings);
+        }
+        Ok(result)
+    }
+
+    pub fn repair(&self, dir: &str, inputs: &Inputs) -> Result<Option<Repair>> {
+        if std::env::var_os("BAKU_NO_AUTO_BAKE").is_some_and(|s| s == "1") {
+            return Ok(None);
+        }
+        let key = blake3::hash(dir.to_lowercase().as_bytes());
+        let lease = ba_frames::lock(&checked(
+            &self.project,
+            &format!(".baku-edit/fluid-{key}.lock"),
+        )?)?;
+        let index = read(&self.project)?;
+        let Some(source) = index.get(&self.shot).map(|s| &s.current) else {
+            return Ok(None);
+        };
+        if source.path != self.name || source.blake3 != digest(&self.project, &self.name)? {
+            return Ok(None);
+        }
+        let Some(recipe) = source
+            .dependencies
+            .caches
+            .iter()
+            .find(|c| c.dir == dir)
+            .and_then(|c| c.recipe.clone())
+        else {
+            return Ok(None);
+        };
+        ensure!(
+            safe_recipe(&recipe.config)
+                && recipe.blake3 == crate::blob::content_id(&recipe.config)?,
+            "invalid pinned fluid recipe"
+        );
+        let path = checked(&self.project, dir)?;
+        ensure!(
+            !dir.starts_with('.') && !matches!(dir.split('/').next(), Some("history" | "masters")),
+            "reserved cache directory"
+        );
+        let mut end = 0;
+        for input in &inputs.caches {
+            let raw = if input.path.ends_with("sequence.json") {
+                input.path.parent().context("cache path")?
+            } else {
+                &input.path
+            };
+            if local_name(&self.project, raw)? == dir {
+                end = end.max(input.frames.iter().copied().max().unwrap_or(0));
+            }
+        }
+        ensure!((1..=1_048_574).contains(&end), "invalid auto-bake range");
+        if !self.check(None, Some(inputs))?["source_warnings"]
+            .as_array()
+            .is_some_and(|warnings| {
+                warnings
+                    .iter()
+                    .any(|w| w["path"] == dir && w["auto_bake"] == true)
+            })
+        {
+            return Ok(None);
+        }
+        Ok(Some(Repair {
+            _lease: lease,
+            path,
+            recipe,
+            end,
+            source: source.blake3.clone(),
+        }))
+    }
+
+    /// A late render may seed a new shot but can never move an existing pin.
+    pub fn rendered(&self, inputs: &Inputs, hash: &str) -> Result<()> {
+        let _guard = lock(&self.project)?;
+        let mut index = read(&self.project)?;
+        if !index.contains_key(&self.shot) {
+            ensure!(
+                digest(&self.project, &self.name)? == hash,
+                "source changed during render"
+            );
+            self.record(&mut index, inputs, false)?;
+        }
+        Ok(())
+    }
+
+    fn record(&self, index: &mut Index, inputs: &Inputs, copy: bool) -> Result<()> {
+        let mut source = Source {
+            path: self.name.clone(),
+            blake3: digest(&self.project, &self.name)?,
+            dependencies: Dependencies::capture(&self.project, inputs, true)?,
+        };
+        if let Some(slot) = index.get_mut(&self.shot) {
+            if copy && self.name != slot.current.path {
+                slot.history.insert(self.name.clone(), source);
+                return write(&self.project, index);
+            }
+            // Explicit saves accept the scene's current dependencies. A
+            // missing cache retains the recipe needed to recover it.
+            for cache in &mut source.dependencies.caches {
+                if cache.recipe.is_none() {
+                    cache.recipe = slot
+                        .current
+                        .dependencies
+                        .caches
+                        .iter()
+                        .find(|c| c.dir == cache.dir)
+                        .and_then(|c| c.recipe.clone());
+                }
+            }
+            let old = std::mem::replace(&mut slot.current, source);
+            if old.path != self.name {
+                slot.history.insert(old.path.clone(), old);
+            }
+        } else {
+            index.insert(
+                self.shot.clone(),
+                Shot {
+                    current: source,
+                    history: BTreeMap::new(),
+                },
+            );
+        }
+        write(&self.project, index)
+    }
+}
+
+pub struct Save {
+    scene: Scene,
+    index: Index,
+    _lease: File,
+}
+
+pub struct Repair {
+    _lease: File,
+    path: PathBuf,
+    recipe: Recipe,
+    source: String,
+    pub end: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct BakeTarget(Project, PathBuf);
+impl BakeTarget {
+    pub fn validate(&self) -> Result<()> {
+        self.0.verify_root()?;
+        self.0.local(self.1.clone())?;
+        Ok(())
+    }
+}
+
+impl Repair {
+    pub fn target(&self, scene: &Scene) -> BakeTarget {
+        BakeTarget(scene.project.clone(), self.path.clone())
+    }
+    pub fn destination(&self) -> &Path {
+        &self.path
+    }
+    pub fn config(&self) -> &Value {
+        &self.recipe.config
+    }
+
+    pub fn publish(self, scene: &Scene, inputs: &Inputs) -> Result<()> {
+        let p = &scene.project;
+        let _lease = lock(p)?;
+        let mut index = read(p)?;
+        let slot = index.get_mut(&scene.shot).context("lost shot")?;
+        ensure!(
+            slot.current.path == scene.name
+                && slot.current.blake3 == self.source
+                && digest(p, &scene.name)? == self.source,
+            "shot changed during auto-bake"
+        );
+        let dir = local_name(p, &self.path)?;
+        for old in slot
+            .current
+            .dependencies
+            .caches
+            .iter_mut()
+            .filter(|c| c.dir == dir)
+        {
+            for input in &inputs.caches {
+                // The solve replaces the whole prefix, including frames that
+                // weren't requested in this call. GPU output needn't be
+                // byte-identical across bakes.
+                let mut prefix = input.clone();
+                prefix.frames = (1..=self.end).collect();
+                let fresh = cache(p, &prefix, true)?;
+                if fresh.dir == dir
+                    && fresh
+                        .expected
+                        .iter()
+                        .any(|n| old.expected.binary_search(n).is_ok())
+                {
+                    ensure!(
+                        fresh.expected.iter().all(|n| fresh.frames.contains_key(n)),
+                        "incomplete auto-bake"
+                    );
+                    old.through = fresh.through;
+                    old.frames.extend(fresh.frames);
+                }
+            }
+        }
+        write(p, &index)
+    }
+}
+
+impl Save {
+    pub fn validate(&self, inputs: &Inputs) -> Result<()> {
+        Dependencies::capture(&self.scene.project, inputs, false)?;
+        Ok(())
+    }
+    pub fn publish(self, inputs: &Inputs) -> Result<Value> {
+        self.publish_as(inputs, false)
+    }
+    pub fn publish_as(mut self, inputs: &Inputs, copy: bool) -> Result<Value> {
+        self.scene.record(&mut self.index, inputs, copy)?;
+        self.scene.inspect(None, None)
+    }
+}
+
+impl Project {
+    pub fn resolve_source(&self, id: &str, source: Option<&str>) -> Result<Value> {
+        let _guard = lock(self)?;
+        let mut index = read(self)?;
+        let slot = index
+            .get_mut(id)
+            .context("no recorded scene for this shot")?;
+        let head: Value = serde_json::from_slice(&self.read_scoped("project.json", LIMIT)?)?;
+        let name = source.unwrap_or(&slot.current.path);
+        checked(self, name)?;
+        ensure!(
+            shot_id(self, &head, name)?.as_deref() == Some(id),
+            "source outside shot"
+        );
+        let pin = if name == slot.current.path {
+            &slot.current
+        } else {
+            slot.history.get(name).context("not a recorded source")?
+        };
+        ensure!(
+            pin.path == name && digest(self, name)? == pin.blake3,
+            "source changed since recording"
+        );
+        let receipt =
+            json!({"resolved_shot":id,"canonical_path":self.root.join(name),"blake3":pin.blake3});
+        if let Some(name) = source
+            && name != slot.current.path
+        {
+            let prior = slot.history.remove(name).context("unknown source")?;
+            let old = std::mem::replace(&mut slot.current, prior);
+            slot.history.insert(old.path.clone(), old);
+            write(self, &index)?;
+        }
+        Ok(receipt)
+    }
+
+    pub fn source_report(&self) -> Result<Value> {
+        let _guard = checked(self, INDEX)?
+            .try_exists()?
+            .then(|| lock(self))
+            .transpose()?;
+        let index = read(self)?;
+        let paths: BTreeSet<_> = index
+            .values()
+            .flat_map(|s| s.current.dependencies.libraries.keys().map(String::as_str))
+            .collect();
+        let shared: BTreeMap<_, _> = paths
+            .into_par_iter()
+            .map(|path| (path, digest(self, path).ok()))
+            .collect();
+        let issues: Vec<Value> = index
+            .par_iter()
+            .flat_map_iter(|(shot, slot)| {
+                let pin = &slot.current;
+                let mut issues = pin.dependencies.warnings(self, shot, Some(&shared));
+                if digest(self, &pin.path).ok().as_ref() != Some(&pin.blake3) {
+                    issues.push(
+                        json!({"shot":shot,"reason":"missing_or_changed_scene","path":pin.path}),
+                    );
+                }
+                issues
+            })
+            .collect();
+        Ok(json!({"shots_checked":index.len(),"source_warnings":issues}))
+    }
+}

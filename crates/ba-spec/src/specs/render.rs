@@ -156,6 +156,10 @@ fn bloom_schema() -> Value {
     })
 }
 
+fn auto_bake_schema() -> Value {
+    json!({"type":"boolean","description":"Rebuild missing or changed .bfluid frames from the shot's pinned recipe. On by default except for wireframe and workbench. BAKU_NO_AUTO_BAKE=1 always disables solves."})
+}
+
 fn strict_warnings_schema() -> Value {
     json!({
         "type": "boolean", "default": false,
@@ -374,6 +378,7 @@ pub fn specs() -> Vec<CommandSpec> {
             params_schema: json!({
                 "type": "object",
                 "properties": {
+                    "auto_bake":auto_bake_schema(),
                     "frame": {"type": "integer", "description": "Frame to render. Defaults to scene.frame_current."},
                     "strict_warnings": strict_warnings_schema(),
                     "preset": preset_schema(),
@@ -474,6 +479,7 @@ pub fn specs() -> Vec<CommandSpec> {
             params_schema: json!({
                 "type": "object",
                 "properties": {
+                    "auto_bake":auto_bake_schema(),
                     "detail": crate::detail_param("render timings, the tile layout, sheet statistics, the shot report and the rest of the cache report; the path, preview, the cells.json sidecar, source, size, grid, frames, cache counts and warnings stay."),
                     "isolate":isolate_schema(),
                     "targets":{"type":"array","minItems":1,"maxItems":512,"items":{"type":"string","minLength":1},"description":"One temporary perspective per named scene object, framed on its evaluated world bounds at the current frame. Alternative to views, images, shots or frame selection."},
@@ -659,6 +665,7 @@ pub fn specs() -> Vec<CommandSpec> {
             params_schema: json!({
                 "type": "object",
                 "properties": {
+                    "auto_bake":auto_bake_schema(),
                     "frame_start": {"type": "integer", "description": "First frame. Defaults to scene.frame_start."},
                     "frame_end": {"type": "integer", "description": "Last frame. Defaults to scene.frame_end."},
                     "frame_step": {"type": "integer", "minimum": 1, "maximum": 1048574, "default": 1, "description": "Stride between rendered frames."},

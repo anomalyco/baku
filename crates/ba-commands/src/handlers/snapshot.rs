@@ -292,6 +292,7 @@ pub fn save(
             // The scene's trust travels with the scene: snapshot.restore puts it back through
             // engine.freestyle_set_allow_scripts instead of inheriting the process's current bit.
             freestyle_scripts_trusted: state.freestyle_scripts_trusted,
+            loaded_source: state.loaded_source.clone(),
             id_digest,
             file_seq: state.files.next_seq(),
         },
@@ -369,6 +370,13 @@ fn restore_to(
         .get(name)
         .is_some_and(|meta| meta.freestyle_scripts_trusted);
     state.freestyle_scripts_trusted = trusted;
+    state.loaded_source = state
+        .snapshots
+        .get(name)
+        .and_then(|s| s.loaded_source.clone());
+    if let Some(source) = &mut state.loaded_source {
+        source.file = prev_fp.clone().into();
+    }
     engine.freestyle_set_allow_scripts(trusted);
 
     state.current_snapshot = Some(name.to_string());

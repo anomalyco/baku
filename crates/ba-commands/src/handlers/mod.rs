@@ -33,6 +33,7 @@ pub mod script_fs;
 pub mod script_modules;
 pub mod session;
 pub mod snapshot;
+mod source;
 pub mod spatial;
 #[cfg(test)]
 mod spec_defaults;

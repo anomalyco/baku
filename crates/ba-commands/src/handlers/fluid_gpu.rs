@@ -240,6 +240,7 @@ pub struct CacheDirs {
     pub bfluid_dir: Option<PathBuf>,
     /// Layered sequence root (read by the two playback actions).
     pub sequence_dir: Option<PathBuf>,
+    pub(crate) repair: Option<ba_edit::lineage::BakeTarget>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -1508,9 +1509,47 @@ pub fn run_gpu_fluid_bake(
 
     if root.is_some() {
         let dir = if has_mesh { sample_mesh } else { sample_vdb };
+        // A repair may request only frame one of a much longer approved
+        // sequence. Replace just that prefix, preserving the original range,
+        // recipe identity and authenticated samples beyond the request.
+        if let (Some(target), Some(dest)) = (&dirs.repair, mesh_dir) {
+            target.validate().map_err(super::source::error)?;
+            if dest.join(MANIFEST).is_file() {
+                let mut prior = Sequence::open(dest).map_err(fluid_error)?;
+                if prior.frame_end > sequence.frame_end {
+                    if prior.frame_start != sequence.frame_start
+                        || prior.output.stride != sequence.output.stride
+                        || prior.layers.keys().ne(sequence.layers.keys())
+                    {
+                        return Err(validation(
+                            "Fluid recipe changed",
+                            "Save the new take before rendering.",
+                        ));
+                    }
+                    for (layer, frames) in sequence.layers {
+                        let samples = prior.layers.get_mut(&layer).expect("matching layers");
+                        for (dest, fresh) in samples.iter_mut().zip(frames) {
+                            *dest = fresh;
+                        }
+                    }
+                    sequence = prior;
+                }
+            }
+        }
         sequence
             .seal(dir.expect("a staged cache root"))
             .map_err(fluid_error)?;
+        if dirs.repair.is_none()
+            && objects.is_empty()
+            && first_frame == 1
+            && layers.contains(&Layer::Liquid)
+            && let (Some(dest), Some(stage)) = (bfluid_dir.as_deref(), staged_mesh.as_ref())
+            && let Some(config) =
+                ba_edit::lineage::solve_recipe(dest, gpu_fluid).map_err(super::source::error)?
+        {
+            ba_frames::json(&stage.path().join("baku.recipe.json"), &config)
+                .map_err(super::source::error)?;
+        }
     }
     for (staged, dest) in [
         (staged_mesh.as_ref(), mesh_dir),
@@ -1524,6 +1563,9 @@ pub fn run_gpu_fluid_bake(
     }
     let (published, volume_object, publish_start) =
         crate::file_rollback::publication(ctx, |ctx, tracked| {
+            if let Some(repair) = &dirs.repair {
+                repair.validate().map_err(super::source::error)?;
+            }
             for (_, path) in &map_batch.staged {
                 if crate::file_rollback::file_identity(path).is_some_and(|(_, _, n)| n > 1) {
                     return Err(validation(
@@ -3623,6 +3665,7 @@ mod tests {
             vdb_dir: Some(PathBuf::from("/work/run/vdb")),
             bfluid_dir: None,
             sequence_dir: None,
+            repair: None,
         };
         let plan = gpu_fluid_plan(
             "/tmp/hero.blend",

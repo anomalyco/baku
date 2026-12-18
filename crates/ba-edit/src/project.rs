@@ -430,7 +430,16 @@ impl Project {
     }
 
     pub(crate) fn stored_head(&self) -> Result<Summary> {
-        self.load_local(&self.document(), HEAD_LIMIT)
+        // Local policy is independent of the revision hash and survives undo.
+        let data = self.read_local(&self.document(), HEAD_LIMIT)?;
+        if let Ok(head) = serde_json::from_slice(&data) {
+            return Ok(head);
+        }
+        let mut doc: serde_json::Value = serde_json::from_slice(&data)?;
+        if let Some(policy) = doc.as_object_mut().and_then(|v| v.remove("canonical_lock")) {
+            ensure!(policy.is_boolean(), "canonical_lock must be boolean");
+        }
+        Ok(serde_json::from_value(doc)?)
     }
 
     fn record(&self, revision: u64) -> Result<Record> {
@@ -527,7 +536,7 @@ impl Project {
             head = step.head;
         }
         if saved != head.revision && self.meter_budget.is_none() {
-            ba_frames::atomic(&self.document(), &Self::encode_head(&head)?)?;
+            ba_frames::atomic(&self.document(), &self.encode_head(&head)?)?;
         }
         Ok(head)
     }
@@ -641,8 +650,20 @@ impl Project {
         })
     }
 
-    fn encode_head(head: &Summary) -> Result<Vec<u8>> {
-        let data = serde_json::to_vec_pretty(head)?;
+    fn encode_head(&self, head: &Summary) -> Result<Vec<u8>> {
+        let mut data = serde_json::to_vec_pretty(head)?;
+        if self.document().try_exists()? {
+            #[derive(Deserialize)]
+            struct Policy {
+                canonical_lock: Option<bool>,
+            }
+            let policy: Policy = self.load_local(&self.document(), HEAD_LIMIT)?;
+            if let Some(value) = policy.canonical_lock {
+                let mut doc = serde_json::to_value(head)?;
+                doc["canonical_lock"] = value.into();
+                data = serde_json::to_vec_pretty(&doc)?;
+            }
+        }
         ensure!(data.len() <= HEAD_LIMIT, "project head exceeds byte limit");
         Ok(data)
     }
@@ -653,7 +674,7 @@ impl Project {
             "revision already committed"
         );
         // Do not install metadata a subsequent bounded read would reject.
-        let head = Self::encode_head(&record.head)?;
+        let head = self.encode_head(&record.head)?;
         let prepared = serde_json::to_vec_pretty(&record)?;
         ensure!(
             prepared.len() <= RECORD_LIMIT,

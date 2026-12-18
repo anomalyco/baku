@@ -323,6 +323,7 @@ fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
     ctx.engine
         .file_reset(reset.width, reset.height, reset.samples, reset.fps)
         .map_err(map_shim_err)?;
+    ctx.state.loaded_source = None;
     init_scene_device(ctx.engine, ctx.config)?;
     if reset.clear_snapshots {
         ctx.state.clear_snapshots();
@@ -379,6 +380,8 @@ fn live_object_count(ctx: &CommandContext<'_>) -> Result<usize, CommandError> {
 fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     // Already home-expanded by HandlerRegistry::dispatch.
     let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let (resolved, report) = super::source::open(ctx, path)?;
+    let path = resolved.as_str();
     let run_scripts = params
         .get("run_scripts")
         .and_then(|v| v.as_bool())
@@ -459,7 +462,9 @@ fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
     ctx.state.freestyle_scripts_trusted = run_scripts;
     ctx.engine.freestyle_set_allow_scripts(run_scripts);
     let mut result = json!({"path": path, "object_count": objects, "dirty": false});
+    super::source::attach(&mut result, report);
     let Some(prior) = prior else {
+        super::source::loaded(ctx, &result);
         // A plain open: the file is loaded, nothing ran, and the session is clean.
         crate::set_dirty_override(Some(false));
         return Ok(result);
@@ -478,6 +483,7 @@ fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
             result["object_count"] = json!(object_count);
             result["filepath"] = json!((!filepath.is_empty()).then_some(filepath));
             result["dirty"] = json!(dirty);
+            super::source::loaded(ctx, &result);
             crate::set_dirty_override(Some(dirty));
             Ok(result)
         }
@@ -588,6 +594,7 @@ fn rollback_open(
 fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     // Already home-expanded by HandlerRegistry::dispatch.
     let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let save = super::source::before_save(ctx, Path::new(path))?;
     let copy = params
         .get("copy")
         .and_then(|v| v.as_bool())
@@ -596,17 +603,21 @@ fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         .get("compress")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    if let Some(parent) = Path::new(path).parent() {
+    let dest = save
+        .as_ref()
+        .map_or(Path::new(path), |(_, dest)| dest.as_path());
+    if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let bytes = ctx
         .engine
-        .file_save(Path::new(path), copy, compress)
+        .file_save(dest, copy, compress)
         .map_err(map_shim_err)?;
     // Save Copy doesn't update the open file. Autopack can change what
     // lives in memory even when no edit preceded the save.
     ctx.state.dirty = copy && (ctx.state.dirty || crate::mirror::may_autopack(ctx.engine));
     let mut result = json!({"path": path, "bytes": bytes});
+    super::source::saved(ctx, save, copy, &mut result);
     if let Some(problems) = crate::handlers::scene::problems(reopen_loss_issues(ctx), None) {
         result["problems"] = problems;
     }

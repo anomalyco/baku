@@ -88,6 +88,13 @@ fn refuse_extension_store_write(
 ) -> Result<(), CommandError> {
     let key = crate::file_rollback::file_key(full)
         .map_err(|e| invalid(format!("fs.{op} '{path}': {e}")))?;
+    for candidate in [full, key.as_path()] {
+        if ba_edit::lineage::managed(candidate).map_err(super::source::error)? {
+            return Err(invalid(format!(
+                "fs.{op} '{path}': edit sources and project state are managed; use session.save or ba edit."
+            )));
+        }
+    }
 
     // 1. Check both lexical path and fully resolved target path (catches directory symlinks
     //    like `store -> .baku/extensions` and leaf symlinks to `baku.extensions.lock`).

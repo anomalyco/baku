@@ -14,7 +14,7 @@ use std::{
 mod import;
 pub(crate) use import::version;
 mod render;
-pub use render::{frame_lock, register_render, render_lock};
+pub use render::{frame_lock, mark_delivery, register_render, render_lock};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", deny_unknown_fields)]
@@ -52,11 +52,11 @@ pub struct DiskTake {
     movie: bool,
 }
 
-fn component(name: &str) -> bool {
+pub(crate) fn component(name: &str) -> bool {
     valid_id(name).is_ok() && !name.contains(['/', '\\', ':']) && !matches!(name, "." | "..")
 }
 
-fn relative(path: &Path) -> Result<String> {
+pub(crate) fn relative(path: &Path) -> Result<String> {
     Ok(path
         .to_str()
         .context("non-UTF8 path")?
@@ -423,6 +423,10 @@ impl Project {
             let sealed = crate::parallel::map(new.len(), workers, |i| {
                 let d = new[i];
                 Ok(self.read_delivery(&d.path).and_then(|_delivery| {
+                    ensure!(
+                        !self.degraded_marker(&d.path)?.try_exists()?,
+                        "stale source; render the canonical shot before syncing"
+                    );
                     let current = self.probe(&t, &d.shot, None, &d.path, false)?;
                     ensure!(
                         current.complete && current.available == d.available,

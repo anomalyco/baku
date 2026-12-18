@@ -588,6 +588,11 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         let queued = meter.slot_wait();
         let compiled = meter.kernel_compile();
         let result = before_step().and_then(|()| {
+            let save = match &output {
+                Some(output) if key == "save" => super::source::before_save(ctx, &output.path)?,
+                _ => None,
+            };
+            ctx.state.staging_save = key == "save" && output.is_some();
             let mut run = || {
                 let value = gpu::with_admission_wait(Arc::clone(&meter), || {
                     handlers.run(&request, ctx.engine, ctx.state, ctx.config, ctx.registry)
@@ -597,10 +602,16 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                 }
                 Ok(value)
             };
-            match output {
+            let published = match output {
                 Some(output) => output.publish(|_| run()),
                 None => run(),
+            };
+            ctx.state.staging_save = false;
+            let mut value = published?;
+            if key == "save" {
+                super::source::saved(ctx, save, false, &mut value);
             }
+            Ok(value)
         });
         match result {
             Ok(mut value) => {
@@ -671,6 +682,12 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                                     | "stats"
                                     | "reference"
                                     | "warnings"
+                                    | "source_warnings"
+                                    | "stale_scene"
+                                    | "canonical_path"
+                                    | "auto_baked"
+                                    | "auto_bake_skipped"
+                                    | "stale_dependencies"
                                     | "problems"
                                     | "trials_omitted"
                                     | "elapsed_ms"
@@ -1931,6 +1948,7 @@ if (ba.mesh && ba.mesh.from_buffers) {
         location: Option<LocationEdit>,
         prerun: Option<std::path::PathBuf>,
         prerun_filepath: Option<String>,
+        prerun_source: Option<crate::state::LoadedSource>,
         prerun_dirty: Option<bool>,
         prerun_inputs: Option<crate::render_inputs::InputSnapshot>,
         /// The scene's Freestyle trust before the run: a rollback restores the scene's own
@@ -2063,6 +2081,7 @@ if (ba.mesh && ba.mesh.from_buffers) {
             save_scene_file(ctx, &path)?;
             run.prerun = Some(path);
             run.prerun_filepath = Some(ctx.engine.file_path());
+            run.prerun_source = ctx.state.loaded_source.clone();
             run.prerun_dirty = Some(ctx.state.dirty);
             run.prerun_trust = Some(ctx.state.freestyle_scripts_trusted);
         }
@@ -2308,6 +2327,7 @@ if (ba.mesh && ba.mesh.from_buffers) {
                     {
                         failures.push(err.message);
                     }
+                    ctx.state.loaded_source = run.prerun_source.take();
                     if let Some(inputs) = run.prerun_inputs.take() {
                         match inputs.restore() {
                             Ok(restored) => ctx.state.inputs = restored,
@@ -6536,6 +6556,23 @@ if (ba.mesh && ba.mesh.from_buffers) {
                 "This is a wiring gap, not a scene problem: the operator's metadata exists but its body does not. Report it.",
             )
             .with_details(json!({"op": canonical})));
+        }
+        if matches!(
+            canonical.as_str(),
+            "wm.open_mainfile" | "wm.save_mainfile" | "wm.save_as_mainfile"
+        ) {
+            let path = args["filepath"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| ctx.engine.file_path());
+            let path = crate::expand_path(&path, &ctx.engine.file_path())?;
+            if ba_edit::lineage::managed(std::path::Path::new(&path))
+                .map_err(crate::handlers::source::error)?
+            {
+                return Err(crate::handlers::source::error(
+                    "Use ba.session.open or ba.session.save for a tracked shot.",
+                ));
+            }
         }
         let outcome: Value = if renders_on_gpu(&canonical) && crate::render_executor::enabled() {
             if !matches!(canonical.as_str(), "object.bake" | "object.bake_image") {

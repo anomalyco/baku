@@ -299,7 +299,15 @@ fn transform_defaults(obj: &mut Map<String, Value>) {
 }
 
 fn contact_sheet(obj: &mut Map<String, Value>, params: &Value) {
-    const KEEP: [&str; 14] = [
+    const KEEP: [&str; 22] = [
+        "stale_dependencies",
+        "auto_bake_skipped",
+        "stale_scene",
+        "source_warnings",
+        "canonical_path",
+        "blake3",
+        "shot",
+        "auto_baked",
         "device_fallback_reason",
         "path",
         "preview",

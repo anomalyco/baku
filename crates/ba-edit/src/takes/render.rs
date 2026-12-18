@@ -87,6 +87,26 @@ pub fn register_render(output: &Path, frames: &[i32]) -> Option<Value> {
     register(output, frames).ok()
 }
 
+/// A degraded delivery must not re-enter the edit via a subsequent sync.
+/// Call with the same delivery lease used by register_render.
+pub fn mark_delivery(output: &Path, degraded: bool) -> Result<()> {
+    let still = output.is_file();
+    let dir = if still {
+        output.parent().context("missing parent")?
+    } else {
+        output
+    };
+    let Target { project, .. } = target(dir, still.then_some(output))?;
+    let path = relative(output.canonicalize()?.strip_prefix(&project.root)?)?;
+    let marker = project.degraded_marker(&path)?;
+    if degraded {
+        ba_frames::atomic(&marker, b"source warnings")?;
+    } else if marker.try_exists()? {
+        std::fs::remove_file(marker)?;
+    }
+    Ok(())
+}
+
 fn register(output: &Path, frames: &[i32]) -> Result<Value> {
     let still = output.is_file();
     let parent = if still {
@@ -169,6 +189,11 @@ fn register(output: &Path, frames: &[i32]) -> Result<Value> {
 }
 
 impl Project {
+    pub(super) fn degraded_marker(&self, path: &str) -> Result<std::path::PathBuf> {
+        let key = blake3::hash(path.to_lowercase().as_bytes());
+        self.local(self.state.join(format!("delivery-{key}.stale")))
+    }
+
     fn delivery_lock(&self, dir: &str) -> Result<std::path::PathBuf> {
         let key = blake3::hash(dir.to_lowercase().as_bytes());
         self.local(self.state.join(format!("delivery-{key}.lock")))

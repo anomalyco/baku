@@ -683,7 +683,7 @@ impl McpServer {
         } else {
             name
         };
-        let (spec, arguments) = if name == "ba_exec" {
+        let (spec, mut arguments) = if name == "ba_exec" {
             let envelope = args
                 .and_then(Value::as_object)
                 .ok_or_else(|| ProtocolError::invalid_params("Expected {command, params}"))?;
@@ -735,6 +735,14 @@ impl McpServer {
             )
         };
         let command = spec.name.clone();
+        if command == "session.open"
+            && let Some(root) = &self.edit
+            && let Some(id) = arguments["path"].as_str()
+            && !id.contains(['/', '\\', ':'])
+            && !matches!(id, "" | "." | "..")
+        {
+            arguments["path"] = json!(root.join(id));
+        }
         if self.stateless() {
             let original = &spec;
             let options = self.routing.as_ref().expect("modern router");

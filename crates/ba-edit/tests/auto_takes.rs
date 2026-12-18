@@ -440,3 +440,22 @@ fn raster_index_is_validated_and_source_swaps_rejected() -> Result<()> {
     assert_eq!(p.snapshot()?.revision, 1);
     Ok(())
 }
+
+#[test]
+fn degraded_delivery_cannot_be_picked_by_sync() -> Result<()> {
+    let (_tmp, p) = fixture()?;
+    let dir = p.directory().join("shots/hero/frames/stage");
+    image(&dir.join("frame_0001.png"), 127)?;
+    ba_edit::mark_delivery(&dir, true)?;
+    let sync = || {
+        request(
+            p.directory(),
+            json!({"action":"sync","args":{"pick_latest":true}}),
+        )
+    };
+    assert_eq!(sync()?["registered"], 0);
+    assert!(!p.snapshot()?.shots.contains_key("hero"));
+    ba_edit::mark_delivery(&dir, false)?;
+    assert_eq!(sync()?["registered"], 1);
+    Ok(())
+}

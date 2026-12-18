@@ -77,6 +77,8 @@ struct Inspect {
 }
 
 pub const ACTIONS: &[&str] = &[
+    "resolve",
+    "sync",
     "help",
     "init",
     "summary",
@@ -105,6 +107,7 @@ fn help() -> Value {
         "actions":{"init":"args: rate [p,q], canvas [w,h] or timeline",
             "summary":"project catalog; args?: scene or media ID for provenance",
             "sync":"register complete disk takes; args?: pick_latest (default false)",
+            "resolve":"shot → verified canonical source; optional source: a previously recorded project-relative .blend to restore",
             "get":"args?: sequence, range [start,end), cursor, shot, limit; or {audio: path} (alias: wav) for levels; or {mix:true} for cue and master settings; meter:true for stem levels; windows or step_ms for file/mix slices (help mix)",
             "apply":"rev, id, args: {ops:[...]} (atomic; replay by id)",
             "undo / redo":"rev, id → new project revision",
@@ -112,7 +115,7 @@ fn help() -> Value {
             "snapshot.diff":"args: name, other? (default current)",
             "deltas":"args: after (revision), limit?",
             "build":"rev? → verified masters/current.json; optional args.conform for images + audio (help conform)",
-            "verify":"rev?, stems? → published movie, AAC and beat checks",
+            "verify":"rev?, stems? → source, rig and fluid freshness, then published movie, AAC and beat checks",
             "sheet":"rev? → 16-frame contact sheet, cut ±2 and beat strips",
             "index":"args?: media ID for bin asset or step for master → peaks, keyframes and atlas"},
         "ops":["media.set","scene.set","timeline.add","timeline.select","timeline.remove","take.add","take.pick","clip.set","clip.remove","overlay.set","overlay.remove","slip","roll","beatcut","beat_grid","beat.set","chapter.set","stem.set","stem.remove","audio.set","grade.set","mastering.set","profiles.set","note.add"],
@@ -284,7 +287,23 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
                 pick_latest: bool,
             }
             let options: SyncArgs = from_value(args)?;
-            p.sync_takes(options.pick_latest, rev)
+            let mut synced = p.sync_takes(options.pick_latest, rev)?;
+            let report = p.source_report()?;
+            if report["shots_checked"] != 0 {
+                synced["sources"] = report;
+            }
+            Ok(synced)
+        }
+        "resolve" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Resolve {
+                shot: String,
+                source: Option<String>,
+            }
+            let opts: Resolve = from_value(args)?;
+            ensure!(rev.is_none(), "resolve uses the current project");
+            p.resolve_source(&opts.shot, opts.source.as_deref())
         }
         "get" | "edit.get" => {
             let mut args = args;
@@ -432,6 +451,19 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
             Ok(json!({"changes":p.deltas(changes.after,changes.limit.unwrap_or(4))?}))
         }
         "build" | "verify" => {
+            if action == "verify"
+                && args == empty()
+                && rev.is_none()
+                && !p.root.join("masters/current.json").try_exists()?
+            {
+                let report = p.source_report()?;
+                if report["shots_checked"] != 0 {
+                    let mut report = report;
+                    report["ok"] = json!(report["source_warnings"] == json!([]));
+                    report["master"] = json!("not_published");
+                    return Ok(report);
+                }
+            }
             let mut stems = None;
             let b = if action == "build" {
                 let rev = if args == empty() {

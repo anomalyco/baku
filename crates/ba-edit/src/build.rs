@@ -598,6 +598,11 @@ impl Project {
     }
 
     pub fn verify(&self, rev: Option<u64>) -> Result<Build> {
+        let report = self.source_report()?;
+        ensure!(
+            report["source_warnings"] == serde_json::json!([]),
+            "stale dependencies: {report}"
+        );
         let (t, mut b, dir) = self.published(rev)?;
         ensure!(
             overlay::Stack::resolve(self, &t)?.fingerprint()? == b.overlay_hash,

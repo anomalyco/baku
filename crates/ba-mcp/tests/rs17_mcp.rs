@@ -1878,6 +1878,24 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
                 }
                 continue;
             }
+            if matches!(
+                spec.name.as_str(),
+                "render.frame" | "render.sequence" | "render.contact_sheet"
+            ) && key == "auto_bake"
+            {
+                assert!(props.get(&key).is_none());
+                assert_ne!(schema["additionalProperties"], false);
+                assert_eq!(value["type"], "boolean");
+                assert!(value.get("default").is_none(), "preset-dependent default");
+                let mut args = json!({"auto_bake":false});
+                if spec.name == "render.sequence" {
+                    args["out_dir"] = json!("frames");
+                }
+                for contract in [&schema, &spec.params_schema] {
+                    assert!(validate_params(&args, contract).is_empty());
+                }
+                continue;
+            }
             if spec.name == "render.sequence" && key == "worker" {
                 assert!(props.get(&key).is_none());
                 assert_ne!(schema["additionalProperties"], false);

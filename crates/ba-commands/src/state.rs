@@ -15,6 +15,8 @@ pub const SNAPSHOTS_DIR: &str = "snapshots";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotMeta {
+    #[serde(default)]
+    pub(crate) loaded_source: Option<LoadedSource>,
     pub name: String,
     pub path: PathBuf,
     pub parent: Option<String>,
@@ -36,9 +38,19 @@ pub struct SnapshotMeta {
     pub file_seq: u64,
 }
 
+/// A post.save publishes a new source without changing Blender's filepath.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct LoadedSource {
+    pub file: PathBuf,
+    pub source: PathBuf,
+    pub hash: String,
+}
+
 pub struct SessionState {
     /// Render replicas publish files; the submitting session owns edit commits.
     pub render_replica: bool,
+    pub(crate) loaded_source: Option<LoadedSource>,
+    pub(crate) staging_save: bool,
     pub inputs: crate::render_inputs::Inputs,
     pub mirror: crate::mirror::Mirror,
     pub session_id: String,
@@ -116,6 +128,8 @@ impl SessionState {
         Self {
             session_id,
             render_replica: false,
+            loaded_source: None,
+            staging_save: false,
             started_at: Instant::now(),
             scratch_dir,
             #[cfg(feature = "script")]
@@ -303,6 +317,7 @@ impl SessionState {
                 "bytes": snapshot.bytes,
                 "objects": snapshot.objects,
                 "freestyle_scripts_trusted": snapshot.freestyle_scripts_trusted,
+                "loaded_source":snapshot.loaded_source,
                 "digest": digest_rows(&snapshot.id_digest),
                 "file_seq": snapshot.file_seq,
             }));
@@ -416,6 +431,13 @@ impl SessionState {
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 id_digest: digest_from_rows(&name, row.get("digest"))?,
+                loaded_source: row
+                    .get("loaded_source")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| e.to_string())?
+                    .flatten(),
                 // A park from a build without file rollback: the journal starts empty, at 0.
                 file_seq: row.get("file_seq").and_then(Value::as_u64).unwrap_or(0),
             };
@@ -850,6 +872,7 @@ mod tests {
             bytes: bytes.len() as u64,
             objects: 2,
             freestyle_scripts_trusted: state.freestyle_scripts_trusted,
+            loaded_source: state.loaded_source.clone(),
             id_digest,
             file_seq: 0,
         }
@@ -1032,6 +1055,7 @@ mod tests {
                 bytes: 7,
                 objects: 0,
                 freestyle_scripts_trusted: false,
+                loaded_source: None,
                 id_digest: BTreeMap::new(),
                 file_seq: 0,
             },

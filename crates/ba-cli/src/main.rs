@@ -169,6 +169,26 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         }
     };
 
+    // A bare shot ID belongs to the caller's project, even with a warm daemon.
+    if matches!(command, "session.open" | "session.save")
+        && let Some(id) = params["path"].as_str()
+        && !id.starts_with(['~', '/'])
+        && !std::path::Path::new(id).is_absolute()
+        && let Ok(path) = std::path::absolute(id)
+        && path
+            .ancestors()
+            .skip(1)
+            .any(|dir| dir.join("project.json").is_file())
+    {
+        params["path"] = Value::String(path.to_string_lossy().into_owned());
+    }
+    if matches!(
+        command,
+        "render.frame" | "render.sequence" | "render.contact_sheet"
+    ) && std::env::var_os("BAKU_NO_AUTO_BAKE").is_some_and(|v| v == "1")
+    {
+        params["auto_bake"] = Value::Bool(false);
+    }
     // Relative lint files belong to the invoking shell, even with a long-lived daemon.
     if command == "scene.lint" {
         for key in ["baseline", "save_baseline", "crops"] {

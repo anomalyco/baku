@@ -175,6 +175,10 @@ impl Output {
                 .filter(|s| !s.trim().is_empty() && !s.ends_with(['/', '\\']))
                 .ok_or_else(|| invalid("expected a file path"))?;
             let absolute = std::path::absolute(raw).map_err(|e| io_error(Path::new(raw), e))?;
+            // Check the edit boundary before destination() resolves aliases.
+            if !preview {
+                ba_edit::lineage::Scene::find(&absolute).map_err(super::super::source::error)?;
+            }
             destination(&absolute, params["root"].as_str())?
         };
         if preview {

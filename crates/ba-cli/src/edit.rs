@@ -21,7 +21,7 @@ Render scene handles to the shared store first.
 Stereo 48 kHz PCM24 stems include fades, automation and ducking before mastering.
 Each stem starts at record sample zero."#;
 const USAGE: &str = "Usage: ba edit <action> [flags]
-Actions: conform, init, summary, get (show), sync [--pick-latest], apply, undo, redo, snapshot.save, snapshot.restore,
+Actions: conform, init, summary, get (show), sync [--pick-latest], resolve SHOT [--source PROJECT_RELATIVE_BLEND], apply, undo, redo, snapshot.save, snapshot.restore,
   snapshot.diff, deltas, build, verify [--stems], sheet, index, export
 Flags: --gpu auto|true|false (build, conform, export), --project DIR|project.json (.), --rev N, --id KEY, --ops JSON|@FILE|-, --args JSON|@FILE|-,
   --rate NUM/DEN, --size WxH, --range START:END, --timeline JSON|@FILE|-, --limit N, --after N,
@@ -70,6 +70,7 @@ fn request(tokens: &[String]) -> Result<Option<(PathBuf, Value)>, CliError> {
     }
     let action = match action.as_str() {
         "sync" | "--sync" => "sync".to_string(),
+        "resolve" => action,
         "" | "help" | "-h" | "--help" => return Ok(None),
         "show" => "get".to_string(),
         "conform" => "build".to_string(),
@@ -78,6 +79,12 @@ fn request(tokens: &[String]) -> Result<Option<(PathBuf, Value)>, CliError> {
         other => return Err(bad(format!("unknown edit action '{other}'"))),
     };
     let mut flags = HashMap::new();
+    if action == "resolve"
+        && let Some(shot) = tokens.get(i).filter(|v| !v.starts_with('-'))
+    {
+        flags.insert("shot".to_string(), shot.clone());
+        i += 1;
+    }
     if action.starts_with("snapshot.")
         && let Some(label) = tokens.get(i).filter(|s| !s.starts_with('-'))
     {
@@ -148,6 +155,11 @@ fn request(tokens: &[String]) -> Result<Option<(PathBuf, Value)>, CliError> {
     });
     if action == "verify" && flags.remove("stems").is_some() {
         args["stems"] = json!(true);
+    }
+    if action == "resolve"
+        && let Some(source) = flags.remove("source")
+    {
+        args["source"] = json!(source);
     }
     if action == "sync" && flags.remove("pick-latest").is_some() {
         args["pick_latest"] = json!(true);
@@ -321,7 +333,11 @@ pub(crate) fn run(globals: &Globals, tokens: &[String]) -> i32 {
     match result {
         Ok(value) => {
             out::print_json(&value, globals.pretty);
-            0
+            if value["ok"] == false {
+                ba_mcp::result::EXIT_CHECK_FAILED
+            } else {
+                0
+            }
         }
         Err(error) => {
             out::print_error(&error, globals.pretty);

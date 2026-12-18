@@ -126,6 +126,28 @@ fn with_render_status(mut spec: CommandSpec) -> CommandSpec {
         else {
             continue;
         };
+        if matches!(
+            spec.name.as_str(),
+            "session.open"
+                | "session.save"
+                | "render.frame"
+                | "render.sequence"
+                | "render.contact_sheet"
+        ) {
+            for (key, kind) in [
+                ("canonical_path", "string"),
+                ("blake3", "string"),
+                ("shot", "string"),
+                ("resolved_shot", "string"),
+                ("stale_scene", "object"),
+                ("source_warnings", "array"),
+                ("stale_dependencies", "array"),
+                ("auto_bake_skipped", "string"),
+                ("auto_baked", "array"),
+            ] {
+                props.insert(key.into(), serde_json::json!({"type":kind}));
+            }
+        }
         if inspect {
             props.insert("render_input_error".into(),serde_json::json!({"type":"string","description":"Input inspection failed. Editing succeeded but GPU rendering is unavailable."}));
             continue;

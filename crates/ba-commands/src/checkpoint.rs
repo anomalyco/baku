@@ -168,6 +168,7 @@ fn save_into(
         // The scene's Freestyle trust is the scene's, not the process's: a parked session keeps
         // it, and a restore applies it instead of granting it.
         "freestyle_scripts_trusted": state.freestyle_scripts_trusted,
+        "loaded_source":state.loaded_source,
         "frame": identity.frame,
         "scene": identity.scene,
         "view_layer": identity.view_layer,
@@ -279,6 +280,13 @@ pub fn restore(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     engine.freestyle_set_allow_scripts(state.freestyle_scripts_trusted);
+    state.loaded_source = fields
+        .get("loaded_source")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .flatten();
     state.command_count = meta_u64(fields, "command_count")?;
     // Snapshot blobs, parents, order, current, sequence and digests, back under the new scratch dir.
     state.load_snapshots(dir, snapshots)?;

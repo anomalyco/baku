@@ -21,6 +21,7 @@ pub mod dsp;
 pub mod evidence;
 mod export;
 mod ingest;
+pub mod lineage;
 mod master;
 pub mod meter;
 pub mod mix;
@@ -41,7 +42,9 @@ mod resample;
 mod scoped;
 mod sound;
 mod takes;
-pub use takes::{DiskTake, PathOp, discover_takes, frame_lock, register_render, render_lock};
+pub use takes::{
+    DiskTake, PathOp, discover_takes, frame_lock, mark_delivery, register_render, render_lock,
+};
 pub mod time;
 mod window;
 

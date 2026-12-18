@@ -505,9 +505,17 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
         let advanced: &[&str] = match spec.name.as_str() {
             "scene.validate" => &["profile", "suppress"],
             "image.save" => &["raw", "bit_depth"],
-            "render.frame" => &["view", "strict_warnings", "bloom", "isolate"],
-            "render.contact_sheet" => &["views", "targets", "stats_overlay", "isolate"],
-            "render.sequence" => &["strict_warnings", "farm_calibration", "worker", "bloom"],
+            "render.frame" => &["view", "strict_warnings", "bloom", "isolate", "auto_bake"],
+            "render.contact_sheet" => {
+                &["views", "targets", "stats_overlay", "isolate", "auto_bake"]
+            }
+            "render.sequence" => &[
+                "strict_warnings",
+                "farm_calibration",
+                "worker",
+                "bloom",
+                "auto_bake",
+            ],
             "session.open" => &[
                 "no_default_extensions",
                 "disable_extension",
@@ -593,6 +601,28 @@ pub fn output_schema(spec: &CommandSpec) -> Value {
         props.remove("farm_ineligibility");
         props.remove("frame_reuse");
         props.remove("edit_take");
+        if matches!(
+            spec.name.as_str(),
+            "session.open"
+                | "session.save"
+                | "render.frame"
+                | "render.sequence"
+                | "render.contact_sheet"
+        ) {
+            for key in [
+                "canonical_path",
+                "blake3",
+                "shot",
+                "resolved_shot",
+                "stale_scene",
+                "source_warnings",
+                "stale_dependencies",
+                "auto_bake_skipped",
+                "auto_baked",
+            ] {
+                props.remove(key);
+            }
+        }
         if spec.name == "render.frame" {
             for key in [
                 "auto_camera",
