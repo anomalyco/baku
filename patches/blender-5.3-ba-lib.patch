@@ -16981,7 +16981,7 @@ new file mode 100644
 index 00000000..fac0d55e
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,825 @@
+@@ -0,0 +1,830 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -17801,6 +17801,11 @@ index 00000000..fac0d55e
 +                                 const char *type,
 +                                 void *user_data);
 +BA_API void ba_ccl_foreach_device(const char *device_type, ba_ccl_device_cb cb, void *ud);
++/* External GPU buffer import into Cycles (ba_ccl_bridge.cpp). */
++BA_API int ba_ccl_import_mesh_gpu(const void *input);
++BA_API int ba_ccl_import_pointcloud_gpu(const void *input);
++BA_API int ba_ccl_import_image_gpu(const void *input);
++BA_API int ba_ccl_release_external(void);
 +
 +#ifdef __cplusplus
 +}
