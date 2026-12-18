@@ -206,6 +206,7 @@ fn provision(role: Role) {
     if std::env::var_os(platform::ENV_RUNTIME_DIR).is_some()
         || std::env::var_os(platform::ENV_STATE_DIR).is_some()
         || std::env::var_os("BAKU_CONFIG").is_some()
+        || std::env::var_os("XDG_CONFIG_HOME").is_some()
     {
         return;
     }
@@ -312,6 +313,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                 && std::env::var_os(platform::ENV_RUNTIME_DIR).is_none()
                 && std::env::var_os(platform::ENV_STATE_DIR).is_none()
                 && std::env::var_os("XDG_CONFIG_HOME").is_none()
+                && std::env::var_os("BAKU_CONFIG").is_none()
             {
                 let _ = farm::service::uninstall(role.as_str());
             }

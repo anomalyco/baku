@@ -708,8 +708,8 @@ impl Home {
         json!({"role":"home","epoch":s.trust.epoch(),"workers":workers,"jobs":jobs,"reason":s.reason})
     }
 
-    /// The supervisor rechecks the persisted logical ID even for an existing
-    /// connection. A destroyed session name never reactivates its old grant.
+    /// Recheck the exact session binding and live peer grant even on an
+    /// existing connection, including after decoding a remote result.
     pub(crate) fn allowed(&self, s: &State, id: EndpointId, owner: Owner, run: &Run) -> bool {
         !run.cancel.is_cancelled()
             && run.direct.is_none_or(|target| target == owner)

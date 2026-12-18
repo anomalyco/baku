@@ -260,10 +260,18 @@ impl Trust {
         self.state.epoch
     }
 
-    /// Whether this installation has any live trust: a grant, a paired home or a pending pairing.
+    /// Installation lifetime (including upgrades) follows durable pairing,
+    /// not the subset of peers admitted in the currently selected state.
+    /// A pre-upgrade pairing can stay available for explicit re-hosting
+    /// without inheriting a named grant.
     pub fn active(&self) -> bool {
-        !self.peers().is_empty()
-            || self.state.invites.iter().any(InviteRecord::live)
+        self.state.peers.iter().any(|p| {
+            p.revoked_at.is_none()
+                && match self.role {
+                    Role::Home => !p.grants.is_empty(),
+                    Role::Worker => p.paired_at.is_some(),
+                }
+        }) || self.state.invites.iter().any(InviteRecord::live)
             || (self.role == Role::Worker && self.state.pending_home.is_some())
     }
 
