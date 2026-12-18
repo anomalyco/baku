@@ -943,7 +943,8 @@ fn apply_global(globals: &mut Globals, name: &str, value: Option<String>) -> Res
         }
         "token" => {
             if globals.token.as_ref().is_some_and(|prev| prev != &value) {
-                return Err(CliError::parse("conflicting --token values"));
+                return Err(CliError::parse("conflicting --token values")
+                    .with_hint("Pass --token only once."));
             }
             globals.token = Some(value);
         }
