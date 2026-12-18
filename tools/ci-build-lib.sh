@@ -21,7 +21,10 @@ install=$1
 src="${BA_CI_SRC:-${RUNNER_TEMP:?set BA_CI_SRC or RUNNER_TEMP}/src}"
 case "$(uname -s)" in
   Darwin) platform=macos_arm64 ;;
-  *) platform=linux_x64 ;;
+  *) case "$(uname -m)" in
+       aarch64) platform=linux_arm64 ;;
+       *)       platform=linux_x64 ;;
+     esac
 esac
 mkdir -p "$src"
 
@@ -31,7 +34,7 @@ echo "lib recipe key sha256 ${LIB_RECIPE_KEY:-not set (local build)}"
 [ ! -e "$src/blender" ] || { echo "Expected a clean $src/blender" >&2; exit 1; }
 libs="$src/blender/lib/$platform"
 
-if [ "$platform" = linux_x64 ]; then
+if [ "$platform" != macos_arm64 ]; then
   "$here/fetch-cycles-kernels.sh" "$src/blender-official"
   export PORTABLE_BLENDER_DIR="$src/blender-official"
 fi
