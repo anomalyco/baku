@@ -617,6 +617,8 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "  From the bottom-left origin, tangent_u and tangent_v default to +X and +Z; wind:[0,3]\n",
             "  blows into the front (-Y). Use curvature (signed radians about V) or a sampled chart:\n",
             "  {resolution:[nx,ny],points:[[x,y,z],...]} in world metres, U fastest, max 65x65.\n",
+            "  For macro, use a small shot patch and subdivisions:48. For Cycles shadow caustics,\n",
+            "  name both caustic_light and caustic_receiver (a separate diffuse backing).\n",
             "  Set glass_contact:true only against solid refractive glass; leave false for a transparent proxy.\n\n",
             "Terrain example (script.run, metres):\n",
             "  await ba.fluid.solve({preset:'water',frames:48,fps:24,layers:['shallow_water'],\n",

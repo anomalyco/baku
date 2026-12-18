@@ -137,7 +137,9 @@ fn basin_project(@builtin(global_invocation_id) gid: vec3<u32>) {
 // Keep the datum out of the difference, even on a road high above world zero.
 fn elevation(i: u32) -> f32 {
     let q = fields[p.dims.x*p.dims.y+i];
-    return q.x + p.shore.w*taper(q.w);
+    // The clearance ramp is a visibility guard, not a curved meniscus.
+    // Only the live, tapered elevation displaces the optical normal.
+    return q.x;
 }
 
 @compute @workgroup_size(128)

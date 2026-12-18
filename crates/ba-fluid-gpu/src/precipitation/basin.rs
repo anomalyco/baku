@@ -37,7 +37,7 @@ impl Params {
         // Keep a visible 80 micron film over the road, or one representable
         // step for scenes whose world-space datum has less precision.
         let collar = (p.road_z + 0.00008).max(p.road_z.next_up());
-        let lift = (0.48 * depth).min(0.0035);
+        let lift = (0.48 * depth).min(0.0006);
         Self {
             dims: [n, n, (n * n).div_ceil(128), 0],
             grid: [origin.x, origin.y, pitch.x, pitch.y],
@@ -77,6 +77,11 @@ fn distance(offset: Vec2, radius: Vec2, noise: f32) -> f32 {
 }
 
 impl Puddle {
+    pub(super) fn surface_z(&self) -> f32 {
+        let [_, _, collar, lift] = Params::new(self).shore;
+        collar + lift
+    }
+
     /// Derive the temporary solver definition. The bed is relative to
     /// `surface_z - base_depth_m`; fill to a constant absolute head, with
     /// no elliptical pool multiplier or local-thickness override.

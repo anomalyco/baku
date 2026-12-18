@@ -401,6 +401,12 @@ impl RainConfig {
         overlay(&mut resolved, value);
         let mut config: Self = serde_json::from_value(resolved).map_err(invalid)?;
         let floor = config.domain_min[2];
+        if let Some(d) = &mut config.surface_drops
+            && d.chart.is_none()
+            && value["surface_drops"].get("origin").is_none()
+        {
+            d.origin[2] = floor;
+        }
         if let Some(p) = &mut config.puddle
             && value["puddle"].get("road_z").is_none()
         {
@@ -519,8 +525,15 @@ impl RainConfig {
             )?;
             p.validate()?;
             require(
-                (lo.z..hi.z).contains(&p.road_z),
-                "puddle.road_z must be at or above the floor and below the ceiling",
+                p.road_z >= lo.z && p.surface_z() < hi.z,
+                "puddle needs road_z at or above the floor and water below the ceiling",
+            )?;
+            let reach = Vec2::from(p.radius) * (1. + p.shape_noise);
+            let center = Vec2::from(p.center);
+            require(
+                (center - reach).cmpge(lo.truncate()).all()
+                    && (center + reach).cmple(hi.truncate()).all(),
+                "puddle extends outside rain domain XY; expand domain_min and domain_max",
             )?;
         }
         if let Some(d) = &self.surface_drops {
@@ -529,6 +542,7 @@ impl RainConfig {
                 "surface_drops conflicts with thin_film",
             )?;
             d.validate()?;
+            d.validate_domain(lo, hi)?;
         }
         if let Some(w) = &self.shallow_water {
             validate_sheet(w.capillary.as_ref())?;

@@ -324,6 +324,43 @@ impl Default for SurfaceDrops {
 }
 
 impl SurfaceDrops {
+    /// Plane extrema occur at corners. For cylinders, each Cartesian
+    /// component is sinusoidal, so also check its interior turning points.
+    pub(super) fn validate_domain(&self, lo: Vec3, hi: Vec3) -> FluidResult<()> {
+        let inside = |p: Vec3| p.cmpge(lo).all() && p.cmple(hi).all();
+        let message = "surface_drops extends outside rain; expand domain_min and domain_max";
+        if let Some(chart) = &self.chart {
+            return require(chart.points.iter().all(|&p| inside(p.into())), message);
+        }
+        let origin = Vec3::from(self.origin);
+        let u = Vec3::from(self.tangent_u).normalize();
+        let v = Vec3::from(self.tangent_v).normalize() * self.height_m;
+        let edge = |p: Vec3| inside(p) && inside(p + v);
+        require(edge(origin), message)?;
+        if self.curvature == 0. {
+            return require(edge(origin + u * self.width_m), message);
+        }
+        let n = Vec3::from(self.normal());
+        let arc = |angle: f32| {
+            let (s, c) = (angle * 0.5).sin_cos();
+            origin + (self.width_m / self.curvature) * (2. * s) * (u * c + n * s)
+        };
+        require(edge(arc(self.curvature)), message)?;
+        for axis in 0..3 {
+            let turn = (-u[axis]).atan2(n[axis]);
+            for t in [
+                turn,
+                turn - std::f32::consts::PI,
+                turn + std::f32::consts::PI,
+            ] {
+                if (0.0..1.).contains(&(t / self.curvature)) {
+                    require(edge(arc(t)), message)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Outward normal at the analytic chart origin.
     pub fn normal(&self) -> [f32; 3] {
         Vec3::from(self.tangent_u)

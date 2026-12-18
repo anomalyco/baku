@@ -127,7 +127,7 @@ fn contact(origin:vec3<f32>, vel:vec3<f32>, life:f32) -> Contact {
         let t = min(life,(p.plane.w-origin.z)/vel.z);
         let point = wrap_xy(origin.xy+t*vel.xy);
         let uv = (point-p.water.xy)/p.water.zw;
-        if (all(uv>=vec2<f32>(0.0)) && all(uv<vec2<f32>(1.0))) {
+        if (t>=0.0 && t<=hit.time && all(uv>=vec2<f32>(0.0)) && all(uv<vec2<f32>(1.0))) {
             hit = flat(t,1u,vec3<f32>(point,p.plane.w));
         }
     }

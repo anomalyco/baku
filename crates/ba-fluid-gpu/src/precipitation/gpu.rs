@@ -86,6 +86,7 @@ pub struct PrecipitationField {
     water: Option<ShallowWaterSolver>,
     basin: Option<Basin>,
     twin: Option<ShallowWaterSolver>,
+    loop_start: Option<[Buffer; 2]>,
     surface: Option<SurfaceSolver>,
     hits: Buffer,
     film: Option<ThinFilmSolver>,
@@ -276,13 +277,14 @@ impl PrecipitationField {
             hits,
             basin,
             twin,
+            loop_start: None,
             last: 0,
             clock,
             timing: RainTiming::default(),
         })
     }
 
-    fn simulate(&mut self, frame: u32, render: bool, offset_only: bool) -> FluidResult<()> {
+    fn dispatch(&mut self, frame: u32, render: bool, drive_twin: bool) {
         self.params.counts[2] = frame;
         self.params.modes[2] = u32::from(render && self.config.show_streaks);
         self.ctx
@@ -321,7 +323,7 @@ impl PrecipitationField {
             crate::capillary::dispatch_sheet(&mut pass, items.div_ceil(128));
         }
 
-        if !offset_only && let (Some(w), Some(other)) = (&self.water, &self.twin) {
+        if drive_twin && let (Some(w), Some(other)) = (&self.water, &self.twin) {
             enc.copy_buffer_to_buffer(
                 w.rain_forcing(),
                 0,
@@ -331,18 +333,52 @@ impl PrecipitationField {
             );
         }
         self.ctx.queue.submit(Some(enc.finish()));
+    }
+
+    fn water_step(&mut self, drive_twin: bool) -> FluidResult<()> {
         if let Some(w) = &mut self.water {
             w.step_rain(
                 self.config.fps.recip(),
                 self.clock.as_ref().map(|c| [c.pass(3), c.pass(4)]),
             )?;
         }
-        if offset_only {
-            return Ok(());
-        }
-        if let Some(other) = &mut self.twin {
+        if drive_twin && let Some(other) = &mut self.twin {
             other.step_rain(self.config.fps.recip(), None)?;
         }
+        Ok(())
+    }
+
+    // Only the two capillary wave fronts evolve on a pinned bed. Save
+    // them once, then restore in-place without resetting the bead clock
+    // or rebuilding the receiver pipelines at a loop boundary.
+    fn wave_checkpoint(&mut self) -> FluidResult<()> {
+        let (Some(a), Some(b)) = (&self.water, &self.twin) else {
+            return Ok(());
+        };
+        let live = [a.rain_wave()?, b.rain_wave()?];
+        let device = &self.ctx.device;
+        let mut enc = device.create_command_encoder(&Default::default());
+        if let Some(saved) = &self.loop_start {
+            for (from, to) in saved.iter().zip(live) {
+                enc.copy_buffer_to_buffer(from, 0, to, 0, from.size());
+            }
+        } else {
+            self.loop_start = Some(live.map(|from| {
+                let snapshot = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("puddle loop start"),
+                    size: from.size(),
+                    usage: Usage::COPY_SRC | Usage::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                enc.copy_buffer_to_buffer(from, 0, &snapshot, 0, from.size());
+                snapshot
+            }));
+        }
+        self.ctx.queue.submit(Some(enc.finish()));
+        Ok(())
+    }
+
+    fn surface_step(&mut self) -> FluidResult<()> {
         if let Some(f) = &mut self.film {
             f.step_rain(self.config.fps.recip())?;
         }
@@ -373,35 +409,54 @@ impl PrecipitationField {
         }
         let start = Instant::now();
         let period = self.config.puddle.as_ref().map_or(0, |p| p.loop_frames);
-        let sample = if period > 0 {
-            (frame - 1) % period + 1
-        } else {
-            frame
-        };
+        let phase = |f: u32| if period > 0 { (f - 1) % period + 1 } else { f };
+        let sample = phase(frame);
         if self.water.is_some() || self.film.is_some() || self.surface.is_some() {
-            if sample < self.last {
+            if frame < self.last {
                 *self = Self::new(self.config.clone())?;
             }
             let warm = self.config.preroll();
             if self.last == 0 {
-                // Phase-shift the first water clock by one forcing cycle.
-                // The second clock reaches exactly that state at the seam.
                 for f in 1..=warm + period {
                     if cancelled() {
                         return Err(FluidError::Cancelled);
                     }
-                    self.simulate(f, false, f > warm)?;
+                    self.dispatch(f, false, f <= warm);
+                    self.water_step(f <= warm)?;
+                    if f <= warm {
+                        self.surface_step()?;
+                    }
                 }
+                self.wave_checkpoint()?;
             }
-            for f in self.last + 1..=sample {
+            // Only the pinned basin is periodic. Evaluate one absolute
+            // precipitation stream for all other receivers, including on
+            // later cycles, without reapplying any of its hits to the bed.
+            let separate =
+                self.surface.is_some() || self.film.is_some() || self.config.show_streaks;
+            let first = if period > 0 && !separate {
+                (self.last + 1).max(frame - sample + 1)
+            } else {
+                self.last + 1
+            };
+            for f in first..=frame {
                 if cancelled() {
                     return Err(FluidError::Cancelled);
                 }
-                self.simulate(warm + f, f == sample, false)?;
+                let local = phase(f);
+                if local == 1 && f != 1 {
+                    self.wave_checkpoint()?;
+                }
+                self.dispatch(warm + local, f == frame && local == f, true);
+                self.water_step(true)?;
+                if local != f && separate {
+                    self.dispatch(warm + f, f == frame, false);
+                }
+                self.surface_step()?;
                 self.last = f;
             }
         } else {
-            self.simulate(frame, true, false)?;
+            self.dispatch(frame, true, false);
         }
         let simulation_ms = start.elapsed().as_secs_f64() * 1000.;
         let export = Instant::now();

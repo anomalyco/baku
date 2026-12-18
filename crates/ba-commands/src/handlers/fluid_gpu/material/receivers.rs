@@ -1,6 +1,6 @@
 //! Optics for closed cap lenses, open wet films and pinned shorelines.
 use super::{
-    Arg, BeerLambertLiquidShader, R, film, input, link, link_raw, liquid_medium, node, pigment,
+    Arg, BeerLambertLiquidShader, R, input, link, link_raw, liquid_medium, node,
     rain::{attribute, constant, graph, math, mix_shader},
     rgb, scalar, socket_output,
 };
@@ -20,19 +20,25 @@ pub(super) struct DropMaterials {
 
 impl DropMaterials {
     pub(super) fn new(cfg: &SurfaceDrops) -> Result<Self, String> {
-        let look = liquid_material_preset(match cfg.preset {
+        let mut look = liquid_material_preset(match cfg.preset {
             SurfacePreset::BloodOnGlass => LiquidPreset::ArterialBlood,
             SurfacePreset::OilBeads => LiquidPreset::Oil,
             _ => LiquidPreset::Water,
         });
+        // #354's arterial recipe is calibrated for centimetre-scale bodies.
+        // A cap uses the same spectral ratios at a sub-mm path length.
+        if cfg.preset == SurfacePreset::BloodOnGlass {
+            look.volume_absorption_density *= 8.;
+            look.volume_scatter_density *= 8.;
+        }
         let scale = R::context()?
             .ptr("scene")?
             .ptr("unit_settings")?
             .num("scale_length")?;
-        let caustics = cfg.caustic_light.is_some() && cfg.caustic_receiver.is_some();
+        let caustics = cfg.caustic_light.is_some() || cfg.caustic_receiver.is_some();
         let lens = |label, outside: f32| {
             graph(
-                3,
+                4,
                 label,
                 &(&look, cfg.roughness, outside, scale, caustics),
                 |tree| cap(tree, &look, cfg.roughness, outside, scale, caustics),
@@ -42,7 +48,7 @@ impl DropMaterials {
         // Glass takes n_inside / n_outside and inverts it on exit. A clear
         // proxy pane has no refractive interface; the ray exits into air.
         let front = lens("front", 1.)?;
-        let back = lens("contact", if cfg.glass_contact { 1.52 } else { 1. })?;
+        let back = lens("contact", if cfg.glass_contact { 1.50 } else { 1. })?;
         let trail = graph(3, "trail", &(&look, cfg.roughness), |tree| {
             let wet = sheet(tree, &look, cfg.roughness, 0.0001)?;
             // A thin trail's optical coverage falls continuously at both
@@ -53,7 +59,7 @@ impl DropMaterials {
             link(tree, coverage, 2, input(mix, "Fac")?)?;
             Ok((mix, None))
         })?;
-        let mist = graph(2, "mist", &cfg.mist, |tree| {
+        let mist = graph(3, "mist", &cfg.mist, |tree| {
             let clear = attribute(tree, "rain_clear", -690., 630.)?;
             let coverage = math(tree, "MULTIPLY_ADD", -420., 630.)?;
             coverage.set_bool("use_clamp", true)?;
@@ -67,7 +73,7 @@ impl DropMaterials {
             scalar(fog, "Roughness", 0.42)?;
             scalar(fog, "Transmission Weight", 1.)?;
             rgb(fog, "Base Color", [1.; 3])?;
-            let mix = mix_shader(tree, air, fog, 100., 400.)?;
+            let mix = mix_shader(tree, air, shadows(tree, fog, [1.; 3])?, 100., 400.)?;
             link(tree, coverage, 0, input(mix, "Fac")?)?;
             Ok((mix, None))
         })?;
@@ -88,7 +94,9 @@ impl DropMaterials {
         for material in self.slots {
             slots.exec("append", &[Arg::Ptr(material)])?;
         }
-        object.ptr("cycles")?.set_bool("is_caustics_caster", true)?;
+        if self.light.is_some() || self.receiver.is_some() {
+            object.ptr("cycles")?.set_bool("is_caustics_caster", true)?;
+        }
         self.bound = true;
         Ok(())
     }
@@ -122,24 +130,9 @@ fn cap(
     scalar(glass, "IOR", ior)?;
     scalar(glass, "Roughness", roughness)?;
     rgb(glass, "Color", look.clear_tint)?;
-    let surface = if look.clear_fraction < 1. {
-        // Share the #354 arterial pigment and wet coat; only the clear
-        // fraction of this closed interface refracts through the lens.
-        let body = node(tree, "ShaderNodeBsdfPrincipled", -780., 1450.)?;
-        pigment(body, look, scale)?;
-        input(body, "Base Color")?.write("default_value", Arg::Array(&look.base_color))?;
-        scalar(body, "IOR", ior)?;
-        scalar(body, "Roughness", look.roughness)?;
-        scalar(body, "Subsurface Weight", look.subsurface)?;
-        scalar(body, "Coat Weight", look.coat_weight)?;
-        scalar(body, "Coat Roughness", look.coat_roughness)?;
-        film(tree, look, scale, &[body])?;
-        let mix = mix_shader(tree, body, glass, -420., 470.)?;
-        scalar(mix, "Fac", look.clear_fraction)?;
-        mix
-    } else {
-        glass
-    };
+    // The closed lens carries its pigment in the traversed medium. An
+    // opaque second lobe on the cap would hide the thin red rim.
+    let surface = glass;
     let f0 = ((ior - 1.) / (ior + 1.)).powi(2);
     let beam = look.clear_tint.map(|c| c * (1. - f0) * look.clear_fraction);
     // Millimetres of water are effectively clear. Oil and blood retain the
@@ -181,7 +174,7 @@ pub(super) fn puddle(cfg: &Puddle) -> Result<R, String> {
     } else {
         LiquidPreset::Water
     });
-    graph(2, "basin", &(&look, cfg.preset, cfg.depth_mm), |tree| {
+    graph(3, "basin", &(&look, cfg.preset, cfg.depth_mm), |tree| {
         let pool = sheet(tree, &look, look.roughness, cfg.depth_mm * 0.001)?;
         // The basin interpolates rain_rim through 0.5 at the waterline.
         // In the outer annulus it stays at 1 while wet_mask fades to 0.
@@ -190,6 +183,8 @@ pub(super) fn puddle(cfg: &Puddle) -> Result<R, String> {
         edge.set_str("interpolation_type", "SMOOTHERSTEP")?;
         edge.set_bool("clamp", true)?;
         link(tree, rim, 2, input(edge, "Value")?)?;
+        scalar(edge, "From Min", 0.5)?;
+        scalar(edge, "From Max", 1.)?;
         let wet = attribute(tree, "wet_mask", -1080., 1880.)?;
         let tint = node(tree, "ShaderNodeMixRGB", -780., 1880.)?;
         let gain = if cfg.preset == PuddlePreset::CobblestonePuddle {

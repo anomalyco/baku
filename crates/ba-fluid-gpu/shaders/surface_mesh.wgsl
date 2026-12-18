@@ -45,18 +45,28 @@ fn cap_height(volume: f32, radius: f32) -> f32 {
 
 fn mesh_cap(body: vec4<f32>, velocity:vec2<f32>, first: u32, sides: u32, rings: u32, lane: u32) {
     let base = chart(body.xy);
-    // Stretch a running meniscus along its actual tangent velocity. The
-    // reciprocal lateral scale keeps the Jacobian and cap volume unchanged.
-    let flow = mesh_metric(base,velocity);
-    let speed = length(flow);
-    let axis = flow / max(speed,1e-8);
-    let stretch_flow = 1.0 + 0.42*smoothstep(0.0,0.23,speed);
-    let diff = stretch_flow-1.0/stretch_flow;
     let h = cap_height(body.z, body.w);
+    let gravity = -vec2<f32>(base.u.z,base.v.z);
+    let flow = mesh_metric(base,velocity);
+    let mobile = smoothstep(0.0,0.25,length(flow));
+    // Bond-scale sag vanishes on a horizontal panel. Three shears and
+    // reciprocal scales have unit Jacobian, preserving the lens volume.
+    let aim = gravity + 5.0*flow;
+    let force = length(aim);
+    let forward = select(vec2<f32>(0.0,1.0),aim/max(1e-8,force),force>1e-8);
+    let across = vec2<f32>(forward.y,-forward.x);
+    let bond = min(1.0,body.w*body.w*136250.0) * min(1.0,force);
+    let tilt = smoothstep(0.5,1.0,force);
+    let elongation = 1.0 + 0.11*mobile + 0.028*bond*tilt;
+    let asymmetry = 0.13*bond*tilt+0.18*mobile;
+    let sag = min(0.4*max(0.0,(body.w*body.w-h*h)/(2.0*h*body.w)),0.24*bond+0.16*mobile);
+    let bias = 0.055*sin(dot(body.xy,vec2<f32>(1721.0,1147.0)))*tilt;
+    let shift = sag*h-0.5*asymmetry*body.w;
+    let apex = shift*forward + (bias*shift*shift/body.w)*across;
     let twice_r = (body.w * body.w + h * h) / h;
     let max_half_angle = atan2(h, body.w);
     if (lane == 0u) {
-        mesh_vertex(first, base.origin + (CAP_BASE + h) * base.normal, base.normal, 0.0);
+        mesh_vertex(first, base.origin + (CAP_BASE + h) * base.normal + base.u*apex.x + base.v*apex.y, base.normal, 0.0);
         mesh_vertex(first + 1u + (rings + 1u) * sides, base.origin + CAP_BASE * base.normal, -base.normal, 0.0);
     }
     for (var k = lane; k < sides * rings; k += 64u) {
@@ -70,15 +80,26 @@ fn mesh_cap(body: vec4<f32>, velocity:vec2<f32>, first: u32, sides: u32, rings: 
         let c = cos(half_theta);
         let rho = select(twice_r * s * c, body.w, ring == rings);
         let z = CAP_BASE + select(h - twice_r * s * s, 0.0, ring == rings);
-        let along = axis * (dot(axis,radial)*diff);
-        let displaced = radial/stretch_flow + along;
-        let gradient = radial*stretch_flow - along;
-        let b = chart(body.xy + mesh_uv(base, displaced * rho));
+        // A broad leading shoulder and a receding tail, with a small
+        // lateral deflection at irregular contact sites. Differentiate the
+        // same transform for the inverse-transpose normal below.
+        let x = dot(radial,across)*rho/elongation;
+        let y = dot(radial,forward)*rho*elongation;
+        let longitudinal = y + asymmetry*(x*x/body.w-0.5*body.w) + sag*(z-CAP_BASE);
+        let lateral = x + bias*(longitudinal*longitudinal/body.w);
+        let b = chart(body.xy + mesh_uv(base, across*lateral+forward*longitudinal));
         let pos = b.origin + z * b.normal;
         // A normal lift changes the circumferential metric on a cylinder.
         let stretch = max(1.0 - chart_params.origin.w * z, 0.001);
+        let slope_x = 2.0*asymmetry*x/body.w;
+        let slope_y = 2.0*bias*longitudinal/body.w;
+        let nx = dot(radial,across)*elongation;
+        let ny = dot(radial,forward)/elongation;
+        let gx = nx-slope_x*ny;
+        let gy = ny-slope_y*gx;
+        let gradient = across*gx + forward*gy;
         let tangent = b.u * (gradient.x / stretch) + b.v * gradient.y;
-        let n = b.normal * (1.0 - 2.0 * s * s) + tangent * (2.0 * s * c);
+        let n = b.normal * (1.0 - 2.0 * s * s - sag*ny*(2.0*s*c)) + tangent * (2.0 * s * c);
         let i = first + 1u + k;
         mesh_vertex(i, pos, n, 0.0);
         if (ring == rings) {
@@ -120,19 +141,20 @@ fn mesh_track(bead: Bead, bend: vec2<f32>, first: u32, spans: u32, cols: u32, la
     let d = mesh_metric(base, mix(bend - bead.trail.xy, bead.body.xy - bend, t));
     let side = vec2<f32>(-d.y, d.x) / max(1e-12, length(d));
     let span_m = max(1e-9, length(mesh_metric(base, bead.body.xy - bead.trail.xy)));
-    let width = min(bead.trail.w * 0.5, 0.15 * span_m);
+    let grain = 0.78+0.16*sin(947.0*uv.y+57.0*uv.x)+0.06*sin(1183.0*uv.x);
+    let width = grain*min(bead.trail.w * 0.38, 0.15 * span_m);
     let taper = sqrt(smoothstep(0.0, 0.25, t) * smoothstep(0.0, 0.18, 1.0 - t));
     let b = chart(uv + mesh_uv(base, side * (x * width * taper)));
     // Parabolic wet cross section: area = 4/3 * half_width * peak.
     // Settle its crown under the head before entering the contact disk.
-    let peak = min(0.45 * width, 0.75e-9 * bead.trail.z / max(1e-16, width * span_m));
+    let peak = min(0.09 * width, 0.75e-9 * bead.trail.z / max(1e-16, width * span_m));
     let a = max(bead.body.w, 1e-9);
     let to_head = length(mesh_metric(base, bead.body.xy - uv));
     let relief = peak * smoothstep(a, 1.5 * a, to_head);
     let height = TRACK_BASE + relief * taper * (1.0 - x * x);
     let slope = 2.0 * x * relief / max(1e-12, width);
     let n = b.normal + (b.u * side.x + b.v * side.y) * slope;
-    let optical_depth = min(0.46,0.10+0.36*(relief/(relief+0.000025)));
+    let optical_depth = min(0.13,0.018+0.12*(relief/(relief+0.000025)));
     mesh_vertex(first + lane, b.origin + b.normal * height, n, optical_depth * taper * (1.0-x*x));
 }
 

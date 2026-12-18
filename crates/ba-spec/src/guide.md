@@ -404,7 +404,9 @@ physics
   the puddle waves. Use puddle instead of shallow_water; seek the layer as "shallow_water".
   Glass: use surface_drops instead of thin_film; seek "surface_drops". From the bottom-left origin,
   the pane spans +X and +Z by default; wind:[0,3] blows into the front (-Y). count includes sliding.
-  Set glass_contact:true only for solid refractive glass. See ba describe fluid.solve for curved panes.
+  For a 10 cm close-up, place a small patch over the shot and set subdivisions:48. Use glass_contact:true
+  only for solid refractive glass. Name caustic_light and caustic_receiver to focus light on a backing.
+  See ba describe fluid.solve for curved panes.
   Rain frames are absolute from 1. drops (--particles) sets the airborne budget; rate_mm_hr sets
   intensity. Use camera for clipping and canopies for shelter (XY bounds, Z height in metres).
   Streaks span the shutter exposure; avoid a second motion blur pass.

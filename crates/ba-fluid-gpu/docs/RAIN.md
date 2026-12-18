@@ -1,5 +1,9 @@
 # Precipitation · design record
 
+For fixed shorelines, individual refractive drops, curved panels and
+shadow caustics, see [Wet receivers for rain](RAIN-SURFACES.md). The
+original recipes below are for freely moving sheets.
+
 Three rounds of 25 reviews (physics, VFX, GPU, Cycles and authoring), followed
 by an independent architecture review, converged on four boundaries:
 

@@ -115,6 +115,9 @@ fn receiver_validation_rejects_ambiguous_geometry_and_unbounded_requests() {
     let mut collapsed = folded_patch();
     collapsed.points[3] = collapsed.points[0];
     for bad in [
+        json!({"puddle":{"road_z":7.99999}}),
+        json!({"surface_drops":{"origin":[0.,20.,2.]}}),
+        json!({"surface_drops":{"origin":[0.,8.9,0.],"curvature":-2.}}),
         json!({"puddle":{"preset":"asphalt"}}),
         json!({"puddle":{"depth_m":1}}),
         json!({"puddle":{"road_z":-1}}),
@@ -388,6 +391,29 @@ fn cold_seek_rewind_and_partial_cache_preserve_both_receivers() {
     *bytes.last_mut().unwrap() ^= 1;
     fs::write(path, bytes).unwrap();
     assert!(cache.load(dir, 31).is_err());
+}
+
+#[test]
+fn looping_basin_preserves_the_other_receivers_absolute_clock() {
+    let config = RainConfig::resolve(&json!({
+        "drops":2048, "domain_min":[-3.,-3.,3.], "domain_max":[3.,6.,7.],
+        "surface_drops":{"count":256,"sliding":32},
+        "puddle":{"resolution":64,"loop_frames":8,"preroll_frames":6}
+    }))
+    .unwrap();
+    assert_eq!(config.surface_drops.as_ref().unwrap().origin[2], 3.);
+    let mut continuous = config.clone();
+    continuous.puddle.as_mut().unwrap().loop_frames = 0;
+    let mut field = PrecipitationField::new(config).unwrap();
+    let first = field.frame(1).unwrap();
+    let next = field.frame(9).unwrap();
+    let reference = PrecipitationField::new(continuous)
+        .unwrap()
+        .frame(9)
+        .unwrap();
+    assert!(next.water == first.water);
+    assert!(next.beads != first.beads && next.beads == reference.beads);
+    assert!(next.streaks != first.streaks && next.streaks == reference.streaks);
 }
 
 #[test]

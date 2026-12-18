@@ -114,10 +114,12 @@ fn drift(i: u32, src: Bead, basis: Basis) -> Bead {
     // Spatially correlated defects modulate both release and lateral creep.
     let grain = dot(uv, vec2<f32>(152.0, 217.0)) + 6.2831853 * unit(key + 8u);
     let bend = sin(grain) + 0.45 * sin(0.37 * grain + 2.1);
-    let accel = drive + 0.12 * bend * vec2<f32>(drive.y, -drive.x);
+    let accel = drive + 0.21 * bend * vec2<f32>(drive.y, -drive.x);
     let free = vel + dt * accel;
     let speed = length(free);
-    let slip = pin * (0.14 + 0.057 * sin(1.73 * grain));
+    // Local pin sites arrest a receding line until another hit frees it.
+    let defect = smoothstep(0.78, 1.0, sin(0.71*grain + 1.1));
+    let slip = pin * (0.14 + 0.057 * sin(1.73 * grain) + 0.27*defect);
     let drag = 16.0 + 85.0 * p.fluid.z * r / mass;
     let rate = min(0.55, max(0.0, speed - dt * slip) / (1.0 + dt * drag));
     if (rate < 1e-6) {
@@ -306,7 +308,8 @@ fn contacts(@builtin(global_invocation_id) gid: vec3<u32>) {
     let orphan = b.body.z <= 0.0;
     let len = distance(bin_position(b.trail.xy), bin_position(b.body.xy));
     let key = scramble(i ^ p.counts.z ^ (p.counts.w * 7919u));
-    let rate = select(2.8, 1.4, orphan) / (1.0 + 20.0 * p.fluid.z);
+    let ratio = len/max(1e-7,b.trail.w);
+    let rate = min(48.0,select(2.8,12.0,orphan)+0.34*ratio) / (1.0+8.0*p.fluid.z);
     if ((!orphan && len < 6.0 * b.trail.w) || unit(key) >= p.forcing.x * rate) { return; }
     let dst = vacancy(scramble(key + 1u));
     if (dst != NONE) {
@@ -432,7 +435,13 @@ fn fresh(uv: vec2<f32>, volume: f32) -> Bead {
 }
 
 fn shed_fraction(b: Bead) -> f32 {
-    return select(0.25, 1.0, b.body.z <= 0.0);
+    // Release one unstable wavelength per successful vacancy claim.
+    // Orphan tracks contract in several steps instead of popping into a
+    // single bead at the midpoint. No vacancy => no loss of trail mass.
+    let len = distance(bin_position(b.trail.xy),bin_position(b.body.xy));
+    let wavelength = 4.5*b.trail.w;
+    if(b.body.z<=0.0 && (len<1.5*wavelength || b.trail.z<0.002)){return 1.0;}
+    return clamp(wavelength/max(1e-8,len),0.14,0.50);
 }
 
 fn along(b: Bead, t: f32) -> vec2<f32> {
@@ -455,10 +464,13 @@ fn transfer(i: u32) -> Bead {
     let dst = nodes[i].request;
     if (dst != NONE && atomicLoad(&nodes[dst].offer) == (SHED | i)) {
         let f = shed_fraction(b);
-        if (f == 1.0) { return Bead(); }
-        let start = along(b, f);
-        b.trail = vec4<f32>(start, b.trail.z - f * b.trail.z, b.trail.w);
-        b.history = vec4<f32>(mix(b.history.xy, b.body.xy, f), b.history.zw);
+        if (f == 1.0) {
+            b = Bead();
+        } else {
+            let start = along(b, f);
+            b.trail = vec4<f32>(start, b.trail.z - f * b.trail.z, b.trail.w);
+            b.history = vec4<f32>(mix(b.history.xy, b.body.xy, f), b.history.zw);
+        }
     }
     if (p.bins.z == 0u) {return b;}
     let hit = collect(i);
