@@ -421,6 +421,19 @@ fn provider_contracts_and_lost_creates() -> Result<()> {
             );
             t.server.conflict(false)?;
             t.ok(RECONCILE)?;
+        } else if api == Api::Custom {
+            t.server.delay_delete()?;
+            t.invoke(DOWN, false)?;
+            let counts = t.server.counts()?;
+            ensure!(
+                counts.accepted == 1
+                    && counts.deletes == 0
+                    && counts.lists >= 2
+                    && t.status()?["instances"][0]["retiring"] == true,
+                "a queued DELETE and detail 404 overrode a fresh live listing"
+            );
+            t.server.missing_detail(false)?;
+            t.ok(RECONCILE)?;
         } else {
             t.ok(DOWN)?;
         }

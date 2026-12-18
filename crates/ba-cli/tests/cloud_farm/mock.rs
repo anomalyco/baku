@@ -28,6 +28,7 @@ pub struct Counts {
     pub deletes: usize,
     pub confirmed: usize,
     pub conflicts: usize,
+    pub accepted: usize,
 }
 
 struct Machine {
@@ -46,6 +47,7 @@ struct State {
     lose_next: bool,
     hidden: bool,
     missing_detail: bool,
+    delayed_delete: bool,
     conflict: bool,
     failure: Option<String>,
 }
@@ -138,6 +140,15 @@ impl Server {
 
     pub fn missing_detail(&self, on: bool) -> Result<()> {
         self.state()?.missing_detail = on;
+        Ok(())
+    }
+
+    // Hide only from list until DELETE. Then return 404 from detail, but
+    // continue to list the live instance while deletion is merely queued.
+    pub fn delay_delete(&self) -> Result<()> {
+        let mut s = self.state()?;
+        s.hidden = true;
+        s.delayed_delete = true;
         Ok(())
     }
 
@@ -278,6 +289,12 @@ impl State {
                 if self.conflict {
                     self.counts.conflicts += 1;
                     return Ok(Some((409, json!({"detail":"still creating"}))));
+                }
+                if std::mem::take(&mut self.delayed_delete) {
+                    self.hidden = false;
+                    self.missing_detail = true;
+                    self.counts.accepted += 1;
+                    return Ok(Some((202, json!({"status":"queued"}))));
                 }
                 ensure!(machine.process.take().is_some(), "duplicate delete");
                 self.counts.deletes += 1;

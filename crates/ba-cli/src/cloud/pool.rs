@@ -263,12 +263,9 @@ fn destroy(c: &Config, store: &mut Store, row: &Instance) -> Result<bool> {
             );
         }
     }
-    if done && listed > 0 {
-        // A detail 404 immediately after DELETE is not enough if the provider
-        // still advertises a live instance with the same ownership marker.
-        done = api.list(ns, &row.tag)?.is_empty();
-    }
-    Ok(done)
+    // Always confirm against a fresh, complete list. Even an initially empty
+    // list can be stale: a known ID may have returned Live and triggered DELETE.
+    Ok(done && api.list(ns, &row.tag)?.is_empty())
 }
 
 fn retire(g: &Globals, store: &mut Store, c: &Config, tag: &str) -> Result<()> {
