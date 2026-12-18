@@ -250,11 +250,9 @@ impl PrecipitationField {
                 .map(|c| c.pass(i as u32))
                 .unwrap_or_default();
             let mut pass = enc.begin_compute_pass(&desc);
-            if items != 0 {
-                pass.set_pipeline(&self.kernels[i]);
-                pass.set_bind_group(0, &self.group, &[]);
-                pass.dispatch_workgroups(items.div_ceil(128), 1, 1);
-            }
+            pass.set_pipeline(&self.kernels[i]);
+            pass.set_bind_group(0, &self.group, &[]);
+            pass.dispatch_workgroups(items.div_ceil(128), 1, 1);
         }
 
         self.ctx.queue.submit(Some(enc.finish()));
@@ -273,6 +271,14 @@ impl PrecipitationField {
 
     /// Absolute, one-based sample. Replay only when there is a receiver.
     pub fn frame(&mut self, frame: u32) -> FluidResult<RainFrame> {
+        self.frame_until(frame, || false)
+    }
+
+    pub(super) fn frame_until(
+        &mut self,
+        frame: u32,
+        cancelled: impl Fn() -> bool,
+    ) -> FluidResult<RainFrame> {
         if !(1..=1_048_574).contains(&frame) {
             return Err(FluidError::InvalidConfig(
                 "rain frames must be in 1..=1048574".into(),
@@ -284,6 +290,9 @@ impl PrecipitationField {
                 *self = Self::new(self.config.clone())?;
             }
             for f in self.last + 1..=frame {
+                if cancelled() {
+                    return Err(FluidError::Cancelled);
+                }
                 self.simulate(f)?;
             }
         } else {

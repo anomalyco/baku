@@ -235,7 +235,7 @@ impl RainSequence {
             if cancelled() {
                 return Err(FluidError::Cancelled);
             }
-            let data = field.frame(frame)?;
+            let data = field.frame_until(frame, &cancelled)?;
             let mut file = NamedTempFile::new_in(dir)?;
             samples.push(data.write(file.as_file_mut(), config)?);
             pending.push(file.into_temp_path());

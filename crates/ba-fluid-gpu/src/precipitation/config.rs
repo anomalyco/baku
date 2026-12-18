@@ -392,8 +392,15 @@ impl RainConfig {
         )?;
         if let Some(c) = self.camera {
             require(
-                bounded(c.origin) && orthonormal(c.forward, c.up),
-                "camera needs a bounded origin and orthonormal forward and up",
+                bounded(c.origin)
+                    && bounded(c.forward)
+                    && bounded(c.up)
+                    && Vec3::from(c.forward)
+                        .normalize_or_zero()
+                        .cross(Vec3::from(c.up).normalize_or_zero())
+                        .length_squared()
+                        > 1e-6,
+                "camera needs a bounded origin and independent forward and up directions",
             )?;
             require(
                 (1.0..=179.).contains(&c.fov_y_deg)

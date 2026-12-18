@@ -39,6 +39,45 @@ fn preset_overrides_round_trip_inclusive_limits() {
 }
 
 #[tear_pbt::test]
+fn size_and_terminal_velocity_are_finite_and_bounded() {
+    if !gpu_available() {
+        return;
+    }
+    let _device = GpuContext::acquire().unwrap();
+    let shots = r#gen::tuple((
+        r#gen::u32_range(0..=u32::MAX),
+        r#gen::u32_range(1..=1_000),
+        r#gen::u32_range(12..=240),
+    ));
+    property(shots, |_, (seed, rate, fps)| {
+        let cfg = RainConfig {
+            seed,
+            rate_mm_hr: rate as f32,
+            drops: 1025,
+            fps: fps as f32,
+            min_mm: 0.5,
+            max_mm: 5.,
+            splash: 0.,
+            ..RainConfig::default()
+        };
+        let width = cfg.optics.width;
+        let sample = PrecipitationField::new(cfg).unwrap().frame(31).unwrap();
+        prop_assert!(!sample.streaks.is_empty());
+        for s in sample.streaks {
+            let d = 1000. * s.head[3] / width;
+            let speed = -s.motion[2];
+            prop_assert!((0.49999..=5.00001).contains(&d));
+            prop_assert!((2.0..=9.15).contains(&speed));
+            prop_assert!((speed - (9.65 - 10.3 * (-0.6 * d).exp())).abs() < 1e-4);
+        }
+    })
+    .runs(12)
+    .property_id("P-RAIN-TERMINAL")
+    .seed(0xBA71_0004)
+    .check();
+}
+
+#[tear_pbt::test]
 fn wind_never_carries_a_falling_endpoint_under_a_roof() {
     if !gpu_available() {
         return;

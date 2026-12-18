@@ -12,7 +12,8 @@ use ba_fluid_gpu::{
 
 pub(in super::super) struct RainMaterials {
     streaks: R,
-    receiver: Option<R>,
+    puddle: Option<R>,
+    film: Option<R>,
 }
 
 impl RainMaterials {
@@ -27,21 +28,47 @@ impl RainMaterials {
         // range before the artist's screen-width gain, once per material.
         let beam = look.transmittance((config.min_mm + config.max_mm) / 3000.);
         let tint = std::array::from_fn(|i| optics.tint[i] * beam[i]);
-        let streaks = material("streaks", &(&look, optics, tint), |tree| {
-            ribbons(tree, &look, optics, tint)
+        let neon = config.preset == RainPreset::NeonNoir;
+        let streaks = material("streaks", &(&look, optics, tint, neon), |tree| {
+            ribbons(tree, &look, optics, tint, neon)
         })?;
-        let receiver = if config.shallow_water.is_some() || config.thin_film.is_some() {
+        let receiver = |label: &str, film: bool| {
             let scale = R::context()?
                 .ptr("scene")?
                 .ptr("unit_settings")?
                 .num("scale_length")?;
-            Some(material("wet", &(&look, optics, scale), |tree| {
-                wet_surface(tree, &look, optics, scale)
-            })?)
-        } else {
-            None
+            material(label, &(&look, optics, scale, film), |tree| {
+                let surface = wet_surface(tree, &look, optics, scale)?;
+                if !film {
+                    return Ok(surface);
+                }
+                // A micron-scale partial film over glazing should not repeat
+                // the entire reflected emitter on every wet triangle.
+                let thickness = attribute(tree, "thickness", -240., -300.)?;
+                let fraction = math(tree, "MULTIPLY_ADD", 5., -300.)?;
+                fraction.set_bool("use_clamp", true)?;
+                link(tree, thickness, 2, fraction.ptr("inputs")?.at(0)?)?;
+                constant(fraction, 1, 1600.)?;
+                constant(fraction, 2, 0.065)?;
+                let clear = node(tree, "ShaderNodeBsdfTransparent", 0., -60.)?;
+                let wet = mix_shader(tree, clear, surface, 200., 120.)?;
+                link(tree, fraction, 0, input(wet, "Fac")?)?;
+                Ok(wet)
+            })
         };
-        Ok(Self { streaks, receiver })
+        Ok(Self {
+            streaks,
+            puddle: config
+                .shallow_water
+                .as_ref()
+                .map(|_| receiver("puddle", false))
+                .transpose()?,
+            film: config
+                .thin_film
+                .as_ref()
+                .map(|_| receiver("film", true))
+                .transpose()?,
+        })
     }
 
     pub(in super::super) fn bind(&self, object: R, layer: &str) -> Result<(), String> {
@@ -64,7 +91,8 @@ impl RainMaterials {
                 cycles.set_bool("use_deform_motion", false)?;
                 self.streaks
             }
-            "shallow_water" | "thin_film" => self.receiver.ok_or("rain has no receiver")?,
+            "shallow_water" => self.puddle.ok_or("rain has no puddle")?,
+            "thin_film" => self.film.ok_or("rain has no film")?,
             _ => return Err(format!("unknown rain layer '{layer}'")),
         };
         object.set_ptr("active_material", Some(material))
@@ -128,6 +156,7 @@ fn ribbons(
     look: &BeerLambertLiquidShader,
     optics: RainOptics,
     [r, g, b]: [f32; 3],
+    neon: bool,
 ) -> Result<R, String> {
     // Reserve a broad forward-scattering lobe for backlights. A flat
     // ribbon alone can only refract a narrow slice of the scene.
@@ -195,7 +224,26 @@ fn ribbons(
     constant(transmission, 1, -0.53)?;
     constant(transmission, 2, 0.84)?;
     link(tree, transmission, 0, input(body, "Transmission Weight")?)?;
-    link(tree, palette, 0, input(body, "Emission Color")?)?;
+    let glint = if neon {
+        // Glints from opposing cyan and magenta sources slide continuously
+        // across the lens. Window coordinates stay fixed as topology changes.
+        let coords = node(tree, "ShaderNodeTexCoord", -1540., -600.)?;
+        let x = node(tree, "ShaderNodeSeparateXYZ", -1300., -600.)?;
+        link(tree, coords, 5, input(x, "Vector")?)?;
+        let blend = math(tree, "MULTIPLY_ADD", -1060., -600.)?;
+        blend.set_bool("use_clamp", true)?;
+        link(tree, x, 0, blend.ptr("inputs")?.at(0)?)?;
+        constant(blend, 1, 2.5)?;
+        constant(blend, 2, -0.75)?;
+        let glow = node(tree, "ShaderNodeMixRGB", -770., -600.)?;
+        link(tree, blend, 0, input(glow, "Fac")?)?;
+        rgb(glow, "Color1", [(3. * r).min(1.), 0.07 * g, 0.65 * b])?;
+        rgb(glow, "Color2", [0.08 * r, g, b])?;
+        glow
+    } else {
+        palette
+    };
+    link(tree, glint, 0, input(body, "Emission Color")?)?;
     link(tree, radiance, 0, input(body, "Emission Strength")?)?;
 
     let scatter = node(tree, "ShaderNodeBsdfTranslucent", -345., 410.)?;
