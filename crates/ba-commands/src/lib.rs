@@ -225,10 +225,8 @@ impl HandlerRegistry {
         if state.command_count == 0
             && path.is_empty()
             && !state.render_replica
-            && matches!(
-                cmd,
-                "render.frame" | "render.sequence" | "render.contact_sheet"
-            )
+            && (matches!(cmd, "render.frame" | "render.sequence")
+                || (cmd == "render.contact_sheet" && clean_params["images"].is_null()))
             && std::env::var("BAKU_AUTO_SESSION").as_deref() == Ok(state.session_id.as_str())
         {
             return Err(CommandError::new(

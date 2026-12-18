@@ -124,18 +124,27 @@ impl Permit {
     /// Break ties consistently across runtime roots. Cache release gets a
     /// full sampling interval before this fallback can retire a context.
     pub fn oldest_idle(&self, limit: usize) -> bool {
-        (1..=limit)
-            .filter_map(|slot| {
-                let state = read_state(&state_path(&self.dir, slot))?;
-                // A killed holder can leave a stale idle record but never
-                // a kernel lock. Don't let it mask the oldest live replica.
-                (state.eligible
-                    && (slot == self.index
-                        || matches!(try_lock_path(&slot_lock_path(&self.dir, slot)), Ok(None))))
-                .then_some(state)
-            })
-            .min_by_key(|state| (state.idle_ms, state.slot))
-            .is_some_and(|state| state.epoch == self.epoch)
+        with_alloc(&self.dir, || {
+            let oldest = (1..=limit)
+                .filter_map(|slot| {
+                    let state = read_state(&state_path(&self.dir, slot))?;
+                    // A killed holder can leave a stale idle record but never
+                    // a kernel lock. Probe under the same lock as admission.
+                    if !state.eligible {
+                        return None;
+                    }
+                    if slot != self.index
+                        && let Some(file) = try_lock_path(&slot_lock_path(&self.dir, slot)).ok()?
+                    {
+                        unlock(&file);
+                        return None;
+                    }
+                    Some(state)
+                })
+                .min_by_key(|state| (state.idle_ms, state.slot));
+            Ok(oldest.is_some_and(|state| state.epoch == self.epoch))
+        })
+        .unwrap_or(false)
     }
 
     /// Idle lanes need to advertise promptly to blocked producers even
