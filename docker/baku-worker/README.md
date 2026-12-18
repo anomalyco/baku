@@ -15,7 +15,7 @@ docker buildx build --platform linux/amd64 --pull --load \
   -f docker/baku-worker/Dockerfile -t "baku-worker:$version" .
 ```
 
-The build requires that exact version on the stable channel. Like the
+The build defaults to the `stable` channel; pass `--build-arg BAKU_CHANNEL=dev` for a signed `dev` release. Like the
 [CLI updater](../../crates/ba-cli/src/update/release.rs), it checks the
 Ed25519 signature on `SHA256SUMS` with the repository's release key and
 requires one matching signed checksum for `baku-<version>-linux-x64.tar.zst`

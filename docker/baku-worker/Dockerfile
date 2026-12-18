@@ -7,11 +7,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /verify
 COPY .github/release/signing.pub ./
+ARG BAKU_CHANNEL=stable
 ARG BAKU_VERSION
 RUN <<'VERIFY'
 set -eu
 test "$(dpkg --print-architecture)" = amd64
-: "${BAKU_VERSION:?set BAKU_VERSION to the exact stable home version}"
+case "$BAKU_CHANNEL" in
+    stable) ver_re='\A[0-9]+\.[0-9]+\.[0-9]+\z' ;;
+    dev)    ver_re='\A0\.0\.0-dev-[0-9]+\z' ;;
+    *)      echo "BAKU_CHANNEL must be stable or dev" >&2; exit 1 ;;
+esac
+: "${BAKU_VERSION:?set BAKU_VERSION to the exact home version}"
 
 # As in ba-cli/src/update/release.rs the channel is only a locator. Rebuild
 # each content-addressed path on the fixed origin; never follow a redirect.
@@ -21,12 +27,12 @@ download() {
         --output "$1" --write-out '%{http_code}' "https://anoma.ly/release/baku/$3")
     test "$status" = 200
 }
-download stable.json 1048576 cli/stable.json
-jq -es --arg version "$BAKU_VERSION" '
+download manifest.json 1048576 "cli/$BAKU_CHANNEL.json"
+jq -es --arg channel "$BAKU_CHANNEL" --arg version "$BAKU_VERSION" --arg re "$ver_re" '
     length == 1 and (.[0] |
-        .schema == 1 and .app == "baku" and .artifact == "cli" and .channel == "stable" and
-        .release.version == $version and ($version | length <= 100 and test("\\A[0-9]+\\.[0-9]+\\.[0-9]+\\z")))
-' stable.json >/dev/null
+        .schema == 1 and .app == "baku" and .artifact == "cli" and .channel == $channel and
+        .release.version == $version and ($version | length <= 100 and test($re)))
+' manifest.json >/dev/null
 
 artifact() {
     name=$2
@@ -35,8 +41,8 @@ artifact() {
         select((.size | type == "number" and floor == . and . > 0 and . <= $limit) and
                (.sha256 | test("\\A[a-f0-9]{64}\\z")) and
                .url == "/release/baku/files/\(.sha256)/\($name)") | .sha256
-    ' stable.json)
-    size=$(jq -er --arg id "$1" '.release.targets[$id].size' stable.json)
+    ' manifest.json)
+    size=$(jq -er --arg id "$1" '.release.targets[$id].size' manifest.json)
     if [ "$1" = linux-x64 ]; then
         awk -v name="$name" -v sha="$sha" '
             $2 == name { count++; valid = ($0 == sha "  " name) }
