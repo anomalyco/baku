@@ -161,7 +161,7 @@ fn pane_size(cfg: &SurfaceDrops) -> [u32; 2] {
         let splits = 511 / x.max(y);
         return [1 + splits * x, 1 + splits * y];
     }
-    [cfg.width_m, cfg.height_m].map(|m| (m * 500.).ceil().clamp(96., 512.) as u32)
+    [cfg.width_m, cfg.height_m].map(|m| (m * 1800.).ceil().clamp(128., 512.) as u32)
 }
 
 impl DropletMesher {

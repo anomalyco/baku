@@ -29,19 +29,29 @@ impl DropMaterials {
             .ptr("scene")?
             .ptr("unit_settings")?
             .num("scale_length")?;
+        let caustics = cfg.caustic_light.is_some() && cfg.caustic_receiver.is_some();
         let lens = |label, outside: f32| {
-            graph(2, label, &(&look, cfg.roughness, outside, scale), |tree| {
-                cap(tree, &look, cfg.roughness, outside, scale)
-            })
+            graph(
+                3,
+                label,
+                &(&look, cfg.roughness, outside, scale, caustics),
+                |tree| cap(tree, &look, cfg.roughness, outside, scale, caustics),
+            )
         };
         // The split rim preserves the contact disk's own outward normal.
         // Glass takes n_inside / n_outside and inverts it on exit. A clear
         // proxy pane has no refractive interface; the ray exits into air.
         let front = lens("front", 1.)?;
         let back = lens("contact", if cfg.glass_contact { 1.52 } else { 1. })?;
-        let trail = graph(2, "trail", &(&look, cfg.roughness), |tree| {
+        let trail = graph(3, "trail", &(&look, cfg.roughness), |tree| {
             let wet = sheet(tree, &look, cfg.roughness, 0.0001)?;
-            Ok((wet, None))
+            // A thin trail's optical coverage falls continuously at both
+            // edges. A solid, uniformly shaded strip reads as a flat decal.
+            let coverage = attribute(tree, "rain_clear", -830., -160.)?;
+            let air = node(tree, "ShaderNodeBsdfTransparent", -340., -180.)?;
+            let mix = mix_shader(tree, air, wet, 220., 120.)?;
+            link(tree, coverage, 2, input(mix, "Fac")?)?;
+            Ok((mix, None))
         })?;
         let mist = graph(2, "mist", &cfg.mist, |tree| {
             let clear = attribute(tree, "rain_clear", -690., 630.)?;
@@ -105,6 +115,7 @@ fn cap(
     roughness: f32,
     outside: f32,
     scale: f32,
+    caustics: bool,
 ) -> Result<(R, Option<R>), String> {
     let ior = look.ior / outside;
     let glass = node(tree, "ShaderNodeBsdfGlass", -780., 330.)?;
@@ -136,7 +147,16 @@ fn cap(
     let medium = (look.name != "water")
         .then(|| liquid_medium(tree, look, scale))
         .transpose()?;
-    Ok((shadows(tree, surface, beam)?, medium))
+    // MNEE needs the unmodified glass closure on the shadow path. A
+    // straight-through shadow ray would wash out the focused shadow.
+    Ok((
+        if caustics {
+            surface
+        } else {
+            shadows(tree, surface, beam)?
+        },
+        medium,
+    ))
 }
 
 /// A single open interface cannot start a Cycles volume. Tint by its short

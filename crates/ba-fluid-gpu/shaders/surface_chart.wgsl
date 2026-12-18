@@ -70,4 +70,3 @@ fn chart(uv: vec2<f32>) -> Basis {
     let sa = 2.0 * s * c;
     return Basis(pos, ca * u + sa * n, v, ca * n - sa * u, vec2<f32>(1.0), 0.0);
 }
-

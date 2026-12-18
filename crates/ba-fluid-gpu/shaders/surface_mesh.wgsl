@@ -122,7 +122,8 @@ fn mesh_track(bead: Bead, bend: vec2<f32>, first: u32, spans: u32, cols: u32, la
     let height = TRACK_BASE + relief * taper * (1.0 - x * x);
     let slope = 2.0 * x * relief / max(1e-12, width);
     let n = b.normal + (b.u * side.x + b.v * side.y) * slope;
-    mesh_vertex(first + lane, b.origin + b.normal * height, n, 0.0);
+    let optical_depth = min(0.46,0.10+0.36*(relief/(relief+0.000025)));
+    mesh_vertex(first + lane, b.origin + b.normal * height, n, optical_depth * taper * (1.0-x*x));
 }
 
 // Sample the same quadratic as the wet strip. Feather sub-texel sweeps, and

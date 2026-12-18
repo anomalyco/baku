@@ -410,7 +410,10 @@ impl RainConfig {
             && value["surface_drops"].get("sliding").is_none()
         {
             // Small shots may have fewer slots than the preset's mobile cohort.
-            d.sliding = d.sliding.min(d.count);
+            let preset = d.preset.config();
+            d.sliding = ((u64::from(preset.sliding) * u64::from(d.count)
+                + u64::from(preset.count) / 2)
+                / u64::from(preset.count)) as u32;
         }
         if let Some(w) = &mut config.shallow_water
             && value["shallow_water"].get("surface_z").is_none()
@@ -542,8 +545,7 @@ impl RainConfig {
                 "shallow_water needs a bounded patch below the ceiling and at or above the floor",
             )?;
         }
-        if let Some(f) = &self.thin_film {
-            validate_sheet(f.capillary.as_ref())?;
+        if self.surface_drops.is_some() || self.thin_film.is_some() {
             // One initial tile plus the maximum number of X and Y
             // crossings before the slowest stream reaches the ground.
             let span = hi - lo;
@@ -554,8 +556,11 @@ impl RainConfig {
                 * (span.z / slow);
             require(
                 (drift / span.truncate()).ceil().element_sum() <= 62.,
-                "thin_film needs a wider horizontal tile or less wind for this height",
+                "surface receiver needs a wider horizontal tile or less wind for this height",
             )?;
+        }
+        if let Some(f) = &self.thin_film {
+            validate_sheet(f.capillary.as_ref())?;
             require(
                 orthonormal(f.tangent_u, f.tangent_v) && f.width_m <= 500. && f.height_m <= 500.,
                 "thin_film needs orthonormal tangents and dimensions at most 500 m",

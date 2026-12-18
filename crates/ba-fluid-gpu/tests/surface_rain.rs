@@ -190,7 +190,7 @@ fn swept_track_clears_only_local_mist_and_a_reused_mesher_can_seek_back() {
     let mesh = mesher.mesh(&[swept]).unwrap();
     assert!(mesh.materials.contains(&2) && mesh.materials.contains(&3));
     let mut center = false;
-    for (face, &mat) in mesh.indices.chunks_exact(3).zip(&mesh.materials) {
+    for (face, &mat) in mesh.indices.as_chunks::<3>().0.iter().zip(&mesh.materials) {
         if mat != 3 {
             continue;
         }

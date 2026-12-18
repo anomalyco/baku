@@ -31,6 +31,7 @@ struct Contact {
 
 const NONE = 0xffffffffu;
 const SHED = 0x80000000u;
+const PI = 3.14159265;
 
 fn scramble(x: u32) -> u32 {
     var h = (x ^ (x >> 16u)) * 0x7feb352du;
@@ -89,8 +90,8 @@ fn seed_beads(@builtin(global_invocation_id) gid: vec3<u32>) {
     beads[i] = b;
 }
 
-// Furmidge retention (width * tension * delta cos) competes with weight
-// and projected wind stress. Dynamic friction is lower on a wet track.
+// Semicircular pinned contact line: pi a gamma (cos(theta_r)-cos(theta_a)).
+// Weight and projected wind stress compete with pinning. Friction drops on a wet track.
 // Backward Euler drag stays dissipative even for highly viscous drops.
 fn drift(i: u32, src: Bead, basis: Basis) -> Bead {
     var b = src;
@@ -106,7 +107,7 @@ fn drift(i: u32, src: Bead, basis: Basis) -> Bead {
     let vel = metric(basis, src.motion.xy);
     let sliding = src.motion.z > 0.5 || dot(vel, vel) > 1e-10;
     let key = scramble(i ^ p.counts.z);
-    let retention = 2.0 * r * p.fluid.y * p.cap.w / mass;
+    let retention = PI * r * p.fluid.y * p.cap.w / mass;
     let pin = retention * (0.68 + 0.45 * unit(key));
     if (!sliding && force <= pin) { return b; }
 
@@ -116,7 +117,7 @@ fn drift(i: u32, src: Bead, basis: Basis) -> Bead {
     let accel = drive + 0.12 * bend * vec2<f32>(drive.y, -drive.x);
     let free = vel + dt * accel;
     let speed = length(free);
-    let slip = pin * (0.22 + 0.09 * sin(1.73 * grain));
+    let slip = pin * (0.14 + 0.057 * sin(1.73 * grain));
     let drag = 16.0 + 85.0 * p.fluid.z * r / mass;
     let rate = min(0.55, max(0.0, speed - dt * slip) / (1.0 + dt * drag));
     if (rate < 1e-6) {
@@ -214,7 +215,10 @@ fn advance(@builtin(global_invocation_id) gid: vec3<u32>) {
     let b = drift(i, src, basis);
     predicted[i] = b;
     let start = select(vec3<f32>(src.body.xy, 0.0), basis.origin, chart_params.grid.x > 0.0);
-    let delta = bin_position(clamp(b.body.xy, vec2<f32>(0.0), p.extent.xy)) - start;
+    var delta = vec3<f32>(0.0);
+    if(any(src.body.xy != b.body.xy)){
+        delta = bin_position(clamp(b.body.xy, vec2<f32>(0.0), p.extent.xy)) - start;
+    }
     let mid = start + 0.5 * delta;
     let r = max(src.body.w, b.body.w);
     nodes[i].centre = vec4<f32>(mid, r + 0.5 * length(delta));
@@ -243,6 +247,15 @@ fn compare_pair(i: u32, j: u32, centre: vec4<f32>, path: vec4<f32>) {
     }
 }
 
+fn scan_cell(i:u32, cell:vec3<i32>, centre:vec4<f32>, path:vec4<f32>) {
+    var link = atomicLoad(&heads[bucket(cell)]);
+    while (link != 0u) {
+        let j = link - 1u;
+        if(j!=i){ compare_pair(i, j, centre, path); }
+        link = nodes[j].link;
+    }
+}
+
 fn find_contacts(i: u32) {
     let centre = nodes[i].centre;
     let path = nodes[i].path;
@@ -250,6 +263,11 @@ fn find_contacts(i: u32) {
     if (chart_params.grid.x == 0.0) { span.z = 0.0; }
     let lo = cell_of(centre.xyz - span);
     let hi = cell_of(centre.xyz + span);
+    // Most pinned micro-beads are wholly inside a single bin.
+    if(all(lo==hi)){
+        scan_cell(i,lo,centre,path);
+        return;
+    }
     let size = vec3<f32>(hi - lo) + vec3<f32>(1.0);
     // Large splats on very small panes can cover more bins than there
     // are beads. Switch to the equivalent bounded linear walk in that case.
@@ -262,12 +280,7 @@ fn find_contacts(i: u32) {
     for (var z = lo.z; z <= hi.z; z++) {
         for (var y = lo.y; y <= hi.y; y++) {
             for (var x = lo.x; x <= hi.x; x++) {
-                var link = atomicLoad(&heads[bucket(vec3<i32>(x, y, z))]);
-                while (link != 0u) {
-                    let j = link - 1u;
-                    compare_pair(i, j, centre, path);
-                    link = nodes[j].link;
-                }
+                scan_cell(i,vec3<i32>(x,y,z),centre,path);
             }
         }
     }
@@ -440,6 +453,7 @@ fn transfer(i: u32) -> Bead {
         b.trail = vec4<f32>(start, b.trail.z - f * b.trail.z, b.trail.w);
         b.history = vec4<f32>(mix(b.history.xy, b.body.xy, f), b.history.zw);
     }
+    if (p.bins.z == 0u) {return b;}
     let hit = collect(i);
     if (hit.z > 0.0) {
         if (b.body.z == 0.0 && b.trail.z > 0.0) {
@@ -458,7 +472,7 @@ fn transfer(i: u32) -> Bead {
         // A normal splat can overcome the contact line's holding impulse;
         // gravity and wind then determine the actual direction of slip.
         let kick = 0.08e-9 * p.fluid.x * hit.z * hit.w;
-        let hold = p.forcing.x * 2.0 * b.body.w * p.fluid.y * p.cap.w;
+        let hold = p.forcing.x * PI * b.body.w * p.fluid.y * p.cap.w;
         if (kick > hold) { b.motion.z = 1.0; }
     }
     return b;
