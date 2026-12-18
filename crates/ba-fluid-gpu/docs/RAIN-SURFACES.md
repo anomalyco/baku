@@ -207,7 +207,9 @@ original RN01/RN02 paths, including the old preset defaults.
   `condensation` is the number of seeded optical sites (0–100,000), separate
   from active sliding slots. These represent vapour exchange, **not** another
   source of liquid mass for the contact solver. The reduced growth model
-  does not solve vapour diffusion between individual nuclei.
+  does not solve vapour diffusion between individual nuclei. With optical
+  sites enabled and more than 16 regular slots, a quarter of the initially
+  stationary slots are reserved for impacts. `sliding` is always seeded.
 - `resolution` counts **vertices** in U and V, 16–1024 each. For a sampled
   chart, subdivide each chart interval equally. For example, a 5×3 chart
   accepts 513×257. The mask follows the actual swept segment each step; a
@@ -217,6 +219,13 @@ original RN01/RN02 paths, including the old preset defaults.
   Use a small receiver patch at macro scale: for 6×4 cm, try 768×512,
   64–128 active slots, `subdivisions:48` and 300–800 nucleation sites.
   Finite sampling still matters; increase detail for a tighter crop.
+- `pixel_size_m` defaults to zero: build individual curved lenses. For a
+  wide shot, set it to the **smallest** projected pixel width on the pane
+  over the entire shot. For example, `0.0004` integrates sites smaller
+  than 0.4 mm in diameter into the film's optical coverage. The threshold
+  never depends on the last camera position or frame visited. Simulation
+  and cache still retain every site. The optical mesh budget is six million
+  vertices; dense populations automatically reduce the microcap side count.
 - Wind is in m/s. Add `wind_z` for the vertical component of surface drag.
   The receiver's prescribed world `surface_velocity` and `surface_acceleration`
   set relative airspeed and inertial load. A tilted windshield projects
@@ -224,7 +233,9 @@ original RN01/RN02 paths, including the old preset defaults.
   `impact_transfer` controls the fraction of tangential incident momentum
   retained by the liquid. Normal reaction and unretained momentum go to the
   solid. Crown streaks represent airborne spray; receiver satellites are
-  accounted for by debit from the incident liquid.
+  accounted for by debit from the incident liquid. Horizontal vehicle
+  velocity also offsets the flight tile; vertical vehicle velocity affects
+  the contact impulse and surface flow, not airborne flight lifetimes.
 - A wiper stroke follows a smooth start/stop arc about `pivot_m` between inner
   and outer `radius_m`, in chart metres. `angles_deg` run counter-clockwise
   from +U; swap endpoints to reverse. `start_s` includes pre-roll (the
