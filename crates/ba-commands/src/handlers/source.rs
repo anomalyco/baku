@@ -30,6 +30,7 @@ pub(super) fn local(
     if Scene::find(Path::new(&engine.file_path()))
         .map_err(error)?
         .is_none()
+        && !playback::live::active().map_err(error)?
     {
         return Ok(None);
     }

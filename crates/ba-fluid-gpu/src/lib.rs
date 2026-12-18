@@ -687,3 +687,6 @@ mod tests {
         assert!(DomainConfig::default().validate().is_ok());
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod interop;

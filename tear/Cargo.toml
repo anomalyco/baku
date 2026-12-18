@@ -32,6 +32,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 
 # Crates that link libbaku.so are test-only so the host binary stays small.
 [dev-dependencies]
+wgpu = "30"
 ba-ui-rpc = { path = "../crates/ba-ui-rpc" }
 ba-remote-edit = { path = "../crates/ba-remote-edit" }
 ba-edit = { path = "../crates/ba-edit" }

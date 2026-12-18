@@ -1615,6 +1615,18 @@ pub fn run_gpu_fluid_bake(
         map_batch.publish(ctx, dirs, overwrite, |ctx| {
             let publish_start = Instant::now();
             let published = match playback {
+                #[cfg(feature = "farm")]
+                Playback::Keyed
+                    if let Some(proxy) = playback::live::publish(
+                        engine,
+                        bfluid_dir.as_deref(),
+                        &sequence,
+                        &output_object,
+                        &materials,
+                    )? =>
+                {
+                    proxy
+                }
                 Playback::Keyed => playback::keyed(
                     engine,
                     mesh_dir.expect("keyed bake stages its frames"),

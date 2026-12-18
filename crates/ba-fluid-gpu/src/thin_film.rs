@@ -459,6 +459,17 @@ impl ThinFilmSolver {
         Ok(())
     }
 
+    /// Snapshot the same ping-pong side as read_state, without mapping it.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn wetness_atlas(&self) -> Option<crate::interop::Atlas> {
+        let front = if self.front_is_a {
+            &self.state_a
+        } else {
+            &self.state_b
+        };
+        crate::interop::Atlas::mask(&self.ctx, front, self.config.resolution)
+    }
+
     /// Read the active per-cell `[h, q_u, q_v, wet]` state from GPU.
     pub fn read_state(&self) -> FluidResult<Vec<[f32; 4]>> {
         let front = if self.front_is_a {

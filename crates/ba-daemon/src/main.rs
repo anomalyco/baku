@@ -31,6 +31,7 @@ fn usage() {
            --gpu | --init-gpu       Use Blender's GPU backend (Vulkan, Metal or OpenGL) and Cycles GPU devices.\n\
                                     Default: BAKU_GPU, else config gpu (auto = when a usable GPU\n\
                                     device exists). Editors stay GPU-free; render workers start on demand.\n\
+           --in-process-gpu         Render on the author GPU without worker isolation (opt-in)\n\
            --no-gpu                 Force GPU-free mode\n\
            --idle-shutdown SECS     Exit after SECS idle with no clients/jobs (0 disables)\n\
            --no-idle                Disable idle shutdown\n\
@@ -83,6 +84,7 @@ fn main() {
         ..ServerOptions::default()
     };
     // --gpu / --no-gpu, or the deprecated BA_INIT_GPU; otherwise the config decides below.
+    let mut in_process_gpu = false;
     let mut park_on_idle = false;
     let mut gpu_flag: Option<(bool, String)> = None;
     if std::env::var_os("BAKU_GPU").is_none()
@@ -132,6 +134,10 @@ fn main() {
             }
             "--gpu" | "--init-gpu" => {
                 gpu_flag = Some((true, "--gpu".to_string()));
+                index += 1;
+            }
+            "--in-process-gpu" => {
+                in_process_gpu = true;
                 index += 1;
             }
             "--park-on-idle" => {
@@ -191,6 +197,13 @@ fn main() {
         }
     }
 
+    if in_process_gpu {
+        if matches!(&gpu_flag, Some((false, flag)) if flag == "--no-gpu") {
+            eprintln!("ba-daemon: --in-process-gpu conflicts with --no-gpu");
+            std::process::exit(2);
+        }
+        gpu_flag = Some((true, "--in-process-gpu".into()));
+    }
     extensions.set_process();
     // Without --socket, the session's socket is where a supervisor would put it.
     opts.socket_path = socket
@@ -207,13 +220,14 @@ fn main() {
         ba_commands::handlers::config::set_config_path_override(Some(path.clone()));
     }
     let (config, _) = ba_commands::handlers::config::load_config();
-    let cli_override = match &gpu_flag {
-        Some((false, flag)) if flag == "--no-gpu" => true,
-        Some((true, flag)) if flag == "--gpu" => {
-            std::env::var("BAKU_GPU").ok().as_deref() != Some("1")
-        }
-        _ => false,
-    };
+    let cli_override = in_process_gpu
+        || match &gpu_flag {
+            Some((false, flag)) if flag == "--no-gpu" => true,
+            Some((true, flag)) if flag == "--gpu" => {
+                std::env::var("BAKU_GPU").ok().as_deref() != Some("1")
+            }
+            _ => false,
+        };
     let mut gpu = match gpu_flag {
         Some((enabled, reason)) => ba_protocol::GpuDecision { enabled, reason },
         None => config.gpu_decision(ba_protocol::platform::usable_gpu_device),
@@ -237,7 +251,7 @@ fn main() {
     let size = config.shader_cache_size;
     let failure = trim_shader_cache(&shader_cache, size).err();
     let persistent = size > 0 && failure.is_none();
-    let served = ba_daemon::serve_with_setup(opts, park_on_idle, |scratch| {
+    let served = ba_daemon::serve_with_gpu_mode(opts, park_on_idle, in_process_gpu, |scratch| {
         point_temp_at(scratch);
         configure_cache(&shader_cache, size, failure, scratch);
     });

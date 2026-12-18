@@ -737,7 +737,26 @@ impl Proxy {
 
 /// Local playback retains only paths and validated indices. Load a single
 /// sample directly, without export roots, staging or an aggregate byte cap.
-pub struct Local(Vec<(Source, Location, Option<Sequence>)>);
+pub struct Local {
+    tracks: Vec<(Source, Location, Option<Sequence>)>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    gpu: std::cell::OnceCell<Option<std::sync::Arc<ba_fluid_gpu::gpu_context::GpuContext>>>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod stream;
+
+fn playback_error(e: impl std::fmt::Display) -> ba_protocol::CommandError {
+    ba_protocol::CommandError::new(
+        ba_protocol::ErrorCode::InvalidState,
+        format!("Baku Fluid playback: {e:#}"),
+    )
+}
+
+#[cfg(all(feature = "test-hooks", any(target_os = "linux", target_os = "macos")))]
+pub fn streamed_frames() -> usize {
+    stream::COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 impl Local {
     pub fn discover(engine: &BlenderEngine) -> Result<Option<Self>> {
@@ -759,14 +778,36 @@ impl Local {
                 .with_context(|| format!("fluid proxy {}: {}", source.name, loc.path.display()))?;
             tracks.push((source, loc, seq));
         }
-        Ok(Some(Self(tracks)))
+        Ok(Some(Self {
+            tracks,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            gpu: Default::default(),
+        }))
+    }
+
+    /// External frames are singleton renders, so each registration owns
+    /// exactly one sample. Never publish the placeholder on an import miss.
+    pub(crate) fn render<T>(
+        &self,
+        engine: &BlenderEngine,
+        frame: i32,
+        mut draw: impl FnMut() -> Result<T, ba_protocol::CommandError>,
+    ) -> Result<T, ba_protocol::CommandError> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(value) = self.try_render(engine, frame, &mut draw)? {
+            return Ok(value);
+        }
+        let bound = self.bind(engine, frame).map_err(playback_error)?;
+        let result = draw();
+        bound.finish()?;
+        result
     }
 
     pub fn bind(&self, engine: &BlenderEngine, frame: i32) -> Result<BoundFrame> {
         let mut guard = BoundFrame::default();
         let _handles = Handles::acquire().map_err(anyhow::Error::msg)?;
         let data = R::data().map_err(anyhow::Error::msg)?;
-        for (source, location, seq) in &self.0 {
+        for (source, location, seq) in &self.tracks {
             let frame = source.sample_frame(frame)?;
             let proxy = if let Some(seq) = seq {
                 Proxy::indexed(seq, &location.dir, source.layer, frame).with_context(|| {

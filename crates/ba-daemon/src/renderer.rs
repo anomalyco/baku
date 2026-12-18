@@ -29,6 +29,8 @@ use ba_protocol::transport::Stream;
 mod output;
 mod parent;
 mod stall;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod stream;
 #[cfg(feature = "test-hooks")]
 pub use stall::Watch as RenderWatch;
 mod worker_log;
@@ -83,6 +85,8 @@ enum Request {
     Reserve,
     Device(String),
     Execute(Box<Task>, ExecuteContext),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    External(Box<Task>, ExecuteContext, Box<stream::Transfer>),
     Idle,
 }
 
@@ -317,6 +321,18 @@ impl Lane {
         if let Some(watch) = watch.as_deref_mut() {
             watch.begin(self.clock.now());
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Request::External(_, _, transfer) = &req {
+            let result = (|| {
+                write_frame(&mut self.socket, &req).map_err(failure)?;
+                transfer.send(&self.socket).map_err(failure)?;
+                self.receive(watch)
+            })();
+            if result.is_err() {
+                self.terminate();
+            }
+            return result;
+        }
         write_frame(&mut self.socket, &req).map_err(failure)?;
         if let Request::Execute(task, _) = &req
             && let Scene::Patch(delta) = &task.scene
@@ -367,6 +383,8 @@ pub struct Local {
     /// The identity the last renderer that ran a task reported; kept when its lane retires.
     identity: Option<Value>,
     logs: Logs,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pending: Option<stream::Transfer>,
 }
 
 impl Local {
@@ -382,6 +400,8 @@ impl Local {
             cycles: String::new(),
             working: false,
             identity: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            pending: None,
             logs: Logs {
                 dir: ba_supervisor::logs_dir(&opts.runtime_root),
                 session: opts.session_id.clone(),
@@ -519,7 +539,15 @@ impl RenderExecutor for Local {
         });
         #[cfg(feature = "farm")]
         let publishing = task.config.farm && matches!(task.op, Operation::Sequence);
-        let result = self.send(Request::execute(task), watch.as_mut());
+        let request = Request::execute(task);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let request = match (request, self.pending.take()) {
+            (Request::Execute(task, overrides), Some(frame)) => {
+                Request::External(task, overrides, Box::new(frame))
+            }
+            (request, _) => request,
+        };
+        let result = self.send(request, watch.as_mut());
         // send retires and reaps a broken child before returning. Finish
         // its transaction before the caller observes failure/cancellation.
         #[cfg(feature = "farm")]
@@ -575,6 +603,8 @@ impl RenderExecutor for Local {
 }
 
 struct Replica {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    external: Option<Box<stream::Transfer>>,
     engine: BlenderEngine,
     commands: HandlerRegistry,
     specs: SpecRegistry,
@@ -800,14 +830,40 @@ impl Replica {
         // itself takes the fair render slot and measures its actual VRAM.
         let guard = ba_commands::mirror::RenderState::capture(&self.engine);
         let result = if let Some(cmd) = cmd {
-            self.commands.dispatch(
-                cmd,
-                &task.params,
-                &self.engine,
-                &mut self.state,
-                &mut self.config,
-                &self.specs,
-            )
+            let mut dispatch = || {
+                self.commands.dispatch(
+                    cmd,
+                    &task.params,
+                    &self.engine,
+                    &mut self.state,
+                    &mut self.config,
+                    &self.specs,
+                )
+            };
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(mut transfer) = self.external.take() {
+                let export = transfer
+                    .export
+                    .take()
+                    .ok_or_else(|| failure("missing GPU export"))?;
+                // SAFETY: the author prepares only one immutable, exact proxy
+                // frame via execute_external. The private socket owns the FDs
+                // through the synchronous render; no command data names them.
+                unsafe {
+                    ba_commands::external::with_surface(
+                        &self.engine,
+                        transfer.surface(),
+                        export,
+                        || Ok(dispatch()),
+                    )
+                }
+                .map_err(failure)?
+                .ok_or_else(|| failure("external surface unsupported"))?
+            } else {
+                dispatch()
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            dispatch()
         } else {
             // Keep previews inside the same revision fence, even on error.
             let samples = task.params["samples"]
@@ -942,6 +998,8 @@ pub fn serve() -> Result<(), String> {
         }
     };
     let mut replica = Replica {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        external: None,
         identity: identity_of(&engine),
         engine,
         config: cfg,
@@ -1047,12 +1105,28 @@ pub fn serve() -> Result<(), String> {
         }
         working = true;
         output.working()?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            replica.external = None;
+            if let Request::External(task, overrides, mut transfer) = request {
+                if !matches!(task.op, Operation::Frame)
+                    || !matches!(task.scene, Scene::Exact { .. })
+                {
+                    return Err("external request needs an exact frame".into());
+                }
+                transfer.receive(&input).map_err(|e| e.to_string())?;
+                replica.external = Some(transfer);
+                request = Request::Execute(task, overrides);
+            }
+        }
         if let Request::Execute(task, _) = &mut request
             && let Scene::Patch(delta) = &mut task.scene
         {
             delta.read_buffers(&mut input).map_err(|e| e.to_string())?;
         }
         let result = match request {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Request::External(..) => unreachable!(),
             Request::Start(..) | Request::Idle => return Err("unexpected renderer request".into()),
             Request::Device(device) => replica
                 .set_device(&device)
@@ -1089,6 +1163,8 @@ pub fn serve() -> Result<(), String> {
                 jobs::with_job_scope(Arc::new(scope), || replica.render(*task))
             })(),
         };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        drop(replica.external.take());
         let reply = result.unwrap_or_else(|e| Message::Failed(e.to_body()));
         if let Message::Done(_, state) | Message::Rejected(_, state) | Message::Ready(state) =
             &reply

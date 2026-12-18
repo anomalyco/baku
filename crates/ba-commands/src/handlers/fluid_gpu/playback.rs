@@ -18,6 +18,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
+#[cfg(feature = "farm")]
+pub(crate) mod live;
+
 const OWNER: &str = "baku_fluid_sequence";
 
 fn error(message: String) -> CommandError {
@@ -477,24 +480,30 @@ fn replaceable(group: R, base: &str, children: R) -> Result<bool, String> {
     Ok(true)
 }
 
+fn remove_mesh(ob: R) -> Result<(), String> {
+    let data = R::data()?;
+    let mesh = ob.ptr("data")?;
+    let action = ob
+        .opt("animation_data")?
+        .map(|anim| anim.opt("action"))
+        .transpose()?
+        .flatten();
+    data.ptr("objects")?
+        .exec("remove", &[Arg::Ptr(ob), Arg::Bool(true)])?;
+    for (kind, item) in [("meshes", Some(mesh)), ("actions", action)] {
+        if let Some(id) = item
+            && id.int("users")? == 0
+        {
+            data.ptr(kind)?.exec("remove", &[Arg::Ptr(id)])?;
+        }
+    }
+    Ok(())
+}
+
 fn remove_track(group: R) -> Result<(), String> {
     let data = R::data()?;
     for ob in group.ptr("objects")?.items()? {
-        let mesh = ob.ptr("data")?;
-        let action = ob
-            .opt("animation_data")?
-            .map(|anim| anim.opt("action"))
-            .transpose()?
-            .flatten();
-        data.ptr("objects")?
-            .exec("remove", &[Arg::Ptr(ob), Arg::Bool(true)])?;
-        for (kind, item) in [("meshes", Some(mesh)), ("actions", action)] {
-            if let Some(id) = item
-                && id.int("users")? == 0
-            {
-                data.ptr(kind)?.exec("remove", &[Arg::Ptr(id)])?;
-            }
-        }
+        remove_mesh(ob)?;
     }
     data.ptr("collections")?
         .exec("remove", &[Arg::Ptr(group), Arg::Bool(true)])
@@ -681,7 +690,7 @@ pub(super) fn keyed(
     })
 }
 
-pub(super) fn bounds(positions: &[[f32; 3]]) -> Option<[[f32; 3]; 2]> {
+pub(crate) fn bounds(positions: &[[f32; 3]]) -> Option<[[f32; 3]; 2]> {
     let mut lo = *positions.first()?;
     let mut hi = lo;
     for p in positions {

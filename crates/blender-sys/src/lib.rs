@@ -7,6 +7,8 @@
 mod cycles;
 pub use cycles::cycles_denoiser_changes;
 mod exact;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod external;
 pub mod freestyle;
 mod rna_reg;
 pub use exact::ExactSave;

@@ -227,3 +227,71 @@ fn the_first_gpu_render_finds_the_kernels_compiled() {
         std::panic::resume_unwind(panic);
     }
 }
+
+#[test]
+#[ignore = "requires a local GPU"]
+fn in_process_gpu_reports_the_author_as_producer() {
+    let root = common::root("local-gpu");
+    let socket = root.join("ba.sock");
+    let config = root.join("config.json");
+    fs::write(
+        &config,
+        json!({"gpu":true,"max_gpu_sessions":1,"gpu_slot_prefix":root.join("slot")}).to_string(),
+    )
+    .unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ba-daemon"))
+        .args(["--in-process-gpu", "--session", "lookdev", "--socket"])
+        .arg(&socket)
+        .env("BAKU_RUNTIME_DIR", &root)
+        .env("BAKU_CONFIG", config)
+        .env_remove("BAKU_TOKEN")
+        .env_remove("BAKU_GPU_SLOT_PREFIX")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let result = std::panic::catch_unwind(|| {
+        let _shutdown = ShutdownOnDrop(&socket);
+        let mut stream = connect(&socket);
+        ok(&mut stream, "session.ping", json!({"init_gpu":true}));
+        let info = ok(&mut stream, "session.info", json!({"producer":true}));
+        assert_eq!(info["pid"], pid);
+        assert!(info["gpu"]["worker_pid"].is_null());
+        assert!(info["producer"]["renderer"]["gpu"].is_array(), "{info}");
+        ok(
+            &mut stream,
+            "session.reset",
+            json!({"width":32,"height":32}),
+        );
+        let view = ok(
+            &mut stream,
+            "script.run",
+            json!({"code":r#"
+const camera=D.objects.new("Camera",D.cameras.new("Camera"));
+C.scene.collection.objects.link(camera);
+C.scene.camera=camera;
+C.scene.cycles.use_denoising=false;
+return C.scene.cycles.device;
+"#}),
+        );
+        assert_eq!(view["result"], "GPU");
+        let frame = ok(
+            &mut stream,
+            "render.frame",
+            json!({"engine":"CYCLES","samples":1,"path":root.join("local.png")}),
+        );
+        assert_ne!(frame["device"], "CPU");
+        assert!(root.join("local.png").is_file());
+        let info = ok(&mut stream, "session.info", json!({}));
+        assert_eq!(info["pid"], pid);
+        assert!(info["gpu"]["worker_pid"].is_null());
+    });
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().unwrap();
+    let _ = fs::remove_dir_all(root);
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic)
+    }
+    assert!(status.success());
+}

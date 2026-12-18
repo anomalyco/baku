@@ -780,6 +780,20 @@ impl Actor {
         }
         if let crate::observe::Read::Preview(params) = read {
             self.playback.invalidate();
+            if self.engine.gpu_enabled() && !render_executor::enabled() {
+                let samples = params["samples"]
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .unwrap_or_default();
+                return handlers::render::watch_preview_options(
+                    &self.engine,
+                    &self.config,
+                    samples,
+                    &params,
+                )
+                .map(Sample::Png)
+                .map_err(|e| e.to_string());
+            }
             let names = self.handlers.names();
             let mut ctx = CommandContext {
                 engine: &self.engine,

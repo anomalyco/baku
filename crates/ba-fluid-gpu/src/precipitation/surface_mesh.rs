@@ -227,6 +227,28 @@ impl DropletMesher {
 
     /// Build even a partial snapshot, without requiring live solver state.
     pub fn mesh(&self, beads: &[Bead]) -> FluidResult<DropMesh> {
+        self.build_mesh(beads, |_| {})
+    }
+
+    /// Keep the condensation clearing mask on-device. Ordinary mesh output
+    /// stays available for stock export and CPU fallback.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn mesh_with_atlas(
+        &self,
+        beads: &[Bead],
+    ) -> FluidResult<(DropMesh, Option<crate::interop::Atlas>)> {
+        let mut atlas = None;
+        let mesh = self.build_mesh(beads, |positions| {
+            atlas = crate::interop::Atlas::mask(&self.ctx, positions, self.pane);
+        })?;
+        Ok((mesh, atlas))
+    }
+
+    fn build_mesh(
+        &self,
+        beads: &[Bead],
+        publish: impl FnOnce(&wgpu::Buffer),
+    ) -> FluidResult<DropMesh> {
         if beads.len() > self.capacity as usize {
             return Err(FluidError::InvalidGeometry(
                 "too many surface bead records".into(),
@@ -350,6 +372,10 @@ impl DropletMesher {
             }
         }
         self.ctx.queue.submit(Some(enc.finish()));
+
+        if pane_vertices != 0 {
+            publish(&positions);
+        }
 
         // Build indices concurrently with tessellation. Each lens has a
         // single ring seam, never per-triangle copies of its vertices.

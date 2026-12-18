@@ -1,4 +1,6 @@
 mod collider;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod stream;
 pub use collider::Collider;
 mod skin;
 use crate::{Face, Point, Result, Settings, Topology, faces, points};
@@ -89,6 +91,8 @@ pub struct Solver {
     skin: Option<skin::Animation>,
     motion: Vec<[V; 2]>,
     snapshot: wgpu::Buffer,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    incident: wgpu::Buffer,
     animation: wgpu::Buffer,
     uniform: wgpu::Buffer,
     grid: wgpu::Buffer,
@@ -159,8 +163,18 @@ impl Solver {
         body: &[Point],
         triangles: &[Face],
     ) -> Result<Self> {
+        Self::with_context(topology, settings, body, triangles, None)
+    }
+
+    fn with_context(
+        topology: Topology,
+        settings: Settings,
+        body: &[Point],
+        triangles: &[Face],
+        context: Option<Arc<GpuContext>>,
+    ) -> Result<Self> {
         let f = topology.fabric;
-        Self::build(
+        Self::build_on(
             Input {
                 model: Model {
                     inv: topology.inv,
@@ -176,6 +190,7 @@ impl Solver {
             settings,
             body,
             triangles,
+            context,
         )
     }
     pub(crate) fn build(
@@ -183,6 +198,15 @@ impl Solver {
         settings: Settings,
         body: &[Point],
         triangles: &[Face],
+    ) -> Result<Self> {
+        Self::build_on(input, settings, body, triangles, None)
+    }
+    fn build_on(
+        input: Input<'_>,
+        settings: Settings,
+        body: &[Point],
+        triangles: &[Face],
+        context: Option<Arc<GpuContext>>,
     ) -> Result<Self> {
         let model = input.model;
         let solid = model.embedded != 0;
@@ -220,7 +244,10 @@ impl Solver {
         if required(256) > budget {
             return Err("XPBD VRAM budget exceeded".into());
         }
-        let context = GpuContext::acquire().map_err(|e| e.to_string())?;
+        let context = match context {
+            Some(ctx) => ctx,
+            None => GpuContext::acquire().map_err(|e| e.to_string())?,
+        };
         let device = &context.device;
         let limit = device.limits();
         let stride =
@@ -369,6 +396,8 @@ impl Solver {
             skin: None,
             motion,
             snapshot: snap,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            incident,
             animation,
             uniform,
             grid,

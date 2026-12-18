@@ -2780,22 +2780,35 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         ".baku-render",
     ));
     #[cfg(feature = "farm")]
-    let fluid = super::source::local(eng, params)?
+    let local_fluid = super::source::local(eng, params)?;
+    #[cfg(feature = "farm")]
+    let fluid = local_fluid
+        .as_ref()
+        .filter(|_| format != "PNG" || engine.is_some_and(|e| e != "CYCLES"))
         .map(|f| f.bind(eng, frame))
         .transpose()
         .map_err(super::source::error)?;
     let (image, render_ms, bytes, encoded) = if format == "PNG" {
-        let (image, res) = render_frame_rgba(
-            eng,
-            engine,
-            frame,
-            width,
-            height,
-            percentage,
-            samples,
-            simplify,
-            &ctx.state.scratch_dir,
-        )?;
+        let draw = || {
+            render_frame_rgba(
+                eng,
+                engine,
+                frame,
+                width,
+                height,
+                percentage,
+                samples,
+                simplify,
+                &ctx.state.scratch_dir,
+            )
+        };
+        #[cfg(feature = "farm")]
+        let (image, res) = match local_fluid.as_ref().filter(|_| fluid.is_none()) {
+            Some(local) => local.render(eng, frame, draw)?,
+            None => draw()?,
+        };
+        #[cfg(not(feature = "farm"))]
+        let (image, res) = draw()?;
         super::gpu::release_slot();
         // Measure the immutable render buffer while the encoder streams a
         // sibling file. Nothing is published until the writer has joined.
@@ -5336,29 +5349,31 @@ fn render_sequence(
         #[cfg(feature = "farm")]
         let bound = match (&farm, &local_fluids) {
             (Some(f), _) => Some(f.scene.bind(eng, run[0], stage)?),
-            (_, Some(local)) => Some(local.bind(eng, run[0]).map_err(|e| {
-                invalid(
-                    format!("Baku Fluid playback at frame {}: {e:#}", run[0]),
-                    "Check the proxy's external path, frame mapping and baked samples.",
-                )
-            })?),
             _ => None,
         };
         let t0 = Instant::now();
         let before = denoise::fallbacks();
         let (res, intervals) = console
             .chunk(run, step, || {
-                denoise::render(eng, None, || {
-                    render_sequence_run(
-                        eng,
-                        run,
-                        step,
-                        [width, height, percentage, samples],
-                        stage,
-                        on_timed_frame,
-                        uncached,
-                    )
-                })
+                let draw = || {
+                    denoise::render(eng, None, || {
+                        render_sequence_run(
+                            eng,
+                            run,
+                            step,
+                            [width, height, percentage, samples],
+                            stage,
+                            on_timed_frame,
+                            uncached,
+                        )
+                    })
+                };
+                #[cfg(feature = "farm")]
+                if let Some(local) = &local_fluids {
+                    debug_assert_eq!(run.len(), 1);
+                    return local.render(eng, run[0], draw);
+                }
+                draw()
             })
             .map_err(|mut error| {
                 // Native write failures should identify the public frame, not a

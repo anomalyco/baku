@@ -22,3 +22,12 @@ thiserror = { workspace = true }
 
 [features]
 test-hooks = []
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "block2", "MTLBuffer", "MTLResource", "MTLDevice", "MTLCommandQueue", "MTLCommandBuffer", "MTLEvent"] }
+block2 = "0.6"
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = { version = "0.38", default-features = false, features = ["std"] }

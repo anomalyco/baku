@@ -228,13 +228,20 @@ impl GpuContext {
         // Build the device while holding the slot so two threads racing on the
         // first call cannot create two devices; the lock is never held for the
         // lifetime of the context.
-        let context = Arc::new(Self::create()?);
+        let context = Arc::new(Self::create(false)?);
         *slot = Some(Arc::downgrade(&context));
         Ok(context)
     }
 
+    /// Request an export-capable queue. Keep the ordinary solver cache lazy and
+    /// independent so unsupported drivers still have the normal readback path.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn for_interop() -> FluidResult<Arc<Self>> {
+        Self::create(true).map(Arc::new)
+    }
+
     /// Creates a fresh device, bypassing the shared cache.
-    fn create() -> FluidResult<Self> {
+    fn create(_interop: bool) -> FluidResult<Self> {
         let instance = create_instance(false);
         let adapter = pollster::block_on(request_adapter(&instance))?;
         // Intel UHD loses the drift dispatch with optimized FXC bytecode
@@ -286,14 +293,25 @@ impl GpuContext {
             trace: wgpu::Trace::Off,
         };
 
-        let (device, queue) =
+        let request = || {
             pollster::block_on(adapter.request_device(&descriptor)).map_err(|error| {
                 FluidError::GpuUnavailable(format!(
                     "could not create a wgpu device on adapter '{}' ({}): {error}",
                     info.name, info.backend
                 ))
-            })?;
+            })
+        };
 
+        #[cfg(target_os = "linux")]
+        let (device, queue) = if _interop {
+            crate::interop::open(&adapter, &descriptor).ok_or_else(|| {
+                FluidError::GpuUnavailable("no Vulkan external memory/semaphore support".into())
+            })?
+        } else {
+            request()?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (device, queue) = request()?;
         let limits = device.limits();
         let summary = GpuAdapterSummary {
             name: info.name,

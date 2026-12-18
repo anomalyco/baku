@@ -32,7 +32,8 @@
 //! * **job.list / job.status / job.cancel** are answered from the thread-safe queue,
 //!   never through the actor, so they work while a render is in flight.
 //! * **GPU policy**: `--gpu` permits isolated GPU workers. The author always starts
-//!   without a graphics context or Cycles compute device. A render, bake or
+//!   without a graphics context or Cycles compute device unless explicitly started with
+//!   `--in-process-gpu`. A render, bake or
 //!   `session.ping` with `init_gpu:true` lazily starts a separate renderer.
 //!
 //! `daemon.selftest` is an internal, spec-less diagnostic job (submit with
@@ -378,14 +379,27 @@ pub fn serve_with_setup(
     park_on_idle: bool,
     setup: impl FnOnce(&Path),
 ) -> Result<(), String> {
+    serve_with_gpu_mode(opts, park_on_idle, false, setup)
+}
+
+/// Explicit look-dev mode trades crash isolation for a local render. The
+/// author holds the same residency permit as a worker, including at idle.
+pub fn serve_with_gpu_mode(
+    opts: ServerOptions,
+    park_on_idle: bool,
+    in_process_gpu: bool,
+    setup: impl FnOnce(&Path),
+) -> Result<(), String> {
     ba_protocol::platform::with_runtime_dir(&opts.runtime_root.clone(), || {
-        serve_in_runtime(opts, park_on_idle, setup)
+        let local = in_process_gpu && opts.gpu;
+        serve_in_runtime(opts, park_on_idle, local, setup)
     })
 }
 
 fn serve_in_runtime(
     opts: ServerOptions,
     park_on_idle: bool,
+    local_gpu: bool,
     setup: impl FnOnce(&Path),
 ) -> Result<(), String> {
     install_build_identity();
@@ -429,7 +443,7 @@ fn serve_in_runtime(
     let scratch = ba_supervisor::OwnedDir::create(&scratch)
         .map_err(|e| runtime_dir_error("create", &scratch, e))?;
     setup(scratch.path());
-    // Only the isolated render lane owns a GPU permit.
+    // The process owning the GPU context must also own the permit.
     let (policy, _) = config::load_config();
     policy.validate_host_policy()?;
     let parked_gpu = ba_supervisor::parking::worker_gpu(&opts.runtime_root, &opts.session_id)?;
@@ -453,16 +467,27 @@ fn serve_in_runtime(
     }
     // MAIN THREAD: single-init rule. Every later Blender call happens on this thread.
     boot::enter(Stage::Blender);
-    let engine = BlenderEngine::init_default(false).map_err(|e| format!("ba_init failed: {e}"))?;
-    ba_commands::handlers::gpu::renderer_state(
-        serde_json::json!({
-            "enabled":opts.gpu,"backend":if opts.gpu{"lazy"}else{"NONE"},
-            "cycles_device":if opts.gpu {policy.cycles_device.as_str()}else{"CPU"},
-        }),
-        None,
-    );
-    if opts.gpu {
-        ba_commands::render_executor::install(Some(Box::new(renderer::Local::new(&opts))));
+    let permit = local_gpu
+        .then(|| {
+            ba_supervisor::Permit::acquire_with_prefix(
+                policy.max_gpu_sessions,
+                &ba_supervisor::gpu_slot_prefix(&policy),
+            )
+        })
+        .transpose()?;
+    let engine =
+        BlenderEngine::init_default(local_gpu).map_err(|e| format!("ba_init failed: {e}"))?;
+    if !local_gpu {
+        ba_commands::handlers::gpu::renderer_state(
+            serde_json::json!({
+                "enabled":opts.gpu,"backend":if opts.gpu{"lazy"}else{"NONE"},
+                "cycles_device":if opts.gpu {policy.cycles_device.as_str()}else{"CPU"},
+            }),
+            None,
+        );
+        if opts.gpu {
+            ba_commands::render_executor::install(Some(Box::new(renderer::Local::new(&opts))));
+        }
     }
     boot::enter(Stage::Devices);
     let started = actor::start(&engine, &opts);
@@ -580,6 +605,7 @@ fn serve_in_runtime(
         park_on_idle,
     );
 
+    drop(permit);
     ba_commands::render_executor::install(None);
     // Stop the watch first, so nothing binds the socket again once it is removed below.
     drop(stop_watch);

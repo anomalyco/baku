@@ -6,6 +6,8 @@ pub mod checkpoint;
 pub mod compact;
 pub mod eligibility;
 pub mod eval;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod external;
 pub mod file_rollback;
 pub mod handlers;
 pub mod mirror;

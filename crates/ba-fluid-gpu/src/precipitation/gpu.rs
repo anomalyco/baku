@@ -98,7 +98,79 @@ pub struct PrecipitationField {
 impl PrecipitationField {
     pub fn new(config: RainConfig) -> FluidResult<Self> {
         config.validate()?;
-        let ctx = GpuContext::acquire()?;
+        Self::with_context(config, GpuContext::acquire()?)
+    }
+
+    /// Create an export-capable field for rendering the instantaneous heads
+    /// of airborne drops as native Cycles spheres. Shutter ribbons and receiver
+    /// simulations continue to use the ordinary sequence export.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn for_droplets(config: RainConfig) -> FluidResult<Self> {
+        config.validate()?;
+        if !config.show_streaks
+            || config.water().is_some()
+            || config.surface_drops.is_some()
+            || config.thin_film.is_some()
+        {
+            return Err(FluidError::InvalidConfig(
+                "droplet streaming requires an airborne field without receivers".into(),
+            ));
+        }
+        Self::with_context(config, GpuContext::for_interop()?)
+    }
+
+    /// Export one compacted stream without mapping streaks to the CPU. Only
+    /// the two counters needed to size the BLAS cross the device boundary.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn droplets(&mut self, frame: u32) -> FluidResult<Option<(u32, crate::interop::Export)>> {
+        if !(1..=1_048_574).contains(&frame) {
+            return Err(FluidError::InvalidConfig(
+                "invalid precipitation frame".into(),
+            ));
+        }
+        if !self.config.show_streaks
+            || self.surface.is_some()
+            || self.water.is_some()
+            || self.film.is_some()
+        {
+            return Ok(None);
+        }
+        self.dispatch(frame, true, false);
+        let ctx = &self.ctx;
+        let count = ctx.read_buffer_typed::<u32>(&self.totals, 2)?[1];
+        if count < 2 || count > 5 * self.config.drops {
+            return Ok(None);
+        }
+        let shader = ctx.create_shader("drop bounds", include_str!("droplets.wgsl"));
+        let pipeline = ctx
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("drop bounds"),
+                layout: None,
+                module: &shader,
+                entry_point: None,
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        // SAFETY: count is the GPU compaction prefix within self.output.
+        // Every record writes six AABB words and four shading words, once.
+        let output = unsafe {
+            crate::interop::Export::produce(ctx, u64::from(count) * 40, |buffer, encoder| {
+                let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &pipeline.get_bind_group_layout(0),
+                    entries: &[entry(0, &self.output), entry(1, buffer)],
+                });
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
+            })
+        };
+        Ok(output.map(|buffer| (count, buffer)))
+    }
+
+    fn with_context(config: RainConfig, ctx: Arc<GpuContext>) -> FluidResult<Self> {
         let device = &ctx.device;
         let water_config = config.water();
         let params = Params::new(&config, water_config.as_ref());
@@ -397,23 +469,41 @@ impl PrecipitationField {
         self.frame_until(frame, || false)
     }
 
-    pub(super) fn frame_until(
+    /// A rain-driven wetness texture, evaluated without exporting streaks
+    /// or mapping the receiver's film to host memory.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn for_wetness(config: RainConfig) -> FluidResult<Self> {
+        config.validate()?;
+        if config.thin_film.is_none() {
+            return Err(FluidError::InvalidConfig(
+                "a rain atlas needs a thin film receiver".into(),
+            ));
+        }
+        Self::with_context(config, GpuContext::for_interop()?)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn wetness_atlas(&mut self, frame: u32) -> FluidResult<Option<crate::interop::Atlas>> {
+        self.advance_until(frame, || false)?;
+        Ok(self.film.as_ref().and_then(ThinFilmSolver::wetness_atlas))
+    }
+
+    fn advance_until(
         &mut self,
         frame: u32,
         cancelled: impl Fn() -> bool,
-    ) -> FluidResult<RainFrame> {
+    ) -> FluidResult<(u32, u32)> {
         if !(1..=1_048_574).contains(&frame) {
             return Err(FluidError::InvalidConfig(
                 "rain frames must be in 1..=1048574".into(),
             ));
         }
-        let start = Instant::now();
         let period = self.config.puddle.as_ref().map_or(0, |p| p.loop_frames);
         let phase = |f: u32| if period > 0 { (f - 1) % period + 1 } else { f };
         let sample = phase(frame);
         if self.water.is_some() || self.film.is_some() || self.surface.is_some() {
             if frame < self.last {
-                *self = Self::new(self.config.clone())?;
+                *self = Self::with_context(self.config.clone(), self.ctx.clone())?;
             }
             let warm = self.config.preroll();
             if self.last == 0 {
@@ -458,6 +548,16 @@ impl PrecipitationField {
         } else {
             self.dispatch(frame, true, false);
         }
+        Ok((sample, period))
+    }
+
+    pub(super) fn frame_until(
+        &mut self,
+        frame: u32,
+        cancelled: impl Fn() -> bool,
+    ) -> FluidResult<RainFrame> {
+        let start = Instant::now();
+        let (sample, period) = self.advance_until(frame, cancelled)?;
         let simulation_ms = start.elapsed().as_secs_f64() * 1000.;
         let export = Instant::now();
         let counts = self.ctx.read_buffer_typed::<u32>(&self.totals, 2)?;

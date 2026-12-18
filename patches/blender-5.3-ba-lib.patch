@@ -2414,10 +2414,10 @@ index 50828515..4d8e7a90 100644
 +endif()
 diff --git a/intern/cycles/blender/ba_ccl_bridge.cpp b/intern/cycles/blender/ba_ccl_bridge.cpp
 new file mode 100644
-index 00000000..da25a4ab
+index 00000000..e8c61e16
 --- /dev/null
 +++ b/intern/cycles/blender/ba_ccl_bridge.cpp
-@@ -0,0 +1,1637 @@
+@@ -0,0 +1,1726 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: Apache-2.0
 + *
@@ -2454,6 +2454,12 @@ index 00000000..da25a4ab
 +#include "blender/sync.h"
 +#include "blender/util.h"
 +
++#include "device/ba_external.h"
++#include "device/queue.h"
++#include "session/display_driver.h"
++#include "scene/mesh.h"
++#include "scene/pointcloud.h"
++#include <fcntl.h>
 +#include "device/denoise.h"
 +#include "scene/osl.h"
 +#include "session/denoising.h"
@@ -3423,7 +3429,89 @@ index 00000000..da25a4ab
 +  });
 +}
 +
++CCL_NAMESPACE_BEGIN
++bool ba_sync_external(Scene *scene, Geometry *geom, const char *name) {
++  auto &f = ba_frame;
++  const auto &b = f.input;
++  if (f.atlas || f.geom || strcmp(name, b.object) || scene->need_motion() != Scene::MOTION_NONE ||
++      (b.triangles ? !geom->is_mesh() : !geom->is_pointcloud())) return false;
++  f.geom = geom;
++  geom->clear(true);
++  if (b.triangles) {
++    auto *m = static_cast<Mesh *>(geom);
++    m->resize_mesh(b.count, b.triangles);
++    std::fill_n(m->get_triangles().data(), 3 * b.triangles, 0);
++    std::fill_n(m->get_shader().data(), b.triangles, 0);
++    std::fill_n(m->get_smooth().data(), b.triangles, true);
++    auto *n = m->attributes.add(ATTR_STD_VERTEX_NORMAL)->data_for_write<packed_normal>();
++    std::fill_n(n, b.count, packed_normal(make_float3(0, 0, 1)));
++  }
++  else {
++    auto *p = static_cast<PointCloud *>(geom);
++    p->set_render_as(PointCloud::RENDER_AS_POINTS);
++    p->resize(b.count);
++    std::fill_n(p->get_shader().data(), b.count, 0);
++    std::fill_n(p->attributes.find(ATTR_STD_RADIUS)->data_for_write<float>(), b.count, 0.0f);
++  }
++  /* Conservative host bounds only. BLAS and shading use the GPU columns. */
++  auto *v = geom->get_position_for_write();
++  std::fill_n(v, b.count, packed_float3(make_float3(b.bounds[0], b.bounds[1], b.bounds[2])));
++  v[b.count - 1] = make_float3(b.bounds[3], b.bounds[4], b.bounds[5]);
++  geom->tag_update(scene, true);
++  return true;
++}
++struct BaMapping {
++  unique_ptr<DeviceQueue> queue;
++  unique_ptr<DeviceGraphicsInterop> interop;
++  explicit BaMapping(Device *device) {
++    const auto &b = ba_frame.input;
++    if (!b.object || !device) return;
++    GraphicsInteropBuffer buffer;
++#ifdef WITH_METAL
++    if (b.backend != 1 || device->info.type != DEVICE_METAL || !ba_device_matches(device, b)) return;
++    buffer.assign(GraphicsInteropDevice::METAL, b.handle, b.bytes);
++#elif defined(__linux__) && defined(WITH_OPTIX)
++    if (b.backend != 2 || device->info.type != DEVICE_OPTIX || b.handle < 0 || b.handle > INT_MAX ||
++        b.fence < 0 || !b.wait || !ba_device_matches(device, b)) return;
++    const int fd = fcntl(int(b.handle), F_DUPFD_CLOEXEC, 3);
++    if (fd < 0) return;
++    buffer.assign(GraphicsInteropDevice::VULKAN, fd, b.bytes);
++#else
++    return;
++#endif
++    queue = device->gpu_queue_create();
++    if (!queue || !(interop = queue->graphics_interop_create())) return;
++    interop->set_buffer(buffer);
++    ba_frame.src = interop->map();
++  }
++  ~BaMapping() {
++#ifdef WITH_METAL
++    if (ba_frame.src) ba_metal_finish(queue->device, interop);
++#endif
++    if (interop && ba_frame.src) interop->unmap();
++    ba_frame.src = 0;
++    ba_frame.geom = nullptr;
++  }
++};
++CCL_NAMESPACE_END
 +extern "C" {
++using BaImport = int(const ccl::BaExternal *);
++BA_CCL_API BaImport ba_ccl_import_mesh_gpu, ba_ccl_import_pointcloud_gpu, ba_ccl_import_image_gpu;
++BA_CCL_API int ba_ccl_release_external();
++BA_CCL_API int ba_ccl_import_mesh_gpu(const ccl::BaExternal *b) {
++  if (!b || b->version != 1 || !b->object || !b->handle || ccl::ba_frame.input.object ||
++      b->count < 2 || b->count > INT_MAX || b->triangles > INT_MAX / 3 ||
++      (b->triangles ? 16ull * b->count + 12ull * b->triangles : 40ull * b->count) > b->bytes) return 0;
++  ccl::ba_frame.input = *b;
++  return 1;
++}
++BA_CCL_API int ba_ccl_import_pointcloud_gpu(const ccl::BaExternal *b) { return b && !b->triangles && ba_ccl_import_mesh_gpu(b); }
++BA_CCL_API int ba_ccl_import_image_gpu(const ccl::BaExternal *b) {
++  if (!b || !b->triangles || b->triangles > 16384 || b->count > 16384 ||
++      16ull * b->count * b->triangles > b->bytes || !ba_ccl_import_mesh_gpu(b)) return 0;
++  return (ccl::ba_frame.atlas = true);
++}
++BA_CCL_API int ba_ccl_release_external() { return std::exchange(ccl::ba_frame, {}).complete; }
 +
 +/** The message of the last failure on this thread, or nullptr when the last call succeeded. A void
 + * entry point (session render, reset, bake, draw) has no status to return, so its exception is left
@@ -3522,8 +3610,9 @@ index 00000000..da25a4ab
 +{
 +  ba_ccl_guard("ba_ccl_session_render", [&]() {
 +    if (!session || !depsgraph) return;
-+    static_cast<ccl::BlenderSession *>(session)->render(
-+        *static_cast<blender::Depsgraph *>(depsgraph));
++    auto *s = static_cast<ccl::BlenderSession *>(session);
++    ccl::BaMapping mapping(s->scene ? s->scene->device : nullptr);
++    s->render(*static_cast<blender::Depsgraph *>(depsgraph));
 +  });
 +}
 +
@@ -4056,12 +4145,14 @@ index 00000000..da25a4ab
 +
 +}  // extern "C"
 diff --git a/intern/cycles/blender/geometry.cpp b/intern/cycles/blender/geometry.cpp
-index 33f84351..d523d906 100644
+index 33f84351..f0b7be9d 100644
 --- a/intern/cycles/blender/geometry.cpp
 +++ b/intern/cycles/blender/geometry.cpp
-@@ -167,8 +167,10 @@ Geometry *BlenderSync::sync_geometry(BObjectInfo &b_ob_info,
-     geometry_map.add(key, geom);
-   }
+@@ -22,2 +22,3 @@
+ 
++#include "device/ba_external.h"
+ CCL_NAMESPACE_BEGIN
+@@ -169,4 +170,6 @@ Geometry *BlenderSync::sync_geometry(BObjectInfo &b_ob_info,
    else {
 -    /* Test if we need to update existing geometry. */
 -    sync = geometry_map.update(geom, b_key_id);
@@ -4070,8 +4161,13 @@ index 33f84351..d523d906 100644
 +    sync = geometry_map.update(geom, b_key_id) ||
 +           (motion_interval_changed_ && geom->has_motion_blur());
    }
+@@ -237,2 +240,6 @@ Geometry *BlenderSync::sync_geometry(BObjectInfo &b_ob_info,
  
-   if (!sync) {
++#ifdef WITH_BAKU_LIB
++  if (ba_frame.src && ba_sync_external(scene, geom, BKE_id_name(b_ob_info.real_object->id)))
++    return geom;
++#endif
+   /* Defer the actual geometry sync to the task_pool for multithreading */
 diff --git a/intern/cycles/blender/object.cpp b/intern/cycles/blender/object.cpp
 index 354727e0..2d2ea724 100644
 --- a/intern/cycles/blender/object.cpp
@@ -4379,12 +4475,26 @@ index 9a256604..0ddd1a07 100644
 +    if (new_size != data_size || (new_size && !host_pointer)) {
        host_and_device_free();
 diff --git a/intern/cycles/device/metal/bvh.mm b/intern/cycles/device/metal/bvh.mm
-index 262e84dc..46b1d202 100644
+index 262e84dc..ae0e8121 100644
 --- a/intern/cycles/device/metal/bvh.mm
 +++ b/intern/cycles/device/metal/bvh.mm
-@@ -51,17 +51,6 @@ struct BVHMetalBuildThrottler {
-   size_t safe_wired_limit = 0;
-   int requests_in_flight = 0;
+@@ -21,4 +21,15 @@
+ 
++#  include "device/ba_external.h"
++#  include "device/metal/device_impl.h"
+ CCL_NAMESPACE_BEGIN
+ 
++#  ifdef WITH_BAKU_LIB
++static id<MTLBuffer> ba_buffer(Geometry *geom) {
++  if (geom != ba_frame.geom) return nil;
++  ba_frame.built = true;
++  return reinterpret_cast<MetalDevice::MetalMem *>(ba_frame.src)->mtlBuffer;
++}
++#  else
++static id<MTLBuffer> ba_buffer(Geometry *) { return nil; }
++#  endif
+ #  define BVH_status(...) \
+@@ -53,13 +64,2 @@ struct BVHMetalBuildThrottler {
  
 -  BVHMetalBuildThrottler()
 -  {
@@ -4398,11 +4508,7 @@ index 262e84dc..46b1d202 100644
 -  }
 -
    /* Block until we're safely able to wire the requested resources. */
-   void acquire(const size_t bytes_to_be_wired)
-   {
-@@ -70,6 +59,18 @@ struct BVHMetalBuildThrottler {
-       {
-         thread_scoped_lock lock(mutex);
+@@ -72,2 +72,14 @@ struct BVHMetalBuildThrottler {
  
 +        /* Queried on the first build, not when the library loads: creating the device opens the
 +         * GPU in every process that loads Cycles. */
@@ -4417,8 +4523,76 @@ index 262e84dc..46b1d202 100644
 +        }
 +
          /* Always allow a BVH build to proceed if no other is in flight, otherwise
-          * only proceed if we're within safe limits. */
-         if (wired_memory == 0 || wired_memory + bytes_to_be_wired <= safe_wired_limit) {
+@@ -123,2 +135,36 @@ struct BVHMetalBuildThrottler {
+ } g_bvh_build_throttler;
++#  ifdef WITH_BAKU_LIB
++void ba_metal_finish(Device *dev, unique_ptr<DeviceGraphicsInterop> &mapping) {
++  g_bvh_build_throttler.wait_for_all();
++  mapping.reset();
++  static_cast<MetalDevice *>(dev)->prepare_residency();
++}
++bool ba_device_matches(Device *device, const BaExternal &b) {
++  ba_frame.copy = [](Device *dev, device_ptr src, device_ptr dst, size_t off, size_t base, size_t bytes) {
++    @autoreleasepool {
++      auto *target = reinterpret_cast<MetalDevice::MetalMem *>(dst);
++      id<MTLBuffer> buffer = reinterpret_cast<MetalDevice::MetalMem *>(src)->mtlBuffer;
++      auto cmd = [static_cast<MetalDevice *>(dev)->mtlGeneralCommandQueue commandBuffer];
++      id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
++      if (ba_frame.atlas) {
++        const auto &atlas = ba_frame.input;
++        [blit copyFromBuffer:buffer sourceOffset:0 sourceBytesPerRow:atlas.count * 16
++         sourceBytesPerImage:bytes sourceSize:MTLSizeMake(atlas.count, atlas.triangles, 1)
++         toTexture:reinterpret_cast<id<MTLTexture>>(dst) destinationSlice:0 destinationLevel:0
++         destinationOrigin:MTLOriginMake(0, 0, 0)];
++      }
++      else [blit copyFromBuffer:buffer sourceOffset:base toBuffer:target->mtlBuffer
++           destinationOffset:target->offset + off size:bytes];
++      [blit endEncoding];
++      [cmd commit];
++      [cmd waitUntilCompleted];
++      return blit != nil && cmd.status == MTLCommandBufferStatusCompleted;
++    }
++  };
++  auto *metal = static_cast<MetalDevice *>(device);
++  const auto source = reinterpret_cast<id<MTLBuffer>>(b.handle);
++  return source.device.registryID == metal->mtlDevice.registryID &&
++         source.length >= b.bytes && metal->get_bvh_layout_mask(0) == BVH_LAYOUT_METAL;
++}
++#  endif
+ 
+@@ -150,2 +196,5 @@ BVHMetal::~BVHMetal()
+ {
++#  ifdef WITH_BAKU_LIB
++  if (ba_frame.src) g_bvh_build_throttler.wait_for_all();
++#  endif
+   set_accel_struct(nil);
+@@ -196,3 +245,4 @@ bool BVHMetal::build_BLAS_mesh(Progress &progress,
+   id<MTLBuffer> posBuf = nil;
+-  id<MTLBuffer> indexBuf = [mtl_device newBufferWithBytes:tris.data()
++  id<MTLBuffer> external = ba_buffer(geom);
++  id<MTLBuffer> indexBuf = external ? [external retain] : [mtl_device newBufferWithBytes:tris.data()
+                                                    length:num_indices * sizeof(tris.data()[0])
+@@ -201,3 +251,3 @@ bool BVHMetal::build_BLAS_mesh(Progress &progress,
+   if (num_motion_steps == 1) {
+-    posBuf = [mtl_device newBufferWithBytes:verts
++    posBuf = external ? [external retain] : [mtl_device newBufferWithBytes:verts
+                                      length:num_verts * sizeof(verts[0])
+@@ -254,3 +304,3 @@ bool BVHMetal::build_BLAS_mesh(Progress &progress,
+     geomDescNoMotion.indexBuffer = indexBuf;
+-    geomDescNoMotion.indexBufferOffset = 0;
++    geomDescNoMotion.indexBufferOffset = external ? num_verts * sizeof(verts[0]) : 0;
+     geomDescNoMotion.indexType = MTLIndexTypeUInt32;
+@@ -748,3 +798,4 @@ bool BVHMetal::build_BLAS_pointcloud(Progress &progress,
+   /* Allocate a GPU buffer for the AABB data and populate it */
+-  id<MTLBuffer> aabbBuf = [mtl_device
++  id<MTLBuffer> external = ba_buffer(geom);
++  id<MTLBuffer> aabbBuf = external ? [external retain] : [mtl_device
+       newBufferWithLength:num_aabbs * sizeof(MTLAxisAlignedBoundingBox)
+@@ -754,3 +805,3 @@ bool BVHMetal::build_BLAS_pointcloud(Progress &progress,
+   /* Get AABBs for each motion step */
+-  for (size_t step = 0; step < num_motion_steps; ++step) {
++  for (size_t step = 0; !external && step < num_motion_steps; ++step) {
+     const packed_float3 *step_points = attr_P->data_at_time_step<packed_float3>(step,
 diff --git a/intern/cycles/device/metal/kernel.h b/intern/cycles/device/metal/kernel.h
 index 5812c771..a84763fe 100644
 --- a/intern/cycles/device/metal/kernel.h
@@ -4513,6 +4687,162 @@ index 9ae58d2b..b88d7f62 100644
                                                                   DeviceKernel kernel)
  {
    return get_shader_cache(device->mtlDevice)->get_best_pipeline(kernel, device);
+diff --git a/intern/cycles/device/ba_external.h b/intern/cycles/device/ba_external.h
+new file mode 100644
+index 00000000..e2b230cf
+--- /dev/null
++++ b/intern/cycles/device/ba_external.h
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#pragma once
++#ifdef WITH_BAKU_LIB
++#  include "device/memory.h"
++CCL_NAMESPACE_BEGIN
++/* Borrowed for one render. Mesh: xyz/uint3/oct16. Points: AABBs/xyzr. Atlas: float4. */
++struct BaExternal {
++  uint32_t version, backend, count, triangles;
++  int64_t handle;
++  uint64_t bytes;
++  uint8_t device_id[16];
++  float bounds[6];
++  const char *object;
++  int (*wait)(int);
++  int fence;
++};
++struct BaFrame {
++  BaExternal input = {};
++  class Geometry *geom = nullptr;
++  device_ptr src = 0;
++  bool (*copy)(Device *, device_ptr, device_ptr, size_t, size_t, size_t) = nullptr;
++  bool complete = false, atlas = false, built = false;
++  bool splice(device_memory &dst, size_t offset, size_t base, size_t bytes) const {
++    return copy && dst.device_pointer && offset <= dst.memory_size() &&
++           bytes <= dst.memory_size() - offset && base <= input.bytes && bytes <= input.bytes - base &&
++           copy(dst.device, src, dst.device_pointer, offset, base, bytes);
++  }
++};
++inline BaFrame ba_frame;
++bool ba_device_matches(Device *, const BaExternal &);
++void ba_metal_finish(Device *, std::unique_ptr<class DeviceGraphicsInterop> &);
++bool ba_sync_external(class Scene *, Geometry *, const char *);
++CCL_NAMESPACE_END
++#endif
+diff --git a/intern/cycles/device/optix/device_impl.cpp b/intern/cycles/device/optix/device_impl.cpp
+index 3787f5e7..5c789b85 100644
+--- a/intern/cycles/device/optix/device_impl.cpp
++++ b/intern/cycles/device/optix/device_impl.cpp
+@@ -30,4 +30,20 @@
+ 
++#include "device/ba_external.h"
+ CCL_NAMESPACE_BEGIN
+ 
++#ifdef WITH_BAKU_LIB
++bool ba_device_matches(Device *device, const BaExternal &b) {
++  CUuuid id = {};
++  auto *cuda = static_cast<CUDADevice *>(device);
++  CUDAContextScope scope(cuda);
++  if (ba_frame.atlas && (b.count * 16) % cuda->pitch_alignment) return false;
++  if (cuDeviceGetUuid(&id, cuda->cuDevice) != CUDA_SUCCESS ||
++      memcmp(b.device_id, id.bytes, sizeof(id.bytes)) || !b.wait(b.fence)) return false;
++  ba_frame.copy = [](Device *dev, device_ptr src, device_ptr dst, size_t off, size_t base, size_t bytes) {
++    CUDAContextScope context(static_cast<CUDADevice *>(dev));
++    return cuMemcpyDtoD(dst + off, src + base, bytes) == CUDA_SUCCESS && cuStreamSynchronize(nullptr) == CUDA_SUCCESS;
++  };
++  return true;
++}
++#endif
+ static void execute_optix_task(TaskPool &pool, OptixTask task, OptixResult &failure_reason)
+@@ -1495,2 +1511,6 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
+     Geometry *const geom = bvh->geometry[0];
++    device_ptr external = 0;
++#ifdef WITH_BAKU_LIB
++    if (geom == ba_frame.geom) { ba_frame.built = true; external = ba_frame.src; }
++#endif
+     if (geom->is_hair()) {
+@@ -1674,2 +1694,4 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
+       device_vector<int> index_data(this, "optix temp index data", MEM_READ_ONLY);
++      device_vector<packed_float3> vertex_data(this, "optix temp vertex data", MEM_READ_ONLY);
++      if (!external) {
+       index_data.alloc(mesh->get_triangles().size());
+@@ -1678,3 +1700,2 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
+              mesh->get_triangles().size() * sizeof(int));
+-      device_vector<packed_float3> vertex_data(this, "optix temp vertex data", MEM_READ_ONLY);
+       vertex_data.alloc(num_verts * num_motion_steps);
+@@ -1690,2 +1711,3 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
+       vertex_data.copy_to_device();
++      }
+ 
+@@ -1694,3 +1716,3 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
+       for (size_t step = 0; step < num_motion_steps; ++step) {
+-        vertex_ptrs.push_back(vertex_data.device_pointer +
++        vertex_ptrs.push_back(external ? external : vertex_data.device_pointer +
+                               num_verts * step * sizeof(packed_float3));
+@@ -1706,3 +1728,3 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
+       build_input.triangleArray.vertexStrideInBytes = sizeof(packed_float3);
+-      build_input.triangleArray.indexBuffer = index_data.device_pointer;
++      build_input.triangleArray.indexBuffer = external ? external + num_verts * 12 : index_data.device_pointer;
+       build_input.triangleArray.numIndexTriplets = mesh->num_triangles();
+@@ -1739,2 +1761,3 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
+       device_vector<OptixAabb> aabb_data(this, "optix temp aabb data", MEM_READ_ONLY);
++      if (!external) {
+       aabb_data.alloc(num_points * num_motion_steps);
+@@ -1764,2 +1787,3 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
+       aabb_data.copy_to_device();
++      }
+ 
+@@ -1768,3 +1792,3 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
+       for (size_t step = 0; step < num_motion_steps; ++step) {
+-        aabb_ptrs.push_back(aabb_data.device_pointer + step * num_points * sizeof(OptixAabb));
++        aabb_ptrs.push_back(external ? external : aabb_data.device_pointer + step * num_points * sizeof(OptixAabb));
+       }
+diff --git a/intern/cycles/scene/geometry_mesh.cpp b/intern/cycles/scene/geometry_mesh.cpp
+index a5620b62..546623bd 100644
+--- a/intern/cycles/scene/geometry_mesh.cpp
++++ b/intern/cycles/scene/geometry_mesh.cpp
+@@ -23,2 +23,3 @@
+ 
++#include "device/ba_external.h"
+ CCL_NAMESPACE_BEGIN
+@@ -142,2 +143,18 @@ void GeometryManager::device_update_mesh(Device * /*unused*/,
+   }
++#ifdef WITH_BAKU_LIB
++  if (auto &f = ba_frame; f.geom && f.built) {
++    const size_t n = f.input.count, t = f.input.triangles;
++    size_t pos = SIZE_MAX, normal = SIZE_MAX;
++    auto &map = dscene->attributes_map;
++    for (size_t i = f.geom->attr_map_offset; i < map.size() && map[i].id != ATTR_STD_NONE; i += ATTR_PRIM_TYPES) {
++      if (map[i].id == ATTR_STD_POSITION) pos = size_t(map[i].offset) + (t ? 0 : f.geom->prim_offset);
++      if (map[i].id == ATTR_STD_VERTEX_NORMAL) normal = size_t(map[i].offset);
++    }
++    f.complete = t ? f.splice(dscene->tri_verts, pos * 12, 0, n * 12) &&
++                         f.splice(dscene->tri_vindex, f.geom->prim_offset * 12, n * 12, t * 12) &&
++                         f.splice(dscene->attributes_normal, normal * 4, (n + t) * 12, n * 4) :
++                     f.splice(dscene->points, pos * 16, n * 24, n * 16);
++    if (!f.complete) progress.set_error("Cannot populate Cycles external geometry tables");
++  }
++#endif
+ }
+diff --git a/intern/cycles/scene/image_cache.cpp b/intern/cycles/scene/image_cache.cpp
+index cdfb5808..8af87900 100644
+--- a/intern/cycles/scene/image_cache.cpp
++++ b/intern/cycles/scene/image_cache.cpp
+@@ -26,2 +26,3 @@
+ 
++#include "device/ba_external.h"
+ CCL_NAMESPACE_BEGIN
+@@ -342,2 +343,12 @@ device_image *ImageCache::load_image_full(Device &device,
+ 
++#ifdef WITH_BAKU_LIB
++  if (auto &f = ba_frame; f.atlas && f.src && mem && type == IMAGE_DATA_TYPE_FLOAT4 &&
++      mem->data_width == f.input.count && mem->data_height == f.input.triangles &&
++      loader.name() == f.input.object) {
++    thread_scoped_lock lock(device_mutex);
++    mem->copy_to_device();
++    deferred_updates.erase(mem);
++    f.complete = f.splice(*mem, 0, 0, mem->memory_size());
++  }
++#endif
+   tex.image_info_id = image_info_id;
 diff --git a/intern/cycles/integrator/path_trace_work_gpu.cpp b/intern/cycles/integrator/path_trace_work_gpu.cpp
 index 5aaad3e6..35aaf357 100644
 --- a/intern/cycles/integrator/path_trace_work_gpu.cpp

@@ -278,6 +278,7 @@ dependencies = [
  "tempfile",
  "ufbx",
  "ufbx-write",
+ "wgpu",
  "windows-sys 0.61.2",
 ]
 
@@ -286,6 +287,7 @@ name = "ba-daemon"
 version = "0.7.5"
 dependencies = [
  "anyhow",
+ "ba-cloth-gpu",
  "ba-commands",
  "ba-edit",
  "ba-ext",
@@ -305,6 +307,7 @@ dependencies = [
  "image",
  "libc",
  "memmap2",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -436,11 +439,16 @@ dependencies = [
 name = "ba-fluid-gpu"
 version = "0.7.5"
 dependencies = [
+ "ash",
  "base64 0.22.1",
  "blake3",
+ "block2",
  "bytemuck",
  "glam",
  "half",
+ "libc",
+ "objc2",
+ "objc2-metal",
  "pollster",
  "serde",
  "serde_json",

@@ -209,6 +209,8 @@ fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         // The editor renders nothing on a GPU itself: what this session produced on one came from
         // the renderer that last ran its tasks. Read that, never reserve or start one here.
         let gpu = match crate::render_executor::identity() {
+            None if ctx.engine.gpu_enabled() => super::render::renderer_identity(ctx.engine)
+                .map_err(|e| CommandError::new(ErrorCode::InvalidState, e))?,
             None => json!("cpu session"),
             Some(None) => json!("gpu session, nothing rendered on a GPU yet"),
             Some(Some(identity)) if identity["error"].is_null() && identity.is_object() => identity,
@@ -308,9 +310,12 @@ pub fn init_scene_device(
     engine: &blender_sys::BlenderEngine,
     config: &ba_protocol::BaConfig,
 ) -> Result<(), CommandError> {
-    if cfg!(target_os = "macos")
-        && crate::render_executor::enabled()
-        && matches!(config.cycles_device.as_str(), "AUTO" | "METAL")
+    let local_gpu =
+        engine.gpu_enabled() && super::render::last_cycles_device().is_some_and(|s| s != "CPU");
+    if local_gpu
+        || (cfg!(target_os = "macos")
+            && crate::render_executor::enabled()
+            && matches!(config.cycles_device.as_str(), "AUTO" | "METAL"))
     {
         engine
             .rna_set_str("scene.cycles.device", "GPU")
@@ -628,10 +633,19 @@ fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let bytes = ctx
-        .engine
-        .file_save(dest, copy, compress)
-        .map_err(map_shim_err)?;
+    let write = || {
+        ctx.engine
+            .file_save(dest, copy, compress)
+            .map_err(map_shim_err)
+    };
+    #[cfg(feature = "farm")]
+    let bytes = if ctx.state.staging_save {
+        write()?
+    } else {
+        super::fluid_gpu::playback::live::save(ctx.engine, write)?
+    };
+    #[cfg(not(feature = "farm"))]
+    let bytes = write()?;
     // Save Copy doesn't update the open file. Autopack can change what
     // lives in memory even when no edit preceded the save.
     ctx.state.dirty = copy && (ctx.state.dirty || crate::mirror::may_autopack(ctx.engine));
