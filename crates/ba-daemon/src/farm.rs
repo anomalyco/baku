@@ -5,6 +5,7 @@ mod admin;
 mod child;
 mod ipc;
 mod launcher;
+mod linked;
 #[cfg(target_os = "macos")]
 mod metal;
 #[cfg(all(test, target_os = "linux", feature = "script"))]

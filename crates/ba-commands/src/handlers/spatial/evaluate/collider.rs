@@ -17,6 +17,9 @@ impl Collider {
     pub(crate) fn read(obj: R, graph: R) -> Result<(Self, Mesh, Vec<Modifier>)> {
         check_mesh(obj)?;
         // Preserve static finishing stacks formerly classified as rigid.
+        // Sampling an original linked ID is read-only. Muting its modifiers
+        // is an optional speedup reserved for local stacks.
+        let editable = obj.opt("library")?.is_none() && obj.opt("override_library")?.is_none();
         let enabled = obj
             .ptr("modifiers")?
             .items()?
@@ -42,7 +45,7 @@ impl Collider {
                     targets: vec![],
                     mute: enabled
                         .into_iter()
-                        .filter(|m| m.string("type").as_deref() != Ok("COLLISION"))
+                        .filter(|m| editable && m.string("type").as_deref() != Ok("COLLISION"))
                         .collect(),
                 },
                 mesh,
@@ -53,7 +56,7 @@ impl Collider {
         let captured = stack(obj, graph, Mode::Collider)?;
         Ok((
             Self {
-                mute: captured.mute,
+                mute: if editable { captured.mute } else { vec![] },
                 object: obj,
                 bindings: captured.bindings,
                 targets: captured.targets,
@@ -92,12 +95,9 @@ impl Collider {
     }
 }
 
-fn local(id: R) -> Result<()> {
-    if id.boolean("is_evaluated")?
-        || id.opt("library")?.is_some()
-        || id.opt("override_library")?.is_some()
-    {
-        return Err("collider capture requires original, local data".into());
+fn original(id: R) -> Result<()> {
+    if id.boolean("is_evaluated")? {
+        return Err("collider capture requires original data".into());
     }
     Ok(())
 }
@@ -149,7 +149,7 @@ fn transform_path(path: &str) -> bool {
 }
 
 pub(in crate::handlers::spatial) fn check_mesh(obj: R) -> Result<()> {
-    local(obj)?;
+    original(obj)?;
     if obj.string("type")? != "MESH" {
         return Err("collider and SHRINKWRAP target must be meshes".into());
     }
@@ -162,7 +162,7 @@ pub(in crate::handlers::spatial) fn check_mesh(obj: R) -> Result<()> {
         return Err("implicit parent deformation requires Blender".into());
     }
     let data = obj.ptr("data")?;
-    local(data)?;
+    original(data)?;
     if data.boolean("is_editmode")?
         || data.opt("shape_keys")?.is_some()
         || data.opt("animation_data")?.is_some()
@@ -188,8 +188,8 @@ pub(super) fn can_mute(m: R, kind: &str) -> Result<bool> {
             let Some(rig) = m.opt("object")? else {
                 return Ok(true);
             };
-            local(rig)?;
-            local(rig.ptr("data")?)?;
+            original(rig)?;
+            original(rig.ptr("data")?)?;
             Ok(!rig.boolean("hide_viewport")?
                 && rig.call_bool("visible_get").unwrap_or(false)
                 && animation_paths(rig)

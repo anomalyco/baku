@@ -630,6 +630,26 @@ impl<R: Renderer> Worker<R> {
             )
             .await?;
         let manifest = Manifest::decode(&table)?;
+        // The verified spool remains immutable while a private linked tree
+        // is materialized. Charge that extra copy before accepting any leaves.
+        if manifest.file_leaves()
+            && let Some((quota, required, available)) = capacity(
+                logical,
+                self.quota,
+                free,
+                self.runtime_bytes.saturating_add(logical),
+            )
+        {
+            self.status.lock().unwrap().refusal = Some(capacity_detail(quota, required, available));
+            link.send(Message::Capacity {
+                offer,
+                quota,
+                required,
+                available,
+            })
+            .await?;
+            return Ok(None);
+        }
         ensure!(
             manifest.len == logical
                 && manifest.recipe_hash() == recipe

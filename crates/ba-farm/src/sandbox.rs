@@ -13,7 +13,8 @@
 //! * `/app/lib` - read-only Blender runtime root (with `5.3` resources and
 //!   `lib/libbaku.so`), reachable through `LD_LIBRARY_PATH` and
 //!   `BAKU_LIB_DIR`,
-//! * `/in/scene.blend` - one read-only scene,
+//! * `/in/scene.blend` - one read-only scene, optionally accompanied by
+//!   its private read-only `/in/linked` input tree,
 //! * `/out/frame.png` - the only writable host file, created by the broker,
 //! * `/jobs` - quota-limited private scratch (also `TMPDIR`, `HOME` and the
 //!   XDG directories).
@@ -98,7 +99,27 @@ pub fn command(
     output: &Path,
     device: Device,
 ) -> Result<Command> {
-    platform::command(exe, lib, scene, output, device)
+    command_with_tree(exe, lib, scene, output, device, false)
+}
+
+/// The optional tree is always a private sibling of the output, created by
+/// the launcher before the renderer starts. Metal can also receive it later.
+#[cfg(unix)]
+pub fn command_with_tree(
+    exe: &Path,
+    lib: &Path,
+    scene: &Path,
+    output: &Path,
+    device: Device,
+    linked: bool,
+) -> Result<Command> {
+    #[cfg(target_os = "linux")]
+    return platform::command(exe, lib, scene, output, device, linked);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = linked;
+        platform::command(exe, lib, scene, output, device)
+    }
 }
 
 /// Fails closed unless this host can demonstrably contain that device lane.

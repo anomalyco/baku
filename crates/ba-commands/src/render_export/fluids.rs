@@ -160,7 +160,10 @@ fn sources(volumes: bool) -> Result<Vec<Source>, String> {
                 continue;
             }
             let raw = v.string("filepath")?;
-            if raw.to_ascii_lowercase().ends_with(".vdb") && v.opt("packed_file")?.is_none() {
+            if raw.to_ascii_lowercase().ends_with(".vdb")
+                && v.opt("packed_file")?.is_none()
+                && v.opt("library")?.is_none()
+            {
                 result.push(Source {
                     name: v.string("name")?,
                     raw,
@@ -487,19 +490,17 @@ impl Bundle {
             .filter(|s| s.layer == Layer::Vdb)
             .map(|s| s.name.as_str())
             .collect();
-        let blend = if farm {
-            Some(super::exact(engine, scratch, &volumes)?)
+        let plan = if farm {
+            Some(super::linked::Plan::capture(engine, &volumes)?)
         } else {
             None
         };
+        let blend = farm.then(|| super::exact(engine, scratch)).transpose()?;
         if inputs.is_empty() {
-            return Ok(blend.map(|bytes| Self {
-                index: Index {
-                    blend: bytes.len(),
-                    tracks: vec![],
-                },
-                bytes,
-            }));
+            let bytes = plan
+                .ok_or(LOCAL_ONLY)?
+                .seal(blend.ok_or(LOCAL_ONLY)?, scratch)?;
+            return Self::parse(bytes).map(Some).map_err(|_| MISSING_DATA);
         }
         let file = PathBuf::from(engine.file_path());
         let base = file.parent().ok_or(ASSET_OUTSIDE_ROOT)?;
@@ -509,7 +510,7 @@ impl Bundle {
         if !super::narrow_root(&root) || !base.is_absolute() {
             return Err(ASSET_OUTSIDE_ROOT);
         }
-        Self::pack(
+        let bundle = Self::pack(
             blend.as_deref().unwrap_or_default(),
             scratch,
             root,
@@ -517,13 +518,17 @@ impl Bundle {
             inputs,
             frames,
         )
-        .map(Some)
         .map_err(|e| match e.to_string().as_str() {
             ASSET_OUTSIDE_ROOT => ASSET_OUTSIDE_ROOT,
             TOO_LARGE => TOO_LARGE,
             STAGING => STAGING,
             _ => MISSING_DATA,
-        })
+        })?;
+        if let Some(plan) = plan {
+            let bytes = plan.seal(bundle.bytes, scratch)?;
+            return Self::parse(bytes).map(Some).map_err(|_| MISSING_DATA);
+        }
+        Ok(Some(bundle))
     }
 
     fn pack(
@@ -579,11 +584,13 @@ impl Bundle {
 
     /// Only called after the worker has verified the entire farm manifest.
     pub fn parse(bytes: Mmap) -> Result<Self> {
-        let index = if bytes.ends_with(MAGIC) {
-            let end = bytes.len().checked_sub(12).context("short fluid footer")?;
-            let len = u32::from_le_bytes(bytes[end..end + 4].try_into()?) as usize;
+        let linked = ba_protocol::farm::linked::Index::parse(&bytes).map_err(anyhow::Error::msg)?;
+        let scene = &bytes[..linked.map_or(bytes.len(), |i| i.scene_len)];
+        let index = if scene.ends_with(MAGIC) {
+            let end = scene.len().checked_sub(12).context("short fluid footer")?;
+            let len = u32::from_le_bytes(scene[end..end + 4].try_into()?) as usize;
             ensure!(len <= MAX_INDEX && len <= end, "invalid fluid index");
-            let index: Index = serde_json::from_slice(&bytes[end - len..end])?;
+            let index: Index = serde_json::from_slice(&scene[end - len..end])?;
             ensure!(
                 index.blend <= end - len && !index.tracks.is_empty(),
                 "invalid blend prefix"
@@ -613,7 +620,7 @@ impl Bundle {
             index
         } else {
             Index {
-                blend: bytes.len(),
+                blend: scene.len(),
                 tracks: vec![],
             }
         };
@@ -628,6 +635,10 @@ impl Bundle {
     }
 
     pub fn eligible(&self, engine: &BlenderEngine) -> Result<(), &'static str> {
+        self.recheck(engine, None)
+    }
+
+    pub fn recheck(&self, engine: &BlenderEngine, root: Option<&Path>) -> Result<(), &'static str> {
         let names: Vec<_> = self
             .index
             .tracks
@@ -635,7 +646,21 @@ impl Bundle {
             .filter(|t| t.layer == Layer::Vdb)
             .map(|t| t.name.as_str())
             .collect();
-        super::eligible_rooted(engine, None, &names)
+        let required = super::eligible_rooted(engine, root, &names)?;
+        if let Some(root) = root {
+            let index = ba_protocol::farm::linked::Index::parse(&self.bytes)
+                .map_err(|_| MISSING_DATA)?
+                .ok_or(MISSING_DATA)?;
+            let provided = index
+                .files
+                .iter()
+                .map(|(name, _)| root.join(name))
+                .collect::<BTreeSet<_>>();
+            if provided != required || provided.iter().any(|file| !file.is_file()) {
+                return Err(MISSING_DATA);
+            }
+        }
+        Ok(())
     }
 
     pub fn bind(&self, engine: &BlenderEngine, frame: i32, scratch: &Path) -> Result<BoundFrame> {

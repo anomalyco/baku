@@ -55,7 +55,7 @@ pub(super) fn known_release() -> bool {
 /// comparison on this scene before a worker can receive a production lease.
 pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
     let mut h = Sha256::new();
-    h.update(b"baku/render/1:bundle/1:");
+    h.update(b"baku/render/1:bundle/2:");
     let commit = env!("BA_FARM_COMMIT");
     h.update(commit);
     h.update(env!("BA_BUILD_VERSION"));
@@ -344,12 +344,15 @@ async fn render(
     };
     let lib = blender_sys::loaded_lib_path();
     #[cfg(unix)]
-    let command = sandbox::command(
+    let linked = scene.is_some() && super::linked::stage(&input, scratch.path()).await?;
+    #[cfg(unix)]
+    let command = sandbox::command_with_tree(
         exe,
         lib.parent().context("runtime")?,
         &input,
         &output,
         task.recipe.device,
+        linked,
     )?;
     let gpu = task.recipe.device != Device::Cpu;
     let permit = if gpu {

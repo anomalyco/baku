@@ -25,6 +25,9 @@ const MAX_DIR_ENTRIES: usize = 8192;
 
 #[derive(Debug, Default, Clone)]
 pub struct Inputs {
+    /// A warm renderer can reuse already-loaded linked IDs. Size and mtime
+    /// alone cannot prove that it would see the same master on a cold open.
+    libraries: BTreeMap<PathBuf, Option<String>>,
     /// Ordinary inputs by path: images sharing one file cost one stamp.
     /// A path without a load-time stamp is unverified.
     files: BTreeMap<PathBuf, State>,
@@ -283,6 +286,7 @@ impl Inputs {
     /// Only the load boundary can introduce a verified path. A later
     /// scan sees file names, but cannot know which bytes Blender read.
     pub fn rebase(&mut self, eng: &BlenderEngine) -> Result<(), CommandError> {
+        self.libraries.clear();
         self.files.clear();
         self.sequences.clear();
         self.imported(eng)
@@ -393,6 +397,17 @@ impl Inputs {
     }
 
     fn adopt(&mut self, blend: PathBuf, mut found: Found, boundary: Boundary) {
+        self.libraries
+            .retain(|path, _| found.libraries.contains(path));
+        for path in found.libraries {
+            self.libraries.entry(path.clone()).or_insert_with(|| {
+                if boundary == Boundary::Import {
+                    library_hash(&path)
+                } else {
+                    None
+                }
+            });
+        }
         let mut sequences = BTreeMap::new();
         for image in found.numbered {
             let receipt = if boundary == Boundary::Reload(image.uid)
@@ -496,6 +511,31 @@ impl Inputs {
         }
     }
 
+    pub(crate) fn verify_libraries(&self) -> Result<(), CommandError> {
+        for (path, before) in &self.libraries {
+            let label = self
+                .labels
+                .get(path)
+                .map(String::as_str)
+                .unwrap_or("linked library");
+            let Some(hash) = before else {
+                return Err(input_error(
+                    label,
+                    path,
+                    "missing or unverified linked library",
+                ));
+            };
+            if library_hash(path).as_ref() != Some(hash) {
+                return Err(input_error(
+                    label,
+                    path,
+                    "linked library changed or missing; reopen the shot",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn verify(&self) -> Result<(), CommandError> {
         if let Some(e) = &self.inspection_error {
             return Err(invalid(e));
@@ -576,6 +616,7 @@ struct NumberedImage {
 
 #[derive(Default)]
 struct Found {
+    libraries: BTreeSet<PathBuf>,
     numbered: Vec<NumberedImage>,
     image_ids: BTreeMap<String, i64>,
     files: Vec<(String, PathBuf)>,
@@ -638,6 +679,13 @@ fn bundled_brush(path: &Path) -> bool {
         && actual.is_file()
 }
 
+fn library_hash(path: &Path) -> Option<String> {
+    match file_rollback::stamp(path).ok()? {
+        file_rollback::Stamp::File { hash, .. } => Some(hash),
+        file_rollback::Stamp::Absent => None,
+    }
+}
+
 fn scan_except(
     blend: &Path,
     inputs: &Inputs,
@@ -651,6 +699,7 @@ fn scan_except(
             let label = format!("library {}", r.text(library, "name")?);
             let path = library_file(&mut r, library, blend, 0)?;
             if !bundled_brush(&path) {
+                found.libraries.insert(path.clone());
                 found.file(&label, path);
             }
         }

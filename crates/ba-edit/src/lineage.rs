@@ -534,7 +534,12 @@ impl Dependencies {
                 Some(actual) if !hash.is_empty() && actual != *hash => "changed_library",
                 _ => continue,
             };
-            issues.push(json!({"shot":shot,"path":path,"reason":reason,"fix_hint":"Restore the linked library and reopen the shot."}));
+            let hint = if reason == "changed_library" {
+                "Reopen the shot and render its complete sequence with the updated master."
+            } else {
+                "Restore the linked library and reopen the shot."
+            };
+            issues.push(json!({"shot":shot,"path":path,"reason":reason,"fix_hint":hint}));
         }
         for cache in &self.caches {
             let mut missing = Vec::new();
@@ -1021,6 +1026,34 @@ impl Scene {
                 "source changed during render"
             );
             self.record(&mut index, inputs, false)?;
+        }
+        Ok(())
+    }
+
+    /// A verified full sequence can advance its library receipt, never the
+    /// scene, its history, or any fluid recipe. Partial previews cannot
+    /// certify an earlier delivery against a new master.
+    pub fn refresh_libraries(&self, inputs: &Inputs, hash: &str) -> Result<()> {
+        let _guard = lock(&self.project)?;
+        let mut index = read(&self.project)?;
+        let pin = &mut index
+            .get_mut(&self.shot)
+            .context("lost canonical shot")?
+            .current;
+        ensure!(
+            pin.path == self.name
+                && pin.blake3 == hash
+                && digest(&self.project, &self.name)? == hash,
+            "shot changed during render"
+        );
+        let mut hashes = BTreeMap::new();
+        for path in &inputs.libraries {
+            let name = local_name(&self.project, path)?;
+            hashes.insert(name.clone(), digest(&self.project, &name)?);
+        }
+        if hashes != pin.dependencies.libraries {
+            pin.dependencies.libraries = hashes;
+            write(&self.project, &index)?;
         }
         Ok(())
     }

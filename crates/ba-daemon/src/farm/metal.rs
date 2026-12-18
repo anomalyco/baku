@@ -120,6 +120,7 @@ impl Lane {
                 );
             } else {
                 tokio::fs::copy(&*bytes, work.join("scene.blend")).await?;
+                super::linked::stage(&work.join("scene.blend"), work).await?;
                 self.sealed = Some((bytes, task.recipe));
             }
         } else {

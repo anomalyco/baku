@@ -87,6 +87,7 @@ fn launch(exe: &Path, lib: &Path, scene: &Path, output: &Path, device: Device) -
         ("EXEC", &exe),
         ("LIB", &lib),
         ("INPUT", &scene),
+        ("LINKED", &parent.join("linked")),
         ("OUT", &out),
         ("RPATH", &rpath),
     ] {

@@ -279,6 +279,7 @@ pub(super) fn before_save(
     let Some(scene) = Scene::find(path).map_err(error)? else {
         return Ok(None);
     };
+    ctx.state.inputs.verify_libraries()?;
     let dest = scene.path();
     let (origin, hash) = active(ctx);
     let save = scene
@@ -348,6 +349,9 @@ impl Render {
         };
         let inputs = inputs(&scene.path(), Some(&frames(ctx.engine)?)).map_err(error)?;
         let mut report = scene.check(hash.as_deref(), Some(&inputs)).map_err(error)?;
+        // The dispatcher's load receipts prove the live IDs are current.
+        // A changed master makes the previous delivery stale, not this render.
+        current_libraries(&mut report);
         let policy = BakePolicy::from(params);
         if policy == BakePolicy::Disabled
             && let Some(warnings) = report["source_warnings"].as_array_mut()
@@ -414,6 +418,7 @@ impl Render {
             }
             if !baked.is_empty() {
                 report = scene.check(hash.as_deref(), Some(&inputs)).map_err(error)?;
+                current_libraries(&mut report);
                 report["auto_baked"] = json!(baked);
             }
         }
@@ -439,19 +444,37 @@ impl Render {
         }))
     }
 
-    pub(super) fn finish(self, result: &mut Value) -> Result<(), CommandError> {
+    pub(super) fn finish(self, result: &mut Value, complete: bool) -> Result<(), CommandError> {
         let hash = self.report["blake3"].as_str().unwrap_or_default();
         if !self.read_only && self.report.get("stale_scene").is_none() {
             self.scene.rendered(&self.inputs, hash).map_err(error)?;
+            if complete && !self.inputs.libraries.is_empty() {
+                self.scene
+                    .refresh_libraries(&self.inputs, hash)
+                    .map_err(error)?;
+            }
         }
-        let current = self
+        let mut current = self
             .scene
             .check(Some(hash), Some(&self.inputs))
             .map_err(error)?;
+        current_libraries(&mut current);
         enforce(&self.scene, &current, Some(self.policy))?;
         attach(result, self.report);
         attach(result, current);
         Ok(())
+    }
+}
+
+fn current_libraries(report: &mut Value) {
+    if let Some(warnings) = report
+        .get_mut("source_warnings")
+        .and_then(Value::as_array_mut)
+    {
+        warnings.retain(|issue| issue["reason"] != "changed_library");
+        if warnings.is_empty() {
+            report.as_object_mut().unwrap().remove("source_warnings");
+        }
     }
 }
 

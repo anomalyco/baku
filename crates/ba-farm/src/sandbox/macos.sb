@@ -22,6 +22,7 @@
     (subpath "/System/Library" "/usr/lib" "/Library/Apple/System/Library"))
 (allow file-read*
     (literal (param "INPUT"))
+    (subpath (param "LINKED"))
     (literal "/dev/random" "/dev/urandom" "/private/etc/localtime")
     (subpath "/usr/share/zoneinfo" "/private/var/db/timezone" "/usr/share/locale"))
 (allow file-read* file-write-data (literal "/dev/null" "/dev/zero"))

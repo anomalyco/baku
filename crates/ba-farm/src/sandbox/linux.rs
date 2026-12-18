@@ -79,6 +79,7 @@ pub(super) fn command(
     scene: &Path,
     output: &Path,
     device: Device,
+    linked: bool,
 ) -> Result<Command> {
     if !available(device) {
         bail!("no verified render sandbox on this host; refusing to render");
@@ -90,7 +91,7 @@ pub(super) fn command(
         scene: Some(check_scene(scene)?),
     };
     let output = check_output(output)?;
-    build(&entry, &output, device)
+    build(&entry, &output, device, linked)
 }
 
 /// Containment probe: same namespaces, mounts, limits, seccomp filter and
@@ -197,7 +198,7 @@ struct Entry {
     scene: Option<PathBuf>,
 }
 
-fn build(entry: &Entry, output: &Path, device: Device) -> Result<Command> {
+fn build(entry: &Entry, output: &Path, device: Device, linked: bool) -> Result<Command> {
     let filter_fd = seccomp_fd()?;
     let mut args = base_args()?;
     // Retain bubblewrap's namespace reaper: if the launcher is killed it
@@ -249,6 +250,18 @@ fn build(entry: &Entry, output: &Path, device: Device) -> Result<Command> {
         arg(&mut args, "--ro-bind");
         arg(&mut args, path_str(scene)?);
         arg(&mut args, "/in/scene.blend");
+        if linked {
+            let tree = output
+                .parent()
+                .context("private job directory")?
+                .join("linked");
+            if !std::fs::symlink_metadata(&tree)?.is_dir() {
+                bail!("invalid linked input tree");
+            }
+            arg(&mut args, "--ro-bind");
+            arg(&mut args, path_str(&tree)?);
+            arg(&mut args, "/in/linked");
+        }
     }
     // Only this bounded, pre-opened inode can receive bytes on the host.
     // Never give the parser a writable directory on the broker's filesystem.
@@ -907,7 +920,7 @@ fn test_command(program: &Path, args: &[&str], scene: &Path, output: &Path) -> R
         lib: None,
         scene: Some(scene.to_path_buf()),
     };
-    build(&entry, output, Device::Cpu)
+    build(&entry, output, Device::Cpu, false)
 }
 
 #[cfg(test)]
@@ -1070,7 +1083,8 @@ mod tests {
             return;
         }
         let f = fixture();
-        let command = command(&f.exe, &f.lib, &f.scene, &f.out, Device::Cpu).expect("command");
+        let command =
+            command(&f.exe, &f.lib, &f.scene, &f.out, Device::Cpu, false).expect("command");
         let args: Vec<String> = command
             .get_args()
             .map(|value| value.to_string_lossy().into_owned())
@@ -1136,21 +1150,21 @@ mod tests {
             return;
         }
         let f = fixture();
-        assert!(command(&f.exe, &f.lib, &f.scene, &f.out, Device::Metal).is_err());
+        assert!(command(&f.exe, &f.lib, &f.scene, &f.out, Device::Metal, false).is_err());
 
         let no_resources = f.dir.path().join("lib-no-resources");
         std::fs::create_dir(&no_resources).unwrap();
         std::fs::write(no_resources.join("libbaku.so"), b"lib").unwrap();
-        assert!(command(&f.exe, &no_resources, &f.scene, &f.out, Device::Cpu).is_err());
+        assert!(command(&f.exe, &no_resources, &f.scene, &f.out, Device::Cpu, false).is_err());
 
         let linked_scene = f.dir.path().join("scene-link.blend");
         std::os::unix::fs::symlink(&f.scene, &linked_scene).unwrap();
-        assert!(command(&f.exe, &f.lib, &linked_scene, &f.out, Device::Cpu).is_err());
+        assert!(command(&f.exe, &f.lib, &linked_scene, &f.out, Device::Cpu, false).is_err());
 
         let named = f.dir.path().join("other");
         std::fs::write(&named, b"x").unwrap();
         std::fs::set_permissions(&named, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(command(&named, &f.lib, &f.scene, &f.out, Device::Cpu).is_err());
+        assert!(command(&named, &f.lib, &f.scene, &f.out, Device::Cpu, false).is_err());
 
         assert!(
             command(
@@ -1158,7 +1172,8 @@ mod tests {
                 &f.lib,
                 Path::new("relative.blend"),
                 &f.out,
-                Device::Cpu
+                Device::Cpu,
+                false
             )
             .is_err()
         );
@@ -1166,7 +1181,7 @@ mod tests {
         let dirty = f.dir.path().join("dirty-out");
         std::fs::create_dir(&dirty).unwrap();
         std::fs::write(dirty.join("stale.png"), b"stale").unwrap();
-        assert!(command(&f.exe, &f.lib, &f.scene, &dirty, Device::Cpu).is_err());
+        assert!(command(&f.exe, &f.lib, &f.scene, &dirty, Device::Cpu, false).is_err());
     }
 
     fn errno() -> i32 {

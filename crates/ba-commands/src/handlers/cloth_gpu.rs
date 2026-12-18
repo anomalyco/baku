@@ -132,7 +132,9 @@ impl Restore {
             if !commit && let Err(e) = ob.set_ptr("data", Some(data)) {
                 errors.push(e)
             }
-            if let Err(e) = data.set_bool("use_fake_user", commit || keep) {
+            if data.opt("library")?.is_none()
+                && let Err(e) = data.set_bool("use_fake_user", commit || keep)
+            {
                 errors.push(e)
             }
         }
@@ -239,7 +241,12 @@ impl Mesh {
     ) -> Result<()> {
         let ob = self.object;
         let source = ob.ptr("data")?;
-        if source.opt("shape_keys")?.is_some() || source.int("users")? > 1 {
+        // Playback keys belong to the shot. An override object can still
+        // point directly at the library's single-user, read-only mesh.
+        if source.opt("library")?.is_some()
+            || source.opt("shape_keys")?.is_some()
+            || source.int("users")? > 1
+        {
             let copy = source.call("copy", &[])?;
             guard
                 .originals
@@ -428,6 +435,11 @@ fn run(
             }
         }
         if let Some(index) = cloth {
+            if ob.opt("library")?.is_some() || mods[index].boolean("is_override_data")? {
+                return Err(format!(
+                    "{name}: add a shot CLOTH modifier on an editable object override"
+                ));
+            }
             if options.preserve_bakes && mods[index].ptr("point_cache")?.boolean("is_baked")? {
                 return Err(format!(
                     "{name}: overwrite=false protects the native point cache; select an unbaked input"
@@ -489,9 +501,13 @@ fn run(
     )?;
     let live = bodies.live_targets(garments.iter().map(|g| g.1))?;
     for ob in presentation {
-        if !live.needs(ob)? && !ob.boolean("hide_viewport")? {
-            guard.hidden.push(ob);
+        if ob.opt("library")?.is_none()
+            && ob.opt("override_library")?.is_none()
+            && !live.needs(ob)?
+            && !ob.boolean("hide_viewport")?
+        {
             ob.set_bool("hide_viewport", true)?;
+            guard.hidden.push(ob);
         }
     }
     let preflight = bodies.needs_admission();

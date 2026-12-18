@@ -2,7 +2,7 @@
 //!
 //! A [`Manifest`] freezes one exact byte string - a scene with its optional
 //! indexed Baku Fluid/OpenVDB payload or a returned
-//! PNG - into equal-sized leaves with a short tail. Every chunk carries both hashes the farm
+//! PNG - into leaves with a short tail per file. Every chunk carries both hashes the farm
 //! contract needs: SHA-256 for the release-grade identity and BLAKE3 for the
 //! content-addressed store key. The encoded descriptor is the root of the
 //! transfer: workers ask for exactly the chunks it lists and home rehashes the
@@ -12,7 +12,7 @@
 //! body in this fixed field order (`chunks`, `len`, `sha256`, `recipe`).
 //! [`Manifest::decode`] rejects unknown versions, trailing or otherwise
 //! non-canonical bytes, more than [`MAX_CHUNKS`] chunks, chunk sizes outside
-//! `1..=CHUNK_SIZE`, short non-final chunks, a length that disagrees with the
+//! `1..=CHUNK_SIZE`, short non-final chunks in v1, a length that disagrees with the
 //! chunk list, an unrenderable recipe and descriptors over
 //! [`MAX_DESCRIPTOR`] bytes.
 
@@ -48,6 +48,7 @@ pub const MAX_DESCRIPTOR: usize = 2 << 20;
 
 /// Bumped whenever the descriptor layout or chunking rule changes.
 const VERSION: u8 = 1;
+const FILE_LEAVES: u8 = 2;
 
 /// Domain separation for [`Manifest::recipe_hash`].
 const RECIPE_DOMAIN: &[u8] = b"baku/recipe/1";
@@ -103,8 +104,11 @@ impl Chunk {
 /// Exact bytes of one immutable payload plus the recipe they render.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Manifest {
-    /// Ordered fixed-size chunks; every chunk except the last is full.
+    /// Ordered chunks; v2 restarts chunking at every file boundary.
     pub chunks: Vec<Chunk>,
+    /// Derived only after validating the bounded table. Never on the wire.
+    #[serde(skip)]
+    offsets: Option<Vec<usize>>,
     /// Total assembled length in bytes.
     pub len: u64,
     /// SHA-256 of the assembled bytes.
@@ -114,6 +118,9 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    pub(crate) fn file_leaves(&self) -> bool {
+        self.offsets.is_some()
+    }
     /// Freeze exactly these bytes for this recipe.
     pub fn from_bytes(data: &[u8], recipe: Recipe) -> Result<Self> {
         if data.is_empty() {
@@ -125,18 +132,44 @@ impl Manifest {
         if recipe.dimensions().is_none() {
             bail!("recipe is not renderable");
         }
-        let chunks = data
-            .chunks(stride(data.len() as u64) as usize)
-            .map(Chunk::new)
-            .collect();
-        let manifest = Self {
+        let linked = ba_protocol::farm::linked::Index::parse(data).map_err(anyhow::Error::msg)?;
+        let mut chunks = vec![];
+        if let Some(index) = &linked {
+            // An identical master (including its final short leaf) must produce
+            // identical store keys regardless of shot size or preceding files.
+            let mut rest = data;
+            for (_, len) in index.entries() {
+                let (file, tail) = rest.split_at(len);
+                chunks.extend(file.chunks(CHUNK_SIZE as usize).map(Chunk::new));
+                rest = tail;
+            }
+            chunks.push(Chunk::new(rest));
+        } else {
+            chunks.extend(
+                data.chunks(stride(data.len() as u64) as usize)
+                    .map(Chunk::new),
+            );
+        }
+        let mut manifest = Self {
+            offsets: linked.map(|_| vec![]),
             chunks,
             len: data.len() as u64,
             sha256: sha256(data),
             recipe,
         };
         manifest.structure()?;
+        manifest.index();
         Ok(manifest)
+    }
+
+    fn index(&mut self) {
+        if let Some(offsets) = &mut self.offsets {
+            let mut start = 0;
+            for chunk in &self.chunks {
+                offsets.push(start);
+                start += chunk.len as usize;
+            }
+        }
     }
 
     /// Encode the canonical bounded descriptor.
@@ -151,7 +184,11 @@ impl Manifest {
             bail!("manifest descriptor is {size} bytes (max {MAX_DESCRIPTOR})");
         }
         let mut out = Vec::with_capacity(size);
-        out.push(VERSION);
+        out.push(if self.offsets.is_some() {
+            FILE_LEAVES
+        } else {
+            VERSION
+        });
         out.extend_from_slice(&body);
         Ok(out)
     }
@@ -171,15 +208,19 @@ impl Manifest {
         let Some((version, body)) = data.split_first() else {
             bail!("empty manifest descriptor");
         };
-        if *version != VERSION {
+        if !matches!(*version, VERSION | FILE_LEAVES) {
             bail!("unsupported manifest version {version}");
         }
         let (count, _) = postcard::take_from_bytes::<u32>(body)?;
         if !(1..=MAX_CHUNKS as u32).contains(&count) {
             bail!("invalid descriptor chunk count");
         }
-        let manifest: Self = postcard::from_bytes(body).context("decode manifest")?;
+        let mut manifest: Self = postcard::from_bytes(body).context("decode manifest")?;
+        if *version == FILE_LEAVES {
+            manifest.offsets = Some(vec![]);
+        }
         manifest.structure()?;
+        manifest.index();
         if manifest.encode()?.as_slice() != data {
             bail!("manifest descriptor is not canonical");
         }
@@ -256,7 +297,11 @@ impl Manifest {
             bail!("manifest recipe is not renderable");
         }
         let mut total: u64 = 0;
-        let stride = stride(self.len);
+        let stride = if self.offsets.is_some() {
+            CHUNK_SIZE
+        } else {
+            stride(self.len)
+        };
         for (index, chunk) in self.chunks.iter().enumerate() {
             if chunk.len == 0 || chunk.len > stride {
                 bail!(
@@ -264,7 +309,7 @@ impl Manifest {
                     chunk.len
                 );
             }
-            if index + 1 < self.chunks.len() && chunk.len != stride {
+            if self.offsets.is_none() && index + 1 < self.chunks.len() && chunk.len != stride {
                 bail!("chunk {index} is short before the final chunk");
             }
             total = total
@@ -288,9 +333,12 @@ impl Manifest {
                 self.chunks.len()
             )
         })?;
-        let start = offset
-            .checked_mul(stride(self.len) as usize)
-            .context("chunk offset overflow")?;
+        let start = match &self.offsets {
+            Some(offsets) => *offsets.get(offset).context("missing chunk offset")?,
+            None => offset
+                .checked_mul(stride(self.len) as usize)
+                .context("chunk offset overflow")?,
+        };
         let end = start
             .checked_add(chunk.len as usize)
             .context("chunk end overflow")?;
@@ -483,6 +531,7 @@ mod tests {
                 })
                 .collect();
             let manifest = Manifest {
+                offsets: None,
                 chunks,
                 len,
                 sha256: [3; 32],
@@ -510,6 +559,7 @@ mod tests {
             })
             .collect();
         let manifest = Manifest {
+            offsets: None,
             chunks,
             len: MAX_DATA,
             sha256: [0; 32],

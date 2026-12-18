@@ -42,7 +42,7 @@ impl Project {
 
     /// Limit even streaming reads to the length witnessed on the open file.
     /// The callback must consume the full stream.
-    pub(crate) fn with_file<T>(
+    pub fn with_file<T>(
         &self,
         path: &Path,
         limit: u64,

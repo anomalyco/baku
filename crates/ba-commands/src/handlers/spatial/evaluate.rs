@@ -360,13 +360,14 @@ fn batch(
         // driven visibility, linked data or a stack with scene-space targets.
         if obj.opt("animation_data")?.is_some()
             || obj.ptr("data")?.opt("animation_data")?.is_some()
-            || obj.opt("library")?.is_some()
-            || obj.opt("override_library")?.is_some()
             || stack0
                 .iter()
                 .any(|m| matches!(m, Modifier::Shrinkwrap { .. }))
         {
-            return Err(BatchError::Fallback("animated settings, linked data or target-dependent stack require Blender for frame ranges".into()));
+            return Err(BatchError::Fallback(
+                "animated settings or target-dependent stack require Blender for frame ranges"
+                    .into(),
+            ));
         }
         if !bindings.is_empty() {
             let mut restore =
@@ -376,7 +377,9 @@ fn batch(
                 // visibility. Keep that relation live throughout the sweep.
                 let mute_armature = bindings.iter().all(|(_, b)| b.visible().unwrap_or(false));
                 for m in obj.ptr("modifiers")?.items()? {
-                    if m.boolean("show_viewport")?
+                    if obj.opt("library")?.is_none()
+                        && obj.opt("override_library")?.is_none()
+                        && m.boolean("show_viewport")?
                         && (mute_armature || m.string("type")? != "ARMATURE")
                     {
                         restore.mute(m)?;

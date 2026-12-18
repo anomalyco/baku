@@ -126,12 +126,13 @@ Actions, slots, keys
   Keys on C.scene.render.* reach a render only after C.scene.frame_set(N), as in stock:
   render.frame({frame}) alone and render.sequence use the value of the last evaluation.
 
-Append from a library .blend
+Share a master .blend across shots
+  Save each shot, then D.libraries.load('//../../assets/hero.blend', {collections:['Hero'], link:true, override:true}).
+  Animate the editable override already in the scene. Edit the master once; reopen shots to pick up changes.
   D.libraries.load(LIB, {assets_only: true}) lists assets and .catalogs; with no 2nd arg it dumps
   every data-block; empty or flag-only selectors throw. Not bpy.ops.wm.append.
   const got = D.libraries.load(LIB, {collections: ['Hero']});
   C.scene.collection.children.link(got.collections[0]);   // nothing is instantiated for you
-  {link: true, override: true} links and returns an editable override already in the scene;
   not_in_scene names what stayed in the file only.
   D.libraries.catalog(asset, 'cast/ada') sets a catalog; D.libraries.catalog(asset) reads it
   (null when unmarked).

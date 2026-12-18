@@ -333,14 +333,7 @@ pub(super) fn serve() -> Result<()> {
     require_autorun_disabled()?;
 
     if let Some(digest) = &expected_digest {
-        engine
-            .file_open_copy(prepared.input())
-            .context(Failure(Reason::SceneOpen))?;
-        digest
-            .0
-            .eligible(&engine)
-            .map_err(anyhow::Error::msg)
-            .context(Failure(Reason::SceneIneligible))?;
+        super::linked::open(&engine, &digest.0, prepared.input())?;
         verify_reload(&engine, prepared.input(), digest)?;
     } else {
         // The bundled factory document has a camera and geometry. No peer
@@ -457,15 +450,8 @@ mod metal {
                 } else {
                     let digest =
                         input_digest(prepared.input()).context(Failure(Reason::SceneInput))?;
-                    engine
-                        .file_open_copy(prepared.input())
-                        .context(Failure(Reason::SceneOpen))?;
+                    super::super::linked::open(engine, &digest.0, prepared.input())?;
                     require_autorun_disabled()?;
-                    digest
-                        .0
-                        .eligible(engine)
-                        .map_err(anyhow::Error::msg)
-                        .context(Failure(Reason::SceneIneligible))?;
                     verify_reload(engine, prepared.input(), &digest)?;
                     ensure_backend(engine, task.recipe)
                         .context(Failure(Reason::DeviceActivation))?;
@@ -1044,6 +1030,11 @@ mod platform {
         }
         if !input.options.split(',').any(|option| option == "ro") {
             bail!("/in is not mounted read-only ({})", input.options);
+        }
+        if let Some(tree) = mounts.iter().find(|m| m.point == Path::new("/in/linked"))
+            && !tree.options.split(',').any(|opt| opt == "ro")
+        {
+            bail!("linked scene input must be read-only");
         }
         let output = covering(&mounts, Path::new(OUTPUT))
             .ok_or_else(|| anyhow!("no mount covers {OUTPUT_DIR}"))?;

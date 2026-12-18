@@ -329,7 +329,18 @@ impl HandlerRegistry {
                         started.saturating_duration_since(admitted.queued_at.unwrap_or(started));
                     clock.report(&mut val, queued, total, now);
                 }
-                if render_executor::enabled() {
+                // CPU Cycles also exports farm inputs and can hold a stale
+                // master in memory. Record the same receipts at load time.
+                if render_executor::enabled()
+                    || matches!(
+                        cmd,
+                        "session.open"
+                            | "session.reset"
+                            | "snapshot.restore"
+                            | "asset.load"
+                            | "asset.import"
+                    )
+                {
                     let sources = &mut ctx.state.inputs;
                     let inspection = match cmd {
                         "session.open" | "session.reset" | "snapshot.restore" => {
@@ -340,7 +351,9 @@ impl HandlerRegistry {
                         _ => Ok(()),
                     };
                     // Unavailable disk inputs block the next GPU call, never authoring.
-                    if let Err(err) = inspection {
+                    if let Err(err) = inspection
+                        && render_executor::enabled()
+                    {
                         val["render_input_error"] = Value::String(err.message);
                     }
                 }
@@ -530,6 +543,17 @@ pub fn expand_path_params(
         return Ok(());
     };
     // config holds machine-wide paths, not paths inside the open .blend: "//" stays as written.
+    // Keep the caller's Blender-relative spelling when the library is stored,
+    // even though the loader needs an absolute filename to open it.
+    if cmd == "asset.load"
+        && map.get("link") == Some(&Value::Bool(true))
+        && map
+            .get("path")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.starts_with("//"))
+    {
+        map.entry("relative").or_insert(Value::Bool(true));
+    }
     let blend = (cmd != "config.set").then_some(blend_file);
     for &(name, key) in PATH_PARAMS {
         if name != cmd {
