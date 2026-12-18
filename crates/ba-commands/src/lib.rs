@@ -9,6 +9,7 @@ pub mod eval;
 pub mod file_rollback;
 pub mod handlers;
 pub mod mirror;
+pub mod phases;
 pub mod render_bake;
 pub mod render_executor;
 #[cfg(feature = "farm")]
@@ -84,6 +85,8 @@ pub struct Admitted {
     cmd: String,
     /// Coerced to the spec's types, job-submission keys removed.
     params: Value,
+    /// When it was admitted: from then until it runs it queues for its session.
+    at: std::time::Instant,
 }
 
 impl Admitted {
@@ -184,6 +187,7 @@ impl HandlerRegistry {
         Ok(Admitted {
             cmd: cmd.to_string(),
             params,
+            at: std::time::Instant::now(),
         })
     }
 
@@ -200,6 +204,12 @@ impl HandlerRegistry {
         // A render's elapsed_ms is the whole call: the editor's sync and dispatch too.
         let started = std::time::Instant::now();
         let cmd = admitted.cmd();
+        // A command inside another one (a script's call or post step) queued for nothing.
+        let queued = if handlers::gpu::in_command() {
+            std::time::Duration::ZERO
+        } else {
+            started.saturating_duration_since(admitted.at)
+        };
         // The scene decides whether its Freestyle style scripts may run, and the session state
         // carries that bit: a fresh session's scene is the caller's own (trusted), a file's styles
         // are trusted only when session.open's run_scripts opted in, and a checkpoint resumes the
@@ -266,7 +276,11 @@ impl HandlerRegistry {
             registered_commands: &self.names,
         };
         set_dirty_override(None);
+        let outer = ba_spec::specs::PHASE_COMMANDS
+            .contains(&cmd)
+            .then(phases::begin);
         let result = handlers::gpu::run_command(gpu, || handler(&mut ctx, &clean_params));
+        let clock = outer.map(phases::end);
         if spec.writes_scene(&clean_params)
             && (!script || !result.as_ref().is_ok_and(|v| v.get("changed").is_none()))
         {
@@ -288,13 +302,14 @@ impl HandlerRegistry {
                 {
                     ctx.state.mirror.invalidate();
                 }
-                if matches!(
-                    cmd,
-                    "render.frame" | "render.sequence" | "render.contact_sheet"
-                ) && let Some(elapsed) = val.get_mut("elapsed_ms")
-                {
-                    let ms = started.elapsed().as_secs_f64() * 1000.0;
-                    *elapsed = Value::from((ms * 100.0).round() / 100.0);
+                if let Some(clock) = clock {
+                    let now = std::time::Instant::now();
+                    let total = now.saturating_duration_since(started);
+                    if let Some(elapsed) = val.get_mut("elapsed_ms") {
+                        let ms = total.as_secs_f64() * 1000.0;
+                        *elapsed = Value::from((ms * 100.0).round() / 100.0);
+                    }
+                    clock.report(&mut val, queued, total, now);
                 }
                 if render_executor::enabled() {
                     let sources = &mut ctx.state.inputs;

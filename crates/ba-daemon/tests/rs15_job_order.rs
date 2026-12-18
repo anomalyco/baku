@@ -7,7 +7,9 @@
 //!   used to overtake the job's wake-up in the actor channel);
 //! * control-plane commands (session.ping, job.status/list/cancel, config.get,
 //!   session.shutdown) answer while a long job runs and others are queued, instead
-//!   of waiting behind the queue.
+//!   of waiting behind the queue;
+//! * a command that waited for the session behind a job reports the wait as its
+//!   queue_wait_ms, apart from its own eval_ms and exec_ms.
 //!
 //! Blender can be initialised only once per process, so the daemon runs on the
 //! test's main thread and the scenario drives it from helper threads.
@@ -252,7 +254,45 @@ fn client_scenario(socket: &Path) {
     );
     assert_eq!(queued_done["state"], "succeeded", "{}", queued_done);
 
-    // 3. session.shutdown answers during a long job (50 s, longer than the client's read
+    // 3. A command that waited for the session says so: behind a running job, synchronous or
+    // as a job itself, its queue_wait_ms is that wait and its own work is small beside it.
+    ok(
+        client.call(
+            "script.run",
+            json!({"code": "for (const [name, z] of [['Low', 0], ['High', 5]]) {\n  bpy.ops.mesh.primitive_cube_add({location: [0, 0, z]});\n  C.active_object.name = name;\n}\nreturn true;"}),
+        ),
+        "script.run",
+    );
+    let pair = json!({"a": "Low", "b": "High"});
+    for background in [false, true] {
+        let busy = submit_selftest(&mut client, 24);
+        wait_until_running(&mut client, &busy);
+        let sent = Instant::now();
+        let gap = if background {
+            let mut params = pair.clone();
+            params["background"] = json!(true);
+            let job = job_id_from(&ok(client.call("spatial.clearance", params), "submit"));
+            let done = ok(
+                client.call("job.wait", json!({"job_id": job, "timeout_ms": 10000})),
+                "job.wait clearance",
+            );
+            assert_eq!(done["state"], "succeeded", "{}", done);
+            done["result"].clone()
+        } else {
+            ok(client.call("spatial.clearance", pair.clone()), "clearance")
+        };
+        let wall = sent.elapsed().as_secs_f64() * 1000.0;
+        validate_result(&registry, "spatial.clearance", &gap);
+        let [queue, eval, exec] =
+            ["queue_wait_ms", "eval_ms", "exec_ms"].map(|key| gap[key].as_f64().unwrap_or(-1.0));
+        assert!(eval >= 0.0 && exec > 0.0, "{}", gap);
+        assert!(queue >= 400.0, "it queued behind a 600 ms job: {}", gap);
+        assert!(queue + eval + exec <= wall + 1.0, "{} in {} ms", gap, wall);
+        assert!(eval + exec < queue, "{}", gap);
+        assert_eq!(job_state(&mut client, &busy), "succeeded");
+    }
+
+    // 4. session.shutdown answers during a long job (50 s, longer than the client's read
     // timeout) and stops the daemon.
     let last = submit_selftest(&mut client, 2000);
     wait_until_running(&mut client, &last);

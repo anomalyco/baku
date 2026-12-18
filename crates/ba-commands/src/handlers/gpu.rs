@@ -567,9 +567,11 @@ pub(super) fn wait_for_kernels() -> Result<(), CommandError> {
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(wait);
+    let waited = start.elapsed();
+    crate::phases::wait(waited, true);
     SCOPE.with_borrow_mut(|scope| {
         if let Some(scope) = scope {
-            scope.kernel_compile += start.elapsed();
+            scope.kernel_compile += waited;
         }
     });
     cmd_jobs::stage("running");
@@ -597,6 +599,11 @@ impl Drop for ScopeGuard {
     }
 }
 
+/// Whether a command runs on this thread: one started now is nested in it.
+pub(crate) fn in_command() -> bool {
+    SCOPE.with(|s| s.borrow().is_some())
+}
+
 /// Run one command with GPU admission. The slot the command took (if any) is released when
 /// `f` returns, and an object result gets `gpu_wait_ms` and `gpu_slot`. Nested calls run
 /// inside the outer command's scope.
@@ -604,7 +611,7 @@ pub fn run_command(
     settings: Option<Settings>,
     f: impl FnOnce() -> Result<Value, CommandError>,
 ) -> Result<Value, CommandError> {
-    if SCOPE.with(|s| s.borrow().is_some()) {
+    if in_command() {
         return f();
     }
     SCOPE.with(|s| {
@@ -683,7 +690,10 @@ pub fn acquire() -> Result<(), CommandError> {
         Some(scope) if scope.held.is_none() => scope.settings.clone(),
         _ => None,
     });
-    acquire_with(pending)
+    acquire_with(pending)?;
+    // Admitted, or needing no admission: the render starts.
+    crate::phases::start();
+    Ok(())
 }
 
 /// The editor can be CPU-only while the script invokes a wgpu solver.
@@ -803,6 +813,7 @@ fn acquire_with(pending: Option<Settings>) -> Result<(), CommandError> {
         sample_while_held(Arc::downgrade(reservation), peak, settings.used);
     }
     HOLDS_RENDER_DATA.store(true, Ordering::SeqCst);
+    crate::phases::wait(admission.waited, false);
     SCOPE.with(|s| {
         if let Some(scope) = s.borrow_mut().as_mut() {
             scope.waited += admission.waited;

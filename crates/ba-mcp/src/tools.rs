@@ -596,6 +596,9 @@ pub fn output_schema(spec: &CommandSpec) -> Value {
             props.remove("fallback_reason");
         }
         props.remove("kernel_compile_ms");
+        props.remove("queue_wait_ms");
+        props.remove("eval_ms");
+        props.remove("exec_ms");
         props.remove("device_fallback_reason");
         props.remove("degraded_warnings");
         props.remove("farm_ineligibility");

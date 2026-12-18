@@ -18,6 +18,23 @@ cam.rotation_euler = [1.1, 0, 0.785];
 sc.camera = cam;
 "#;
 
+/// queue_wait_ms, eval_ms and exec_ms are on the result, finite and never negative, and with
+/// the waits they are elapsed_ms: no time is counted twice.
+fn phases(result: &Value) -> [f64; 3] {
+    let ms = |key: &str| result.get(key).and_then(Value::as_f64);
+    let phases = ["queue_wait_ms", "eval_ms", "exec_ms"].map(|key| {
+        let value = ms(key).unwrap_or_else(|| panic!("no {key} in {result}"));
+        assert!(value.is_finite() && value >= 0.0, "{key} in {result}");
+        value
+    });
+    if let Some(elapsed) = ms("elapsed_ms") {
+        let waits = ms("gpu_wait_ms").unwrap_or(0.0) + ms("kernel_compile_ms").unwrap_or(0.0);
+        let parts = waits + phases[1] + phases[2];
+        assert!((parts - elapsed).abs() <= 0.02, "{parts} of {result}");
+    }
+    phases
+}
+
 #[test]
 fn render_frame_results_match_their_result_schema() {
     if !crate::support::in_fresh_process() {
@@ -59,6 +76,10 @@ fn render_frame_results_match_their_result_schema() {
         assert_eq!(result["file_format"], format);
         assert!(result["elapsed_ms"].as_f64().is_some(), "{result}");
         assert!(result["preview"]["width"].is_u64(), "{result}");
+        assert!(
+            phases(&result)[2] > 0.0,
+            "the render is execution: {result}"
+        );
     }
     let project = ba_edit::Project::open(&dir).unwrap();
     project
@@ -79,6 +100,35 @@ fn render_frame_results_match_their_result_schema() {
         json!({"frame_start":1,"frame_end":2,"out_dir":frames.join("final")}),
     );
     assert_eq!(sequence["edit_take"]["frames"], 2);
+    assert!(phases(&sequence)[2] > 0.0, "{sequence}");
+    let sheet = ok(
+        "render.contact_sheet",
+        json!({"frames":[1,2],"path":dir.join("sheet.png")}),
+    );
+    assert!(
+        phases(&sheet)[2] > 0.0,
+        "kept in the compact result: {sheet}"
+    );
+    ok(
+        "script.run",
+        json!({"code":"bpy.ops.mesh.primitive_cube_add({location:[0,0,4]}); C.active_object.name='Above';"}),
+    );
+    let clearance = specs
+        .get("spatial.clearance")
+        .unwrap()
+        .result_schema
+        .clone();
+    for params in [
+        json!({"a":"Cube","b":"Above"}),
+        json!({"pairs":[["Cube","Above"]],"frames":[1,2]}),
+    ] {
+        let gap = ok("spatial.clearance", params);
+        assert!(
+            ba_spec::validate_params(&gap, &clearance).is_empty(),
+            "{gap}"
+        );
+        assert!(phases(&gap)[2] > 0.0, "the measurement is execution: {gap}");
+    }
     assert_eq!(sequence["edit_take"]["active_pick"], "board");
     assert_eq!(sequence["edit_take"]["takes"], json!(["board", "final"]));
     for (file, take) in [

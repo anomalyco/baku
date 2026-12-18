@@ -299,7 +299,7 @@ fn transform_defaults(obj: &mut Map<String, Value>) {
 }
 
 fn contact_sheet(obj: &mut Map<String, Value>, params: &Value) {
-    const KEEP: [&str; 22] = [
+    const KEEP: [&str; 25] = [
         "stale_dependencies",
         "auto_bake_skipped",
         "stale_scene",
@@ -321,6 +321,9 @@ fn contact_sheet(obj: &mut Map<String, Value>, params: &Value) {
         "elapsed_ms",
         "gpu_wait_ms",
         "kernel_compile_ms",
+        "queue_wait_ms",
+        "eval_ms",
+        "exec_ms",
         "warnings",
     ];
     let before = obj.len();

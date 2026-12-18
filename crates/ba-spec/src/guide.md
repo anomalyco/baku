@@ -230,6 +230,7 @@ Errors, jobs, config
   background: true on any command but job.* returns a job_id (refused inside script.run);
   job.wait {job_id} blocks until done. Check success before assembly; never poll files/processes.
   A job holds its session: work in another named one.
+  High queue_wait_ms: a busy session or GPU, not a slow scene. Switch --session; don't overlap GPU jobs.
   Check degraded_warnings for the affected frame or stepped chunk and fix_hint. For EEVEE
   "Shadow buffer full", raise C.scene.eevee.shadow_pool_size (e.g. '1024') if VRAM permits or reduce shadow casters.
   render.frame and render.sequence accept strict_warnings:true: fail on degradation and keep written files.

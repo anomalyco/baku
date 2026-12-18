@@ -196,6 +196,7 @@ pub(super) fn run(
                     }
                 }
                 let n = req.pairs.len();
+                crate::phases::start();
                 let results = (0..samples.len() * n)
                     .into_par_iter()
                     .map(|i| {
@@ -227,6 +228,7 @@ pub(super) fn run(
                     }
                     rows.push(json!({"frame":f,"pair":i%n,"state":state,"signed_distance_mm":signed,"gap_mm":signed.max(0.)}));
                 }
+                crate::phases::stop();
                 cursor += samples.len();
             }
             let (signed, _, frame, pair, state) =

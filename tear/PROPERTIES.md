@@ -573,3 +573,21 @@ length projection, swept segment checks and repeatable output on one device.
   orthographic pixel shifts and timeline restoration.
 - **P-MESH-COMPARE-2**: isolated displacement and threshold / transverse
   crossing transitions for POINT and FACE regions, including pre-existing events.
+
+### Receipt phases (`tests/pbt_phases.rs`)
+
+- **P-PHASES-1**: after every step of a random command timeline (work, slot and
+  kernel waits, execution starts and stops; an end, failure or cancellation at
+  any step) `queue_wait_ms`, `eval_ms` and `exec_ms` equal an independent
+  timeline model, and with the kernel wait they are the session queue plus the
+  call: every microsecond once.
+- **P-PHASES-2**: receipts stay finite, never negative and inside the call
+  whatever a render worker reported (missing, negative, non-finite, oversized);
+  a consistent worker keeps its execution and gains the author's queue and
+  staging. Results that are not objects are untouched.
+- **P-PHASES-3**: a real engine behind a random session queue and a GPU slot
+  another holder keeps: `spatial.clearance` (pair and batch) and `render.frame`
+  report at least the queue, the slot wait on top of it and never an admission
+  before the slot is free; `elapsed_ms` is its four parts; a render cancelled
+  while it queues leaves nothing behind; a call nested in `script.run` queued
+  for nothing.

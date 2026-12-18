@@ -344,7 +344,9 @@ pub(super) fn clearance(
     }
     // Canonical traversal also fixes witnesses for non-unique minima.
     let ([x, y], mm) = read(ctx, params, [a.min(b), a.max(b)])?;
+    crate::phases::start();
     let (distance, p, q, hit) = measure(&x, &y);
+    crate::phases::stop();
     let (p, q) = if a < b { (p, q) } else { (q, p) };
     let signed = distance * mm;
     let state = classify(signed, hit, contact, near)?;

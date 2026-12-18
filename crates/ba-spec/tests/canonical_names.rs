@@ -135,17 +135,11 @@ fn specs_list_one_name_per_concept() {
 
 /// One unit and one timing vocabulary: request timeouts are `timeout_ms` (like the config's
 /// default_timeout_ms/python_timeout_ms), the wall time of a call or row is `elapsed_ms`, and
-/// named phases are `<phase>_ms`.
+/// named phases are `<phase>_ms` (exec_ms is one: the execution inside elapsed_ms, see
+/// `PHASE_COMMANDS`).
 #[test]
 fn timeouts_are_milliseconds_and_wall_time_is_elapsed_ms() {
-    const WALL_TIME_NAMES: [&str; 6] = [
-        "ms",
-        "total_ms",
-        "duration_ms",
-        "exec_ms",
-        "wall_ms",
-        "time_ms",
-    ];
+    const WALL_TIME_NAMES: [&str; 5] = ["ms", "total_ms", "duration_ms", "wall_ms", "time_ms"];
     let mut offenders = Vec::new();
     for spec in all_specs() {
         let mut params = Vec::new();

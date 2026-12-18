@@ -71,6 +71,8 @@ pub fn run(
         )
         .with_hint("Render locally, or start the daemon with the farm role enabled."));
     };
+    // The farm renders from here, on this lane or its workers'.
+    crate::phases::start();
     client.run(spec, scene, lane)
 }
 

@@ -100,13 +100,22 @@ pub const GPU_SLOT_COMMANDS: &[&str] = &[
     "script.run",
 ];
 
+/// Commands whose result says where its time went (`ba_commands::phases`).
+pub const PHASE_COMMANDS: &[&str] = &[
+    "spatial.clearance",
+    "render.frame",
+    "render.contact_sheet",
+    "render.sequence",
+];
+
 /// Add the optional renderer fields on just the commands that can return them.
 fn with_render_status(mut spec: CommandSpec) -> CommandSpec {
     let inspect = matches!(
         spec.name.as_str(),
         "session.open" | "session.reset" | "session.save" | "snapshot.restore" | "asset.load"
     );
-    if !inspect && !GPU_SLOT_COMMANDS.contains(&spec.name.as_str()) {
+    let phases = PHASE_COMMANDS.contains(&spec.name.as_str());
+    if !inspect && !phases && !GPU_SLOT_COMMANDS.contains(&spec.name.as_str()) {
         return spec;
     }
     // The top-level properties, or each oneOf branch's.
@@ -126,6 +135,30 @@ fn with_render_status(mut spec: CommandSpec) -> CommandSpec {
         else {
             continue;
         };
+        if phases {
+            for (key, description) in [
+                (
+                    "queue_wait_ms",
+                    "Time it waited behind other work: this session's commands and jobs, then a GPU slot (gpu_wait_ms). High means contention, not a slow scene: use another session or do not overlap GPU jobs. The session part comes before elapsed_ms.",
+                ),
+                (
+                    "eval_ms",
+                    "Scene work outside the execution: flushing edits, sync and staging to the renderer, frame seeks and mesh evaluation.",
+                ),
+                (
+                    "exec_ms",
+                    "The execution itself: from the first admitted render to the end (Blender's render sync, encode and output included), or the BVH measurement.",
+                ),
+            ] {
+                props.insert(
+                    key.into(),
+                    serde_json::json!({"type":"number","minimum":0,"description":description}),
+                );
+            }
+            if spec.name == "spatial.clearance" {
+                continue;
+            }
+        }
         if matches!(
             spec.name.as_str(),
             "session.open"
