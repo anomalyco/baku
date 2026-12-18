@@ -52,6 +52,7 @@ pub struct Bundle {
 }
 
 struct Source {
+    managed: bool,
     name: String,
     raw: String,
     layer: Layer,
@@ -60,6 +61,13 @@ struct Source {
 }
 
 impl Source {
+    // Outside a deferred take its unkeyed, empty object is already correct.
+    // Explicit frame maps retain their strict missing-exposure diagnostics.
+    fn clipped(&self, sequence: &Sequence, frame: i32) -> bool {
+        self.managed
+            && self.frames.is_none()
+            && !(sequence.frame_start as i32..=sequence.frame_end as i32).contains(&frame)
+    }
     // One sample number per scene exposure, starting at scene frame one.
     // Map before consulting the cache's stride, both locally and when sealing.
     fn sample_frame(&self, frame: i32) -> Result<i32> {
@@ -144,6 +152,7 @@ fn sources(volumes: bool) -> Result<Vec<Source>, String> {
         };
         let layer = proxy_layer(&kind, prop(ob, "baku_fluid_layer").as_deref())?;
         result.push(Source {
+            managed: playback::live::managed(ob),
             name: ob.string("name")?,
             raw,
             layer,
@@ -162,6 +171,7 @@ fn sources(volumes: bool) -> Result<Vec<Source>, String> {
             let raw = v.string("filepath")?;
             if raw.to_ascii_lowercase().ends_with(".vdb") && v.opt("packed_file")?.is_none() {
                 result.push(Source {
+                    managed: false,
                     name: v.string("name")?,
                     raw,
                     layer: Layer::Vdb,
@@ -435,6 +445,13 @@ impl Writer {
                     None => Some(self.add(path.clone())?),
                 };
             } else {
+                if sequence
+                    .as_ref()
+                    .is_some_and(|seq| source.clipped(seq, frame))
+                {
+                    track.frames.insert(frame, sample);
+                    continue;
+                }
                 let mapped = source.sample_frame(frame)?;
                 let f = u32::try_from(mapped)?;
                 if let Some(seq) = &sequence {
@@ -670,6 +687,15 @@ impl Bundle {
                     .map_err(anyhow::Error::msg)?;
                 continue;
             }
+            if sample.number == 0 && sample.data.is_none() && track.index.is_some() {
+                let ob = data
+                    .ptr("objects")
+                    .and_then(|objects| objects.named(&track.name))
+                    .map_err(anyhow::Error::msg)?
+                    .context("missing fluid object")?;
+                ensure!(playback::live::managed(ob), "missing surface");
+                continue;
+            }
             let bytes = &self.bytes[sample.data.clone().context("missing surface")?];
             let proxy = if let Some(index) = &track.index {
                 fs::write(dir.join(MANIFEST), &self.bytes[index.clone()])?;
@@ -740,6 +766,8 @@ impl Proxy {
 pub struct Local {
     tracks: Vec<(Source, Location, Option<Sequence>)>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    disabled: std::cell::Cell<bool>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     gpu: std::cell::OnceCell<Option<std::sync::Arc<ba_fluid_gpu::gpu_context::GpuContext>>>,
 }
 
@@ -781,6 +809,8 @@ impl Local {
         Ok(Some(Self {
             tracks,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
+            disabled: Default::default(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             gpu: Default::default(),
         }))
     }
@@ -794,7 +824,9 @@ impl Local {
         mut draw: impl FnMut() -> Result<T, ba_protocol::CommandError>,
     ) -> Result<T, ba_protocol::CommandError> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if let Some(value) = self.try_render(engine, frame, &mut draw)? {
+        if !self.disabled.get()
+            && let Some(value) = self.try_render(engine, frame, &mut draw)?
+        {
             return Ok(value);
         }
         let bound = self.bind(engine, frame).map_err(playback_error)?;
@@ -808,6 +840,9 @@ impl Local {
         let _handles = Handles::acquire().map_err(anyhow::Error::msg)?;
         let data = R::data().map_err(anyhow::Error::msg)?;
         for (source, location, seq) in &self.tracks {
+            if seq.as_ref().is_some_and(|seq| source.clipped(seq, frame)) {
+                continue;
+            }
             let frame = source.sample_frame(frame)?;
             let proxy = if let Some(seq) = seq {
                 Proxy::indexed(seq, &location.dir, source.layer, frame).with_context(|| {
@@ -937,6 +972,7 @@ fn solver_frames_are_positive_and_explicit() {
         assert!(frame_map(invalid).is_err(), "{invalid}");
     }
     let track = Source {
+        managed: false,
         name: "Pour".into(),
         raw: "//take".into(),
         layer: Layer::Liquid,
@@ -1012,6 +1048,7 @@ fn oversized_vdb_is_refused_before_payload_copy() {
     file.set_len(ba_protocol::farm::WORKER_FILE_BYTES + 1)
         .unwrap();
     let source = Source {
+        managed: false,
         name: "Mist".into(),
         raw: "//smoke.vdb".into(),
         layer: Layer::Vdb,

@@ -19,11 +19,16 @@ pub struct Surface<'a> {
 fn dirty_proxy(name: &str) -> Result<(), String> {
     use crate::handlers::asset::{Handles, rna::R};
     let _handles = Handles::acquire()?;
-    let ob = R::data()?
+    let ob = R::context()?
+        .ptr("scene")?
         .ptr("objects")?
         .named(name)?
         .ok_or("missing proxy")?;
-    ob.ptr("data")?.exec("update_tag", &[])
+    let data = ob.ptr("data")?;
+    if ob.opt("library")?.is_some() || data.opt("library")?.is_some() || data.int("users")? != 1 {
+        return Err("a render proxy must be local and unshared".into());
+    }
+    data.exec("update_tag", &[])
 }
 
 struct Registration<'a>(&'a BlenderEngine);

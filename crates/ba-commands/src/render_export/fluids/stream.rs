@@ -28,6 +28,37 @@ fn eligible(name: &str) -> Result<bool, String> {
     {
         return Ok(false);
     }
+    let layer = scene.ptr("view_layers")?.at(0)?;
+    if layer.opt("material_override")?.is_some() || layer.boolean("use_pass_vector")? {
+        return Ok(false);
+    }
+    // Boolean/Nodes and similar dependencies can read the proxy from
+    // another object. Reject collection instances, constraint dependencies
+    // and geometry that can trigger an early displacement or hair prepass.
+    let mut matches = 0;
+    for item in scene.ptr("objects")?.items()? {
+        if item.string("name")? == name {
+            matches += 1;
+        }
+        if item.string("instance_type")? != "NONE"
+            || item.ptr("modifiers")?.len()? != 0
+            || item.ptr("constraints")?.len()? != 0
+            || matches!(item.string("type")?.as_str(), "HAIR" | "CURVES" | "CURVE")
+        {
+            return Ok(false);
+        }
+        for slot in item.ptr("material_slots")?.items()? {
+            if let Some(mat) = slot.opt("material")?
+                && (mat.string("displacement_method")? != "BUMP"
+                    || mat.opt("animation_data")?.is_some())
+            {
+                return Ok(false);
+            }
+        }
+    }
+    if matches != 1 {
+        return Ok(false);
+    }
     let Some(ob) = scene.ptr("objects")?.named(name)? else {
         return Ok(false);
     };
@@ -36,11 +67,11 @@ fn eligible(name: &str) -> Result<bool, String> {
         || ob.string("mode")? != "OBJECT"
         || ob.matrix("matrix_world")? != glam::Mat4::IDENTITY
         || ob.opt("parent")?.is_some()
-        || ob.ptr("modifiers")?.len()? != 0
-        || ob.ptr("constraints")?.len()? != 0
+        || ob.opt("library")?.is_some()
+        || mesh.opt("library")?.is_some()
+        || mesh.boolean("is_editmode")?
         || ob.opt("animation_data")?.is_some()
         || ob.boolean("hide_render")?
-        || ob.string("instance_type")? != "NONE"
         || mesh.int("users")? != 1
         || mesh.opt("shape_keys")?.is_some()
         || mesh.opt("animation_data")?.is_some()
@@ -84,7 +115,8 @@ impl Local {
         let [(source, location, Some(seq))] = self.tracks.as_slice() else {
             return Ok(None);
         };
-        if source.layer != Layer::Liquid
+        if source.clipped(seq, frame)
+            || source.layer != Layer::Liquid
             || !engine.gpu_enabled()
             || !matches!(
                 crate::handlers::render::last_cycles_device().as_deref(),
@@ -92,6 +124,14 @@ impl Local {
             )
             || !eligible(&source.name).unwrap_or(false)
         {
+            return Ok(None);
+        }
+        let single = engine
+            .cycles_get_device()
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .is_some_and(|info| info["gpu_devices_enabled"] == 1);
+        if !single {
             return Ok(None);
         }
         let Some(ctx) = self.gpu.get_or_init(|| GpuContext::for_interop().ok()) else {
@@ -136,6 +176,9 @@ impl Local {
             }
             Ok(value)
         } else {
+            // A driver/adapter rejection applies to the whole local run.
+            // Subsequent samples must not render an empty proxy first.
+            self.disabled.set(true);
             Ok(None)
         }
     }

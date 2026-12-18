@@ -7,6 +7,10 @@ use super::*;
 const CACHE: &str = "baku_fluid_sequence_dir";
 const LIVE: &str = "baku_keyed_liquid";
 
+pub(crate) fn managed(ob: R) -> bool {
+    rna::idprop_get(ob.0, LIVE).is_ok_and(|tag| tag.tag == rna::STRING && owned(ob, &tag.text()))
+}
+
 fn tracks() -> Result<Vec<(R, R, String)>, String> {
     let scene = R::context()?.ptr("scene")?;
     let mut result = Vec::new();
@@ -23,9 +27,11 @@ fn tracks() -> Result<Vec<(R, R, String)>, String> {
         }
         for ob in group.ptr("objects")?.items()? {
             if owned(ob, &base)
-                && let Some(path) = external_path(ob)?
+                && managed(ob)
+                && let Ok(path) = rna::idprop_get(ob.0, CACHE)
+                && path.tag == rna::STRING
             {
-                result.push((group, ob, path));
+                result.push((group, ob, path.text().to_owned()));
             }
         }
     }
@@ -84,6 +90,7 @@ pub(in crate::handlers::fluid_gpu) fn publish(
     stage(engine, base, seq.frame_end, |track| {
         track.group.custom(LIVE, Arg::Str(base))?;
         let (ob, _) = track.mesh(base.to_owned())?;
+        ob.custom(LIVE, Arg::Str(base))?;
         ob.custom(CACHE, Arg::Str(path))?;
         Ok(())
     })
@@ -111,7 +118,8 @@ impl Portable {
             .layers
             .get(&Layer::Liquid)
             .ok_or("missing liquid track")?;
-        let material = proxy.opt("active_material")?;
+        // Preserve user transforms, modifiers and material slots on the
+        // exported objects; never key the live object's animation action.
         let data = R::data()?;
         for sample in samples {
             if crate::handlers::jobs::is_cancelled() {
@@ -124,20 +132,23 @@ impl Portable {
                 continue;
             }
             let label = format!("{name}.liquid.{:04}", sample.frame);
-            let mesh = data.ptr("meshes")?.make("new", &[Arg::Str(&label)])?;
-            let ob = match data
-                .ptr("objects")?
-                .make("new", &[Arg::Str(&label), Arg::Ptr(mesh)])
-            {
-                Ok(ob) => ob,
-                Err(err) => {
-                    data.ptr("meshes")?.exec("remove", &[Arg::Ptr(mesh)])?;
-                    return Err(err);
-                }
-            };
+            let ob = proxy.make("copy", &[])?;
             self.objects.push(ob);
+            let mesh = proxy.ptr("data")?.make("copy", &[])?;
+            if let Err(e) = ob.set_ptr("data", Some(mesh)) {
+                data.ptr("meshes")?.exec("remove", &[Arg::Ptr(mesh)])?;
+                return Err(e);
+            }
+            ob.set_str("name", &label)?;
+            if let Some(anim) = ob.opt("animation_data")?
+                && let Some(action) = anim.opt("action")?
+            {
+                anim.set_ptr("action", Some(action.make("copy", &[])?))?;
+            }
             group.ptr("objects")?.exec("link", &[Arg::Ptr(ob)])?;
-            ob.custom(OWNER, Arg::Str(&name))?;
+            for key in [CACHE, LIVE] {
+                rna::idprop_remove(ob.0, key).map_err(|e| e.message)?;
+            }
             upload(
                 engine,
                 &ob.string("name")?,
@@ -147,9 +158,6 @@ impl Portable {
                 false,
                 !seq.legacy_foam(),
             )?;
-            if material.is_some() {
-                ob.set_ptr("active_material", material)?
-            }
             visibility(
                 ob,
                 sample.frame,
