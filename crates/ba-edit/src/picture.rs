@@ -743,11 +743,27 @@ pub(crate) fn decode_raster(data: &[u8], dst: [u32; 2]) -> Result<Vec<[f32; 4]>>
     if size == dst {
         return Ok(pixels);
     }
-    // Resize in associated linear light, never straight display code values.
+    // Sample associated floats directly. imageops::resize clamps HDR values
+    // to 1 and allocates a src_width × dst_height intermediate for wide strips.
+    ensure!(
+        u64::from(dst[0]) * u64::from(dst[1]) <= 16 << 20,
+        "raster resize exceeds pixel limit"
+    );
     let source = image::Rgba32FImage::from_raw(size[0], size[1], pixels.into_flattened())
         .context("invalid raster")?;
-    let out = imageops::resize(&source, dst[0], dst[1], imageops::FilterType::Triangle);
-    Ok(bytemuck::allocation::cast_slice_box(out.into_raw().into_boxed_slice()).into_vec())
+    let mut out = Vec::with_capacity(dst[0] as usize * dst[1] as usize);
+    for y in 0..dst[1] {
+        let v = (y as f32 + 0.5) / dst[1] as f32;
+        for x in 0..dst[0] {
+            let u = (x as f32 + 0.5) / dst[0] as f32;
+            out.push(
+                imageops::sample_bilinear(&source, u, v)
+                    .context("invalid raster sample")?
+                    .0,
+            );
+        }
+    }
+    Ok(out)
 }
 
 fn linear_pixels(image: image::DynamicImage) -> Result<Vec<[f32; 4]>> {
@@ -793,4 +809,22 @@ fn linear_pixels(image: image::DynamicImage) -> Result<Vec<[f32; 4]>> {
         }
     }
     Ok(bytemuck::allocation::cast_slice_box(data.into_boxed_slice()).into_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resized_hdr_preserves_highlights_and_zero_coverage() -> Result<()> {
+        let mut exr = image::Rgba32FImage::new(2, 1);
+        exr.put_pixel(0, 0, image::Rgba([4., 0., 0., 0.5]));
+        exr.put_pixel(1, 0, image::Rgba([0., 2., 0., 0.]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        exr.write_to(&mut bytes, image::ImageFormat::OpenExr)?;
+        let pixels = decode_raster(bytes.get_ref(), [3, 1])?;
+        assert_eq!(pixels, [[4., 0., 0., 0.5], [2., 0., 0., 0.25], [0.; 4]]);
+        assert!(decode_raster(bytes.get_ref(), [16384, 16384]).is_err());
+        Ok(())
+    }
 }
