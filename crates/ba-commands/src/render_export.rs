@@ -37,6 +37,7 @@ use std::path::{Component, Path, PathBuf};
 
 pub mod fluids;
 mod linked;
+pub use linked::resolve as resolve_linked;
 
 /// Biggest exact copy the broker accepts. A larger scene keeps the ordinary
 /// local path; it is never truncated or split.
@@ -199,7 +200,7 @@ fn eligible_rooted(
 /// save writes `.sealed.blend` inside a fresh private subdirectory, maps
 /// it read-only and removes the staging name; no output, frame or movie is ever
 /// written. The copy is uncompressed and byte-for-byte what
-/// `BlenderEngine::file_save_exact` writes.
+/// `BlenderEngine::file_save_exact` writes, followed by any authorized linked assets.
 ///
 /// The live scene is not changed: identity (scene, frame, object count,
 /// camera, filepath and the effective render state) is captured before and
@@ -287,7 +288,7 @@ fn inspect(
     check_libraries(&mut r, data, blend, root, assets)?;
     check_images(&mut r, data, blend, root, assets)?;
     check_media(&mut r, data, blend, root, volumes, assets)?;
-    let unused_ocean_paths = check_objects(&mut r, data, blend)?;
+    let unused_ocean_paths = check_objects(&mut r, data, blend, root, assets)?;
     check_scenes(&mut r, data, blend, root)?;
     check_node_trees(&mut r, data, blend, root)?;
     Ok(unused_ocean_paths)
@@ -374,30 +375,12 @@ fn library_base(
     blend: &Path,
     root: Option<&Path>,
 ) -> Result<PathBuf, &'static str> {
-    fn walk(
-        r: &mut Rna,
-        library: f64,
-        blend: &Path,
-        root: Option<&Path>,
-        depth: usize,
-    ) -> Result<PathBuf, &'static str> {
-        if depth > 64 {
-            return Err(LOCAL_ONLY);
-        }
-        let base = match r.optional_pointer(library, "parent").closed()? {
-            Some(parent) => walk(r, parent, blend, root, depth + 1)?,
-            None => blend.to_owned(),
-        };
-        match packed(r, library)? {
-            Packed::Present => Err(LOCAL_ONLY),
-            Packed::Empty => Err(MISSING_DATA),
-            Packed::None => {
-                let raw = r.text(library, "filepath").closed()?;
-                linked::resolve(&raw, &base, root)
-            }
-        }
-    }
-    walk(r, library, blend, root, 0)
+    crate::render_inputs::library_chain(r, library)
+        .closed()?
+        .into_iter()
+        .try_fold(blend.to_owned(), |base, raw| {
+            linked::resolve(&raw, &base, root)
+        })
 }
 
 fn id_base(
@@ -637,7 +620,13 @@ fn object_mode_exportable(mode: &str) -> bool {
     matches!(mode, "OBJECT" | "POSE")
 }
 
-fn check_objects(r: &mut Rna, data: f64, blend: &Path) -> Result<Vec<PathBuf>, &'static str> {
+fn check_objects(
+    r: &mut Rna,
+    data: f64,
+    blend: &Path,
+    root: Option<&Path>,
+    assets: &mut BTreeSet<PathBuf>,
+) -> Result<Vec<PathBuf>, &'static str> {
     let mut unused_ocean_paths = Vec::new();
     for object in r.items(data, "objects").closed()? {
         let mode = r
@@ -658,6 +647,19 @@ fn check_objects(r: &mut Rna, data: f64, blend: &Path) -> Result<Vec<PathBuf>, &
                     unused_ocean_paths.push(path);
                 }
                 continue;
+            }
+            if root.is_some() {
+                match kind.as_str() {
+                    "MESH_CACHE" => {
+                        let base = id_base(r, object, blend, root)?;
+                        let raw = r.text(modifier, "filepath").closed()?;
+                        assets.insert(linked::resolve(&raw, &base, root)?);
+                        continue;
+                    }
+                    // CacheFile IDs were validated by check_media.
+                    "MESH_SEQUENCE_CACHE" => continue,
+                    _ => (),
+                }
             }
             if crate::eligibility::is_simulation_modifier(&kind) {
                 return Err(SIMULATION);

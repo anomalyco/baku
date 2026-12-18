@@ -403,3 +403,61 @@ fn replacing_a_take_does_not_authorize_overwriting_it() -> Result<()> {
     assert_eq!(p.source_report()?["source_warnings"], json!([]));
     Ok(())
 }
+
+#[test]
+fn stale_master_requires_new_load_and_cannot_be_promoted_by_a_late_render() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let p = Project::open(temp.path())?;
+    p.init(Timeline::default())?;
+    let shot = p.directory().join("shots/s01/shot.blend");
+    let hero = p.directory().join("hero.blend");
+    let inputs = Inputs {
+        libraries: vec![hero.clone()],
+        ..Default::default()
+    };
+    let receipt = |bytes: &[u8]| {
+        [(hero.clone(), Some(blake3::hash(bytes).to_hex().to_string()))]
+            .into_iter()
+            .collect()
+    };
+    fs::write(&hero, b"v1")?;
+    let saved = save(&shot, &inputs)?;
+    let hash = saved["blake3"].as_str().unwrap();
+    let scene = Scene::find(&shot)?.unwrap();
+    fs::write(&hero, b"v2")?;
+    assert_eq!(
+        p.source_report()?["source_warnings"][0]["reason"],
+        "changed_library"
+    );
+    assert_eq!(
+        scene.check_render(Some(hash), &inputs, &receipt(b"v1"))?["source_warnings"][0]["reason"],
+        "changed_library"
+    );
+    assert!(
+        scene
+            .check_render(Some(hash), &inputs, &receipt(b"v2"))?
+            .get("source_warnings")
+            .is_none()
+    );
+    // A preview or an overlapping design tweak cannot certify the previous sequence.
+    scene.rendered(&inputs, hash)?;
+    fs::write(&hero, b"v3")?;
+    assert!(
+        scene
+            .refresh_libraries(&inputs, hash, &receipt(b"v2"))
+            .is_err()
+    );
+    assert_eq!(
+        p.source_report()?["source_warnings"][0]["reason"],
+        "changed_library"
+    );
+    scene.refresh_libraries(&inputs, hash, &receipt(b"v3"))?;
+    assert_eq!(p.source_report()?["source_warnings"], json!([]));
+    assert_eq!(fs::read(&shot)?, b"scene");
+    fs::remove_file(&hero)?;
+    assert_eq!(
+        p.source_report()?["source_warnings"][0]["reason"],
+        "missing_library"
+    );
+    Ok(())
+}

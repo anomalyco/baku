@@ -284,6 +284,9 @@ impl Manifest {
     }
 
     fn structure(&self) -> Result<()> {
+        if self.file_leaves() && self.chunks.len() < 3 {
+            bail!("missing linked scene, asset or index");
+        }
         if self.chunks.is_empty() {
             bail!("manifest has no chunks");
         }
@@ -427,7 +430,7 @@ mod tests {
         assert!(Manifest::decode(b"").is_err());
 
         let mut wrong_version = encoded.clone();
-        wrong_version[0] = VERSION + 1;
+        wrong_version[0] = FILE_LEAVES + 1;
         assert!(Manifest::decode(&wrong_version).is_err());
 
         assert!(Manifest::decode(&vec![0u8; MAX_DESCRIPTOR + 1]).is_err());

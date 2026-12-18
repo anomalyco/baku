@@ -36,28 +36,16 @@ pub(super) fn local(
     crate::render_export::fluids::Local::discover(engine).map_err(error)
 }
 
-fn library_path(lib: R, base: &Path, depth: usize) -> Result<PathBuf, String> {
-    if depth > 32 {
-        return Err("circular library chain".into());
-    }
-    let raw = lib.string("filepath")?;
-    if let Some(parent) = lib.opt("parent")? {
-        let owner = library_path(parent, base, depth + 1)?;
-        return Ok(owner
-            .parent()
-            .unwrap_or(base)
-            .join(raw.trim_start_matches("//")));
-    }
-    Ok(base.join(raw.trim_start_matches("//")))
-}
-
 fn inputs(path: &Path, requested: Option<&[i32]>) -> Result<Inputs, String> {
     let _handles = Handles::acquire()?;
     let mut inputs = Inputs::default();
     let base = path.parent().ok_or("missing scene directory")?;
+    let mut r = crate::eligibility::Rna::default();
     for lib in R::data()?.ptr("libraries")?.items()? {
         if lib.opt("packed_file")?.is_none() {
-            inputs.libraries.push(library_path(lib, base, 0)?);
+            inputs
+                .libraries
+                .push(crate::render_inputs::library_file(&mut r, lib.0, path)?);
         }
     }
     let scene = R::context()?.ptr("scene")?;
@@ -171,7 +159,7 @@ fn enforce(scene: &Scene, report: &Value, render: Option<BakePolicy>) -> Result<
             if reason.contains("bfluid") {
                 return policy != BakePolicy::Blocking;
             }
-            scene.strict || reason != "changed_library"
+            true
         })
     {
         return Err(error(format!(
@@ -335,6 +323,7 @@ pub(super) struct Render {
     scene: Scene,
     inputs: Inputs,
     report: Value,
+    receipts: std::collections::BTreeMap<PathBuf, Option<String>>,
 }
 
 impl Render {
@@ -348,10 +337,11 @@ impl Render {
             return Ok(None);
         };
         let inputs = inputs(&scene.path(), Some(&frames(ctx.engine)?)).map_err(error)?;
-        let mut report = scene.check(hash.as_deref(), Some(&inputs)).map_err(error)?;
-        // The dispatcher's load receipts prove the live IDs are current.
-        // A changed master makes the previous delivery stale, not this render.
-        current_libraries(&mut report);
+        let receipts = ctx.state.inputs.library_receipts().clone();
+        let mut report = scene
+            .check_render(hash.as_deref(), &inputs, &receipts)
+            .map_err(error)?;
+
         let policy = BakePolicy::from(params);
         if policy == BakePolicy::Disabled
             && let Some(warnings) = report["source_warnings"].as_array_mut()
@@ -368,10 +358,9 @@ impl Render {
             && !ctx.state.access.read_only
             && report.get("stale_scene").is_none()
             && let Some(warnings) = report["source_warnings"].as_array()
-            && !warnings.iter().any(|w| {
-                w["reason"] == "missing_library"
-                    || (scene.strict && w["reason"] == "changed_library")
-            })
+            && !warnings
+                .iter()
+                .any(|w| w["reason"] == "missing_library" || w["reason"] == "changed_library")
         {
             let mut baked = vec![];
             let dirs: BTreeSet<_> = warnings
@@ -417,8 +406,9 @@ impl Render {
                 baked.push(json!({"cache_dir":dir,"frames":end,"elapsed_ms":start.elapsed().as_millis(),"bytes":result["gpu_fluid"]["bfluid"]["bytes"]}));
             }
             if !baked.is_empty() {
-                report = scene.check(hash.as_deref(), Some(&inputs)).map_err(error)?;
-                current_libraries(&mut report);
+                report = scene
+                    .check_render(hash.as_deref(), &inputs, &receipts)
+                    .map_err(error)?;
                 report["auto_baked"] = json!(baked);
             }
         }
@@ -438,6 +428,7 @@ impl Render {
         Ok(Some(Self {
             read_only: ctx.state.access.read_only,
             policy,
+            receipts,
             scene,
             inputs,
             report,
@@ -446,35 +437,25 @@ impl Render {
 
     pub(super) fn finish(self, result: &mut Value, complete: bool) -> Result<(), CommandError> {
         let hash = self.report["blake3"].as_str().unwrap_or_default();
-        if !self.read_only && self.report.get("stale_scene").is_none() {
+        let current = self
+            .scene
+            .check_render(Some(hash), &self.inputs, &self.receipts)
+            .map_err(error)?;
+        enforce(&self.scene, &current, Some(self.policy))?;
+        if !self.read_only
+            && self.report.get("stale_scene").is_none()
+            && current.get("stale_scene").is_none()
+        {
             self.scene.rendered(&self.inputs, hash).map_err(error)?;
             if complete && !self.inputs.libraries.is_empty() {
                 self.scene
-                    .refresh_libraries(&self.inputs, hash)
+                    .refresh_libraries(&self.inputs, hash, &self.receipts)
                     .map_err(error)?;
             }
         }
-        let mut current = self
-            .scene
-            .check(Some(hash), Some(&self.inputs))
-            .map_err(error)?;
-        current_libraries(&mut current);
-        enforce(&self.scene, &current, Some(self.policy))?;
         attach(result, self.report);
         attach(result, current);
         Ok(())
-    }
-}
-
-fn current_libraries(report: &mut Value) {
-    if let Some(warnings) = report
-        .get_mut("source_warnings")
-        .and_then(Value::as_array_mut)
-    {
-        warnings.retain(|issue| issue["reason"] != "changed_library");
-        if warnings.is_empty() {
-            report.as_object_mut().unwrap().remove("source_warnings");
-        }
     }
 }
 

@@ -4635,7 +4635,10 @@ fn shot_tile_keys(
         crate::render_export::eligible(eng).map_err(str::to_owned)?;
         crate::shots::tile_key(&("baku/render/1", render_device_report(eng, "CYCLES", None).0))
     } else {
-        crate::shots::external_files_stamp(eng)
+        crate::shots::tile_key(&(
+            crate::shots::external_files_stamp(eng),
+            ctx.state.inputs.library_receipts(),
+        ))
     };
     let keys = plan
         .tiles
@@ -5623,8 +5626,11 @@ fn dispatch(
     let author =
         !ctx.state.render_replica && !(matches!(op, Operation::Sheet) && !p["images"].is_null());
     let source = if author {
-        ctx.state.inputs.verify_libraries()?;
-        super::source::Render::before(ctx, p, |eng| source_frames(eng, p, op))?
+        let source = super::source::Render::before(ctx, p, |eng| source_frames(eng, p, op))?;
+        if source.is_none() {
+            ctx.state.inputs.verify_libraries()?;
+        }
+        source
     } else {
         None
     };
@@ -5651,7 +5657,7 @@ fn dispatch(
     } else {
         dispatch_render(ctx, p, op, local)?
     };
-    if author {
+    if author && source.is_none() {
         ctx.state.inputs.verify_libraries()?;
     }
     if let Some(source) = source {

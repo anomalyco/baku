@@ -447,9 +447,13 @@ fn run(
     )?;
     let live = colliders.live_targets(solids.iter().map(|g| g.1))?;
     for ob in presentation {
-        if !live.needs(ob)? && !ob.boolean("hide_viewport")? {
-            guard.hidden.push(ob);
+        if ob.opt("library")?.is_none()
+            && ob.opt("override_library")?.is_none()
+            && !live.needs(ob)?
+            && !ob.boolean("hide_viewport")?
+        {
             ob.set_bool("hide_viewport", true)?;
+            guard.hidden.push(ob);
         }
     }
     let preflight = colliders.needs_admission();

@@ -114,7 +114,7 @@ struct Restore {
     subframe: f32,
     flags: Vec<(R, bool, bool, bool)>,
     created: Vec<R>,
-    originals: Vec<(R, R, bool)>,
+    originals: Vec<(R, R, Option<bool>)>,
     hidden: Vec<R>,
     done: bool,
 }
@@ -132,7 +132,7 @@ impl Restore {
             if !commit && let Err(e) = ob.set_ptr("data", Some(data)) {
                 errors.push(e)
             }
-            if data.opt("library")?.is_none()
+            if let Some(keep) = keep
                 && let Err(e) = data.set_bool("use_fake_user", commit || keep)
             {
                 errors.push(e)
@@ -248,9 +248,15 @@ impl Mesh {
             || source.int("users")? > 1
         {
             let copy = source.call("copy", &[])?;
-            guard
-                .originals
-                .push((ob, source, source.boolean("use_fake_user")?));
+            guard.originals.push((
+                ob,
+                source,
+                if source.opt("library")?.is_none() {
+                    Some(source.boolean("use_fake_user")?)
+                } else {
+                    None
+                },
+            ));
             ob.set_ptr("data", Some(copy))?;
             if copy.opt("shape_keys")?.is_some() {
                 ob.invoke("shape_key_clear")?;

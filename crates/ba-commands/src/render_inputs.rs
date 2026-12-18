@@ -511,6 +511,10 @@ impl Inputs {
         }
     }
 
+    pub(crate) fn library_receipts(&self) -> &BTreeMap<PathBuf, Option<String>> {
+        &self.libraries
+    }
+
     pub(crate) fn verify_libraries(&self) -> Result<(), CommandError> {
         for (path, before) in &self.libraries {
             let label = self
@@ -697,7 +701,7 @@ fn scan_except(
     for library in r.items(data, "libraries")? {
         if r.pointer(library, "packed_file")?.is_none() {
             let label = format!("library {}", r.text(library, "name")?);
-            let path = library_file(&mut r, library, blend, 0)?;
+            let path = library_file(&mut r, library, blend)?;
             if !bundled_brush(&path) {
                 found.libraries.insert(path.clone());
                 found.file(&label, path);
@@ -1070,18 +1074,50 @@ fn origin(r: &mut Rna, id: f64, blend: &Path) -> Result<Option<PathBuf>, String>
     if r.pointer(lib, "packed_file")?.is_some() {
         return Ok(None);
     }
-    library_file(r, lib, blend, 0).map(Some)
+    library_file(r, lib, blend).map(Some)
 }
 
-fn library_file(r: &mut Rna, library: f64, blend: &Path, depth: usize) -> Result<PathBuf, String> {
-    if depth > 64 {
-        return Err("library chain too deep".into());
+/// Blender exposes the loaded dependency closure, not necessarily a tree:
+/// a direct link can also be used by several indirect libraries. Resolve
+/// owner-relative edges in order and stop on repeated library identities.
+pub(crate) fn library_chain(r: &mut Rna, library: f64) -> Result<Vec<String>, String> {
+    library_owners(library, |lib| {
+        Ok((
+            r.int(lib, "session_uid")?,
+            r.text(lib, "filepath")?,
+            r.pointer(lib, "parent")?,
+        ))
+    })
+}
+
+/// Resolve ownership without retaining evaluated RNA handles or opening files.
+pub fn library_owners<T>(
+    mut library: T,
+    mut read: impl FnMut(T) -> Result<(i64, String, Option<T>), String>,
+) -> Result<Vec<String>, String> {
+    let mut visited = BTreeSet::new();
+    let mut chain = Vec::new();
+    loop {
+        let (uid, raw, owner) = read(library)?;
+        if !visited.insert(uid) || visited.len() > 256 {
+            return Err(format!(
+                "circular or excessively deep library chain at {raw}"
+            ));
+        }
+        chain.push(raw);
+        let Some(owner) = owner else {
+            break;
+        };
+        library = owner;
     }
-    let base = match r.pointer(library, "parent")? {
-        Some(parent) => library_file(r, parent, blend, depth + 1)?,
-        None => blend.to_owned(),
-    };
-    file(&r.text(library, "filepath")?, &base)
+    chain.reverse();
+    Ok(chain)
+}
+
+pub(crate) fn library_file(r: &mut Rna, library: f64, blend: &Path) -> Result<PathBuf, String> {
+    library_chain(r, library)?
+        .into_iter()
+        .try_fold(blend.to_owned(), |base, raw| file(&raw, &base))
 }
 
 /// The files a name can read: the numbered frames it names plus the existing

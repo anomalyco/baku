@@ -268,6 +268,15 @@ pub fn external_files_stamp(eng: &BlenderEngine) -> u64 {
             }
         }
     }
+    // Linked images can live beside a transitive library rather than the
+    // shot. Include Blender's owner-resolved paths as well as token patterns.
+    if let Ok(paths) = eng.external_paths_json()
+        && let Ok(paths) = serde_json::from_str::<Vec<PathBuf>>(&paths)
+    {
+        for path in paths {
+            stamp_file(&mut h, &path);
+        }
+    }
     h.finish()
 }
 

@@ -149,7 +149,10 @@ pub fn skip_warning(reason: &str) -> String {
 /// Actionable warning for a scene that cannot be sealed exactly for a worker.
 pub fn export_warning(reason: &str) -> String {
     let next = match reason {
-        "asset_outside_root" | "missing_data" => "Resolve missing assets and pack external inputs.",
+        "asset_outside_root" | "library_override" => {
+            "Use // paths and start ba with BAKU_FARM_ASSET_ROOT set to the project directory."
+        }
+        "missing_data" => "Restore missing libraries and assets, then reopen the shot.",
         "simulation" | "cache" => {
             "Convert simulations to self-contained geometry or render locally."
         }

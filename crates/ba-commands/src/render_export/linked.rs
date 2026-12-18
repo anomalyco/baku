@@ -10,15 +10,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) fn resolve(
-    raw: &str,
-    base: &Path,
-    root: Option<&Path>,
-) -> Result<PathBuf, &'static str> {
+pub fn resolve(raw: &str, base: &Path, root: Option<&Path>) -> Result<PathBuf, &'static str> {
     // Absolute paths would still name the author's machine in the worker.
     let tail = raw.strip_prefix("//").ok_or(ASSET_OUTSIDE_ROOT)?;
+    if tail.is_empty() || tail.starts_with(['/', '\\']) {
+        return Err(ASSET_OUTSIDE_ROOT);
+    }
     let mut path = base.parent().ok_or(ASSET_OUTSIDE_ROOT)?.to_owned();
     let root = root.ok_or(ASSET_OUTSIDE_ROOT)?;
+    if !super::narrow_root(root)
+        || !path.starts_with(root)
+        || path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(ASSET_OUTSIDE_ROOT);
+    }
     for part in tail.split(['/', '\\']) {
         match part {
             "." | "" => (),
@@ -65,7 +72,13 @@ impl Plan {
             .iter()
             .map(|p| relative(p))
             .collect::<Result<_, _>>()?;
+        if !root.is_dir() {
+            return Err(ASSET_OUTSIDE_ROOT);
+        }
         let project = ba_edit::Project::open(&root).map_err(|_| ASSET_OUTSIDE_ROOT)?;
+        if !super::narrow_root(project.directory()) {
+            return Err(ASSET_OUTSIDE_ROOT);
+        }
         Ok(Self(Some((project, scene, names))))
     }
 

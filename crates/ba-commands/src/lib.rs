@@ -331,15 +331,6 @@ impl HandlerRegistry {
                 }
                 // CPU Cycles also exports farm inputs and can hold a stale
                 // master in memory. Record the same receipts at load time.
-                if render_executor::enabled()
-                    || matches!(
-                        cmd,
-                        "session.open"
-                            | "session.reset"
-                            | "snapshot.restore"
-                            | "asset.load"
-                            | "asset.import"
-                    )
                 {
                     let sources = &mut ctx.state.inputs;
                     let inspection = match cmd {
@@ -347,7 +338,7 @@ impl HandlerRegistry {
                             sources.rebase(engine)
                         }
                         "asset.load" | "asset.import" => sources.imported(engine),
-                        "session.save" => sources.refresh(engine),
+                        "session.save" if render_executor::enabled() => sources.refresh(engine),
                         _ => Ok(()),
                     };
                     // Unavailable disk inputs block the next GPU call, never authoring.
