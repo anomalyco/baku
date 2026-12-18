@@ -350,8 +350,8 @@ fn scatter(id:u32){
     }
 }
 @compute @workgroup_size(128)
-fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn resolve(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
+    let i = gid.x + gid.y*128u*groups.x;
     if(i<p.counts.x){scatter(i);}
     let water_count = p.dims.x*p.dims.y;
     let film = i>=water_count;

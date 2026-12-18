@@ -252,7 +252,9 @@ impl PrecipitationField {
             let mut pass = enc.begin_compute_pass(&desc);
             pass.set_pipeline(&self.kernels[i]);
             pass.set_bind_group(0, &self.group, &[]);
-            pass.dispatch_workgroups(items.div_ceil(128), 1, 1);
+            // Sheet grids may span more than one dispatch row. Stream
+            // and prefix passes are bounded to 1954 and one group.
+            crate::capillary::dispatch_sheet(&mut pass, items.div_ceil(128));
         }
 
         self.ctx.queue.submit(Some(enc.finish()));

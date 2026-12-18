@@ -5,10 +5,14 @@ by an independent architecture review, converged on four boundaries:
 
 1. **PrecipitationField** samples stratified drop streams at an absolute shutter
    time. The seed and stream ID fix the drop size; the flight number changes
-   the launch position. Wind, shear and curl are sampled per flight. The
+   the launch position. The low word of a fixed-point clock preserves phase
+   up to frame 1,048,574. Intervals crossing the floor include the next birth.
+   Wind, shear and curl are sampled per flight. The
    artist's drop budget sets sampling density independently of the storm rate.
    A small static heightfield is described by overlapping, axis-aligned roof
    rectangles in XY (world Z up). A plane patch can intercept wind-driven rain.
+   Heights sample wrapped XY positions. Wall interception walks crossed tiles;
+   film configurations must fit a conservative 64-tile traversal bound.
    The visibility mask affects the camera stream only.
 2. **Impact events** come from the same trajectories as the visible streaks.
    Count each surface crossing once, even across the volume's wrap seam.
@@ -89,7 +93,9 @@ drops and capillary rain are rejected rather than doubled.
 
 ### Boundaries
 
-The camera stream is a budgeted sampling of rainfall. The rate calibrates the
+The camera stream is a budgeted sampling of rainfall. Each stream has five
+output lanes. A second birth in one exposure can reuse the mist lane. Both
+impacts still feed the receivers. The rate calibrates the
 expected volume of an unobstructed collector, not a guarantee of exact volume
 in every frame. One cell receives at most 2 mm depth and 0.24 m/s wave kick per
 step. Splash and mist are exposure-only secondary samples. Roof proxies and a
@@ -135,3 +141,47 @@ median render times, not total solve-to-image latency. Both machines were
 shared: timings vary considerably, so these observations do not establish a
 portable upper bound. Gallery images have camera culling and a different
 receiver layout.
+
+### Post-audit verification
+
+After the three passes, `79e99ad` fixed lost births across wrap boundaries,
+tile-edge receiver hits, long-shot clock precision, world-Z secondary gravity
+and near-plane fade. A late-frame regression checks all 256 altitude bins at
+frame 1,048,574 and measures a ceiling collector, an upwind film, and a roof at
+the top boundary. An independent slab-intersection check on 48 wind-storm
+frames found **0 of 4,640,220 primary segments** intersecting the sheltered
+column (10 μm tolerance; secondary spray excluded).
+
+This changes the workload: the calibration storm now produces 103,375 primary
+exposures and 34,543 secondary samples per frame, on average. A five-pair
+validation with 105,340 records and 732,922 triangles in the render take
+measured the following. Dry times ranged from 2.55–5.20 s on Linux and
+5.46–11.20 s on macOS. The RTX run exceeded the 20% target; the small negative
+Metal delta is noise, not a speedup.
+
+|Adapter|GPU ms|Wall ms|Upload ms|Dry / rain ms|Delta|
+|---|---:|---:|---:|---:|---:|
+|RTX 5090|0.0850|16.796|74.15|4507.38 / 5670.74|+25.81%|
+|M5 Max|0.8776|5.937|53.08|7826.51 / 7790.51|−0.46%|
+
+### Seek validation
+
+On one device, the tests compare all falling and secondary records and both
+receiver planes for exact equality across continuous playback, cold seeks,
+rewinds and disk loads. This contract is for simulation and cache data.
+Two fresh OptiX processes rendering the same keyed take in ORBIT did not give
+byte-identical RGB. At 1080p, fixed 8 spp, seed 10, adaptive sampling, dither
+and denoising disabled, warm 1→2→3 vs cold 3 differed in 174 of 6,220,800
+8-bit channels (mean absolute difference 0.000109, maximum 80). With ordinary
+16-sample denoising the mean was 0.0201. Do not rely on final Cycles PNG hashes
+to verify a cache seek.
+
+### Longer paired check
+
+Because the five-pair recheck was noisy, both hosts repeated the same render
+protocol with 11 alternating pairs after warmup. The median of the **within-pair**
+rain/dry changes was **+1.39% OptiX** and **+1.35% Metal**. The ratios of
+the two independent medians were −0.75% (1148.46 / 1139.81 ms dry / wet)
+and −0.37% (4772.91 / 4755.04 ms). Individual pair deltas ranged from
+−10.89 to +43.49% and −62.86 to +48.86%, respectively. These measurements
+are too variable to certify a universal 20% bound.

@@ -54,6 +54,9 @@ fn preset_wire_names_overrides_and_strict_validation() {
         json!({"camera":{"up":[0,1,0],"forward":[0,1,0]}}),
         json!({"optics":{"glow":2}}),
         json!({"thin_film":{"capillary":null}}),
+        // The capillary sheet has tighter limits than either bulk solver.
+        json!({"thin_film":{"resolution":[4096,4096]}}),
+        json!({"shallow_water":{"resolution":[2048,2048]}}),
         json!({"shallow_water":{"capillary":{"driver":"blade"}}}),
     ] {
         assert!(RainConfig::resolve(&bad).is_err(), "{bad}");
