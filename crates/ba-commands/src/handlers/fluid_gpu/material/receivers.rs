@@ -1,6 +1,6 @@
 //! Optics for closed cap lenses, open wet films and pinned shorelines.
 use super::{
-    Arg, BeerLambertLiquidShader, R, input, link, link_raw, liquid_medium, node,
+    Arg, BeerLambertLiquidShader, R, input, link, link_raw, node,
     rain::{attribute, constant, graph, math, mix_shader},
     rgb, scalar, socket_output,
 };
@@ -31,17 +31,13 @@ impl DropMaterials {
             look.volume_absorption_density *= 8.;
             look.volume_scatter_density *= 8.;
         }
-        let scale = R::context()?
-            .ptr("scene")?
-            .ptr("unit_settings")?
-            .num("scale_length")?;
         let caustics = cfg.caustic_light.is_some() || cfg.caustic_receiver.is_some();
         let lens = |label, outside: f32| {
             graph(
-                4,
+                5,
                 label,
-                &(&look, cfg.roughness, outside, scale, caustics),
-                |tree| cap(tree, &look, cfg.roughness, outside, scale, caustics),
+                &(&look, cfg.roughness, outside, caustics),
+                |tree| cap(tree, &look, cfg.roughness, outside, caustics),
             )
         };
         // The split rim preserves the contact disk's own outward normal.
@@ -122,7 +118,6 @@ fn cap(
     look: &BeerLambertLiquidShader,
     roughness: f32,
     outside: f32,
-    scale: f32,
     caustics: bool,
 ) -> Result<(R, Option<R>), String> {
     let ior = look.ior / outside;
@@ -130,25 +125,35 @@ fn cap(
     scalar(glass, "IOR", ior)?;
     scalar(glass, "Roughness", roughness)?;
     rgb(glass, "Color", look.clear_tint)?;
-    // The closed lens carries its pigment in the traversed medium. An
-    // opaque second lobe on the cap would hide the thin red rim.
-    let surface = glass;
+    // Disjoint cap/trail/mist faces share a single mesh ID. A Cycles
+    // volume on that object can attenuate unrelated paths after a contact
+    // crossing. Evaluate Beer-Lambert through the local normal thickness
+    // on the front surface only, retaining the refractive glass closure.
+    if look.name != "water" {
+        let path = attribute(tree, "rain_path_m", -1810., 300.)?;
+        let rgb = node(tree, "ShaderNodeCombineXYZ", -1080., 300.)?;
+        for (i, sigma) in look.extinction_coefficient().into_iter().enumerate() {
+            let y = 620. - 250. * i as f32;
+            let atten = math(tree, "MULTIPLY", -1570., y)?;
+            link(tree, path, 2, atten.ptr("inputs")?.at(0)?)?;
+            constant(atten, 1, -sigma)?;
+            let beam = math(tree, "EXPONENT", -1320., y)?;
+            link(tree, atten, 0, beam.ptr("inputs")?.at(0)?)?;
+            link(tree, beam, 0, rgb.ptr("inputs")?.at(i)?)?;
+        }
+        link(tree, rgb, 0, input(glass, "Color")?)?;
+    }
     let f0 = ((ior - 1.) / (ior + 1.)).powi(2);
     let beam = look.clear_tint.map(|c| c * (1. - f0) * look.clear_fraction);
-    // Millimetres of water are effectively clear. Oil and blood retain the
-    // calibrated extinction across the actual chord in either direction.
-    let medium = (look.name != "water")
-        .then(|| liquid_medium(tree, look, scale))
-        .transpose()?;
     // MNEE needs the unmodified glass closure on the shadow path. A
     // straight-through shadow ray would wash out the focused shadow.
     Ok((
         if caustics {
-            surface
+            glass
         } else {
-            shadows(tree, surface, beam)?
+            shadows(tree, glass, beam)?
         },
-        medium,
+        None,
     ))
 }
 

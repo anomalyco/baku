@@ -97,7 +97,16 @@ fn drift(i: u32, src: Bead, basis: Basis) -> Bead {
     var b = src;
     let dt = p.forcing.x;
     let uv = b.body.xy;
-    let r = footprint(b.body.z, b.body.w);
+    var r = footprint(b.body.z, b.body.w);
+    if(b.history.w>0.0 && b.motion.w<0.35){
+        // A merged cap initially bulges at the advancing angle. Relax its
+        // footprint over the capillary-inertial time and viscous time,
+        // conserving the exact same volume while the height settles.
+        let rest = radius(b.body.z,p.cap.x);
+        let tau = 4.0*sqrt(p.fluid.x*rest*rest*rest/p.fluid.y)
+                + p.fluid.z*rest/p.fluid.y;
+        r = mix(r,rest,1.0-exp(-dt/max(tau,0.001)));
+    }
     b.body.w = r;
     b.motion.w += dt;
     let mass = 1e-9 * p.fluid.x * b.body.z;
@@ -520,7 +529,7 @@ fn coalesce(i: u32) -> Bead {
     let f = other.body.z / volume;
     let uv = mix(b.body.xy, other.body.xy, f);
     let vel = mix(b.motion.xy, other.motion.xy, f);
-    b.motion = vec4<f32>(vel, max(b.motion.zw, other.motion.zw));
+    b.motion = vec4<f32>(vel, max(b.motion.z, other.motion.z), 0.0);
     b.body = vec4<f32>(uv, volume, footprint(volume, b.body.w));
     b.history.w += 1.0 + other.history.w;
     return b;

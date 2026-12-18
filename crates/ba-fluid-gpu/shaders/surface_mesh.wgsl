@@ -67,6 +67,7 @@ fn mesh_cap(body: vec4<f32>, velocity:vec2<f32>, first: u32, sides: u32, rings: 
     let max_half_angle = atan2(h, body.w);
     if (lane == 0u) {
         mesh_vertex(first, base.origin + (CAP_BASE + h) * base.normal + base.u*apex.x + base.v*apex.y, base.normal, 0.0);
+        mesh_normals[first].w = h;
         mesh_vertex(first + 1u + (rings + 1u) * sides, base.origin + CAP_BASE * base.normal, -base.normal, 0.0);
     }
     for (var k = lane; k < sides * rings; k += 64u) {
@@ -102,6 +103,7 @@ fn mesh_cap(body: vec4<f32>, velocity:vec2<f32>, first: u32, sides: u32, rings: 
         let n = b.normal * (1.0 - 2.0 * s * s - sag*ny*(2.0*s*c)) + tangent * (2.0 * s * c);
         let i = first + 1u + k;
         mesh_vertex(i, pos, n, 0.0);
+        mesh_normals[i].w = max(0.0,z-CAP_BASE);
         if (ring == rings) {
             // Share the exact position but never smooth the optical interface
             // into the front. The reverse fan closes this coincident rim.

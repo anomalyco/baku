@@ -201,16 +201,6 @@ struct Layers {
     fraction: Option<R>,
 }
 
-fn pigment(body: R, look: &BeerLambertLiquidShader, scale: f32) -> Result<(), String> {
-    scalar(body, "Transmission Weight", 0.)?;
-    body.set_str("subsurface_method", "RANDOM_WALK")?;
-    input(body, "Subsurface Radius")?
-        .write("default_value", Arg::Array(&look.subsurface_radius))?;
-    scalar(body, "Subsurface Anisotropy", look.subsurface_anisotropy)?;
-    scalar(body, "Subsurface Scale", look.subsurface_scale_m / scale)?;
-    Ok(())
-}
-
 /// Mix closures, not their radiance. A refractive ray sees one wet
 /// interface and one volume, irrespective of the random-walk fraction.
 fn layered(
@@ -225,7 +215,12 @@ fn layered(
     link(tree, body, 0, mix.ptr("inputs")?.at(1)?)?;
     link(tree, clear, 0, mix.ptr("inputs")?.at(2)?)?;
     scalar(mix, "Fac", look.clear_fraction)?;
-    pigment(body, look, scale)?;
+    scalar(body, "Transmission Weight", 0.)?;
+    body.set_str("subsurface_method", "RANDOM_WALK")?;
+    input(body, "Subsurface Radius")?
+        .write("default_value", Arg::Array(&look.subsurface_radius))?;
+    scalar(body, "Subsurface Anisotropy", look.subsurface_anisotropy)?;
+    scalar(body, "Subsurface Scale", look.subsurface_scale_m / scale)?;
     rgb(clear, "Base Color", look.clear_tint)?;
     scalar(clear, "Transmission Weight", 1.)?;
     scalar(
@@ -666,42 +661,38 @@ fn dielectric(look: &BeerLambertLiquidShader, variant: &Variant) -> Result<R, St
             None
         }
     } else {
-        Some(liquid_medium(tree, look, scale)?)
+        // Cycles uses sigma_a = (1 - color) * density. The BSDF stays
+        // neutral at *both* interfaces; it is optical path length that tints.
+        let absorption = volume(
+            tree,
+            "ShaderNodeVolumeAbsorption",
+            look.volume_absorption_color,
+            look.volume_absorption_density * scale,
+            -320.0,
+        )?;
+        Some(if look.volume_scatter_density > 0.0 {
+            let scatter = volume(
+                tree,
+                "ShaderNodeVolumeScatter",
+                look.volume_scatter_color,
+                look.volume_scatter_density * scale,
+                -530.0,
+            )?;
+            input(scatter, "Anisotropy")?
+                .write("default_value", Arg::Num(look.volume_anisotropy.into()))?;
+            let sum = node(tree, "ShaderNodeAddShader", -245.0, -350.0)?;
+            link(tree, absorption, 0, sum.ptr("inputs")?.at(0)?)?;
+            link(tree, scatter, 0, sum.ptr("inputs")?.at(1)?)?;
+            sum
+        } else {
+            absorption
+        })
     };
     if let Some(medium) = medium {
         link(tree, medium, 0, input(output, "Volume")?)?;
     }
     mat.custom(GRAPH, Arg::Str(&name))?;
     Ok(mat)
-}
-
-fn liquid_medium(tree: R, look: &BeerLambertLiquidShader, scale: f32) -> Result<R, String> {
-    // Cycles uses sigma_a = (1 - color) * density. The BSDF stays
-    // neutral at *both* interfaces; it is optical path length that tints.
-    let absorption = volume(
-        tree,
-        "ShaderNodeVolumeAbsorption",
-        look.volume_absorption_color,
-        look.volume_absorption_density * scale,
-        -320.0,
-    )?;
-    Ok(if look.volume_scatter_density > 0.0 {
-        let scatter = volume(
-            tree,
-            "ShaderNodeVolumeScatter",
-            look.volume_scatter_color,
-            look.volume_scatter_density * scale,
-            -530.0,
-        )?;
-        input(scatter, "Anisotropy")?
-            .write("default_value", Arg::Num(look.volume_anisotropy.into()))?;
-        let sum = node(tree, "ShaderNodeAddShader", -245.0, -350.0)?;
-        link(tree, absorption, 0, sum.ptr("inputs")?.at(0)?)?;
-        link(tree, scatter, 0, sum.ptr("inputs")?.at(1)?)?;
-        sum
-    } else {
-        absorption
-    })
 }
 
 /// Open interfaces have no reliable exit hit. Approximate a short chord

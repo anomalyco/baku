@@ -72,6 +72,9 @@ The new receiver stores moving caps instead of using that grid as geometry.
 - The capillary retention scale is πaγ(cos θᵣ − cos θₐ). Surface variation,
   wet friction and viscosity modulate release. A wet wake keeps its own
   volume, bend and clearing width. Long wakes can progressively shed satellites.
+  The mass of two merging heads is summed immediately. The new cap relaxes
+  its pinned footprint on a capillary-inertial and viscous clock. The blood
+  preset models viscous, pigmented liquid, not biological clot chemistry.
   This is a reduced contact-line model, not a full free-surface flow solve.
 - Chart origin is bottom left in metres. Unit tangents U and V default to
   +X and +Z, front −Y. `curvature` is signed radians about V. For a static
@@ -84,7 +87,12 @@ The new receiver stores moving caps instead of using that grid as geometry.
   contact normals. This removes the film grid from the droplet silhouette.
   It does not imply infinite tessellation. For wide shots use 12–16 segments.
   Opt into a condensation veil with `mist` between 0 and 1. Its clearing mask
-  is deliberately separate from the cap geometry.
+  is deliberately separate from the cap geometry. A volume-preserving warp
+  moves the apex downhill and broadens the leading shoulder. The inverse
+  transpose of the warp supplies the optical normal. The front face carries
+  `rain_path_m`: normal thickness for Beer–Lambert extinction. Blood uses
+  the #354 arterial spectrum with 8× the bulk extinction coefficients for
+  thin caps. The shader does not trace a volumetric random walk.
 - For a refractive glass contact use `glass_contact:true` (index ratio at
   the rear face); use false for an air-backed optical test. For focused
   Cycles shadows set `caustic_light` and `caustic_receiver` to the light
@@ -133,6 +141,12 @@ are medians of `render_ms`, not elapsed wall. The machines were shared.
 These are snapshots of the three passes. Neither a negative Cycles delta nor
 a smaller mesh guarantees a speedup; publication time includes host and
 Blender work. Material and phase corrections followed the measurements.
+The final 48-step device recheck averaged 0.00377 ms on Vulkan and 0.20054 ms
+on Metal (p95 0.00429 / 0.57662 ms). The measured loop including a blocking
+timestamp read each step averaged 0.259 / 0.625 ms. These are not timings
+for a whole scene or hard upper bounds. Two independent guide-only trials
+published both receivers in a single command, with 0% drift over four frames
+on both devices and an active wave field on the first frame.
 
 ### Research
 

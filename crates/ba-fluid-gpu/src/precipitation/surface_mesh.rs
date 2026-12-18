@@ -20,6 +20,8 @@ pub struct DropMesh {
     pub indices: Vec<i32>,
     pub materials: Vec<i32>,
     pub clear: Vec<f32>,
+    /// Physical optical thickness on the lens front only, in metres.
+    pub path_m: Vec<f32>,
 }
 
 impl DropMesh {
@@ -355,6 +357,7 @@ impl DropletMesher {
             positions: Vec::with_capacity(vertices as usize),
             normals: Vec::with_capacity(vertices as usize),
             clear: Vec::with_capacity(vertices as usize),
+            path_m: Vec::with_capacity(vertices as usize),
             indices: Vec::with_capacity(triangles as usize * 3),
             materials: Vec::with_capacity(triangles as usize),
         };
@@ -375,8 +378,9 @@ impl DropletMesher {
         })?;
         self.ctx.with_buffer_bytes(&normals, bytes, |data| {
             for row in data.as_chunks::<16>().0 {
-                let [x, y, z, _] = bytemuck::pod_read_unaligned::<[f32; 4]>(row);
+                let [x, y, z, h] = bytemuck::pod_read_unaligned::<[f32; 4]>(row);
                 mesh.normals.push([x, y, z]);
+                mesh.path_m.push(h);
             }
             Ok(())
         })?;

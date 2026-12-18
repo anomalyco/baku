@@ -286,9 +286,12 @@ pub(super) fn load(
         ],
         "shallow_water" if seq.config.shallow_water.is_some() => Layer::ShallowWater.attributes(),
         "thin_film" if seq.config.thin_film.is_some() => Layer::ThinFilm.attributes(),
-        "surface_drops" if seq.config.surface_drops.is_some() => {
-            &["custom_normal", "rain_clear", "material_index"]
-        }
+        "surface_drops" if seq.config.surface_drops.is_some() => &[
+            "custom_normal",
+            "rain_clear",
+            "rain_path_m",
+            "material_index",
+        ],
         _ => {
             return Err(validation(
                 format!("Unavailable rain layer '{layer}'"),

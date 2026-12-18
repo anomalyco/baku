@@ -18,6 +18,8 @@ pub(super) fn upload(
         || mesh.materials.len() != mesh.indices.len() / 3
         || mesh.normals.len() != vertices
         || mesh.clear.len() != vertices
+        || mesh.path_m.len() != vertices
+        || mesh.path_m.iter().any(|v| !v.is_finite() || *v < 0.)
         || mesh.indices.iter().any(|&i| i as usize >= vertices)
         || mesh.materials.iter().any(|&i| !(0..4).contains(&i))
         || !mesh
@@ -54,5 +56,6 @@ pub(super) fn upload(
         mesh.normals.as_flattened_mut(),
     )?;
     playback::field(data, "rain_clear", "FLOAT", &mut mesh.clear)?;
+    playback::field(data, "rain_path_m", "FLOAT", &mut mesh.path_m)?;
     Ok((ob, mesh.materials))
 }
