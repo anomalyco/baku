@@ -27,9 +27,9 @@ pub struct Names {
 }
 
 impl Names {
-    pub fn new(state: &Path, runtime: &Path, config: &Path) -> Self {
+    pub fn new(state: &Path, runtime: &Path, config: &Path, file: &Path) -> Self {
         let mut domain = b"baku/farm/names/1".to_vec();
-        for path in [state, runtime, config] {
+        for path in [state, runtime, config, file] {
             domain.push(0);
             domain.extend_from_slice(path.as_os_str().as_encoded_bytes());
         }
@@ -71,7 +71,6 @@ impl Names {
 
 pub(super) struct Named {
     names: Names,
-    index: Index,
     _lock: super::StoreLock,
 }
 
@@ -80,12 +79,7 @@ impl Trust {
         ensure!(self.role == Role::Home, "only home grants names");
         secure::prepare_dir(&names.dir)?;
         let lock = secure::lock(&names.dir)?;
-        let index = names.read()?;
-        self.named = Some(Named {
-            names,
-            index,
-            _lock: lock,
-        });
+        self.named = Some(Named { names, _lock: lock });
         self.prune_names()?;
         Ok(self)
     }
@@ -97,7 +91,8 @@ impl Trust {
             return Ok(());
         };
         let mut changed = false;
-        named.index.retain(|name, binding| {
+        let mut index = named.names.read()?;
+        index.retain(|name, binding| {
             let grant = named.names.id(name, binding);
             binding.documents.retain(|peer, _| {
                 let keep =
@@ -114,7 +109,7 @@ impl Trust {
             !binding.documents.is_empty()
         });
         if changed {
-            named.names.save(&named.index)?;
+            named.names.save(&index)?;
         }
         Ok(())
     }
@@ -128,7 +123,7 @@ impl Trust {
     ) -> Result<Option<Invite>> {
         self.prune_names()?;
         let named = self.named.as_mut().context("missing name store")?;
-        let mut next = named.index.clone();
+        let mut next = named.names.read()?;
         let binding = next.entry(name.to_owned()).or_insert_with(|| Binding {
             nonce: crate::random(),
             documents: BTreeMap::new(),
@@ -138,7 +133,6 @@ impl Trust {
         // Commit the index before granting authority. A row alone gives
         // neither network admission nor permission to read a document.
         named.names.save(&next)?;
-        named.index = next;
         let result = self.host(worker, grant, addr);
         self.prune_names()?;
         result
@@ -146,28 +140,30 @@ impl Trust {
 
     pub(super) fn scoped(&self, peer: EndpointId, grant: Id) -> bool {
         self.named.as_ref().is_none_or(|named| {
-            named.index.iter().any(|(name, b)| {
-                b.documents.contains_key(&peer) && named.names.id(name, b) == grant
+            named.names.read().is_ok_and(|index| {
+                index.iter().any(|(name, b)| {
+                    b.documents.contains_key(&peer) && named.names.id(name, b) == grant
+                })
             })
         })
     }
 
-    pub(crate) fn watch_allowed(&self, peer: EndpointId, document: Id) -> bool {
+    pub(crate) fn watch_allowed(&self, peer: EndpointId, session: &str, document: Id) -> bool {
         let Some(named) = &self.named else {
             return self.allowed(peer, document);
         };
-        named.index.iter().any(|(name, b)| {
-            b.documents.get(&peer) == Some(&document) && self.allowed(peer, named.names.id(name, b))
+        named.names.read().is_ok_and(|index| {
+            index.get(session).is_some_and(|b| {
+                b.documents.get(&peer) == Some(&document)
+                    && self.allowed(peer, named.names.id(session, b))
+            })
         })
     }
 
     pub(crate) fn unhost(&mut self, peer: EndpointId, name: &str) -> Result<bool> {
         let named = self.named.as_ref().context("missing name store")?;
-        let Some(binding) = named
-            .index
-            .get(name)
-            .filter(|b| b.documents.contains_key(&peer))
-        else {
+        let index = named.names.read()?;
+        let Some(binding) = index.get(name).filter(|b| b.documents.contains_key(&peer)) else {
             return Ok(false);
         };
         let grant = named.names.id(name, binding);
@@ -190,5 +186,59 @@ impl Trust {
         }
         self.prune_names()?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::{SecretKey, TransportAddr};
+
+    #[test]
+    fn missing_index_cannot_be_recreated_from_an_unrelated_host() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path();
+        let config = base.join("config");
+        let names = Names::new(
+            base,
+            &base.join("runtime"),
+            &config,
+            &config.join("config.json"),
+        );
+        let mut trust = Trust::open(&config, Role::Home)?.with_names(names.clone())?;
+        let peer = SecretKey::generate().public();
+        let addr =
+            EndpointAddr::from_parts(trust.id(), [TransportAddr::Ip("127.0.0.1:4433".parse()?)]);
+        let doc = crate::random();
+        let invite = trust.host_named(peer, "shot", doc, addr.clone())?.unwrap();
+        trust.redeem(peer, invite.id, invite.token)?;
+        let grant = names.lookup("shot")?.unwrap();
+        assert!(trust.allowed(peer, grant));
+        assert!(trust.watch_allowed(peer, "shot", doc));
+        std::fs::remove_file(names.dir.join("sessions.json"))?;
+        assert!(!trust.allowed(peer, grant));
+        assert!(!trust.watch_allowed(peer, "shot", doc));
+        trust.host_named(
+            SecretKey::generate().public(),
+            "another",
+            crate::random(),
+            addr,
+        )?;
+        assert!(names.lookup("shot")?.is_none());
+        assert!(!trust.allowed(peer, grant));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grant_index_rejects_links() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path();
+        let names = Names::new(base, base, base, base);
+        secure::prepare_dir(&names.dir)?;
+        secure::write_atomic(base, "other", b"{}")?;
+        std::os::unix::fs::symlink(base.join("other"), names.dir.join("sessions.json"))?;
+        assert!(names.lookup("shot").is_err());
+        Ok(())
     }
 }

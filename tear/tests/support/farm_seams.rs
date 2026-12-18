@@ -1,6 +1,6 @@
 //! Shared fault boundaries for P-FARM-10..14 and M-FARM-5.
 #[path = "farm_fixture.rs"]
-mod farm_fixture;
+pub mod farm_fixture;
 pub use farm_fixture::address;
 
 use ba_farm::{

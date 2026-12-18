@@ -53,9 +53,11 @@ impl Peers {
     pub fn admitted(&self, id: EndpointId) -> bool {
         self.with(|t| t.admitted(id))
     }
-    pub fn allowed(&self, id: EndpointId, generation: Option<Id>) -> bool {
+    pub fn allowed(&self, id: EndpointId, session: &str, generation: Option<Id>) -> bool {
         match &self.0 {
-            Source::Home(_) => generation.is_some_and(|g| self.with(|t| t.watch_allowed(id, g))),
+            Source::Home(_) => {
+                generation.is_some_and(|g| self.with(|t| t.watch_allowed(id, session, g)))
+            }
             Source::Worker(..) => self.admitted(id),
         }
     }
@@ -160,13 +162,13 @@ mod tests {
         assert!(peers.resolve(prefix).is_err());
         let addr = EndpointAddr::new(key).with_ip_addr("192.168.1.1:12345".parse().unwrap());
         trust.lock().unwrap().pin(addr).unwrap();
-        assert!(!peers.allowed(key, None));
+        assert!(!peers.allowed(key, "shot", None));
         assert!(peers.resolve(prefix).is_err());
         trust.lock().unwrap().paired(key).unwrap();
         assert_eq!(peers.resolve(prefix).unwrap().id, key);
-        assert!(peers.allowed(key, None));
+        assert!(peers.allowed(key, "shot", None));
         assert!(trust.lock().unwrap().revoke(&id).unwrap());
-        assert!(!peers.allowed(key, None));
+        assert!(!peers.allowed(key, "shot", None));
         assert!(peers.resolve(prefix).is_err());
     }
 }

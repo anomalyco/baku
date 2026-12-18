@@ -222,7 +222,7 @@ impl Service {
         } else {
             None
         };
-        self.peers.allowed(peer, generation)
+        self.peers.allowed(peer, name, generation)
     }
 
     fn list(&self, peer: Option<EndpointId>) -> Result<Value> {

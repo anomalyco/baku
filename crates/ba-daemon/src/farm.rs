@@ -316,7 +316,12 @@ fn names(root: &Path) -> Result<ba_farm::trust::Names> {
         parent.is_absolute() && !parent.is_symlink() && !state.is_symlink(),
         "invalid farm state"
     );
-    Ok(ba_farm::trust::Names::new(&state, root, &trust_dir()?))
+    Ok(ba_farm::trust::Names::new(
+        &state,
+        root,
+        &trust_dir()?,
+        &std::path::absolute(BaConfig::config_path())?,
+    ))
 }
 
 fn purge_cache() -> Result<()> {

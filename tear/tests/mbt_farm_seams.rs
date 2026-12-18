@@ -190,3 +190,156 @@ fn m_farm_5() {
     .title("publication replay across pairing, GPU pressure and upgrade drain")
     .check();
 }
+
+/// A generated lifecycle crosses both boundaries: restarting the document
+/// drops watch/control and restarting the broker reloads the named grant.
+#[tear_pbt::test(profile = "pr")]
+fn named_render_lifecycle() {
+    use ba_farm::{
+        home::testing::Driver,
+        trust::{Names, Role, Trust},
+        watch::Peers,
+    };
+    use ba_supervisor::farm;
+    use seams::farm_fixture::{COHORT, address, peer, sequence};
+    property(
+        r#gen::tuple((r#gen::bool(), r#gen::bytes_len(4))),
+        |cx, (unhost, tags)| {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let rt = root.join("runtime");
+            let state = root.join("state");
+            let cfg = root.join("config");
+            let file = cfg.join("config.json");
+            let names = Names::new(&state, &rt, &cfg, &file);
+            let open = || {
+                let trust = Trust::fixture(&cfg, Role::Home, [17; 32])
+                    .unwrap()
+                    .with_names(names.clone())
+                    .unwrap();
+                let mut d = Driver::new(trust, root.join("runs"), COHORT).unwrap();
+                let lookup = names.clone();
+                d.home = d
+                    .home
+                    .with_generation_check(move |name, g| lookup.lookup(name).unwrap() == Some(g));
+                d
+            };
+            let mut driver = open();
+            let mut lane = peer(tags[0] % 16, COHORT);
+            let doc = farm::grant(&rt, "shot").unwrap();
+            let addr = address(driver.home.id());
+            let invite = driver
+                .home
+                .host_named(lane.id, "shot", doc, addr.clone())
+                .unwrap()
+                .unwrap();
+            let grant = names.lookup("shot").unwrap().unwrap();
+            assert!(driver.connect(&mut lane, Some(&invite.encode())).unwrap());
+            assert!(Peers::home(driver.home.clone()).allowed(lane.id, "shot", Some(doc)));
+            assert!(!Peers::home(driver.home.clone()).allowed(lane.id, "other", Some(doc)));
+            farm::rotate(&rt, "shot").unwrap();
+            drop(driver);
+            let mut driver = open();
+            assert!(driver.connect_warming(&mut lane, None).unwrap());
+            assert_eq!(names.lookup("shot").unwrap(), Some(grant));
+            assert!(names.lookup("Shot").unwrap().is_none());
+            for foreign in [
+                Names::new(&root.join("other"), &rt, &cfg, &file),
+                Names::new(&state, &root.join("other"), &cfg, &file),
+                Names::new(&state, &rt, &cfg, &cfg.join("other.json")),
+            ] {
+                assert!(foreign.lookup("shot").unwrap().is_none());
+            }
+            let new_doc = farm::grant(&rt, "shot").unwrap();
+            assert!(!Peers::home(driver.home.clone()).allowed(lane.id, "shot", Some(new_doc)));
+            let spec = sequence((1..=6 + i32::from(tags[1] % 20)).collect());
+            let mut wrong = spec.clone();
+            wrong.session = "other".into();
+            assert!(driver.home.start(wrong, grant, vec![1]).unwrap().is_none());
+            let mut pinned = spec.clone();
+            pinned.worker = Some(lane.id.to_string());
+            assert!(!driver.home.can_start(grant, &pinned));
+            let run = driver
+                .home
+                .start(spec, grant, vec![tags[2]; 64])
+                .unwrap()
+                .unwrap();
+            assert!(driver.offer(lane).unwrap().is_none());
+            driver.advance(std::time::Duration::from_millis(u64::from(tags[3])));
+            driver.credit(lane, true).unwrap();
+            let offer = driver.offer(lane).unwrap().unwrap();
+            assert_eq!(driver.fetch(&offer).unwrap(), vec![tags[2]; 64]);
+            assert!(driver.take(&offer).unwrap().is_some());
+            if unhost {
+                cx.collect("unhost");
+                assert!(
+                    driver
+                        .home
+                        .host_named(lane.id, "other", farm::grant(&rt, "other").unwrap(), addr)
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(driver.home.unhost(lane.id, "shot").unwrap());
+                assert!(Peers::home(driver.home.clone()).admitted(lane.id));
+                assert!(names.lookup("other").unwrap().is_some());
+            } else {
+                cx.collect("revoke");
+                assert!(driver.home.revoke(&lane.id.to_string()).unwrap());
+            }
+            assert!(driver.fetch(&offer).is_err());
+            assert!(names.lookup("shot").unwrap().is_none());
+            drop(run);
+            drop(driver);
+            let mut reopened = open();
+            assert_eq!(reopened.connect(&mut lane, None).is_ok(), unhost);
+            assert!(!reopened.home.ready(grant, COHORT.device));
+        },
+    );
+}
+
+// A subprocess keeps environment selection independent of parallel trials.
+#[test]
+fn slot_child() {
+    use ba_supervisor::gpu_slot::{SlotRequest, acquire};
+    let Some(expected) = std::env::var_os("TEAR_EXPECT_SLOT") else {
+        return;
+    };
+    let prefix = ba_supervisor::default_gpu_slot_prefix();
+    assert_eq!(prefix, std::path::PathBuf::from(expected).join("gpu-slot"));
+    let slot = acquire(
+        &SlotRequest::new(1, 0, &prefix),
+        &mut || None,
+        || false,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(slot.slot.path, prefix.with_file_name("gpu-slot-1.lock"));
+    assert!(slot.slot.path.is_file());
+}
+
+#[test]
+fn runtime_state_slot_lifecycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let rt = root.join("rt");
+    let state = root.join("state");
+    for (runtime, persistent, expected) in [
+        (true, true, rt.clone()),
+        (false, true, state.join("runtime")),
+        (true, false, rt.clone()),
+    ] {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "slot_child"])
+            .env("TEAR_EXPECT_SLOT", expected)
+            .env_remove("BAKU_RUNTIME_DIR")
+            .env_remove("BAKU_STATE_DIR")
+            .env("XDG_CONFIG_HOME", root.join("config"));
+        if runtime {
+            cmd.env("BAKU_RUNTIME_DIR", &rt);
+        }
+        if persistent {
+            cmd.env("BAKU_STATE_DIR", &state);
+        }
+        assert!(cmd.status().unwrap().success());
+    }
+}
