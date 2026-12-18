@@ -3,11 +3,13 @@
 //! Runs on any real `wgpu` backend (Linux Vulkan RTX 5090, macOS Metal M4/M5, Windows DX12/Vulkan).
 
 use ba_fluid_gpu::bench_scene::{fireball_explosion_smoke, vertical_wall_adhesion_probe};
+use ba_fluid_gpu::collider::TriangleMeshData;
 use ba_fluid_gpu::config::{DomainConfig, LiquidConfig, LiquidPreset, MeshingConfig, SolverMode};
 use ba_fluid_gpu::export::{
     BfluidFrame, read_bfluid_bytes, to_blender_mesh_payload, write_bfluid_bytes, write_obj_file,
     write_ply_file,
 };
+use ba_fluid_gpu::gas_solver::{GasBrickData, GasVolumeFrame};
 use ba_fluid_gpu::gpu_context::{GpuContext, is_gpu_initialized};
 use ba_fluid_gpu::mesher::GpuMesher;
 use ba_fluid_gpu::session::FluidSession;
@@ -15,6 +17,58 @@ use ba_fluid_gpu::shaders;
 use ba_fluid_gpu::types::GpuParticle;
 use ba_fluid_gpu::vdb_writer::write_vdb_bytes;
 use wgpu::util::DeviceExt as _;
+
+/// GPU float noise tolerance for cells a collider must mask solid (observed 0).
+const SOLID_DENSITY_TOL: f32 = 1e-6;
+/// Small positive density floor proving smoke remains in a cell (observed >= 0.036).
+const POSITIVE_DENSITY_EPS: f32 = 1e-4;
+
+/// Density of the gas voxel containing `point` (zero outside active bricks).
+fn gas_density_at(vol: &GasVolumeFrame, point: [f32; 3]) -> f32 {
+    let cell_axis = |axis: usize| -> u32 {
+        let raw = ((point[axis] - vol.domain_min[axis]) / vol.voxel_size).floor();
+        let last = vol.resolution[axis].saturating_sub(1) as f32;
+        raw.clamp(0.0, last) as u32
+    };
+    let cell = [cell_axis(0), cell_axis(1), cell_axis(2)];
+    let brick = [cell[0] / 8, cell[1] / 8, cell[2] / 8];
+    let local = [cell[0] % 8, cell[1] % 8, cell[2] % 8];
+    vol.brick(brick).map_or(0.0, |b| {
+        b.density[GasBrickData::voxel_index(local[0], local[1], local[2])]
+    })
+}
+
+/// Closed cube mesh centered at `center` with half extent `h`.
+fn cube_mesh(center: [f32; 3], h: f32) -> TriangleMeshData {
+    let vertices = vec![
+        [center[0] - h, center[1] - h, center[2] - h],
+        [center[0] + h, center[1] - h, center[2] - h],
+        [center[0] + h, center[1] + h, center[2] - h],
+        [center[0] - h, center[1] + h, center[2] - h],
+        [center[0] - h, center[1] - h, center[2] + h],
+        [center[0] + h, center[1] - h, center[2] + h],
+        [center[0] + h, center[1] + h, center[2] + h],
+        [center[0] - h, center[1] + h, center[2] + h],
+    ];
+    let triangles = vec![
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [3, 7, 6],
+        [3, 6, 2],
+        [0, 4, 7],
+        [0, 7, 3],
+        [1, 6, 5],
+        [1, 2, 6],
+    ];
+    TriangleMeshData {
+        vertices,
+        triangles,
+    }
+}
 
 #[test]
 fn all_standalone_wgsl_shaders_compile_on_real_gpu() {
@@ -417,6 +471,366 @@ fn gas_fireball_explosion_and_vdb_export_on_real_gpu() {
     assert_eq!(
         &vdb[0..8],
         &[0x20, 0x42, 0x44, 0x56, 0x00, 0x00, 0x00, 0x00]
+    );
+}
+
+/// An animated analytic collider must be voxelized at its *current* substep
+/// pose, not frozen at the first keyframe.
+///
+/// The sphere starts far to -X and moves onto the fireball core. After five
+/// frames the cell at the core must read exactly zero density (solid masking),
+/// while the same cell in a control fireball without the obstacle reads hot
+/// smoke, and gas just outside the sphere still exists. Without per-substep
+/// re-voxelization the static upload would leave the core unmasked and this
+/// assertion fails.
+#[test]
+fn gas_animated_collider_blocks_gas_at_current_pose_on_real_gpu() {
+    use ba_fluid_gpu::collider::{Collider, ColliderKeyframe, ColliderShape};
+
+    let run = |animated: bool| -> (f32, f32, f32) {
+        let (mut domain, emitters, colliders) = fireball_explosion_smoke([48, 48, 48]);
+        domain.max_substeps = 16;
+        let mut session = FluidSession::new();
+        session.init_domain(domain).unwrap();
+        for emitter in emitters {
+            session.add_gas_emitter(emitter).unwrap();
+        }
+        if animated {
+            session
+                .add_obstacle(Collider {
+                    id: "moving_plug".into(),
+                    shape: ColliderShape::Sphere {
+                        center: [0.0, 0.0, 0.44],
+                        radius: 0.22,
+                    },
+                    linear_velocity: [0.0; 3],
+                    angular_velocity: [0.0; 3],
+                    keyframes: vec![
+                        ColliderKeyframe {
+                            frame: 0,
+                            translation: [-0.5, 0.0, 0.0],
+                            rotation: [0.0, 0.0, 0.0, 1.0],
+                        },
+                        ColliderKeyframe {
+                            frame: 5,
+                            translation: [0.0, 0.0, 0.0],
+                            rotation: [0.0, 0.0, 0.0, 1.0],
+                        },
+                        ColliderKeyframe {
+                            frame: 15,
+                            translation: [0.0, 0.0, 0.0],
+                            rotation: [0.0, 0.0, 0.0, 1.0],
+                        },
+                    ],
+                    pivot: None,
+                    sticky: false,
+                    friction_override: None,
+                    adhesion_override: None,
+                    enabled: true,
+                })
+                .expect("animated collider must be accepted in gas mode");
+        } else {
+            for collider in colliders {
+                session.add_obstacle(collider).unwrap();
+            }
+        }
+        for _ in 0..6 {
+            session.step_frame().unwrap();
+        }
+        let vol = session.extract_gas_frame(1e-3).unwrap();
+        (
+            gas_density_at(&vol, [0.0, 0.0, 0.44]),
+            gas_density_at(&vol, [0.275, 0.0, 0.44]),
+            vol.total_density as f32,
+        )
+    };
+
+    let (blocked_core, blocked_ring, blocked_total) = run(true);
+    let (control_core, control_ring, control_total) = run(false);
+    eprintln!(
+        "[gas_animated_collider] blocked core={blocked_core:.4} ring={blocked_ring:.4} total={blocked_total:.3} | control core={control_core:.4} ring={control_ring:.4} total={control_total:.3}"
+    );
+    assert!(
+        blocked_core <= SOLID_DENSITY_TOL,
+        "voxel at the sphere's current pose must be solid (density {blocked_core:.3e})"
+    );
+    assert!(
+        control_core > POSITIVE_DENSITY_EPS,
+        "control fireball must have smoke at the tested core cell (density {control_core:.3e})"
+    );
+    assert!(
+        blocked_ring > POSITIVE_DENSITY_EPS,
+        "gas outside the moving sphere must remain around it (density {blocked_ring:.3e})"
+    );
+    assert!(
+        control_ring > POSITIVE_DENSITY_EPS,
+        "control fireball must have smoke at the ring cell (density {control_ring:.3e})"
+    );
+}
+
+/// Mixed collider sets: a static triangle-mesh band plus an animated analytic
+/// sphere must both stay correct. The sphere moves from +X to -X across the
+/// emitter; its destination cell must be solid at the final pose, while its
+/// former cell must be free again and refilled by the fireball. Without the
+/// frozen band copy before every substep, `preserve_base_sdf` keeps the old
+/// analytic pose solid and the former cell stays empty forever.
+#[test]
+fn gas_animated_collider_mixed_with_static_mesh_band_on_real_gpu() {
+    use ba_fluid_gpu::collider::{Collider, ColliderKeyframe, ColliderShape};
+
+    let (mut domain, emitters, _) = fireball_explosion_smoke([48, 48, 48]);
+    domain.max_substeps = 16;
+    let mut session = FluidSession::new();
+    session.init_domain(domain).unwrap();
+    for emitter in emitters {
+        session.add_gas_emitter(emitter).unwrap();
+    }
+    session
+        .add_obstacle(Collider {
+            id: "static_mesh".into(),
+            shape: ColliderShape::TriangleMesh(cube_mesh([0.6, 0.6, 1.6], 0.12)),
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            keyframes: Vec::new(),
+            pivot: None,
+            sticky: false,
+            friction_override: None,
+            adhesion_override: None,
+            enabled: true,
+        })
+        .unwrap();
+    session
+        .add_obstacle(Collider {
+            id: "moving_plug".into(),
+            shape: ColliderShape::Sphere {
+                center: [0.0, 0.0, 0.44],
+                radius: 0.22,
+            },
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            keyframes: vec![
+                ColliderKeyframe {
+                    frame: 0,
+                    translation: [0.2, 0.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                },
+                ColliderKeyframe {
+                    frame: 5,
+                    translation: [-0.2, 0.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                },
+                ColliderKeyframe {
+                    frame: 15,
+                    translation: [-0.2, 0.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                },
+            ],
+            pivot: None,
+            sticky: false,
+            friction_override: None,
+            adhesion_override: None,
+            enabled: true,
+        })
+        .unwrap();
+
+    for _ in 0..6 {
+        session.step_frame().unwrap();
+    }
+    let vol = session.extract_gas_frame(1e-3).unwrap();
+    let destination = gas_density_at(&vol, [-0.2, 0.0, 0.44]);
+    let former = gas_density_at(&vol, [0.2, 0.0, 0.44]);
+    eprintln!("[gas_mixed_collider] destination={destination:.4} former={former:.4}");
+    assert!(
+        destination <= SOLID_DENSITY_TOL,
+        "cell under the moving sphere's final pose must be solid (density {destination:.3e})"
+    );
+    assert!(
+        former > POSITIVE_DENSITY_EPS,
+        "cell under the sphere's former pose must be free again and refilled (density {former:.3e})"
+    );
+}
+
+/// Coupled mode drives both phases with animated analytic colliders and still
+/// masks gas at the collider's current substep pose.
+#[test]
+fn coupled_animated_collider_steps_both_phases_on_real_gpu() {
+    use ba_fluid_gpu::collider::{Collider, ColliderKeyframe, ColliderShape};
+    use ba_fluid_gpu::emitter::{LiquidEmitter, LiquidEmitterShape};
+
+    let (mut domain, gas_emitters, _) = fireball_explosion_smoke([48, 48, 48]);
+    domain.mode = SolverMode::Coupled;
+    domain.max_substeps = 16;
+    domain.liquid.max_particles = 4096;
+    let mut session = FluidSession::new();
+    session.init_domain(domain).unwrap();
+    for emitter in gas_emitters {
+        session.add_gas_emitter(emitter).unwrap();
+    }
+    session
+        .add_emitter(LiquidEmitter {
+            id: "coupled_drop".into(),
+            shape: LiquidEmitterShape::Sphere {
+                center: [-0.6, 0.0, 0.9],
+                radius: 0.12,
+            },
+            initial_velocity: [0.0, 0.0, -0.5],
+            continuous: false,
+            particles_per_cell: 2,
+            start_frame: 0,
+            end_frame: Some(0),
+            jitter: 0.25,
+            keyframes: Vec::new(),
+            phase: None,
+            enabled: true,
+        })
+        .unwrap();
+    session
+        .add_obstacle(Collider {
+            id: "moving_plug".into(),
+            shape: ColliderShape::Sphere {
+                center: [0.0, 0.0, 0.44],
+                radius: 0.22,
+            },
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            keyframes: vec![
+                ColliderKeyframe {
+                    frame: 0,
+                    translation: [-0.5, 0.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                },
+                ColliderKeyframe {
+                    frame: 5,
+                    translation: [0.0, 0.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                },
+                ColliderKeyframe {
+                    frame: 15,
+                    translation: [0.0, 0.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                },
+            ],
+            pivot: None,
+            sticky: false,
+            friction_override: None,
+            adhesion_override: None,
+            enabled: true,
+        })
+        .unwrap();
+
+    for _ in 0..6 {
+        session.step_frame().unwrap();
+    }
+    assert_eq!(session.current_frame(), 6);
+    let telemetry = session.last_telemetry().expect("telemetry must exist");
+    assert!(
+        telemetry.liquid.is_some(),
+        "coupled liquid phase must report telemetry"
+    );
+    assert!(
+        telemetry.gas.is_some(),
+        "coupled gas phase must report telemetry"
+    );
+    let particles = session.read_particles().unwrap();
+    assert!(
+        !particles.is_empty(),
+        "coupled liquid emitter must seed particles"
+    );
+    let vol = session.extract_gas_frame(1e-3).unwrap();
+    let blocked_core = gas_density_at(&vol, [0.0, 0.0, 0.44]);
+    let blocked_ring = gas_density_at(&vol, [0.275, 0.0, 0.44]);
+    eprintln!(
+        "[coupled_animated_collider] core={blocked_core:.4} ring={blocked_ring:.4} particles={}",
+        particles.len()
+    );
+    assert!(
+        blocked_core <= SOLID_DENSITY_TOL,
+        "coupled gas must be masked under the moving sphere's current pose (density {blocked_core:.3e})"
+    );
+    assert!(
+        blocked_ring > POSITIVE_DENSITY_EPS,
+        "coupled gas must remain around the moving sphere (density {blocked_ring:.3e})"
+    );
+}
+
+/// A coupled frame rejected by gas animated-collider preflight (wall CFL here)
+/// must fail before the liquid phase can emit particles into its buffers.
+#[test]
+fn coupled_invalid_animated_wall_cfl_fails_before_liquid_emission_on_real_gpu() {
+    use ba_fluid_gpu::collider::{Collider, ColliderKeyframe, ColliderShape};
+    use ba_fluid_gpu::emitter::{LiquidEmitter, LiquidEmitterShape};
+
+    let (mut domain, gas_emitters, _) = fireball_explosion_smoke([16, 16, 16]);
+    domain.mode = SolverMode::Coupled;
+    domain.max_substeps = 8;
+    domain.liquid.max_particles = 2048;
+    let mut session = FluidSession::new();
+    session.init_domain(domain).unwrap();
+    for emitter in gas_emitters {
+        session.add_gas_emitter(emitter).unwrap();
+    }
+    session
+        .add_emitter(LiquidEmitter {
+            id: "must_not_emit".into(),
+            shape: LiquidEmitterShape::Sphere {
+                center: [-0.6, 0.0, 0.8],
+                radius: 0.12,
+            },
+            initial_velocity: [0.0, 0.0, -0.5],
+            continuous: false,
+            particles_per_cell: 2,
+            start_frame: 0,
+            end_frame: Some(0),
+            jitter: 0.25,
+            keyframes: Vec::new(),
+            phase: None,
+            enabled: true,
+        })
+        .unwrap();
+    session
+        .add_obstacle(Collider {
+            id: "too_fast_for_gas_cfl".into(),
+            shape: ColliderShape::Sphere {
+                center: [0.0, 0.0, 0.44],
+                radius: 0.12,
+            },
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            keyframes: vec![
+                ColliderKeyframe {
+                    frame: 0,
+                    translation: [0.0, 0.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                },
+                ColliderKeyframe {
+                    frame: 1,
+                    translation: [100.0, 0.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                },
+            ],
+            pivot: None,
+            sticky: false,
+            friction_override: None,
+            adhesion_override: None,
+            enabled: true,
+        })
+        .unwrap();
+
+    let error = session
+        .step_frame()
+        .expect_err("fast keyed collider must be rejected by gas preflight");
+    assert!(
+        matches!(error, ba_fluid_gpu::FluidError::InvalidConfig(_)),
+        "expected InvalidConfig, got {error:?}"
+    );
+    assert_eq!(session.current_frame(), 0);
+    let particles = session
+        .read_particles()
+        .expect("liquid solver must be initialized before preflight");
+    assert!(
+        particles.is_empty(),
+        "liquid must not emit when coupled gas preflight rejects the frame ({} particles)",
+        particles.len()
     );
 }
 
