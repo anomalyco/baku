@@ -106,6 +106,7 @@ impl ProtocolHandler for Handler {
 }
 
 struct Offer {
+    reserved: Option<Lease>,
     slices: Option<Arc<crate::slices::Index>>,
     calibrate: bool,
     source: Hash,
@@ -324,8 +325,8 @@ impl Home {
         if lane.state != "idle" {
             return Ok(None);
         }
-        // Advance past each selected logical session. Staging reserves no
-        // units, so a cold or stalled worker never holds back the local lane.
+        // Only indexed tracks reserve their physical slice during staging.
+        // Ordinary cold workers don't hold back the local lane.
         for _ in 0..s.order.len() {
             let id = s.order.pop_front().context("missing run")?;
             s.order.push_back(id);
@@ -360,7 +361,8 @@ impl Home {
                 }));
                 continue;
             }
-            let offer = Offer {
+            let mut offer = Offer {
+                reserved: None,
                 slices: r.slices.clone(),
                 calibrate: r.direct.is_none()
                     && !self.exact(cohort, r.spec.recipe.device)
@@ -379,12 +381,26 @@ impl Home {
                 peer,
                 profile: cohort.profile,
             };
-            if let Some(route) = lane.route.clone() {
+            let route = lane.route.clone();
+            if offer.slices.is_some() {
+                let lanes = r.lanes(&s);
+                let run = s.runs.get_mut(&id).context("missing run")?;
+                let Some(lease) =
+                    run.pull(owner, cohort.device, offer.calibrate, lanes, self.now())?
+                else {
+                    continue;
+                };
+                offer.reserved = Some(lease);
+            }
+            if let Some(route) = route {
                 s.runs.get_mut(&id).unwrap().swarm.join(owner, route);
             }
             let p = s.peers.get_mut(&peer).context("fenced")?;
             // The offer owns this connection until Release. It isn't a
             // free warming lane while staging or waiting for a reference.
+            if let Some(lease) = &offer.reserved {
+                p.leased = lease.units.iter().map(|u| u.frame).collect();
+            }
             p.state = "staging";
             p.reason = None;
             p.refusal = None;
@@ -519,10 +535,7 @@ impl Home {
         let Some(index) = o.slices.clone() else {
             return self.stage_and_lease(link, o, None).await;
         };
-        let Some(lease) = self.take(o)? else {
-            // No Offer was sent: the conversation must leave the worker idle.
-            return Ok(());
-        };
+        let lease = o.reserved.take().context("unreserved slice")?;
         let attempt = lease.attempt;
         let units = lease.units.clone();
         let source = o.bundle.clone();
@@ -785,6 +798,7 @@ impl Home {
         r.peer_bytes += peers;
         if let Some(view) = &o.bundle.view {
             r.sample_bytes += view.sample_bytes;
+            r.max_sample_bytes = r.max_sample_bytes.max(view.sample_bytes);
         }
         r.hits += hits;
         let p = s.peers.get_mut(&o.peer).context("peer gone")?;

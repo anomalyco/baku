@@ -5280,6 +5280,10 @@ fn render_sequence(
     let external = local_fluids.is_some() || farm.as_ref().is_some_and(|f| f.scene.external());
     #[cfg(not(feature = "farm"))]
     let external = false;
+    // The local writer binds one sample at a time, while the broker
+    // projects the exact set of samples needed by each physical lease.
+    #[cfg(feature = "farm")]
+    let farm_chunk_size = chunk_size;
     // Each fluid sample has its own transient mesh/volume. Never reuse a
     // frame keyed solely by the unchanged proxy mesh in the .blend.
     let chunk_size = if external { 1 } else { chunk_size };
@@ -5335,7 +5339,7 @@ fn render_sequence(
         #[cfg(feature = "farm")]
         if let Some(farm) = &mut farm {
             if let Some(missing) = pending.take() {
-                farm.dispatch(eng, missing, chunk_size, calibration, &mut farm_report)?;
+                farm.dispatch(eng, missing, farm_chunk_size, calibration, &mut farm_report)?;
             }
             if let Some(intervals) = farm.supply(run, stage)? {
                 chunks.push(json!({
