@@ -142,21 +142,21 @@ impl RainPreset {
             canopies: vec![],
             shallow_water: None,
             thin_film: None,
-            optics: optics([0.75, 0.87, 1.], 5.2, 1.65, 0.6, 0.09),
+            optics: optics([0.75, 0.87, 1.], 7.5, 1.85, 0.62, 0.09),
             splash: 0.35,
             sleet: 0.,
         };
         match self {
             Self::SteadyRain | Self::Custom => base,
             Self::LightDrizzle => RainConfig {
-                drops: 17_000,
+                drops: 29_000,
                 rate_mm_hr: 1.2,
                 min_mm: 0.5,
                 max_mm: 1.15,
                 shutter_angle: 135.,
                 wind: [0.18, 0.6],
                 gust: 0.3,
-                optics: optics([0.84, 0.93, 1.], 6., 1.8, 0.45, 0.16),
+                optics: optics([0.84, 0.93, 1.], 12., 2.3, 0.55, 0.16),
                 splash: 0.06,
                 ..base
             },
@@ -197,14 +197,14 @@ impl RainPreset {
                 ..base
             },
             Self::BloodRain => RainConfig {
-                drops: 38_000,
+                drops: 63_000,
                 rate_mm_hr: 19.,
                 min_mm: 1.35,
                 max_mm: 4.2,
                 shutter_angle: 145.,
                 wind: [0.25, 0.9],
                 gust: 0.4,
-                optics: optics([0.82, 0.024, 0.012], 4.8, 2., 0.78, 0.18),
+                optics: optics([1., 0.035, 0.018], 21., 2.65, 0.90, 0.15),
                 splash: 0.26,
                 ..base
             },
@@ -216,7 +216,7 @@ impl RainPreset {
                 shutter_angle: 120.,
                 wind: [3.1, 2.2],
                 gust: 1.65,
-                optics: optics([0.8, 0.92, 1.], 2.2, 1.3, 0.55, 0.32),
+                optics: optics([0.8, 0.92, 1.], 6.8, 2.1, 0.72, 0.32),
                 splash: 0.18,
                 sleet: 0.78,
                 ..base
