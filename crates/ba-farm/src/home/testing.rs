@@ -181,3 +181,32 @@ pub fn stripe_sources(chunks: &[crate::manifest::Chunk], peers: usize) -> Result
     let stripes = crate::swarm::stripes(&sorted, peers);
     Ok(chunks.iter().map(|c| stripes[&c.blake3]).collect())
 }
+
+/// Read the actual projected wire leaves and expand the signed selection.
+/// Used by the model to compare with its own frame-to-sample mapping.
+pub fn projected_leaves(
+    data: Vec<u8>,
+    recipe: crate::Recipe,
+    units: &[Unit],
+) -> Result<(Vec<u8>, Vec<Hash>)> {
+    let index = crate::slices::Index::parse(&data)?.context("no fluid index")?;
+    let manifest = Manifest::from_bytes(&data, recipe)?;
+    let descriptor = manifest.encode()?;
+    let source = super::Bundle {
+        scene: Arc::new(data),
+        manifest,
+        digest: crate::sha256(&descriptor),
+        descriptor,
+        view: None,
+    };
+    let projected = index.project(&source, units)?;
+    let view = projected.view.as_ref().context("no view")?;
+    let manifest = Manifest::decode(&projected.descriptor)?;
+    let allowed = crate::swarm::allowed(&manifest.chunks, view.shared)?;
+    let mut spool = Vec::new();
+    for i in 0..manifest.chunks.len() {
+        spool.extend(view.leaf(source.scene.as_ref().as_ref(), i)?);
+    }
+    manifest.verify(&spool)?;
+    Ok((spool, allowed.iter().map(|c| c.blake3).collect()))
+}

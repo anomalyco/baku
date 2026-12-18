@@ -125,5 +125,65 @@ fn striped_swarm() {
                 (n - 1) as u64 * total
             );
         }
-    });
+    })
+    .seed(0x51ea_0400)
+    .property_id("M-FARM-SWARM")
+    .check();
+}
+
+/// Pick non-contiguous exposures and aliased samples. Check both the
+/// reconstructed sandbox bytes and what a different lane could request.
+#[tear_pbt::test(profile = "pr")]
+fn private_samples_stay_out_of_the_swarm() {
+    use ba_farm::{Device, Product, Recipe, Unit, home::testing::projected_leaves};
+    use serde_json::{Value, json};
+    property(r#gen::bytes_len(12), |cx,tape|{
+        let recipe=Recipe{device:Device::Cpu,product:Product::Sequence,width:16,height:16,percentage:100,samples:1};
+        let a=usize::from(tape[0]%20);
+        let b=usize::from(tape[1]%20);
+        let size=32+usize::from(tape[2]);
+        let mut input=b"BLENDER".to_vec();
+        let mut frames=json!({});
+        for i in 0..20 {
+            let start=input.len();
+            input.extend(std::iter::repeat_n(i as u8,size));
+            frames[(i+1).to_string()]=json!({"number":i+1,"data":{"start":start,"end":input.len()},"scalars":null});
+        }
+        // The caller can map multiple exposures to the same baked sample.
+        frames["21"]=frames[(b+1).to_string()].clone();
+        let mutated=tape[3]%4;
+        let i=usize::from(tape[4]%20);
+        let span=&mut frames[(i+1).to_string()]["data"];
+        match mutated {
+            1=>span["end"]=json!(input.len()+1),
+            2=>span["start"]=json!(6),
+            3=>span["start"]=json!(7+i*size+1),
+            _=>{}
+        }
+        let footer=serde_json::to_vec(&json!({"blend":7,"tracks":[{"name":"water","layer":"liquid","index":null,"frames":frames}]})).unwrap();
+        input.extend(&footer);
+        input.extend((footer.len() as u32).to_le_bytes());
+        input.extend(b"BAFLUID1");
+        let units=[Unit{ordinal:0,frame:a as i32+1,recipe_index:0},Unit{ordinal:1,frame:21,recipe_index:0}];
+        let result=projected_leaves(input,recipe,&units);
+        if mutated!=0 {
+            cx.collect("invalid extent");
+            assert!(result.is_err());
+            return;
+        }
+        let (spool,allowed)=result.unwrap();
+        assert_eq!(allowed,[Chunk::new(b"BLENDER").blake3]);
+        let end=spool.len()-12;
+        let len=u32::from_le_bytes(spool[end..end+4].try_into().unwrap()) as usize;
+        let index:Value=serde_json::from_slice(&spool[end-len..end]).unwrap();
+        let samples=&index["tracks"][0]["frames"];
+        assert_eq!(samples.as_object().unwrap().len(),2);
+        assert_eq!(end-len,7+if a==b {size} else {size*2});
+        for (unit,sample) in units.iter().zip([a,b]) {
+            let data=&samples[unit.frame.to_string()]["data"];
+            let start=data["start"].as_u64().unwrap() as usize;
+            let stop=data["end"].as_u64().unwrap() as usize;
+            assert_eq!(&spool[start..stop],vec![sample as u8;size]);
+        }
+    }).seed(0x51ea_0401).property_id("M-FARM-SLICES").check();
 }

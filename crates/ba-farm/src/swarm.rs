@@ -240,12 +240,22 @@ impl Active {
     fn permits(&self, id: EndpointId) -> bool {
         self.live() && self.grant.peers.iter().any(|(a, _)| a.id == id)
     }
-    async fn serve(&self, cache: &Store, mut tx: SendStream, mut rx: RecvStream) -> Result<()> {
+    async fn serve(
+        &self,
+        conn: &Connection,
+        cache: &Store,
+        mut tx: SendStream,
+        mut rx: RecvStream,
+    ) -> Result<()> {
         // Match the canonical single-blob Get by bytes, never deserialize
         // arbitrary range sets or collection requests on this service.
         let mut signature = [0; 64];
         rx.read_exact(&mut signature).await?;
-        ensure!(signature == self.signature, "unknown capability");
+        use subtle::ConstantTimeEq;
+        ensure!(
+            bool::from(signature.ct_eq(&self.signature)),
+            "unknown capability"
+        );
         let mut hash = [0; 32];
         rx.read_exact(&mut hash).await?;
         ensure!(self.primary.contains_key(&hash), "unlisted leaf");
@@ -263,9 +273,18 @@ impl Active {
             ready.await;
         };
         ensure!(self.live(), "revoked");
+        // Relays can introduce peers for hole punching, but never use
+        // one as a bulk lane outside the broker's metered relay budget.
+        conn.paths_stream()
+            .wait_any(|p| p.is_selected() && p.is_ip())
+            .await
+            .context("no direct route")?;
         let mut parts = cache.export(chunk).into_byte_stream();
         while let Some(bytes) = parts.next().await {
-            ensure!(self.live(), "revoked");
+            ensure!(
+                self.live() && crate::endpoint::path(conn).0 == "direct",
+                "peer path closed"
+            );
             tx.write_all(&bytes?).await?;
         }
         tx.finish()?;
@@ -326,7 +345,7 @@ impl ProtocolHandler for Handler {
                 _=active.stopped()=>break,
                 result=timeout(FETCH*2,async {
                     let (tx,rx)=conn.accept_bi().await?;
-                    active.serve(&self.cache,tx,rx).await
+                    active.serve(&conn,&self.cache,tx,rx).await
                 })=>if !matches!(result,Ok(Ok(()))) {break},
             }
         }
@@ -396,6 +415,9 @@ impl Service {
             local,
             links: Default::default(),
             failed: Default::default(),
+            // Preserve most of the 120s staging grace for Home even if a
+            // peer trickles many small leaves just under each deadline.
+            wait_left: Duration::from_secs(30),
         })
     }
 }
@@ -405,6 +427,7 @@ pub(crate) struct Session {
     local: EndpointId,
     links: BTreeMap<EndpointId, Connection>,
     failed: BTreeSet<EndpointId>,
+    wait_left: Duration,
 }
 
 impl Drop for Session {
@@ -437,6 +460,7 @@ impl Session {
         if peer == self.local
             || self.failed.contains(&peer)
             || self.failed.len() >= 4
+            || self.wait_left.is_zero()
             || !self.active.live()
         {
             return None;
@@ -452,18 +476,25 @@ impl Session {
                 self.links.insert(peer, c.clone());
                 c
             };
+            conn.paths_stream()
+                .wait_any(|p| p.is_selected() && p.is_ip())
+                .await
+                .context("no direct route")?;
             receive(&conn, self.active.signature, chunk).await
         };
-        tokio::select! {
+        let start = Instant::now();
+        let result = tokio::select! {
             biased;
-            _=self.active.stopped()=>None,
-            result=timeout(FETCH,attempt)=>match result {
-                Ok(Ok(bytes))=>Some(bytes),
-                _=>{
-                    self.failed.insert(peer);
-                    self.links.remove(&peer);
-                    None
-                }
+            _=self.active.stopped()=>return None,
+            result=timeout(FETCH.min(self.wait_left),attempt)=>result,
+        };
+        self.wait_left = self.wait_left.saturating_sub(start.elapsed());
+        match result {
+            Ok(Ok(bytes)) => Some(bytes),
+            _ => {
+                self.failed.insert(peer);
+                self.links.remove(&peer);
+                None
             }
         }
     }
@@ -589,7 +620,7 @@ mod tests {
             }
             let send = async {
                 let (tx, rx) = server.accept_bi().await?;
-                active.serve(&cache, tx, rx).await
+                active.serve(&server, &cache, tx, rx).await
             };
             let (sent, received) = timeout(FETCH, async {
                 tokio::join!(send, receive(&client, token, chunk))

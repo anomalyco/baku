@@ -35,6 +35,8 @@ struct Track {
 pub(crate) struct Index {
     blend: usize,
     tracks: Vec<Track>,
+    #[serde(skip)]
+    pub cold_bytes: u64,
 }
 
 impl Index {
@@ -47,7 +49,7 @@ impl Index {
         let end = body.len().checked_sub(4).context("short fluid footer")?;
         let len = u32::from_le_bytes(body[end..].try_into()?) as usize;
         ensure!(len <= MAX_INDEX && len <= end, "invalid fluid index");
-        let index: Self = serde_json::from_slice(&body[end - len..end])?;
+        let mut index: Self = serde_json::from_slice(&body[end - len..end])?;
         ensure!(
             index.blend > 0 && index.blend <= end - len && !index.tracks.is_empty(),
             "invalid blend prefix"
@@ -78,6 +80,22 @@ impl Index {
             next = end;
         }
         ensure!(next == end - len, "unindexed fluid payload");
+        // A cold lane always gets one exposure first. Estimate that
+        // payload rather than pricing a 90-frame cache into every offer.
+        let mut fixed = bytes.len() - (end - len - index.blend);
+        let mut peaks = BTreeMap::<i32, u64>::new();
+        for track in &index.tracks {
+            fixed = fixed.saturating_add(track.index.as_ref().map_or(0, Span::len));
+            for (&frame, sample) in &track.frames {
+                let size = peaks.entry(frame).or_default();
+                for span in sample.data.iter().chain(&sample.scalars) {
+                    *size = size.saturating_add(span.len() as u64);
+                }
+            }
+        }
+        index.cold_bytes = (fixed as u64)
+            .saturating_add(peaks.into_values().max().unwrap_or(0))
+            .min(bytes.len() as u64);
         Ok(Some(Arc::new(index)))
     }
 
@@ -124,6 +142,7 @@ impl Index {
         }
         view.sample_bytes = (view.len - shared_bytes) as u64;
         let mut footer = serde_json::to_vec(&Self {
+            cold_bytes: 0,
             blend: self.blend,
             tracks,
         })?;
@@ -265,6 +284,7 @@ mod tests {
             frames,
         };
         let metadata = serde_json::to_vec(&Index {
+            cold_bytes: 0,
             blend: 7,
             tracks: vec![track],
         })?;

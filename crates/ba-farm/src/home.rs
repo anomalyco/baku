@@ -346,7 +346,9 @@ impl Home {
             let missing = if lane.last_scene == Some(r.bundle.manifest.sha256) {
                 0
             } else {
-                r.bundle.manifest.len
+                r.slices
+                    .as_ref()
+                    .map_or(r.bundle.manifest.len, |index| index.cold_bytes)
             };
             let rate = if relay { 4 << 20 } else { 64 << 20 };
             let first = r.scheduler.lane_estimate_s(owner, 1, missing, rate)
@@ -539,16 +541,19 @@ impl Home {
         let attempt = lease.attempt;
         let units = lease.units.clone();
         let source = o.bundle.clone();
-        let mut beat = tokio::time::interval(BEAT);
+        let budget = Duration::from_millis(crate::transfer::staging_ms(source.manifest.len).into());
         let projection = tokio::task::spawn_blocking(move || index.project(&source, &units));
-        tokio::pin!(projection);
-        o.bundle = loop {
-            tokio::select! {
-                res=&mut projection=>break res??,
-                _=beat.tick()=>self.renew(o,attempt)?,
-                _=link.conn.closed()=>bail!("disconnected"),
-            }
-        };
+        o.bundle = transfer_with_renewal(
+            async {
+                tokio::select! {
+                    result=projection=>result?,
+                    _=link.conn.closed()=>bail!("disconnected"),
+                }
+            },
+            || self.renew(o, attempt),
+            budget,
+        )
+        .await?;
         self.stage_and_lease(link, o, Some(lease)).await
     }
 
@@ -619,27 +624,20 @@ impl Home {
             relay_bytes: o.relay.clone(),
             ..Default::default()
         };
-        if !timeout(
-            Duration::from_millis(crate::transfer::staging_ms(bundle.manifest.len).into()),
-            async {
-                let mut beat=tokio::time::interval(BEAT);
-                let prep=self.prepare(link, o, &mut traffic,swarm);
-                tokio::pin!(prep);
-                loop {
-                    tokio::select! {
-                        res=&mut prep=>break res,
-                        _=beat.tick(),if reserved.is_some()=>self.renew(o,reserved.as_ref().unwrap().attempt)?,
-                    }
-                }
-            },
-        )
-        .await??
-        {
+        let budget = Duration::from_millis(crate::transfer::staging_ms(bundle.manifest.len).into());
+        let prepare = self.prepare(link, o, &mut traffic, swarm);
+        let prepared = if let Some(lease) = &reserved {
+            transfer_with_renewal(prepare, || self.renew(o, lease.attempt), budget).await?
+        } else {
+            timeout(budget, prepare).await??
+        };
+        if !prepared {
             return Ok(());
         }
         if o.calibrate {
             // The home always renders ordinal zero. Keep its immutable
             // receipt as the reference for the candidate profile's first unit.
+            let mut beat = tokio::time::interval(BEAT);
             loop {
                 let changed = self.0.changed.notified();
                 {
@@ -654,18 +652,20 @@ impl Home {
                 }
                 tokio::select! {
                     _ = changed => (),
-                    _ = tokio::time::sleep(BEAT),if reserved.is_some()=>self.renew(o,reserved.as_ref().unwrap().attempt)?,
+                    _ = beat.tick(), if reserved.is_some()=> {
+                        if let Some(lease)=&reserved { self.renew(o,lease.attempt)?; }
+                    }
                     _ = link.conn.closed() => bail!("peer disconnected before calibration"),
                 }
             }
         }
         loop {
-            let Some(lease) = (if reserved.is_some() {
-                reserved.take()
-            } else {
-                self.take(o)?
-            }) else {
-                return Ok(());
+            let lease = match reserved.take() {
+                Some(lease) => lease,
+                None => match self.take(o)? {
+                    Some(lease) => lease,
+                    None => return Ok(()),
+                },
             };
             link.send(Message::Lease {
                 run,
@@ -1050,7 +1050,7 @@ async fn transfer_with_renewal<T>(
     loop {
         tokio::select! {
             biased;
-            _=tokio::time::sleep_until(deadline)=>bail!("result transfer timeout"),
+            _=tokio::time::sleep_until(deadline)=>bail!("transfer timeout"),
             _=beat.tick()=>renew()?,
             result=&mut work=>return result,
         }
