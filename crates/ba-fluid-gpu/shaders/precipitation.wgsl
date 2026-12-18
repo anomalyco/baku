@@ -22,8 +22,8 @@ struct Roof { rect: vec4<f32>, z: vec4<f32> }
 struct Streak { head: vec4<f32>, tail: vec4<f32>, motion: vec4<f32> }
 struct Cell { volume: atomic<u32>, kick: atomic<u32> }
 struct Flight {
-    origin: vec4<f32>, // launch, age
-    velocity: vec4<f32>, // speed, lifetime
+    origin: vec3<f32>,
+    velocity: vec3<f32>,
     params: vec4<f32>, // diameter mm, phase, ice, glint
 }
 @group(0) @binding(0) var<uniform> p: Params;
@@ -41,35 +41,35 @@ fn mix_bits(x: u32) -> u32 {
     return h ^ (h >> 16u);
 }
 fn unit(x: u32) -> f32 { return f32(mix_bits(x) >> 8u) * (1.0 / 16777216.0); }
-fn launch(id: u32) -> Flight {
-    let seed = mix_bits(id ^ p.counts.y);
-    let d = p.spectrum.x - log(max(1e-6, 1.0 - p.spectrum.y * unit(seed))) * p.spectrum.z;
-    let ice = unit(seed + 1u) < p.look.y;
-    let speed = (9.65 - 10.3 * exp(-0.6 * d)) * p.spectrum.w * select(1.0,0.83,ice);
-    let lifetime = p.span.z / speed;
-    // Stratified launch phase. Re-evaluate the flight alive at the start
-    // of this frame; the crossing interval is (open, close].
-    let phase = (f32(id) + unit(seed + 2u)) / f32(p.counts.x);
-    let t = f32(p.counts.z - 1u) * p.low.w;
-    let cycles = phase + t / lifetime;
-    let age = fract(cycles) * lifetime;
-    let key = mix_bits(seed + 19u * u32(floor(cycles)));
-    let uv = vec2<f32>(unit(key), unit(key+1u));
-    let birth = (floor(cycles)-phase)*lifetime;
-    // Horizontal curl of a z-directed potential. Sample a frozen gust
-    // at birth, so adjacent frames trace exactly the same straight flight.
-    let a = uv * p.span.xy * 0.58 + vec2<f32>(1.73,-1.1) * birth;
-    let curl = vec2<f32>(sin(a.x)*cos(a.y),-cos(a.x)*sin(a.y));
-    let velocity = p.wind.xy * (1.0 + p.wind.w*(uv.y-0.5)) + curl * p.wind.z;
-    let glint = 0.18 + 1.32 * pow(unit(key+2u), 3.0);
-    // Repeat only the horizontal tile. Translate both shutter endpoints
-    // together so a wrap never draws a streak across the entire shot.
-    let wrapped = fract(uv + velocity * age / p.span.xy) * p.span.xy;
-    let origin = p.low.xyz + vec3<f32>(wrapped - velocity*age, p.span.z);
-    return Flight(vec4<f32>(origin,age), vec4<f32>(velocity,-speed,lifetime),
-        vec4<f32>(d,unit(key+3u),select(0.0,1.0,ice),glint));
+// Q0.32 phase preserves sub-frame separation even at frame 1,048,574.
+// Form the high word using 16-bit limbs; no u64 or float atomics.
+fn cycle_number(frame:u32, step:u32, carry:bool) -> u32 {
+    let a = frame >> 16u;
+    let b = frame & 65535u;
+    let c = step >> 16u;
+    let d = step & 65535u;
+    let t = b*c + ((b*d)>>16u);
+    let q = a*d + (t & 65535u);
+    return a*c + (t>>16u) + (q>>16u) + u32(carry);
 }
-
+fn launch(seed:u32, phase:f32, cycle:u32, d:f32, speed:f32, ice:f32) -> Flight {
+    let key = mix_bits(seed + 19u * cycle);
+    let uv = vec2<f32>(unit(key),unit(key+1u));
+    // Horizontal curl of a z-directed potential. Reduce the time argument
+    // in blocks of 256 flights to keep long shots in a small trig range.
+    let omega = vec2<f32>(1.73,-1.1)*(p.span.z/speed);
+    let turn = vec2<f32>(6.2831853);
+    let block = fract(omega*256.0/turn)*f32(cycle>>8u);
+    let a = uv*p.span.xy*0.58 + fract(block)*turn + omega*(f32(cycle&255u)-phase);
+    let curl = vec2<f32>(sin(a.x)*cos(a.y),-cos(a.x)*sin(a.y));
+    let wind = p.wind.xy*(1.0+p.wind.w*(uv.y-0.5)) + curl*p.wind.z;
+    let g = unit(key+2u);
+    let origin = p.low.xyz + vec3<f32>(uv*p.span.xy,p.span.z);
+    return Flight(origin,vec3<f32>(wind,-speed),vec4<f32>(d,unit(key+3u),ice,0.18+1.32*g*g*g));
+}
+fn wrap_xy(xy:vec2<f32>) -> vec2<f32> {
+    return p.low.xy+fract((xy-p.low.xy)/p.span.xy)*p.span.xy;
+}
 fn inside(x: vec2<f32>, bounds: vec4<f32>) -> bool {
     return all(x>=bounds.xy) && all(x<=bounds.zw);
 }
@@ -77,30 +77,59 @@ fn film_uv(position: vec3<f32>) -> vec2<f32> {
     let r = position - p.plane.xyz;
     return vec2<f32>(dot(r,p.u.xyz)/p.u.w,dot(r,p.v.xyz)/p.v.w);
 }
-struct Contact { time: f32, layer: u32, height: f32 }
-fn contact(origin: vec3<f32>, velocity: vec3<f32>, life:f32) -> Contact {
-    var hit = Contact(life,0u,p.low.z);
-    if (p.dims.x > 0u) {
-        let t = (p.plane.w-origin.z)/velocity.z;
-        let uv = (origin.xy + t * velocity.xy - p.water.xy) / p.water.zw;
-        if (t >= 0.0 && t <= hit.time && all(uv>=vec2<f32>(0.0)) && all(uv<vec2<f32>(1.0))) {
-            hit = Contact(t,1u,p.plane.w);
+struct Contact { time:f32, layer:u32, point:vec3<f32> }
+
+// Walk the periodic images crossed by this flight, not just the image
+// containing its launch point. Host validation bounds the traversal.
+fn intercept_wall(origin:vec3<f32>, vel:vec3<f32>, vn:f32, hit:Contact) -> Contact {
+    let dir = sign(vel.xy);
+    let size = p.span.xy;
+    let step = dir*size;
+    let corner = p.low.xy+select(vec2<f32>(0.0),size,dir>vec2<f32>(0.0));
+    let speed = max(abs(vel.xy),vec2<f32>(1e-10));
+    var edge = abs(corner-origin.xy)/speed;
+    edge = select(vec2<f32>(1e12),edge,dir!=vec2<f32>(0.0));
+    var start = origin;
+    var t0 = 0.0;
+    for(var j=0u;j<64u;j++){
+        let t1 = min(edge.x,edge.y);
+        let t = dot(p.plane.xyz-start,p.normal.xyz)/vn;
+        if (t>=t0-1e-6 && t<=t1+1e-6 && t>=0.0 && t<hit.time) {
+            let point = start+t*vel;
+            let uv = film_uv(point);
+            if (all(uv>=vec2<f32>(0.0)) && all(uv<vec2<f32>(1.0))) {
+                return Contact(t,2u,point);
+            }
         }
+        if (t1>hit.time){break;}
+        let cross_edge = edge<=vec2<f32>(t1);
+        start = start-vec3<f32>(select(vec2<f32>(0.0),step,cross_edge),0.0);
+        edge += select(vec2<f32>(0.0),size/speed,cross_edge);
+        t0 = t1;
     }
-    let vn = dot(velocity,p.normal.xyz);
-    if (p.dims.z>0u && vn < -0.00001) {
-        let t = dot(p.plane.xyz-origin,p.normal.xyz)/vn;
-        let uv = film_uv(origin+t*velocity);
-        if (t>=0.0 && t<hit.time && all(uv>=vec2<f32>(0.0)) && all(uv<vec2<f32>(1.0))) {
-            hit = Contact(t,2u,origin.z+t*velocity.z);
+    return hit;
+}
+fn contact(origin:vec3<f32>, vel:vec3<f32>, life:f32) -> Contact {
+    var hit = Contact(life,0u,vec3<f32>(wrap_xy(origin.xy+vel.xy*life),p.low.z));
+    if (p.dims.x>0u) {
+        let t = min(life,(p.plane.w-origin.z)/vel.z);
+        let point = wrap_xy(origin.xy+t*vel.xy);
+        let uv = (point-p.water.xy)/p.water.zw;
+        if (all(uv>=vec2<f32>(0.0)) && all(uv<vec2<f32>(1.0))) {
+            hit = Contact(t,1u,vec3<f32>(point,p.plane.w));
         }
     }
     for(var i=0u;i<p.counts.w;i++) {
         let roof = roofs[i];
-        let t = (roof.z.x-origin.z)/velocity.z;
-        if (t>=0.0 && t<=hit.time && inside(origin.xy+t*velocity.xy,roof.rect)) {
-            hit = Contact(t,3u,roof.z.x);
+        let t = (roof.z.x-origin.z)/vel.z;
+        let point = wrap_xy(origin.xy+t*vel.xy);
+        if(t>=0.0 && t<=hit.time && inside(point,roof.rect)){
+            hit = Contact(t,3u,vec3<f32>(point,roof.z.x));
         }
+    }
+    let vn = dot(vel,p.normal.xyz);
+    if(p.dims.z>0u && vn < -0.00001) {
+        return intercept_wall(origin,vel,vn,hit);
     }
     return hit;
 }
@@ -133,7 +162,10 @@ fn project(start:vec3<f32>, end:vec3<f32>, vel:vec3<f32>, width:f32, glint:f32, 
         if(seg.x>=seg.y){return Streak();}
         a = mix(start,end,seg.x);
         b = mix(start,end,seg.y);
-        fade = smoothstep(p.eye.w,p.eye.w+max(p.normal.w,0.001),max(depth.x,depth.y));
+        if(p.normal.w>0.0){
+            let clipped = mix(vec2<f32>(depth.x),vec2<f32>(depth.y),seg);
+            fade = smoothstep(0.0,p.normal.w,max(clipped.x,clipped.y)-p.eye.w);
+        }
     }
     if(fade<=0.0){return Streak();}
     return Streak(vec4<f32>(b,width*fade),vec4<f32>(a,glint),vec4<f32>(vel,kind));
@@ -141,10 +173,10 @@ fn project(start:vec3<f32>, end:vec3<f32>, vel:vec3<f32>, width:f32, glint:f32, 
 fn deposit(uv:vec2<f32>, dims:vec2<u32>, offset:u32, d:f32, speed:f32) {
     let xy = min(vec2<u32>(max(uv,vec2<f32>(0.0))*vec2<f32>(dims)), dims-1u);
     let cell = offset + xy.y*dims.x + xy.x;
-    // 250k streams, 5^3 * 100 units per drop: even a single-cell
+    // 2 flights * 250k streams, 5^3 * 64 units per drop: even a single-cell
     // worst case stays below u32::MAX. Integer sums are order independent.
-    atomicAdd(&deposits[cell].volume, u32(round(d*d*d*100.0)));
-    atomicAdd(&deposits[cell].kick, u32(min(16000.0,round(d*d*speed*40.0))));
+    atomicAdd(&deposits[cell].volume, u32(round(d*d*d*64.0)));
+    atomicAdd(&deposits[cell].kick, u32(min(8000.0,round(d*d*speed*40.0))));
 }
 fn shaded(pos:vec3<f32>) -> bool {
     for(var i=0u;i<p.counts.w;i++){
@@ -170,32 +202,35 @@ fn sheltered(a:vec3<f32>, b:vec3<f32>) -> bool {
     return false;
 }
 
-fn generate(id:u32) -> u32 {
-    let f = launch(id);
-    let origin = f.origin.xyz;
-    let vel = f.velocity.xyz;
-    let age = f.origin.w;
-    let close = age+p.low.w;
-    let hit = contact(origin,vel,f.velocity.w);
+fn expose(base:u32, f:Flight, life:f32, age:f32, close:f32, remaining:f32, newborn:bool, lanes:u32) -> u32 {
+    let origin = f.origin;
+    let vel = f.velocity;
+    let hit = contact(origin,vel,life);
     let d = f.params.x;
     let w = d*0.001*p.look.x;
     let ice = f.params.z;
     let duration = max(p.span.w*mix(1.0,0.12,ice),w / -vel.z);
-    let begin = max(age,close-duration);
+    let begin = max(age,close+remaining-duration);
     let finish = min(close,hit.time);
-    var head = origin+vel*finish;
-    if(finish==hit.time){head.z=hit.height;}
-    let base = 5u*id;
-    var streak = Streak();
-    if(finish>begin && !sheltered(head,origin+vel*begin)){
-        streak = project(origin+vel*begin,head,vel,w*(1.0+ice),f.params.w,ice);
+    var mask = lanes;
+    if(finish>begin){
+        let point = origin+vel*finish;
+        let head = select(vec3<f32>(wrap_xy(point.xy),point.z),hit.point,finish==hit.time);
+        // Translate the whole exposure together, never connect opposite edges.
+        let tail = head-vel*(finish-begin);
+        if(!sheltered(head,tail)){
+            let streak = project(tail,head,vel,w*(1.0+ice),f.params.w,ice);
+            if(streak.head.w>0.0){
+                // A second primary can replace the optional mist lane.
+                let slot = select(0u,4u,(mask&1u)!=0u);
+                scratch[base+slot]=streak;
+                mask|=1u<<slot;
+            }
+        }
     }
-    var mask=0u;
-    if(streak.head.w>0.0){scratch[base]=streak;mask=1u;}
-    if (hit.time<=age || hit.time>close) {return mask;}
-    var pos = origin+vel*hit.time;
-    pos.z=hit.height;
-    if (hit.layer!=3u && shaded(pos)) {return mask;}
+    if ((!newborn && hit.time<=age) || hit.time>close) {return mask;}
+    let pos = hit.point;
+    if (shaded(pos)) {return mask;}
     atomicAdd(&totals[0],1u);
     var n = vec3<f32>(0.0,0.0,1.0);
     if(hit.layer==1u) {
@@ -209,17 +244,18 @@ fn generate(id:u32) -> u32 {
     if (weber<=40.0 || f.params.y>=p.look.z){return mask;}
     let u = select(vec3<f32>(1.0,0.0,0.0),p.u.xyz,hit.layer==2u);
     let v = cross(n,u);
-    let age_s = close-hit.time;
+    let age_s = close+remaining-hit.time;
     // Three crown tips plus a faster satellite, integrated over the
     // portion of the shutter for which the secondary exists.
     for(var j=0u;j<4u;j++){
+        if ((mask&(2u<<j))!=0u){continue;}
         let angle = 6.2831853*(f.params.y+f32(j)/3.0);
         let dir = u*cos(angle)+v*sin(angle);
         let mist = j==3u;
         let launch_v = (dir*0.18+n*select(0.19,0.35,mist))*speed;
         let t = max(age_s-p.span.w*0.35,0.0);
-        let start = pos+launch_v*t-n*(4.905*t*t);
-        let end = pos+launch_v*age_s-n*(4.905*age_s*age_s);
+        let start = pos+launch_v*t+vec3<f32>(0.0,0.0,-4.905*t*t);
+        let end = pos+launch_v*age_s+vec3<f32>(0.0,0.0,-4.905*age_s*age_s);
         if (!sheltered(start,end)) {
             let tip=project(start,end,launch_v,w*select(0.68,0.4,mist),
                 f.params.w*0.72,select(2.0,3.0,mist));
@@ -227,6 +263,32 @@ fn generate(id:u32) -> u32 {
         }
     }
     return mask;
+}
+
+fn generate(id:u32) -> u32 {
+    let seed = mix_bits(id ^ p.counts.y);
+    let d = p.spectrum.x - log(max(1e-6,1.0-p.spectrum.y*unit(seed)))*p.spectrum.z;
+    let ice = unit(seed+1u)<p.look.y;
+    let speed = (9.65-10.3*exp(-0.6*d))*p.spectrum.w*select(1.0,0.83,ice);
+    let life = p.span.z/speed;
+    let phase = min((f32(id)+unit(seed+2u))/f32(p.counts.x),0.99999994);
+    let frame = p.counts.z-1u;
+    let step = u32((p.low.w/life)*4294967296.0);
+    let offset = u32(phase*4294967296.0);
+    let first = step*frame+offset;
+    let last = first+step;
+    let cycle = cycle_number(frame,step,first<offset);
+    let age = f32(first)*(life/4294967296.0);
+    let close = f32(last)*(life/4294967296.0);
+    let f = launch(seed,phase,cycle,d,speed,f32(ice));
+    // Even the fastest supported drop takes >1 frame to cross the tile.
+    // Split (open,close] at the floor and include t=0 on the successor.
+    if(last<first) {
+        let mask = expose(5u*id,f,life,age,life,close,false,0u);
+        let next = launch(seed,phase,cycle+1u,d,speed,f32(ice));
+        return expose(5u*id,next,life,0.0,close,0.0,true,mask);
+    }
+    return expose(5u*id,f,life,age,close,0.0,frame==0u && first==0u,0u);
 }
 
 // Stable compaction. The mask records populated lanes; the upper bits

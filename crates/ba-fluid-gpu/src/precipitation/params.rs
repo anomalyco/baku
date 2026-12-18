@@ -36,13 +36,13 @@ impl Params {
             1.
         };
         // Freeze a single quadrature constant per shot. Each stream hits
-        // at v/H Hz, carrying 100 D^3 integer units. Preserve the expected
+        // at v/H Hz, carrying 64 D^3 integer units. Preserve the expected
         // unobstructed water flux when changing the sampling budget.
         let moment: f64 = (0..256)
             .map(|i| {
                 let q = (i as f64 + 0.5) / 256.;
                 let d = f64::from(c.min_mm) - (1. - q * f64::from(tail)).ln() / f64::from(lambda);
-                d.powi(3) * 100. * (9.65 - 10.3 * (-0.6 * d).exp())
+                d.powi(3) * 64. * (9.65 - 10.3 * (-0.6 * d).exp())
             })
             .sum::<f64>()
             / 256.;

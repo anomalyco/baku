@@ -439,6 +439,18 @@ impl RainConfig {
         }
         if let Some(f) = &self.thin_film {
             validate_sheet(f.capillary.as_ref())?;
+            // One initial tile plus the maximum number of X and Y
+            // crossings before the slowest stream reaches the ground.
+            let span = hi - lo;
+            let slow = (9.65 - 10.3 * (-0.6 * self.min_mm).exp())
+                * if self.sleet > 0. { 0.83 } else { 1. };
+            let drift = (Vec2::from(self.wind).abs() * (1. + 0.5 * self.shear.abs())
+                + Vec2::splat(self.gust))
+                * (span.z / slow);
+            require(
+                (drift / span.truncate()).ceil().element_sum() <= 62.,
+                "thin_film needs a wider horizontal tile or less wind for this height",
+            )?;
             require(
                 orthonormal(f.tangent_u, f.tangent_v) && f.width_m <= 500. && f.height_m <= 500.,
                 "thin_film needs orthonormal tangents and dimensions at most 500 m",

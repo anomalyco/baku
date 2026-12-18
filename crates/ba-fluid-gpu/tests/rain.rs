@@ -96,7 +96,9 @@ fn terminal_speed_width_and_shutter_endpoints() {
             assert!(s.head[2] >= -1e-5 && s.head[2] < s.tail[2]);
             if ice == 0. {
                 assert!((s.head[3] - width).abs() < 1e-7);
-                if s.head[2] > 0.001 {
+                // Birth at the ceiling and impact at the floor each clip
+                // the time the drop actually spent in the open shutter.
+                if s.head[2] > 0.001 && s.tail[2] < 7.9999 {
                     let delta = Vec3::from_slice(&s.head) - Vec3::from_slice(&s.tail);
                     let expected = Vec3::new(2., -1., -speed) / 48.;
                     assert!(delta.distance(expected) < 0.0005, "{s:?}");
@@ -255,4 +257,62 @@ fn cancellation_never_seals_and_unrelated_files_survive() {
     fs::write(&keep, b"keep").unwrap();
     assert!(RainSequence::bake(&cfg, 1, 3, dir, || false).is_err());
     assert_eq!(fs::read(keep).unwrap(), b"keep");
+}
+
+#[test]
+fn periodic_flights_cover_the_whole_shutter_and_cross_upwind_images() {
+    let _device = GpuContext::acquire().unwrap();
+    let mut request = json!({
+        "domain_min":[0,0,0],"domain_max":[1,1,1],"wind":[0,12],"gust":0,
+        "shear":0, "splash":0, "drops":4096, "fps":12, "min_mm":2, "max_mm":2,
+        "rate_mm_hr":90,"shutter_angle":360
+    });
+    let sample = |r: &serde_json::Value, n| {
+        PrecipitationField::new(RainConfig::resolve(r).unwrap())
+            .unwrap()
+            .frame(n)
+            .unwrap()
+    };
+    let shot = sample(&request, 1_048_574);
+    let mut bins = [0u32; 256];
+    for s in &shot.streaks {
+        bins[((s.head[2] * 256.) as usize).min(255)] += 1;
+    }
+    // A million-frame f32 clock collapses this to 16 occupied bins.
+    assert!(bins.iter().all(|&n| n > 0));
+    assert!(shot.streaks.len() > 6000);
+    request["shallow_water"] = json!({
+        "origin_xy":[0,0],"size_xy":[1,1],"surface_z":0.999,
+        "base_depth_m":0.002,"resolution":[16,16],"sponge_border":false
+    });
+    let collected = sample(&request, 2);
+    let added = collected.water[..256]
+        .iter()
+        .map(|s| f64::from(s[0] - 0.002))
+        .sum::<f64>()
+        / 256.;
+    let expected = 90. / 3_600_000. * (2. / 12.);
+    assert!(
+        (added / expected - 1.).abs() < 0.02,
+        "ceiling collector: {added} vs {expected}"
+    );
+    request["shallow_water"] = json!(null);
+    request["thin_film"] = json!({
+        "origin":[0,0,0],"width_m":1,"height_m":1,"resolution":[16,16],"open_bottom":false
+    });
+    let wrapped = sample(&request, 2);
+    let film = wrapped.film[..256]
+        .iter()
+        .map(|s| f64::from(s[0]))
+        .sum::<f64>()
+        / 256.;
+    assert!(
+        (film / expected - 1.).abs() < 0.04,
+        "upwind film: {film} vs {expected}"
+    );
+    request["canopies"] = json!([{"min":[0,0],"max":[1,1],"height":1}]);
+    request["splash"] = json!(1);
+    let roof = sample(&request, 1);
+    assert!(roof.film[..256].iter().all(|s| s[0] == 0.));
+    assert!(!roof.streaks.is_empty() && roof.streaks.iter().all(|s| s.motion[3] >= 2.));
 }
