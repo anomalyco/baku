@@ -305,25 +305,14 @@ pub fn restore(
             )
         })?;
     verify_digest(fields, &loaded, &restored)?;
-    state.access = fields
+    let access = fields
         .get("scene_access")
         .cloned()
         .map(serde_json::from_value)
         .transpose()
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
-    if !state.access.read_only
-        && let Some(source) = &state.loaded_source
-        && let Some(scene) =
-            ba_edit::lineage::Scene::find(&source.source).map_err(|e| e.to_string())?
-    {
-        let (report, lease) = scene
-            .checkout(&state.session_id, None, false)
-            .map_err(|e| e.to_string())?;
-        state.access.lease = lease;
-        state.access.read_only = report["read_only"] == true;
-        state.access.stale = report["stale_scene"]["canonical"].as_str().map(Into::into);
-    }
+    state.restore_access(access);
     Ok(())
 }
 

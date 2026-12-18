@@ -16,6 +16,8 @@ pub const SNAPSHOTS_DIR: &str = "snapshots";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotMeta {
     #[serde(default)]
+    pub(crate) access: SceneAccess,
+    #[serde(default)]
     pub(crate) loaded_source: Option<LoadedSource>,
     pub name: String,
     pub path: PathBuf,
@@ -46,7 +48,7 @@ pub(crate) struct LoadedSource {
     pub hash: String,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct SceneAccess {
     #[serde(skip)]
     pub lease: Option<std::sync::Arc<ba_edit::lineage::EditLease>>,
@@ -114,6 +116,30 @@ pub fn session_dir(scratch: &std::path::Path, session_id: &str) -> PathBuf {
 }
 
 impl SessionState {
+    // Restore the actual scene even if its former file disappeared, changed
+    // in place, or is being edited elsewhere. Only reattach a verified lease.
+    pub(crate) fn restore_access(&mut self, mut access: SceneAccess) {
+        let previous = self.access.lease.take();
+        if !access.read_only
+            && let Some(source) = &self.loaded_source
+        {
+            access.read_only = true;
+            if let Ok(Some(scene)) = ba_edit::lineage::Scene::find(&source.source)
+                && let Ok((report, lease)) = scene.checkout_loaded(
+                    &self.session_id,
+                    previous.as_ref(),
+                    false,
+                    Some(&source.hash),
+                )
+            {
+                access.read_only = lease.is_none();
+                access.stale = report["stale_scene"]["canonical"].as_str().map(Into::into);
+                access.lease = lease;
+            }
+        }
+        self.access = access;
+    }
+
     /// Compare before and after a dispatch to invalidate playback on ordinary scene writes too.
     pub fn producer_generation(&self) -> u64 {
         self.producer_generation
@@ -328,6 +354,7 @@ impl SessionState {
                 "objects": snapshot.objects,
                 "freestyle_scripts_trusted": snapshot.freestyle_scripts_trusted,
                 "loaded_source":snapshot.loaded_source,
+                "scene_access":snapshot.access,
                 "digest": digest_rows(&snapshot.id_digest),
                 "file_seq": snapshot.file_seq,
             }));
@@ -441,6 +468,13 @@ impl SessionState {
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 id_digest: digest_from_rows(&name, row.get("digest"))?,
+                access: row
+                    .get("scene_access")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or_default(),
                 loaded_source: row
                     .get("loaded_source")
                     .cloned()
@@ -883,6 +917,7 @@ mod tests {
             objects: 2,
             freestyle_scripts_trusted: state.freestyle_scripts_trusted,
             loaded_source: state.loaded_source.clone(),
+            access: state.access.clone(),
             id_digest,
             file_seq: 0,
         }
@@ -894,6 +929,7 @@ mod tests {
         let target_root = TempDir::new("snap-load");
         let session = "teartest-snapshot-park";
         let mut state = state_in(source_root.path(), session);
+        state.access.read_only = true;
         let first_bytes = b"BLENDER-first\x00\xff".to_vec();
         let second_bytes = b"BLENDER-second".to_vec();
         let first = snapshot(
@@ -954,6 +990,7 @@ mod tests {
         assert_eq!(restored.snapshot_seq, 2);
         assert_eq!(restored.current_snapshot.as_deref(), Some("snap-0002"));
         let loaded = &restored.snapshots["snap-0001"];
+        assert!(loaded.access.read_only);
         assert_eq!(loaded.parent, None);
         assert_eq!(loaded.note, "base");
         assert_eq!(loaded.created_at, 1000.5);
@@ -1066,6 +1103,7 @@ mod tests {
                 objects: 0,
                 freestyle_scripts_trusted: false,
                 loaded_source: None,
+                access: SceneAccess::default(),
                 id_digest: BTreeMap::new(),
                 file_seq: 0,
             },

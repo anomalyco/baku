@@ -1933,6 +1933,7 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
             if matches!(
                 (spec.name.as_str(), key.as_str()),
                 ("script.run", "rollback")
+                    | ("session.open", "read_only")
                     | ("render.frame" | "render.sequence", "strict_warnings")
             ) {
                 assert!(props.get(&key).is_none());

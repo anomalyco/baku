@@ -96,17 +96,30 @@ impl Scene {
         current: Option<&Arc<EditLease>>,
         read_only: bool,
     ) -> Result<(Value, Option<Arc<EditLease>>)> {
+        self.checkout_loaded(session, current, read_only, None)
+    }
+
+    pub fn checkout_loaded(
+        &self,
+        session: &str,
+        current: Option<&Arc<EditLease>>,
+        read_only: bool,
+        loaded: Option<&str>,
+    ) -> Result<(Value, Option<Arc<EditLease>>)> {
         let _guard = lock(&self.project)?;
         let index = read(&self.project)?;
         // Fail on a busy shot before hashing a potentially huge scene or its caches.
-        let historical = index
-            .get(&self.shot)
-            .is_some_and(|s| s.current.path != self.name);
+        let historical = index.get(&self.shot).is_some_and(|s| {
+            s.current.path != self.name || loaded.is_some_and(|h| h != s.current.blake3)
+        });
         let mut lease = (!read_only && !historical)
             .then(|| self.reserve(session, current))
             .transpose()?;
-        let mut report = self.inspect(&index, None, None)?;
-        if read_only || report.get("stale_scene").is_some() {
+        let mut report = self.inspect(&index, loaded, None)?;
+        if read_only
+            || report.get("stale_scene").is_some()
+            || loaded.is_some_and(|h| report["blake3"] != h)
+        {
             report["read_only"] = json!(true);
             lease = None;
         }

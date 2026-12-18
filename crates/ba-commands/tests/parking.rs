@@ -107,6 +107,64 @@ fn key(code: &str, name: &str) -> (String, String) {
 }
 
 #[test]
+fn shot_restore_keeps_readers_and_recovers_parked_work_without_stealing() {
+    use ba_edit::lineage::Scene;
+    shared_engine(|eng| {
+        let temp = tempfile::tempdir().unwrap();
+        let project = ba_edit::Project::open(temp.path()).unwrap();
+        project.init(ba_edit::Timeline::default()).unwrap();
+        let root = project.directory();
+        let first = root.join("shots/one/a.blend");
+        let second = root.join("shots/two/b.blend");
+        let mut s = Session::new(eng, "teartest-shot");
+        s.ok("session.save", json!({"path":first}));
+        s.ok("snapshot.save", json!({"name":"author"}));
+        s.ok("session.save", json!({"path":second}));
+        let one = Scene::find(&first).unwrap().unwrap();
+        let two = Scene::find(&second).unwrap().unwrap();
+        let writer = one.checkout("other", None, false).unwrap();
+        s.ok("snapshot.restore", json!({"name":"author"}));
+        assert_eq!(s.info()["read_only"], true);
+        assert!(two.checkout("other", None, false).unwrap().1.is_some());
+        drop(writer);
+        assert!(s.call("session.save", json!({"path":first})).is_err());
+        s.ok("session.open", json!({"path":first,"read_only":true}));
+        s.ok("snapshot.save", json!({"name":"review"}));
+        s.ok("session.reset", json!({}));
+        s.ok("snapshot.restore", json!({"name":"review"}));
+        assert!(s.call("session.save", json!({"path":first})).is_err());
+
+        s.ok("session.open", json!({"path":first}));
+        s.run("C.scene.frame_end=77");
+        let dir = epoch(root, "park");
+        let meta = s.save(&dir).unwrap();
+        drop(s);
+        let writer = one.checkout("other", None, false).unwrap();
+        let resume = || {
+            let mut restored = Session::new(eng, "teartest-shot");
+            restored.restore(&dir, &meta).unwrap();
+            assert_eq!(restored.info()["read_only"], true);
+            assert_eq!(restored.run("return C.scene.frame_end"), 77);
+            assert!(
+                restored
+                    .call("session.save", json!({"path":first}))
+                    .is_err()
+            );
+        };
+        resume();
+        drop(writer);
+        let mut b = Session::new(eng, "teartest-new-author");
+        b.ok("session.open", json!({"path":first}));
+        b.run("C.scene.frame_end=88");
+        b.ok("session.save", json!({"path":first}));
+        drop(b);
+        resume();
+        std::fs::remove_file(&first).unwrap();
+        resume();
+    });
+}
+
+#[test]
 fn an_unsaved_scene_round_trips_and_keeps_editing() {
     shared_engine(|eng| {
         let root = temp_dir("unsaved");

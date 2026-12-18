@@ -293,6 +293,12 @@ pub fn save(
             // engine.freestyle_set_allow_scripts instead of inheriting the process's current bit.
             freestyle_scripts_trusted: state.freestyle_scripts_trusted,
             loaded_source: state.loaded_source.clone(),
+            // A snapshot retains policy, never ownership of an inactive shot.
+            access: crate::state::SceneAccess {
+                read_only: state.access.read_only,
+                stale: state.access.stale.clone(),
+                lease: None,
+            },
             id_digest,
             file_seq: state.files.next_seq(),
         },
@@ -377,6 +383,7 @@ fn restore_to(
     if let Some(source) = &mut state.loaded_source {
         source.file = prev_fp.clone().into();
     }
+    state.restore_access(state.snapshots[name].access.clone());
     engine.freestyle_set_allow_scripts(trusted);
 
     state.current_snapshot = Some(name.to_string());
@@ -391,6 +398,9 @@ fn restore_to(
         "object_count": objects,
         "elapsed_ms": (restore_ms * 100.0).round() / 100.0,
     });
+    if state.access.read_only {
+        out["read_only"] = json!(true);
+    }
     if !files.is_empty() {
         out["files"] = files.to_json();
     }
