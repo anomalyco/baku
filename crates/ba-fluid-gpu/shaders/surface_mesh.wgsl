@@ -43,8 +43,15 @@ fn cap_height(volume: f32, radius: f32) -> f32 {
     return h * 0.001;
 }
 
-fn mesh_cap(body: vec4<f32>, first: u32, sides: u32, rings: u32, lane: u32) {
+fn mesh_cap(body: vec4<f32>, velocity:vec2<f32>, first: u32, sides: u32, rings: u32, lane: u32) {
     let base = chart(body.xy);
+    // Stretch a running meniscus along its actual tangent velocity. The
+    // reciprocal lateral scale keeps the Jacobian and cap volume unchanged.
+    let flow = mesh_metric(base,velocity);
+    let speed = length(flow);
+    let axis = flow / max(speed,1e-8);
+    let stretch_flow = 1.0 + 0.42*smoothstep(0.0,0.23,speed);
+    let diff = stretch_flow-1.0/stretch_flow;
     let h = cap_height(body.z, body.w);
     let twice_r = (body.w * body.w + h * h) / h;
     let max_half_angle = atan2(h, body.w);
@@ -63,11 +70,14 @@ fn mesh_cap(body: vec4<f32>, first: u32, sides: u32, rings: u32, lane: u32) {
         let c = cos(half_theta);
         let rho = select(twice_r * s * c, body.w, ring == rings);
         let z = CAP_BASE + select(h - twice_r * s * s, 0.0, ring == rings);
-        let b = chart(body.xy + mesh_uv(base, radial * rho));
+        let along = axis * (dot(axis,radial)*diff);
+        let displaced = radial/stretch_flow + along;
+        let gradient = radial*stretch_flow - along;
+        let b = chart(body.xy + mesh_uv(base, displaced * rho));
         let pos = b.origin + z * b.normal;
         // A normal lift changes the circumferential metric on a cylinder.
         let stretch = max(1.0 - chart_params.origin.w * z, 0.001);
-        let tangent = b.u * (radial.x / stretch) + b.v * radial.y;
+        let tangent = b.u * (gradient.x / stretch) + b.v * gradient.y;
         let n = b.normal * (1.0 - 2.0 * s * s) + tangent * (2.0 * s * c);
         let i = first + 1u + k;
         mesh_vertex(i, pos, n, 0.0);
@@ -170,7 +180,7 @@ fn mesh_drops(@builtin(workgroup_id) group_id: vec3<u32>,
     var first = job.x;
     if (job.y > 0u) {
         let rings = (job.y + 3u) / 4u;
-        mesh_cap(bead.body, first, job.y, rings, lane);
+        mesh_cap(bead.body, bead.motion.xy, first, job.y, rings, lane);
         first += 2u + (rings + 1u) * job.y;
     }
     let wipe = mesh_info.z > 0u && (job.z > 0u || bead.history.z > 0.0)

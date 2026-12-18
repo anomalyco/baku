@@ -166,6 +166,13 @@ fn bin_position(uv: vec2<f32>) -> vec3<f32> {
 
 fn bucket(cell: vec3<i32>) -> u32 {
     let q = bitcast<vec3<u32>>(cell);
+    // A plane and an unrolled cylinder have a dense, bounded address
+    // space. Row-major buckets preserve locality; masking only aliases
+    // bins on extremely elongated panes. Narrow phase still checks XYZ.
+    if (chart_params.grid.x == 0.0) {
+        let stride = u32(p.extent.x*p.forcing.w)+1u;
+        return (q.y*stride+q.x) & (p.bins.x-1u);
+    }
     let h = (q.x * 73856093u) ^ (q.y * 19349663u) ^ (q.z * 83492791u);
     return scramble(h) & (p.bins.x - 1u);
 }

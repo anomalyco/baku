@@ -295,10 +295,19 @@ impl PrecipitationField {
             enc.clear_buffer(&self.hits, 0, None);
         }
         let [x, y, u, v] = self.params.dims;
-        for (i, items) in [self.config.drops, 1, self.config.drops.max(x * y + u * v)]
-            .into_iter()
-            .enumerate()
+        let visible = self.params.modes[2] != 0;
+        let streams = if visible { self.config.drops } else { 0 };
+        for (i, items) in [
+            self.config.drops,
+            u32::from(visible),
+            streams.max(x * y + u * v),
+        ]
+        .into_iter()
+        .enumerate()
         {
+            if items == 0 && self.clock.is_none() {
+                continue;
+            }
             let desc = self
                 .clock
                 .as_ref()

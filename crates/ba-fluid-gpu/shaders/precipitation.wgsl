@@ -329,6 +329,9 @@ fn emit(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_i
     let id = gid.x;
     var mask = 0u;
     if(id < p.counts.x){mask = generate(id);}
+    // A hidden/priming frame still produces all receiver hits but has
+    // no camera stream to scan. This branch is uniform within the group.
+    if(p.modes.z==0u){return;}
     let count = countOneBits(mask);
     let rank = inclusive(lane,count);
     if(id < p.counts.x){atomicStore(&totals[2u+id],mask|((rank-count)<<5u));}
@@ -371,7 +374,7 @@ fn scatter(id:u32){
 @compute @workgroup_size(128)
 fn resolve(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
     let i = gid.x + gid.y*128u*groups.x;
-    if(i<p.counts.x){scatter(i);}
+    if(p.modes.z!=0u && i<p.counts.x){scatter(i);}
     let water_count = p.dims.x*p.dims.y;
     let film = i>=water_count;
     let dims = select(p.dims.xy,p.dims.zw,film);

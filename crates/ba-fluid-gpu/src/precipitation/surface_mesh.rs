@@ -53,10 +53,10 @@ impl Patch {
     fn new(first: u32, bead: &Bead, detail: u32, dense: bool) -> Self {
         let sides = if bead.body[2] == 0. {
             0
-        } else if dense && detail <= 24 && bead.body[3] < 0.00045 {
-            (detail / 2).max(8)
-        } else if dense && detail <= 24 && bead.body[3] < 0.0009 {
-            (detail * 3 / 4).max(8)
+        } else if dense && detail <= 24 && bead.body[3] < 0.00065 {
+            (detail / 2).max(6)
+        } else if dense && detail <= 24 && bead.body[3] < 0.0015 {
+            (detail * 2 / 3).max(8)
         } else {
             detail
         };
@@ -233,6 +233,7 @@ impl DropletMesher {
         let [nx, ny] = self.pane;
         let pane_vertices = nx * ny;
         let mut vertices = pane_vertices;
+        let mut patches = Vec::with_capacity(beads.len());
         let mut triangles = 2 * nx.saturating_sub(1) * ny.saturating_sub(1);
         let patch = |first, b| Patch::new(first, b, self.detail, self.capacity >= 2048);
         // Preflight all actual emitting slots before allocating any frame
@@ -249,9 +250,10 @@ impl DropletMesher {
                     "invalid surface bead record".into(),
                 ));
             }
-            let p = patch(0, bead);
+            let p = patch(vertices - pane_vertices, bead);
             vertices += p.vertices();
             triangles += p.triangles();
+            patches.push(p);
         }
         if vertices > MAX_VERTICES {
             return Err(FluidError::BufferOverflow {
@@ -279,15 +281,7 @@ impl DropletMesher {
             });
         }
 
-        let mut offset = 0;
-        let patches: Vec<_> = beads
-            .iter()
-            .map(|b| {
-                let p = patch(offset, b);
-                offset += p.vertices();
-                p
-            })
-            .collect();
+        let offset = vertices - pane_vertices;
         let device = &self.ctx.device;
         let upload = |name, contents: &[u8], usage| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
