@@ -34,6 +34,15 @@ pub(super) struct Client<'a> {
     pub(super) key: &'a str,
 }
 
+/// A missing response can be a delayed index. A terminal response has
+/// positively identified both the instance and our launch marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Presence {
+    Live,
+    Terminal,
+    Missing,
+}
+
 type Checks = BTreeMap<String, Value>;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -782,12 +791,16 @@ impl Adapter {
         namespace: &str,
         id: &str,
         tag: &str,
-    ) -> Result<bool> {
+    ) -> Result<Presence> {
         if code == 404 {
-            return Ok(false);
+            return Ok(Presence::Missing);
         }
         ensure!(code == 200 && self.resource.id(row)? == id, BAD_OWNER);
-        self.resource.live(row, namespace, tag)
+        Ok(if self.resource.live(row, namespace, tag)? {
+            Presence::Live
+        } else {
+            Presence::Terminal
+        })
     }
 }
 
@@ -822,7 +835,7 @@ impl Client<'_> {
         quote.rate(&response, preset)
     }
 
-    pub(super) fn create(&self, launch: &Launch<'_>) -> Result<String> {
+    pub(super) fn create(&self, launch: &Launch<'_>) -> Result<(String, bool)> {
         self.adapter.check_preset(launch.preset, launch.namespace)?;
         let create = &self.adapter.create;
         let path = route(&create.path, &[("{namespace}", launch.namespace)])?;
@@ -833,7 +846,7 @@ impl Client<'_> {
             matches!(code, 200..=202),
             "provider did not confirm creation"
         );
-        self.adapter.created(&row, launch)
+        Ok((self.adapter.created(&row, launch)?, create.echo.is_some()))
     }
 
     pub(super) fn list(&self, namespace: &str, tag: &str) -> Result<Vec<String>> {
@@ -846,7 +859,7 @@ impl Client<'_> {
         self.adapter.discovered(&response, namespace, tag)
     }
 
-    pub(super) fn status(&self, namespace: &str, id: &str, tag: &str) -> Result<bool> {
+    pub(super) fn status(&self, namespace: &str, id: &str, tag: &str) -> Result<Presence> {
         ensure!(identifier(id), BAD_OWNER);
         let path = route(
             &self.adapter.status,
@@ -1075,7 +1088,10 @@ mod tests {
 
         let row = json!({"id":"job","labels":{"baku":TAG},"flavor":"l40sx1",
                          "owner":{"name":"studio"},"status":{"stage":"COMPLETED"}});
-        assert!(!a.inspected(200, &row, "studio", "job", TAG).unwrap());
+        assert_eq!(
+            a.inspected(200, &row, "studio", "job", TAG).unwrap(),
+            Presence::Terminal
+        );
         assert!(a.inspected(200, &row, "studio", "another", TAG).is_err());
         assert!(a.inspected(200, &row, "other", "job", TAG).is_err());
         assert!(a.inspected(200, &row, "studio", "job", "ba-").is_err());
@@ -1083,9 +1099,10 @@ mod tests {
             a.inspected(409, &Value::Null, "studio", "job", TAG)
                 .is_err()
         );
-        assert!(
-            !a.inspected(404, &Value::Null, "studio", "job", TAG)
-                .unwrap()
+        assert_eq!(
+            a.inspected(404, &Value::Null, "studio", "job", TAG)
+                .unwrap(),
+            Presence::Missing
         );
     }
 

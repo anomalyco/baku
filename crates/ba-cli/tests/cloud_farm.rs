@@ -403,7 +403,16 @@ fn provider_contracts_and_lost_creates() -> Result<()> {
             reuse["created"] == 0 && reuse["reused"] == 1 && reuse["invites"] == up["invites"],
             "up failed to reuse a ready lane"
         );
-        if api == Api::Shadeform {
+        if api == Api::Runpod {
+            t.server.missing_detail(true)?;
+            t.invoke(DOWN, false)?;
+            ensure!(
+                t.server.counts()?.deletes == 0 && t.status()?["instances"][0]["retiring"] == true,
+                "a contradictory detail 404 released a listed live pod"
+            );
+            t.server.missing_detail(false)?;
+            t.ok(RECONCILE)?;
+        } else if api == Api::Shadeform {
             t.server.conflict(true)?;
             t.invoke(DOWN, false)?;
             ensure!(
@@ -416,10 +425,8 @@ fn provider_contracts_and_lost_creates() -> Result<()> {
             t.ok(DOWN)?;
         }
         t.wait_deleted(1)?;
-        let runtime = t.home.path().join("r");
-        until(15, "previous home still draining", || {
-            Ok(ba_supervisor::farm::upgrade::watch(&runtime)?.is_none())
-        })?;
+        // Deliberately no wait for the retiring broker. The next invite
+        // must survive the final revoke / iroh shutdown race.
 
         // The vendor committed the POST, then lost the connection. Its first
         // listing is incomplete due to indexing delay. No second create is safe.
@@ -484,6 +491,15 @@ fn budget_and_idle_reaping() -> Result<()> {
             .as_str()
             .is_some_and(|s| s.contains("--max-usd")),
         "expected an explicit budget rejection"
+    );
+    let mut impossible = args;
+    *impossible.last_mut().unwrap() = "33";
+    let rejected = t.invoke(&impossible, false)?;
+    ensure!(
+        rejected["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("32 machines")),
+        "exceeded broker capacity"
     );
     let mut excess = args;
     *excess.last_mut().unwrap() = "3";

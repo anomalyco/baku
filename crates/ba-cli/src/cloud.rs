@@ -235,8 +235,9 @@ impl Selection {
         };
         f.finish()?;
         ensure!(
-            (1..=32).contains(&result.count),
-            "expected 1 to 32 machines"
+            (1..=ba_protocol::farm::MAX_PEERS as u32).contains(&result.count),
+            "expected 1 to {} machines",
+            ba_protocol::farm::MAX_PEERS
         );
         Ok(result)
     }

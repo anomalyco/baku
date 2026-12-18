@@ -2,7 +2,7 @@
 //! that billing has stopped. Failed cleanup leaves a durable, non-reusable liability.
 use super::{
     Config, Globals, Launch, Selection,
-    adapter::Client,
+    adapter::{Client, Presence},
     billing::{Instance, Plan, Request, Store},
     key, micro, registry,
 };
@@ -22,8 +22,14 @@ use std::{
 
 const BOOT_S: u64 = 300;
 
+// Resolve the installation before replacing the filename: on macOS the
+// user's bin directory can contain a symlink to `ba` alone.
+fn installed() -> Result<std::path::PathBuf> {
+    Ok(std::env::current_exe()?.canonicalize()?)
+}
+
 fn admin(g: &Globals, args: &[&str]) -> Result<String> {
-    let mut cmd = Command::new(std::env::current_exe()?.with_file_name(if cfg!(windows) {
+    let mut cmd = Command::new(installed()?.with_file_name(if cfg!(windows) {
         "ba-daemon.exe"
     } else {
         "ba-daemon"
@@ -56,6 +62,21 @@ struct Invite {
     token: String,
 }
 
+/// Hold all the necessary grant slots before sending the first paid POST.
+/// Until an intent is durable, roll back unused invitations locally.
+struct Batch<'a> {
+    globals: &'a Globals,
+    pending: Vec<Invite>,
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        for ticket in &self.pending {
+            let _ = admin(self.globals, &["revoke", &ticket.id]);
+        }
+    }
+}
+
 fn invite(g: &Globals, session: &str, lifetime: u64) -> Result<Invite> {
     let text = admin(g, &["invite", session, &lifetime.to_string()])?;
     let ticket: Invite =
@@ -69,7 +90,7 @@ fn invite(g: &Globals, session: &str, lifetime: u64) -> Result<Invite> {
 
 pub(super) fn permit(g: &Globals, ids: &str) -> Result<String> {
     ensure!(
-        ids.len() <= 64 * 33 && ids.split(',').all(hex_id),
+        ids.len() <= ba_protocol::farm::MAX_PEERS * 33 && ids.split(',').all(hex_id),
         "expected public invite ID(s)"
     );
     let id = admin(g, &["permit", &g.session_name(), ids])?;
@@ -175,6 +196,17 @@ pub(super) fn estimate(g: &Globals, s: &Selection) -> Result<Value> {
 
 /// Reconfirm exact ownership even for an ID returned by a create. A 409 while starting
 /// or an asynchronous cancel does not free the reservation.
+fn settled(status: Presence, listed: bool, observed: bool, age: u64) -> bool {
+    // A positive list result and a missing detail are contradictory. An
+    // asynchronous receipt may also predate both indexes for up to BOOT_S.
+    !listed
+        && match status {
+            Presence::Live => false,
+            Presence::Terminal => true,
+            Presence::Missing => observed || age >= BOOT_S,
+        }
+}
+
 fn destroy(c: &Config, store: &mut Store, row: &Instance) -> Result<bool> {
     let api = api(c)?;
     let ns = &c.namespace;
@@ -184,6 +216,7 @@ fn destroy(c: &Config, store: &mut Store, row: &Instance) -> Result<bool> {
     // the complete list is available to rule out a second matching instance.
     let complete = listing.is_ok();
     let mut ids = listing.unwrap_or_default();
+    let listed = ids.len();
     if let Some(id) = &row.id
         && !ids.contains(id)
     {
@@ -192,11 +225,14 @@ fn destroy(c: &Config, store: &mut Store, row: &Instance) -> Result<bool> {
     if ids.is_empty() {
         // No acknowledgement: an eventually consistent list may miss the instance.
         // Never replay the POST or substitute a different launch.
-        return Ok(false);
+        // With no acknowledgement at all retain the full charge through
+        // the provider deadline and stop allowance, even if a list is empty.
+        return Ok(complete && now_secs() >= row.expires_at.saturating_add(120));
     }
     let mut done = complete;
-    for id in ids {
-        if api.status(ns, &id, &row.tag)? {
+    for (index, id) in ids.into_iter().enumerate() {
+        let status = api.status(ns, &id, &row.tag)?;
+        if status == Presence::Live {
             if row.id.is_none() || !row.observed_live {
                 ensure!(!id.contains(key(&c.api_key_env)?), "invalid recovered ID");
                 let entry = store
@@ -217,12 +253,20 @@ fn destroy(c: &Config, store: &mut Store, row: &Instance) -> Result<bool> {
                 store.save()?;
             }
             api.terminate(ns, &id)?;
-            done &= !api.status(ns, &id, &row.tag)?;
-        } else if !row.observed_live {
-            // A create acknowledgement and a 404 without any positive read
-            // could still be a launch awaiting indexing. Quarantine it.
-            done = false;
+            done &= api.status(ns, &id, &row.tag)? != Presence::Live;
+        } else {
+            done &= settled(
+                status,
+                index < listed,
+                row.observed_live,
+                now_secs().saturating_sub(row.started_at),
+            );
         }
+    }
+    if done && listed > 0 {
+        // A detail 404 immediately after DELETE is not enough if the provider
+        // still advertises a live instance with the same ownership marker.
+        done = api.list(ns, &row.tag)?.is_empty();
     }
     Ok(done)
 }
@@ -286,7 +330,7 @@ fn reconcile(g: &Globals, store: &mut Store, c: &Config, all: bool, live: bool) 
             && let Some(id) = &row.id
         {
             match api(c)?.status(&c.namespace, id, &row.tag) {
-                Ok(true) => {
+                Ok(Presence::Live) => {
                     if !row.observed_live {
                         let entry = store
                             .ledger
@@ -298,10 +342,12 @@ fn reconcile(g: &Globals, store: &mut Store, c: &Config, all: bool, live: bool) 
                         store.save()?;
                     }
                 }
-                Ok(false) if !row.observed_live && now.saturating_sub(row.started_at) < BOOT_S => {
+                Ok(Presence::Missing)
+                    if !row.observed_live && now.saturating_sub(row.started_at) < BOOT_S =>
+                {
                     failed = true
                 }
-                Ok(false) => remove = true,
+                Ok(Presence::Missing | Presence::Terminal) => remove = true,
                 Err(_) => failed = true,
             }
         }
@@ -335,7 +381,7 @@ pub(super) fn control(g: &Globals, name: &str, verb: &str) -> Result<Value> {
 /// Reaper handshake precedes any create. We hold the ledger until the new watcher is
 /// running or confirms a current owner. An owner exits under that same ledger lock.
 fn start_watcher(g: &Globals, name: &str, c: &Config) -> Result<()> {
-    let mut cmd = Command::new(std::env::current_exe()?);
+    let mut cmd = Command::new(installed()?);
     cmd.env_clear();
     for var in [
         "HOME",
@@ -508,14 +554,27 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
         lease.keep = req.keep_warm_s;
         let plan = store.ledger.plan(policy, req)?;
         let api = api(&c)?;
+        let mut batch = Batch {
+            globals: g,
+            pending: Vec::new(),
+        };
         for _ in 0..count {
+            batch
+                .pending
+                .push(invite(g, &session, policy.max_lifetime_s)?);
+        }
+        batch.pending.reverse();
+        while let Some(ticket) = batch.pending.last() {
             let quote = api.quote(preset, &c.namespace)?;
             ensure!(
                 quote != 0 && quote <= req.rate_micro,
                 "live quote {quote} micro-USD/h exceeds preset ceiling {} micro-USD/h",
                 req.rate_micro
             );
-            let ticket = invite(g, &session, policy.max_lifetime_s)?;
+            ensure!(
+                inspect(g, &ticket.id)? == "pending",
+                "grant expired during batch admission"
+            );
             let now = now_secs();
             let tag = store.ledger.reserve(
                 policy,
@@ -526,7 +585,7 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
                 },
                 &ticket.id,
             )?;
-            lease.ids.push(ticket.id);
+            lease.ids.push(ticket.id.clone());
             lease.created.push(tag.clone());
             let row = store
                 .ledger
@@ -537,6 +596,7 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
                 .claims
                 .push(claim(&store, row)?.context("machine already reserved")?);
             store.save()?;
+            let ticket = batch.pending.pop().context("missing batch invitation")?;
             let launch = Launch {
                 namespace: &c.namespace,
                 preset,
@@ -547,14 +607,16 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
                 lifetime_s: policy.max_lifetime_s,
                 budget_micro: plan.unit_micro,
             };
-            let id = api
+            let (id, observed_live) = api
                 .create(&launch)
                 .context("create unconfirmed; reserved for reconciliation")?;
             ensure!(
                 !id.contains(&ticket.token) && !id.contains(key(&c.api_key_env)?),
                 "invalid provider identity"
             );
-            store.ledger.instances.last_mut().unwrap().id = Some(id);
+            let row = store.ledger.instances.last_mut().unwrap();
+            row.id = Some(id);
+            row.observed_live = observed_live;
             store.save()?;
         }
     }
@@ -579,4 +641,18 @@ pub(super) fn acquire<'a>(g: &'a Globals, s: &'a Selection, render: bool) -> Res
     }
     lease.committed = true;
     Ok(lease)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn terminal_before_first_live_poll_and_eventually_consistent_reads() {
+        assert!(settled(Presence::Terminal, false, false, 1));
+        assert!(!settled(Presence::Missing, false, false, BOOT_S - 1));
+        assert!(settled(Presence::Missing, false, false, BOOT_S));
+        assert!(!settled(Presence::Missing, true, true, BOOT_S + 1));
+        assert!(!settled(Presence::Terminal, true, true, BOOT_S + 1));
+        assert!(!settled(Presence::Live, false, true, BOOT_S + 1));
+    }
 }

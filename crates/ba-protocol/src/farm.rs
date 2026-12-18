@@ -3,6 +3,9 @@
 use crate::CommandError;
 use serde::{Deserialize, Serialize};
 
+/// Shared upper bound for broker membership, invitations and a cloud batch.
+pub const MAX_PEERS: usize = 32;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Device {
     Cpu,

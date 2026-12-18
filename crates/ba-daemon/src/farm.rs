@@ -566,6 +566,15 @@ async fn bind_worker(
     .with_scene_quota(policy.max_scene_bytes))
 }
 
+// Once the last grant is revoked, stop advertising the retiring broker
+// before acknowledging revocation. The runtime lock fences its successor.
+fn withdraw_admin(root: &Path, requests: &mut mpsc::Receiver<admin::Request>) {
+    requests.close();
+    let path = farm::admin_path(root);
+    let _ = fs::remove_file(ipc::cap_path(&path));
+    let _ = transport::remove_endpoint(&path);
+}
+
 impl Broker {
     async fn home(mut self, trust: Trust, cap: Hash) -> Result<bool> {
         let upgrade = self.upgrade.clone();
@@ -624,13 +633,23 @@ impl Broker {
                         session,
                         lifetime_s,
                         loopback,
-                    } if *loopback == network.loopback => server.address().and_then(|addr| {
-                        let reply = invite(&home, &self.root, network, addr, session, *lifetime_s)?;
-                        // The initial activation grace no longer applies once a
-                        // short-lived cloud grant has been issued.
-                        grace = Instant::now();
-                        Ok(reply)
-                    }),
+                    } if *loopback == network.loopback => {
+                        // Endpoint activation is deliberately quick for LAN installs.
+                        // A WAN invitation must wait for a real relay rendezvous.
+                        if network.relay && !network.loopback {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(15),
+                                server.endpoint().online(),
+                            )
+                            .await;
+                        }
+                        server.address().and_then(|addr| {
+                            let reply =
+                                invite(&home, &self.root, network, addr, session, *lifetime_s)?;
+                            grace = Instant::now();
+                            Ok(reply)
+                        })
+                    }
                     Admin::Inspect { id } => Ok(Reply::State(home.invite_state(id).into())),
                     Admin::Permit { session, invites } => {
                         permit(&home, &self.root, session, invites)
@@ -658,6 +677,9 @@ impl Broker {
                     }
                     _ => Ok(Reply::Rejected),
                 };
+                if stopping {
+                    withdraw_admin(&self.root, &mut self.requests);
+                }
                 request.respond(result.unwrap_or(Reply::Rejected));
             }
             farm::publish(&self.root, &home.snapshot())?;
@@ -665,6 +687,7 @@ impl Broker {
                 break;
             }
         }
+        withdraw_admin(&self.root, &mut self.requests);
         server.shutdown().await?;
         let _ = tokio::time::timeout(Duration::from_secs(620), home.drain()).await;
         if !home.active() {

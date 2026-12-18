@@ -45,6 +45,7 @@ struct State {
     machines: Vec<Machine>,
     lose_next: bool,
     hidden: bool,
+    missing_detail: bool,
     conflict: bool,
     failure: Option<String>,
 }
@@ -132,6 +133,11 @@ impl Server {
 
     pub fn conflict(&self, on: bool) -> Result<()> {
         self.state()?.conflict = on;
+        Ok(())
+    }
+
+    pub fn missing_detail(&self, on: bool) -> Result<()> {
+        self.state()?.missing_detail = on;
         Ok(())
     }
 
@@ -249,6 +255,9 @@ impl State {
             }
             Operation::Status(id) => {
                 self.counts.statuses += 1;
+                if self.missing_detail {
+                    return Ok(Some((404, Value::Null)));
+                }
                 let machine = self
                     .machines
                     .iter()

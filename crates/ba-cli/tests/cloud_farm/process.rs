@@ -71,6 +71,8 @@ impl Node {
             use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
             builder.mode(0o700);
+            // As installed on macOS, the only link in PATH is ba itself.
+            std::os::unix::fs::symlink(executable("ba"), dir.path().join("ba"))?;
         }
         for sub in ["c/baku", "r", "s", "cache", "tmp", "locks", "roaming"] {
             builder.recursive(true).create(dir.path().join(sub))?;
@@ -100,7 +102,12 @@ impl Node {
 
     pub fn command(&self, name: &str) -> Command {
         let root = self.path();
-        let mut cmd = Command::new(executable(name));
+        let program = if cfg!(unix) && name == "ba" {
+            root.join("ba")
+        } else {
+            executable(name)
+        };
+        let mut cmd = Command::new(program);
         cmd.env_clear()
             .current_dir(root)
             .stdin(Stdio::null())

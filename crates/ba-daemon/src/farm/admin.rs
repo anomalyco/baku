@@ -144,8 +144,31 @@ fn launch(root: &Path, role: Role) -> Result<Stream> {
     let private = farm::private_dir(root)?;
     let _lock = FileLock::acquire(&private.join("start.lock"))?;
     let admin = farm::admin_path(root);
-    if let Ok(s) = ipc::connect(&admin) {
-        return Ok(s);
+    // A just-revoked broker withdraws its admin endpoint before draining
+    // iroh and releasing the identity and runtime locks. Do not race its
+    // final cleanup, or wait indefinitely for a wedged service.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if let Ok(s) = ipc::connect(&admin) {
+            return Ok(s);
+        }
+        match fs::OpenOptions::new()
+            .write(true)
+            .open(private.join("broker.lock"))
+        {
+            Ok(file) => match file.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => (),
+                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "broker still draining"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
     // A pipe can fill before the ready byte, or wait for EOF throughout
     // the broker lifetime. Read a bounded diagnostic only on startup failure.
@@ -242,7 +265,9 @@ fn permit_ids(raw: &str) -> Result<Vec<String>> {
     let mut ids = Vec::new();
     for id in raw.split(',') {
         ensure!(
-            ids.len() < 32 && cloud_id(id) && !ids.iter().any(|old| old == id),
+            ids.len() < ba_protocol::farm::MAX_PEERS
+                && cloud_id(id)
+                && !ids.iter().any(|old| old == id),
             "expected distinct full invitation IDs"
         );
         ids.push(id.to_owned());

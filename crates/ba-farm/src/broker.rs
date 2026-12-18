@@ -67,7 +67,7 @@ fn unknown_adapters_cannot_match_even_each_other() {
 
 const LOCAL: Owner = Owner::HOME;
 const MAX_RUNS: usize = 16;
-const MAX_PEERS: usize = 32;
+use ba_protocol::farm::MAX_PEERS;
 const HISTORY: usize = 8;
 
 pub(crate) struct Bundle {

@@ -91,7 +91,7 @@ impl Config {
             "the independent project cap must not exceed max_total_usd"
         );
         ensure!(
-            (1..=32).contains(&l.max_instances)
+            (1..=ba_protocol::farm::MAX_PEERS as u32).contains(&l.max_instances)
                 && (10..=86_400).contains(&l.max_lifetime_s)
                 && (1..=l.max_lifetime_s).contains(&l.idle_shutdown_s),
             "invalid instance, idle or lifetime limit"
