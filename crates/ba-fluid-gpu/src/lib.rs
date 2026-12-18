@@ -434,7 +434,7 @@ pub mod shaders {
             "capillary",
             &["drive_sheet", "sheet_laplacian", "step_sheet"],
         ),
-        ("precipitation", &["prepare", "emit", "resolve"]),
+        ("precipitation", &["emit", "prefix", "resolve"]),
     ];
 
     /// All standalone shaders as `(name, WGSL source)` pairs, in pipeline

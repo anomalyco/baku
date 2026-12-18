@@ -28,7 +28,7 @@ struct Flight {
 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage,read> roofs: array<Roof>;
-@group(0) @binding(2) var<storage,read_write> flights: array<Flight>;
+@group(0) @binding(2) var<storage,read_write> scratch: array<Streak>;
 @group(0) @binding(3) var<storage,read_write> output_rows: array<Streak>;
 @group(0) @binding(4) var<storage,read_write> deposits: array<Cell>;
 @group(0) @binding(5) var<storage,read_write> puddle: array<vec4<f32>>;
@@ -68,10 +68,6 @@ fn launch(id: u32) -> Flight {
     let origin = p.low.xyz + vec3<f32>(wrapped - velocity*age, p.span.z);
     return Flight(vec4<f32>(origin,age), vec4<f32>(velocity,-speed,lifetime),
         vec4<f32>(d,unit(key+3u),select(0.0,1.0,ice),glint));
-}
-@compute @workgroup_size(128)
-fn prepare(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x < p.counts.x) { flights[gid.x] = launch(gid.x); }
 }
 
 fn inside(x: vec2<f32>, bounds: vec4<f32>) -> bool {
@@ -174,11 +170,8 @@ fn sheltered(a:vec3<f32>, b:vec3<f32>) -> bool {
     return false;
 }
 
-@compute @workgroup_size(128)
-fn emit(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let id = gid.x;
-    if (id>=p.counts.x){return;}
-    let f = flights[id];
+fn generate(id:u32) -> u32 {
+    let f = launch(id);
     let origin = f.origin.xyz;
     let vel = f.velocity.xyz;
     let age = f.origin.w;
@@ -197,12 +190,12 @@ fn emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     if(finish>begin && !sheltered(head,origin+vel*begin)){
         streak = project(origin+vel*begin,head,vel,w*(1.0+ice),f.params.w,ice);
     }
-    output_rows[base] = streak;
-    for(var i=1u;i<=4u;i++){output_rows[base+i]=Streak();}
-    if (hit.time<=age || hit.time>close) {return;}
+    var mask=0u;
+    if(streak.head.w>0.0){scratch[base]=streak;mask=1u;}
+    if (hit.time<=age || hit.time>close) {return mask;}
     var pos = origin+vel*hit.time;
     pos.z=hit.height;
-    if (hit.layer!=3u && shaded(pos)) {return;}
+    if (hit.layer!=3u && shaded(pos)) {return mask;}
     atomicAdd(&totals[0],1u);
     var n = vec3<f32>(0.0,0.0,1.0);
     if(hit.layer==1u) {
@@ -213,7 +206,7 @@ fn emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let speed = max(-dot(n,vel),0.0);
     let weber = d*speed*speed/0.072;
-    if (weber<=40.0 || f.params.y>=p.look.z){return;}
+    if (weber<=40.0 || f.params.y>=p.look.z){return mask;}
     let u = select(vec3<f32>(1.0,0.0,0.0),p.u.xyz,hit.layer==2u);
     let v = cross(n,u);
     let age_s = close-hit.time;
@@ -228,15 +221,76 @@ fn emit(@builtin(global_invocation_id) gid: vec3<u32>) {
         let start = pos+launch_v*t-n*(4.905*t*t);
         let end = pos+launch_v*age_s-n*(4.905*age_s*age_s);
         if (!sheltered(start,end)) {
-            output_rows[base+1u+j]=project(start,end,launch_v,w*select(0.68,0.4,mist),
+            let tip=project(start,end,launch_v,w*select(0.68,0.4,mist),
                 f.params.w*0.72,select(2.0,3.0,mist));
+            if(tip.head.w>0.0){scratch[base+1u+j]=tip;mask|=2u<<j;}
         }
     }
+    return mask;
+}
+
+// Stable compaction. The mask records populated lanes; the upper bits
+// are a local exclusive offset. No global atomic append or CPU sort.
+var<workgroup> scan: array<u32,128>;
+fn inclusive(lane:u32,count:u32) -> u32 {
+    scan[lane]=count;
+    for(var stride=1u;stride<128u;stride*=2u){
+        workgroupBarrier();
+        let sum = scan[lane]+select(0u,scan[lane-min(lane,stride)],lane>=stride);
+        workgroupBarrier();
+        scan[lane]=sum;
+    }
+    return scan[lane];
 }
 
 @compute @workgroup_size(128)
+fn emit(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
+    let id = gid.x;
+    var mask = 0u;
+    if(id < p.counts.x){mask = generate(id);}
+    let count = countOneBits(mask);
+    let rank = inclusive(lane,count);
+    if(id < p.counts.x){atomicStore(&totals[2u+id],mask|((rank-count)<<5u));}
+    if(lane==127u){atomicStore(&totals[2u+p.counts.x+id/128u],rank);}
+}
+
+// Scan at most 1954 block totals in one group; each lane owns <=16.
+@compute @workgroup_size(128)
+fn prefix(@builtin(local_invocation_index) lane:u32){
+    let groups = (p.counts.x+127u)/128u;
+    let run = (groups+127u)/128u;
+    let base = 2u+p.counts.x;
+    let begin = base+lane*run;
+    let end = min(base+groups,begin+run);
+    var count=0u;
+    for(var i=begin;i<end;i++){
+        count+=atomicLoad(&totals[i]);
+    }
+    let rank = inclusive(lane,count);
+    var offset=rank-count;
+    for(var i=begin;i<end;i++){
+        let n=atomicLoad(&totals[i]);
+        atomicStore(&totals[i],offset);
+        offset+=n;
+    }
+    if(lane==127u){atomicStore(&totals[1],rank);}
+}
+
+fn scatter(id:u32){
+    let item = atomicLoad(&totals[2u+id]);
+    var mask = item&31u;
+    var dst = atomicLoad(&totals[2u+p.counts.x+id/128u])+(item>>5u);
+    while(mask!=0u){
+        let bit = firstTrailingBit(mask);
+        output_rows[dst]=scratch[id*5u+bit];
+        mask &= mask-1u;
+        dst++;
+    }
+}
+@compute @workgroup_size(128)
 fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
+    if(i<p.counts.x){scatter(i);}
     let water_count = p.dims.x*p.dims.y;
     let film = i>=water_count;
     let dims = select(p.dims.xy,p.dims.zw,film);
@@ -249,4 +303,5 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     let force = vec4<f32>(min(depth,0.002),-kick,0.0,0.0);
     if(film){wall[i-offset]=force;}else{puddle[i]=force;}
 }
+
 

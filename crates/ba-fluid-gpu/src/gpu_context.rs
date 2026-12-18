@@ -499,21 +499,19 @@ impl GpuContext {
             });
         }
 
-        let bytes = self.read_buffer_bytes(src, needed)?;
-        if (bytes.len() as u64) < needed {
-            return Err(FluidError::GpuExecution(format!(
-                "read-back returned {} of {needed} requested bytes (buffers must be four-byte aligned)",
-                bytes.len()
-            )));
-        }
-        let values =
-            bytemuck::try_cast_slice::<u8, T>(&bytes[..needed as usize]).map_err(|error| {
-                FluidError::GpuExecution(format!(
-                    "read-back bytes do not match the layout of {}: {error}",
-                    std::any::type_name::<T>()
-                ))
-            })?;
-        Ok(values.to_vec())
+        // Decode from the mapped staging view, avoiding an intermediate
+        // byte vector. Copy into aligned storage even for an unaligned view.
+        self.with_buffer_bytes(src, needed, |bytes| {
+            if bytes.len() as u64 != needed {
+                return Err(FluidError::GpuExecution(format!(
+                    "read-back returned {} of {needed} requested bytes (buffers must be four-byte aligned)",
+                    bytes.len()
+                )));
+            }
+            let mut values=vec![T::zeroed();count];
+            bytemuck::cast_slice_mut(&mut values).copy_from_slice(bytes);
+            Ok(values)
+        })
     }
 }
 

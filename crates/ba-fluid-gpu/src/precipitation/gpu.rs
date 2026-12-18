@@ -132,7 +132,11 @@ impl PrecipitationField {
             .write_buffer(&canopy, 0, bytemuck::cast_slice(&roofs));
         let n = u64::from(config.drops);
         let [x, y, u, v] = params.dims;
-        let flights = buf("rain flights", n * 48, Usage::STORAGE);
+        let scratch = buf(
+            "rain active lanes",
+            5 * n * size_of::<Streak>() as u64,
+            Usage::STORAGE,
+        );
         let output = buf(
             "rain shutter exposures",
             5 * n * size_of::<Streak>() as u64,
@@ -144,8 +148,8 @@ impl PrecipitationField {
             Usage::STORAGE | Usage::COPY_DST,
         );
         let totals = buf(
-            "rain counters",
-            16,
+            "rain ranks and group offsets",
+            4 * (2 + n + n.div_ceil(128)),
             Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST,
         );
         let a = buf("rain empty water", 16, Usage::STORAGE);
@@ -178,7 +182,7 @@ impl PrecipitationField {
             entries: &[
                 entry(0, &uniform),
                 entry(1, &canopy),
-                entry(2, &flights),
+                entry(2, &scratch),
                 entry(3, &output),
                 entry(4, &deposits),
                 entry(
@@ -195,7 +199,7 @@ impl PrecipitationField {
             immediate_size: 0,
         });
         let module = ctx.create_shader("precipitation", crate::shaders::PRECIPITATION);
-        let kernels = ["prepare", "emit", "resolve"].map(|name| {
+        let kernels = ["emit", "prefix", "resolve"].map(|name| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(name),
                 layout: Some(&pl),
@@ -234,9 +238,9 @@ impl PrecipitationField {
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.params));
         let mut enc = self.ctx.device.create_command_encoder(&Default::default());
         enc.clear_buffer(&self.deposits, 0, None);
-        enc.clear_buffer(&self.totals, 0, None);
+        enc.clear_buffer(&self.totals, 0, Some(8));
         let [x, y, u, v] = self.params.dims;
-        for (i, items) in [self.config.drops, self.config.drops, x * y + u * v]
+        for (i, items) in [self.config.drops, 1, self.config.drops.max(x * y + u * v)]
             .into_iter()
             .enumerate()
         {
@@ -287,10 +291,17 @@ impl PrecipitationField {
         }
         let simulation_ms = start.elapsed().as_secs_f64() * 1000.;
         let export = Instant::now();
-        let mut streaks = self
+        let counts = self.ctx.read_buffer_typed::<u32>(&self.totals, 2)?;
+        let impacts = counts[0];
+        let count = counts[1];
+        if count > 5 * self.config.drops {
+            return Err(FluidError::GpuExecution(
+                "rain prefix exceeded stream capacity".into(),
+            ));
+        }
+        let streaks = self
             .ctx
-            .read_buffer_typed::<Streak>(&self.output, self.config.drops as usize * 5)?;
-        streaks.retain(|s| s.head[3] > 0.);
+            .read_buffer_typed::<Streak>(&self.output, count as usize)?;
         let water = self
             .water
             .as_ref()
@@ -308,11 +319,6 @@ impl PrecipitationField {
             .as_ref()
             .map(|clock| clock.read(&self.ctx, self.water.is_some()))
             .transpose()?;
-        let impacts = if self.clock.is_some() {
-            self.ctx.read_buffer_typed::<u32>(&self.totals, 1)?[0]
-        } else {
-            0
-        };
         self.timing = RainTiming {
             simulation_ms,
             export_ms: export.elapsed().as_secs_f64() * 1000.,
