@@ -1,5 +1,6 @@
 //! Resolved, SI, world-Z-up precipitation shots. Only authoring requests
 //! inherit presets; the cache stores the complete configuration.
+use super::receivers::{Puddle, PuddlePreset, SurfaceChart, SurfaceDrops, SurfacePreset};
 use crate::{
     FluidError, FluidResult, capillary::CapillaryConfig, shallow_water::ShallowWaterConfig,
     thin_film::ThinFilmConfig,
@@ -92,6 +93,13 @@ pub struct RainConfig {
     pub canopies: Vec<Canopy>,
     pub shallow_water: Option<ShallowWaterConfig>,
     pub thin_film: Option<ThinFilmConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub puddle: Option<Puddle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_drops: Option<SurfaceDrops>,
+    /// Hide airborne geometry without disabling receiver impacts.
+    #[serde(default = "default_show_streaks", skip_serializing_if = "is_true")]
+    pub show_streaks: bool,
     pub optics: RainOptics,
     pub splash: f32,
     pub sleet: f32,
@@ -142,6 +150,9 @@ impl RainPreset {
             canopies: vec![],
             shallow_water: None,
             thin_film: None,
+            puddle: None,
+            surface_drops: None,
+            show_streaks: true,
             optics: optics([0.75, 0.87, 1.], 7.5, 1.85, 0.62, 0.09),
             splash: 0.35,
             sleet: 0.,
@@ -290,7 +301,7 @@ fn overlay(base: &mut Value, patch: &Value) {
     }
 }
 
-fn require(ok: bool, why: &str) -> FluidResult<()> {
+pub(super) fn require(ok: bool, why: &str) -> FluidResult<()> {
     if ok {
         Ok(())
     } else {
@@ -298,7 +309,59 @@ fn require(ok: bool, why: &str) -> FluidResult<()> {
     }
 }
 
+fn default_show_streaks() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// Pick the receiver's own base before applying the full request. Unknown
+/// fields survive the overlay, including those inside a chart.
+fn receiver_preset<'de, P: Deserialize<'de> + Default>(
+    value: &'de Value,
+    key: &str,
+) -> FluidResult<Option<P>> {
+    let patch = &value[key];
+    if patch.is_null() {
+        return Ok(None);
+    }
+    if !patch.is_object() {
+        return Err(FluidError::InvalidConfig(format!(
+            "rain.{key} must be an object"
+        )));
+    }
+    let Some(name) = patch.get("preset") else {
+        return Ok(Some(P::default()));
+    };
+    if !name.is_string() {
+        return Err(FluidError::InvalidConfig(format!(
+            "rain.{key}.preset must be a name"
+        )));
+    }
+    P::deserialize(name)
+        .map(Some)
+        .map_err(|e| FluidError::InvalidConfig(format!("rain.{key}.preset: {e}")))
+}
+
 impl RainConfig {
+    /// Materialize the solver input only at setup. The cache stores the
+    /// authored puddle, never a second copy of its sampled bed.
+    pub fn water(&self) -> Option<ShallowWaterConfig> {
+        self.puddle
+            .as_ref()
+            .map(Puddle::water_config)
+            .or_else(|| self.shallow_water.clone())
+    }
+
+    pub fn preroll(&self) -> u32 {
+        self.puddle
+            .as_ref()
+            .map_or(0, |p| p.preroll_frames)
+            .max(self.surface_drops.as_ref().map_or(0, |d| d.preroll_frames))
+    }
+
     pub fn resolve(value: &Value) -> FluidResult<Self> {
         require(value.is_object(), "config must be an object")?;
         let invalid = |e: serde_json::Error| FluidError::InvalidConfig(format!("rain: {e}"));
@@ -321,10 +384,34 @@ impl RainConfig {
         if value["thin_film"].is_object() {
             base.thin_film = Some(window());
         }
+        base.puddle = receiver_preset(value, "puddle")?.map(PuddlePreset::config);
+        base.surface_drops = receiver_preset(value, "surface_drops")?.map(SurfacePreset::config);
+        // Bound sampled geometry before overlay clones any point arrays.
+        let chart = &value["surface_drops"]["chart"];
+        if !chart.is_null() {
+            require(
+                chart.is_object()
+                    && chart["points"]
+                        .as_array()
+                        .is_some_and(|p| p.len() <= SurfaceChart::MAX_POINTS),
+                "surface_drops.chart needs an object with at most 65 × 65 points",
+            )?;
+        }
         let mut resolved = serde_json::to_value(base).map_err(invalid)?;
         overlay(&mut resolved, value);
         let mut config: Self = serde_json::from_value(resolved).map_err(invalid)?;
         let floor = config.domain_min[2];
+        if let Some(p) = &mut config.puddle
+            && value["puddle"].get("road_z").is_none()
+        {
+            p.road_z = floor;
+        }
+        if let Some(d) = &mut config.surface_drops
+            && value["surface_drops"].get("sliding").is_none()
+        {
+            // Small shots may have fewer slots than the preset's mobile cohort.
+            d.sliding = d.sliding.min(d.count);
+        }
         if let Some(w) = &mut config.shallow_water
             && value["shallow_water"].get("surface_z").is_none()
         {
@@ -422,6 +509,24 @@ impl RainConfig {
                 "canopies need nonempty bounded XY rectangles and heights inside the domain",
             )?;
         }
+        if let Some(p) = &self.puddle {
+            require(
+                self.shallow_water.is_none(),
+                "puddle conflicts with shallow_water",
+            )?;
+            p.validate()?;
+            require(
+                (lo.z..hi.z).contains(&p.road_z),
+                "puddle.road_z must be at or above the floor and below the ceiling",
+            )?;
+        }
+        if let Some(d) = &self.surface_drops {
+            require(
+                self.thin_film.is_none(),
+                "surface_drops conflicts with thin_film",
+            )?;
+            d.validate()?;
+        }
         if let Some(w) = &self.shallow_water {
             validate_sheet(w.capillary.as_ref())?;
             w.validate()?;
@@ -487,11 +592,11 @@ impl RainConfig {
     }
 }
 
-fn bounded(values: impl IntoIterator<Item = f32>) -> bool {
+pub(super) fn bounded(values: impl IntoIterator<Item = f32>) -> bool {
     values.into_iter().all(|v| v.abs() <= 1e4)
 }
 
-fn orthonormal(a: [f32; 3], b: [f32; 3]) -> bool {
+pub(super) fn orthonormal(a: [f32; 3], b: [f32; 3]) -> bool {
     let (a, b) = (Vec3::from(a), Vec3::from(b));
     a.is_normalized() && b.is_normalized() && a.dot(b).abs() <= 1e-4
 }

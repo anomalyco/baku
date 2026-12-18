@@ -1,4 +1,5 @@
 //! One absolute cache clock for native bakes, keyed imports and single-frame seeks.
+mod drops;
 mod geometry;
 
 use super::{
@@ -12,14 +13,15 @@ use crate::{
 };
 use ba_fluid_gpu::{
     FluidError,
-    precipitation::{RAIN_MANIFEST, RainConfig, RainSequence},
-    sequence::Layer,
+    gpu_context::GpuContext,
+    precipitation::{DropMesh, DropletMesher, RAIN_MANIFEST, RainConfig, RainSequence},
+    sequence::{Layer, Surface},
 };
 use ba_protocol::CommandError;
-use blender_sys::BlenderEngine;
 use serde_json::{Map, Value, json};
 use std::{
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -58,36 +60,66 @@ fn config(map: &Map<String, Value>) -> Result<RainConfig, CommandError> {
     RainConfig::resolve(map.get("rain").unwrap_or(&json!({}))).map_err(fluid_error)
 }
 
+enum Geometry {
+    Streaks,
+    Sheet(Surface),
+    Drops(DropMesh),
+}
+
 #[derive(Default)]
 struct Upload {
     names: Vec<String>,
     vertices: usize,
     triangles: usize,
     streaks: usize,
+    beads: usize,
+    sliding: usize,
+    trails: usize,
+    drop_mesh_ms: f64,
     bounds: Option<[[f32; 3]; 2]>,
     decode_ms: f64,
     upload_ms: f64,
 }
 
+/// The baked path lends publication its already-admitted device. On import or
+/// seek only a request for the bead layer needs a slot or touches wgpu.
 fn publish(
-    engine: &BlenderEngine,
+    ctx: &CommandContext<'_>,
     dir: &Path,
     seq: &RainSequence,
     base: &str,
     playback: Playback,
     seek: Option<(u32, &str)>,
+    device: Option<Arc<GpuContext>>,
 ) -> Result<Upload, CommandError> {
     let mut out = Upload::default();
     if playback == Playback::None {
         return Ok(out);
     }
+    let engine = ctx.engine;
     let keyed = playback == Playback::Keyed;
     let last = seek.map_or(seq.last, |(frame, _)| frame);
     let first = if keyed { seq.first } else { last };
     let cfg = &seq.config;
     let started = Instant::now();
     let mut decoded = Duration::ZERO;
-    out.names = playback::stage(engine, base, last, |track| {
+    let mut meshing = Duration::ZERO;
+    let _slot;
+    let mesher = if let Some(drops) = &cfg.surface_drops
+        && seek.is_none_or(|(_, target)| target == "surface_drops")
+    {
+        let device = match device {
+            Some(device) => device,
+            None => {
+                _slot = gpu::solver_slot(ctx.config)?;
+                GpuContext::acquire().map_err(fluid_error)?
+            }
+        };
+        Some(DropletMesher::new(device, drops).map_err(fluid_error)?)
+    } else {
+        None
+    };
+    out.names = RainMaterials::stage(engine, base, last, |track| {
         if seek.is_some() {
             track.require_single()?;
         }
@@ -99,19 +131,46 @@ fn publish(
             let before = Instant::now();
             let sample = seq.load(dir, frame).map_err(|e| e.to_string())?;
             decoded += before.elapsed();
-            for layer in ["rain", "shallow_water", "thin_film"] {
+            for layer in ["rain", "shallow_water", "thin_film", "surface_drops"] {
                 if seek.is_some_and(|(_, target)| target != layer) {
                     continue;
                 }
-                let surface = match layer {
-                    "shallow_water" => sample.water_surface(cfg),
-                    "thin_film" => sample.film_surface(cfg),
-                    _ => None,
+                let geometry = match layer {
+                    "rain" if cfg.show_streaks => Geometry::Streaks,
+                    "shallow_water" => {
+                        let Some(surface) = sample.water_surface(cfg) else {
+                            continue;
+                        };
+                        Geometry::Sheet(surface)
+                    }
+                    "thin_film" if cfg.surface_drops.is_none() => {
+                        let Some(surface) = sample.film_surface(cfg) else {
+                            continue;
+                        };
+                        Geometry::Sheet(surface)
+                    }
+                    "surface_drops" => {
+                        let Some(mesher) = &mesher else {
+                            continue;
+                        };
+                        let before = Instant::now();
+                        let mesh = mesher.mesh(&sample.beads).map_err(|e| e.to_string())?;
+                        meshing += before.elapsed();
+                        for bead in &sample.beads {
+                            if bead.body[2] > 0. {
+                                out.beads += 1;
+                                out.sliding += usize::from(bead.motion[2] > 0.);
+                            }
+                            out.trails += usize::from(bead.trail[2] > 0.);
+                        }
+                        Geometry::Drops(mesh)
+                    }
+                    _ => continue,
                 };
-                let empty = match &surface {
-                    Some(s) => s.mesh.positions.is_empty(),
-                    None if layer == "rain" => sample.streaks.is_empty(),
-                    None => continue,
+                let empty = match &geometry {
+                    Geometry::Streaks => sample.streaks.is_empty(),
+                    Geometry::Sheet(s) => s.mesh.positions.is_empty(),
+                    Geometry::Drops(mesh) => mesh.positions.is_empty(),
                 };
                 if keyed && empty {
                     continue;
@@ -125,19 +184,27 @@ fn publish(
                 };
                 let (staged, _) = track.mesh(name)?;
                 let name = staged.string("name")?;
-                let ob = if let Some(surface) = surface {
-                    playback::upload(
-                        engine,
-                        &name,
-                        surface,
-                        frame as f32 / cfg.fps,
-                        false,
-                        false,
-                        false,
-                    )?
-                } else {
-                    out.streaks += sample.streaks.len();
-                    geometry::upload(engine, &name, cfg, &sample.streaks)?
+                let (ob, mut slots) = match geometry {
+                    Geometry::Streaks => {
+                        out.streaks += sample.streaks.len();
+                        (
+                            geometry::upload(engine, &name, cfg, &sample.streaks)?,
+                            Vec::new(),
+                        )
+                    }
+                    Geometry::Sheet(surface) => (
+                        playback::upload(
+                            engine,
+                            &name,
+                            surface,
+                            frame as f32 / cfg.fps,
+                            false,
+                            false,
+                            false,
+                        )?,
+                        Vec::new(),
+                    ),
+                    Geometry::Drops(mesh) => drops::upload(engine, &name, mesh)?,
                 };
                 // A corrupt first frame or a name collision must not create
                 // materials in the caller's file.
@@ -146,10 +213,19 @@ fn publish(
                     empty @ None => empty.insert(RainMaterials::new(cfg)?),
                 };
                 look.bind(ob, layer)?;
+                let mesh = ob.ptr("data")?;
+                if !slots.is_empty() {
+                    if mesh.ptr("materials")?.len()? != 4 {
+                        return Err(
+                            "surface drops require front, contact, trail and mist materials".into(),
+                        );
+                    }
+                    mesh.ptr("polygons")?
+                        .put_ints("material_index", &mut slots)?;
+                }
                 if keyed {
                     playback::visibility(ob, frame, frame + 1)?;
                 }
-                let mesh = ob.ptr("data")?;
                 out.vertices += mesh.ptr("vertices")?.len()?;
                 out.triangles += mesh.ptr("polygons")?.len()?;
                 if seek.is_some() && out.vertices > 0 {
@@ -157,15 +233,16 @@ fn publish(
                 }
             }
         }
-        Ok(())
+        Ok(materials)
     })?;
     out.decode_ms = ms(decoded);
+    out.drop_mesh_ms = ms(meshing);
     out.upload_ms = ms(started.elapsed() - decoded);
     Ok(out)
 }
 
 pub(super) fn load(
-    engine: &BlenderEngine,
+    ctx: &CommandContext<'_>,
     map: &Map<String, Value>,
     dir: &Path,
     import: bool,
@@ -174,11 +251,13 @@ pub(super) fn load(
     let seq = RainSequence::open(dir).map_err(fluid_error)?;
     if import {
         let base = output_name(map, "output_object")?;
-        let result = publish(engine, dir, &seq, &base, Playback::Keyed, None)?;
+        let result = publish(ctx, dir, &seq, &base, Playback::Keyed, None, None)?;
         return Ok(json!({
             "collection": base, "uploads": result.names.len(), "layers": seq.summary(),
             "frame_start": seq.first, "frame_end": seq.last, "stride": 1,
             "vertices": result.vertices, "triangles": result.triangles, "streaks": result.streaks,
+            "beads": result.beads, "sliding": result.sliding, "trails": result.trails,
+            "drop_mesh_ms": result.drop_mesh_ms, "decode_ms": result.decode_ms,
             "upload_ms": result.upload_ms, "elapsed_ms": ms(started.elapsed()),
         }));
     }
@@ -190,30 +269,48 @@ pub(super) fn load(
         ));
     }
     let object = output_name(map, "object")?;
-    let layer = option::<String>(map, "layer")?.unwrap_or_else(|| "rain".into());
+    let mut layer = option::<String>(map, "layer")?.unwrap_or_else(|| "rain".into());
+    if layer == "puddle" {
+        layer = "shallow_water".into();
+    }
     let attributes: &[&str] = match layer.as_str() {
-        "rain" => &["rain_weight", "rain_kind"],
+        "rain" if seq.config.show_streaks => &["rain_weight", "rain_kind"],
+        "shallow_water" if seq.config.puddle.is_some() => &[
+            "custom_normal",
+            "velocity",
+            "height",
+            "foam",
+            "thickness",
+            "wet_mask",
+            "rain_rim",
+        ],
         "shallow_water" if seq.config.shallow_water.is_some() => Layer::ShallowWater.attributes(),
         "thin_film" if seq.config.thin_film.is_some() => Layer::ThinFilm.attributes(),
+        "surface_drops" if seq.config.surface_drops.is_some() => {
+            &["custom_normal", "rain_clear", "material_index"]
+        }
         _ => {
             return Err(validation(
                 format!("Unavailable rain layer '{layer}'"),
-                "Choose rain, shallow_water or thin_film from the baked layers.",
+                "Choose rain, shallow_water (puddle), thin_film or surface_drops from the baked layers.",
             ));
         }
     };
     let result = publish(
-        engine,
+        ctx,
         dir,
         &seq,
         &object,
         Playback::Last,
         Some((frame, &layer)),
+        None,
     )?;
     Ok(json!({
         "object": object, "frame": frame, "layer": layer, "attributes": attributes,
         "bounds": result.bounds, "uploads": result.names.len(), "vertices": result.vertices,
         "triangles": result.triangles, "streaks": result.streaks, "decode_ms": result.decode_ms,
+        "beads": result.beads, "sliding": result.sliding, "trails": result.trails,
+        "drop_mesh_ms": result.drop_mesh_ms,
         "upload_ms": result.upload_ms, "elapsed_ms": ms(started.elapsed()),
     }))
 }
@@ -309,11 +406,19 @@ pub(super) fn bake(
         None => tempfile::tempdir(),
     }
     .map_err(|e| fluid_error(e.into()))?;
-    let seq = {
-        let _slot = gpu::solver_slot(ctx.config)?;
-        RainSequence::bake(&cfg, first, last, scratch.path(), jobs::is_cancelled)
-            .map_err(fluid_error)?
-    };
+    // PrecipitationField uses the weak process-wide context cache. Hold a
+    // strong reference only when playback will also need the device, then
+    // build the mesher after the solver has released its buffers.
+    let slot = gpu::solver_slot(ctx.config)?;
+    let device = (cfg.surface_drops.is_some() && playback != Playback::None)
+        .then(GpuContext::acquire)
+        .transpose()
+        .map_err(fluid_error)?;
+    let seq = RainSequence::bake(&cfg, first, last, scratch.path(), jobs::is_cancelled)
+        .map_err(fluid_error)?;
+    if device.is_none() {
+        drop(slot);
+    }
     let mut batch = MapBatch::default();
     if let Some(dir) = &root {
         check_empty(dir, Some(scratch.path()))?;
@@ -326,7 +431,7 @@ pub(super) fn bake(
         if jobs::is_cancelled() {
             return Err(fluid_error(FluidError::Cancelled));
         }
-        publish(ctx.engine, dir, &seq, &base, playback, None)
+        publish(ctx, dir, &seq, &base, playback, None, device)
     })?;
     let elapsed = ms(started.elapsed());
     let frames = last - first + 1;
@@ -344,7 +449,9 @@ pub(super) fn bake(
             "streaks": layers["rain"]["streaks"], "upload_ms": result.upload_ms, "decode_ms": result.decode_ms,
             "publish_ms": result.upload_ms + result.decode_ms, "avg_frame_ms": elapsed / f64::from(frames),
             "mesh": {"frames": frames, "uploads": result.names.len(), "vertices": result.vertices,
-                "triangles": result.triangles, "streaks": result.streaks, "overflow": false},
+                "triangles": result.triangles, "streaks": result.streaks, "overflow": false,
+                "beads": result.beads, "sliding": result.sliding, "trails": result.trails,
+                "drop_mesh_ms": result.drop_mesh_ms},
         },
         "elapsed_ms": elapsed,
     }))

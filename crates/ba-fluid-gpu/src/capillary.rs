@@ -724,6 +724,16 @@ impl Sheet {
             }
         }
     }
+    /// A pinned receiver samples the live time level without a host round trip.
+    pub(crate) fn wave_front(&self) -> FluidResult<&wgpu::Buffer> {
+        self.waves
+            .as_ref()
+            .map(|w| &w.states[w.phase])
+            .ok_or_else(|| {
+                FluidError::InvalidConfig("pinned rain requires a capillary sheet".into())
+            })
+    }
+
     pub fn read(&self, ctx: &GpuContext) -> FluidResult<Vec<[f32; 4]>> {
         if let Some(w) = &self.waves {
             ctx.read_buffer_typed(

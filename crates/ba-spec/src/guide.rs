@@ -111,12 +111,31 @@ pub fn search_help(query: &str) -> Option<String> {
             | "fluid.solve"
             | "ba.fluid.solve"
             | "shallow_water"
+            | "thin_film"
             | "capillary"
             | "rain"
             | "precipitation"
             | "sleet"
+            | "receiver_presets"
+            | "show_streaks"
+            | "puddle"
+            | "puddles"
+            | "asphalt_puddle"
+            | "surface_drops"
+            | "surface drops"
+            | "surface rain"
+            | "glass_rain"
+            | "glass rain"
+            | "glass droplets"
+            | "glass beads"
+            | "rain on glass"
+            | "wet glass"
+            | "droplets"
+            | "beads"
+            | "condensation"
+            | "windshield"
     ) {
-        return Some("fluid.solve\tphysics\tGPU liquid, shallow_water and rain. See ba describe fluid.solve for parameters.".into());
+        return Some("fluid.solve\tphysics\tGPU liquid, shallow_water and rain: pinned puddles and glass beads (surface_drops). See ba describe fluid.solve for examples.".into());
     }
     if matches!(
         q.as_str(),

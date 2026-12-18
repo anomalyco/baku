@@ -388,14 +388,26 @@ physics
   Fluid: bake.physics {kind:"FLUID", solver:"GPU", gpu_fluid:{...}} runs Baku's pure-Rust +
   standalone WGSL 3D MAC liquid + 2D thin-film/shallow-water + sparse gas/fire solver; omit solver for Mantaflow.
   Psychoscript: ba.fluid.solve(cfg), ba.fluid.presets(). CLI, no Blender: ba fluid solve|bench|presets.
-  Rain: await ba.fluid.solve({scenario:"rain",rain:{preset:"heavy_downpour",wind:[1,3]},
-    frames:24,playback:"keyed",output_object:"Rain",sequence_dir:"rain-take"}).
-  CLI: ba fluid solve --scene rain --preset heavy_downpour --particles 100000 --frames 24 --frame-start 1 --rain '{"wind":[1,3]}' --out-dir /tmp/rain-cache
-  Use a new or empty directory. Import with ba.fluid.import_sequence({sequence_dir:"/tmp/rain-cache"}).
-  See rain_presets in ba fluid presets. Rain frames are absolute from 1. drops (--particles) sets the
-  sample budget; rate_mm_hr sets intensity. In rain or --rain JSON, set camera for clipping, canopies
-  for shelter (XY bounds, Z height in metres), shallow_water for ripples or thin_film for a wet window.
-  Streaks already span the shutter exposure; avoid a second motion blur pass.
+  Rain: pinned puddle and glass droplets together (script.run, world metres):
+    await ba.fluid.solve({scenario:"rain",frames:8,playback:"keyed",output_object:"Rain",
+      rain:{preset:"heavy_downpour",show_streaks:false,
+        puddle:{preset:"asphalt_puddle",center:[0,-1],radius:[1.5,1],road_z:0},
+        surface_drops:{preset:"glass_rain",origin:[-1,2,0.5],width_m:2,height_m:1.5,
+          count:4000,sliding:500}}});
+  CLI: pass just the inner rain object to --rain. Choose a new or empty directory:
+    ba fluid solve --scene rain --frames 8 --rain '{"show_streaks":false,"puddle":{"preset":"asphalt_puddle","radius":[1.5,1]},"surface_drops":{"preset":"glass_rain"}}' --out-dir /tmp/rain-cache
+  Import the CLI cache in script.run:
+    await ba.fluid.import_sequence({sequence_dir:"/tmp/rain-cache"});
+  ba fluid presets lists rain_presets, receiver_presets.puddles and receiver_presets.surface_drops.
+  Use either or both receivers. show_streaks:false hides airborne streaks but keeps impacts and beads.
+  Puddle: center:[x,y], radius:[rx,ry], road_z at the road surface. loop_frames:24 repeats only
+  the puddle waves. Use puddle instead of shallow_water; seek the layer as "shallow_water".
+  Glass: use surface_drops instead of thin_film; seek "surface_drops". From the bottom-left origin,
+  the pane spans +X and +Z by default; wind:[0,3] blows into the front (-Y). count includes sliding.
+  Set glass_contact:true only for solid refractive glass. See ba describe fluid.solve for curved panes.
+  Rain frames are absolute from 1. drops (--particles) sets the airborne budget; rate_mm_hr sets
+  intensity. Use camera for clipping and canopies for shelter (XY bounds, Z height in metres).
+  Streaks span the shutter exposure; avoid a second motion blur pass.
   Rigid: ba rigid solve / rigid.solve bakes RIGIDBODY (or RIGID_BODY) with to_keyframes true and solver AUTO|BULLET|GPU; ba rigid presets / rigid.presets lists rigid_preset preview|balanced|quality.
   V5 preset = editable raw physics + meshing + Cycles optics. Choose water, blood (alias
   arterial_blood), thick_blood, slime, goo (alias ooze), honey, oil, milk, mercury or custom.

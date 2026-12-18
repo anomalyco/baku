@@ -27,7 +27,7 @@ fn error(message: String) -> CommandError {
     )
 }
 
-fn field(mesh: R, name: &str, kind: &str, values: &mut [f32]) -> Result<(), String> {
+pub(super) fn field(mesh: R, name: &str, kind: &str, values: &mut [f32]) -> Result<(), String> {
     let attr = mesh
         .ptr("attributes")?
         .make("new", &[Arg::Str(name), Arg::Str(kind), Arg::Str("POINT")])?;
@@ -694,7 +694,7 @@ pub(super) fn bounds(positions: &[[f32; 3]]) -> Option<[[f32; 3]; 2]> {
 }
 
 pub(super) fn load(
-    engine: &BlenderEngine,
+    ctx: &crate::CommandContext<'_>,
     map: &Map<String, Value>,
     dir: &Path,
     import: bool,
@@ -704,8 +704,9 @@ pub(super) fn load(
         .try_exists()
         .map_err(|e| fluid_error(e.into()))?
     {
-        return super::rain::load(engine, map, dir, import);
+        return super::rain::load(ctx, map, dir, import);
     }
+    let engine = ctx.engine;
     let started = Instant::now();
     let mut seq = Sequence::open(dir).map_err(fluid_error)?;
     if let Some(enabled) = option(map, "auto_material")? {

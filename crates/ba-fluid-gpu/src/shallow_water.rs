@@ -51,6 +51,10 @@ struct StepClock {
 pub enum Transport {
     Conservative,
     Contact,
+    /// Derived, spillway-balanced rain receiver. Never an SW01 authoring option.
+    #[serde(skip)]
+    #[doc(hidden)]
+    Pinned,
 }
 
 /// Configuration for a 2D GPU shallow-water wave/wake patch.
@@ -274,6 +278,7 @@ pub struct ShallowWaterStats {
 /// GPU 2D shallow-water wave & wake solver.
 pub struct ShallowWaterSolver {
     sheet: crate::capillary::Sheet,
+    pinned_drive: Option<wgpu::ComputePipeline>,
     predict: wgpu::ComputePipeline,
     contact_flux: wgpu::ComputePipeline,
     integrate: wgpu::ComputePipeline,
@@ -439,6 +444,31 @@ impl ShallowWaterSolver {
                 cache: None,
             })
         };
+        let pinned_drive = if config.transport == Some(Transport::Pinned) {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let module = ctx.create_shader("basin", crate::shaders::BASIN);
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("pinned capillary impacts"),
+                layout: None,
+                module: &module,
+                entry_point: Some("basin_excite"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            if let Some(err) = pollster::block_on(scope.pop()) {
+                return Err(FluidError::GpuExecution(format!("basin excitation: {err}")));
+            }
+            let (dx, dy) = config.cell_size();
+            let grid = GpuShallowWaterParams {
+                dims: [nx, ny, 0, 0],
+                origin_dx_dy: [config.origin_xy[0], config.origin_xy[1], dx, dy],
+                ..Default::default()
+            };
+            ctx.queue.write_buffer(&params_buf, 0, bytes_of(&grid));
+            Some(pipeline)
+        } else {
+            None
+        };
         let step_pipe = make_pipe("sw_step_flux");
         let predict = make_pipe("sw_predict_film");
         let contact_flux = make_pipe("sw_contact_flux");
@@ -480,6 +510,7 @@ impl ShallowWaterSolver {
             signal_speed: (config.gravity * deepest).sqrt(),
             snapshot: init_state,
             sheet,
+            pinned_drive,
             predict,
             contact_flux,
             integrate,
@@ -592,12 +623,58 @@ impl ShallowWaterSolver {
         &self.sheet.force
     }
 
+    pub(crate) fn rain_wave(&self) -> FluidResult<&wgpu::Buffer> {
+        self.sheet.wave_front()
+    }
+
+    pub(crate) fn rain_bed(&self) -> &wgpu::Buffer {
+        &self.sheet.bed
+    }
+
     pub(crate) fn step_rain(
         &mut self,
         dt: f32,
         timing: Option<[wgpu::ComputePassDescriptor<'_>; 2]>,
     ) -> FluidResult<()> {
-        self.advance(dt, Forcing::Rain, timing)?;
+        let Some(drive) = &self.pinned_drive else {
+            self.advance(dt, Forcing::Rain, timing)?;
+            return Ok(());
+        };
+        // The basin is at hydrostatic rest and overflow drains immediately.
+        // Leave those columns untouched: apply a zero-sum cavity directly
+        // to the current sheet, then use its usual dispersive CFL integrator.
+        self.sheet.prepare(
+            &self.ctx,
+            self.config.capillary.as_ref(),
+            dt,
+            1,
+            Forcing::Rain,
+        )?;
+        let [impacts, waves] = timing.unwrap_or_default();
+        let device = &self.ctx.device;
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pinned capillary impacts"),
+            layout: &drive.get_bind_group_layout(0),
+            entries: &[
+                crate::capillary::entry(0, &self.params_buf),
+                crate::capillary::entry(1, &self.sheet.force),
+                crate::capillary::entry(2, &self.state_a),
+                crate::capillary::entry(3, self.sheet.wave_front()?),
+            ],
+        });
+        let wg = self.total_cells.div_ceil(WORKGROUP_SIZE);
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&impacts);
+            pass.set_pipeline(drive);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(wg, 1, 1);
+        }
+        {
+            let mut pass = enc.begin_compute_pass(&waves);
+            self.sheet.advance(&mut pass, true, wg, 0);
+        }
+        self.ctx.queue.submit(Some(enc.finish()));
         Ok(())
     }
 

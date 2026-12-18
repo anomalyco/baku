@@ -21,10 +21,11 @@ pub(super) struct Params {
     u: [f32; 4],
     v: [f32; 4],
     normal: [f32; 4],
+    pub modes: [u32; 4],
 }
 
 impl Params {
-    pub fn new(c: &RainConfig) -> Self {
+    pub fn new(c: &RainConfig, water: Option<&crate::shallow_water::ShallowWaterConfig>) -> Self {
         let (lo, hi) = (Vec3::from(c.domain_min), Vec3::from(c.domain_max));
         let span = hi - lo;
         let dt = c.fps.recip();
@@ -66,6 +67,12 @@ impl Params {
             u: [0.; 4],
             v: [0.; 4],
             normal: [0.; 4],
+            modes: [
+                u32::from(c.puddle.is_some()),
+                u32::from(c.surface_drops.is_some()),
+                u32::from(c.show_streaks),
+                0,
+            ],
         };
         if let Some(camera) = &c.camera {
             let front = Vec3::from(camera.forward).normalize();
@@ -77,7 +84,7 @@ impl Params {
             p.up = right.cross(front).extend(ty).to_array();
             p.normal[3] = camera.fade_m;
         }
-        if let Some(w) = &c.shallow_water {
+        if let Some(w) = water {
             p.dims[..2].copy_from_slice(&w.resolution);
             p.water = [w.origin_xy[0], w.origin_xy[1], w.size_xy[0], w.size_xy[1]];
             p.plane[3] = w.surface_z;
@@ -94,6 +101,18 @@ impl Params {
                 .extend(f.height_m)
                 .to_array();
             p.normal[..3].copy_from_slice(&f.normal());
+        }
+        if let Some(d) = &c.surface_drops {
+            p.plane[..3].copy_from_slice(&d.origin);
+            p.u = Vec3::from(d.tangent_u)
+                .normalize()
+                .extend(d.width_m)
+                .to_array();
+            p.v = Vec3::from(d.tangent_v)
+                .normalize()
+                .extend(d.height_m)
+                .to_array();
+            p.normal[..3].copy_from_slice(&d.normal());
         }
         p
     }

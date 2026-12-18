@@ -1,5 +1,7 @@
 //! Camera-only exposure ribbons and wet, reflecting receiver surfaces.
 
+use super::super::{playback, validation};
+use super::receivers::{self, DropMaterials};
 use super::{
     Arg, BeerLambertLiquidShader, GRAPH, R, Variant, input, link, node, rgb, scalar,
     surface_detail, tagged, thin_wall,
@@ -10,13 +12,39 @@ use ba_fluid_gpu::{
     precipitation::{RainConfig, RainOptics, RainPreset},
 };
 
+use crate::handlers::asset::Handles;
+use ba_protocol::CommandError;
+use blender_sys::BlenderEngine;
+
 pub(in super::super) struct RainMaterials {
-    streaks: R,
+    streaks: Option<R>,
+    drops: Option<DropMaterials>,
     puddle: Option<R>,
     film: Option<R>,
 }
 
 impl RainMaterials {
+    /// Keep the caustics undo log and its RNA handles alive through the final
+    /// cancellation check, collection swap and frame evaluation in `stage`.
+    pub(in super::super) fn stage(
+        engine: &BlenderEngine,
+        base: &str,
+        end: u32,
+        build: impl FnOnce(&mut playback::Track<'_>) -> Result<Option<Self>, String>,
+    ) -> Result<Vec<String>, CommandError> {
+        let _handles =
+            Handles::acquire().map_err(|e| validation(e, "Cannot prepare rain materials."))?;
+        let mut changes = receivers::Caustics::default();
+        let names = playback::stage(engine, base, end, |track| {
+            if let Some(drops) = build(track)?.and_then(|materials| materials.drops) {
+                changes.enable(&drops, base)?;
+            }
+            Ok(())
+        })?;
+        changes.commit();
+        Ok(names)
+    }
+
     pub(in super::super) fn new(config: &RainConfig) -> Result<Self, String> {
         let look = liquid_material_preset(if config.preset == RainPreset::BloodRain {
             LiquidPreset::ArterialBlood
@@ -29,9 +57,14 @@ impl RainMaterials {
         let beam = look.transmittance((config.min_mm + config.max_mm) / 3000.);
         let tint = std::array::from_fn(|i| optics.tint[i] * beam[i]);
         let neon = config.preset == RainPreset::NeonNoir;
-        let streaks = material("streaks", &(&look, optics, tint, neon), |tree| {
-            ribbons(tree, &look, optics, tint, neon)
-        })?;
+        let streaks = config
+            .show_streaks
+            .then(|| {
+                material("streaks", &(&look, optics, tint, neon), |tree| {
+                    ribbons(tree, &look, optics, tint, neon)
+                })
+            })
+            .transpose()?;
         let receiver = |label: &str, film: bool| {
             let scale = R::context()?
                 .ptr("scene")?
@@ -58,11 +91,19 @@ impl RainMaterials {
         };
         Ok(Self {
             streaks,
-            puddle: config
-                .shallow_water
+            drops: config
+                .surface_drops
                 .as_ref()
-                .map(|_| receiver("puddle", false))
+                .map(DropMaterials::new)
                 .transpose()?,
+            puddle: match &config.puddle {
+                Some(puddle) => Some(receivers::puddle(puddle)?),
+                None => config
+                    .shallow_water
+                    .as_ref()
+                    .map(|_| receiver("puddle", false))
+                    .transpose()?,
+            },
             film: config
                 .thin_film
                 .as_ref()
@@ -71,7 +112,7 @@ impl RainMaterials {
         })
     }
 
-    pub(in super::super) fn bind(&self, object: R, layer: &str) -> Result<(), String> {
+    pub(in super::super) fn bind(&mut self, object: R, layer: &str) -> Result<(), String> {
         let material = match layer {
             "rain" => {
                 // A ribbon is already a camera-space shutter integral. It
@@ -89,7 +130,14 @@ impl RainMaterials {
                 let cycles = object.ptr("cycles")?;
                 cycles.set_bool("use_motion_blur", false)?;
                 cycles.set_bool("use_deform_motion", false)?;
-                self.streaks
+                self.streaks.ok_or("rain streaks are hidden")?
+            }
+            "surface_drops" => {
+                return self
+                    .drops
+                    .as_mut()
+                    .ok_or("rain has no surface drops")?
+                    .bind(object);
             }
             "shallow_water" => self.puddle.ok_or("rain has no puddle")?,
             "thin_film" => self.film.ok_or("rain has no film")?,
@@ -105,8 +153,17 @@ fn material(
     key: &impl serde::Serialize,
     build: impl FnOnce(R) -> Result<R, String>,
 ) -> Result<R, String> {
+    graph(1, label, key, |tree| Ok((build(tree)?, None)))
+}
+
+pub(super) fn graph(
+    version: u8,
+    label: &str,
+    key: &impl serde::Serialize,
+    build: impl FnOnce(R) -> Result<(R, Option<R>), String>,
+) -> Result<R, String> {
     let digest = blake3::hash(&serde_json::to_vec(key).map_err(|e| e.to_string())?).to_hex();
-    let name = format!("BA Rain v1 · {label} · {}", &digest[..16]);
+    let name = format!("BA Rain v{version} · {label} · {}", &digest[..16]);
     let materials = R::data()?.ptr("materials")?;
     if let Some(mat) = materials.named(&name)?
         && tagged(mat, &name)
@@ -119,32 +176,35 @@ fn material(
     mat.ptr("cycles")?.set_str("emission_sampling", "NONE")?;
     let tree = mat.ptr("node_tree")?;
     tree.ptr("nodes")?.exec("clear", &[])?;
-    let surface = build(tree)?;
+    let (surface, medium) = build(tree)?;
     let output = node(tree, "ShaderNodeOutputMaterial", 450., 300.)?;
     link(tree, surface, 0, input(output, "Surface")?)?;
+    if let Some(medium) = medium {
+        link(tree, medium, 0, input(output, "Volume")?)?;
+    }
     mat.custom(GRAPH, Arg::Str(&name))?;
     Ok(mat)
 }
 
-fn attribute(tree: R, name: &str, x: f32, y: f32) -> Result<R, String> {
+pub(super) fn attribute(tree: R, name: &str, x: f32, y: f32) -> Result<R, String> {
     let n = node(tree, "ShaderNodeAttribute", x, y)?;
     n.set_str("attribute_name", name)?;
     Ok(n)
 }
 
-fn math(tree: R, op: &str, x: f32, y: f32) -> Result<R, String> {
+pub(super) fn math(tree: R, op: &str, x: f32, y: f32) -> Result<R, String> {
     let n = node(tree, "ShaderNodeMath", x, y)?;
     n.set_str("operation", op)?;
     Ok(n)
 }
 
-fn constant(n: R, index: usize, value: f32) -> Result<(), String> {
+pub(super) fn constant(n: R, index: usize, value: f32) -> Result<(), String> {
     n.ptr("inputs")?
         .at(index)?
         .write("default_value", Arg::Num(value.into()))
 }
 
-fn mix_shader(tree: R, a: R, b: R, x: f32, y: f32) -> Result<R, String> {
+pub(super) fn mix_shader(tree: R, a: R, b: R, x: f32, y: f32) -> Result<R, String> {
     let mix = node(tree, "ShaderNodeMixShader", x, y)?;
     link(tree, a, 0, mix.ptr("inputs")?.at(1)?)?;
     link(tree, b, 0, mix.ptr("inputs")?.at(2)?)?;

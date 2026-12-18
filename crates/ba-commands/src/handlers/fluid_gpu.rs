@@ -110,7 +110,7 @@ pub fn shader_preset_json(name: &str) -> Result<Value, CommandError> {
 
 /// Shared script boundary for introspection, solving and native playback.
 ///
-/// Only `bake` can reach the GPU; the introspection actions are pure data.
+/// Surface-drop playback also meshes on the GPU; introspection is pure data.
 ///
 /// `dirs` are the cache directories the run already resolved against its own fs roots
 /// (`ba.fluid.solve` resolves `sequence_dir`/`vdb_dir`/`bfluid_dir`, flat or inside `gpu_fluid`, so a
@@ -161,7 +161,7 @@ pub fn run_gpu_fluid_script(
                     )
                 })?,
             };
-            playback::load(engine, map, &dir, action == "import_sequence")
+            playback::load(ctx, map, &dir, action == "import_sequence")
         }
         "bake" | "solve" => {
             let objects = match get(map, "objects") {

@@ -17,6 +17,7 @@ struct Params {
     u: vec4<f32>, // unit tangent + film width
     v: vec4<f32>, // unit tangent + film height
     normal: vec4<f32>, // film normal, near fade
+    modes: vec4<u32>, // stable basin, individual beads, expose, reserved
 }
 struct Roof { rect: vec4<f32>, z: vec4<f32> }
 struct Streak { head: vec4<f32>, tail: vec4<f32>, motion: vec4<f32> }
@@ -77,7 +78,10 @@ fn film_uv(position: vec3<f32>) -> vec2<f32> {
     let r = position - p.plane.xyz;
     return vec2<f32>(dot(r,p.u.xyz)/p.u.w,dot(r,p.v.xyz)/p.v.w);
 }
-struct Contact { time:f32, layer:u32, point:vec3<f32> }
+struct Contact { time:f32, layer:u32, point:vec3<f32>, uv:vec2<f32>, n:vec3<f32> }
+fn flat(t:f32,layer:u32,pos:vec3<f32>) -> Contact {
+    return Contact(t,layer,pos,vec2<f32>(0.0),vec3<f32>(0.0,0.0,1.0));
+}
 
 // Walk the periodic images crossed by this flight, not just the image
 // containing its launch point. Host validation bounds the traversal.
@@ -93,12 +97,20 @@ fn intercept_wall(origin:vec3<f32>, vel:vec3<f32>, vn:f32, hit:Contact) -> Conta
     var t0 = 0.0;
     for(var j=0u;j<64u;j++){
         let t1 = min(edge.x,edge.y);
-        let t = dot(p.plane.xyz-start,p.normal.xyz)/vn;
-        if (t>=t0-1e-6 && t<=t1+1e-6 && t>=0.0 && t<hit.time) {
-            let point = start+t*vel;
-            let uv = film_uv(point);
-            if (all(uv>=vec2<f32>(0.0)) && all(uv<vec2<f32>(1.0))) {
-                return Contact(t,2u,point);
+        if(p.modes.y!=0u){
+            let part = surface_hit(start+t0*vel,vel,min(t1,hit.time)-t0);
+            let t = t0+part.time;
+            if(part.time>=0.0 && t<=hit.time){
+                return Contact(t,4u,start+t*vel,part.uv,part.normal);
+            }
+        } else {
+            let t = dot(p.plane.xyz-start,p.normal.xyz)/vn;
+            if (t>=t0-1e-6 && t<=t1+1e-6 && t>=0.0 && t<hit.time) {
+                let point = start+t*vel;
+                let uv = film_uv(point);
+                if (all(uv>=vec2<f32>(0.0)) && all(uv<vec2<f32>(1.0))) {
+                    return Contact(t,2u,point,uv,p.normal.xyz);
+                }
             }
         }
         if (t1>hit.time){break;}
@@ -110,13 +122,13 @@ fn intercept_wall(origin:vec3<f32>, vel:vec3<f32>, vn:f32, hit:Contact) -> Conta
     return hit;
 }
 fn contact(origin:vec3<f32>, vel:vec3<f32>, life:f32) -> Contact {
-    var hit = Contact(life,0u,vec3<f32>(wrap_xy(origin.xy+vel.xy*life),p.low.z));
+    var hit = flat(life,0u,vec3<f32>(wrap_xy(origin.xy+vel.xy*life),p.low.z));
     if (p.dims.x>0u) {
         let t = min(life,(p.plane.w-origin.z)/vel.z);
         let point = wrap_xy(origin.xy+t*vel.xy);
         let uv = (point-p.water.xy)/p.water.zw;
         if (all(uv>=vec2<f32>(0.0)) && all(uv<vec2<f32>(1.0))) {
-            hit = Contact(t,1u,vec3<f32>(point,p.plane.w));
+            hit = flat(t,1u,vec3<f32>(point,p.plane.w));
         }
     }
     for(var i=0u;i<p.counts.w;i++) {
@@ -124,11 +136,11 @@ fn contact(origin:vec3<f32>, vel:vec3<f32>, life:f32) -> Contact {
         let t = (roof.z.x-origin.z)/vel.z;
         let point = wrap_xy(origin.xy+t*vel.xy);
         if(t>=0.0 && t<=hit.time && inside(point,roof.rect)){
-            hit = Contact(t,3u,vec3<f32>(point,roof.z.x));
+            hit = flat(t,3u,vec3<f32>(point,roof.z.x));
         }
     }
     let vn = dot(vel,p.normal.xyz);
-    if(p.dims.z>0u && vn < -0.00001) {
+    if(p.modes.y!=0u || (p.dims.z>0u && vn < -0.00001)) {
         return intercept_wall(origin,vel,vn,hit);
     }
     return hit;
@@ -213,7 +225,7 @@ fn expose(base:u32, f:Flight, life:f32, age:f32, close:f32, remaining:f32, newbo
     let begin = max(age,close+remaining-duration);
     let finish = min(close,hit.time);
     var mask = lanes;
-    if(finish>begin){
+    if(p.modes.z!=0u && finish>begin){
         let point = origin+vel*finish;
         let head = select(vec3<f32>(wrap_xy(point.xy),point.z),hit.point,finish==hit.time);
         // Translate the whole exposure together, never connect opposite edges.
@@ -232,17 +244,24 @@ fn expose(base:u32, f:Flight, life:f32, age:f32, close:f32, remaining:f32, newbo
     let pos = hit.point;
     if (shaded(pos)) {return mask;}
     atomicAdd(&totals[0],1u);
-    var n = vec3<f32>(0.0,0.0,1.0);
+    let n = hit.n;
     if(hit.layer==1u) {
         deposit((pos.xy-p.water.xy)/p.water.zw,p.dims.xy,0u,d,-vel.z);
     } else if(hit.layer==2u) {
-        n = p.normal.xyz;
-        deposit(film_uv(pos),p.dims.zw,p.dims.x*p.dims.y,d,-dot(vel,n));
+        deposit(hit.uv,p.dims.zw,p.dims.x*p.dims.y,d,-dot(vel,n));
+    } else if(hit.layer==4u){
+        // A stream can hit once on each side of a lifetime crossing.
+        // Thin-film and droplet receivers are exclusive, so use binding 6
+        // as a fixed-address stream, with no append order or CPU count.
+        let volume = round(d*d*d*64.0)*p.look.w*1e9;
+        wall[2u*(base/5u)+u32(newborn)] = vec4<f32>(hit.uv,volume,-dot(vel,n));
     }
+    if(p.modes.z==0u){return mask;}
     let speed = max(-dot(n,vel),0.0);
     let weber = d*speed*speed/0.072;
     if (weber<=40.0 || f.params.y>=p.look.z){return mask;}
-    let u = select(vec3<f32>(1.0,0.0,0.0),p.u.xyz,hit.layer==2u);
+    let axis = select(vec3<f32>(0.0,1.0,0.0),vec3<f32>(1.0,0.0,0.0),abs(n.y)>0.95);
+    let u = normalize(cross(axis,n));
     let v = cross(n,u);
     let age_s = close+remaining-hit.time;
     // Three crown tips plus a faster satellite, integrated over the
@@ -362,6 +381,9 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
     let cell_area = (extent.x*extent.y)/f32(dims.x*dims.y);
     let depth = f32(atomicLoad(&deposits[i].volume))*p.look.w/cell_area;
     let kick = min(0.24,f32(atomicLoad(&deposits[i].kick))*0.00012);
-    let force = vec4<f32>(min(depth,0.002),-kick,0.0,0.0);
+    // A pinned basin is already full. Overflow leaves at the spillway;
+    // keep its impulse, not a growing layer of water outside the rim.
+    let dh = select(min(depth,0.002),0.0,!film && p.modes.x!=0u);
+    let force = vec4<f32>(dh,-kick,0.0,0.0);
     if(film){wall[i-offset]=force;}else{puddle[i]=force;}
 }

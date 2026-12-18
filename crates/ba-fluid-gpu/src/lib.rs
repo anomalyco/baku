@@ -98,9 +98,24 @@ pub mod shaders {
     pub type ShaderEntryPoints = (&'static str, &'static [&'static str]);
 
     /// Number of standalone WGSL shaders shipped with the crate.
-    pub const SHADER_COUNT: usize = 25;
+    pub const SHADER_COUNT: usize = 28;
 
-    pub const PRECIPITATION: &str = include_str!("../shaders/precipitation.wgsl");
+    pub const PRECIPITATION: &str = concat!(
+        include_str!("../shaders/precipitation.wgsl"),
+        "\n",
+        include_str!("../shaders/surface_contact.wgsl")
+    );
+    pub const BASIN: &str = include_str!("../shaders/basin.wgsl");
+    pub const SURFACE_DROPS: &str = concat!(
+        include_str!("../shaders/surface_chart.wgsl"),
+        "\n",
+        include_str!("../shaders/surface_drops.wgsl")
+    );
+    pub const SURFACE_MESH: &str = concat!(
+        include_str!("../shaders/surface_chart.wgsl"),
+        "\n",
+        include_str!("../shaders/surface_mesh.wgsl")
+    );
 
     pub const SEPARATION: &str = include_str!("../shaders/separation.wgsl");
     pub const MGPCG: &str = include_str!("../shaders/mgpcg.wgsl");
@@ -223,6 +238,9 @@ pub mod shaders {
         ("shallow_water", SHALLOW_WATER),
         ("capillary", CAPILLARY),
         ("precipitation", PRECIPITATION),
+        ("basin", BASIN),
+        ("surface_drops", SURFACE_DROPS),
+        ("surface_mesh", SURFACE_MESH),
     ];
 
     /// Compute entry point names of every standalone shader, in the same order
@@ -435,6 +453,28 @@ pub mod shaders {
             &["drive_sheet", "sheet_laplacian", "step_sheet"],
         ),
         ("precipitation", &["emit", "prefix", "resolve"]),
+        (
+            "basin",
+            &[
+                "basin_excite",
+                "basin_reduce",
+                "basin_mean",
+                "basin_project",
+                "basin_normals",
+            ],
+        ),
+        (
+            "surface_drops",
+            &[
+                "seed_beads",
+                "advance",
+                "contacts",
+                "capture",
+                "route_hits",
+                "settle",
+            ],
+        ),
+        ("surface_mesh", &["mesh_drops", "mesh_mist"]),
     ];
 
     /// All standalone shaders as `(name, WGSL source)` pairs, in pipeline
@@ -548,6 +588,7 @@ pub fn list_presets_json() -> serde_json::Value {
         "modes": modes,
         "liquid_presets": liquid_presets,
         "rain_presets": precipitation::presets_json(),
+        "receiver_presets": precipitation::receiver_presets_json(),
         "gas_presets": gas_presets,
         "adhesion_presets": adhesion_presets,
         "scenarios": bench_scene::scenario_presets_json(),
@@ -598,7 +639,7 @@ mod tests {
 
     #[test]
     fn shader_table_is_complete() {
-        assert_eq!(shaders::SHADER_COUNT, 25);
+        assert_eq!(shaders::SHADER_COUNT, 28);
         assert_eq!(shaders::all_shaders().len(), shaders::SHADER_COUNT);
         assert_eq!(shaders::SHADER_ENTRY_POINTS.len(), shaders::SHADER_COUNT);
         for &(name, source) in shaders::all_shaders() {
