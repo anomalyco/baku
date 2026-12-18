@@ -1930,6 +1930,24 @@ fn every_spec_param_is_in_the_mcp_schema_with_a_compatible_type() {
                 }
                 continue;
             }
+            // Data passes are an advanced render option: full describe documents them and the
+            // open wire schema accepts them, so tools/list stays the same size.
+            if matches!(spec.name.as_str(), "render.frame" | "render.sequence")
+                && matches!(key.as_str(), "aovs" | "aov_dir" | "aov_format")
+            {
+                assert!(props.get(&key).is_none());
+                assert_ne!(schema["additionalProperties"], false);
+                assert!(value["description"].is_string());
+                let mut args =
+                    json!({"aovs": ["albedo", "id"], "aov_dir": "passes", "aov_format": "both"});
+                if spec.name == "render.sequence" {
+                    args["out_dir"] = json!("frames");
+                }
+                for contract in [&schema, &spec.params_schema] {
+                    assert!(validate_params(&args, contract).is_empty());
+                }
+                continue;
+            }
             if matches!(
                 (spec.name.as_str(), key.as_str()),
                 ("script.run", "rollback")

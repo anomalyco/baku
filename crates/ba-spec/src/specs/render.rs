@@ -156,6 +156,46 @@ fn bloom_schema() -> Value {
     })
 }
 
+/// Parameters shared by render.frame and render.sequence for data passes.
+fn aov_params(props: &mut Value, default_dir: &str) {
+    props["aovs"] = json!({
+        "description": "Cycles data passes written from this same render (no second render): \"all\" or any of albedo (surface base colour), normal (world space), roughness (evaluated, including textures), depth (metres along the ray; 1e10 is sky), diffuse and specular (direct + indirect light, before surface colour, not denoised), id (object pass_index; numbered 1.. by name for the call when the scene sets none, see id_map). Passes, AOV nodes and indices are removed again after the call. Each pass costs time on top of the render (pass readback, compositing, one EXR); diffuse and specular switch Cycles' light passes on and cost the most.",
+        "type": ["string", "array"],
+        "items": {"type": "string"}
+    });
+    props["aov_dir"] = json!({"type": "string", "minLength": 1, "description": format!("Directory for the passes; default {default_dir}. No symbolic links; '..' only through directories that exist.")});
+    props["aov_format"] = json!({"type": "string", "enum": ["exr", "png", "both"], "default": "exr", "description": "exr: scene-linear HALF RGB for albedo, diffuse and specular, FLOAT for normal (XYZ), roughness, depth and id (one channel). png: 8-bit pictures for looking at (albedo sRGB, diffuse/specular exposed to their 98th percentile, normal 0.5+0.5n, roughness as grey, depth near white to far grey with black sky, id one colour per object). both: EXR in files, PNG in previews."});
+}
+
+fn aovs_result(sequence: bool) -> Value {
+    let files = if sequence {
+        "Per pass, its frames as <dir>/<pass>/frame_####.<ext>."
+    } else {
+        "Per pass, the file written: <dir>/<pass>.exr, or .png with aov_format png."
+    };
+    let mut schema = json!({
+        "type": "object",
+        "description": "With aovs: the passes written from this render.",
+        "properties": {
+            "dir": {"type": "string"},
+            "format": {"type": "string", "enum": ["exr", "png", "both"]},
+            "files": {"type": "object", "description": files, "additionalProperties": {"type": "string"}},
+            "id_map": {"type": "object", "description": "With id: object name to the value its pixels hold in the id pass. Pass it to image.diff or image.stats as mask + id_value.", "additionalProperties": {"type": "integer"}},
+            "warnings": {"type": "array", "items": {"type": "string"}, "description": "Materials whose albedo and roughness could not be followed (node groups, linked libraries)."},
+            "setup_ms": {"type": "number", "description": "Switching the passes on: view layer, AOV nodes, indices and the File Output tree."},
+            "elapsed_ms": {"type": "number", "description": "From pass setup to the published files, the render included."}
+        },
+        "required": ["dir", "format", "files", "elapsed_ms"],
+        "additionalProperties": false
+    });
+    if sequence {
+        schema["properties"]["frame_count"] = json!({"type": "integer"});
+    } else {
+        schema["properties"]["previews"] = json!({"type": "object", "description": "With aov_format both: the PNG of each pass.", "additionalProperties": {"type": "string"}});
+    }
+    schema
+}
+
 fn auto_bake_schema() -> Value {
     json!({"type":"boolean","description":"Rebuild missing or changed .bfluid frames from the shot's pinned recipe. On by default except for wireframe and workbench. BAKU_NO_AUTO_BAKE=1 always disables solves."})
 }
@@ -367,6 +407,20 @@ fn view_schema(tile: bool) -> Value {
 }
 
 pub fn specs() -> Vec<CommandSpec> {
+    let mut specs = base_specs();
+    for spec in &mut specs {
+        let (default_dir, sequence) = match spec.name.as_str() {
+            "render.frame" => ("<image stem>.aovs/ beside the image", false),
+            "render.sequence" => ("<out_dir>/aovs/", true),
+            _ => continue,
+        };
+        aov_params(&mut spec.params_schema["properties"], default_dir);
+        spec.result_schema["properties"]["aovs"] = aovs_result(sequence);
+    }
+    specs
+}
+
+fn base_specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec {
             name: "render.frame".into(),
@@ -452,6 +506,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 CommandExample {
                     params: json!({"frame": 1}),
                     note: "Render frame 1 with the scene's configured resolution and samples".into()
+                },
+                CommandExample {
+                    params: json!({"path": "/tmp/look/r1.png", "aovs": "all"}),
+                    note: "Cycles still plus albedo, normal, roughness, depth, diffuse, specular and id EXRs in /tmp/look/r1.aovs/ from the same render".into()
                 },
                 CommandExample {
                     params: json!({

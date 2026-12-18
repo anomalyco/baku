@@ -176,7 +176,7 @@ impl FromStr for Mask {
 }
 
 impl Mask {
-    pub(super) fn matches(&self, [r, g, b]: [u8; 3]) -> bool {
+    pub(crate) fn matches(&self, [r, g, b]: [u8; 3]) -> bool {
         self.0[0][r as usize] & self.0[1][g as usize] & self.0[2][b as usize]
     }
 }

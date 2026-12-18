@@ -517,6 +517,10 @@ CLI
   Map bake: ba bake.maps --low HeroLow --high HeroHigh --directory maps --maps '["normal","ao"]' bakes scene mesh objects on the GPU to directory/{map}.{ext} and returns paths plus metrics; ba describe bake.maps lists maps and settings.
   Local QA: ba image stats frame.png --box 0,0,399,299 --luma-above 200 --mask 'r>80,g<25,b<40' (inclusive pixels).
   Compare two files with ba image diff A B or find freezes with ba image diff --sequence 'frame_*.exr' (clipped sRGB8).
+  Look-dev: render.frame {path:"r1.png",aovs:"all"} (Cycles) also writes r1.aovs/{albedo,normal,roughness,depth,diffuse,specular,id}.exr from the same render, plus aovs.id_map.
+  Diff a pass against the target's to see which one misses: ba image diff --actual r1.aovs/albedo.exr --reference target.aovs/albedo.exr. Roughness and normal likewise; diffuse and specular are light: ratio_luma 0.8 means 0.8x the target's, so scale that light by 1/0.8 (the slow passes: list only what you need).
+  ba image diff --actual r1.png --reference target.png --crop-out worst.png: mae, rmse, psnr_db, ssim, bias_rgb and bias_luma (actual − reference), ratio (actual ÷ reference), iou, worst tiles, hint. --mask r1.aovs/id.exr --id-value 2 limits it to one object.
+  ba image stats r1.png --grid 4,4 (or --patches): per-region mean/std RGB, luma percentiles and highpass_rms (micro-detail; match the target's). Scripts: await ba.image.diff({actual,reference}), ba.image.stats({path,grid:[4,4]}).
   ba update --check verifies signed checksums and compares versions without installing.
   ba update installs the latest on BAKU_CHANNEL or the installed channel (otherwise stable).
   After updating, run ba changelog --since <prev> for release notes, or use ba update --notes.

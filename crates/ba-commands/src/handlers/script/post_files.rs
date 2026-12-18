@@ -240,6 +240,13 @@ impl Output {
         }
         check_scratch(&path, scratch)?;
         fresh(&path)?;
+        // Passes go beside the image's public name, not beside its staging name.
+        if preview
+            && args.get("aovs").is_some_and(|v| !v.is_null())
+            && args.get("aov_dir").is_none_or(Value::is_null)
+        {
+            args["aov_dir"] = json!(path.with_extension("aovs"));
+        }
         let stage = unique(&path, ext)?;
         args["path"] = json!(stage);
         Ok(Self { path, stage })

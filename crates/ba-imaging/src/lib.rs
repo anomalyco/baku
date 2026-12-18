@@ -17,6 +17,7 @@ mod compare;
 mod contact_sheet;
 mod font;
 mod model_image;
+pub mod probe;
 pub mod sequence;
 pub mod stats;
 pub mod texture;

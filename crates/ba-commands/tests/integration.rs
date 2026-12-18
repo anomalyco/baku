@@ -219,6 +219,9 @@ mod handles_across_depsgraph_match_stock;
 #[path = "hidden_objects_eval.rs"]
 mod hidden_objects_eval;
 #[cfg(feature = "script")]
+#[path = "image_probes.rs"]
+mod image_probes;
+#[cfg(feature = "script")]
 #[path = "image_save_matches_stock.rs"]
 mod image_save_matches_stock;
 #[cfg(feature = "script")]
@@ -286,6 +289,9 @@ mod raw_image;
 #[cfg(feature = "script")]
 #[path = "recipe_producer.rs"]
 mod recipe_producer;
+#[cfg(feature = "script")]
+#[path = "render_aovs.rs"]
+mod render_aovs;
 #[cfg(feature = "script")]
 #[path = "render_bake.rs"]
 mod render_bake;

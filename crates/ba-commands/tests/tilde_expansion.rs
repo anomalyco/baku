@@ -36,6 +36,16 @@ const NON_PATH: &[(&str, &str, &str)] = &[
         "an image format name (PNG/JPEG/OPEN_EXR), not a file",
     ),
     (
+        "render.frame",
+        "aov_format",
+        "a pass format name (exr/png/both), not a file",
+    ),
+    (
+        "render.sequence",
+        "aov_format",
+        "a pass format name (exr/png/both), not a file",
+    ),
+    (
         "scene.inspect",
         "name_prefix",
         "an object-name prefix, not a directory",
