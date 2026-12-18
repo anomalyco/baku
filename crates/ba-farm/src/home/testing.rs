@@ -61,6 +61,19 @@ impl Driver {
     /// Pair or resume with a previously authenticated transport identity.
     /// A refused capability advertisement never creates a ready lane.
     pub fn connect(&mut self, lane: &mut Participant, ticket: Option<&str>) -> Result<bool> {
+        let admitted = self.connect_warming(lane, ticket)?;
+        if admitted {
+            self.credit(*lane, true)?;
+        }
+        Ok(admitted)
+    }
+
+    /// Register Caps(credit=0) without synthesizing a Ready message.
+    pub fn connect_warming(
+        &mut self,
+        lane: &mut Participant,
+        ticket: Option<&str>,
+    ) -> Result<bool> {
         let message = if let Some(ticket) = ticket {
             let invite = Invite::decode(ticket, lane.id)?;
             ensure!(invite.addr.id == self.home.id(), "wrong home");
@@ -76,17 +89,13 @@ impl Driver {
         self.home.authenticate(lane.id, message, Vec::new())?;
         self.epoch += 1;
         lane.owner.epoch = self.epoch;
-        let admitted = self.home.register(
+        self.home.register(
             lane.id,
             lane.owner,
             lane.cohort,
             PeerLink::Controlled,
             ("fixture".into(), "linux".into()),
-        )?;
-        if admitted {
-            self.credit(*lane, true)?;
-        }
-        Ok(admitted)
+        )
     }
 
     pub fn credit(&self, lane: Participant, ready: bool) -> Result<()> {

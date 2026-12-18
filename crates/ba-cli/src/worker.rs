@@ -43,6 +43,14 @@ fn execute(globals: &Globals, tokens: &[String]) -> Result<i32, CliError> {
     match parse(tokens, globals)? {
         Verb::Join { pipe } => join(globals, pipe),
         Verb::Host { session, worker } => host(globals, &session, &worker),
+        Verb::Unhost { session, worker } => {
+            Admin::locate(globals)?.capture_ok(
+                &["unhost", &session, &worker],
+                "ba-daemon --farm-admin unhost",
+            )?;
+            out::print_text(&format!("unhosted {worker} from {session}\n"));
+            Ok(0)
+        }
         Verb::Revoke { id } => revoke(globals, &id),
     }
 }
@@ -57,6 +65,10 @@ enum Verb {
         session: String,
         worker: String,
     },
+    Unhost {
+        session: String,
+        worker: String,
+    },
     Revoke {
         id: String,
     },
@@ -64,7 +76,9 @@ enum Verb {
 
 fn parse(tokens: &[String], globals: &Globals) -> Result<Verb, CliError> {
     let Some((verb, rest)) = tokens.split_first() else {
-        return Err(CliError::parse("ba worker needs join, host or revoke").with_hint(WORKER_USAGE));
+        return Err(
+            CliError::parse("ba worker needs join, host, unhost or revoke").with_hint(WORKER_USAGE),
+        );
     };
     match verb.as_str() {
         "join" => match rest {
@@ -80,7 +94,7 @@ fn parse(tokens: &[String], globals: &Globals) -> Result<Verb, CliError> {
                 Err(CliError::parse("too many arguments for worker join").with_hint(WORKER_USAGE))
             }
         },
-        "host" => {
+        "host" | "unhost" => {
             let mut positionals: Vec<&String> = Vec::new();
             for token in rest {
                 if token.starts_with('-') {
@@ -115,9 +129,11 @@ fn parse(tokens: &[String], globals: &Globals) -> Result<Verb, CliError> {
                 }
             };
             validate_session(&session)?;
-            Ok(Verb::Host {
-                session,
-                worker: full_id(&worker, "worker id", &[PUBLIC_ID_HEX])?,
+            let worker = full_id(&worker, "worker id", &[PUBLIC_ID_HEX])?;
+            Ok(if verb == "unhost" {
+                Verb::Unhost { session, worker }
+            } else {
+                Verb::Host { session, worker }
             })
         }
         "revoke" => match rest {
@@ -132,7 +148,7 @@ fn parse(tokens: &[String], globals: &Globals) -> Result<Verb, CliError> {
         },
         // Not a verb either: with a ticket pasted where the verb goes, it stays unread.
         _ => Err(
-            CliError::parse("unknown worker verb; expected join, host or revoke")
+            CliError::parse("unknown worker verb; expected join, host, unhost or revoke")
                 .with_hint(WORKER_USAGE),
         ),
     }
@@ -271,7 +287,7 @@ fn join(globals: &Globals, pipe: bool) -> Result<i32, CliError> {
 fn host(globals: &Globals, session: &str, worker: &str) -> Result<i32, CliError> {
     // Said once, here, at the grant: this is what the operator is authorizing.
     eprintln!(
-        "[ba] granting '{session}' render access to worker {worker} shares that session's whole exact copy with that machine, including packed media, embedded texts, unused datablocks and source-path strings. Grant only machines you control, and keep separate sessions for separate trust groups."
+        "[ba] granting '{session}' render access to worker {worker} shares that session's whole exact copy with that machine, including packed media, embedded texts, unused datablocks and source-path strings. This named render grant survives session shutdown until unhost or revoke. Grant only machines you control, and keep separate sessions for separate trust groups."
     );
     let admin = Admin::locate(globals)?;
     let output = admin.capture_ok(&["host", session, worker], "ba-daemon --farm-admin host")?;

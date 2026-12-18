@@ -112,7 +112,7 @@ fn config_properties() -> Value {
         "gpu_slot_prefix": {
             "type": ["string", "null"],
             "minLength": 1,
-            "description": "Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = per-user default ~/.baku/gpu-slot (whatever BAKU_RUNTIME_DIR says). A shared path shares slots across users; a flock wrapper script's prefix with the same slot count counts both against one budget. Env BAKU_GPU_SLOT_PREFIX."
+            "description": "Lock file prefix of the GPU slots: slot n is an flock on '<prefix>-<n>.lock'. null = gpu-slot in the active runtime directory (BAKU_RUNTIME_DIR, then BAKU_STATE_DIR/runtime, then ~/.baku). A shared path shares slots across users; a flock wrapper script's prefix with the same slot count counts both against one budget. Env BAKU_GPU_SLOT_PREFIX."
         },
         "gpu_slots_for_cpu_renders": {
             "type": "boolean",

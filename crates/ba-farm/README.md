@@ -27,9 +27,14 @@ two internal broker modes own the network, not the editor or the MCP server.
    worker, revoke the home ID to remove the pairing and its local cache.
    Previously disclosed bytes cannot be recalled.
 
-Repeat `host` for each allowed session. The session generation survives a park,
-but once the document is destroyed a new session with the same name needs
-another explicit grant. Already paired peers don't need another ticket.
+Repeat `host` for each allowed session. Render grants follow the exact name across
+shutdown and restart in this runtime, configuration and state directory. Use
+`ba --session film worker unhost <public-id>` before reusing the name for an
+unrelated document. Watch and control still expire with the document; explicitly
+host again to authorize them. Already paired peers don't need another ticket.
+An automatic sequence can start locally while a connected worker warms. It
+can pull remaining work only after advertising credit and passing the configured
+calibration. A pinned worker must already be idle.
 `ba worker join` resumes the pinned home. On default persistent roots the
 administrator also provisions a same-user login service; a private override
 of the runtime/config/state tree stays private to that invocation. A stopped

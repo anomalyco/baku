@@ -123,6 +123,8 @@ pub const WORKER_USAGE: &str = "Usage:
   ba [--session NAME] worker host <worker-id>
                                      authorize NAME (default: the selected session) on a worker;
                                      print its ticket, or nothing when the worker is already trusted
+  ba [--session NAME] worker unhost <worker-id>
+                                     remove the named render grant, which survives session shutdown
   ba worker revoke <id>              remove every grant to that worker (or its home, on a worker)
 
 A worker or home id is 64 hex characters; an invite id is 32. A ticket goes only through a

@@ -119,24 +119,10 @@ pub fn validate_session_id(session_id: &str) -> Result<()> {
     }
 }
 
-/// Default GPU slot lock prefix (`~/.baku/gpu-slot`, files `gpu-slot-<n>.lock`): one
-/// fixed per-user location in the home runtime folder, whatever BAKU_RUNTIME_DIR says,
-/// because the GPU belongs to the machine: every daemon of the user, and every script that takes
-/// a slot by path, shares these. Nothing age-cleans it (unlike /tmp). Set config.gpu_slot_prefix
-/// to share slots with other users.
+/// A runtime shares one admission domain: slot, queue, reservations and residency.
+/// Use an explicit shared prefix to coordinate independent runtimes or users.
 pub fn default_gpu_slot_prefix() -> PathBuf {
-    let base = ba_protocol::platform::home_dir().unwrap_or_else(|| {
-        // Without a home, a relative "~/.baku" is no use; the temp dir is writable on every OS.
-        #[cfg(windows)]
-        {
-            std::env::temp_dir()
-        }
-        #[cfg(not(windows))]
-        {
-            PathBuf::from("/")
-        }
-    });
-    base.join(".baku").join("gpu-slot")
+    ba_protocol::platform::runtime_dir().join("gpu-slot")
 }
 
 /// The GPU slot lock prefix `config` gives: config.gpu_slot_prefix (`~` expanded), else

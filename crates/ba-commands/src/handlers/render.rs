@@ -5215,7 +5215,7 @@ fn render_sequence(
     let local_fluids = if farm.is_none() {
         crate::render_export::fluids::Local::discover(eng).map_err(|e| {
             invalid(
-                format!("Baku Fluid playback: {e}"),
+                format!("Baku Fluid playback: {e:#}"),
                 "Check the saved scene and its relative sequence directory.",
             )
         })?
@@ -5298,7 +5298,12 @@ fn render_sequence(
         #[cfg(feature = "farm")]
         let bound = match (&farm, &local_fluids) {
             (Some(f), _) => Some(f.scene.bind(eng, run[0], stage)?),
-            (_, Some(local)) => Some(local.bind(eng, run[0])?),
+            (_, Some(local)) => Some(local.bind(eng, run[0]).map_err(|e| {
+                invalid(
+                    format!("Baku Fluid playback at frame {}: {e:#}", run[0]),
+                    "Check the proxy's external path, frame mapping and baked samples.",
+                )
+            })?),
             _ => None,
         };
         let t0 = Instant::now();
@@ -5347,7 +5352,18 @@ fn render_sequence(
             if !dst.exists()
                 && let Some(src) = find_anim_file(stage, "frame_", f)
             {
-                std::fs::rename(src, dst)?;
+                std::fs::rename(src, &dst).map_err(|e| {
+                    CommandError::new(
+                        ErrorCode::BlenderError,
+                        format!("Renaming rendered frame {f}: {e}"),
+                    )
+                })?;
+            }
+            if !dst.is_file() {
+                return Err(CommandError::new(ErrorCode::BlenderError, format!(
+                    "Blender returned success but emitted no PNG for frame {f} ({}). Check the renderer log and scene output settings.",
+                    frame_png_path(&out_dir, f).display()
+                )).into());
             }
         }
         Ok(if before == denoise::fallbacks() {

@@ -34,6 +34,7 @@ const RENDER: Duration = Duration::from_secs(620);
 #[serde(deny_unknown_fields)]
 enum Open {
     Workers {
+        scope: Hash,
         session: String,
     },
     Start {
@@ -236,8 +237,11 @@ impl Drop for Listener {
 
 fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
     let (actor, spec, generation, size) = match read::<Open>(&mut s)? {
-        Open::Workers { session } => {
-            let roster = farm::generation(root, &session)?
+        Open::Workers { session, scope } => {
+            let names = super::names(root)?;
+            ensure!(names.scope() == scope, "foreign broker");
+            let roster = names
+                .lookup(&session)?
                 .map(|g| home.roster(g))
                 .unwrap_or_default();
             return write(&mut s, &Reply::Workers(roster));
@@ -254,7 +258,7 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         } => (actor, spec, generation, bytes),
     };
     ensure!(
-        farm::generation(root, &spec.session)? == Some(generation),
+        super::names(root)?.lookup(&spec.session)? == Some(generation),
         "stale generation"
     );
     let direct = spec.worker.is_some();
@@ -267,7 +271,7 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
             &Reply::Refused(serde_json::json!({"reason":"strict_requires_home_comparison"})),
         );
     }
-    if !compatible(home, actor, spec.recipe.device) || !home.ready(generation, spec.recipe.device) {
+    if !compatible(home, actor, spec.recipe.device) || !home.can_start(generation, &spec) {
         return write(&mut s, &Reply::Local);
     }
     let available = home.available_bytes()?;
@@ -408,13 +412,19 @@ fn broker_wait<T>(exchange: impl FnOnce() -> T) -> T {
 
 impl FarmClient for Client {
     fn roster(&self) -> Result<Roster, &'static str> {
-        if !matches!(farm::generation(&self.root, &self.session), Ok(Some(_))) {
+        if !matches!(
+            super::names(&self.root).and_then(|n| n.lookup(&self.session)),
+            Ok(Some(_))
+        ) {
             return Err("session_not_granted");
         }
         let mut s = connect(&farm::session_path(&self.root)).map_err(|_| "broker_offline")?;
         write(
             &mut s,
             &Open::Workers {
+                scope: super::names(&self.root)
+                    .map_err(|_| "broker_unavailable")?
+                    .scope(),
                 session: self.session.clone(),
             },
         )
@@ -430,33 +440,13 @@ impl FarmClient for Client {
     }
 
     fn ineligible(&self, _: &str) -> Option<&'static str> {
-        if !matches!(farm::generation(&self.root, &self.session), Ok(Some(_))) {
+        if !matches!(
+            super::names(&self.root).and_then(|n| n.lookup(&self.session)),
+            Ok(Some(_))
+        ) {
             return Some("session_not_granted");
         }
-        let Some(snapshot) = farm::snapshot(&self.root, true) else {
-            return Some("broker_offline");
-        };
-        if snapshot["role"] != "home" {
-            return Some("broker_unavailable");
-        }
-        if snapshot["stale"] != false {
-            return Some("stale_broker");
-        }
-        let mut reason = "worker_offline";
-        for worker in snapshot["workers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|p| p["id"] != "home")
-        {
-            match worker["state"].as_str() {
-                Some("idle") => return None,
-                Some("offline") => (),
-                _ if worker["reason"] == "no_sandbox" => reason = "no_sandbox",
-                _ => reason = "worker_busy",
-            }
-        }
-        Some(reason)
+        snapshot_ineligible(&self.root)
     }
 
     fn local_only(&self, _: &str, reason: &'static str) {
@@ -476,7 +466,8 @@ impl FarmClient for Client {
         scene: &[u8],
         lane: &mut dyn RenderLane,
     ) -> Result<Outcome, CommandError> {
-        let Ok(Some(generation)) = farm::generation(&self.root, &self.session) else {
+        let Ok(Some(generation)) = super::names(&self.root).and_then(|n| n.lookup(&self.session))
+        else {
             return Ok(Outcome::Local("session_not_granted"));
         };
         let Ok(actor) = Actor::current(spec.recipe.device) else {
@@ -593,6 +584,34 @@ impl FarmClient for Client {
     }
 }
 
+fn snapshot_ineligible(root: &Path) -> Option<&'static str> {
+    let Some(snapshot) = farm::snapshot(root, true) else {
+        return Some("broker_offline");
+    };
+    if snapshot["role"] != "home" {
+        return Some("broker_unavailable");
+    }
+    if snapshot["stale"] != false {
+        return Some("stale_broker");
+    }
+    let mut reason = "worker_offline";
+    for worker in snapshot["workers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["id"] != "home")
+    {
+        match worker["state"].as_str() {
+            Some("idle") => return None,
+            Some("warming") if worker["reason"].is_null() => return None,
+            Some("offline") => (),
+            _ if worker["reason"] == "no_sandbox" => reason = "no_sandbox",
+            _ => reason = "worker_busy",
+        }
+    }
+    Some(reason)
+}
+
 #[test]
 fn preflight_distinguishes_grant_broker_and_worker_state() {
     let root = tempfile::tempdir().unwrap();
@@ -601,11 +620,11 @@ fn preflight_distinguishes_grant_broker_and_worker_state() {
         session: "film".into(),
     };
     assert_eq!(client.ineligible("film"), Some("session_not_granted"));
-    farm::grant(root.path(), "film").unwrap();
-    assert_eq!(client.ineligible("film"), Some("broker_offline"));
+    assert_eq!(snapshot_ineligible(root.path()), Some("broker_offline"));
     for (state, expected) in [
         ("offline", Some("worker_offline")),
         ("rendering", Some("worker_busy")),
+        ("warming", None),
         ("idle", None),
     ] {
         farm::publish(
@@ -615,7 +634,7 @@ fn preflight_distinguishes_grant_broker_and_worker_state() {
             ]}),
         )
         .unwrap();
-        assert_eq!(client.ineligible("film"), expected);
+        assert_eq!(snapshot_ineligible(root.path()), expected);
     }
 }
 

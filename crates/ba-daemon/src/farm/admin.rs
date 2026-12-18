@@ -27,6 +27,7 @@ use tokio::sync::mpsc;
 pub(super) enum Admin {
     Who,
     Host { session: String, worker: String },
+    Unhost { session: String, worker: String },
     Join { ticket: String },
     Resume,
     Revoke { id: String },
@@ -64,7 +65,8 @@ pub(super) fn accept(listener: ipc::Listener) -> mpsc::Receiver<Request> {
     std::thread::spawn(move || {
         loop {
             if let Ok(mut stream) = listener.accept()
-                && let Ok(action) = ipc::read(&mut stream)
+                && let Ok((scope, action)) = ipc::read::<(Hash, Admin)>(&mut stream)
+                && super::names(&platform::runtime_dir()).is_ok_and(|n| n.scope() == scope)
                 && tx.blocking_send(Request { action, stream }).is_err()
             {
                 break;
@@ -159,7 +161,10 @@ fn launch(root: &Path, role: Role) -> Result<Stream> {
 
 fn call(mut s: Stream, action: Admin) -> Result<Reply> {
     s.set_read_timeout(Some(std::time::Duration::from_secs(35)))?;
-    ipc::write(&mut s, &action)?;
+    ipc::write(
+        &mut s,
+        &(super::names(&platform::runtime_dir())?.scope(), action),
+    )?;
     match ipc::read(&mut s)? {
         Reply::Rejected => {
             bail!("worker request refused; check the identity, grant and invite expiry")
@@ -244,6 +249,25 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             }
             provision(Role::Home);
         }
+        [action, session, worker] if action == "unhost" => {
+            ba_supervisor::paths::validate_session_id(session)?;
+            let worker = worker.parse::<EndpointId>()?.to_string();
+            ensure!(existing_role()? == Role::Home, "not a home");
+            let stream = launch(&root, Role::Home)?;
+            ensure!(
+                matches!(
+                    call(
+                        stream,
+                        Admin::Unhost {
+                            session: session.clone(),
+                            worker
+                        }
+                    )?,
+                    Reply::Ok
+                ),
+                "unhost failed"
+            );
+        }
         [action] if action == "join" => {
             let ticket = read_ticket()?;
             let (id, _) = worker_id(&root)?;
@@ -273,6 +297,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                 );
             } else {
                 let mut t = Trust::open(&trust_dir()?, role)?;
+                if role == Role::Home {
+                    t = t.with_names(super::names(&root)?)?;
+                }
                 ensure!(t.revoke(id)?, "unknown worker or invite");
                 if !t.active() {
                     enabled(false)?;
@@ -283,6 +310,8 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             }
             if !BaConfig::load_file(BaConfig::config_path())?.farm
                 && std::env::var_os(platform::ENV_RUNTIME_DIR).is_none()
+                && std::env::var_os(platform::ENV_STATE_DIR).is_none()
+                && std::env::var_os("XDG_CONFIG_HOME").is_none()
             {
                 let _ = farm::service::uninstall(role.as_str());
             }

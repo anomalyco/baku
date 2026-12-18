@@ -55,7 +55,7 @@ impl Peers {
     }
     pub fn allowed(&self, id: EndpointId, generation: Option<Id>) -> bool {
         match &self.0 {
-            Source::Home(_) => generation.is_some_and(|g| self.with(|t| t.allowed(id, g))),
+            Source::Home(_) => generation.is_some_and(|g| self.with(|t| t.watch_allowed(id, g))),
             Source::Worker(..) => self.admitted(id),
         }
     }

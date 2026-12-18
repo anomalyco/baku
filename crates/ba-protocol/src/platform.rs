@@ -55,7 +55,7 @@ fn env_path(name: &str) -> Option<PathBuf> {
 
 /// The runtime folder: every session's record, life lock, socket and log, and the scratch folder.
 ///
-/// BAKU_RUNTIME_DIR, used exactly as given, else `~/.baku` on every OS: one folder
+/// BAKU_RUNTIME_DIR, then the runtime subdirectory of an explicit BAKU_STATE_DIR, else `~/.baku` on every OS: one folder
 /// per user, so every process of the user (a login shell, a scheduled task, a service) finds the
 /// same sessions, and nothing age-cleans it under a live daemon (as /tmp, $TMPDIR and /run/user at
 /// logout do). Session liveness is a kernel lock on a file there, so it must be on a local
@@ -63,6 +63,10 @@ fn env_path(name: &str) -> Option<PathBuf> {
 pub fn runtime_dir() -> PathBuf {
     if let Some(dir) = non_empty(std::env::var_os(ENV_RUNTIME_DIR)) {
         let dir = PathBuf::from(dir);
+        return std::path::absolute(&dir).unwrap_or(dir);
+    }
+    if let Some(dir) = non_empty(std::env::var_os(ENV_STATE_DIR)) {
+        let dir = PathBuf::from(dir).join("runtime");
         return std::path::absolute(&dir).unwrap_or(dir);
     }
     home_dir()

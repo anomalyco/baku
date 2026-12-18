@@ -538,6 +538,40 @@ impl Home {
         Ok(invite)
     }
 
+    pub fn host_named(
+        &self,
+        worker: EndpointId,
+        name: &str,
+        document: Id,
+        addr: EndpointAddr,
+    ) -> Result<Option<Invite>> {
+        let mut s = self.lock();
+        let invite = s.trust.host_named(worker, name, document, addr)?;
+        self.0.changed.notify_waiters();
+        Ok(invite)
+    }
+
+    pub fn unhost(&self, worker: EndpointId, name: &str) -> Result<bool> {
+        let mut s = self.lock();
+        if !s.trust.unhost(worker, name)? {
+            return Ok(false);
+        }
+        // Fence outstanding leases and any transfer in progress. A peer
+        // with other grants can resume, but never under the previous epoch.
+        if let Some(p) = s.peers.remove(&worker) {
+            for run in s.runs.values_mut() {
+                run.release(p.owner);
+            }
+            if s.trust.admitted(worker) {
+                p.conn.close(0, b"permissions changed");
+            } else {
+                p.conn.close(2, b"revoked");
+            }
+        }
+        self.0.changed.notify_waiters();
+        Ok(true)
+    }
+
     pub fn revoke(&self, id: &str) -> Result<bool> {
         let mut s = self.lock();
         if !s.trust.revoke(id)? {
@@ -700,14 +734,26 @@ impl Home {
     }
 
     pub fn ready(&self, generation: Id, device: Device) -> bool {
-        self.can_offer(generation, device, true)
+        self.can_offer(generation, device, true, false)
     }
 
-    fn can_offer(&self, generation: Id, device: Device, sequence: bool) -> bool {
+    /// A warming connection can become a candidate for an automatic
+    /// sequence. Only Ready(credit=1) enables select() and calibration.
+    pub fn can_start(&self, generation: Id, spec: &RunSpec) -> bool {
+        let sequence = spec.recipe.product == crate::Product::Sequence;
+        self.can_offer(
+            generation,
+            spec.recipe.device,
+            sequence,
+            sequence && spec.worker.is_none(),
+        )
+    }
+
+    fn can_offer(&self, generation: Id, device: Device, sequence: bool, warming: bool) -> bool {
         let s = self.lock();
         !(self.0.upgrading)()
             && s.peers.iter().any(|(id, p)| {
-                p.state == "idle"
+                (p.state == "idle" || (warming && p.state == "warming" && p.reason.is_none()))
                     && (sequence || self.exact(p.cohort, device))
                     && self.matches(p.cohort, device)
                     && s.trust.allowed(*id, generation)
@@ -761,13 +807,7 @@ impl Home {
                 && (1..=MAX_SCENE).contains(&scene.as_ref().len()),
             "invalid run"
         );
-        if !(self.0.check)(&spec.session, generation)
-            || !self.can_offer(
-                generation,
-                spec.recipe.device,
-                spec.recipe.product == crate::Product::Sequence,
-            )
-        {
+        if !(self.0.check)(&spec.session, generation) || !self.can_start(generation, &spec) {
             return Ok(None);
         }
         let manifest = Manifest::from_bytes(scene.as_ref(), spec.recipe)?;

@@ -437,7 +437,10 @@ pub(crate) fn external_path(ob: R) -> Result<Option<String>, String> {
             .then(|| value.text().into_owned())
             .filter(|s| !s.is_empty())
     };
-    if let Some(path) = [
+    // OWNER is provenance, not a cache path. Keyed objects can be moved,
+    // renamed or linked without their original collection. Only explicit
+    // path properties opt into external playback, even on an owned mesh.
+    Ok([
         "baku_fluid_sequence_dir",
         "baku_fluid_path",
         "baku_fluid_bfluid_dir",
@@ -445,19 +448,7 @@ pub(crate) fn external_path(ob: R) -> Result<Option<String>, String> {
         "baku_fluid_sequence_path",
     ]
     .into_iter()
-    .find_map(prop)
-    {
-        return Ok(Some(path));
-    }
-    let Some(path) = prop(OWNER) else {
-        return Ok(None);
-    };
-    if let Some(group) = R::data()?.ptr("collections")?.named(&path)?
-        && owned(group, &path)
-    {
-        return Ok(None);
-    }
-    Ok(Some(path))
+    .find_map(prop))
 }
 
 fn owned(id: R, base: &str) -> bool {

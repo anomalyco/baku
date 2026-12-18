@@ -752,8 +752,11 @@ impl Local {
         let base = file.parent().unwrap_or(Path::new(""));
         let mut tracks = Vec::new();
         for source in inputs {
-            let loc = Location::resolve(&source, base)?;
-            let seq = loc.sequence(source.layer)?;
+            let loc = Location::resolve(&source, base)
+                .with_context(|| format!("resolve fluid proxy {} ({})", source.name, source.raw))?;
+            let seq = loc
+                .sequence(source.layer)
+                .with_context(|| format!("fluid proxy {}: {}", source.name, loc.path.display()))?;
             tracks.push((source, loc, seq));
         }
         Ok(Some(Self(tracks)))
@@ -766,11 +769,19 @@ impl Local {
         for (source, location, seq) in &self.0 {
             let frame = source.sample_frame(frame)?;
             let proxy = if let Some(seq) = seq {
-                Proxy::indexed(seq, &location.dir, source.layer, frame)?
+                Proxy::indexed(seq, &location.dir, source.layer, frame).with_context(|| {
+                    format!(
+                        "{}: sample {frame} in {}",
+                        source.name,
+                        location.dir.display()
+                    )
+                })?
             } else {
                 let path = location.unindexed(source.layer, frame)?;
                 Proxy::liquid(
-                    ba_fluid_gpu::export::read_bfluid_file(&path)?,
+                    ba_fluid_gpu::export::read_bfluid_file(&path).with_context(|| {
+                        format!("{}: read sample {frame} at {}", source.name, path.display())
+                    })?,
                     u32::try_from(frame)?,
                 )?
             };

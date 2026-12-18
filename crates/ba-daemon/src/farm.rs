@@ -309,6 +309,16 @@ fn state_dir() -> Result<PathBuf> {
     Ok(farm::private_dir(&parent)?)
 }
 
+fn names(root: &Path) -> Result<ba_farm::trust::Names> {
+    let parent = platform::state_dir();
+    let state = parent.join("farm");
+    ensure!(
+        parent.is_absolute() && !parent.is_symlink() && !state.is_symlink(),
+        "invalid farm state"
+    );
+    Ok(ba_farm::trust::Names::new(&state, root, &trust_dir()?))
+}
+
 fn purge_cache() -> Result<()> {
     let dir = state_dir()?.join("cache");
     if dir.try_exists()? {
@@ -336,7 +346,7 @@ fn host(
 ) -> Result<Reply> {
     let id = worker.parse::<EndpointId>()?;
     let generation = farm::grant(root, session)?;
-    let ticket = home.host(id, generation, addr)?;
+    let ticket = home.host_named(id, session, generation, addr)?;
     admin::enabled(true)?;
     match ticket {
         Some(invite) => Ok(Reply::Ticket {
@@ -428,20 +438,19 @@ struct Broker {
 impl Broker {
     async fn home(mut self, trust: Trust, cap: Hash) -> Result<bool> {
         let upgrade = self.upgrade.clone();
-        let inventory_root = self.root.clone();
-        let trust = trust
-            .with_current_generations(move |ids| farm::current_generations(&inventory_root, ids));
-        let root = self.root.clone();
+        let names = names(&self.root)?;
+        let trust = trust.with_names(names.clone())?;
         let cohorts = self.policy.home_cohorts(&self.config, launcher::cohort)?;
         let journal = self.state.join("runs");
         fs::create_dir_all(&journal)?;
         ba_farm::journal::Journal::sweep_abandoned(&journal)?;
-        let home=Home::new(trust,journal,cohorts)?
+        let home = Home::new(trust, journal, cohorts)?
             .with_peer_names(self.policy.peer_names.clone())
             .with_mixed_profiles(self.policy.mixed(Device::Cpu))
             .with_mixed_gpu_profiles(self.policy.mixed(Device::Optix))
-            .with_generation_check(move |name,generation|
-                matches!(farm::generation(&root,name),Ok(Some(g)) if g==generation))
+            .with_generation_check(
+                move |name, generation| matches!(names.lookup(name),Ok(Some(g)) if g==generation),
+            )
             .with_upgrade_check(move || upgrade.pending())
             .with_decoder(launcher::decode);
         let reads = self
@@ -486,6 +495,17 @@ impl Broker {
                     Admin::Host { session, worker } => server
                         .address()
                         .and_then(|addr| host(&home, &self.root, addr, session, worker)),
+                    Admin::Unhost { session, worker }
+                        if worker
+                            .parse()
+                            .is_ok_and(|id| home.unhost(id, session).unwrap_or(false)) =>
+                    {
+                        stopping = !home.active();
+                        if stopping {
+                            admin::enabled(false)?;
+                        }
+                        Ok(Reply::Ok)
+                    }
                     Admin::Revoke { id } if home.revoke(id).unwrap_or(false) => {
                         stopping = !home.active();
                         if stopping {
