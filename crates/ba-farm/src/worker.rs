@@ -548,7 +548,7 @@ impl<R: Renderer> Worker<R> {
                 bail!("abi_mismatch");
             }
             let (grant, msg) = match msg {
-                Message::Swarm { grant } if link.conn.alpn() == crate::wire::SWARM_ALPN => {
+                Message::Swarm { grant, .. } if link.conn.alpn() == crate::wire::SWARM_ALPN => {
                     (Some(grant), link.recv().await?.1)
                 }
                 msg => (None, msg),

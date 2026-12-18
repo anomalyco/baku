@@ -42,7 +42,7 @@ pub(crate) struct Link {
     _tasks: JoinSet<()>,
     // The reader can fence an in-flight peer transfer even while the
     // consumer is blocked on disk, a render or another QUIC stream.
-    swarm: std::sync::Arc<std::sync::Mutex<crate::CancellationToken>>,
+    swarm: std::sync::Arc<std::sync::Mutex<(Id, crate::CancellationToken)>>,
 }
 
 impl Hello {
@@ -77,24 +77,30 @@ impl Hello {
         let (tx, mut queue) = mpsc::channel::<Outbound>(8);
         let (deliver, rx) = mpsc::channel(8);
         let mut tasks = JoinSet::new();
-        let swarm = std::sync::Arc::new(std::sync::Mutex::new(crate::CancellationToken::new()));
+        let swarm = std::sync::Arc::new(std::sync::Mutex::new((
+            [0; 16],
+            crate::CancellationToken::new(),
+        )));
         let fence = swarm.clone();
         let replies = tx.clone();
         let closing = conn.clone();
         tasks.spawn(async move {
             while let Ok(Ok((seq, msg))) = timeout(BEAT * 3, reader.recv(&mut recv)).await {
                 match &msg {
-                    Message::Swarm { .. } => {
+                    Message::Swarm { run, .. } => {
                         let mut token = fence.lock().unwrap();
-                        token.cancel();
-                        *token = crate::CancellationToken::new();
+                        token.1.cancel();
+                        *token = (*run, crate::CancellationToken::new());
                     }
-                    Message::RevokeSwarm { .. } => {
-                        fence.lock().unwrap().cancel();
+                    Message::RevokeSwarm { run } => {
+                        let token = fence.lock().unwrap();
+                        if token.0 == *run {
+                            token.1.cancel();
+                        }
                         continue;
                     }
                     Message::Release { .. } | Message::Cancel { .. } => {
-                        fence.lock().unwrap().cancel()
+                        fence.lock().unwrap().1.cancel()
                     }
                     _ => {}
                 }
@@ -166,14 +172,16 @@ impl Drop for Revoker {
 impl Link {
     pub fn grant(&self, run: Id, grant: Vec<u8>) -> Result<Revoker> {
         ensure!(
-            self.tx.try_send((Message::Swarm { grant }, None)).is_ok(),
+            self.tx
+                .try_send((Message::Swarm { run, grant }, None))
+                .is_ok(),
             "control backpressure"
         );
         Ok(Revoker(self.tx.clone(), self.conn.clone(), run))
     }
 
     pub fn fence(&self) -> crate::CancellationToken {
-        self.swarm.lock().unwrap().clone()
+        self.swarm.lock().unwrap().1.clone()
     }
 
     /// Optional, server-initiated capability exchange *after* Caps. The
@@ -246,7 +254,7 @@ async fn negotiate(conn: &Connection, home: bool) -> Result<()> {
 
 impl Drop for Link {
     fn drop(&mut self) {
-        self.swarm.lock().unwrap().cancel();
+        self.swarm.lock().unwrap().1.cancel();
         if self.conn.close_reason().is_none() {
             self.conn.close(0u32.into(), b"end");
         }

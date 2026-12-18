@@ -215,3 +215,118 @@ impl View {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Device, Product, Recipe};
+
+    fn unit(frame: i32) -> Unit {
+        Unit {
+            frame,
+            ordinal: (frame - 1) as u32,
+            recipe_index: 0,
+        }
+    }
+
+    fn bytes(malformed: bool) -> Result<Vec<u8>> {
+        let mut data = b"BLENDER".to_vec();
+        let mut frames = BTreeMap::new();
+        for i in 1..=20 {
+            let start = data.len();
+            // A BFLD v1 triangle, plus its normal/velocity columns.
+            data.extend(b"BFLD");
+            for word in [1, i, 3, 3, 0] {
+                data.extend(u32::to_le_bytes(word));
+            }
+            for v in [0f32, 0., 0., 1., 0., 0., 0., 1., 0.] {
+                data.extend(v.to_le_bytes());
+            }
+            data.extend([0; 72]);
+            for vertex in [0u32, 1, 2] {
+                data.extend(vertex.to_le_bytes());
+            }
+            frames.insert(
+                i as i32,
+                Sample {
+                    number: i,
+                    data: Some(start..data.len()),
+                    scalars: None,
+                },
+            );
+        }
+        if malformed {
+            frames.get_mut(&7).unwrap().data.as_mut().unwrap().start -= 1;
+        }
+        let track = Track {
+            name: "Water".into(),
+            layer: "liquid".into(),
+            index: None,
+            frames,
+        };
+        let metadata = serde_json::to_vec(&Index {
+            blend: 7,
+            tracks: vec![track],
+        })?;
+        data.extend(&metadata);
+        data.extend((metadata.len() as u32).to_le_bytes());
+        data.extend(MAGIC);
+        Ok(data)
+    }
+
+    #[test]
+    fn two_of_twenty_fluid_samples_and_only_their_spans() -> Result<()> {
+        assert!(Index::parse(&bytes(true)?).is_err());
+        let recipe = Recipe {
+            device: Device::Cpu,
+            product: Product::Sequence,
+            width: 32,
+            height: 32,
+            samples: 1,
+            percentage: 100,
+        };
+        for linked in [false, true] {
+            let mut data = bytes(false)?;
+            if linked {
+                let index = linked::Index {
+                    scene: "s.blend".into(),
+                    scene_len: data.len(),
+                    files: vec![("master.blend".into(), 8)],
+                };
+                data.extend(b"master!!");
+                data.extend(index.footer(data.len()).unwrap());
+            }
+            let index = Index::parse(&data)?.unwrap();
+            let manifest = Manifest::from_bytes(&data, recipe)?;
+            let descriptor = manifest.encode()?;
+            let source = Bundle {
+                scene: Arc::new(data),
+                manifest,
+                digest: crate::sha256(&descriptor),
+                descriptor,
+                view: None,
+            };
+            assert!(index.project(&source, &[unit(21)]).is_err());
+            let projected = index.project(&source, &[unit(9), unit(10)])?;
+            let view = projected.view.as_ref().unwrap();
+            let mut wire = vec![];
+            for i in 0..projected.manifest.chunks.len() {
+                wire.extend(view.leaf(source.scene.as_ref().as_ref(), i)?);
+            }
+            Manifest::decode(&projected.descriptor)?.verify(&wire)?;
+            let parsed = Index::parse(&wire)?.unwrap();
+            let track = &parsed.tracks[0];
+            assert_eq!(track.frames.keys().copied().collect::<Vec<_>>(), [9, 10]);
+            for frame in [9, 10] {
+                let bytes = &wire[track.frames[&frame].data.clone().unwrap()];
+                assert_eq!(u32::from_le_bytes(bytes[8..12].try_into()?), frame as u32);
+            }
+            assert_eq!(view.sample_bytes * 10, 20 * 144);
+            assert!(
+                view.leaf(source.scene.as_ref().as_ref(), view.parts.len())
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+}

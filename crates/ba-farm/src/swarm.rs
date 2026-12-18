@@ -3,7 +3,6 @@
 //! The issuer commits to a list of verified leaves, independent of source.
 use crate::{
     CancellationToken, Hash, Id,
-    broker::Bundle,
     endpoint::Network,
     leases::Owner,
     link::{Link, Revoker},
@@ -51,9 +50,12 @@ struct SwarmGrant {
     // Deriving it from the authenticated manifest keeps even 64 GiB offers
     // inside one control frame. A slice excludes lease-private samples.
     allowed_hashes: Hash,
+    // A previously verified producer can seed the entire set from its CAS.
+    // With no known producer, stripe the cold misses across the cohort.
+    producer: Option<EndpointId>,
 }
 
-fn allowed(chunks: &[Chunk], (prefix, start, end): Selection) -> Result<Vec<Chunk>> {
+pub(crate) fn allowed(chunks: &[Chunk], (prefix, start, end): Selection) -> Result<Vec<Chunk>> {
     ensure!(
         prefix <= start && start <= end && end as usize <= chunks.len(),
         "invalid shared leaves"
@@ -63,6 +65,16 @@ fn allowed(chunks: &[Chunk], (prefix, start, end): Selection) -> Result<Vec<Chun
     shared.sort_unstable_by_key(|c| (std::cmp::Reverse(c.len), c.blake3));
     shared.dedup_by_key(|c| c.blake3);
     Ok(shared)
+}
+
+/// Primary choice depends only on the signed roster and content, never
+/// the location of the source. Repeated leaves share one primary.
+pub(crate) fn stripes(leaves: &[Chunk], peers: usize) -> BTreeMap<Hash, usize> {
+    leaves
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.blake3, i % peers))
+        .collect()
 }
 
 fn commitment(leaves: &[Chunk]) -> Result<Hash> {
@@ -99,6 +111,7 @@ impl SwarmGrant {
             grant.run == run
                 && (2..=ba_protocol::farm::MAX_PEERS).contains(&unique.len())
                 && unique.len() == grant.peers.len()
+                && grant.producer.is_none_or(|id| unique.contains(&id))
                 && grant
                     .peers
                     .iter()
@@ -115,6 +128,14 @@ impl SwarmGrant {
         ensure!(age < TTL, "expired grant");
         Ok(Duration::from_secs(TTL - age))
     }
+}
+
+/// No path, file mapping, or assumption that the issuer stores the bytes.
+/// The same grant can describe a worker-produced set of verified leaves.
+pub(crate) struct SeedManifest<'a> {
+    pub chunks: &'a [Chunk],
+    pub shared: Option<Selection>,
+    pub producer: Option<EndpointId>,
 }
 
 /// Assemble one cohort of actual concurrent offers, not the trust roster.
@@ -149,7 +170,7 @@ impl Plan {
         link: &Link,
         run: Id,
         owner: Owner,
-        bundle: &Bundle,
+        manifest: SeedManifest<'_>,
         key: &SecretKey,
     ) -> Result<bool> {
         if self.closed
@@ -159,24 +180,25 @@ impl Plan {
         {
             return Ok(false);
         }
-        let len = bundle.manifest.chunks.len() as u32;
-        let selection = bundle.view.as_ref().map_or((len, len, len), |v| v.shared);
-        let leaves = allowed(&bundle.manifest.chunks, selection)?;
-        if leaves.is_empty() {
-            return Ok(false);
-        }
-        let signed = SwarmGrant {
-            run,
-            issued: now()?,
-            allowed_hashes: commitment(&leaves)?,
-            peers: self
-                .participants
-                .iter()
-                .map(|(id, a)| (a.clone(), id.epoch))
-                .collect(),
-        };
+        let len = manifest.chunks.len() as u32;
+        let selection = manifest.shared.unwrap_or((len, len, len));
         if self.signed.is_none() {
-            self.signed = Some(signed.sign(key)?);
+            let leaves = allowed(manifest.chunks, selection)?;
+            if leaves.is_empty() {
+                return Ok(false);
+            }
+            let grant = SwarmGrant {
+                run,
+                issued: now()?,
+                allowed_hashes: commitment(&leaves)?,
+                peers: self
+                    .participants
+                    .iter()
+                    .map(|(id, a)| (a.clone(), id.epoch))
+                    .collect(),
+                producer: manifest.producer,
+            };
+            self.signed = Some(grant.sign(key)?);
         }
         let mut grant = postcard::to_allocvec(&selection)?;
         grant.extend_from_slice(self.signed.as_ref().unwrap());
@@ -252,7 +274,14 @@ impl Active {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Service(Arc<Mutex<Weak<Active>>>);
+pub(crate) struct Service(Arc<Registry>);
+
+#[derive(Default)]
+struct Registry {
+    active: Mutex<Weak<Active>>,
+    installed: Notify,
+    enabled: std::sync::atomic::AtomicBool,
+}
 struct Handler {
     service: Service,
     cache: Arc<Store>,
@@ -267,13 +296,26 @@ impl std::fmt::Debug for Handler {
 
 impl ProtocolHandler for Handler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        let Some(active) = self.service.0.lock().unwrap().upgrade() else {
+        let Ok(_slot) = self.slots.try_acquire() else {
             return Ok(());
         };
-        if !active.permits(conn.remote_id()) {
-            return Ok(());
-        }
-        let Ok(_slot) = self.slots.try_acquire() else {
+        // A fast primary may finish before its neighbour has received the
+        // grant. Wait only for installation, never for that neighbour's pulls.
+        let registry = &self.service.0;
+        let installed = registry.installed.notified();
+        let active = registry
+            .active
+            .lock()
+            .unwrap()
+            .upgrade()
+            .filter(|a| a.live());
+        let active = if active.is_none() && timeout(Duration::from_secs(1), installed).await.is_ok()
+        {
+            registry.active.lock().unwrap().upgrade()
+        } else {
+            active
+        };
+        let Some(active) = active.filter(|a| a.permits(conn.remote_id())) else {
             return Ok(());
         };
         // One outstanding read per connection, bounded globally. Nothing
@@ -295,10 +337,13 @@ impl ProtocolHandler for Handler {
 
 impl Service {
     pub fn enabled(&self) -> bool {
-        Arc::strong_count(&self.0) > 1
+        self.0.enabled.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn register(&self, router: RouterBuilder, cache: Arc<Store>) -> RouterBuilder {
+        self.0
+            .enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         router.accept(
             ALPN,
             Handler {
@@ -323,11 +368,16 @@ impl Service {
         let (grant, signature) =
             SwarmGrant::verify(bytes, link.conn.remote_id(), run, owner, &leaves)?;
         let n = grant.peers.len();
-        let primary = leaves
-            .into_iter()
-            .enumerate()
-            .map(|(i, c)| (c.blake3, i % n))
-            .collect();
+        let mut primary = stripes(&leaves, n);
+        if let Some(i) = grant
+            .peers
+            .iter()
+            .position(|(addr, _)| Some(addr.id) == grant.producer)
+        {
+            for slot in primary.values_mut() {
+                *slot = i;
+            }
+        }
         let active = Arc::new(Active {
             deadline: Instant::now() + grant.remaining()?,
             grant,
@@ -339,7 +389,8 @@ impl Service {
             primary,
         });
         ensure!(active.live(), "revoked");
-        *self.0.lock().unwrap() = Arc::downgrade(&active);
+        *self.0.active.lock().unwrap() = Arc::downgrade(&active);
+        self.0.installed.notify_waiters();
         Ok(Session {
             active,
             local,
@@ -434,4 +485,146 @@ async fn receive(conn: &Connection, signature: [u8; 64], chunk: Chunk) -> Result
     let (_, bytes) = content.concatenate_into_vec().await?;
     chunk.check(&bytes)?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signature_binds_run_generation_roster_expiry_and_exact_leaf_set() -> Result<()> {
+        let home = SecretKey::generate();
+        let member = SecretKey::generate().public();
+        let other = SecretKey::generate().public();
+        let stranger = SecretKey::generate().public();
+        let owner = Owner::new(*member.as_bytes(), 7);
+        let leaves = [Chunk::new(b"master"), Chunk::new(b"linked")];
+        let mut grant = SwarmGrant {
+            run: [5; 16],
+            issued: now()?,
+            peers: vec![(member.into(), 7), (other.into(), 8)],
+            allowed_hashes: commitment(&leaves)?,
+            producer: Some(member),
+        };
+        let signed = grant.sign(&home)?;
+        let check = |bytes: &[u8], run, local, allow: &[Chunk]| {
+            SwarmGrant::verify(bytes, home.public(), run, local, allow)
+        };
+        check(&signed, grant.run, owner, &leaves)?;
+        assert!(check(&signed, [4; 16], owner, &leaves).is_err());
+        assert!(
+            check(
+                &signed,
+                grant.run,
+                Owner::new(*member.as_bytes(), 8),
+                &leaves
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                &signed,
+                grant.run,
+                Owner::new(*stranger.as_bytes(), 7),
+                &leaves
+            )
+            .is_err()
+        );
+        assert!(check(&signed, grant.run, owner, &leaves[..1]).is_err());
+        assert!(
+            check(
+                &grant.sign(&SecretKey::generate())?,
+                grant.run,
+                owner,
+                &leaves
+            )
+            .is_err()
+        );
+        let mut tampered = signed;
+        tampered[DOMAIN.len()] ^= 1;
+        assert!(check(&tampered, grant.run, owner, &leaves).is_err());
+        grant.issued -= TTL;
+        assert!(check(&grant.sign(&home)?, grant.run, owner, &leaves).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn capability_cannot_probe_another_cached_hash_or_survive_revoke() -> Result<()> {
+        let (a, b, client, server) = crate::channels::loopback().await?;
+        let dir = tempfile::tempdir()?;
+        let cache = Store::open(dir.path()).await?;
+        let (public, private) = (Chunk::new(b"this job"), Chunk::new(b"other job"));
+        cache.put(&public, b"this job").await?;
+        cache.put(&private, b"other job").await?;
+        let grant = SwarmGrant {
+            run: [3; 16],
+            issued: now()?,
+            peers: vec![(a.addr(), 1), (b.addr(), 2)],
+            allowed_hashes: commitment(&[public])?,
+            producer: None,
+        };
+        let signature = grant.sign(&SecretKey::generate())?;
+        let signature: [u8; 64] = signature[signature.len() - 64..].try_into()?;
+        let active = Active {
+            grant,
+            signature,
+            home: server.clone(),
+            deadline: Instant::now() + FETCH,
+            cancel: CancellationToken::new(),
+            ready: Mutex::new(BTreeMap::from([(public.blake3, public)])),
+            published: Notify::new(),
+            primary: BTreeMap::from([(public.blake3, 0)]),
+        };
+        assert!(active.permits(client.remote_id()));
+        assert!(!active.permits(SecretKey::generate().public()));
+        for (token, chunk, ok) in [
+            (signature, public, true),
+            (signature, private, false),
+            ([0; 64], public, false),
+            (signature, public, false),
+        ] {
+            if !ok && chunk == public && token == signature {
+                active.cancel.cancel();
+                assert!(!active.permits(client.remote_id()));
+            }
+            let send = async {
+                let (tx, rx) = server.accept_bi().await?;
+                active.serve(&cache, tx, rx).await
+            };
+            let (sent, received) = timeout(FETCH, async {
+                tokio::join!(send, receive(&client, token, chunk))
+            })
+            .await?;
+            assert_eq!(sent.is_ok(), ok);
+            assert_eq!(received.is_ok(), ok);
+        }
+        cache.close().await
+    }
+
+    #[tokio::test]
+    async fn corrupt_bao_block_is_rejected_before_import() -> Result<()> {
+        let (_a, _b, client, server) = crate::channels::loopback().await?;
+        let dir = tempfile::tempdir()?;
+        let cache = Store::open(dir.path()).await?;
+        let payload = vec![91; 128 << 10];
+        let chunk = Chunk::new(&payload);
+        cache.put(&chunk, &payload).await?;
+        let mut encoded = cache.export(chunk).bao_to_vec().await?;
+        encoded[8192] ^= 1;
+        // Do not finish the stream. The receiver must reject the first
+        // corrupted Bao group without waiting for the tail or the deadline.
+        let corrupt = async {
+            let (mut tx, mut rx) = server.accept_bi().await?;
+            rx.read_to_end(256).await?;
+            tx.write_all(&encoded[..32 << 10]).await?;
+            Ok::<_, anyhow::Error>(tx)
+        };
+        let (_held, err) = timeout(FETCH, async {
+            tokio::join!(corrupt, receive(&client, [1; 64], chunk))
+        })
+        .await?;
+        let _held = _held?;
+        assert!(err.unwrap_err().is::<fsm::DecodeError>());
+        cache.close().await
+    }
 }

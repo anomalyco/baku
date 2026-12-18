@@ -1127,6 +1127,9 @@ impl Home {
                         );
                     }
                 } else if committed {
+                    if r.scheduler.complete() {
+                        r.swarm.revoke();
+                    }
                     r.last_committed = Some(unit.frame);
                     // A later same-backend contributor must not mask an earlier
                     // cross-backend contribution in the public device report.

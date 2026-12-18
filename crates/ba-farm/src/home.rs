@@ -579,9 +579,20 @@ impl Home {
         {
             return Ok(false);
         }
+        let producer = run
+            .swarm
+            .participants
+            .values()
+            .find(|a| s.peers[&a.id].last_scene == Some(o.bundle.manifest.sha256))
+            .map(|a| a.id);
+        let manifest = crate::swarm::SeedManifest {
+            chunks: &o.bundle.manifest.chunks,
+            shared: o.bundle.view.as_ref().map(|v| v.shared),
+            producer,
+        };
         let key = s.trust.key();
         let run = s.runs.get_mut(&o.scope.run).unwrap();
-        run.swarm.send(link, run.id, o.owner, &o.bundle, &key)
+        run.swarm.send(link, run.id, o.owner, manifest, &key)
     }
 
     async fn stage_and_lease(

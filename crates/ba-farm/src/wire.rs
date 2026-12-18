@@ -346,6 +346,7 @@ pub enum Message {
     },
     // Only negotiated swarm links carry these messages.
     Swarm {
+        run: Id,
         grant: Vec<u8>,
     },
     PeerBytes {
@@ -1057,7 +1058,8 @@ fn encode_body(msg: &Message) -> Result<Vec<u8>> {
             e.ids(active);
         }
         Message::Routes { route_hints } => e.bytes(route_hints),
-        Message::Swarm { grant } => {
+        Message::Swarm { run, grant } => {
+            e.raw(run);
             ensure!(grant.len() <= MAX_GRANT, "oversize grant");
             e.bytes(grant);
         }
@@ -1304,6 +1306,7 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<Message> {
             expires_ms: d.u32v()?,
         },
         30 => Message::Swarm {
+            run: d.id()?,
             grant: d.bytes(MAX_GRANT)?,
         },
         31 => Message::PeerBytes {
@@ -1763,6 +1766,7 @@ mod tests {
                 active: vec![],
             },
             Message::Swarm {
+                run: [2; 16],
                 grant: vec![1; 256],
             },
             Message::PeerBytes {

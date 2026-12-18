@@ -1179,3 +1179,101 @@ async fn runtime_copy_refusal_is_neither_backend_failure_nor_contention() -> Res
     worker.shutdown().await?;
     rig.server.shutdown().await
 }
+
+#[derive(Debug)]
+struct CorruptPeer(Arc<AtomicUsize>);
+
+impl ba_farm::iroh::protocol::ProtocolHandler for CorruptPeer {
+    async fn accept(
+        &self,
+        conn: ba_farm::iroh::endpoint::Connection,
+    ) -> Result<(), ba_farm::iroh::protocol::AcceptError> {
+        let (mut tx, mut rx) = conn.accept_bi().await?;
+        let _ = rx.read_to_end(256).await.unwrap();
+        // Correct length, false Bao parent pair. The requester must discard
+        // this leg and reissue only its missing credits to Home.
+        tx.write_all(&(32u64 << 10).to_le_bytes()).await.unwrap();
+        tx.write_all(&[0; 64]).await.unwrap();
+        tx.finish().unwrap();
+        self.0.fetch_add(1, SeqCst);
+        let _ = timeout(WAIT, tx.stopped()).await;
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_stripes_conserve_payload_and_single_lane_skips_swarm() -> Result<()> {
+    for (n, corrupt) in [(1, false), (4, false), (2, true)] {
+        let bad = Arc::new(AtomicUsize::new(0));
+        let rig = Rig::new().await?;
+        let mut clients = vec![];
+        let mut routers = vec![];
+        for i in 0..n {
+            let (worker, lane, ticket) = rig.prepare(&format!("seed{i}"), CPU).await?;
+            let mut router = worker.seed_router();
+            if corrupt {
+                router = router.accept(b"baku/seed/1", CorruptPeer(bad.clone()));
+            }
+            routers.push(router.spawn());
+            let session = worker.connect(Some(&ticket.encode())).await?;
+            let peer = worker.clone();
+            let task = tokio::spawn(async move { peer.serve(session).await });
+            clients.push(Client { worker, lane, task });
+        }
+        wait(|| {
+            rig.home.snapshot()["workers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|p| p["id"] != "home" && p["state"] == "idle")
+                .count()
+                == n
+        })
+        .await?;
+        let mut data = scene();
+        for i in 0u8..8 {
+            data.extend(std::iter::repeat_n(i, 32 << 10));
+        }
+        let manifest = ba_farm::manifest::Manifest::from_bytes(&data, spec().recipe)?;
+        let descriptors = manifest.encode()?.len() as u64 * n as u64;
+        let run = rig
+            .home
+            .start(spec(), GENERATION, data)?
+            .context("no peers")?;
+        // Give the real workers the whole staging interval without racing
+        // a local lane that can otherwise drain this tiny fixture alone.
+        wait(|| {
+            clients
+                .iter()
+                .all(|c| c.worker.snapshot()["workers"][0]["input_bytes_sent"] != 0)
+        })
+        .await?;
+        finish(run).await?;
+        let job = &rig.home.snapshot()["jobs"][0];
+        assert_eq!(job["cache_hit_bytes"], 0);
+        if corrupt {
+            assert!(bad.load(SeqCst) > 0);
+            assert_eq!(job["peer_bytes_transferred"], 0);
+            assert_eq!(
+                job["home_bytes_sent"],
+                manifest.len * n as u64 + descriptors
+            );
+        } else {
+            assert_eq!(
+                job["peer_bytes_transferred"],
+                (n as u64 - 1) * manifest.len,
+                "{job}"
+            );
+            assert_eq!(job["home_bytes_sent"], manifest.len + descriptors);
+        }
+        assert_eq!(job["retries"], 0);
+        for client in clients {
+            client.stop().await?;
+        }
+        for router in routers {
+            router.shutdown().await?;
+        }
+        rig.server.shutdown().await?;
+    }
+    Ok(())
+}

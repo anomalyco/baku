@@ -172,3 +172,12 @@ impl Driver {
         Ok(run.authority(owner).held_by(owner))
     }
 }
+
+/// Deterministic, signed-list ordering used by real workers.
+pub fn stripe_sources(chunks: &[crate::manifest::Chunk], peers: usize) -> Result<Vec<usize>> {
+    ensure!((1..=ba_protocol::farm::MAX_PEERS).contains(&peers));
+    let n = chunks.len() as u32;
+    let sorted = crate::swarm::allowed(chunks, (n, n, n))?;
+    let stripes = crate::swarm::stripes(&sorted, peers);
+    Ok(chunks.iter().map(|c| stripes[&c.blake3]).collect())
+}
