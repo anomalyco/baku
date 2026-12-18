@@ -211,6 +211,7 @@ impl Plan {
 }
 
 struct Active {
+    local: EndpointId,
     grant: SwarmGrant,
     signature: [u8; 64],
     deadline: Instant,
@@ -261,7 +262,7 @@ impl Active {
         );
         let mut hash = [0; 32];
         rx.read_exact(&mut hash).await?;
-        ensure!(self.primary.contains_key(&hash), "unlisted leaf");
+        let seed = *self.primary.get(&hash).context("unlisted leaf")?;
         let blob = iroh_blobs::Hash::from(hash);
         let expected = postcard::to_allocvec(&Request::Get(GetRequest::blob(blob)))?;
         ensure!(
@@ -272,6 +273,12 @@ impl Active {
             let ready = self.published.notified();
             if let Some(chunk) = self.ready.lock().unwrap().get(&hash).copied() {
                 break chunk;
+            }
+            // Only the primary can wait for an independent Home credit.
+            // A secondary serves already-verified copies or returns NotFound.
+            if self.grant.peers[seed].0.id != self.local {
+                tx.finish()?;
+                return Ok(());
             }
             ready.await;
         };
@@ -434,6 +441,7 @@ impl Service {
             }
         }
         let active = Arc::new(Active {
+            local,
             deadline: Instant::now() + grant.remaining()?,
             grant,
             signature,
@@ -448,7 +456,6 @@ impl Service {
         self.0.installed.notify_waiters();
         Ok(Session {
             active,
-            local,
             links: Default::default(),
             failed: Default::default(),
             // Preserve most of the 120s staging grace for Home even if a
@@ -460,9 +467,8 @@ impl Service {
 
 pub(crate) struct Session {
     active: Arc<Active>,
-    local: EndpointId,
     links: BTreeMap<EndpointId, Connection>,
-    failed: BTreeSet<EndpointId>,
+    failed: BTreeMap<EndpointId, u8>,
     wait_left: Duration,
 }
 
@@ -487,14 +493,41 @@ impl Session {
         self.active
             .primary
             .get(&chunk.blake3)
-            .is_none_or(|&i| self.active.grant.peers[i].0.id == self.local)
+            .is_none_or(|&i| self.active.grant.peers[i].0.id == self.active.local)
     }
     pub async fn fetch(&mut self, ep: &Endpoint, net: Network, chunk: Chunk) -> Option<Vec<u8>> {
         let idx = *self.active.primary.get(&chunk.blake3)?;
+        if let Some(bytes) = self.pull(ep, net, chunk, idx, true).await {
+            return Some(bytes);
+        }
+        // One bounded secondary probe, preferring an established route.
+        // A miss goes straight to the ordinary credited Home path.
+        let other = self
+            .active
+            .grant
+            .peers
+            .iter()
+            .enumerate()
+            .filter(|(i, (a, _))| {
+                *i != idx && a.id != self.active.local && !self.failed.contains_key(&a.id)
+            })
+            .min_by_key(|(_, (a, _))| !self.links.contains_key(&a.id))
+            .map(|(i, _)| i)?;
+        self.pull(ep, net, chunk, other, false).await
+    }
+
+    async fn pull(
+        &mut self,
+        ep: &Endpoint,
+        net: Network,
+        chunk: Chunk,
+        idx: usize,
+        primary: bool,
+    ) -> Option<Vec<u8>> {
         let mut addr = self.active.grant.peers[idx].0.clone();
         let peer = addr.id;
-        if peer == self.local
-            || self.failed.contains(&peer)
+        if peer == self.active.local
+            || self.failed.get(&peer).is_some_and(|&count| count >= 2)
             || self.failed.len() >= 4
             || self.wait_left.is_zero()
             || !self.active.live()
@@ -519,16 +552,32 @@ impl Session {
             receive(&conn, self.active.signature, chunk).await
         };
         let start = Instant::now();
+        let budget = if primary {
+            FETCH
+        } else {
+            Duration::from_secs(1)
+        };
         let result = tokio::select! {
             biased;
             _=self.active.stopped()=>return None,
-            result=timeout(FETCH.min(self.wait_left),attempt)=>result,
+            result=timeout(budget.min(self.wait_left),attempt)=>result,
         };
         self.wait_left = self.wait_left.saturating_sub(start.elapsed());
         match result {
-            Ok(Ok(bytes)) => Some(bytes),
-            _ => {
-                self.failed.insert(peer);
+            Ok(Ok(bytes)) => {
+                self.failed.remove(&peer);
+                Some(bytes)
+            }
+            Ok(Err(e)) if !primary && e.is::<fsm::AtBlobHeaderNextError>() => None,
+            failure => {
+                // Quarantine a bad Bao proof or a stall immediately. A
+                // transient disconnect gets one new dial on a later leaf.
+                let count = self.failed.entry(peer).or_default();
+                if matches!(failure,Ok(Err(ref e)) if !e.is::<fsm::DecodeError>()) {
+                    *count += 1;
+                } else {
+                    *count = 2;
+                }
                 self.links.remove(&peer);
                 None
             }
@@ -633,15 +682,31 @@ mod tests {
         let signature = grant.sign(&SecretKey::generate())?;
         let signature: [u8; 64] = signature[signature.len() - 64..].try_into()?;
         let active = Active {
+            local: b.id(),
             grant,
             signature,
             home: server.clone(),
             deadline: Instant::now() + FETCH,
             cancel: CancellationToken::new(),
-            ready: Mutex::new(BTreeMap::from([(public.blake3, public)])),
+            ready: Default::default(),
             published: Notify::new(),
             primary: BTreeMap::from([(public.blake3, 0)]),
         };
+        // The requested hash is allowed and exists on disk, but a
+        // secondary cannot wait on a peer or read until local publication.
+        let (sent, miss) = timeout(Duration::from_secs(1), async {
+            tokio::join!(
+                async {
+                    let (tx, rx, sig) = request(&server).await?;
+                    active.serve(&server, &cache, tx, rx, sig).await
+                },
+                receive(&client, signature, public)
+            )
+        })
+        .await?;
+        sent?;
+        assert!(miss.unwrap_err().is::<fsm::AtBlobHeaderNextError>());
+        active.ready.lock().unwrap().insert(public.blake3, public);
         assert!(active.permits(client.remote_id()));
         assert!(!active.permits(SecretKey::generate().public()));
         for (token, chunk, ok) in [
@@ -682,6 +747,7 @@ mod tests {
         let registry = &handler.service.0;
         let install = |n| {
             let active = Arc::new(Active {
+                local: b.id(),
                 grant: SwarmGrant {
                     run: [n; 16],
                     issued: now().unwrap(),
