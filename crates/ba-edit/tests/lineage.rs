@@ -334,6 +334,24 @@ fn only_pinned_output_free_recipes_can_repair_missing_caches() -> Result<()> {
     assert_eq!(repair.config(), &recipe);
     assert_eq!(repair.end, 7);
     drop(repair);
+    // The solver's alternate name, large enough to use the external pin.
+    fs::create_dir(&dir)?;
+    let mut bytes = serde_json::to_vec(&recipe)?;
+    bytes.resize((1 << 20) + 1, b' ');
+    fs::write(dir.join("baku.recipe.json"), &bytes)?;
+    Scene::find(&path)?
+        .unwrap()
+        .begin_save(&path, None)?
+        .publish(&inputs)?;
+    fs::remove_dir_all(&dir)?;
+    assert_eq!(
+        scene.repair("shots/s12/blood", &inputs)?.unwrap().config(),
+        &recipe
+    );
+    let pin = root.join(format!(".baku-edit/recipe-{}.json", blake3::hash(&bytes)));
+    fs::write(&pin, br#"{"scenario":"changed"}"#)?;
+    assert!(scene.repair("shots/s12/blood", &inputs).is_err());
+    fs::write(pin, bytes)?;
     #[cfg(unix)]
     {
         let outside = tempfile::tempdir()?;

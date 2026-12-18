@@ -177,3 +177,65 @@ fn a_warm_render_equals_a_cold_render_after_the_object_set_changed() {
         "the warm render differs from a cold render of the same file: {diff:?}"
     );
 }
+
+#[cfg(feature = "script")]
+#[test]
+fn tracked_render_with_large_inline_collider() {
+    use std::{fs, io::Write};
+
+    let tmp = Tmp::new("large-recipe");
+    let manager = manager(&tmp.0);
+    let _cleanup = Cleanup(manager.clone());
+    let author = manager.ensure_running("large-recipe").unwrap();
+    let project = ba_edit::Project::open(&tmp.0).unwrap();
+    project.init(ba_edit::Timeline::default()).unwrap();
+    let root = project.directory();
+    let cache = root.join("shots/s12/take");
+    fs::create_dir_all(&cache).unwrap();
+    ba_fluid_gpu::sequence::write_test_take(&cache).unwrap();
+    let recipe = cache.join("recipe.json");
+    let mut file = fs::File::create(&recipe).unwrap();
+    file.write_all(br#"{"scenario":"blood_spray","colliders":[{"id":"wall","shape":{"TriangleMesh":{"vertices":[[0,0,0],[0,1,0],[1,0,0]"#).unwrap();
+    let chunk = ",[0,0,0]".repeat(8192);
+    for _ in 0..800 {
+        file.write_all(chunk.as_bytes()).unwrap();
+    }
+    file.write_all(br#"],"triangles":[[0,1,2]]}},"enabled":true,"sticky":true,"linear_velocity":[0,0,0],"angular_velocity":[0,0,0]}]}"#).unwrap();
+    drop(file);
+    let path = root.join("shots/s12/water.blend");
+    call(
+        &author,
+        "script.run",
+        json!({"code":r#"
+        C.scene.frame_end=3;
+        D.objects["Cube"]["baku_fluid_bfluid_dir"]="//take";
+    "#}),
+    );
+    call(&author, "session.save", json!({"path":path}));
+    let journal = fs::read(root.join(".baku-edit/lineage.json")).unwrap();
+    assert!(journal.len() < 4096);
+    let index: Value = serde_json::from_slice(&journal).unwrap();
+    // BLAKE3 of the original 50 MiB fixture, including all JSON punctuation.
+    let digest = "caee4b73a6a9181b1f3a75dbbcf3cce426c5ad6c839fd585166222beeacf2017";
+    assert_eq!(
+        index["s12"]["current"]["dependencies"]["caches"][0]["recipe"]["blake3"],
+        digest
+    );
+    assert_eq!(
+        project.source_report().unwrap()["source_warnings"],
+        json!([])
+    );
+    let png = root.join("water.png");
+    call(
+        &author,
+        "render.frame",
+        json!({"path":png,"frame":1,"width":64,"height":64,"engine":"CYCLES","device":"CPU","samples":1}),
+    );
+    assert!(png.is_file());
+    #[cfg(unix)]
+    {
+        fs::remove_file(&recipe).unwrap();
+        std::os::unix::fs::symlink(&path, &recipe).unwrap();
+        assert!(author.call("session.save", json!({"path":path})).is_err());
+    }
+}
