@@ -5,9 +5,13 @@ use std::{fs, io, path::Path};
 const OWNER: &str = ".baku-farm-attempt";
 
 pub(super) fn create(state: &Path) -> io::Result<tempfile::TempDir> {
-    let dir = tempfile::Builder::new()
-        .prefix("render-")
-        .tempdir_in(state)?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.prefix("render-").tempdir_in(state)?;
     fs::write(dir.path().join(OWNER), b"1")?;
     Ok(dir)
 }

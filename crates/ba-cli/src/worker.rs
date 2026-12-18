@@ -509,6 +509,54 @@ struct Admin {
     root: Option<PathBuf>,
 }
 
+/// Continuously drain the pipe, retaining only a bounded line. Never keep
+/// a sliding byte tail: it could start halfway through a bearer credential.
+fn worker_diagnostic(stderr: impl Read) -> String {
+    const LIMIT: usize = 512;
+    let mut last = String::new();
+    let mut line = Vec::with_capacity(LIMIT);
+    let mut overflow = false;
+    for byte in std::io::BufReader::new(stderr)
+        .bytes()
+        .map_while(Result::ok)
+        .chain(std::iter::once(b'\n'))
+    {
+        if byte != b'\n' {
+            if line.len() < LIMIT {
+                line.push(byte);
+            } else {
+                overflow = true;
+            }
+            continue;
+        }
+        if !overflow && let Ok(text) = std::str::from_utf8(&line) {
+            let text = text.trim();
+            if !text.is_empty() && !text.chars().any(char::is_control) {
+                let lower = text.to_ascii_lowercase();
+                let sensitive = [
+                    "bkt1_",
+                    "token",
+                    "bearer",
+                    "authorization",
+                    "password",
+                    "api_key",
+                    "secret",
+                ]
+                .iter()
+                .filter_map(|marker| lower.find(marker))
+                .min();
+                last = match sensitive {
+                    Some(at) => format!("{}[redacted]", &text[..at]),
+                    None => text.to_owned(),
+                };
+            }
+        }
+        line.clear();
+        overflow = false;
+    }
+    last
+}
+
 impl Admin {
     fn locate(globals: &Globals) -> Result<Self, CliError> {
         let exe = std::env::current_exe().map_err(|error| {
@@ -567,7 +615,7 @@ impl Admin {
         cmd.args(["--farm-worker", "--ephemeral"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .env_clear();
         for name in [
             "BAKU_RUNTIME_DIR",
@@ -611,6 +659,8 @@ impl Admin {
 
     fn foreground(&self, ticket: String) -> Result<i32, CliError> {
         let mut child = self.disposable().spawn().map_err(|e| self.cannot_run(&e))?;
+        let stderr = child.stderr.take().expect("piped worker stderr");
+        let reader = std::thread::spawn(move || worker_diagnostic(stderr));
         // Hold the write end outside Child: wait() closes Child::stdin. EOF
         // is how the worker notices a killed CLI, even on Windows.
         let mut pipe = child.stdin.take().expect("piped worker stdin");
@@ -618,16 +668,20 @@ impl Admin {
         drop(ticket);
         if sent.is_err() {
             let _ = child.kill();
-            let _ = child.wait();
-            return Err(CliError::connection("cannot deliver cloud ticket"));
         }
         let status = child.wait().map_err(|_| {
             let _ = child.kill();
             let _ = child.wait();
             CliError::internal("cannot wait for cloud worker")
         })?;
-        if !status.success() {
-            return Err(CliError::connection("cloud worker failed or lost its home"));
+        let detail = reader.join().unwrap_or_default();
+        if sent.is_err() || !status.success() {
+            let message = if detail.is_empty() {
+                format!("cloud worker failed ({status})")
+            } else {
+                format!("cloud worker failed ({status}): {detail}")
+            };
+            return Err(CliError::connection(message));
         }
         Ok(0)
     }
@@ -1021,6 +1075,45 @@ mod tests {
         std::fs::write(&program, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         (dir, program)
+    }
+
+    #[test]
+    fn bounded_worker_errors_never_return_a_ticket_or_token() {
+        let log = format!(
+            "noise\nGPU probe failed: bkt1_0123456789abcdef\n{}\n",
+            "bkt1_ab".repeat(10_000)
+        );
+        assert_eq!(
+            worker_diagnostic(log.as_bytes()),
+            "GPU probe failed: [redacted]"
+        );
+        for marker in ["BAKU_JOIN_TOKEN=", "token: ", "Bearer ", "bkt1_"] {
+            let log = format!("home unreachable: {marker}private");
+            let msg = worker_diagnostic(log.as_bytes());
+            assert!(msg.contains("home unreachable") && !msg.contains("private"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disposable_failure_drains_stderr_and_surfaces_only_a_redacted_line() {
+        let (dir, program) = fake_daemon(
+            "failed",
+            r#"IFS= read -r ticket
+i=0
+while [ "$i" -lt 4096 ]; do echo "noise: $ticket" >&2; i=$((i + 1)); done
+echo "GPU probe failed: $ticket" >&2
+exit 1"#,
+        );
+        let error = Admin {
+            program,
+            root: Some(dir.clone()),
+        }
+        .foreground("bkt1_deadbeef".into())
+        .unwrap_err();
+        assert!(error.message.contains("GPU probe failed"));
+        assert!(!error.message.contains("bkt1_") && !error.message.contains("deadbeef"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]

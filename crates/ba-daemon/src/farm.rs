@@ -232,64 +232,9 @@ impl Policy {
 }
 
 #[cfg(target_os = "linux")]
-fn single_card(dir: &Path) -> Option<u32> {
-    let mut entries = fs::read_dir(dir).ok()?;
-    let card = entries.next()?.ok()?;
-    if entries.next().is_some() || !card.file_type().ok()?.is_dir() {
-        return None;
-    }
-    let info = fs::read_to_string(card.path().join("information")).ok()?;
-    let mut fields = info.lines().filter_map(|s| s.strip_prefix("Device Minor:"));
-    let field = fields.next()?.trim();
-    let minor: u32 = field.parse().ok()?;
-    (minor < 254 && field == minor.to_string() && fields.next().is_none()).then_some(minor)
-}
-
-// A container can have just one assigned GPU whose kernel minor is not
-// zero. This probe selects candidates only; the sandbox verifies the full
-// device topology again before a worker can advertise credit.
-#[cfg(target_os = "linux")]
 fn assigned_gpu() -> bool {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
-    if std::env::var(platform::ENV_GPU_DEVICE_PROBE).is_ok_and(|v| v.trim() == "none") {
-        return false;
-    }
-    let Some(minor) = single_card(Path::new("/proc/driver/nvidia/gpus")) else {
-        return false;
-    };
-    fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(format!("/dev/nvidia{minor}"))
-        .and_then(|file| file.metadata())
-        .is_ok_and(|meta| {
-            meta.file_type().is_char_device()
-                && libc::major(meta.rdev()) == 195
-                && libc::minor(meta.rdev()) == minor
-        })
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn linux_detection_requires_exactly_one_card() {
-    let root = tempfile::tempdir().unwrap();
-    assert_eq!(single_card(root.path()), None);
-    fs::create_dir(root.path().join("card0")).unwrap();
-    let info = root.path().join("card0/information");
-    fs::write(&info, "Device Minor:  7\n").unwrap();
-    assert_eq!(single_card(root.path()), Some(7));
-    for malformed in [
-        "",
-        "Device Minor: 255\n",
-        "Device Minor: 0\nDevice Minor: 7\n",
-    ] {
-        fs::write(&info, malformed).unwrap();
-        assert_eq!(single_card(root.path()), None);
-    }
-    fs::write(info, "Device Minor: 0\n").unwrap();
-    fs::create_dir(root.path().join("card1")).unwrap();
-    assert_eq!(single_card(root.path()), None);
+    !std::env::var(platform::ENV_GPU_DEVICE_PROBE).is_ok_and(|v| v.trim() == "none")
+        && !platform::nvidia_cards(Path::new("/dev")).is_empty()
 }
 
 fn platform_gpus() -> Vec<Device> {
@@ -530,6 +475,8 @@ fn worker_launcher(
     device: Device,
 ) -> Result<launcher::Launcher> {
     Ok(launcher::Launcher {
+        #[cfg(target_os = "linux")]
+        isolation: Default::default(),
         #[cfg(target_os = "macos")]
         pool: Default::default(),
         exe: std::env::current_exe()?.canonicalize()?,
@@ -925,47 +872,69 @@ fn disposable_trust() -> Result<(tempfile::TempDir, Trust)> {
 /// A single foreground cloud connection. No admin listener, watch router,
 /// durable worker identity, login service, upgrade handoff or retry loop.
 fn ephemeral() -> Result<()> {
-    let ticket = admin::read_ticket()?;
+    let ticket = admin::read_ticket().context("invalid cloud invitation")?;
     ensure!(ticket.starts_with("bkt1_"), "expected a cloud invitation");
-    let mut parent = parent_closed(std::io::stdin())?;
+    let mut parent = parent_closed(std::io::stdin()).context("missing parent pipe")?;
     let root = platform::runtime_dir();
-    let _lock = broker_lock(&farm::private_dir(&root)?)?;
-    let mut policy = Policy::load(&trust_dir()?)?;
+    let _lock =
+        broker_lock(&farm::private_dir(&root).context("worker runtime directory unavailable")?)
+            .context("worker runtime locked")?;
+    let mut policy =
+        Policy::load(&trust_dir().context("worker configuration directory unavailable")?)
+            .context("invalid farm policy")?;
     // The explicit disposable invocation opts in to dialing a relay. Never
     // publish discovery information or expand an isolated loopback domain.
     policy.mdns = false;
     policy.relay = !policy.loopback;
-    let config = BaConfig::load()?;
+    let config = BaConfig::load().context("invalid Baku configuration")?;
     let device = policy
-        .devices(&config)?
+        .devices(&config)
+        .context("worker device unavailable or GPU disabled")?
         .into_iter()
         .next()
         .context("no farm device")?;
+    #[cfg(target_os = "linux")]
+    let isolation = ba_farm::sandbox::linux::Isolation::ephemeral(device)?;
+    #[cfg(not(target_os = "linux"))]
     ensure!(
         ba_farm::sandbox::available(device),
         "no verified worker sandbox"
     );
-    let (_identity, trust) = disposable_trust()?;
-    let state = state_dir()?;
+    let (_identity, trust) =
+        disposable_trust().context("cannot create temporary worker identity")?;
+    let state = state_dir().context("worker storage unavailable")?;
     let cache = tempfile::Builder::new()
         .prefix("cloud-")
-        .tempdir_in(&state)?;
-    let launcher = worker_launcher(&root, &state, config, device)?;
-    let rt = broker_runtime()?;
+        .tempdir_in(&state)
+        .context("cannot create cloud cache")?;
+    let launcher =
+        worker_launcher(&root, &state, config, device).context("cannot prepare worker launcher")?;
+    #[cfg(target_os = "linux")]
+    let launcher = launcher::Launcher {
+        isolation,
+        ..launcher
+    };
+    let rt = broker_runtime().context("cannot start worker runtime")?;
     let result = rt.block_on(async {
         let worker = tokio::select! {
             _ = &mut parent => return Ok(()),
-            bound = bind_worker(trust, &policy, cache.path().to_owned(), launcher) => bound?,
+            bound = bind_worker(trust, &policy, cache.path().to_owned(), launcher) => bound.context("cannot initialize worker network, driver or runtime profile")?,
         };
         let result = tokio::select! {
             _ = parent => Ok(()),
             result = async {
-                let session = worker.connect(Some(&ticket)).await?;
+                let session = worker.connect(Some(&ticket)).await.context("home unreachable or invitation rejected")?;
                 drop(ticket);
-                worker.serve(session).await
+                let result = worker.serve(session).await;
+                match worker.snapshot()["workers"][0]["reason"].as_str() {
+                    Some("backend_failed") => bail!("Cycles {} GPU probe failed", device.backend()),
+                    Some("no_sandbox") => bail!("contained {} reference render failed", device.backend()),
+                    Some("cache_full") => bail!("worker cache full"),
+                    _ => result.context("worker lost its home connection"),
+                }
             } => result,
         };
-        tokio::time::timeout(Duration::from_secs(3), worker.shutdown()).await??;
+        tokio::time::timeout(Duration::from_secs(3), worker.shutdown()).await.context("worker shutdown timeout")?.context("worker shutdown failed")?;
         result
     });
     rt.shutdown_timeout(Duration::from_secs(2));
@@ -1109,7 +1078,9 @@ pub fn entry() -> Result<()> {
         [mode] if mode == "--farm-verify" => launcher::verify(),
         [mode, rest @ ..] if mode == "--farm-admin" => admin::run(rest),
         [mode, flag] if mode == "--farm-worker" && flag == "--ephemeral" => {
-            ephemeral().map_err(|_| anyhow::anyhow!("disposable cloud worker stopped"))
+            // Forward only the public stage, never an underlying transport
+            // error, route, ticket, scene detail or rendered child output.
+            ephemeral().map_err(|error| anyhow::anyhow!("disposable cloud worker: {error}"))
         }
         [mode, rest @ ..] if mode == "--farm-home" || mode == "--farm-worker" => {
             #[cfg(windows)]
@@ -1446,9 +1417,9 @@ async fn occupied_home_port_is_replaced_only_without_existing_routes() -> Result
 }
 
 #[test]
-fn inherited_multi_gpu_failure_keeps_home_cpu_but_respects_pins() {
+fn inherited_gpu_profile_failure_keeps_home_cpu_but_respects_pins() {
     let certify = |device, _| {
-        ensure!(device == Device::Cpu, "uncertified multi-card profile");
+        ensure!(device == Device::Cpu, "missing NVIDIA card information");
         Ok(ba_farm::broker::Cohort {
             device,
             abi: [1; 32],

@@ -40,7 +40,7 @@ use anyhow::{Context, Result, bail};
 use crate::Device;
 
 #[cfg(target_os = "linux")]
-mod linux;
+pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(target_os = "windows")]

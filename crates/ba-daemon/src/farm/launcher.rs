@@ -127,17 +127,25 @@ pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
         }
     } else if matches!(device, Device::Optix | Device::Cuda) {
         // Deliberately omit serial numbers, UUIDs and PCI addresses.
-        let driver = fs::read_to_string("/proc/driver/nvidia/version")?;
-        let mut cards = fs::read_dir("/proc/driver/nvidia/gpus")?;
-        let card = cards.next().context("no NVIDIA card")??;
-        ensure!(cards.next().is_none(), "uncertified multi-card profile");
-        let info = fs::read_to_string(card.path().join("information"))?;
-        let model = info
-            .lines()
-            .find(|l| l.starts_with("Model:"))
-            .context("unknown NVIDIA device")?;
-        profile.update(driver);
-        profile.update(model);
+        // A runtime can omit the proc driver inventory. It cannot claim
+        // an exact hardware match; require the mixed-lane calibration.
+        if !Path::new("/proc/driver/nvidia/gpus").try_exists()?
+            || !Path::new("/proc/driver/nvidia/version").try_exists()?
+        {
+            ensure!(
+                !ba_protocol::platform::nvidia_cards(Path::new("/dev")).is_empty(),
+                "no accessible NVIDIA GPU"
+            );
+            return Ok(Cohort {
+                abi,
+                device,
+                profile: Cohort::UNKNOWN_GPU,
+            });
+        }
+        profile.update(fs::read_to_string("/proc/driver/nvidia/version")?);
+        for model in sandbox::linux::nvidia_models()? {
+            profile.update(model);
+        }
     }
     #[cfg(windows)]
     if device != Device::Cpu {
@@ -156,6 +164,8 @@ pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
 }
 
 pub(super) struct Launcher {
+    #[cfg(target_os = "linux")]
+    pub isolation: sandbox::linux::Isolation,
     #[cfg(target_os = "macos")]
     pub pool: super::metal::Pool,
     pub exe: PathBuf,
@@ -190,6 +200,9 @@ impl Renderer for Launcher {
 
     fn contained(&self) -> bool {
         // Device nodes can appear after login. Recheck on each connection.
+        #[cfg(target_os = "linux")]
+        return self.isolation.available(self.device);
+        #[cfg(not(target_os = "linux"))]
         sandbox::available(self.device)
     }
 
@@ -266,6 +279,8 @@ impl Launcher {
             return self.pool.run(self, scene, task, stop).await;
         }
         let exe = self.exe.clone();
+        #[cfg(target_os = "linux")]
+        let isolation = self.isolation;
         let cfg = self.config.clone();
         let dir = self.state.clone();
         let running = self.running.clone();
@@ -279,7 +294,17 @@ impl Launcher {
             Reason::Failed
         };
         tokio::spawn(async move {
-            let result = render(&cfg, &dir, &exe, scene, task, stop, &running).await;
+            let result = render(
+                &cfg,
+                &dir,
+                &exe,
+                (scene, task),
+                stop,
+                &running,
+                #[cfg(target_os = "linux")]
+                isolation,
+            )
+            .await;
             running.store(false, Ordering::Release);
             match result {
                 Ok(Some(png)) => Ok(png),
@@ -319,14 +344,22 @@ async fn render(
     cfg: &BaConfig,
     state: &Path,
     exe: &Path,
-    scene: Option<Arc<tempfile::TempPath>>,
-    task: child::Task,
+    (scene, task): (Option<Arc<tempfile::TempPath>>, child::Task),
     stop: CancellationToken,
     running: &AtomicBool,
+    #[cfg(target_os = "linux")] isolation: sandbox::linux::Isolation,
 ) -> Result<Option<Vec<u8>>> {
     let scratch = super::scratch::create(state)?;
     let output = scratch.path().join("out");
     let input = match &scene {
+        // Direct children use the same fixed input layout for probes and
+        // leases. Keep the spool inode read-only under Landlock.
+        #[cfg(target_os = "linux")]
+        Some(path) if isolation.direct() => {
+            let input = scratch.path().join("scene.blend");
+            tokio::fs::hard_link(&**path, &input).await?;
+            input
+        }
         // Seatbelt requires the input and output to be private siblings.
         #[cfg(target_os = "macos")]
         Some(path) => {
@@ -345,7 +378,16 @@ async fn render(
     let lib = blender_sys::loaded_lib_path();
     #[cfg(unix)]
     let linked = scene.is_some() && super::linked::stage(&input, scratch.path()).await?;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    let command = isolation.command(
+        exe,
+        lib.parent().context("runtime")?,
+        &input,
+        &output,
+        task.recipe.device,
+        linked,
+    )?;
+    #[cfg(target_os = "macos")]
     let command = sandbox::command_with_tree(
         exe,
         lib.parent().context("runtime")?,
@@ -435,10 +477,14 @@ async fn render(
     }
     #[cfg(unix)]
     {
+        #[cfg(target_os = "linux")]
+        let wrapped = !isolation.direct();
+        #[cfg(target_os = "macos")]
+        let wrapped = false;
         let mut process = tokio::process::Command::from(command)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
-            .stdout(if cfg!(target_os = "linux") {
+            .stdout(if wrapped {
                 Stdio::piped()
             } else {
                 Stdio::null()
@@ -449,7 +495,7 @@ async fn render(
                 Stdio::null()
             })
             .spawn()?;
-        let pid = match render_pid(&mut process).await {
+        let pid = match render_pid(&mut process, wrapped).await {
             Ok(pid) => pid,
             Err(error) => {
                 let _ = process.kill().await;
@@ -506,7 +552,10 @@ async fn render(
 /// This stream is the installed launcher's --info-fd. The network and
 /// render payload have no access to admission or its PID selection.
 #[cfg(target_os = "linux")]
-async fn render_pid(child: &mut tokio::process::Child) -> Result<u32> {
+async fn render_pid(child: &mut tokio::process::Child, wrapped: bool) -> Result<u32> {
+    if !wrapped {
+        return child.id().context("child exited before admission");
+    }
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     let mut pipe = BufReader::new(child.stdout.take().context("launcher info")?.take(4096));
     let mut header = Vec::new();
@@ -543,7 +592,7 @@ async fn render_pid(child: &mut tokio::process::Child) -> Result<u32> {
 }
 
 #[cfg(target_os = "macos")]
-async fn render_pid(child: &mut tokio::process::Child) -> Result<u32> {
+async fn render_pid(child: &mut tokio::process::Child, _: bool) -> Result<u32> {
     child.id().context("child exited before admission")
 }
 
@@ -623,6 +672,8 @@ async fn cached_warmup_withholds_credit_until_residency_returns() {
     let root = tempfile::tempdir().unwrap();
     let prefix = root.path().join("gpu");
     let lane = Launcher {
+        #[cfg(target_os = "linux")]
+        isolation: Default::default(),
         #[cfg(target_os = "macos")]
         pool: Default::default(),
         config: BaConfig {

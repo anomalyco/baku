@@ -67,7 +67,7 @@ VERIFY
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        bubblewrap ca-certificates fonts-dejavu-core libatomic1 libdrm2 \
+        bubblewrap ca-certificates fonts-dejavu-core libatomic1 libdrm2 libegl1 \
         libfontconfig1 libglvnd0 libgomp1 libstdc++6 libvulkan1 libxext6 zlib1g \
     && chmod 0755 /usr/bin/bwrap \
     && rm -rf /var/lib/apt/lists/*

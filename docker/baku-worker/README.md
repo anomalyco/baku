@@ -33,26 +33,9 @@ image. Keep it with the corresponding home release.
 
 ## Host requirements
 
-* Assign exactly one full GPU to a disposable VM or isolated container.
-  Its `/proc/driver/nvidia/gpus` must show exactly that card, with a
-  `Device Minor: N` matching the sole numbered node `/dev/nvidiaN` (195:N).
-  The worker also checks `/dev/nvidiactl` (195:255) and `/dev/nvidia-uvm`
-  (the `nvidia-uvm` major in `/proc/devices`, minor 0). All three must be
-  usable by UID/GID 10001. A visibility variable alone is insufficient.
-  A host-wide GPU listing, MIG slices and multi-card workers are unsupported.
-* Supply matching NVIDIA driver libraries via the runtime, accessible in
-  the sandbox's read-only `/usr/lib` or `/usr/lib64` loader paths. Allow
-  compute and headless graphics, including CUDA, the Vulkan ICD and, for
-  OptiX, `libnvoptix` and any driver model data. A private `LD_LIBRARY_PATH`
-  outside those paths won't reach the renderer. The image bundles kernels,
-  not a host driver.
-* Keep the image user and drop outer capabilities. The runtime must allow
-  unprivileged nested user, mount, PID, IPC, network and UTS namespaces,
-  a private proc mount, tmpfs, `close_range`, seccomp and bubblewrap's
-  namespace reaper. Some default container policies block these. Use a
-  compatible host; never grant privileged mode, mount host `/dev`, `/proc`
-  or `/sys`, or expose control sockets, SSH keys or account roles. A failed
-  sandbox or contained Cycles reference render yields no GPU credit.
+* Assign one or more full GPUs. The worker uses every accessible `/dev/nvidiaN` (195:N) plus control and UVM devices; host-wide PCI listings are fine.
+* Inject NVIDIA compute, graphics and utility libraries (including `libnvoptix`) in system loader paths or `/usr/local/nvidia/lib{,64}`, plus the Vulkan ICD and EGL vendor manifests.
+* Keep UID/GID 10001, drop capabilities and isolate the container. If nested user namespaces are denied, only `--ephemeral` can use a private PID namespace with outer seccomp, a child syscall filter and Landlock. Never mount secrets or host control sockets.
 * Enable relay on **home** in `farm-policy.json` and allow outbound DNS,
   UDP and relay HTTPS traffic. Publish no ports. The five-minute redemption
   window includes provisioning and image pull; pre-pull the pinned image
@@ -89,8 +72,7 @@ the 8 GiB retention budget. The content-addressed cache in
 `/var/lib/baku/farm/cloud-*` can reuse verified leaves while this worker
 lives. Destroy that storage with the lease, including after a crash.
 
-Each Linux render child gets a fresh bounded `/jobs` tmpfs with
-`XDG_CACHE_HOME=/jobs/cache` and `HOME=/jobs/home`. Driver and shader
+Each child gets private job scratch for `HOME` and `XDG_CACHE_HOME` (a bounded `/jobs` tmpfs under bubblewrap). Driver and shader
 caches there vanish with the child. `BAKU_CACHE_DIR` and external CUDA or
 OptiX cache paths are not forwarded. A warm worker can save transfers but
 does not guarantee warm shaders. See [render workers](../../crates/ba-farm/README.md)

@@ -276,8 +276,6 @@ fn only_gpu_factory_kernel_errors_advance_candidates() {
 pub(super) fn serve() -> Result<()> {
     // Containment is proved before Blender, its plugins, drivers or any file
     // from the bundle can run. The child never relaxes this if a proof fails.
-    #[cfg(target_os = "linux")]
-    platform::prove()?;
     let prepared = platform::prepare_outputs()?;
 
     let mut stdin = std::io::stdin().lock();
@@ -324,9 +322,15 @@ pub(super) fn serve() -> Result<()> {
             error
         }
     };
-    let engine = BlenderEngine::init_default(gpu)
-        .context(Failure(Reason::DeviceInit))
-        .map_err(backend)?;
+    // Like the local GPU replica, defer viewport evaluation on load. It can
+    // otherwise rewrite Scene.customdata_mask before the exact reload check.
+    let engine = if cfg!(target_os = "linux") && gpu {
+        BlenderEngine::init_render_worker()
+    } else {
+        BlenderEngine::init_default(gpu)
+    }
+    .context(Failure(Reason::DeviceInit))
+    .map_err(backend)?;
 
     // Baku always compiles auto-run off, but verify what this library reports
     // before opening a file: a mismatched build must not run scene scripts.
@@ -722,15 +726,17 @@ mod platform {
 
     /// A private scratch directory inside `/out`, removed on every exit path.
     pub(super) struct Prepared {
+        input: PathBuf,
+        output: PathBuf,
         scratch: PathBuf,
     }
 
     impl Prepared {
         pub(super) fn input(&self) -> &Path {
-            Path::new(INPUT)
+            &self.input
         }
         pub(super) fn write_frame(&self, frame: &[u8]) -> Result<()> {
-            write_frame(frame)
+            write_frame(&self.output, frame)
         }
         pub(super) fn scratch(&self) -> &Path {
             &self.scratch
@@ -751,11 +757,16 @@ mod platform {
     /// pipe and no inherited sockets, no Baku/user environment, a regular
     /// non-symlinked sealed scene on a read-only mount, a writable `/out`, and
     /// no visible home directories. Anything unprovable is a hard error.
-    pub(super) fn prove() -> Result<()> {
-        require_bwrap_init()?;
+    fn prove() -> Result<Option<PathBuf>> {
         require_no_new_privs()?;
-        require_no_network()?;
         require_pipe_and_no_sockets()?;
+        if std::env::current_dir()? != Path::new(OUTPUT_DIR) {
+            let lib = blender_sys::loaded_lib_path();
+            return ba_farm::sandbox::linux::prove_container(lib.parent().context("runtime")?)
+                .map(Some);
+        }
+        require_bwrap_init()?;
+        require_no_network()?;
         require_scrubbed_environment()?;
         require_paths()?;
         require_mounts()?;
@@ -768,7 +779,7 @@ mod platform {
         if unsafe { libc::dup2(sink.as_raw_fd(), libc::STDOUT_FILENO) } < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        Ok(())
+        Ok(None)
     }
 
     fn status_field<'a>(status: &'a str, name: &str) -> Option<&'a str> {
@@ -1104,23 +1115,38 @@ mod platform {
     }
 
     pub(super) fn prepare_outputs() -> Result<Prepared> {
-        let metadata = fs::symlink_metadata(OUTPUT)?;
+        let (input, output, scratch) = match prove()? {
+            Some(job) => (
+                job.join("scene.blend"),
+                job.join("out/frame.png"),
+                job.join("jobs/render"),
+            ),
+            None => (
+                PathBuf::from(INPUT),
+                PathBuf::from(OUTPUT),
+                PathBuf::from("/jobs/render"),
+            ),
+        };
+        let metadata = fs::symlink_metadata(&output)?;
         if !metadata.file_type().is_file() || metadata.len() != 0 {
             bail!("sealed output is not a fresh, empty regular file");
         }
-        let scratch = PathBuf::from("/jobs/render");
         fs::create_dir(&scratch)?;
-        Ok(Prepared { scratch })
+        Ok(Prepared {
+            input,
+            output,
+            scratch,
+        })
     }
 
-    pub(super) fn write_frame(frame: &[u8]) -> Result<()> {
+    fn write_frame(output: &Path, frame: &[u8]) -> Result<()> {
         // Only this precreated inode is writable outside the private tmpfs.
         // The broker accepts it only after a successful exit and a fresh,
         // anchored read of exactly one regular file.
         let mut file = OpenOptions::new()
             .write(true)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(OUTPUT)?;
+            .open(output)?;
         let meta = file.metadata()?;
         if !meta.is_file() || meta.len() != 0 {
             bail!("unexpected output");

@@ -13,20 +13,24 @@
 //! and non-UNIX socket families. It is a denylist fence, not the primary
 //! boundary: the namespaces, the read-only mounts and the missing devices are.
 //!
-//! There is no unsandboxed path. `available` probes the real construction once
-//! per process and fails closed; `command` refuses when the probe failed.
+//! Only a disposable cloud launcher can select the container boundary instead
+//! after a namespace denial. Persistent workers always require bubblewrap.
+
+mod container;
+pub use container::{Isolation, prove_container};
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail, ensure};
+use ba_protocol::platform::{nvidia_cards, usable_device_node};
 
 use super::{CPU_TIME_LIMIT_SECS, Device, SCRATCH_BYTES};
 
@@ -56,19 +60,25 @@ const NVIDIA_MODESET: u32 = 254;
 const NVIDIA_CTL: u32 = 255;
 
 /// Probe result, computed once per process.
-static PROBE: OnceLock<Result<(), String>> = OnceLock::new();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Probe {
+    Bubblewrap,
+    NamespaceDenied,
+}
+
+static PROBE: OnceLock<Result<Probe, String>> = OnceLock::new();
 
 /// The loaded seccomp program, created once and kept for the process lifetime
 /// so `pre_exec` can duplicate it into every child.
 static SECCOMP: OnceLock<Result<File, String>> = OnceLock::new();
 
 pub(super) fn available(device: Device) -> bool {
-    device_binds(device).is_ok() && ready().is_ok()
+    Isolation::default().available(device)
 }
 
-fn ready() -> Result<()> {
+fn probed() -> Result<Probe> {
     match PROBE.get_or_init(|| probe().map_err(|error| format!("{error:#}"))) {
-        Ok(()) => Ok(()),
+        Ok(result) => Ok(*result),
         Err(message) => bail!("{message}"),
     }
 }
@@ -81,23 +91,13 @@ pub(super) fn command(
     device: Device,
     linked: bool,
 ) -> Result<Command> {
-    if !available(device) {
-        bail!("no verified render sandbox on this host; refusing to render");
-    }
-    let entry = Entry {
-        program: check_program(exe)?,
-        args: vec![OsString::from("--render-child")],
-        lib: Some(check_lib(lib)?),
-        scene: Some(check_scene(scene)?),
-    };
-    let output = check_output(output)?;
-    build(&entry, &output, device, linked)
+    Isolation::default().command(exe, lib, scene, output, device, linked)
 }
 
 /// Containment probe: same namespaces, mounts, limits, seccomp filter and
 /// environment as a real render child, then assert the resulting properties
 /// from inside.
-fn probe() -> Result<()> {
+fn probe() -> Result<Probe> {
     if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         bail!("unsupported architecture: no seccomp arch value");
     }
@@ -110,8 +110,8 @@ fn probe() -> Result<()> {
     if mode & 0o111 == 0 {
         bail!("{BWRAP} is not executable");
     }
-    if mode & 0o022 != 0 {
-        bail!("{BWRAP} is writable by group or other");
+    if mode & 0o022 != 0 || std::os::unix::fs::MetadataExt::uid(&meta) != 0 {
+        bail!("{BWRAP} must be root-owned and not writable by group or other");
     }
     if !Path::new("/bin/sh").is_file() {
         bail!("no /bin/sh to verify the sandbox with");
@@ -128,7 +128,7 @@ fn probe() -> Result<()> {
         arg(&mut args, value);
     }
     arg(&mut args, "--clearenv");
-    push_env(&mut args);
+    push_env(&mut args, Device::Cpu)?;
     arg(&mut args, "--seccomp");
     args.push(OsString::from(SECCOMP_CHILD_FD.to_string()));
     arg(&mut args, "--");
@@ -153,6 +153,9 @@ fn probe() -> Result<()> {
         .with_context(|| format!("running the {BWRAP} containment probe"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.code() == Some(1) && namespace_denied(stderr.trim()) {
+            return Ok(Probe::NamespaceDenied);
+        }
         bail!(
             "containment probe failed ({}): {}",
             output.status,
@@ -162,7 +165,18 @@ fn probe() -> Result<()> {
     if output.stdout != b"ok\n" {
         bail!("containment probe did not confirm isolation");
     }
-    Ok(())
+    Ok(Probe::Bubblewrap)
+}
+
+// Only bubblewrap's namespace creation errors qualify. Never downgrade a
+// failed mount, exec, filter, self-test, or missing/untrusted launcher.
+fn namespace_denied(stderr: &str) -> bool {
+    stderr.starts_with("bwrap: No permissions to create a new namespace")
+        || matches!(
+            stderr,
+            "bwrap: Creating new namespace failed: Operation not permitted"
+                | "bwrap: Creating new namespace failed: Permission denied"
+        )
 }
 
 /// POSIX shell (builtins only) assertions run inside the probe sandbox.
@@ -228,13 +242,15 @@ fn build(entry: &Entry, output: &Path, device: Device, linked: bool) -> Result<C
         arg(&mut args, models);
     }
     if matches!(device, Device::Optix | Device::Cuda) {
-        for icd in [
+        for path in [
+            "/usr/local/nvidia/lib",
+            "/usr/local/nvidia/lib64",
             "/etc/vulkan/icd.d/nvidia_icd.json",
             "/etc/vulkan/icd.d/nvidia_icd.x86_64.json",
         ] {
             arg(&mut args, "--ro-bind-try");
-            arg(&mut args, icd);
-            arg(&mut args, icd);
+            arg(&mut args, path);
+            arg(&mut args, path);
         }
     }
 
@@ -280,14 +296,7 @@ fn build(entry: &Entry, output: &Path, device: Device, linked: bool) -> Result<C
     arg(&mut args, "/");
 
     arg(&mut args, "--clearenv");
-    push_env(&mut args);
-    if matches!(device, Device::Optix | Device::Cuda) {
-        // CUDA ordinals are relative to the visible set. Its only card is
-        // ordinal zero even when the kernel node is e.g. /dev/nvidia7.
-        for value in ["--setenv", "CUDA_VISIBLE_DEVICES", "0"] {
-            arg(&mut args, value);
-        }
-    }
+    push_env(&mut args, device)?;
     arg(&mut args, "--seccomp");
     args.push(OsString::from(SECCOMP_CHILD_FD.to_string()));
     arg(&mut args, "--");
@@ -344,7 +353,7 @@ fn base_args() -> Result<Vec<OsString>> {
     arg(&mut args, "--symlink");
     arg(&mut args, "/jobs/tmp");
     arg(&mut args, "/tmp");
-    for directory in ["tmp", "home", "config", "cache", "data", "run"] {
+    for (_, directory) in JOB_DIRS {
         arg(&mut args, "--dir");
         arg(&mut args, &format!("/jobs/{directory}"));
     }
@@ -397,34 +406,49 @@ fn add_runtime_root(args: &mut Vec<OsString>) -> Result<()> {
 
 /// The fixed child environment. Everything else is cleared by both the parent
 /// and `--clearenv`.
-fn push_env(args: &mut Vec<OsString>) {
-    for (key, value) in child_env() {
+fn push_env(args: &mut Vec<OsString>, device: Device) -> Result<()> {
+    for (key, value) in child_env(device, Path::new("/app/lib"), Path::new("/jobs"))? {
         arg(args, "--setenv");
         arg(args, key);
         args.push(value);
     }
+    Ok(())
 }
 
-fn child_env() -> Vec<(&'static str, OsString)> {
-    let value = |text: &str| OsString::from(text);
-    vec![
-        ("PATH", value("/app/bin:/usr/bin:/bin")),
-        ("HOME", value("/jobs/home")),
-        ("TMPDIR", value("/jobs/tmp")),
-        ("XDG_CONFIG_HOME", value("/jobs/config")),
-        ("XDG_CACHE_HOME", value("/jobs/cache")),
-        ("XDG_DATA_HOME", value("/jobs/data")),
-        ("XDG_RUNTIME_DIR", value("/jobs/run")),
-        ("LANG", value("C.UTF-8")),
-        ("LC_ALL", value("C.UTF-8")),
-        ("TZ", value("UTC")),
-        ("BAKU_LIB_DIR", value("/app/lib")),
-        ("LD_LIBRARY_PATH", value("/app/lib:/app/lib/lib")),
-        // Hide any accelerator a driver might auto-detect on a CPU lane.
-        ("CUDA_VISIBLE_DEVICES", OsString::new()),
+const JOB_DIRS: [(&str, &str); 6] = [
+    ("HOME", "home"),
+    ("TMPDIR", "tmp"),
+    ("XDG_CONFIG_HOME", "config"),
+    ("XDG_CACHE_HOME", "cache"),
+    ("XDG_DATA_HOME", "data"),
+    ("XDG_RUNTIME_DIR", "run"),
+];
+
+fn child_env(device: Device, lib: &Path, jobs: &Path) -> Result<Vec<(&'static str, OsString)>> {
+    let mut libraries = vec![lib.to_owned(), lib.join("lib")];
+    if device != Device::Cpu {
+        libraries.extend([
+            "/usr/local/nvidia/lib64".into(),
+            "/usr/local/nvidia/lib".into(),
+        ]);
+    }
+    let mut env = vec![
+        ("PATH", OsString::from("/app/bin:/usr/bin:/bin")),
+        ("LANG", "C.UTF-8".into()),
+        ("LC_ALL", "C.UTF-8".into()),
+        ("TZ", "UTC".into()),
+        ("BAKU_LIB_DIR", lib.into()),
+        ("LD_LIBRARY_PATH", std::env::join_paths(libraries)?),
         ("HIP_VISIBLE_DEVICES", OsString::new()),
         ("ROCR_VISIBLE_DEVICES", OsString::new()),
-    ]
+    ];
+    env.extend(JOB_DIRS.map(|(key, dir)| (key, jobs.join(dir).into())));
+    // The runtime has already applied NVIDIA_VISIBLE_DEVICES. CUDA enumerates
+    // all accessible cards when its ordinal mask is absent, even for sparse minors.
+    if device == Device::Cpu {
+        env.push(("CUDA_VISIBLE_DEVICES", OsString::new()));
+    }
+    Ok(env)
 }
 
 fn device_binds(device: Device) -> Result<Vec<PathBuf>> {
@@ -435,58 +459,75 @@ fn device_binds(device: Device) -> Result<Vec<PathBuf>> {
         bail!("uncertified accelerator profile");
     }
     let dev = Path::new("/dev");
-    let (card, minor) = nvidia_card(Path::new("/proc/driver/nvidia/gpus"), dev)?;
+    let cards = nvidia_cards(dev);
+    ensure!(!cards.is_empty(), "no accessible NVIDIA GPU");
     let uvm = uvm_major(&std::fs::read_to_string("/proc/devices")?)?;
-    Ok(vec![
+    let mut nodes = vec![
         device_node(dev.join("nvidiactl"), NVIDIA_MAJOR, NVIDIA_CTL)?,
-        device_node(card, NVIDIA_MAJOR, minor)?,
         device_node(dev.join("nvidia-uvm"), uvm, 0)?,
-    ])
-}
-
-/// Require the driver's single card to be the only numbered node in the
-/// worker's /dev. A CUDA mask is not isolation. Keep the original node name
-/// on both sides of the bind: the driver opens it by kernel minor.
-fn nvidia_card(gpus: &Path, dev: &Path) -> Result<(PathBuf, u32)> {
-    let mut cards = std::fs::read_dir(gpus)?;
-    let card = cards.next().context("no NVIDIA card")??;
-    ensure!(
-        cards.next().is_none() && card.file_type()?.is_dir(),
-        "expected one isolated NVIDIA card"
-    );
-    let info = card.path().join("information");
-    ensure!(
-        std::fs::symlink_metadata(&info)?.is_file(),
-        "invalid NVIDIA information"
-    );
-    let info = std::fs::read_to_string(info)?;
-    let mut fields = info
-        .lines()
-        .filter_map(|line| line.strip_prefix("Device Minor:"));
-    let field = fields.next().context("missing NVIDIA minor")?.trim();
-    let minor = field.parse::<u32>()?;
-    ensure!(
-        fields.next().is_none() && minor < NVIDIA_MODESET && field == minor.to_string(),
-        "invalid NVIDIA minor"
-    );
-
-    let expected = dev.join(format!("nvidia{minor}"));
-    let mut found = false;
-    for entry in std::fs::read_dir(dev)? {
-        let entry = entry?;
-        if entry
-            .file_name()
-            .as_encoded_bytes()
-            .strip_prefix(b"nvidia")
-            .and_then(|suffix| suffix.first())
-            .is_some_and(u8::is_ascii_digit)
-        {
-            ensure!(entry.path() == expected, "unexpected NVIDIA card");
-            found = true;
+    ];
+    nodes.extend(cards.iter().map(|n| dev.join(format!("nvidia{n}"))));
+    for (name, major, minor) in [
+        ("nvidia-modeset", NVIDIA_MAJOR, NVIDIA_MODESET),
+        ("nvidia-uvm-tools", uvm, 1),
+    ] {
+        if let Ok(node) = device_node(dev.join(name), major, minor) {
+            nodes.push(node);
         }
     }
-    ensure!(found, "missing assigned NVIDIA card");
-    Ok((expected, minor))
+    Ok(nodes)
+}
+
+/// The kernel may report every host PCI bus. Profile only openable cards,
+/// preserving multiplicity without disclosing the bus, minor or UUID.
+pub fn nvidia_models() -> Result<Vec<String>> {
+    models(
+        Path::new("/proc/driver/nvidia/gpus"),
+        &nvidia_cards(Path::new("/dev")),
+    )
+}
+
+fn models(gpus: &Path, cards: &[u32]) -> Result<Vec<String>> {
+    ensure!(!cards.is_empty(), "no accessible NVIDIA GPU");
+    let mut models = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(gpus)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Ok(info) = std::fs::read_to_string(entry.path().join("information")) else {
+            continue;
+        };
+        let mut fields = info.lines().filter_map(|l| l.strip_prefix("Device Minor:"));
+        let Some(field) = fields.next().map(str::trim) else {
+            continue;
+        };
+        let Ok(minor) = field.parse::<u32>() else {
+            continue;
+        };
+        if !cards.contains(&minor) {
+            continue;
+        }
+        ensure!(
+            field == minor.to_string() && fields.next().is_none(),
+            "invalid NVIDIA minor"
+        );
+        let model = info
+            .lines()
+            .find(|l| l.starts_with("Model:"))
+            .context("unknown NVIDIA device")?;
+        ensure!(
+            models.insert(minor, model.to_owned()).is_none(),
+            "duplicate NVIDIA minor"
+        );
+    }
+    ensure!(
+        models.len() == cards.len(),
+        "missing NVIDIA card information"
+    );
+    let mut names: Vec<_> = models.into_values().collect();
+    names.sort();
+    Ok(names)
 }
 
 fn uvm_major(devices: &str) -> Result<u32> {
@@ -511,12 +552,9 @@ fn uvm_major(devices: &str) -> Result<u32> {
 }
 
 fn device_node(path: PathBuf, major: u32, minor: u32) -> Result<PathBuf> {
-    let meta = std::fs::symlink_metadata(&path)?;
     ensure!(
-        meta.file_type().is_char_device()
-            && libc::major(meta.rdev()) == major
-            && libc::minor(meta.rdev()) == minor,
-        "invalid accelerator device"
+        usable_device_node(&path, major, minor),
+        "invalid or inaccessible accelerator device"
     );
     Ok(path)
 }
@@ -636,7 +674,7 @@ fn seccomp_fd() -> Result<RawFd> {
 }
 
 fn create_seccomp() -> Result<File> {
-    let program = seccomp_program();
+    let program = seccomp_program(false);
     let mut bytes = Vec::with_capacity(program.len() * 8);
     for instruction in &program {
         bytes.extend_from_slice(&instruction.code.to_le_bytes());
@@ -691,8 +729,24 @@ fn child_setup(filter_fd: RawFd) -> io::Result<()> {
         if libc::fcntl(SECCOMP_CHILD_FD, libc::F_SETFD, 0) < 0 {
             return Err(io::Error::last_os_error());
         }
-        // The descriptor is CLOEXEC-free for bubblewrap only; it closes it
-        // before it execs the render child.
+    }
+    apply_limits()?;
+    // Nothing but stdio and the seccomp program may cross the boundary.
+    // SAFETY: descriptor numbers only; bubblewrap closes the seccomp fd itself.
+    unsafe {
+        let keep = SECCOMP_CHILD_FD as libc::c_long;
+        let below = libc::syscall(libc::SYS_close_range, 3 as libc::c_long, keep - 1, 0);
+        let above = libc::syscall(libc::SYS_close_range, keep + 1, u32::MAX as libc::c_long, 0);
+        if below != 0 || above != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn apply_limits() -> io::Result<()> {
+    // SAFETY: only process-local, async-signal-safe system calls before exec.
+    unsafe {
         if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -713,16 +767,6 @@ fn child_setup(filter_fd: RawFd) -> io::Result<()> {
     set_limit(libc::RLIMIT_CORE as i32, 0, 0)?;
     set_limit(libc::RLIMIT_NOFILE as i32, NOFILE_LIMIT, NOFILE_LIMIT)?;
     set_limit(libc::RLIMIT_NPROC as i32, NPROC_LIMIT, NPROC_LIMIT)?;
-    // Nothing but stdio and the seccomp program may cross the boundary.
-    // SAFETY: descriptor numbers only; bubblewrap closes the seccomp fd itself.
-    unsafe {
-        let keep = SECCOMP_CHILD_FD as libc::c_long;
-        let below = libc::syscall(libc::SYS_close_range, 3 as libc::c_long, keep - 1, 0);
-        let above = libc::syscall(libc::SYS_close_range, keep + 1, u32::MAX as libc::c_long, 0);
-        if below != 0 || above != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
     Ok(())
 }
 
@@ -783,7 +827,7 @@ fn deny() -> libc::sock_filter {
 }
 
 /// Only the native ABI may reach the syscall and argument checks.
-fn seccomp_program() -> Vec<libc::sock_filter> {
+fn seccomp_program(direct: bool) -> Vec<libc::sock_filter> {
     let mut program = Vec::with_capacity(160);
     program.push(statement(BPF_LD | BPF_W | BPF_ABS, 4));
     program.push(branch(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH, 1, 0));
@@ -808,6 +852,49 @@ fn seccomp_program() -> Vec<libc::sock_filter> {
         BPF_RET | BPF_K,
         SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
     ));
+    if direct {
+        // No namespace reaper or private network here. Permit renderer
+        // threads, never subprocesses, peer connections or cross-process signals.
+        for number in [
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_fork,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_vfork,
+            libc::SYS_connect,
+            libc::SYS_accept,
+            libc::SYS_accept4,
+            libc::SYS_sendto,
+            libc::SYS_sendmsg,
+            libc::SYS_sendmmsg,
+            libc::SYS_kill,
+            libc::SYS_tkill,
+            libc::SYS_tgkill,
+            libc::SYS_rt_sigqueueinfo,
+            libc::SYS_rt_tgsigqueueinfo,
+            libc::SYS_pidfd_open,
+            libc::SYS_pidfd_getfd,
+            libc::SYS_pidfd_send_signal,
+            libc::SYS_truncate,
+        ] {
+            program.push(branch(BPF_JMP | BPF_JEQ | BPF_K, number as u32, 0, 1));
+            program.push(deny());
+        }
+        program.push(branch(
+            BPF_JMP | BPF_JEQ | BPF_K,
+            libc::SYS_clone as u32,
+            0,
+            3,
+        ));
+        program.push(statement(BPF_LD | BPF_W | BPF_ABS, 16));
+        program.push(branch(
+            BPF_JMP | BPF_JSET | BPF_K,
+            libc::CLONE_THREAD as u32,
+            1,
+            0,
+        ));
+        program.push(deny());
+        program.push(statement(BPF_LD | BPF_W | BPF_ABS, 0));
+    }
     for number in denied_syscalls() {
         program.push(branch(BPF_JMP | BPF_JEQ | BPF_K, number, 0, 1));
         program.push(deny());
@@ -825,6 +912,29 @@ fn seccomp_program() -> Vec<libc::sock_filter> {
     program.push(deny());
     program.push(statement(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
 
+    if direct {
+        // CUDA must bind its abstract AF_UNIX SOCK_SEQPACKET UVM endpoint
+        // even for one card. Allow that type only (args[1] at offset 24).
+        // The family check below still applies. Neither connect, accept
+        // nor addressed sends can cross the shared network namespace.
+        const BPF_ALU_AND_K: u16 = 0x04 | 0x50;
+        program.push(branch(
+            BPF_JMP | BPF_JEQ | BPF_K,
+            libc::SYS_socket as u32,
+            0,
+            4,
+        ));
+        program.push(statement(BPF_LD | BPF_W | BPF_ABS, 24));
+        program.push(statement(BPF_ALU_AND_K, 0xf));
+        program.push(branch(
+            BPF_JMP | BPF_JEQ | BPF_K,
+            libc::SOCK_SEQPACKET as u32,
+            1,
+            0,
+        ));
+        program.push(deny());
+        program.push(statement(BPF_LD | BPF_W | BPF_ABS, 0));
+    }
     // socket(2): args[0] is the family in the low word at offset 16.
     // Allow local sockets in the private namespaces only; new address
     // families added by future kernels are not automatically permitted.
@@ -983,7 +1093,7 @@ mod tests {
 
     #[test]
     fn seccomp_program_is_well_formed() {
-        let program = seccomp_program();
+        let program = seccomp_program(false);
         assert!(program.len() >= 6);
         assert_eq!(program[0].code, BPF_LD | BPF_W | BPF_ABS);
         assert_eq!(program[0].k, 4, "must load seccomp_data.arch");
@@ -1030,32 +1140,39 @@ mod tests {
     }
 
     #[test]
-    fn assigned_card_requires_agreement_between_driver_and_device_tree() -> Result<()> {
+    fn host_pci_listing_profiles_only_accessible_minors() -> Result<()> {
         let gpus = tempfile::tempdir()?;
-        let dev = tempfile::tempdir()?;
-        let discover = || nvidia_card(gpus.path(), dev.path());
-        let card = gpus.path().join("0000:45:00.0");
-        std::fs::create_dir(&card)?;
-        let info = card.join("information");
-        std::fs::write(&info, "Model:\tGPU\nDevice Minor:\t 7\n")?;
-        std::fs::write(dev.path().join("nvidiactl"), [])?;
-        assert!(discover().is_err());
-        let node = dev.path().join("nvidia7");
-        std::fs::write(&node, [])?;
-        assert_eq!(discover()?, (node.clone(), 7));
-        // A matching name alone never grants a bind.
-        assert!(device_node(node, NVIDIA_MAJOR, 7).is_err());
-        let other = dev.path().join("nvidia0");
-        std::fs::write(&other, [])?;
-        assert!(discover().is_err());
-        std::fs::remove_file(other)?;
-        for minor in ["0", "07", "+7", "254", "255", "7\nDevice Minor: 7"] {
-            std::fs::write(&info, format!("Device Minor: {minor}\n"))?;
-            assert!(discover().is_err());
+        for minor in 0..8 {
+            let card = gpus.path().join(format!("0000:{minor}5:00.0"));
+            std::fs::create_dir(&card)?;
+            std::fs::write(
+                card.join("information"),
+                format!("Model: GPU{minor}\nDevice Minor:\t {minor}\n"),
+            )?;
         }
-        std::fs::write(&info, "Device Minor: 7\n")?;
-        std::fs::create_dir(gpus.path().join("0000:46:00.0"))?;
-        assert!(discover().is_err());
+        let discover = |cards: &[u32]| models(gpus.path(), cards);
+        assert_eq!(discover(&[6])?, ["Model: GPU6"]);
+        assert_eq!(discover(&[6, 2])?, ["Model: GPU2", "Model: GPU6"]);
+        assert_eq!(discover(&[0, 3, 4, 6])?.len(), 4);
+        assert_eq!(discover(&(0..8).collect::<Vec<_>>())?.len(), 8);
+        assert!(discover(&[]).is_err());
+        assert!(discover(&[8]).is_err());
+        for minor in ["06", "+6", "254", "255", "6\nDevice Minor: 6"] {
+            std::fs::write(
+                gpus.path().join("0000:65:00.0/information"),
+                format!("Model: GPU6\nDevice Minor: {minor}\n"),
+            )?;
+            assert!(discover(&[6]).is_err());
+        }
+        for device in [Device::Optix, Device::Cuda] {
+            let mut args = Vec::new();
+            push_env(&mut args, device)?;
+            assert!(
+                !args
+                    .iter()
+                    .any(|s| s == "CUDA_VISIBLE_DEVICES" || s == "NVIDIA_VISIBLE_DEVICES")
+            );
+        }
         Ok(())
     }
 

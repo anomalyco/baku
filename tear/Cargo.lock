@@ -484,6 +484,7 @@ dependencies = [
 name = "ba-protocol"
 version = "0.7.5"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

@@ -266,7 +266,7 @@ pub const ENV_GPU_DEVICE_PROBE: &str = "BAKU_GPU_DEVICE_PROBE";
 /// GPU library, so it cannot take VRAM.
 ///
 /// Linux: a GPU device node this process can open, a DRM render node (`/dev/dri/renderD*`) or the
-/// NVIDIA device (`/dev/nvidia0`): a container sees the host's `/proc/driver/nvidia` without
+/// numbered NVIDIA device (`/dev/nvidiaN`): a container sees the host's `/proc/driver/nvidia` without
 /// them, and has no GPU. Windows: the Vulkan loader that GPU drivers install (`vulkan-1.dll` in
 /// System32) or the NVIDIA driver. macOS: always (Metal).
 pub fn usable_gpu_device() -> Option<String> {
@@ -282,9 +282,9 @@ pub fn usable_gpu_device() -> Option<String> {
     if cfg!(target_os = "macos") {
         return Some("Metal".to_string());
     }
-    if cfg!(target_os = "linux") {
-        return linux_gpu_device(Path::new("/"));
-    }
+    #[cfg(target_os = "linux")]
+    return linux_gpu_device(Path::new("/"));
+    #[cfg(not(target_os = "linux"))]
     if cfg!(windows) {
         let root = non_empty(std::env::var_os("SystemRoot"))
             .map(PathBuf::from)
@@ -293,11 +293,13 @@ pub fn usable_gpu_device() -> Option<String> {
             return Some("Vulkan loader (vulkan-1.dll)".to_string());
         }
     }
+    #[cfg(not(target_os = "linux"))]
     nvidia_driver_present().then(|| "NVIDIA driver".to_string())
 }
 
 /// [`usable_gpu_device`] on Linux, below `root`: the first render node in `dev/dri`, else
-/// `dev/nvidia0`, that opens for reading and writing (as a GPU driver opens it).
+/// any numbered NVIDIA card that the caller can actually use.
+#[cfg(target_os = "linux")]
 fn linux_gpu_device(root: &Path) -> Option<String> {
     let opens = |path: &Path| {
         std::fs::OpenOptions::new()
@@ -320,7 +322,58 @@ fn linux_gpu_device(root: &Path) -> Option<String> {
     {
         return Some(format!("GPU render node /dev/dri/{node}"));
     }
-    opens(&root.join("dev/nvidia0")).then(|| "NVIDIA device /dev/nvidia0".to_string())
+    nvidia_cards(&root.join("dev"))
+        .first()
+        .map(|n| format!("NVIDIA device /dev/nvidia{n}"))
+}
+
+/// Use the device namespace and cgroup permissions, not CUDA ordinals or the
+/// host-wide PCI listing. Minors 254 and 255 are modeset and control.
+#[cfg(target_os = "linux")]
+pub fn nvidia_cards(dev: &Path) -> Vec<u32> {
+    discover_cards(dev, usable_device_node)
+}
+
+#[cfg(target_os = "linux")]
+fn discover_cards(dev: &Path, usable: impl Fn(&Path, u32, u32) -> bool) -> Vec<u32> {
+    let mut cards = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dev) else {
+        return cards;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|s| s.strip_prefix("nvidia")) else {
+            continue;
+        };
+        if let Ok(minor @ 0..=253) = suffix.parse::<u32>()
+            && suffix == minor.to_string()
+            && usable(&entry.path(), 195, minor)
+        {
+            cards.push(minor);
+        }
+    }
+    cards.sort_unstable();
+    cards
+}
+
+/// Reject links and wrong device numbers before opening; recheck the opened
+/// descriptor since a device can be replaced during discovery.
+#[cfg(target_os = "linux")]
+pub fn usable_device_node(path: &Path, major: u32, minor: u32) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+    let matches = |meta: std::fs::Metadata| {
+        meta.file_type().is_char_device()
+            && libc::major(meta.rdev()) == major
+            && libc::minor(meta.rdev()) == minor
+    };
+    std::fs::symlink_metadata(path).is_ok_and(matches)
+        && std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NOCTTY)
+            .open(path)
+            .and_then(|file| file.metadata())
+            .is_ok_and(matches)
 }
 
 /// Whether driver tuning for `vendor` applies on this machine.
@@ -341,7 +394,7 @@ mod tests {
     use super::*;
 
     /// A container on an NVIDIA host sees the host's /proc/driver/nvidia but no device node:
-    /// that is no GPU. A node that opens is one.
+    /// that is no GPU. Regular files and symlinks cannot stand in for cards.
     #[test]
     #[cfg(target_os = "linux")]
     fn auto_needs_a_device_node_that_opens() {
@@ -356,20 +409,9 @@ mod tests {
         std::fs::create_dir_all(root.join("dev/dri")).unwrap();
         assert_eq!(linux_gpu_device(&root), None);
 
-        let nvidia = root.join("dev/nvidia0");
-        std::fs::write(&nvidia, "").unwrap();
-        assert_eq!(
-            linux_gpu_device(&root).as_deref(),
-            Some("NVIDIA device /dev/nvidia0")
-        );
-        // A node this process may not open (root opens anything, so only when it is refused).
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&nvidia, std::fs::Permissions::from_mode(0o000)).unwrap();
-            if std::fs::File::open(&nvidia).is_err() {
-                assert_eq!(linux_gpu_device(&root), None);
-            }
-        }
+        std::fs::write(root.join("dev/nvidia6"), "").unwrap();
+        std::os::unix::fs::symlink("/dev/null", root.join("dev/nvidia0")).unwrap();
+        assert_eq!(linux_gpu_device(&root), None);
 
         std::fs::write(root.join("dev/dri/renderD128"), "").unwrap();
         assert_eq!(
@@ -377,6 +419,27 @@ mod tests {
             Some("GPU render node /dev/dri/renderD128")
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn discover_every_accessible_numbered_gpu_in_minor_order() {
+        let dir = std::env::temp_dir().join(format!("ba-nvidia-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for suffix in ["6", "2", "07", "+1", "2a", "254", "255", "ctl", "-uvm"] {
+            std::fs::write(dir.join(format!("nvidia{suffix}")), "").unwrap();
+        }
+        let discover = |accessible: &[u32]| {
+            discover_cards(&dir, |path, major, minor| {
+                assert_eq!(path, dir.join(format!("nvidia{minor}")));
+                assert!(major == 195 && minor < 254);
+                accessible.contains(&minor)
+            })
+        };
+        assert_eq!(discover(&[6]), [6]);
+        assert_eq!(discover(&[2, 6]), [2, 6]);
+        assert!(discover(&[]).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
