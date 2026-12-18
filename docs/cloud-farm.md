@@ -41,7 +41,6 @@ ba farm provider show studio
 `l40s` preset; edit via `provider preset` when capacity moves. `huggingface` requires
 `--namespace YOUR_OWNER`; use the `l40s` preset. Use `provider show` to see the installed
 SKUs, VRAM, disk and rate ceilings. Availability and price are checked at admission.
-See [the provider comparison](cloud-farm-research.md) for limitations and source URLs.
 
 ## Render
 
@@ -126,7 +125,6 @@ environment and cleanup. It must not log private request bodies.
   PUBLIC_ID --out_dir frames`; `ba worker revoke PUBLIC_ID` ends access. You own billing
   for manually provisioned machines.
 
-[Design decisions and threat model](cloud-farm-architecture.md)
 
 ## Reproduce the local proof
 

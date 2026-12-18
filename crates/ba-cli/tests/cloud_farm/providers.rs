@@ -1,5 +1,5 @@
 //! Independent wire examples. Do not derive expected requests from the adapter.
-//! Sources (2026-12; see docs/cloud-farm-research.md for units and limitations):
+//! Provider contract test fixtures (2026-12 API schemas):
 //! * https://docs.runpod.io/api-reference-v2/pods/create-a-pod.md
 //! * https://docs.runpod.io/api-reference-v2/pods/list-pods.md
 //! * https://docs.runpod.io/api-reference-v2/catalog/get-a-gpu-type.md

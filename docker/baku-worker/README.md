@@ -94,4 +94,4 @@ Each Linux render child gets a fresh bounded `/jobs` tmpfs with
 caches there vanish with the child. `BAKU_CACHE_DIR` and external CUDA or
 OptiX cache paths are not forwarded. A warm worker can save transfers but
 does not guarantee warm shaders. See [render workers](../../crates/ba-farm/README.md)
-and the [cloud design](../../docs/cloud-farm-architecture.md).
+in [docs/cloud-farm.md](../../docs/cloud-farm.md).
