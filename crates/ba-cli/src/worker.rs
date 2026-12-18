@@ -1,10 +1,8 @@
-//! `ba worker join|host|revoke`: the CLI half of render-farm pairing (plan §1).
+//! `ba worker`: the CLI half of render-farm pairing.
 //!
-//! The CLI owns no farm state. Every operation runs the installed `ba-daemon` found beside this
-//! binary in its internal `--farm-admin` mode, which is the one writer of the farm's trust
-//! store; this module validates the arguments, forwards an explicitly chosen runtime root and
-//! moves one ticket on the child's private stdin pipe. A ticket never appears in argv, the
-//! environment or a log, and an error never echoes what was pasted.
+//! The CLI owns no farm state. The installed sibling `ba-daemon` handles administration
+//! and runs disposable workers. Even a cloud ticket supplied via BAKU_JOIN_TOKEN reaches
+//! the daemon only through a private pipe. An error never echoes what was pasted.
 
 use crate::error::CliError;
 use crate::output as out;
@@ -42,6 +40,8 @@ pub fn run(globals: &Globals, tokens: &[String]) -> i32 {
 fn execute(globals: &Globals, tokens: &[String]) -> Result<i32, CliError> {
     match parse(tokens, globals)? {
         Verb::Join { pipe } => join(globals, pipe),
+        Verb::Ephemeral => ephemeral(globals),
+        Verb::Invite { session, lifetime } => invite(globals, &session, lifetime),
         Verb::Host { session, worker } => host(globals, &session, &worker),
         Verb::Unhost { session, worker } => {
             Admin::locate(globals)?.capture_ok(
@@ -61,6 +61,11 @@ enum Verb {
     Join {
         pipe: bool,
     },
+    Ephemeral,
+    Invite {
+        session: String,
+        lifetime: u64,
+    },
     Host {
         session: String,
         worker: String,
@@ -75,25 +80,55 @@ enum Verb {
 }
 
 fn parse(tokens: &[String], globals: &Globals) -> Result<Verb, CliError> {
+    if globals.token.is_some() {
+        return Err(
+            CliError::parse("worker never takes a token value in argv").with_hint(WORKER_USAGE)
+        );
+    }
     let Some((verb, rest)) = tokens.split_first() else {
         return Err(
-            CliError::parse("ba worker needs join, host, unhost or revoke").with_hint(WORKER_USAGE),
+            CliError::parse("ba worker needs join, invite, host, unhost or revoke")
+                .with_hint(WORKER_USAGE),
         );
     };
     match verb.as_str() {
         "join" => match rest {
             [] => Ok(Verb::Join { pipe: false }),
             [only] if only == "-" => Ok(Verb::Join { pipe: true }),
+            [token, ephemeral] if token == "--token" && ephemeral == "--ephemeral" => {
+                Ok(Verb::Ephemeral)
+            }
             // Never echo an argument: a ticket pasted in the wrong place would otherwise land
             // in an error, and an error may reach a log where argv must not.
-            [_] => Err(CliError::parse(
-                "worker join takes only '-' (one ticket line on stdin) after the verb",
-            )
-            .with_hint(WORKER_USAGE)),
+            [_] => Err(
+                CliError::parse("worker join accepts '-' or '--token --ephemeral'")
+                    .with_hint(WORKER_USAGE),
+            ),
             [_, ..] => {
                 Err(CliError::parse("too many arguments for worker join").with_hint(WORKER_USAGE))
             }
         },
+        "invite" => {
+            let lifetime = match rest {
+                [] => 3600,
+                [flag, seconds] if flag == "--lifetime" => seconds
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| (1..=86400).contains(n))
+                    .ok_or_else(|| {
+                        CliError::validation("invite lifetime must be 1-86400 seconds")
+                    })?,
+                _ => {
+                    return Err(
+                        CliError::parse("worker invite accepts only --lifetime SECONDS")
+                            .with_hint(WORKER_USAGE),
+                    );
+                }
+            };
+            let session = globals.session_name();
+            validate_session(&session)?;
+            Ok(Verb::Invite { session, lifetime })
+        }
         "host" | "unhost" => {
             let mut positionals: Vec<&String> = Vec::new();
             for token in rest {
@@ -147,10 +182,10 @@ fn parse(tokens: &[String], globals: &Globals) -> Result<Verb, CliError> {
             .with_hint(WORKER_USAGE)),
         },
         // Not a verb either: with a ticket pasted where the verb goes, it stays unread.
-        _ => Err(
-            CliError::parse("unknown worker verb; expected join, host, unhost or revoke")
-                .with_hint(WORKER_USAGE),
-        ),
+        _ => Err(CliError::parse(
+            "unknown worker verb; expected join, invite, host, unhost or revoke",
+        )
+        .with_hint(WORKER_USAGE)),
     }
 }
 
@@ -241,6 +276,108 @@ fn read_piped_ticket(input: &mut impl Read) -> Result<String, CliError> {
             .with_hint("Write the ticket as one line of printable ASCII.")
     })?;
     ticket_text(text)
+}
+
+fn cloud_ticket(text: &str) -> bool {
+    text.len() <= MAX_TICKET_BYTES
+        && text.strip_prefix("bkt1_").is_some_and(|body| {
+            !body.is_empty()
+                && body.len().is_multiple_of(2)
+                && body
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+}
+
+fn ephemeral(globals: &Globals) -> Result<i32, CliError> {
+    let ticket = match std::env::var_os("BAKU_JOIN_TOKEN") {
+        Some(value) => {
+            // SAFETY: the CLI dispatches this local verb on the initial thread,
+            // before any client, extension, runtime or other thread starts.
+            unsafe { std::env::remove_var("BAKU_JOIN_TOKEN") };
+            value
+                .into_string()
+                .map_err(|_| CliError::validation("invalid cloud ticket"))?
+        }
+        None if std::io::stdin().is_terminal() => {
+            return Err(CliError::validation(
+                "provide BAKU_JOIN_TOKEN or a private stdin pipe for the cloud ticket",
+            ));
+        }
+        None => read_piped_ticket(&mut std::io::stdin().lock())?,
+    };
+    if !cloud_ticket(&ticket) {
+        return Err(CliError::validation("invalid cloud ticket"));
+    }
+    Admin::locate(globals)?.foreground(ticket)
+}
+
+#[cfg(unix)]
+fn stdout_pipe() -> bool {
+    use std::os::{fd::AsFd, unix::fs::FileTypeExt};
+    std::io::stdout()
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(|fd| std::fs::File::from(fd).metadata())
+        .is_ok_and(|m| m.file_type().is_fifo())
+}
+
+#[cfg(windows)]
+fn stdout_pipe() -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+    // SAFETY: the standard output handle is borrowed for this call only.
+    unsafe { GetFileType(std::io::stdout().as_raw_handle()) == FILE_TYPE_PIPE }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Invitation {
+    id: String,
+    token: String,
+}
+
+fn invitation(bytes: &[u8]) -> Result<Invitation, CliError> {
+    serde_json::from_slice::<Invitation>(bytes)
+        .ok()
+        .filter(|r| {
+            r.id.len() == INVITE_ID_HEX
+                && r.id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                && cloud_ticket(&r.token)
+        })
+        .ok_or_else(|| CliError::new("DAEMON_ERROR", "invalid cloud invitation reply"))
+}
+
+fn invite(globals: &Globals, session: &str, lifetime: u64) -> Result<i32, CliError> {
+    if globals.socket.is_some() || std::env::var_os("BAKU_SOCKET").is_some() {
+        return Err(CliError::validation(
+            "cloud invitations require a named local session",
+        ));
+    }
+    if !stdout_pipe() {
+        return Err(CliError::validation(
+            "worker invite requires a private stdout pipe",
+        ));
+    }
+    let admin = Admin::locate(globals)?;
+    let output = admin.capture(&["invite", session, &lifetime.to_string()])?;
+    if !output.status.success() {
+        return Err(CliError::new("DAEMON_ERROR", "cannot issue cloud invitation")
+            .with_hint("Check the broker and enable relay in farm-policy.json (loopback for isolated tests)."));
+    }
+    let reply = invitation(&output.stdout)?;
+    eprintln!("invite {} (public render selector)", reply.id);
+    let mut out = std::io::stdout().lock();
+    if writeln!(out, "{}", reply.token)
+        .and_then(|()| out.flush())
+        .is_err()
+    {
+        let _ = admin.capture(&["revoke", &reply.id]);
+        return Err(CliError::connection("cannot deliver cloud ticket"));
+    }
+    Ok(0)
 }
 
 fn join(globals: &Globals, pipe: bool) -> Result<i32, CliError> {
@@ -406,11 +543,93 @@ impl Admin {
     /// The child's command: `--farm-admin` and its verb, with the explicit root only.
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(&self.program);
-        command.arg("--farm-admin").args(args);
+        command
+            .arg("--farm-admin")
+            .args(args)
+            .env_remove("BAKU_JOIN_TOKEN")
+            .env_remove("BAKU_TOKEN");
+        for (name, _) in std::env::vars_os() {
+            let key = name.to_string_lossy().to_ascii_uppercase();
+            if key.starts_with("BAKU_") && key.ends_with("_API_KEY") {
+                command.env_remove(name);
+            }
+        }
         if let Some(root) = &self.root {
             command.env("BAKU_RUNTIME_DIR", root);
         }
         command
+    }
+
+    /// The provider may inject arbitrary credentials. Carry only the local
+    /// configuration, scratch and platform settings needed by the broker.
+    fn disposable(&self) -> Command {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(["--farm-worker", "--ephemeral"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .env_clear();
+        for name in [
+            "BAKU_RUNTIME_DIR",
+            "BAKU_STATE_DIR",
+            "BAKU_CONFIG",
+            "BAKU_GPU",
+            "BAKU_GPU_SLOT_PREFIX",
+            "BAKU_CYCLES_DEVICE",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+            "HOME",
+            #[cfg(unix)]
+            "TMPDIR",
+            #[cfg(windows)]
+            "USERPROFILE",
+            #[cfg(windows)]
+            "LOCALAPPDATA",
+            #[cfg(windows)]
+            "APPDATA",
+            #[cfg(windows)]
+            "SystemRoot",
+            #[cfg(windows)]
+            "WINDIR",
+            #[cfg(windows)]
+            "TEMP",
+            #[cfg(windows)]
+            "TMP",
+            #[cfg(windows)]
+            "PATH",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                cmd.env(name, value);
+            }
+        }
+        if let Some(root) = &self.root {
+            cmd.env("BAKU_RUNTIME_DIR", root);
+        }
+        cmd
+    }
+
+    fn foreground(&self, ticket: String) -> Result<i32, CliError> {
+        let mut child = self.disposable().spawn().map_err(|e| self.cannot_run(&e))?;
+        // Hold the write end outside Child: wait() closes Child::stdin. EOF
+        // is how the worker notices a killed CLI, even on Windows.
+        let mut pipe = child.stdin.take().expect("piped worker stdin");
+        let sent = writeln!(pipe, "{ticket}");
+        drop(ticket);
+        if sent.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CliError::connection("cannot deliver cloud ticket"));
+        }
+        let status = child.wait().map_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+            CliError::internal("cannot wait for cloud worker")
+        })?;
+        if !status.success() {
+            return Err(CliError::connection("cloud worker failed or lost its home"));
+        }
+        Ok(0)
     }
 
     /// Run one short admin operation, capturing its stdout (the invite, or the id line) and its
@@ -510,7 +729,7 @@ mod tests {
     }
 
     #[test]
-    fn join_reads_a_pipe_only_with_a_dash() {
+    fn join_requires_an_explicit_input_mode() {
         match parse(&strings(&["join"]), &globals(None)).unwrap() {
             Verb::Join { pipe: false } => {}
             other => panic!("unexpected verb: {other:?}"),
@@ -519,13 +738,76 @@ mod tests {
             Verb::Join { pipe: true } => {}
             other => panic!("unexpected verb: {other:?}"),
         }
+        assert!(matches!(
+            parse(
+                &strings(&["join", "--token", "--ephemeral"]),
+                &globals(None)
+            )
+            .unwrap(),
+            Verb::Ephemeral
+        ));
         for bad in [
             strings(&["join", "ticket"]),
             strings(&["join", "-", "more"]),
             strings(&["join", "--ticket", "x"]),
+            strings(&["join", "--token"]),
+            strings(&["join", "--ephemeral"]),
+            strings(&["join", "--token", "--ephemeral", "extra"]),
         ] {
             assert_eq!(parse(&bad, &globals(None)).unwrap_err().code, "PARSE_ERROR");
         }
+    }
+
+    #[test]
+    fn cloud_invites_are_session_scoped_and_bounded() {
+        for (args, expected) in [
+            (&["invite"][..], 3600),
+            (&["invite", "--lifetime", "1"], 1),
+            (&["invite", "--lifetime", "86400"], 86400),
+        ] {
+            let verb = parse(&strings(args), &globals(Some("shot"))).unwrap();
+            assert!(
+                matches!(verb, Verb::Invite { session, lifetime } if session == "shot" && lifetime == expected)
+            );
+        }
+        for invalid in ["0", "86401", "-1", "1h", "18446744073709551616"] {
+            assert!(parse(&strings(&["invite", "--lifetime", invalid]), &globals(None)).is_err());
+        }
+        assert!(parse(&strings(&["invite"]), &globals(Some("../shot"))).is_err());
+    }
+
+    #[test]
+    fn an_argv_bearer_never_selects_a_persistent_join_or_reaches_an_error() {
+        for argv in [
+            &["worker", "join", "--token", "bkt1_1234"][..],
+            &["worker", "join", "--token=bkt1_1234", "--ephemeral"],
+            &["worker", "join", "--token", "--ephemeral", "bkt1_1234"],
+            &["worker", "invite", "--lifetime", "bkt1_1234"],
+        ] {
+            let parsed = ba_cli::args::parse(&strings(argv)).unwrap();
+            let ba_cli::args::Invocation::Worker(args) = parsed.invocation else {
+                panic!("not a worker invocation")
+            };
+            let error = parse(&args, &parsed.globals).unwrap_err();
+            assert!(!error.to_value().to_string().contains("bkt1_1234"));
+        }
+    }
+
+    #[test]
+    fn cloud_ticket_output_is_validated_before_forwarding() {
+        let reply = |token: &str| {
+            invitation(
+                &serde_json::to_vec(&serde_json::json!({"id": INVITE_ID, "token": token})).unwrap(),
+            )
+        };
+        assert!(reply("bkt1_a0").is_ok());
+        for invalid in ["", "bakuwrk1.abc", "bkt1_", "bkt1_a0\nextra", "bkt1_zz"] {
+            assert!(reply(invalid).is_err());
+        }
+        assert!(!cloud_ticket(&format!(
+            "bkt1_{}",
+            "a".repeat(MAX_TICKET_BYTES)
+        )));
     }
 
     #[test]
@@ -657,6 +939,7 @@ mod tests {
         let command = explicit.command(&["id"]);
         let env: Vec<(String, Option<String>)> = command
             .get_envs()
+            .filter(|(_, value)| value.is_some())
             .map(|(name, value)| {
                 (
                     name.to_string_lossy().into_owned(),
@@ -675,7 +958,12 @@ mod tests {
             program: PathBuf::from("ba-daemon"),
             root: None,
         };
-        assert_eq!(inherited.command(&["id"]).get_envs().count(), 0);
+        assert!(
+            inherited
+                .command(&["id"])
+                .get_envs()
+                .all(|(_, value)| value.is_none())
+        );
     }
 
     #[test]
@@ -733,6 +1021,24 @@ mod tests {
         std::fs::write(&program, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         (dir, program)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disposable_worker_gets_only_the_private_pipe_and_runtime_settings() {
+        let (dir, program) = fake_daemon(
+            "disposable",
+            r#"test "$#" = 2 && test "$1" = --farm-worker && test "$2" = --ephemeral || exit 1
+test -z "${BAKU_JOIN_TOKEN+x}${BAKU_TOKEN+x}${BAKU_MOCK_API_KEY+x}${SSH_AUTH_SOCK+x}" || exit 2
+test -n "$BAKU_RUNTIME_DIR" || exit 3
+IFS= read -r ticket && test "$ticket" = bkt1_1234"#,
+        );
+        let admin = Admin {
+            program,
+            root: Some(dir.clone()),
+        };
+        assert_eq!(admin.foreground("bkt1_1234".into()).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

@@ -255,6 +255,25 @@ impl Trust {
         self.key.public()
     }
 
+    pub(crate) fn is_home(&self) -> bool {
+        self.role == Role::Home
+    }
+
+    /// A legacy, unhosted or revoked LAN identity is still reserved. In
+    /// particular, it cannot bridge a disposable link into a durable one.
+    pub(crate) fn may_bind_cloud(&self, peer: EndpointId) -> bool {
+        self.role == Role::Home
+            && peer != self.id()
+            && !self.state.peers.iter().any(|p| p.id == peer)
+            && !self.pending(peer)
+    }
+
+    pub(crate) fn unused_worker(&self) -> bool {
+        self.role == Role::Worker
+            && self.state.peers.is_empty()
+            && self.state.pending_home.is_none()
+    }
+
     /// Generation of this trust state. Advances on every durable mutation.
     pub fn epoch(&self) -> u64 {
         self.state.epoch

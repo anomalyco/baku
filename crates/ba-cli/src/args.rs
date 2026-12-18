@@ -86,7 +86,7 @@ pub enum Invocation {
     Fluid(Vec<String>),
     ClothPresets,
     SoftbodyPresets,
-    /// "ba worker join|host|revoke": the render-farm pairing verbs (feature `farm`),
+    /// "ba worker": the render-farm pairing verbs (feature `farm`),
     /// answered before registry dispatch because they are not `ba-spec` commands.
     #[cfg(feature = "farm")]
     Worker(Vec<String>),
@@ -120,16 +120,24 @@ pub const RIGID_USAGE: &str = "Usage: ba rigid <presets|solve> [OPTIONS]\n\nRigi
 pub const WORKER_USAGE: &str = "Usage:
   ba worker join                     print this worker's public id, then read one ticket (hidden tty)
   ba worker join -                   the same, reading one bounded ticket line from stdin
+  ba worker join --token --ephemeral
+                                     run a disposable foreground worker until disconnected;
+                                     read BAKU_JOIN_TOKEN or one bounded line from a private pipe
+  ba [--session NAME] worker invite [--lifetime SECONDS]
+                                     write one single-use cloud ticket to a private stdout pipe;
+                                     lifetime 1-86400 seconds (default 3600), redeem within 5 min;
+                                     stderr shows the public id for render.sequence --invite or revoke
   ba [--session NAME] worker host <worker-id>
                                      authorize NAME (default: the selected session) on a worker;
                                      print its ticket, or nothing when the worker is already trusted
   ba [--session NAME] worker unhost <worker-id>
                                      remove the named render grant, which survives session shutdown
-  ba worker revoke <id>              remove every grant to that worker (or its home, on a worker)
+  ba worker revoke <id>              revoke an invite or remove every grant to that worker
 
-A worker or home id is 64 hex characters; an invite id is 32. A ticket goes only through a
-terminal or a private pipe: never argv, the environment or a log. The ba-daemon installed beside
-this ba performs the operation, in this runtime folder (--runtime-dir, BAKU_RUNTIME_DIR, ~/.baku).
+A worker or home id is 64 hex characters; an invite id is 32. Never put a ticket in argv or logs.
+Cloud invites require relay enabled in farm-policy.json (or loopback in an isolated test).
+The ba-daemon installed beside this ba performs the operation, in this runtime folder
+(--runtime-dir, BAKU_RUNTIME_DIR, ~/.baku).
 ";
 
 fn parse_mcp_args(rest: &[String]) -> Result<McpArgs, CliError> {
@@ -272,6 +280,18 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
 
         // Handle standalone global flags anywhere before "--".
         match arg.as_str() {
+            // This exact worker switch takes NO value. In particular, never
+            // reinterpret an argv token as a one-use cloud invitation.
+            #[cfg(feature = "farm")]
+            "--token"
+                if command.as_deref() == Some("worker")
+                    && rest == ["join"]
+                    && argv.get(i + 1).is_some_and(|v| v == "--ephemeral") =>
+            {
+                rest.push(arg.clone());
+                i += 1;
+                continue;
+            }
             "--pretty" | "-p" => {
                 globals.pretty = true;
                 i += 1;
@@ -922,7 +942,9 @@ fn apply_global(globals: &mut Globals, name: &str, value: Option<String>) -> Res
             globals.socket = Some(ba_protocol::platform::expand_home(&clean));
         }
         "token" => {
-            check_conflict("token", globals.token.as_deref(), &value)?;
+            if globals.token.as_ref().is_some_and(|prev| prev != &value) {
+                return Err(CliError::parse("conflicting --token values"));
+            }
             globals.token = Some(value);
         }
         "request-key" => {
@@ -1172,6 +1194,9 @@ mod tests {
         // Identical duplicate is allowed.
         let ok = parsed_for(&["--session", "a", "daemon", "stop", "--session", "a"]);
         assert_eq!(ok.globals.session.as_deref(), Some("a"));
+
+        let error = err_for(&["--token", "sensitive", "--token", "other", "session.ping"]);
+        assert!(!error.to_value().to_string().contains("sensitive"));
     }
 
     #[test]
@@ -1364,6 +1389,25 @@ mod tests {
         }
         // Under feature `farm` the word stays reserved: no registry command may swallow it.
         assert!(ba_spec::SpecRegistry::find_command("worker").is_none());
+    }
+
+    #[cfg(feature = "farm")]
+    #[test]
+    fn token_is_a_switch_only_for_a_disposable_join() {
+        let p = parsed_for(&["worker", "join", "--token", "--ephemeral"]);
+        assert!(p.globals.token.is_none());
+        assert!(
+            matches!(p.invocation, Invocation::Worker(a) if a == ["join", "--token", "--ephemeral"])
+        );
+        for args in [
+            &["session.ping", "--token", "--ephemeral"][..],
+            &["worker", "host", "--token", "--ephemeral"],
+        ] {
+            assert_eq!(
+                parsed_for(args).globals.token.as_deref(),
+                Some("--ephemeral")
+            );
+        }
     }
 
     #[cfg(not(feature = "farm"))]

@@ -1,6 +1,8 @@
 //! Local, disposable GPU lanes. Affinity is the author's private socket;
 //! the machine-wide Permit bounds the number of warm replicas and retires
 //! the LRU one when another document needs a lane. No public worker server.
+#[cfg(feature = "farm")]
+use crate::actor::CloudPermit;
 use ba_commands::{
     HandlerRegistry, SessionState,
     handlers::{config, gpu, jobs, render},
@@ -55,13 +57,45 @@ use std::os::unix::process::CommandExt;
 use windows::readable;
 
 #[derive(Serialize, Deserialize)]
+#[cfg_attr(not(feature = "farm"), serde(transparent))]
+struct ExecuteContext {
+    overrides: BTreeMap<String, Value>,
+    // Per execution, never installed as a persistent session override.
+    #[cfg(feature = "farm")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    permit: Option<CloudPermit>,
+}
+
+#[cfg(feature = "farm")]
+fn cloud_task(task: &Task) -> bool {
+    task.config.farm
+        && matches!(task.op, Operation::Sequence)
+        && task.farm_job.is_none()
+        && task.params["worker"].is_null()
+}
+
+#[derive(Serialize, Deserialize)]
 enum Request {
     Start(Owner, String),
     Reserve,
     Device(String),
-    Execute(Box<Task>, BTreeMap<String, Value>),
+    Execute(Box<Task>, ExecuteContext),
     Idle,
 }
+
+impl Request {
+    fn execute(task: Task) -> Self {
+        let context = ExecuteContext {
+            overrides: config::session_overrides(),
+            // NeedBase retries the same execution before any pixels were
+            // requested. The replica takes the permit only at broker start.
+            #[cfg(feature = "farm")]
+            permit: CloudPermit::current().filter(|_| cloud_task(&task)),
+        };
+        Self::Execute(Box::new(task), context)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 enum Message {
     Heartbeat,
@@ -472,10 +506,7 @@ impl RenderExecutor for Local {
         });
         #[cfg(feature = "farm")]
         let publishing = task.config.farm && matches!(task.op, Operation::Sequence);
-        let result = self.send(
-            Request::Execute(Box::new(task), config::session_overrides()),
-            watch.as_mut(),
-        );
+        let result = self.send(Request::execute(task), watch.as_mut());
         // send retires and reaps a broken child before returning. Finish
         // its transaction before the caller observes failure/cancellation.
         #[cfg(feature = "farm")]
@@ -996,12 +1027,12 @@ pub fn serve() -> Result<(), String> {
                 .set_device(&device)
                 .map(|_| Message::Ready(replica.status())),
             Request::Reserve => Ok(Message::Ready(replica.status())),
-            Request::Execute(task, overrides) => (|| {
+            Request::Execute(task, context) => (|| {
                 // Admission refreshes the file while queued. Preserve the
                 // author's non-persisted settings above those live values,
                 // including removal of an override after a persisted write.
-                if overrides != config::session_overrides() {
-                    config::restore_session_overrides(overrides)
+                if context.overrides != config::session_overrides() {
+                    config::restore_session_overrides(context.overrides)
                         .map_err(|e| CommandError::new(ErrorCode::ValidationError, e))?;
                 }
                 let sender = output.clone();
@@ -1022,6 +1053,8 @@ pub fn serve() -> Result<(), String> {
                         disconnected.store(true, Ordering::SeqCst)
                     }
                 });
+                #[cfg(feature = "farm")]
+                let _cloud = CloudPermit::enter(context.permit.filter(|_| cloud_task(&task)));
                 jobs::with_job_scope(Arc::new(scope), || replica.render(*task))
             })(),
         };
@@ -1037,4 +1070,46 @@ pub fn serve() -> Result<(), String> {
         output.send(reply)?;
     }
     Ok(())
+}
+
+#[cfg(feature = "farm")]
+#[test]
+fn private_execution_carries_the_permit_only_for_its_sequence() {
+    fn transfer(op: Operation, farm_job: Option<String>) -> Option<CloudPermit> {
+        let request = Request::execute(Task {
+            op,
+            farm_job,
+            params: json!({}),
+            scene: Scene::Exact {
+                revision: 1,
+                digest: 0,
+            },
+            scratch: "scratch".into(),
+            config: BaConfig {
+                farm: true,
+                ..Default::default()
+            },
+            frames: None,
+            freestyle_scripts_trusted: false,
+        });
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &request).unwrap();
+        let Some(Request::Execute(_, context)) = read_frame(&mut wire.as_slice()).unwrap() else {
+            panic!("expected renderer execution");
+        };
+        context.permit
+    }
+
+    let id = "0123456789abcdef".repeat(2);
+    {
+        let _cloud = CloudPermit::enter(Some(CloudPermit::try_from(id.clone()).unwrap()));
+        assert!(transfer(Operation::Sheet, None).is_none());
+        assert!(transfer(Operation::Sequence, Some("job".into())).is_none());
+        // An unanswered patch that needs a base may be submitted again.
+        for _ in 0..2 {
+            let permit = transfer(Operation::Sequence, None).unwrap();
+            assert!(permit.id() == id);
+        }
+    }
+    assert!(transfer(Operation::Sequence, None).is_none());
 }

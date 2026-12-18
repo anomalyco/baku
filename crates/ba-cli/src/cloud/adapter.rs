@@ -1,0 +1,1119 @@
+//! A closed request vocabulary for operator-installed, single-origin providers.
+//! Paths have whole-segment slots. Body slots write JSON values at JSON Pointers;
+//! neither provider data nor credentials are ever evaluated as template source.
+use super::{Launch, Preset, http, micro};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+const BAD_PATH: &str = "invalid provider route or missing route parameter";
+const BAD_DATA: &str = "invalid provider response";
+const BAD_PAGE: &str = "incomplete or ambiguous provider collection";
+const BAD_PRICE: &str = "invalid provider rate";
+const BAD_OWNER: &str = "provider resource identity mismatch";
+const BAD_BODY: &str = "invalid provider create template";
+const MAX_ROWS: usize = 1000;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Adapter {
+    pub(super) origin: String,
+    pub(super) auth: String,
+    quote: Quote,
+    create: Create,
+    list: List,
+    status: String,
+    terminate: Terminate,
+    resource: Resource,
+}
+
+pub(super) struct Client<'a> {
+    pub(super) adapter: &'a Adapter,
+    pub(super) key: &'a str,
+}
+
+type Checks = BTreeMap<String, Value>;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Quote {
+    path: String,
+    // Absent = one object. Empty pointer = a bare JSON array.
+    rows: Option<String>,
+    gpu: String,
+    vram: String,
+    cloud: Option<String>,
+    fixed_cloud: Option<String>,
+    availability: Option<Availability>,
+    #[serde(default)]
+    require: Checks,
+    price: String,
+    unit: Unit,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Availability {
+    rows: String,
+    region: String,
+    price_usd: Option<String>,
+    require: Checks,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Unit {
+    UsdPerHour,
+    CentsPerHour,
+    MicroUsdPerMinute,
+    MicroUsdPerHour,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Create {
+    path: String,
+    body: Body,
+    // Some asynchronous APIs return just a receipt; recovery still needs an
+    // independent resource read with the pre-committed tag before any DELETE.
+    echo: Option<Echo>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Echo {
+    gpu: String,
+    cloud: Option<String>,
+    price_usd: Option<String>,
+    #[serde(default)]
+    require: Checks,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Body {
+    tag: String,
+    image: String,
+    gpu: String,
+    cloud: Option<String>,
+    region: Option<String>,
+    disk_gb: Option<String>,
+    private_env: PrivateEnv,
+    expiry: Expiry,
+    budget: Option<Budget>,
+    #[serde(default)]
+    constants: Checks,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PrivateEnv {
+    Map(String),
+    List(String),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Expiry {
+    Rfc3339(String),
+    Unix(String),
+    SingleAttempt {
+        attempts: String,
+        schedule_s: String,
+        runtime_s: String,
+    },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Budget {
+    Usd(String),
+    MicroUsd(String),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct List {
+    path: String,
+    rows: String,
+    page: Page,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Page {
+    Complete,
+    Cursor,
+    Total,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Terminate {
+    method: String,
+    path: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resource {
+    id: String,
+    tag: String,
+    state: String,
+    namespace: Option<String>,
+    #[serde(default)]
+    require: Checks,
+    terminal: Vec<String>,
+}
+
+fn identifier(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+// The only extra characters in the preset alphabet are dots and spaces.
+// Never accept pre-escaped text, slashes, query separators or dot segments.
+fn route(template: &str, slots: &[(&str, &str)]) -> Result<String> {
+    let segment = |part: &str| -> Result<String> {
+        let value = if part.starts_with('{') {
+            slots
+                .iter()
+                .find(|(name, _)| *name == part)
+                .context(BAD_PATH)?
+                .1
+        } else {
+            part
+        };
+        ensure!(
+            (1..=128).contains(&value.len())
+                && !matches!(value, "." | "..")
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._- ".contains(&b)),
+            BAD_PATH
+        );
+        Ok(value.replace(' ', "%20"))
+    };
+    ensure!(template.len() <= 1024, BAD_PATH);
+    let (path, query) = template.split_once('?').unwrap_or((template, ""));
+    let mut out = String::new();
+    for part in path.strip_prefix('/').context(BAD_PATH)?.split('/') {
+        out.push('/');
+        out.push_str(&segment(part)?);
+    }
+    if !query.is_empty() {
+        let mut keys = BTreeSet::new();
+        for part in query.split('&') {
+            let (key, value) = part.split_once('=').context(BAD_PATH)?;
+            ensure!(identifier(key) && keys.insert(key), BAD_PATH);
+            out.push(if keys.len() == 1 { '?' } else { '&' });
+            out.push_str(key);
+            out.push('=');
+            // Label filters have a fixed key and one value, e.g. baku={tag}.
+            let value = if let Some((label, val)) = value.split_once('=') {
+                ensure!(identifier(label), BAD_PATH);
+                out.push_str(label);
+                out.push_str("%3D");
+                val
+            } else {
+                value
+            };
+            out.push_str(&segment(value)?);
+        }
+    }
+    Ok(out)
+}
+
+fn pointer(s: &str) -> bool {
+    s.len() <= 256
+        && s.strip_prefix('/')
+            .is_some_and(|p| p.split('/').all(identifier))
+}
+
+fn valid_checks(checks: &Checks) -> bool {
+    checks.len() <= 16
+        && checks.iter().all(|(key, value)| {
+            pointer(key)
+                && (value.is_boolean() || value.is_u64() || value.as_str().is_some_and(identifier))
+        })
+}
+
+fn matches(row: &Value, checks: &Checks) -> bool {
+    checks
+        .iter()
+        .all(|(key, expected)| row.pointer(key) == Some(expected))
+}
+
+impl Adapter {
+    pub(super) fn validate(&self) -> Result<()> {
+        http::validate_origin(&self.origin)?;
+        ensure!(
+            matches!(self.auth.as_str(), "bearer" | "x-api-key"),
+            "invalid provider authentication"
+        );
+        ensure!(
+            matches!(self.terminate.method.as_str(), "DELETE" | "POST"),
+            "invalid termination method"
+        );
+        let resource = &self.resource;
+        let quote = &self.quote;
+        let body = &self.create.body;
+        body.validate()?;
+        // Use the actual route evaluator to reject unknown, misplaced, or
+        // embedded slots at installation, well before making an HTTP request.
+        route(
+            &quote.path,
+            &[
+                ("{gpu}", "g"),
+                ("{cloud}", "c"),
+                ("{region}", "r"),
+                ("{namespace}", "n"),
+            ],
+        )?;
+        for (path, by_id, listing) in [
+            (&self.create.path, false, false),
+            (&self.list.path, false, true),
+            (&self.status, true, false),
+            (&self.terminate.path, true, false),
+        ] {
+            route(path, &[("{namespace}", "n"), ("{id}", "i"), ("{tag}", "t")])?;
+            let parts = path.split('?').next().context(BAD_PATH)?;
+            ensure!(
+                path.matches("{id}").count() == usize::from(by_id)
+                    && parts.split('/').any(|s| s == "{id}") == by_id
+                    && path.contains("{namespace}") == resource.namespace.is_some()
+                    && (listing || !path.contains("{tag}")),
+                BAD_PATH
+            );
+        }
+        for rows in quote.rows.iter().chain([&self.list.rows]) {
+            ensure!(
+                rows.is_empty() || rows.strip_prefix('/').is_some_and(identifier),
+                BAD_PAGE
+            );
+        }
+        ensure!(
+            !self.list.rows.is_empty() || matches!(self.list.page, Page::Complete),
+            BAD_PAGE
+        );
+        ensure!(
+            pointer(&resource.id)
+                && pointer(&resource.tag)
+                && pointer(&resource.state)
+                && resource.namespace.as_deref().is_none_or(pointer)
+                && resource.id != resource.tag
+                && resource.id != resource.state
+                && resource.tag != resource.state
+                && valid_checks(&resource.require)
+                && resource.terminal.len() <= 16
+                && resource.terminal.iter().all(|s| identifier(s)),
+            BAD_OWNER
+        );
+        ensure!(
+            pointer(&quote.gpu)
+                && pointer(&quote.price)
+                && pointer(&quote.vram)
+                && valid_checks(&quote.require)
+                && quote.cloud.as_deref().is_none_or(pointer)
+                && quote.fixed_cloud.as_deref().is_none_or(identifier)
+                && !(quote.cloud.is_some() && quote.fixed_cloud.is_some())
+                && body.cloud.is_some() == (quote.cloud.is_some() || quote.fixed_cloud.is_some())
+                && body.region.is_some() == quote.availability.is_some(),
+            BAD_PRICE
+        );
+        if let Some(a) = &quote.availability {
+            ensure!(
+                pointer(&a.rows)
+                    && pointer(&a.region)
+                    && a.price_usd.as_deref().is_none_or(pointer)
+                    && valid_checks(&a.require),
+                BAD_PRICE
+            );
+        }
+        if let Some(e) = &self.create.echo {
+            ensure!(
+                pointer(&e.gpu)
+                    && e.cloud.as_deref().is_none_or(pointer)
+                    && e.price_usd.as_deref().is_none_or(pointer)
+                    && valid_checks(&e.require),
+                BAD_OWNER
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_preset(&self, p: &Preset, namespace: &str) -> Result<()> {
+        let body = &self.create.body;
+        ensure!(
+            self.resource.namespace.is_none() || !namespace.is_empty(),
+            "provider requires --namespace"
+        );
+        ensure!(
+            body.cloud.is_some() != p.cloud.is_empty()
+                && body.region.is_some() != p.region.is_empty()
+                && body.disk_gb.is_some() == (p.disk_gb > 0)
+                && self
+                    .quote
+                    .fixed_cloud
+                    .as_ref()
+                    .is_none_or(|c| c == &p.cloud),
+            "preset does not match provider placement or disk policy"
+        );
+        Ok(())
+    }
+}
+
+impl Body {
+    fn validate(&self) -> Result<()> {
+        // Slots describe data, never code. Disjoint destinations are important: writing
+        // a scalar over a parent object could erase the deadline or publish the bearer.
+        let mut paths = vec![self.tag.as_str(), self.image.as_str(), self.gpu.as_str()];
+        paths.extend(
+            [
+                self.cloud.as_deref(),
+                self.region.as_deref(),
+                self.disk_gb.as_deref(),
+            ]
+            .into_iter()
+            .flatten(),
+        );
+        let private = match &self.private_env {
+            PrivateEnv::Map(p) | PrivateEnv::List(p) => p.as_str(),
+        };
+        ensure!(
+            matches!(
+                private.rsplit('/').next(),
+                Some("env" | "envs" | "secrets" | "environment" | "private_env")
+            ) && !private.split('/').any(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "labels" | "metadata" | "tags" | "public" | "annotations"
+                )
+            }),
+            BAD_BODY
+        );
+        paths.push(private);
+        if let Some(Budget::Usd(p) | Budget::MicroUsd(p)) = &self.budget {
+            paths.push(p);
+        }
+        match &self.expiry {
+            Expiry::Rfc3339(p) | Expiry::Unix(p) => paths.push(p),
+            Expiry::SingleAttempt {
+                attempts,
+                schedule_s,
+                runtime_s,
+            } => {
+                paths.extend([attempts.as_str(), schedule_s.as_str(), runtime_s.as_str()]);
+            }
+        }
+        ensure!(self.constants.len() <= 24, BAD_BODY);
+        for (path, value) in &self.constants {
+            ensure!(
+                value.is_boolean()
+                    || value.is_u64()
+                    || value.as_str().is_some_and(identifier)
+                    || value.as_array().is_some_and(Vec::is_empty),
+                BAD_BODY
+            );
+            paths.push(path);
+        }
+        for (i, path) in paths.iter().enumerate() {
+            ensure!(
+                pointer(path)
+                    && path.split('/').count() <= 9
+                    && !path.split('/').any(|part| {
+                        matches!(
+                            part.to_ascii_lowercase().replace(['_', '-'], "").as_str(),
+                            "cmd"
+                                | "command"
+                                | "commands"
+                                | "args"
+                                | "arguments"
+                                | "entrypoint"
+                                | "exec"
+                                | "hook"
+                                | "hooks"
+                                | "script"
+                                | "scriptconfiguration"
+                                | "startupscript"
+                                | "userdata"
+                                | "cloudinit"
+                                | "onstart"
+                                | "webhook"
+                                | "webhookurl"
+                                | "templateid"
+                                | "credentials"
+                                | "apikey"
+                                | "token"
+                                | "bakujointoken"
+                                | "privatekey"
+                                | "password"
+                                | "authorization"
+                                | "mounts"
+                                | "volumes"
+                                | "volumemounts"
+                                | "privileged"
+                        )
+                    }),
+                BAD_BODY
+            );
+            for other in &paths[..i] {
+                ensure!(
+                    path != other
+                        && !path
+                            .strip_prefix(*other)
+                            .is_some_and(|tail| tail.starts_with('/'))
+                        && !other
+                            .strip_prefix(*path)
+                            .is_some_and(|tail| tail.starts_with('/')),
+                    BAD_BODY
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn render(&self, launch: &Launch<'_>, now: u64) -> Result<Value> {
+        let remaining = launch
+            .expires_at
+            .checked_sub(now)
+            .context("provider lease expired")?;
+        ensure!(
+            (1..=launch.lifetime_s).contains(&remaining)
+                && launch.lifetime_s <= 86_400
+                && launch.budget_micro > 0,
+            "invalid provider lease"
+        );
+        let mut body = json!({});
+        // All destinations are disjoint paths in the validated vocabulary.
+        let mut put = |path: &str, value: Value| {
+            let mut dst = &mut body;
+            for key in path.split('/').skip(1) {
+                dst = &mut dst[key];
+            }
+            *dst = value;
+        };
+        let preset = launch.preset;
+        put(&self.tag, json!(launch.tag));
+        put(&self.image, json!(launch.image));
+        put(&self.gpu, json!(preset.gpu));
+        if let Some(p) = &self.cloud {
+            put(p, json!(preset.cloud));
+        }
+        if let Some(p) = &self.region {
+            put(p, json!(preset.region));
+        }
+        if let Some(p) = &self.disk_gb {
+            put(p, json!(preset.disk_gb));
+        }
+        for (path, value) in &self.constants {
+            put(path, value.clone());
+        }
+        match &self.expiry {
+            Expiry::Rfc3339(p) => {
+                let deadline = OffsetDateTime::from_unix_timestamp(launch.expires_at.try_into()?)?;
+                put(p, json!(deadline.format(&Rfc3339)?));
+            }
+            Expiry::Unix(p) => put(p, json!(launch.expires_at)),
+            Expiry::SingleAttempt {
+                attempts,
+                schedule_s,
+                runtime_s,
+            } => {
+                // A job may spend *both* timeouts. Queue time must not extend
+                // the lease, and the vendor requires a minimum of five seconds.
+                ensure!(remaining > 5, "insufficient time left to schedule job");
+                let queue = (remaining / 3).clamp(5, 120);
+                put(attempts, json!(1));
+                put(schedule_s, json!(queue));
+                put(runtime_s, json!(remaining - queue));
+            }
+        }
+        let amount = launch.budget_micro;
+        match &self.budget {
+            Some(Budget::Usd(p)) => put(
+                p,
+                json!(format!("{}.{:06}", amount / 1_000_000, amount % 1_000_000)),
+            ),
+            Some(Budget::MicroUsd(p)) => put(p, json!(amount)),
+            None => (),
+        }
+        match &self.private_env {
+            PrivateEnv::Map(p) => put(p, json!({"BAKU_JOIN_TOKEN": launch.token})),
+            PrivateEnv::List(p) => {
+                put(p, json!([{"name":"BAKU_JOIN_TOKEN", "value":launch.token}]))
+            }
+        }
+        Ok(body)
+    }
+}
+
+fn text<'a>(row: &'a Value, pointer: &str) -> Result<&'a str> {
+    row.pointer(pointer)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .context(BAD_DATA)
+}
+
+fn array(value: &Value) -> Result<&[Value]> {
+    let rows = value.as_array().context(BAD_PAGE)?;
+    ensure!(rows.len() <= MAX_ROWS, BAD_PAGE);
+    Ok(rows)
+}
+
+impl Page {
+    fn rows<'a>(self, root: &'a Value, path: &str) -> Result<&'a [Value]> {
+        let value = root.pointer(path).context(BAD_PAGE)?;
+        if path.is_empty() {
+            ensure!(matches!(self, Self::Complete), BAD_PAGE);
+            return array(value);
+        }
+        // No unrecognized envelope fields (e.g. cursor, truncated or links).
+        // Link headers are checked separately by the transport.
+        let envelope = root.as_object().context(BAD_PAGE)?;
+        match self {
+            Self::Complete => ensure!(envelope.len() == 1, BAD_PAGE),
+            Self::Cursor => ensure!(
+                envelope.len() == 2
+                    && root.get("pagination")
+                        == Some(&json!({"nextCursor": null, "hasNextPage": false})),
+                BAD_PAGE
+            ),
+            Self::Total => {
+                let total = root
+                    .get("total")
+                    .and_then(Value::as_u64)
+                    .context(BAD_PAGE)?;
+                ensure!(envelope.len() == 2, BAD_PAGE);
+                if value.is_null() && total == 0 {
+                    return Ok(&[]);
+                }
+                ensure!(total == array(value)?.len() as u64, BAD_PAGE);
+            }
+        }
+        array(value)
+    }
+}
+
+impl Unit {
+    fn hourly(self, price: &Value) -> Result<u64> {
+        let scaled = |factor| {
+            price
+                .as_u64()
+                .and_then(|n| n.checked_mul(factor))
+                .context(BAD_PRICE)
+        };
+        let rate = match self {
+            Self::CentsPerHour => scaled(10_000)?,
+            Self::MicroUsdPerMinute => scaled(60)?,
+            Self::MicroUsdPerHour => scaled(1)?,
+            Self::UsdPerHour => {
+                // Render the shortest decimal (also expands exponent notation),
+                // then round the fractional tail up. Never multiply a float
+                // by a billing unit or round a fractional micro-dollar down.
+                let usd = price.as_f64().context(BAD_PRICE)?.to_string();
+                let (whole, fraction) = usd.split_once('.').unwrap_or((&usd, ""));
+                ensure!(
+                    whole.len() <= 9 && whole.bytes().all(|b| b.is_ascii_digit()),
+                    BAD_PRICE
+                );
+                let (digits, tail) = fraction.split_at(fraction.len().min(6));
+                let micros = format!("{digits:0<6}")
+                    .parse::<u64>()
+                    .ok()
+                    .context(BAD_PRICE)?;
+                whole.parse::<u64>().ok().context(BAD_PRICE)? * 1_000_000
+                    + micros
+                    + u64::from(tail.bytes().any(|b| b != b'0'))
+            }
+        };
+        ensure!(rate > 0, BAD_PRICE);
+        Ok(rate)
+    }
+}
+
+fn ceiling(preset: &Preset, rate: u64) -> Result<u64> {
+    ensure!(
+        rate <= micro(&preset.max_usd_per_hour)?,
+        "provider rate exceeds preset ceiling"
+    );
+    Ok(rate)
+}
+
+impl Quote {
+    fn rate(&self, response: &Value, preset: &Preset) -> Result<u64> {
+        let rows = match &self.rows {
+            Some(path) => Page::Complete.rows(response, path)?,
+            None => std::slice::from_ref(response),
+        };
+        let mut selected = None;
+        for row in rows {
+            if text(row, &self.gpu)? != preset.gpu {
+                continue;
+            }
+            if let Some(path) = &self.cloud
+                && text(row, path)? != preset.cloud
+            {
+                continue;
+            }
+            if let Some(a) = &self.availability {
+                let choices = array(row.pointer(&a.rows).context(BAD_DATA)?)?;
+                let mut found = false;
+                for choice in choices {
+                    if text(choice, &a.region)? == preset.region && matches(choice, &a.require) {
+                        ensure!(!found, "ambiguous regional offer");
+                        // A regional override must not silently supersede the
+                        // catalog rate. Ignore prices on other rental types.
+                        if let Some(price) = a.price_usd.as_ref().and_then(|p| choice.pointer(p)) {
+                            let regional = micro(price.as_str().context(BAD_PRICE)?)?;
+                            ensure!(
+                                regional
+                                    == self
+                                        .unit
+                                        .hourly(row.pointer(&self.price).context(BAD_PRICE)?)?,
+                                "conflicting regional rate"
+                            );
+                        }
+                        found = true;
+                    }
+                }
+                if !found {
+                    continue;
+                }
+            }
+            ensure!(selected.replace(row).is_none(), "ambiguous provider rate");
+        }
+        let row = selected.context("no matching provider offer")?;
+        let vram = row.pointer(&self.vram).context(BAD_DATA)?;
+        ensure!(
+            matches(row, &self.require)
+                && (vram.as_u64() == Some(u64::from(preset.vram_gb))
+                    || vram
+                        .as_str()
+                        .is_some_and(|s| s == format!("{} GB", preset.vram_gb))),
+            "provider offer does not match requested hardware or units"
+        );
+        ceiling(
+            preset,
+            self.unit
+                .hourly(row.pointer(&self.price).context(BAD_PRICE)?)?,
+        )
+    }
+}
+
+impl Resource {
+    fn id<'a>(&self, row: &'a Value) -> Result<&'a str> {
+        let id = text(row, &self.id)?;
+        ensure!(identifier(id) && !id.contains("bkt1_"), BAD_OWNER);
+        Ok(id)
+    }
+
+    fn live(&self, row: &Value, namespace: &str, tag: &str) -> Result<bool> {
+        ensure!(
+            text(row, &self.tag)? == tag && matches(row, &self.require),
+            BAD_OWNER
+        );
+        if let Some(path) = &self.namespace {
+            ensure!(text(row, path)? == namespace, BAD_OWNER);
+        }
+        let state = text(row, &self.state)?;
+        // Unknown states remain liabilities. Stopped, exiting and deleting
+        // resources must not be confused with a confirmed terminal state.
+        Ok(!self.terminal.iter().any(|s| s == state))
+    }
+}
+
+impl Adapter {
+    fn created(&self, row: &Value, launch: &Launch<'_>) -> Result<String> {
+        let id = self.resource.id(row)?;
+        let preset = launch.preset;
+        if let Some(echo) = &self.create.echo {
+            ensure!(
+                self.resource.live(row, launch.namespace, launch.tag)?
+                    && text(row, &echo.gpu)? == preset.gpu
+                    && matches(row, &echo.require),
+                BAD_OWNER
+            );
+            if let Some(path) = &echo.cloud {
+                ensure!(text(row, path)? == preset.cloud, BAD_OWNER);
+            }
+            if let Some(path) = &echo.price_usd {
+                ceiling(
+                    preset,
+                    Unit::UsdPerHour.hourly(row.pointer(path).context(BAD_PRICE)?)?,
+                )?;
+            }
+        } else {
+            // Asynchronous receipt: no owner fields yet. Never treat an
+            // arbitrary object with an ID as a successful launch.
+            let state = text(row, &self.resource.state)?;
+            ensure!(
+                !self.resource.terminal.iter().any(|s| s == state),
+                BAD_OWNER
+            );
+            if row.pointer(&self.resource.tag).is_some() {
+                ensure!(text(row, &self.resource.tag)? == launch.tag, BAD_OWNER);
+            }
+        }
+        Ok(id.to_owned())
+    }
+
+    fn discovered(&self, root: &Value, namespace: &str, tag: &str) -> Result<Vec<String>> {
+        let rows = self.list.page.rows(root, &self.list.rows)?;
+        let mut seen = BTreeSet::new();
+        let mut ids = Vec::new();
+        for row in rows {
+            let id = self.resource.id(row)?;
+            ensure!(seen.insert(id), BAD_PAGE);
+            if text(row, &self.resource.tag)? == tag && self.resource.live(row, namespace, tag)? {
+                ids.push(id.to_owned());
+            }
+        }
+        Ok(ids)
+    }
+
+    fn inspected(
+        &self,
+        code: u16,
+        row: &Value,
+        namespace: &str,
+        id: &str,
+        tag: &str,
+    ) -> Result<bool> {
+        if code == 404 {
+            return Ok(false);
+        }
+        ensure!(code == 200 && self.resource.id(row)? == id, BAD_OWNER);
+        self.resource.live(row, namespace, tag)
+    }
+}
+
+impl Client<'_> {
+    fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value)> {
+        // A response can echo credentials. Never reuse one as an ID in a URL.
+        ensure!(!path.contains(self.key), BAD_PATH);
+        http::request(
+            &self.adapter.origin,
+            &self.adapter.auth,
+            self.key,
+            method,
+            path,
+            body,
+        )
+    }
+
+    pub(super) fn quote(&self, preset: &Preset, namespace: &str) -> Result<u64> {
+        self.adapter.check_preset(preset, namespace)?;
+        let quote = &self.adapter.quote;
+        let path = route(
+            &quote.path,
+            &[
+                ("{namespace}", namespace),
+                ("{gpu}", &preset.gpu),
+                ("{cloud}", &preset.cloud),
+                ("{region}", &preset.region),
+            ],
+        )?;
+        let (code, response) = self.send("GET", &path, None)?;
+        ensure!(code == 200, "provider catalog unavailable");
+        quote.rate(&response, preset)
+    }
+
+    pub(super) fn create(&self, launch: &Launch<'_>) -> Result<String> {
+        self.adapter.check_preset(launch.preset, launch.namespace)?;
+        let create = &self.adapter.create;
+        let path = route(&create.path, &[("{namespace}", launch.namespace)])?;
+        let now = OffsetDateTime::now_utc().unix_timestamp().try_into()?;
+        let body = create.body.render(launch, now)?;
+        let (code, row) = self.send("POST", &path, Some(&body))?;
+        ensure!(
+            matches!(code, 200..=202),
+            "provider did not confirm creation"
+        );
+        self.adapter.created(&row, launch)
+    }
+
+    pub(super) fn list(&self, namespace: &str, tag: &str) -> Result<Vec<String>> {
+        let path = route(
+            &self.adapter.list.path,
+            &[("{namespace}", namespace), ("{tag}", tag)],
+        )?;
+        let (code, response) = self.send("GET", &path, None)?;
+        ensure!(code == 200, BAD_PAGE);
+        self.adapter.discovered(&response, namespace, tag)
+    }
+
+    pub(super) fn status(&self, namespace: &str, id: &str, tag: &str) -> Result<bool> {
+        ensure!(identifier(id), BAD_OWNER);
+        let path = route(
+            &self.adapter.status,
+            &[("{namespace}", namespace), ("{id}", id)],
+        )?;
+        let (code, response) = self.send("GET", &path, None)?;
+        self.adapter.inspected(code, &response, namespace, id, tag)
+    }
+
+    pub(super) fn terminate(&self, namespace: &str, id: &str) -> Result<()> {
+        ensure!(identifier(id), BAD_OWNER);
+        let terminate = &self.adapter.terminate;
+        let path = route(&terminate.path, &[("{namespace}", namespace), ("{id}", id)])?;
+        let (code, _) = self.send(&terminate.method, &path, None)?;
+        // E.g. a Shadeform instance cannot be deleted while "creating".
+        // The controller keeps the obligation and retries from a fresh read.
+        ensure!(
+            matches!(code, 200..=299 | 404),
+            "provider termination pending"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud::Config;
+
+    const RUN: &str = include_str!("providers/runpod.json");
+    const SHADE: &str = include_str!("providers/shadeform.json");
+    const JOBS: &str = include_str!("providers/huggingface.json");
+    const GATEWAY: &str = include_str!("providers/custom.json");
+    const TAG: &str = "ba-001122334455-0011223344556677";
+
+    fn fixture(source: &str) -> (Adapter, Preset) {
+        let config: Config = serde_json::from_str(source).unwrap();
+        let name = match source {
+            RUN => "rtx5090",
+            GATEWAY => "render",
+            _ => "l40s",
+        };
+        let preset = config.presets[name].clone();
+        config.adapter.validate().unwrap();
+        config.adapter.check_preset(&preset, "studio").unwrap();
+        (config.adapter, preset)
+    }
+
+    fn launch(preset: &Preset) -> Launch<'_> {
+        Launch {
+            namespace: "studio",
+            preset,
+            image: "registry/worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            tag: TAG,
+            token: "bkt1_synthetic",
+            expires_at: 1_800_000_000,
+            lifetime_s: 3600,
+            budget_micro: 2_583_334,
+        }
+    }
+
+    #[test]
+    fn paths_do_not_parse_untrusted_segments_or_evaluate_expressions() {
+        assert_eq!(
+            route("/gpu/{gpu}", &[("{gpu}", "NVIDIA RTX")]).unwrap(),
+            "/gpu/NVIDIA%20RTX"
+        );
+        assert_eq!(
+            route("/jobs?label=baku={tag}", &[("{tag}", TAG)]).unwrap(),
+            format!("/jobs?label=baku%3D{TAG}")
+        );
+        for id in [
+            "", ".", "..", "a/b", "%2e%2e", "?a=b", "x#f", "a&n=2", "x\\y", "{tag}",
+        ] {
+            assert!(route("/machines/{id}", &[("{id}", id)]).is_err());
+        }
+        for path in [
+            "//host/pods",
+            "https://host",
+            "/{token}",
+            "/pods/../x",
+            "/jobs?x=1&x=2",
+            "/{id}/cancel",
+        ] {
+            let (mut adapter, _) = fixture(GATEWAY);
+            adapter.create.path = path.into();
+            assert!(adapter.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn bootstrap_is_single_use_data_and_expiry_is_mandatory() {
+        for source in [RUN, SHADE, JOBS, GATEWAY] {
+            let (a, p) = fixture(source);
+            let l = launch(&p);
+            let body = a.create.body.render(&l, l.expires_at - 3598).unwrap();
+            assert_eq!(body.to_string().matches(l.token).count(), 1);
+            assert_eq!(body.pointer(&a.create.body.tag).unwrap(), TAG);
+            assert!(a.create.body.render(&l, l.expires_at).is_err());
+
+            let mut spec = serde_json::to_value(&a).unwrap();
+            spec["create"]["body"]
+                .as_object_mut()
+                .unwrap()
+                .remove("expiry");
+            assert!(serde_json::from_value::<Adapter>(spec).is_err());
+            let mut tampered = a.clone();
+            tampered.create.body.private_env = PrivateEnv::Map("/labels".into());
+            assert!(tampered.validate().is_err());
+            for path in [
+                "/command",
+                "/userData",
+                "/config/cloud-init",
+                "/hooks",
+                "/BAKU_JOIN_TOKEN",
+            ] {
+                let mut tampered = a.clone();
+                tampered
+                    .create
+                    .body
+                    .constants
+                    .insert(path.into(), json!("run"));
+                assert!(tampered.validate().is_err());
+            }
+            let mut overlapping = a;
+            overlapping.create.body.image = format!("{}/nested", overlapping.create.body.tag);
+            assert!(overlapping.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn queue_and_attempt_share_the_original_lease() {
+        let (a, p) = fixture(JOBS);
+        assert!(a.check_preset(&p, "").is_err());
+        let l = launch(&p);
+        for left in [6, 10, 119, 600, 3599] {
+            let job = a.create.body.render(&l, l.expires_at - left).unwrap();
+            let queue = job["schedulingTimeoutSeconds"].as_u64().unwrap();
+            let runtime = job["timeoutSeconds"].as_u64().unwrap();
+            assert!(queue >= 5 && runtime > 0 && queue + runtime <= left);
+            assert_eq!(job["attempts"], 1);
+        }
+        assert!(a.create.body.render(&l, l.expires_at - 5).is_err());
+    }
+
+    #[test]
+    fn hourly_rates_round_up_and_never_wrap() {
+        assert_eq!(
+            Unit::UsdPerHour.hourly(&json!(1.0000001)).unwrap(),
+            1_000_001
+        );
+        assert_eq!(Unit::UsdPerHour.hourly(&json!(1e-9)).unwrap(), 1);
+        assert_eq!(Unit::UsdPerHour.hourly(&json!(0.89)).unwrap(), 890_000);
+        for price in [
+            json!(0),
+            json!(-1),
+            json!(null),
+            json!("0.01"),
+            json!(u64::MAX),
+        ] {
+            assert!(Unit::UsdPerHour.hourly(&price).is_err());
+            assert!(Unit::CentsPerHour.hourly(&price).is_err());
+            assert!(Unit::MicroUsdPerMinute.hourly(&price).is_err());
+        }
+        let (a, mut p) = fixture(RUN);
+        let mut rate =
+            json!({"id":p.gpu,"memory":32,"secure":true,"price":{"secure":2.50,"community":0.5}});
+        assert_eq!(a.quote.rate(&rate, &p).unwrap(), 2_500_000);
+        rate["price"]["secure"] = json!(2.5000001);
+        assert!(a.quote.rate(&rate, &p).is_err());
+        p.cloud = "COMMUNITY".into();
+        assert!(a.check_preset(&p, "").is_err());
+        let (a, p) = fixture(GATEWAY);
+        let mut rate = json!({"sku":"render","vram_gb":96,"hourly_micro_usd":1_550_000});
+        assert_eq!(a.quote.rate(&rate, &p).unwrap(), 1_550_000);
+        rate["sku"] = json!("render-lite");
+        assert!(a.quote.rate(&rate, &p).is_err());
+    }
+
+    #[test]
+    fn region_must_be_available_on_demand_and_the_sku_unambiguous() {
+        let (a, p) = fixture(SHADE);
+        let spot =
+            json!({"region":p.region,"rental_type":"spot","available":true,"hourly_price":"0.10"});
+        let on_demand = json!({"region":p.region,"rental_type":"on_demand","available":true});
+        let mut item = json!({"cloud":p.cloud,"shade_instance_type":p.gpu,
+            "num_gpus":1,"deployment_type":"vm","configuration":{"vram_per_gpu_in_gb":48},
+            "hourly_price":135,"availability":[spot,on_demand]});
+        let rate = |item: &Value| a.quote.rate(&json!({"instance_types":[item]}), &p);
+        assert_eq!(rate(&item).unwrap(), 1_350_000);
+        assert!(
+            a.quote
+                .rate(&json!({"instance_types":[item,item]}), &p)
+                .is_err()
+        );
+        item["availability"] = json!([spot]);
+        assert!(rate(&item).is_err());
+        item["availability"] = json!([on_demand, on_demand]);
+        assert!(rate(&item).is_err());
+        item["availability"] = json!([on_demand]);
+        item["availability"][0]["hourly_price"] = json!("1.75");
+        assert!(rate(&item).is_err());
+        item["availability"][0]["hourly_price"] = json!("1.35");
+        assert_eq!(rate(&item).unwrap(), 1_350_000);
+        for (path, value) in [
+            ("/availability/0/region", json!("remote")),
+            ("/availability/0/available", json!(false)),
+            ("/cloud", json!("other")),
+            ("/num_gpus", json!(2)),
+            ("/hourly_price", json!(1.35)),
+        ] {
+            let mut bad = item.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(rate(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn job_units_namespace_and_terminal_identity_are_checked() {
+        let (a, p) = fixture(JOBS);
+        let mut catalog = json!([{"name":"l40sx1","accelerator":{"type":"gpu","quantity":"1","vram":"48 GB"},
+            "unitLabel":"minute","unitCostMicroUSD":30000}]);
+        assert_eq!(a.quote.rate(&catalog, &p).unwrap(), 1_800_000);
+        catalog[0]["unitLabel"] = json!("second");
+        assert!(a.quote.rate(&catalog, &p).is_err());
+
+        let row = json!({"id":"job","labels":{"baku":TAG},"flavor":"l40sx1",
+                         "owner":{"name":"studio"},"status":{"stage":"COMPLETED"}});
+        assert!(!a.inspected(200, &row, "studio", "job", TAG).unwrap());
+        assert!(a.inspected(200, &row, "studio", "another", TAG).is_err());
+        assert!(a.inspected(200, &row, "other", "job", TAG).is_err());
+        assert!(a.inspected(200, &row, "studio", "job", "ba-").is_err());
+        assert!(
+            a.inspected(409, &Value::Null, "studio", "job", TAG)
+                .is_err()
+        );
+        assert!(
+            !a.inspected(404, &Value::Null, "studio", "job", TAG)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn recovery_collects_every_exact_live_match_or_fails_closed() {
+        let (a, p) = fixture(RUN);
+        let mut pod = json!({"id":"pod","name":TAG,"status":"RUNNING",
+            "gpu":{"id":p.gpu,"count":1},"cloud":"SECURE","cost":1.20});
+        assert_eq!(a.created(&pod, &launch(&p)).unwrap(), "pod");
+        pod["cost"] = json!(9);
+        assert!(a.created(&pod, &launch(&p)).is_err());
+        let mut page = json!({"pods":[pod,
+            {"id":"other","name":format!("{TAG}-suffix"),"status":"RUNNING"},
+            {"id":"gone","name":TAG,"status":"TERMINATED"},
+            {"id":"stopped","name":TAG,"status":"EXITED"}],
+            "pagination":{"nextCursor":null,"hasNextPage":false}});
+        assert_eq!(a.discovered(&page, "", TAG).unwrap(), ["pod", "stopped"]);
+        page["pagination"]["nextCursor"] = json!("more");
+        assert!(a.discovered(&page, "", TAG).is_err());
+        page["pagination"]["nextCursor"] = Value::Null;
+        page["pods"][1]["id"] = json!("pod");
+        assert!(a.discovered(&page, "", TAG).is_err());
+        let (a, _) = fixture(SHADE);
+        let mut page = json!({"instances":[{"id":"vm","name":TAG,"shade_cloud":true,"status":"deleting"}],"total":2});
+        assert!(a.discovered(&page, "", TAG).is_err());
+        page["total"] = json!(1);
+        assert_eq!(a.discovered(&page, "", TAG).unwrap(), ["vm"]);
+        page["instances"][0]["shade_cloud"] = json!(false);
+        assert!(a.discovered(&page, "", TAG).is_err());
+    }
+}

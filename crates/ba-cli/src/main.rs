@@ -9,6 +9,8 @@
 
 mod changelog;
 mod client;
+#[cfg(feature = "farm")]
+mod cloud;
 mod edit;
 mod extension_cmd;
 mod fluid_cmd;
@@ -33,6 +35,8 @@ use output as out;
 use serde_json::Value;
 
 fn main() {
+    #[cfg(feature = "farm")]
+    cloud::capture_keys();
     std::process::exit(run());
 }
 
@@ -113,6 +117,12 @@ fn dispatch(argv: &[String]) -> i32 {
         Invocation::Fluid(list) => fluid_cmd::run(&globals, &list),
         #[cfg(feature = "farm")]
         Invocation::Worker(list) => worker::run(&globals, &list),
+        #[cfg(feature = "farm")]
+        Invocation::Run { cmd, args } if cmd == "farm" => cloud::run(&globals, &args),
+        #[cfg(feature = "farm")]
+        Invocation::Run { cmd, args } if cmd == "render.sequence" && cloud::selected(&args) => {
+            cloud::sequence(&globals, &args)
+        }
         Invocation::Mcp(args) => run_mcp(&globals, args),
         Invocation::Run { cmd, args } if cmd == "gpu" => gpu_cmd::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "edit" => edit::run(&globals, &args),

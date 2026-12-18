@@ -16,6 +16,7 @@
 //! [`admin_path`] and [`session_path`] name the two local sockets inside it, shortened under
 //! `<root>/s` when the root is too long for the platform's socket path limit.
 
+pub mod cloud;
 pub mod publication;
 pub mod service;
 pub mod upgrade;

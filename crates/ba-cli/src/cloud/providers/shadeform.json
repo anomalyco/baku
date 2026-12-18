@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "adapter": {
+    "origin": "https://api.shadeform.ai",
+    "auth": "x-api-key",
+    "quote": {
+      "path": "/v1/instances/types?cloud={cloud}&region={region}&shade_instance_type={gpu}&num_gpus=1&shade_cloud=true",
+      "rows": "/instance_types",
+      "gpu": "/shade_instance_type",
+      "vram": "/configuration/vram_per_gpu_in_gb",
+      "cloud": "/cloud",
+      "require": { "/num_gpus": 1, "/deployment_type": "vm" },
+      "availability": {
+        "rows": "/availability",
+        "region": "/region",
+        "price_usd": "/hourly_price",
+        "require": { "/rental_type": "on_demand", "/available": true }
+      },
+      "price": "/hourly_price",
+      "unit": "cents_per_hour"
+    },
+    "create": {
+      "path": "/v1/instances/create",
+      "body": {
+        "tag": "/name",
+        "image": "/launch_configuration/docker_configuration/image",
+        "gpu": "/shade_instance_type",
+        "cloud": "/cloud",
+        "region": "/region",
+        "private_env": { "list": "/launch_configuration/docker_configuration/envs" },
+        "expiry": { "rfc3339": "/auto_delete/date_threshold" },
+        "budget": { "usd": "/auto_delete/spend_threshold" },
+        "constants": {
+          "/shade_cloud": true,
+          "/rental_type": "on_demand",
+          "/launch_configuration/type": "docker",
+          "/launch_configuration/docker_configuration/shared_memory_in_gb": 8
+        }
+      }
+    },
+    "list": { "path": "/v1/instances?limit=100", "rows": "/instances", "page": "total" },
+    "status": "/v1/instances/{id}/info",
+    "terminate": { "method": "POST", "path": "/v1/instances/{id}/delete" },
+    "resource": {
+      "id": "/id",
+      "tag": "/name",
+      "state": "/status",
+      "require": { "/shade_cloud": true },
+      "terminal": ["deleted"]
+    }
+  },
+  "presets": {
+    "rtx4090": {
+      "gpu": "RTX4090",
+      "cloud": "excesssupply",
+      "region": "oslo-norway-3",
+      "vram_gb": 24,
+      "disk_gb": 0,
+      "max_usd_per_hour": "1.20"
+    },
+    "a100": {
+      "gpu": "A100_80G",
+      "cloud": "hyperstack",
+      "region": "montreal-canada-2",
+      "vram_gb": 80,
+      "disk_gb": 0,
+      "max_usd_per_hour": "2"
+    },
+    "l40s": {
+      "gpu": "L40S",
+      "cloud": "massedcompute",
+      "region": "desmoines-usa-1",
+      "vram_gb": 48,
+      "disk_gb": 0,
+      "max_usd_per_hour": "2.50"
+    }
+  },
+  "limits": {
+    "max_instances": 8,
+    "max_usd_per_hour": "20",
+    "max_total_usd": "50",
+    "idle_shutdown_s": 600,
+    "max_lifetime_s": 3600
+  }
+}

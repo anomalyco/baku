@@ -22,15 +22,37 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-// Do not derive Debug: two messages carry one-use bearer material.
+// Do not derive Debug: these messages can carry one-use bearer material.
 #[derive(Serialize, Deserialize)]
 pub(super) enum Admin {
     Who,
-    Host { session: String, worker: String },
-    Unhost { session: String, worker: String },
-    Join { ticket: String },
+    Host {
+        session: String,
+        worker: String,
+    },
+    Unhost {
+        session: String,
+        worker: String,
+    },
+    Invite {
+        session: String,
+        lifetime_s: u64,
+        loopback: bool,
+    },
+    Inspect {
+        id: String,
+    },
+    Permit {
+        session: String,
+        invites: Vec<String>,
+    },
+    Join {
+        ticket: String,
+    },
     Resume,
-    Revoke { id: String },
+    Revoke {
+        id: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -45,6 +67,12 @@ pub(super) enum Reply {
         expires: u64,
         text: String,
     },
+    Invitation {
+        id: String,
+        token: String,
+    },
+    State(String),
+    Permit(String),
     Ok,
     Rejected,
 }
@@ -100,6 +128,18 @@ pub(super) fn capabilities(activate: bool) -> Result<[Hash; 2]> {
     Ok(caps)
 }
 
+pub(super) fn scrub(cmd: &mut Command) {
+    cmd.env_remove("BAKU_JOIN_TOKEN")
+        .env_remove("BAKU_TOKEN")
+        .env_remove("BAKU_REQUIRE_CHECKPOINT");
+    for (name, _) in std::env::vars_os() {
+        let key = name.to_string_lossy().to_ascii_uppercase();
+        if key.starts_with("BAKU_") && key.ends_with("_API_KEY") {
+            cmd.env_remove(name);
+        }
+    }
+}
+
 fn launch(root: &Path, role: Role) -> Result<Stream> {
     let private = farm::private_dir(root)?;
     let _lock = FileLock::acquire(&private.join("start.lock"))?;
@@ -119,9 +159,8 @@ fn launch(root: &Path, role: Role) -> Result<Stream> {
     .arg("--activate")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
-    .stderr(diagnostic.try_clone()?)
-    .env_remove("BAKU_TOKEN")
-    .env_remove("BAKU_REQUIRE_CHECKPOINT");
+    .stderr(diagnostic.try_clone()?);
+    scrub(&mut cmd);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -184,12 +223,71 @@ fn worker_id(root: &Path) -> Result<(EndpointId, bool)> {
     Ok((trust.id(), trust.is_paired()))
 }
 
-fn read_ticket() -> Result<String> {
+pub(super) fn read_ticket() -> Result<String> {
     let mut text = String::new();
     std::io::stdin().lock().take(8194).read_line(&mut text)?;
     let text = text.trim_end_matches(['\r', '\n']);
     ensure!((1..=8192).contains(&text.len()), "invalid ticket length");
     Ok(text.to_owned())
+}
+
+fn cloud_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn permit_ids(raw: &str) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    for id in raw.split(',') {
+        ensure!(
+            ids.len() < 32 && cloud_id(id) && !ids.iter().any(|old| old == id),
+            "expected distinct full invitation IDs"
+        );
+        ids.push(id.to_owned());
+    }
+    Ok(ids)
+}
+
+/// Inspection must never resurrect a broker. An absent or stale socket is
+/// normal after a crash; a missing capability on a live socket, a refused
+/// scope or a malformed response is not evidence that a lease is gone.
+fn inspect(root: &Path, id: &str) -> Result<String> {
+    ensure!(cloud_id(id), "invalid invitation ID");
+    let path = farm::admin_path(root);
+    let stream = match ipc::connect(&path) {
+        Ok(s) => s,
+        Err(e) => match e.downcast_ref::<std::io::Error>().map(std::io::Error::kind) {
+            Some(std::io::ErrorKind::ConnectionRefused) => return Ok("gone".into()),
+            Some(std::io::ErrorKind::NotFound) if !path.try_exists()? => return Ok("gone".into()),
+            _ => return Err(e),
+        },
+    };
+    match call(stream, Admin::Inspect { id: id.into() })? {
+        Reply::State(state) if matches!(state.as_str(), "pending" | "idle" | "busy" | "gone") => {
+            Ok(state)
+        }
+        _ => bail!("invalid inspection reply"),
+    }
+}
+
+#[cfg(unix)]
+fn output_pipe() -> bool {
+    use std::os::{fd::AsFd, unix::fs::FileTypeExt};
+    std::io::stdout()
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(|fd| fs::File::from(fd).metadata())
+        .is_ok_and(|m| m.file_type().is_fifo())
+}
+
+#[cfg(windows)]
+fn output_pipe() -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+    // SAFETY: the standard output handle is borrowed for this call only.
+    unsafe { GetFileType(std::io::stdout().as_raw_handle()) == FILE_TYPE_PIPE }
 }
 
 fn existing_role() -> Result<Role> {
@@ -223,6 +321,62 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         [action] if action == "id" => {
             let (id, paired) = worker_id(&root)?;
             println!("{id}{}", if paired { " paired" } else { "" });
+        }
+        [action, session, seconds] if action == "invite" => {
+            ensure!(
+                output_pipe(),
+                "a cloud invitation needs a private stdout pipe"
+            );
+            ensure!(
+                ba_supervisor::paths::validate_session_id(session).is_ok(),
+                "invalid session ID"
+            );
+            let lifetime_s = seconds.parse::<u64>()?;
+            ensure!(
+                (1..=86_400).contains(&lifetime_s),
+                "invalid cloud invitation lifetime"
+            );
+            let policy = super::Policy::load(&trust_dir()?)?;
+            ensure!(
+                policy.loopback != policy.relay,
+                "enable relay or loopback in farm-policy.json"
+            );
+            let request = Admin::Invite {
+                session: session.clone(),
+                lifetime_s,
+                loopback: policy.loopback,
+            };
+            let Reply::Invitation { id, token } = call(launch(&root, Role::Home)?, request)? else {
+                bail!("invalid invitation reply")
+            };
+            let reply = serde_json::json!({ "id": id, "token": token });
+            let mut out = std::io::stdout().lock();
+            if writeln!(out, "{reply}").and_then(|()| out.flush()).is_err() {
+                if let Ok(s) = ipc::connect(&farm::admin_path(&root)) {
+                    let _ = call(s, Admin::Revoke { id });
+                }
+                bail!("cannot deliver cloud invitation");
+            }
+        }
+        [action, id] if action == "inspect" => {
+            println!("{}", inspect(&root, id)?);
+        }
+        [action, session, ids] if action == "permit" => {
+            ensure!(output_pipe(), "a render permit needs a private stdout pipe");
+            ensure!(
+                ba_supervisor::paths::validate_session_id(session).is_ok(),
+                "invalid session ID"
+            );
+            let request = Admin::Permit {
+                session: session.clone(),
+                invites: permit_ids(ids)?,
+            };
+            let Reply::Permit(operation) = call(ipc::connect(&farm::admin_path(&root))?, request)?
+            else {
+                bail!("invalid permit reply")
+            };
+            ensure!(cloud_id(&operation), "invalid render permit");
+            println!("{operation}");
         }
         [action, session, worker] if action == "host" => {
             ba_supervisor::paths::validate_session_id(session)?;
@@ -321,4 +475,67 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         _ => bail!("invalid worker administration request"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn permits_require_an_exact_nonempty_set() {
+        let other = "fedcba9876543210fedcba9876543210";
+        assert_eq!(permit_ids(&format!("{ID},{other}")).unwrap(), [ID, other]);
+        for invalid in [
+            String::new(),
+            ID.to_uppercase(),
+            ID[1..].to_owned(),
+            format!("{ID},{ID}"),
+            format!("{ID},"),
+            format!("{ID}, {other}"),
+        ] {
+            assert!(permit_ids(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn inspection_distinguishes_absence_from_an_inaccessible_broker() -> Result<()> {
+        let dir = tempfile::tempdir_in(ba_test_support::test_root())?;
+        let root = dir.path();
+        assert_eq!(inspect(root, ID)?, "gone");
+        assert!(!root.join("farm").exists());
+        farm::prepare_endpoints(root)?;
+        let path = farm::admin_path(root);
+        drop(ba_protocol::transport::bind(&path)?);
+        assert_eq!(inspect(root, ID)?, "gone");
+        ba_protocol::transport::remove_endpoint(&path)?;
+        let listener = ipc::Listener::bind(path.clone(), random())?;
+        fs::remove_file(ipc::cap_path(&path))?;
+        assert!(inspect(root, ID).is_err());
+        drop(listener);
+
+        for reply in [
+            Reply::Rejected,
+            Reply::State("invalid".into()),
+            Reply::State("idle".into()),
+        ] {
+            let allowed = matches!(&reply, Reply::State(state) if state == "idle");
+            let listener = ipc::Listener::bind(path.clone(), random())?;
+            let broker = std::thread::spawn(move || -> Result<()> {
+                let mut stream = listener.accept()?;
+                let (_, action): (Hash, Admin) = ipc::read(&mut stream)?;
+                assert!(matches!(action, Admin::Inspect { id } if id == ID));
+                ipc::write(&mut stream, &reply)
+            });
+            let result = inspect(root, ID);
+            broker.join().unwrap()?;
+            if allowed {
+                assert_eq!(result?, "idle");
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        Ok(())
+    }
 }

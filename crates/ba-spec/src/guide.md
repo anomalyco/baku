@@ -381,6 +381,20 @@ farm
   off skips comparison for trusted fleets. See ba status → farm.jobs[].calibration.
   External Baku Fluid and OpenVDB sequences travel with the scene (see physics).
   Pack other external assets; stills, previews and bakes stay local.
+  Rent workers (local CLI only): read docs/cloud-farm.md. Choose a dedicated capped account
+  with auto-recharge off, a tested sandbox host and the same signed Baku release. Enable
+  {"relay":true} in the home's farm-policy.json before broker startup (isolated tests: loopback).
+  ba farm provider list
+  ba farm provider add studio --builtin runpod --api-key-env BAKU_STUDIO_API_KEY --image REGISTRY/IMAGE@sha256:DIGEST --funding-project studio --funding-cap-usd 20 --sandbox-ready
+  Other builtins: shadeform (l40s), huggingface (l40s; add --namespace OWNER).
+  Custom: replace --builtin runpod with --file PROVIDER.json --origin https://gateway.example.com
+  Use a fresh BAKU_*_API_KEY env var; never pass its value. ba farm provider show studio
+  ba farm up --provider studio --preset rtx5090 --count 2 --keep-warm 30s --dry-run
+  ba render.sequence --provider studio --preset rtx5090 --count 2 --keep-warm 30s --max-usd 6 --out_dir frames --frame_end 24 --chunk_size 2
+  Keep-warm reuses machines and cache. Each render needs the flags again; no background or --worker.
+  ba farm status --provider studio; ba farm reconcile --provider studio; ba farm down --provider studio
+  Check instances is empty. ba farm --help lists limits and preset installation. Costs are reservations,
+  not vendor invoices. Provider operators can read the assigned scene. Use dedicated sessions.
 
 physics
   Garments, capes, mesh necklaces and curtains: ba bake.physics --kind CLOTH automatically uses GPU keys when supported; ba.cloth.solve({objects,frames,preset}) forces GPU.

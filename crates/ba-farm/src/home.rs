@@ -74,7 +74,7 @@ impl ProtocolHandler for Handler {
         };
         {
             let mut s = self.home.lock();
-            if !(s.trust.admitted(peer) || s.trust.pending(peer)) {
+            if !self.home.can_handshake(&s, peer) {
                 conn.close(2u32.into(), b"denied");
                 return Ok(());
             }
@@ -150,7 +150,7 @@ impl Home {
         let peer = conn.remote_id();
         let control = {
             let s = self.lock();
-            ensure!(s.trust.admitted(peer) || s.trust.pending(peer), "denied");
+            ensure!(self.can_handshake(&s, peer), "denied");
             s.trust.channels.peer(peer).render(&conn)?
         };
         let mut hello = Hello::new(conn.clone(), false, control).await?;
@@ -160,7 +160,7 @@ impl Home {
             peer: *peer.as_bytes(),
             epoch,
         };
-        let reply = self.authenticate(peer, message, route_hints)?;
+        let (reply, cloud) = self.authenticate(peer, message, route_hints)?;
         hello.writer.set_epoch(epoch);
         hello.writer.send(&mut hello.send, &reply).await?;
         let mut link = hello.finish(epoch);
@@ -185,9 +185,18 @@ impl Home {
             owner,
             cohort,
             PeerLink::Quic(conn),
-            names.unwrap_or_default(),
+            // Disposable endpoints never contribute free-form strings to
+            // status, aliases or render receipts. Their public key is enough.
+            if cloud.is_some() {
+                Default::default()
+            } else {
+                names.unwrap_or_default()
+            },
+            cloud,
         )? {
-            link.multiplex(&self.lock().trust, true);
+            if cloud.is_none() {
+                link.multiplex(&self.lock().trust, true);
+            }
             return Ok((link, owner, cohort));
         }
         link.send(Message::Error {
@@ -202,24 +211,30 @@ impl Home {
         peer: EndpointId,
         message: Message,
         route_hints: Vec<u8>,
-    ) -> Result<Message> {
+    ) -> Result<(Message, Option<Id>)> {
         let mut s = self.lock();
-        Ok(match message {
+        let (pairing, cloud) = match message {
             Message::Pair { invite_id, token } => {
-                s.trust.redeem(peer, invite_id, token)?;
-                Message::Paired {
-                    heartbeat_ms: HEARTBEAT_MS,
-                    lease_ms: LEASE_MS,
-                    route_hints,
-                }
+                (true, self.pair(&mut s, peer, invite_id, token)?)
             }
-            Message::Resume { .. } if s.trust.admitted(peer) => Message::Welcome {
+            Message::Resume { .. } => (false, self.resume(&s, peer)?),
+            _ => bail!("no grant"),
+        };
+        let route_hints = if cloud.is_some() { vec![] } else { route_hints };
+        let reply = if pairing {
+            Message::Paired {
                 heartbeat_ms: HEARTBEAT_MS,
                 lease_ms: LEASE_MS,
                 route_hints,
-            },
-            _ => bail!("no grant"),
-        })
+            }
+        } else {
+            Message::Welcome {
+                heartbeat_ms: HEARTBEAT_MS,
+                lease_ms: LEASE_MS,
+                route_hints,
+            }
+        };
+        Ok((reply, cloud))
     }
 
     fn register(
@@ -229,9 +244,10 @@ impl Home {
         cohort: Cohort,
         conn: PeerLink,
         (hostname, label): (String, String),
+        cloud: Option<Id>,
     ) -> Result<bool> {
         let mut s = self.lock();
-        ensure!(s.trust.admitted(peer), "revoked");
+        ensure!(self.resume(&s, peer)? == cloud, "revoked");
         if !cohort.valid()
             || !self
                 .0
@@ -251,6 +267,7 @@ impl Home {
         s.peers.insert(
             peer,
             Peer {
+                cloud,
                 hostname,
                 label,
                 owner,
@@ -356,7 +373,17 @@ impl Home {
                 let stopped = tokio::select! {
                     biased;
                     _=cancelled.cancelled()=>true,
-                    res=work=>{res?;false}
+                    res=work=>{
+                        if let Err(err) = res {
+                            if err.is::<crate::transfer::RelayBudget>() {
+                                // Fence the partially consumed credit exchange and
+                                // keep this lane from retrying the same run.
+                                self.release(&offer, Reason::RelayBudget);
+                            }
+                            return Err(err);
+                        }
+                        false
+                    }
                 };
                 if stopped {
                     // Fence first. Don't reuse a stream possibly in the middle of
@@ -535,7 +562,7 @@ impl Home {
                 }
             }
             let mut s = self.lock();
-            if let Some(p) = s.peers.get_mut(&o.peer) {
+            if let Some(p) = s.peers.get_mut(&o.peer).filter(|p| p.owner == o.owner) {
                 p.leased.clear();
             }
             // A new offer gives another waiting run an opportunity.
@@ -551,7 +578,7 @@ impl Home {
             return Ok(None);
         }
         self.authorize(&s, o)?;
-        let lanes = s.peers.len() + 1;
+        let lanes = s.runs[&o.scope.run].lanes(&s);
         let r = s.runs.get_mut(&o.scope.run).context("run closed")?;
         let lease = r.pull(
             o.owner,
@@ -571,6 +598,9 @@ impl Home {
 
     fn release(&self, o: &Offer, reason: Reason) {
         let mut s = self.lock();
+        if s.peers.get(&o.peer).is_none_or(|p| p.owner != o.owner) {
+            return;
+        }
         let code = match reason {
             Reason::LocalPriority => "local_priority",
             Reason::NoSandbox => "no_sandbox",
@@ -655,19 +685,30 @@ impl Home {
                     kind,
                     indices,
                 } if offer == o.scope.offer => {
-                    ensure!(indices.len() == 1, "one transfer credit");
-                    let index = indices[0];
+                    // Validate the entire window before disclosing its first
+                    // leaf. A single index remains a valid v1 request.
                     match kind {
-                        Kind::Manifest if !descriptor && index == 0 => descriptor = true,
-                        Kind::Input if descriptor && sent.insert(index) => (),
+                        Kind::Manifest if !descriptor && indices == [0] => descriptor = true,
+                        Kind::Input if descriptor => {
+                            ensure!(
+                                indices.len() <= crate::transfer::INPUT_WINDOW
+                                    && indices.iter().all(|&i| {
+                                        (i as usize) < o.bundle.manifest.chunks.len()
+                                            && sent.insert(i)
+                                    }),
+                                "invalid input window"
+                            );
+                        }
                         _ => bail!("unrequested input"),
                     }
-                    let data = self.input(o, kind, index)?;
-                    if kind == Kind::Input {
-                        misses += data.len() as u64;
-                    }
                     traffic
-                        .send(link, o.scope.at(kind, index, seq), data)
+                        .send_window(link, o.scope, kind, seq, &indices, |index| {
+                            let data = self.input(o, kind, index)?;
+                            if kind == Kind::Input {
+                                misses += data.len() as u64;
+                            }
+                            Ok(data)
+                        })
                         .await?;
                 }
                 Message::Prepared {
@@ -788,20 +829,8 @@ impl Home {
         // independent of each stream's own timeout. Renew during reads too:
         // a single valid stream may outlast the entire lease.
         let transfer = async {
-            let seq = link
-                .send(Message::Receive {
-                    attempt,
-                    ordinal,
-                    kind: Kind::Table,
-                    indices: vec![0],
-                })
-                .await?;
             let table = traffic
-                .receive(
-                    link,
-                    scope.at(Kind::Table, 0, seq),
-                    Expected::Descriptor(chunk_table_root, None),
-                )
+                .receive_result(link, scope, 0, Expected::Descriptor(chunk_table_root, None))
                 .await?;
             let manifest = Manifest::decode(&table)?;
             ensure!(
@@ -811,21 +840,8 @@ impl Home {
             let mut image = Vec::with_capacity(len as usize);
             for (i, chunk) in manifest.chunks.iter().enumerate() {
                 self.renew(o, attempt)?;
-                let index = i as u32;
-                let seq = link
-                    .send(Message::Receive {
-                        attempt,
-                        ordinal,
-                        kind: Kind::Output,
-                        indices: vec![index],
-                    })
-                    .await?;
                 let data = traffic
-                    .receive(
-                        link,
-                        scope.at(Kind::Output, index, seq),
-                        Expected::Chunk(*chunk),
-                    )
+                    .receive_result(link, scope, i as u32, Expected::Chunk(*chunk))
                     .await?;
                 image.extend_from_slice(&data);
             }

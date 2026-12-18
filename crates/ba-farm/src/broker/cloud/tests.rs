@@ -1,0 +1,450 @@
+use super::*;
+use crate::{
+    CancellationToken, Device, Recipe, Unit,
+    broker::{Cohort, Event},
+    endpoint::Network,
+    trust::{Role, Trust},
+    watch::Peers,
+    wire::{Message, Reason},
+    worker::{Renderer, Worker},
+};
+use iroh::SecretKey;
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::time::{sleep, timeout};
+
+const DOC: Id = [3; 16];
+const LAN: Id = [7; 16];
+const NET: Network = Network {
+    loopback: true,
+    mdns: false,
+    relay: false,
+};
+const CPU: Cohort = Cohort {
+    abi: [1; 32],
+    profile: [2; 32],
+    device: Device::Cpu,
+};
+const SCENE: &[u8] = b"BLENDER test scene";
+
+fn spec() -> RunSpec {
+    RunSpec {
+        worker: None,
+        calibration: Default::default(),
+        session: "film".into(),
+        job: None,
+        recipe: Recipe {
+            product: Product::Sequence,
+            device: Device::Cpu,
+            width: 8,
+            height: 8,
+            percentage: 100,
+            samples: 1,
+        },
+        frames: (1..=8).collect(),
+        chunk_size: 1,
+    }
+}
+
+fn broker(dir: &Path) -> Result<Home> {
+    let trust = Trust::open(&dir.join("home"), Role::Home)?;
+    Ok(Home::new(trust, dir.join("runs"), vec![CPU])?
+        .with_generation_check(|name, generation| name == "film" && generation == LAN))
+}
+
+#[test]
+fn signed_bootstrap_binds_once_and_dies_with_the_broker() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = broker(tmp.path())?;
+    let addr = EndpointAddr::new(home.id()).with_ip_addr("127.0.0.1:4433".parse()?);
+    assert!(home.invite("film", DOC, addr.clone(), 30).is_err());
+    let home = home.with_document_check(|name, id| name == "film" && id == DOC);
+    for lifetime in [0, 86_401, u64::MAX] {
+        assert!(home.invite("film", DOC, addr.clone(), lifetime).is_err());
+    }
+    assert!(home.invite("other", DOC, addr.clone(), 30).is_err());
+    assert!(home.invite("film", LAN, addr.clone(), 30).is_err());
+    assert!(
+        home.invite("film", DOC, EndpointAddr::new(home.id()), 30)
+            .is_err()
+    );
+    let peer = SecretKey::generate().public();
+    let other = SecretKey::generate().public();
+    assert!(!home.can_handshake(&home.lock(), peer));
+    let (first, _) = home.invite("film", DOC, addr.clone(), 10)?;
+    assert!(home.active());
+    assert!(home.can_handshake(&home.lock(), peer));
+    assert!(home.revoke(&first)?);
+    assert!(!home.active());
+
+    let (id, token) = home.invite("film", DOC, addr.clone(), 600)?;
+    assert!(token.starts_with("bkt1_"));
+    assert!(invite::Invite::decode(&token, peer).is_err());
+    let mut corrupt = token.as_bytes().to_owned();
+    let last = corrupt.last_mut().unwrap();
+    *last = if *last == b'a' { b'b' } else { b'a' };
+    assert!(invite::pairing(std::str::from_utf8(&corrupt)?, peer).is_err());
+    assert!(invite::pairing(&format!("{token}00"), peer).is_err());
+    let proof = invite::pairing(&token, peer)?;
+    assert_eq!(proof.addr, addr);
+    let Message::Pair {
+        invite_id,
+        token: nonce,
+    } = proof.message
+    else {
+        panic!("missing proof")
+    };
+    assert_eq!(identifier(&id), Some(invite_id));
+    let lan = home.host(other, LAN, addr.clone())?.unwrap();
+    assert!(
+        home.pair(&mut home.lock(), other, invite_id, nonce)
+            .is_err()
+    );
+    assert!(
+        home.pair(&mut home.lock(), peer, invite_id, [0; 32])
+            .is_err()
+    );
+    // A permanent pairing remains reserved, even after revocation.
+    home.pair(&mut home.lock(), other, lan.id, lan.token)?;
+    assert!(
+        home.pair(&mut home.lock(), other, invite_id, nonce)
+            .is_err()
+    );
+    home.revoke(&other.to_string())?;
+    assert!(
+        home.pair(&mut home.lock(), other, invite_id, nonce)
+            .is_err()
+    );
+    let epoch = home.lock().trust.epoch();
+    home.pair(&mut home.lock(), peer, invite_id, nonce)?;
+    assert!(home.pair(&mut home.lock(), peer, invite_id, nonce).is_err());
+    assert!(
+        home.pair(
+            &mut home.lock(),
+            SecretKey::generate().public(),
+            invite_id,
+            nonce
+        )
+        .is_err()
+    );
+    assert!(home.host(peer, LAN, addr.clone()).is_err());
+    assert_eq!(home.resume(&home.lock(), peer)?, Some(invite_id));
+    assert!(!home.can_handshake(&home.lock(), other));
+    assert_eq!(home.lock().trust.epoch(), epoch);
+
+    let (pending, _) = home.invite("film", DOC, addr, 600)?;
+    {
+        let mut s = home.lock();
+        for g in s.cloud.grants.values_mut() {
+            assert!(
+                !g.window
+                    .live(g.window.start + Duration::from_secs(600), 600)
+            );
+            g.window.issued -= invite::TTL_SECS;
+        }
+    }
+    home.expire_invites();
+    assert_eq!(home.invite_state(&pending), "gone");
+    assert_eq!(home.invite_state(&id), "pending");
+    drop(home);
+    let home = broker(tmp.path())?.with_document_check(|_, _| true);
+    assert_eq!(home.invite_state(&id), "gone");
+    assert!(home.resume(&home.lock(), peer).is_err());
+    assert_eq!(home.lock().trust.epoch(), epoch);
+    Ok(())
+}
+
+struct Lane {
+    fail_probe: bool,
+    // One remote receipt followed by a live, interruptible lease.
+    sent: AtomicBool,
+}
+
+fn image() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, 8, 8);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[128; 256])
+            .unwrap();
+    }
+    bytes
+}
+
+impl Renderer for Lane {
+    fn busy(&self) -> bool {
+        false
+    }
+
+    async fn warmup(&self) -> Result<(), Reason> {
+        if self.fail_probe {
+            Err(Reason::Failed)
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn render(
+        &self,
+        scene: Arc<tempfile::TempPath>,
+        _: Recipe,
+        _: Unit,
+        stop: CancellationToken,
+    ) -> Result<Vec<u8>, Reason> {
+        assert_eq!(std::fs::read(&*scene).unwrap(), SCENE);
+        if self.sent.swap(true, Ordering::SeqCst) {
+            stop.cancelled().await;
+            return Err(Reason::Cancelled);
+        }
+        Ok(image())
+    }
+}
+
+async fn worker(dir: &Path, name: &str, fail_probe: bool) -> Result<Worker<Lane>> {
+    let trust = Trust::open(&dir.join(name), Role::Worker)?;
+    Ok(Worker::bind(
+        trust,
+        NET,
+        dir.join(format!("{name}-cas")),
+        CPU,
+        Lane {
+            fail_probe,
+            sent: AtomicBool::new(false),
+        },
+    )
+    .await?
+    .with_probe_retry(fail_probe))
+}
+
+async fn wait(ready: impl Fn() -> bool) -> Result<()> {
+    timeout(Duration::from_secs(15), async {
+        while !ready() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("broker transition timed out")
+}
+
+fn start(home: &Home, permit: &str) -> Result<Option<RunHandle>> {
+    home.start_cloud_stream(spec(), None, permit, SCENE.len() as u64, SCENE)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_probe_resume_selection_and_mid_lease_fencing() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = broker(tmp.path())?.with_document_check(|name, doc| name == "film" && doc == DOC);
+    let server = home.listen(NET).await?;
+    let addr = server.address()?;
+    let (first, ticket) = home.invite("film", DOC, addr.clone(), 300)?;
+    let mut a = worker(tmp.path(), "a", true).await?;
+    let initial = a.connect(Some(&ticket)).await?;
+    wait(|| home.lock().peers.contains_key(&a.id())).await?;
+    assert_eq!(home.invite_state(&first), "pending");
+    assert!(
+        home.permit("film", DOC, std::slice::from_ref(&first))
+            .is_err()
+    );
+    a.serve(initial).await?;
+    assert!(a.probe_failed());
+    wait(|| !home.lock().peers.contains_key(&a.id())).await?;
+    a.retry_probe(CPU, false, |lane| lane.fail_probe = false)?;
+    let a = Arc::new(a);
+    let session = a.connect(None).await?;
+    let peer = a.clone();
+    let serving_a = tokio::spawn(async move { peer.serve(session).await });
+    wait(|| home.invite_state(&first) == "idle").await?;
+    let (second, next_ticket) = home.invite("film", DOC, addr.clone(), 300)?;
+    let replay = worker(tmp.path(), "replay", false).await?;
+    assert!(replay.connect(Some(&ticket)).await.is_err());
+    assert!(replay.connect(None).await.is_err());
+    replay.shutdown().await?;
+    let b = Arc::new(worker(tmp.path(), "b", false).await?);
+    let session = b.connect(Some(&next_ticket)).await?;
+    let peer = b.clone();
+    let serving_b = tokio::spawn(async move { peer.serve(session).await });
+    wait(|| home.invite_state(&second) == "idle").await?;
+
+    let watch = Peers::home(home.clone());
+    assert!(watch.paired_ids().is_empty());
+    assert!(!watch.allowed(a.id(), "film", Some(DOC)));
+    assert!(watch.channels(a.id()).is_err());
+    assert!(a.session_peers().paired_ids().is_empty());
+    assert!(!a.is_paired());
+    assert!(home.roster(LAN).workers.is_empty());
+    assert!(!home.exact_worker(&a.id().to_string(), Device::Cpu));
+    assert!(!home.can_start(LAN, &spec()));
+    assert!(home.start(spec(), LAN, SCENE)?.is_none());
+    assert!(home.permit("film", DOC, &[]).is_err());
+    assert!(
+        home.permit("film", LAN, std::slice::from_ref(&first))
+            .is_err()
+    );
+    assert!(
+        home.permit("film", DOC, &[first.clone(), first.clone()])
+            .is_err()
+    );
+    let ids = std::slice::from_ref(&first);
+    let stale = home.permit("film", DOC, ids)?;
+    home.lock()
+        .cloud
+        .permits
+        .get_mut(&identifier(&stale).unwrap())
+        .unwrap()
+        .window
+        .issued -= PERMIT_SECONDS;
+    assert!(!home.can_start_cloud("film", &stale, &spec()));
+    assert!(start(&home, &stale)?.is_none());
+    let permit = home.permit("film", DOC, ids)?;
+    assert!(home.can_start_cloud("film", &permit, &spec()));
+    assert!(!home.can_start_cloud("other", &permit, &spec()));
+    let mut wrong = spec();
+    wrong.recipe.product = Product::Tile;
+    assert!(!home.can_start_cloud("film", &permit, &wrong));
+    wrong = spec();
+    wrong.calibration = ba_protocol::farm::Calibration::Off;
+    assert!(!home.can_start_cloud("film", &permit, &wrong));
+    wrong = spec();
+    wrong.worker = Some(a.id().to_string());
+    assert!(!home.can_start_cloud("film", &permit, &wrong));
+
+    // Revoke an unrelated LAN invitation without disrupting either live grant.
+    let pending = home
+        .host(SecretKey::generate().public(), LAN, addr.clone())?
+        .unwrap();
+    home.revoke(&hex::encode(pending.id))?;
+    let mut run = start(&home, &permit)?.context("cloud-only run")?;
+    assert!(start(&home, &permit)?.is_none());
+    let owner = home.lock().peers[&a.id()].owner;
+    wait(|| {
+        let s = home.lock();
+        let r = &s.runs[&run.id()];
+        r.scheduler.verified() == 1 && !r.scheduler.held_by(owner).is_empty()
+    })
+    .await?;
+    assert_eq!(home.invite_state(&first), "busy");
+    assert_eq!(home.invite_state(&second), "idle");
+    assert_eq!(b.snapshot()["workers"][0]["input_bytes_sent"], 0);
+    assert!(home.revoke(&first)?);
+    assert_eq!(home.invite_state(&first), "gone");
+    assert!(
+        home.lock().runs[&run.id()]
+            .scheduler
+            .held_by(owner)
+            .is_empty()
+    );
+    let _ = timeout(Duration::from_secs(10), serving_a).await??;
+    let mut verified = 0;
+    loop {
+        match run.next().await? {
+            Event::Render { attempt, unit } => run.rendered(attempt, unit, image(), 10).await?,
+            Event::Verified { .. } => verified += 1,
+            Event::Complete => break,
+        }
+    }
+    assert_eq!(verified, spec().frames.len());
+    assert!(run.home_only().is_none());
+    drop(run);
+    let permit = home.permit("film", DOC, std::slice::from_ref(&second))?;
+    let run = start(&home, &permit)?.context("second worker")?;
+    let owner = home.lock().peers[&b.id()].owner;
+    wait(|| {
+        !home.lock().runs[&run.id()]
+            .scheduler
+            .held_by(owner)
+            .is_empty()
+    })
+    .await?;
+    {
+        let mut s = home.lock();
+        let grant = s
+            .cloud
+            .grants
+            .get_mut(&identifier(&second).unwrap())
+            .unwrap();
+        grant.window.issued -= 300;
+        assert!(!home.allowed(&s, b.id(), owner, &s.runs[&run.id()]));
+    }
+    home.expire_invites();
+    assert!(!home.active());
+    assert!(
+        home.lock().runs[&run.id()]
+            .scheduler
+            .held_by(owner)
+            .is_empty()
+    );
+    let _ = timeout(Duration::from_secs(10), serving_b).await??;
+    drop(run);
+    a.shutdown().await?;
+    b.shutdown().await?;
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_lan_and_mixed_runs_have_independent_document_fences() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let current = Arc::new(AtomicBool::new(true));
+    let check = current.clone();
+    let home = broker(tmp.path())?.with_document_check(move |name, doc| {
+        name == "film" && doc == DOC && check.load(Ordering::SeqCst)
+    });
+    let server = home.listen(NET).await?;
+    let lan = Arc::new(worker(tmp.path(), "lan", false).await?);
+    let ticket = home.host(lan.id(), LAN, server.address()?)?.unwrap();
+    let session = lan.connect(Some(&ticket.encode())).await?;
+    let peer = lan.clone();
+    let serving_lan = tokio::spawn(async move { peer.serve(session).await });
+    let cloud = Arc::new(worker(tmp.path(), "cloud", false).await?);
+    let (id, token) = home.invite("film", DOC, server.address()?, 300)?;
+    let session = cloud.connect(Some(&token)).await?;
+    let peer = cloud.clone();
+    let serving_cloud = tokio::spawn(async move { peer.serve(session).await });
+    wait(|| home.ready(LAN, Device::Cpu) && home.invite_state(&id) == "idle").await?;
+    let roster = home.roster(LAN);
+    assert_eq!(roster.workers.len(), 1);
+    assert_eq!(roster.workers[0].id, lan.id().to_string());
+    let bare = home.start(spec(), LAN, SCENE)?.context("LAN run")?;
+    wait(|| home.lock().runs[&bare.id()].scheduler.verified() == 1).await?;
+    assert_eq!(home.invite_state(&id), "idle");
+    let permit = home.permit("film", DOC, std::slice::from_ref(&id))?;
+    let mut mixed = home
+        .start_cloud_stream(spec(), Some(LAN), &permit, SCENE.len() as u64, SCENE)?
+        .context("mixed run")?;
+    wait(|| home.lock().runs[&mixed.id()].scheduler.verified() == 1).await?;
+    {
+        let s = home.lock();
+        let a = s.peers[&lan.id()].owner;
+        let b = s.peers[&cloud.id()].owner;
+        assert!(home.allowed(&s, lan.id(), a, &s.runs[&bare.id()]));
+        assert!(!home.allowed(&s, cloud.id(), b, &s.runs[&bare.id()]));
+        assert!(home.allowed(&s, lan.id(), a, &s.runs[&mixed.id()]));
+        assert!(home.allowed(&s, cloud.id(), b, &s.runs[&mixed.id()]));
+    }
+    current.store(false, Ordering::SeqCst);
+    home.expire_invites();
+    assert_eq!(home.invite_state(&id), "gone");
+    assert!(mixed.next().await.is_err());
+    {
+        let s = home.lock();
+        let owner = s.peers[&lan.id()].owner;
+        assert!(home.allowed(&s, lan.id(), owner, &s.runs[&bare.id()]));
+        assert!(!home.allowed(&s, lan.id(), owner, &s.runs[&mixed.id()]));
+    }
+    assert!(home.revoke(&lan.id().to_string())?);
+    let _ = timeout(Duration::from_secs(10), serving_lan).await??;
+    let _ = timeout(Duration::from_secs(10), serving_cloud).await??;
+    lan.shutdown().await?;
+    cloud.shutdown().await?;
+    server.shutdown().await?;
+    Ok(())
+}

@@ -198,6 +198,7 @@ dependencies = [
  "image",
  "junction",
  "libc",
+ "log",
  "lzma-rust2",
  "regex-lite",
  "rpassword",
@@ -208,7 +209,9 @@ dependencies = [
  "sha2 0.10.9",
  "tar",
  "tempfile",
+ "time",
  "ureq",
+ "url",
  "windows-sys 0.61.2",
  "zip",
 ]

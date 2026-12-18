@@ -1,0 +1,64 @@
+{
+  "version": 1,
+  "adapter": {
+    "origin": "https://huggingface.co",
+    "auth": "bearer",
+    "quote": {
+      "path": "/api/jobs/hardware",
+      "rows": "",
+      "gpu": "/name",
+      "vram": "/accelerator/vram",
+      "require": { "/unitLabel": "minute", "/accelerator/type": "gpu", "/accelerator/quantity": "1" },
+      "price": "/unitCostMicroUSD",
+      "unit": "micro_usd_per_minute"
+    },
+    "create": {
+      "path": "/api/jobs/{namespace}",
+      "body": {
+        "tag": "/labels/baku",
+        "image": "/dockerImage",
+        "gpu": "/flavor",
+        "private_env": { "map": "/secrets" },
+        "expiry": { "single_attempt": { "attempts": "/attempts", "schedule_s": "/schedulingTimeoutSeconds", "runtime_s": "/timeoutSeconds" } }
+      },
+      "echo": { "gpu": "/flavor" }
+    },
+    "list": { "path": "/api/jobs/{namespace}?label=baku={tag}", "rows": "", "page": "complete" },
+    "status": "/api/jobs/{namespace}/{id}",
+    "terminate": { "method": "POST", "path": "/api/jobs/{namespace}/{id}/cancel" },
+    "resource": {
+      "id": "/id",
+      "tag": "/labels/baku",
+      "state": "/status/stage",
+      "namespace": "/owner/name",
+      "terminal": ["COMPLETED", "CANCELED", "DELETED", "ERROR"]
+    }
+  },
+  "presets": {
+    "l4": {
+      "gpu": "l4x1",
+      "vram_gb": 24,
+      "disk_gb": 0,
+      "max_usd_per_hour": "1"
+    },
+    "a100": {
+      "gpu": "a100-large",
+      "vram_gb": 80,
+      "disk_gb": 0,
+      "max_usd_per_hour": "3"
+    },
+    "l40s": {
+      "gpu": "l40sx1",
+      "vram_gb": 48,
+      "disk_gb": 0,
+      "max_usd_per_hour": "2"
+    }
+  },
+  "limits": {
+    "max_instances": 8,
+    "max_usd_per_hour": "20",
+    "max_total_usd": "50",
+    "idle_shutdown_s": 600,
+    "max_lifetime_s": 3600
+  }
+}

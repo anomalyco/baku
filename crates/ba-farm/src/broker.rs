@@ -25,6 +25,8 @@ use std::{
 };
 use tokio::sync::{Notify, Semaphore};
 
+mod cloud;
+
 /// A release/build fence and a separately certified render cohort.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cohort {
@@ -118,9 +120,41 @@ impl Drop for RunJournal {
     }
 }
 
+/// The optional durable name and the ephemeral document are independent
+/// authorities. At least one must be present, including on a cloud-only run.
+struct Access {
+    lan: Option<Id>,
+    cloud: Option<cloud::Members>,
+}
+
+impl Access {
+    fn current(&self, home: &Home, session: &str) -> bool {
+        self.lan.is_none_or(|id| (home.0.check)(session, id))
+            && self
+                .cloud
+                .as_ref()
+                .is_none_or(|m| (home.0.document)(session, m.document))
+    }
+
+    fn includes(&self, peer: EndpointId, grant: Option<Id>) -> bool {
+        match grant {
+            Some(id) => self.cloud.as_ref().is_some_and(|m| m.contains(peer, id)),
+            None => self.lan.is_some(),
+        }
+    }
+
+    fn lanes(&self, s: &State) -> usize {
+        1 + s
+            .peers
+            .iter()
+            .filter(|(id, p)| self.includes(**id, p.cloud))
+            .count()
+    }
+}
+
 pub(crate) struct Run {
     pub id: Id,
-    pub generation: Id,
+    access: Access,
     pub spec: RunSpec,
     /// Pin both the authenticated endpoint and this connection epoch.
     pub direct: Option<Owner>,
@@ -146,6 +180,10 @@ pub(crate) struct Run {
 }
 
 impl Run {
+    pub(crate) fn lanes(&self, s: &State) -> usize {
+        self.access.lanes(s)
+    }
+
     /// Each new negotiated profile first computes the *same* reference
     /// ordinal as home. Its receipt is durable but in a disjoint journal
     /// namespace. It never advances public progress or replaces home pixels.
@@ -290,6 +328,7 @@ impl PeerLink {
 }
 
 pub(crate) struct Peer {
+    pub cloud: Option<Id>,
     pub hostname: String,
     pub label: String,
     pub owner: Owner,
@@ -306,6 +345,7 @@ pub(crate) struct Peer {
 
 pub(crate) struct State {
     pub trust: Trust,
+    cloud: cloud::Pool,
     pub peers: BTreeMap<EndpointId, Peer>,
     pub handshakes: BTreeSet<EndpointId>,
     uploads: usize,
@@ -313,6 +353,17 @@ pub(crate) struct State {
     pub order: VecDeque<Id>,
     pub history: VecDeque<Value>,
     pub reason: Option<&'static str>,
+}
+
+impl State {
+    fn fence(&mut self, peer: EndpointId, code: u32, reason: &[u8]) {
+        if let Some(p) = self.peers.remove(&peer) {
+            for run in self.runs.values_mut() {
+                run.release(p.owner);
+            }
+            p.conn.close(code, reason);
+        }
+    }
 }
 
 type CheckGrant = dyn Fn(&str, Id) -> bool + Send + Sync;
@@ -328,6 +379,7 @@ pub(crate) struct Shared {
     pub changed: Notify,
     pub handshakes: Semaphore,
     pub check: Box<CheckGrant>,
+    document: Box<CheckGrant>,
     decode: Box<Decode>,
     upgrading: Box<dyn Fn() -> bool + Send + Sync>,
     #[cfg(feature = "test-hooks")]
@@ -356,6 +408,7 @@ impl Home {
         Ok(Self(Arc::new(Shared {
             state: Mutex::new(State {
                 trust,
+                cloud: cloud::Pool::default(),
                 peers: BTreeMap::new(),
                 handshakes: BTreeSet::new(),
                 uploads: 0,
@@ -372,6 +425,7 @@ impl Home {
             changed: Notify::new(),
             handshakes: Semaphore::new(MAX_PEERS),
             check: Box::new(|_, _| true),
+            document: Box::new(|_, _| false),
             decode: Box::new(png::canonical),
             upgrading: Box::new(|| false),
             #[cfg(feature = "test-hooks")]
@@ -390,7 +444,9 @@ impl Home {
         let workers = s
             .peers
             .iter()
-            .filter(|(id, p)| p.conn.open() && s.trust.allowed(**id, generation))
+            .filter(|(id, p)| {
+                p.cloud.is_none() && p.conn.open() && s.trust.allowed(**id, generation)
+            })
             .map(|(id, p)| ba_protocol::farm::Worker {
                 id: id.to_string(),
                 hostname: p.hostname.clone(),
@@ -500,7 +556,8 @@ impl Home {
     }
 
     pub fn active(&self) -> bool {
-        self.lock().trust.active()
+        let s = self.lock();
+        s.trust.active() || s.cloud.active(self)
     }
 
     /// Removing the last grant closes the endpoint immediately, but the
@@ -533,6 +590,7 @@ impl Home {
             addr.id == s.trust.id() && worker != addr.id,
             "invalid endpoint"
         );
+        ensure!(!s.cloud.reserved(worker), "disposable worker");
         let invite = s.trust.host(worker, generation, addr)?;
         self.0.changed.notify_waiters();
         Ok(invite)
@@ -546,6 +604,7 @@ impl Home {
         addr: EndpointAddr,
     ) -> Result<Option<Invite>> {
         let mut s = self.lock();
+        ensure!(!s.cloud.reserved(worker), "disposable worker");
         let invite = s.trust.host_named(worker, name, document, addr)?;
         self.0.changed.notify_waiters();
         Ok(invite)
@@ -558,34 +617,27 @@ impl Home {
         }
         // Fence outstanding leases and any transfer in progress. A peer
         // with other grants can resume, but never under the previous epoch.
-        if let Some(p) = s.peers.remove(&worker) {
-            for run in s.runs.values_mut() {
-                run.release(p.owner);
-            }
-            p.conn.close(0, b"permissions changed");
-        }
+        s.fence(worker, 0, b"permissions changed");
         self.0.changed.notify_waiters();
         Ok(true)
     }
 
     pub fn revoke(&self, id: &str) -> Result<bool> {
         let mut s = self.lock();
+        if s.revoke_cloud(id) {
+            self.0.changed.notify_waiters();
+            return Ok(true);
+        }
         if !s.trust.revoke(id)? {
             return Ok(false);
         }
         let removed: Vec<_> = s
             .peers
-            .keys()
-            .copied()
-            .filter(|id| !s.trust.admitted(*id))
+            .iter()
+            .filter_map(|(&id, p)| (p.cloud.is_none() && !s.trust.admitted(id)).then_some(id))
             .collect();
         for id in removed {
-            if let Some(p) = s.peers.remove(&id) {
-                for run in s.runs.values_mut() {
-                    run.release(p.owner);
-                }
-                p.conn.close(2, b"revoked");
-            }
+            s.fence(id, 2, b"revoked");
         }
         self.0.changed.notify_waiters();
         Ok(true)
@@ -715,9 +767,14 @@ impl Home {
                     && (self.exact(p.cohort, run.spec.recipe.device)
                         || run.spec.recipe.product == crate::Product::Sequence)
                     && p.conn.open()
+                    && match p.cloud {
+                        Some(grant) => {
+                            run.access.includes(id, Some(grant)) && s.cloud.bound(self, id, grant)
+                        }
+                        None => run.access.lan.is_some_and(|g| s.trust.allowed(id, g)),
+                    }
             })
-            && s.trust.allowed(id, run.generation)
-            && (self.0.check)(&run.spec.session, run.generation)
+            && run.access.current(self, &run.spec.session)
     }
 
     pub fn exact_worker(&self, id: &str, device: Device) -> bool {
@@ -725,7 +782,7 @@ impl Home {
             self.lock()
                 .peers
                 .get(&id)
-                .is_some_and(|p| self.exact(p.cohort, device))
+                .is_some_and(|p| p.cloud.is_none() && self.exact(p.cohort, device))
         })
     }
 
@@ -749,7 +806,9 @@ impl Home {
         let s = self.lock();
         !(self.0.upgrading)()
             && s.peers.iter().any(|(id, p)| {
-                (p.state == "idle" || (warming && p.state == "warming" && p.reason.is_none()))
+                p.cloud.is_none()
+                    && (p.state == "idle"
+                        || (warming && p.state == "warming" && p.reason.is_none()))
                     && (sequence || self.exact(p.cohort, device))
                     && self.matches(p.cohort, device)
                     && s.trust.allowed(*id, generation)
@@ -771,6 +830,10 @@ impl Home {
         size: u64,
         source: impl std::io::Read,
     ) -> Result<Option<RunHandle>> {
+        self.start(spec, generation, self.read_scene(size, source)?)
+    }
+
+    fn read_scene(&self, size: u64, source: impl std::io::Read) -> Result<memmap2::Mmap> {
         anyhow::ensure!(
             (1..=crate::manifest::MAX_DATA).contains(&size),
             "invalid scene size: {size}"
@@ -783,14 +846,29 @@ impl Home {
             "incomplete scene: expected {size} bytes, received {copied}"
         );
         // SAFETY: anonymous private file, never shared or modified after upload.
-        let scene = unsafe { memmap2::Mmap::map(&file)? };
-        self.start(spec, generation, scene)
+        Ok(unsafe { memmap2::Mmap::map(&file)? })
     }
 
     pub fn start(
         &self,
         spec: RunSpec,
         generation: Id,
+        scene: impl AsRef<[u8]> + Send + Sync + 'static,
+    ) -> Result<Option<RunHandle>> {
+        self.start_scoped(
+            spec,
+            Access {
+                lan: Some(generation),
+                cloud: None,
+            },
+            scene,
+        )
+    }
+
+    fn start_scoped(
+        &self,
+        spec: RunSpec,
+        access: Access,
         scene: impl AsRef<[u8]> + Send + Sync + 'static,
     ) -> Result<Option<RunHandle>> {
         ensure!(
@@ -803,7 +881,15 @@ impl Home {
                 && (1..=MAX_SCENE).contains(&scene.as_ref().len()),
             "invalid run"
         );
-        if !(self.0.check)(&spec.session, generation) || !self.can_start(generation, &spec) {
+        let generation = access
+            .cloud
+            .as_ref()
+            .map(|m| m.document)
+            .or(access.lan)
+            .context("missing run authority")?;
+        if !access.current(self, &spec.session)
+            || (access.cloud.is_none() && !self.can_start(generation, &spec))
+        {
             return Ok(None);
         }
         let manifest = Manifest::from_bytes(scene.as_ref(), spec.recipe)?;
@@ -814,7 +900,13 @@ impl Home {
         let journal = Journal::create(&self.0.dir, id, generation, digest, manifest.recipe_hash())?;
         let journal = Arc::new(RunJournal(Mutex::new(Some(journal))));
         let mut s = self.lock();
-        if (self.0.upgrading)() {
+        if (self.0.upgrading)()
+            || !access.current(self, &spec.session)
+            || access
+                .cloud
+                .as_ref()
+                .is_some_and(|m| !m.ready(self, &s, &spec))
+        {
             return Ok(None);
         }
         ensure!(
@@ -827,7 +919,8 @@ impl Home {
                 return Ok(None);
             };
             if spec.recipe.product != crate::Product::Sequence
-                || !s.trust.allowed(id, generation)
+                || peer.cloud.is_some()
+                || !access.lan.is_some_and(|g| s.trust.allowed(id, g))
                 || !peer.conn.open()
                 || peer.state != "idle"
                 || !self.matches(peer.cohort, spec.recipe.device)
@@ -839,7 +932,7 @@ impl Home {
             (Some(peer.owner), VecDeque::new())
         } else {
             let first = scheduler
-                .pull(LOCAL, s.peers.len() + 1, self.now())
+                .pull(LOCAL, access.lanes(&s), self.now())
                 .context("empty run")?;
             (None, queue(first))
         };
@@ -847,7 +940,7 @@ impl Home {
             id,
             Run {
                 id,
-                generation,
+                access,
                 spec,
                 direct,
                 scheduler,
@@ -889,10 +982,12 @@ impl Home {
 
     pub(crate) fn disconnect(&self, id: EndpointId, owner: Owner) {
         let mut s = self.lock();
-        if s.peers.get(&id).is_some_and(|p| p.owner == owner) {
+        if let Some(p) = s.peers.get(&id).filter(|p| p.owner == owner) {
+            let cloud = p.cloud;
             s.peers.remove(&id);
             for run in s.runs.values_mut() {
-                if run.direct.is_none_or(|target| target == owner)
+                if run.access.includes(id, cloud)
+                    && run.direct.is_none_or(|target| target == owner)
                     && !run.scheduler.complete()
                     && !run.declined.contains(&owner.peer)
                 {
@@ -921,6 +1016,11 @@ impl Home {
             (1..=MAX_IMAGE).contains(&bytes.len()),
             "invalid image length"
         );
+        let remote = if owner == LOCAL {
+            None
+        } else {
+            Some(EndpointId::from_bytes(&owner.peer)?)
+        };
         let this = self.clone();
         let stopped = CancellationToken::new();
         let _cancel = stopped.clone().drop_guard();
@@ -929,6 +1029,9 @@ impl Home {
             let (dimensions, journal, probe) = {
                 let s = this.lock();
                 let r = s.runs.get(&run).context("run closed")?;
+                if let Some(id) = remote {
+                    ensure!(this.allowed(&s, id, owner, r), "grant closed");
+                }
                 ensure!(
                     r.authority(owner)
                         .current(owner, attempt, unit.ordinal, received)
@@ -967,8 +1070,7 @@ impl Home {
             let accept = || {
                 let mut s = this.lock();
                 let r = s.runs.get(&run).context("run closed")?;
-                let (device, mixed) = if owner != LOCAL {
-                    let id = EndpointId::from_bytes(&owner.peer)?;
+                let (device, mixed) = if let Some(id) = remote {
                     ensure!(this.allowed(&s, id, owner, r), "grant closed");
                     let peer = s.peers[&id].cohort;
                     (peer.device, !this.exact(peer, r.spec.recipe.device))
@@ -980,7 +1082,7 @@ impl Home {
                 ensure!(
                     !stopped.is_cancelled()
                         && !r.cancel.is_cancelled()
-                        && (this.0.check)(&r.spec.session, r.generation)
+                        && r.access.current(&this, &r.spec.session)
                         && r.authority(owner)
                             .current(owner, attempt, unit.ordinal, now),
                     "stale receipt"
@@ -1042,7 +1144,13 @@ impl Home {
                 result=&mut work=>return result?,
                 _=tokio::time::sleep_until(deadline)=>bail!("verification timeout"),
                 _=beat.tick()=>{
-                    if let Some(r)=self.lock().runs.get_mut(&run) {
+                    let mut s = self.lock();
+                    if let Some(id) = remote
+                        && !s.runs.get(&run).is_some_and(|r| self.allowed(&s, id, owner, r))
+                    {
+                        continue;
+                    }
+                    if let Some(r)=s.runs.get_mut(&run) {
                         // False includes a successful commit racing its task
                         // notification. Only the fenced writer decides acceptance.
                         r.authority_mut(owner).renew(owner,attempt,self.now());
@@ -1127,11 +1235,10 @@ impl RunHandle {
     }
 
     pub fn renew(&self, attempt: Id) -> bool {
-        self.home
-            .lock()
-            .runs
-            .get_mut(&self.id)
-            .is_some_and(|r| r.scheduler.renew(LOCAL, attempt, self.home.now()))
+        self.home.lock().runs.get_mut(&self.id).is_some_and(|r| {
+            r.access.current(&self.home, &r.spec.session)
+                && r.scheduler.renew(LOCAL, attempt, self.home.now())
+        })
     }
 
     pub async fn rendered(
@@ -1152,8 +1259,8 @@ impl RunHandle {
             let changed = self.home.0.changed.notified();
             let receipt = {
                 let mut s = self.home.lock();
-                let ready = s.peers.len() + 1;
                 let r = s.runs.get(&self.id).context("run closed")?;
+                let ready = r.lanes(&s);
                 if let Some(target) = r.direct
                     && !r.scheduler.complete()
                 {
@@ -1168,7 +1275,7 @@ impl RunHandle {
                 let r = s.runs.get_mut(&self.id).context("run closed")?;
                 ensure!(!r.cancel.is_cancelled(), "cancelled");
                 ensure!(
-                    (self.home.0.check)(&r.spec.session, r.generation),
+                    r.access.current(&self.home, &r.spec.session),
                     "generation closed"
                 );
                 let now = self.home.now();
@@ -1225,7 +1332,7 @@ impl RunHandle {
                 let active = state.runs.get(&self.id).context("run closed")?;
                 ensure!(!active.cancel.is_cancelled(), "cancelled");
                 ensure!(
-                    (self.home.0.check)(&active.spec.session, active.generation),
+                    active.access.current(&self.home, &active.spec.session),
                     "generation closed"
                 );
                 self.delivered += 1;

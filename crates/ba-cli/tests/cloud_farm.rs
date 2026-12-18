@@ -1,0 +1,601 @@
+//! Ignored, local-only cloud lifecycle and CPU farm proof. Build the script/farm
+//! daemon and test-hooks CLI side by side, then run:
+//!
+//! ```text
+//! cargo test -p ba-cli --features test-hooks --test cloud_farm -- --ignored --nocapture --test-threads=1
+//! ```
+//!
+//! BAKU_CLOUD_BIN overrides the workspace target/debug directory. The HTTP
+//! server replaces only the vendor; CLI, disk ledger, watcher, admin IPC, iroh,
+//! sandbox admission, Cycles, verification and publication are real.
+#![cfg(all(feature = "farm", feature = "test-hooks"))]
+
+#[path = "cloud_farm/mock.rs"]
+mod mock;
+#[path = "cloud_farm/process.rs"]
+mod process;
+#[path = "cloud_farm/providers.rs"]
+mod providers;
+
+use anyhow::{Context, Result, ensure};
+use mock::Server;
+use process::{KEY, Node, run};
+use providers::{Api, IMAGE};
+use serde_json::{Value, json};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
+
+const FRAMES: u64 = 24;
+const CUSTOM: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/src/cloud/providers/custom.json"
+);
+const DOWN: &[&str] = &["farm", "down", "--provider", "lab"];
+const RECONCILE: &[&str] = &["farm", "reconcile", "--provider", "lab"];
+
+fn until(seconds: u64, message: &str, mut ready: impl FnMut() -> Result<bool>) -> Result<()> {
+    let start = Instant::now();
+    while !ready()? {
+        ensure!(
+            start.elapsed() < Duration::from_secs(seconds),
+            "timeout: {message}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+struct Trial {
+    home: Node,
+    api: Api,
+    server: Server,
+}
+
+impl Trial {
+    fn new(api: Api) -> Result<Self> {
+        let trial = Self {
+            home: Node::new()?,
+            api,
+            server: Server::start(api, 0)?,
+        };
+        let mut args = vec![
+            "farm",
+            "provider",
+            "add",
+            "lab",
+            "--api-key-env",
+            "BAKU_MOCK_API_KEY",
+            "--image",
+            IMAGE,
+            "--funding-project",
+            "isolated",
+            "--funding-cap-usd",
+            "50",
+            "--sandbox-ready",
+            "--namespace",
+            "isolated",
+            "--max-instances",
+            "2",
+        ];
+        if api == Api::Custom {
+            args.extend(["--file", CUSTOM, "--origin", "https://gateway.example.com"]);
+        } else {
+            args.extend(["--builtin", api.name()]);
+        }
+        trial.ok(&args)?;
+        Ok(trial)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = self.home.command("ba");
+        cmd.env("BAKU_FARM_MOCK_HTTP", self.server.addr.to_string())
+            .env("BAKU_MOCK_API_KEY", KEY)
+            .args(["--session", "film"])
+            .args(args);
+        cmd
+    }
+
+    fn invoke(&self, args: &[&str], success: bool) -> Result<Value> {
+        let result = run(&mut self.command(args), success, 150, || {
+            self.server.counts().map(|_| ())
+        });
+        self.server.counts()?;
+        result.with_context(|| format!("{}: {}", self.api.name(), args[0]))
+    }
+
+    fn ok(&self, args: &[&str]) -> Result<Value> {
+        self.invoke(args, true)
+    }
+
+    fn up(&self, warm: &str, success: bool) -> Result<Value> {
+        self.invoke(
+            &[
+                "farm",
+                "up",
+                "--provider",
+                "lab",
+                "--preset",
+                self.api.preset(),
+                "--count",
+                "1",
+                "--keep-warm",
+                warm,
+            ],
+            success,
+        )
+    }
+
+    fn status(&self) -> Result<Value> {
+        let value = self.ok(&["farm", "status", "--provider", "lab"])?;
+        ensure!(
+            value["provider"] == "lab" && value["instances"].is_array(),
+            "missing cloud ledger"
+        );
+        Ok(value)
+    }
+
+    fn wait_deleted(&self, n: usize) -> Result<()> {
+        // Only observe the server. A reconcile/down here could hide a dead watcher.
+        until(35, "watcher did not confirm termination", || {
+            let counts = self.server.counts()?;
+            Ok(counts.deletes == n && counts.confirmed >= n)
+        })?;
+        let status = self.status()?;
+        ensure!(
+            status["instances"] == json!([])
+                && status["spent_micro"].as_u64().is_some_and(|s| s > 0),
+            "termination did not settle the reservation"
+        );
+        self.server.check_instances(&[])?;
+        Ok(())
+    }
+
+    fn scene(&self) -> Result<()> {
+        self.ok(&["session.reset", "--width", "256", "--height", "144"])?;
+        // Same reference scene as tools/farm-smoke.sh. This script runs only
+        // on the home, before a provider has ever received a ticket.
+        let code = r#"
+            const sc=C.scene;
+            sc.render.engine="CYCLES"; sc.cycles.device="CPU";
+            sc.cycles.use_denoising=false; sc.render.dither_intensity=0;
+            const cam=D.objects.new("Cam",D.cameras.new("Cam"));
+            sc.collection.objects.link(cam); cam.location=[4,-4,3];
+            cam.rotation_euler=Vector([0,0,0]).sub(cam.location).to_track_quat("-Z","Y").to_euler();
+            sc.camera=cam;
+            await bpy.ops.mesh.primitive_cube_add({size:1.4});
+            const l=D.objects.new("Key",D.lights.new("Key","POINT"));
+            sc.collection.objects.link(l); l.data.energy=800; l.location=[3,-2,4];
+            return true;
+        "#;
+        let code = if self.home.optix {
+            code.replace("device=\"CPU\"", "device=\"GPU\"")
+        } else {
+            code.to_owned()
+        };
+        self.ok(&["script.run", "--json", &json!({"code":code}).to_string()])?;
+        Ok(())
+    }
+
+    fn render(&self, pass: &str, number: usize, interrupt: bool) -> Result<Value> {
+        let count = if self.home.optix { 1 } else { 2 };
+        let dir = self.home.path().join(pass);
+        let params = json!({"width":256,"height":144,"samples":if interrupt {16} else {8},
+            "frame_start":1,"frame_end":FRAMES,"chunk_size":2,"out_dir":dir});
+        let mut cmd = self.command(&[
+            "render.sequence",
+            "--provider",
+            "lab",
+            "--preset",
+            self.api.preset(),
+            "--count",
+            &count.to_string(),
+            "--keep-warm",
+            "30s",
+            "--json",
+            &params.to_string(),
+        ]);
+        let mut killed = false;
+        let start = Instant::now();
+        let output = run(&mut cmd, true, 300, || {
+            self.server.counts()?;
+            if interrupt && !killed {
+                killed = self.server.interrupt_lease()?;
+                ensure!(
+                    killed || start.elapsed() < Duration::from_secs(90),
+                    "no live lease to interrupt"
+                );
+            }
+            Ok(())
+        })
+        .with_context(|| format!("{pass} render"))?;
+        let elapsed = start.elapsed();
+        ensure!(
+            killed == interrupt && output["frames_rendered"] == FRAMES,
+            "incomplete render"
+        );
+        for frame in 1..=FRAMES {
+            let image = image::open(dir.join(format!("frame_{frame:04}.png")))?;
+            ensure!(
+                (image.width(), image.height()) == (256, 144),
+                "wrong frame geometry"
+            );
+        }
+
+        let root = self.home.path().join("r");
+        until(15, "missing completed receipt", || {
+            Ok(ba_supervisor::farm::snapshot(&root, true).is_some_and(|s| {
+                s["jobs"]
+                    .as_array()
+                    .is_some_and(|jobs| jobs.len() >= number)
+                    && s["jobs"][0]["stage"] == "complete"
+            }))
+        })?;
+        let status = self.ok(&["status"])?;
+        let job = &status["farm"]["jobs"][0];
+        let home = job["home_frames"].as_u64().context("missing home count")?;
+        let retries = job["retries"].as_u64().context("missing retry count")?;
+        let hits = job["cache_hit_bytes"]
+            .as_u64()
+            .context("missing cache count")?;
+        let sent = job["input_bytes_sent"]
+            .as_u64()
+            .context("missing input count")?;
+        let lanes = job["lanes"].as_array().context("missing lane receipts")?;
+        let mut remote = 0;
+        for lane in lanes {
+            let verified = lane["verified"].as_u64().context("missing lane count")?;
+            ensure!(verified > 0, "idle contributor");
+            remote += verified;
+        }
+        ensure!(
+            home > 0
+                && remote > 0
+                && home + remote == FRAMES
+                && job["verified"] == FRAMES
+                && job["total"] == FRAMES,
+            "not all frames verified exactly once"
+        );
+        ensure!(
+            if interrupt {
+                retries > 0
+            } else {
+                lanes.len() == count && retries == 0
+            },
+            "unexpected lane/retry counts"
+        );
+        ensure!(
+            self.server.counts()?.creates == count,
+            "warm pool was replaced"
+        );
+        eprintln!(
+            "{pass}: {elapsed:?}, home={home}, remote={remote}, lanes={}, retries={retries}, \
+            sent={sent} B, cache hits={hits} B",
+            lanes.len()
+        );
+        Ok(job.clone())
+    }
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        // Keep the HTTP fixture alive for rollback, even if a check failed.
+        let _ = self.server.publish();
+        let _ = self.server.conflict(false);
+        for args in [DOWN, &["--no-start", "session.shutdown"]] {
+            let _ = run(&mut self.command(args), true, 15, || Ok(()));
+        }
+    }
+}
+
+/// Run explicitly with BAKU_CLOUD_OPTIX=1 and two GPU slots. Both processes
+/// share this host's physical card, but retain independent state and identities.
+#[test]
+#[ignore = "opt-in Linux NVIDIA loopback GPU proof"]
+fn optix_lane() -> Result<()> {
+    if std::env::var("BAKU_CLOUD_OPTIX").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let mut t = Trial::new(Api::Runpod)?;
+    t.home.use_optix()?;
+    t.server.use_optix()?;
+    t.scene()?;
+    for (n, pass) in ["optix-cold", "optix-warm"].iter().enumerate() {
+        let receipt = t.render(pass, n + 1, false)?;
+        ensure!(receipt["cycles"] == "OPTIX", "expected an OptiX receipt");
+        if n == 1 {
+            ensure!(
+                receipt["cache_hit_bytes"].as_u64().is_some_and(|n| n > 0),
+                "expected GPU cache hits"
+            );
+        }
+    }
+    t.ok(DOWN)?;
+    t.wait_deleted(1)
+}
+
+#[test]
+#[ignore = "real sandboxed Cycles, two loopback workers"]
+fn cold_warm_and_midlease_loss() -> Result<()> {
+    let t = Trial::new(Api::Runpod)?;
+    t.scene()?;
+    let cold = t.render("cold", 1, false)?;
+    ensure!(
+        cold["input_bytes_sent"].as_u64().unwrap() > 0,
+        "cold scene not transferred"
+    );
+    let status = t.status()?;
+    let rows = status["instances"].as_array().unwrap();
+    t.server.check_instances(rows)?;
+    ensure!(
+        rows.len() == 2 && rows[0]["invite"] != rows[1]["invite"],
+        "expected two invitations"
+    );
+
+    // A new disposable identity cannot resume another worker's redeemed grant.
+    let other = Node::new()?;
+    let mut replay = other.command("ba");
+    replay
+        .args(["worker", "join", "--token", "--ephemeral"])
+        .env("BAKU_JOIN_TOKEN", t.server.first_token()?);
+    let rejection = run(&mut replay, false, 40, || Ok(()))?;
+    ensure!(
+        rejection["error"]["code"] == "CONNECTION_ERROR",
+        "replay never reached worker"
+    );
+
+    // Even a live warm pool has no implicit permission on an ordinary request.
+    let local = json!({"width":256,"height":144,"samples":2,"frame_start":1,
+        "frame_end":6,"chunk_size":2,"out_dir":t.home.path().join("local")});
+    let local = t.ok(&["render.sequence", "--json", &local.to_string()])?;
+    ensure!(local["frames_rendered"] == 6, "local render failed");
+    let warm = t.render("warm", 2, false)?;
+    ensure!(
+        warm["cache_hit_bytes"].as_u64().unwrap() > 0,
+        "no measured warm hits"
+    );
+    let status = t.ok(&["status"])?;
+    let jobs = status["farm"]["jobs"]
+        .as_array()
+        .context("missing farm history")?;
+    ensure!(
+        jobs.len() == 2 && jobs[1]["total"] == FRAMES,
+        "implicit run reached cloud pool"
+    );
+    for lane in cold["lanes"].as_array().unwrap() {
+        ensure!(
+            warm["lanes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|l| l["id"] == lane["id"]),
+            "warm run lost original worker"
+        );
+    }
+    t.render("retry", 3, true)?;
+    t.ok(DOWN)?;
+    t.wait_deleted(2)
+}
+
+#[test]
+#[ignore = "real ba workers and provider HTTP loopback"]
+fn provider_contracts_and_lost_creates() -> Result<()> {
+    for api in Api::ALL {
+        eprintln!("testing {}", api.name());
+        let t = Trial::new(api)?;
+        let up = t.up("5m", true)?;
+        ensure!(up["created"] == 1 && up["reused"] == 0, "cold up failed");
+        let rows = t.status()?;
+        let rows = rows["instances"].as_array().unwrap();
+        t.server.check_instances(rows)?;
+        ensure!(
+            rows.len() == 1
+                && rows[0]["preset"] == api.preset()
+                && rows[0]["invite"] == up["invites"][0],
+            "missing ledger binding"
+        );
+        let reuse = t.up("5m", true)?;
+        ensure!(
+            reuse["created"] == 0 && reuse["reused"] == 1 && reuse["invites"] == up["invites"],
+            "up failed to reuse a ready lane"
+        );
+        if api == Api::Shadeform {
+            t.server.conflict(true)?;
+            t.invoke(DOWN, false)?;
+            ensure!(
+                t.server.counts()?.conflicts > 0 && t.status()?["instances"][0]["retiring"] == true,
+                "409 freed capacity"
+            );
+            t.server.conflict(false)?;
+            t.ok(RECONCILE)?;
+        } else {
+            t.ok(DOWN)?;
+        }
+        t.wait_deleted(1)?;
+        let runtime = t.home.path().join("r");
+        until(15, "previous home still draining", || {
+            Ok(ba_supervisor::farm::upgrade::watch(&runtime)?.is_none())
+        })?;
+
+        // The vendor committed the POST, then lost the connection. Its first
+        // listing is incomplete due to indexing delay. No second create is safe.
+        t.server.lose_response()?;
+        t.up("5m", false)?;
+        let pending = t.status()?;
+        let pending = &pending["instances"][0];
+        ensure!(
+            pending["id"].is_null()
+                && pending["retiring"] == true
+                && pending["reserved_micro"].as_u64().is_some_and(|n| n > 0),
+            "lost-create liability forgotten"
+        );
+        t.up("5m", false)?;
+        ensure!(
+            t.server.counts()?.creates == 2,
+            "ambiguous create was retried"
+        );
+        t.server.publish()?;
+        t.ok(RECONCILE)?;
+        t.wait_deleted(2)?;
+        let counts = t.server.counts()?;
+        ensure!(
+            counts.quotes == 2
+                && counts.creates == 2
+                && counts.lists >= 3
+                && counts.statuses >= 4
+                && counts.deletes == 2
+                && counts.confirmed == 2,
+            "missing provider lifecycle calls: {counts:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "real local watcher and worker"]
+fn budget_and_idle_reaping() -> Result<()> {
+    let t = Trial::new(Api::Runpod)?;
+    let args = [
+        "farm",
+        "up",
+        "--provider",
+        "lab",
+        "--preset",
+        "rtx5090",
+        "--count",
+        "2",
+    ];
+    let mut dry = args.to_vec();
+    dry.push("--dry-run");
+    let quote = t.ok(&dry)?;
+    ensure!(
+        quote["dry_run"] == true && quote["new"] == 2,
+        "wrong dry run"
+    );
+    let mut over = args.to_vec();
+    over.extend(["--max-usd", "0.01"]);
+    let rejected = t.invoke(&over, false)?;
+    ensure!(
+        rejected["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("--max-usd")),
+        "expected an explicit budget rejection"
+    );
+    let mut excess = args;
+    *excess.last_mut().unwrap() = "3";
+    let rejected = t.invoke(&excess, false)?;
+    ensure!(
+        rejected["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("instance limit")),
+        "expected an instance cap refusal"
+    );
+    let mut wrong_key = t.command(&args);
+    wrong_key.env("BAKU_MOCK_API_KEY", "other-account");
+    let rejected = run(&mut wrong_key, false, 15, || Ok(()))?;
+    ensure!(
+        rejected["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("credential")),
+        "changed credential bypassed funding binding"
+    );
+    let mut other_state = t.command(&args);
+    other_state.env("BAKU_STATE_DIR", t.home.path().join("other-state"));
+    let rejected = run(&mut other_state, false, 15, || Ok(()))?;
+    ensure!(
+        rejected["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("ledger")),
+        "changing BAKU_STATE_DIR bypassed spending history"
+    );
+    ensure!(
+        t.server.counts()?.requests == 0 && t.status()?["instances"] == json!([]),
+        "over-budget or dry request contacted provider"
+    );
+    ensure!(
+        !t.home.path().join("c/baku/workers.json").exists(),
+        "preflight started broker"
+    );
+    let up = t.up("6s", true)?;
+    ensure!(up["created"] == 1, "idle test did not launch");
+    let start = Instant::now();
+    t.wait_deleted(1)?;
+    ensure!(
+        start.elapsed() >= Duration::from_secs(4),
+        "worker returned before warm deadline"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "kills a privately owned home broker"]
+fn orphan_after_home_loss() -> Result<()> {
+    let t = Trial::new(Api::Runpod)?;
+    let mut broker = t.home.broker()?;
+    t.up("5m", true)?;
+    broker.kill()?;
+    t.wait_deleted(1)?;
+
+    // Keep one provider deletion blocked while the original home dies.
+    // On restart its replacement knows no ephemeral grants. Reconcile
+    // must finish the old liability without a second launch.
+    let t = Trial::new(Api::Shadeform)?;
+    let mut broker = t.home.broker()?;
+    t.up("5m", true)?;
+    t.server.conflict(true)?;
+    broker.kill()?;
+    until(25, "no orphan cleanup attempt", || {
+        Ok(t.server.counts()?.conflicts > 0)
+    })?;
+    let _replacement = t.home.broker()?;
+    t.server.conflict(false)?;
+    t.ok(RECONCILE)?;
+    t.wait_deleted(1)?;
+    ensure!(
+        t.server.counts()?.creates == 1,
+        "restart duplicated the lease"
+    );
+    Ok(())
+}
+
+/// Opt-in standalone loopback API for an external, isolated cold-start trial.
+/// `BAKU_CLOUD_SERVE=runpod ... --ignored --exact foreground_provider --nocapture`
+/// Use IMAGE, --namespace isolated and the default 3600 s lifetime. An optional
+/// BAKU_CLOUD_STOP file lets the caller end the trial and reap workers early.
+#[test]
+#[ignore = "set BAKU_CLOUD_SERVE to a provider name to opt in"]
+fn foreground_provider() -> Result<()> {
+    let Ok(name) = env::var("BAKU_CLOUD_SERVE") else {
+        return Ok(());
+    };
+    let api = Api::ALL
+        .into_iter()
+        .find(|a| a.name() == name)
+        .context("unknown provider")?;
+    let port = env::var("BAKU_CLOUD_PORT")
+        .unwrap_or_else(|_| "0".into())
+        .parse()?;
+    let seconds = env::var("BAKU_CLOUD_SECONDS")
+        .unwrap_or_else(|_| "600".into())
+        .parse::<u64>()?;
+    ensure!(
+        (1..=1800).contains(&seconds),
+        "server duration must be 1..1800 s"
+    );
+    let stop = env::var_os("BAKU_CLOUD_STOP").map(PathBuf::from);
+    let server = Server::start(api, port)?;
+    eprintln!("BAKU_FARM_MOCK_HTTP={}", server.addr);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(seconds)
+        && !stop.as_deref().is_some_and(Path::exists)
+    {
+        server.counts()?;
+        thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!("{}: {:?}", api.name(), server.counts()?);
+    Ok(())
+}

@@ -4,7 +4,7 @@ use crate::{
     CancellationToken, Hash, Id, Recipe, Unit,
     broker::Cohort,
     endpoint::Network,
-    invite::Invite,
+    invite,
     link::{HEARTBEAT_MS, HELLO, Hello, LEASE_MS, Link},
     manifest::Manifest,
     random, sha256,
@@ -14,7 +14,7 @@ use crate::{
     wire::{Kind, Message, Reason},
 };
 use anyhow::{Context, Result, bail, ensure};
-use iroh::{Endpoint, EndpointId, endpoint::Connection};
+use iroh::{Endpoint, EndpointAddr, EndpointId, endpoint::Connection};
 use iroh_tickets::{Ticket, endpoint::EndpointTicket};
 use serde_json::{Value, json};
 use std::{
@@ -98,6 +98,9 @@ pub struct Worker<R> {
     net: Network,
     endpoint: Endpoint,
     trust: Arc<Mutex<Trust>>,
+    // Never publish this pin to Trust, its session peers or its disk store.
+    // Take the trust lock first, just as for registration and revocation.
+    cloud_home: Mutex<Option<EndpointAddr>>,
     cohort: Cohort,
     cache: Store,
     spool: PathBuf,
@@ -135,6 +138,7 @@ impl<R: Renderer> Worker<R> {
             net,
             endpoint,
             trust: Arc::new(Mutex::new(trust)),
+            cloud_home: Mutex::new(None),
             cohort,
             renderer,
             runtime_bytes: 0,
@@ -254,7 +258,20 @@ impl<R: Renderer> Worker<R> {
     }
 
     pub fn revoke(&self, id: &str) -> Result<bool> {
-        let removed = self.trust.lock().unwrap().revoke(id)?;
+        let removed = {
+            let mut trust = self.trust.lock().unwrap();
+            let mut cloud = self.cloud_home.lock().unwrap();
+            if let Some(addr) = cloud.as_ref() {
+                if addr.id.to_string() != id {
+                    return Ok(false);
+                }
+                trust.channels.revoke(addr.id);
+                *cloud = None;
+                true
+            } else {
+                trust.revoke(id)?
+            }
+        };
         if removed && let Some(conn) = &self.status.lock().unwrap().conn {
             conn.close(2u32.into(), b"revoked");
         }
@@ -269,41 +286,45 @@ impl<R: Renderer> Worker<R> {
     /// Store the pinned ID before Pair. A lost acknowledgement can only
     /// resume the same authenticated home, never fall back to first use.
     pub async fn connect(&self, ticket: Option<&str>) -> Result<Session> {
-        let (addr, message, pairing, channels) = {
+        let (addr, message, ephemeral, channels) = {
             let mut t = self.trust.lock().unwrap();
-            if let Some(text) = ticket {
-                let invite = Invite::decode(text, self.id())?;
-                t.pin(invite.addr.clone())?;
-                let channels = t.channels.peer(invite.addr.id);
-                (
-                    invite.addr,
-                    Message::Pair {
-                        invite_id: invite.id,
-                        token: invite.token,
-                    },
-                    true,
-                    channels,
-                )
+            let mut cloud = self.cloud_home.lock().unwrap();
+            let (addr, message) = if let Some(text) = ticket {
+                ensure!(cloud.is_none(), "already pinned");
+                let join = invite::pairing(text, self.id())?;
+                if join.ephemeral {
+                    ensure!(
+                        t.unused_worker() && !self.net.mdns,
+                        "disposable worker required"
+                    );
+                    *cloud = Some(join.addr.clone());
+                } else {
+                    t.pin(join.addr.clone())?;
+                }
+                (join.addr, join.message)
             } else {
-                let addr = t.home().context("not paired")?;
-                let channels = t.channels.peer(addr.id);
+                let addr = cloud.clone().or_else(|| t.home()).context("not paired")?;
                 (
                     addr,
                     Message::Resume {
                         client_nonce: random(),
                     },
-                    false,
-                    channels,
                 )
-            }
+            };
+            let channels = t.channels.peer(addr.id);
+            (addr, message, cloud.is_some(), channels)
         };
+        let pairing = ticket.is_some();
         let peer = addr.id;
         let conn = self.net.connect(&self.endpoint, addr).await?;
         let control = {
             let trust = self.trust.lock().unwrap();
-            if trust.home().is_none_or(|a| a.id != peer)
-                || !Arc::ptr_eq(&channels, &trust.channels.peer(peer))
-            {
+            let pinned = if ephemeral {
+                self.cloud_home.lock().unwrap().as_ref().map(|a| a.id)
+            } else {
+                trust.home().map(|a| a.id)
+            };
+            if pinned != Some(peer) || !Arc::ptr_eq(&channels, &trust.channels.peer(peer)) {
                 conn.close(2u32.into(), b"revoked");
                 bail!("revoked");
             }
@@ -327,7 +348,9 @@ impl<R: Renderer> Worker<R> {
             }
         })
         .await??;
-        {
+        if ephemeral {
+            ensure!(!channels.revoked(), "revoked");
+        } else {
             let mut trust = self.trust.lock().unwrap();
             ensure!(!channels.revoked(), "revoked");
             trust.paired(peer)?;
@@ -351,7 +374,7 @@ impl<R: Renderer> Worker<R> {
             device,
         } = self.cohort;
         link.send(Message::Caps {
-            names: Some((self.hostname.clone(), std::env::consts::OS.into())),
+            names: (!ephemeral).then(|| (self.hostname.clone(), std::env::consts::OS.into())),
             abi,
             profile,
             device,
@@ -359,7 +382,9 @@ impl<R: Renderer> Worker<R> {
             credit: 0,
         })
         .await?;
-        link.multiplex(&self.trust.lock().unwrap(), false);
+        if !ephemeral {
+            link.multiplex(&self.trust.lock().unwrap(), false);
+        }
         self.status.lock().unwrap().conn = Some(conn);
         Ok(Session(link))
     }
@@ -373,10 +398,7 @@ impl<R: Renderer> Worker<R> {
             Some(iroh::endpoint::ConnectionError::ApplicationClosed(c))
             if c.error_code == 2u32.into() && &c.reason[..] == b"revoked")
         {
-            self.trust
-                .lock()
-                .unwrap()
-                .revoke(&session.0.conn.remote_id().to_string())?;
+            self.revoke(&session.0.conn.remote_id().to_string())?;
         }
         let mut status = self.status.lock().unwrap();
         status.conn = None;
@@ -626,8 +648,15 @@ impl<R: Renderer> Worker<R> {
             .into_parts();
         let mut scene = tokio::fs::File::from_std(file);
         let mut hash = Sha256::new();
-        let mut hits = 0;
-        for (i, chunk) in manifest.chunks.iter().enumerate() {
+        // The ephemeral handshake requires a window-capable home. Persistent
+        // LAN pairings may resume against an older single-credit v1 broker.
+        let window = if self.cloud_home.lock().unwrap().is_some() {
+            crate::transfer::INPUT_WINDOW
+        } else {
+            1
+        };
+        let mut hits = logical;
+        for (batch, chunks) in manifest.chunks.chunks(window).enumerate() {
             if self.renderer.busy() {
                 link.send(Message::Decline {
                     offer,
@@ -636,26 +665,47 @@ impl<R: Renderer> Worker<R> {
                 .await?;
                 return Ok(None);
             }
-            let data = if let Some(data) = self.cache.get(chunk).await? {
-                hits += chunk.len as u64;
-                data
-            } else {
-                let index = i as u32;
+            // Hold verified hits until this window is spooled: inserting a
+            // miss may evict them. Repeated leaves need only one copy.
+            let base = batch * window;
+            let mut leaves = Vec::with_capacity(chunks.len());
+            let mut missing = Vec::new();
+            for (offset, chunk) in chunks.iter().enumerate() {
+                if chunks[..offset].contains(chunk) {
+                    continue;
+                }
+                if let Some(bytes) = self.cache.get(chunk).await? {
+                    leaves.push((*chunk, bytes));
+                } else {
+                    missing.push((base + offset) as u32);
+                }
+            }
+            let cached = leaves.len();
+            if !missing.is_empty() {
                 let seq = link
                     .send(Message::Need {
                         offer,
                         kind: Kind::Input,
-                        indices: vec![index],
+                        indices: missing.clone(),
                     })
                     .await?;
-                let bytes = traffic
-                    .receive(
-                        link,
-                        scope.at(Kind::Input, index, seq),
-                        Expected::Chunk(*chunk),
-                    )
-                    .await?;
-                if self.cache.put(chunk, &bytes).await.is_err() {
+                for index in missing {
+                    let chunk = manifest.chunks[index as usize];
+                    let bytes = traffic
+                        .receive(
+                            link,
+                            scope.at(Kind::Input, index, seq),
+                            Expected::Chunk(chunk),
+                        )
+                        .await?;
+                    hits -= u64::from(chunk.len);
+                    leaves.push((chunk, bytes));
+                }
+            }
+            // Drain every credited stream before a cache error can decline
+            // the offer. No later offer may inherit an outstanding DataAck.
+            for (chunk, bytes) in &leaves[cached..] {
+                if self.cache.put(chunk, bytes).await.is_err() {
                     self.status.lock().unwrap().reason = Some("cache_full");
                     link.send(Message::Decline {
                         offer,
@@ -664,11 +714,16 @@ impl<R: Renderer> Worker<R> {
                     .await?;
                     return Ok(None);
                 }
-                bytes
-            };
+            }
             // Both Store::get and Traffic::receive verify the leaf's dual hashes.
-            hash.update(&data);
-            scene.write_all(&data).await?;
+            for chunk in chunks {
+                let (_, bytes) = leaves
+                    .iter()
+                    .find(|(leaf, _)| leaf == chunk)
+                    .context("missing staged leaf")?;
+                hash.update(bytes);
+                scene.write_all(bytes).await?;
+            }
         }
         scene.flush().await?;
         ensure!(

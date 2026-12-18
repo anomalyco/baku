@@ -35,6 +35,47 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+/// Opaque handle to a single operation authorized by the local broker. It is
+/// never a scene parameter, session setting, job property or public tool.
+#[cfg(feature = "farm")]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String")]
+pub(crate) struct CloudPermit(String);
+
+#[cfg(feature = "farm")]
+impl TryFrom<String> for CloudPermit {
+    type Error = &'static str;
+
+    fn try_from(id: String) -> Result<Self, Self::Error> {
+        if id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            Ok(Self(id))
+        } else {
+            Err("invalid cloud operation ID")
+        }
+    }
+}
+
+#[cfg(feature = "farm")]
+impl CloudPermit {
+    fn for_request(req: &Request, work: &Work) -> Option<Self> {
+        let Work::Command(admitted) = work else {
+            return None;
+        };
+        if req.cmd != "render.sequence"
+            || admitted.cmd() != req.cmd
+            || !admitted.params()["worker"].is_null()
+        {
+            return None;
+        }
+        let id = req.id.as_deref()?.strip_prefix("cloud:")?;
+        Self::try_from(id.to_owned()).ok()
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.0
+    }
+}
+
 struct Upgrade {
     epoch: u64,
     target: String,
@@ -400,6 +441,10 @@ fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
         cmd_jobs::with_request_cancel(gone, || match &work {
             Work::Command(admitted) | Work::Invoke(admitted) => {
                 actor.playback.invalidate();
+                // Only after draining earlier jobs. In particular a script
+                // invoking render.sequence never inherits a request ID.
+                #[cfg(feature = "farm")]
+                let _cloud = CloudPermit::enter(CloudPermit::for_request(&req, &work));
                 actor.dispatch(&req, admitted)
             }
             Work::Panel(admitted) => {
@@ -738,5 +783,40 @@ impl Actor {
             return Ok(Sample::Png(png));
         }
         Ok(Sample::Scene(self.playback.sample()?, revision))
+    }
+}
+
+#[cfg(feature = "farm")]
+#[test]
+fn only_an_unpinned_top_level_sequence_accepts_a_cloud_id() {
+    let handlers = HandlerRegistry::new();
+    let specs = SpecRegistry::load_all();
+    let admit = |req: &Request| handlers.admit(&req.cmd, &req.params, &specs).unwrap();
+    let id = "0123456789abcdef".repeat(2);
+    let req =
+        Request::new("render.sequence", json!({"out_dir":"frames"})).with_id(format!("cloud:{id}"));
+    let work = Work::Command(admit(&req));
+    assert!(CloudPermit::for_request(&req, &work).is_some());
+    for other in [Work::Invoke(admit(&req)), Work::Panel(admit(&req))] {
+        assert!(CloudPermit::for_request(&req, &other).is_none());
+    }
+    let mut pinned = req.clone();
+    pinned.params["worker"] = json!("home");
+    assert!(CloudPermit::for_request(&pinned, &Work::Command(admit(&pinned))).is_none());
+    let script = Request::new(
+        "script.run",
+        json!({"code":"await ba.render.sequence({out_dir:'frames'})"}),
+    )
+    .with_id(format!("cloud:{id}"));
+    assert!(CloudPermit::for_request(&script, &Work::Command(admit(&script))).is_none());
+    for invalid in [
+        "mcp-1".into(),
+        format!("cloud:{id}0"),
+        format!("cloud:{}", &id[..31]),
+        format!("cloud:{}", id.to_uppercase()),
+        format!("cloud:z{}", &id[1..]),
+        id,
+    ] {
+        assert!(CloudPermit::for_request(&req.clone().with_id(invalid), &work).is_none());
     }
 }

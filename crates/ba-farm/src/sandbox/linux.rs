@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use super::{CPU_TIME_LIMIT_SECS, Device, SCRATCH_BYTES};
 
@@ -49,11 +49,11 @@ const NPROC_LIMIT: u64 = 8_192;
 /// Refuse scenes beyond the worker's bundle budget before binding them.
 const MAX_SCENE_BYTES: u64 = crate::MAX_SCENE as u64;
 
-/// Only the first NVIDIA card, its control and unified-memory devices.
-/// No card enumeration, host display sockets or broad /dev or /sys mounts.
-/// This is only a candidate: the broker must pass a contained reference
-/// render on the matching backend before issuing any credits.
-const NVIDIA: &[&str] = &["/dev/nvidiactl", "/dev/nvidia0", "/dev/nvidia-uvm"];
+// NVIDIA reserves minors 254 (modeset) and 255 (control). UVM has a
+// dynamically assigned major of its own.
+const NVIDIA_MAJOR: u32 = 195;
+const NVIDIA_MODESET: u32 = 254;
+const NVIDIA_CTL: u32 = 255;
 
 /// Probe result, computed once per process.
 static PROBE: OnceLock<Result<(), String>> = OnceLock::new();
@@ -269,6 +269,8 @@ fn build(entry: &Entry, output: &Path, device: Device) -> Result<Command> {
     arg(&mut args, "--clearenv");
     push_env(&mut args);
     if matches!(device, Device::Optix | Device::Cuda) {
+        // CUDA ordinals are relative to the visible set. Its only card is
+        // ordinal zero even when the kernel node is e.g. /dev/nvidia7.
         for value in ["--setenv", "CUDA_VISIBLE_DEVICES", "0"] {
             arg(&mut args, value);
         }
@@ -419,21 +421,91 @@ fn device_binds(device: Device) -> Result<Vec<PathBuf>> {
     if !matches!(device, Device::Optix | Device::Cuda) {
         bail!("uncertified accelerator profile");
     }
-    let mut paths = Vec::with_capacity(NVIDIA.len());
-    for node in NVIDIA {
-        let path = PathBuf::from(node);
-        if !path.is_absolute() {
-            bail!("accelerator node is not absolute: {node}");
-        }
-        let meta = std::fs::symlink_metadata(&path)?;
-        if !meta.file_type().is_char_device()
-            || (*node != "/dev/nvidia-uvm" && libc::major(meta.rdev()) != 195)
+    let dev = Path::new("/dev");
+    let (card, minor) = nvidia_card(Path::new("/proc/driver/nvidia/gpus"), dev)?;
+    let uvm = uvm_major(&std::fs::read_to_string("/proc/devices")?)?;
+    Ok(vec![
+        device_node(dev.join("nvidiactl"), NVIDIA_MAJOR, NVIDIA_CTL)?,
+        device_node(card, NVIDIA_MAJOR, minor)?,
+        device_node(dev.join("nvidia-uvm"), uvm, 0)?,
+    ])
+}
+
+/// Require the driver's single card to be the only numbered node in the
+/// worker's /dev. A CUDA mask is not isolation. Keep the original node name
+/// on both sides of the bind: the driver opens it by kernel minor.
+fn nvidia_card(gpus: &Path, dev: &Path) -> Result<(PathBuf, u32)> {
+    let mut cards = std::fs::read_dir(gpus)?;
+    let card = cards.next().context("no NVIDIA card")??;
+    ensure!(
+        cards.next().is_none() && card.file_type()?.is_dir(),
+        "expected one isolated NVIDIA card"
+    );
+    let info = card.path().join("information");
+    ensure!(
+        std::fs::symlink_metadata(&info)?.is_file(),
+        "invalid NVIDIA information"
+    );
+    let info = std::fs::read_to_string(info)?;
+    let mut fields = info
+        .lines()
+        .filter_map(|line| line.strip_prefix("Device Minor:"));
+    let field = fields.next().context("missing NVIDIA minor")?.trim();
+    let minor = field.parse::<u32>()?;
+    ensure!(
+        fields.next().is_none() && minor < NVIDIA_MODESET && field == minor.to_string(),
+        "invalid NVIDIA minor"
+    );
+
+    let expected = dev.join(format!("nvidia{minor}"));
+    let mut found = false;
+    for entry in std::fs::read_dir(dev)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .strip_prefix(b"nvidia")
+            .and_then(|suffix| suffix.first())
+            .is_some_and(u8::is_ascii_digit)
         {
-            bail!("invalid accelerator device");
+            ensure!(entry.path() == expected, "unexpected NVIDIA card");
+            found = true;
         }
-        paths.push(path);
     }
-    Ok(paths)
+    ensure!(found, "missing assigned NVIDIA card");
+    Ok((expected, minor))
+}
+
+fn uvm_major(devices: &str) -> Result<u32> {
+    let mut lines = devices.lines();
+    ensure!(
+        lines.next() == Some("Character devices:"),
+        "invalid device registry"
+    );
+    let mut found = None;
+    for line in lines.take_while(|line| *line != "Block devices:") {
+        let mut fields = line.split_ascii_whitespace();
+        if let (Some(number), Some("nvidia-uvm")) = (fields.next(), fields.next()) {
+            let major = number.parse::<u32>()?;
+            ensure!(
+                major != 0 && major != NVIDIA_MAJOR && fields.next().is_none() && found.is_none(),
+                "invalid UVM registration"
+            );
+            found = Some(major);
+        }
+    }
+    found.context("missing UVM registration")
+}
+
+fn device_node(path: PathBuf, major: u32, minor: u32) -> Result<PathBuf> {
+    let meta = std::fs::symlink_metadata(&path)?;
+    ensure!(
+        meta.file_type().is_char_device()
+            && libc::major(meta.rdev()) == major
+            && libc::minor(meta.rdev()) == minor,
+        "invalid accelerator device"
+    );
+    Ok(path)
 }
 
 fn check_program(exe: &Path) -> Result<PathBuf> {
@@ -945,6 +1017,54 @@ mod tests {
     }
 
     #[test]
+    fn assigned_card_requires_agreement_between_driver_and_device_tree() -> Result<()> {
+        let gpus = tempfile::tempdir()?;
+        let dev = tempfile::tempdir()?;
+        let discover = || nvidia_card(gpus.path(), dev.path());
+        let card = gpus.path().join("0000:45:00.0");
+        std::fs::create_dir(&card)?;
+        let info = card.join("information");
+        std::fs::write(&info, "Model:\tGPU\nDevice Minor:\t 7\n")?;
+        std::fs::write(dev.path().join("nvidiactl"), [])?;
+        assert!(discover().is_err());
+        let node = dev.path().join("nvidia7");
+        std::fs::write(&node, [])?;
+        assert_eq!(discover()?, (node.clone(), 7));
+        // A matching name alone never grants a bind.
+        assert!(device_node(node, NVIDIA_MAJOR, 7).is_err());
+        let other = dev.path().join("nvidia0");
+        std::fs::write(&other, [])?;
+        assert!(discover().is_err());
+        std::fs::remove_file(other)?;
+        for minor in ["0", "07", "+7", "254", "255", "7\nDevice Minor: 7"] {
+            std::fs::write(&info, format!("Device Minor: {minor}\n"))?;
+            assert!(discover().is_err());
+        }
+        std::fs::write(&info, "Device Minor: 7\n")?;
+        std::fs::create_dir(gpus.path().join("0000:46:00.0"))?;
+        assert!(discover().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn device_bind_requires_exact_character_device_numbers() -> Result<()> {
+        let null = PathBuf::from("/dev/null");
+        assert_eq!(device_node(null.clone(), 1, 3)?, null);
+        assert!(device_node(null.clone(), NVIDIA_MAJOR, 3).is_err());
+        assert!(device_node(null.clone(), 1, 0).is_err());
+        let dir = tempfile::tempdir()?;
+        let alias = dir.path().join("nvidia3");
+        std::os::unix::fs::symlink(null, &alias)?;
+        assert!(device_node(alias, 1, 3).is_err());
+
+        let devices = "Character devices:\n195 nvidia\n509 nvidia-uvm\n";
+        assert_eq!(uvm_major(devices)?, 509);
+        assert!(uvm_major(&format!("{devices}510 nvidia-uvm\n")).is_err());
+        assert!(uvm_major("Character devices:\n\nBlock devices:\n509 nvidia-uvm\n").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn command_uses_the_closed_layout() {
         if !sandbox_ready() {
             return;
@@ -1155,17 +1275,15 @@ mod tests {
         check!("no_sys", !Path::new("/sys").exists());
         check!(
             "no_gpu_devices",
-            [
-                "/dev/dri",
-                "/dev/nvidia0",
-                "/dev/nvidiactl",
-                "/dev/nvidia-caps",
-                "/dev/kfd",
-                "/dev/sda",
-                "/dev/mapper",
-            ]
-            .iter()
-            .all(|path| !Path::new(path).exists())
+            std::fs::read_dir("/dev").is_ok_and(|mut nodes| {
+                nodes.all(|node| {
+                    node.is_ok_and(|node| {
+                        !node.file_name().as_encoded_bytes().starts_with(b"nvidia")
+                    })
+                })
+            }) && ["/dev/dri", "/dev/kfd", "/dev/sda", "/dev/mapper"]
+                .iter()
+                .all(|path| !Path::new(path).exists())
         );
         check!(
             "no_pid1_host_root",

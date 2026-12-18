@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "adapter": {
+    "origin": "https://api.runpod.io",
+    "auth": "bearer",
+    "quote": {
+      "path": "/v2/catalog/gpus/{gpu}",
+      "gpu": "/id",
+      "vram": "/memory",
+      "fixed_cloud": "SECURE",
+      "require": { "/secure": true },
+      "price": "/price/secure",
+      "unit": "usd_per_hour"
+    },
+    "create": {
+      "path": "/v2/pods",
+      "body": {
+        "tag": "/name",
+        "image": "/image",
+        "gpu": "/gpu/id",
+        "cloud": "/cloud",
+        "disk_gb": "/disk",
+        "private_env": { "map": "/env" },
+        "expiry": { "rfc3339": "/stopAt" },
+        "constants": {
+          "/gpu/count": 1,
+          "/ports": [],
+          "/restarts/policy": "NEVER",
+          "/restarts/terminateOnExit": true
+        }
+      },
+      "echo": { "gpu": "/gpu/id", "cloud": "/cloud", "price_usd": "/cost", "require": { "/gpu/count": 1 } }
+    },
+    "list": { "path": "/v2/pods", "rows": "/pods", "page": "cursor" },
+    "status": "/v2/pods/{id}",
+    "terminate": { "method": "DELETE", "path": "/v2/pods/{id}" },
+    "resource": { "id": "/id", "tag": "/name", "state": "/status", "terminal": ["TERMINATED"] }
+  },
+  "presets": {
+    "rtx4090": {
+      "gpu": "NVIDIA GeForce RTX 4090",
+      "cloud": "SECURE",
+      "vram_gb": 24,
+      "disk_gb": 50,
+      "max_usd_per_hour": "1.20"
+    },
+    "l40s": {
+      "gpu": "NVIDIA L40S",
+      "cloud": "SECURE",
+      "vram_gb": 48,
+      "disk_gb": 50,
+      "max_usd_per_hour": "2"
+    },
+    "rtx5090": {
+      "gpu": "NVIDIA GeForce RTX 5090",
+      "cloud": "SECURE",
+      "vram_gb": 32,
+      "disk_gb": 50,
+      "max_usd_per_hour": "2.50"
+    }
+  },
+  "limits": {
+    "max_instances": 8,
+    "max_usd_per_hour": "20",
+    "max_total_usd": "50",
+    "idle_shutdown_s": 600,
+    "max_lifetime_s": 3600
+  }
+}

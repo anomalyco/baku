@@ -1,0 +1,110 @@
+# syntax=docker/dockerfile:1
+# Build with the repository root as context. Only the release trust anchor
+# and the entrypoint come from the checkout; both executables ship together.
+FROM debian:trixie-slim AS verify
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl jq openssl zstd \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /verify
+COPY .github/release/signing.pub ./
+ARG BAKU_VERSION
+RUN <<'VERIFY'
+set -eu
+test "$(dpkg --print-architecture)" = amd64
+: "${BAKU_VERSION:?set BAKU_VERSION to the exact stable home version}"
+
+# As in ba-cli/src/update/release.rs the channel is only a locator. Rebuild
+# each content-addressed path on the fixed origin; never follow a redirect.
+download() {
+    status=$(curl --disable --proto '=https' --silent --show-error --fail \
+        --connect-timeout 15 --max-time 900 --max-filesize "$2" \
+        --output "$1" --write-out '%{http_code}' "https://anoma.ly/release/baku/$3")
+    test "$status" = 200
+}
+download stable.json 1048576 cli/stable.json
+jq -es --arg version "$BAKU_VERSION" '
+    length == 1 and (.[0] |
+        .schema == 1 and .app == "baku" and .artifact == "cli" and .channel == "stable" and
+        .release.version == $version and ($version | length <= 100 and test("\\A[0-9]+\\.[0-9]+\\.[0-9]+\\z")))
+' stable.json >/dev/null
+
+artifact() {
+    name=$2
+    sha=$(jq -er --arg id "$1" --arg name "$name" --argjson limit "$3" '
+        .release.targets[$id] |
+        select((.size | type == "number" and floor == . and . > 0 and . <= $limit) and
+               (.sha256 | test("\\A[a-f0-9]{64}\\z")) and
+               .url == "/release/baku/files/\(.sha256)/\($name)") | .sha256
+    ' stable.json)
+    size=$(jq -er --arg id "$1" '.release.targets[$id].size' stable.json)
+    if [ "$1" = linux-x64 ]; then
+        awk -v name="$name" -v sha="$sha" '
+            $2 == name { count++; valid = ($0 == sha "  " name) }
+            END { exit !(count == 1 && valid) }
+        ' SHA256SUMS
+    fi
+    download "$name" "$size" "files/$sha/$name"
+    test "$(stat -c %s "$name")" = "$size"
+    printf '%s  %s\n' "$sha" "$name" | sha256sum --check --strict --status
+}
+
+artifact sha256sums SHA256SUMS 1048576
+artifact sha256sums-sig SHA256SUMS.sig 64
+openssl pkeyutl -verify -rawin -pubin -inkey signing.pub -in SHA256SUMS -sigfile SHA256SUMS.sig
+archive="baku-$BAKU_VERSION-linux-x64.tar.zst"
+artifact linux-x64 "$archive" 4294967296
+mkdir /opt/baku
+tar --zstd --extract --file="$archive" --directory=/opt/baku \
+    --strip-components=1 --no-same-owner "baku-$BAKU_VERSION-linux-x64"
+chmod -R a+rX,go-w /opt/baku
+VERIFY
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        bubblewrap ca-certificates fonts-dejavu-core libatomic1 libdrm2 \
+        libfontconfig1 libglvnd0 libgomp1 libstdc++6 libvulkan1 libxext6 zlib1g \
+    && chmod 0755 /usr/bin/bwrap \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=verify /opt/baku /opt/baku
+COPY --chmod=0555 docker/baku-worker/entrypoint.sh /usr/local/bin/baku-worker
+
+# Pin a GPU backend, including on hosts where the assigned minor isn't 0.
+# A failed contained probe must never buy CPU-only capacity.
+ARG BAKU_DEVICE=OPTIX
+RUN <<'POLICY'
+set -eu
+case "$BAKU_DEVICE" in OPTIX|CUDA) ;; *) exit 1 ;; esac
+install -d -m 0755 /home/baku/.config/baku
+install -d -m 0700 -o 10001 -g 10001 /home/baku/run /var/lib/baku
+printf '{"relay":true,"mdns":false,"device":"%s"}\n' "$BAKU_DEVICE" \
+    > /home/baku/.config/baku/farm-policy.json
+POLICY
+
+ARG BAKU_VERSION
+LABEL org.opencontainers.image.version="${BAKU_VERSION}"
+ENV HOME=/home/baku PATH=/opt/baku/bin:/usr/bin:/bin \
+    NVIDIA_DRIVER_CAPABILITIES=compute,graphics,utility
+USER 10001:10001
+WORKDIR /home/baku
+RUN <<'CHECK'
+set -eu
+test -x /usr/bin/bwrap
+test -s /opt/baku/lib/libbaku.so
+test -s /opt/baku/lib/5.3/datafiles/colormanagement/config.ocio
+kernels=/opt/baku/lib/5.3/scripts/addons_core/cycles/lib
+for kernel in "$kernels"/kernel_optix*.ptx.zst "$kernels"/kernel_compute_*.ptx.zst \
+              "$kernels"/kernel_sm_*.cubin.zst; do
+    test -s "$kernel"
+done
+version=$(ba --version)
+case "$version" in *-dirty*) exit 1 ;; "ba $BAKU_VERSION "*) ;; *) exit 1 ;; esac
+daemon=$(ba-daemon --help)
+printf '%s\n' "$daemon" | grep -Fxq "ba-daemon $BAKU_VERSION"
+help=$(ba worker --help)
+printf '%s\n' "$help" | grep -Fq 'ba worker join --token --ephemeral' || {
+    echo 'Stable Baku lacks disposable worker support' >&2
+    exit 1
+}
+CHECK
+
+ENTRYPOINT ["/usr/local/bin/baku-worker"]

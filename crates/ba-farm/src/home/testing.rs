@@ -2,7 +2,7 @@
 //! credentials or renderer hooks enter the daemon. The production home owns
 //! admission, offers, byte accounting, leases, decoding and durable receipts.
 use super::{Cohort, Home, Kind, Lease, Manifest, Message, Offer, Owner, PeerLink, Reason};
-use crate::{Hash, Id, Unit, invite::Invite, trust::Trust};
+use crate::{Hash, Id, Unit, invite, trust::Trust};
 use anyhow::{Context, Result, ensure};
 use iroh::EndpointId;
 use std::{
@@ -75,18 +75,15 @@ impl Driver {
         ticket: Option<&str>,
     ) -> Result<bool> {
         let message = if let Some(ticket) = ticket {
-            let invite = Invite::decode(ticket, lane.id)?;
-            ensure!(invite.addr.id == self.home.id(), "wrong home");
-            Message::Pair {
-                invite_id: invite.id,
-                token: invite.token,
-            }
+            let pairing = invite::pairing(ticket, lane.id)?;
+            ensure!(pairing.addr.id == self.home.id(), "wrong home");
+            pairing.message
         } else {
             Message::Resume {
                 client_nonce: [0; 16],
             }
         };
-        self.home.authenticate(lane.id, message, Vec::new())?;
+        let (_, cloud) = self.home.authenticate(lane.id, message, Vec::new())?;
         self.epoch += 1;
         lane.owner.epoch = self.epoch;
         self.home.register(
@@ -95,6 +92,7 @@ impl Driver {
             lane.cohort,
             PeerLink::Controlled,
             ("fixture".into(), "linux".into()),
+            cloud,
         )
     }
 

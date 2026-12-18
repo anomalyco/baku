@@ -20,6 +20,31 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Hash, Id};
 
+pub(crate) mod cloud;
+
+/// Only the wire proof is shared. A v1 ticket always verifies its worker
+/// binding, and a malformed cloud envelope never falls back to LAN pairing.
+pub(crate) struct Pairing {
+    pub addr: EndpointAddr,
+    pub message: crate::wire::Message,
+    pub ephemeral: bool,
+}
+
+pub(crate) fn pairing(text: &str, worker: EndpointId) -> Result<Pairing> {
+    if let Some(encoded) = text.trim().strip_prefix(cloud::PREFIX) {
+        return cloud::decode(encoded);
+    }
+    let invite = Invite::decode(text, worker)?;
+    Ok(Pairing {
+        addr: invite.addr,
+        message: crate::wire::Message::Pair {
+            invite_id: invite.id,
+            token: invite.token,
+        },
+        ephemeral: false,
+    })
+}
+
 /// Ticket kind prefix: the encoded string is this followed by unpadded lowercase base32.
 pub const KIND: &str = "bakuwrk";
 /// Wire version of the signed envelope. A different version is a different ticket kind.

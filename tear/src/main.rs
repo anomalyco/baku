@@ -1,6 +1,6 @@
-//! tear model-based tests of Baku (see tear/PROPERTIES.md): each test opens real
-//! ba-daemon processes per trial (tear/src/harness) and checks them against a model after every
-//! step. Run with tear/run.sh:
+//! tear model-based tests of Baku (see tear/PROPERTIES.md): check real daemons
+//! or the in-process cloud broker and ledger against a model after every step.
+//! Run with tear/run.sh:
 //!   tear/run.sh --test authoring --runs 100 --time 8m
 //!   tear/run.sh --test authoring --plant-bug
 //!   tear/run.sh --test authoring --replay tpbt1_…
@@ -15,6 +15,7 @@
 #![allow(dead_code, unused_imports)]
 
 mod authoring;
+mod cloud_farm;
 mod export;
 mod freestyle;
 mod frontdoors;
@@ -33,6 +34,7 @@ fn tests() -> Vec<Box<dyn tear_host::ErasedTest>> {
     let mut tests: Vec<Box<dyn tear_host::ErasedTest>> = Vec::new();
     // Each test module adds itself here: tests.extend(<module>::tests());
     tests.extend(authoring::tests());
+    tests.extend(cloud_farm::tests());
     tests.extend(export::tests());
     tests.extend(freestyle::tests());
     tests.extend(frontdoors::tests());

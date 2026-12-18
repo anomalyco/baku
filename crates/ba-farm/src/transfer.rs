@@ -6,8 +6,14 @@ use crate::{
     manifest::Chunk,
     wire::{self, Bulk, Kind, Message},
 };
-use anyhow::{Result, ensure};
-use std::time::Duration;
+use anyhow::{Context, Result, ensure};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::Duration,
+};
 use tokio::time::timeout;
 
 pub const MAX_SCENE: usize = crate::manifest::MAX_DATA as usize;
@@ -19,6 +25,24 @@ pub(crate) fn staging_ms(bytes: u64) -> u32 {
 }
 pub const MAX_IMAGE: usize = 256 << 20;
 const STREAM_BUDGET: Duration = Duration::from_secs(30);
+
+/// At most four 4 MiB leaves per Need, including cache hits held for assembly.
+pub(crate) const INPUT_WINDOW: usize = 4;
+/// Application payload per run, shared by all relay lanes, offers and retries.
+/// Unknown paths are charged as relay. Control frames and QUIC overhead are
+/// not part of the bulk byte counter.
+const MAX_RELAY_BYTES: u64 = 8 << 30;
+
+#[derive(Debug)]
+pub(crate) struct RelayBudget;
+
+impl std::fmt::Display for RelayBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("relay budget exhausted")
+    }
+}
+
+impl std::error::Error for RelayBudget {}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Scope {
@@ -87,22 +111,48 @@ impl Credit {
     }
 }
 
-/// One in-flight request per direction leaves capacity for the control
-/// stream, even if the receiver stops draining a slow relay.
+/// One window per direction. Home shares the run's relay counter across
+/// offers; input and output counters describe only this offer.
 #[derive(Default)]
 pub(crate) struct Traffic {
-    pub relay_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub relay_bytes: Arc<AtomicU64>,
     pub input: u64,
     pub output: u64,
 }
 
 impl Traffic {
-    fn charge(&mut self, link: &Link, kind: Kind, len: u32) -> Result<()> {
-        let len = u64::from(len);
-        if endpoint::path(&link.conn).0 != "direct" {
-            use std::sync::atomic::Ordering::Relaxed;
-            self.relay_bytes.fetch_add(len, Relaxed);
+    fn reserve(&self, path: &str, len: u32) -> Result<u32> {
+        if path == "direct" {
+            return Ok(0);
         }
+        let mut used = self.relay_bytes.load(Relaxed);
+        loop {
+            let next = used
+                .checked_add(u64::from(len))
+                .filter(|&n| n <= MAX_RELAY_BYTES)
+                .ok_or(RelayBudget)?;
+            match self
+                .relay_bytes
+                .compare_exchange_weak(used, next, Relaxed, Relaxed)
+            {
+                Ok(_) => return Ok(len),
+                Err(actual) => used = actual,
+            }
+        }
+    }
+
+    fn charge(&mut self, path: &str, kind: Kind, len: u32, reserved: u32) -> Result<()> {
+        if reserved == 0 {
+            // Also catches a direct connection switching to relay after Receive.
+            self.reserve(path, len)?;
+        } else if reserved != len {
+            // Only a validated header can release excess table credit. Failed
+            // transfers still consume the bytes authorized for this stream.
+            ensure!(len <= reserved, "transfer exceeds reservation");
+            self.relay_bytes
+                .fetch_sub(u64::from(reserved - len), Relaxed);
+        }
+        let len = u64::from(len);
         match kind {
             Kind::Manifest | Kind::Input => self.input = self.input.saturating_add(len),
             Kind::Table | Kind::Output => self.output = self.output.saturating_add(len),
@@ -111,22 +161,101 @@ impl Traffic {
     }
 
     pub async fn send(&mut self, link: &mut Link, credit: Credit, data: &[u8]) -> Result<()> {
-        let chunk = Chunk::new(data);
-        self.charge(link, credit.kind, chunk.len)?;
-        let header = credit.header(link.epoch, chunk);
-        timeout(STREAM_BUDGET, async {
-            let _slot = link.control.peer.credited(credit.kind).await?;
-            let mut stream = link.conn.open_uni().await?;
-            credit.kind.class().apply(&stream)?;
-            wire::write_bulk_header(&mut stream, &header).await?;
-            stream.write_all(data).await?;
-            stream.finish()?;
-            ensure!(matches!(
-                link.recv().await?.1,
-                Message::DataAck{transfer,hash,status:0} if transfer == header.transfer_id && hash == chunk.sha256
-            ),"missing transfer acknowledgement");
-            Ok(())
-        }).await?
+        self.send_window(
+            link,
+            credit.scope,
+            credit.kind,
+            credit.request,
+            &[credit.index],
+            |_| Ok(data),
+        )
+        .await
+    }
+
+    /// Open streams in request order, then drain their individual receipts in
+    /// that order. Never wait for another shared slot while holding one: UI
+    /// traffic can reduce the effective window down to a single stream.
+    pub async fn send_window<'a>(
+        &mut self,
+        link: &mut Link,
+        scope: Scope,
+        kind: Kind,
+        request: u64,
+        mut indices: &[u32],
+        mut payload: impl FnMut(u32) -> Result<&'a [u8]>,
+    ) -> Result<()> {
+        ensure!(
+            (1..=INPUT_WINDOW).contains(&indices.len()),
+            "invalid credit window"
+        );
+        while !indices.is_empty() {
+            let sent = timeout(STREAM_BUDGET, async {
+                let mut pending = Vec::with_capacity(indices.len());
+                for &index in indices {
+                    let slot = if pending.is_empty() {
+                        link.control.peer.credited(kind).await?
+                    } else if let Ok(slot) = link.control.peer.acquire(kind.class()) {
+                        slot
+                    } else {
+                        break;
+                    };
+                    let mut stream = link.conn.open_uni().await?;
+                    kind.class().apply(&stream)?;
+                    // Recheck offer authority after any wait for capacity.
+                    let data = payload(index)?;
+                    let chunk = Chunk::new(data);
+                    self.charge(endpoint::path(&link.conn).0, kind, chunk.len, 0)?;
+                    let header = scope.at(kind, index, request).header(link.epoch, chunk);
+                    wire::write_bulk_header(&mut stream, &header).await?;
+                    stream.write_all(data).await?;
+                    stream.finish()?;
+                    pending.push((slot, header.transfer_id, chunk.sha256));
+                }
+                let sent = pending.len();
+                for (_slot, id, digest) in pending {
+                    ensure!(
+                        matches!(
+                            link.recv().await?.1,
+                            Message::DataAck { transfer, hash, status: 0 }
+                                if transfer == id && hash == digest
+                        ),
+                        "missing transfer acknowledgement"
+                    );
+                }
+                Ok::<_, anyhow::Error>(sent)
+            })
+            .await??;
+            indices = &indices[sent..];
+        }
+        Ok(())
+    }
+
+    /// Reserve return traffic *before* granting credit, even when multiple
+    /// workers finish at once. The table size is unknown until its header.
+    pub async fn receive_result(
+        &mut self,
+        link: &Link,
+        scope: Scope,
+        index: u32,
+        expected: Expected,
+    ) -> Result<Vec<u8>> {
+        let (kind, limit) = match &expected {
+            Expected::Descriptor(..) => (Kind::Table, wire::MAX_BULK_NODE),
+            Expected::Chunk(chunk) => (Kind::Output, chunk.len),
+        };
+        let attempt = scope.attempt.context("missing result attempt")?;
+        let ordinal = scope.ordinal.context("missing result ordinal")?;
+        let reserved = self.reserve(endpoint::path(&link.conn).0, limit)?;
+        let seq = link
+            .send(Message::Receive {
+                attempt,
+                ordinal,
+                kind,
+                indices: vec![index],
+            })
+            .await?;
+        self.receive_reserved(link, scope.at(kind, index, seq), expected, reserved)
+            .await
     }
 
     pub async fn receive(
@@ -134,6 +263,16 @@ impl Traffic {
         link: &Link,
         credit: Credit,
         expected: Expected,
+    ) -> Result<Vec<u8>> {
+        self.receive_reserved(link, credit, expected, 0).await
+    }
+
+    async fn receive_reserved(
+        &mut self,
+        link: &Link,
+        credit: Credit,
+        expected: Expected,
+        reserved: u32,
     ) -> Result<Vec<u8>> {
         timeout(STREAM_BUDGET, async {
             let _slot = link.control.peer.credited(credit.kind).await?;
@@ -159,7 +298,12 @@ impl Traffic {
                 header == credit.header(link.epoch, chunk),
                 "unsolicited transfer"
             );
-            self.charge(link, credit.kind, chunk.len)?;
+            self.charge(
+                endpoint::path(&link.conn).0,
+                credit.kind,
+                chunk.len,
+                reserved,
+            )?;
             let data = stream.read_to_end(chunk.len as usize).await?;
             chunk.check(&data)?;
             link.send(Message::DataAck {
@@ -183,15 +327,12 @@ pub(crate) enum Expected {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn credited_transfers_wait_for_preview_and_playback_slots() -> Result<()> {
+    async fn links() -> Result<(iroh::Endpoint, iroh::Endpoint, Link, Link)> {
         use crate::{
             channels::{ChannelLimiter, loopback},
             link::Hello,
         };
-        use futures_lite::future::poll_once;
-        use std::sync::Arc;
-        let (_a, _b, client, server) = loopback().await?;
+        let (local, remote, client, server) = loopback().await?;
         let left = Arc::new(ChannelLimiter::default());
         let right = Arc::new(ChannelLimiter::default());
         let mut a = Hello::new(client.clone(), true, left.render(&client)?).await?;
@@ -205,8 +346,15 @@ mod tests {
             .await?;
         let mut b = Hello::new(server.clone(), false, right.render(&server)?).await?;
         b.reader.recv(&mut b.recv).await?;
-        let mut tx = a.finish(1);
-        let rx = b.finish(1);
+        Ok((local, remote, a.finish(1), b.finish(1)))
+    }
+
+    #[tokio::test]
+    async fn credited_transfers_wait_for_preview_and_playback_slots() -> Result<()> {
+        use futures_lite::future::poll_once;
+        let (_a, _b, mut tx, rx) = links().await?;
+        let (client, server) = (tx.conn.clone(), rx.conn.clone());
+        let (left, right) = (tx.control.peer.clone(), rx.control.peer.clone());
         let mut sender = Traffic::default();
         let mut receiver = Traffic::default();
         let scope = Scope {
@@ -251,6 +399,82 @@ mod tests {
             assert_eq!(received, data);
             assert!(client.close_reason().is_none() && server.close_reason().is_none());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sparse_window_pipelines_streams_but_requires_each_receipt() -> Result<()> {
+        let (_a, _b, mut tx, rx) = links().await?;
+        let mut sender = Traffic::default();
+        let scope = Scope {
+            run: [1; 16],
+            offer: [2; 16],
+            attempt: None,
+            ordinal: None,
+        };
+        let indices = [2, 4, 5, 8];
+        let data: &[u8] = b"same hash, different credits";
+        for request in [1, 2] {
+            let send =
+                sender.send_window(&mut tx, scope, Kind::Input, request, &indices, |_| Ok(data));
+            let receive = async {
+                // Withhold every ACK until the full window has arrived.
+                let mut pending = Vec::new();
+                for index in indices {
+                    let mut stream = rx.conn.accept_uni().await?;
+                    let header = wire::read_bulk_header(&mut stream).await?;
+                    let credit = scope.at(Kind::Input, index, request);
+                    assert_eq!(header, credit.header(rx.epoch, Chunk::new(data)));
+                    assert_eq!(stream.read_to_end(data.len()).await?, data);
+                    pending.push(header);
+                }
+                if request == 2 {
+                    pending.swap(0, 1);
+                    pending.truncate(1);
+                }
+                for header in pending {
+                    rx.send(Message::DataAck {
+                        transfer: header.transfer_id,
+                        hash: header.sha256,
+                        status: 0,
+                    })
+                    .await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let (sent, received) =
+                timeout(crate::link::HELLO, async { tokio::join!(send, receive) }).await?;
+            received?;
+            if request == 1 {
+                sent?;
+            } else {
+                assert!(sent.is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn relay_credit_is_shared_by_staging_and_returns_and_survives_retries() -> Result<()> {
+        let counter = Arc::new(AtomicU64::new(MAX_RELAY_BYTES - 128));
+        let lane = || Traffic {
+            relay_bytes: counter.clone(),
+            ..Default::default()
+        };
+        let mut staging = lane();
+        let mut returning = lane();
+        staging.charge("relay", Kind::Manifest, 8, 0)?;
+        staging.charge("unknown", Kind::Input, 24, 0)?;
+        let table = returning.reserve("relay", 64)?;
+        assert!(staging.charge("relay", Kind::Input, 33, 0).is_err());
+        returning.charge("relay", Kind::Table, 16, table)?;
+        let output = returning.reserve("relay", 80)?;
+        returning.charge("relay", Kind::Output, 80, output)?;
+        assert_eq!((staging.input, returning.output), (32, 96));
+        let retry = lane();
+        assert!(retry.reserve("relay", 1).unwrap_err().is::<RelayBudget>());
+        assert_eq!(retry.reserve("direct", 100)?, 0);
+        assert_eq!(counter.load(Relaxed), MAX_RELAY_BYTES);
         Ok(())
     }
 

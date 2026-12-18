@@ -1,7 +1,8 @@
 //! Local, owner-only broker boundary. The actor streams an exact copy and
 //! receives bytes by ordinal. Neither endpoint accepts user output paths.
+use crate::actor::CloudPermit;
 use anyhow::{Context, Result, bail, ensure};
-use ba_commands::handlers::jobs;
+use ba_commands::handlers::{jobs, script};
 use ba_farm::{
     Hash, Id, MAX_IMAGE, Unit,
     broker::{Event, Home, RunHandle},
@@ -16,8 +17,10 @@ use ba_protocol::{
 use ba_supervisor::{durable, farm};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
+    cell::RefCell,
     fs,
     io::{Read, Write},
+    marker::PhantomData,
     net::Shutdown,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
@@ -30,6 +33,58 @@ const REQUEST_LIMIT: usize = 1 << 20;
 const INITIAL: Duration = Duration::from_secs(10);
 const RENDER: Duration = Duration::from_secs(620);
 
+thread_local! {
+    static CLOUD: RefCell<Option<CloudPermit>> = const { RefCell::new(None) };
+}
+
+/// Both actor and replica threads outlive the request. Restore the previous
+/// scope on every exit, including an unused permit (cache hit or rejection).
+#[must_use]
+pub(crate) struct CloudScope {
+    previous: Option<CloudPermit>,
+    // The guard must be dropped on the thread that installed it.
+    _thread: PhantomData<*const ()>,
+}
+
+impl Drop for CloudScope {
+    fn drop(&mut self) {
+        CLOUD.set(self.previous.take());
+    }
+}
+
+impl CloudPermit {
+    pub(crate) fn enter(permit: Option<Self>) -> CloudScope {
+        CloudScope {
+            previous: CLOUD.replace(permit),
+            _thread: PhantomData,
+        }
+    }
+
+    pub(crate) fn current() -> Option<Self> {
+        CLOUD
+            .with_borrow(Clone::clone)
+            .filter(|_| !script::in_script())
+    }
+}
+
+fn cloud_sequence(spec: &RunSpec) -> bool {
+    spec.recipe.product == Product::Sequence && spec.worker.is_none() && spec.job.is_none()
+}
+
+// A cloud-only session has no LAN generation to bind it to the actor's
+// config, state and runtime roots. Send that binding explicitly instead.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopedPermit {
+    scope: Hash,
+    operation: CloudPermit,
+}
+
+enum Admission {
+    Lan(Id),
+    Cloud(CloudPermit),
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Open {
@@ -41,7 +96,9 @@ enum Open {
         #[serde(default)]
         actor: Option<Actor>,
         spec: RunSpec,
-        generation: Id,
+        generation: Option<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permit: Option<Box<ScopedPermit>>,
         bytes: u64,
     },
     LocalOnly {
@@ -236,7 +293,7 @@ impl Drop for Listener {
 }
 
 fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
-    let (actor, spec, generation, size) = match read::<Open>(&mut s)? {
+    let (actor, spec, generation, permit, size) = match read::<Open>(&mut s)? {
         Open::Workers { session, scope } => {
             let names = super::names(root)?;
             ensure!(names.scope() == scope, "foreign broker");
@@ -254,13 +311,22 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
             actor,
             spec,
             generation,
+            permit,
             bytes,
-        } => (actor, spec, generation, bytes),
+        } => (actor, spec, generation, permit, bytes),
     };
+    let names = super::names(root)?;
     ensure!(
-        super::names(root)?.lookup(&spec.session)? == Some(generation),
+        names.lookup(&spec.session)? == generation,
         "stale generation"
     );
+    let admission = if let Some(permit) = permit {
+        ensure!(permit.scope == names.scope(), "foreign broker");
+        ensure!(cloud_sequence(&spec), "invalid cloud operation");
+        Admission::Cloud(permit.operation)
+    } else {
+        Admission::Lan(generation.context("missing generation")?)
+    };
     let direct = spec.worker.is_some();
     if let Some(id) = &spec.worker
         && spec.calibration == ba_protocol::farm::Calibration::Strict
@@ -271,7 +337,14 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
             &Reply::Refused(serde_json::json!({"reason":"strict_requires_home_comparison"})),
         );
     }
-    if !compatible(home, actor, spec.recipe.device) || !home.can_start(generation, &spec) {
+    if !compatible(home, actor, spec.recipe.device) {
+        return write(&mut s, &Reply::Local);
+    }
+    let ready = match &admission {
+        Admission::Cloud(p) => home.can_start_cloud(&spec.session, p.id(), &spec),
+        Admission::Lan(id) => home.can_start(*id, &spec),
+    };
+    if !ready {
         return write(&mut s, &Reply::Local);
     }
     let available = home.available_bytes()?;
@@ -288,7 +361,11 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
         return write(&mut s, &Reply::Local);
     };
     write(&mut s, &Reply::Upload)?;
-    let Some(mut run) = home.start_stream(spec, generation, size, &mut s)? else {
+    let run = match admission {
+        Admission::Cloud(p) => home.start_cloud_stream(spec, generation, p.id(), size, &mut s)?,
+        Admission::Lan(id) => home.start_stream(spec, id, size, &mut s)?,
+    };
+    let Some(mut run) = run else {
         return write(&mut s, &Reply::Local);
     };
     drop(upload);
@@ -386,6 +463,28 @@ pub(super) struct Client {
     pub session: String,
 }
 
+impl Client {
+    fn admission(&self, spec: &RunSpec) -> Result<(Option<Id>, Option<ScopedPermit>)> {
+        let names = super::names(&self.root)?;
+        let generation = names.lookup(&self.session)?;
+        // Take once here; the broker independently consumes the operation
+        // atomically at run start and checks the document and selected peers.
+        let permit = if cloud_sequence(spec) && !script::in_script() {
+            CLOUD.take().map(|operation| ScopedPermit {
+                scope: names.scope(),
+                operation,
+            })
+        } else {
+            None
+        };
+        ensure!(
+            generation.is_some() || permit.is_some(),
+            "session not granted"
+        );
+        Ok((generation, permit))
+    }
+}
+
 fn failed(error: impl std::fmt::Display) -> CommandError {
     if jobs::is_cancelled() {
         CommandError::new(ErrorCode::JobCancelled, "Render cancelled")
@@ -440,6 +539,11 @@ impl FarmClient for Client {
     }
 
     fn ineligible(&self, _: &str, product: Product) -> Option<&'static str> {
+        // Private participants need not appear in either the LAN name
+        // index or the last published snapshot. The live broker decides.
+        if product == Product::Sequence && CloudPermit::current().is_some() {
+            return None;
+        }
         if !matches!(
             super::names(&self.root).and_then(|n| n.lookup(&self.session)),
             Ok(Some(_))
@@ -466,16 +570,6 @@ impl FarmClient for Client {
         scene: &[u8],
         lane: &mut dyn RenderLane,
     ) -> Result<Outcome, CommandError> {
-        let Ok(Some(generation)) = super::names(&self.root).and_then(|n| n.lookup(&self.session))
-        else {
-            return Ok(Outcome::Local("session_not_granted"));
-        };
-        let Ok(actor) = Actor::current(spec.recipe.device) else {
-            return Ok(Outcome::Local("no_compatible_worker"));
-        };
-        let Ok(mut socket) = connect(&farm::session_path(&self.root)) else {
-            return Ok(Outcome::Local("broker_offline"));
-        };
         let direct = spec.worker.is_some();
         let mut spec = spec.clone();
         spec.session.clone_from(&self.session);
@@ -484,11 +578,21 @@ impl FarmClient for Client {
         if spec.job.as_deref() == Some("render") {
             spec.job = None;
         }
+        let Ok((generation, permit)) = self.admission(&spec) else {
+            return Ok(Outcome::Local("session_not_granted"));
+        };
+        let Ok(actor) = Actor::current(spec.recipe.device) else {
+            return Ok(Outcome::Local("no_compatible_worker"));
+        };
+        let Ok(mut socket) = connect(&farm::session_path(&self.root)) else {
+            return Ok(Outcome::Local("broker_offline"));
+        };
         let total = spec.frames.len() as i32;
         let open = Open::Start {
             actor: Some(actor),
             spec,
             generation,
+            permit: permit.map(Box::new),
             bytes: scene.len() as u64,
         };
         write(&mut socket, &open).map_err(failed)?;
@@ -612,6 +716,61 @@ fn snapshot_ineligible(root: &Path, product: Product) -> Option<&'static str> {
         }
     }
     Some(reason)
+}
+
+#[test]
+fn cloud_only_admission_is_private_to_one_synchronous_sequence() {
+    let root = tempfile::tempdir().unwrap();
+    let client = Client {
+        root: root.path().into(),
+        session: "film".into(),
+    };
+    let mut spec = RunSpec {
+        session: client.session.clone(),
+        recipe: ba_protocol::farm::Recipe {
+            product: Product::Sequence,
+            device: ba_farm::Device::Cpu,
+            width: 512,
+            height: 512,
+            percentage: 100,
+            samples: 1,
+        },
+        worker: None,
+        job: None,
+        frames: vec![1, 2],
+        calibration: Default::default(),
+        chunk_size: 1,
+    };
+    let id = "0123456789abcdef".repeat(2);
+    let _request = CloudPermit::enter(Some(CloudPermit::try_from(id.clone()).unwrap()));
+    // No public roster or named LAN grant; a replica's local session is "render".
+    assert_eq!(client.ineligible("render", Product::Sequence), None);
+    assert!(!client.available("render"));
+    assert!(matches!(client.roster(), Err("session_not_granted")));
+    thread::spawn(|| assert!(CloudPermit::current().is_none()))
+        .join()
+        .unwrap();
+    {
+        let _nested = CloudPermit::enter(None);
+        assert!(client.admission(&spec).is_err());
+    }
+    spec.worker = Some("pinned".into());
+    assert!(client.admission(&spec).is_err());
+    spec.worker = None;
+    spec.job = Some("job".into());
+    assert!(client.admission(&spec).is_err());
+    spec.job = None;
+    spec.recipe.product = Product::Tile;
+    assert!(client.admission(&spec).is_err());
+    spec.recipe.product = Product::Sequence;
+    let (generation, permit) = client.admission(&spec).unwrap();
+    assert!(generation.is_none());
+    assert!(permit.unwrap().operation.id() == id);
+    assert!(client.admission(&spec).is_err());
+    assert_eq!(
+        client.ineligible("film", Product::Sequence),
+        Some("session_not_granted")
+    );
 }
 
 #[test]

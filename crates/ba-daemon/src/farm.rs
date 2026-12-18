@@ -231,32 +231,75 @@ impl Policy {
 }
 
 #[cfg(target_os = "linux")]
-fn single_card(dir: &Path) -> bool {
-    fs::read_dir(dir)
-        .is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_))) && entries.next().is_none())
+fn single_card(dir: &Path) -> Option<u32> {
+    let mut entries = fs::read_dir(dir).ok()?;
+    let card = entries.next()?.ok()?;
+    if entries.next().is_some() || !card.file_type().ok()?.is_dir() {
+        return None;
+    }
+    let info = fs::read_to_string(card.path().join("information")).ok()?;
+    let mut fields = info.lines().filter_map(|s| s.strip_prefix("Device Minor:"));
+    let field = fields.next()?.trim();
+    let minor: u32 = field.parse().ok()?;
+    (minor < 254 && field == minor.to_string() && fields.next().is_none()).then_some(minor)
+}
+
+// A container can have just one assigned GPU whose kernel minor is not
+// zero. This probe selects candidates only; the sandbox verifies the full
+// device topology again before a worker can advertise credit.
+#[cfg(target_os = "linux")]
+fn assigned_gpu() -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+    if std::env::var(platform::ENV_GPU_DEVICE_PROBE).is_ok_and(|v| v.trim() == "none") {
+        return false;
+    }
+    let Some(minor) = single_card(Path::new("/proc/driver/nvidia/gpus")) else {
+        return false;
+    };
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(format!("/dev/nvidia{minor}"))
+        .and_then(|file| file.metadata())
+        .is_ok_and(|meta| {
+            meta.file_type().is_char_device()
+                && libc::major(meta.rdev()) == 195
+                && libc::minor(meta.rdev()) == minor
+        })
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_detection_requires_exactly_one_card() {
     let root = tempfile::tempdir().unwrap();
-    assert!(!single_card(root.path()));
+    assert_eq!(single_card(root.path()), None);
     fs::create_dir(root.path().join("card0")).unwrap();
-    assert!(single_card(root.path()));
+    let info = root.path().join("card0/information");
+    fs::write(&info, "Device Minor:  7\n").unwrap();
+    assert_eq!(single_card(root.path()), Some(7));
+    for malformed in [
+        "",
+        "Device Minor: 255\n",
+        "Device Minor: 0\nDevice Minor: 7\n",
+    ] {
+        fs::write(&info, malformed).unwrap();
+        assert_eq!(single_card(root.path()), None);
+    }
+    fs::write(info, "Device Minor: 0\n").unwrap();
     fs::create_dir(root.path().join("card1")).unwrap();
-    assert!(!single_card(root.path()));
+    assert_eq!(single_card(root.path()), None);
 }
 
 fn platform_gpus() -> Vec<Device> {
+    #[cfg(not(target_os = "linux"))]
     if platform::usable_gpu_device().is_none() {
         return vec![];
     }
     // Try only platform candidates. A driver file or OS is never proof
     // of availability: each worker must pass its own exact-device probe.
     #[cfg(target_os = "linux")]
-    let gpu = if Path::new("/dev/nvidia0").exists()
-        && single_card(Path::new("/proc/driver/nvidia/gpus"))
-    {
+    let gpu = if assigned_gpu() {
         &[Device::Optix, Device::Cuda][..]
     } else {
         &[]
@@ -364,6 +407,45 @@ fn host(
     }
 }
 
+// A LAN-only address book (e.g. while the relay is still connecting)
+// is not a usable rendezvous for a rented worker. The network has already
+// filtered the routes against the configured relay map.
+fn cloud_route(network: Network, addr: &ba_farm::iroh::EndpointAddr) -> bool {
+    if network.loopback {
+        addr.ip_addrs()
+            .any(|a| a.ip().is_loopback() && a.port() != 0)
+    } else {
+        network.relay && addr.relay_urls().next().is_some()
+    }
+}
+
+fn invite(
+    home: &Home,
+    root: &Path,
+    network: Network,
+    addr: ba_farm::iroh::EndpointAddr,
+    session: &str,
+    lifetime_s: u64,
+) -> Result<Reply> {
+    ensure!(cloud_route(network, &addr), "no cloud route available");
+    let document = farm::grant(root, session)?;
+    let (id, token) = home.invite(session, document, addr, lifetime_s)?;
+    if let Err(error) = admin::enabled(true) {
+        let _ = home.revoke(&id);
+        return Err(error);
+    }
+    Ok(Reply::Invitation { id, token })
+}
+
+fn permit(home: &Home, root: &Path, session: &str, invites: &[String]) -> Result<Reply> {
+    let document = farm::generation(root, session)?.context("missing document generation")?;
+    Ok(Reply::Permit(home.permit(session, document, invites)?))
+}
+
+fn document_check(root: PathBuf) -> impl Fn(&str, ba_farm::Id) -> bool {
+    move |name, document| matches!(farm::generation(&root, name), Ok(Some(current)) if current == document)
+}
+
 /// Latch a validated sibling version until all existing work has committed.
 /// Both the broker clock and the pre-admission checks share this decision.
 struct Upgrade {
@@ -440,6 +522,50 @@ struct Broker {
     requests: mpsc::Receiver<admin::Request>,
 }
 
+fn worker_launcher(
+    root: &Path,
+    state: &Path,
+    config: BaConfig,
+    device: Device,
+) -> Result<launcher::Launcher> {
+    Ok(launcher::Launcher {
+        #[cfg(target_os = "macos")]
+        pool: Default::default(),
+        exe: std::env::current_exe()?.canonicalize()?,
+        ready: Default::default(),
+        demand: farm::demand_file(root)?,
+        config,
+        state: state.to_owned(),
+        device,
+        running: Default::default(),
+    })
+}
+
+async fn bind_worker(
+    trust: Trust,
+    policy: &Policy,
+    cache: PathBuf,
+    launcher: launcher::Launcher,
+) -> Result<Worker<launcher::Launcher>> {
+    #[cfg(windows)]
+    let runtime_bytes = ba_farm::sandbox::windows::runtime_bytes(
+        blender_sys::loaded_lib_path().parent().context("runtime")?,
+    )?;
+    #[cfg(not(windows))]
+    let runtime_bytes = 0;
+    let device = launcher.device;
+    Ok(Worker::bind(
+        trust,
+        policy.network(),
+        cache,
+        launcher::cohort(device, policy.mixed(device))?,
+        launcher,
+    )
+    .await?
+    .with_runtime_bytes(runtime_bytes)
+    .with_scene_quota(policy.max_scene_bytes))
+}
+
 impl Broker {
     async fn home(mut self, trust: Trust, cap: Hash) -> Result<bool> {
         let upgrade = self.upgrade.clone();
@@ -456,18 +582,14 @@ impl Broker {
             .with_generation_check(
                 move |name, generation| matches!(names.lookup(name),Ok(Some(g)) if g==generation),
             )
+            .with_document_check(document_check(self.root.clone()))
             .with_upgrade_check(move || upgrade.pending())
             .with_decoder(launcher::decode);
         let reads = self
             .policy
             .watch_service(self.root.clone(), ba_farm::watch::Peers::home(home.clone()))?;
-        let server = listen(
-            &home,
-            self.policy.network(),
-            &self.state.join("home.port"),
-            reads.clone(),
-        )
-        .await?;
+        let network = self.policy.network();
+        let server = listen(&home, network, &self.state.join("home.port"), reads.clone()).await?;
         reads.proxy(server.endpoint(), self.policy.peer_names)?;
         let sessions = ipc::Listener::bind(farm::session_path(&self.root), cap)?;
         sessions.sessions(self.root.clone(), home.clone());
@@ -475,10 +597,11 @@ impl Broker {
         respond_ready(self.activate)?;
         let mut draining = false;
         let mut clock = interval(Duration::from_secs(1));
-        let grace = Instant::now() + Duration::from_secs(30);
+        let mut grace = Instant::now() + Duration::from_secs(30);
         loop {
             let request = tokio::select! {
                 _ = clock.tick() => {
+                    home.expire_invites();
                     if !home.active() && Instant::now() >= grace { break; }
                     None
                 }
@@ -497,6 +620,21 @@ impl Broker {
             let mut stopping = false;
             if let Some(mut request) = request {
                 let result = match &request.action {
+                    Admin::Invite {
+                        session,
+                        lifetime_s,
+                        loopback,
+                    } if *loopback == network.loopback => server.address().and_then(|addr| {
+                        let reply = invite(&home, &self.root, network, addr, session, *lifetime_s)?;
+                        // The initial activation grace no longer applies once a
+                        // short-lived cloud grant has been issued.
+                        grace = Instant::now();
+                        Ok(reply)
+                    }),
+                    Admin::Inspect { id } => Ok(Reply::State(home.invite_state(id).into())),
+                    Admin::Permit { session, invites } => {
+                        permit(&home, &self.root, session, invites)
+                    }
                     Admin::Host { session, worker } => server
                         .address()
                         .and_then(|addr| host(&home, &self.root, addr, session, worker)),
@@ -546,44 +684,20 @@ impl Broker {
         let device = devices.next().context("no farm device")?;
         scratch::sweep(&self.state);
         let cache = self.state.join("cache");
-        let launcher = launcher::Launcher {
-            #[cfg(target_os = "macos")]
-            pool: Default::default(),
-            exe: std::env::current_exe()?.canonicalize()?,
-            ready: Default::default(),
-            demand: farm::demand_file(&self.root)?,
-            config: cfg,
-            state: self.state.clone(),
-            device,
-            running: Default::default(),
-        };
+        let launcher = worker_launcher(&self.root, &self.state, cfg, device)?;
         #[cfg(target_os = "macos")]
         let intervals = launcher.pool.history.clone();
-        #[cfg(windows)]
-        let runtime_bytes = ba_farm::sandbox::windows::runtime_bytes(
-            blender_sys::loaded_lib_path().parent().context("runtime")?,
-        )?;
-        #[cfg(not(windows))]
-        let runtime_bytes = 0;
         let mut worker = Arc::new(
-            Worker::bind(
-                trust,
-                self.policy.network(),
-                cache,
-                launcher::cohort(device, self.policy.mixed(device))?,
-                launcher,
-            )
-            .await?
-            .with_upgrade_check(move || upgrade.pending())
-            .with_hostname(
-                hostname::get()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-            )
-            .with_runtime_bytes(runtime_bytes)
-            .with_scene_quota(self.policy.max_scene_bytes)
-            .with_probe_retry(devices.len() > 0),
+            bind_worker(trust, &self.policy, cache, launcher)
+                .await?
+                .with_upgrade_check(move || upgrade.pending())
+                .with_hostname(
+                    hostname::get()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+                .with_probe_retry(devices.len() > 0),
         );
         let reads = self
             .policy
@@ -668,7 +782,10 @@ impl Broker {
                         next = Instant::now();
                         Reply::Ok
                     }
-                    Admin::Join { ticket } if attempts.is_empty() || !worker.is_paired() => {
+                    Admin::Join { ticket }
+                        if ticket.trim().starts_with(ba_farm::invite::KIND)
+                            && (attempts.is_empty() || !worker.is_paired()) =>
+                    {
                         // A pending resume can only be dialing, never rendering.
                         if !attempts.is_empty() {
                             attempts.shutdown().await;
@@ -738,6 +855,99 @@ impl Broker {
     }
 }
 
+fn broker_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(3)
+        .max_blocking_threads(16)
+        .enable_all()
+        .build()
+}
+
+fn broker_lock(private: &Path) -> Result<fs::File> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .owner_only()
+        .open(private.join("broker.lock"))?;
+    lock.try_lock()
+        .context(Permanent("broker already running"))?;
+    Ok(lock)
+}
+
+/// Only the CLI holds the write end after bootstrap. A detached OS thread,
+/// rather than a Tokio blocking task, lets a revoked worker exit while its
+/// parent is still waiting. EOF, error or unexpected bytes all end the lease.
+fn parent_closed(
+    mut input: impl Read + Send + 'static,
+) -> std::io::Result<tokio::sync::oneshot::Receiver<()>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().spawn(move || {
+        let _ = input.read_exact(&mut [0]);
+        let _ = tx.send(());
+    })?;
+    Ok(rx)
+}
+
+fn disposable_trust() -> Result<(tempfile::TempDir, Trust)> {
+    let dir = tempfile::tempdir()?;
+    let trust = Trust::open(dir.path(), Role::Worker)?;
+    // This private temporary store has no restart path. Unlink the key
+    // before dialing so even an unclean machine stop cannot resume it.
+    fs::remove_file(dir.path().join("identity.key"))?;
+    Ok((dir, trust))
+}
+
+/// A single foreground cloud connection. No admin listener, watch router,
+/// durable worker identity, login service, upgrade handoff or retry loop.
+fn ephemeral() -> Result<()> {
+    let ticket = admin::read_ticket()?;
+    ensure!(ticket.starts_with("bkt1_"), "expected a cloud invitation");
+    let mut parent = parent_closed(std::io::stdin())?;
+    let root = platform::runtime_dir();
+    let _lock = broker_lock(&farm::private_dir(&root)?)?;
+    let mut policy = Policy::load(&trust_dir()?)?;
+    // The explicit disposable invocation opts in to dialing a relay. Never
+    // publish discovery information or expand an isolated loopback domain.
+    policy.mdns = false;
+    policy.relay = !policy.loopback;
+    let config = BaConfig::load()?;
+    let device = policy
+        .devices(&config)?
+        .into_iter()
+        .next()
+        .context("no farm device")?;
+    ensure!(
+        ba_farm::sandbox::available(device),
+        "no verified worker sandbox"
+    );
+    let (_identity, trust) = disposable_trust()?;
+    let state = state_dir()?;
+    let cache = tempfile::Builder::new()
+        .prefix("cloud-")
+        .tempdir_in(&state)?;
+    let launcher = worker_launcher(&root, &state, config, device)?;
+    let rt = broker_runtime()?;
+    let result = rt.block_on(async {
+        let worker = tokio::select! {
+            _ = &mut parent => return Ok(()),
+            bound = bind_worker(trust, &policy, cache.path().to_owned(), launcher) => bound?,
+        };
+        let result = tokio::select! {
+            _ = parent => Ok(()),
+            result = async {
+                let session = worker.connect(Some(&ticket)).await?;
+                drop(ticket);
+                worker.serve(session).await
+            } => result,
+        };
+        tokio::time::timeout(Duration::from_secs(3), worker.shutdown()).await??;
+        result
+    });
+    rt.shutdown_timeout(Duration::from_secs(2));
+    result
+}
+
 fn run(role: Role, activate: bool, options: BrokerOptions, upgrade: Arc<Upgrade>) -> Result<bool> {
     // An installed login service can outlive its final revocation. In that
     // state even an explicit --resume must not open endpoints or read keys.
@@ -748,15 +958,7 @@ fn run(role: Role, activate: bool, options: BrokerOptions, upgrade: Arc<Upgrade>
     }
     let root = platform::runtime_dir();
     let private = farm::prepare_endpoints(&root)?;
-    let _lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .owner_only()
-        .open(private.join("broker.lock"))?;
-    _lock
-        .try_lock()
-        .context(Permanent("broker already running"))?;
+    let _lock = broker_lock(&private)?;
     let dir = trust_dir().context(Permanent("invalid farm configuration directory"))?;
     let policy = Policy::load(&dir)
         .context(Permanent("invalid farm-policy.json"))?
@@ -791,11 +993,7 @@ fn run(role: Role, activate: bool, options: BrokerOptions, upgrade: Arc<Upgrade>
         activate,
         requests: admin::accept(admin),
     };
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(3)
-        .max_blocking_threads(16)
-        .enable_all()
-        .build()?;
+    let rt = broker_runtime()?;
     let result = match role {
         Role::Home => rt.block_on(broker.home(trust, session_cap)),
         Role::Worker => rt.block_on(broker.worker(trust)),
@@ -853,6 +1051,7 @@ fn supervise(mode: &str, activate: bool, flags: &[String]) -> Result<()> {
             running.replacement().unwrap_or_else(|| original.clone())
         };
         let mut command = std::process::Command::new(exe);
+        admin::scrub(&mut command);
         command
             .args([mode, "--supervised", "--resume"])
             .creation_flags(0x0800_0000);
@@ -885,6 +1084,9 @@ pub fn entry() -> Result<()> {
         },
         [mode] if mode == "--farm-verify" => launcher::verify(),
         [mode, rest @ ..] if mode == "--farm-admin" => admin::run(rest),
+        [mode, flag] if mode == "--farm-worker" && flag == "--ephemeral" => {
+            ephemeral().map_err(|_| anyhow::anyhow!("disposable cloud worker stopped"))
+        }
         [mode, rest @ ..] if mode == "--farm-home" || mode == "--farm-worker" => {
             #[cfg(windows)]
             let (rest, supervised) = match rest {
@@ -932,6 +1134,7 @@ pub fn entry() -> Result<()> {
                 {
                     let target = upgrade.target.get().context("missing replacement")?;
                     let mut cmd = std::process::Command::new(target);
+                    admin::scrub(&mut cmd);
                     cmd.args([mode, "--resume"]).args(flags);
                     use std::os::unix::process::CommandExt;
                     return Err(cmd.exec().into());
@@ -941,6 +1144,100 @@ pub fn entry() -> Result<()> {
         }
         _ => bail!("invalid farm mode"),
     }
+}
+
+#[test]
+fn a_cloud_route_requires_explicit_policy_and_a_rendezvous() {
+    let id = ba_farm::iroh::SecretKey::from_bytes(&[1; 32]).public();
+    let lan = ba_farm::iroh::EndpointAddr::new(id).with_ip_addr(([192, 168, 1, 2], 9000).into());
+    let local = ba_farm::iroh::EndpointAddr::new(id).with_ip_addr(([127, 0, 0, 1], 9000).into());
+    let wan = lan
+        .clone()
+        .with_relay_url("https://relay.example.org".parse().unwrap());
+    let loopback = Network {
+        loopback: true,
+        ..Default::default()
+    };
+    let relay = Network {
+        relay: true,
+        ..Default::default()
+    };
+    assert!(!cloud_route(Network::default(), &wan));
+    assert!(!cloud_route(relay, &lan));
+    assert!(!cloud_route(loopback, &lan));
+    assert!(cloud_route(loopback, &local));
+    assert!(cloud_route(relay, &wan));
+}
+
+#[test]
+fn pending_cloud_invites_end_on_document_rotation_revoke_or_restart() -> Result<()> {
+    let dir = tempfile::tempdir_in(ba_test_support::test_root())?;
+    let root = dir.path();
+    let open = || -> Result<Home> {
+        Ok(Home::new(
+            Trust::open(&root.join("home"), Role::Home)?,
+            root.join("runs"),
+            vec![ba_farm::broker::Cohort {
+                abi: [1; 32],
+                device: Device::Cpu,
+                profile: [2; 32],
+            }],
+        )?
+        .with_document_check(document_check(root.to_owned())))
+    };
+    let home = open()?;
+    let addr =
+        ba_farm::iroh::EndpointAddr::new(home.id()).with_ip_addr(([127, 0, 0, 1], 9000).into());
+    let issue = || -> Result<String> {
+        let generation = farm::grant(root, "shot")?;
+        Ok(home.invite("shot", generation, addr.clone(), 60)?.0)
+    };
+    let first = issue()?;
+    assert_eq!(home.invite_state(&first), "pending");
+    assert!(permit(&home, root, "shot", std::slice::from_ref(&first)).is_err());
+    farm::rotate(root, "shot")?;
+    let second = issue()?;
+    home.expire_invites();
+    assert_eq!(home.invite_state(&first), "gone");
+    assert!(home.revoke(&second)?);
+    assert!(!home.active());
+    let third = issue()?;
+    drop(home);
+    let restarted = open()?;
+    assert_eq!(restarted.invite_state(&third), "gone");
+    assert!(!restarted.active());
+    Ok(())
+}
+
+#[test]
+fn a_disposable_identity_cannot_be_reopened_or_reused() -> Result<()> {
+    let (dir, first) = disposable_trust()?;
+    let id = first.id();
+    drop(first);
+    assert!(!dir.path().join("identity.key").exists());
+    assert!(Trust::open(dir.path(), Role::Worker).is_err());
+    let (_dir, second) = disposable_trust()?;
+    assert_ne!(second.id(), id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_killed_cli_or_an_extra_control_byte_ends_the_worker() -> Result<()> {
+    for extra in [false, true] {
+        let (reader, mut writer) = std::io::pipe()?;
+        let mut closed = parent_closed(reader)?;
+        assert!(matches!(
+            closed.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        if extra {
+            writer.write_all(b"x")?;
+        } else {
+            drop(writer);
+        }
+        tokio::time::timeout(Duration::from_secs(2), closed).await??;
+    }
+    Ok(())
 }
 
 #[test]

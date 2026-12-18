@@ -11,9 +11,9 @@ Two layers (tear's PRINCIPLES.md):
   codecs, the validator, diff algebra, imaging, config, the job queue, naming, edit invariants and the farm stores.
   The PR profile defaults to 100 cases (`PBT_PROFILE=nightly` for 1000); expensive native edit
   trials set their own counts.
-- **M-\***: model-based tests (`tear-host`, `tear/run.sh`) that open **real** `ba-daemon`
-  processes with in-process Blender per trial and drive them through seeded, shrinkable action
-  sequences over the real front doors (socket protocol, `ba` CLI, `ba mcp`). State is a small
+- **M-\***: model-based tests with seeded, shrinkable action sequences. The daemon models
+  (`tear-host`, `tear/run.sh`) open **real** `ba-daemon` processes with in-process Blender
+  per trial and drive the real front doors (socket protocol, `ba` CLI, `ba mcp`). State is a small
   reference model of what was done; Blender itself (through `script.run` reading `bpy.data`)
   is a second, independent oracle next to `scene.inspect` / `snapshot.diff`.
   **M-EDIT** drives the sessionless `ba-edit` library directly under `cargo test`, with a
@@ -23,6 +23,7 @@ Two layers (tear's PRINCIPLES.md):
   targets (200 cases/property, 100 histories and 100 full 20-step daemon trials; override with
   `LINT_CASES` and `MBT_RUNS`). The ordinary gate discovers both targets and the host.
   **M-FARM** runs in `cargo test` so that transport faults are delivered in a reproducible order.
+  **M-CLOUD** runs the broker and durable reservations in the Tear host itself.
 
 ## Platforms
 
@@ -448,7 +449,7 @@ Three workers pull from two independently granted sessions. A small reference ta
 membership, open attempts and expected pixels. The real broker selects the lane and ordinal,
 checks each fetch and commits canonical PNGs through its journal. Only delivery order, time
 and the pixel source are controlled: one logical tick per action, no sleep or timeout oracle.
-The test-only hooks are a dev dependency of this workspace. Real QUIC runs separately in
+The test-only hooks are enabled in this isolated workspace. Real QUIC runs separately in
 `crates/ba-farm/tests/loopback.rs`, and `tools/farm-smoke.sh target/release --stress` exercises the CLI.
 
 - **M-FARM-1** Host, join, revoke and reconnect cannot disclose a scene or lease to a peer
@@ -485,6 +486,32 @@ Run all four farm targets with `cargo test --manifest-path tear/Cargo.toml --loc
 The farm properties have fixed default seeds; `PBT_SEED` and Tear's printed replay token
 override them. Trials doing durable writes use bounded case/operation counts instead of the
 pure-code speed check, so storage latency does not determine correctness.
+
+### M-CLOUD: cloud farm lifecycle (`src/cloud_farm.rs`)
+
+Run `tear/run.sh --test cloud_farm --runs 20 --weight Finish=0` with the pinned Tear
+0.4.0 CLI. Each trial uses a private supervisor root, the production reservation store
+and an in-process `ba_farm::broker::Home`. The driver controls message delivery, elapsed
+time and the pixel source. Provider acknowledgements and terminal confirmations are
+test inputs; this model makes no provider requests and does not run Cycles or QUIC.
+
+- **M-CLOUD-1** Reopen the store after every action. Compare exact launch tags,
+  outstanding reservations, per-batch, hourly and cumulative limits, regressed clocks
+  and settled micro-USD against a two-slot account. Pending creates and unconfirmed
+  deletes still count. An ambiguous create costs at least the entire reservation.
+  `--plant-bug` drops a reservation write and must fail at `M-CLOUD-1@liabilities`.
+- **M-CLOUD-2** Reject pairing replay by either identity, a foreign resume, warming
+  workers, another session or document, expired and reused operations. Membership
+  alone never enables an ordinary render. Only the selected worker may fetch a
+  cloud sequence, even with another matching idle worker.
+- **M-CLOUD-3** Leave a real remote frame leased across steps. Return it, disconnect
+  and resume, or revoke mid-render. Fence stale transfers and duplicate completions.
+  Home must finish the remaining frames in bounded transitions; verify the decoded
+  pixels, unique ordinals, progress and remote contribution through the run journal.
+- **M-CLOUD-4** Advance across redemption, idle and hard deadlines, rotate the
+  supervisor document, reopen the broker with the same identity, or request teardown.
+  Reuse can extend warmth only up to the hard deadline. Finish settles all simulated
+  terminal confirmations and checks for surviving grants, reservations and journals.
 
 ### Daemon models (`tear/run.sh`)
 

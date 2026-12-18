@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "adapter": {
+    "origin": "https://gateway.example.com",
+    "auth": "bearer",
+    "quote": {
+      "path": "/v1/rates/{gpu}",
+      "gpu": "/sku",
+      "vram": "/vram_gb",
+      "price": "/hourly_micro_usd",
+      "unit": "micro_usd_per_hour"
+    },
+    "create": {
+      "path": "/v1/leases",
+      "body": {
+        "tag": "/tag",
+        "image": "/image",
+        "gpu": "/sku",
+        "disk_gb": "/disk_gb",
+        "private_env": { "map": "/secrets" },
+        "expiry": { "unix": "/expires_at" },
+        "budget": { "micro_usd": "/budget_micro_usd" }
+      },
+      "echo": { "gpu": "/sku" }
+    },
+    "list": { "path": "/v1/leases", "rows": "", "page": "complete" },
+    "status": "/v1/leases/{id}",
+    "terminate": { "method": "DELETE", "path": "/v1/leases/{id}" },
+    "resource": { "id": "/id", "tag": "/tag", "state": "/status", "terminal": ["deleted"] }
+  },
+  "presets": {
+    "render": {
+      "gpu": "render",
+      "vram_gb": 96,
+      "disk_gb": 80,
+      "max_usd_per_hour": "2.50"
+    }
+  },
+  "limits": {
+    "max_instances": 8,
+    "max_usd_per_hour": "20",
+    "max_total_usd": "50",
+    "idle_shutdown_s": 600,
+    "max_lifetime_s": 3600
+  }
+}
