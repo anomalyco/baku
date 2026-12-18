@@ -99,9 +99,14 @@ fn peer() {
         panic!("expected reusable lane")
     };
     assert!(matches!(task.scene, Scene::Patch(_)));
+    std::thread::sleep(Duration::from_millis(5));
     write_frame(
         &mut s,
-        &Message::Done(json!({"device":"fake"}), json!({"enabled":true})),
+        &Message::Done(
+            json!({"device":"fake","elapsed_ms":4.0,"queue_wait_ms":1.0,
+            "gpu_wait_ms":1.0,"eval_ms":1.0,"exec_ms":2.0}),
+            json!({"enabled":true}),
+        ),
     )
     .unwrap();
     assert!(matches!(next(&mut s), Request::Idle));
@@ -183,7 +188,12 @@ fn resync_progress_rejection_and_capacity_cross_the_private_protocol() {
             [("cache_hit".into(), 5, 1, 2), ("render".into(), 2, 2, 2)]
         );
         assert!(!state.scratch_dir.join(".render.blend").exists());
-        assert_eq!(run(&mut state, cfg).unwrap()["device"], "fake");
+        let receipt = run(&mut state, cfg).unwrap();
+        assert_eq!(receipt["device"], "fake");
+        assert_eq!(receipt["queue_wait_ms"], 1.0);
+        assert_eq!(receipt["exec_ms"], 2.0);
+        let elapsed = receipt["elapsed_ms"].as_f64().unwrap();
+        assert!((elapsed - receipt["eval_ms"].as_f64().unwrap() - 3.0).abs() < 0.01);
         let err = run(&mut state, cfg).unwrap_err();
         assert_eq!(err.code, ErrorCode::SessionCapacity, "{err:?}");
         assert!(err.code.is_retryable());

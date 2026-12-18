@@ -79,6 +79,8 @@ enum Era {
 }
 
 pub struct McpServer {
+    /// The request-local fork's wait in the session FIFO before daemon submission.
+    pub(crate) queue_wait: Duration,
     client: Option<Box<dyn RpcClient>>,
     tools: Arc<ToolIndex>,
     registry: Arc<ToolIndex>,
@@ -124,6 +126,7 @@ impl McpServer {
             registry: tools.clone(),
             tools,
             era: Era::Unselected,
+            queue_wait: Duration::ZERO,
             cancel: Cancellation::default(),
             protocol_version: DEFAULT_PROTOCOL_VERSION.to_string(),
             instructions: instructions(),
@@ -235,6 +238,7 @@ impl McpServer {
             registry: self.registry.clone(),
             tools: self.tools.clone(),
             era: Era::Modern,
+            queue_wait: Duration::ZERO,
             cancel,
             protocol_version: self.protocol_version.clone(),
             instructions: self.instructions.clone(),
@@ -758,7 +762,15 @@ impl McpServer {
                 &mut progress,
             );
             return Ok(match outcome {
-                Ok(reply) => {
+                Ok(mut reply) => {
+                    // Fold it in before making both structuredContent and its text copy.
+                    if ba_spec::specs::PHASE_COMMANDS.contains(&command.as_str())
+                        && let Some(ms) = reply.value["queue_wait_ms"].as_f64()
+                    {
+                        reply.value["queue_wait_ms"] = json!(
+                            (ms * 1000.0 + self.queue_wait.as_secs_f64() * 1e6).round() / 1000.0
+                        );
+                    }
                     let mut tool =
                         crate::result::modern_result(original, &reply.value, &reply.session);
                     attach_daemon_stale_notice(

@@ -111,12 +111,13 @@ fn receipts_stay_finite_and_inside_the_call_whatever_a_worker_reported() {
             let t0 = Instant::now();
             let now = t0 + total;
             // Its own clock may even have run past the end: a worker's replaces it, or it is cut.
-            let (clock, _) = drive(&steps, t0);
+            let (mut clock, _) = drive(&steps, t0);
             let mut result = json!({"path": "frame.png"});
             // A worker that measured inside this call, or (not consistent) anything at all.
             let mut expected = None;
             if let Some((wait, exec, kernels)) = worker {
                 if consistent {
+                    clock = Clock::new();
                     let part = |x: Option<f64>, of: f64| {
                         let x = x.filter(|x| x.is_finite()).unwrap_or(0.5);
                         (x.abs().fract() * of * 1000.0).round() / 1000.0
@@ -190,7 +191,7 @@ fn real_commands_report_the_session_queue_and_the_slot_they_waited_for() {
         r#gen::tuple((
             r#gen::i32_range(0..=40),
             r#gen::i32_range(0..=80),
-            r#gen::i32_range(0..=2),
+            r#gen::i32_range(0..=5),
             r#gen::bool(),
         )),
         |_, (queue, hold, kind, cancel_first)| {
@@ -212,7 +213,7 @@ fn real_commands_report_the_session_queue_and_the_slot_they_waited_for() {
                 // Admit, queue for `queue` ms as behind a session's other work, then run.
                 let mut call =
                     |cmd: &str, params: Value, queue: u64, admitted: &mut dyn FnMut()| {
-                        let request = handlers.admit(cmd, &params, &specs)?;
+                        let request = handlers.admit(cmd, &params, &specs)?.queued();
                         admitted();
                         std::thread::sleep(Duration::from_millis(queue));
                         handlers.run(&request, engine, &mut state, &mut config, &specs)
@@ -251,7 +252,10 @@ fn real_commands_report_the_session_queue_and_the_slot_they_waited_for() {
                         "spatial.clearance",
                         json!({"pairs": [["A", "B"]], "frame_start": 1, "frame_end": 3}),
                     ),
-                    _ => ("render.frame", frame("frame.png")),
+                    2 => ("render.frame", frame("frame.png")),
+                    3 => ("render.sequence",json!({"out_dir":dir.path().join("seq"),"frame_start":1,"frame_end":2})),
+                    4 => ("render.contact_sheet",json!({"path":dir.path().join("sheet.png"),"frames":[1,2],"tile_width":32,"tile_height":32})),
+                    _ => ("script.run",json!({"code":"return await ba.render.frame(params);","params":frame("nested.png")})),
                 };
                 // Another session's render holds the slot for `hold` ms from the admission on.
                 let mut slot = Some(hold_slot());
@@ -270,19 +274,28 @@ fn real_commands_report_the_session_queue_and_the_slot_they_waited_for() {
                 let errors =
                     ba_spec::validate_params(&result, &specs.get(cmd).unwrap().result_schema);
                 assert!(errors.is_empty(), "{errors:?}: {result}");
-                let [queued, eval, exec] = phases(&result);
+                let result = if kind == 5 { &result["result"] } else { &result };
+                let [queued, eval, exec] = phases(result);
                 assert!(queued + eval + exec <= wall + 1.0, "{result} in {wall} ms");
                 let number = |key: &str| result[key].as_f64().unwrap_or(0.0);
                 let gpu = number("gpu_wait_ms");
                 // The session's queue is in queue_wait_ms on top of the slot's, never instead.
-                assert!(queued - gpu >= queue as f64 - 0.001, "{result}");
-                if kind == 2 {
+                if kind == 5 {
+                    assert_eq!(result["queue_wait_ms"], result["gpu_wait_ms"], "{result}");
+                } else {
+                    assert!(queued - gpu >= queue as f64 - 0.001, "{result}");
+                }
+                if kind >= 2 {
                     // Not admitted before the slot is free: waiting and the work before it
                     // cover the hold, and elapsed_ms is the four parts, none counted twice.
-                    assert!(queued + eval >= hold as f64 - 0.001, "{result}");
+                    if kind != 5 {
+                        assert!(queued + eval >= hold as f64 - 0.001, "{result}");
+                    }
                     assert!(exec > 0.0, "{result}");
                     let parts = gpu + number("kernel_compile_ms") + eval + exec;
-                    assert!((parts - number("elapsed_ms")).abs() <= 0.02, "{result}");
+                    let omitted = matches!(kind,3|4) && result.get("gpu_wait_ms").is_none();
+                    let residual = number("elapsed_ms") - parts;
+                    assert!((-0.02..=if omitted {1.02} else {0.02}).contains(&residual), "{result}");
                 } else {
                     assert!(result.get("gpu_wait_ms").is_none(), "{result}");
                 }

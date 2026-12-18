@@ -599,11 +599,6 @@ impl Drop for ScopeGuard {
     }
 }
 
-/// Whether a command runs on this thread: one started now is nested in it.
-pub(crate) fn in_command() -> bool {
-    SCOPE.with(|s| s.borrow().is_some())
-}
-
 /// Run one command with GPU admission. The slot the command took (if any) is released when
 /// `f` returns, and an object result gets `gpu_wait_ms` and `gpu_slot`. Nested calls run
 /// inside the outer command's scope.
@@ -611,7 +606,7 @@ pub fn run_command(
     settings: Option<Settings>,
     f: impl FnOnce() -> Result<Value, CommandError>,
 ) -> Result<Value, CommandError> {
-    if in_command() {
+    if SCOPE.with(|s| s.borrow().is_some()) {
         return f();
     }
     SCOPE.with(|s| {
@@ -690,10 +685,7 @@ pub fn acquire() -> Result<(), CommandError> {
         Some(scope) if scope.held.is_none() => scope.settings.clone(),
         _ => None,
     });
-    acquire_with(pending)?;
-    // Admitted, or needing no admission: the render starts.
-    crate::phases::start();
-    Ok(())
+    acquire_with(pending)
 }
 
 /// The editor can be CPU-only while the script invokes a wgpu solver.
@@ -745,7 +737,14 @@ pub(super) fn opportunistic_slot(config: &BaConfig) -> Result<Option<Admission>,
     }) {
         return Ok(None);
     }
-    settings(config, true).map(try_admission).transpose()
+    let slot = settings(config, true).map(try_admission).transpose();
+    // Even immediate fallback can wait on the admission lock.
+    match &slot {
+        Ok(Some(admission)) => crate::phases::wait(admission.waited, false),
+        Err(AcquireError::Cancelled { waited, .. }) => crate::phases::wait(*waited, false),
+        _ => {}
+    }
+    slot
 }
 
 fn try_admission(settings: Settings) -> Result<Admission, AcquireError> {

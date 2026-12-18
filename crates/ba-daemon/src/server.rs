@@ -907,7 +907,7 @@ fn connection_loop(
         }
 
         let admitted = match admit(&req) {
-            Ok(admitted) => admitted,
+            Ok(admitted) => admitted.queued(),
             Err(error) => {
                 let resp = Response::err(request_id, error.to_body(), ms(started));
                 let resp = with_deprecations(resp, &deprecations).with_build(build());
@@ -1269,7 +1269,7 @@ fn submit_job(
         }
     };
     let kind = match admitted {
-        Some(admitted) => JobKind::Command(admitted),
+        Some(admitted) => JobKind::Command(admitted.queued()),
         None => {
             let steps = params
                 .get("steps")

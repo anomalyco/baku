@@ -139,15 +139,15 @@ fn with_render_status(mut spec: CommandSpec) -> CommandSpec {
             for (key, description) in [
                 (
                     "queue_wait_ms",
-                    "Time it waited behind other work: this session's commands and jobs, then a GPU slot (gpu_wait_ms). High means contention, not a slow scene: use another session or do not overlap GPU jobs. The session part comes before elapsed_ms.",
+                    "Session queue (before elapsed_ms) plus GPU admission. Compact sheets and sequences omit gpu_wait_ms under 1 ms but include it here.",
                 ),
                 (
                     "eval_ms",
-                    "Scene work outside the execution: flushing edits, sync and staging to the renderer, frame seeks and mesh evaluation.",
+                    "Setup outside execution and waits: flushing edits, renderer startup and sync, staging, frame seeks and mesh evaluation.",
                 ),
                 (
                     "exec_ms",
-                    "The execution itself: from the first admitted render to the end (Blender's render sync, encode and output included), or the BVH measurement.",
+                    "Render through output (including Blender's internal render sync), image composition and encoding, or BVH measurement.",
                 ),
             ] {
                 props.insert(

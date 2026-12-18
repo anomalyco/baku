@@ -71,9 +71,13 @@ pub fn run(
         )
         .with_hint("Render locally, or start the daemon with the farm role enabled."));
     };
-    // The farm renders from here, on this lane or its workers'.
-    crate::phases::start();
-    client.run(spec, scene, lane)
+    let start = std::time::Instant::now();
+    let outcome = client.run(spec, scene, lane)?;
+    if !matches!(outcome, Outcome::Local(_)) {
+        // Remote-only work never enters the local render device path.
+        crate::phases::start_at(start);
+    }
+    Ok(outcome)
 }
 
 /// The normalized recipe for effective render settings, or `None` when they cannot be described

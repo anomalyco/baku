@@ -206,6 +206,12 @@ fn with_gpu_free_retry(err: CommandError, cmd: &str) -> CommandError {
 /// A render that does not use the card takes none and waits for none: that is decided here,
 /// from [`cycles_uses_gpu`], and said once through `gpu::skip_slot`.
 fn ensure_render_device(eng: &BlenderEngine, engine: Option<&str>) -> Result<(), CommandError> {
+    admit_render(eng, engine)?;
+    crate::phases::start();
+    Ok(())
+}
+
+fn admit_render(eng: &BlenderEngine, engine: Option<&str>) -> Result<(), CommandError> {
     if eng.gpu_enabled() {
         let effective = engine
             .map(str::to_string)
@@ -3405,6 +3411,7 @@ pub fn handle_contact_sheet(
         _ => None,
     };
 
+    crate::phases::start(); // A fully cached sheet still composes and encodes.
     let compose_start = Instant::now();
     let tiles: Vec<(i32, RgbaImage)> = match shot_images {
         Some(images) => images,
@@ -4325,6 +4332,7 @@ fn contact_sheet_from_images(
     let out = sheet_out_path(ctx, params)?;
 
     let alpha = get_bool(params, "alpha")?.unwrap_or(false);
+    crate::phases::start();
     let compose_start = Instant::now();
     // Decoding dominates; spread it over the cores.
     let threads = std::thread::available_parallelism()
@@ -5502,6 +5510,7 @@ fn render_sequence(
                 } else {
                     out_dir.join(requested)
                 };
+                crate::phases::start(); // Even a fully cached sequence can encode video.
                 let rate = frame_rate(eng, params)?;
                 let size = [
                     resolution[0] * resolution[2] / 100,

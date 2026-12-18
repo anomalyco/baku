@@ -85,11 +85,17 @@ pub struct Admitted {
     cmd: String,
     /// Coerced to the spec's types, job-submission keys removed.
     params: Value,
-    /// When it was admitted: from then until it runs it queues for its session.
-    at: std::time::Instant,
+    queued_at: Option<std::time::Instant>,
 }
 
 impl Admitted {
+    /// Only daemon submissions join the actor queue. Direct dispatch, renderer replicas
+    /// and prevalidated script post steps never wait for that actor.
+    pub fn queued(mut self) -> Self {
+        self.queued_at = Some(std::time::Instant::now());
+        self
+    }
+
     pub fn cmd(&self) -> &str {
         &self.cmd
     }
@@ -187,7 +193,7 @@ impl HandlerRegistry {
         Ok(Admitted {
             cmd: cmd.to_string(),
             params,
-            at: std::time::Instant::now(),
+            queued_at: None,
         })
     }
 
@@ -204,12 +210,6 @@ impl HandlerRegistry {
         // A render's elapsed_ms is the whole call: the editor's sync and dispatch too.
         let started = std::time::Instant::now();
         let cmd = admitted.cmd();
-        // A command inside another one (a script's call or post step) queued for nothing.
-        let queued = if handlers::gpu::in_command() {
-            std::time::Duration::ZERO
-        } else {
-            started.saturating_duration_since(admitted.at)
-        };
         // The scene decides whether its Freestyle style scripts may run, and the session state
         // carries that bit: a fresh session's scene is the caller's own (trusted), a file's styles
         // are trusted only when session.open's run_scripts opted in, and a checkpoint resumes the
@@ -276,11 +276,11 @@ impl HandlerRegistry {
             registered_commands: &self.names,
         };
         set_dirty_override(None);
-        let outer = ba_spec::specs::PHASE_COMMANDS
+        let timing = ba_spec::specs::PHASE_COMMANDS
             .contains(&cmd)
-            .then(phases::begin);
+            .then(phases::Scope::begin);
         let result = handlers::gpu::run_command(gpu, || handler(&mut ctx, &clean_params));
-        let clock = outer.map(phases::end);
+        let clock = timing.map(phases::Scope::finish);
         if spec.writes_scene(&clean_params)
             && (!script || !result.as_ref().is_ok_and(|v| v.get("changed").is_none()))
         {
@@ -309,6 +309,8 @@ impl HandlerRegistry {
                         let ms = total.as_secs_f64() * 1000.0;
                         *elapsed = Value::from((ms * 100.0).round() / 100.0);
                     }
+                    let queued =
+                        started.saturating_duration_since(admitted.queued_at.unwrap_or(started));
                     clock.report(&mut val, queued, total, now);
                 }
                 if render_executor::enabled() {

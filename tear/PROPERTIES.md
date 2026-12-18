@@ -586,7 +586,8 @@ length projection, swept segment checks and repeatable output on one device.
   a consistent worker keeps its execution and gains the author's queue and
   staging. Results that are not objects are untouched.
 - **P-PHASES-3**: a real engine behind a random session queue and a GPU slot
-  another holder keeps: `spatial.clearance` (pair and batch) and `render.frame`
+  another holder keeps: `spatial.clearance` (pair and batch), frames (also
+  nested in a script), compact sequences and sheets
   report at least the queue, the slot wait on top of it and never an admission
   before the slot is free; `elapsed_ms` is its four parts; a render cancelled
   while it queues leaves nothing behind; a call nested in `script.run` queued

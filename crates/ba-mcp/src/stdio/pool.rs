@@ -343,8 +343,11 @@ impl Pool {
         fork.set_progress_sink(Some(self.sink(Some(cancel.clone()))));
         let waits = self.waits.clone();
         let flag = cancel.flag.clone();
-        let run: Run =
-            Box::new(move |message| waits.run(flag.clone(), || fork.handle_message(message)));
+        let queued = Instant::now();
+        let run: Run = Box::new(move |message| {
+            fork.queue_wait = queued.elapsed();
+            waits.run(flag.clone(), || fork.handle_message(message))
+        });
         self.admit_with(message, bytes, target, cancel, run)
     }
 

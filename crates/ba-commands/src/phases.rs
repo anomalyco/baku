@@ -10,7 +10,8 @@
 //!   mesh evaluation.
 //!
 //! One clock per command, split once at its end, so no time is counted twice: after the
-//! session's queue, `gpu_wait_ms + kernel_compile_ms + eval_ms + exec_ms` is the whole call.
+//! session queue the GPU and kernel waits plus eval and exec span the call. Compact
+//! sequences and sheets omit `gpu_wait_ms` below 1 ms, but keep it in `queue_wait_ms`.
 
 use serde_json::{Map, Value, json};
 use std::cell::Cell;
@@ -97,30 +98,51 @@ impl Clock {
         let Value::Object(result) = result else {
             return;
         };
-        let phases = Self::reported(result)
-            .unwrap_or(self)
-            .split(queued, total, now);
+        let mut clock = self;
+        if let Some(worker) = Self::reported(result) {
+            // The author may already have waited for a GPU auto-bake before dispatch.
+            clock = worker;
+            clock.waited = clock.waited.saturating_add(self.waited);
+            clock.compiled = clock.compiled.saturating_add(self.compiled);
+        } else if result.contains_key("elapsed_ms") {
+            // Nested local renders share the outer script's GPU scope. Its aggregate report
+            // belongs to the script; expose only this render's own waits here.
+            for (key, wait) in [
+                ("gpu_wait_ms", self.waited),
+                ("kernel_compile_ms", self.compiled),
+            ] {
+                if !wait.is_zero() && !result.contains_key(key) {
+                    result.insert(key.into(), ms(wait));
+                }
+            }
+        }
+        let phases = clock.split(queued, total, now);
         for (key, phase) in ["queue_wait_ms", "eval_ms", "exec_ms"]
             .into_iter()
             .zip(phases)
         {
-            let ms = (phase.as_secs_f64() * 1e6).round() / 1000.0;
-            result.insert(key.into(), json!(ms));
+            if let Some(field) = result.get_mut(key) {
+                *field = ms(phase);
+            } else {
+                result.insert(key.into(), ms(phase));
+            }
         }
     }
 }
 
+fn ms(phase: Duration) -> Value {
+    json!((phase.as_secs_f64() * 1e6).round() / 1000.0)
+}
+
 thread_local! {
-    /// The clock of the command running on this thread.
-    static CLOCK: Cell<Clock> = const { Cell::new(Clock::new()) };
+    static CLOCK: Cell<Option<Clock>> = const { Cell::new(None) };
 }
 
 fn update(f: impl FnOnce(&mut Clock)) {
-    CLOCK.with(|cell| {
-        let mut clock = cell.get();
+    if let Some(mut clock) = CLOCK.get() {
         f(&mut clock);
-        cell.set(clock);
-    });
+        CLOCK.set(Some(clock));
+    }
 }
 
 /// [`Clock::wait`], from where the wait is measured (`handlers::gpu`).
@@ -130,7 +152,11 @@ pub(crate) fn wait(wait: Duration, kernels: bool) {
 
 /// [`Clock::start`]: a render was admitted, or a measurement begins.
 pub(crate) fn start() {
-    update(|clock| clock.start(Instant::now()));
+    start_at(Instant::now());
+}
+
+pub(crate) fn start_at(now: Instant) {
+    update(|clock| clock.start(now));
 }
 
 /// [`Clock::stop`].
@@ -138,14 +164,23 @@ pub(crate) fn stop() {
     update(|clock| clock.stop(Instant::now()));
 }
 
-/// Give the command that starts a clock of its own; returns the enclosing one for [`end`].
-pub(crate) fn begin() -> Clock {
-    CLOCK.replace(Clock::new())
+/// A nested handler can unwind into a script that catches the panic.
+pub(crate) struct Scope(Option<Clock>);
+
+impl Scope {
+    pub(crate) fn begin() -> Self {
+        Self(CLOCK.replace(Some(Clock::new())))
+    }
+
+    pub(crate) fn finish(self) -> Clock {
+        CLOCK.get().expect("active command clock")
+    }
 }
 
-/// The clock of the command that ends, with `outer` (from [`begin`]) running again.
-pub(crate) fn end(outer: Clock) -> Clock {
-    CLOCK.replace(outer)
+impl Drop for Scope {
+    fn drop(&mut self) {
+        CLOCK.set(self.0);
+    }
 }
 
 #[cfg(test)]
@@ -189,9 +224,11 @@ mod tests {
         let mut result = json!({
             "queue_wait_ms": 250.0, "eval_ms": 5.0, "exec_ms": 600.0, "kernel_compile_ms": 20.0
         });
-        Clock::new().report(&mut result, 3000 * MS, 900 * MS, now);
-        assert_eq!(result["queue_wait_ms"], 3250.0);
-        assert_eq!(result["eval_ms"], 30.0);
+        let mut author = Clock::new();
+        author.wait(10 * MS, false);
+        author.report(&mut result, 3000 * MS, 900 * MS, now);
+        assert_eq!(result["queue_wait_ms"], 3260.0);
+        assert_eq!(result["eval_ms"], 20.0);
         assert_eq!(result["exec_ms"], 600.0);
 
         // A worker cannot have worked longer than the call that waited for it.
@@ -204,12 +241,12 @@ mod tests {
 
     #[test]
     fn a_nested_command_has_its_own_clock() {
-        let outer = begin();
+        let outer = Scope::begin();
         start();
-        let inner_outer = begin();
+        let inner = Scope::begin();
         wait(5 * MS, false);
-        let inner = end(inner_outer);
-        let mine = end(outer);
+        let inner = inner.finish();
+        let mine = outer.finish();
         assert_eq!(inner.waited, 5 * MS);
         assert!(inner.running.is_none());
         assert_eq!(mine.waited, Duration::ZERO);

@@ -661,6 +661,43 @@ fn stdin_eof_exits_with_a_wait_parked_and_leaves_the_daemon_up() {
 }
 
 #[test]
+fn pooled_clearance_includes_the_wait_before_daemon_submission() {
+    let runtime = Runtime::new("receipt");
+    let root = std::fs::canonicalize(&runtime.dir).unwrap();
+    let sentinel = root.join("release");
+    let mut mcp = Mcp::start(&runtime, true);
+    let (opened, _) = mcp.call(1, "session_reset", json!({}), meta());
+    let session = &opened["session"];
+    let setup = "for (const name of ['A','B']) { bpy.ops.mesh.primitive_cube_add(); C.active_object.name = name; }";
+    mcp.send_call(
+        2,
+        "script_run",
+        json!({"session":session,"root":root,
+        "code":format!("{setup}\n{}",hold_until_file(&sentinel))}),
+        meta(),
+    );
+    mcp.send_call(
+        3,
+        "ba_exec",
+        json!({"session":session,"command":"spatial.clearance",
+        "params":{"a":"A","b":"B"}}),
+        meta(),
+    );
+    // A quick-lane reply fences admission of the two work calls above.
+    mcp.call(4, "session_list", json!({}), meta());
+    std::thread::sleep(Duration::from_millis(100));
+    std::fs::write(sentinel, "").unwrap();
+    let (answers, _) = mcp.recv_all(&[2, 3], TIMEOUT);
+    let result = &response(&answers, 3)["result"];
+    let gap = &result["structuredContent"];
+    assert!(gap["queue_wait_ms"].as_f64().unwrap() >= 90., "{gap}");
+    // The daemon build notice, when present, follows the JSON on its own line.
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let text: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(text["queue_wait_ms"], gap["queue_wait_ms"]);
+}
+
+#[test]
 fn a_queued_save_finishes_before_the_shutdown_behind_it() {
     let runtime = Runtime::new("fifo");
     let root = std::fs::canonicalize(&runtime.dir).unwrap();

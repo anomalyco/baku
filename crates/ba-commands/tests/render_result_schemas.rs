@@ -28,8 +28,9 @@ fn phases(result: &Value) -> [f64; 3] {
         value
     });
     if let Some(elapsed) = ms("elapsed_ms") {
-        let waits = ms("gpu_wait_ms").unwrap_or(0.0) + ms("kernel_compile_ms").unwrap_or(0.0);
-        let parts = waits + phases[1] + phases[2];
+        // Direct dispatch has no session queue. Even a compact result that omits
+        // gpu_wait_ms below 1 ms still includes that wait in queue_wait_ms.
+        let parts = phases.iter().sum::<f64>() + ms("kernel_compile_ms").unwrap_or(0.0);
         assert!((parts - elapsed).abs() <= 0.02, "{parts} of {result}");
     }
     phases
@@ -127,7 +128,7 @@ fn render_frame_results_match_their_result_schema() {
             ba_spec::validate_params(&gap, &clearance).is_empty(),
             "{gap}"
         );
-        assert!(phases(&gap)[2] > 0.0, "the measurement is execution: {gap}");
+        assert_eq!(phases(&gap)[0], 0.0, "{gap}");
     }
     assert_eq!(sequence["edit_take"]["active_pick"], "board");
     assert_eq!(sequence["edit_take"]["takes"], json!(["board", "final"]));
@@ -228,6 +229,7 @@ fn lineage_guards_the_author_before_dispatch() {
             json!(path)
         );
         assert!(out["post"]["preview"].get("stale_scene").is_none(), "{out}");
+        phases(&out["post"]["preview"]);
     }
     let aborted = call(
         "script.run",

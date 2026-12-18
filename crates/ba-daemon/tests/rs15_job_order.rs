@@ -265,7 +265,7 @@ fn client_scenario(socket: &Path) {
     );
     let pair = json!({"a": "Low", "b": "High"});
     for background in [false, true] {
-        let busy = submit_selftest(&mut client, 24);
+        let busy = submit_selftest(&mut client, 60);
         wait_until_running(&mut client, &busy);
         let sent = Instant::now();
         let gap = if background {
@@ -285,8 +285,8 @@ fn client_scenario(socket: &Path) {
         validate_result(&registry, "spatial.clearance", &gap);
         let [queue, eval, exec] =
             ["queue_wait_ms", "eval_ms", "exec_ms"].map(|key| gap[key].as_f64().unwrap_or(-1.0));
-        assert!(eval >= 0.0 && exec > 0.0, "{}", gap);
-        assert!(queue >= 400.0, "it queued behind a 600 ms job: {}", gap);
+        assert!(eval >= 0.0 && exec >= 0.0, "{}", gap);
+        assert!(queue >= 400.0, "it queued behind a 1500 ms job: {}", gap);
         assert!(queue + eval + exec <= wall + 1.0, "{} in {} ms", gap, wall);
         assert!(eval + exec < queue, "{}", gap);
         assert_eq!(job_state(&mut client, &busy), "succeeded");

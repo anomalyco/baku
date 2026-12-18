@@ -139,7 +139,14 @@ fn specs_list_one_name_per_concept() {
 /// `PHASE_COMMANDS`).
 #[test]
 fn timeouts_are_milliseconds_and_wall_time_is_elapsed_ms() {
-    const WALL_TIME_NAMES: [&str; 5] = ["ms", "total_ms", "duration_ms", "wall_ms", "time_ms"];
+    const WALL_TIME_NAMES: [&str; 6] = [
+        "ms",
+        "total_ms",
+        "duration_ms",
+        "exec_ms",
+        "wall_ms",
+        "time_ms",
+    ];
     let mut offenders = Vec::new();
     for spec in all_specs() {
         let mut params = Vec::new();
@@ -162,6 +169,12 @@ fn timeouts_are_milliseconds_and_wall_time_is_elapsed_ms() {
         );
         for (path, _) in results {
             let name = path.rsplit('.').next().unwrap_or_default();
+            if name == "exec_ms"
+                && ba_spec::specs::PHASE_COMMANDS.contains(&spec.name.as_str())
+                && path == format!("{} result.exec_ms", spec.name)
+            {
+                continue;
+            }
             if WALL_TIME_NAMES.contains(&name) {
                 offenders.push(path);
             }
