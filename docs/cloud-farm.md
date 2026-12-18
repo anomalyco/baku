@@ -127,3 +127,47 @@ environment and cleanup. It must not log private request bodies.
   for manually provisioned machines.
 
 [Design decisions and threat model](cloud-farm-architecture.md)
+
+## Reproduce the local proof
+
+Run on a local disk with the matching Blender runtime (`BAKU_LIB_DIR`). This uses only
+a loopback HTTP listener, isolated short-lived command roots and the literal test
+credential built into the fixture. Production builds have no HTTP override.
+
+```sh
+cargo build --locked -p ba-cli -p ba-daemon --features test-hooks
+cargo test --locked -p ba-cli --features test-hooks --test cloud_farm -- \
+    --ignored --nocapture --test-threads=1
+# Optional: on Linux with an isolated NVIDIA GPU and two free GPU slots
+BAKU_CLOUD_OPTIX=1 cargo test --locked -p ba-cli --features test-hooks \
+    --test cloud_farm -- --ignored --exact optix_lane --nocapture
+# Tear CLI 0.4.0, from the repository root
+CARGO_TARGET_DIR="$PWD/target" cargo build --locked --manifest-path tear/Cargo.toml --bin ba-tear
+BA_TEAR_BIN_DIR="$PWD/target/debug" BA_TEAR_GPU=0 tear test \
+    --host "$PWD/target/debug/ba-tear" --test cloud_farm --runs 100
+```
+
+The command-level proof starts real `ba worker join` processes and a real broker. The
+mock replaces only the commercial control plane. The following are observed runs, not
+throughput guarantees. Each 256 × 144 PNG was decoded, checked for dimensions, and
+counted against a completed broker receipt.
+
+| Trial | Verified | Home | Workers | Retries | Input sent | Cache hits |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| macOS CPU, cold | 24 | 13 | 11 (two) | 0 | 890,940 B | 0 B |
+| macOS CPU, warm | 24 | 12 | 12 (two) | 0 | 67,502 B | 823,438 B |
+| macOS CPU, worker killed mid-lease | 24 | 17 | 7 (one survivor) | 1 | 67,502 B | 823,438 B |
+| Linux OptiX, cold | 24 | 22 | 2 | 0 | 445,470 B | 0 B |
+| Linux OptiX, warm | 24 | 23 | 1 | 0 | 33,751 B | 411,719 B |
+
+The first three calls shared two original launches. The GPU pair used one real RTX 5090
+shared between two processes, **not** two physical GPUs. The macOS fixture also checked
+ordinary renders without permits, replay refusal, idle cleanup, broker loss, over-budget
+and over-count refusals before any provider request, and changed credentials or state
+roots. Each provider shape exercised provisioning, reuse, deletion and a lost create
+response with delayed list visibility. Two independent first-use trials using only
+`ba guide` each verified 24 frames (13 home, 11 workers) and confirmed both deletions.
+The separate Tear model drives production grant, ledger and broker code with controlled
+transport and time; see [M-CLOUD](../tear/PROPERTIES.md). Neither test certifies a live
+provider, container host, public relay path or the size and cold-start time of a release
+image. Those are canary checks once a signed release with this worker is available.

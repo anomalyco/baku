@@ -353,6 +353,11 @@ pub fn provider_dir(base: &Path) -> io::Result<PathBuf> {
     private_subdir(base, "providers")
 }
 
+/// The reaper's election lock lives in the same admission domain as the ledger.
+pub fn ledger_dir(base: &Path) -> io::Result<PathBuf> {
+    private_subdir(base, "cloud")
+}
+
 fn private_subdir(base: &Path, name: &str) -> io::Result<PathBuf> {
     // Check each parent before creating anything beneath it. Windows junctions
     // can look like directories even to symlink_metadata.
@@ -468,7 +473,7 @@ impl Store {
         {
             return Err(invalid("invalid cloud provider name"));
         }
-        let directory = private_subdir(base, "cloud")?;
+        let directory = ledger_dir(base)?;
         let lock_path = directory.join(format!("ledger-{provider}.lock"));
         private_file(&lock_path)?;
         let lock = FileLock::acquire(&lock_path)?;

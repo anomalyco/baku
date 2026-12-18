@@ -22,6 +22,10 @@ host driver or permission to run Baku's Linux sandbox. Measure cold start from c
 | [TensorDock](https://dashboard.tensordock.com/api/docs) | v2 instances, host/location selection, storage and structured `cloud_init`. | Marketplace VM with configurable storage; host trust and network differ. No confirmed immutable lifetime or total-spend limit. Use prebuilt VM/service plus independent termination. |
 | [CoreWeave](https://docs.coreweave.com/) / enterprise pools | CKS node pools plus Kubernetes Jobs, GPU requests, `activeDeadlineSeconds`, `backoffLimit: 0`, ephemeral storage and secrets. | A Job deadline does not return a paid node. Pair with autoscaler, quota and independent billing policy. [Hyperstack](https://docs.hyperstack.cloud/docs/api-reference/introduction/) uses flavors and VM `user_data`; [Nebius](https://docs.nebius.com/) separates disks/node groups; [Vultr](https://www.vultr.com/api/) uses plan, region and startup data. Verify attached disk cleanup. |
 
+A public Shadeform inventory check on 18 December returned an available Massed Compute L40S
+in `desmoines-usa-1` (48 GB, 98 cents/hour), plus RTX 4090 in Oslo and A100 80 GB in
+Montréal. These are placement examples, not reserved stock.
+
 The first three have a documented HTTP Docker path, a price source, initial expiry controls
 and inspectable per-instance identity. A crew needs **one** provider account, not all three.
 Commercial APIs can change. Price ceilings are policy, not promises of a particular offer.

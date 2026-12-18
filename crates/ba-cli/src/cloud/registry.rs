@@ -156,12 +156,12 @@ fn directory() -> Result<PathBuf> {
     Ok(billing::provider_dir(&base)?)
 }
 
-fn roots(g: &Globals, store: &billing::Store) -> Result<String> {
+fn roots(g: &Globals, state: &Path) -> Result<String> {
     let mut hash = Sha256::new();
     let runtime = crate::session::runtime_root(g);
     check_base(&runtime)?;
     for base in [
-        store.directory().canonicalize()?,
+        state.canonicalize()?,
         directory()?.canonicalize()?,
         runtime,
         ba_protocol::BaConfig::config_path(),
@@ -229,7 +229,7 @@ fn load(g: &Globals, dir: &Path, name: &str) -> Result<(Registered, billing::Sto
         .context("provider not installed or invalid; see ba farm provider list")?;
     let store = store(name)?;
     ensure!(
-        reg.ledger_id == store.ledger.provider_id && reg.roots == roots(g, &store)?,
+        reg.ledger_id == store.ledger.provider_id && reg.roots == roots(g, store.directory())?,
         "wrong farm roots or missing spending ledger; restore the original state"
     );
     ensure!(
@@ -239,6 +239,21 @@ fn load(g: &Globals, dir: &Path, name: &str) -> Result<(Registered, billing::Sto
     reg.config.validate()?;
     bind(dir, &reg, false)?;
     Ok((reg, store))
+}
+
+/// The spawning controller holds the ledger lock, so perform only read-only
+/// checks here. Recheck everything under the lock in `open` before each sweep.
+pub(super) fn watcher_lock(g: &Globals, name: &str) -> Result<PathBuf> {
+    let dir = directory()?;
+    let reg: Registered = read(&path(&dir, name)?)?;
+    let state = billing::ledger_dir(&platform::state_dir())?;
+    ensure!(
+        reg.roots == roots(g, &state)?
+            && reg.fingerprint == fingerprint(key(&reg.config.api_key_env)?),
+        "reaper does not have the registered roots and credential"
+    );
+    bind(&dir, &reg, false)?;
+    Ok(state.join(format!("{name}.reaper")))
 }
 
 /// Registration and ledger locks are always acquired in this order. A reaper never
@@ -351,7 +366,7 @@ fn add(g: &Globals, dir: &Path, name: &str, mut f: Flags) -> Result<Value> {
         project,
         fingerprint,
         ledger_id: store.ledger.provider_id.clone(),
-        roots: roots(g, &store)?,
+        roots: roots(g, store.directory())?,
         digest: String::new(),
     };
     store.save()?;

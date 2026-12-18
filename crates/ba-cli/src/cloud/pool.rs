@@ -319,8 +319,12 @@ fn reconcile(g: &Globals, store: &mut Store, c: &Config, all: bool, live: bool) 
 pub(super) fn control(g: &Globals, name: &str, verb: &str) -> Result<Value> {
     let (c, mut store) = registry::open(g, name, verb != "status")?;
     if verb != "status" && !store.ledger.instances.is_empty() {
-        start_watcher(g, name, &c)?;
+        // A failed restart must not prevent the operator from returning machines.
+        let watcher = start_watcher(g, name, &c);
         reconcile(g, &mut store, &c, verb == "down", true)?;
+        if !store.ledger.instances.is_empty() {
+            watcher?;
+        }
     }
     Ok(
         json!({"provider":name,"instances":store.ledger.instances,"spent_micro":store.ledger.spent_micro,
@@ -329,7 +333,7 @@ pub(super) fn control(g: &Globals, name: &str, verb: &str) -> Result<Value> {
 }
 
 /// Reaper handshake precedes any create. We hold the ledger until the new watcher is
-/// running; competing reapers elect a single owner once the ledger is available.
+/// running or confirms a current owner. An owner exits under that same ledger lock.
 fn start_watcher(g: &Globals, name: &str, c: &Config) -> Result<()> {
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.env_clear();
@@ -389,20 +393,16 @@ fn start_watcher(g: &Globals, name: &str, c: &Config) -> Result<()> {
 }
 
 pub(super) fn watch(g: &Globals, name: &str) -> Result<()> {
+    let ownership = lock_file(&registry::watcher_lock(g, name)?)?;
     std::io::stdout().write_all(&[1])?;
     std::io::stdout().flush()?;
-    let mut ownership = None;
+    let Some(ownership) = ownership else {
+        return Ok(());
+    };
     let mut next = Instant::now();
     loop {
         {
             let (c, mut store) = registry::open(g, name, true)?;
-            if ownership.is_none() {
-                let Some(lock) = lock_file(&store.directory().join(format!("{name}.reaper")))?
-                else {
-                    return Ok(());
-                };
-                ownership = Some(lock);
-            }
             let live = Instant::now() >= next;
             if live {
                 next = Instant::now() + Duration::from_secs(30);
