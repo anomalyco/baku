@@ -755,6 +755,21 @@ impl BlenderEngine {
         }
         fluid.disarm();
         *life = EngineLife::Live;
+        // Headless recovery uses explicit .blend snapshots, never the
+        // interactive undo stack. Set the in-memory preferences only.
+        // SAFETY: WM_init has completed on the engine thread. Both RNA
+        // pointers refer to Blender's live UserDef and are not retained.
+        unsafe {
+            use cycles::ffi;
+            let mut prefs = ffi::BaRnaPtr::default();
+            let mut edit = ffi::BaRnaPtr::default();
+            let ty = ffi::ba_rna_find_struct(c"Preferences".as_ptr());
+            ffi::ba_rnaptr_discrete(ty, ffi::ba_userpref_ptr(), &mut prefs);
+            if ffi::ba_rnaptr_get_ptr(&prefs, c"edit".as_ptr(), &mut edit) != 0 {
+                ffi::ba_rnaptr_set_bool(&mut edit, c"use_global_undo".as_ptr(), 0);
+                ffi::ba_rnaptr_set_int(&mut edit, c"undo_steps".as_ptr(), 0);
+            }
+        }
         // Asked for the GPU, a machine without a usable backend (no Vulkan driver or device) still
         // comes up, GPU-free.
         let gpu = init_gpu && unsafe { ba_gpu_initialized() } != 0;

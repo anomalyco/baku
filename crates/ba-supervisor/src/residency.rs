@@ -28,6 +28,7 @@
 //! this module never kills them, and an occupied slot without a state file is treated as
 //! non-parkable rather than guessed at.
 
+pub mod memory;
 use ba_protocol::platform::OwnerOnly;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -76,6 +77,17 @@ pub struct Permit {
 }
 
 impl Permit {
+    /// A cold replica may need as much RAM as its author. Under pressure,
+    /// park idle peers before loading Blender, even with a free count slot.
+    pub fn acquire_renderer(limit: usize, prefix: &Path, author_rss: u64) -> Result<Self, String> {
+        acquire(
+            limit,
+            &residency_dir(prefix),
+            Instant::now() + PARK_WAIT,
+            Some(author_rss),
+        )
+    }
+
     /// Take one of at most `limit` machine-wide residency permits, before engine init.
     ///
     /// The caller passes the prefix it resolved from `config.gpu_slot_prefix`, so a configured
@@ -113,8 +125,15 @@ impl Permit {
     /// full sampling interval before this fallback can retire a context.
     pub fn oldest_idle(&self, limit: usize) -> bool {
         (1..=limit)
-            .filter_map(|slot| read_state(&state_path(&self.dir, slot)))
-            .filter(|state| state.eligible)
+            .filter_map(|slot| {
+                let state = read_state(&state_path(&self.dir, slot))?;
+                // A killed holder can leave a stale idle record but never
+                // a kernel lock. Don't let it mask the oldest live replica.
+                (state.eligible
+                    && (slot == self.index
+                        || matches!(try_lock_path(&slot_lock_path(&self.dir, slot)), Ok(None))))
+                .then_some(state)
+            })
             .min_by_key(|state| (state.idle_ms, state.slot))
             .is_some_and(|state| state.epoch == self.epoch)
     }
@@ -248,6 +267,15 @@ pub fn residency_dir(prefix: &Path) -> PathBuf {
 }
 
 fn acquire_in(limit: usize, dir: &Path, deadline: Instant) -> Result<Permit, String> {
+    acquire(limit, dir, deadline, None)
+}
+
+fn acquire(
+    limit: usize,
+    dir: &Path,
+    deadline: Instant,
+    reserve: Option<u64>,
+) -> Result<Permit, String> {
     if limit == 0 || limit > MAX_GPU_SESSIONS_CEILING {
         return Err(format!(
             "{CAPACITY}: GPU residency limit {limit} is outside 1..={MAX_GPU_SESSIONS_CEILING}"
@@ -258,7 +286,7 @@ fn acquire_in(limit: usize, dir: &Path, deadline: Instant) -> Result<Permit, Str
     let waiter = Waiter::register(dir, &epoch)
         .map_err(|e| format!("{CAPACITY}: cannot register residency waiter: {e}"))?;
     let mut own: Option<(usize, String)> = None;
-    let result = wait_loop(limit, dir, &epoch, &waiter, deadline, &mut own);
+    let result = wait_loop(limit, dir, &epoch, &waiter, deadline, &mut own, reserve);
     if let Some((slot, _)) = own {
         // Give up the request we wrote so no holder parks for a caller that has gone away.
         with_alloc(dir, || {
@@ -276,9 +304,12 @@ fn wait_loop(
     waiter: &Waiter,
     deadline: Instant,
     own: &mut Option<(usize, String)>,
+    reserve: Option<u64>,
 ) -> Result<Permit, String> {
     loop {
-        match with_alloc(dir, || attempt(dir, limit, epoch))? {
+        match with_alloc(dir, || {
+            attempt(dir, limit, epoch, reserve.is_some_and(memory::pressure))
+        })? {
             Attempt::Permit(permit) => return Ok(permit),
             Attempt::Wait { request } => {
                 if request
@@ -334,10 +365,14 @@ fn permit_from_file(dir: &Path, slot: usize, epoch: &str, file: File) -> Result<
 }
 
 /// Claim a free permit, else report what this caller has to wait for.
-fn attempt(dir: &Path, limit: usize, epoch: &str) -> Result<Attempt, String> {
+fn attempt(dir: &Path, limit: usize, epoch: &str, pressure: bool) -> Result<Attempt, String> {
     let mut occupants = Vec::new();
+    let mut free = None;
     for slot in 1..=limit {
         match try_lock_path(&slot_lock_path(dir, slot))? {
+            Some(file) if pressure => {
+                free.get_or_insert((slot, file));
+            }
             Some(file) => {
                 return Ok(Attempt::Permit(permit_from_file(dir, slot, epoch, file)?));
             }
@@ -389,6 +424,11 @@ fn attempt(dir: &Path, limit: usize, epoch: &str) -> Result<Attempt, String> {
         });
     }
 
+    // There is no idle replica left to reclaim. Never wait on active
+    // renders for RAM alone, or block a single renderer on a small host.
+    if let Some((slot, file)) = free {
+        return permit_from_file(dir, slot, epoch, file).map(Attempt::Permit);
+    }
     if occupants.iter().any(|o| !o.state.pinned) {
         // Busy holders may become idle and wake us; that is a bounded wait.
         return Ok(Attempt::Wait { request: None });
@@ -1023,6 +1063,29 @@ mod tests {
                     .count()
             })
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn pressure_reclaims_idle_peers_even_with_spare_slots() {
+        let dir = temp("pressure");
+        let busy = acquire_in(4, &dir, park()).unwrap();
+        let older = acquire_in(4, &dir, park()).unwrap();
+        let newer = acquire_in(4, &dir, park()).unwrap();
+        older.idle(true);
+        newer.idle(true);
+        let listener = Waiter::register(&dir, "pressure").unwrap();
+        let waiter = {
+            let dir = dir.clone();
+            std::thread::spawn(move || acquire(4, &dir, park(), Some(u64::MAX)))
+        };
+        signaled(&listener, || older.requested(), "oldest first");
+        assert!(!busy.requested() && !newer.requested());
+        drop(older);
+        signaled(&listener, || newer.requested(), "still below floor");
+        drop(newer);
+        let admitted = waiter.join().unwrap().unwrap();
+        assert!(!busy.requested());
+        drop((busy, admitted));
     }
 
     #[test]

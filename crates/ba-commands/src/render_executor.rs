@@ -119,6 +119,16 @@ pub fn configure(config: &BaConfig) -> Result<(), CommandError> {
     using(|e| e.configure(&config.cycles_device))
 }
 
+/// Read-only backing for exact reload and its canonical, random-access digest.
+///
+/// # Safety
+/// The private staging file must stay immutable until the mapping is dropped.
+pub unsafe fn map_base(path: &std::path::Path) -> std::io::Result<memmap2::Mmap> {
+    let file = std::fs::File::open(path)?;
+    // SAFETY: the caller owns the stage through the worker reply.
+    unsafe { memmap2::Mmap::map(&file) }
+}
+
 fn cleanup(result: std::io::Result<()>) {
     if let Err(err) = result
         && err.kind() != std::io::ErrorKind::NotFound
@@ -235,15 +245,17 @@ fn dispatch_timed(
         let staged = (|| {
             crate::render_flush::prepare(ctx.engine)?;
             ctx.state.inputs.refresh(ctx.engine)?;
-            let bytes = ctx
-                .engine
-                .file_save_exact_bytes(&path)
+            ctx.engine
+                .file_save_exact(&path)
                 .map_err(crate::handlers::session::map_shim_err)?;
+            // SAFETY: the actor owns this scratch copy exclusively. The
+            // writer has closed it and no task has been submitted yet.
+            let bytes = unsafe { map_base(&path) }.map_err(|e| {
+                CommandError::new(ErrorCode::InternalError, format!("map render scene: {e}"))
+            })?;
             let digest = crate::blend_digest::worker_digest(&bytes)
                 .map_err(|e| CommandError::new(ErrorCode::InvalidState, e))?;
-            std::fs::write(&path, bytes).map_err(|e| {
-                CommandError::new(ErrorCode::InternalError, format!("stage render scene: {e}"))
-            })?;
+            drop(bytes);
             if bake {
                 crate::render_bake::capture_bake_inputs(&pixels, &params["targets"])?;
             } else {

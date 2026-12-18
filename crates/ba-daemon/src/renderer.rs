@@ -10,6 +10,7 @@ use ba_protocol::{
     BaConfig, CommandError, ErrorBody, ErrorCode, ProgressEvent, read_frame, write_frame,
 };
 use ba_spec::SpecRegistry;
+use ba_supervisor::residency::memory;
 use blender_sys::BlenderEngine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -56,7 +57,7 @@ use windows::readable;
 
 #[derive(Serialize, Deserialize)]
 enum Request {
-    Start(Owner, String),
+    Start(Owner, String, u64),
     Reserve,
     Device(String),
     Execute(Box<Task>, BTreeMap<String, Value>),
@@ -412,7 +413,11 @@ impl RenderExecutor for Local {
         }
         let mut lane = Lane::start(&self.logs, &self.runtime)?;
         match lane.call(
-            Request::Start(self.owner.clone(), config.cycles_device.clone()),
+            Request::Start(
+                self.owner.clone(),
+                config.cycles_device.clone(),
+                memory::rss().unwrap_or(0),
+            ),
             None,
         )? {
             Message::Ready(status) => {
@@ -686,25 +691,8 @@ impl Replica {
         let (rev, changes) = match task.scene {
             Scene::Exact { revision, digest } => {
                 self.revision = None;
-                self.engine
-                    .file_open_copy(dir.join(".render.blend"))
-                    .map_err(failure)?;
-                // Validate what Blender actually loaded before accepting a
-                // base. Warm revisions read only the changed IDs.
-                let loaded = self
-                    .engine
-                    .file_save_exact_bytes(dir.join(".render.blend"))
-                    .map_err(failure)?;
-                let got = ba_commands::blend_digest::worker_digest(&loaded).map_err(failure)?;
-                if got != digest {
-                    // Only pay for the per-ID comparison on a real refusal.
-                    let difference = std::fs::read(dir.join(".render.blend"))
-                        .map_err(|err| err.to_string())
-                        .and_then(|base| {
-                            ba_commands::blend_digest::first_render_difference(&base, &loaded)
-                        });
-                    return Err(reload_mismatch(digest, got, difference));
-                }
+                self.load_base(&dir.join(".render.blend"), digest)?;
+                crate::actor::trim_heap();
                 self.state.shot_tiles = Default::default();
                 ba_commands::render_bake::restore_worker(&dir.join(".render-pixels"))?;
                 (revision, None)
@@ -790,6 +778,27 @@ impl Replica {
             }
         }
     }
+
+    fn load_base(&self, path: &std::path::Path, digest: u64) -> Result<(), CommandError> {
+        use ba_commands::blend_digest::{first_render_difference_exact, worker_digest_exact};
+        self.engine.file_open_copy(path).map_err(failure)?;
+        // SAFETY: the author keeps the private base immutable until this
+        // task replies or the worker exits. Only changed chunks need RAM.
+        let base = unsafe { ba_commands::render_executor::map_base(path) }.map_err(failure)?;
+        let loaded = self
+            .engine
+            .file_save_exact_against(path, &base)
+            .map_err(failure)?;
+        let got = worker_digest_exact(&loaded).map_err(failure)?;
+        if got != digest {
+            return Err(reload_mismatch(
+                digest,
+                got,
+                first_render_difference_exact(&base, &loaded),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn reload_mismatch(
@@ -845,7 +854,8 @@ pub fn serve() -> Result<(), String> {
     let mut input = inherited()?;
     // No listener or user-facing command mode: the parent must own the inherited
     // duplex socket and reserve a lane before Blender is initialized.
-    let Some(Request::Start(owner, device)) = read_frame(&mut input).map_err(|e| e.to_string())?
+    let Some(Request::Start(owner, device, author_rss)) =
+        read_frame(&mut input).map_err(|e| e.to_string())?
     else {
         return Err("missing renderer reservation".into());
     };
@@ -859,9 +869,10 @@ pub fn serve() -> Result<(), String> {
     cfg.cycles_device = device;
     gpu::remember_session(owner.session, owner.lock);
     let startup = (|| {
-        let permit = ba_supervisor::Permit::acquire_with_prefix(
+        let permit = ba_supervisor::Permit::acquire_renderer(
             cfg.max_gpu_sessions,
             &ba_supervisor::gpu_slot_prefix(&cfg),
+            author_rss,
         )
         .map_err(admission_error)?;
         if watcher.lost() {
@@ -925,6 +936,7 @@ pub fn serve() -> Result<(), String> {
     let _ready = Ready;
     output.send(Message::Ready(gpu::state(true, false)))?;
     let mut last = Instant::now();
+    let mut ram_check: Option<Instant> = None;
     let mut working = true;
     let mut advertised = false;
     let mut last_status = replica.status();
@@ -943,7 +955,10 @@ pub fn serve() -> Result<(), String> {
                 let idle = owner
                     .idle
                     .unwrap_or_else(|| Duration::from_secs(replica.config.idle_shutdown_secs));
-                if permit.requested() || (!idle.is_zero() && last.elapsed() >= idle) {
+                if permit.requested()
+                    || (!idle.is_zero() && last.elapsed() >= idle)
+                    || memory::retire(|| permit.oldest_idle(replica.config.max_gpu_sessions))
+                {
                     break;
                 }
                 replica.release_under_pressure(last.elapsed());
@@ -968,7 +983,18 @@ pub fn serve() -> Result<(), String> {
         if matches!(request, Request::Idle) {
             last = Instant::now();
             working = false;
-            if permit.contended() {
+            // Back-to-back warm frames don't need a probe per frame.
+            if ram_check.is_none_or(|t| t.elapsed() >= Duration::from_millis(IDLE_POLL_MS as u64)) {
+                ram_check = Some(last);
+                if memory::retire(|| {
+                    permit.idle(true);
+                    advertised = true;
+                    permit.oldest_idle(replica.config.max_gpu_sessions)
+                }) {
+                    break;
+                }
+            }
+            if !advertised && permit.contended() {
                 permit.idle(true);
                 advertised = true;
             }

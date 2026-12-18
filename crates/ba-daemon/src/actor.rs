@@ -187,6 +187,12 @@ impl Actor {
             )
         };
         self.state.extensions_project = prev_ext;
+        if matches!(
+            admitted.cmd(),
+            "session.reset" | "session.open" | "snapshot.restore"
+        ) {
+            trim_heap();
+        }
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         match result {
             Ok(value) => Response::ok(req.id.clone(), value, elapsed),
@@ -300,6 +306,14 @@ fn stopping(actor: &Actor, shared: &Shared) -> bool {
         || shared.shutdown.load(Ordering::SeqCst)
 }
 
+pub(crate) fn trim_heap() {
+    // SAFETY: glibc releases only unused pages from its own arenas.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// Run queued jobs back to back until the queue is empty or shutdown is requested.
 fn drain_jobs(actor: &mut Actor, shared: &Shared) {
     while !stopping(actor, shared) {
@@ -309,6 +323,7 @@ fn drain_jobs(actor: &mut Actor, shared: &Shared) {
         actor.refresh_config(shared);
         let before = actor.state.producer_generation();
         actor.run_job(job);
+        trim_heap();
         if actor.state.producer_generation() != before {
             scene_changed(shared);
         }

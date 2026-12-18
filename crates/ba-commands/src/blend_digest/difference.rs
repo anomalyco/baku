@@ -103,8 +103,15 @@ pub fn first_render_difference(
     before: &[u8],
     after: &[u8],
 ) -> Result<Option<RenderDifference>, String> {
-    let (a, b) = (ExactSave::from(before), ExactSave::from(after));
-    let (old, new) = (parse_scene(&a)?, parse_scene(&b)?);
+    first_render_difference_exact(before, &ExactSave::from(after))
+}
+
+pub fn first_render_difference_exact(
+    before: &[u8],
+    after: &ExactSave<'_>,
+) -> Result<Option<RenderDifference>, String> {
+    let a = ExactSave::from(before);
+    let (old, new) = (parse_scene(&a)?, parse_scene(after)?);
     let (mut left, mut right) = (old.canon(true), new.canon(true));
     let mut source = old.worker_groups();
     let mut loaded = new.worker_groups();

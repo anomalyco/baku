@@ -1253,8 +1253,11 @@ fn uncacheable(blocks: &[Block<'_>], dna: &Sdna) -> Option<String> {
 
 /// An exact worker reload must preserve the current frame, subframe and camera.
 pub fn worker_digest(bytes: &[u8]) -> Result<u64, String> {
-    let save = ExactSave::from(bytes);
-    let scene = parse_scene(&save)?;
+    worker_digest_exact(&ExactSave::from(bytes))
+}
+
+pub fn worker_digest_exact(save: &ExactSave<'_>) -> Result<u64, String> {
+    let scene = parse_scene(save)?;
     let mut hash = DefaultHasher::new();
     for (_, _, digest) in scene.worker_groups() {
         hash.write_u64(digest);
@@ -1569,7 +1572,7 @@ impl Parsed<'_> {
 }
 
 mod difference;
-pub use difference::{RenderDifference, first_render_difference};
+pub use difference::{RenderDifference, first_render_difference, first_render_difference_exact};
 
 /// What changed between two [`digest_blend_ids`] maps, grouped by datablock kind.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
