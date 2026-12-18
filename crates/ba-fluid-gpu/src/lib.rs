@@ -112,7 +112,9 @@ pub mod shaders {
     pub const SURFACE_DROPS: &str = concat!(
         include_str!("../shaders/surface_chart.wgsl"),
         "\n",
-        include_str!("../shaders/surface_drops.wgsl")
+        include_str!("../shaders/surface_drops.wgsl"),
+        "\n",
+        include_str!("../shaders/surface_weather.wgsl")
     );
     pub const SURFACE_MESH: &str = concat!(
         include_str!("../shaders/surface_chart.wgsl"),
@@ -470,6 +472,8 @@ pub mod shaders {
             "surface_drops",
             &[
                 "seed_beads",
+                "heal",
+                "nucleate",
                 "advance",
                 "contacts",
                 "capture",

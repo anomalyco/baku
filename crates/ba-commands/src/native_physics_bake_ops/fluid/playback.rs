@@ -80,6 +80,7 @@ fn is_fluid_attribute(name: &str) -> bool {
                 | "rain_weight"
                 | "rain_kind"
                 | "rain_clear"
+                | "rain_wet"
                 | "rain_path_m"
                 | "rain_rim"
         )
@@ -1112,6 +1113,7 @@ struct RainGeometry {
     beads: usize,
     sliding: usize,
     trails: usize,
+    condensation: usize,
     meshing_ms: f64,
 }
 
@@ -1124,10 +1126,29 @@ pub(super) struct RainUpload {
     pub(super) beads: usize,
     pub(super) sliding: usize,
     pub(super) trails: usize,
+    pub(super) condensation: Option<usize>,
     pub(super) drop_mesh_ms: f64,
     pub(super) decode_ms: f64,
     pub(super) upload_ms: f64,
     pub(super) bounds: Option<[[f32; 3]; 2]>,
+}
+
+impl RainUpload {
+    /// Counts are totals over published frames, not the solver's slot budgets.
+    pub(super) fn mesh_stats(&self, mut stats: Value) -> Value {
+        stats["uploads"] = self.names.len().into();
+        stats["vertices"] = self.vertices.into();
+        stats["triangles"] = self.triangles.into();
+        stats["streaks"] = self.streaks.into();
+        stats["beads"] = self.beads.into();
+        stats["sliding"] = self.sliding.into();
+        stats["trails"] = self.trails.into();
+        stats["drop_mesh_ms"] = self.drop_mesh_ms.into();
+        if let Some(active) = self.condensation {
+            stats["condensation"] = active.into();
+        }
+        stats
+    }
 }
 
 fn rain_layer_available(config: &RainConfig, layer: &str) -> bool {
@@ -1161,6 +1182,20 @@ fn rain_attributes(config: &RainConfig, layer: &str) -> Vec<&'static str> {
         ],
         "shallow_water" => Layer::ShallowWater.attributes().to_vec(),
         "thin_film" => Layer::ThinFilm.attributes().to_vec(),
+        "surface_drops"
+            if config
+                .surface_drops
+                .as_ref()
+                .is_some_and(|d| d.weather.is_some()) =>
+        {
+            vec![
+                "custom_normal",
+                "rain_clear",
+                "rain_wet",
+                "rain_path_m",
+                "material_index",
+            ]
+        }
         "surface_drops" => vec![
             "custom_normal",
             "rain_clear",
@@ -1193,8 +1228,12 @@ fn rain_geometry(
         }),
         "surface_drops" => {
             let mesher = mesher.ok_or_else(|| error("surface drops need a GPU to mesh".into()))?;
+            let weather = config
+                .surface_drops
+                .as_ref()
+                .is_some_and(|d| d.weather.is_some());
             let before = Instant::now();
-            let mesh = mesher.mesh(&frame.beads).map_err(fluid_error)?;
+            let mesh = mesher.mesh_frame(frame).map_err(fluid_error)?;
             let meshing_ms = before.elapsed().as_secs_f64() * 1000.0;
             let vertices = mesh.positions.len();
             if vertices > i32::MAX as usize / 3
@@ -1203,6 +1242,7 @@ fn rain_geometry(
                 || mesh.materials.len() != mesh.indices.len() / 3
                 || mesh.normals.len() != vertices
                 || mesh.clear.len() != vertices
+                || (weather && mesh.wet.len() != vertices)
                 || mesh.path_m.len() != vertices
                 || mesh.path_m.iter().any(|v| !v.is_finite() || *v < 0.0)
                 || mesh
@@ -1217,11 +1257,21 @@ fn rain_geometry(
                     .flatten()
                     .all(|v| v.is_finite())
                 || !mesh.clear.iter().all(|v| (0.0..=1.0).contains(v))
+                || (weather && !mesh.wet.iter().all(|v| (0.0..=1.0).contains(v)))
             {
                 return Err(error(
                     "invalid surface drop geometry or attribute column".into(),
                 ));
             }
+            let condensation = if weather {
+                frame
+                    .condensation
+                    .iter()
+                    .filter(|site| site[2] > 0.0)
+                    .count()
+            } else {
+                0
+            };
             let mut sliding = 0usize;
             let mut beads = 0usize;
             let mut trails = 0usize;
@@ -1232,6 +1282,11 @@ fn rain_geometry(
                 }
                 trails += usize::from(bead.trail[2] > 0.0);
             }
+            let mut scalars = vec![("rain_clear", mesh.clear)];
+            if weather {
+                scalars.push(("rain_wet", mesh.wet));
+            }
+            scalars.push(("rain_path_m", mesh.path_m));
             Ok(RainGeometry {
                 surface: Surface {
                     mesh: FluidMesh {
@@ -1240,12 +1295,13 @@ fn rain_geometry(
                         indices: mesh.indices.into_iter().map(|i| i as u32).collect(),
                         ..Default::default()
                     },
-                    scalars: vec![("rain_clear", mesh.clear), ("rain_path_m", mesh.path_m)],
+                    scalars,
                 },
                 faces: Some(mesh.materials),
                 beads,
                 sliding,
                 trails,
+                condensation,
                 meshing_ms,
                 ..Default::default()
             })
@@ -1264,15 +1320,23 @@ pub(super) fn publish_rain(
     seek: Option<(u32, &str)>,
     device: Option<Arc<GpuContext>>,
 ) -> Result<RainUpload, CommandError> {
-    let mut out = RainUpload::default();
+    let receiver = seq
+        .config
+        .surface_drops
+        .as_ref()
+        .filter(|_| seek.is_none_or(|(_, target)| target == "surface_drops"));
+    let weather = receiver.is_some_and(|drops| drops.weather.is_some());
+    let mut out = RainUpload {
+        condensation: weather.then_some(0),
+        ..RainUpload::default()
+    };
     if playback == Playback::None {
         return Ok(out);
     }
     let keyed = playback == Playback::Keyed;
     let last = seek.map_or(seq.last, |(frame, _)| frame);
     let first = if keyed { seq.first } else { last };
-    let needs_mesher = seq.config.surface_drops.is_some()
-        && seek.is_none_or(|(_, target)| target == "surface_drops");
+    let needs_mesher = receiver.is_some();
     let mut slot_guard = None;
     let device = if needs_mesher {
         Some(match device {
@@ -1329,6 +1393,9 @@ pub(super) fn publish_rain(
         out.beads += geometry.beads;
         out.sliding += geometry.sliding;
         out.trails += geometry.trails;
+        if let Some(active) = &mut out.condensation {
+            *active += geometry.condensation;
+        }
     }
     if let Some((_, _, _, geometry)) = planned.last()
         && !geometry.surface.mesh.positions.is_empty()
@@ -1440,15 +1507,12 @@ fn rain_load(
         let base = output_name(map, "output_object")?;
         check_limits(&base, seq.last)?;
         let result = publish_rain(ctx, dir, &seq, &base, Playback::Keyed, None, None)?;
-        return Ok(json!({
-            "collection": base, "uploads": result.names.len(), "layers": seq.summary(),
+        return Ok(result.mesh_stats(json!({
+            "collection": base, "layers": seq.summary(),
             "frame_start": seq.first, "frame_end": seq.last, "stride": 1,
-            "vertices": result.vertices, "triangles": result.triangles,
-            "streaks": result.streaks, "beads": result.beads, "sliding": result.sliding,
-            "trails": result.trails, "drop_mesh_ms": result.drop_mesh_ms,
             "decode_ms": result.decode_ms, "upload_ms": result.upload_ms,
             "elapsed_ms": round_ms(started.elapsed().as_secs_f64() * 1000.0),
-        }));
+        })));
     }
     let frame = count(get(map, "frame").unwrap_or(&Value::Null), "frame")?;
     if !(seq.first..=seq.last).contains(&frame) || get(map, "object").is_none() {
@@ -1478,15 +1542,12 @@ fn rain_load(
         Some((frame, &layer)),
         None,
     )?;
-    Ok(json!({
+    Ok(result.mesh_stats(json!({
         "object": object, "frame": frame, "layer": layer, "attributes": attributes,
-        "bounds": result.bounds, "uploads": result.names.len(),
-        "vertices": result.vertices, "triangles": result.triangles,
-        "streaks": result.streaks, "decode_ms": result.decode_ms,
-        "beads": result.beads, "sliding": result.sliding, "trails": result.trails,
-        "drop_mesh_ms": result.drop_mesh_ms, "upload_ms": result.upload_ms,
+        "bounds": result.bounds, "decode_ms": result.decode_ms,
+        "upload_ms": result.upload_ms,
         "elapsed_ms": round_ms(started.elapsed().as_secs_f64() * 1000.0),
-    }))
+    })))
 }
 
 /// `fluid.import_sequence` (`import`) and `fluid.load_sequence_frame` over the sequence in

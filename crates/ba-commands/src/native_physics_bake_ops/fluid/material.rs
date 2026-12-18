@@ -5,6 +5,8 @@
 //! Principled Volume gas/fire, and precipitation ribbons, pinned shoreline basins, thin films
 //! and refractive glass/blood lenses.
 
+mod weather;
+
 use ba_core::dom::{Handle, Kind, NativeEngine, ShimError, StorageField};
 use ba_ffi::snow_recipe;
 use ba_fluid_gpu::{
@@ -292,6 +294,11 @@ impl<'a> Builder<'a> {
 
     fn vector(&mut self, node: Handle, socket: &str, value: [f32; 3]) -> Result<()> {
         let s = self.input(node, socket)?;
+        self.engine.set_socket_vector(s, value).map_err(text)
+    }
+
+    fn vector_at(&mut self, node: Handle, index: usize, value: [f32; 3]) -> Result<()> {
+        let s = self.input_at(node, index)?;
         self.engine.set_socket_vector(s, value).map_err(text)
     }
 
@@ -668,6 +675,34 @@ impl<'a> Builder<'a> {
         self.add_out(n, "NodeSocketVector", "Vector", "Vector")?;
         self.add_out(n, "NodeSocketFloat", "Value", "Value")?;
         self.set_str(n, "operation", op)?;
+        Ok(n)
+    }
+
+    fn vector_transform(
+        &mut self,
+        vector_type: &str,
+        convert_from: &str,
+        convert_to: &str,
+        x: f32,
+        y: f32,
+    ) -> Result<Handle> {
+        let n = self.create("ShaderNodeVectorTransform", "Vector Transform", x, y)?;
+        self.add_in_vec(n, "Vector", "Vector", [0.5, 0.5, 0.5])?;
+        self.add_out(n, "NodeSocketVector", "Vector", "Vector")?;
+        self.engine
+            .create_node_storage(
+                n,
+                "NodeShaderVectTransform",
+                &[
+                    StorageField::Int("type", 0),
+                    StorageField::Int("convert_from", 0),
+                    StorageField::Int("convert_to", 1),
+                ],
+            )
+            .map_err(text)?;
+        self.set_str(n, "vector_type", vector_type)?;
+        self.set_str(n, "convert_from", convert_from)?;
+        self.set_str(n, "convert_to", convert_to)?;
         Ok(n)
     }
 
@@ -1877,6 +1912,16 @@ fn rain_graph(
     })
 }
 
+fn mist_coverage(b: &mut Builder<'_>, mist: f32, x: f32, y: f32) -> Result<Handle> {
+    let clear = b.attribute("rain_clear", x - 270.0, y)?;
+    let coverage = b.math("MULTIPLY_ADD", x, y)?;
+    b.set_bool(coverage, "use_clamp", true)?;
+    b.constant(coverage, 1, -mist)?;
+    b.constant(coverage, 2, mist)?;
+    b.connect(clear, 2, coverage, 0)?;
+    Ok(coverage)
+}
+
 /// Ordinary direct lighting sees the transmitted beam rather than an opaque silhouette.
 fn shadows(b: &mut Builder<'_>, surface: Handle, beam: [f32; 3]) -> Result<Handle> {
     let path = b.light_path(-130.0, 1050.0)?;
@@ -2457,27 +2502,27 @@ impl RainMaterials {
                         Ok((mix, None))
                     },
                 )?;
-                let mist = rain_graph(engine, 4, "mist", &cfg.mist, |b| {
-                    let clear = b.attribute("rain_clear", -690.0, 630.0)?;
-                    let coverage = b.math("MULTIPLY_ADD", -420.0, 630.0)?;
-                    b.set_bool(coverage, "use_clamp", true)?;
-                    b.constant(coverage, 1, -cfg.mist)?;
-                    b.constant(coverage, 2, cfg.mist)?;
-                    b.connect(clear, 2, coverage, 0)?;
+                // Slot 3 is the receiver itself in weather takes, even at zero mist.
+                let pane = if let Some(weather) = &cfg.weather {
+                    weather::pane(engine, cfg, weather, &drop_look)?
+                } else {
+                    rain_graph(engine, 4, "mist", &cfg.mist, |b| {
+                        let coverage = mist_coverage(b, cfg.mist, -420.0, 630.0)?;
 
-                    let air = b.transparent_bsdf(-200.0, 400.0)?;
-                    let fog = b.principled_node("Principled BSDF", -200.0, 190.0)?;
-                    b.flag(fog, "Thin Wall", true)?;
-                    b.scalar(fog, "IOR", 1.333)?;
-                    b.scalar(fog, "Roughness", 0.42)?;
-                    b.scalar(fog, "Transmission Weight", 1.0)?;
-                    b.rgb(fog, "Base Color", [1.0; 3])?;
-                    let fog_shaded = shadows(b, fog, [1.0; 3])?;
-                    let mix = b.mix_shader(air, fog_shaded, 100.0, 400.0)?;
-                    b.link(coverage, 0, mix, "Fac")?;
-                    Ok((mix, None))
-                })?;
-                Some([front, contact, trail, mist])
+                        let air = b.transparent_bsdf(-200.0, 400.0)?;
+                        let fog = b.principled_node("Principled BSDF", -200.0, 190.0)?;
+                        b.flag(fog, "Thin Wall", true)?;
+                        b.scalar(fog, "IOR", 1.333)?;
+                        b.scalar(fog, "Roughness", 0.42)?;
+                        b.scalar(fog, "Transmission Weight", 1.0)?;
+                        b.rgb(fog, "Base Color", [1.0; 3])?;
+                        let fog_shaded = shadows(b, fog, [1.0; 3])?;
+                        let mix = b.mix_shader(air, fog_shaded, 100.0, 400.0)?;
+                        b.link(coverage, 0, mix, "Fac")?;
+                        Ok((mix, None))
+                    })?
+                };
+                Some([front, contact, trail, pane])
             }
             None => None,
         };
@@ -2892,6 +2937,52 @@ mod tests {
             assert!(
                 !eval.materials[&id].nodes.is_empty(),
                 "{name} missing BSG1 surface nodes"
+            );
+        }
+    }
+
+    #[test]
+    fn rain_weather_pane_substrates_resolve_and_lower() {
+        let mut engine = testing::factory();
+        let cube = engine.find(Kind::Object, "Cube").unwrap();
+        for substrate in ["glass", "paint", "porous", "metal"] {
+            let cfg = RainConfig::resolve(&json!({
+                "preset": "steady_rain",
+                "drops": 64,
+                "surface_drops": {
+                    "preset": "glass_rain",
+                    "count": 16,
+                    "mist": 0.4,
+                    "weather": {
+                        "substrate": substrate,
+                        "resolution": [16, 16]
+                    }
+                }
+            }))
+            .unwrap();
+            let rain = RainMaterials::resolve(&mut engine, &cfg).unwrap();
+            let [_, _, _, pane] = rain.drops.as_ref().unwrap();
+            assert!(has_attr_node(&engine, pane, "rain_wet"), "{substrate} missing rain_wet");
+            if substrate == "glass" {
+                assert!(has_attr_node(&engine, pane, "rain_clear"));
+                assert_eq!(count_idname(&engine, pane, "ShaderNodeBsdfTranslucent"), 1);
+            } else if substrate == "metal" {
+                assert_eq!(count_idname(&engine, pane, "ShaderNodeVectorTransform"), 1);
+            }
+            let mat = engine.find(Kind::Material, pane).unwrap();
+            if engine.material_slots(cube).unwrap().is_empty() {
+                engine.append_material(cube, mat).unwrap();
+            } else {
+                engine.set_material_slot(cube, 0, Some(mat)).unwrap();
+            }
+            let id = engine
+                .material_frame_id(mat)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{substrate} pane {pane} failed BSG1 lowering"));
+            let eval = ba_core::scene::rebuild(&engine.snapshot()).unwrap();
+            assert!(
+                !eval.materials[&id].nodes.is_empty(),
+                "{substrate} pane {pane} missing BSG1 surface nodes"
             );
         }
     }

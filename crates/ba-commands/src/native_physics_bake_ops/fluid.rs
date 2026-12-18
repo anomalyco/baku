@@ -2079,13 +2079,7 @@ fn run_rain_bake(
     let elapsed = round_ms(started.elapsed().as_secs_f64() * 1000.0);
     let frames = last - first + 1;
     let layers = seq.summary();
-    let mesh = json!({
-        "frames": frames, "uploads": result.names.len(),
-        "vertices": result.vertices, "triangles": result.triangles,
-        "streaks": result.streaks, "overflow": false,
-        "beads": result.beads, "sliding": result.sliding, "trails": result.trails,
-        "drop_mesh_ms": result.drop_mesh_ms,
-    });
+    let mesh = result.mesh_stats(json!({ "frames": frames, "overflow": false }));
     let details = json!({
         "mode": "rain", "preset": cfg.preset, "rain": cfg, "fps": cfg.fps,
         "drops": cfg.drops, "output_object": base,
