@@ -1250,11 +1250,12 @@ fn p_farm_15_pose_reload_and_failure_detail() {
 /// A keyed import can be regrouped without retaining the original collection.
 /// The ownership label never authorizes an external load; an explicit proxy
 /// on the very same mesh must still require the referenced sample.
-#[test]
+#[tear_pbt::test(profile = "pr")]
 fn regrouped_keyed_fluid_sequence() {
     use ba_commands::{HandlerRegistry, SessionState};
     use serde_json::json;
-    blender_sys::shared_engine(|engine| {
+    property(r#gen::tuple((r#gen::i32_range(1..=128), r#gen::bool())), |_,(first, split)| {
+    blender_sys::shared_engine(move |engine| {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let mut state = SessionState::in_dir(
@@ -1281,15 +1282,21 @@ fn regrouped_keyed_fluid_sequence() {
         engine
             .file_save(root.join("take.blend"), false, false)
             .unwrap();
-        let args = json!({"out_dir":root.join("out"),"frame_start":12,"frame_end":13,
-            "device":"CPU","worker":"home","samples":1,"chunk_size":2});
+        let args = json!({"out_dir":root.join("out"),"frame_start":first,"frame_end":first+1,
+            "device":"CPU","worker":"home","samples":1,"chunk_size":if split {1} else {2}});
         let rendered = call("render.sequence", args.clone()).unwrap();
         assert_eq!(rendered["frames_rendered"], 2);
         call("script.run",json!({"code":r#"D.objects["Regrouped"]["baku_fluid_path"]="//missing/frame_0001.bfluid";"#})).unwrap();
         let error = call("render.sequence", args).unwrap_err();
-        for detail in ["Regrouped", "frame 12", "frame_0012.bfluid"] {
+        for detail in ["Regrouped", &format!("frame {first}"), &format!("frame_{first:04}.bfluid")] {
             assert!(error.message.contains(detail), "{}", error.message);
         }
         assert!(!error.message.contains("Sequence verification"));
     });
+    })
+    .seed(0x4d46_4152_4d08)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("M-FARM-8")
+    .title("regrouped keyed meshes render until explicitly bound to external samples")
+    .check();
 }

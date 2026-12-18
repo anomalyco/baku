@@ -472,6 +472,14 @@ The test-only hooks are a dev dependency of this workspace. Real QUIC runs separ
   readiness and recovered bytes. Reap abandoned job scratch and require no remaining
   receipt directories. Unix uses real install links; Windows injects the upgrade
   signal at the broker boundary.
+- **M-FARM-6** Restart a document and broker, then grant credit to a warming
+  worker mid-sequence. Watch access expires with the document. Removing a grant
+  fences outstanding transfers; selective unhost preserves unrelated grants.
+- **M-FARM-7** Permute runtime-only, state-only and combined overrides across
+  processes. Each acquires a real GPU admission lock under the selected root.
+- **M-FARM-8** Render a regrouped keyed mesh over generated frame ranges and
+  chunk boundaries. Adding an explicit missing external source to the same
+  object must identify the proxy, frame and sample before PNG verification.
 
 Run all four farm targets with `cargo test --manifest-path tear/Cargo.toml --locked --test "pbt_farm*" --test "mbt_farm*"`.
 The farm properties have fixed default seeds; `PBT_SEED` and Tear's printed replay token

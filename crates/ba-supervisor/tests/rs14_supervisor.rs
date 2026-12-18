@@ -1106,7 +1106,8 @@ fn runtime_root_is_the_override_as_given_else_one_home_folder() {
                     .args(["--exact", std::thread::current().name().unwrap()])
                     .env(CASE, case)
                     .env("XDG_RUNTIME_DIR", "/tmp/elsewhere")
-                    .env_remove("BAKU_RUNTIME_DIR");
+                    .env_remove("BAKU_RUNTIME_DIR")
+                    .env_remove("BAKU_STATE_DIR");
                 if case == "override" {
                     child.env("BAKU_RUNTIME_DIR", &override_dir);
                 }

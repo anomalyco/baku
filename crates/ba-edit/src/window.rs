@@ -81,11 +81,15 @@ impl Timeline {
         limit: usize,
     ) -> Result<Window> {
         let [a, b] = range.unwrap_or([0, self.end()]);
+        const MAX_PAGE: usize = 256;
         ensure!(
-            (a < b || (a == 0 && b == 0 && self.end() == 0))
-                && b <= self.end()
-                && (1..=256).contains(&limit),
-            "invalid viewport or limit"
+            (1..=MAX_PAGE).contains(&limit),
+            "edit get --limit must be 1..={MAX_PAGE} (got {limit}); pass the returned next token as --cursor to continue"
+        );
+        ensure!(
+            (a < b || (a == 0 && b == 0 && self.end() == 0)) && b <= self.end(),
+            "invalid viewport {a}:{b}: expected 0 <= start < end <= {}",
+            self.end()
         );
         let token = ba_frames::key("view:v2", &(self.revision, &self.name, a, b, shot))?;
         let offset = match cursor {

@@ -294,7 +294,12 @@ fn named_render_lifecycle() {
             assert_eq!(reopened.connect(&mut lane, None).is_ok(), unhost);
             assert!(!reopened.home.ready(grant, COHORT.device));
         },
-    );
+    )
+    .seed(0x4d46_4152_4d06)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("M-FARM-6")
+    .title("named render grant and worker credit across restart, unhost and revoke")
+    .check();
 }
 
 // A subprocess keeps environment selection independent of parallel trials.
@@ -317,29 +322,43 @@ fn slot_child() {
     assert!(slot.slot.path.is_file());
 }
 
-#[test]
+#[tear_pbt::test(profile = "pr")]
 fn runtime_state_slot_lifecycle() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let rt = root.join("rt");
-    let state = root.join("state");
-    for (runtime, persistent, expected) in [
-        (true, true, rt.clone()),
-        (false, true, state.join("runtime")),
-        (true, false, rt.clone()),
-    ] {
-        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-        cmd.args(["--exact", "slot_child"])
-            .env("TEAR_EXPECT_SLOT", expected)
-            .env_remove("BAKU_RUNTIME_DIR")
-            .env_remove("BAKU_STATE_DIR")
-            .env("XDG_CONFIG_HOME", root.join("config"));
-        if runtime {
-            cmd.env("BAKU_RUNTIME_DIR", &rt);
+    property(r#gen::bytes_len(3), |_, order| {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let rt = root.join("rt");
+        let state = root.join("state");
+        let mut domains = [
+            (order[0], true, true, rt.clone()),
+            (order[1], false, true, state.join("runtime")),
+            (order[2], true, false, rt.clone()),
+        ];
+        domains.sort_by_key(|x| x.0);
+        for (_, runtime, persistent, expected) in domains {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "slot_child"])
+                .env("TEAR_EXPECT_SLOT", expected)
+                .env_remove("BAKU_RUNTIME_DIR")
+                .env_remove("BAKU_STATE_DIR")
+                .env("XDG_CONFIG_HOME", root.join("config"));
+            if runtime {
+                cmd.env("BAKU_RUNTIME_DIR", &rt);
+            }
+            if persistent {
+                cmd.env("BAKU_STATE_DIR", &state);
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
-        if persistent {
-            cmd.env("BAKU_STATE_DIR", &state);
-        }
-        assert!(cmd.status().unwrap().success());
-    }
+    })
+    .seed(0x4d46_4152_4d07)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("M-FARM-7")
+    .title("slot admission follows runtime and state overrides across process restarts")
+    .check();
 }
