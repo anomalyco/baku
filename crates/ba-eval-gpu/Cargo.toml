@@ -8,6 +8,7 @@ description = "GPU mesh evaluation for Baku"
 publish = false
 
 [dependencies]
+ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.30"
 anyhow.workspace = true

@@ -20,8 +20,42 @@ pub enum Operation {
 
 #[derive(Serialize, Deserialize)]
 pub enum Scene {
-    Exact { revision: u64, digest: u64 },
+    Exact {
+        revision: u64,
+        digest: u64,
+        routing: Vec<Option<String>>,
+    },
     Patch(Delta),
+}
+
+/// Integrity of the private transport file, distinct from the canonical
+/// datablock digests used for persistent caches and recovery.
+pub fn staged_digest(path: &std::path::Path) -> std::io::Result<u64> {
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(std::fs::File::open(path)?)?;
+    Ok(u64::from_le_bytes(
+        hash.finalize().as_bytes()[..8].try_into().unwrap(),
+    ))
+}
+
+/// Also check the live scene after WM_file_read. The byte digest alone can't
+/// detect Blender choosing a different active scene, frame or camera.
+pub const ROUTING: &[&str] = &[
+    "scene.name",
+    "scene.frame_current",
+    "scene.frame_subframe",
+    "scene.camera.name",
+    "scene.render.engine",
+    "scene.render.resolution_x",
+    "scene.render.resolution_y",
+    "scene.render.resolution_percentage",
+];
+
+pub fn routing(engine: &blender_sys::BlenderEngine) -> Vec<Option<String>> {
+    ROUTING
+        .iter()
+        .map(|path| engine.rna_get_json(path).ok())
+        .collect()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -68,6 +102,8 @@ impl Outcome {
 /// A remote backend maps the same revision and operation to a sealed
 /// bundle; Task and its host paths are deliberately not a network protocol.
 pub trait RenderExecutor {
+    /// Discard the warm replica when its document is closed.
+    fn reset(&mut self) {}
     /// Reserve a lane. True only if it still holds this connection's mirror.
     fn reserve(&mut self, config: &BaConfig) -> Result<bool, CommandError>;
     fn configure(&mut self, device: &str) -> Result<(), CommandError>;
@@ -95,6 +131,13 @@ pub fn tick() {
         }
     })
 }
+pub(crate) fn reset() {
+    EXECUTOR.with_borrow_mut(|executor| {
+        if let Some(executor) = executor {
+            executor.reset();
+        }
+    });
+}
 fn using<T>(
     f: impl FnOnce(&mut dyn RenderExecutor) -> Result<T, CommandError>,
 ) -> Result<T, CommandError> {
@@ -117,16 +160,6 @@ pub fn probe(config: &BaConfig) -> Result<(), CommandError> {
 }
 pub fn configure(config: &BaConfig) -> Result<(), CommandError> {
     using(|e| e.configure(&config.cycles_device))
-}
-
-/// Read-only backing for exact reload and its canonical, random-access digest.
-///
-/// # Safety
-/// The private staging file must stay immutable until the mapping is dropped.
-pub unsafe fn map_base(path: &std::path::Path) -> std::io::Result<memmap2::Mmap> {
-    let file = std::fs::File::open(path)?;
-    // SAFETY: the caller owns the stage through the worker reply.
-    unsafe { memmap2::Mmap::map(&file) }
 }
 
 fn cleanup(result: std::io::Result<()>) {
@@ -245,17 +278,13 @@ fn dispatch_timed(
         let staged = (|| {
             crate::render_flush::prepare(ctx.engine)?;
             ctx.state.inputs.refresh(ctx.engine)?;
+            // Blender's native file writer already streams in bounded chunks.
             ctx.engine
                 .file_save_exact(&path)
                 .map_err(crate::handlers::session::map_shim_err)?;
-            // SAFETY: the actor owns this scratch copy exclusively. The
-            // writer has closed it and no task has been submitted yet.
-            let bytes = unsafe { map_base(&path) }.map_err(|e| {
-                CommandError::new(ErrorCode::InternalError, format!("map render scene: {e}"))
+            let digest = staged_digest(&path).map_err(|e| {
+                CommandError::new(ErrorCode::InternalError, format!("stage render scene: {e}"))
             })?;
-            let digest = crate::blend_digest::worker_digest(&bytes)
-                .map_err(|e| CommandError::new(ErrorCode::InvalidState, e))?;
-            drop(bytes);
             if bake {
                 crate::render_bake::capture_bake_inputs(&pixels, &params["targets"])?;
             } else {
@@ -267,6 +296,7 @@ fn dispatch_timed(
             let outcome = executor.execute(task(Scene::Exact {
                 revision: ctx.state.mirror.revision(),
                 digest,
+                routing: routing(ctx.engine),
             }));
             phases.worker = Some(since(started));
             outcome?.reply().ok_or_else(|| {

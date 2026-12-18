@@ -27,6 +27,8 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {
 "#;
 
 struct Context {
+    // Keep the shared device lease alive with these cached pipelines.
+    _context: Option<std::sync::Arc<ba_fluid_gpu::gpu_context::GpuContext>>,
     device: Device,
     queue: Queue,
     name: String,
@@ -35,28 +37,16 @@ struct Context {
 
 impl Context {
     fn new() -> Result<Self> {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
-        #[cfg(windows)]
-        if let Some(compiler) = wgpu::Dx12Compiler::from_env() {
-            desc.backend_options.dx12.shader_compiler = compiler;
-        }
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))?;
-        let info = adapter.get_info();
-        ensure!(
-            info.device_type != wgpu::DeviceType::Cpu,
-            "software adapter: {}",
-            info.name
-        );
-        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let context = ba_fluid_gpu::gpu_context::GpuContext::acquire()?;
+        let info = &context.summary;
+        ensure!(info.device_type != "Cpu", "software adapter: {}", info.name);
+        let device = context.device.clone();
+        let queue = context.queue.clone();
         Ok(Self {
             device,
             queue,
             name: format!("{} ({})", info.name, info.backend),
+            _context: Some(context),
             pipelines: HashMap::new(),
         })
     }
@@ -121,9 +111,17 @@ pub(super) struct Batch {
 }
 
 type Points = Vec<[f32; 3]>;
+static GPU: OnceLock<Mutex<Option<Context>>> = OnceLock::new();
+
+/// Existing batches own their pipelines and handles until submission ends.
+pub fn release_idle() {
+    if let Some(mut cache) = GPU.get().and_then(|gpu| gpu.try_lock().ok()) {
+        *cache = None;
+    }
+}
+
 impl Batch {
     pub fn new(positions: &[[f32; 3]], plan: &Plan, budget: u64) -> Result<Self> {
-        static GPU: OnceLock<Mutex<Option<Context>>> = OnceLock::new();
         let mut gpu = GPU
             .get_or_init(Default::default)
             .lock()
@@ -142,6 +140,7 @@ impl Batch {
         budget: u64,
     ) -> Result<Self> {
         let mut ctx = Context {
+            _context: None,
             device: device.clone(),
             queue: queue.clone(),
             name: String::new(),

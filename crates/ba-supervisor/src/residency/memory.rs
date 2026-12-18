@@ -2,7 +2,7 @@
 const MIB: u64 = 1 << 20;
 const GIANT: u64 = 8192 * MIB;
 
-fn headroom() -> Option<i128> {
+pub(crate) fn headroom() -> Option<i128> {
     let (total, available) = system()?;
     let floor = std::env::var("BAKU_RENDERER_MIN_FREE_MIB")
         .ok()

@@ -7,6 +7,8 @@ use std::{
 use wgpu::{Buffer, BufferUsages as Usage, ComputePipeline, util::DeviceExt};
 
 struct Gpu {
+    // Keep the shared device lease alive with these cached pipelines.
+    _context: std::sync::Arc<ba_fluid_gpu::gpu_context::GpuContext>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     name: String,
@@ -33,24 +35,11 @@ fn upload<T: bytemuck::Pod>(d: &wgpu::Device, values: &[T], usage: Usage) -> Buf
 
 impl Gpu {
     fn new() -> Result<Self> {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
-        #[cfg(windows)]
-        if let Some(compiler) = wgpu::Dx12Compiler::from_env() {
-            desc.backend_options.dx12.shader_compiler = compiler;
-        }
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))?;
-        let info = adapter.get_info();
-        let features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                required_features: features,
-                ..Default::default()
-            }))?;
+        let context = ba_fluid_gpu::gpu_context::GpuContext::acquire()?;
+        let info = &context.summary;
+        let device = context.device.clone();
+        let queue = context.queue.clone();
+        let features = device.features() & wgpu::Features::TIMESTAMP_QUERY;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let pipeline = |name: &'static str, code: &'static str| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -85,6 +74,7 @@ impl Gpu {
             device,
             queue,
             name: format!("{} ({})", info.name, info.backend),
+            _context: context,
             bake,
             pad,
             clock,
@@ -314,8 +304,16 @@ impl Gpu {
     }
 }
 
+static GPU: OnceLock<Mutex<Option<Gpu>>> = OnceLock::new();
+
+/// Release idle pipelines without waiting for a running bake.
+pub fn release_idle() {
+    if let Some(mut cache) = GPU.get().and_then(|gpu| gpu.try_lock().ok()) {
+        *cache = None;
+    }
+}
+
 pub(crate) fn run(scene: geometry::Scene, s: &Settings, build_ms: f64) -> Result<Bake> {
-    static GPU: OnceLock<Mutex<Option<Gpu>>> = OnceLock::new();
     let mut guard = GPU
         .get_or_init(Default::default)
         .lock()

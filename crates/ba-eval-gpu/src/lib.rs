@@ -3,6 +3,7 @@
 //! intermediate coordinates never cross the device boundary.
 mod armature;
 mod gpu;
+pub use gpu::release_idle;
 mod normals;
 mod resident;
 mod shrink;

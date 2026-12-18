@@ -7,6 +7,7 @@ authors.workspace = true
 description = "UV-space GPU mesh map baking with a shared projection and visibility BVH"
 
 [dependencies]
+ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 anyhow.workspace = true
 bevy_mikktspace = "1"
 bytemuck = { version = "1", features = ["derive"] }

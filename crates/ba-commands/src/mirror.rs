@@ -616,9 +616,13 @@ fn frame_number(eng: &BlenderEngine) -> Option<i32> {
     i32::try_from(rna_opt(eng, "scene.frame_current")?.as_i64()?).ok()
 }
 impl Frame {
-    fn apply(&self, eng: &BlenderEngine) -> bool {
+    fn apply(&self, eng: &BlenderEngine, replica: bool) -> bool {
         frame_number(eng) == Some(self.before)
-            && eng.scene_set_frame(self.after).is_ok()
+            && if replica {
+                eng.rna_set_i32("scene.frame_current", self.after).is_ok()
+            } else {
+                eng.scene_set_frame(self.after).is_ok()
+            }
             && frame_number(eng) == Some(self.after)
             && eng.rna_get_json("scene.camera.name").ok() == self.camera
             && self
@@ -644,12 +648,21 @@ impl Delta {
         Ok(())
     }
     pub fn apply(&mut self, eng: &BlenderEngine, revision: Option<u64>) -> bool {
+        self.apply_inner(eng, revision, false)
+    }
+    /// In a replica Blender evaluates the render graph immediately after dispatch.
+    /// Keep the author-side verification fence: if a marker, driver or keyed
+    /// setting needs viewport evaluation, mismatched values force an exact base.
+    pub fn apply_replica(&mut self, eng: &BlenderEngine, revision: Option<u64>) -> bool {
+        self.apply_inner(eng, revision, true)
+    }
+    fn apply_inner(&mut self, eng: &BlenderEngine, revision: Option<u64>, replica: bool) -> bool {
         if revision != Some(self.base) || self.revision < self.base {
             return false;
         }
         if let Some(frame) = &self.frame
             && frame.first
-            && !frame.apply(eng)
+            && !frame.apply(eng, replica)
         {
             return false;
         }
@@ -664,8 +677,8 @@ impl Delta {
             .all(|c| c.matches(eng, true, &mut scratch))
             && self.changes.iter_mut().all(|c| c.write(eng).is_some())
             && match &self.frame {
-                Some(frame) if !frame.first => frame.apply(eng),
-                _ => self.changes.is_empty() || eng.depsgraph_update().is_ok(),
+                Some(frame) if !frame.first => frame.apply(eng, replica),
+                _ => replica || self.changes.is_empty() || eng.depsgraph_update().is_ok(),
             }
             && self
                 .changes

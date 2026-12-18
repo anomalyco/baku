@@ -323,9 +323,12 @@ fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
     // The same ResetSpec the pending-reset path describes, so a reset reply does not
     // depend on whether a daemon produced it.
     let reset = ResetSpec::from_params(params);
+    ba_bake_gpu::release_idle();
+    ba_eval_gpu::release_idle();
     ctx.engine
         .file_reset(reset.width, reset.height, reset.samples, reset.fps)
         .map_err(map_shim_err)?;
+    crate::render_executor::reset();
     ctx.state.loaded_source = None;
     ctx.state.access = Default::default();
     init_scene_device(ctx.engine, ctx.config)?;

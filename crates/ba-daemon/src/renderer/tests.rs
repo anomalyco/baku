@@ -48,11 +48,11 @@ fn peer() {
     let Scene::Exact { digest, .. } = task.scene else {
         panic!("expected exact copy")
     };
-    let bytes = std::fs::read(task.scratch.join(".render.blend")).unwrap();
-    assert_eq!(
-        ba_commands::blend_digest::worker_digest(&bytes).unwrap(),
-        digest
-    );
+    let path = task.scratch.join(".render.blend");
+    assert_eq!(staged_digest(&path).unwrap(), digest);
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    std::io::Write::write_all(&mut file, b"corrupt").unwrap();
+    assert_ne!(staged_digest(&path).unwrap(), digest);
     // A cached frame precedes the remaining write. The private plan
     // must not appear as an answer or as an extra public progress event.
     write_frame(
@@ -496,6 +496,7 @@ fn render(
         scene: Scene::Exact {
             revision: 1,
             digest: 0,
+            routing: vec![],
         },
         scratch: std::env::temp_dir(),
         config: BaConfig {
@@ -717,26 +718,21 @@ fn work_after_the_last_frame_is_progress() {
 }
 
 #[test]
-fn rejected_render_names_the_changed_datablock_and_field() {
-    let err = super::reload_mismatch(
-        1,
-        2,
-        Ok(Some(ba_commands::blend_digest::RenderDifference {
-            kind: "node_trees",
-            name: "Vignette".into(),
-            change: "changed",
-            section: "bNode.custom1".into(),
-            block: 21,
-        })),
+fn changed_camera_refuses_a_byte_identical_stage() {
+    let mut expected = vec![None; ROUTING.len()];
+    let index = ROUTING
+        .iter()
+        .position(|p| *p == "scene.camera.name")
+        .unwrap();
+    expected[index] = Some("Hero".into());
+    let mut actual = expected.clone();
+    actual[index] = Some("Cutaway".into());
+    let err = verify_routing(&expected, &actual).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidState);
+    assert_eq!(
+        err.details.unwrap()["first_difference"]["section"],
+        "scene.camera.name"
     );
-    assert!(
-        err.message
-            .contains("node_trees 'Vignette' changed at bNode.custom1"),
-        "{err:?}"
-    );
-    let diff = &err.details.unwrap()["first_difference"];
-    assert_eq!(diff["name"], "Vignette");
-    assert_eq!(diff["section"], "bNode.custom1");
 }
 
 #[cfg(feature = "farm")]
@@ -782,6 +778,7 @@ fn cancelled_publisher_rolls_back_before_returning_to_author() {
                     scene: Scene::Exact {
                         revision: 1,
                         digest: 0,
+                        routing: vec![],
                     },
                     scratch: root.clone(),
                     config: BaConfig {

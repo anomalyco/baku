@@ -72,10 +72,15 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use tear_host::{ErasedTest, Failure, GenDesc, TestInfo, g};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod eviction;
+
 pub fn tests() -> Vec<Box<dyn ErasedTest>> {
     let mut out = vec![crate::harness::test(Render { gpu: false })];
     if gpu_allowed() {
         out.push(crate::harness::test(Render { gpu: true }));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        out.push(crate::harness::test(eviction::Eviction));
     }
     out
 }

@@ -718,6 +718,16 @@ impl BlenderEngine {
     /// Bring Blender up on this thread. Concurrent calls are serialised; a second engine while
     /// one is live, or any engine after one was dropped, is refused with BA_ERR_INVALID_STATE.
     pub fn init(program_path: impl AsRef<Path>, init_gpu: bool) -> Result<Self> {
+        Self::init_mode(program_path.as_ref(), i32::from(init_gpu))
+    }
+
+    /// Only the private render worker can defer viewport evaluation at load.
+    /// A pre-M1 library treats this as a normal nonzero GPU request.
+    pub fn init_render_worker() -> Result<Self> {
+        Self::init_mode(&loaded_lib_path(), 2)
+    }
+
+    fn init_mode(program_path: &Path, mode: i32) -> Result<Self> {
         let mut life = engine_life();
         let refused = |message: &str| ShimError {
             code: BA_ERR_INVALID_STATE,
@@ -738,7 +748,7 @@ impl BlenderEngine {
         }
         /* Validate the program path before anything is registered: a path that cannot be a C
          * string has to fail without the Mantaflow driver or the hooks installed. */
-        let program = program_path.as_ref().to_string_lossy().into_owned();
+        let program = program_path.to_string_lossy().into_owned();
         let c_prog = cstr(&program)?;
         /* What this crate expects of the loaded library's ABI: a library built from another header
          * revision must fail here, not corrupt memory later. */
@@ -748,8 +758,7 @@ impl BlenderEngine {
         /* On failure the guard drops and takes the Mantaflow driver back out, and the hooks come
          * back out here: a failed init must leave nothing of this crate installed, or the startup
          * hook would register Cycles into a Blender that never came up. */
-        if let Err(error) = check(unsafe { ba_init(c_prog.as_ptr(), if init_gpu { 1 } else { 0 }) })
-        {
+        if let Err(error) = check(unsafe { ba_init(c_prog.as_ptr(), mode) }) {
             cycles::uninstall_hooks();
             return Err(error);
         }
@@ -772,7 +781,7 @@ impl BlenderEngine {
         }
         // Asked for the GPU, a machine without a usable backend (no Vulkan driver or device) still
         // comes up, GPU-free.
-        let gpu = init_gpu && unsafe { ba_gpu_initialized() } != 0;
+        let gpu = mode != 0 && unsafe { ba_gpu_initialized() } != 0;
         GPU_ENABLED.store(gpu, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
             _thread_bound: std::marker::PhantomData,

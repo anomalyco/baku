@@ -4281,6 +4281,103 @@ index 3ef1e136..45823485 100644
  };
  
  CCL_NAMESPACE_END
+diff --git a/intern/cycles/device/cuda/device_impl.cpp b/intern/cycles/device/cuda/device_impl.cpp
+index 3e91dae8..a1f3e871 100644
+--- a/intern/cycles/device/cuda/device_impl.cpp
++++ b/intern/cycles/device/cuda/device_impl.cpp
+@@ -668,2 +668,13 @@ void CUDADevice::mem_move_to_host(device_memory &mem)
+ {
++#ifdef WITH_BAKU_LIB
++  /* Restore before global_free/image_free destroys the only copy. Staging
++   * eviction excludes padded rows and multi-device pointer keys. */
++  if (!mem.host_pointer) {
++    if (!mem.device_pointer || mem.device_size != mem.memory_size()) return;
++    const CUDAContextScope scope(this);
++    mem.host_pointer = mem.host_alloc(mem.memory_size());
++    cuda_assert(cuMemcpyDtoH(mem.host_pointer, (CUdeviceptr)mem.device_pointer, mem.memory_size()));
++    if (have_error()) return;
++  }
++#endif
+   if (mem.type == MEM_GLOBAL) {
+diff --git a/intern/cycles/device/device.cpp b/intern/cycles/device/device.cpp
+index 6e6d9313..4383ed8d 100644
+--- a/intern/cycles/device/device.cpp
++++ b/intern/cycles/device/device.cpp
+@@ -697,5 +697,32 @@ void GPUDevice::init_host_memory(const size_t preferred_texture_headroom,
+ 
++static thread_mutex move_mutex;
++
++#ifdef WITH_BAKU_LIB
++/* Only single-device, fully uploaded buffers. A multi-device pointer is a key;
++ * shared pointers, tiled images and volumes can still have CPU consumers. */
++void device_memory::ba_staging(bool restore)
++{
++  const thread_scoped_lock lock(move_mutex);
++  if (!device_pointer || shared_pointer || device_size != memory_size() ||
++      device_size < 1024 * 1024 || device->have_error())
++  {
++    return;
++  }
++  const auto backend = device->info.type;
++  const bool image = type == MEM_IMAGE_TEXTURE && data_height && name_ &&
++                     strcmp(name_, "full_image") == 0;
++  const bool cuda = backend == DEVICE_CUDA || backend == DEVICE_OPTIX;
++  if (restore && cuda && !host_pointer && type == MEM_GLOBAL && !need_realloc_) {
++    /* Partial geometry updates overwrite only changed ranges. */
++    host_pointer = host_alloc(memory_size());
++    device_copy_from(0, memory_size(), 1, 1);
++  }
++  else if (!restore && ((cuda && type == MEM_GLOBAL) || (image && (cuda || backend == DEVICE_METAL)))) {
++    host_only_free();
++  }
++}
++#endif
++
+ void GPUDevice::move_textures_to_host(size_t size, const size_t headroom, const bool for_texture)
+ {
+-  static thread_mutex move_mutex;
+   const thread_scoped_lock lock(move_mutex);
+diff --git a/intern/cycles/device/memory.cpp b/intern/cycles/device/memory.cpp
+index 8308a531..092f926b 100644
+--- a/intern/cycles/device/memory.cpp
++++ b/intern/cycles/device/memory.cpp
+@@ -149,3 +149,8 @@ void device_memory::device_move_to_host()
+ {
+-  if (host_pointer) {
++  if (host_pointer
++#ifdef WITH_BAKU_LIB
++      || (device_pointer && device_size == memory_size() &&
++          (device->info.type == DEVICE_CUDA || device->info.type == DEVICE_OPTIX))
++#endif
++  ) {
+     device->mem_move_to_host(*this);
+@@ -294,3 +299,3 @@ void *device_image::alloc(const size_t width, const size_t height)
+ 
+-  if (new_size != data_size) {
++  if (new_size != data_size || (new_size && !host_pointer)) {
+     host_and_device_free();
+@@ -315,2 +320,5 @@ void device_image::copy_to_device()
+   device_copy_to();
++#ifdef WITH_BAKU_LIB
++  ba_staging(false);
++#endif
+ }
+diff --git a/intern/cycles/device/memory.h b/intern/cycles/device/memory.h
+index 9a256604..0ddd1a07 100644
+--- a/intern/cycles/device/memory.h
++++ b/intern/cycles/device/memory.h
+@@ -292,2 +292,6 @@ class device_memory {
+ 
++#ifdef WITH_BAKU_LIB
++  void ba_staging(bool restore);
++#endif
++
+   /* No copying and allowed.
+@@ -429,3 +433,3 @@ template<typename T> class device_vector : public device_memory {
+ 
+-    if (new_size != data_size) {
++    if (new_size != data_size || (new_size && !host_pointer)) {
+       host_and_device_free();
 diff --git a/intern/cycles/device/metal/bvh.mm b/intern/cycles/device/metal/bvh.mm
 index 262e84dc..46b1d202 100644
 --- a/intern/cycles/device/metal/bvh.mm
@@ -4456,7 +4553,7 @@ index 76bd5e12..3f675ad1 100644
  
    metal::raytracing::ray r(ray->P, ray->D, ray->tmin, ray->tmax);
 diff --git a/intern/cycles/scene/geometry.cpp b/intern/cycles/scene/geometry.cpp
-index 5f5a06ad..90dec491 100644
+index 5f5a06ad..bd8bc51a 100644
 --- a/intern/cycles/scene/geometry.cpp
 +++ b/intern/cycles/scene/geometry.cpp
 @@ -469,6 +469,10 @@ void GeometryManager::device_update_preprocess(Device *device, Scene *scene, Pro
@@ -4470,6 +4567,27 @@ index 5f5a06ad..90dec491 100644
  
      update_attribute_realloc_flags(device_update_flags, geom->attributes);
  
+@@ -837,2 +841,12 @@ void GeometryManager::device_update(Device *device,
+ 
++#ifdef WITH_BAKU_LIB
++  device_memory *staging[] = {&dscene->tri_vindex, &dscene->tri_verts,
++                              &dscene->attributes_float, &dscene->attributes_float2,
++                              &dscene->attributes_float3, &dscene->attributes_float4,
++                              &dscene->attributes_normal};
++  for (auto *mem : staging) {
++    mem->ba_staging(true);
++  }
++  if (device->have_error()) return;
++#endif
+   LOG_INFO << "Total " << scene->geometry.size() << " meshes.";
+@@ -1264,2 +1278,7 @@ void GeometryManager::device_update(Device *device,
+   dscene->attributes_spherical_harmonics_rest.clear_modified();
++#ifdef WITH_BAKU_LIB
++  for (auto *mem : staging) {
++    mem->ba_staging(false);
++  }
++#endif
+ }
 diff --git a/intern/cycles/session/session.cpp b/intern/cycles/session/session.cpp
 index 26b4501d..4b6a9dd5 100644
 --- a/intern/cycles/session/session.cpp
@@ -11531,10 +11649,69 @@ index df4b328c..25d1ec6f 100644
      engine = RE_engine_create(type);
      re->engine = engine;
 diff --git a/source/blender/render/intern/pipeline.cc b/source/blender/render/intern/pipeline.cc
-index 293f1cd3..63f229f2 100644
+index 293f1cd3..cea03fed 100644
 --- a/source/blender/render/intern/pipeline.cc
 +++ b/source/blender/render/intern/pipeline.cc
-@@ -2719,6 +2719,106 @@ void RE_RenderAnim(Render *re,
+@@ -546,4 +546,15 @@ Render *RE_NewInteractiveCompositorRender(const Scene *scene)
+ 
++/* A null evaluated scene marks an idle pipeline, never the active graph
++ * when the engine calls RE_FreePersistentData during its own setup. */
++static void free_idle_pipeline(Render *re)
++{
++  if (re->pipeline_depsgraph && !re->pipeline_scene_eval) {
++    DEG_graph_free(re->pipeline_depsgraph);
++    re->pipeline_depsgraph = nullptr;
++  }
++}
++
+ void RE_FreeRender(Render *re)
+ {
++  free_idle_pipeline(re);
+   RenderGlobal.render_list.remove(re);
+@@ -595,2 +606,3 @@ void RE_FreeAllPersistentData()
+   for (Render *re : RenderGlobal.render_list) {
++    free_idle_pipeline(re);
+     if (re->engine != nullptr) {
+@@ -711,2 +723,3 @@ static void re_free_persistent_data(Render *re)
+ {
++  free_idle_pipeline(re);
+   /* If engine is currently rendering, just wait for it to be freed when it finishes rendering.
+@@ -1973,2 +1986,14 @@ static void render_init_depsgraph(Render *re)
+ 
++#ifdef WITH_BAKU_LIB
++  if (Depsgraph *graph = re->pipeline_depsgraph) {
++    if (DEG_get_bmain(graph) == re->main && DEG_get_input_scene(graph) == scene &&
++        DEG_get_input_view_layer(graph) == view_layer && DEG_is_fully_evaluated(graph))
++    {
++      render_update_depsgraph(re);
++      re->pipeline_scene_eval = DEG_get_evaluated_scene(graph);
++      return;
++    }
++    DEG_graph_free(graph);
++  }
++#endif
+   re->pipeline_depsgraph = DEG_graph_new(re->main, scene, view_layer, DAG_EVAL_RENDER);
+@@ -1998,4 +2023,17 @@ static void render_pipeline_free(Render *re)
+   if (re->pipeline_depsgraph != nullptr) {
+-    DEG_graph_free(re->pipeline_depsgraph);
+-    re->pipeline_depsgraph = nullptr;
++#ifdef WITH_BAKU_LIB
++    /* Animation writes keyed values into original DNA. Restore them at the
++     * caller's frame while the evaluation context is still alive. */
++    const bool replica = G.fileflags & G_BACKGROUND_NO_DEPSGRAPH;
++    if (replica && (re->flag & R_ANIMATION) && re->scene->adt) {
++      const auto ctx = BKE_animsys_eval_context_construct(re->pipeline_depsgraph,
++                                                         BKE_scene_ctime_get(re->scene));
++      BKE_animsys_evaluate_animdata(&re->scene->id, re->scene->adt, &ctx, ADT_RECALC_ALL, false);
++    }
++    if (!replica || (re->flag & R_ANIMATION) || !re->engine || G.is_break)
++#endif
++    {
++      DEG_graph_free(re->pipeline_depsgraph);
++      re->pipeline_depsgraph = nullptr;
++    }
+     re->pipeline_scene_eval = nullptr;
+@@ -2719,6 +2757,106 @@ void RE_RenderAnim(Render *re,
    G.is_rendering = false;
  }
  
@@ -13093,10 +13270,10 @@ index 00000000..5c4ca7ad
 \ No newline at end of file
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..eabff2bf
+index 00000000..73e3135b
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,3311 @@
+@@ -0,0 +1,3372 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -13115,6 +13292,14 @@ index 00000000..eabff2bf
 +#include <string>
 +
 +#include <fmt/format.h>
++#ifdef WITH_TBB_MALLOC
++#  include <tbb/scalable_allocator.h>
++#endif
++#ifdef __APPLE__
++#  include <malloc/malloc.h>
++#elif defined(__GLIBC__) || defined(_WIN32)
++#  include <malloc.h>
++#endif
 +
 +#include "MEM_guardedalloc.h"
 +
@@ -13195,6 +13380,8 @@ index 00000000..eabff2bf
 +#include "GPU_state.hh"
 +#include "GPU_platform.hh"
 +
++#include "IMB_cache.hh"
++#include <atomic>
 +#include "IMB_colormanagement.hh"
 +#include "IMB_imbuf.hh"
 +#include "IMB_imbuf_types.hh"
@@ -13239,6 +13426,38 @@ index 00000000..eabff2bf
 + * thread that made the call gets that call's message. */
 +static thread_local std::string g_last_error;
 +static bool g_initialized = false;
++static bool g_render_replica = false;
++static bool g_trim_after_render = false;
++
++/* Quiescent boundaries only. Pass Main only for an idle render replica. */
++static void trim_heap(Main *bmain = nullptr)
++{
++  if (bmain) {
++    for (Image &ima : bmain->images) {
++      if (ima.source != IMA_SRC_FILE || ima.type != IMA_TYPE_IMAGE || BKE_image_is_multiview(&ima)) continue;
++      std::scoped_lock lock(ima.runtime->cache_mutex);
++      if (!ima.runtime->cache) continue;
++      char path[FILE_MAX];
++      BKE_image_user_file_path(nullptr, &ima, path);
++      if (BKE_image_has_packedfile(&ima) || BLI_is_file(path)) {
++        IMB_cache_cleanup(ima.runtime->cache, [](ImBuf *ibuf, void *, void *) {
++          return ibuf && !ibuf->gpu.texture && std::atomic_ref(ibuf->refcounter).load() == 0 &&
++                 (ibuf->userflags & (IB_PERSISTENT | IB_BITMAPDIRTY)) == IB_PERSISTENT;
++        }, nullptr);
++      }
++    }
++  }
++#ifdef WITH_TBB_MALLOC
++  scalable_allocation_command(TBBMALLOC_CLEAN_ALL_BUFFERS, nullptr);
++#endif
++#ifdef __APPLE__
++  malloc_zone_pressure_relief(nullptr, 0);
++#elif defined(__GLIBC__)
++  malloc_trim(0);
++#elif defined(_WIN32)
++  _heapmin();
++#endif
++}
 +static bool g_gpu_initialized = false;
 +
 +static bool g_gpu_tried = false;
@@ -13449,6 +13668,8 @@ index 00000000..eabff2bf
 +
 +struct RenderSettingsGuard {
 +  Scene *scene;
++  Object *camera;
++  float subframe;
 +  char engine[64];
 +  int x, y, pct;
 +  int cfra, sfra, efra, frame_step;
@@ -13473,6 +13694,8 @@ index 00000000..eabff2bf
 +    y = s->r.ysch;
 +    pct = s->r.size;
 +    cfra = s->r.cfra;
++    camera = s->camera;
++    subframe = s->r.subframe;
 +    sfra = s->r.sfra;
 +    efra = s->r.efra;
 +    frame_step = s->r.frame_step;
@@ -13522,7 +13745,6 @@ index 00000000..eabff2bf
 +        !STREQ(scene->r.im_format.linear_colorspace_settings.name, linear_cs_name) ||
 +        !STREQ(scene->r.im_format.linear_colorspace_settings.interop_id, linear_cs_interop) ||
 +        ((scene->r.mode & R_SIMPLIFY) != 0) != bool(use_simplify) ||
-+        ((scene->r.mode & R_PERSISTENT_DATA) != 0) != bool(use_persistent) ||
 +        scene->r.simplify_subsurf_render != simplify_subdiv_render ||
 +        scene->r.im_format.imtype != imtype || scene->r.im_format.compress != compress ||
 +        !STREQ(scene->r.pic, filepath);
@@ -13584,7 +13806,15 @@ index 00000000..eabff2bf
 +    /* As stock's render operator ends, rendered or cancelled: the scene is evaluated again at its
 +     * frame, which writes the animated values back into the original properties (an unkeyed write
 +     * to an animated property ends here, as it does in bpy). */
-+    if (bContext *C = ba_creator_context()) {
++    if (g_render_replica) {
++      scene->camera = camera;
++      scene->r.subframe = subframe;
++      if (bContext *C = ba_creator_context(); C && g_trim_after_render) {
++        trim_heap(CTX_data_main(C));
++        g_trim_after_render = false;
++      }
++    }
++    else if (bContext *C = ba_creator_context()) {
 +      ED_update_for_newframe(CTX_data_main(C), CTX_data_ensure_evaluated_depsgraph(C));
 +    }
 +  }
@@ -14681,6 +14911,10 @@ index 00000000..eabff2bf
 +    return BA_ERR_INTERNAL;
 +  }
 +  g_initialized = true;
++  /* Only an isolated replica can skip viewport evaluation. Authoring and script
++   * sessions must still see evaluated animation immediately after open. */
++  g_render_replica = init_gpu == 2;
++  if (g_render_replica) G.fileflags |= G_BACKGROUND_NO_DEPSGRAPH;
 +  /* Stock `blender -b` evaluates the render depsgraph before its GPU backend exists, so
 +   * subdivision surfaces are always tessellated on the CPU for final renders. This process has
 +   * a GPU context up front, which would switch SUBSURF to GPU subdivision and change
@@ -14846,6 +15080,7 @@ index 00000000..eabff2bf
 +  GPU_finish();
 +  GPU_finish();
 +  DRW_gpu_context_disable();
++  trim_heap(g_render_replica ? CTX_data_main(C) : nullptr);
 +  return BA_OK;
 +}
 +
@@ -14947,6 +15182,7 @@ index 00000000..eabff2bf
 +  params.use_empty_data = true;
 +  wm_homefile_read(C, &params, &reports);
 +  BKE_reports_free(&reports);
++  trim_heap();
 +  Scene *scene = CTX_data_scene(C);
 +  if (scene) {
 +    STRNCPY(scene->r.engine, "BLENDER_EEVEE");
@@ -14985,6 +15221,8 @@ index 00000000..eabff2bf
 +  }
 +  /* No autoexec exclusion check: scripts never run in Baku (G_script_autoexec). */
 +  const bool ok = WM_file_read(C, filepath, false, &reports);
++  g_trim_after_render = ok && g_render_replica;
++  trim_heap();
 +  if (copy) {
 +    G.fileflags &= ~G_FILE_RECOVER_READ;
 +    Main *bmain = CTX_data_main(C);

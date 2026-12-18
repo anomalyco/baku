@@ -33,8 +33,8 @@
 //! nothing; what they hold is already missing from the card's free VRAM. A session's pool
 //! workers are separate processes and are not sampled.
 //! After a GPU render the daemon keeps its render data for the next one ([`holds_render_data`]).
-//! It gives it back only when idle and a request elsewhere waits for VRAM that this would free
-//! ([`vram_pressure`], the admission test itself); ba-daemon decides when, this module reports
+//! An idle renderer can release caches for a waiting request ([`vram_pressure`]) or to relieve
+//! host memory pressure. ba-daemon decides when, this module reports
 //! it ([`note_release`]: `released` in [`state`]).
 //! A synchronous request that waits holds the session's actor meanwhile (config.set and scene
 //! commands queue behind it; session.ping and config.get still answer). Results of commands that

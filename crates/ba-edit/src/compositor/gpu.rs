@@ -47,6 +47,8 @@ impl Drop for Pending<'_> {
 }
 
 pub struct Gpu {
+    // Keep the shared device lease alive with these cached pipelines.
+    _context: std::sync::Arc<ba_fluid_gpu::gpu_context::GpuContext>,
     available: std::sync::Condvar,
     pool: std::sync::Mutex<Option<Pool>>,
     device: wgpu::Device,
@@ -104,25 +106,12 @@ impl Plan {
 
 impl Gpu {
     pub fn new() -> Result<Self> {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
-        #[cfg(windows)]
-        if let Some(c) = wgpu::Dx12Compiler::from_env() {
-            desc.backend_options.dx12.shader_compiler = c;
-        }
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))?;
-        let info = adapter.get_info();
-        ensure!(info.device_type != wgpu::DeviceType::Cpu, "software GPU");
-        let features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                required_features: features,
-                ..Default::default()
-            }))?;
+        let context = ba_fluid_gpu::gpu_context::GpuContext::acquire()?;
+        let info = &context.summary;
+        ensure!(info.device_type != "Cpu", "software adapter: {}", info.name);
+        let device = context.device.clone();
+        let queue = context.queue.clone();
+        let features = device.features() & wgpu::Features::TIMESTAMP_QUERY;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("edit compositor"),
@@ -157,6 +146,7 @@ impl Gpu {
             device,
             queue,
             name: format!("{} ({})", info.name, info.backend),
+            _context: context,
             kernels,
             clock,
         })

@@ -149,6 +149,7 @@ name = "ba-bake-gpu"
 version = "0.7.5"
 dependencies = [
  "anyhow",
+ "ba-fluid-gpu",
  "bevy_mikktspace",
  "bytemuck",
  "exr",
@@ -317,6 +318,7 @@ name = "ba-edit"
 version = "0.7.5"
 dependencies = [
  "anyhow",
+ "ba-fluid-gpu",
  "ba-frames",
  "ba-imaging",
  "ba-supervisor",
@@ -366,6 +368,7 @@ name = "ba-eval-gpu"
 version = "0.7.5"
 dependencies = [
  "anyhow",
+ "ba-fluid-gpu",
  "bytemuck",
  "glam",
  "pollster",

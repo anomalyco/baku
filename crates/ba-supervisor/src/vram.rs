@@ -322,6 +322,20 @@ pub fn workers_that_fit(
     wanted.min(usize::try_from(fit).unwrap_or(usize::MAX))
 }
 
+/// Unified or host memory shortfall, separate from discrete VRAM admission.
+/// Share the residency probe (Mach VM statistics or Linux MemAvailable) and
+/// the configured floor. Never report host RAM as available device memory.
+pub fn host_pressure_mib() -> Option<u64> {
+    if std::env::var(ENV_GPU_MEMORY_PROBE).is_ok_and(|v| v.trim() == "none") {
+        return None;
+    }
+    // Offer caches first, in the final GiB *above* the hard retirement
+    // floor. Below that floor the oldest process exits outright.
+    let headroom = crate::residency::memory::headroom()?;
+    let shortfall = u64::try_from(i128::from(VRAM_HEADROOM_MIB * MIB) - headroom).ok()?;
+    (shortfall != 0).then(|| shortfall.div_ceil(MIB))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

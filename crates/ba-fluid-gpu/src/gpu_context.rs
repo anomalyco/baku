@@ -274,9 +274,9 @@ impl GpuContext {
                 eprintln!("BA_FLUID_TIMINGS: {} lacks in-pass timestamps", info.name);
             }
         }
-        if std::env::var("BA_RAIN_TIMINGS").as_deref() == Ok("1") {
-            required_features |= adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
-        }
+        // Bake and compositor timings share this device, irrespective of which
+        // consumer created it first.
+        required_features |= adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
         let descriptor = wgpu::DeviceDescriptor {
             label: Some(DEVICE_LABEL),
             required_features,

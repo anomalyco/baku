@@ -6,7 +6,9 @@ use crate::actor::CloudPermit;
 use ba_commands::{
     HandlerRegistry, SessionState,
     handlers::{config, gpu, jobs, render},
-    render_executor::{Operation, Outcome, RenderExecutor, Scene, Task},
+    render_executor::{
+        Operation, Outcome, ROUTING, RenderExecutor, Scene, Task, routing, staged_digest,
+    },
 };
 use ba_protocol::{
     BaConfig, CommandError, ErrorBody, ErrorCode, ProgressEvent, read_frame, write_frame,
@@ -422,6 +424,12 @@ impl Local {
 }
 
 impl RenderExecutor for Local {
+    fn reset(&mut self) {
+        if self.lane.is_some() {
+            self.retire();
+        }
+    }
+
     fn reserve(&mut self, config: &BaConfig) -> Result<bool, CommandError> {
         self.cycles = config.cycles_device.clone();
         if !self.working {
@@ -596,11 +604,9 @@ impl Replica {
         info
     }
 
-    /// Give back the GPU render data earlier renders left (the next render here rebuilds it) when
-    /// a render elsewhere waits for VRAM it would free: only after the author sends Idle (so
-    /// also between renders in a script), only by the renderer idle longest,
-    /// and with no time limit of its own. Without pressure nothing is given back, so renders that
-    /// come back to back keep their data.
+    /// After the author sends Idle, the oldest replica surrenders caches for
+    /// a blocked GPU request, or after three quiet seconds near the system
+    /// RAM floor. Back-to-back stills keep their data.
     fn release_under_pressure(&mut self, idle: Duration) {
         if !gpu::holds_render_data() {
             self.render_data = None;
@@ -629,7 +635,12 @@ impl Replica {
             return;
         }
         self.pressure_read = Instant::now();
-        let Some(missing) = gpu::vram_pressure(&self.config) else {
+        let vram = gpu::vram_pressure(&self.config);
+        let Some(missing) = vram.or_else(|| {
+            (idle >= Duration::from_secs(3))
+                .then(ba_supervisor::vram::host_pressure_mib)
+                .flatten()
+        }) else {
             return;
         };
         let longest = self.render_data.as_ref().is_some_and(|holder| {
@@ -652,7 +663,12 @@ impl Replica {
                 gpu::note_release(freed, ms, missing);
                 self.render_data = None;
                 crate::actor::log(&format!(
-                    "released GPU render data: a render elsewhere waits for {missing} MiB of VRAM; freed {} MiB in {ms:.0} ms (the next render here rebuilds it)",
+                    "released GPU render data: {missing} MiB {} shortfall; freed {} MiB in {ms:.0} ms (the next render here rebuilds it)",
+                    if vram.is_some() {
+                        "VRAM"
+                    } else {
+                        "host memory"
+                    },
                     freed.map_or_else(|| "unmeasured".to_string(), |mib| mib.to_string()),
                 ));
             }
@@ -720,16 +736,30 @@ impl Replica {
         self.state.scratch_dir = task.scratch;
         let dir = self.state.scratch_dir.clone();
         let (rev, changes) = match task.scene {
-            Scene::Exact { revision, digest } => {
+            Scene::Exact {
+                revision,
+                digest,
+                routing: expected,
+            } => {
                 self.revision = None;
-                self.load_base(&dir.join(".render.blend"), digest)?;
+                let path = dir.join(".render.blend");
+                let got = staged_digest(&path).map_err(failure)?;
+                if got != digest {
+                    return Err(reload_mismatch(
+                        ".render.blend",
+                        json!(format!("{digest:016x}")),
+                        json!(format!("{got:016x}")),
+                    ));
+                }
+                self.engine.file_open_copy(&path).map_err(failure)?;
+                verify_routing(&expected, &routing(&self.engine))?;
                 crate::actor::trim_heap();
                 self.state.shot_tiles = Default::default();
                 ba_commands::render_bake::restore_worker(&dir.join(".render-pixels"))?;
                 (revision, None)
             }
             Scene::Patch(mut delta) => {
-                if !delta.apply(&self.engine, self.revision.take()) {
+                if !delta.apply_replica(&self.engine, self.revision.take()) {
                     return Ok(Message::NeedBase);
                 }
                 (delta.revision, Some(delta.count()))
@@ -809,54 +839,29 @@ impl Replica {
             }
         }
     }
-
-    fn load_base(&self, path: &std::path::Path, digest: u64) -> Result<(), CommandError> {
-        use ba_commands::blend_digest::{first_render_difference_exact, worker_digest_exact};
-        self.engine.file_open_copy(path).map_err(failure)?;
-        // SAFETY: the author keeps the private base immutable until this
-        // task replies or the worker exits. Only changed chunks need RAM.
-        let base = unsafe { ba_commands::render_executor::map_base(path) }.map_err(failure)?;
-        let loaded = self
-            .engine
-            .file_save_exact_against(path, &base)
-            .map_err(failure)?;
-        let got = worker_digest_exact(&loaded).map_err(failure)?;
-        if got != digest {
-            return Err(reload_mismatch(
-                digest,
-                got,
-                first_render_difference_exact(&base, &loaded),
-            ));
-        }
-        Ok(())
-    }
 }
 
-fn reload_mismatch(
-    expected: u64,
-    actual: u64,
-    difference: Result<Option<ba_commands::blend_digest::RenderDifference>, String>,
-) -> CommandError {
-    let (why, first) = match difference {
-        Ok(Some(diff)) => (
-            format!(
-                "{} '{}' {} at {} (block {})",
-                diff.kind, diff.name, diff.change, diff.section, diff.block
-            ),
-            json!(diff),
-        ),
-        Ok(None) => (
-            "datablock order or staged copy changed".into(),
-            json!({"section":"datablock order"}),
-        ),
-        Err(err) => (
-            format!("could not compare .render.blend: {err}"),
-            json!({"section":".render.blend","error":err}),
-        ),
-    };
-    CommandError::new(ErrorCode::InvalidState, format!("render base differs after load: {why}; expected {expected:016x}, got {actual:016x}"))
-        .with_details(json!({"reason":"reload_digest_mismatch","first_difference":first,"expected":format!("{expected:016x}"),"actual":format!("{actual:016x}")}))
-        .with_hint("Inspect details.first_difference and run scene.validate. Check the named datablock after save/reopen; ba search 'render base differs' explains the replica check.")
+fn verify_routing(
+    expected: &[Option<String>],
+    actual: &[Option<String>],
+) -> Result<(), CommandError> {
+    for (i, field) in ROUTING.iter().enumerate() {
+        if expected.get(i) != actual.get(i) {
+            return Err(reload_mismatch(
+                field,
+                json!(expected.get(i)),
+                json!(actual.get(i)),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn reload_mismatch(field: &str, expected: Value, actual: Value) -> CommandError {
+    CommandError::new(ErrorCode::InvalidState, format!("render base differs after load: {field} changed"))
+        .with_details(json!({"reason":"reload_digest_mismatch","first_difference":{"section":field},
+                             "expected":expected,"actual":actual}))
+        .with_hint("Inspect details.first_difference and run scene.validate. Check the field after save/reopen.")
 }
 
 fn admission_error(message: String) -> CommandError {
@@ -909,7 +914,7 @@ pub fn serve() -> Result<(), String> {
         if watcher.lost() {
             return Err(failure("author exited during admission"));
         }
-        let engine = BlenderEngine::init_default(true).map_err(|e| failure(e.message))?;
+        let engine = BlenderEngine::init_render_worker().map_err(|e| failure(e.message))?;
         if !engine.gpu_enabled() {
             return Err(CommandError::new(
                 ErrorCode::InvalidState,
@@ -1109,6 +1114,7 @@ fn private_execution_carries_the_permit_only_for_its_sequence() {
             scene: Scene::Exact {
                 revision: 1,
                 digest: 0,
+                routing: vec![],
             },
             scratch: "scratch".into(),
             config: BaConfig {

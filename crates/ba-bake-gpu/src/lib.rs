@@ -2,6 +2,7 @@
 //! object's coordinates. UVs have a bottom-left origin; images are top down.
 mod geometry;
 mod gpu;
+pub use gpu::release_idle;
 mod output;
 
 use anyhow::{Result, ensure};
