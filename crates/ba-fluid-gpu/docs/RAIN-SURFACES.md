@@ -264,3 +264,9 @@ device completion. The GPU timestamps cover the solver dispatches, excluding
 fixture upload, readback, tessellation, Blender and rendering. This isolates
 the receiving surface; the live flight solver is exercised separately by the
 end-to-end rain bake.
+
+The default fixture starts with a clean atlas and no blade. Append `-- --wet`
+for a separate stress sample: first advance one unmeasured step with the
+previous impact buffer, then time recovery, the moving wiper, active heads,
+fresh impacts, trace placement and regrowth together. Merges and new births
+change the number of active heads in the warm step.
