@@ -450,19 +450,13 @@ return true;
         wet,
         film.read_state().unwrap().iter().map(|p| p[3]).collect(),
     );
-    let mut rain = PrecipitationField::for_wetness(RainConfig {
-        thin_film: Some(ThinFilmConfig {
-            resolution: [128, 128],
-            ..Default::default()
-        }),
-        domain_min: [-1., -1., 0.],
-        domain_max: [1., 1., 3.],
-        wind: [-3., 0.],
-        rate_mm_hr: 90.,
-        drops: 4096,
-        ..Default::default()
-    })
+    let rain_config = RainConfig::resolve(&json!({
+        "thin_film":{"resolution":[128,128],"origin":[-0.9,0.,0.],"width_m":1.8,"height_m":2.},
+        "domain_min":[-1.,-1.,0.],"domain_max":[1.,1.,3.],
+        "wind":[0.,3.],"rate_mm_hr":90.,"drops":4096
+    }))
     .unwrap();
+    let mut rain = PrecipitationField::for_wetness(rain_config).unwrap();
     let rain_mask = rain.wetness_atlas(5).unwrap().unwrap();
     let wet_cells = rain.frame(5).unwrap().film;
     let mask = wet_cells[..128 * 128]
