@@ -303,5 +303,3 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     let force = vec4<f32>(min(depth,0.002),-kick,0.0,0.0);
     if(film){wall[i-offset]=force;}else{puddle[i]=force;}
 }
-
-

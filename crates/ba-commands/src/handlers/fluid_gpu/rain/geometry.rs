@@ -6,9 +6,9 @@ use ba_fluid_gpu::precipitation::{RainConfig, Streak};
 use blender_sys::BlenderEngine;
 use glam::{Vec3, Vec4};
 
-// Tail, two shoulders on one side, head, opposite shoulders and a raised glint.
-const POINTS: usize = 7;
-const FAN: [i32; 18] = [6, 0, 1, 6, 1, 2, 6, 2, 3, 6, 3, 4, 6, 4, 5, 6, 5, 0];
+// One diagonal is the glint ridge shared by two tapered triangles.
+const POINTS: usize = 4;
+const FAN: [i32; 6] = [0, 1, 3, 1, 2, 3];
 
 struct Blade {
     vertices: [Vec3; POINTS],
@@ -45,23 +45,16 @@ fn blade(streak: &Streak, eye: Option<Vec3>) -> Option<Blade> {
     // to the GPU's per-flight glint, even if clipping changes the stream order.
     let peak = glint * (close.w / projected.max(close.w)).sqrt();
     let phase = (glint * 23.0).fract();
-    let early = peak * (0.5 - 0.25 * phase);
-    let late = peak * (0.4 + 0.25 * phase);
-    let a = tail.lerp(head, 0.22);
-    let b = tail.lerp(head, 0.76);
-    let offset = side * radius;
+    let offset = side * (1.16 * radius);
     let ridge = tail.lerp(head, 0.38 + 0.26 * phase) + facing * (0.2 * radius);
     Some(Blade {
-        vertices: [
-            tail,
-            a - 0.76 * offset,
-            b - offset,
-            head,
-            b + offset,
-            a + 0.76 * offset,
-            ridge,
+        vertices: [tail, ridge - offset, head, ridge + offset],
+        weights: [
+            0.0,
+            peak * (0.92 - 0.4 * phase),
+            0.0,
+            peak * (0.52 + 0.4 * phase),
         ],
-        weights: [0.0, early, late, 0.0, late, early, peak],
     })
 }
 

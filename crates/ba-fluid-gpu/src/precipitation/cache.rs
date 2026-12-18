@@ -103,8 +103,34 @@ impl RainFrame {
     pub fn water_surface(&self, config: &RainConfig) -> Option<Surface> {
         let water = config.shallow_water.as_ref()?;
         water.validate().ok()?;
-        (water.capillary.is_some() && self.water.len() == records(water.resolution) as usize)
-            .then(|| water.surface(&self.water))
+        let cap = water.capillary.as_ref()?;
+        if self.water.len() != records(water.resolution) as usize {
+            return None;
+        }
+        let (bulk, wave) = self.water.split_at(self.water.len() / 2);
+        // Only a shore needs cut cells and side walls. A continuous patch
+        // uses the existing indexed grid with a single thin-wall crossing.
+        if cap.pool.is_some()
+            || cap.grout.is_some()
+            || !cap.bed.is_empty()
+            || !water.bed.is_empty()
+            || bulk.iter().any(|s| s[0] <= 1e-5)
+        {
+            return Some(water.surface(&self.water));
+        }
+        let mut cells = bulk.to_vec();
+        for (s, ripple) in cells.iter_mut().zip(wave) {
+            s[3] += ripple[0].max(-s[0] + 1e-6);
+        }
+        let mut surface = water.regular_grid(&cells);
+        for (velocity, ripple) in surface.mesh.velocities.iter_mut().zip(wave) {
+            velocity[2] = ripple[1];
+        }
+        surface
+            .scalars
+            .push(("thickness", bulk.iter().map(|s| s[0]).collect()));
+        surface.scalars.push(("wet_mask", vec![1.; bulk.len()]));
+        Some(surface)
     }
 
     pub fn film_surface(&self, config: &RainConfig) -> Option<Surface> {
