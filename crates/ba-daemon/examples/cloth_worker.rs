@@ -84,9 +84,8 @@ return true;
     let stage = |name: &str| {
         ba_commands::render_flush::prepare(&engine).unwrap();
         let path = scratch.path().join(".render.blend");
-        let bytes = engine.file_save_exact_bytes(&path).unwrap();
-        let digest = ba_commands::blend_digest::worker_digest(&bytes).unwrap();
-        std::fs::write(path, bytes).unwrap();
+        engine.file_save_exact(&path).unwrap();
+        let digest = ba_commands::render_executor::staged_digest(&path).unwrap();
         ba_commands::render_bake::capture_scoped(&scratch.path().join(".render-pixels")).unwrap();
         Task {
             farm_job: None,
@@ -96,6 +95,7 @@ return true;
             params: json!({"engine":"CYCLES","device":"GPU","path":dir.join(name),"file_format":"PNG"}),
             scene: Scene::Exact {
                 revision: 1,
+                routing: ba_commands::render_executor::routing(&engine),
                 digest,
             },
             scratch: scratch.path().to_owned(),

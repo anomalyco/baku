@@ -348,7 +348,7 @@ fn atlases(
     use ba_commands::{HandlerRegistry, SessionState, external::with_image};
     use ba_fluid_gpu::{
         gpu_context::GpuContext,
-        precipitation::{Bead, DropletMesher, SurfaceDrops},
+        precipitation::{Bead, DropletMesher, PrecipitationField, RainConfig, SurfaceDrops},
         thin_film::{ThinFilmConfig, ThinFilmSolver},
     };
     use ba_spec::SpecRegistry;
@@ -450,6 +450,27 @@ return true;
         wet,
         film.read_state().unwrap().iter().map(|p| p[3]).collect(),
     );
+    let mut rain = PrecipitationField::for_wetness(RainConfig {
+        thin_film: Some(ThinFilmConfig {
+            resolution: [128, 128],
+            ..Default::default()
+        }),
+        domain_min: [-1., -1., 0.],
+        domain_max: [1., 1., 3.],
+        wind: [-3., 0.],
+        rate_mm_hr: 90.,
+        drops: 4096,
+        ..Default::default()
+    })
+    .unwrap();
+    let rain_mask = rain.wetness_atlas(5).unwrap().unwrap();
+    let wet_cells = rain.frame(5).unwrap().film;
+    let mask = wet_cells[..128 * 128]
+        .iter()
+        .map(|p| p[3])
+        .collect::<Vec<_>>();
+    assert!(mask.iter().any(|&x| x > 0.), "no rain reached the film");
+    check("rain", rain_mask, mask);
     let drops = SurfaceDrops {
         count: 64,
         sliding: 0,

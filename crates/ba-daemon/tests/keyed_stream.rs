@@ -117,6 +117,7 @@ return true;
 const sc=C.scene;
 sc.render.engine="CYCLES";
 sc.cycles.device="GPU";
+sc.cycles.samples=2;
 sc.cycles.use_denoising=false;
 sc.cycles.use_adaptive_sampling=false;
 sc.render.dither_intensity=0;
@@ -144,6 +145,28 @@ return ba.fluid.solve({
     let picture = |file: &str| json!({"path":dir.path().join(file),"engine":"CYCLES","device":"GPU","frame":2,"width":96,"height":64,"samples":2});
     call("render.frame", picture("live.png"));
     assert_eq!(ba_commands::render_export::fluids::streamed_frames(), 5);
+    let mut clipped = picture("outside.png");
+    clipped["frame"] = json!(4);
+    call("render.frame", clipped);
+    assert_eq!(ba_commands::render_export::fluids::streamed_frames(), 5);
+    call(
+        "script.run",
+        json!({"code":"C.view_layer.material_override=D.materials.new('Override'); return true;"}),
+    );
+    call("render.frame", picture("override.png"));
+    assert_eq!(
+        ba_commands::render_export::fluids::streamed_frames(),
+        5,
+        "material overrides require a real mesh"
+    );
+    call(
+        "script.run",
+        json!({"code":"C.view_layer.material_override=null; return true;"}),
+    );
+    let mut cpu = picture("cpu.png");
+    cpu["device"] = json!("CPU");
+    call("render.frame", cpu);
+    assert_eq!(ba_commands::render_export::fluids::streamed_frames(), 5);
     let blend = dir.path().join("portable.blend");
     call("session.save", json!({"path":blend,"copy":true}));
     assert_eq!(call("script.run", inspect)["result"], json!([1, 0]));
@@ -159,6 +182,32 @@ return ba.fluid.solve({
     let live = read("live.png");
     let portable = read("portable.png");
     assert!(live.windows(5).any(|w| w[0] != w[4]));
+    assert!(
+        read("outside.png") != live,
+        "a clipped frame kept the previous sample"
+    );
+    if let Some(stock) = std::env::var_os("BA_STOCK_BLENDER") {
+        let out = std::process::Command::new(stock)
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("BLENDER_SYSTEM_RESOURCES")
+            .args(["-b", "--factory-startup", "--disable-autoexec"])
+            .arg(&blend)
+            .arg("-o")
+            .arg(dir.path().join("stock#"))
+            .args(["-F", "PNG", "-f", "2", "--", "--cycles-device", "CPU"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            read("stock2.png") == read("cpu.png"),
+            "stock CPU and live materialized CPU differ"
+        );
+        eprintln!("KEYED stock CPU cache-free parity: exact");
+    }
     let max = live
         .iter()
         .zip(&portable)

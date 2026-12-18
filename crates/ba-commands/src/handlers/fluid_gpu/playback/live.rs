@@ -8,7 +8,11 @@ const CACHE: &str = "baku_fluid_sequence_dir";
 const LIVE: &str = "baku_keyed_liquid";
 
 pub(crate) fn managed(ob: R) -> bool {
-    rna::idprop_get(ob.0, LIVE).is_ok_and(|tag| tag.tag == rna::STRING && owned(ob, &tag.text()))
+    rna::idprop_get(ob.0, LIVE).is_ok_and(|tag| {
+        // A second RNA call can reuse the returned string storage.
+        let name = tag.text().into_owned();
+        tag.tag == rna::STRING && owned(ob, &name)
+    })
 }
 
 fn tracks() -> Result<Vec<(R, R, String)>, String> {
@@ -21,7 +25,7 @@ fn tracks() -> Result<Vec<(R, R, String)>, String> {
         if tag.tag != rna::STRING {
             continue;
         }
-        let base = tag.text().to_owned();
+        let base = tag.text().into_owned();
         if !owned(group, &base) {
             continue;
         }
@@ -31,7 +35,7 @@ fn tracks() -> Result<Vec<(R, R, String)>, String> {
                 && let Ok(path) = rna::idprop_get(ob.0, CACHE)
                 && path.tag == rna::STRING
             {
-                result.push((group, ob, path.text().to_owned()));
+                result.push((group, ob, path.text().into_owned()));
             }
         }
     }
