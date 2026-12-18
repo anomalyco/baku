@@ -94,6 +94,7 @@ impl Trial {
     fn command(&self, args: &[&str]) -> Command {
         let mut cmd = self.home.command("ba");
         cmd.env("BAKU_FARM_MOCK_HTTP", self.server.addr.to_string())
+            .env("BAKU_FARM_ASSET_ROOT", self.home.path().join("studio"))
             .env("BAKU_MOCK_API_KEY", KEY)
             .args(["--session", "film"])
             .args(args);
@@ -316,6 +317,54 @@ fn optix_lane() -> Result<()> {
     }
     t.ok(DOWN)?;
     t.wait_deleted(1)
+}
+
+#[test]
+#[ignore = "real sandboxed Cycles, two loopback workers"]
+fn linked_shots_share_cloud_store_leaves() -> Result<()> {
+    let t = Trial::new(Api::Runpod)?;
+    let root = t.home.path().join("studio");
+    std::fs::create_dir_all(root.join("assets"))?;
+    let master = root.join("assets/hero.blend");
+    let code = r#"
+        await ba.session.reset({});
+        const c=D.collections.new('Hero'); C.scene.collection.children.link(c);
+        const mesh=D.meshes.new('HeroMesh');
+        mesh.from_pydata([[-.6,0,0],[.6,0,0],[0,0,1]],[],[[0,1,2]]);
+        c.objects.link(D.objects.new('Hero',mesh));
+        return await ba.session.save({path:params.path});
+    "#;
+    t.ok(&[
+        "script.run",
+        "--json",
+        &json!({"code":code,"params":{"path":master}}).to_string(),
+    ])?;
+    let bytes = std::fs::metadata(master)?.len();
+    for n in 1..=2 {
+        let dir = root.join(format!("shots/s{n}"));
+        std::fs::create_dir_all(&dir)?;
+        t.scene()?;
+        let code = r#"
+            await ba.session.save({path:params.path});
+            D.libraries.load('//../../assets/hero.blend',{collections:['Hero'],link:true,override:true});
+            C.scene.objects.get('Hero').location=[params.x,0,.5];
+            return true;
+        "#;
+        t.ok(&[
+            "script.run",
+            "--json",
+            &json!({"code":code,"params":{"path":dir.join("shot.blend"),"x":n}}).to_string(),
+        ])?;
+        let job = t.render(&format!("linked{n}"), n, false)?;
+        if n == 2 {
+            ensure!(
+                job["cache_hit_bytes"].as_u64().unwrap() >= 2 * bytes,
+                "both workers should reuse the complete master"
+            );
+        }
+    }
+    t.ok(DOWN)?;
+    t.wait_deleted(2)
 }
 
 #[test]

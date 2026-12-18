@@ -222,7 +222,13 @@ impl Roster {
                 ids.join(", ")
             ),
         )
-        .with_hint("Check ba status and the session grant; use an unambiguous worker ID.")
+        .with_hint(match reason {
+            "library_override" | "asset_outside_root" => {
+                "Use // paths and start ba with BAKU_FARM_ASSET_ROOT set to the project directory."
+            }
+            "missing_data" => "Restore missing libraries and assets, then reopen the shot.",
+            _ => "Check ba status and the session grant; use an unambiguous worker ID.",
+        })
         .with_details(detail)
     }
 }

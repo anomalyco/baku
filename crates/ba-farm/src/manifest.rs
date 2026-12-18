@@ -417,6 +417,34 @@ mod tests {
     }
 
     #[test]
+    fn linked_master_keeps_its_full_leaves_and_tail_after_a_shot_changes() {
+        use ba_protocol::farm::linked::Index;
+        let master = payload(CHUNK_SIZE as usize + 47);
+        let seal = |len: usize| {
+            let mut data = payload(len);
+            data.extend_from_slice(&master);
+            let index = Index {
+                scene: "shots/s01/main.blend".into(),
+                scene_len: len,
+                files: vec![("assets/hero.blend".into(), master.len())],
+            };
+            data.extend(index.footer(data.len()).unwrap());
+            let encoded = Manifest::from_bytes(&data, recipe(4))
+                .unwrap()
+                .encode()
+                .unwrap();
+            let m = Manifest::decode(&encoded).unwrap();
+            m.verify(&data).unwrap();
+            assert_eq!(m.chunk(2, &data).unwrap(), &master[CHUNK_SIZE as usize..]);
+            m
+        };
+        let first = seal(17);
+        let second = seal(170_997);
+        assert_ne!(first.chunks[0], second.chunks[0]);
+        assert_eq!(first.chunks[1..3], second.chunks[1..3]);
+    }
+
+    #[test]
     fn decode_rejects_bad_descriptors() {
         let data = payload(64 * 1024);
         let manifest = Manifest::from_bytes(&data, recipe(16)).expect("manifest");

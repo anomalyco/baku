@@ -136,6 +136,7 @@ fn overlapping_shot_renders_only_advance_the_verified_revision() {
         let save = scene.begin_save(Path::new(""), None).unwrap();
         fs::write(&path, b"shot").unwrap();
         let saved = save.publish(&inputs).unwrap();
+        let scene = Scene::find(&path).unwrap().unwrap();
         let hash = saved["blake3"].as_str().unwrap();
         for (n, event) in events.into_iter().enumerate() {
             cx.collect(format!("op-{event}"));
