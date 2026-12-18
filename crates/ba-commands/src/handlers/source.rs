@@ -24,12 +24,10 @@ pub(super) fn local(
     engine: &blender_sys::BlenderEngine,
     params: &Value,
 ) -> Result<Option<crate::render_export::fluids::Local>, CommandError> {
-    if BakePolicy::from(params) == BakePolicy::Blocking {
-        return Ok(None);
-    }
-    if Scene::find(Path::new(&engine.file_path()))
-        .map_err(error)?
-        .is_none()
+    if (BakePolicy::from(params) == BakePolicy::Blocking
+        || Scene::find(Path::new(&engine.file_path()))
+            .map_err(error)?
+            .is_none())
         && !playback::live::active().map_err(error)?
     {
         return Ok(None);

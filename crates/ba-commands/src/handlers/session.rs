@@ -639,11 +639,9 @@ fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
             .map_err(map_shim_err)
     };
     #[cfg(feature = "farm")]
-    let bytes = if ctx.state.staging_save {
-        write()?
-    } else {
-        super::fluid_gpu::playback::live::save(ctx.engine, write)?
-    };
+    // post.save stages a public file too. Only exact engine snapshots
+    // bypass this handler and retain the private cache proxy.
+    let bytes = super::fluid_gpu::playback::live::save(ctx.engine, write)?;
     #[cfg(not(feature = "farm"))]
     let bytes = write()?;
     // Save Copy doesn't update the open file. Autopack can change what

@@ -5895,22 +5895,34 @@ pub fn watch_preview_options(
             } else {
                 None
             };
-            let pixels = eng.render_result_pixels(
-                Some(&engine),
-                None,
-                width as i32,
-                height as i32,
-                if engine == "BLENDER_WORKBENCH" {
-                    0
-                } else {
-                    samples.into()
-                },
-                0,
-            );
+            let draw = || {
+                eng.render_result_pixels(
+                    Some(&engine),
+                    None,
+                    width as i32,
+                    height as i32,
+                    if engine == "BLENDER_WORKBENCH" {
+                        0
+                    } else {
+                        samples.into()
+                    },
+                    0,
+                )
+                .map_err(render_err)
+            };
+            // Capture errors before restoring Workbench AA. Local::render
+            // binds a normal datablock when this is not a Cycles preview.
+            #[cfg(feature = "farm")]
+            let pixels = super::source::local(eng, params).and_then(|fluid| match fluid {
+                Some(local) => local.render(eng, current_frame(eng), draw),
+                None => draw(),
+            });
+            #[cfg(not(feature = "farm"))]
+            let pixels = draw();
             if let Some(old) = previous {
                 eng.rna_set_str(aa, &old).map_err(map_err)?;
             }
-            pixels.map_err(render_err)
+            pixels
         })?;
         png = ba_imaging::encode_png_rgba8(
             res.width as u32,

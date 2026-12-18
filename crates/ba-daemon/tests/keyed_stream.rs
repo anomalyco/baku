@@ -43,6 +43,7 @@ fn keyed_cache_streams_and_restores_the_proxy() {
     let mut state = SessionState::new("cache-stream");
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
+    let preview_config = config.clone();
     let mut call = |cmd: &str, params: Value| {
         handlers
             .dispatch(cmd, &params, &engine, &mut state, &mut config, &specs)
@@ -167,9 +168,28 @@ return ba.fluid.solve({
     cpu["device"] = json!("CPU");
     call("render.frame", cpu);
     assert_eq!(ba_commands::render_export::fluids::streamed_frames(), 5);
+    engine.scene_set_frame(2).unwrap();
+    let preview = render::watch_preview_options(
+        &engine,
+        &preview_config,
+        2,
+        &json!({"width":96,"height":64}),
+    )
+    .unwrap();
+    let preview = image::load_from_memory(&preview).unwrap().to_rgba8();
+    assert!(
+        preview == image::open(dir.path().join("live.png")).unwrap().to_rgba8(),
+        "preview lost the live fluid"
+    );
+    assert_eq!(ba_commands::render_export::fluids::streamed_frames(), 6);
     let blend = dir.path().join("portable.blend");
     call("session.save", json!({"path":blend,"copy":true}));
     assert_eq!(call("script.run", inspect)["result"], json!([1, 0]));
+    let staged = dir.path().join("post.blend");
+    call(
+        "script.run",
+        json!({"code":"return true;","post":{"save":staged}}),
+    );
     std::fs::rename(dir.path().join("active"), dir.path().join("moved")).unwrap();
     call("session.open", json!({"path":blend}));
     call("render.frame", picture("portable.png"));
@@ -179,6 +199,12 @@ return ba.fluid.solve({
             .to_rgba8()
             .into_raw()
     };
+    call("session.open", json!({"path":staged}));
+    call("render.frame", picture("post.png"));
+    assert!(
+        read("post.png") == read("portable.png"),
+        "script post.save left a cache-only proxy"
+    );
     let live = read("live.png");
     let portable = read("portable.png");
     assert!(live.windows(5).any(|w| w[0] != w[4]));
