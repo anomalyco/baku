@@ -751,6 +751,15 @@ impl<R: Renderer> Worker<R> {
                 && Hash::from(hash.finalize()) == manifest.sha256,
             "assembled scene mismatch"
         );
+        let mut tail = [0u8; ba_protocol::farm::linked::MAGIC.len()];
+        if logical >= tail.len() as u64 {
+            use tokio::io::{AsyncReadExt, AsyncSeekExt};
+            scene
+                .seek(std::io::SeekFrom::End(-(tail.len() as i64)))
+                .await?;
+            scene.read_exact(&mut tail).await?;
+        }
+        manifest.verify_framing(&tail)?;
         drop(scene);
         let mut status = self.status.lock().unwrap();
         status.input += traffic.input;

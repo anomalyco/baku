@@ -591,10 +591,29 @@ fn check_media(
             return Err(CACHE);
         }
         let raw = r.text(cache, "filepath").closed()?;
+        // A USD stage can reference sublayers, clips, payloads and textures
+        // invisible to Blender's BPath traversal. Only seal single-file ABC.
+        if !standalone_cache(&raw) {
+            return Err(CACHE);
+        }
         let base = id_base(r, cache, blend, root)?;
         assets.insert(linked::resolve(&raw, &base, root)?);
     }
     Ok(())
+}
+
+fn standalone_cache(raw: &str) -> bool {
+    Path::new(raw)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("abc"))
+}
+
+#[test]
+fn composition_stages_are_not_standalone_caches() {
+    for ext in ["usd", "usda", "usdc", "usdz", "USD", "unknown"] {
+        assert!(!standalone_cache(&format!("//props/floor.{ext}")));
+    }
+    assert!(standalone_cache("//props/floor.ABC"));
 }
 
 fn check_file(

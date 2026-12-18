@@ -394,6 +394,11 @@ fn run(
             }
         }
         if let Some(index) = soft {
+            if ob.opt("library")?.is_some() || mods[index].boolean("is_override_data")? {
+                return Err(format!(
+                    "{name}: add a shot SOFT_BODY modifier on an editable object override"
+                ));
+            }
             if options.preserve_bakes && mods[index].ptr("point_cache")?.boolean("is_baked")? {
                 return Err(format!(
                     "{name}: overwrite=false protects the native point cache; select an unbaked input"

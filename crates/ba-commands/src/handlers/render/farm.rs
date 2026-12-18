@@ -838,7 +838,7 @@ pub(super) fn prepare_sequence(
             return Ok(None);
         }
     };
-    crate::render_flush::prepare(eng)?;
+    prepare_export(ctx)?;
     report
         .warnings
         .extend(crate::render_export::metal_texture_warnings());
@@ -985,6 +985,7 @@ pub(crate) fn run_sheet(
     report
         .warnings
         .extend(crate::render_export::metal_texture_warnings());
+    prepare_export(ctx)?;
     let scene = match seal(eng, &ctx.state.scratch_dir) {
         Ok(bytes) => bytes,
         Err(reason) => {
@@ -1057,6 +1058,18 @@ pub(crate) fn run_sheet(
 // --------------------------------------------------------------------------- //
 // Publishing
 // --------------------------------------------------------------------------- //
+
+/// Both products need live override rules, even when rendering on a warm
+/// replica. CPU Cycles bypasses the replica's author-side input checks.
+fn prepare_export(ctx: &CommandContext<'_>) -> Result<(), CommandError> {
+    crate::render_flush::prepare(ctx.engine)?;
+    if !ctx.state.render_replica && std::env::var_os("BAKU_FARM_ASSET_ROOT").is_some() {
+        let mut inputs = ctx.state.inputs.clone();
+        inputs.refresh(ctx.engine)?;
+        inputs.verify_render()?;
+    }
+    Ok(())
+}
 
 /// Seal the scene for a worker; the one place this crate names the exporter.
 fn seal(eng: &BlenderEngine, scratch: &Path) -> Result<memmap2::Mmap, &'static str> {

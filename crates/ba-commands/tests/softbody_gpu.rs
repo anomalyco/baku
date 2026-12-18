@@ -151,6 +151,37 @@ fn layered_softbody_keys_survive_reopen() {
     engine.file_reset(320, 180, 4, 24).unwrap();
     engine.file_open(&path).unwrap();
     assert_eq!(js(&mut ctx, probe), before);
+
+    // A modifier inherited from a library is not a removable playback
+    // target. Refuse it before touching its flags, even on an override.
+    engine.file_reset(320, 180, 4, 24).unwrap();
+    js(&mut ctx, setup);
+    let master = tmp.path().join("source.blend");
+    engine.file_save(&master, false, false).unwrap();
+    for make_override in [false, true] {
+        engine.file_reset(320, 180, 4, 24).unwrap();
+        js(
+            &mut ctx,
+            &format!(
+                r#"
+            const o=D.libraries.load({:?},{{objects:['Inner'],link:true,override:{make_override}}}).objects[0];
+            if(!{make_override}) C.scene.collection.objects.link(o);
+        "#,
+                master.to_string_lossy()
+            ),
+        );
+        let mut request = automatic.clone();
+        request["solver"] = json!("GPU");
+        let err = bake::handle_physics(&mut ctx, &request).unwrap_err();
+        assert!(err.message.contains("shot SOFT_BODY"), "{err:?}");
+        assert_eq!(
+            js(
+                &mut ctx,
+                "return C.scene.objects.get('Inner').modifiers[0].show_viewport"
+            ),
+            true
+        );
+    }
 }
 
 #[test]

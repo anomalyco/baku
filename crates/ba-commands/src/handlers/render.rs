@@ -5626,6 +5626,7 @@ fn dispatch(
     let author =
         !ctx.state.render_replica && !(matches!(op, Operation::Sheet) && !p["images"].is_null());
     let source = if author {
+        ctx.state.inputs.refresh_libraries(ctx.engine)?;
         let source = super::source::Render::before(ctx, p, |eng| source_frames(eng, p, op))?;
         if source.is_none() {
             ctx.state.inputs.verify_libraries()?;

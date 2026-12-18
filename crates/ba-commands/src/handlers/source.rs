@@ -53,9 +53,10 @@ fn inputs(path: &Path, requested: Option<&[i32]>) -> Result<Inputs, String> {
     let mut r = crate::eligibility::Rna::default();
     for lib in data.ptr("libraries")?.items()? {
         if lib.opt("packed_file")?.is_none() {
-            inputs
-                .libraries
-                .push(crate::render_inputs::library_file(&mut r, lib.0, owner)?);
+            let file = crate::render_inputs::library_file(&mut r, lib.0, owner)?;
+            if !crate::render_inputs::bundled_brush(&file) {
+                inputs.libraries.push(file);
+            }
         }
     }
     let scene = R::context()?.ptr("scene")?;
@@ -259,7 +260,7 @@ fn active(ctx: &CommandContext<'_>) -> (PathBuf, Option<String>) {
 }
 
 pub(super) fn before_save(
-    ctx: &CommandContext<'_>,
+    ctx: &mut CommandContext<'_>,
     path: &Path,
 ) -> Result<Option<(Save, PathBuf)>, CommandError> {
     if let Some(canonical) = &ctx.state.access.stale {
@@ -277,6 +278,7 @@ pub(super) fn before_save(
     let Some(scene) = Scene::find(path).map_err(error)? else {
         return Ok(None);
     };
+    ctx.state.inputs.refresh_libraries(ctx.engine)?;
     ctx.state.inputs.verify_libraries()?;
     let dest = scene.path();
     let (origin, hash) = active(ctx);

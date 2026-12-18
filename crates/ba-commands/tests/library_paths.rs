@@ -116,6 +116,16 @@ fn library_paths_survive_a_rollback_and_a_restore(s: &mut Session<'_>, dir: &std
 
     // An unsaved scene's absolute paths stay absolute through a rollback.
     s.ok("session.reset", json!({}));
+    let failed=s.script_err(&format!(
+        "D.libraries.load({:?}, {{collections:['Crate'],link:true,override:true}}); throw new Error('discard first import');",lib.to_string_lossy()));
+    assert!(
+        failed.message.contains("discard first import"),
+        "{failed:?}"
+    );
+    assert!(
+        s.state.inputs.paths().next().is_none(),
+        "rollback retained a phantom library"
+    );
     s.script(&format!(
         "const got = D.libraries.load({:?}, {{collections: ['Crate'], link: true}});\nC.scene.collection.children.link(got.collections[0]);\nreturn 1;",
         lib.to_string_lossy()
@@ -268,6 +278,21 @@ fn master_resync_keeps_shot_controls_and_exact_copy_origin() {
             );
         }
         assert_eq!(std::fs::read(&shot).unwrap(), bytes);
+        let other = root.join("assets/other.blend");
+        std::fs::copy(&master, &other).unwrap();
+        s.script("D.libraries[0].filepath='//../../assets/other.blend';return true;");
+        for (cmd, params) in [
+            ("session.save", json!({"path":shot})),
+            (
+                "render.frame",
+                json!({"device":"CPU","frame":1,"path":root.join("stale.png")}),
+            ),
+        ] {
+            let error = s.call(cmd, params).unwrap_err();
+            assert!(error.message.contains("other.blend"), "{error:?}");
+        }
+        assert_eq!(std::fs::read(&shot).unwrap(), bytes);
+        s.ok("session.open", json!({"path":shot}));
         std::fs::remove_file(&master).unwrap();
         let error = s
             .call(

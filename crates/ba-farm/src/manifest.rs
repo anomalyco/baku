@@ -38,7 +38,10 @@ fn stride(len: u64) -> u32 {
 
 /// Keep the v1 stride for existing payloads, then grow the leaf table
 /// once the largest wire leaf is reached.
-pub const MAX_CHUNKS: usize = (MAX_DATA / CHUNK_SIZE as u64) as usize;
+const MAX_FIXED_CHUNKS: usize = (MAX_DATA / CHUNK_SIZE as u64) as usize;
+// One short tail per external file, the scene, and the bounded index.
+const MAX_TAILS: usize = ba_protocol::farm::linked::MAX_FILES + 2;
+pub const MAX_CHUNKS: usize = MAX_FIXED_CHUNKS + MAX_TAILS;
 
 /// Maximum described byte string.
 pub const MAX_DATA: u64 = ba_protocol::farm::MAX_SCENE_BYTES;
@@ -120,6 +123,15 @@ pub struct Manifest {
 impl Manifest {
     pub(crate) fn file_leaves(&self) -> bool {
         self.offsets.is_some()
+    }
+
+    /// The launcher's extraction decision must agree with the disk quota
+    /// charged at admission, even when the suffix straddles two leaves.
+    pub(crate) fn verify_framing(&self, tail: &[u8]) -> Result<()> {
+        if self.file_leaves() != tail.ends_with(ba_protocol::farm::linked::MAGIC) {
+            bail!("linked scene framing disagrees with manifest");
+        }
+        Ok(())
     }
     /// Freeze exactly these bytes for this recipe.
     pub fn from_bytes(data: &[u8], recipe: Recipe) -> Result<Self> {
@@ -261,6 +273,7 @@ impl Manifest {
     /// Validate the assembled bytes end to end.
     pub fn verify(&self, data: &[u8]) -> Result<()> {
         self.structure()?;
+        self.verify_framing(data)?;
         if data.len() as u64 != self.len {
             bail!(
                 "data is {} bytes but the manifest declares {}",
@@ -290,7 +303,10 @@ impl Manifest {
         if self.chunks.is_empty() {
             bail!("manifest has no chunks");
         }
-        if self.chunks.len() > MAX_CHUNKS {
+        if self.len > MAX_DATA
+            || self.chunks.len() > MAX_CHUNKS
+            || (!self.file_leaves() && self.chunks.len() > MAX_FIXED_CHUNKS)
+        {
             bail!(
                 "manifest has {} chunks (max {MAX_CHUNKS})",
                 self.chunks.len()
@@ -300,6 +316,7 @@ impl Manifest {
             bail!("manifest recipe is not renderable");
         }
         let mut total: u64 = 0;
+        let mut tails = 0;
         let stride = if self.offsets.is_some() {
             CHUNK_SIZE
         } else {
@@ -314,6 +331,12 @@ impl Manifest {
             }
             if self.offsets.is_none() && index + 1 < self.chunks.len() && chunk.len != stride {
                 bail!("chunk {index} is short before the final chunk");
+            }
+            if self.file_leaves() && chunk.len < CHUNK_SIZE {
+                tails += 1;
+                if tails > MAX_TAILS {
+                    bail!("too many short file leaves");
+                }
             }
             total = total
                 .checked_add(u64::from(chunk.len))
@@ -582,7 +605,7 @@ mod tests {
 
     #[test]
     fn max_chunks_fit_the_descriptor() {
-        let chunks: Vec<Chunk> = (0..MAX_CHUNKS)
+        let chunks: Vec<Chunk> = (0..MAX_FIXED_CHUNKS)
             .map(|index| Chunk {
                 len: CHUNK_SIZE,
                 sha256: [index as u8; 32],
@@ -599,6 +622,38 @@ mod tests {
         let encoded = manifest.encode().expect("encode");
         assert!(encoded.len() <= MAX_DESCRIPTOR, "{}", encoded.len());
         let decoded = Manifest::decode(&encoded).expect("decode");
-        assert_eq!(decoded.chunks.len(), MAX_CHUNKS);
+        assert_eq!(decoded.chunks.len(), MAX_FIXED_CHUNKS);
+    }
+
+    #[test]
+    fn file_tails_fit_the_descriptor_and_require_an_extraction_receipt() {
+        let leaf = |len| Chunk {
+            len,
+            sha256: [1; 32],
+            blake3: [2; 32],
+        };
+        let mut m = Manifest {
+            chunks: vec![leaf(CHUNK_SIZE); MAX_FIXED_CHUNKS - 1],
+            len: 0,
+            sha256: [0; 32],
+            recipe: recipe(8),
+            offsets: Some(vec![]),
+        };
+        m.chunks.extend(vec![leaf(17); MAX_TAILS]);
+        m.len = m.chunks.iter().map(|c| u64::from(c.len)).sum();
+        let encoded = m.encode().unwrap();
+        assert!(encoded.len() <= MAX_DESCRIPTOR);
+        let decoded = Manifest::decode(&encoded).unwrap();
+        assert!(decoded.verify_framing(b"ordinary").is_err());
+        assert!(
+            decoded
+                .verify_framing(ba_protocol::farm::linked::MAGIC)
+                .is_ok()
+        );
+        let v1 = Manifest::from_bytes(b"ordinary", recipe(8)).unwrap();
+        assert!(v1.verify_framing(ba_protocol::farm::linked::MAGIC).is_err());
+        m.chunks.push(leaf(1));
+        m.len += 1;
+        assert!(m.encode().is_err());
     }
 }

@@ -2080,7 +2080,7 @@ if (ba.mesh && ba.mesh.from_buffers) {
         run.since_checkpoint = true;
         if run.atomic && run.prerun.is_none() {
             let path = ctx.state.scratch_dir.join("script-prerun.blend");
-            run.prerun_inputs = ctx.state.inputs.checkpoint_sequences()?;
+            run.prerun_inputs = Some(ctx.state.inputs.checkpoint()?);
             run.prerun_pixels = keep_unsaved_pixels();
             save_scene_file(ctx, &path)?;
             run.prerun = Some(path);
@@ -7412,8 +7412,7 @@ if (ba.mesh && ba.mesh.from_buffers) {
                 }
                 ctx.state.inputs.refresh(ctx.engine)?;
             } else if result.is_ok()
-                && crate::render_executor::enabled()
-                && (op.ends_with(".open") || op.contains("import"))
+                && (op.ends_with(".open") || op.contains("import") || op == "wm.link")
             {
                 ctx.state.inputs.imported(ctx.engine)?;
             }
@@ -7906,19 +7905,17 @@ if (ba.mesh && ba.mesh.from_buffers) {
         let out = out_value(cx, &value);
         // Capture what this RNA load read before returning control to
         // JavaScript: fs.write can replace the file on the very next line.
-        if crate::render_executor::enabled() {
-            with_run(|ctx, run| {
-                if crate::mirror::descriptor(h)
-                    .is_some_and(|ty| ty["funcs"][func as usize][0] == "load")
-                {
-                    if let Err(e) = ctx.state.inputs.rna_loaded(ctx.engine, &value) {
-                        run.warnings.push(e.message)
-                    }
-                } else {
-                    ctx.state.inputs.reloaded(h, func)
+        with_run(|ctx, run| {
+            if crate::mirror::descriptor(h)
+                .is_some_and(|ty| ty["funcs"][func as usize][0] == "load")
+            {
+                if let Err(e) = ctx.state.inputs.rna_loaded(ctx.engine, &value) {
+                    run.warnings.push(e.message)
                 }
-            });
-        }
+            } else {
+                ctx.state.inputs.reloaded(h, func)
+            }
+        });
         Ok(out)
     }
 

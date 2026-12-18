@@ -259,6 +259,9 @@ impl InputSnapshot {
     }
 
     pub(crate) fn restore(mut self) -> Result<Inputs, CommandError> {
+        if self.inputs.sequences.is_empty() {
+            return Ok(self.inputs);
+        }
         let mut original = std::mem::take(&mut self.inputs.sequences);
         for (name, uid) in Self::sequence_ids()? {
             if let Some(old) = self.names.get(&name)
@@ -273,14 +276,17 @@ impl InputSnapshot {
 
 impl Inputs {
     #[cfg(feature = "script")]
-    pub(crate) fn checkpoint_sequences(&self) -> Result<Option<InputSnapshot>, CommandError> {
-        if self.sequences.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(InputSnapshot {
+    pub(crate) fn checkpoint(&self) -> Result<InputSnapshot, CommandError> {
+        // Even an empty preimage matters: the failed program can be the
+        // first command to load a file into this session.
+        Ok(InputSnapshot {
             inputs: self.clone(),
-            names: InputSnapshot::sequence_ids()?,
-        }))
+            names: if self.sequences.is_empty() {
+                BTreeMap::new()
+            } else {
+                InputSnapshot::sequence_ids()?
+            },
+        })
     }
 
     /// Only the load boundary can introduce a verified path. A later
@@ -396,10 +402,18 @@ impl Inputs {
         inputs.verify_render()
     }
 
-    fn adopt(&mut self, blend: PathBuf, mut found: Found, boundary: Boundary) {
-        self.libraries
-            .retain(|path, _| found.libraries.contains(path));
-        for path in found.libraries {
+    /// Library paths may be edited directly through RNA. Reconcile them even
+    /// for CPU renders and warm mirrors, without walking every mesh modifier.
+    pub(crate) fn refresh_libraries(&mut self, eng: &BlenderEngine) -> Result<(), CommandError> {
+        let blend = PathBuf::from(eng.file_path());
+        let found = crate::mirror::with_scope(|| scan_libraries(&blend).map_err(invalid))?;
+        self.adopt_libraries(found.libraries, Boundary::Refresh);
+        Ok(())
+    }
+
+    fn adopt_libraries(&mut self, paths: BTreeSet<PathBuf>, boundary: Boundary) {
+        self.libraries.retain(|path, _| paths.contains(path));
+        for path in paths {
             self.libraries.entry(path.clone()).or_insert_with(|| {
                 if boundary == Boundary::Import {
                     library_hash(&path)
@@ -408,6 +422,10 @@ impl Inputs {
                 }
             });
         }
+    }
+
+    fn adopt(&mut self, blend: PathBuf, mut found: Found, boundary: Boundary) {
+        self.adopt_libraries(found.libraries, boundary);
         let mut sequences = BTreeMap::new();
         for image in found.numbered {
             let receipt = if boundary == Boundary::Reload(image.uid)
@@ -652,7 +670,7 @@ fn scan(blend: &Path, inputs: &Inputs) -> Result<Found, String> {
 // Blender implicitly links these on mode changes, outside any file-load
 // operator. Trust only regular files shipped beside the loaded Blender binary,
 // never a project library with a matching basename or a redirected leaf.
-fn bundled_brush(path: &Path) -> bool {
+pub(crate) fn bundled_brush(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
         return false;
     };
@@ -690,11 +708,7 @@ fn library_hash(path: &Path) -> Option<String> {
     }
 }
 
-fn scan_except(
-    blend: &Path,
-    inputs: &Inputs,
-    targets: &serde_json::Value,
-) -> Result<Found, String> {
+fn scan_libraries(blend: &Path) -> Result<Found, String> {
     let data = rna::root(0).map_err(|e| e.message)?;
     let mut r = Rna::default();
     let mut found = Found::default();
@@ -708,6 +722,17 @@ fn scan_except(
             }
         }
     }
+    Ok(found)
+}
+
+fn scan_except(
+    blend: &Path,
+    inputs: &Inputs,
+    targets: &serde_json::Value,
+) -> Result<Found, String> {
+    let mut found = scan_libraries(blend)?;
+    let data = rna::root(0).map_err(|e| e.message)?;
+    let mut r = Rna::default();
     for image in r.items(data, "images")? {
         let name = r.text(image, "name_full")?;
         let label = format!("image {name}");

@@ -42,22 +42,51 @@ pub fn resolve(raw: &str, base: &Path, root: Option<&Path>) -> Result<PathBuf, &
 
 pub(super) struct Plan(Option<(ba_edit::Project, String, Vec<String>)>);
 
+/// Match the *root* in Blender's spelling (/var vs /private/var, short
+/// Windows paths or verbatim drive prefixes). Never canonicalize an asset
+/// and strip away a symlink or junction before the scoped open.
+fn grant(configured: &Path, blend: &Path) -> Option<(ba_edit::Project, PathBuf)> {
+    if !super::narrow_root(configured) || !configured.is_dir() || !blend.is_absolute() {
+        return None;
+    }
+    let project = ba_edit::Project::open(configured).ok()?;
+    let canonical = project.directory();
+    if !super::narrow_root(canonical) {
+        return None;
+    }
+    let prefix = if blend.starts_with(configured) {
+        configured
+    } else if blend.starts_with(canonical) {
+        canonical
+    } else {
+        blend
+            .ancestors()
+            .skip(1)
+            .find(|p| p.canonicalize().is_ok_and(|real| real == canonical))?
+    }
+    .to_path_buf();
+    Some((project, prefix))
+}
+
 impl Plan {
     pub(super) fn capture(engine: &BlenderEngine, volumes: &[&str]) -> Result<Self, &'static str> {
         // The operator grants the directory, never a path or common ancestor
         // chosen by a .blend. Without a grant keep the packed-only policy.
         let blend = PathBuf::from(engine.file_path());
-        let root = std::env::var_os("BAKU_FARM_ASSET_ROOT")
-            .map(PathBuf::from)
-            .filter(|r| super::narrow_root(r) && blend.starts_with(r));
-        let files = super::eligible_rooted(engine, root.as_deref(), volumes)?;
+        let grant = std::env::var_os("BAKU_FARM_ASSET_ROOT")
+            .and_then(|root| grant(Path::new(&root), &blend));
+        let files = super::eligible_rooted(
+            engine,
+            grant.as_ref().map(|(_, root)| root.as_path()),
+            volumes,
+        )?;
         if files.is_empty() {
             return Ok(Self(None));
         }
         if files.len() > MAX_FILES {
             return Err(TOO_LARGE);
         }
-        let root = root.ok_or(ASSET_OUTSIDE_ROOT)?;
+        let (project, root) = grant.ok_or(ASSET_OUTSIDE_ROOT)?;
         let relative = |path: &Path| {
             let name = path
                 .strip_prefix(&root)
@@ -72,13 +101,6 @@ impl Plan {
             .iter()
             .map(|p| relative(p))
             .collect::<Result<_, _>>()?;
-        if !root.is_dir() {
-            return Err(ASSET_OUTSIDE_ROOT);
-        }
-        let project = ba_edit::Project::open(&root).map_err(|_| ASSET_OUTSIDE_ROOT)?;
-        if !super::narrow_root(project.directory()) {
-            return Err(ASSET_OUTSIDE_ROOT);
-        }
         Ok(Self(Some((project, scene, names))))
     }
 
@@ -110,4 +132,25 @@ impl Plan {
         // SAFETY: private anonymous file; sole writable handle dropped here.
         unsafe { Mmap::map(&out) }.map_err(|_| "export_map_failed")
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn grant_accepts_an_alias_of_the_root_but_not_an_asset_link() {
+    use std::{fs, os::unix::fs::symlink};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let real = dir.join("studio");
+    let alias = dir.join("alias");
+    fs::create_dir(&real).unwrap();
+    symlink(&real, &alias).unwrap();
+    let (project, root) = grant(&alias, &real.join("shots/shot.blend")).unwrap();
+    assert_eq!(root, real);
+    assert_eq!(
+        grant(&real, &alias.join("shots/shot.blend")).unwrap().1,
+        alias
+    );
+    symlink(&dir, real.join("assets")).unwrap();
+    fs::write(dir.join("escape.blend"), b"bytes").unwrap();
+    assert!(project.read_scoped("assets/escape.blend", 32).is_err());
 }
