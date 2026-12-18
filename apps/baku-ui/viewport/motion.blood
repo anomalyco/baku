@@ -89,23 +89,29 @@ pub fn Monitor.clear_skin(mut m: Monitor) needs { engine.gpu.Dawn } {
 pub fn Monitor.store_skin(mut m: Monitor, source: SkinSource, data: [u8]) -> bool needs { engine.gpu.Dawn } {
     if source.slot >= m.motion.source.len() || source.vertices != m.motion.source[source.slot].vertices { return false }
     let n = source.vertices
-    if n == 0 || source.positions+12*n > data.len || source.normals+12*n > data.len ||
-        source.joints+8*n > data.len || source.weights+16*n > data.len { return false }
+    // Check each plane before forming offsets. The four consecutive joint
+    // lanes are little-endian u16s; zero is the identity palette entry.
+    if n == 0 || n > data.len/48 || source.positions > data.len-12*n || source.normals > data.len-12*n ||
+        source.joints > data.len-8*n || source.weights > data.len-16*n { return false }
+    let positions = data[source.positions..source.positions+12*n]
+    let normals = data[source.normals..source.normals+12*n]
+    let joints = data[source.joints..source.joints+8*n]
+    let weights = data[source.weights..source.weights+16*n]
     let packed = std.bytes.Bytes.with_capacity(n*48)
     for i in 0..n {
-        let p = source.positions+i*12
-        let normal = source.normals+i*12
-        let j = source.joints+i*8
-        let w = source.weights+i*16
+        let lanes = std.bytes.load_u64_le(joints,i*8)
         for k in 0..4u64 {
-            let ix = j+k*2
-            let joint = data[ix].to_u64() | (data[ix+1].to_u64()<<8)
-            if joint > source.bone_count { return false }
+            if ((lanes >> (k*16)) & 65535) > source.bone_count { return false }
         }
-        packed.push_bytes(data[p..p+12])
-        packed.push_bytes(data[normal..normal+12])
-        packed.push_bytes(data[j..j+8])
-        packed.push_bytes(data[w..w+16])
+        // Two float3s, four joint indices and four weights; preserve the
+        // original float bits and reuse the joint word we just checked.
+        packed.push_u64_le(std.bytes.load_u64_le(positions,i*12))
+        packed.push_u32_le(std.bytes.load_u32_le(positions,i*12+8))
+        packed.push_u64_le(std.bytes.load_u64_le(normals,i*12))
+        packed.push_u32_le(std.bytes.load_u32_le(normals,i*12+8))
+        packed.push_u64_le(lanes)
+        packed.push_u64_le(std.bytes.load_u64_le(weights,i*16))
+        packed.push_u64_le(std.bytes.load_u64_le(weights,i*16+8))
     }
     let .Ok(buffer) = try new_buffer(m.apps[0].renderer.device,n*48,engine.gpu.USAGE_VERTEX | engine.gpu.USAGE_STORAGE | engine.gpu.USAGE_COPY_DST) else { return false }
     engine.gpu.Dawn.write_bytes(m.apps[0].renderer.queue,buffer,0,packed.view_of())
@@ -358,7 +364,7 @@ fn motion_frame(mut m: Monitor, p: Packet, c: Rig, mode: u64, selected: str, fla
     motion_draw(mut m.motion,mut m.apps[0].renderer,p,view,selected,flagged,mode,overlay,w,h)?
     if m.shared { return true }
     if m.pixels.len() != w*h*4 { m.pixels = Vec.filled(w*h*4,0u8) }
-    engine.gpu.Dawn.read_pixels(m.apps[0].renderer.ctx,mut m.pixels) == w*h*4
+    m.read_frame(w,h)
 }
 
 test "P-UI-15 Metal four-weight palette moves indexed rest vertices and keeps the static pass" {
@@ -376,6 +382,8 @@ test "P-UI-15 Metal four-weight palette moves indexed rest vertices and keeps th
         skin.push_bytes(blob.view_of()[8..80])
         for i in 0..3u64 { for j in 0..4u64 { skin.push_u16_le(j.to_u16()) } }
         for i in 0..12u64 { skin.push_u32_le(std.f32.to_bits(0.25f32)) }
+        assert !m.store_skin(SkinSource { slot:0,vertices:3,positions:0,normals:36,joints:72,weights:96,bone_count:2 },skin.view_of())
+        assert !m.store_skin(SkinSource { slot:0,vertices:3,positions:0,normals:36,joints:72,weights:97,bone_count:4 },skin.view_of())
         assert m.store_skin(SkinSource { slot:0,vertices:3,positions:0,normals:36,joints:72,weights:96,bone_count:4 },skin.view_of())
         let c = Rig { yaw:0.0,pitch:0.0,distance:4.0,canvas:1.0 }
         let p = Packet { packed:true,layout:1,drivers:[0] }

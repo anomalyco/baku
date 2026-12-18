@@ -1,6 +1,5 @@
 namespace baku
 
-@derive(Clone)
 struct EntityNode {
     name: str, kind: str, parent: str = "", collection: str = "", prefix: str = ""
     kids: Vec<u64> = [], owner: u64 = NONE, matches: u64 = 0, depth: u64 = 0
@@ -231,9 +230,9 @@ fn entity_row(s: Studio, mut v: ui.slab.View<Msg>, i: u64) {
         match node.name { "Cameras" => "CAMERA", "Lights" => "LIGHT", "Armatures" => "ARMATURE", _ => "GROUP" }
     } else { node.kind.clone() }
     icon(mut v,s.kit,"symbol",entity_symbol(icon_kind),16.0,13.0,entity_ink(icon_kind,node.name == s.vp.packet.camera))
-    let text = if !group && node.prefix != "" && node.name.starts_with("${node.prefix}_") {
-        node.name[node.prefix.len+1..node.name.len].clone()
-    } else { node.name.clone() }
+    let offset = if !group && node.prefix != "" && node.name.len > node.prefix.len &&
+        node.name.byte(node.prefix.len) == 95 && node.name.starts_with(node.prefix) { node.prefix.len+1 } else { 0u64 }
+    let text: view str = node.name[offset..node.name.len]
     word(mut v,"title",header_name(text,26-indent/8),12.5,if group || selected { MEDIUM } else { ui.FACE_REGULAR },TEXT)
     v.spacer("space",.Fill,.Fill)
     if branch { word(mut v,"count",grouped_number(node.matches),11.0,MONO,MUTED) }

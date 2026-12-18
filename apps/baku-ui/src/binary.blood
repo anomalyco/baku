@@ -101,7 +101,7 @@ fn decode_frame(mut rpc: Rpc) fails { WireError } {
         128 => {
             rpc.code = r.string()?
             let message = r.string()?
-            let _ = r.string()?
+            r.skip_string()?
             rpc.error = if rpc.code == "PERMISSION_DENIED" { rpc.code.clone() } else { short(first(message,rpc.code),100) }
         }
         129 => ()
@@ -109,8 +109,8 @@ fn decode_frame(mut rpc: Rpc) fails { WireError } {
             let count = r.count()?
             for i in 0..count {
                 let name = r.string()?
-                let _ = r.string()?
-                let _ = r.string()?
+                r.skip_string()?
+                r.skip_string()?
                 let _ = r.flag()?
                 let _ = r.signed()?
                 let _ = r.flag()?

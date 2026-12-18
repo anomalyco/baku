@@ -204,7 +204,7 @@ opaque colour (`mix`) and renders identically on Metal and wgpu.
 | Type | 11 micro, 12 small and mono, 13 interface, 14 title, 22 headline | `theme.rs` `Paint` |
 | Live dot | breathes between 1 and 0.45 every two seconds | `theme.rs` `PULSE` |
 
-**On Blood 0.0.4**
+**On Blood 0.0.6**
 
 | Rune | `pkg/ui` / `pkg/ui_kit` |
 |---|---|

@@ -144,6 +144,7 @@ fn replay(dir: str, actions: Vec<Action>, fault: u64, verbose: bool) -> str need
     let text = ui.slab.OutlineText {}
     let _ = w.step(s, mut sh, text)
     let step = 0u64
+    let export_args: Vec<str> = [dir.clone(), "--hex-start-ms", "1000", "--hex-end-ms", "1100"]
     for a in actions {
         step += 1
         s.event = ""
@@ -225,12 +226,13 @@ fn replay(dir: str, actions: Vec<Action>, fault: u64, verbose: bool) -> str need
                 let home = "$dir/hex"
                 let target = "$dir/fragment.json"
                 let absolute = std.sys.Fs.resolve(dir) ?? ""
+                let previous = move s.project.dir
                 s.project.dir = absolute
                 if (try publish(home, context(s, 1000))).is_err() { return "publish" }
-                if export_hex([dir.clone(), "--hex-start-ms", "1000", "--hex-end-ms", "1100"], home, target) != 0u8 { return "export" }
+                if export_hex(export_args, home, target) != 0u8 { return "export" }
                 let mismatch = contract(s, w, read("$home/ui-context.json"), read(target))
                 if mismatch != "" { return mismatch }
-                s.project.dir = dir.clone()
+                s.project.dir = previous
             }
         }
         // Test-only mutations at the SUT boundary, never in the predictor or the app.
@@ -335,4 +337,8 @@ test "M-UI-1 warm FakeShell paint and idle use zero heap; rebuild stays reserved
             assert w.slab.v.decl.len() < budget && sh.runs > 0
         }
     }
+}
+
+fn shown_path(s: Studio) -> str needs { std.sys.Fs } {
+    if s.ab { target_path(s.project,side_b(s)) } else { frame_path(s.project,s.frame) }
 }

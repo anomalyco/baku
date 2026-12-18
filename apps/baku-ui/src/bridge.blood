@@ -25,7 +25,7 @@ pub fn ax(mut v: ui.slab.View<Msg>, id: str, label: str, value: str) {
     v.describe(0, "baku.${id.replace("\t", " ")}\t${label.replace("\t", " ")}\t${value.replace("\t", " ")}")
 }
 
-@derive(std.Json, Clone)
+@derive(std.Json)
 pub struct Flag {
     frame: u64, timecode: str, shot: str, take: str, blend_path: str, note: str, revision: u64
 }

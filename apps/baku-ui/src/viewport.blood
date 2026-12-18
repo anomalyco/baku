@@ -328,6 +328,43 @@ fn bind_scene(mut gpu: engine.Monitor, mut sh: ui.WindowShell) -> bool
     bound
 }
 
+// Capture a local playback pose without seeking the shared session. Wait
+// for the matching tracks before binding a single completed surface.
+fn capture_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.WindowShell, frame: i64) -> bool
+    needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Sleep, std.sys.Fs, std.sys.Stdio,
+        engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost } {
+    connect(mut s,mut link)
+    defer link.close()
+    if !live_view(s) { return false }
+    let _ = size_scene(mut s.vp,1440.0,900.0,sh.pixel_size(),s.kit.hair)
+    let deadline = std.sys.Clock.now()+120000000000
+    while std.sys.Clock.now() < deadline {
+        if link.state.revision == 0 {
+            let _ = watch_scene(mut s,mut link,mut gpu)
+            if s.vp.offline { return false }
+            if link.state.revision == 0 { std.sys.Sleep.sleep(200000); continue }
+            if frame < s.vp.time.start || frame > s.vp.time.end { return false }
+            s.vp.time.seek(frame)
+        }
+        let _ = poll_pack(mut s,mut link,mut gpu)
+        if link.pack.unavailable { return false }
+        if link.pack.show(link.state,mut s.vp,frame) {
+            s.vp.time.pending = false
+            s.vp.time.shown = frame
+            let w = s.vp.pixel_w
+            let h = s.vp.pixel_h
+            if !present_scene(s,mut gpu,mut sh,w,h) { return false }
+            s.vp.surface = ViewportSurface { image:ui.ImageId.external(SCENE_SLOT), aspect:w.to_f32()/h.to_f32() }
+            s.vp.presented += 1
+            s.vp.dirty = false
+            if link.trace { std.sys.Stdio.eprintln("Captured frame=$frame skins=${link.pack.skins.len()} shared=${gpu.shared} pixels=${w}x$h") }
+            return true
+        }
+        std.sys.Sleep.sleep(200000)
+    }
+    false
+}
+
 fn update_scene(mut s: Studio, mut link: SceneLink, mut gpu: engine.Monitor, mut sh: ui.WindowShell) -> bool
     needs { SceneSocket, std.os.Libc, std.sys.Net, std.sys.Stdio, std.sys.Clock, engine.gpu.Dawn, std.sys.Fs, ui.WindowHost, ui.MacUnsafeHost } {
     if !live_view(s) { return false }

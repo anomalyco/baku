@@ -147,6 +147,7 @@ test "M-UI-2 remote pick, denial, stale revision, disconnect and reconnect never
             s.project.editable = true
             let rev = s.project.revision
             let can_write = true
+            let attempts = 0u64
             for i in 0..32u64 {
                 let event = draw(mut rng,5)
                 if event == 0 {
@@ -160,6 +161,7 @@ test "M-UI-2 remote pick, denial, stale revision, disconnect and reconnect never
                     edit_complete(mut s,EditResult { call:q,view:.Some(move restored.project) },i)
                     can_write = true
                 } else {
+                    attempts += 1
                     request_pick(mut s,"p2")
                     assert arguments(s,"test").len() == 0
                     queue_edit(mut s)
@@ -175,6 +177,7 @@ test "M-UI-2 remote pick, denial, stale revision, disconnect and reconnect never
                     can_write = false
                 }
             }
+            assert attempts > 0
         }
     }
 }

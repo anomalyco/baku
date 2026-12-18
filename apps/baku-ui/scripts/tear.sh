@@ -2,11 +2,9 @@
 # Run from any directory. All writable edit stores are unique and disposable.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export BLOOD_BIN="$HOME/.local/blood-0.0.4/blood"
 export PATH="$PATH:$HOME/.local/bin"
 uname -sm
 scripts/blood --version
-scripts/blood --version | grep -q '^blood 0\.0\.4 '
 ba --version
 mkdir -p target
 scripts/fixture.sh

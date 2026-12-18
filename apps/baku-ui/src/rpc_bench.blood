@@ -34,7 +34,7 @@ fn receive_rpc(mut r: Rpc) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.S
 
 // Explicit benchmark only, on an idle local test session. Restore the
 // original pose before replaying the delta or sampling a playback chunk.
-fn rpc_bench(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, std.sys.Clock, std.sys.Sleep, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.os.Libc } {
+fn rpc_bench(args: Vec<str>) -> u8 needs { SceneSocket, std.sys.Net, std.sys.Clock, std.sys.Sleep, std.sys.Stdio, std.sys.Fs, std.os.Libc } {
     let root = std.os.env("BAKU_RUNTIME_DIR") ?? "${std.os.env("HOME") ?? "."}/.baku"
     let target = option(args,"--session","")
     if target == "" || machine_of(target) != "local" { return 1 }

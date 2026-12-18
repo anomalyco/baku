@@ -1,6 +1,7 @@
 namespace baku
 
 // Each seed is independently replayable. Park-Miller, with a product that fits u64.
+@derive(Copy)
 struct Dice { state: u64 }
 fn dice(seed: u64) -> Dice { Dice { state: (seed * 104729 + 1) % 2147483647 } }
 fn draw(mut d: Dice, n: u64) -> u64 {
@@ -180,8 +181,8 @@ test "P-UI-2 dense layouts, AX, ruler and every encoded text run" {
                 }
                 dbg("P-UI-2 seed=$seed shots=${args[0]} cues=${args[1]} pins=${args[2]} ${args[3]}x${args[4]} $issue")
                 dbg(layout(seed, args[0], args[1], args[2], args[3].to_f32(), args[4].to_f32(), true))
-                assert false
             }
+            assert issue == ""
         }
     }
 }
@@ -239,8 +240,8 @@ test "P-UI-1 pointer anchor, transport, pan, fit and encoded ruler" {
                 for k in 0..25u64 {
                     if timeline_case(seed, n, width, k) == issue { dbg("P-UI-1 seed=$seed len=$n width=$width prefix=$k $issue"); break }
                 }
-                assert false
             }
+            assert issue == ""
         }
     }
 }
@@ -464,8 +465,8 @@ test "P-UI-4 only a second displayed click before four seconds cancels" {
                 for n in 1..21u64 {
                     if cancel_stream(seed, n) == issue { dbg("P-UI-4 seed=$seed prefix=$n $issue"); break }
                 }
-                assert false
             }
+            assert issue == ""
         }
     }
 }

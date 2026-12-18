@@ -396,7 +396,6 @@ fn farm_panel(s: Studio, mut v: ui.slab.View<Msg>) {
 }
 
 pub fn inspector(s: Studio, mut v: ui.slab.View<Msg>) {
-    let k = s.kit
     let pane = v.col("inspector", .Fixed(SIDE), .Fill, 10.0)
     paint(mut v, BASE, 0.0)
     v.pad(ui.slab.Insets { left: 16.0, top: 11.0, right: 16.0, bottom: 0.0 })

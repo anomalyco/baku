@@ -105,7 +105,7 @@ fn dial(u: http.Url, ms: u64) -> std.os.Fd needs { http.HostLookup, std.sys.Net 
 }
 
 fn secure(move fd: std.os.Fd, config: tls.ClientConfig, seed: [u8;32], timeout: u64, request: str) -> Stream
-    needs { std.sys.Time, std.sys.Clock, std.sys.Sleep, std.sys.Net, tls.Aes } fails { Error } {
+    needs { std.sys.Time, std.sys.Clock, std.sys.Sleep, std.sys.Net } fails { Error } {
     let start = std.sys.Clock.now()/1000000
     let hs = tlsio.Handshake.client(config,move fd,seed,std.sys.Time.now(),start,timeout)
     loop (current: tlsio.Handshake = hs) {
@@ -128,7 +128,7 @@ fn secure(move fd: std.os.Fd, config: tls.ClientConfig, seed: [u8;32], timeout: 
 // A subscription owns one socket. Wait for Connected before sending a prompt.
 // On reconnect start a fresh Events decoder and carry forward the SSE cursor.
 pub fn Client.subscribe_events(c: Client, last_id: str) -> Stream
-    needs { std.sys.Net, std.sys.Time, std.sys.Random, std.sys.Clock, std.sys.Sleep, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, tls.Aes }
+    needs { std.sys.Net, std.sys.Time, std.sys.Random, std.sys.Clock, std.sys.Sleep, std.sys.Fs, std.sys.TlsRoots, http.HostLookup }
     fails { Error } {
     let u = http.parse_url("${c.config.url}/api/event") ?? fail Error.ProtocolError
     let headers = authorization(c.config)
@@ -163,7 +163,7 @@ fn ingest(mut events: Events, data: std.bytes.Bytes) -> Read {
     }
 }
 
-pub fn Stream.poll(move stream: Stream, mut events: Events) -> (Stream, Read) needs { std.sys.Net, tls.Aes } {
+pub fn Stream.poll(move stream: Stream, mut events: Events) -> (Stream, Read) needs { std.sys.Net } {
     if events.ended { return (stream,Read.Closed) }
     let data = std.bytes.Bytes.new()
     match move stream {
@@ -192,7 +192,7 @@ pub fn Stream.poll(move stream: Stream, mut events: Events) -> (Stream, Read) ne
 // Carry the last dispatched cursor across the new HTTP exchange, but not a
 // half-decoded record or the previous response's chunk boundaries.
 pub fn Client.reconnect(c: Client, mut events: Events, attempt: u64) -> Stream
-    needs { std.sys.Net, std.sys.Time, std.sys.Random, std.sys.Clock, std.sys.Sleep, std.sys.Fs, std.sys.TlsRoots, http.HostLookup, tls.Aes }
+    needs { std.sys.Net, std.sys.Time, std.sys.Random, std.sys.Clock, std.sys.Sleep, std.sys.Fs, std.sys.TlsRoots, http.HostLookup }
     fails { Error } {
     std.sys.Sleep.sleep(events.backoff_ms(attempt)*1000000)
     let next = c.subscribe_events(events.last_id)?

@@ -81,8 +81,8 @@ pub fn rgb(hex: u32) -> ui.Color {
 /// The hairline that separates two surfaces over `ground`.
 pub fn edge(ground: u32) -> u32 { mix(ground, WHITE, EDGE) }
 
-pub fn short(t: str, n: u64) -> str {
-    if t.len <= n { return t.clone() }
+pub fn short(t: view str, n: u64) -> str {
+    if t.len <= n { return t.to_owned() }
     let i = n
     while i > 0 && (t.byte(i) & 192u8) == 128u8 { i -= 1 }
     "${t[0..i]}…"

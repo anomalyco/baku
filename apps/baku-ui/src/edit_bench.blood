@@ -83,11 +83,12 @@ fn edit_bench(args: Vec<str>, mut s: Studio, workers: EditWorkers, mut sh: ui.Wi
     defer plates.close(mut s,mut sh)
     let playback = args.contains("--edit-playback")
     s.playing = playback
+    s.compare.take = take
     for pass in 0..2u64 {
         s.remote.epoch += 1
         let cache = PictureCache {}
         cache.a.generation = pass*count*2
-        if pass == 1 { compare_mode(mut s,.Pair); s.compare.take = take.clone() }
+        if pass == 1 { compare_mode(mut s,.Pair) }
         let times: Vec<u64> = []
         let began = std.sys.Clock.now()
         let period = (1e9/s.project.fps).to_u64()

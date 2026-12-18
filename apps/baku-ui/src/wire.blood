@@ -2,14 +2,16 @@ namespace baku
 
 // A reader borrows exactly one header, never a following mesh or frame.
 // All lengths are checked against remaining input before indexing or allocating.
+@derive(Copy)
 enum WireError { Invalid }
 
+@derive(Copy)
 struct WireReader {
     data: [u8], at: u64 = 0, items: u64 = 262144, raw: u64 = 0
 }
 
 @inline fn WireReader.take(mut r: WireReader, n: u64) -> u64 fails { WireError } {
-    if n > r.data.len-r.at || r.at-r.raw+n > HEADER_LIMIT { fail WireError.Invalid }
+    if r.at > r.data.len || r.raw > r.at || n > r.data.len-r.at || r.at-r.raw+n > HEADER_LIMIT { fail WireError.Invalid }
     let start = r.at
     r.at += n
     start
@@ -56,9 +58,10 @@ fn WireReader.digest(mut r: WireReader) -> MeshKey fails { WireError } {
 
 fn WireReader.matrix(mut r: WireReader) -> Vec<f32> fails { WireError } {
     let at = r.take(64)?
+    let block = r.data[at..at+64]
     let m = Vec.with_capacity<f32>(16)
     for i in 0..16u64 {
-        let v = read_float(r.data,at+4*i)
+        let v = read_float(block,4*i)
         if !std.f32.is_finite(v) { fail WireError.Invalid }
         m.push(v)
     }
@@ -80,6 +83,13 @@ fn WireReader.count(mut r: WireReader) -> u64 fails { WireError } {
 fn WireReader.signed(mut r: WireReader) -> i64 fails { WireError } {
     let v = r.word()?
     if v >= 2147483648 { v.to_i64()-4294967296 } else { v.to_i64() }
+}
+
+// Validate ignored fields just like owned strings, without allocating a copy.
+fn WireReader.skip_string(mut r: WireReader) fails { WireError } {
+    let n = r.word()?
+    let at = r.take(n)?
+    if !std.bytes.is_valid_utf8(r.data[at..at+n]) { fail WireError.Invalid }
 }
 
 fn WireReader.string(mut r: WireReader) -> str fails { WireError } {

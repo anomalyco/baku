@@ -4,8 +4,7 @@ Package {
     caps: [.Net, .Random, .Time, .Fs, .Clock, .Sleep, .Env, .Process, .Stdio]
     deps: [
         Dep { name: "opencode_client", caps: [.Net, .Random, .Time], allow_ffi: true }
-        Dep { name: "http", allow_ffi: true }
-        Dep { name: "tls", allow_ffi: true }
+        Dep { name: "http" }
         Dep { name: "engine", allow_ffi: true }
         Dep { name: "ui", allow_ffi: true }
         Dep { name: "ui_kit" }

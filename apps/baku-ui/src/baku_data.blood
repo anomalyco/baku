@@ -230,17 +230,19 @@ fn listed_shot(dir: str, clip: std.json.Value, catalog: std.json.Value, picks: s
     let reels: Vec<str> = []
     let stills: Vec<str> = []
     let directories: Vec<str> = []
-    for key in keys_of(takes) {
+    let names = keys_of(takes)
+    for key in names {
         let source = field(field(takes,key),"source")
         reels.push(get(source,"index"))
-        stills.push(if key == take { still.clone() } else { still_path(dir,source,catalog) })
+        stills.push(if key == take { "" } else { still_path(dir,source,catalog) })
         directories.push(get(source,"directory"))
     }
+    if (try names.index_of(take)) is .Ok(i) { stills[i] = still.clone() }
     Clip {
         id: first(get(clip, "id"), shot), shot, take, start: nth(at, 0), end: nth(at, 1)
         source: std.num.parse_i64(get(clip, "source_in")) ?? 0, ramp: values(field(clip, "ramp"))
         blend, camera: scalar(camera, first(get(camera, "name"), first(get(chosen, "camera"), get(src, "camera"))))
-        lens: first(get(camera, "lens_mm"), get(scene, "lens_mm")), takes: keys_of(takes), objects
+        lens: first(get(camera, "lens_mm"), get(scene, "lens_mm")), takes: names, objects
         reel: get(src, "index"), still, directory: get(src, "directory"), reels, stills, directories
     }
 }
@@ -312,7 +314,6 @@ pub fn load(dir: str) -> Project needs { std.sys.Fs } {
 pub struct Worker { id: str, name: str, cycles: str, state: str, rtt: str }
 // Discovery is a local file concern. The socket client only sees the
 // selected registration, never the on-disk document or any project data.
-@derive(Clone)
 struct Registration { name: str = "", socket: str = "", token: str = "" }
 
 fn Live.registration(l: Live, name: str) -> Registration {

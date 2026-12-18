@@ -315,7 +315,6 @@ pub fn tick_step(s: Studio, width: f32) -> u64 {
     600 * fps
 }
 
-@derive(Copy)
 struct Ticks { left: f64, span: f64, width: f32, step: u64, major: ui.Color, minor: ui.Color, cut: ui.Color, cuts: [f32; 64], n: u64 }
 
 fn ticks_paint(t: Ticks, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {

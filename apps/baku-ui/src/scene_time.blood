@@ -3,7 +3,6 @@ namespace baku
 // The scene clock belongs to the session, independently of the Edit playhead.
 // Only the newest unsent seek survives a burst. A submitted seek is drained
 // before another is sent, and the watch remains authoritative for geometry.
-@derive(Clone)
 struct SceneTime {
     start: i64 = 1, end: i64 = 250, fps: f64 = 24.0
     shown: i64 = 1, ready: Vec<ReadyRange> = []
@@ -170,7 +169,6 @@ fn scene_drag(mut s: Studio, input: ui.slab.Input, width: f32, height: f32) -> b
     true
 }
 
-@derive(Copy)
 struct SceneRail { t: f32, span: u64, ranges: [f32;128] = [0.0f32;128], count: u64 = 0 }
 
 fn paint_scene_rail(r: SceneRail, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {

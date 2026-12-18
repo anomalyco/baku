@@ -5,6 +5,7 @@ namespace baku
 
 // StageView consumes a texture handle, never a project or decoder. A stream or
 // native render target can bind the same slot and provide its own aspect ratio.
+@derive(Copy)
 pub struct ViewportSurface {
     image: ui.ImageId = ui.ImageId.none(), aspect: f32 = 1.77778
 }
@@ -261,7 +262,8 @@ fn compare_badge(s: Studio, mut v: ui.slab.View<Msg>, b: bool, width: f32) {
     v.end(move badge)
 }
 
-fn compare_panel(s: Studio, mut v: ui.slab.View<Msg>, gate: ui.Rect, b: bool, wipe: bool) {
+fn compare_panel(s: Studio, mut v: ui.slab.View<Msg>, gate: ui.Rect, b: bool) {
+    let wipe = s.compare.mode is .Wipe
     let hair = s.kit.hair
     let frame = v.stack(if b { "right" } else { "left" },.Fixed(gate.w+2.0*hair),.Fixed(gate.h+2.0*hair))
     v.style(ui.slab.Style { fill_color:.Some(rgb(DEEP)),border_w:hair,border_color:.Some(rgb(L3)),pad:ui.slab.Insets.all(hair) })
@@ -297,8 +299,8 @@ fn compare_stage(s: Studio, mut v: ui.slab.View<Msg>, w: f32, h: f32) {
     paint(mut v,DEEP,0.0)
     ax(mut v,"monitor","Program monitor",monitor_value(s))
     v.pad(ui.slab.Insets { left:gate.x,top:gate.y,right:0.0,bottom:0.0 })
-    compare_panel(s,mut v,gate,s.compare.swapped,wipe)
-    if !wipe { compare_panel(s,mut v,gate,!s.compare.swapped,false) }
+    compare_panel(s,mut v,gate,s.compare.swapped)
+    if !wipe { compare_panel(s,mut v,gate,!s.compare.swapped) }
     v.end(move well)
 }
 

@@ -11,7 +11,6 @@ const E_BUILD: u8 = 37
 const E_STATUS: u8 = 38
 const E_NAMES: u8 = 39
 
-@derive(Clone)
 struct EditCall {
     op: u8, peer: str = "", project: str = "", revision: u64 = NONE
     shot: str = "", take: str = "", source: i64 = 0, width: u64 = 960, height: u64 = 540
@@ -162,7 +161,7 @@ fn WireReader.edit_shot(mut r: WireReader) -> EditShot fails { WireError } {
 fn WireReader.edit_view(mut r: WireReader, q: EditCall) -> Project fails { WireError } {
     let revision = r.wide()?
     let title = r.string()?
-    let _ = r.string()?
+    r.skip_string()?
     let editable = r.flag()?
     let fps = r.edit_rate()?
     let total = r.word()?
@@ -249,7 +248,7 @@ fn decode_edit(b: [u8], q: EditCall) -> EditResult fails { WireError } {
         128 => {
             out.code = r.string()?
             out.message = short(r.string()?,100)
-            let _ = r.string()?
+            r.skip_string()?
             if out.code == "" { fail WireError.Invalid }
         }
         160 => out.peers = r.strings()?

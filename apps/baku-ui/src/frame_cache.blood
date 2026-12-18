@@ -2,7 +2,6 @@ namespace baku
 
 // One contiguous slab per pose, never a copy of vertex data, material
 // names, outliner rows, or GPU handles. Slots live for one watch epoch.
-@derive(Copy)
 struct PosePart {
     slot: u64, count: u64, matrix: [f32;16], bounds: [f32;6], color: [f32;3]
 }
@@ -142,6 +141,9 @@ struct PlateSlot {
     raw: u32, frame: u64 = NONE, take: str = "", path: str = ""
 }
 
+@derive(Copy)
+enum PlateRefresh { Normal, Retry, Reload }
+
 struct Plates {
     a: PlateSlot = PlateSlot { raw:1 }, b: PlateSlot = PlateSlot { raw:4 }
 }
@@ -155,13 +157,13 @@ fn PlateSlot.release(mut slot: PlateSlot, mut surface: ViewportSurface, mut sh: 
     slot.path = ""
 }
 
-fn PlateSlot.resolve(mut slot: PlateSlot, p: Project, t: Target, missing: bool, reload: bool) -> bool needs { std.sys.Fs } {
+fn PlateSlot.resolve(mut slot: PlateSlot, p: Project, move t: Target, force: bool) -> bool needs { std.sys.Fs } {
     let path = target_path(p,t)
     slot.frame = t.frame
-    slot.take = t.take.clone()
+    slot.take = move t.take
     // Held frames and stills can run for a whole clip without another decode.
-    if !reload && !missing && slot.path == path { return false }
-    slot.path = path.clone()
+    if !force && slot.path == path { return false }
+    slot.path = path
     true
 }
 
@@ -203,16 +205,18 @@ fn decode_pair(a: str, b: str) -> (Option<image.Image>,Option<image.Image>) need
     (decode_plate(a),decode_plate(b))
 }
 
-fn Plates.sync(mut plates: Plates, mut s: Studio, mut sh: ui.WindowShell, reload: bool, retry: bool) -> bool needs { ui.WindowHost, std.sys.Fs, PlateDecoder } {
+fn Plates.sync(mut plates: Plates, mut s: Studio, mut sh: ui.WindowShell, refresh: PlateRefresh) -> bool needs { ui.WindowHost, std.sys.Fs, PlateDecoder } {
+    let reload = refresh is .Reload
+    let retry = refresh is .Retry
     let a = false
     let b = false
     if reload || plates.a.frame != s.frame || (retry && s.surface.image.is_none()) {
-        a = plates.a.resolve(s.project,program(s),s.surface.image.is_none(),reload)
+        a = plates.a.resolve(s.project,program(s),reload || s.surface.image.is_none())
     }
     if s.ab || (!s.scene && !(s.compare.mode is .Single)) {
         let t = side_b(s)
         if reload || plates.b.frame != t.frame || plates.b.take != t.take || (retry && s.surface_b.image.is_none()) {
-            b = plates.b.resolve(s.project,t,s.surface_b.image.is_none(),reload)
+            b = plates.b.resolve(s.project,move t,reload || s.surface_b.image.is_none())
         }
     } else if plates.b.frame != NONE {
         plates.b.release(mut s.surface_b,mut sh)

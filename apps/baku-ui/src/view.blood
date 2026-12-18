@@ -53,8 +53,8 @@ fn lane_role(state: str) -> Role {
 }
 
 // Shorten long project names in the middle so version suffixes survive.
-fn header_name(name: str, limit: u64) -> str {
-    if name.len <= limit { return name.clone() }
+fn header_name(name: view str, limit: u64) -> str {
+    if name.len <= limit { return name.to_owned() }
     let end = name.len - limit/3
     while end < name.len && (name.byte(end) & 192u8) == 128u8 { end += 1 }
     "${short(name,limit-limit/3)}${name[end..name.len]}"

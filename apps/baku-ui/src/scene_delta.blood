@@ -10,11 +10,12 @@ impl std.Hash for MeshKey {
     fn hash(k: Self) -> u64 { k.a ^ k.b ^ k.c ^ k.d }
 }
 
-fn mesh_key(b: [u8]) -> MeshKey {
+fn mesh_key(b: [u8]) -> MeshKey requires b.len >= 32 {
     MeshKey { a:std.bytes.load_u64_le(b,0),b:std.bytes.load_u64_le(b,8),
         c:std.bytes.load_u64_le(b,16),d:std.bytes.load_u64_le(b,24) }
 }
 
+@derive(Copy)
 struct MeshDesc { hash: MeshKey, bytes: u64, at: u64 }
 struct ObjectPatch {
     name: str, hash: Option<MeshKey> = .None, visible: Option<bool> = .None
@@ -36,7 +37,6 @@ fn SceneDelta.structural(d: SceneDelta) -> bool {
 }
 
 struct MeshInfo { bounds: Vec<f32>, count: u64, slot: u64 }
-@derive(Clone)
 struct Instance { name: str, hash: MeshKey = MeshKey {}, visible: bool = true, world: Vec<f32> = [], color: Vec<f32> = [] }
 
 struct DeltaState {
@@ -58,8 +58,8 @@ fn include_point(mut bounds: Vec<f32>, x: f32, y: f32, z: f32) {
 
 fn mesh_info(b: [u8], slot: u64) -> Option<MeshInfo> {
     if b.len < 8 || b.len > MESH_LIMIT { return .None }
-    let v = le32(b,0)
-    let t = le32(b,4)
+    let v = std.bytes.load_u32_le(b,0).to_u64()
+    let t = std.bytes.load_u32_le(b,4).to_u64()
     if b.len != 8+24*v+13*t { return .None }
     let bounds: Vec<f32> = []
     for i in 0..v {
@@ -73,7 +73,7 @@ fn mesh_info(b: [u8], slot: u64) -> Option<MeshInfo> {
         }
         include_point(mut bounds,x,y,z)
     }
-    for i in 0..t*3 { if le32(b,8+24*v+4*i) >= v { return .None } }
+    for i in 0..t*3 { if std.bytes.load_u32_le(b,8+24*v+4*i).to_u64() >= v { return .None } }
     .Some(MeshInfo { bounds, count:t*3, slot })
 }
 

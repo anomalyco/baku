@@ -140,3 +140,18 @@ test "P-UI-16 pack is aligned; camera indices address object tracks, not the tab
     let broken = reply_fixture(134,b.view_of())
     assert broken.inspect() == -1
 }
+
+test "BKU1 skipped metadata still requires complete UTF-8 and consumes exactly its field" {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(2)
+    b.push_str("é")
+    b.push_byte(9)
+    b.push_u32_le(1)
+    b.push_byte(255)
+    let r = WireReader { data:b.view_of() }
+    assert (try r.skip_string()).is_ok()
+    assert (r.byte() ?? 0) == 9
+    assert (try r.skip_string()).is_err()
+    let cut = WireReader { data:b.view_of()[0..5] }
+    assert (try cut.skip_string()).is_err()
+}

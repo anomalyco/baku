@@ -2,15 +2,15 @@ namespace engine
 
 // Each part instances one immutable object-local mesh. Its matrix and
 // min/max bounds are in renderer space (metres, +Y up, -Z forward).
-@derive(std.Json, Clone)
+@derive(std.Json)
 pub struct Part { name: str, color: Vec<f32>, bounds: Vec<f32>, count: u64, slot: u64 = 0, visible: bool = true, skin: u64 = 0, bone_base: u64 = 0, world: Vec<f32> = [] }
-@derive(std.Json, Clone)
+@derive(std.Json)
 pub struct SceneCamera {
     name: str, lens: f32, aspect: f32, pose: Vec<f32>
     ortho: f32 = 0.0, shift_x: f32 = 0.0, shift_y: f32 = 0.0
 }
 
-@derive(std.Json, Clone)
+@derive(std.Json)
 pub struct Packet {
     packed: bool = false, layout: u64 = 0, drivers: Vec<u64> = [], palette: Vec<f32> = []
     parts: Vec<Part> = [], bounds: Vec<f32> = [], objects: Vec<str> = []

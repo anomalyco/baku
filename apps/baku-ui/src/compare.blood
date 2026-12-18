@@ -65,7 +65,3 @@ fn target_path(p: Project, t: Target) -> str needs { std.sys.Fs } {
     if t.take == p.clips[clip_at(p,t.frame)].take { frame_path(p,t.frame) }
     else { take_path(p,t.frame,t.take) }
 }
-
-fn shown_path(s: Studio) -> str needs { std.sys.Fs } {
-    if s.ab { target_path(s.project,side_b(s)) } else { frame_path(s.project,s.frame) }
-}

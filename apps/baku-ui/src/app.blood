@@ -6,9 +6,9 @@ pub fn option(args: Vec<str>, name: str, fallback: str) -> str {
 }
 
 pub fn main() -> u8 {
-    provide { EditThreads, PlateDecoder, SceneSocket, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Host, std.os.Libc, http.DnsLookup, tls.NativeAes } {
+    provide { EditThreads, PlateDecoder, SceneSocket, OpenPanel, engine.gpu.Dawn, ui.WindowHost, ui.MacUnsafeHost, std.sys.Host, std.os.Libc, http.DnsLookup } {
         let args = std.os.args()
-        // Keep the pthread callback reachable on the 0.0.4 native linker.
+        // Keep the pthread callback reachable on the native linker.
         if false { let _ = edit_entry(0) }
         std.sys.Process.ignore_sigpipe()
         if args.contains("--rpc-bench") { return rpc_bench(args) }
@@ -161,6 +161,18 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
         sh.close()
         return if ok { 0u8 } else { 5u8 }
     }
+    let pose = option(args,"--scene-frame","")
+    if pose != "" {
+        let frame = std.num.parse_i64(pose) ?? 1048575
+        if output == "" || !s.scene || direct != "" || args.contains("--press") || session == "" ||
+            !capture_scene(mut s,mut link,mut gpu,mut sh,frame) {
+            std.sys.Stdio.eprintln("Scene capture requires --session, --screenshot and an available playback frame.")
+            sh.clear_external(SCENE_SLOT)
+            gpu.close()
+            sh.close()
+            return 5
+        }
+    }
     let capture_remote = output != "" && (direct != "" || s.desk.panel == WORKSPACES)
     if capture_remote && !capture_workspace(mut s,workers,home) {
         std.sys.Stdio.eprintln(first(s.desk.error,"Remote workspace unavailable"))
@@ -173,7 +185,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
     s.gallery = args.contains("--gallery")
     let text = ui.slab.OutlineText {}
     let plates = Plates {}
-    if s.remote.id == "" { let _ = plates.sync(mut s,mut sh,false,false) }
+    if s.remote.id == "" { let _ = plates.sync(mut s,mut sh,.Normal) }
     if output != "" { while warm(mut s, 8) {} }
     if output == "" && s.scene { connect(mut s,mut link) }
     let kind = w.step_host(s, mut sh)
@@ -195,7 +207,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
             }
             let _ = w.step_host(s, mut sh)
         }
-        if s.remote.id == "" { let _ = plates.sync(mut s,mut sh,false,false) }
+        if s.remote.id == "" { let _ = plates.sync(mut s,mut sh,.Normal) }
         while warm(mut s, 8) {}
         w.invalidate()
         kind = w.step_host(s, mut sh)
@@ -214,6 +226,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
         }
         let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), kind, false)
         let ok = sh.screenshot(output)
+        if pose != "" { sh.clear_external(SCENE_SLOT); gpu.close() }
         plates.close(mut s,mut sh)
         sh.close()
         return if ok { 0u8 } else { 4u8 }
@@ -368,7 +381,7 @@ fn run(args: Vec<str>, workers: EditWorkers) -> u8 needs { std.sys.Random, std.s
             }
         }
         if picture_tick(mut pictures,mut s,workers,mut plates,mut sh,now) { w.invalidate() }
-        if s.remote.id == "" && plates.sync(mut s,mut sh,reload,retry) { w.invalidate() }
+        if s.remote.id == "" && plates.sync(mut s,mut sh,if reload { .Reload } else if retry { .Retry } else { .Normal }) { w.invalidate() }
         if engine.HAS_SCENE && s.vp.session != (if s.scene { s.live.session.clone() } else { "" }) {
             sh.clear_external(SCENE_SLOT)
             connect(mut s,mut link)

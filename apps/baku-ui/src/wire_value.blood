@@ -2,7 +2,7 @@ namespace baku
 
 // Only extension inputs and arbitrary metadata need a recursive value.
 // Numeric values keep their binary type, including in nested button inputs.
-@derive(Clone, std.Eq)
+@derive(std.Eq)
 enum WireValue {
     Null
     Bool { value: bool }

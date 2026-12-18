@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Use individual signed native images on Darwin: some arm64 cohort
+# launches fail before the first test can start.
+if [[ $OSTYPE == darwin* && ${1:-} == test ]]; then export BLOOD_TEST_COHORT="${BLOOD_TEST_COHORT:-0}"; fi
 if [[ $OSTYPE == linux* ]]; then
   gpu="${WGPU_HOME:-$HOME/.local/opt/wgpu-29}"
   sdk="$PWD/target/sdk/usr"
   if [[ -d "$sdk/include" ]]; then
-    export CPATH="$sdk/include:$sdk/include/harfbuzz:$sdk/include/freetype2${CPATH:+:$CPATH}"
     export LIBRARY_PATH="$sdk/lib/x86_64-linux-gnu${LIBRARY_PATH:+:$LIBRARY_PATH}"
   fi
   if [[ -f "$gpu/lib/libwgpu_native.a" ]]; then
@@ -13,8 +15,7 @@ if [[ $OSTYPE == linux* ]]; then
     ln -sfn "$gpu/lib/libwgpu_native.a" target/link/libwgpu_native.a
     export LIBRARY_PATH="$PWD/target/link${LIBRARY_PATH:+:$LIBRARY_PATH}"
   fi
-  export CPATH="$gpu/include${CPATH:+:$CPATH}"
   export LIBRARY_PATH="${LIBRARY_PATH:+$LIBRARY_PATH:}$gpu/lib"
   export LD_LIBRARY_PATH="$gpu/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
-exec "${BLOOD_BIN:-$HOME/.local/blood-0.0.4/blood}" "$@"
+exec "${BLOOD_BIN:-blood}" "$@"

@@ -8,8 +8,8 @@ fn WireReader.tabs(mut r: WireReader) -> Vec<PanelTab> fails { WireError } {
     let seen = std.Set.new<str>()
     for i in 0..n {
         let id = r.string()?
-        let _ = r.string()?
-        let _ = r.string()?
+        r.skip_string()?
+        r.skip_string()?
         let _ = r.strings()?
         if !r.flag()? { continue }
         let title = r.string()?

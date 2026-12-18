@@ -10,7 +10,7 @@ struct PackOffsets {
     skin_joints: u64, skin_weights: u64, rest_positions: u64, rest_normals: u64, bytes: u64
 }
 struct TrackInfo { name: str, index: u64 }
-@derive(Clone, std.Eq)
+@derive(std.Eq)
 struct BonesInfo { name: str, bone_count: u64, bone_names: Vec<str> }
 struct SkinInfo {
     object_name: str, mesh_hash: MeshKey, armature_index: u64, vertex_count: u64, mesh_to_armature: Vec<f32>
@@ -62,7 +62,6 @@ struct PartTrack { part: u64, track: u64, mesh: u64 }
 struct CameraTrack { camera: u64, track: u64, lens: u64, sensor: f32 }
 @derive(Copy)
 struct RigTrack { track: u64, count: u64 }
-@derive(Copy)
 struct SkinBinding { part: u64, base: u64, source: engine.SkinSource }
 
 struct MotionChunk {
@@ -104,10 +103,12 @@ fn PlaybackPack.next(pack: PlaybackPack, t: SceneTime) -> Option<ReadyRange> {
 // Classify it once so that it can join the cached color/depth pass.
 fn held_track(h: PackHeader, data: [u8], index: u64) -> bool {
     let start = index*64
+    let first = data[start..start+64]
+    let visible = data[h.offsets.visibility+index]
     for row in 1..h.frame_count {
         let i = index+row*h.animated_objects.len()
-        if data[h.offsets.visibility+i] != data[h.offsets.visibility+index] ||
-            !std.bytes.eq(data[start..start+64],data[i*64..i*64+64]) { return false }
+        if data[h.offsets.visibility+i] != visible ||
+            !std.bytes.eq(first,data[i*64..i*64+64]) { return false }
     }
     true
 }
@@ -205,7 +206,8 @@ fn finish_chunk(mut pack: PlaybackPack, mut t: SceneTime) {
     }
 }
 
-fn packed_matrix(data: [u8], at: u64, mut m: Vec<f32>) {
+fn packed_matrix(data: [u8], at: u64, mut m: Vec<f32>)
+    requires data.len >= 64 && at <= data.len-64 && m.len() >= 16 {
     for i in 0..4u64 {
         let col = std.simd.f32x4.to_array(std.simd.f32x4.load(data,at+16*i))
         m[i*4] = col[0]; m[i*4+1] = col[2]

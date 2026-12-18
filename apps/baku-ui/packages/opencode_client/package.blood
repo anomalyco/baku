@@ -3,9 +3,9 @@ Package {
     caps: [.Net, .Random, .Time]
     test_caps: [.Fs, .Clock, .Sleep, .Env, .Stdio, .Process, .Zone, .Tty, .Scheduler]
     deps: [
-        Dep { name: "http", allow_ffi: true }
-        Dep { name: "tls", allow_ffi: true }
-        Dep { name: "tlsio", allow_ffi: true, caps: [.Net, .Random, .Time] }
+        Dep { name: "http" }
+        Dep { name: "tls" }
+        Dep { name: "tlsio", caps: [.Net, .Random, .Time] }
     ]
     ffi: .Some { value: Ffi {} }
 }

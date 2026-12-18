@@ -1,6 +1,5 @@
 namespace opencode_client
 
-@derive(Clone)
 pub struct ServerConfig {
     url: str, username: str = "opencode", password: str = "", bearer_token: str = ""
     directory: str = "", timeout_ms: u64 = 15000, ca_file: str = ""
@@ -83,7 +82,7 @@ fn route(id: str) -> str fails { Error } {
 }
 
 fn request(c: Client, path: str, post: str) -> std.json.Value
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, tls.Aes, std.sys.Fs, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
     fails { Error } {
     let headers = authorization(c.config)
     if post != "" { headers.push("Content-Type: application/json\r\n") }
@@ -105,13 +104,13 @@ fn request(c: Client, path: str, post: str) -> std.json.Value
 }
 
 pub fn Client.health(c: Client) -> std.json.Value
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, tls.Aes, std.sys.Fs, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
     fails { Error } {
     request(c,"/api/info","")?
 }
 
 pub fn Client.list_sessions(c: Client, directory: str) -> std.json.Value
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, tls.Aes, std.sys.Fs, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
     fails { Error } {
     let dir = if directory == "" { c.config.directory.clone() } else { directory.clone() }
     let filter = if dir == "" { "" } else { "&directory=${component(dir)}" }
@@ -119,13 +118,13 @@ pub fn Client.list_sessions(c: Client, directory: str) -> std.json.Value
 }
 
 pub fn Client.get_session(c: Client, id: str) -> std.json.Value
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, tls.Aes, std.sys.Fs, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
     fails { Error } {
     request(c,route(id)?,"")?
 }
 
 pub fn Client.create_session(c: Client, title: str, directory: str) -> std.json.Value
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, tls.Aes, std.sys.Fs, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
     fails { Error } {
     let body = std.json.object()
     if title != "" { body.add("title",.Str { value:title.clone() }) }
@@ -139,14 +138,14 @@ pub fn Client.create_session(c: Client, title: str, directory: str) -> std.json.
 }
 
 pub fn Client.list_messages(c: Client, id: str) -> std.json.Value
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, tls.Aes, std.sys.Fs, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
     fails { Error } {
     let path = route(id)?
     request(c,"$path/message?limit=50&order=desc","")?
 }
 
 pub fn Client.send_message(c: Client, id: str, text: str, context_parts: Vec<str>) -> std.json.Value
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, tls.Aes, std.sys.Fs, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
     fails { Error } {
     let path = route(id)?
     let body = std.json.object()
@@ -157,7 +156,7 @@ pub fn Client.send_message(c: Client, id: str, text: str, context_parts: Vec<str
 }
 
 pub fn Client.abort_session(c: Client, id: str) -> std.json.Value
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, tls.Aes, std.sys.Fs, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, http.HostLookup, std.sys.Fs, std.sys.TlsRoots }
     fails { Error } {
     let path = route(id)?
     request(c,"$path/interrupt","{}")?

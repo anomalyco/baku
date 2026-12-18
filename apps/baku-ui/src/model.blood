@@ -1,6 +1,5 @@
 namespace baku
 
-@derive(Clone)
 pub enum Msg {
     Attach { id: str }, SecretEdit { change: ui.FieldChange }, UserEdit { change: ui.FieldChange }, AbortTurn
     Connection { action: str }, ServerEdit { change: ui.FieldChange }, ThreadEdit { change: ui.FieldChange }

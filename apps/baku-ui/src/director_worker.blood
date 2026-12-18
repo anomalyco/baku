@@ -52,7 +52,7 @@ fn attachment(context: std.json.Value) -> str {
 }
 
 fn watch(client: opencode_client.Client, box: str, job: NativeJob, mut out: Response)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Time, std.sys.Sleep, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Aes }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Time, std.sys.Sleep, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { opencode_client.Error } {
     let request = parse(job.payload)
     let ctx = field(request,"context")
@@ -133,7 +133,7 @@ fn watch(client: opencode_client.Client, box: str, job: NativeJob, mut out: Resp
 }
 
 fn transact(box: str, job: NativeJob, mut out: Response)
-    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Time, std.sys.Sleep, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Aes }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Time, std.sys.Sleep, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { opencode_client.Error } {
     let client = endpoint(job)?
     let _ = client.health()?
@@ -165,7 +165,7 @@ fn transact(box: str, job: NativeJob, mut out: Response)
     watch(client,box,job,mut out)?
 }
 
-fn director_worker(box: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Time, std.sys.Sleep, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Aes } {
+fn director_worker(box: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Time, std.sys.Sleep, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let input = std.bytes.Bytes.new()
     let out = Response {}
     loop {

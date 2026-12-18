@@ -68,7 +68,6 @@ fn UnixAddress.new(path: str) -> Option<UnixAddress> {
     .Some(address)
 }
 
-@derive(Clone)
 struct Query {
     cmd: str = "", frame: i64 = 0, last: i64 = 0, skin: bool = false, id: str = "", selection: str = ""
     width: u64 = PREVIEW_WIDTH, height: u64 = PREVIEW_HEIGHT, camera: str = ""

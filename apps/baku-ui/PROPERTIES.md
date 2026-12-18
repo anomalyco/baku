@@ -1,7 +1,7 @@
 # Baku UI under Tear
 
 Run `scripts/tear.sh` from `apps/baku-ui` after the [normal setup](README.md#build).
-The runner pins `~/.local/blood-0.0.4/blood`, uses `ba` on PATH and runs the
+The runner uses `blood` and `ba` on PATH (or `BLOOD_BIN` for Blood) and runs the
 studio and Tear tests together **once** (Blood also selects transitive tests).
 It builds `baku.main` and requires a real native offscreen PNG on the host.
 The properties use `ui.slab.FakeShell` and `OutlineText` so scheduling, font

@@ -30,8 +30,11 @@ fn WireReader.object(mut r: WireReader, table: Vec<str>) -> ObjectPatch fails { 
 fn WireReader.entity(mut r: WireReader, table: Vec<str>) -> EntityNode fails { WireError } {
     let name = r.sid(table)?
     let kind = r.byte()?.to_u64()
-    let types = ["MESH","CAMERA","LIGHT","ARMATURE","CURVE","CURVES","EMPTY","FONT","VOLUME","OTHER"]
-    if kind >= types.len() { fail WireError.Invalid }
+    let label = match kind {
+        0 => "MESH", 1 => "CAMERA", 2 => "LIGHT", 3 => "ARMATURE", 4 => "CURVE",
+        5 => "CURVES", 6 => "EMPTY", 7 => "FONT", 8 => "VOLUME", 9 => "OTHER"
+        _ => fail WireError.Invalid
+    }
     let parent = r.word()?
     if parent != 4294967295 && parent >= table.len() { fail WireError.Invalid }
     let collection = ""
@@ -41,7 +44,7 @@ fn WireReader.entity(mut r: WireReader, table: Vec<str>) -> EntityNode fails { W
         if id >= table.len() { fail WireError.Invalid }
         if i == 0 { collection = table[id].clone() }
     }
-    EntityNode { name,kind:types[kind].clone(),parent:if parent == 4294967295 { "" } else { table[parent].clone() },collection }
+    EntityNode { name,kind:label,parent:if parent == 4294967295 { "" } else { table[parent].clone() },collection }
 }
 
 fn WireReader.scene(mut r: WireReader) -> SceneDelta fails { WireError } {
@@ -110,29 +113,31 @@ fn WireReader.pack(mut r: WireReader) -> PackHeader fails { WireError } {
     let frames = r.word()?
     if frames == 0 || frames > 4096 || end-start+1 != frames.to_i64() || fps <= 0.0 { fail WireError.Invalid }
     let table = r.strings()?
-    let tracks: Vec<TrackInfo> = []
-    let cameras: Vec<TrackInfo> = []
-    let rigs: Vec<BonesInfo> = []
-    let skins: Vec<SkinInfo> = []
     let objects = r.count()?
+    if objects > 32768 { fail WireError.Invalid }
+    let tracks = Vec.with_capacity<TrackInfo>(objects)
     for i in 0..objects { tracks.push(TrackInfo { name:r.sid(table)?,index:i }) }
     let lenses = r.count()?
+    if lenses > objects { fail WireError.Invalid }
+    let cameras = Vec.with_capacity<TrackInfo>(lenses)
     for i in 0..lenses {
         let index = r.word()?
         if index >= objects { fail WireError.Invalid }
         cameras.push(TrackInfo { name:tracks[index].name.clone(),index })
     }
     let arms = r.count()?
+    let rigs = Vec.with_capacity<BonesInfo>(arms)
     let bones = 0u64
     for i in 0..arms {
         let name = r.sid(table)?
         let count = r.count()?
-        let names: Vec<str> = []
+        let names = Vec.with_capacity<str>(count)
         for j in 0..count { names.push(r.sid(table)?) }
         rigs.push(BonesInfo { name,bone_count:count,bone_names:names })
         bones += count
     }
     let bodies = r.count()?
+    let skins = Vec.with_capacity<SkinInfo>(bodies)
     let vertices = 0u64
     for i in 0..bodies {
         let name = r.sid(table)?

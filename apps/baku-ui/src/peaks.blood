@@ -75,7 +75,6 @@ pub fn warm(mut s: Studio, budget: u64) -> bool needs { std.sys.Fs } {
     done > 0
 }
 
-@derive(Copy)
 pub struct Wave { peaks: [u8; 192], w: f32, h: f32, ink: ui.Color }
 
 pub fn wave_of(peaks: Vec<u8>, w: f32, h: f32, ink: ui.Color) -> Wave {

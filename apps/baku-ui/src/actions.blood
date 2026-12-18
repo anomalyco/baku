@@ -150,7 +150,7 @@ pub fn collect(mut s: Studio) -> bool needs { std.sys.Fs } {
         }
         if s.operation == "analyze" {
             for i in 0..s.project.stems.len() {
-                if s.project.stems[i].id == s.subject { s.project.stems[i].diagnostics = data.clone() }
+                if s.project.stems[i].id == s.subject { s.project.stems[i].diagnostics = move data; break }
             }
         }
         s.status = "${s.operation} complete"

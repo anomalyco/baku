@@ -1,6 +1,6 @@
 # Baku UI
 
-Native Blood 0.0.4 director console. Open a `ba edit` directory to watch what
+Native Blood director console. Open a `ba edit` directory to watch what
 the agent and the farm are doing to a film: follow the current revision and
 what changed in it, review picture and sound cues, compare takes, pin retake
 notes to an exact frame, and steer an existing `ba` session. Nothing here
@@ -15,14 +15,16 @@ See [DESIGN.md](DESIGN.md) for the layout, framing and interaction rules.
 
 ## Build
 
-Install the Blood **v0.0.4** toolchain for your host
-(`macos-arm64` or `linux-x86_64`), keeping `blood` and `std-store/` together
-in `~/.local/blood-0.0.4/`. Set `BLOOD_BIN` to override the executable.
+Install the Blood **0.0.6** toolchain for your host
+(`macos-arm64` or `linux-x86_64`), keeping `blood` and `std-store/` side by side.
+Put `blood` on `PATH` or set `BLOOD_BIN` to override the executable.
 Install Clang with Xcode Command Line Tools on Mac. On Linux use Clang with
 C23 support, Wayland, XCB, xkbcommon, FreeType, Fontconfig and HarfBuzz
 development headers and libraries, plus wgpu-native 29 and a Vulkan driver.
 `WGPU_HOME` defaults to `~/.local/opt/wgpu-29` (include/ and lib/).
 The native shell detects headers **at compile time**, including for headless use.
+Set `WGPU_HOME` before syncing. For a local Linux SDK, unpack the headers
+and libraries under `target/sdk/usr` first. Re-sync if either SDK changes.
 
 ```sh
 cd apps/baku-ui
@@ -37,12 +39,14 @@ target/baku-ui /absolute/path/to/film --session my-session
 See [PROPERTIES.md](PROPERTIES.md) for the seeded Tear suite, fault proofs,
 replay instructions and native smoke check. The suite needs `ba` on PATH.
 
-Sync also stages the native HTTP/TLS dependencies with `scripts/sync-client.sh`.
+Sync also stages HTTP, TLS, TLS I/O and their package dependencies with
+`scripts/sync-client.sh`. Use the same source revision as your compiler.
 Sync exports `pkg/ui` from a local Blood checkout at `$BLOOD_REPO` (default
 `~/work/blood`). It replaces ignored `pkg/`
 and applies `scripts/haunt.diff` there. The small adapter separates native
 AX metadata from displayed text without changing the upstream host ABI.
-Use `BLOOD_UI_REV` to try another compatible upstream commit.
+Sync defaults to the locally fetched `origin/main`. Set `BLOOD_UI_REV` to
+select another compatible revision (for example, `HEAD` in a worktree).
 For the dense-layout tests, optionally symlink a real film directory to
 `target/review` before running the tests. Tests read it without invoking `ba`.
 
@@ -51,8 +55,8 @@ For the dense-layout tests, optionally symlink a real film directory to
 Use a local engine checkout with its Dawn and SDL3
 dependencies already prepared. The sync script never fetches dependencies.
 It stages the engine, the app's `viewport/` adapter and the studio shader in
-ignored `deps/engine/`. Use an engine with `App.headless_iosurface` and
-Blood 0.0.4 support. Re-sync after updating the checkout or adapter. Run
+ignored `deps/engine/`. Use an engine with `App.headless_iosurface`
+and deferred shader creation. Re-sync after updating the checkout or adapter. Run
 these commands **from `apps/baku-ui`** after syncing the UI:
 
 ```sh
@@ -62,6 +66,14 @@ scripts/blood build baku.main -o target/baku-ui
 target/baku-ui --session my-session
 # Or keep the film timeline available in Edit:
 target/baku-ui /absolute/path/to/film --scene --session my-session
+```
+
+Capture a GPU-skinned pose from the playback pack without changing the
+session frame. The capture uses the same external surface as the live
+viewport. An unavailable pack or out-of-range frame fails the command.
+
+```sh
+target/baku-ui --session my-session --scene-frame 17 --screenshot target/pose.png --scale 2
 ```
 
 Use a daemon supporting [session observation](../../SESSION-WATCH.md).

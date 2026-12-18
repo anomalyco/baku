@@ -11,7 +11,7 @@ test "SSE survives single-byte network reads, UTF-8, comments and unrelated sess
 }
 
 test "Discovery, HTTP methods, Basic and bearer, chunked SSE and typed failures" {
-    provide { std.sys.Host, std.os.Libc, http.DnsLookup, tls.NativeAes } {
+    provide { std.sys.Host, std.os.Libc, http.DnsLookup } {
         let file = std.os.env("OC_TEST_REGISTRATION") ?? ""
         if file == "" { return }
         let cfg = discover_at(file)?
@@ -55,7 +55,7 @@ test "Discovery, HTTP methods, Basic and bearer, chunked SSE and typed failures"
 }
 
 test "Real service discovery, queued prompt and streamed response" {
-    provide { std.sys.Host, std.os.Libc, http.DnsLookup, tls.NativeAes } {
+    provide { std.sys.Host, std.os.Libc, http.DnsLookup } {
         if (std.os.env("OC_TEST_LIVE") ?? "") != "1" { return }
         let c = Client.new(discover()?)?
         let _ = c.health()?

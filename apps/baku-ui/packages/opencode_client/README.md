@@ -1,17 +1,17 @@
 # opencode_client
 
-A native Blood 0.0.4 library for the OpenCode v2 HTTP API and server-sent
-events. It has no application or window dependencies. The only runtime
-dependencies are `std`, `http`, `tls` and `tlsio`. Put this directory beside
-those packages in a Blood workspace, add `opencode_client` to `members`,
+A native Blood 0.0.6 library for the OpenCode v2 HTTP API and server-sent
+events. It has no application or window dependencies. Its direct
+dependencies are `std`, `http`, `tls` and `tlsio`. Include these packages
+and their dependencies in a Blood workspace, add `opencode_client` to `members`,
 and add this dependency to a consumer:
 
 ```blood
 Dep { name: "opencode_client", caps: [.Net, .Random, .Time], allow_ffi: true }
 ```
 
-The calling program provides its system services, `http.DnsLookup` and
-`tls.NativeAes`. The test file illustrates the providers and full lifecycle.
+The calling program provides its system services and `http.DnsLookup`.
+TLS uses pure Blood and requires no native AES provider. The test file illustrates the providers and full lifecycle.
 
 ## Servers
 
