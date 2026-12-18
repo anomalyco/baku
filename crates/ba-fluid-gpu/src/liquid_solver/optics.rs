@@ -108,7 +108,14 @@ impl GpuLiquidSolver {
             row[6..].copy_from_slice(&[
                 o.roughness,
                 o.ior,
-                o.transmission_weight,
+                // The sidecar carries the local transmissive share. In a
+                // layered material this is the mix weight, not the legacy
+                // single-BSDF transmission socket.
+                if o.clear_fraction < 1. {
+                    o.clear_fraction
+                } else {
+                    o.transmission_weight
+                },
                 o.metallic,
                 o.subsurface,
             ]);

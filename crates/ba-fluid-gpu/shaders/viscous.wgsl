@@ -26,6 +26,11 @@ struct Sim {
   viscosities: vec4<f32>,
   exponents: vec4<f32>,
   yields: vec4<f32>,
+  tensions: vec4<f32>,
+  mixing: vec4<f32>,
+  zero_mu: vec4<f32>,
+  inf_mu: vec4<f32>,
+  seconds: vec4<f32>,
 }
 
 // Separate memory locations: updating xyz must never race an adjacent
@@ -92,6 +97,7 @@ fn derivative(i: u32, s: vec3<u32>, a: u32, lo: bool, hi: bool) -> vec3<f32> {
   return (centered(h,s)-centered(l,s))*scale;
 }
 fn viscosity(p: vec3<u32>, i: u32, volume: f32) -> f32 {
+  var weights = vec4<f32>(1.,0.,0.,0.);
   var mu = sim.fluid.z;
   var exponent = sim.rheology.x;
   var yield_pa = sim.rheology.y;
@@ -102,11 +108,12 @@ fn viscosity(p: vec3<u32>, i: u32, volume: f32) -> f32 {
     let base = max(0.0,volume-dot(v,vec3<f32>(1.0)));
     let mass = vec4<f32>(base,v)*sim.densities;
     let frac = mass / max(dot(mass,vec4<f32>(1.0)),1e-12);
+    weights = frac;
     mu = dot(frac,sim.viscosities);
     exponent = dot(frac,sim.exponents);
     yield_pa = dot(frac,sim.yields);
   }
-  if (exponent == 1.0 && yield_pa == 0.0) { return mu; }
+  if (exponent == 1.0 && yield_pa == 0.0 && all(sim.seconds == vec4<f32>(0.0))) { return mu; }
 
   let n = sim.dims.xyz;
   let s = strides(n+vec3<u32>(1u));
@@ -117,6 +124,10 @@ fn viscosity(p: vec3<u32>, i: u32, volume: f32) -> f32 {
   let shear = vec3<f32>(dx.y+dy.x,dx.z+dz.x,dy.z+dz.y);
   let rate2 = (2.0*dot(normal,normal)+dot(shear,shear))*sim.extent.w*sim.extent.w;
   let rate = sqrt(rate2+0.04);
+  if (any(sim.seconds > vec4<f32>(0.0))) {
+    return phase_stress(sqrt(rate2), rate, weights, sim.viscosities,
+                        sim.exponents, sim.yields, sim.zero_mu, sim.inf_mu, sim.seconds);
+  }
   return clamp(mu*pow(rate,exponent-1.0)+yield_pa/rate,
                0.1*mu,min(64.0*mu+10.0*yield_pa,1e5));
 }

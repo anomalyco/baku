@@ -393,6 +393,13 @@ physics
   Physics: rest_density, viscosity, shear_thinning_index, yield_stress, surface_tension,
   flip_ratio, adhesion and whitewater. optics: absorption:[r,g,b] (m⁻¹), ior, roughness,
   specular, subsurface, micro_ripple_scale (m), micro_ripple_strength, foam_strength.
+  Bounded shear thinning: set viscosity_zero > viscosity_inf > 0 (Pa·s), relaxation_s > 0
+  and shear_thinning_index n. μ=μ∞+(μ₀−μ∞)(1+(λγ̇)²)^((n−1)/2); yield_stress is separate.
+  Set relaxation_s:0 for the original viscosity power law (n:1 for constant viscosity).
+  clear_fraction:1 keeps a single surface. Below 1, mix random-walk pigment with clear_tint
+  and optional clear_ior. Set subsurface_radius:[r,g,b], subsurface_scale_m, subsurface_anisotropy,
+  coat_ior, coat_tint, coat_ripple_scale (m), coat_ripple_strength. For flow-following colour
+  use heterogeneity_strength, heterogeneity_scale_m, color_deep and color_thin (linear RGB).
   CLI: --preset blood --recipe '{"viscosity":0.012,"optics":{"ior":1.38}}'.
   V5: each liquid emitter may bind phase:"milk" or phase:{preset:"blood",viscosity:0.04,
     color:[0.65,0.01,0.015],absorption:[1,62,48],roughness:0.08,mixing_rate:0.6}.

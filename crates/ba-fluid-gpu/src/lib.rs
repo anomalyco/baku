@@ -103,6 +103,7 @@ pub mod shaders {
     pub const MGPCG: &str = include_str!("../shaders/mgpcg.wgsl");
     pub const VISCOUS: &str = concat!(
         include_str!("../shaders/aperture.wgsl"),
+        include_str!("../shaders/carreau.wgsl"),
         include_str!("../shaders/viscous.wgsl")
     );
     pub const CELLULAR: &str = concat!(
@@ -119,7 +120,10 @@ pub mod shaders {
     pub const LIQUID_P2G: &str = include_str!("../shaders/liquid_p2g.wgsl");
     /// Liquid fixed-point grid normalisation/forces plus red-black viscous diffusion:
     /// `grid_normalize_and_forces`, `grid_viscosity_rb`.
-    pub const LIQUID_GRID_UPDATE: &str = include_str!("../shaders/liquid_grid_update.wgsl");
+    pub const LIQUID_GRID_UPDATE: &str = concat!(
+        include_str!("../shaders/carreau.wgsl"),
+        include_str!("../shaders/liquid_grid_update.wgsl")
+    );
     /// Shared liquid/gas pressure projection: `compute_divergence`, `pressure_sor_red`,
     /// `pressure_sor_black`, `subtract_pressure_gradient`.
     pub const PRESSURE_SOLVE: &str = concat!(

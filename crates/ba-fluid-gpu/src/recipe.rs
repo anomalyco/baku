@@ -92,7 +92,10 @@ fn overlay<T: DeserializeOwned + Serialize>(base: &T, key: &str, v: Value) -> Fl
                     (key, k.as_str()),
                     ("foam", "nucleation_rate") | ("whitewater", "air_shear")
                 );
-                if !current.contains_key(&k) && !optional {
+                if !current.contains_key(&k)
+                    && !optional
+                    && !(key == "optics" && LiquidRecipe::OPTICAL_FIELDS.contains(&k.as_str()))
+                {
                     return Err(invalid(format!("unknown {key}.{k}")));
                 }
                 current.insert(k, val);
@@ -116,6 +119,14 @@ macro_rules! liquid_fields {
 
         impl LiquidConfig {
             fn override_fields(&mut self, patch: Map<String, Value>) -> FluidResult<()> {
+                // A serialized recipe is a snapshot, not a partial patch.
+                // Old full snapshots predate the bounded law; do not let a
+                // newly calibrated preset silently override their rheology.
+                if ["viscosity","rest_density","bulk_modulus","shear_thinning_index","yield_stress","surface_tension","adhesion","whitewater"].iter().all(|k| patch.contains_key(*k)) {
+                    self.viscosity_zero = None;
+                    self.viscosity_inf = None;
+                    self.relaxation_s = 0.;
+                }
                 for (key, value) in patch {
                     match key.as_str() {
                         $(stringify!($field) => self.$field = decode(&key, value)?,)+
@@ -135,6 +146,9 @@ liquid_fields!(
     rest_density,
     bulk_modulus,
     viscosity,
+    viscosity_zero,
+    viscosity_inf,
+    relaxation_s,
     shear_thinning_index,
     yield_stress,
     surface_tension,
@@ -259,7 +273,14 @@ impl LiquidRecipe {
             }
         }
         out.physics.override_fields(physics)?;
-        if !optics.is_empty() {
+        if optics.contains_key("name")
+            && optics.contains_key("volume_absorption_density")
+            && optics.contains_key("base_color")
+        {
+            // Fully serialized optics carry a name and their own defaults.
+            // A partial override instead inherits the selected preset.
+            out.optics = decode("optics", Value::Object(optics))?;
+        } else if !optics.is_empty() {
             out.optics = Self::patch_optics(&out.optics, Value::Object(optics))?;
         }
         out.physics.validate()?;
@@ -274,6 +295,20 @@ impl LiquidRecipe {
         "roughness",
         "specular",
         "subsurface",
+        "clear_fraction",
+        "clear_tint",
+        "clear_ior",
+        "subsurface_radius",
+        "subsurface_scale_m",
+        "subsurface_anisotropy",
+        "coat_ior",
+        "coat_tint",
+        "coat_ripple_scale",
+        "coat_ripple_strength",
+        "heterogeneity_strength",
+        "heterogeneity_scale_m",
+        "color_deep",
+        "color_thin",
         "base_color",
         "transmission_weight",
         "coat_weight",
@@ -315,14 +350,7 @@ impl LiquidRecipe {
                 serde_json::json!(rgb.map(|c| 1. - c / density.max(1e-12))),
             );
         }
-        let metallic = fields
-            .remove("metallic")
-            .map(|v| decode("metallic", v))
-            .transpose()?;
-        let mut out = overlay(base, "optics", Value::Object(fields))?;
-        if let Some(value) = metallic {
-            out.metallic = value;
-        }
+        let out = overlay(base, "optics", Value::Object(fields))?;
         out.validate()?;
         Ok(out)
     }
@@ -338,6 +366,26 @@ impl<'de> Deserialize<'de> for LiquidRecipe {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn old_snapshot_and_explicitly_disabled_layers_stay_disabled() {
+        let mut recipe = LiquidRecipe::from_preset(LiquidPreset::ArterialBlood);
+        recipe.optics.clear_fraction = 1.;
+        recipe.optics.heterogeneity_strength = 0.;
+        recipe.physics.viscosity_zero = None;
+        recipe.physics.viscosity_inf = None;
+        recipe.physics.relaxation_s = 0.;
+        let mut old = serde_json::to_value(&recipe).unwrap();
+        for key in ["viscosity_zero", "viscosity_inf", "relaxation_s"] {
+            old["physics"].as_object_mut().unwrap().remove(key);
+        }
+        assert_eq!(serde_json::from_value::<LiquidRecipe>(old).unwrap(), recipe);
+        let patched:LiquidRecipe=serde_json::from_value(json!({"preset":"water","viscosity_zero":0.7,"viscosity_inf":0.004,"relaxation_s":2.,"optics":{"clear_fraction":0.4,"color_deep":[0.11,0.04,0.8],"coat_ior":1.6,"subsurface_scale_m":0.03}})).unwrap();
+        assert_eq!(patched.physics.carreau(), Some((0.7, 0.004, 2.)));
+        assert_eq!(patched.optics.coat_ior, 1.6);
+        assert_eq!(patched.optics.clear_fraction, 0.4);
+        assert_eq!(patched.optics.color_deep, [0.11, 0.04, 0.8]);
+    }
+
     #[test]
     fn single_blood_knob_preserves_every_other_field() {
         let mut expected = LiquidRecipe::from_preset(LiquidPreset::ArterialBlood);

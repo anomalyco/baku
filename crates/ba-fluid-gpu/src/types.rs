@@ -33,7 +33,7 @@ pub struct GpuWhitewater {
     pub meta: [f32; 4],
 }
 
-/// Uniform parameters for Liquid P2G, Grid Update, Pressure, G2P, and Whitewater (352 bytes).
+/// Uniform parameters for Liquid P2G, Grid Update, Pressure, G2P, and Whitewater (400 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 pub struct GpuSimParams {
@@ -74,6 +74,10 @@ pub struct GpuSimParams {
     pub yields: [f32; 4],
     pub tensions: [f32; 4],
     pub mixing: [f32; 4],
+    pub zero_mu: [f32; 4],
+    pub inf_mu: [f32; 4],
+    /// Zero disables the bounded law independently for each phase.
+    pub seconds: [f32; 4],
 }
 
 /// Uniform parameters for EmberGen-class Gas/Smoke/Fire compute passes (160 bytes).
@@ -256,7 +260,7 @@ pub const FIXED_POINT_VEL_SCALE: f32 = 4_096.0;
 // Compile-time WGSL 16-byte alignment & exact size assertions.
 const _: () = assert!(std::mem::size_of::<GpuParticle>() == 80);
 const _: () = assert!(std::mem::size_of::<GpuWhitewater>() == 48);
-const _: () = assert!(std::mem::size_of::<GpuSimParams>() == 352);
+const _: () = assert!(std::mem::size_of::<GpuSimParams>() == 400);
 const _: () = assert!(std::mem::size_of::<GpuGasParams>() == 160);
 const _: () = assert!(std::mem::size_of::<GpuGasEmitter>() == 64);
 const _: () = assert!(std::mem::size_of::<GpuColliderPrim>() == 128);

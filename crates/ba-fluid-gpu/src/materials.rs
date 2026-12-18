@@ -2,13 +2,13 @@
 //!
 //! Two Cycles node graphs cover every fluid this crate produces:
 //!
-//! * **Liquids** use a [`BeerLambertLiquidShader`]: a Principled BSDF driven in full
-//!   transmission (glass-like) plus a matching Volume Absorption + Volume Scatter pair.
+//! * **Liquids** use a [`BeerLambertLiquidShader`]: a dielectric surface (optionally mixed
+//!   with a chromatic random-walk body) plus a matching Volume Absorption + Volume Scatter pair.
 //!   The pair follows the Beer-Lambert law `T = exp(-sigma_t * d)` with
 //!   `sigma_t = sigma_a + sigma_s` per channel, so `volume_absorption_density` is
 //!   expressed in inverse meters and is independent of the render's domain scale.
 //!   The cinematic profiles use physical refractive indices (water `n = 1.333`,
-//!   blood `n = 1.37`, honey `n = 1.49`), which keeps caustics and the Fresnel
+//!   blood `n = 1.38`, honey `n = 1.49`), which keeps caustics and the Fresnel
 //!   reflectance `F0 = ((n - 1) / (n + 1))^2` physically correct.
 //!
 //! * **Gas / smoke / fire** use a [`VolumeFireShader`]: a Principled Volume whose
@@ -77,7 +77,63 @@ pub struct BeerLambertLiquidShader {
     pub micro_ripple_scale: f32,
     pub micro_ripple_strength: f32,
     pub foam_strength: f32,
+    /// Fraction of fully transmissive interfaces; one keeps the original single BSDF.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub clear_fraction: f32,
+    #[serde(default = "white", skip_serializing_if = "is_white")]
+    pub clear_tint: [f32; 3],
+    /// None uses the body IOR minus 0.02 (minimum 1).
+    #[serde(default = "auto_ior", skip_serializing_if = "is_auto_ior")]
+    pub clear_ior: Option<f32>,
+    /// Relative random-walk distances, multiplied by subsurface_scale_m.
+    #[serde(default = "radius", skip_serializing_if = "is_radius")]
+    pub subsurface_radius: [f32; 3],
+    #[serde(default = "millimetre", skip_serializing_if = "is_millimetre")]
+    pub subsurface_scale_m: f32,
+    #[serde(default = "zero", skip_serializing_if = "is_zero")]
+    pub subsurface_anisotropy: f32,
+    #[serde(default = "film_ior", skip_serializing_if = "is_film_ior")]
+    pub coat_ior: f32,
+    #[serde(default = "white", skip_serializing_if = "is_white")]
+    pub coat_tint: [f32; 3],
+    /// Independent wet-film wavelength in metres.
+    #[serde(default = "ripple_scale", skip_serializing_if = "is_ripple_scale")]
+    pub coat_ripple_scale: f32,
+    #[serde(default = "zero", skip_serializing_if = "is_zero")]
+    pub coat_ripple_strength: f32,
+    #[serde(default = "zero", skip_serializing_if = "is_zero")]
+    pub heterogeneity_strength: f32,
+    #[serde(default = "swirl_scale", skip_serializing_if = "is_swirl_scale")]
+    pub heterogeneity_scale_m: f32,
+    /// Linear pigment endpoints; base_color is the midpoint.
+    #[serde(default = "black", skip_serializing_if = "is_black")]
+    pub color_deep: [f32; 3],
+    #[serde(default = "white", skip_serializing_if = "is_white")]
+    pub color_thin: [f32; 3],
 }
+
+// Sequence::open re-encodes and hashes the typed manifest. Missing fields
+// must be independent of the current default preset and disappear on write.
+macro_rules! optical_default {
+    ($get:ident, $test:ident, $ty:ty, $value:expr) => {
+        fn $get() -> $ty {
+            $value
+        }
+        fn $test(v: &$ty) -> bool {
+            *v == $get()
+        }
+    };
+}
+optical_default!(one, is_one, f32, 1.);
+optical_default!(white, is_white, [f32; 3], [1.; 3]);
+optical_default!(radius, is_radius, [f32; 3], [1., 0.76, 0.49]);
+optical_default!(millimetre, is_millimetre, f32, 0.001);
+optical_default!(film_ior, is_film_ior, f32, 1.45);
+optical_default!(ripple_scale, is_ripple_scale, f32, 0.012);
+optical_default!(swirl_scale, is_swirl_scale, f32, 0.05);
+optical_default!(zero, is_zero, f32, 0.);
+optical_default!(black, is_black, [f32; 3], [0.; 3]);
+optical_default!(auto_ior, is_auto_ior, Option<f32>, None);
 
 fn zero_metallic(m: &f32) -> bool {
     *m == 0.
@@ -131,6 +187,37 @@ impl BeerLambertLiquidShader {
     /// Reject NaN/Inf, out-of-range colors, non-physical IOR and impossible volumes.
     pub fn validate(&self) -> FluidResult<()> {
         validate_preset_name(&self.name)?;
+        if let Some(ior) = self.clear_ior {
+            check_finite_range("optics.clear_ior", ior, 1., 2.5)?;
+        }
+        check_finite_range("optics.coat_ior", self.coat_ior, 1., 2.5)?;
+        check_finite_range(
+            "optics.subsurface_anisotropy",
+            self.subsurface_anisotropy,
+            -1.,
+            1.,
+        )?;
+        for (key, v) in [
+            ("optics.clear_fraction", self.clear_fraction),
+            ("optics.coat_ripple_strength", self.coat_ripple_strength),
+            ("optics.heterogeneity_strength", self.heterogeneity_strength),
+        ] {
+            check_finite_range(key, v, 0., 1.)?;
+        }
+        for (key, v) in [
+            ("optics.coat_ripple_scale", self.coat_ripple_scale),
+            ("optics.subsurface_scale_m", self.subsurface_scale_m),
+            ("optics.heterogeneity_scale_m", self.heterogeneity_scale_m),
+        ] {
+            check_finite_range(key, v, 1e-6, 100.)?;
+        }
+        for r in self.subsurface_radius {
+            check_finite_range("optics.subsurface_radius", r, 0., 100.)?;
+        }
+        validate_color("optics.clear_tint", self.clear_tint)?;
+        validate_color("optics.coat_tint", self.coat_tint)?;
+        validate_color("optics.color_deep", self.color_deep)?;
+        validate_color("optics.color_thin", self.color_thin)?;
         check_finite_range("optics.specular", self.specular, 0., 1.)?;
         check_finite_range("optics.subsurface", self.subsurface, 0., 1.)?;
         check_finite_range(
@@ -384,21 +471,28 @@ pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLiquidShader {
             micro_ripple_scale: 0.009,
             micro_ripple_strength: 0.10,
             foam_strength: 0.25,
+            clear_fraction: one(),
+            clear_tint: white(),
+            clear_ior: auto_ior(),
+            subsurface_radius: radius(),
+            subsurface_scale_m: millimetre(),
+            subsurface_anisotropy: zero(),
+            coat_ior: film_ior(),
+            coat_tint: white(),
+            coat_ripple_scale: ripple_scale(),
+            coat_ripple_strength: zero(),
+            heterogeneity_strength: zero(),
+            heterogeneity_scale_m: swirl_scale(),
+            color_deep: black(),
+            color_thin: white(),
         },
-        // Calibrated in metres, not the millimetres of a screen-space
-        // overlay. White interfaces let path length colour the liquid.
         LiquidPreset::ArterialBlood | LiquidPreset::ThickBlood => {
             let thick = preset == LiquidPreset::ThickBlood;
-            let extinction = if thick {
-                [46.0, 1680.0, 2000.0]
+            let absorption = if thick {
+                [28., 210., 210.]
             } else {
-                [32.0, 1750.0, 1900.0]
+                [22., 180., 180.]
             };
-            // Split the desired direct-beam wedge between absorption and
-            // scatter. Cycles adds these coefficients in the volume closure.
-            let albedo = [0.94, 0.014, 0.03];
-            let scatter = 21.0;
-            let absorption: [f32; 3] = std::array::from_fn(|i| extinction[i] - scatter * albedo[i]);
             let density = absorption[2];
             BeerLambertLiquidShader {
                 name: if thick {
@@ -407,26 +501,31 @@ pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLiquidShader {
                     "arterial_blood"
                 }
                 .into(),
-                base_color: [1.0; 4],
-                metallic: 0.,
-                ior: 1.37,
-                roughness: if thick { 0.028 } else { 0.023 },
-                transmission_weight: 1.0,
+                base_color: [0.062, 0.0018, 0.0022, 1.],
+                color_deep: [0.014, 0.0006, 0.0009],
+                color_thin: [0.230, 0.0070, 0.0060],
+                heterogeneity_strength: if thick { 0.75 } else { 0.55 },
+                ior: 1.38,
+                roughness: if thick { 0.16 } else { 0.115 },
+                clear_fraction: if thick { 0.25 } else { 0.35 },
+                clear_tint: [1., 0.955, 0.94],
                 coat_weight: 0.72,
-                coat_roughness: 0.015,
+                coat_roughness: 0.034,
+                coat_tint: [1., 0.90, 0.86],
+                coat_ripple_strength: 0.035,
                 volume_absorption_color: absorption.map(|v| 1.0 - v / density),
                 volume_absorption_density: density,
-                // The 1–2 mm fringe remains transmissive. At longer
-                // paths, red-cell backscatter keeps the body garnet even
-                // when all transmitted backlight has been absorbed.
-                volume_scatter_color: albedo,
-                volume_scatter_density: scatter,
+                volume_scatter_color: [0.94, 0.014, 0.03],
+                volume_scatter_density: 3.,
                 volume_anisotropy: 0.22,
-                specular: 0.5,
-                subsurface: 0.,
+                subsurface: 1.,
+                subsurface_radius: [1., 0.13, 0.07],
+                subsurface_scale_m: if thick { 0.007 } else { 0.009 },
+                subsurface_anisotropy: 0.75,
                 micro_ripple_scale: if thick { 0.009 } else { 0.0065 },
                 micro_ripple_strength: if thick { 0.04 } else { 0.075 },
                 foam_strength: if thick { 0.04 } else { 0.12 },
+                ..liquid_material_preset(LiquidPreset::Water)
             }
         }
         // Toxic ooze: n = 1.42, green-absorbing dye, heavy dense scatter, wet gel coat.
@@ -445,10 +544,15 @@ pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLiquidShader {
             volume_scatter_density: 2.60,
             volume_anisotropy: 0.55,
             specular: 0.58,
-            subsurface: 0.08,
+            clear_fraction: 0.20,
+            subsurface: 0.76,
+            subsurface_radius: [0.18, 1., 0.35],
+            subsurface_scale_m: 0.012,
+            coat_ripple_strength: 0.03,
             micro_ripple_scale: 0.014,
             micro_ripple_strength: 0.018,
             foam_strength: 0.04,
+            ..liquid_material_preset(LiquidPreset::Water)
         },
         // Honey: n = 1.49, amber Beer-Lambert tail, low scatter, thin sugar coat.
         LiquidPreset::Honey => BeerLambertLiquidShader {
@@ -470,19 +574,21 @@ pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLiquidShader {
             micro_ripple_scale: 0.012,
             micro_ripple_strength: 0.015,
             foam_strength: 0.,
+            ..liquid_material_preset(LiquidPreset::Water)
         },
         LiquidPreset::Slime => BeerLambertLiquidShader {
             name: "slime".into(),
             ior: 1.395,
             roughness: 0.045,
-            base_color: [1.; 4],
+            base_color: [0.028, 0.48, 0.085, 1.],
             transmission_weight: 1.,
             volume_absorption_color: [0.34, 0.93, 0.19],
             volume_absorption_density: 28.,
             volume_scatter_density: 1.9,
             coat_roughness: 0.022,
             micro_ripple_strength: 0.034,
-            subsurface: 0.025,
+            subsurface: 0.95,
+            subsurface_scale_m: 0.022,
             ..liquid_material_preset(LiquidPreset::Ooze)
         },
         LiquidPreset::Oil => BeerLambertLiquidShader {
@@ -509,7 +615,11 @@ pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLiquidShader {
             volume_scatter_color: [0.96, 0.98, 1.],
             volume_scatter_density: 340.,
             volume_anisotropy: 0.52,
-            subsurface: 0.25,
+            clear_fraction: 0.06,
+            subsurface: 1.,
+            subsurface_radius: [1., 0.88, 0.72],
+            subsurface_scale_m: 0.015,
+            coat_weight: 0.25,
             micro_ripple_strength: 0.055,
             foam_strength: 0.32,
             ..liquid_material_preset(LiquidPreset::Water)
@@ -863,7 +973,7 @@ mod tests {
         ));
         assert!(approx(
             liquid_material_preset(LiquidPreset::ArterialBlood).ior,
-            1.37,
+            1.38,
             0.001
         ));
         assert!(approx(
@@ -912,14 +1022,9 @@ mod tests {
         let sigma = shader.extinction_coefficient()[0];
         let expected = (-sigma * 0.1_f32).exp();
         assert!(approx(shader.transmittance(0.1)[0], expected, 1e-6));
-        for (d, expected) in [
-            (0.0005, [0.984, 0.4169, 0.3867]),
-            (0.001, [0.969, 0.1738, 0.1496]),
-            (0.002, [0.938, 0.0302, 0.0224]),
-            (0.005, [0.852, 0.00016, 0.000075]),
-            (0.05, [0.202, 0.0, 0.0]),
-            (0.1, [0.041, 0.0, 0.0]),
-        ] {
+        for d in [0.0005_f32, 0.001, 0.002, 0.005, 0.05, 0.1] {
+            let expected =
+                [22. + 3. * 0.94, 180. + 3. * 0.014, 180. + 3. * 0.03].map(|s| (-s * d).exp());
             for (actual, goal) in shader.transmittance(d).into_iter().zip(expected) {
                 assert!(
                     approx(actual, goal, 0.001),

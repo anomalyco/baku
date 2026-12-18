@@ -39,13 +39,7 @@ impl Grid {
 
     fn run(&self, iterations: u32) -> Vec<[f32; 4]> {
         let ctx = GpuContext::acquire().unwrap();
-        let shader = ctx.create_shader(
-            "viscous",
-            concat!(
-                include_str!("../shaders/aperture.wgsl"),
-                include_str!("../shaders/viscous.wgsl")
-            ),
-        );
+        let shader = ctx.create_shader("viscous", ba_fluid_gpu::shaders::VISCOUS);
         let make = |contents| {
             ctx.device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -438,5 +432,36 @@ fn stiff_free_body_residual_and_momenta() {
         if iterations == 128 {
             assert!(residual < 0.002);
         }
+    }
+}
+
+#[test]
+fn bounded_phase_stress_matches_backward_euler() {
+    let mut g = Grid::new(0.);
+    g.sim.densities = [1.; 4];
+    g.sim.viscosities = [0., 0.125, 0., 0.];
+    g.sim.exponents = [0.357, 1., 1., 1.];
+    g.sim.zero_mu[0] = 0.056;
+    g.sim.inf_mu[0] = 0.0035;
+    g.sim.seconds[0] = 3.31;
+    g.tail = vec![[0; 4]; F];
+    for (x, fraction) in [(1, 0.), (3, 0.5), (5, 1.)] {
+        let i = face(x, 3, 4);
+        g.v[i] = [-1., 0., 0., 1.];
+        g.v[i + 1][0] = 1.;
+        g.tail[i][1] = (262144. * fraction) as u32;
+    }
+    let out = g.run(31);
+    // Symmetric normal strain: gamma^2 = 2 * (1 - (-1))^2.
+    let blood = 0.0035 + (0.056 - 0.0035) * (1. + 8. * 3.31_f32.powi(2)).powf((0.357 - 1.) / 2.);
+    for (x, mu) in [(1, blood), (3, 0.5 * (blood + 0.125)), (5, 0.125)] {
+        let i = face(x, 3, 4);
+        let expected = 1. / (1. + 8. * mu);
+        assert!(
+            (out[i][0] + expected).abs() < 1e-5,
+            "phase {x}: {:?}",
+            out[i]
+        );
+        assert!((out[i + 1][0] - expected).abs() < 1e-5);
     }
 }

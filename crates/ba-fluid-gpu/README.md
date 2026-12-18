@@ -85,6 +85,32 @@ return ba.fluid.load_sequence_frame({
 
 `optics.absorption` is an RGB coefficient in m⁻¹. Alternatively use Cycles' `volume_absorption_density` and `volume_absorption_color` pair (`σₐ = density × (1 − color)`). Velocity and local bending modulate two noise octaves, advected in staggered phases. `foam_strength` scales the surface froth. `materials` still takes an existing material per layer; `auto_material:false` skips automatic assignment.
 
+### Bounded viscosity and turbid surfaces
+
+A custom recipe can use either feature independently. For example, a pigmented suspension:
+
+```json
+{
+  "preset": "custom",
+  "viscosity_zero": 0.32, "viscosity_inf": 0.009, "relaxation_s": 1.4,
+  "shear_thinning_index": 0.58, "yield_stress": 0.3,
+  "optics": {
+    "clear_fraction": 0.22, "clear_ior": 1.35, "clear_tint": [0.97, 0.99, 1],
+    "base_color": [0.10, 0.19, 0.31, 1], "absorption": [12, 6, 2],
+    "subsurface": 0.85, "subsurface_radius": [0.46, 0.71, 1],
+    "subsurface_scale_m": 0.007, "subsurface_anisotropy": 0.4,
+    "coat_weight": 0.55, "coat_ior": 1.45, "coat_tint": [1, 1, 1],
+    "coat_ripple_scale": 0.015, "coat_ripple_strength": 0.03,
+    "heterogeneity_scale_m": 0.05, "heterogeneity_strength": 0.45,
+    "color_deep": [0.03, 0.05, 0.11], "color_thin": [0.29, 0.48, 0.66]
+  }
+}
+```
+
+Both viscous solvers evaluate Carreau–Yasuda (a = 2) at the local symmetric strain rate when `viscosity_zero > viscosity_inf > 0` (Pa·s) and `relaxation_s > 0`. Each phase is evaluated before mass weighting. The plateaus bound the viscous contribution; a nonzero `yield_stress` adds a separate regularized stress. To use a preset's original `viscosity` power law, set `relaxation_s:0`. For Newtonian flow also use `shear_thinning_index:1` and `yield_stress:0`.
+
+`clear_fraction:1` uses the original single surface. Smaller values mix a chromatic random walk with a clear dielectric over the Beer–Lambert medium. Body and coat have independent normals. In linear RGB, `color_deep` and `color_thin` surround `base_color`; zero heterogeneity disables this variation. Noise is sampled on both velocity backtraces before crossfading. This is a short-time advection approximation, not persistent particle coordinates. Turbid spray and thin-film layers use a thin wall with a short-path tint instead of a volume.
+
 ## Foam and miscible liquids (V5)
 
 ```js

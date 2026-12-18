@@ -39,6 +39,9 @@ struct GpuSimParams {
   yields: vec4<f32>,
   tensions: vec4<f32>,
   mixing: vec4<f32>,
+  zero_mu: vec4<f32>,
+  inf_mu: vec4<f32>,
+  seconds: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: GpuSimParams;
@@ -615,7 +618,7 @@ fn grid_viscosity_rb(@builtin(global_invocation_id) lane: vec3<u32>) {
   var rho = max(params.fluid_phys.x, 1.0);
   var shear_n = params.rheology.x;
   var yield_stress = params.rheology.y;
-  if (mu <= 1e-12 && (!PHASES || params.densities.x == 0.0)) {
+  if (mu <= 1e-12 && params.seconds.x == 0.0 && (!PHASES || params.densities.x == 0.0)) {
     return;
   }
 
@@ -635,8 +638,8 @@ fn grid_viscosity_rb(@builtin(global_invocation_id) lane: vec3<u32>) {
   let inz = i32(nz);
 
   var mu_eff = mu;
-  if ((!PHASES || params.densities.x == 0.0) && (shear_n!=1.0 || yield_stress!=0.0)) {
-    mu_eff = apparent_viscosity(gid,cur.xyz,mu,shear_n,yield_stress);
+  if ((!PHASES || params.densities.x == 0.0) && (shear_n!=1.0 || yield_stress!=0.0 || params.seconds.x>0.0)) {
+    mu_eff = apparent_viscosity(gid,cur.xyz,mu,shear_n,yield_stress,vec4<f32>(1.,0.,0.,0.));
   }
   let alpha = (mu_eff / rho) * dt / max(dx * dx, 1e-12);
 
@@ -692,8 +695,8 @@ fn material_rho(fi: u32) -> f32 {
 // Freeze the nonlinear coefficient at the beginning of a sweep, not
 // independently on the red and black iterates. Store it in the now dead
 // P2G x-momentum lane. A shared pair has a single dynamic conductance.
-fn apparent_viscosity(gid:vec3<u32>, centre:vec3<f32>, mu:f32, shear_n:f32, yield_stress:f32)->f32 {
-  if (shear_n==1.0 && yield_stress==0.0) {return mu;}
+fn apparent_viscosity(gid:vec3<u32>, centre:vec3<f32>, mu:f32, shear_n:f32, yield_stress:f32, weights:vec4<f32>)->f32 {
+  if (shear_n==1.0 && yield_stress==0.0 && all(params.seconds == vec4<f32>(0.0))) {return mu;}
   let dx = params.domain_min_dx.w;
   let ix = i32(gid.x);
   let iy = i32(gid.y);
@@ -736,6 +739,10 @@ fn apparent_viscosity(gid:vec3<u32>, centre:vec3<f32>, mu:f32, shear_n:f32, yiel
 
   // Smooth regularized Herschel-Bulkley / Carreau rheology (no sharp jumps)
   let gamma_e = sqrt(gamma_dot * gamma_dot + 0.04);
+  if (any(params.seconds > vec4<f32>(0.0))) {
+    return phase_stress(gamma_dot, gamma_e, weights, params.viscosities,
+                        params.exponents, params.yields, params.zero_mu, params.inf_mu, params.seconds);
+  }
   var mu_eff = mu * pow(gamma_e, shear_n - 1.0) + yield_stress / gamma_e;
   mu_eff = clamp(mu_eff, mu * 0.1, min(mu * 64.0 + yield_stress * 10.0, 1.0e5));
 
@@ -750,7 +757,7 @@ fn freeze_stress(@builtin(global_invocation_id) q:vec3<u32>) {
   if (grid_fixed[8u*i+7u]<=0) { grid_fixed[8u*i]=0; return; }
   let weights=mass_fractions(i);
   grid_fixed[8u*i]=bitcast<i32>(apparent_viscosity(q,grid_vel[i].xyz,
-    dot(weights,params.viscosities),dot(weights,params.exponents),dot(weights,params.yields)));
+    dot(weights,params.viscosities),dot(weights,params.exponents),dot(weights,params.yields),weights));
 }
 
 fn face_properties(i:u32,stride:u32,q:i32)->vec2<f32>{

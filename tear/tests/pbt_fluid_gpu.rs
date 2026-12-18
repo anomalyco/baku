@@ -2384,11 +2384,26 @@ fn moving_seal(band: bool) {
         if matches!(label, "water" | "lake_splash" | "swamp_plunge") {
             assert!((glass.ior - 1.333).abs() < 0.001);
         } else {
-            assert!((glass.ior - 1.37).abs() < 0.001);
+            assert!((glass.ior - 1.38).abs() < 0.001);
+            let thick = label == "thick_blood";
+            assert_eq!(glass.clear_fraction, if thick { 0.25 } else { 0.35 });
+            assert_eq!(glass.subsurface_radius, [1., 0.13, 0.07]);
             let sheet = glass.transmittance(0.002);
             let pool = glass.transmittance(0.15);
-            assert!(sheet[0] > 0.85 && sheet[1] < 0.06 && sheet[2] < 0.06);
-            assert!(pool[0] < 0.01);
+            // Direct-beam attenuation only: the chromatic random walk is a
+            // separate surface closure. Check the thin and thick path regimes.
+            let coefficients = if thick {
+                [28., 210., 210.]
+            } else {
+                [22., 180., 180.]
+            };
+            for i in 0..3 {
+                let sigma = coefficients[i] + glass.scattering_coefficient()[i];
+                assert!((sheet[i] - (-0.002 * sigma).exp()).abs() < 1e-5);
+                assert!((pool[i] - (-0.15 * sigma).exp()).abs() < 1e-5);
+            }
+            assert!(sheet[0] > 0.93 && sheet[1] < 0.71 && sheet[2] < 0.71);
+            assert!(pool[0] < 0.025 && pool[1] < 1e-10 && pool[2] < 1e-10);
         }
     }
     if !gpu_available() {
@@ -4467,4 +4482,104 @@ mod v6 {
         .seed(0xBAF6_0006)
         .check();
     }
+}
+
+#[test]
+fn bounded_carreau_and_newtonian_limit() {
+    let case = r#gen::tuple((
+        f32_in(0.0..=1e7),
+        f32_in(0.0..=1e7),
+        f32_in(0.1..=1.),
+        f32_in(0.0001..=1.),
+        f32_in(1.01..=100.),
+        f32_in(0.001..=10.),
+    ));
+    property(case, |_, (a, b, n, inf, ratio, seconds)| {
+        let zero = inf * ratio;
+        let mut liquid = LiquidConfig::from_preset(LiquidPreset::Water);
+        liquid.viscosity_zero = Some(zero);
+        liquid.viscosity_inf = Some(inf);
+        liquid.relaxation_s = seconds;
+        liquid.shear_thinning_index = n;
+        let mut previous = zero;
+        let mut rates = [
+            0.,
+            0.1 / seconds,
+            1. / seconds,
+            10. / seconds,
+            a.min(b),
+            a.max(b),
+            1e7,
+            f32::MAX,
+        ];
+        rates.sort_by(f32::total_cmp);
+        for rate in rates {
+            let mu = liquid.shear_viscosity(rate);
+            prop_assert!(mu.is_finite() && (inf..=zero).contains(&mu));
+            let x = f64::from(seconds) * f64::from(rate);
+            let reference = f64::from(inf)
+                + f64::from(zero - inf) * (1. + x * x).powf((f64::from(n) - 1.) / 2.);
+            if rate <= 1e7 {
+                prop_assert!((mu - reference as f32).abs() <= 2e-6 * zero);
+            }
+            prop_assert!(mu <= previous);
+            previous = mu;
+        }
+        liquid.viscosity_zero = None;
+        liquid.shear_thinning_index = 1.;
+        prop_assert_eq!(
+            liquid.shear_viscosity(a).to_bits(),
+            liquid.viscosity.to_bits()
+        );
+        liquid.viscosity_zero = Some(inf * 0.5);
+        prop_assert_eq!(liquid.shear_viscosity(b), liquid.viscosity);
+        liquid.viscosity_zero = Some(zero);
+        liquid.relaxation_s = 0.;
+        prop_assert_eq!(liquid.shear_viscosity(b), liquid.viscosity);
+    })
+    .property_id("P-FLUID-GPU-16")
+    .title("Bounded shear thinning and inactive limits")
+    .seed(0xBAF1_0007)
+    .check();
+}
+
+#[test]
+fn optical_manifest_compatibility() {
+    use ba_fluid_gpu::materials::BeerLambertLiquidShader;
+    // Frozen directly from a dev sequence. Field order and omission
+    // matter: the manifest hashes reserialized bytes, not a JSON value.
+    let legacy = r#"{"name":"arterial_blood","base_color":[1.0,1.0,1.0,1.0],"ior":1.37,"roughness":0.023,"transmission_weight":1.0,"coat_weight":0.72,"coat_roughness":0.015,"volume_absorption_color":[0.99354523,0.078796625,0.0],"volume_absorption_density":1899.37,"volume_scatter_color":[0.94,0.014,0.03],"volume_scatter_density":21.0,"volume_anisotropy":0.22,"specular":0.5,"subsurface":0.0,"micro_ripple_scale":0.0065,"micro_ripple_strength":0.075,"foam_strength":0.12}"#;
+    let old: BeerLambertLiquidShader = serde_json::from_str(legacy).unwrap();
+    assert_eq!(old.clear_fraction, 1.);
+    assert_eq!(serde_json::to_string(&old).unwrap(), legacy);
+    property(
+        r#gen::tuple((f32_in(0.0..=1.), f32_in(-1.0..=1.), f32_in(0.0001..=1.))),
+        |_, (fraction, g, scale)| {
+            let mut shader = BeerLambertLiquidShader {
+                clear_fraction: fraction,
+                heterogeneity_strength: 1. - fraction,
+                subsurface_scale_m: scale,
+                subsurface_anisotropy: g,
+                coat_ripple_strength: fraction,
+                clear_ior: Some(1. + scale),
+                ..old.clone()
+            };
+            prop_assert!(shader.validate().is_ok());
+            let encoded = serde_json::to_vec(&shader).unwrap();
+            let decoded: BeerLambertLiquidShader = serde_json::from_slice(&encoded).unwrap();
+            prop_assert_eq!(&decoded, &shader);
+            shader.clear_fraction = 1.01 + fraction;
+            prop_assert!(shader.validate().is_err());
+            shader.clear_fraction = fraction;
+            shader.subsurface_radius[0] = f32::NAN;
+            prop_assert!(shader.validate().is_err());
+            shader.subsurface_radius[0] = 1.;
+            shader.coat_ripple_scale = 0.;
+            prop_assert!(shader.validate().is_err());
+        },
+    )
+    .property_id("P-FLUID-GPU-17")
+    .title("Legacy optical bytes and layered optics validation")
+    .seed(0xBAF1_0008)
+    .check();
 }

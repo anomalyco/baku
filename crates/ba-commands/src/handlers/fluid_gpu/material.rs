@@ -54,6 +54,7 @@ struct Variant {
     phase_sss: bool,
     foam: Option<ba_fluid_gpu::FoamConfig>,
     legacy: bool,
+    thin: bool,
 }
 
 impl Variant {
@@ -63,6 +64,7 @@ impl Variant {
             phase_sss: false,
             foam: None,
             legacy: true,
+            thin: false,
         }
     }
 
@@ -72,6 +74,7 @@ impl Variant {
             phase_sss: seq.phase_sss,
             foam: seq.foam,
             legacy: seq.legacy_foam(),
+            thin: false,
         }
     }
 
@@ -92,6 +95,203 @@ fn volume(tree: R, kind: &str, color: [f32; 3], density: f32, y: f32) -> Result<
     Ok(n)
 }
 
+/// Sample each staggered coordinate separately. Interpolating vectors before
+/// evaluating noise would slide the pattern every time a phase resets.
+fn advected_noise(tree: R, frequency: f32, y: f32) -> Result<R, String> {
+    let attribute = |name: &str, y| -> Result<R, String> {
+        let attr = node(tree, "ShaderNodeAttribute", -2950., y)?;
+        attr.set_str("attribute_name", name)?;
+        Ok(attr)
+    };
+    let a = attribute("flow_a", y)?;
+    let b = attribute("flow_b", y - 400.)?;
+    let cross = node(tree, "ShaderNodeMixRGB", -2350., y)?;
+    link(
+        tree,
+        attribute("flow_mix", y + 200.)?,
+        2,
+        input(cross, "Fac")?,
+    )?;
+    // Missing vector attributes read zero. At the origin Object is also
+    // zero for a stationary particle. Keep signed coordinates unclamped.
+    let length = node(tree, "ShaderNodeVectorMath", -2660., y + 320.)?;
+    length.set_str("operation", "LENGTH")?;
+    link(tree, a, 1, input(length, "Vector")?)?;
+    let exists = node(tree, "ShaderNodeMath", -2400., y + 320.)?;
+    exists.set_str("operation", "GREATER_THAN")?;
+    link_raw(
+        tree,
+        socket_output(length, "Value")?,
+        exists.ptr("inputs")?.at(0)?,
+    )?;
+    exists
+        .ptr("inputs")?
+        .at(1)?
+        .write("default_value", Arg::Num(0.))?;
+    let object = node(tree, "ShaderNodeTexCoord", -2670., y - 810.)?;
+    let select = node(tree, "ShaderNodeMixRGB", -2090., y)?;
+    link(tree, exists, 0, input(select, "Fac")?)?;
+    // Crossfade *samples*, including the fallback on meshes without flow.
+    let noise = |src: R, y| -> Result<R, String> {
+        let n = node(tree, "ShaderNodeTexNoise", -2660., y)?;
+        link_raw(tree, src, input(n, "Vector")?)?;
+        input(n, "Scale")?.write("default_value", Arg::Num(frequency.into()))?;
+        input(n, "Detail")?.write("default_value", Arg::Num(1.))?;
+        Ok(n)
+    };
+    link(
+        tree,
+        noise(socket_output(a, "Vector")?, y)?,
+        0,
+        input(cross, "Color1")?,
+    )?;
+    link(
+        tree,
+        noise(socket_output(b, "Vector")?, y - 400.)?,
+        0,
+        input(cross, "Color2")?,
+    )?;
+    link(
+        tree,
+        noise(socket_output(object, "Object")?, y - 820.)?,
+        0,
+        input(select, "Color1")?,
+    )?;
+    link(tree, cross, 0, input(select, "Color2")?)?;
+    Ok(select)
+}
+
+fn rgb(node: R, key: &str, [r, g, b]: [f32; 3]) -> Result<(), String> {
+    input(node, key)?.write("default_value", Arg::Array(&[r, g, b, 1.]))
+}
+
+fn scalar(node: R, key: &str, value: f32) -> Result<(), String> {
+    input(node, key)?.write("default_value", Arg::Num(value.into()))
+}
+
+fn film(tree: R, look: &BeerLambertLiquidShader, scale: f32, surfaces: &[R]) -> Result<(), String> {
+    let bump = if look.coat_ripple_strength > 0. && look.coat_weight > 0. {
+        let height = advected_noise(tree, scale / look.coat_ripple_scale, -2700.)?;
+        let bump = node(tree, "ShaderNodeBump", -850., -2700.)?;
+        scalar(bump, "Distance", 0.08 * look.coat_ripple_scale / scale)?;
+        scalar(bump, "Strength", look.coat_ripple_strength)?;
+        link(tree, height, 0, input(bump, "Height")?)?;
+        Some(bump)
+    } else {
+        None
+    };
+    for &bsdf in surfaces {
+        scalar(bsdf, "Coat IOR", look.coat_ior)?;
+        rgb(bsdf, "Coat Tint", look.coat_tint)?;
+        if let Some(bump) = bump {
+            link(tree, bump, 0, input(bsdf, "Coat Normal")?)?;
+        }
+    }
+    Ok(())
+}
+
+struct Layers {
+    surface: R,
+    clear: Option<R>,
+    color: Option<R>,
+    roughness: Option<R>,
+    fraction: Option<R>,
+}
+
+/// Mix closures, not their radiance. A refractive ray sees one wet
+/// interface and one volume, irrespective of the random-walk fraction.
+fn layered(
+    tree: R,
+    body: R,
+    look: &BeerLambertLiquidShader,
+    scale: f32,
+    normal: Option<R>,
+) -> Result<Layers, String> {
+    let clear = node(tree, "ShaderNodeBsdfPrincipled", -250., -1080.)?;
+    let mix = node(tree, "ShaderNodeMixShader", 90., 640.)?;
+    link(tree, body, 0, mix.ptr("inputs")?.at(1)?)?;
+    link(tree, clear, 0, mix.ptr("inputs")?.at(2)?)?;
+    scalar(mix, "Fac", look.clear_fraction)?;
+    scalar(body, "Transmission Weight", 0.)?;
+    body.set_str("subsurface_method", "RANDOM_WALK")?;
+    input(body, "Subsurface Radius")?
+        .write("default_value", Arg::Array(&look.subsurface_radius))?;
+    scalar(body, "Subsurface Anisotropy", look.subsurface_anisotropy)?;
+    scalar(body, "Subsurface Scale", look.subsurface_scale_m / scale)?;
+    rgb(clear, "Base Color", look.clear_tint)?;
+    scalar(clear, "Transmission Weight", 1.)?;
+    scalar(
+        clear,
+        "IOR",
+        look.clear_ior.unwrap_or((look.ior - 0.02).max(1.)),
+    )?;
+    scalar(clear, "Roughness", look.coat_roughness)?;
+    scalar(clear, "Coat Weight", look.coat_weight)?;
+    scalar(clear, "Coat Roughness", look.coat_roughness)?;
+    if let Some(n) = normal {
+        link(tree, n, 0, input(clear, "Normal")?)?;
+    }
+    film(tree, look, scale, &[body, clear])?;
+    let mut out = Layers {
+        surface: mix,
+        clear: Some(clear),
+        color: None,
+        roughness: None,
+        fraction: None,
+    };
+    if look.heterogeneity_strength > 0. {
+        let noise = advected_noise(tree, scale / look.heterogeneity_scale_m, -1100.)?;
+        let map = |source: R, lo: f32, hi: f32, a: f32, b: f32, y: f32| -> Result<R, String> {
+            let n = node(tree, "ShaderNodeMapRange", -1560., y)?;
+            n.set_bool("clamp", true)?;
+            link(tree, source, 0, input(n, "Value")?)?;
+            for (k, v) in [
+                ("From Min", lo),
+                ("From Max", hi),
+                ("To Min", a),
+                ("To Max", b),
+            ] {
+                scalar(n, k, v)?;
+            }
+            Ok(n)
+        };
+        let s = look.heterogeneity_strength;
+        let pigment = map(noise, 0.22, 0.78, 0.5 - 0.5 * s, 0.5 + 0.5 * s, -920.)?;
+        let deep = node(tree, "ShaderNodeMixRGB", -1100., -940.)?;
+        let thin = node(tree, "ShaderNodeMixRGB", -820., -940.)?;
+        link(
+            tree,
+            map(pigment, 0., 0.5, 0., 1., -1220.)?,
+            0,
+            input(deep, "Fac")?,
+        )?;
+        rgb(deep, "Color1", look.color_deep)?;
+        input(deep, "Color2")?.write("default_value", Arg::Array(&look.base_color))?;
+        link(
+            tree,
+            map(pigment, 0.5, 1., 0., 1., -1520.)?,
+            0,
+            input(thin, "Fac")?,
+        )?;
+        link(tree, deep, 0, input(thin, "Color1")?)?;
+        rgb(thin, "Color2", look.color_thin)?;
+        out.color = Some(thin);
+        let drift =
+            |v: f32, d: f32, y| map(pigment, 0., 1., v * (1. - d), (v * (1. + d)).min(1.), y);
+        let fraction = drift(look.clear_fraction, 0.4, -1820.)?;
+        out.fraction = Some(fraction);
+        out.roughness = Some(drift(look.roughness, 0.16, -2120.)?);
+        let radius = look.subsurface_scale_m / scale;
+        link(
+            tree,
+            map(pigment, 0., 1., radius * 0.84, radius * 1.16, -2420.)?,
+            0,
+            input(body, "Subsurface Scale")?,
+        )?;
+    }
+    Ok(out)
+}
+
 /// Cross-fade two short, staggered backtraces instead of stretching the
 /// texture by velocity * time forever. The two noise octaves are in metres,
 /// independent of the domain and of each frame's changing bounding box.
@@ -103,7 +303,7 @@ fn surface_detail(
     look: &BeerLambertLiquidShader,
     scale: f32,
     variant: &Variant,
-) -> Result<(), String> {
+) -> Result<R, String> {
     let attribute = |name: &str, y: f32| -> Result<R, String> {
         let n = node(tree, "ShaderNodeAttribute", -1980., y)?;
         n.set_str("attribute_name", name)?;
@@ -121,6 +321,7 @@ fn surface_detail(
     };
     let connect =
         |from: R, slot, to: R, index| link(tree, from, slot, to.ptr("inputs")?.at(index)?);
+    let mut normal = None;
     if look.micro_ripple_strength > 0. {
         let octave = |coord: &str, y: f32| -> Result<R, String> {
             let flow = attribute(coord, y)?;
@@ -159,9 +360,38 @@ fn surface_detail(
             Arg::Num((0.23 * look.micro_ripple_scale / scale).into()),
         )?;
         link(tree, bump, 0, input(bsdf, "Normal")?)?;
-        link(tree, bump, 0, input(bsdf, "Coat Normal")?)?;
+        normal = Some(bump);
+        if look.clear_fraction == 1. && look.coat_ripple_strength == 0. {
+            link(tree, bump, 0, input(bsdf, "Coat Normal")?)?;
+        }
     }
+    let turbid = look.clear_fraction < 1. && !variant.thin;
+    let layers = if turbid {
+        layered(tree, bsdf, look, scale, normal)?
+    } else {
+        if look.coat_ripple_strength > 0. || look.coat_ior != 1.45 || look.coat_tint != [1.; 3] {
+            film(tree, look, scale, &[bsdf])?;
+        }
+        Layers {
+            surface: bsdf,
+            clear: None,
+            color: None,
+            roughness: None,
+            fraction: None,
+        }
+    };
+    let trans_socket = if turbid {
+        input(layers.surface, "Fac")?
+    } else {
+        input(bsdf, "Transmission Weight")?
+    };
     if variant.is_legacy() {
+        if let Some(n) = layers.fraction {
+            link(tree, n, 0, trans_socket)?;
+        }
+        if let Some(n) = layers.color {
+            link(tree, n, 0, input(bsdf, "Base Color")?)?;
+        }
         if look.foam_strength > 0. {
             let foam = math("MULTIPLY", -1120., 345.)?;
             connect(attribute("foam", -620.)?, 2, foam, 0)?;
@@ -170,15 +400,21 @@ fn surface_detail(
             let rough = math("MULTIPLY_ADD", -800., 345.)?;
             connect(foam, 0, rough, 0)?;
             constant(rough, 1, 0.4)?;
-            constant(rough, 2, look.roughness)?;
+            if let Some(n) = layers.roughness {
+                connect(n, 0, rough, 2)?;
+            } else {
+                constant(rough, 2, look.roughness)?;
+            }
             link(tree, rough, 0, input(bsdf, "Roughness")?)?;
+        } else if let Some(n) = layers.roughness {
+            link(tree, n, 0, input(bsdf, "Roughness")?)?;
         }
-        return Ok(());
+        return Ok(layers.surface);
     }
 
-    let mut base_color: Option<R> = None;
-    let mut mixed_rough: Option<R> = None;
-    let mut mixed_trans: Option<R> = None;
+    let mut base_color = layers.color.map(|node| (node, 0));
+    let mut roughness = layers.roughness.map(|node| (node, 0));
+    let mut transmission = layers.fraction.map(|node| (node, 0));
     if variant.mixed {
         // Spatial mixed optics live on POINT attributes. Cycles volumes cannot
         // sample those reliably, so absorption is a surface path Beer term:
@@ -210,10 +446,18 @@ fn surface_detail(
             socket_output(geometry, "Backfacing")?,
             input(beer, "Fac")?,
         )?;
-        connect(color_attr, 1, beer, 1)?;
         connect(combine, 0, beer, 2)?;
-        base_color = Some(beer);
-        mixed_rough = Some(attribute("mix_roughness", 760.)?);
+        if let Some(clear) = layers.clear {
+            // Only the refracting closure sees a transmitted exit ray.
+            // The opaque body receives the transported pigment directly.
+            rgb(beer, "Color1", look.clear_tint)?;
+            link(tree, beer, 0, input(clear, "Base Color")?)?;
+            base_color = Some((color_attr, 1));
+        } else {
+            connect(color_attr, 1, beer, 1)?;
+            base_color = Some((beer, 0));
+        }
+        roughness = Some((attribute("mix_roughness", 760.)?, 2));
         link(
             tree,
             attribute("mix_metallic", 610.)?,
@@ -222,7 +466,7 @@ fn surface_detail(
         )?;
         let ior = attribute("mix_ior", 480.)?;
         link(tree, ior, 2, input(bsdf, "IOR")?)?;
-        mixed_trans = Some(attribute("mix_transmission", 300.)?);
+        transmission = Some((attribute("mix_transmission", 300.)?, 2));
         if variant.phase_sss {
             // Subsurface belongs to the transported material. The carrier
             // can remain completely clear outside the mixing front.
@@ -232,12 +476,14 @@ fn surface_detail(
                 2,
                 input(bsdf, "Subsurface Weight")?,
             )?;
-            input(bsdf, "Subsurface Scale")?.write(
-                "default_value",
-                Arg::Num(0.001 / f64::from(scale.max(1e-6))),
-            )?;
-            input(bsdf, "Subsurface Radius")?
-                .write("default_value", Arg::Array(&[1.0, 0.76, 0.49]))?;
+            if !turbid {
+                input(bsdf, "Subsurface Scale")?.write(
+                    "default_value",
+                    Arg::Num(0.001 / f64::from(scale.max(1e-6))),
+                )?;
+                input(bsdf, "Subsurface Radius")?
+                    .write("default_value", Arg::Array(&[1.0, 0.76, 0.49]))?;
+            }
         }
     }
 
@@ -265,8 +511,8 @@ fn surface_detail(
         let foam_mix = node(tree, "ShaderNodeMixRGB", -520., 520.)?;
         foam_mix.set_str("blend_type", "MIX")?;
         connect(froth, 0, foam_mix, 0)?;
-        if let Some(base) = base_color {
-            connect(base, 0, foam_mix, 1)?;
+        if let Some((base, slot)) = base_color {
+            connect(base, slot, foam_mix, 1)?;
         } else {
             input(foam_mix, "Color1")?.write("default_value", Arg::Array(&look.base_color))?;
         }
@@ -279,43 +525,48 @@ fn surface_detail(
         connect(froth, 0, one_minus, 1)?;
         let trans = math("MULTIPLY", -520., 170.)?;
         connect(one_minus, 0, trans, 0)?;
-        if let Some(attr) = mixed_trans {
-            connect(attr, 2, trans, 1)?;
+        if let Some((src, slot)) = transmission {
+            connect(src, slot, trans, 1)?;
         } else {
-            constant(trans, 1, look.transmission_weight)?;
+            constant(
+                trans,
+                1,
+                if turbid {
+                    look.clear_fraction
+                } else {
+                    look.transmission_weight
+                },
+            )?;
         }
-        link(tree, trans, 0, input(bsdf, "Transmission Weight")?)?;
+        link(tree, trans, 0, trans_socket)?;
 
         let rough_delta = math("SUBTRACT", -700., 20.)?;
         constant(rough_delta, 0, 0.39)?;
-        if let Some(attr) = mixed_rough {
-            connect(attr, 2, rough_delta, 1)?;
-        } else {
-            constant(rough_delta, 1, look.roughness)?;
-        }
         let rough = math("MULTIPLY_ADD", -520., 20.)?;
         connect(froth, 0, rough, 0)?;
         connect(rough_delta, 0, rough, 1)?;
-        if let Some(attr) = mixed_rough {
-            connect(attr, 2, rough, 2)?;
-        } else {
-            constant(rough, 2, look.roughness)?;
+        for (n, index) in [(rough_delta, 1), (rough, 2)] {
+            if let Some((src, slot)) = roughness {
+                connect(src, slot, n, index)?;
+            } else {
+                constant(n, index, look.roughness)?;
+            }
         }
         link(tree, rough, 0, input(bsdf, "Roughness")?)?;
         link(tree, froth, 0, input(bsdf, "Sheen Weight")?)?;
     }
     if variant.foam.is_none() {
-        if let Some(base) = base_color {
-            link(tree, base, 0, input(bsdf, "Base Color")?)?;
+        if let Some((base, slot)) = base_color {
+            link(tree, base, slot, input(bsdf, "Base Color")?)?;
         }
-        if let Some(attr) = mixed_rough {
-            link(tree, attr, 2, input(bsdf, "Roughness")?)?;
+        if let Some((src, slot)) = roughness {
+            link(tree, src, slot, input(bsdf, "Roughness")?)?;
         }
-        if let Some(attr) = mixed_trans {
-            link(tree, attr, 2, input(bsdf, "Transmission Weight")?)?;
+        if let Some((src, slot)) = transmission {
+            link(tree, src, slot, trans_socket)?;
         }
     }
-    Ok(())
+    Ok(layers.surface)
 }
 
 /// Name collisions do not grant ownership of a user's shader. Share one
@@ -338,7 +589,9 @@ fn dielectric(look: &BeerLambertLiquidShader, variant: &Variant) -> Result<R, St
         )
         .to_hex()
     };
-    let revision = if variant.is_legacy() {
+    let revision = if variant.thin {
+        "thin"
+    } else if variant.is_legacy() {
         "v4"
     } else if variant.phase_sss {
         "v8"
@@ -376,9 +629,18 @@ fn dielectric(look: &BeerLambertLiquidShader, variant: &Variant) -> Result<R, St
     ] {
         input(bsdf, key)?.write("default_value", Arg::Num(value.into()))?;
     }
-    surface_detail(tree, bsdf, look, scale, variant)?;
-    link(tree, bsdf, 0, input(output, "Surface")?)?;
-    let medium = if variant.mixed {
+    if variant.thin {
+        thin_wall(bsdf, look)?;
+        scalar(bsdf, "Transmission Weight", 0.88)?;
+    }
+    let surface = surface_detail(tree, bsdf, look, scale, variant)?;
+    if look.clear_fraction < 1. {
+        output.write("location", Arg::Array(&[420., 300.]))?;
+    }
+    link(tree, surface, 0, input(output, "Surface")?)?;
+    let medium = if variant.thin {
+        None
+    } else if variant.mixed {
         // Mixed absorption is evaluated on the surface from POINT attributes;
         // keep only the spatially constant scatter volume when present.
         if look.volume_scatter_density > 0.0 {
@@ -428,6 +690,20 @@ fn dielectric(look: &BeerLambertLiquidShader, variant: &Variant) -> Result<R, St
     }
     mat.custom(GRAPH, Arg::Str(&name))?;
     Ok(mat)
+}
+
+/// Open interfaces have no reliable exit hit. Approximate a short chord
+/// with a surface tint instead of marching a volume or a random walk.
+fn thin_wall(bsdf: R, look: &BeerLambertLiquidShader) -> Result<[f32; 4], String> {
+    input(bsdf, "Thin Wall")?.set_bool("default_value", true)?;
+    scalar(bsdf, "Subsurface Weight", 0.)?;
+    let mut tint = [1.; 4];
+    let beam = look.transmittance(0.004);
+    for i in 0..3 {
+        tint[i] = beam[i] * (0.65 + 0.35 * look.color_thin[i]);
+    }
+    input(bsdf, "Base Color")?.write("default_value", Arg::Array(&tint))?;
+    Ok(tint)
 }
 
 /// 3D droplet shader shared by spray/embedded whitewater instances. The kind
@@ -503,7 +779,11 @@ fn droplet_material(look: &BeerLambertLiquidShader, variant: &Variant) -> Result
     // A droplet is a thin refracting lens. Do not give it the opaque
     // color or subsurface thickness of an entire column of the carrier.
     let tint = variant.foam.map_or([1.; 3], |f| f.tint);
-    let dye = look.base_color.map(|c| 0.84 + 0.16 * c);
+    let dye = if look.clear_fraction < 1. {
+        thin_wall(bsdf, look)?
+    } else {
+        look.base_color.map(|c| 0.84 + 0.16 * c)
+    };
     let surface = node(tree, "ShaderNodeMixRGB", -860., 750.)?;
     connect(foam_fac, 0, surface, 0)?;
     input(surface, "Color1")?.write("default_value", Arg::Array(&dye))?;
@@ -686,24 +966,40 @@ impl Materials {
         let has_liquid = seq.layers.contains_key(&Layer::Liquid) && auto(Layer::Liquid);
         let has_spray =
             (seq.layers.contains_key(&Layer::Spray) || seq.embedded_spray()) && auto(Layer::Spray);
+        let has_thin = seq.layers.contains_key(&Layer::ThinFilm) && auto(Layer::ThinFilm);
         let has_other = seq.layers.keys().any(|layer| {
-            !matches!(*layer, Layer::Vdb | Layer::Liquid | Layer::Spray) && auto(*layer)
+            !matches!(
+                *layer,
+                Layer::Vdb | Layer::Liquid | Layer::Spray | Layer::ThinFilm
+            ) && auto(*layer)
         });
         let mut default = None;
         let mut liquid = None;
         let mut droplets = None;
         let mut core = None;
-        if has_liquid || has_spray || has_other {
+        if has_liquid || has_spray || has_other || has_thin {
             let look = resolved_look(seq)?;
+            if has_thin && look.clear_fraction < 1. {
+                custom.insert(
+                    Layer::ThinFilm,
+                    dielectric(
+                        &look,
+                        &Variant {
+                            thin: true,
+                            ..Variant::legacy()
+                        },
+                    )?,
+                );
+            }
             if variant.is_legacy() {
                 default = Some(dielectric(&look, &variant)?);
             } else {
                 if has_liquid {
                     liquid = Some(dielectric(&look, &variant)?);
                 }
-                if has_other {
+                if has_other || (has_thin && look.clear_fraction == 1.) {
                     // Mixed optics and froth are liquid-surface features only;
-                    // wetting, thin film and shallow water keep the old graph.
+                    // wetting and shallow water have their own flow fields.
                     default = Some(dielectric(&look, &Variant::legacy())?);
                 }
                 if has_spray {

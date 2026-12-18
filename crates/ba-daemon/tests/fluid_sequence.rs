@@ -295,7 +295,8 @@ function check(base) {
             let volume=false, glass=false;
             for(const n of m.node_tree.nodes) {
                 if(n.bl_idname==="ShaderNodeVolumeAbsorption") volume=n.outputs[0].is_linked;
-                if(n.bl_idname==="ShaderNodeBsdfPrincipled") glass=n.inputs.get("Transmission Weight").default_value>=0.95 && Math.abs(n.inputs.get("IOR").default_value-1.37)<0.001;
+                if(n.bl_idname==="ShaderNodeBsdfPrincipled" && n.inputs.get("Transmission Weight").default_value>=0.95)
+                    glass=true;
             }
             const output=m.node_tree.nodes.get("Material Output");
             if(ob.name.includes(".spray.")) {
@@ -304,11 +305,11 @@ function check(base) {
                 const bsdf=m.node_tree.nodes.get("Principled BSDF");
                 const kind=Array.from(m.node_tree.nodes).find(n=>n.bl_idname==="ShaderNodeAttribute" &&
                     n.attribute_name==="kind" && n.attribute_type==="INSTANCER");
-                if(!glass || !kind || !kind.outputs[2].is_linked || !bsdf.inputs.get("IOR").is_linked ||
+                if(!glass || !bsdf.inputs.get("Thin Wall").default_value || !kind || !kind.outputs[2].is_linked || !bsdf.inputs.get("IOR").is_linked ||
                     !bsdf.inputs.get("Transmission Weight").is_linked || !output.inputs.get("Surface").is_linked ||
                     output.inputs.get("Volume").is_linked) throw Error("incorrect spray optics");
                 shaded++;
-            } else if(glass && volume && output.inputs.get("Volume").is_linked) shaded++;
+            } else if(glass && volume && output.inputs.get("Volume").is_linked && m.node_tree.nodes.get("Mix Shader")) shaded++;
         }
         if(ob.name.includes(".wetting.") && ob.data.attributes.get("wet_mask")) wet++;
         if(ob.name.includes(".spray.")) {
@@ -331,7 +332,11 @@ const first=D.objects.get("Rush.liquid.0001"), replay=D.objects.get("Replay.liqu
 function profile(ob) {
     const nodes=Array.from(ob.active_material.node_tree.nodes)
     const bsdf=nodes.find(n=>n.bl_idname==="ShaderNodeBsdfPrincipled");
-    if(!bsdf.inputs.get("Normal").is_linked||nodes.filter(n=>n.bl_idname==="ShaderNodeTexNoise").length!==4)
+    const layered=nodes.some(n=>n.bl_idname==="ShaderNodeMixShader");
+    if(layered && (bsdf.subsurface_method!=="RANDOM_WALK" || !bsdf.inputs.get("Coat Normal").is_linked ||
+       !bsdf.inputs.get("Subsurface Scale").is_linked || Math.abs(bsdf.inputs.get("Subsurface Radius").default_value[1]-.13)>.001))
+        throw Error("lost layered random walk or wet film");
+    if(!bsdf.inputs.get("Normal").is_linked||nodes.filter(n=>n.bl_idname==="ShaderNodeTexNoise").length!==(layered?10:4))
         throw Error("missing flow-advected dual octaves");
     for (const key of ["ripple","foam","flow_a","flow_b","flow_mix"])
         if(!ob.data.attributes.get(key))throw Error("missing "+key);
@@ -339,14 +344,14 @@ function profile(ob) {
 }
 for(const ob of [first,replay]){
     const [ior,spec]=profile(ob)
-    if(Math.abs(ior-1.37)>0.001||Math.abs(spec-0.43)>0.001)throw Error("lost optical override");
+    if(Math.abs(ior-1.38)>0.001||Math.abs(spec-0.43)>0.001)throw Error("lost optical override");
 }
 for(const [args,ior,spec] of [[{optics:{ior:1.42}},1.42,.43],[{preset:"oil",optics:{specular:.38}},1.465,.38]]){
     ba.fluid.load_sequence_frame({sequence_dir:"rush",layer:"liquid",object:"Grade",frame:1,...args});
     const values=profile(D.objects.get("Grade"))
     if(Math.abs(values[0]-ior)>.001||Math.abs(values[1]-spec)>.001)throw Error("wrong seek optics "+values)
 }
-if(Math.abs(profile(first)[0]-1.37)>.001)throw Error("seek modified the original material");
+if(Math.abs(profile(first)[0]-1.38)>.001)throw Error("seek modified the original material");
 
 for(const frame of [8,3,1,8]) {
     C.scene.frame_set(frame);

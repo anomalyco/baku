@@ -28,6 +28,12 @@ pub struct PhaseConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub viscosity: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub viscosity_zero: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub viscosity_inf: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relaxation_s: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub shear_thinning_index: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub yield_stress: Option<f32>,

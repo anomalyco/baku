@@ -421,11 +421,19 @@ pub struct LiquidConfig {
     pub bulk_modulus: f32,
     /// Dynamic viscosity (Pa.s) — handled unconditionally stably via implicit Red-Black Gauss-Seidel.
     pub viscosity: f32,
-    /// Power-law shear-thinning index `n` (1.0 = Newtonian, 0.65..0.85 = shear-thinning blood/ooze).
+    /// Optional Carreau–Yasuda plateaus (Pa·s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viscosity_zero: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viscosity_inf: Option<f32>,
+    /// Relaxation time in seconds; zero selects the legacy power law.
+    #[serde(default, skip_serializing_if = "is_zero_time")]
+    pub relaxation_s: f32,
+    /// Flow index n for either constitutive law (1 = constant viscosity).
     pub shear_thinning_index: f32,
     /// Bingham plastic bulk yield stress (Pa) for thick blood/mud/ooze.
     pub yield_stress: f32,
-    /// Surface tension coefficient (N/m: water 0.072, blood 0.052).
+    /// Surface tension coefficient (N/m: water 0.072, blood 0.058).
     pub surface_tension: f32,
     /// APIC/FLIP blend factor (0.0 = pure APIC, 0.95 = FLIP-dominant; 1.0 = FLIP velocity increments).
     pub flip_ratio: f32,
@@ -468,6 +476,10 @@ pub struct LiquidConfig {
 /// Default capacity, independent of the number emitted or actually resident.
 pub const DEFAULT_PARTICLES: u32 = 4_000_000;
 
+fn is_zero_time(seconds: &f32) -> bool {
+    *seconds == 0.
+}
+
 impl Default for LiquidConfig {
     fn default() -> Self {
         Self::from_preset(LiquidPreset::ArterialBlood)
@@ -487,6 +499,27 @@ impl LiquidConfig {
         self.uses_whitewater() && self.foam.enabled
     }
 
+    /// Incomplete or reversed plateaus retain the original constitutive law.
+    pub fn carreau(&self) -> Option<(f32, f32, f32)> {
+        let (zero, inf) = (self.viscosity_zero?, self.viscosity_inf?);
+        (zero > inf && inf > 0. && self.relaxation_s > 0.).then_some((zero, inf, self.relaxation_s))
+    }
+
+    /// Dynamic viscosity before the separate regularized yield stress (Pa·s).
+    pub fn shear_viscosity(&self, rate: f32) -> f32 {
+        let n = self.shear_thinning_index;
+        if let Some((zero, inf, seconds)) = self.carreau() {
+            let x = rate.abs().min(1e19 / seconds.max(1.)) * seconds;
+            return (inf + (zero - inf) * (1. + x * x).powf((n - 1.) * 0.5)).clamp(inf, zero);
+        }
+        if n == 1. {
+            return self.viscosity;
+        }
+        let regular = (rate * rate + 0.04).sqrt();
+        (self.viscosity * regular.powf(n - 1.))
+            .clamp(0.1 * self.viscosity, (64. * self.viscosity).min(1e5))
+    }
+
     pub fn uses_narrow_band(&self) -> bool {
         self.narrow_band.unwrap_or(self.max_particles >= 1_000_000)
     }
@@ -498,6 +531,9 @@ impl LiquidConfig {
                 rest_density: 1000.0,
                 bulk_modulus: 4000.0,
                 viscosity: 0.001,
+                viscosity_zero: None,
+                viscosity_inf: None,
+                relaxation_s: 0.,
                 shear_thinning_index: 1.0,
                 yield_stress: 0.0,
                 surface_tension: 0.072,
@@ -523,9 +559,12 @@ impl LiquidConfig {
                 bulk_modulus: 4500.0,
                 // Retain more filament motion as the high-shear rim thins.
                 viscosity: 0.0045,
-                shear_thinning_index: 0.90,
-                yield_stress: 0.0,
-                surface_tension: 0.052,
+                viscosity_zero: Some(0.056),
+                viscosity_inf: Some(0.0035),
+                relaxation_s: 3.31,
+                shear_thinning_index: 0.357,
+                yield_stress: 1.2,
+                surface_tension: 0.058,
                 flip_ratio: 0.73,
                 pressure_iters: 24,
                 sor_omega: 1.72,
@@ -551,8 +590,11 @@ impl LiquidConfig {
                 rest_density: 1080.0,
                 bulk_modulus: 5000.0,
                 viscosity: 0.35,
-                shear_thinning_index: 0.68,
-                yield_stress: 3.5,
+                viscosity_zero: Some(0.45),
+                viscosity_inf: Some(0.018),
+                relaxation_s: 4.5,
+                shear_thinning_index: 0.32,
+                yield_stress: 8.0,
                 surface_tension: 0.064,
                 flip_ratio: 0.04,
                 pressure_iters: 24,
@@ -575,6 +617,9 @@ impl LiquidConfig {
                 rest_density: 1250.0,
                 bulk_modulus: 5500.0,
                 viscosity: 2.5,
+                viscosity_zero: None,
+                viscosity_inf: None,
+                relaxation_s: 0.,
                 shear_thinning_index: 0.6,
                 yield_stress: 12.0,
                 surface_tension: 0.08,
@@ -602,6 +647,9 @@ impl LiquidConfig {
                 rest_density: 1420.0,
                 bulk_modulus: 6000.0,
                 viscosity: 6.0,
+                viscosity_zero: None,
+                viscosity_inf: None,
+                relaxation_s: 0.,
                 shear_thinning_index: 0.95,
                 yield_stress: 0.5,
                 surface_tension: 0.068,
@@ -711,6 +759,15 @@ impl LiquidConfig {
         check_finite_range("liquid.rest_density", self.rest_density, 1.0, 1e5)?;
         check_finite_range("liquid.bulk_modulus", self.bulk_modulus, 1.0, 1e8)?;
         check_finite_range("liquid.viscosity", self.viscosity, 0.0, 1e4)?;
+        for (name, value) in [
+            ("liquid.viscosity_zero", self.viscosity_zero),
+            ("liquid.viscosity_inf", self.viscosity_inf),
+        ] {
+            if let Some(mu) = value {
+                check_finite_range(name, mu, 0., 1e4)?;
+            }
+        }
+        check_finite_range("liquid.relaxation_s", self.relaxation_s, 0., 1e6)?;
         check_finite_range(
             "liquid.shear_thinning_index",
             self.shear_thinning_index,

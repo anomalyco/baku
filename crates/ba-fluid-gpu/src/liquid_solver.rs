@@ -1577,6 +1577,9 @@ impl GpuLiquidSolver {
             yields: palette.column(|r| r.physics.yield_stress),
             tensions: palette.column(|r| r.physics.surface_tension),
             mixing: palette.column(|r| r.physics.mixing_rate),
+            zero_mu: palette.column(|r| r.physics.viscosity_zero.unwrap_or_default()),
+            inf_mu: palette.column(|r| r.physics.viscosity_inf.unwrap_or_default()),
+            seconds: palette.column(|r| r.physics.carreau().map_or(0., |p| p.2)),
             witness_min: witness.map_or([0.0; 4], |w| [w.min[0], w.min[1], w.min[2], 1.0]),
             witness_max: witness.map_or([0.0, 0.0, 0.0, whitewater.radius_max_m], |w| {
                 [w.max[0], w.max[1], w.max[2], whitewater.radius_max_m]
@@ -1931,7 +1934,9 @@ impl GpuLiquidSolver {
         let dual = self.viscous.is_some()
             && self.palette.recipes.iter().any(|p| {
                 let m = &p.physics;
-                m.yield_stress > 0.0 || m.viscosity * dt > 0.01 * m.rest_density * self.dx * self.dx
+                m.yield_stress > 0.0
+                    || m.carreau().map_or(m.viscosity, |p| p.0) * dt
+                        > 0.01 * m.rest_density * self.dx * self.dx
             });
         if let Some(t) = &self.timing {
             t.begin();
