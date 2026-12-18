@@ -75,10 +75,29 @@ struct Upload {
     beads: usize,
     sliding: usize,
     trails: usize,
+    condensation: Option<usize>,
     drop_mesh_ms: f64,
     bounds: Option<[[f32; 3]; 2]>,
     decode_ms: f64,
     upload_ms: f64,
+}
+
+impl Upload {
+    /// Counts are totals over published frames, not the solver's slot budgets.
+    fn mesh_stats(&self, mut stats: Value) -> Value {
+        stats["uploads"] = self.names.len().into();
+        stats["vertices"] = self.vertices.into();
+        stats["triangles"] = self.triangles.into();
+        stats["streaks"] = self.streaks.into();
+        stats["beads"] = self.beads.into();
+        stats["sliding"] = self.sliding.into();
+        stats["trails"] = self.trails.into();
+        stats["drop_mesh_ms"] = self.drop_mesh_ms.into();
+        if let Some(active) = self.condensation {
+            stats["condensation"] = active.into();
+        }
+        stats
+    }
 }
 
 /// The baked path lends publication its already-admitted device. On import or
@@ -92,7 +111,16 @@ fn publish(
     seek: Option<(u32, &str)>,
     device: Option<Arc<GpuContext>>,
 ) -> Result<Upload, CommandError> {
-    let mut out = Upload::default();
+    let cfg = &seq.config;
+    let receiver = cfg
+        .surface_drops
+        .as_ref()
+        .filter(|_| seek.is_none_or(|(_, target)| target == "surface_drops"));
+    let weather = receiver.is_some_and(|drops| drops.weather.is_some());
+    let mut out = Upload {
+        condensation: weather.then_some(0),
+        ..Upload::default()
+    };
     if playback == Playback::None {
         return Ok(out);
     }
@@ -100,14 +128,11 @@ fn publish(
     let keyed = playback == Playback::Keyed;
     let last = seek.map_or(seq.last, |(frame, _)| frame);
     let first = if keyed { seq.first } else { last };
-    let cfg = &seq.config;
     let started = Instant::now();
     let mut decoded = Duration::ZERO;
     let mut meshing = Duration::ZERO;
     let _slot;
-    let mesher = if let Some(drops) = &cfg.surface_drops
-        && seek.is_none_or(|(_, target)| target == "surface_drops")
-    {
+    let mesher = if let Some(drops) = receiver {
         let device = match device {
             Some(device) => device,
             None => {
@@ -154,8 +179,15 @@ fn publish(
                             continue;
                         };
                         let before = Instant::now();
-                        let mesh = mesher.mesh(&sample.beads).map_err(|e| e.to_string())?;
+                        let mesh = mesher.mesh_frame(&sample).map_err(|e| e.to_string())?;
                         meshing += before.elapsed();
+                        if let Some(active) = &mut out.condensation {
+                            *active += sample
+                                .condensation
+                                .iter()
+                                .filter(|site| site[2] > 0.)
+                                .count();
+                        }
                         for bead in &sample.beads {
                             if bead.body[2] > 0. {
                                 out.beads += 1;
@@ -204,7 +236,7 @@ fn publish(
                         )?,
                         Vec::new(),
                     ),
-                    Geometry::Drops(mesh) => drops::upload(engine, &name, mesh)?,
+                    Geometry::Drops(mesh) => drops::upload(engine, &name, mesh, weather)?,
                 };
                 // A corrupt first frame or a name collision must not create
                 // materials in the caller's file.
@@ -217,7 +249,7 @@ fn publish(
                 if !slots.is_empty() {
                     if mesh.ptr("materials")?.len()? != 4 {
                         return Err(
-                            "surface drops require front, contact, trail and mist materials".into(),
+                            "surface drops require front, contact, trail and pane materials".into(),
                         );
                     }
                     mesh.ptr("polygons")?
@@ -252,14 +284,12 @@ pub(super) fn load(
     if import {
         let base = output_name(map, "output_object")?;
         let result = publish(ctx, dir, &seq, &base, Playback::Keyed, None, None)?;
-        return Ok(json!({
-            "collection": base, "uploads": result.names.len(), "layers": seq.summary(),
+        return Ok(result.mesh_stats(json!({
+            "collection": base, "layers": seq.summary(),
             "frame_start": seq.first, "frame_end": seq.last, "stride": 1,
-            "vertices": result.vertices, "triangles": result.triangles, "streaks": result.streaks,
-            "beads": result.beads, "sliding": result.sliding, "trails": result.trails,
-            "drop_mesh_ms": result.drop_mesh_ms, "decode_ms": result.decode_ms,
+            "decode_ms": result.decode_ms,
             "upload_ms": result.upload_ms, "elapsed_ms": ms(started.elapsed()),
-        }));
+        })));
     }
     let frame = count(get(map, "frame").unwrap_or(&Value::Null), "frame")?;
     if !(seq.first..=seq.last).contains(&frame) || get(map, "object").is_none() {
@@ -286,6 +316,21 @@ pub(super) fn load(
         ],
         "shallow_water" if seq.config.shallow_water.is_some() => Layer::ShallowWater.attributes(),
         "thin_film" if seq.config.thin_film.is_some() => Layer::ThinFilm.attributes(),
+        "surface_drops"
+            if seq
+                .config
+                .surface_drops
+                .as_ref()
+                .is_some_and(|d| d.weather.is_some()) =>
+        {
+            &[
+                "custom_normal",
+                "rain_clear",
+                "rain_wet",
+                "rain_path_m",
+                "material_index",
+            ]
+        }
         "surface_drops" if seq.config.surface_drops.is_some() => &[
             "custom_normal",
             "rain_clear",
@@ -308,14 +353,11 @@ pub(super) fn load(
         Some((frame, &layer)),
         None,
     )?;
-    Ok(json!({
+    Ok(result.mesh_stats(json!({
         "object": object, "frame": frame, "layer": layer, "attributes": attributes,
-        "bounds": result.bounds, "uploads": result.names.len(), "vertices": result.vertices,
-        "triangles": result.triangles, "streaks": result.streaks, "decode_ms": result.decode_ms,
-        "beads": result.beads, "sliding": result.sliding, "trails": result.trails,
-        "drop_mesh_ms": result.drop_mesh_ms,
+        "bounds": result.bounds, "decode_ms": result.decode_ms,
         "upload_ms": result.upload_ms, "elapsed_ms": ms(started.elapsed()),
-    }))
+    })))
 }
 
 // The scratch tree is on the output volume, possibly inside an existing
@@ -451,10 +493,7 @@ pub(super) fn bake(
             "manifest": root.as_ref().map(|d| d.join(RAIN_MANIFEST)), "layers": layers,
             "streaks": layers["rain"]["streaks"], "upload_ms": result.upload_ms, "decode_ms": result.decode_ms,
             "publish_ms": result.upload_ms + result.decode_ms, "avg_frame_ms": elapsed / f64::from(frames),
-            "mesh": {"frames": frames, "uploads": result.names.len(), "vertices": result.vertices,
-                "triangles": result.triangles, "streaks": result.streaks, "overflow": false,
-                "beads": result.beads, "sliding": result.sliding, "trails": result.trails,
-                "drop_mesh_ms": result.drop_mesh_ms},
+            "mesh": result.mesh_stats(json!({"frames": frames, "overflow": false})),
         },
         "elapsed_ms": elapsed,
     }))
