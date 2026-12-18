@@ -307,7 +307,10 @@ pub fn ensure_session_slow(paths: &Paths, name: &str) -> Result<Session, CliErro
     // A generated id names one document, never a name a new worker may take over: with no
     // live lock (closed, crashed or never started) it is stale and stays attach-only. A worker
     // still starting holds its lock, so attaching to it is fine.
-    let mgr = paths.manager();
+    let mut mgr = paths.manager();
+    if name != ba_supervisor::DEFAULT_SESSION {
+        mgr.daemon = mgr.daemon.env("BAKU_AUTO_SESSION", name);
+    }
     let starting = mgr.liveness(name).is_ok_and(|liveness| liveness.is_alive());
     if !starting && logical::reserve_name(&paths.runtime_root(), name).map_err(logical_error)? {
         return Err(generated_error(name));

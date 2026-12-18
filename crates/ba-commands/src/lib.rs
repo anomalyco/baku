@@ -221,7 +221,25 @@ impl HandlerRegistry {
         let handler = self.handlers[cmd];
         let mut clean_params = admitted.params.clone();
         // A leading `~` or `//` is resolved here, once, for every command that takes a path.
-        expand_path_params(cmd, &mut clean_params, &engine.file_path())?;
+        let path = engine.file_path();
+        if state.command_count == 0
+            && path.is_empty()
+            && !state.render_replica
+            && matches!(
+                cmd,
+                "render.frame" | "render.sequence" | "render.contact_sheet"
+            )
+            && std::env::var("BAKU_AUTO_SESSION").as_deref() == Ok(state.session_id.as_str())
+        {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                format!(
+                    "Session '{}' started fresh with no open scene (previous daemon may have timed out or exited). Run session.open first.",
+                    state.session_id
+                ),
+            ));
+        }
+        expand_path_params(cmd, &mut clean_params, &path)?;
 
         if !eval::passes(cmd) {
             eval::flush(engine, state)?;

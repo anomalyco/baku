@@ -142,9 +142,10 @@ fn wait_gone_while_polling(
 #[test]
 fn idle_shutdown_fires_while_a_monitor_polls() {
     let tmp = Tmp::new("poll");
-    let manager = manager(&tmp.0, IDLE_SECS, false);
-    let _cleanup = Cleanup(manager.clone());
     let session = format!("{PREFIX}-poll");
+    let mut manager = manager(&tmp.0, IDLE_SECS, false);
+    manager.daemon = manager.daemon.env("BAKU_AUTO_SESSION", &session);
+    let _cleanup = Cleanup(manager.clone());
     let client = manager.ensure_running(&session).expect("session daemon");
     let record = manager.read_record(&session).expect("record");
     let pid = daemon_pid(&manager, &session);
@@ -177,6 +178,16 @@ fn idle_shutdown_fires_while_a_monitor_polls() {
     );
     let after = status(&manager, &session);
     assert_eq!(after["running"], json!(false), "{after}");
+    let fresh = manager.ensure_running(&session).unwrap();
+    let path = tmp.0.join("cube.png");
+    let err = fresh
+        .call("render.frame", json!({"path":path}))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("started fresh with no open scene"),
+        "{err}"
+    );
+    assert!(!path.exists());
 }
 
 /// A client that stays connected without sending anything is not work either: it used
