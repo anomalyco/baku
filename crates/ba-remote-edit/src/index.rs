@@ -380,17 +380,13 @@ pub fn index(project: &Project, t: &Timeline) -> Result<Index> {
             }
             match &source.source {
                 Source::Reel { index } => scan.reel(shot, &mut take, index)?,
-                Source::Raster { index, path, .. } => {
+                Source::RasterReel { index } => {
                     let page = format!("history/rasters/{index}.json");
-                    let sequence = path.contains('#');
-                    let count = if sequence {
-                        take.end.abs_diff(take.start) as usize
-                    } else {
-                        1
-                    };
                     if let Some(blobs) = scan.page::<Vec<Blob>>(&page, Some(index), 32 << 20)?
-                        && blobs.len() == count
+                        && (blobs.len() == 1
+                            || blobs.len() == take.end.abs_diff(take.start) as usize)
                     {
+                        let sequence = blobs.len() > 1;
                         for (i, n) in (take.start..take.end).enumerate() {
                             let blob = &blobs[if sequence { i } else { 0 }];
                             if scan.blob_present(blob) {

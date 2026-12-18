@@ -224,7 +224,11 @@ impl Project {
             asset_hash.clone_from(id);
         }
         self.seal_reel(size, take)?;
-        self.seal_raster(take)?;
+        if matches!(take.source, Source::RasterReel { .. }) {
+            self.raster_blobs(take)?;
+        } else {
+            self.seal_raster(take)?;
+        }
         if let Source::Reel { index } = &take.source {
             self.get_page::<reel::Reel>("reels", index)?
                 .validate([a, b], size)?;

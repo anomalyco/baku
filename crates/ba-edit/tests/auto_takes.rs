@@ -340,22 +340,18 @@ fn webp_stills_and_numbered_sequences_are_pinned_losslessly() -> Result<()> {
         1
     );
     let t = p.snapshot()?;
-    let Source::Raster { path, first, index } = &t.shots["s"].takes["wipe"].source else {
+    let Source::RasterReel { index } = &t.shots["s"].takes["wipe"].source else {
         panic!("webp sequence must be a raster");
     };
-    assert_eq!(path, "shots/s/frames/wipe/frame_####.webp");
-    assert_eq!(*first, 1);
     let blobs = raster_page(&p, index)?;
     assert_eq!(blobs.len(), 2);
     for i in 1..=2 {
         let stored = fs::read(p.directory().join(&blobs[i - 1].path))?;
         assert_eq!(stored, fs::read(seq.join(format!("frame_{i:04}.webp")))?);
     }
-    let Source::Raster { path, first, index } = &t.shots["s"].takes["camera"].source else {
+    let Source::RasterReel { index } = &t.shots["s"].takes["camera"].source else {
         panic!("webp still must be a raster");
     };
-    assert_eq!(path, "shots/s/frames/camera/image.webp");
-    assert_eq!(*first, 0);
     let blobs = raster_page(&p, index)?;
     assert_eq!(blobs.len(), 1);
     assert_eq!(
@@ -369,8 +365,12 @@ fn webp_stills_and_numbered_sequences_are_pinned_losslessly() -> Result<()> {
 fn exr_disk_takes_preserve_unconverted_bytes() -> Result<()> {
     let (_tmp, p) = fixture()?;
     let seq = p.directory().join("shots/s/frames/light");
-    exr(&seq.join("frame_0001.exr"), 0.25)?;
-    exr(&seq.join("frame_0002.exr"), 0.75)?;
+    for i in -2..2 {
+        exr(
+            &seq.join(format!("frame_{i:04}.exr")),
+            0.25 * (i + 2) as f32,
+        )?;
+    }
     let still = p.directory().join("shots/s/frames/plate/lightStill.exr");
     exr(&still, 0.4)?;
     assert_eq!(
@@ -378,25 +378,22 @@ fn exr_disk_takes_preserve_unconverted_bytes() -> Result<()> {
         2
     );
     let t = p.snapshot()?;
-    let Source::Raster { path, first, index } = &t.shots["s"].takes["light"].source else {
+    let Source::RasterReel { index } = &t.shots["s"].takes["light"].source else {
         panic!("exr sequence must be a raster");
     };
-    assert_eq!(path, "shots/s/frames/light/frame_####.exr");
-    assert_eq!(*first, 1);
     let blobs = raster_page(&p, index)?;
-    assert_eq!(blobs.len(), 2);
-    for i in 1..=2 {
+    assert_eq!(t.shots["s"].takes["light"].available, [-2, 2]);
+    assert_eq!(blobs.len(), 4);
+    for (i, blob) in (-2..2).zip(&blobs) {
         let original = seq.join(format!("frame_{i:04}.exr"));
         assert_eq!(
-            fs::read(p.directory().join(&blobs[i - 1].path))?,
+            fs::read(p.directory().join(&blob.path))?,
             fs::read(original)?
         );
     }
-    let Source::Raster { path, first, index } = &t.shots["s"].takes["plate"].source else {
+    let Source::RasterReel { index } = &t.shots["s"].takes["plate"].source else {
         panic!("exr still must be a raster");
     };
-    assert_eq!(path, "shots/s/frames/plate/lightStill.exr");
-    assert_eq!(*first, 0);
     let blobs = raster_page(&p, index)?;
     assert_eq!(blobs.len(), 1);
     assert_eq!(
@@ -419,7 +416,7 @@ fn raster_index_is_validated_and_source_swaps_rejected() -> Result<()> {
         }}]),
     )?;
     let t = p.snapshot()?;
-    let Source::Raster { index, .. } = &t.shots["s"].takes["a"].source else {
+    let Source::RasterReel { index } = &t.shots["s"].takes["a"].source else {
         panic!("expected raster");
     };
     let blobs = raster_page(&p, index)?;
@@ -431,7 +428,7 @@ fn raster_index_is_validated_and_source_swaps_rejected() -> Result<()> {
         }}),
         json!({"op":"take.add","shot":"s","take":"bad","media":{
             "available":[0,1],
-            "source":{"kind":"raster","path":"b.webp","index":"0".repeat(64)}
+            "source":{"kind":"raster_reel","index":"0".repeat(64)}
         }}),
         json!({"op":"take.add","shot":"s","take":"bad","media":{
             "available":[0,1],

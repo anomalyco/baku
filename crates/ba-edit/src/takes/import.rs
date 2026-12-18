@@ -33,7 +33,10 @@ impl Project {
             );
             let mut take = Take {
                 available: d.available,
-                source: crate::raster::raster_source(&d.files)?,
+                source: Source::Raster {
+                    path: crate::PngImages::List(d.files.clone()),
+                    first: 0,
+                },
                 scene: None,
                 scene_hash: None,
                 events: vec![],

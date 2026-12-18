@@ -206,6 +206,8 @@ fn validate_layers(layers: &[Layer]) -> Result<usize> {
 }
 
 pub struct Plan {
+    // Legacy cuts can arrive pre-resized while layers stay in canvas coordinates.
+    pub(crate) canvas: Size,
     src: Size,
     dst: Size,
     grade: Grade,
@@ -236,6 +238,7 @@ impl Plan {
             }
         }
         Ok(Self {
+            canvas: src,
             src,
             dst,
             grade,
@@ -290,7 +293,7 @@ impl Plan {
                     b.strength
                 },
             ),
-            canvas: [self.src[0], self.src[1], 0, 0],
+            canvas: [self.canvas[0], self.canvas[1], 0, 0],
         }
     }
 }

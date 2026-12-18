@@ -120,7 +120,7 @@ impl Builds {
             if !matches!(
                 take.source,
                 Source::Reel { .. }
-                    | Source::Raster { .. }
+                    | Source::RasterReel { .. }
                     | Source::Image { .. }
                     | Source::Solid { .. }
                     | Source::Card { .. }

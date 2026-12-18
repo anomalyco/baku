@@ -214,8 +214,8 @@ pub(super) fn render(plan: &Plan, f: &Frame<'_>, layers: &[Layer]) -> RgbImage {
                 v += up(&glow, size, px, py) * tint;
             }
             if !layers.is_empty() {
-                let cx = (px as f32 + 0.5) * (p.size[0] as f32) / (p.size[2] as f32);
-                let cy = (py as f32 + 0.5) * (p.size[1] as f32) / (p.size[3] as f32);
+                let cx = (px as f32 + 0.5) * (p.canvas[0] as f32) / (p.size[2] as f32);
+                let cy = (py as f32 + 0.5) * (p.canvas[1] as f32) / (p.size[3] as f32);
                 v = composite_layers(v, layers, cx, cy);
             }
             let n = (noise(i as u32) - noise(i as u32 ^ 0xa511e9b3)) * p.offset[3];

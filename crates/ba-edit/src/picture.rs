@@ -93,7 +93,7 @@ impl<'a> Cut<'a> {
             for i in s.clip - usize::from(s.join)..=s.clip {
                 let c = &t.clips[i];
                 let take = t.selected(&c.shot)?;
-                if matches!(take.source, Source::Raster { .. }) {
+                if matches!(take.source, Source::RasterReel { .. }) {
                     if !rasters.contains_key(&c.shot) {
                         let blobs = project.raster_blobs(take)?;
                         for blob in &blobs {
@@ -221,7 +221,7 @@ impl<'a> Cut<'a> {
     fn source_cell(&self, shot: &str, source: i32) -> Result<Cell<'_>> {
         let take = self.timeline.selected(shot)?;
         Ok(match &take.source {
-            Source::Raster { .. } => {
+            Source::RasterReel { .. } => {
                 let frames = &self.rasters[shot];
                 let i = if frames.len() == 1 {
                     0
@@ -388,18 +388,11 @@ impl<'a> Cut<'a> {
         // Preserve the legacy transition, exposure and resize tables even
         // under transparent pixels. Composite only the affected frames.
         if self.overlays.overlaps([frame, frame + 1]) {
-            let mut layers = self.overlays.layers(self.project, frame)?;
-            if v.size != self.timeline.canvas {
-                let [x, y] =
-                    std::array::from_fn(|i| v.size[i] as f32 / self.timeline.canvas[i] as f32);
-                for layer in &mut layers {
-                    layer.x = (layer.x as f32 * x).round() as i32;
-                    layer.y = (layer.y as f32 * y).round() as i32;
-                    layer.scale *= x;
-                }
-            }
+            let layers = self.overlays.layers(self.project, frame)?;
+            let mut plan = Plan::new(v.size, v.size, Grade::default())?;
+            plan.canvas = self.timeline.canvas;
             return Prepared::with_layers(
-                Arc::new(Plan::new(v.size, v.size, Grade::default())?),
+                Arc::new(plan),
                 Arc::new(linear_pixels(image::DynamicImage::ImageRgb8(img))?),
                 Pixels::default(),
                 Blend::Single,
@@ -814,6 +807,37 @@ fn linear_pixels(image: image::DynamicImage) -> Result<Vec<[f32; 4]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_coordinates_survive_profile_resize_across_cut() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p = Project::open(dir.path())?.with_gpu(false);
+        RgbImage::new(12, 12).save(dir.path().join("base.png"))?;
+        RgbImage::from_pixel(5, 5, Rgb([255; 3])).save(dir.path().join("mark.png"))?;
+        p.init(serde_json::from_value(serde_json::json!({
+            "schema":"baku.edit/1","canvas":[12,12],"rate":[24,1],
+            "shots":{
+                "legacy":{"pick":"a","takes":{"a":{"available":[0,1],"source":{"kind":"solid","rgb":[0,0,0]}}}},
+                "linear":{"pick":"a","takes":{"a":{"available":[0,1],"source":{"kind":"raster","path":"base.png"}}}}
+            },
+            "clips":[{"id":"a","shot":"legacy","at":[0,1]},{"id":"b","shot":"linear","at":[1,2]}],
+            "overlays":[{"id":"mark","at":[0,2],"path":"mark.png","x":1,"y":2}]
+        }))?)?;
+        let t = p.snapshot()?;
+        let cut = Cut::resolve(
+            &p,
+            &t,
+            &mut |_, _, _| unreachable!(),
+            false,
+            &Default::default(),
+        )?;
+        let mut video = Profile::Phone.video(&t);
+        video.size = [8, 6];
+        let a = cut.image(cut.spans[0], 0, video)?;
+        assert_eq!(a, cut.image(cut.spans[1], 1, video)?);
+        assert!((1..255).contains(&a.get_pixel(0, 1)[0]));
+        Ok(())
+    }
 
     #[test]
     fn resized_hdr_preserves_highlights_and_zero_coverage() -> Result<()> {

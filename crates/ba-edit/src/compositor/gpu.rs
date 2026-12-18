@@ -13,7 +13,7 @@ struct Pass {
 // Queue writes and submissions are ordered together. The intermediate surfaces
 // are shared, but each outstanding copy needs its own host-visible buffer.
 struct Pool {
-    key: (Size, Size, Grade),
+    key: (Size, Size, Size, Grade),
     inputs: [Buffer; 2],
     passes: Vec<Pass>,
     packed: Buffer,
@@ -277,7 +277,7 @@ impl Gpu {
             ],
         );
         Ok(Pool {
-            key: (plan.src, plan.dst, plan.grade),
+            key: (plan.src, plan.dst, plan.canvas, plan.grade),
             inputs: [a, b],
             passes,
             packed,
@@ -329,7 +329,7 @@ impl Gpu {
         );
         let unavailable = |_| anyhow::anyhow!("compositor unavailable");
         let mut guard = self.pool.lock().map_err(unavailable)?;
-        let key = (plan.src, plan.dst, plan.grade);
+        let key = (plan.src, plan.dst, plan.canvas, plan.grade);
         let capacity = layer_bytes.max(16);
         if base.is_some() {
             guard = self

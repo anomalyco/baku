@@ -239,7 +239,7 @@ impl Take {
     }
 }
 
-/// Project-relative PNG file, directory, filename glob or ordered paths.
+/// Project-relative image selection. The PNG importer also accepts globs and directories.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PngImages {
@@ -293,12 +293,14 @@ pub enum Source {
         #[serde(default)]
         sha256: String,
     },
-    /// Pinned lossless still or `####` numbered raster sequence.
+    /// Import one image, a numbered template, or an explicitly ordered list.
     Raster {
-        path: String,
+        path: PngImages,
         #[serde(default)]
         first: i32,
-        #[serde(default)]
+    },
+    /// Pinned original bytes; one blob for a hold, otherwise one per slot.
+    RasterReel {
         index: String,
     },
 }
@@ -598,11 +600,8 @@ impl Timeline {
                         );
                     }
                     Source::Sequence { sha256, .. } => ensure!(digest(sha256), "unsealed sequence"),
-                    Source::Raster { path, first, index } => {
-                        crate::raster::raster_path(path, *first, 0)
-                            .context("invalid raster path")?;
-                        ensure!(digest(index), "unsealed raster");
-                    }
+                    Source::Raster { .. } => anyhow::bail!("unsealed raster"),
+                    Source::RasterReel { index } => ensure!(digest(index), "invalid raster index"),
                 }
             }
         }

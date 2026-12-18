@@ -286,11 +286,10 @@ impl Placement {
                 range: None,
             }
         } else {
-            ensure!(
-                images.iter().all(|p| !png(Path::new(p))),
-                "mixed PNG and non-PNG conform images"
-            );
-            crate::raster::raster_source(&images)?
+            Source::Raster {
+                path: PngImages::List(images),
+                first: 0,
+            }
         };
         let take = Take {
             available: [0, n as i32],
@@ -448,21 +447,29 @@ mod tests {
         let args = json!({"canvas":[16,16],"clips":[
             {"still":"still.jpg","hold_frames":3},
             {"images":"seq"},
-            {"still":"keep.png"}
+            {"still":"keep.png"},
+            {"images":["seq/frame_0002.webp","keep.png","still.jpg","seq/frame_0002.webp"]}
         ]});
         let cut = from_value::<Conform>(args)?.timeline(&p)?;
-        let clips: Vec<_> = cut.shots.values().map(|s| &s.takes["a"].source).collect();
-        assert!(matches!(clips[0], Source::Raster { path, first, index }
-            if path == "still.jpg" && *first == 0 && index.is_empty()));
-        assert!(matches!(clips[1], Source::Raster { path, first, index }
-            if path == "seq/frame_####.webp" && *first == 1 && index.is_empty()));
-        assert!(matches!(clips[2], Source::Png { .. }));
         p.conform(cut, None)?;
         let t = p.snapshot()?;
         let sealed: Vec<_> = t.shots.values().map(|s| &s.takes["a"].source).collect();
-        assert!(matches!(sealed[0], Source::Raster { index, .. } if index.len() == 64));
-        assert!(matches!(sealed[1], Source::Raster { index, .. } if index.len() == 64));
+        assert!(matches!(sealed[0], Source::RasterReel { index } if index.len() == 64));
+        assert!(matches!(sealed[1], Source::RasterReel { index } if index.len() == 64));
         assert!(matches!(sealed[2], Source::Reel { .. }));
+        let blobs = p.raster_blobs(&t.shots["clip4"].takes["a"])?;
+        assert_eq!(blobs.len(), 4);
+        for (blob, name) in blobs.iter().zip([
+            "seq/frame_0002.webp",
+            "keep.png",
+            "still.jpg",
+            "seq/frame_0002.webp",
+        ]) {
+            assert_eq!(
+                fs::read(p.check_blob(blob)?)?,
+                fs::read(d.path().join(name))?
+            );
+        }
         Ok(())
     }
 }
