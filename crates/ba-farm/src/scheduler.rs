@@ -607,6 +607,10 @@ impl Scheduler {
         }
     }
 
+    pub(crate) fn next_slice(&self, owner: Owner, lanes: usize) -> usize {
+        self.slice(owner, self.pending(), lanes) as usize
+    }
+
     fn slice(&self, owner: Owner, remaining: usize, lanes: usize) -> u32 {
         // Home waits synchronously for each Pixels reply. A fast sequence
         // never hits the renewal timer, so give each reply its own deadline.

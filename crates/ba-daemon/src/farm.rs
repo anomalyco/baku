@@ -505,6 +505,7 @@ fn worker_launcher(
         pool: Default::default(),
         exe: std::env::current_exe()?.canonicalize()?,
         ready: Default::default(),
+        reaping: Default::default(),
         demand: farm::demand_file(root)?,
         config,
         state: state.to_owned(),
@@ -699,7 +700,7 @@ impl Broker {
             .policy
             .watch_service(self.root.clone(), worker.session_peers())?;
         let endpoint = worker.endpoint();
-        let _router = reads.clone().register(worker.seed_router()).spawn();
+        let router = reads.clone().register(worker.seed_router()).spawn();
         reads.proxy(endpoint, self.policy.peer_names.clone())?;
         self.upgrade.running.publish(&self.root, false)?;
         respond_ready(self.activate)?;
@@ -840,7 +841,10 @@ impl Broker {
             // before removing the store for the revoked trust domain.
             let _ = tokio::time::timeout(Duration::from_secs(5), attempts.join_next()).await;
         }
+        attempts.shutdown().await;
+        let stopped = router.shutdown().await;
         worker.shutdown().await?;
+        stopped?;
         if revoked {
             purge_cache()?;
         }
@@ -942,7 +946,7 @@ fn ephemeral() -> Result<()> {
             _ = &mut parent => return Ok(()),
             bound = bind_worker(trust, &policy, cache.path().to_owned(), launcher) => bound.context("cannot initialize worker network, driver or runtime profile")?,
         };
-        let _router = worker.seed_router().spawn();
+        let router = worker.seed_router().spawn();
         let result = tokio::select! {
             _ = parent => Ok(()),
             result = async {
@@ -957,7 +961,9 @@ fn ephemeral() -> Result<()> {
                 }
             } => result,
         };
-        tokio::time::timeout(Duration::from_secs(3), worker.shutdown()).await.context("worker shutdown timeout")?.context("worker shutdown failed")?;
+        let stopped=router.shutdown().await;
+        worker.shutdown().await.context("worker shutdown failed")?;
+        stopped?;
         result
     });
     rt.shutdown_timeout(Duration::from_secs(2));

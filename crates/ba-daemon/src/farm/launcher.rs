@@ -175,11 +175,15 @@ pub(super) struct Launcher {
     pub state: PathBuf,
     pub device: Device,
     pub running: Arc<AtomicBool>,
+    // The spawned child supervisor owns this guard until the child is
+    // reaped, even if its caller (including warmup) drops the JoinHandle.
+    pub reaping: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Renderer for Launcher {
-    #[cfg(target_os = "macos")]
     async fn retire(&self) {
+        let _drained = self.reaping.lock().await;
+        #[cfg(target_os = "macos")]
         if self.device == Device::Metal {
             self.ready.store(false, Ordering::Release);
             self.pool.retire().await;
@@ -293,7 +297,9 @@ impl Launcher {
         } else {
             Reason::Failed
         };
+        let reaping = self.reaping.clone().lock_owned().await;
         tokio::spawn(async move {
+            let _reaping = reaping;
             let result = render(
                 &cfg,
                 &dir,
@@ -686,6 +692,7 @@ async fn cached_warmup_withholds_credit_until_residency_returns() {
         exe: PathBuf::new(),
         running: Default::default(),
         ready: AtomicBool::new(true),
+        reaping: Default::default(),
         demand: ba_supervisor::farm::demand_file(root.path()).unwrap(),
     };
     let held = Permit::try_acquire_idle_capacity(1, &prefix)

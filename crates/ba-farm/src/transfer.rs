@@ -350,6 +350,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revocation_is_bound_to_the_installed_run_even_while_staging() -> Result<()> {
+        let (_a, _b, tx, mut rx) = links().await?;
+        let old = tx.grant([1; 16], vec![1])?;
+        rx.recv().await?;
+        assert!(rx.fence([2; 16]).is_err());
+        let first = rx.fence([1; 16])?;
+        let new = tx.grant([2; 16], vec![2])?;
+        rx.recv().await?;
+        assert!(first.is_cancelled());
+        let second = rx.fence([2; 16])?;
+        drop(old);
+        // A control round trip orders the stale revoke before the assertion.
+        tx.send(Message::Routes {
+            route_hints: vec![],
+        })
+        .await?;
+        rx.recv().await?;
+        assert!(!second.is_cancelled());
+        drop(new);
+        timeout(crate::link::HELLO, second.cancelled()).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn credited_transfers_wait_for_preview_and_playback_slots() -> Result<()> {
         use futures_lite::future::poll_once;
         let (_a, _b, mut tx, rx) = links().await?;

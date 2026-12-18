@@ -39,8 +39,10 @@ fn stride(len: u64) -> u32 {
 /// Keep the v1 stride for existing payloads, then grow the leaf table
 /// once the largest wire leaf is reached.
 const MAX_FIXED_CHUNKS: usize = (MAX_DATA / CHUNK_SIZE as u64) as usize;
-// One short tail per external file, the scene, and the bounded index.
-const MAX_TAILS: usize = ba_protocol::farm::linked::MAX_FILES + 2;
+// Leave space for independent fluid sample tails even at the linked file
+// limit. 68 bytes per maximal encoded leaf plus fixed descriptor fields.
+pub(crate) const MAX_TAILS: usize = ba_protocol::farm::linked::MAX_FILES + 4096;
+const _: () = assert!(MAX_CHUNKS * 68 + 256 <= MAX_DESCRIPTOR);
 pub const MAX_CHUNKS: usize = MAX_FIXED_CHUNKS + MAX_TAILS;
 
 /// Maximum described byte string.

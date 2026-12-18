@@ -36,13 +36,15 @@ pub(crate) struct Index {
     blend: usize,
     tracks: Vec<Track>,
     #[serde(skip)]
-    pub cold_bytes: u64,
+    cold_bytes: u64,
+    #[serde(skip)]
+    sample_peak: u64,
 }
 
 impl Index {
     pub fn parse(bytes: &[u8]) -> Result<Option<Arc<Self>>> {
         let linked = linked::Index::parse(bytes).map_err(anyhow::Error::msg)?;
-        let scene = &bytes[..linked.map_or(bytes.len(), |i| i.scene_len)];
+        let scene = &bytes[..linked.as_ref().map_or(bytes.len(), |i| i.scene_len)];
         let Some(body) = scene.strip_suffix(MAGIC) else {
             return Ok(None);
         };
@@ -54,8 +56,32 @@ impl Index {
             index.blend > 0 && index.blend <= end - len && !index.tracks.is_empty(),
             "invalid blend prefix"
         );
+        // A projection cuts a leaf at every independent source extent.
+        // Bound the worst possible physical slice before creating a Run;
+        // repeated samples and full-size leaves can only reduce this count.
+        let linked_tails = linked.as_ref().map_or(0, |i| i.files.len() + 1);
+        let mut tails = 2 + linked_tails; // blend and fluid footer
         let mut spans = BTreeMap::new();
         for track in &index.tracks {
+            tails += usize::from(track.index.is_some());
+            for scalar in [false, true] {
+                tails += track
+                    .frames
+                    .values()
+                    .filter(|s| {
+                        if scalar {
+                            s.scalars.is_some()
+                        } else {
+                            s.data.is_some()
+                        }
+                    })
+                    .take(crate::wire::MAX_UNITS)
+                    .count();
+            }
+            ensure!(
+                tails <= crate::manifest::MAX_TAILS,
+                "fluid projection exceeds descriptor capacity"
+            );
             for span in track.index.iter().chain(
                 track
                     .frames
@@ -93,10 +119,22 @@ impl Index {
                 }
             }
         }
+        index.sample_peak = peaks.into_values().max().unwrap_or(0);
         index.cold_bytes = (fixed as u64)
-            .saturating_add(peaks.into_values().max().unwrap_or(0))
+            .saturating_add(index.sample_peak)
             .min(bytes.len() as u64);
         Ok(Some(Arc::new(index)))
+    }
+
+    pub fn estimate(&self, warm: bool, units: usize, total: u64) -> u64 {
+        let shared = if warm {
+            0
+        } else {
+            self.cold_bytes.saturating_sub(self.sample_peak)
+        };
+        shared
+            .saturating_add(self.sample_peak.saturating_mul(units as u64))
+            .min(total)
     }
 
     pub fn project(&self, source: &Bundle, units: &[Unit]) -> Result<Arc<Bundle>> {
@@ -143,6 +181,7 @@ impl Index {
         view.sample_bytes = (view.len - shared_bytes) as u64;
         let mut footer = serde_json::to_vec(&Self {
             cold_bytes: 0,
+            sample_peak: 0,
             blend: self.blend,
             tracks,
         })?;
@@ -285,6 +324,7 @@ mod tests {
         };
         let metadata = serde_json::to_vec(&Index {
             cold_bytes: 0,
+            sample_peak: 0,
             blend: 7,
             tracks: vec![track],
         })?;
@@ -292,6 +332,59 @@ mod tests {
         data.extend((metadata.len() as u32).to_le_bytes());
         data.extend(MAGIC);
         Ok(data)
+    }
+
+    #[test]
+    fn price_shared_input_once_and_reject_too_many_tails_before_dispatch() -> Result<()> {
+        let data = bytes(false)?;
+        let index = Index::parse(&data)?.unwrap();
+        let full = data.len() as u64;
+        assert_eq!(index.estimate(false, 1, full), full - 19 * 144);
+        assert_eq!(index.estimate(true, 2, full), 288);
+        // Many separate sample cuts can overflow the descriptor even
+        // when the original, unprojected scene is only a few KiB.
+        let mut data = b"BLENDER".to_vec();
+        let tracks = (0..200)
+            .map(|i| {
+                let frames = (1..=64)
+                    .map(|n| {
+                        let start = data.len();
+                        data.push(n);
+                        (
+                            i32::from(n),
+                            Sample {
+                                number: n.into(),
+                                data: Some(start..start + 1),
+                                scalars: None,
+                            },
+                        )
+                    })
+                    .collect();
+                Track {
+                    name: i.to_string(),
+                    layer: "liquid".into(),
+                    index: None,
+                    frames,
+                }
+            })
+            .collect();
+        let metadata = serde_json::to_vec(&Index {
+            blend: 7,
+            tracks,
+            cold_bytes: 0,
+            sample_peak: 0,
+        })?;
+        data.extend(&metadata);
+        data.extend((metadata.len() as u32).to_le_bytes());
+        data.extend(MAGIC);
+        assert!(
+            Index::parse(&data)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("descriptor capacity")
+        );
+        Ok(())
     }
 
     #[test]

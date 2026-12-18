@@ -343,12 +343,14 @@ impl Home {
             let lane = &s.peers[&peer];
             let (path, rtt) = lane.conn.path();
             let relay = path != "direct";
-            let missing = if lane.last_scene == Some(r.bundle.manifest.sha256) {
+            let warm = lane.last_scene == Some(r.bundle.digest);
+            let missing = if let Some(index) = &r.slices {
+                let units = r.scheduler.next_slice(owner, r.lanes(&s));
+                index.estimate(warm, units, r.bundle.manifest.len)
+            } else if warm {
                 0
             } else {
-                r.slices
-                    .as_ref()
-                    .map_or(r.bundle.manifest.len, |index| index.cold_bytes)
+                r.bundle.manifest.len
             };
             let rate = if relay { 4 << 20 } else { 64 << 20 };
             let first = r.scheduler.lane_estimate_s(owner, 1, missing, rate)
@@ -588,7 +590,7 @@ impl Home {
             .swarm
             .participants
             .values()
-            .find(|a| s.peers[&a.id].last_scene == Some(o.bundle.manifest.sha256))
+            .find(|a| s.peers[&a.id].last_scene == Some(o.source))
             .map(|a| a.id);
         let manifest = crate::swarm::SeedManifest {
             chunks: &o.bundle.manifest.chunks,
@@ -816,7 +818,9 @@ impl Home {
         p.input += input;
         p.peer_bytes += peers;
         p.hits += hits;
-        p.last_scene = Some(o.bundle.manifest.sha256);
+        // All projections of one source share the blend, indexes and
+        // linked masters. Private samples are still priced per lease.
+        p.last_scene = Some(o.source);
         Ok(())
     }
 

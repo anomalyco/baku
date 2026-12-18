@@ -303,6 +303,7 @@ impl<R: Renderer> Worker<R> {
     }
 
     pub async fn shutdown(&self) -> Result<()> {
+        self.renderer.retire().await;
         self.endpoint.close().await;
         self.cache.close().await
     }
@@ -548,8 +549,8 @@ impl<R: Renderer> Worker<R> {
                 bail!("abi_mismatch");
             }
             let (grant, msg) = match msg {
-                Message::Swarm { grant, .. } if link.conn.alpn() == crate::wire::SWARM_ALPN => {
-                    (Some(grant), link.recv().await?.1)
+                Message::Swarm { run, grant } if link.conn.alpn() == crate::wire::SWARM_ALPN => {
+                    (Some((run, grant)), link.recv().await?.1)
                 }
                 msg => (None, msg),
             };
@@ -564,6 +565,13 @@ impl<R: Renderer> Worker<R> {
             } = msg
             else {
                 bail!("expected offer")
+            };
+            let grant = match grant {
+                Some((outer, data)) => {
+                    ensure!(outer == run, "mismatched swarm run");
+                    Some(data)
+                }
+                None => None,
             };
             ensure!(
                 (1..=crate::manifest::MAX_DESCRIPTOR as u64).contains(&manifest_len)
@@ -734,6 +742,10 @@ impl<R: Renderer> Worker<R> {
         };
         let mut hits = logical;
         for (batch, chunks) in manifest.chunks.chunks(window).enumerate() {
+            ensure!(
+                link.conn.close_reason().is_none(),
+                "home closed during staging"
+            );
             if self.renderer.busy() {
                 link.send(Message::Decline {
                     offer,

@@ -30,7 +30,9 @@ pub(super) struct Done {
 
 #[derive(Default)]
 pub(super) struct Pool {
-    idle: Mutex<Option<Lane>>,
+    // Retain the process across cancellation of an in-flight command.
+    // Retirement always sees it and reaps it before the permit drops.
+    lane: tokio::sync::Mutex<Option<Lane>>,
     pub history: Arc<Mutex<VecDeque<Done>>>,
 }
 
@@ -99,7 +101,7 @@ impl Lane {
         self.permit.requested() || self.permit.contended()
     }
 
-    async fn stop(mut self) {
+    async fn stop(&mut self) {
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
     }
@@ -200,17 +202,16 @@ impl Lane {
 
 impl Pool {
     pub fn pressure(&self) -> bool {
-        self.idle
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(Lane::pressure)
+        self.lane
+            .try_lock()
+            .is_ok_and(|slot| slot.as_ref().is_some_and(Lane::pressure))
     }
 
     pub async fn retire(&self) {
-        let lane = self.idle.lock().unwrap().take();
-        if let Some(lane) = lane {
+        let mut slot = self.lane.lock().await;
+        if let Some(lane) = slot.as_mut() {
             lane.stop().await;
+            *slot = None;
         }
     }
 
@@ -221,14 +222,17 @@ impl Pool {
         task: Task,
         stop: CancellationToken,
     ) -> Result<Vec<u8>, Reason> {
-        let mut lane = if task.probe {
+        if task.probe {
             self.retire().await;
-            Lane::start(launcher)
-                .map_err(|_| Reason::NoSandbox)?
-                .ok_or(Reason::LocalPriority)?
-        } else {
-            self.idle.lock().unwrap().take().ok_or(Reason::Warming)?
-        };
+        }
+        let mut slot = self.lane.lock().await;
+        if task.probe {
+            *slot = Lane::start(launcher).map_err(|_| Reason::NoSandbox)?;
+            if slot.is_none() {
+                return Err(Reason::LocalPriority);
+            }
+        }
+        let lane = slot.as_mut().ok_or(Reason::Warming)?;
         launcher.running.store(true, Ordering::Release);
         let _running = Running(&launcher.running);
         let result = lane.run(launcher, scene, &task, stop).await;
@@ -241,11 +245,11 @@ impl Pool {
                         history.pop_front();
                     }
                 }
-                *self.idle.lock().unwrap() = Some(lane);
                 Ok(bytes)
             }
             other => {
                 lane.stop().await;
+                *slot = None;
                 Err(match other {
                     Err(error) if task.probe && !error.is::<super::child::BackendUnavailable>() => {
                         Reason::NoSandbox

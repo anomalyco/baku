@@ -147,6 +147,7 @@ fn sequence(device: Device) -> Result<()> {
         exe,
         running: Default::default(),
         ready: Default::default(),
+        reaping: Default::default(),
         demand: ba_supervisor::farm::demand_file(path)?,
     })));
     let cohort = cohort(device, false)?;

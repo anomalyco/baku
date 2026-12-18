@@ -240,20 +240,23 @@ impl Active {
     fn permits(&self, id: EndpointId) -> bool {
         self.live() && self.grant.peers.iter().any(|(a, _)| a.id == id)
     }
+    fn accepts(&self, id: EndpointId, signature: &[u8; 64]) -> bool {
+        use subtle::ConstantTimeEq;
+        self.permits(id) && bool::from(signature.ct_eq(&self.signature))
+    }
+
     async fn serve(
         &self,
         conn: &Connection,
         cache: &Store,
         mut tx: SendStream,
         mut rx: RecvStream,
+        signature: [u8; 64],
     ) -> Result<()> {
         // Match the canonical single-blob Get by bytes, never deserialize
         // arbitrary range sets or collection requests on this service.
-        let mut signature = [0; 64];
-        rx.read_exact(&mut signature).await?;
-        use subtle::ConstantTimeEq;
         ensure!(
-            bool::from(signature.ct_eq(&self.signature)),
+            self.accepts(conn.remote_id(), &signature),
             "unknown capability"
         );
         let mut hash = [0; 32];
@@ -305,6 +308,8 @@ struct Handler {
     service: Service,
     cache: Arc<Store>,
     slots: Semaphore,
+    handshakes: Semaphore,
+    pending: Semaphore,
 }
 
 impl std::fmt::Debug for Handler {
@@ -313,39 +318,68 @@ impl std::fmt::Debug for Handler {
     }
 }
 
+async fn request(conn: &Connection) -> Result<(SendStream, RecvStream, [u8; 64])> {
+    let (tx, mut rx) = conn.accept_bi().await?;
+    let mut signature = [0; 64];
+    rx.read_exact(&mut signature).await?;
+    Ok((tx, rx, signature))
+}
+
+impl Handler {
+    async fn admit(&self, id: EndpointId, signature: &[u8; 64]) -> Option<Arc<Active>> {
+        let registry = &self.service.0;
+        let current = || {
+            registry
+                .active
+                .lock()
+                .unwrap()
+                .upgrade()
+                .filter(|a| a.accepts(id, signature))
+        };
+        // A previous offer may still be live. Match the presented capability,
+        // not merely the endpoint, before consuming any serving capacity.
+        let installed = registry.installed.notified();
+        if let Some(active) = current() {
+            return Some(active);
+        }
+        // Fast primaries can race installation at their neighbours. Pending
+        // admissions are bounded independently of authenticated send slots.
+        let _pending = self.pending.try_acquire().ok()?;
+        timeout(Duration::from_secs(1), installed).await.ok()?;
+        current()
+    }
+}
+
 impl ProtocolHandler for Handler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        let Ok(_slot) = self.slots.try_acquire() else {
+        let first = {
+            let Ok(_handshake) = self.handshakes.try_acquire() else {
+                return Ok(());
+            };
+            let Ok(Ok(first)) = timeout(Duration::from_secs(1), request(&conn)).await else {
+                return Ok(());
+            };
+            first
+        };
+        let Some(active) = self.admit(conn.remote_id(), &first.2).await else {
             return Ok(());
         };
-        // A fast primary may finish before its neighbour has received the
-        // grant. Wait only for installation, never for that neighbour's pulls.
-        let registry = &self.service.0;
-        let installed = registry.installed.notified();
-        let active = registry
-            .active
-            .lock()
-            .unwrap()
-            .upgrade()
-            .filter(|a| a.live());
-        let active = if active.is_none() && timeout(Duration::from_secs(1), installed).await.is_ok()
-        {
-            registry.active.lock().unwrap().upgrade()
-        } else {
-            active
-        };
-        let Some(active) = active.filter(|a| a.permits(conn.remote_id())) else {
+        let Ok(_slot) = self.slots.try_acquire() else {
             return Ok(());
         };
         // One outstanding read per connection, bounded globally. Nothing
         // here holds a home transfer credit or a store lock over the wire.
+        let mut pending = Some(first);
         loop {
             tokio::select! {
                 biased;
                 _=active.stopped()=>break,
                 result=timeout(FETCH*2,async {
-                    let (tx,rx)=conn.accept_bi().await?;
-                    active.serve(&conn,&self.cache,tx,rx).await
+                    let (tx,rx,signature)=match pending.take(){
+                        Some(first)=>first,
+                        None=>request(&conn).await?,
+                    };
+                    active.serve(&conn,&self.cache,tx,rx,signature).await
                 })=>if !matches!(result,Ok(Ok(()))) {break},
             }
         }
@@ -369,6 +403,8 @@ impl Service {
                 service: self.clone(),
                 cache,
                 slots: Semaphore::new(ba_protocol::farm::MAX_PEERS),
+                handshakes: Semaphore::new(ba_protocol::farm::MAX_PEERS * 2),
+                pending: Semaphore::new(ba_protocol::farm::MAX_PEERS),
             },
         )
     }
@@ -402,7 +438,7 @@ impl Service {
             grant,
             signature,
             home: link.conn.clone(),
-            cancel: link.fence(),
+            cancel: link.fence(run)?,
             ready: Default::default(),
             published: Notify::new(),
             primary,
@@ -619,8 +655,8 @@ mod tests {
                 assert!(!active.permits(client.remote_id()));
             }
             let send = async {
-                let (tx, rx) = server.accept_bi().await?;
-                active.serve(&server, &cache, tx, rx).await
+                let (tx, rx, signature) = request(&server).await?;
+                active.serve(&server, &cache, tx, rx, signature).await
             };
             let (sent, received) = timeout(FETCH, async {
                 tokio::join!(send, receive(&client, token, chunk))
@@ -630,6 +666,64 @@ mod tests {
             assert_eq!(received.is_ok(), ok);
         }
         cache.close().await
+    }
+
+    #[tokio::test]
+    async fn pending_grant_does_not_occupy_a_seed_slot_or_pin_the_previous_offer() -> Result<()> {
+        let (a, b, _client, home) = crate::channels::loopback().await?;
+        let dir = tempfile::tempdir()?;
+        let handler = Handler {
+            cache: Arc::new(Store::open(dir.path()).await?),
+            service: Service::default(),
+            handshakes: Semaphore::new(1),
+            pending: Semaphore::new(1),
+            slots: Semaphore::new(1),
+        };
+        let registry = &handler.service.0;
+        let install = |n| {
+            let active = Arc::new(Active {
+                grant: SwarmGrant {
+                    run: [n; 16],
+                    issued: now().unwrap(),
+                    peers: vec![(a.addr(), 1), (b.addr(), 2)],
+                    allowed_hashes: [0; 32],
+                    producer: None,
+                },
+                home: home.clone(),
+                deadline: Instant::now() + FETCH,
+                cancel: CancellationToken::new(),
+                signature: [n; 64],
+                ready: Default::default(),
+                published: Notify::new(),
+                primary: BTreeMap::new(),
+            });
+            *registry.active.lock().unwrap() = Arc::downgrade(&active);
+            registry.installed.notify_waiters();
+            active
+        };
+        let old = install(1);
+        let pending = handler.admit(a.id(), &[2; 64]);
+        tokio::pin!(pending);
+        assert!(
+            futures_lite::future::poll_once(&mut pending)
+                .await
+                .is_none()
+        );
+        assert_eq!(handler.slots.available_permits(), 1);
+        assert_eq!(handler.handshakes.available_permits(), 1);
+        assert!(
+            handler
+                .admit(SecretKey::generate().public(), &[1; 64])
+                .await
+                .is_none()
+        );
+        assert!(Arc::ptr_eq(
+            &old,
+            &handler.admit(a.id(), &[1; 64]).await.unwrap()
+        ));
+        let new = install(2);
+        assert!(Arc::ptr_eq(&new, &pending.await.unwrap()));
+        handler.cache.close().await
     }
 
     #[tokio::test]

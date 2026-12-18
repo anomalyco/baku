@@ -84,6 +84,7 @@ fn pixels(n: u32) -> Vec<u8> {
 
 #[derive(Default)]
 struct Lane {
+    retired: AtomicUsize,
     calls: AtomicUsize,
     active: AtomicUsize,
     stopped: AtomicUsize,
@@ -97,6 +98,9 @@ struct Lane {
 
 struct Cpu(Arc<Lane>);
 impl Renderer for Cpu {
+    async fn retire(&self) {
+        self.0.retired.fetch_add(1, SeqCst);
+    }
     fn contained(&self) -> bool {
         !self.0.unavailable.load(SeqCst)
     }
@@ -1177,6 +1181,17 @@ async fn runtime_copy_refusal_is_neither_backend_failure_nor_contention() -> Res
     assert_eq!(worker.snapshot()["workers"][0]["reason"], "cache_full");
     assert!(!rig.home.ready(GENERATION, Device::Cpu));
     worker.shutdown().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test]
+async fn shutdown_retires_the_lane_after_aborting_the_control_task() -> Result<()> {
+    let rig = Rig::new().await?;
+    let client = rig.pair("shutdown").await?;
+    let lane = client.lane.clone();
+    let before = lane.retired.load(SeqCst);
+    client.stop().await?;
+    assert!(lane.retired.load(SeqCst) > before);
     rig.server.shutdown().await
 }
 

@@ -180,8 +180,10 @@ impl Link {
         Ok(Revoker(self.tx.clone(), self.conn.clone(), run))
     }
 
-    pub fn fence(&self) -> crate::CancellationToken {
-        self.swarm.lock().unwrap().1.clone()
+    pub fn fence(&self, run: Id) -> Result<crate::CancellationToken> {
+        let (outer, token) = self.swarm.lock().unwrap().clone();
+        ensure!(outer == run, "unfenced grant");
+        Ok(token)
     }
 
     /// Optional, server-initiated capability exchange *after* Caps. The
