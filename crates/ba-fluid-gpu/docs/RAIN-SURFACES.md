@@ -156,3 +156,100 @@ physics, dielectric rendering and implementation cost. Useful starting points:
 * [Kaneda et al. — Animation of Water Droplet Flow on Curved Surfaces](https://home.hiroshima-u.ac.jp/kin/publications/PG96/droplet.html)
 * [Wang, Mucha & Turk — Water Drops on Surfaces, SIGGRAPH 2005](https://doi.org/10.1145/1073204.1073284)
 * [Cycles — selective shadow caustics with manifold next event estimation](https://projects.blender.org/blender/blender/commit/1fb0247497b27632f2a15b5ce803336e6e495255)
+
+## Thermal glass and moving receivers
+
+For a car travelling along +Y, run the shot in the vehicle frame. Place the
+camera behind the screen, looking along +Y. Here U points toward the driver's
+left, V up and back. Their cross product points into the rain. The field,
+receiver geometry and camera are all in the same frame. Animate the street
+past the camera. Changing the camera alone never accelerates a bead.
+
+```js
+await ba.fluid.solve({
+  scenario:"rain", frames:48, playback:"keyed", output_object:"Screen",
+  rain:{
+    preset:"heavy_downpour", wind:[2,0], drops:40000,
+    domain_min:[-6,-8,0], domain_max:[6,8,4],
+    surface_drops:{
+      preset:"heavy_windshield", origin:[0.8,1.1,0.86],
+      tangent_u:[-1,0,0], tangent_v:[0,-0.6,0.8],
+      width_m:1.6, height_m:0.86, curvature:0.12,
+      count:2400, sliding:160, subdivisions:16, mist:0.44, preroll_frames:0,
+      weather:{
+        surface_velocity:[0,17,0], surface_acceleration:[0,0,0], wind_z:0,
+        air_c:22, glass_c:16, humidity:0.85, edge_cooling_c:3,
+        refog_time_s:1.25, dry_time_s:4, condensation:3500,
+        resolution:[512,320], impact_transfer:0.08,
+        wiper:{pivot_m:[0.2,-0.04], radius_m:[0.09,1.18],
+               angles_deg:[2,105], start_s:0.42, duration_s:0.64}
+      }
+    }
+  }
+});
+```
+
+For a long take, prefer baking to a sequence and loading the desired
+`surface_drops` frame. `keyed` publishes a separate mesh for each exposure.
+RN03 stores the clear and wet fractions, condensation sites, and regular bead
+slots under the same frame checksum. Seeking never needs to infer the last
+pass of a blade from the current positions. Omitting `weather` selects the
+original RN01/RN02 paths, including the old preset defaults.
+
+- `weather` enables the wet receiver. Set `substrate` to `glass` (default),
+  `metal`, `paint` or `porous`. For solids use `albedo` (linear RGB).
+  The generated chart **is** the receiving material; avoid a second coplanar
+  surface. The graph reads point fields `rain_clear` and `rain_wet`. It
+  does not modify unrelated objects or their shared materials.
+- `mist` on `surface_drops` controls maximum haze. `humidity` is a fraction,
+  not a percentage. The Magnus dew point and the local glass temperature
+  determine where water can condense; `edge_cooling_c` adds edge cooling.
+  `condensation` is the number of seeded optical sites (0–100,000), separate
+  from active sliding slots. These represent vapour exchange, **not** another
+  source of liquid mass for the contact solver. The reduced growth model
+  does not solve vapour diffusion between individual nuclei.
+- `resolution` counts **vertices** in U and V, 16–1024 each. For a sampled
+  chart, subdivide each chart interval equally. For example, a 5×3 chart
+  accepts 513×257. The mask follows the actual swept segment each step; a
+  departing, merged or shed head leaves its previous marks behind.
+  `refog_time_s` and `dry_time_s` are separate exponential time constants.
+  Neither fraction counts as mass. Only the head and retained trail do.
+  Use a small receiver patch at macro scale: for 6×4 cm, try 768×512,
+  64–128 active slots, `subdivisions:48` and 300–800 nucleation sites.
+  Finite sampling still matters; increase detail for a tighter crop.
+- Wind is in m/s. Add `wind_z` for the vertical component of surface drag.
+  The receiver's prescribed world `surface_velocity` and `surface_acceleration`
+  set relative airspeed and inertial load. A tilted windshield projects
+  headwind uphill; reducing its speed restores gravity-driven flow.
+  `impact_transfer` controls the fraction of tangential incident momentum
+  retained by the liquid. Normal reaction and unretained momentum go to the
+  solid. Crown streaks represent airborne spray; receiver satellites are
+  accounted for by debit from the incident liquid.
+- A wiper stroke follows a smooth start/stop arc about `pivot_m` between inner
+  and outer `radius_m`, in chart metres. `angles_deg` run counter-clockwise
+  from +U; swap endpoints to reverse. `start_s` includes pre-roll (the
+  larger of the two receiver pre-rolls). A separate visible blade can use
+  the same smoothstep interpolation. A swept drop joins the leading ridge;
+  new impacts can land behind it during the same exposure.
+
+### Physical basis and measurement
+
+The retention scale follows the contact-angle balance in
+[Furmidge (1962)](https://doi.org/10.1016/0095-8522(62)90011-9) with a
+semicircular contact line. [Breath figures](https://doi.org/10.1103/PhysRevLett.57.1433)
+motivate the distribution of nucleation sizes. The normal Weber number and
+the filament breakup length are reduced models; see
+[Yarin (2006)](https://doi.org/10.1146/annurev.fluid.38.050304.092144) and
+[Eggers & Villermaux (2008)](https://doi.org/10.1088/0034-4885/71/3/036601).
+Surface gain, momentum transfer, drying time and optical strength remain
+shot controls, not universal constants.
+
+`BA_RAIN_TIMINGS=1 cargo run --locked -p ba-fluid-gpu --example rain_weather`
+measures 48 exposures after five warm-ups. Each starts with 5,000 movers,
+2,000 changing incident contact/velocity pairs, and 100,000 optical sites.
+The fixture restores the same initial population before timing to avoid
+measuring fewer drops after each merge. Wall time includes submission and
+device completion. The GPU timestamps cover the solver dispatches, excluding
+fixture upload, readback, tessellation, Blender and rendering. This isolates
+the receiving surface; the live flight solver is exercised separately by the
+end-to-end rain bake.
