@@ -49,6 +49,20 @@ fn still_and_sequence_frames_use_the_scenes_colour_mode() {
         return;
     }
     let eng = BlenderEngine::init_default(false).expect("ba_init failed");
+    // The scaled pixel API must reject implicit scene values and integer
+    // overflow before starting a render or allocating an undersized raster.
+    for size in [
+        [0, 0, 0],
+        [65536, 16385, 0],
+        [65536, 16385, 100],
+        [i32::MAX, 4, 100],
+    ] {
+        let error = eng
+            .render_scaled_pixels(None, None, size, 1, -1)
+            .err()
+            .unwrap();
+        assert_eq!(error.code, blender_sys::BA_ERR_INVALID_ARG);
+    }
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-render-colour-mode");
@@ -86,6 +100,15 @@ fn still_and_sequence_frames_use_the_scenes_colour_mode() {
             json!({"frame_start": 1, "frame_end": 1, "width": 32, "height": 18, "samples": 2,
                    "out_dir": seq.to_string_lossy()}),
         );
+        // Odd source dimensions exercise Blender's rounding. This must
+        // work for BW too, without switching the scene through TARGA.
+        let scaled = dir.join(format!("scaled-{mode}.png"));
+        call(
+            "render.frame",
+            json!({"frame":1,"width":65,"height":37,"percentage":50,"samples":2,"attach":"none","path":scaled}),
+        );
+        let scaled = decoded(&scaled);
+        assert_eq!((scaled.width(), scaled.height()), (32, 18));
         let frame = std::fs::read_dir(&seq)
             .unwrap()
             .flatten()
@@ -93,6 +116,8 @@ fn still_and_sequence_frames_use_the_scenes_colour_mode() {
             .find(|p| p.extension().is_some_and(|x| x == "png"))
             .expect("render.sequence wrote a PNG");
         let (a, b) = (decoded(&still), decoded(&frame));
+        assert_eq!(scaled.color(), a.color());
+        assert_eq!(scaled.as_bytes(), a.as_bytes(), "scaled {mode}");
         let channels = match mode {
             "RGBA" => 4,
             "BW" => 1,

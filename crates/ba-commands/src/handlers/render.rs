@@ -2,14 +2,12 @@
 //! contact sheet, sequence.
 //!
 //! Design notes (measured on one 122-object example scene):
-//! - Ranges and stepped contact sheets go through **one** `ba_render_anim` call per range
-//!   (`RE_RenderAnim` builds the render depsgraph once instead of once per frame).
+//! - Contact sheets receive colour-managed pixels from one frame-list render per batch.
 //! - `render.frame` preview presets: `workbench` (~20 ms), `eevee_fast` (`simplify_subdiv = 0`,
 //!   ~283 ms) and `eevee_full` (scene settings, 100% fidelity). Preview modes never touch
 //!   `use_shadows` / `use_raytracing`; toggling those on a warm EEVEE scene forces a ~3.3 s
 //!   shader recompile.
-//! - At 100% scale, stills and sheet tiles come straight from the render result. Only
-//!   the fallback still path needs a TARGA_RAW round trip.
+//! - PNG stills at every scale read the render result without a scratch raster.
 //! - Sequences preserve Blender's writer and all its metadata. Eligible frame lists
 //!   pipeline compression of the private staging files with subsequent frames.
 
@@ -49,9 +47,8 @@ pub use farm::render_farm_unit;
 // --------------------------------------------------------------------------- //
 
 /// `ba_render_frame` / `ba_render_frames` write PNG (and override the scene image format) when
-/// this is >= 0. `-1` keeps the format configured through RNA, which we use for TARGA_RAW.
+/// this is >= 0. `-1` keeps the format configured through RNA.
 const PNG_COMPRESSION: i32 = 15;
-const TGA_FORMAT: &str = "TARGA_RAW";
 const MAX_CONTACT_PIXELS: u64 = 64_000_000;
 const MAX_CONTACT_FRAMES: usize = 512;
 const MAX_SEQUENCE_FRAMES: usize = 100_000;
@@ -1601,7 +1598,7 @@ fn write_bytes(path: &Path, data: &[u8]) -> Result<(), CommandError> {
 }
 
 // --------------------------------------------------------------------------- //
-// TGA decoding (TARGA_RAW: 24/32-bit uncompressed; RLE supported as a fallback)
+// In-memory display images
 // --------------------------------------------------------------------------- //
 
 #[derive(Clone, Debug)]
@@ -1627,29 +1624,9 @@ impl RgbaImage {
     }
 
     #[cfg(test)]
-    fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
-        let i = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
-        [
-            self.data[i],
-            self.data[i + 1],
-            self.data[i + 2],
-            self.data[i + 3],
-        ]
-    }
-
-    #[cfg(test)]
     fn set_pixel(&mut self, x: u32, y: u32, color: [u8; 4]) {
         let i = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
         self.data[i..i + 4].copy_from_slice(&color);
-    }
-
-    /// Decode a Blender TARGA/TARGA_RAW raster (24/32-bit, uncompressed or RLE).
-    fn from_tga(bytes: &[u8]) -> Result<Self, String> {
-        ba_imaging::decode_tga(bytes).map(|(width, height, data)| Self {
-            width,
-            height,
-            data,
-        })
     }
 
     /// Only a model-sized PNG can double as the preview. Keep those bytes; stream a
@@ -1658,8 +1635,9 @@ impl RgbaImage {
         &self,
         path: &Path,
         channels: ba_imaging::PngChannels,
+        keep_preview: bool,
     ) -> Result<(u64, Option<Vec<u8>>), CommandError> {
-        if self.width.max(self.height) <= ba_imaging::MODEL_IMAGE_MAX_EDGE {
+        if keep_preview && self.width.max(self.height) <= ba_imaging::MODEL_IMAGE_MAX_EDGE {
             let png = ba_imaging::encode_png_rgba8(self.width, self.height, &self.data, channels)
                 .map_err(|e| {
                 CommandError::new(
@@ -2066,99 +2044,43 @@ fn resolve_frames(
 // Rendering helpers
 // --------------------------------------------------------------------------- //
 
-/// Render one frame to uncompressed TARGA_RAW and decode it into top-down RGBA8.
-#[allow(clippy::too_many_arguments)]
+/// Read the actual result dimensions, including a possible crop. No format
+/// writes through RNA: even restoring file_format can change the colour space.
 fn render_frame_rgba(
     eng: &BlenderEngine,
     engine: Option<&str>,
     frame: i32,
-    width: i32,
-    height: i32,
-    percentage: i32,
+    size: [i32; 3],
     samples: i32,
     simplify_subdiv: i32,
-    temp_dir: &Path,
 ) -> Result<(RgbaImage, BaRenderResult), CommandError> {
     ensure_render_device(eng, engine)?;
-    let guard = SceneFormatGuard::capture(eng);
-    // The pixel path converts with the scene's colour mode, as Blender's writer does for a still
-    // and every frame of an animation, but never writes a file, so it must not touch
-    // `file_format`: writing that property re-derives `im_format.linear_colorspace_settings`
-    // (an empty colour space becomes the format's default), which no restore can undo through
-    // RNA. Only the TARGA fallback that actually writes a file sets the output format.
-
-    let temp = TempFile(unique_path(temp_dir, "ba-render"));
-    let metal = local_metal(eng, engine);
-    let before = denoise::fallbacks();
-    let pixels = (percentage == 100).then(|| {
-        denoise::render(eng, engine, || {
-            eng.render_result_pixels(engine, Some(frame), width, height, samples, simplify_subdiv)
-                .map_err(render_err)
-        })
+    let pixels = denoise::render(eng, engine, || {
+        eng.render_scaled_pixels(engine, Some(frame), size, samples, simplify_subdiv)
+            .map_err(render_err)
     });
     check_freestyle_script_error()?;
-    // The pixel path's failure falls back to a file render, unless the command was cancelled:
-    // that would render the frame again.
-    if pixels.as_ref().is_some_and(Result::is_err) && super::jobs::is_cancelled() {
+    if pixels.is_err() && super::jobs::is_cancelled() {
         return Err(cancelled_render());
     }
-    // A failed Metal render has already had its one eligible retry. A file
-    // fallback here would give the same failing kernel another two attempts.
-    if let Some(Err(error)) = pixels.as_ref()
-        && (metal
-            || before != denoise::fallbacks()
-            || render_console::is_out_of_memory(&error.message))
+    let (data, res) = pixels?;
+    if res.width <= 0
+        || res.height <= 0
+        || data.len() != res.width as usize * res.height as usize * 4
     {
-        return Err(error.clone());
-    }
-    if let Some(Ok((rgba, res))) = pixels
-        && res.width > 0
-        && res.height > 0
-        && rgba.len() == (res.width as usize) * (res.height as usize) * 4
-    {
-        drop(guard);
-        return Ok((
-            RgbaImage {
-                width: res.width as u32,
-                height: res.height as u32,
-                data: rgba,
-            },
-            res,
+        return Err(CommandError::new(
+            ErrorCode::BlenderError,
+            "Invalid RGBA render result",
         ));
     }
-    set_format(eng, TGA_FORMAT)?;
-    set_use_file_extension(eng, false)?;
-    let res = render_frame_raw(
-        eng,
-        engine,
-        frame,
-        width,
-        height,
-        percentage,
-        samples,
-        simplify_subdiv,
-        -1,
-        &temp.0,
-    )?;
-    let bytes = std::fs::read(&temp.0).map_err(|e| {
-        io_err(
-            format!(
-                "Blender did not write the expected raster at {}: {}",
-                temp.0.display(),
-                e
-            ),
-            "Check that the session scratch directory exists and is writable.",
-        )
-    })?;
-    drop(guard);
-    let image = RgbaImage::from_tga(&bytes).map_err(|e| {
-        CommandError::new(
-            ErrorCode::BlenderError,
-            format!("Could not decode the rendered TARGA image: {}", e),
-        )
-        .with_hint("This is an internal raster-format mismatch; please report the Blender build.")
-    })?;
-    Ok((image, res))
+    Ok((
+        RgbaImage {
+            width: res.width as u32,
+            height: res.height as u32,
+            data,
+        },
+        res,
+    ))
 }
 
 /// `frames` rendered as one render (one setup, persistent data across them) through the pixel
@@ -2778,23 +2700,22 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             eng,
             engine,
             frame,
-            width,
-            height,
-            percentage,
+            [width, height, percentage],
             samples,
             simplify,
-            &ctx.state.scratch_dir,
         )?;
         super::gpu::release_slot();
         // Measure the immutable render buffer while the encoder streams a
         // sibling file. Nothing is published until the writer has joined.
-        let (bytes, png) = if image.width.max(image.height) > ba_imaging::MODEL_IMAGE_MAX_EDGE {
+        let (bytes, png) = if u64::from(image.width) * u64::from(image.height) >= 512 * 512 {
             std::thread::scope(|scope| {
                 let writer = std::thread::Builder::new()
                     .name("ba-png".into())
-                    .spawn_scoped(scope, || image.write_png(&temp.0, channels));
+                    .spawn_scoped(scope, || {
+                        image.write_png(&temp.0, channels, attach != "none")
+                    });
                 let Ok(writer) = writer else {
-                    return image.write_png(&temp.0, channels);
+                    return image.write_png(&temp.0, channels, attach != "none");
                 };
                 measured = Some(image.stats_json(channels));
                 writer
@@ -2802,7 +2723,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
                     .map_err(|_| io_err("PNG writer panicked", ""))?
             })
         } else {
-            image.write_png(&temp.0, channels)
+            image.write_png(&temp.0, channels, attach != "none")
         }
         .map_err(|e| rebase_path_in_error(e, &temp.0, &out))?;
         (image, res.render_ms, bytes, png)
@@ -3029,9 +2950,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
 
 /// Render a frame selection into one PNG grid with pixel-font frame labels.
 ///
-/// Uniform and gcd-steppable selections are rendered by ONE `ba_render_anim` call; other
-/// selections fall back to one call per frame. Tiles are TARGA_RAW rasters decoded and tiled
-/// entirely in Rust.
+/// The frame-list callback copies each tile before Blender releases it.
 pub fn handle_contact_sheet(
     ctx: &mut CommandContext<'_>,
     params: &Value,
@@ -5759,22 +5678,25 @@ pub fn watch_preview_options(
             } else {
                 None
             };
-            let pixels = eng.render_result_pixels(
-                Some(&engine),
-                None,
-                width as i32,
-                height as i32,
-                if engine == "BLENDER_WORKBENCH" {
-                    0
-                } else {
-                    samples.into()
-                },
-                0,
-            );
+            let pixels = denoise::preview(eng, &engine, || {
+                eng.render_result_pixels(
+                    Some(&engine),
+                    None,
+                    width as i32,
+                    height as i32,
+                    if engine == "BLENDER_WORKBENCH" {
+                        0
+                    } else {
+                        samples.into()
+                    },
+                    0,
+                )
+                .map_err(render_err)
+            });
             if let Some(old) = previous {
                 eng.rna_set_str(aa, &old).map_err(map_err)?;
             }
-            pixels.map_err(render_err)
+            pixels
         })?;
         png = ba_imaging::encode_png_rgba8(
             res.width as u32,
@@ -5805,49 +5727,14 @@ mod tests {
     }
 
     #[test]
-    fn tga_24bit_bottom_up_decodes_flipped_and_converted() {
-        // 2x2, bottom-up origin (descriptor 0), BGR order.
-        let mut bytes = vec![0u8; 18];
-        bytes[2] = 2;
-        bytes[12] = 2;
-        bytes[14] = 2;
-        bytes[16] = 24;
-        bytes[17] = 0;
-        // bottom row: blue, green ; top row: red, white
-        bytes.extend_from_slice(&[255, 0, 0, 0, 255, 0]);
-        bytes.extend_from_slice(&[0, 0, 255, 255, 255, 255]);
-        let img = RgbaImage::from_tga(&bytes).unwrap();
-        assert_eq!((img.width, img.height), (2, 2));
-        assert_eq!(img.pixel(0, 0), [255, 0, 0, 255]);
-        assert_eq!(img.pixel(1, 0), [255, 255, 255, 255]);
-        assert_eq!(img.pixel(0, 1), [0, 0, 255, 255]);
-    }
-
-    #[test]
-    fn tga_32bit_top_down_rle() {
-        let mut bytes = vec![0u8; 18];
-        bytes[2] = 10;
-        bytes[12] = 2;
-        bytes[14] = 2;
-        bytes[16] = 32;
-        bytes[17] = 0x28; // top-down + 8 alpha bits
-        bytes.extend_from_slice(&[0x81, 0, 0, 255, 128]);
-        bytes.extend_from_slice(&[0x01, 255, 0, 0, 255, 0, 255, 0, 200]);
-        let img = RgbaImage::from_tga(&bytes).unwrap();
-        assert_eq!((img.width, img.height), (2, 2));
-        assert_eq!(img.pixel(0, 0), [255, 0, 0, 128]);
-        assert_eq!(img.pixel(1, 0), [255, 0, 0, 128]);
-        assert_eq!(img.pixel(0, 1), [0, 0, 255, 255]);
-        assert_eq!(img.pixel(1, 1), [0, 255, 0, 200]);
-    }
-
-    #[test]
     fn png_encoder_is_readable_by_ba_imaging() {
         let dir = temp_dir("png");
         let mut img = RgbaImage::filled(7, 5, [0, 0, 0, 255]);
         img.set_pixel(3, 2, [255, 128, 0, 255]);
         let path = dir.join("test.png");
-        let (bytes, _) = img.write_png(&path, ba_imaging::PngChannels::Rgb).unwrap();
+        let (bytes, _) = img
+            .write_png(&path, ba_imaging::PngChannels::Rgb, true)
+            .unwrap();
         let png = std::fs::read(&path).unwrap();
         assert_eq!(bytes, png.len() as u64);
         assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
@@ -5864,7 +5751,8 @@ mod tests {
         let mut img = RgbaImage::filled(3, 2, [10, 20, 30, 128]);
         img.set_pixel(1, 1, [200, 100, 50, 255]);
         let path = dir.join("rgba.png");
-        img.write_png(&path, ba_imaging::PngChannels::Rgba).unwrap();
+        img.write_png(&path, ba_imaging::PngChannels::Rgba, true)
+            .unwrap();
         let stats = ba_imaging::compute_image_stats(&path).unwrap();
         assert_eq!((stats.width, stats.height), (3, 2));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6330,7 +6218,7 @@ mod tests {
         );
         {
             let guard = SceneFormatGuard::capture(eng);
-            set_format(eng, TGA_FORMAT).unwrap();
+            set_format(eng, "TARGA_RAW").unwrap();
             eng.rna_set_str("scene.render.image_settings.color_mode", "RGBA")
                 .unwrap();
             set_use_file_extension(eng, false).unwrap();

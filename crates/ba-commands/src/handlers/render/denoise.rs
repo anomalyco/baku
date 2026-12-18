@@ -16,11 +16,11 @@ const KEY: &str = "denoising_use_gpu";
 struct Override {
     _handles: Handles,
     cycles: R,
-    armed: bool,
+    installed: Vec<&'static str>,
 }
 
 impl Override {
-    fn install(eng: &BlenderEngine, engine: Option<&str>) -> Option<Self> {
+    fn install(eng: &BlenderEngine, engine: Option<&str>, preview: bool) -> Option<Self> {
         if !eng.gpu_enabled()
             || !engine.map_or_else(
                 || rna_str(eng, "scene.render.engine").as_deref() == Some("CYCLES"),
@@ -46,21 +46,46 @@ impl Override {
         ) {
             return None;
         }
-        cycles.set_bool(KEY, true).ok()?;
-        Some(Self {
+        let mut guard = Self {
             _handles: handles,
             cycles,
-            armed: true,
-        })
+            installed: Vec::with_capacity(3),
+        };
+        cycles.set_bool(KEY, true).ok()?;
+        guard.installed.push(KEY);
+        if preview {
+            // Only the private watch image may trade quality for latency.
+            // Leave explicit .blend preferences alone, even explicit defaults.
+            for key in ["denoising_quality", "denoising_prefilter"] {
+                if matches!(rna::is_property_set(cycles.0, key), Ok(false))
+                    && cycles.set_str(key, "FAST").is_ok()
+                {
+                    guard.installed.push(key);
+                }
+            }
+        }
+        Some(guard)
     }
 
     fn restore(&mut self) -> Result<(), CommandError> {
-        if self.armed {
-            // Writing false would leave an explicit opt-out on the next render.
-            rna::idprop_remove(self.cycles.0, KEY).map_err(super::map_err)?;
-            self.armed = false;
+        if self.installed.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        // RenderSettingsGuard replaces the scene's Cycles IDProperty group.
+        // Re-resolve handles through their parent before touching that copy,
+        // even when the last preview setting was explicit (no setter epoch bump).
+        rna::sync(true);
+        // Try every key even on failure. Drop retries any failed removals.
+        let mut result = Ok(());
+        self.installed
+            .retain(|key| match rna::idprop_remove(self.cycles.0, key) {
+                Ok(()) => false,
+                Err(e) => {
+                    result = Err(super::map_err(e));
+                    true
+                }
+            });
+        result
     }
 }
 
@@ -96,11 +121,28 @@ impl Drop for Replay {
 pub(super) fn render<T>(
     eng: &BlenderEngine,
     engine: Option<&str>,
+    draw: impl FnMut() -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
+    run(eng, engine, false, draw)
+}
+
+pub(super) fn preview<T>(
+    eng: &BlenderEngine,
+    engine: &str,
+    draw: impl FnMut() -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
+    run(eng, Some(engine), true, draw)
+}
+
+fn run<T>(
+    eng: &BlenderEngine,
+    engine: Option<&str>,
+    preview: bool,
     mut draw: impl FnMut() -> Result<T, CommandError>,
 ) -> Result<T, CommandError> {
     let metal = super::local_metal(eng, engine);
     let mut draw = || super::retry_cold_metal(metal, &mut draw);
-    let Some(mut guard) = Override::install(eng, engine) else {
+    let Some(mut guard) = Override::install(eng, engine, preview) else {
         return draw();
     };
     // A failed attempt's console diagnostics must not contaminate the CPU retry.
@@ -193,6 +235,9 @@ mod tests {
 
         let eng = BlenderEngine::init_default(true).unwrap();
         eng.file_reset(64, 64, 1, 24).unwrap();
+        eng.op_call_json("OBJECT_OT_camera_add", r#"{"location":[0,0,6]}"#, None)
+            .unwrap();
+        eng.rna_set_any_json("scene.camera", r#""Camera""#).unwrap();
         super::super::activate_cycles_device(&eng, "AUTO").unwrap();
         eng.rna_set_str("scene.render.engine", "CYCLES").unwrap();
         eng.rna_set_str("scene.cycles.device", "GPU").unwrap();
@@ -213,10 +258,57 @@ mod tests {
         };
         assert_eq!(state(), (false, false));
 
+        let quality = "denoising_quality";
+        let prefilter = "denoising_prefilter";
+        let settings = || {
+            [quality, prefilter].map(|key| {
+                (
+                    cycles.string(key).unwrap(),
+                    rna::is_property_set(cycles.0, key).unwrap(),
+                )
+            })
+        };
+        let defaults = settings();
+        assert_eq!(
+            defaults,
+            [("HIGH".into(), false), ("ACCURATE".into(), false)]
+        );
+        preview(&eng, "CYCLES", || {
+            assert_eq!(settings(), [("FAST".into(), true), ("FAST".into(), true)]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(settings(), defaults);
+        cycles.set_str(quality, "HIGH").unwrap();
+        let failed = preview(&eng, "CYCLES", || {
+            assert_eq!(settings(), [("HIGH".into(), true), ("FAST".into(), true)]);
+            Err::<(), _>(CommandError::new(ErrorCode::JobCancelled, "cancelled"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(
+            settings(),
+            [("HIGH".into(), true), ("ACCURATE".into(), false)]
+        );
+        rna::idprop_remove(cycles.0, quality).unwrap();
+        // The native draw replaces the original group. Reading an explicit
+        // prefilter is the final operation before drawing; it doesn't write.
+        cycles.set_str(prefilter, "ACCURATE").unwrap();
+        preview(&eng, "CYCLES", || {
+            eng.render_result_pixels(Some("CYCLES"), None, 64, 64, 2, 0)
+                .map_err(super::super::render_err)
+        })
+        .unwrap();
+        assert_eq!(state(), (false, false));
+        assert_eq!(
+            settings(),
+            [("HIGH".into(), false), ("ACCURATE".into(), true)]
+        );
+        rna::idprop_remove(cycles.0, prefilter).unwrap();
         let previous = fallbacks();
 
         let mut attempts = Vec::new();
         let result = render(&eng, None, || {
+            assert_eq!(settings(), defaults);
             attempts.push(state());
             if attempts.len() == 1 {
                 for frame in 1..=2 {
