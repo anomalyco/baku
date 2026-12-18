@@ -146,7 +146,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "ba-bake-gpu"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "bevy_mikktspace",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "ba-bench"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "ba-imaging",
  "ba-protocol",
@@ -174,11 +174,11 @@ dependencies = [
 
 [[package]]
 name = "ba-bl-ops"
-version = "0.7.4"
+version = "0.7.5"
 
 [[package]]
 name = "ba-cli"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "ba-cloth-gpu",
@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "ba-cloth-gpu"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "ba-eval-gpu",
  "ba-fluid-gpu",
@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "ba-commands"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "ba-bake-gpu",
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "ba-daemon"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "ba-commands",
@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "ba-edit"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "ba-frames",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "ba-edit-fast"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "ba-edit",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "ba-eval-gpu"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "ba-ext"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "blake3",
  "flate2",
@@ -385,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "ba-farm"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "ba-protocol",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "ba-fluid"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "libc",
  "psychoscript",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "ba-fluid-gpu"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "ba-frames"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "ba-imaging",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "ba-freestyle"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "blender-sys",
  "libc",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "ba-hair-gpu"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -485,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "ba-imaging"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "ba-imaging",
@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "ba-mcp"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "ba-edit",
  "ba-ext",
@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "ba-proof"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "blender-sys",
  "image",
@@ -528,7 +528,7 @@ dependencies = [
 
 [[package]]
 name = "ba-protocol"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "ba-test-support",
  "serde",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "ba-remesh-gpu"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "ba-remote-edit"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "ba-edit",
@@ -574,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "ba-rigid-gpu"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -585,7 +585,7 @@ dependencies = [
 
 [[package]]
 name = "ba-spec"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "ba-protocol",
  "regex-lite",
@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "ba-supervisor"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "ba-protocol",
  "ba-test-support",
@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "ba-test-support"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "ba-ui-rpc"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "ba-protocol",
  "ba-supervisor",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "blender-sys"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "ba-fluid",
  "libc",
@@ -5695,7 +5695,7 @@ dependencies = [
 
 [[package]]
 name = "ufbx-write"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "cc",
  "ufbx",
