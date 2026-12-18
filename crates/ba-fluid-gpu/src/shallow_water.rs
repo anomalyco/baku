@@ -16,6 +16,7 @@ use std::time::Instant;
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 use serde::{Deserialize, Serialize};
 
+use crate::capillary::Forcing;
 use crate::error::{FluidError, FluidResult};
 use crate::gpu_context::GpuContext;
 use crate::mesher::FluidMesh;
@@ -288,7 +289,6 @@ pub struct ShallowWaterSolver {
     bg_ba: wgpu::BindGroup,
     step_pipe: wgpu::ComputePipeline,
     impact: wgpu::ComputePipeline,
-    impact_pending: bool,
     drain_buffer: wgpu::Buffer,
     measure: wgpu::ComputePipeline,
     tick: wgpu::ComputePipeline,
@@ -297,9 +297,10 @@ pub struct ShallowWaterSolver {
     clock: wgpu::Buffer,
     front_is_a: bool,
     signal_speed: f32,
-    // The CFL readback already contains the exact frame requested by
-    // texture and mesh exporters. Any GPU mutation invalidates it.
+    // Ordinary steps cache the statistics readback for mesh exporters.
+    // Rain steps leave the latest state on the GPU until render time.
     snapshot: Vec<[f32; 4]>,
+    snapshot_dirty: bool,
 }
 
 impl ShallowWaterSolver {
@@ -494,7 +495,7 @@ impl ShallowWaterSolver {
             bg_ba,
             step_pipe,
             impact,
-            impact_pending: false,
+            snapshot_dirty: false,
             drain_buffer,
             measure,
             tick,
@@ -579,7 +580,7 @@ impl ShallowWaterSolver {
             pass.dispatch_workgroups(self.total_cells.div_ceil(WORKGROUP_SIZE), 1, 1);
         }
         self.ctx.queue.submit(Some(enc.finish()));
-        self.impact_pending = true;
+        self.snapshot_dirty = true;
     }
 
     /// Advance the shallow-water surface by `frame_dt`.
@@ -587,12 +588,26 @@ impl ShallowWaterSolver {
         self.step_with_colliders(frame_dt, &[])
     }
 
-    pub(crate) fn step_with_colliders(
+    pub(crate) fn rain_forcing(&self) -> &wgpu::Buffer {
+        &self.sheet.force
+    }
+
+    pub(crate) fn step_rain(
+        &mut self,
+        dt: f32,
+        timing: Option<[wgpu::ComputePassDescriptor<'_>; 2]>,
+    ) -> FluidResult<()> {
+        self.advance(dt, Forcing::Rain, timing)?;
+        Ok(())
+    }
+
+    fn advance(
         &mut self,
         frame_dt: f32,
-        colliders: &[crate::collider::Collider],
-    ) -> FluidResult<ShallowWaterStats> {
-        let started = Instant::now();
+        forcing: Forcing<'_>,
+        timing: Option<[wgpu::ComputePassDescriptor<'_>; 2]>,
+    ) -> FluidResult<StepClock> {
+        let [bulk, waves] = timing.unwrap_or_default();
         let (dx, dy) = self.config.cell_size();
         if !frame_dt.is_finite() || frame_dt <= 0. {
             return Err(FluidError::InvalidConfig(
@@ -613,7 +628,7 @@ impl ShallowWaterSolver {
         let estimate = (frame_dt * self.signal_speed / (0.34 * dx.min(dy))).ceil() as u32;
         let batch = self.config.substeps_per_frame.max(estimate.min(256));
         self.sheet
-            .prepare(&self.ctx, cap, frame_dt, batch, colliders)?;
+            .prepare(&self.ctx, cap, frame_dt, batch, forcing)?;
         let params = GpuShallowWaterParams {
             dims: [
                 self.nx,
@@ -651,7 +666,8 @@ impl ShallowWaterSolver {
         loop {
             let mut enc = self.ctx.device.create_command_encoder(&Default::default());
             {
-                let mut pass = enc.begin_compute_pass(&Default::default());
+                let untimed = Default::default();
+                let mut pass = enc.begin_compute_pass(if first { &bulk } else { &untimed });
                 if first {
                     // Apply the frame's drops before measuring the live speed.
                     self.sheet.drive(&mut pass, self.front_is_a, wg, 0);
@@ -694,6 +710,7 @@ impl ShallowWaterSolver {
                 }
             }
             self.ctx.queue.submit(Some(enc.finish()));
+            self.snapshot_dirty = true;
             clock = self.ctx.read_buffer_typed::<StepClock>(&self.clock, 1)?[0];
             if clock.remaining <= frame_dt * 1e-7 {
                 break;
@@ -709,21 +726,34 @@ impl ShallowWaterSolver {
         if cap.is_some() && !driver {
             let mut enc = self.ctx.device.create_command_encoder(&Default::default());
             {
-                let mut pass = enc.begin_compute_pass(&Default::default());
+                let mut pass = enc.begin_compute_pass(&waves);
                 self.sheet
                     .advance(&mut pass, self.front_is_a, wg, batch - 1);
             }
             self.ctx.queue.submit(Some(enc.finish()));
         }
+        Ok(clock)
+    }
+
+    fn read_front(&self) -> FluidResult<Vec<[f32; 4]>> {
         let front = if self.front_is_a {
             &self.state_a
         } else {
             &self.state_b
         };
-        let state = self
-            .ctx
-            .read_buffer_typed::<[f32; 4]>(front, self.total_cells as usize)?;
+        self.ctx.read_buffer_typed(front, self.total_cells as usize)
+    }
 
+    pub(crate) fn step_with_colliders(
+        &mut self,
+        frame_dt: f32,
+        colliders: &[crate::collider::Collider],
+    ) -> FluidResult<ShallowWaterStats> {
+        let started = Instant::now();
+        let clock = self.advance(frame_dt, Forcing::Scene(colliders), None)?;
+        let state = self.read_front()?;
+        let (dx, dy) = self.config.cell_size();
+        let contact = self.config.staggered();
         let area = f64::from(dx) * f64::from(dy);
         let mut total_vol = 0.0f64;
         let mut max_amp = 0.0f32;
@@ -749,7 +779,7 @@ impl ShallowWaterSolver {
         }
 
         self.snapshot = state;
-        self.impact_pending = false;
+        self.snapshot_dirty = false;
         Ok(ShallowWaterStats {
             substeps: clock.steps,
             peak_cfl: clock.peak_cfl,
@@ -760,14 +790,8 @@ impl ShallowWaterSolver {
     }
 
     pub fn read_state(&self) -> FluidResult<Vec<[f32; 4]>> {
-        let mut cells = if self.impact_pending {
-            let front = if self.front_is_a {
-                &self.state_a
-            } else {
-                &self.state_b
-            };
-            self.ctx
-                .read_buffer_typed::<[f32; 4]>(front, self.total_cells as usize)?
+        let mut cells = if self.snapshot_dirty {
+            self.read_front()?
         } else {
             self.snapshot.clone()
         };

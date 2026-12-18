@@ -19,6 +19,7 @@ use std::time::Instant;
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 use serde::{Deserialize, Serialize};
 
+use crate::capillary::Forcing;
 use crate::error::{FluidError, FluidResult};
 use crate::gpu_context::GpuContext;
 use crate::mesher::FluidMesh;
@@ -479,20 +480,27 @@ impl ThinFilmSolver {
         self.step_with_colliders(frame_dt, particles, &[])
     }
 
-    pub(crate) fn step_with_colliders(
+    pub(crate) fn rain_forcing(&self) -> &wgpu::Buffer {
+        &self.sheet.force
+    }
+
+    pub(crate) fn step_rain(&mut self, dt: f32) -> FluidResult<()> {
+        self.advance(dt, None, Forcing::Rain)
+    }
+
+    fn advance(
         &mut self,
         frame_dt: f32,
         particles: Option<(&wgpu::Buffer, u32)>,
-        colliders: &[crate::collider::Collider],
-    ) -> FluidResult<ThinFilmStats> {
-        let started = Instant::now();
+        forcing: Forcing<'_>,
+    ) -> FluidResult<()> {
         let substeps = self.config.substeps_per_frame.max(1);
         self.sheet.prepare(
             &self.ctx,
             self.config.capillary.as_ref(),
             frame_dt,
             substeps,
-            colliders,
+            forcing,
         )?;
         if !frame_dt.is_finite() || frame_dt <= 0.0 {
             return Err(FluidError::InvalidConfig(
@@ -568,7 +576,17 @@ impl ThinFilmSolver {
         }
         self.ctx.queue.submit(Some(encoder.finish()));
         self.pin_initialized = true;
+        Ok(())
+    }
 
+    pub(crate) fn step_with_colliders(
+        &mut self,
+        frame_dt: f32,
+        particles: Option<(&wgpu::Buffer, u32)>,
+        colliders: &[crate::collider::Collider],
+    ) -> FluidResult<ThinFilmStats> {
+        let started = Instant::now();
+        self.advance(frame_dt, particles, Forcing::Scene(colliders))?;
         let counters = self.ctx.read_buffer_typed::<u32>(&self.counters, 8)?;
         let state = self.read_state()?;
         let (du, dv) = self.config.cell_size();

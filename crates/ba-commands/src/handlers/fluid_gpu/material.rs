@@ -1,6 +1,8 @@
 //! Cycles optics and droplet instancing for both live and cache playback.
 //! All datablocks are ordinary Blender data; no frame handlers or shader scripts.
 
+pub(super) mod rain;
+
 use crate::handlers::asset::rna::{Arg, R};
 use ba_fluid_gpu::{
     materials::{BeerLambertLiquidShader, material_preset_by_name},

@@ -413,7 +413,7 @@ pub(super) fn last(
     Ok(names)
 }
 
-fn visibility(object: R, first: u32, after: u32) -> Result<(), String> {
+pub(super) fn visibility(object: R, first: u32, after: u32) -> Result<(), String> {
     for property in ["hide_render", "hide_viewport"] {
         for (frame, hidden) in [
             (first as i64 - 1, true),
@@ -466,7 +466,11 @@ fn replaceable(group: R, base: &str, children: R) -> Result<bool, String> {
         return Ok(false);
     }
     for ob in group.ptr("objects")?.items()? {
-        if !owned(ob, base) || ob.int("users")? != 1 || ob.string("mode")? != "OBJECT" {
+        if !owned(ob, base)
+            || ob.int("users")? != 1
+            || ob.string("type")? != "MESH"
+            || ob.string("mode")? != "OBJECT"
+        {
             return Ok(false);
         }
     }
@@ -496,24 +500,75 @@ fn remove_track(group: R) -> Result<(), String> {
         .exec("remove", &[Arg::Ptr(group), Arg::Bool(true)])
 }
 
-/// Build unlinked, then swap the completed track into the scene. Missing or
-/// damaged frames cannot leave partially visible animation or erase a retake.
-pub(super) fn keyed(
-    engine: &BlenderEngine,
-    dir: &Path,
-    seq: &Sequence,
-    base: &str,
-    materials: &BTreeMap<Layer, String>,
-) -> Result<Vec<String>, CommandError> {
-    let mut mode = crate::handlers::asset::ObjectModeGuard::enter(engine, None).map_err(error)?;
-    if seq.frame_end > 1_048_574 || base.len() > 228 {
+pub(super) struct Track<'a> {
+    base: &'a str,
+    group: R,
+    previous: Option<R>,
+    staged: Vec<(R, String)>,
+}
+
+impl Track<'_> {
+    /// A single-object seek must never discard the rest of a keyed take.
+    pub(super) fn require_single(&self) -> Result<(), String> {
+        if let Some(group) = self.previous {
+            let objects = group.ptr("objects")?;
+            if objects.len()? != 1 || objects.named(self.base)?.is_none() {
+                return Err(format!("choose a separate seek object for '{}'", self.base));
+            }
+        }
+        Ok(())
+    }
+
+    /// Use Blender's actual temporary name for uploads. A previous object may
+    /// donate its look only when it belongs to the collection being replaced.
+    pub(super) fn mesh(&mut self, name: String) -> Result<(R, Option<R>), String> {
+        let data = R::data()?;
+        let objects = data.ptr("objects")?;
+        let prior = match self.previous {
+            Some(group) => group.ptr("objects")?.named(&name)?,
+            None => None,
+        };
+        if prior.is_none() && objects.named(&name)?.is_some() {
+            return Err(format!(
+                "object '{name}' is in use; choose a new output_object"
+            ));
+        }
+        let mesh = data.ptr("meshes")?.make("new", &[Arg::Str(&name)])?;
+        // Blender's numeric suffix for an occupied frame name can itself be
+        // the name of a future sample when a retake extends the range.
+        let temp = if prior.is_some() {
+            "BA Fluid Staging"
+        } else {
+            &name
+        };
+        let ob = objects.make("new", &[Arg::Str(temp), Arg::Ptr(mesh)])?;
+        self.group.ptr("objects")?.exec("link", &[Arg::Ptr(ob)])?;
+        ob.custom(OWNER, Arg::Str(self.base))?;
+        self.staged.push((ob, name));
+        Ok((ob, prior))
+    }
+}
+
+pub(super) fn check_limits(base: &str, end: u32) -> Result<(), CommandError> {
+    if end > 1_048_574 || base.len() > 228 {
         return Err(validation(
             "Sequence exceeds Blender frame or name limits",
             "Use frames up to 1048574 and an output_object up to 228 bytes.",
         ));
     }
+    Ok(())
+}
+
+/// Build unlinked, then swap the completed track into the scene. Missing or
+/// damaged frames cannot leave partially visible animation or erase a retake.
+pub(super) fn stage(
+    engine: &BlenderEngine,
+    base: &str,
+    end: u32,
+    build: impl FnOnce(&mut Track<'_>) -> Result<(), String>,
+) -> Result<Vec<String>, CommandError> {
+    check_limits(base, end)?;
     let _handles = Handles::acquire().map_err(error)?;
-    let mut materials = Materials::resolve(seq, materials).map_err(error)?;
     let scene = R::context().and_then(|c| c.ptr("scene")).map_err(error)?;
     let children = scene
         .ptr("collection")
@@ -529,12 +584,56 @@ pub(super) fn keyed(
             "collection '{base}' is in use; choose a new output_object"
         )));
     }
+    let mut mode = crate::handlers::asset::ObjectModeGuard::enter(engine, None).map_err(error)?;
     let group = collections.make("new", &[Arg::Str(base)]).map_err(error)?;
-    let mut staged = Vec::new();
-    let build = (|| {
+    let mut track = Track {
+        base,
+        group,
+        previous,
+        staged: Vec::new(),
+    };
+    let built = (|| {
         group.custom(OWNER, Arg::Str(base))?;
-        let objects = data.ptr("objects")?;
-        let meshes = data.ptr("meshes")?;
+        build(&mut track)?;
+        if crate::handlers::jobs::is_cancelled() {
+            return Err("cancelled".to_string());
+        }
+        children.exec("link", &[Arg::Ptr(group)])
+    })();
+    if let Err(message) = built {
+        remove_track(group).map_err(error)?;
+        return Err(if crate::handlers::jobs::is_cancelled() {
+            fluid_error(ba_fluid_gpu::FluidError::Cancelled)
+        } else {
+            error(message)
+        });
+    }
+    if let Some(old) = previous {
+        remove_track(old).map_err(error)?;
+        group.set_str("name", base).map_err(error)?;
+        for (ob, name) in &track.staged {
+            ob.set_str("name", name).map_err(error)?;
+        }
+    }
+    scene
+        .frame_set(
+            scene.int("frame_current").map_err(error)?,
+            scene.num("frame_subframe").map_err(error)?,
+        )
+        .map_err(error)?;
+    mode.restore().map_err(error)?;
+    Ok(track.staged.into_iter().map(|(_, name)| name).collect())
+}
+
+pub(super) fn keyed(
+    engine: &BlenderEngine,
+    dir: &Path,
+    seq: &Sequence,
+    base: &str,
+    materials: &BTreeMap<Layer, String>,
+) -> Result<Vec<String>, CommandError> {
+    stage(engine, base, seq.frame_end, |staged| {
+        let mut materials = Materials::resolve(seq, materials)?;
         let mut tracks: Vec<_> = seq
             .layers
             .iter()
@@ -558,16 +657,7 @@ pub(super) fn keyed(
                     continue;
                 }
                 let name = format!("{base}.{}.{:04}", layer.name(), sample.frame);
-                let prior = objects.named(&name)?;
-                if prior.is_some_and(|other| !owned(other, base)) {
-                    return Err(format!(
-                        "object '{name}' is in use; choose a new output_object"
-                    ));
-                }
-                let mesh = meshes.make("new", &[Arg::Str(&name)])?;
-                let ob = objects.make("new", &[Arg::Str(&name), Arg::Ptr(mesh)])?;
-                group.ptr("objects")?.exec("link", &[Arg::Ptr(ob)])?;
-                ob.custom(OWNER, Arg::Str(base))?;
+                let (ob, prior) = staged.mesh(name)?;
                 let mixed = layer == Layer::Liquid && seq.mixed;
                 let foam = layer == Layer::Liquid && seq.foam.is_some();
                 upload(
@@ -585,35 +675,22 @@ pub(super) fn keyed(
                     .saturating_add(seq.output.stride)
                     .min(seq.frame_end + 1);
                 visibility(ob, sample.frame, after)?;
-                staged.push((ob, name));
             }
         }
         Ok(())
-    })();
-    if let Err(message) = build {
-        remove_track(group).map_err(error)?;
-        return Err(if crate::handlers::jobs::is_cancelled() {
-            fluid_error(ba_fluid_gpu::FluidError::Cancelled)
-        } else {
-            error(message)
-        });
-    }
-    if let Some(old) = previous {
-        remove_track(old).map_err(error)?;
-        group.set_str("name", base).map_err(error)?;
-        for (ob, name) in &staged {
-            ob.set_str("name", name).map_err(error)?;
+    })
+}
+
+pub(super) fn bounds(positions: &[[f32; 3]]) -> Option<[[f32; 3]; 2]> {
+    let mut lo = *positions.first()?;
+    let mut hi = lo;
+    for p in positions {
+        for axis in 0..3 {
+            lo[axis] = lo[axis].min(p[axis]);
+            hi[axis] = hi[axis].max(p[axis]);
         }
     }
-    children.exec("link", &[Arg::Ptr(group)]).map_err(error)?;
-    scene
-        .frame_set(
-            scene.int("frame_current").map_err(error)?,
-            scene.num("frame_subframe").map_err(error)?,
-        )
-        .map_err(error)?;
-    mode.restore().map_err(error)?;
-    Ok(staged.into_iter().map(|(_, name)| name).collect())
+    Some([lo, hi])
 }
 
 pub(super) fn load(
@@ -622,6 +699,13 @@ pub(super) fn load(
     dir: &Path,
     import: bool,
 ) -> Result<Value, CommandError> {
+    if dir
+        .join(super::RAIN_MANIFEST)
+        .try_exists()
+        .map_err(|e| fluid_error(e.into()))?
+    {
+        return super::rain::load(engine, map, dir, import);
+    }
     let started = Instant::now();
     let mut seq = Sequence::open(dir).map_err(fluid_error)?;
     if let Some(enabled) = option(map, "auto_material")? {
@@ -665,17 +749,7 @@ pub(super) fn load(
     let surface = seq.load(dir, layer, frame).map_err(fluid_error)?;
     let vertices = surface.mesh.vertex_count();
     let triangles = surface.mesh.triangle_count();
-    let bounds = surface.mesh.positions.first().map(|first| {
-        let mut lo = *first;
-        let mut hi = *first;
-        for p in &surface.mesh.positions {
-            for axis in 0..3 {
-                lo[axis] = lo[axis].min(p[axis]);
-                hi[axis] = hi[axis].max(p[axis]);
-            }
-        }
-        [lo, hi]
-    });
+    let bounds = bounds(&surface.mesh.positions);
     let decoded = started.elapsed();
     let mut mode =
         crate::handlers::asset::ObjectModeGuard::enter(engine, Some(&object)).map_err(error)?;

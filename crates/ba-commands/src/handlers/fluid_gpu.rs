@@ -15,6 +15,7 @@
 
 mod material;
 pub(crate) mod playback;
+mod rain;
 
 use crate::CommandContext;
 use ba_fluid_gpu::bench_scene;
@@ -23,6 +24,7 @@ use ba_fluid_gpu::config::{
     BoundaryMask, DomainConfig, GasConfig, GasPreset, LiquidPreset, SolverMode,
 };
 use ba_fluid_gpu::emitter::{EmitterKeyframe, GasEmitter, LiquidEmitter};
+use ba_fluid_gpu::precipitation::RAIN_MANIFEST;
 use ba_fluid_gpu::sequence::{Binding, Layer, MANIFEST, Output, Sequence, Sidecar};
 use ba_fluid_gpu::session::FluidSession;
 use ba_fluid_gpu::{FluidError, LiquidRecipe, MAX_GRID_RES, MIN_GRID_RES};
@@ -155,7 +157,7 @@ pub fn run_gpu_fluid_script(
                 None => directory(&engine.file_path(), map, "sequence_dir")?.ok_or_else(|| {
                     validation(
                         "Missing sequence_dir",
-                        "Pass the directory containing sequence.json.",
+                        "Pass the directory containing sequence.json or rain.json.",
                     )
                 })?,
             };
@@ -574,7 +576,7 @@ impl MapBatch {
 
     fn install(&mut self, overwrite: bool) -> std::io::Result<()> {
         self.staged
-            .sort_by_key(|(_, path)| path.ends_with(MANIFEST));
+            .sort_by_key(|(_, path)| path.ends_with(MANIFEST) || path.ends_with(RAIN_MANIFEST));
         for (file, path) in self.staged.drain(..) {
             self.dirs.create(path.parent().unwrap())?;
             let identity = crate::file_rollback::file_identity(&file)
@@ -602,6 +604,40 @@ impl MapBatch {
             });
         }
         Ok(())
+    }
+
+    /// Keep cache files and Blender publication in the same rollback scope.
+    fn publish<T>(
+        mut self,
+        ctx: &mut CommandContext<'_>,
+        dirs: &CacheDirs,
+        overwrite: bool,
+        apply: impl FnOnce(&mut CommandContext<'_>) -> Result<T, CommandError>,
+    ) -> Result<T, CommandError> {
+        crate::file_rollback::publication(ctx, |ctx, tracked| {
+            if let Some(repair) = &dirs.repair {
+                repair.validate().map_err(super::source::error)?;
+            }
+            for (_, path) in &self.staged {
+                if crate::file_rollback::file_identity(path).is_some_and(|(_, _, n)| n > 1) {
+                    return Err(validation(
+                        "Cache destination has multiple hard links",
+                        "Use a private cache file.",
+                    ));
+                }
+                check_map(path, overwrite).map_err(|e| fluid_error(e.into()))?;
+                if let Some(key) = ctx
+                    .state
+                    .before_file_write(path, ctx.config.file_rollback_max_bytes)?
+                {
+                    tracked.push(key);
+                }
+            }
+            self.install(overwrite).map_err(|e| fluid_error(e.into()))?;
+            let result = apply(ctx)?;
+            self.commit();
+            Ok(result)
+        })
     }
 
     fn commit(mut self) {
@@ -1056,6 +1092,20 @@ pub fn run_gpu_fluid_bake(
     dirs: &CacheDirs,
 ) -> Result<Value, CommandError> {
     let (frame_count, first_frame) = frame_window(frame_start, frame_end)?;
+
+    if let Some(map) = gpu_fluid.as_object()
+        && rain::requested(map)
+    {
+        return rain::bake(
+            ctx,
+            objects,
+            first_frame,
+            frame_end as u32,
+            map,
+            overwrite,
+            dirs,
+        );
+    }
 
     let engine = ctx.engine;
     let blend_file = engine.file_path();
@@ -1562,28 +1612,7 @@ pub fn run_gpu_fluid_bake(
         }
     }
     let (published, volume_object, publish_start) =
-        crate::file_rollback::publication(ctx, |ctx, tracked| {
-            if let Some(repair) = &dirs.repair {
-                repair.validate().map_err(super::source::error)?;
-            }
-            for (_, path) in &map_batch.staged {
-                if crate::file_rollback::file_identity(path).is_some_and(|(_, _, n)| n > 1) {
-                    return Err(validation(
-                        "Cache destination has multiple hard links",
-                        "Use a private cache file.",
-                    ));
-                }
-                check_map(path, overwrite).map_err(|e| fluid_error(e.into()))?;
-                if let Some(key) = ctx
-                    .state
-                    .before_file_write(path, ctx.config.file_rollback_max_bytes)?
-                {
-                    tracked.push(key);
-                }
-            }
-            map_batch
-                .install(overwrite)
-                .map_err(|e| fluid_error(e.into()))?;
+        map_batch.publish(ctx, dirs, overwrite, |ctx| {
             let publish_start = Instant::now();
             let published = match playback {
                 Playback::Keyed => playback::keyed(
@@ -1603,7 +1632,6 @@ pub fn run_gpu_fluid_bake(
                 _ => vec![],
             };
             let volume_object = bind_volume(ctx, &sequence)?;
-            map_batch.commit();
             Ok((published, volume_object, publish_start))
         })?;
     let publish_ms = round_ms(publish_start.elapsed().as_secs_f64() * 1000.0);

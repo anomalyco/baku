@@ -52,6 +52,7 @@ pub mod mc_tables;
 pub mod mesher;
 mod overlap;
 mod phase;
+pub mod precipitation;
 pub use phase::PhaseConfig;
 mod recipe;
 pub use recipe::LiquidRecipe;
@@ -97,7 +98,9 @@ pub mod shaders {
     pub type ShaderEntryPoints = (&'static str, &'static [&'static str]);
 
     /// Number of standalone WGSL shaders shipped with the crate.
-    pub const SHADER_COUNT: usize = 24;
+    pub const SHADER_COUNT: usize = 25;
+
+    pub const PRECIPITATION: &str = include_str!("../shaders/precipitation.wgsl");
 
     pub const SEPARATION: &str = include_str!("../shaders/separation.wgsl");
     pub const MGPCG: &str = include_str!("../shaders/mgpcg.wgsl");
@@ -219,6 +222,7 @@ pub mod shaders {
         ("thin_film", THIN_FILM),
         ("shallow_water", SHALLOW_WATER),
         ("capillary", CAPILLARY),
+        ("precipitation", PRECIPITATION),
     ];
 
     /// Compute entry point names of every standalone shader, in the same order
@@ -430,6 +434,7 @@ pub mod shaders {
             "capillary",
             &["drive_sheet", "sheet_laplacian", "step_sheet"],
         ),
+        ("precipitation", &["prepare", "emit", "resolve"]),
     ];
 
     /// All standalone shaders as `(name, WGSL source)` pairs, in pipeline
@@ -542,6 +547,7 @@ pub fn list_presets_json() -> serde_json::Value {
         "version": VERSION,
         "modes": modes,
         "liquid_presets": liquid_presets,
+        "rain_presets": precipitation::presets_json(),
         "gas_presets": gas_presets,
         "adhesion_presets": adhesion_presets,
         "scenarios": bench_scene::scenario_presets_json(),
@@ -592,7 +598,7 @@ mod tests {
 
     #[test]
     fn shader_table_is_complete() {
-        assert_eq!(shaders::SHADER_COUNT, 24);
+        assert_eq!(shaders::SHADER_COUNT, 25);
         assert_eq!(shaders::all_shaders().len(), shaders::SHADER_COUNT);
         assert_eq!(shaders::SHADER_ENTRY_POINTS.len(), shaders::SHADER_COUNT);
         for &(name, source) in shaders::all_shaders() {

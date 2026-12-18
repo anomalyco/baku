@@ -3,18 +3,18 @@
 //! Every verb is local: it drives "ba_fluid_gpu" in this process, so no Blender
 //! daemon, no Python and no "libbaku.so" are involved.
 //!   * "presets" formats the crate's preset table and never touches "wgpu".
-//!   * "solve" runs a "FluidSession" scene and optionally writes a native
-//!     layered sequence with OBJ or PLY sidecars, plus a JSON summary.
+//!   * "solve" runs a "FluidSession" scene or bakes a precipitation cache,
+//!     then prints a JSON summary.
 //!   * "bench" runs the canonical benchmark scene and prints its "BenchReport".
 //!
-//! Only "solve" and "bench" initialize the GPU, and only on their first simulated
-//! frame ("FluidSession" is lazy), so parsing, help and "presets" stay GPU-free.
+//! Only "solve" and "bench" initialize the GPU; parsing, help and "presets" stay GPU-free.
 
 use crate::output;
 use ba_cli::args::Globals;
 use ba_cli::error::CliError;
 use ba_fluid_gpu::bench_scene;
 use ba_fluid_gpu::config::{GasConfig, GasPreset, LiquidPreset};
+use ba_fluid_gpu::precipitation::{RAIN_MANIFEST, RainConfig, RainSequence};
 use ba_fluid_gpu::sequence::{Layer, MANIFEST, Output, Sequence, Sidecar};
 use ba_fluid_gpu::session::FluidSession;
 use ba_fluid_gpu::{DomainConfig, FluidError, LiquidRecipe, MAX_GRID_RES, MIN_GRID_RES};
@@ -92,7 +92,7 @@ impl Scene {
             "blood" => Ok(Self::Blood),
             "adhesion" => Ok(Self::Adhesion),
             other => Err(CliError::parse(format!(
-                "unknown fluid scene '{other}': expected wall_splat_rivulets, lake_splash, swamp_plunge, blood_spray, fireball, smoke_plume (or legacy blood, adhesion)"
+                "unknown fluid scene '{other}': expected rain, wall_splat_rivulets, lake_splash, swamp_plunge, blood_spray, fireball, smoke_plume (or legacy blood, adhesion)"
             ))
             .with_hint("Example: ba fluid solve --scene wall_splat_rivulets")),
         }
@@ -235,6 +235,7 @@ fn take_flag_value(args: &[String], i: &mut usize, flag: &str) -> Result<String,
     }
     let value = args
         .get(*i + 1)
+        .filter(|value| !value.starts_with("--"))
         .ok_or_else(|| CliError::parse(format!("{flag} expects a value")).with_hint(USAGE))?;
     *i += 2;
     Ok(value.clone())
@@ -347,9 +348,16 @@ fn resolve_out_dir(value: &str) -> Result<PathBuf, CliError> {
 // "ba fluid solve"
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+enum SolveScene {
+    Session(Scene),
+    Rain,
+}
+
 struct SolveOptions {
-    scene: Scene,
+    scene: SolveScene,
     preset: Option<String>,
+    rain: Option<serde_json::Map<String, serde_json::Value>>,
     resolution: Option<[u32; 3]>,
     frames: u32,
     particles: Option<u32>,
@@ -368,8 +376,9 @@ struct SolveOptions {
 impl SolveOptions {
     fn parse(args: &[String]) -> Result<Self, CliError> {
         let mut options = Self {
-            scene: Scene::Blood,
+            scene: SolveScene::Session(Scene::Blood),
             preset: None,
+            rain: None,
             resolution: None,
             frames: DEFAULT_SOLVE_FRAMES,
             particles: None,
@@ -385,13 +394,31 @@ impl SolveOptions {
             auto_receivers: true,
         };
         let mut format: Option<OutputFormat> = None;
+        // --scene can come last. Keep explicit flags, including values equal to
+        // session defaults, so a rain bake never silently ignores one.
+        let mut flags = Vec::new();
         let mut i = 0;
         while i < args.len() {
             let token = args[i].as_str();
+            let flag = token.split_once('=').map_or(token, |(name, _)| name);
+            if flag == "--scene" && flags.contains(&flag) {
+                return Err(CliError::parse("supply --scene only once"));
+            }
+            flags.push(flag);
             if token == "--scene" || token.starts_with("--scene=") {
-                options.scene = Scene::parse(&take_flag_value(args, &mut i, "--scene")?)?;
+                let name = take_flag_value(args, &mut i, "--scene")?;
+                options.scene = match name.as_str() {
+                    "rain" => SolveScene::Rain,
+                    _ => SolveScene::Session(Scene::parse(&name)?),
+                };
             } else if token == "--preset" || token.starts_with("--preset=") {
                 options.preset = Some(take_flag_value(args, &mut i, "--preset")?);
+            } else if token == "--rain" || token.starts_with("--rain=") {
+                let raw = take_flag_value(args, &mut i, "--rain")?;
+                options.rain =
+                    Some(serde_json::from_str(&raw).map_err(|e| {
+                        CliError::parse(format!("--rain expects a JSON object: {e}"))
+                    })?);
             } else if token == "--res" || token.starts_with("--res=") {
                 options.resolution =
                     Some(parse_resolution(&take_flag_value(args, &mut i, "--res")?)?);
@@ -480,10 +507,33 @@ impl SolveOptions {
             }
         }
 
+        let SolveScene::Session(scene) = options.scene else {
+            for (index, &flag) in flags.iter().enumerate() {
+                match flag {
+                    "--json" | "--pretty" => continue,
+                    "--scene" | "--preset" | "--rain" | "--particles" | "--frames"
+                    | "--frame-start" | "--out-dir" => {}
+                    _ => return Err(CliError::parse(format!(
+                        "{flag} is not supported with --scene rain"
+                    ))
+                    .with_hint(
+                        "Use --rain JSON for rain settings, including shallow_water and thin_film.",
+                    )),
+                }
+                if flags[..index].contains(&flag) {
+                    return Err(CliError::parse(format!("supply {flag} only once")));
+                }
+            }
+            return Ok(options);
+        };
+        if options.rain.is_some() {
+            return Err(CliError::parse("--rain requires --scene rain"));
+        }
+
         // The default format follows the scene: gas volumes are .vdb, liquid surfaces
         // are .bfluid. An explicit format must match the scene, and a skipped mesh
         // cannot be written as a surface format.
-        options.format = match (options.scene.is_gas(), format) {
+        options.format = match (scene.is_gas(), format) {
             (true, None | Some(OutputFormat::Vdb)) => OutputFormat::Vdb,
             (true, Some(other)) => {
                 return Err(CliError::parse(format!(
@@ -515,7 +565,7 @@ impl SolveOptions {
             ))
             .with_hint("Drop --no-mesh or use --format bfluid."));
         }
-        if (options.thin_film || options.shallow_water) && options.scene.is_gas() {
+        if (options.thin_film || options.shallow_water) && scene.is_gas() {
             return Err(CliError::parse(
                 "--thin-film and --shallow-water require a liquid scene",
             ));
@@ -524,11 +574,72 @@ impl SolveOptions {
     }
 }
 
+fn run_rain(
+    globals: &Globals,
+    options: SolveOptions,
+    end: u32,
+) -> Result<serde_json::Value, CliError> {
+    if options.frame_start == 0 {
+        return Err(CliError::parse("--frame-start must be at least 1 for rain"));
+    }
+    let mut fields = options.rain.unwrap_or_default();
+    if let Some(name) = options.preset
+        && fields.insert("preset".into(), name.into()).is_some()
+    {
+        return Err(CliError::parse(
+            "supply the preset once with --preset or in --rain",
+        ));
+    }
+    if let Some(drops) = options.particles
+        && fields.insert("drops".into(), drops.into()).is_some()
+    {
+        return Err(CliError::parse(
+            "supply drops once with --particles or in --rain",
+        ));
+    }
+    let config = RainConfig::resolve(&serde_json::Value::Object(fields)).map_err(fluid_to_cli)?;
+    let dir = options.out_dir.ok_or_else(|| {
+        CliError::parse("--scene rain requires --out-dir")
+            .with_hint("Choose a new or empty directory for the rain cache.")
+    })?;
+    let admission = crate::gpu_cmd::acquire(globals, "fluid.solve")?;
+    let started = Instant::now();
+    let sequence = RainSequence::bake(&config, options.frame_start, end, &dir, || false)
+        .map_err(fluid_to_cli)?;
+    let total_s = started.elapsed().as_secs_f64();
+    Ok(serde_json::json!({
+        "ok": true,
+        "command": "fluid.solve",
+        "scene": "rain",
+        "preset": config.preset,
+        "particles": config.drops,
+        "frames": options.frames,
+        "gpu_wait_ms": crate::gpu_cmd::wait_ms(&admission),
+        "total_s": total_s,
+        "avg_frame_ms": total_s * 1000.0 / f64::from(options.frames),
+        "export": {
+            "format": "rain",
+            "out_dir": dir,
+            "manifest": dir.join(RAIN_MANIFEST),
+            "frame_start": sequence.first,
+            "frame_end": sequence.last,
+            "layers": sequence.summary(),
+        },
+    }))
+}
+
 fn run_solve(globals: &Globals, args: &[String]) -> Result<serde_json::Value, CliError> {
     let options = SolveOptions::parse(args)?;
-    let gas = options.scene.is_gas();
+    let end = options
+        .frame_start
+        .checked_add(options.frames - 1)
+        .ok_or_else(|| CliError::parse("fluid frame range exceeds u32"))?;
+    let SolveScene::Session(scene) = options.scene else {
+        return run_rain(globals, options, end);
+    };
+    let gas = scene.is_gas();
     let mut plan = ScenePlan::build(
-        options.scene,
+        scene,
         options.resolution,
         options.particles,
         options.preset.as_deref(),
@@ -611,10 +722,6 @@ fn run_solve(globals: &Globals, args: &[String]) -> Result<serde_json::Value, Cl
         session.attach_shallow_water(sw).map_err(fluid_to_cli)?;
     }
     session.validate_scene_strict().map_err(fluid_to_cli)?;
-    let end = options
-        .frame_start
-        .checked_add(options.frames - 1)
-        .ok_or_else(|| CliError::parse("fluid frame range exceeds u32"))?;
     let mut sequence =
         Sequence::new(&session, options.frame_start, end, options.output).map_err(fluid_to_cli)?;
     let layers: Vec<_> = sequence.layers.keys().copied().collect();
@@ -743,7 +850,7 @@ fn run_solve(globals: &Globals, args: &[String]) -> Result<serde_json::Value, Cl
             })))
             .collect::<Vec<_>>(),
         "gpu_wait_ms": crate::gpu_cmd::wait_ms(&admission),
-        "scene": options.scene.label(),
+        "scene": scene.label(),
         "preset": preset,
         "resolution": resolution,
         "frames": options.frames,
@@ -786,7 +893,11 @@ impl BenchOptions {
         while i < args.len() {
             let token = args[i].as_str();
             if token == "--scene" || token.starts_with("--scene=") {
-                scene = Scene::parse(&take_flag_value(args, &mut i, "--scene")?)?;
+                let name = take_flag_value(args, &mut i, "--scene")?;
+                if name == "rain" {
+                    return Err(CliError::parse("--scene rain requires ba fluid solve"));
+                }
+                scene = Scene::parse(&name)?;
             } else if token == "--res" || token.starts_with("--res=") {
                 resolution = parse_resolution(&take_flag_value(args, &mut i, "--res")?)?;
             } else if token == "--frames" || token.starts_with("--frames=") {

@@ -308,6 +308,12 @@ pub(crate) struct Sheet {
     waves: Option<Waves>,
 }
 
+pub(crate) enum Forcing<'a> {
+    Scene(&'a [Collider]),
+    /// Precipitation already populated `Sheet::force` on the GPU.
+    Rain,
+}
+
 pub(crate) fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -559,8 +565,22 @@ impl Sheet {
         cfg: Option<&CapillaryConfig>,
         dt: f32,
         substeps: u32,
-        colliders: &[Collider],
+        forcing: Forcing<'_>,
     ) -> FluidResult<()> {
+        // Only pose zero consumes a deposit. A rain receiver must not
+        // overwrite the GPU payload with scene drops or a moving driver.
+        let (colliders, kick): (&[Collider], f32) = match forcing {
+            Forcing::Scene(colliders) => (colliders, 0.),
+            Forcing::Rain => {
+                if cfg.is_none_or(|c| c.driver.is_some() || c.rain.is_some() || !c.drops.is_empty())
+                {
+                    return Err(FluidError::InvalidConfig(
+                        "rain requires a capillary sheet without a driver, rain or drops".into(),
+                    ));
+                }
+                (&[], 1.)
+            }
+        };
         let (Some(w), Some(cfg)) = (&mut self.waves, cfg) else {
             return Ok(());
         };
@@ -583,7 +603,7 @@ impl Sheet {
         p.dims[3] = steps.div_ceil(drives);
         p.time[1] = dt / drives as f32;
         p.time[0] = p.time[1] / p.dims[3] as f32;
-        p.kick = [0., 2. * cfg.viscosity / cfg.density_kg_m3, 0., 0.];
+        p.kick = [kick, 2. * cfg.viscosity / cfg.density_kg_m3, 0., 0.];
         let frame = w.frame + 1;
         let start = cfg.drops.partition_point(|d| d.frame < frame);
         let end = cfg.drops.partition_point(|d| d.frame <= frame);

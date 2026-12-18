@@ -106,9 +106,17 @@ pub fn search_help(query: &str) -> Option<String> {
     let q = query.trim().to_ascii_lowercase();
     if matches!(
         q.as_str(),
-        "fluid" | "fluid solve" | "fluid.solve" | "ba.fluid.solve" | "shallow_water" | "capillary"
+        "fluid"
+            | "fluid solve"
+            | "fluid.solve"
+            | "ba.fluid.solve"
+            | "shallow_water"
+            | "capillary"
+            | "rain"
+            | "precipitation"
+            | "sleet"
     ) {
-        return Some("fluid.solve\tphysics\tGPU liquid and shallow_water sheets. See ba describe fluid.solve for parameters.".into());
+        return Some("fluid.solve\tphysics\tGPU liquid, shallow_water and rain. See ba describe fluid.solve for parameters.".into());
     }
     if matches!(
         q.as_str(),

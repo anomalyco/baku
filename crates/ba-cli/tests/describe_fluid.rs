@@ -15,6 +15,9 @@ fn describe_fluid_solve_aliases() {
             "bed",
             "local_depth_m",
             "rain",
+            "--scene rain",
+            "--rain",
+            "heavy_downpour",
             "pool",
             "drops",
             "textures",
@@ -27,7 +30,7 @@ fn describe_fluid_solve_aliases() {
 
 #[test]
 fn discover_fluid_solve() {
-    for query in ["fluid", "shallow_water"] {
+    for query in ["fluid", "shallow_water", "rain", "precipitation"] {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_ba"))
             .args(["describe", "--search", query])
             .output()

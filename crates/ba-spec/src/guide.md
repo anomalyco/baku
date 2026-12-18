@@ -388,6 +388,14 @@ physics
   Fluid: bake.physics {kind:"FLUID", solver:"GPU", gpu_fluid:{...}} runs Baku's pure-Rust +
   standalone WGSL 3D MAC liquid + 2D thin-film/shallow-water + sparse gas/fire solver; omit solver for Mantaflow.
   Psychoscript: ba.fluid.solve(cfg), ba.fluid.presets(). CLI, no Blender: ba fluid solve|bench|presets.
+  Rain: await ba.fluid.solve({scenario:"rain",rain:{preset:"heavy_downpour",wind:[1,3]},
+    frames:24,playback:"keyed",output_object:"Rain",sequence_dir:"rain-take"}).
+  CLI: ba fluid solve --scene rain --preset heavy_downpour --particles 100000 --frames 24 --frame-start 1 --rain '{"wind":[1,3]}' --out-dir /tmp/rain-cache
+  Use a new or empty directory. Import with ba.fluid.import_sequence({sequence_dir:"/tmp/rain-cache"}).
+  See rain_presets in ba fluid presets. Rain frames are absolute from 1. drops (--particles) sets the
+  sample budget; rate_mm_hr sets intensity. In rain or --rain JSON, set camera for clipping, canopies
+  for shelter (XY bounds, Z height in metres), shallow_water for ripples or thin_film for a wet window.
+  Streaks already span the shutter exposure; avoid a second motion blur pass.
   Rigid: ba rigid solve / rigid.solve bakes RIGIDBODY (or RIGID_BODY) with to_keyframes true and solver AUTO|BULLET|GPU; ba rigid presets / rigid.presets lists rigid_preset preview|balanced|quality.
   V5 preset = editable raw physics + meshing + Cycles optics. Choose water, blood (alias
   arterial_blood), thick_blood, slime, goo (alias ooze), honey, oil, milk, mercury or custom.
@@ -430,7 +438,7 @@ physics
   Use capillary.driver for a keyed upright Box blade, or bed for signed row-major heights (m).
   Waves on thin_film (local UV metres) or shallow_water (XY metres) support grids up to 1024².
   Start with a high-level scenario (scenario: "wall_splat_rivulets" | "lake_splash" |
-  "swamp_plunge" | "blood_spray" | "fireball" | "smoke_plume") or 1 clean connected emitter strictly OUTSIDE
+  "swamp_plunge" | "blood_spray" | "fireball" | "smoke_plume" | "rain") or 1 clean connected emitter strictly OUTSIDE
   all solid colliders — NEVER stack overlapping spheres or spawn inside a wall (fails closed with fix_hint).
   const take = ba.fluid.solve({scenario:"wall_splat_rivulets",frames:24,sequence_dir:"splat"});
   For a flood, author the set BEFORE solving: a visible object is not a collider. Include the

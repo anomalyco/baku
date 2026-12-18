@@ -1,6 +1,7 @@
 //! The public, standalone CLI writes playable tracks rather than a single surface.
 //! cargo test --release -p ba-cli --test fluid_sequence -- --ignored --nocapture
 
+use ba_fluid_gpu::precipitation::{RAIN_MANIFEST, RainSequence};
 use ba_fluid_gpu::sequence::{Layer, MANIFEST, Sequence};
 use serde_json::Value;
 use std::fs;
@@ -78,6 +79,96 @@ fn help_and_layer_errors_are_available_before_gpu_startup() {
             "{out:?}"
         );
     }
+}
+
+#[test]
+fn rain_presets_and_argument_errors_need_no_gpu() {
+    let ba = || Command::new(env!("CARGO_BIN_EXE_ba"));
+    let out = ba().args(["fluid", "presets"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let presets: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let downpour = presets["rain_presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["preset"] == "heavy_downpour")
+        .unwrap();
+    assert_eq!(downpour["config"]["drops"], 100_000);
+
+    let cases: &[(&[&str], &str)] = &[
+        (&["--scene=rain"], "--out-dir"),
+        (&["--rain", "{}"], "--scene rain"),
+        (&["--scene=rain", "--rain=null"], "JSON object"),
+        (&["--scene=rain", "--rain", r#"{"typo":true}"#], "typo"),
+        (&["--scene=rain", "--frame-start=0"], "--frame-start"),
+        (
+            &["--scene=rain", "--frame-start=4294967295", "--frames=2"],
+            "frame range",
+        ),
+        (&["--scene=rain", "--particles=250001"], "drops"),
+        (&["--stride", "1", "--scene", "rain"], "--stride"),
+        (
+            &["--scene=rain", "--particles=42", r#"--rain={"drops":22}"#],
+            "--particles",
+        ),
+        (
+            &[
+                "--scene=rain",
+                "--preset=steady_rain",
+                r#"--rain={"preset":"neon_noir"}"#,
+            ],
+            "--preset",
+        ),
+    ];
+    for &(args, expected) in cases {
+        let out = ba().args(["fluid", "solve"]).args(args).output().unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains(expected),
+            "{args:?}: {error}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "real GPU precipitation field"]
+fn rain_cache_uses_absolute_frames_and_resolved_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ba"))
+        .args([
+            "fluid",
+            "solve",
+            "--preset",
+            "heavy_downpour",
+            "--particles=1024",
+            "--frames",
+            "2",
+            "--frame-start=7",
+            "--rain",
+            r#"{"wind":[1,3]}"#,
+            "--scene",
+            "rain",
+            "--out-dir",
+        ])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        receipt["export"]["manifest"],
+        serde_json::json!(dir.path().join(RAIN_MANIFEST))
+    );
+    assert_eq!(receipt["export"]["layers"]["rain"]["frames"], 2);
+    let seq = RainSequence::open(dir.path()).unwrap();
+    assert_eq!((seq.first, seq.last), (7, 8));
+    assert_eq!(seq.config.drops, 1024);
+    assert_eq!(seq.config.wind, [1., 3.]);
+    assert_eq!(
+        seq.config.preset,
+        ba_fluid_gpu::precipitation::RainPreset::HeavyDownpour
+    );
+    assert_eq!(seq.load(dir.path(), 8).unwrap().frame, 8);
 }
 
 #[test]
