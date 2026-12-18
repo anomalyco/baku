@@ -169,6 +169,7 @@ fn save_into(
         // it, and a restore applies it instead of granting it.
         "freestyle_scripts_trusted": state.freestyle_scripts_trusted,
         "loaded_source":state.loaded_source,
+        "scene_access":state.access,
         "frame": identity.frame,
         "scene": identity.scene,
         "view_layer": identity.view_layer,
@@ -303,7 +304,27 @@ pub fn restore(
                 e.message
             )
         })?;
-    verify_digest(fields, &loaded, &restored)
+    verify_digest(fields, &loaded, &restored)?;
+    state.access = fields
+        .get("scene_access")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    if !state.access.read_only
+        && let Some(source) = &state.loaded_source
+        && let Some(scene) =
+            ba_edit::lineage::Scene::find(&source.source).map_err(|e| e.to_string())?
+    {
+        let (report, lease) = scene
+            .checkout(&state.session_id, None, false)
+            .map_err(|e| e.to_string())?;
+        state.access.lease = lease;
+        state.access.read_only = report["read_only"] == true;
+        state.access.stale = report["stale_scene"]["canonical"].as_str().map(Into::into);
+    }
+    Ok(())
 }
 
 fn restore_filepath(engine: &BlenderEngine, expected: &str) -> Result<(), String> {

@@ -16,6 +16,103 @@ fn save(path: &Path, inputs: &Inputs) -> Result<Value> {
 }
 
 #[test]
+fn sibling_sources_share_one_checkout_and_scoped_dependencies() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir(root.join("edit"))?;
+    let project = Project::open(root.join("edit"))?;
+    project.init(Timeline::default())?;
+    let path = root.join("shots/s09b/floor.blend");
+    let cache = root.join("assets/water");
+    fs::create_dir_all(&cache)?;
+    fs::write(cache.join("recipe.json"), br#"{"scenario":"blood_spray"}"#)?;
+    let inputs = Inputs {
+        caches: vec![Fluid {
+            path: cache,
+            spray: false,
+            frames: vec![1],
+        }],
+        ..Default::default()
+    };
+    save(&path, &inputs)?;
+    let scene = Scene::open(&root.join("edit/s09b"), Path::new(""))?.unwrap();
+    assert_eq!(scene.path(), path);
+    assert_eq!(
+        project.resolve_source("s09b", None)?["canonical_path"],
+        json!(path)
+    );
+    assert_eq!(project.source_report()?["shots_checked"], 1);
+    assert!(scene.repair("assets/water", &inputs)?.is_some());
+    let (_, lease) = scene.checkout("writer", None, false)?;
+    let literal = Scene::find(&path)?.unwrap();
+    let err = literal.checkout("other", None, false).unwrap_err();
+    let owner = &err
+        .downcast_ref::<ba_edit::lineage::CheckedOut>()
+        .unwrap()
+        .0;
+    assert_eq!(owner["session_name"], "writer");
+    assert_eq!(owner["pid"], std::process::id());
+    assert!(literal.checkout("reader", None, true)?.1.is_none());
+    assert!(
+        Scene::find(&path)?
+            .unwrap()
+            .begin_save(&path, None)
+            .is_err()
+    );
+    let old = root.join("shots/s09b/old.blend");
+    fs::write(&old, "earlier")?;
+    let (report, comparison) = Scene::find(&old)?.unwrap().checkout("other", None, false)?;
+    assert!(comparison.is_none());
+    assert_eq!(report["stale_scene"]["canonical"], json!(path));
+    drop(lease);
+    assert!(literal.checkout("other", None, false)?.1.is_some());
+    assert!(Scene::find(&path)?.unwrap().begin_save(&old, None).is_err());
+    assert!(Scene::find(&root.join("scratch.blend"))?.is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_edit_discovery_never_follows_aliases() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    Project::open(outside.path())?.init(Timeline::default())?;
+    let path = root.path().join("shots/s/main.blend");
+    let edit = root.path().join("edit");
+    symlink(outside.path(), &edit)?;
+    assert!(Scene::find(&path).is_err());
+    fs::remove_file(&edit)?;
+    fs::create_dir(&edit)?;
+    symlink(
+        outside.path().join("project.json"),
+        edit.join("project.json"),
+    )?;
+    assert!(Scene::find(&path).is_err());
+    fs::remove_file(edit.join("project.json"))?;
+    Project::open(&edit)?.init(Timeline::default())?;
+    assert!(Scene::find(&root.path().join("shots/s/../../else.blend")).is_err());
+    symlink(outside.path(), root.path().join("shots"))?;
+    assert!(Scene::find(&path).is_err());
+    fs::remove_file(root.path().join("shots"))?;
+    save(&path, &Inputs::default())?;
+    let alias = tempfile::tempdir()?;
+    let link = alias.path().join("outside.blend");
+    symlink(&path, &link)?;
+    let owner = Scene::find(&path)?
+        .unwrap()
+        .checkout("owner", None, false)?;
+    assert!(
+        Scene::find(&link)?
+            .unwrap()
+            .checkout("other", None, false)
+            .is_err()
+    );
+    drop(owner);
+    Ok(())
+}
+
+#[test]
 fn concurrent_saves_and_rollback() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let p = Project::open(temp.path())?;
@@ -58,6 +155,15 @@ fn concurrent_saves_and_rollback() -> Result<()> {
             .is_err()
     );
     assert!(p.resolve_source("s1", Some("shots/s2/one.blend")).is_err());
+    let checkout = Scene::find(&new)?
+        .unwrap()
+        .checkout("author", None, false)?;
+    assert!(
+        p.resolve_source("s1", Some("shots/s1/one.blend"))
+            .unwrap_err()
+            .is::<ba_edit::lineage::CheckedOut>()
+    );
+    drop(checkout);
     assert_eq!(
         p.resolve_source("s1", Some("shots/s1/one.blend"))?["canonical_path"],
         json!(old)

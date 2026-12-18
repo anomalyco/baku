@@ -15,6 +15,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+mod lease;
+pub use lease::{CheckedOut, EditLease};
+use std::sync::Arc;
+
 const LIMIT: usize = 16 << 20;
 const INDEX: &str = ".baku-edit/lineage.json";
 
@@ -438,27 +442,71 @@ impl Dependencies {
     }
 }
 
+fn project_root(root: &Path) -> Result<Option<(Project, PathBuf, Value)>> {
+    let doc = if root.join("project.json").is_file() {
+        "project.json"
+    } else {
+        "edit/project.json"
+    };
+    if root.join(doc).is_file() {
+        let project = Project::open(root)?;
+        checked(&project, doc)?;
+        let bytes = project.read_scoped(doc, LIMIT)?;
+        if let Ok(head) = serde_json::from_slice::<Value>(&bytes)
+            && (head["schema"] == PROJECT_SCHEMA || head["schema"] == SCHEMA)
+        {
+            return Ok(Some((project, root.into(), head)));
+        }
+        ensure!(
+            !project.state.join("lineage.json").try_exists()?,
+            "invalid tracked edit project"
+        );
+    }
+    Ok(None)
+}
+
 fn project_at(path: &Path) -> Result<Option<(Project, PathBuf, Value)>> {
+    // A project inside a shot (or reached through a linked shots/ directory)
+    // cannot shadow the owning project's pins or bypass its scoped checks.
+    for dir in path.ancestors().skip(1) {
+        if dir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("shots"))
+            && let Some(root) = dir.parent()
+            && let Some(project) = project_root(root)?
+        {
+            return Ok(Some(project));
+        }
+    }
     for root in path.ancestors().skip(1) {
-        let doc = root.join("project.json");
-        if doc.is_file() {
-            let project = Project::open(root)?;
-            let bytes = project.read_scoped("project.json", LIMIT)?;
-            if let Ok(head) = serde_json::from_slice::<Value>(&bytes)
-                && (head["schema"] == PROJECT_SCHEMA || head["schema"] == SCHEMA)
-            {
-                return Ok(Some((project, root.into(), head)));
-            }
-            ensure!(
-                !project.state.join("lineage.json").try_exists()?,
-                "invalid tracked edit project"
-            );
+        if let Some(project) = project_root(root)? {
+            return Ok(Some(project));
         }
         if root.join(".git").exists() {
             break;
         }
     }
     Ok(None)
+}
+
+// Keep source names, scoped reads and lineage anchored to the common ancestor.
+// Only timeline operations use the narrower edit/ directory.
+fn document_project(p: &Project) -> Result<Project> {
+    if p.root.join("project.json").is_file() {
+        return Ok(p.clone());
+    }
+    Project::open(checked(p, "edit/project.json")?)
+}
+
+/// Default CLI verify/resolve from the common root of a sibling layout.
+pub fn edit_directory(root: &Path) -> Result<PathBuf> {
+    if !root.join("project.json").is_file()
+        && root.join("edit/project.json").is_file()
+        && let Some((p, _, _)) = project_root(root)?
+    {
+        return Ok(document_project(&p)?.root);
+    }
+    Ok(root.into())
 }
 
 /// Script file writes cannot impersonate a save or a project commit.
@@ -489,7 +537,8 @@ fn shot_id(p: &Project, head: &Value, name: &str) -> Result<Option<String>> {
     if !file.to_ascii_lowercase().ends_with(".blend") {
         return Ok(None);
     }
-    if let ["shots", shot, ..] = dirs
+    if let [folder, shot, ..] = dirs
+        && folder.eq_ignore_ascii_case("shots")
         && component(shot)
         && !shot.starts_with('.')
     {
@@ -507,7 +556,11 @@ fn shot_id(p: &Project, head: &Value, name: &str) -> Result<Option<String>> {
             .as_array()
             .is_some_and(|clips| clips.iter().any(|c| c["id"] == candidate))
         || (head["schema"] == PROJECT_SCHEMA
-            && p.inspect()?.clips.iter().any(|c| c.id == candidate))
+            && document_project(p)?
+                .inspect()?
+                .clips
+                .iter()
+                .any(|c| c.id == candidate))
     {
         return Ok(Some(candidate.into()));
     }
@@ -532,7 +585,27 @@ impl Scene {
             return Ok(None);
         }
         let path = std::path::absolute(path)?;
-        let Some((project, root, head)) = project_at(&path)? else {
+        if let Some(scene) = Self::at(&path)? {
+            return Ok(Some(scene));
+        }
+        // An alias outside a project can point into one. Resolve an existing
+        // ancestor also for a Save As whose final component doesn't exist yet.
+        if let Some((ancestor, real)) = path
+            .ancestors()
+            .find_map(|p| p.canonicalize().ok().map(|real| (p, real)))
+            && ancestor != real
+        {
+            return if ancestor == path {
+                Self::at(&real)
+            } else {
+                Self::at(&real.join(path.strip_prefix(ancestor)?))
+            };
+        }
+        Ok(None)
+    }
+
+    fn at(path: &Path) -> Result<Option<Self>> {
+        let Some((project, root, head)) = project_at(path)? else {
             return Ok(None);
         };
         let name = relative(path.strip_prefix(root)?)?;
@@ -578,10 +651,16 @@ impl Scene {
         if location.is_none() && path.components().count() == 1 && active.is_file() {
             location = project_at(&std::path::absolute(active)?)?;
         }
-        let Some((project, _, head)) = location else {
+        let Some((mut project, _, head)) = location else {
             return Ok(None);
         };
-        let index = read(&project)?;
+        let mut index = read(&project)?;
+        if !index.contains_key(id)
+            && let Some(sibling) = project.sibling_sources()?
+        {
+            index = read(&sibling)?;
+            project = sibling;
+        }
         let Some(slot) = index.get(id) else {
             return Ok(None);
         };
@@ -600,7 +679,18 @@ impl Scene {
 
     /// Hold across a save and its publication, never across GPU work.
     pub fn begin_save(self, origin: &Path, loaded: Option<&str>) -> Result<Save> {
+        self.begin_save_for(origin, loaded, "save", None)
+    }
+
+    pub fn begin_save_for(
+        self,
+        origin: &Path,
+        loaded: Option<&str>,
+        session: &str,
+        current: Option<&Arc<EditLease>>,
+    ) -> Result<Save> {
         let lease = lock(&self.project)?;
+        let checkout = self.reserve(session, current)?;
         let index = read(&self.project)?;
         let dest = checked(&self.project, &self.name)?;
         if let Some(slot) = index.get(&self.shot) {
@@ -628,6 +718,7 @@ impl Scene {
             );
         }
         Ok(Save {
+            checkout,
             scene: self,
             index,
             _lease: lease,
@@ -636,11 +727,10 @@ impl Scene {
 
     pub fn check(&self, loaded: Option<&str>, live: Option<&Inputs>) -> Result<Value> {
         let _guard = lock(&self.project)?;
-        self.inspect(loaded, live)
+        self.inspect(&read(&self.project)?, loaded, live)
     }
 
-    fn inspect(&self, loaded: Option<&str>, live: Option<&Inputs>) -> Result<Value> {
-        let index = read(&self.project)?;
+    fn inspect(&self, index: &Index, loaded: Option<&str>, live: Option<&Inputs>) -> Result<Value> {
         let actual = digest(&self.project, &self.name)?;
         let mut result = json!({"shot":self.shot,"blake3":actual});
         let slot = index.get(&self.shot);
@@ -663,7 +753,7 @@ impl Scene {
                 None
             };
             if let Some(reason) = reason {
-                result["stale_scene"] = json!({"shot":self.shot,"opened":self.path(),"canonical":canonical,"reason":reason,"fix_hint":format!("Open {} with session.open --path {} before editing or rendering.",canonical.display(),self.shot)});
+                result["stale_scene"] = json!({"shot":self.shot,"opened":self.path(),"canonical":canonical,"reason":reason,"fix_hint":format!("Comparison only. Reopen {} with session.open --path {} before editing.",canonical.display(),self.shot)});
                 ensure!(
                     !self.by_id,
                     "canonical source changed: {}; restore the verified file",
@@ -825,6 +915,7 @@ impl Scene {
 }
 
 pub struct Save {
+    pub checkout: Arc<EditLease>,
     scene: Scene,
     index: Index,
     _lease: File,
@@ -914,18 +1005,47 @@ impl Save {
     }
     pub fn publish_as(mut self, inputs: &Inputs, copy: bool) -> Result<Value> {
         self.scene.record(&mut self.index, inputs, copy)?;
-        self.scene.inspect(None, None)
+        self.scene.inspect(&self.index, None, None)
     }
 }
 
 impl Project {
+    fn sibling_sources(&self) -> Result<Option<Project>> {
+        // A broker binding must never broaden its registered scope.
+        if self.read_limit != u64::MAX || !self.root.ends_with("edit") {
+            return Ok(None);
+        }
+        let Some(parent) = self.root.parent() else {
+            return Ok(None);
+        };
+        if parent.join("project.json").is_file() || !parent.join(INDEX).try_exists()? {
+            return Ok(None);
+        }
+        if let Some((p, _, _)) = project_root(parent)?
+            && document_project(&p)?.root == self.root
+        {
+            return Ok(Some(p));
+        }
+        Ok(None)
+    }
+
     pub fn resolve_source(&self, id: &str, source: Option<&str>) -> Result<Value> {
+        if !read(self)?.contains_key(id)
+            && let Some(p) = self.sibling_sources()?
+        {
+            return p.resolve_local_source(id, source);
+        }
+        self.resolve_local_source(id, source)
+    }
+
+    fn resolve_local_source(&self, id: &str, source: Option<&str>) -> Result<Value> {
         let _guard = lock(self)?;
         let mut index = read(self)?;
         let slot = index
             .get_mut(id)
             .context("no recorded scene for this shot")?;
-        let head: Value = serde_json::from_slice(&self.read_scoped("project.json", LIMIT)?)?;
+        let head: Value =
+            serde_json::from_slice(&document_project(self)?.read_scoped("project.json", LIMIT)?)?;
         let name = source.unwrap_or(&slot.current.path);
         checked(self, name)?;
         ensure!(
@@ -946,6 +1066,8 @@ impl Project {
         if let Some(name) = source
             && name != slot.current.path
         {
+            let scene = Scene::new(self.clone(), head, id.into(), name.into(), false)?;
+            let _checkout = scene.reserve("ba edit resolve", None)?;
             let prior = slot.history.remove(name).context("unknown source")?;
             let old = std::mem::replace(&mut slot.current, prior);
             slot.history.insert(old.path.clone(), old);
@@ -955,6 +1077,16 @@ impl Project {
     }
 
     pub fn source_report(&self) -> Result<Value> {
+        let (mut count, mut issues) = self.local_report()?;
+        if let Some(p) = self.sibling_sources()? {
+            let (n, other) = p.local_report()?;
+            count += n;
+            issues.extend(other);
+        }
+        Ok(json!({"shots_checked":count,"source_warnings":issues}))
+    }
+
+    fn local_report(&self) -> Result<(usize, Vec<Value>)> {
         let _guard = checked(self, INDEX)?
             .try_exists()?
             .then(|| lock(self))
@@ -981,6 +1113,6 @@ impl Project {
                 issues
             })
             .collect();
-        Ok(json!({"shots_checked":index.len(),"source_warnings":issues}))
+        Ok((index.len(), issues))
     }
 }

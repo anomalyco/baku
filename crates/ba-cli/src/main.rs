@@ -175,10 +175,9 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         && !id.starts_with(['~', '/'])
         && !std::path::Path::new(id).is_absolute()
         && let Ok(path) = std::path::absolute(id)
-        && path
-            .ancestors()
-            .skip(1)
-            .any(|dir| dir.join("project.json").is_file())
+        && path.ancestors().skip(1).any(|dir| {
+            dir.join("project.json").is_file() || dir.join("edit/project.json").is_file()
+        })
     {
         params["path"] = Value::String(path.to_string_lossy().into_owned());
     }

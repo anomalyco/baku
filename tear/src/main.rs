@@ -20,6 +20,7 @@ mod freestyle;
 mod frontdoors;
 mod harness;
 mod jobs;
+mod leases;
 mod lifecycle;
 mod lint;
 mod model;
@@ -41,6 +42,7 @@ fn tests() -> Vec<Box<dyn tear_host::ErasedTest>> {
     tests.extend(script::tests());
     tests.extend(snapshots::tests());
     tests.extend(jobs::tests());
+    tests.push(harness::test(leases::Leases));
     tests.extend(pooled::tests());
     tests
 }

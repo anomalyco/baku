@@ -132,8 +132,43 @@ fn lineage_guards_the_author_before_dispatch() {
     let resolved = call("session.open", json!({"path":root.join("s09b")})).unwrap();
     assert_eq!(resolved["resolved_shot"], "s09b");
     assert_eq!(resolved["canonical_path"], json!(new));
+    let pinned = std::fs::read(root.join(".baku-edit/lineage.json")).unwrap();
+    let original = std::fs::read(&new).unwrap();
+    let blocked = root.join("shots/s09b/blocked.blend");
+    let review = call("session.open", json!({"path":new,"read_only":true})).unwrap();
+    assert_eq!(review["read_only"], true);
+    assert!(call("session.save", json!({"path":new})).is_err());
+    let post = call(
+        "script.run",
+        json!({"code":"C.scene.frame_end=5","post":{"save":blocked}}),
+    )
+    .unwrap();
+    assert_eq!(post["post"]["error"]["failed"], "save");
+    assert_eq!(post["post"]["error"]["code"], "INVALID_STATE");
+    assert!(call("script.run",json!({"code":"bpy.ops.wm.save_as_mainfile({filepath:params.dest})","params":{"dest":new}})).is_err());
+    assert!(
+        call(
+            "script.run",
+            json!({"code":"await ba.session.reset({}); throw new Error('abort')"})
+        )
+        .is_err()
+    );
+    assert_eq!(call("session.info", json!({})).unwrap()["read_only"], true);
+    assert!(call("session.save", json!({"path":blocked})).is_err());
+    assert!(!blocked.exists());
+    assert_eq!(std::fs::read(&new).unwrap(), original);
+    assert_eq!(
+        std::fs::read(root.join(".baku-edit/lineage.json")).unwrap(),
+        pinned
+    );
     let opened = call("session.open", json!({"path":old})).unwrap();
     assert_eq!(opened["stale_scene"]["canonical"], json!(new));
+    assert!(
+        call("session.save", json!({"path":blocked}))
+            .unwrap_err()
+            .message
+            .contains("stale scene")
+    );
     let params =
         json!({"frames":[1,2],"tile_width":64,"tile_height":36,"path":root.join("sheet.png")});
     let sheet = call("render.contact_sheet", params.clone()).unwrap();
@@ -146,6 +181,10 @@ fn lineage_guards_the_author_before_dispatch() {
         "{sheet}"
     );
     assert_eq!(sheet["stale_scene"], opened["stale_scene"]);
+    assert_eq!(
+        std::fs::read(root.join(".baku-edit/lineage.json")).unwrap(),
+        pinned
+    );
     let file = root.join("project.json");
     let mut doc: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     doc["canonical_lock"] = json!(true);
@@ -184,6 +223,14 @@ fn lineage_guards_the_author_before_dispatch() {
         json!({"code":"await ba.session.reset({}); throw new Error('rollback');"}),
     );
     assert!(aborted.is_err());
+    let scene = ba_edit::lineage::Scene::find(&new).unwrap().unwrap();
+    assert!(
+        scene
+            .begin_save(&new, None)
+            .err()
+            .unwrap()
+            .is::<ba_edit::lineage::CheckedOut>()
+    );
     let restored = call(
         "render.frame",
         json!({"path":root.join("restored.png"),"device":"CPU"}),
@@ -210,6 +257,21 @@ fn lineage_auto_bake_and_blocking_presets() {
     if !crate::support::in_fresh_process() {
         return;
     }
+    verify_auto_bake(false);
+}
+
+#[cfg(feature = "farm")]
+#[test]
+#[ignore = "needs a GPU for the native WGSL solver and blocking previews"]
+fn lineage_auto_bake_with_sibling_edit() {
+    if !crate::support::in_fresh_process() {
+        return;
+    }
+    verify_auto_bake(true);
+}
+
+#[cfg(feature = "farm")]
+fn verify_auto_bake(sibling: bool) {
     let eng = BlenderEngine::init_default(true).unwrap();
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
@@ -224,9 +286,15 @@ fn lineage_auto_bake_and_blocking_presets() {
             .unwrap_or_else(|e| panic!("{name} {e:?}"))
     };
     let dir = tempfile::tempdir().unwrap();
-    let p = ba_edit::Project::open(dir.path()).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let project = if sibling {
+        root.join("edit")
+    } else {
+        root.clone()
+    };
+    std::fs::create_dir_all(&project).unwrap();
+    let p = ba_edit::Project::open(project).unwrap();
     p.init(ba_edit::Timeline::default()).unwrap();
-    let root = p.directory();
     let cache = root.join("shots/s12/blood");
     std::fs::create_dir_all(&cache).unwrap();
     let recipe = json!({"scenario":"blood_spray","preset":"blood","resolution":[32,32,32],"allow_coarse":true,"layers":["liquid"]});

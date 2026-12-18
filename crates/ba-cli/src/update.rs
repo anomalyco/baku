@@ -242,6 +242,96 @@ fn add_notes(receipt: &mut Value, entries: Vec<Entry<String>>, notes: bool) {
     }
 }
 
+fn client(options: &Options) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    // A channel switch checks the target manifest on behalf of the running build.
+    let installed = receipt(installed_prefix().as_deref().unwrap_or(&options.prefix))
+        .ok()
+        .flatten();
+    let channel = installed
+        .as_ref()
+        .and_then(|r| r["channel"].as_str())
+        .filter(|s| matches!(*s, "stable" | "dev"))
+        .unwrap_or(&options.channel);
+    ureq::Agent::config_builder()
+        .user_agent(format!("baku/{channel}/{}/cli", env!("BA_BUILD_VERSION")))
+        .https_only(true)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(900)))
+}
+
+#[test]
+fn check_sends_release_identity() -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    let valid = regex_lite::Regex::new(r"^v?\d+(?:\.\d+)+(?:[-+._][A-Za-z0-9._+-]+)?$")?;
+    let version = env!("BA_BUILD_VERSION");
+    assert!(valid.is_match(version));
+    let dir = tempfile::tempdir()?;
+    for (channel, running) in [("dev", "dev"), ("stable", "stable"), ("stable", "dev")] {
+        if running != channel {
+            fs::write(
+                dir.path().join("install.json"),
+                serde_json::to_vec(&json!({
+                    "app":"baku", "artifact":"cli", "method":"direct", "channel":running
+                }))?,
+            )?;
+        }
+        let opts = Options::parse(
+            &[
+                "--check",
+                "--channel",
+                channel,
+                "--prefix",
+                dir.path().to_str().unwrap(),
+            ]
+            .map(String::from),
+        )?;
+        let http = client(&opts)
+            .https_only(false)
+            .proxy(None)
+            .build()
+            .new_agent();
+        let socket = TcpListener::bind("127.0.0.1:0")?;
+        let address = socket.local_addr()?;
+        let request = std::thread::spawn(move || {
+            let (mut stream, _) = socket.accept().unwrap();
+            let headers: Vec<_> = BufReader::new(&stream)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|s| !s.is_empty())
+                .collect();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+            headers
+        });
+        // Stop after the real check request, at manifest validation.
+        let error = opts
+            .execute(&|path| {
+                Ok(Box::new(
+                    http.get(format!("http://{address}{path}"))
+                        .call()?
+                        .into_body()
+                        .into_reader(),
+                ))
+            })
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Invalid release manifest"),
+            "{error:#}"
+        );
+        let headers = request.join().unwrap();
+        assert!(headers[0].contains(&format!("/release/baku/cli/{channel}.json")));
+        assert!(headers.iter().any(|line| {
+            line.split_once(": ").is_some_and(|(key, value)| {
+                key.eq_ignore_ascii_case("user-agent")
+                    && value == format!("baku/{running}/{version}/cli")
+            })
+        }));
+    }
+    Ok(())
+}
+
 pub fn run(globals: &Globals, args: &[String]) -> i32 {
     let options = match Options::parse(args) {
         Ok(options) => options,
@@ -251,12 +341,7 @@ pub fn run(globals: &Globals, args: &[String]) -> i32 {
             return err.exit;
         }
     };
-    let client = ureq::Agent::config_builder()
-        .https_only(true)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(900)))
-        .build()
-        .new_agent();
+    let client = client(&options).build().new_agent();
     let fetch = move |path: &str| -> Result<Box<dyn Read>> {
         let response = client
             .get(format!("https://anoma.ly{path}"))

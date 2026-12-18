@@ -4,7 +4,7 @@ use super::{
     asset::{Handles, rna::R},
     fluid_gpu::playback,
 };
-use crate::CommandContext;
+use crate::{CommandContext, state::SceneAccess};
 use ba_edit::lineage::{Fluid, Inputs, Save, Scene};
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Value, json};
@@ -183,15 +183,61 @@ fn enforce(scene: &Scene, report: &Value, render: Option<BakePolicy>) -> Result<
     Ok(())
 }
 
-pub(super) fn open(ctx: &CommandContext<'_>, path: &str) -> Result<(String, Value), CommandError> {
+fn checkout_error(err: anyhow::Error) -> CommandError {
+    if let Some(owner) = err.downcast_ref::<ba_edit::lineage::CheckedOut>() {
+        return CommandError::new(
+            ErrorCode::InvalidState,
+            format!("SCENE_CHECKED_OUT: {owner}"),
+        )
+        .with_hint(owner.to_string())
+        .with_details(owner.0.clone());
+    }
+    error(err)
+}
+
+pub(super) fn open(
+    ctx: &CommandContext<'_>,
+    path: &str,
+    read_only: bool,
+) -> Result<(String, Value, SceneAccess), CommandError> {
+    let read_only = read_only || ctx.state.render_replica;
     let Some(scene) =
         Scene::open(Path::new(path), Path::new(&ctx.engine.file_path())).map_err(error)?
     else {
-        return Ok((path.into(), Value::Null));
+        let report = if read_only {
+            json!({"read_only":true})
+        } else {
+            Value::Null
+        };
+        return Ok((
+            path.into(),
+            report,
+            SceneAccess {
+                read_only,
+                ..Default::default()
+            },
+        ));
     };
-    let report = scene.check(None, None).map_err(error)?;
+    let (report, lease) = scene
+        .checkout(
+            &ctx.state.session_id,
+            ctx.state.access.lease.as_ref(),
+            read_only,
+        )
+        .map_err(checkout_error)?;
     enforce(&scene, &report, None)?;
-    Ok((ba_supervisor::paths::display_path(&scene.path()), report))
+    let access = SceneAccess {
+        lease,
+        read_only: report["read_only"] == true,
+        stale: report["stale_scene"]["canonical"]
+            .as_str()
+            .map(PathBuf::from),
+    };
+    Ok((
+        ba_supervisor::paths::display_path(&scene.path()),
+        report,
+        access,
+    ))
 }
 
 pub(super) fn loaded(ctx: &mut CommandContext<'_>, report: &Value) {
@@ -218,6 +264,15 @@ pub(super) fn before_save(
     ctx: &CommandContext<'_>,
     path: &Path,
 ) -> Result<Option<(Save, PathBuf)>, CommandError> {
+    if let Some(canonical) = &ctx.state.access.stale {
+        return Err(error(format!(
+            "stale scene: reopen {} before saving",
+            canonical.display()
+        )));
+    }
+    if ctx.state.access.read_only {
+        return Err(error("read_only session: reopen for editing before saving"));
+    }
     if ctx.state.staging_save {
         return Ok(None);
     }
@@ -226,7 +281,14 @@ pub(super) fn before_save(
     };
     let dest = scene.path();
     let (origin, hash) = active(ctx);
-    let save = scene.begin_save(&origin, hash.as_deref()).map_err(error)?;
+    let save = scene
+        .begin_save_for(
+            &origin,
+            hash.as_deref(),
+            &ctx.state.session_id,
+            ctx.state.access.lease.as_ref(),
+        )
+        .map_err(checkout_error)?;
     save.validate(&inputs(&dest, None).map_err(error)?)
         .map_err(error)?;
     Ok(Some((save, dest)))
@@ -239,13 +301,17 @@ pub(super) fn saved(
     result: &mut Value,
 ) {
     let Some((save, path)) = save else {
-        if !copy {
+        if !copy && !ctx.state.staging_save {
             ctx.state.loaded_source = None;
+            ctx.state.access = SceneAccess::default();
         }
         return;
     };
     // The .blend is already committed. Never report the save itself as
     // rolled back if publishing the independent sidecar failed.
+    if !copy {
+        ctx.state.access.lease = Some(save.checkout.clone());
+    }
     match inputs(&path, None)
         .and_then(|refs| save.publish_as(&refs, copy).map_err(|e| format!("{e:#}")))
     {
@@ -263,6 +329,7 @@ pub(super) fn saved(
 }
 
 pub(super) struct Render {
+    read_only: bool,
     policy: BakePolicy,
     scene: Scene,
     inputs: Inputs,
@@ -294,6 +361,7 @@ impl Render {
         }
         enforce(&scene, &report, None)?;
         if policy == BakePolicy::Automatic
+            && !ctx.state.access.read_only
             && report.get("stale_scene").is_none()
             && let Some(warnings) = report["source_warnings"].as_array()
             && !warnings.iter().any(|w| {
@@ -363,6 +431,7 @@ impl Render {
         }
         enforce(&scene, &report, Some(policy))?;
         Ok(Some(Self {
+            read_only: ctx.state.access.read_only,
             policy,
             scene,
             inputs,
@@ -372,7 +441,7 @@ impl Render {
 
     pub(super) fn finish(self, result: &mut Value) -> Result<(), CommandError> {
         let hash = self.report["blake3"].as_str().unwrap_or_default();
-        if self.report.get("stale_scene").is_none() {
+        if !self.read_only && self.report.get("stale_scene").is_none() {
             self.scene.rendered(&self.inputs, hash).map_err(error)?;
         }
         let current = self

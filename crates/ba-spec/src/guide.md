@@ -65,7 +65,7 @@ The loop
      (bake.physics {kind:"CLOTH"}) and ba fluid presets. Never hand-build complex anatomy,
      footwear, tailored garments or fluids with JS vertex math.
   2. Open once: session.open {path} or session.reset {width,height,fps}. Old references go stale.
-     In an edit project, use ba session.open --path SHOT_ID (e.g. s09b). Saves and renders track shots/SHOT_ID/*.blend automatically.
+     Run ba edit init at the project root (project.json), with shots/<id>/ and assets/ below it. Open by ID (ba session.open --path s09b); use read_only: true for parallel inspection or old-take A/B renders.
      ba edit verify checks scenes, rigs and .bfluid frames. For fluid shots just render (scene/Cycles or EEVEE): missing frames rebuild from the pinned recipe.
      Wireframe/workbench are blocking checks only: no auto-bake unless auto_bake:true. BAKU_NO_AUTO_BAKE=1 pauses solves.
      If stale_scene appears, reopen by ID; never guess from filenames or dates. canonical_lock:true in project.json rejects stale opens and renders.

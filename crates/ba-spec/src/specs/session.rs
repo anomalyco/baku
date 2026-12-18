@@ -215,6 +215,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "minLength": 1, "description": "Absolute path to a .blend file; relative paths resolve against the daemon's working directory."},
+                    "read_only": {"type": "boolean", "default": false, "description": "Inspect or render concurrently without taking the shot's edit lease. Saves are refused; superseded takes open this way automatically."},
                     "offline_assets":{"type":"boolean","description":"Only resolve extension assets from the local project or user cache."},
                     "no_default_extensions":{"type":"boolean","description":"Exclude bundled extensions in registered scripts."},
                     "disable_extension":{"type":"array","items":{"type":"string"},"description":"Extension IDs excluded in registered scripts."},

@@ -5,6 +5,8 @@ description: Drive headless Blender 5.3 with Baku (the `ba` CLI). Open a .blend 
 
 # Baku
 
+Run `ba edit init` at the project root (`project.json`), with `shots/<id>/` and `assets/` below it. Open by ID (`ba session.open --path s09b`); use `read_only: true` for parallel inspection or old-take A/B renders.
+
 **Two or more independent shots or fixes? Start them together.** Seed the board once, then dispatch the ready work immediately. Tasks coordinate workers; they don't launch them.
 ```sh
 printf '%s' '[{"title":"Sleeve clip","to":"pose"},{"title":"Floor glare","to":"look"}]' | ba tasks add-batch --as lead

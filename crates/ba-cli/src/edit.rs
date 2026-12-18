@@ -220,6 +220,11 @@ fn request(tokens: &[String]) -> Result<Option<(PathBuf, Value)>, CliError> {
     if let Some(name) = flags.keys().next() {
         return Err(bad(format!("unknown flag '--{name}'")));
     }
+    let project = if matches!(action.as_str(), "verify" | "resolve") {
+        ba_edit::lineage::edit_directory(&project).map_err(failure)?
+    } else {
+        project
+    };
     Ok(Some((project, input)))
 }
 fn compact(value: Value) -> Value {

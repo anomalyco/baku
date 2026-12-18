@@ -58,6 +58,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 semver = "1"
 
 [dev-dependencies]
+regex-lite = "0.1"
 ba-test-support = { path = "../ba-test-support" }
 libc = { workspace = true }
 image.workspace = true

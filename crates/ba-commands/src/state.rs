@@ -46,7 +46,16 @@ pub(crate) struct LoadedSource {
     pub hash: String,
 }
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct SceneAccess {
+    #[serde(skip)]
+    pub lease: Option<std::sync::Arc<ba_edit::lineage::EditLease>>,
+    pub read_only: bool,
+    pub stale: Option<PathBuf>,
+}
+
 pub struct SessionState {
+    pub(crate) access: SceneAccess,
     /// Render replicas publish files; the submitting session owns edit commits.
     pub render_replica: bool,
     pub(crate) loaded_source: Option<LoadedSource>,
@@ -128,6 +137,7 @@ impl SessionState {
         Self {
             session_id,
             render_replica: false,
+            access: SceneAccess::default(),
             loaded_source: None,
             staging_save: false,
             started_at: Instant::now(),

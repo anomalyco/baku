@@ -175,6 +175,9 @@ fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
     if let Some(cache) = CACHE_FALLBACK.get() {
         info["gpu"]["cache_fallback"] = cache.clone();
     }
+    if ctx.state.access.read_only {
+        info["read_only"] = json!(true);
+    }
     if let Some(err) = ctx.state.inputs.inspection_error() {
         info["gpu"]["input_error"] = json!(err);
     }
@@ -324,6 +327,7 @@ fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
         .file_reset(reset.width, reset.height, reset.samples, reset.fps)
         .map_err(map_shim_err)?;
     ctx.state.loaded_source = None;
+    ctx.state.access = Default::default();
     init_scene_device(ctx.engine, ctx.config)?;
     if reset.clear_snapshots {
         ctx.state.clear_snapshots();
@@ -380,7 +384,7 @@ fn live_object_count(ctx: &CommandContext<'_>) -> Result<usize, CommandError> {
 fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     // Already home-expanded by HandlerRegistry::dispatch.
     let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let (resolved, report) = super::source::open(ctx, path)?;
+    let (resolved, report, access) = super::source::open(ctx, path, params["read_only"] == true)?;
     let path = resolved.as_str();
     let run_scripts = params
         .get("run_scripts")
@@ -463,8 +467,10 @@ fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
     ctx.engine.freestyle_set_allow_scripts(run_scripts);
     let mut result = json!({"path": path, "object_count": objects, "dirty": false});
     super::source::attach(&mut result, report);
+    let old_access = std::mem::replace(&mut ctx.state.access, access);
+    let old_source = ctx.state.loaded_source.take();
+    super::source::loaded(ctx, &result);
     let Some(prior) = prior else {
-        super::source::loaded(ctx, &result);
         // A plain open: the file is loaded, nothing ran, and the session is clean.
         crate::set_dirty_override(Some(false));
         return Ok(result);
@@ -483,11 +489,21 @@ fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
             result["object_count"] = json!(object_count);
             result["filepath"] = json!((!filepath.is_empty()).then_some(filepath));
             result["dirty"] = json!(dirty);
-            super::source::loaded(ctx, &result);
             crate::set_dirty_override(Some(dirty));
             Ok(result)
         }
-        Err(error) => Err(rollback_open(ctx, prior, error, &result)),
+        Err(error) => {
+            let error = rollback_open(ctx, prior, error, &result);
+            if error
+                .details
+                .as_ref()
+                .is_some_and(|d| d["rolled_back"] == true)
+            {
+                ctx.state.access = old_access;
+                ctx.state.loaded_source = old_source;
+            }
+            Err(error)
+        }
     }
 }
 
@@ -738,6 +754,7 @@ fn reopen_loss_issues(ctx: &CommandContext<'_>) -> Vec<Value> {
 }
 fn handle_shutdown(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, CommandError> {
     ctx.state.shutdown_requested = true;
+    ctx.state.access.lease = None;
     Ok(json!({"bye": true, "session_id": ctx.state.session_id, "pid": std::process::id()}))
 }
 

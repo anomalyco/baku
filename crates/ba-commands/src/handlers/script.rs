@@ -608,7 +608,7 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
             };
             ctx.state.staging_save = false;
             let mut value = published?;
-            if key == "save" {
+            if key == "save" && save.is_some() {
                 super::source::saved(ctx, save, false, &mut value);
             }
             Ok(value)
@@ -1949,6 +1949,7 @@ if (ba.mesh && ba.mesh.from_buffers) {
         prerun: Option<std::path::PathBuf>,
         prerun_filepath: Option<String>,
         prerun_source: Option<crate::state::LoadedSource>,
+        prerun_access: crate::state::SceneAccess,
         prerun_dirty: Option<bool>,
         prerun_inputs: Option<crate::render_inputs::InputSnapshot>,
         /// The scene's Freestyle trust before the run: a rollback restores the scene's own
@@ -2082,6 +2083,7 @@ if (ba.mesh && ba.mesh.from_buffers) {
             run.prerun = Some(path);
             run.prerun_filepath = Some(ctx.engine.file_path());
             run.prerun_source = ctx.state.loaded_source.clone();
+            run.prerun_access = ctx.state.access.clone();
             run.prerun_dirty = Some(ctx.state.dirty);
             run.prerun_trust = Some(ctx.state.freestyle_scripts_trusted);
         }
@@ -2328,6 +2330,7 @@ if (ba.mesh && ba.mesh.from_buffers) {
                         failures.push(err.message);
                     }
                     ctx.state.loaded_source = run.prerun_source.take();
+                    ctx.state.access = std::mem::take(&mut run.prerun_access);
                     if let Some(inputs) = run.prerun_inputs.take() {
                         match inputs.restore() {
                             Ok(restored) => ctx.state.inputs = restored,
@@ -6561,6 +6564,11 @@ if (ba.mesh && ba.mesh.from_buffers) {
             canonical.as_str(),
             "wm.open_mainfile" | "wm.save_mainfile" | "wm.save_as_mainfile"
         ) {
+            if ctx.state.access.read_only || ctx.state.loaded_source.is_some() {
+                return Err(crate::handlers::source::error(
+                    "Use ba.session.open or ba.session.save for a tracked or read_only scene.",
+                ));
+            }
             let path = args["filepath"]
                 .as_str()
                 .map(str::to_owned)

@@ -517,6 +517,7 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
                 "auto_bake",
             ],
             "session.open" => &[
+                "read_only",
                 "no_default_extensions",
                 "disable_extension",
                 "offline_assets",
