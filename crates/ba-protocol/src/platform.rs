@@ -53,6 +53,23 @@ fn env_path(name: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+thread_local! {
+    static SESSION_RUNTIME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// An embedded daemon may be given a root independently of the process
+/// environment. Scope it to its actor thread; subprocesses receive the
+/// resolved root explicitly. Nested callers and unwinding restore the caller.
+pub fn with_runtime_dir<T>(root: &Path, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SESSION_RUNTIME.set(self.0.take());
+        }
+    }
+    let _restore = Restore(SESSION_RUNTIME.replace(Some(root.to_path_buf())));
+    run()
+}
 /// The runtime folder: every session's record, life lock, socket and log, and the scratch folder.
 ///
 /// BAKU_RUNTIME_DIR, then the runtime subdirectory of an explicit BAKU_STATE_DIR, else `~/.baku` on every OS: one folder
@@ -61,6 +78,9 @@ fn env_path(name: &str) -> Option<PathBuf> {
 /// logout do). Session liveness is a kernel lock on a file there, so it must be on a local
 /// filesystem.
 pub fn runtime_dir() -> PathBuf {
+    if let Some(root) = SESSION_RUNTIME.with_borrow(Clone::clone) {
+        return root;
+    }
     if let Some(dir) = non_empty(std::env::var_os(ENV_RUNTIME_DIR)) {
         let dir = PathBuf::from(dir);
         return std::path::absolute(&dir).unwrap_or(dir);
@@ -115,7 +135,8 @@ pub fn config_dir() -> PathBuf {
 /// `%LOCALAPPDATA%\baku`. Falls back to the temp dir when no home is known.
 pub fn state_dir() -> PathBuf {
     if let Some(dir) = non_empty(std::env::var_os(ENV_STATE_DIR)) {
-        return PathBuf::from(dir);
+        let dir = PathBuf::from(dir);
+        return std::path::absolute(&dir).unwrap_or(dir);
     }
     if let Some(dir) = env_path("XDG_STATE_HOME") {
         return dir.join("baku");

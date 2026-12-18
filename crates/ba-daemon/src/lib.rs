@@ -378,6 +378,16 @@ pub fn serve_with_setup(
     park_on_idle: bool,
     setup: impl FnOnce(&Path),
 ) -> Result<(), String> {
+    ba_protocol::platform::with_runtime_dir(&opts.runtime_root.clone(), || {
+        serve_in_runtime(opts, park_on_idle, setup)
+    })
+}
+
+fn serve_in_runtime(
+    opts: ServerOptions,
+    park_on_idle: bool,
+    setup: impl FnOnce(&Path),
+) -> Result<(), String> {
     install_build_identity();
     if let Some(path) = &opts.config_path {
         config::set_config_path_override(Some(path.clone()));

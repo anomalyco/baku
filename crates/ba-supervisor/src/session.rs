@@ -929,7 +929,10 @@ impl SessionManager {
         ) {
             // A signal (even SIGTERM with its default disposition) skips
             // Rust destructors. The child has been reaped at this point.
-            crate::residency::reap_waiter(&crate::gpu_slot_prefix(&self.config), child.id());
+            crate::residency::reap_waiter(
+                &crate::paths::gpu_slot_prefix_in(&self.config, &self.runtime_root),
+                child.id(),
+            );
             return Err(error);
         }
         // Reap the daemon when it exits, so a long-lived supervisor (ba mcp) keeps no zombie. Its

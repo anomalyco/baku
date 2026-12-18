@@ -114,7 +114,7 @@ impl Trust {
         Ok(())
     }
 
-    pub(crate) fn host_named(
+    pub fn host_named(
         &mut self,
         worker: EndpointId,
         name: &str,
@@ -173,17 +173,11 @@ impl Trust {
                 .retain(|i| i.worker != peer || i.grant != grant);
             if let Some(p) = state.peers.iter_mut().find(|p| p.id == peer) {
                 p.grants.retain(|id| *id != grant);
-                if p.grants.is_empty() {
-                    p.paired_at = None;
-                    p.routes.clear();
-                    p.revoked_at = Some(super::invite::now_unix());
-                }
             }
             Ok(())
         })?;
-        if !self.admitted(peer) {
-            self.channels.revoke(peer);
-        }
+        // End old streams without telling the remote to erase its pairing or cache.
+        self.channels.disconnect(peer);
         self.prune_names()?;
         Ok(true)
     }
@@ -239,6 +233,78 @@ mod tests {
         secure::write_atomic(base, "other", b"{}")?;
         std::os::unix::fs::symlink(base.join("other"), names.dir.join("sessions.json"))?;
         assert!(names.lookup("shot").is_err());
+        Ok(())
+    }
+    #[test]
+    fn upgrade_and_last_unhost_preserve_pairing_not_authority() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let config = tmp.path().join("config");
+        let names = Names::new(tmp.path(), tmp.path(), &config, &config.join("config.json"));
+        let mut trust = Trust::open(&config, Role::Home)?;
+        let peer = SecretKey::generate().public();
+        let addr =
+            EndpointAddr::from_parts(trust.id(), [TransportAddr::Ip("127.0.0.1:4433".parse()?)]);
+        let legacy = crate::random();
+        let ticket = trust.host(peer, legacy, addr.clone())?.unwrap();
+        trust.redeem(peer, ticket.id, ticket.token)?;
+        let mut trust = trust.with_names(names.clone())?;
+        assert!(!trust.admitted(peer));
+        assert!(!trust.allowed(peer, legacy));
+        for name in ["first", "second"] {
+            assert!(
+                trust
+                    .host_named(peer, name, crate::random(), addr.clone())?
+                    .is_none()
+            );
+            let grant = names.lookup(name)?.unwrap();
+            assert!(trust.allowed(peer, grant));
+            assert!(trust.unhost(peer, name)?);
+            drop(trust);
+            trust = Trust::open(&config, Role::Home)?.with_names(names.clone())?;
+            assert!(!trust.admitted(peer));
+            assert!(!trust.allowed(peer, grant));
+            assert!(names.lookup(name)?.is_none());
+        }
+        assert!(trust.revoke(&peer.to_string())?);
+        assert!(
+            trust
+                .host_named(peer, "third", crate::random(), addr)?
+                .is_some()
+        );
+        assert!(!trust.admitted(peer));
+        Ok(())
+    }
+
+    #[test]
+    fn named_capacity_never_corrupts_a_reopened_pairing() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let config = tmp.path().join("config");
+        let names = Names::new(tmp.path(), tmp.path(), &config, &config.join("config.json"));
+        let mut trust = Trust::open(&config, Role::Home)?.with_names(names.clone())?;
+        let peer = SecretKey::generate().public();
+        let addr =
+            EndpointAddr::from_parts(trust.id(), [TransportAddr::Ip("127.0.0.1:4433".parse()?)]);
+        let invite = trust
+            .host_named(peer, "shot", crate::random(), addr.clone())?
+            .unwrap();
+        trust.redeem(peer, invite.id, invite.token)?;
+        for n in 1..super::super::MAX_GRANTS {
+            trust.host_named(peer, &format!("shot{n}"), crate::random(), addr.clone())?;
+        }
+        assert!(
+            trust
+                .host_named(peer, "over", crate::random(), addr.clone())
+                .is_err()
+        );
+        assert!(names.lookup("over")?.is_none());
+        drop(trust);
+        let mut trust = Trust::open(&config, Role::Home)?.with_names(names.clone())?;
+        assert!(trust.unhost(peer, "shot")?);
+        assert!(
+            trust
+                .host_named(peer, "over", crate::random(), addr)?
+                .is_none()
+        );
         Ok(())
     }
 }

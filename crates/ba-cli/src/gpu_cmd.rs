@@ -8,6 +8,11 @@ fn config() -> Result<BaConfig, CliError> {
     BaConfig::load().map_err(|e| CliError::validation(e.to_string()))
 }
 
+fn prefix(globals: &Globals, cfg: &BaConfig) -> std::path::PathBuf {
+    let root = ba_supervisor::resolve_runtime_root(globals.runtime_dir.as_deref());
+    ba_supervisor::paths::gpu_slot_prefix_in(cfg, &root)
+}
+
 pub fn acquire(globals: &Globals, workload: &str) -> Result<Option<Admission>, CliError> {
     let cfg = config()?;
     if cfg.gpu_slots == 0 {
@@ -26,11 +31,7 @@ pub fn acquire(globals: &Globals, workload: &str) -> Result<Option<Admission>, C
     let request = SlotRequest {
         priority: cfg.gpu_priority_of(&session),
         holder: Some(session.clone()),
-        ..SlotRequest::new(
-            cfg.gpu_slots,
-            cfg.gpu_min_free_mib,
-            ba_supervisor::gpu_slot_prefix(&cfg),
-        )
+        ..SlotRequest::new(cfg.gpu_slots, cfg.gpu_min_free_mib, prefix(globals, &cfg))
     };
     let waiting = |w: gpu_slot::Waiting| {
         let event = json!({
@@ -59,7 +60,7 @@ fn execute(globals: &Globals, args: &[String]) -> Result<i32, CliError> {
     match args {
         [cmd] if cmd == "status" => {
             let cfg = config()?;
-            let prefix = ba_supervisor::gpu_slot_prefix(&cfg);
+            let prefix = prefix(globals, &cfg);
             let slots: Vec<_> = gpu_slot::slot_states(&prefix, cfg.gpu_slots)
                 .into_iter()
                 .map(|slot| {

@@ -581,7 +581,7 @@ fn status_core(runtime_root: &Path, config: &ba_protocol::BaConfig) -> Result<Va
             }))
         })
         .collect();
-    let prefix = crate::gpu_slot_prefix(config);
+    let prefix = crate::paths::gpu_slot_prefix_in(config, runtime_root);
     let slots: Vec<Value> = crate::gpu_slot::slot_states(&prefix, config.gpu_slots)
         .into_iter()
         .map(|slot| {

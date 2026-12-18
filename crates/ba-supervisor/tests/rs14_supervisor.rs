@@ -1092,6 +1092,19 @@ fn session_id_validation() {
 fn runtime_root_is_the_override_as_given_else_one_home_folder() {
     let explicit = ba_test_support::test_root().join("example");
     assert_eq!(resolve_runtime_root(Some(&explicit)), explicit);
+    let config = ba_protocol::BaConfig::default();
+    let before = ba_supervisor::default_gpu_slot_prefix();
+    ba_protocol::platform::with_runtime_dir(&explicit, || {
+        assert_eq!(
+            ba_supervisor::gpu_slot_prefix(&config),
+            explicit.join("gpu-slot")
+        );
+        assert_eq!(
+            ba_supervisor::paths::gpu_slot_prefix_in(&config, &explicit),
+            explicit.join("gpu-slot")
+        );
+    });
+    assert_eq!(ba_supervisor::default_gpu_slot_prefix(), before);
     // Change the environment of a child only: sibling tests are spawning their own daemons.
     const CASE: &str = "BA_TEST_RUNTIME_CASE";
     let home = ba_protocol::platform::home_dir().expect("home");

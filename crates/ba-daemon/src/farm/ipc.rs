@@ -8,7 +8,7 @@ use ba_farm::{
 };
 use ba_protocol::{
     CommandError, ErrorCode,
-    farm::{FarmClient, Outcome, RenderLane, Roster, RunSpec},
+    farm::{FarmClient, Outcome, Product, RenderLane, Roster, RunSpec},
     read_frame_with_limit,
     transport::{self, Stream},
     write_frame_with_limit,
@@ -436,17 +436,17 @@ impl FarmClient for Client {
     }
 
     fn available(&self, session: &str) -> bool {
-        self.ineligible(session).is_none()
+        self.ineligible(session, Product::Tile).is_none()
     }
 
-    fn ineligible(&self, _: &str) -> Option<&'static str> {
+    fn ineligible(&self, _: &str, product: Product) -> Option<&'static str> {
         if !matches!(
             super::names(&self.root).and_then(|n| n.lookup(&self.session)),
             Ok(Some(_))
         ) {
             return Some("session_not_granted");
         }
-        snapshot_ineligible(&self.root)
+        snapshot_ineligible(&self.root, product)
     }
 
     fn local_only(&self, _: &str, reason: &'static str) {
@@ -584,7 +584,7 @@ impl FarmClient for Client {
     }
 }
 
-fn snapshot_ineligible(root: &Path) -> Option<&'static str> {
+fn snapshot_ineligible(root: &Path, product: Product) -> Option<&'static str> {
     let Some(snapshot) = farm::snapshot(root, true) else {
         return Some("broker_offline");
     };
@@ -603,7 +603,9 @@ fn snapshot_ineligible(root: &Path) -> Option<&'static str> {
     {
         match worker["state"].as_str() {
             Some("idle") => return None,
-            Some("warming") if worker["reason"].is_null() => return None,
+            Some("warming") if product == Product::Sequence && worker["reason"].is_null() => {
+                return None;
+            }
             Some("offline") => (),
             _ if worker["reason"] == "no_sandbox" => reason = "no_sandbox",
             _ => reason = "worker_busy",
@@ -619,11 +621,18 @@ fn preflight_distinguishes_grant_broker_and_worker_state() {
         root: root.path().into(),
         session: "film".into(),
     };
-    assert_eq!(client.ineligible("film"), Some("session_not_granted"));
-    assert_eq!(snapshot_ineligible(root.path()), Some("broker_offline"));
+    assert_eq!(
+        client.ineligible("film", Product::Sequence),
+        Some("session_not_granted")
+    );
+    assert_eq!(
+        snapshot_ineligible(root.path(), Product::Sequence),
+        Some("broker_offline")
+    );
     for (state, expected) in [
         ("offline", Some("worker_offline")),
         ("rendering", Some("worker_busy")),
+        ("staging", Some("worker_busy")),
         ("warming", None),
         ("idle", None),
     ] {
@@ -634,7 +643,18 @@ fn preflight_distinguishes_grant_broker_and_worker_state() {
             ]}),
         )
         .unwrap();
-        assert_eq!(snapshot_ineligible(root.path()), expected);
+        assert_eq!(
+            snapshot_ineligible(root.path(), Product::Sequence),
+            expected
+        );
+        assert_eq!(
+            snapshot_ineligible(root.path(), Product::Tile),
+            if state == "warming" {
+                Some("worker_busy")
+            } else {
+                expected
+            }
+        );
     }
 }
 

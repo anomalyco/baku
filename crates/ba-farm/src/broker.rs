@@ -562,11 +562,7 @@ impl Home {
             for run in s.runs.values_mut() {
                 run.release(p.owner);
             }
-            if s.trust.admitted(worker) {
-                p.conn.close(0, b"permissions changed");
-            } else {
-                p.conn.close(2, b"revoked");
-            }
+            p.conn.close(0, b"permissions changed");
         }
         self.0.changed.notify_waiters();
         Ok(true)

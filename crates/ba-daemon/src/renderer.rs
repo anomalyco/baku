@@ -114,9 +114,10 @@ struct Lane {
     log: Option<worker_log::Destination>,
 }
 impl Lane {
-    fn start(logs: &Logs) -> Result<Self, CommandError> {
+    fn start(logs: &Logs, runtime: &std::path::Path) -> Result<Self, CommandError> {
         let mut cmd = Command::new(std::env::current_exe().map_err(failure)?);
-        cmd.env("BAKU_CONFIG", config::config_path());
+        cmd.env("BAKU_CONFIG", config::config_path())
+            .env("BAKU_RUNTIME_DIR", runtime);
         cmd.arg("--render-worker")
             .env_remove("BAKU_TOKEN")
             .env_remove("BAKU_REQUIRE_CHECKPOINT")
@@ -321,6 +322,7 @@ struct Logs {
 }
 
 pub struct Local {
+    runtime: std::path::PathBuf,
     owner: Owner,
     lane: Option<Lane>,
     cycles: String,
@@ -333,6 +335,7 @@ pub struct Local {
 impl Local {
     pub fn new(opts: &crate::ServerOptions) -> Self {
         Self {
+            runtime: opts.runtime_root.clone(),
             owner: Owner {
                 session: opts.session_id.clone(),
                 lock: ba_supervisor::life_lock_path(&opts.runtime_root, &opts.session_id),
@@ -407,7 +410,7 @@ impl RenderExecutor for Local {
                 Err(_) => self.retire(),
             }
         }
-        let mut lane = Lane::start(&self.logs)?;
+        let mut lane = Lane::start(&self.logs, &self.runtime)?;
         match lane.call(
             Request::Start(self.owner.clone(), config.cycles_device.clone()),
             None,

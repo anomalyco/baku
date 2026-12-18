@@ -27,9 +27,15 @@ impl Registry {
         peers.retain(|_, peer| Arc::strong_count(peer) > 1 || peer.route().is_some());
         peers.entry(id).or_default().clone()
     }
+    pub fn disconnect(&self, id: EndpointId) {
+        if let Some(peer) = self.peers.lock().unwrap().remove(&id) {
+            peer.close(false);
+        }
+    }
+
     pub fn revoke(&self, id: EndpointId) {
         if let Some(peer) = self.peers.lock().unwrap().remove(&id) {
-            peer.close();
+            peer.close(true);
         }
     }
 }
@@ -114,7 +120,7 @@ impl ChannelLimiter {
     fn registration(&self, conn: &Connection) -> Result<MutexGuard<'_, Routes>> {
         let routes = self.routes.lock().unwrap();
         if self.revoked() {
-            conn.close(2u32.into(), b"revoked");
+            conn.close(0u32.into(), b"stale route");
             anyhow::bail!("revoked");
         }
         ensure!(live(conn), "connection closed");
@@ -166,7 +172,7 @@ impl ChannelLimiter {
         Ok(())
     }
 
-    fn close(&self) {
+    fn close(&self, revoked: bool) {
         let routes = {
             let mut routes = self.routes.lock().unwrap();
             self.opening.close();
@@ -180,7 +186,11 @@ impl ChannelLimiter {
             .into_iter()
             .flatten()
         {
-            conn.close(2u32.into(), b"revoked");
+            if revoked {
+                conn.close(2u32.into(), b"revoked");
+            } else {
+                conn.close(0u32.into(), b"permissions changed");
+            }
         }
     }
 }
@@ -224,7 +234,7 @@ pub(crate) async fn loopback() -> Result<(iroh::Endpoint, iroh::Endpoint, Connec
 #[tokio::test]
 async fn late_registration_after_revocation_closes_the_dial() -> Result<()> {
     let peer = Arc::new(ChannelLimiter::default());
-    peer.close();
+    peer.close(true);
     for action in ["incoming", "outgoing", "render", "enable"] {
         let (_a, _b, client, server) = loopback().await?;
         let denied = match action {

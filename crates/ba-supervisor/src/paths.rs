@@ -128,9 +128,15 @@ pub fn default_gpu_slot_prefix() -> PathBuf {
 /// The GPU slot lock prefix `config` gives: config.gpu_slot_prefix (`~` expanded), else
 /// [`default_gpu_slot_prefix`].
 pub fn gpu_slot_prefix(config: &ba_protocol::BaConfig) -> PathBuf {
+    gpu_slot_prefix_in(config, &ba_protocol::platform::runtime_dir())
+}
+
+/// Use the effective runtime of an explicit session or CLI --runtime-dir,
+/// even when it differs from the process default.
+pub fn gpu_slot_prefix_in(config: &ba_protocol::BaConfig, runtime: &Path) -> PathBuf {
     match &config.gpu_slot_prefix {
         Some(path) => ba_protocol::platform::expand_home(&path.to_string_lossy()),
-        None => default_gpu_slot_prefix(),
+        None => runtime.join("gpu-slot"),
     }
 }
 

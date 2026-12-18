@@ -232,13 +232,20 @@ async fn extension_session_round_trip() -> Result<()> {
     let inspect = net.bind(SecretKey::from_bytes(&ba_farm::random())).await?;
     let control = net.bind(SecretKey::from_bytes(&ba_farm::random())).await?;
     let config = root.join("baku");
-    let mut home = Trust::open(&config, Role::Home)?;
+    let state = root.join("state");
+    let names = ba_farm::trust::Names::new(
+        &farm::private_dir(&state)?,
+        &rt,
+        &config,
+        &config.join("config.json"),
+    );
+    let mut home = Trust::open(&config, Role::Home)?.with_names(names)?;
     let generation = farm::grant(&rt, SESSION)?;
     let id = home.id();
     for peer in [&inspect, &control] {
         let route = EndpointAddr::new(id).with_ip_addr("127.0.0.1:4433".parse()?);
         let ticket = home
-            .host(peer.id(), generation, route)?
+            .host_named(peer.id(), SESSION, generation, route)?
             .context("missing invite")?;
         home.redeem(peer.id(), ticket.id, ticket.token)?;
     }
@@ -248,7 +255,6 @@ async fn extension_session_round_trip() -> Result<()> {
         config.join("farm-policy.json"),
         json!({"loopback":true,"control_peers":[control.id().to_string()]}).to_string(),
     )?;
-    let state = root.join("state");
     let mut broker = Broker(
         Command::new(BIN)
             .args(["--farm-home", "--resume"])

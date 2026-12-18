@@ -230,7 +230,7 @@ pub trait FarmClient {
 
     /// Cheap eligibility check before exporting a scene. Never starts a broker.
     fn available(&self, session: &str) -> bool;
-    fn ineligible(&self, session: &str) -> Option<&'static str> {
+    fn ineligible(&self, session: &str, _product: Product) -> Option<&'static str> {
         (!self.available(session)).then_some("worker_offline")
     }
     fn local_only(&self, session: &str, reason: &'static str);

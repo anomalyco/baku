@@ -333,7 +333,9 @@ impl Home {
                 profile: cohort.profile,
             };
             let p = s.peers.get_mut(&peer).context("fenced")?;
-            p.state = "warming";
+            // The offer owns this connection until Release. It isn't a
+            // free warming lane while staging or waiting for a reference.
+            p.state = "staging";
             p.reason = None;
             p.refusal = None;
             return Ok(Some(offer));

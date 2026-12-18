@@ -552,8 +552,8 @@ impl Report {
         self.ineligibility.get_or_insert(detail);
     }
 
-    fn ready(&mut self, session: &str) -> bool {
-        if let Some(reason) = render_plan::with_client(|c| c.ineligible(session))
+    fn ready(&mut self, session: &str, product: Product) -> bool {
+        if let Some(reason) = render_plan::with_client(|c| c.ineligible(session, product))
             .unwrap_or(Some("broker_unavailable"))
         {
             self.local(reason, render_plan::local_warning(reason));
@@ -794,7 +794,7 @@ pub(super) fn prepare_sequence(
         }
         worker
     } else {
-        if !ctx.config.farm || !report.ready(session) {
+        if !ctx.config.farm || !report.ready(session, Product::Sequence) {
             return Ok(None);
         }
         None
@@ -925,7 +925,7 @@ pub(crate) fn run_sheet(
     report: &mut Report,
 ) -> Result<Option<SheetFarm>, CommandError> {
     // A sheet with only cache hits never probes the broker.
-    if frames.is_empty() || !report.ready(&ctx.state.session_id) {
+    if frames.is_empty() || !report.ready(&ctx.state.session_id, Product::Tile) {
         return Ok(None);
     }
     let eng = ctx.engine;

@@ -353,7 +353,10 @@ impl Trust {
         );
         invite::check_routes(&addr.addrs)?;
 
-        if let Some(peer) = self.live_peer(worker).filter(|p| self.entry_admitted(p)) {
+        // Explicit hosting may add a name to an already paired installation,
+        // including after unhosting its last name or upgrading from document grants.
+        // Paired identity alone never admits a connection or a render.
+        if let Some(peer) = self.live_peer(worker).filter(|p| p.paired_at.is_some()) {
             if peer.grants.contains(&generation) {
                 return Ok(None);
             }
@@ -444,6 +447,12 @@ impl Trust {
             "the invitation token does not match"
         );
         let generation = record.grant;
+        if let Some(peer) = self.live_peer(worker) {
+            ensure!(
+                peer.grants.len() < MAX_GRANTS || peer.grants.contains(&generation),
+                "session grant capacity reached"
+            );
+        }
         let now = invite::now_unix();
         self.update(|state| {
             state.invites.retain(|record| record.id != invite_id);

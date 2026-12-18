@@ -268,6 +268,10 @@ fn named_render_lifecycle() {
             driver.advance(std::time::Duration::from_millis(u64::from(tags[3])));
             driver.credit(lane, true).unwrap();
             let offer = driver.offer(lane).unwrap().unwrap();
+            assert!(
+                !driver.home.can_start(grant, &sequence(vec![1, 2])),
+                "staging is not warmup capacity"
+            );
             assert_eq!(driver.fetch(&offer).unwrap(), vec![tags[2]; 64]);
             assert!(driver.take(&offer).unwrap().is_some());
             if unhost {

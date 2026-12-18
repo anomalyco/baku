@@ -320,7 +320,7 @@ fn names(root: &Path) -> Result<ba_farm::trust::Names> {
         &state,
         root,
         &trust_dir()?,
-        &std::path::absolute(BaConfig::config_path())?,
+        &std::path::absolute(ba_commands::handlers::config::config_path())?,
     ))
 }
 
