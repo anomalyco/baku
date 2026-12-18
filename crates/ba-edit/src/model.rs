@@ -30,6 +30,8 @@ pub struct Timeline {
     pub picks: BTreeMap<String, String>,
     #[serde(default)]
     pub clips: Vec<Clip>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlays: Vec<crate::Overlay>,
     #[serde(default)]
     pub beats: Vec<Beat>,
     #[serde(default)]
@@ -60,6 +62,7 @@ impl Default for Timeline {
             shots: BTreeMap::new(),
             picks: BTreeMap::new(),
             clips: vec![],
+            overlays: vec![],
             beats: vec![],
             stems: vec![],
             profiles: default_profiles(),
@@ -289,6 +292,14 @@ pub enum Source {
         directory: String,
         #[serde(default)]
         sha256: String,
+    },
+    /// Pinned lossless still or `####` numbered raster sequence.
+    Raster {
+        path: String,
+        #[serde(default)]
+        first: i32,
+        #[serde(default)]
+        index: String,
     },
 }
 
@@ -587,6 +598,11 @@ impl Timeline {
                         );
                     }
                     Source::Sequence { sha256, .. } => ensure!(digest(sha256), "unsealed sequence"),
+                    Source::Raster { path, first, index } => {
+                        crate::raster::raster_path(path, *first, 0)
+                            .context("invalid raster path")?;
+                        ensure!(digest(index), "unsealed raster");
+                    }
                 }
             }
         }
@@ -649,6 +665,7 @@ impl Timeline {
                 c.id
             );
         }
+        crate::overlay::validate(self)?;
         let mut notes = BTreeSet::new();
         for n in &self.notes {
             ensure!(

@@ -22,15 +22,15 @@ exceeding the 1.5 GiB working-set budget uses the Rust CPU implementation.
 A cached master or segment can be reused across devices; use independent
 projects for cold comparisons.
 
-The new path is active for any new grade field, an EXR bin image or an
-`over` join. Otherwise existing cuts keep their RGB8 exposure/transition
+The linear path is active for raster takes, any new grade field, an EXR bin
+image or an `over` join. Otherwise existing cuts keep their RGB8 exposure/transition
 tables and phone profile's triangle resize. New grade fields are omitted
 when absent, preserving serialized legacy projects and their cache keys.
 
-- Inputs are canvas-sized. Register linear Rec.709 HALF or FLOAT OpenEXR
+- Bin inputs are canvas-sized. Register linear Rec.709 HALF or FLOAT OpenEXR
   stills as `media.set` images and use `{"kind":"image","media":"id"}`.
   EXR RGB is associated; PNG RGB uses the sRGB transfer and straight alpha.
-  Sequence conform still uses the verified PNG frame store. `Plan` also
+  PNG conform still uses the verified frame store. `Plan` also
   accepts predecoded linear RGBA buffers and arbitrary output sizes.
 - Dissolve, dip and wipe retain both endpoints. `over` uses the incoming
   premultiplied source over the outgoing handle for the entire join.
@@ -48,6 +48,45 @@ when absent, preserving serialized legacy projects and their cache keys.
   Output is sRGB8, handed to the existing profile conversion and codec.
   A display transform does not turn the existing HDR10 profile into a
   scene-linear HDR master.
+
+## Held plates and live layers
+
+Use `take.add` with `"source":{"kind":"raster","path":"card.webp"}` for a
+single pinned original held over the take's entire `available` range.
+`"path":"plate_####.exr","first":1` reads plate_0001.exr at the first
+source slot and advances one number per slot. The default first number is
+zero. Use PNG, JPEG, WebP or EXR for either form. A raster take fills the
+canvas; a layer uses its native size. Both sample associated linear RGB.
+PNG and WebP have straight sRGB color, JPEG is opaque, and EXR is associated
+linear Rec.709. Zero coverage contributes no color, including at soft edges.
+
+```sh
+ba edit apply --project reel --rev 1 --id card --ops '[{"op":"overlay.set","id":"url","at":[1410,1560],"path":"cards/url.png","fade_in":6,"fade_out":6,"z":10}]'
+ba edit build --project reel
+ba edit apply --project reel --rev 2 --id clear --ops '[{"op":"overlay.remove","id":"url"}]'
+```
+
+`overlay.set` replaces the whole layer with that id. A literal path holds;
+a numbered path advances from `first` at the start of the half-open record
+interval. Coordinates `x,y` are signed canvas pixels from the top left
+(default 0,0). `scale` and `opacity` default to 1. Fades ramp from zero at
+the first frame or to zero at the last, over the given number of intervals.
+Layers draw in ascending (z, id) order after grade and bloom, before the
+display transform. Full take export keeps source plates clean and bakes
+record-time overlays into the top-level presentation.
+
+Use project-relative paths. Overlay files are live: replacing a file at the
+same path requires a new build but no new edit revision. Each build hashes
+the inputs. Only closed GOPs whose ordered source or layer keys changed
+need encoding. The master is remuxed and decoded for QA. A subsequent
+`verify` rejects changed overlay inputs. Limits: 128 MiB per input, 16 Mi
+pixels per raster and per active layer stack, 256 tracks, 100,000 overlay
+files. Run the five-shot benchmark with the native edit SDK available:
+
+```sh
+cargo build --release -p ba-cli
+cargo run --release -p ba-edit --example overlay_swap -- target/release/ba new-directory
+```
 
 ## Display tables
 

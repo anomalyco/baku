@@ -50,6 +50,8 @@ pub struct Movie {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Build {
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_hash: Option<String>,
     pub root: String,
     pub timeline: String,
     pub generation: String,
@@ -386,6 +388,7 @@ impl Project {
         }
         let build = Build {
             revision: t.revision,
+            overlay_hash: cut.overlay_hash()?,
             root: head.root.clone(),
             timeline: head.catalog.active.clone(),
             generation: String::new(),
@@ -596,6 +599,10 @@ impl Project {
 
     pub fn verify(&self, rev: Option<u64>) -> Result<Build> {
         let (t, mut b, dir) = self.published(rev)?;
+        ensure!(
+            overlay::Stack::resolve(self, &t)?.fingerprint()? == b.overlay_hash,
+            "overlay media changed; rebuild the master"
+        );
         let samples = usize::try_from(t.samples()?)?;
         let decode =
             |m: &Movie| decode_movie(&t, &dir.join(&m.file), m.profile, &m.segments, samples);

@@ -128,7 +128,7 @@ impl Project {
         Ok(asset.blob)
     }
 
-    fn validate_locator(blob: &Blob) -> Result<()> {
+    pub(crate) fn validate_locator(blob: &Blob) -> Result<()> {
         ensure!(
             hex64(&blob.blake3) && hex64(&blob.sha256),
             "invalid blob digest"

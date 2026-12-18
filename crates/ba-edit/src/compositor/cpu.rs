@@ -66,7 +66,84 @@ fn noise(mut x: u32) -> f32 {
     ((x ^ (x >> 16)) & 65535) as f32 / 65536.
 }
 
-pub(super) fn render(plan: &Plan, f: &Frame<'_>) -> RgbImage {
+fn guard(x: f32) -> f32 {
+    if (0.0..=65504.0).contains(&x) {
+        x
+    } else if x > 65504.0 {
+        65504.0
+    } else {
+        0.0
+    }
+}
+
+fn guard_alpha(x: f32) -> f32 {
+    if (0.0..=1.0).contains(&x) {
+        x
+    } else if x > 1.0 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+fn sample_layer(layer: &Layer, cx: f32, cy: f32) -> [f32; 4] {
+    let lx = (cx - layer.x as f32) / layer.scale - 0.5;
+    let ly = (cy - layer.y as f32) / layer.scale - 0.5;
+    let [w, h] = layer.size;
+    if !(lx > -1.0 && lx < w as f32 && ly > -1.0 && ly < h as f32) {
+        return [0.0; 4];
+    }
+    let ix = lx.floor() as i32;
+    let iy = ly.floor() as i32;
+    let fx = lx - ix as f32;
+    let fy = ly - iy as f32;
+    let mut out = [0.0f32; 4];
+    for dy in 0..2 {
+        let y = iy + dy;
+        if y < 0 || y >= h as i32 {
+            continue;
+        }
+        let wy = if dy == 0 { 1.0 - fy } else { fy };
+        for dx in 0..2 {
+            let x = ix + dx;
+            if x < 0 || x >= w as i32 {
+                continue;
+            }
+            let wx = if dx == 0 { 1.0 - fx } else { fx };
+            let weight = wx * wy;
+            let p = layer.pixels[(y as usize) * (w as usize) + x as usize];
+            if p[3] <= 0. {
+                continue;
+            }
+            for c in 0..4 {
+                let v = if c < 3 {
+                    guard(p[c])
+                } else {
+                    guard_alpha(p[c])
+                };
+                out[c] += v * weight;
+            }
+        }
+    }
+    [
+        guard(out[0]),
+        guard(out[1]),
+        guard(out[2]),
+        guard_alpha(out[3]),
+    ]
+}
+
+fn composite_layers(mut v: Vec3, layers: &[Layer], cx: f32, cy: f32) -> Vec3 {
+    for layer in layers {
+        let s = sample_layer(layer, cx, cy);
+        let op = layer.opacity;
+        let a = s[3] * op;
+        v = Vec3::new(s[0] * op, s[1] * op, s[2] * op) + v * (1.0 - a);
+    }
+    v
+}
+
+pub(super) fn render(plan: &Plan, f: &Frame<'_>, layers: &[Layer]) -> RgbImage {
     let p = plan.params(f.blend);
     let [sw, sh, w, h] = p.size;
     let mid = image([w, sh], |x, y| {
@@ -131,9 +208,15 @@ pub(super) fn render(plan: &Plan, f: &Frame<'_>) -> RgbImage {
         .par_chunks_exact_mut(3)
         .enumerate()
         .for_each(|(i, pixel)| {
+            let (px, py) = (i % w as usize, i / w as usize);
             let mut v = base[i];
             if !glow.is_empty() {
-                v += up(&glow, size, i % w as usize, i / w as usize) * tint;
+                v += up(&glow, size, px, py) * tint;
+            }
+            if !layers.is_empty() {
+                let cx = (px as f32 + 0.5) * (p.size[0] as f32) / (p.size[2] as f32);
+                let cy = (py as f32 + 0.5) * (p.size[1] as f32) / (p.size[3] as f32);
+                v = composite_layers(v, layers, cx, cy);
             }
             let n = (noise(i as u32) - noise(i as u32 ^ 0xa511e9b3)) * p.offset[3];
             let code = view::display(v, table) * 255. + Vec3::splat(0.5 + n);

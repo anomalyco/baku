@@ -22,6 +22,25 @@ impl Project {
             "gapped or invalid take {}",
             d.path
         );
+        let is_png = |path: &str| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            extension(name) == "png"
+        };
+        if !d.movie && d.files.iter().any(|f| !is_png(f)) {
+            ensure!(
+                d.files.iter().all(|f| !is_png(f)),
+                "mixed PNG and non-PNG frames"
+            );
+            let mut take = Take {
+                available: d.available,
+                source: crate::raster::raster_source(&d.files)?,
+                scene: None,
+                scene_hash: None,
+                events: vec![],
+            };
+            self.seal_raster(&mut take)?;
+            return Ok(take);
+        }
         let mut frozen = Frozen::new(size, &"sealed-images", &"png-srgb:v1")?;
         let mut frames = BTreeMap::new();
         let mut push = |data: Vec<u8>| -> Result<()> {
@@ -51,22 +70,7 @@ impl Project {
                 {
                     push(bytes)?;
                 } else {
-                    let mut image = image::load_from_memory_with_format(&bytes, format)?;
-                    if format == ImageFormat::OpenExr {
-                        let mut pixels = image.into_rgba32f();
-                        for pixel in pixels.pixels_mut() {
-                            for v in &mut pixel.0[..3] {
-                                *v = if *v <= 0.0031308 {
-                                    12.92 * *v
-                                } else {
-                                    1.055 * v.powf(1. / 2.4) - 0.055
-                                };
-                            }
-                        }
-                        image = DynamicImage::ImageRgba8(
-                            DynamicImage::ImageRgba32F(pixels).into_rgba8(),
-                        );
-                    }
+                    let image = image::load_from_memory_with_format(&bytes, format)?;
                     push(png(image, size)?)?;
                 }
             }

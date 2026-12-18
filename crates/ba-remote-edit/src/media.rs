@@ -127,8 +127,8 @@ fn decode(input: &[u8]) -> Result<DynamicImage> {
     let format = image::guess_format(input)?;
     match format {
         ImageFormat::OpenExr => return decode_exr(input),
-        ImageFormat::Png | ImageFormat::Jpeg => {}
-        _ => bail!("expected a PNG, JPEG or EXR frame"),
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP => {}
+        _ => bail!("expected a PNG, JPEG, WebP or EXR frame"),
     }
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_SIDE);

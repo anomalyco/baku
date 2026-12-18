@@ -65,7 +65,7 @@ fn relative(path: &Path) -> Result<String> {
 
 fn extension(name: &str) -> &'static str {
     let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
-    ["png", "jpg", "jpeg", "exr", "mp4", "mov"]
+    ["png", "jpg", "jpeg", "webp", "exr", "mp4", "mov"]
         .into_iter()
         .find(|e| ext.eq_ignore_ascii_case(e))
         .unwrap_or("")
@@ -184,7 +184,7 @@ impl Project {
         let mut images = Vec::new();
         let mut movies = Vec::new();
         let mut add = |name: String| match extension(&name) {
-            "png" | "jpg" | "jpeg" | "exr" => images.push(name),
+            "png" | "jpg" | "jpeg" | "webp" | "exr" => images.push(name),
             "mp4" | "mov" => movies.push(name),
             _ => {}
         };

@@ -56,6 +56,10 @@ pub enum Op {
     Pick { shot: String, take: String },
     #[serde(rename = "clip.set")]
     Clip { clip: Clip },
+    #[serde(rename = "overlay.set")]
+    Overlay(Overlay),
+    #[serde(rename = "overlay.remove")]
+    RemoveOverlay { id: String },
     #[serde(rename = "clip.remove")]
     Remove { clip: String },
     #[serde(rename = "slip")]
@@ -104,6 +108,18 @@ pub enum Op {
 
 pub(crate) fn change(t: &mut Timeline, op: Op) -> Result<()> {
     match op {
+        Op::Overlay(layer) => {
+            t.overlays.retain(|item| item.id != layer.id);
+            t.overlays.push(layer);
+        }
+        Op::RemoveOverlay { id } => {
+            let i = t
+                .overlays
+                .iter()
+                .position(|item| item.id == id)
+                .context("unknown overlay")?;
+            t.overlays.remove(i);
+        }
         Op::Grade { grade } => t.grade = grade,
         Op::Mastering { mastering } => t.mastering = mastering,
         Op::Grid {
@@ -368,6 +384,7 @@ impl Project {
             "history/scenes",
             "history/media",
             "history/reels",
+            "history/rasters",
         ] {
             self.local(self.root.join(name))?;
         }

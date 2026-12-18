@@ -69,18 +69,28 @@ impl PngImages {
         };
         ensure!(
             (1..=1_000_000).contains(&paths.len()),
-            "expected 1..=1000000 PNG files"
+            "expected 1..=1000000 image files"
         );
         for path in &paths {
-            ensure!(png(Path::new(path)), "expected PNG path: {path}");
+            ensure!(supported(Path::new(path)), "expected image path: {path}");
         }
         Ok(paths)
     }
 }
 
+fn image_ext(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    ["png", "jpg", "jpeg", "exr", "webp"]
+        .into_iter()
+        .find(|e| ext.eq_ignore_ascii_case(e))
+}
+
 fn png(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    image_ext(path) == Some("png")
+}
+
+fn supported(path: &Path) -> bool {
+    image_ext(path).is_some()
 }
 
 fn scan(project: &Project, dir: &str, pattern: &str, range: Option<Range>) -> Result<Vec<String>> {
@@ -89,18 +99,18 @@ fn scan(project: &Project, dir: &str, pattern: &str, range: Option<Range>) -> Re
     } else {
         project.media(dir)?
     };
-    let mut files = Vec::new();
+    let mut all = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let path = entry.path();
-        if !png(&path) || entry.file_type()?.is_dir() {
+        if !supported(&path) || entry.file_type()?.is_dir() {
             continue;
         }
         let name = entry
             .file_name()
             .into_string()
             .ok()
-            .context("non-UTF8 PNG name")?;
+            .context("non-UTF8 image name")?;
         if !wildcard_match(pattern, &name) {
             continue;
         }
@@ -110,9 +120,10 @@ fn scan(project: &Project, dir: &str, pattern: &str, range: Option<Range>) -> Re
         {
             continue;
         }
-        ensure!(files.len() < 1_000_000, "too many PNG files");
-        files.push((
+        ensure!(all.len() < 1_000_000, "too many image files");
+        all.push((
             frame,
+            png(&path),
             if dir.is_empty() {
                 name
             } else {
@@ -120,11 +131,18 @@ fn scan(project: &Project, dir: &str, pattern: &str, range: Option<Range>) -> Re
             },
         ));
     }
+    // Preserve the historical PNG directory behavior while allowing non-PNG-only folders.
+    let keep_png = all.iter().any(|f| f.1);
+    let mut files: Vec<_> = all
+        .into_iter()
+        .filter(|f| !keep_png || f.1)
+        .map(|(frame, _, path)| (frame, path))
+        .collect();
     files.sort_unstable();
     if let Some([a, b]) = range {
         ensure!(
             a < b && files.iter().map(|f| f.0).eq((a..b).map(Some)),
-            "expected exactly one PNG per frame in [{a},{b})"
+            "expected exactly one image per frame in [{a},{b})"
         );
     }
     Ok(files.into_iter().map(|(_, path)| path).collect())
@@ -221,6 +239,7 @@ impl Placement {
         let images = match (self.images, self.still) {
             (Some(images), None) => images.paths(project, self.range)?,
             (None, Some(path)) if self.range.is_none() && self.frames_per_image.is_none() => {
+                ensure!(supported(Path::new(&path)), "expected image path: {path}");
                 vec![path]
             }
             _ => anyhow::bail!("choose images (optional range and frames_per_image) or still"),
@@ -260,12 +279,22 @@ impl Placement {
             ramp.push([length as i32, (n - 1) as i32]);
         }
         let id = format!("clip{}", cut.clips.len() + 1);
-        let take = Take {
-            available: [0, n as i32],
-            source: Source::Png {
+        let all_png = images.iter().all(|p| png(Path::new(p)));
+        let source = if all_png {
+            Source::Png {
                 images: PngImages::List(images),
                 range: None,
-            },
+            }
+        } else {
+            ensure!(
+                images.iter().all(|p| !png(Path::new(p))),
+                "mixed PNG and non-PNG conform images"
+            );
+            crate::raster::raster_source(&images)?
+        };
+        let take = Take {
+            available: [0, n as i32],
+            source,
             scene: None,
             scene_hash: None,
             events: vec![],
@@ -402,6 +431,38 @@ mod tests {
         assert_eq!(legacy.digest()?, take.digest()?);
         fs::remove_file(d.path().join("y.png"))?;
         p.check_blob(&frames[0].blob)?;
+        Ok(())
+    }
+
+    #[test]
+    fn non_png_still_and_numbered_sequence_use_raster_pages() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let p = Project::open(d.path())?;
+        fs::create_dir(d.path().join("seq"))?;
+        for i in 1..=2 {
+            RgbImage::from_pixel(16, 16, Rgb([i * 20, 0, 0]))
+                .save(d.path().join(format!("seq/frame_{i:04}.webp")))?;
+        }
+        RgbImage::from_pixel(16, 16, Rgb([7, 8, 9])).save(d.path().join("still.jpg"))?;
+        RgbImage::from_pixel(16, 16, Rgb([7, 8, 9])).save(d.path().join("keep.png"))?;
+        let args = json!({"canvas":[16,16],"clips":[
+            {"still":"still.jpg","hold_frames":3},
+            {"images":"seq"},
+            {"still":"keep.png"}
+        ]});
+        let cut = from_value::<Conform>(args)?.timeline(&p)?;
+        let clips: Vec<_> = cut.shots.values().map(|s| &s.takes["a"].source).collect();
+        assert!(matches!(clips[0], Source::Raster { path, first, index }
+            if path == "still.jpg" && *first == 0 && index.is_empty()));
+        assert!(matches!(clips[1], Source::Raster { path, first, index }
+            if path == "seq/frame_####.webp" && *first == 1 && index.is_empty()));
+        assert!(matches!(clips[2], Source::Png { .. }));
+        p.conform(cut, None)?;
+        let t = p.snapshot()?;
+        let sealed: Vec<_> = t.shots.values().map(|s| &s.takes["a"].source).collect();
+        assert!(matches!(sealed[0], Source::Raster { index, .. } if index.len() == 64));
+        assert!(matches!(sealed[1], Source::Raster { index, .. } if index.len() == 64));
+        assert!(matches!(sealed[2], Source::Reel { .. }));
         Ok(())
     }
 }

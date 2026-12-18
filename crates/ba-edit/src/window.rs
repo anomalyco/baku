@@ -23,6 +23,9 @@ pub struct Window {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Item {
+    Overlay {
+        overlay: crate::Overlay,
+    },
     Clip {
         clip: Clip,
         pick: String,
@@ -166,6 +169,13 @@ impl Timeline {
             }
             if shot.is_some() {
                 break 'page;
+            }
+            for overlay in self.overlays.iter().filter(|o| o.at[0] < b && o.at[1] > a) {
+                if !push(Item::Overlay {
+                    overlay: overlay.clone(),
+                }) {
+                    break 'page;
+                }
             }
             for chapter in self.chapters.iter().filter(|c| c.at[0] < b && c.at[1] > a) {
                 if !push(Item::Chapter {

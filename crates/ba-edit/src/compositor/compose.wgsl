@@ -3,6 +3,7 @@ struct Params {
     size: vec4u, blend: vec4f, balance: vec4f,
     slope: vec4f, offset: vec4f, power: vec4f,
     lift: vec4f, gain: vec4f, gamma: vec4f, glow: vec4f,
+    canvas: vec4u,
 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage,read> src: array<vec4f>;
@@ -11,6 +12,7 @@ struct Params {
 @group(0) @binding(4) var<storage,read> taps: array<vec2u>;
 @group(0) @binding(5) var<storage,read_write> packed: array<u32>;
 @group(0) @binding(6) var<storage,read> lut: array<vec4f>;
+@group(0) @binding(7) var<storage,read> layers: array<vec4u>;
 
 fn join(i:u32, x:u32) -> vec3f {
     let a=src[i].rgb;
@@ -126,12 +128,71 @@ fn noise(seed:u32)->f32 {
     return f32((x^(x>>16u))&65535u)/65536.;
 }
 
+fn guard(x:f32)->f32 {
+    if x>=0. && x<=65504. {return x;}
+    if x>65504. {return 65504.;}
+    return 0.;
+}
+fn guard_alpha(x:f32)->f32 {
+    if x>=0. && x<=1. {return x;}
+    if x>1. {return 1.;}
+    return 0.;
+}
+fn sample_layer(which:u32,cx:f32,cy:f32)->vec4f {
+    let b=1u+which*2u;
+    let d0=layers[b];
+    let d1=layers[b+1u];
+    let lx=(cx-f32(bitcast<i32>(d0.x)))/bitcast<f32>(d0.z)-0.5;
+    let ly=(cy-f32(bitcast<i32>(d0.y)))/bitcast<f32>(d0.z)-0.5;
+    let lw=i32(d1.x);
+    let lh=i32(d1.y);
+    if !(lx>-1. && lx<f32(lw) && ly>-1. && ly<f32(lh)) {return vec4f(0.);}
+    let ix=i32(floor(lx));
+    let iy=i32(floor(ly));
+    let fx=lx-f32(ix);
+    let fy=ly-f32(iy);
+    let off=d1.z;
+    var acc=vec4f(0.);
+    for (var dy:i32=0; dy<2; dy++) {
+        let y=iy+dy;
+        if y<0 || y>=lh {continue;}
+        let wy=select(fy,1.-fy,dy==0);
+        for (var dx:i32=0; dx<2; dx++) {
+            let x=ix+dx;
+            if x<0 || x>=lw {continue;}
+            let wx=select(fx,1.-fx,dx==0);
+            let idx=off+u32(y)*u32(lw)+u32(x);
+            let raw=layers[idx];
+            if bitcast<f32>(raw.w)<=0. {continue;}
+            let px=vec4f(
+                guard(bitcast<f32>(raw.x)),
+                guard(bitcast<f32>(raw.y)),
+                guard(bitcast<f32>(raw.z)),
+                guard_alpha(bitcast<f32>(raw.w)),
+            );
+            acc+=px*(wx*wy);
+        }
+    }
+    return vec4f(guard(acc.x),guard(acc.y),guard(acc.z),guard_alpha(acc.w));
+}
+
 @compute @workgroup_size(16,8)
 fn finish(@builtin(global_invocation_id) id:vec3u) {
     if any(id.xy>=p.size.zw) {return;}
     let i=id.y*p.size.z+id.x;
     var v=src[i].rgb;
     if p.glow.w>0. {v+=upsample(id.xy)*(p.glow.rgb*p.glow.w);}
+    let count=layers[0].x;
+    if count>0u {
+        let cx=(f32(id.x)+0.5)*f32(p.canvas.x)/f32(p.size.z);
+        let cy=(f32(id.y)+0.5)*f32(p.canvas.y)/f32(p.size.w);
+        for (var which:u32=0u; which<count; which++) {
+            let op=bitcast<f32>(layers[1u+which*2u].w);
+            let s=sample_layer(which,cx,cy);
+            let a=s.a*op;
+            v=s.rgb*op+v*(1.-a);
+        }
+    }
     let n=(noise(i)-noise(i^0xa511e9b3u))*p.offset.w;
     let rgb=vec3u(clamp(display(v)*255.+(0.5+n),vec3f(0.),vec3f(255.)));
     packed[i]=rgb.x|(rgb.y<<8u)|(rgb.z<<16u)|0xff000000u;

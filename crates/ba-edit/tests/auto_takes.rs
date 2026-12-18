@@ -1,5 +1,5 @@
 use anyhow::Result;
-use ba_edit::{Project, Timeline, discover_takes, register_render, request};
+use ba_edit::{Blob, Project, Source, Timeline, discover_takes, register_render, request};
 use image::{Rgb, RgbImage};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
@@ -310,5 +310,136 @@ fn resolved_remote_picks_cannot_implicitly_import_local_files() -> Result<()> {
     p.apply(0, "local", vec![op.clone()])?;
     remote.apply_resolved(1, "published", b"pick", vec![op], || true)?;
     assert_eq!(p.snapshot()?.shots["s"].pick, "alt");
+    Ok(())
+}
+
+fn raster_page(p: &Project, index: &str) -> Result<Vec<Blob>> {
+    Ok(serde_json::from_slice(&fs::read(
+        p.directory().join(format!("history/rasters/{index}.json")),
+    )?)?)
+}
+
+fn exr(path: &Path, value: f32) -> Result<()> {
+    fs::create_dir_all(path.parent().unwrap())?;
+    image::Rgba32FImage::from_pixel(16, 16, image::Rgba([value, 0.25, 0.5, 1.])).save(path)?;
+    Ok(())
+}
+
+#[test]
+fn webp_stills_and_numbered_sequences_are_pinned_losslessly() -> Result<()> {
+    let (_tmp, p) = fixture()?;
+    let seq = p.directory().join("shots/s/frames/wipe");
+    for i in 1..=2 {
+        image(&seq.join(format!("frame_{i:04}.webp")), 40 * i as u8)?;
+    }
+    let still = p.directory().join("shots/s/frames/camera/image.webp");
+    image(&still, 90)?;
+    assert_eq!(register_render(&still, &[]).unwrap()["take"], "camera");
+    assert_eq!(
+        request(p.directory(), json!({"action":"sync"}))?["registered"],
+        1
+    );
+    let t = p.snapshot()?;
+    let Source::Raster { path, first, index } = &t.shots["s"].takes["wipe"].source else {
+        panic!("webp sequence must be a raster");
+    };
+    assert_eq!(path, "shots/s/frames/wipe/frame_####.webp");
+    assert_eq!(*first, 1);
+    let blobs = raster_page(&p, index)?;
+    assert_eq!(blobs.len(), 2);
+    for i in 1..=2 {
+        let stored = fs::read(p.directory().join(&blobs[i - 1].path))?;
+        assert_eq!(stored, fs::read(seq.join(format!("frame_{i:04}.webp")))?);
+    }
+    let Source::Raster { path, first, index } = &t.shots["s"].takes["camera"].source else {
+        panic!("webp still must be a raster");
+    };
+    assert_eq!(path, "shots/s/frames/camera/image.webp");
+    assert_eq!(*first, 0);
+    let blobs = raster_page(&p, index)?;
+    assert_eq!(blobs.len(), 1);
+    assert_eq!(
+        fs::read(p.directory().join(&blobs[0].path))?,
+        fs::read(&still)?
+    );
+    Ok(())
+}
+
+#[test]
+fn exr_disk_takes_preserve_unconverted_bytes() -> Result<()> {
+    let (_tmp, p) = fixture()?;
+    let seq = p.directory().join("shots/s/frames/light");
+    exr(&seq.join("frame_0001.exr"), 0.25)?;
+    exr(&seq.join("frame_0002.exr"), 0.75)?;
+    let still = p.directory().join("shots/s/frames/plate/lightStill.exr");
+    exr(&still, 0.4)?;
+    assert_eq!(
+        request(p.directory(), json!({"action":"sync"}))?["registered"],
+        2
+    );
+    let t = p.snapshot()?;
+    let Source::Raster { path, first, index } = &t.shots["s"].takes["light"].source else {
+        panic!("exr sequence must be a raster");
+    };
+    assert_eq!(path, "shots/s/frames/light/frame_####.exr");
+    assert_eq!(*first, 1);
+    let blobs = raster_page(&p, index)?;
+    assert_eq!(blobs.len(), 2);
+    for i in 1..=2 {
+        let original = seq.join(format!("frame_{i:04}.exr"));
+        assert_eq!(
+            fs::read(p.directory().join(&blobs[i - 1].path))?,
+            fs::read(original)?
+        );
+    }
+    let Source::Raster { path, first, index } = &t.shots["s"].takes["plate"].source else {
+        panic!("exr still must be a raster");
+    };
+    assert_eq!(path, "shots/s/frames/plate/lightStill.exr");
+    assert_eq!(*first, 0);
+    let blobs = raster_page(&p, index)?;
+    assert_eq!(blobs.len(), 1);
+    assert_eq!(
+        fs::read(p.directory().join(&blobs[0].path))?,
+        fs::read(&still)?
+    );
+    Ok(())
+}
+
+#[test]
+fn raster_index_is_validated_and_source_swaps_rejected() -> Result<()> {
+    let (_tmp, p) = fixture()?;
+    image(&p.directory().join("a.webp"), 30)?;
+    image(&p.directory().join("b.webp"), 200)?;
+    apply(
+        &p,
+        json!([{"op":"take.add","shot":"s","take":"a","media":{
+            "available":[0,5],
+            "source":{"kind":"raster","path":"a.webp","first":0}
+        }}]),
+    )?;
+    let t = p.snapshot()?;
+    let Source::Raster { index, .. } = &t.shots["s"].takes["a"].source else {
+        panic!("expected raster");
+    };
+    let blobs = raster_page(&p, index)?;
+    assert_eq!(blobs.len(), 1);
+    for bad in [
+        json!({"op":"take.add","shot":"s","take":"bad","media":{
+            "available":[0,1],
+            "source":{"kind":"raster","path":"b.webp","index":index}
+        }}),
+        json!({"op":"take.add","shot":"s","take":"bad","media":{
+            "available":[0,1],
+            "source":{"kind":"raster","path":"b.webp","index":"0".repeat(64)}
+        }}),
+        json!({"op":"take.add","shot":"s","take":"bad","media":{
+            "available":[0,1],
+            "source":{"kind":"raster","path":"../b.webp"}
+        }}),
+    ] {
+        assert!(apply(&p, json!([bad])).is_err());
+    }
+    assert_eq!(p.snapshot()?.revision, 1);
     Ok(())
 }

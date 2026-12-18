@@ -249,7 +249,7 @@ impl Scan<'_> {
             };
             let Ok(n) = code.parse::<i32>() else { continue };
             if !(take.start..take.end).contains(&n)
-                || !matches!(ext, "png" | "jpg" | "jpeg" | "exr")
+                || !matches!(ext, "png" | "jpg" | "jpeg" | "exr" | "webp")
                 || code != format!("{n:04}")
             {
                 continue;
@@ -380,6 +380,25 @@ pub fn index(project: &Project, t: &Timeline) -> Result<Index> {
             }
             match &source.source {
                 Source::Reel { index } => scan.reel(shot, &mut take, index)?,
+                Source::Raster { index, path, .. } => {
+                    let page = format!("history/rasters/{index}.json");
+                    let sequence = path.contains('#');
+                    let count = if sequence {
+                        take.end.abs_diff(take.start) as usize
+                    } else {
+                        1
+                    };
+                    if let Some(blobs) = scan.page::<Vec<Blob>>(&page, Some(index), 32 << 20)?
+                        && blobs.len() == count
+                    {
+                        for (i, n) in (take.start..take.end).enumerate() {
+                            let blob = &blobs[if sequence { i } else { 0 }];
+                            if scan.blob_present(blob) {
+                                scan.frame(shot, &mut take, n, blob.path.clone())?;
+                            }
+                        }
+                    }
+                }
                 Source::Image { asset_hash, .. } => scan.still(shot, &mut take, asset_hash)?,
                 Source::Frames { directory, .. } | Source::Sequence { directory, .. } => {
                     scan.loose(shot, &mut take, directory)?;
@@ -433,6 +452,28 @@ fn test_frame(id: &str, take: &str, generation: u64) -> ba_ui_rpc::binary::Call 
         prefetch: false,
         client_id: 1,
     }
+}
+
+#[test]
+fn raster_holds_are_served_from_pinned_originals() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = test_project(dir.path())?;
+    let card = dir.path().join("card.webp");
+    image::RgbaImage::from_pixel(32, 16, image::Rgba([255, 64, 0, 128])).save(&card)?;
+    let op = serde_json::from_value(
+        serde_json::json!({"op":"take.add","shot":"opening","take":"card","media":{
+            "available":[-1,3],"source":{"kind":"raster","path":"card.webp"}
+        }}),
+    )?;
+    project.apply(0, "pin", vec![op])?;
+    fs::remove_file(card)?;
+    let files = index(&project, &project.inspect()?)?.files;
+    for f in -1..3 {
+        let blob = &files[&("opening".into(), "card".into(), f)];
+        let bytes = project.read_scoped(blob, 64 << 20)?;
+        crate::media::transcode(&bytes, 32, 16, 2)?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

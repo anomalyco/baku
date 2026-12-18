@@ -111,11 +111,11 @@ fn help() -> Value {
             "snapshot.save / snapshot.restore":"rev, id, args: {name}",
             "snapshot.diff":"args: name, other? (default current)",
             "deltas":"args: after (revision), limit?",
-            "build":"rev? → verified masters/current.json; optional args.conform for PNGs + audio (help conform)",
+            "build":"rev? → verified masters/current.json; optional args.conform for images + audio (help conform)",
             "verify":"rev?, stems? → published movie, AAC and beat checks",
             "sheet":"rev? → 16-frame contact sheet, cut ±2 and beat strips",
             "index":"args?: media ID for bin asset or step for master → peaks, keyframes and atlas"},
-        "ops":["media.set","scene.set","timeline.add","timeline.select","timeline.remove","take.add","take.pick","clip.set","clip.remove","slip","roll","beatcut","beat_grid","beat.set","chapter.set","stem.set","stem.remove","audio.set","grade.set","mastering.set","profiles.set","note.add"],
+        "ops":["media.set","scene.set","timeline.add","timeline.select","timeline.remove","take.add","take.pick","clip.set","clip.remove","overlay.set","overlay.remove","slip","roll","beatcut","beat_grid","beat.set","chapter.set","stem.set","stem.remove","audio.set","grade.set","mastering.set","profiles.set","note.add"],
         "example":{"action":"apply","rev":0,"id":"slate","args":{"ops":[
             {"op":"take.add","shot":"open","take":"a","media":{"available":[0,24],"source":{"kind":"card","title":"BAKU","ink":[255,255,255],"background":[8,9,10],"blink":[14,18]}}},
             {"op":"clip.set","clip":{"id":"c1","shot":"open","at":[0,24]}}
@@ -145,7 +145,7 @@ fn operation(op: &str) -> Result<Value> {
         return Ok(json!({
             "example":{"clips":[{"images":"frames/*.png","range":[1,121],"frames_per_image":2,"hold_frames":4},{"still":"card.png","duration":24}],
                 "audio":{"path":"track.wav","trim_start":0.5,"trim_end":11,"fade_out_ms":25,"pad_to_video":true}},
-            "clips":"Project-relative PNG directory, filename glob (* ?), file or ordered path array (duplicates OK). Numeric last digits then name; range [first,end) requires every number once. hold_frames adds frames to a sequence; for still it is total duration. duration sets total frames. Top-level hold_until_audio_end extends the last frame through the trimmed audio.",
+            "clips":"Project-relative PNG, EXR, WebP or JPEG directory, filename glob (* ?), file or ordered path array (duplicates OK). Numeric last digits then name; range [first,end) requires every number once. hold_frames adds frames to a sequence; for still it is total duration. duration sets total frames. Top-level hold_until_audio_end extends the last frame through the trimmed audio.",
             "audio":"WAV/MP3/M4A/AAC/FLAC/Ogg Vorbis; [trim_start,trim_end) in seconds, linear fade before silence. Crops to picture; pad_to_video defaults true, false rejects a short source.",
             "build":"ba edit conform --project reel --args @cut.json (defaults 1920x1080, 24/1). Same as build with args.conform. For changed inputs pass --rev N. build alone reuses pinned inputs."
         }));
@@ -165,6 +165,10 @@ fn operation(op: &str) -> Result<Value> {
             json!({"clip":{"id":"c1","shot":"intro","at":[0,48],"source_in":12,"ramp":[[0,12],[16,20],[32,36],[48,60]]}})
         }
         "clip.remove" => json!({"clip":"c1"}),
+        "overlay.set" => {
+            json!({"id":"url-card","at":[1410,1560],"path":"cards/darkline-url.png","fade_in":6,"fade_out":6,"z":10})
+        }
+        "overlay.remove" => json!({"id":"url-card"}),
         "slip" => json!({"clip":"c1","delta":2}),
         "roll" => json!({"right":"c2","delta":-2}),
         "beatcut" => json!({"right":"c2","beat":"b2.1"}),

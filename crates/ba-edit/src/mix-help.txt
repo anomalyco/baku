@@ -1,5 +1,8 @@
 Native film mix (ba edit help mix). Use ba edit alone, including inspection. No Python, ffprobe, external mixer or manual project-file edits.
 NEVER rm -rf an existing ba edit project between retakes. Keep project.json, history and caches.
+Apply {"op":"overlay.set","id":"url","at":[1410,1560],"path":"cards/url.png","fade_in":6,"fade_out":6,"z":10} or {"op":"overlay.remove","id":"url"}.
+Use project-relative PNG, EXR, WebP or JPEG. One file holds; "mark_####.png" counts from first (default 0). x,y are top-left canvas pixels (default 0), scale and opacity default 1. Higher z draws last; ties sort by id. [start,end) and fades use frames.
+Overlay paths are live: swap the file and build again. For a pinned take use source {"kind":"raster","path":"shot_####.exr","first":1} or {"kind":"raster","path":"card.jpg"}.
 render.sequence or render.frame into shots/SHOT/frames/TAKE/ seals a take (changes become TAKE~2). ba edit get lists picks and disk takes; ba edit sync imports complete ones (--pick-latest to switch).
 Apply {"op":"take.pick","shot":"s","take":"alt"} even before sync. Use path instead of take to probe media; {"op":"media.set","shot":"s","path":"cuts/new"} keeps v1, v2, … and picks the new version.
 Check cleaned stems without pictures: ba edit export --project reel --out check --audio-only [--stem ID | --stems ID,ID]

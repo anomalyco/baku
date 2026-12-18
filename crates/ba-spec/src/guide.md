@@ -274,6 +274,11 @@ edit
   repeats of the last image. Top-level hold_until_audio_end extends picture to cover the WAV.
   conform builds and verifies; repeat with --rev N for changed inputs. See ba edit help conform.
   ba edit build --project reel reuses pinned inputs and unchanged GOPs; then verify and sheet.
+  For PNG, EXR, WebP or JPEG, take.add source {"kind":"raster","path":"card.jpg"} holds
+  one pinned image; use "shot_####.exr","first":1 for numbered frames. For a live layer apply
+  {"op":"overlay.set","id":"url","at":[1410,1560],"path":"cards/url.png","fade_in":6,"z":10}
+  or {"op":"overlay.remove","id":"url"}. Same formats and numbering. Swap the file and build
+  again. x,y are top-left canvas pixels; scale and opacity default to 1. See ba edit help mix.
   Movies need Linux x64 or a matching BAKU_EDIT_LIB_DIR. For verified render reuse, set the same
   absolute BAKU_FRAME_STORE before daemon and editor start. Keep frames.json for kind:"sequence".
   For a project cut, use take.add with source {kind:"png",images:["a.png","b.png"]} and

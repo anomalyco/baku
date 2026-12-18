@@ -17,6 +17,12 @@ struct Pool {
     inputs: [Buffer; 2],
     passes: Vec<Pass>,
     packed: Buffer,
+    layers: Buffer,
+    layer_capacity: usize,
+    // Keep only weak references. Holding one prevents address reuse but
+    // allows the cut to free source pixels as soon as it has finished.
+    base: std::sync::Weak<Vec<[f32; 4]>>,
+    resident: Vec<(u64, std::sync::Weak<Vec<[f32; 4]>>)>,
     free: Vec<Buffer>,
 }
 
@@ -71,7 +77,7 @@ fn upload<T: bytemuck::Pod>(d: &wgpu::Device, data: &[T], usage: Usage) -> Buffe
 }
 
 impl Plan {
-    pub fn check_budget(&self, cap: u64) -> Result<()> {
+    fn budget(&self, cap: u64, layer_bytes: u64) -> Result<()> {
         let mid = area([self.dst[0], self.src[1]]);
         let src = area(self.src);
         let dst = area(self.dst);
@@ -82,10 +88,17 @@ impl Plan {
             } else {
                 16
             };
-        // Includes wgpu upload staging, both pyramid directions and uniforms.
-        let bytes = (6 * src + mid + dst + 2 * levels) * 16 + dst * 12 + tables * 2 + 16384;
-        ensure!(bytes as u64 <= cap, "compositor GPU memory budget exceeded");
+        // Includes wgpu upload staging, both pyramid directions, uniforms and layers.
+        let bytes = (6 * src + mid + dst + 2 * levels) as u64 * 16
+            + dst as u64 * 12
+            + tables as u64 * 2
+            + layer_bytes * 2
+            + 16384;
+        ensure!(bytes <= cap, "compositor GPU memory budget exceeded");
         Ok(())
+    }
+    pub fn check_budget(&self, cap: u64) -> Result<()> {
+        self.budget(cap, 0)
     }
 }
 
@@ -149,17 +162,20 @@ impl Gpu {
         })
     }
 
-    fn allocate(&self, plan: &Plan) -> Result<Pool> {
+    fn allocate(&self, plan: &Plan, layer_capacity: usize) -> Result<Pool> {
         let d = &self.device;
         let [w, h] = plan.dst;
         let [_, sh] = plan.src;
         let limit = d.limits().max_storage_buffer_binding_size;
+        let layer_capacity = layer_capacity.max(16);
         ensure!(
             [plan.src, plan.dst, [w, sh]]
                 .into_iter()
-                .all(|s| area(s) as u64 * 16 <= limit),
+                .all(|s| area(s) as u64 * 16 <= limit)
+                && layer_capacity as u64 <= limit,
             "compositor exceeds binding limits"
         );
+        let layers = buffer(d, layer_capacity as u64, Usage::STORAGE | Usage::COPY_DST);
         let mut passes = Vec::new();
         let pixels = |s| buffer(d, area(s) as u64 * 16, Usage::STORAGE);
         let [a, b] = [(); 2].map(|_| {
@@ -252,13 +268,23 @@ impl Gpu {
             4,
             p,
             [w, h],
-            &[(1, &base), (2, &glow), (5, &packed), (6, &table)],
+            &[
+                (1, &base),
+                (2, &glow),
+                (5, &packed),
+                (6, &table),
+                (7, &layers),
+            ],
         );
         Ok(Pool {
             key: (plan.src, plan.dst, plan.grade),
             inputs: [a, b],
             passes,
             packed,
+            layers,
+            layer_capacity,
+            base: Default::default(),
+            resident: Vec::new(),
             free: readback,
         })
     }
@@ -266,46 +292,75 @@ impl Gpu {
     /// Two slots permit the next upload and dispatch before the previous
     /// readback is consumed. A resolution/grade change requires draining both.
     pub fn submit(&self, plan: &Plan, f: &Frame<'_>, cap: u64) -> Result<Pending<'_>> {
-        self.enqueue(plan, f, cap, false)
+        self.enqueue_layers(plan, f, cap, None, &[])
+    }
+
+    pub fn render_layers(
+        &self,
+        plan: &Plan,
+        f: &Frame<'_>,
+        cap: u64,
+        layers: &[Layer],
+    ) -> Result<Output> {
+        self.enqueue_layers(plan, f, cap, None, layers)?.finish()
     }
 
     // Export may have more decode workers than slots. Queue pressure must
     // not pick a different rounding path for the same plate on each run.
     // Only the internal callers have a separate consumer or finish immediately;
     // public submit remains nonblocking when a caller owns both tickets.
-    pub(super) fn enqueue(
+    pub(super) fn enqueue_layers(
         &self,
         plan: &Plan,
         f: &Frame<'_>,
         cap: u64,
-        wait: bool,
+        base: Option<&Pixels>,
+        layers: &[Layer],
     ) -> Result<Pending<'_>> {
         plan.validate(f)?;
-        plan.check_budget(cap)?;
+        let layer_bytes = validate_layers(layers)?
+            .checked_mul(16)
+            .context("layer buffer overflow")?;
+        plan.budget(cap, layer_bytes as u64)?;
+        let limit = self.device.limits().max_storage_buffer_binding_size;
+        ensure!(
+            layer_bytes as u64 <= limit,
+            "compositor exceeds binding limits"
+        );
         let unavailable = |_| anyhow::anyhow!("compositor unavailable");
         let mut guard = self.pool.lock().map_err(unavailable)?;
         let key = (plan.src, plan.dst, plan.grade);
-        if wait {
+        let capacity = layer_bytes.max(16);
+        if base.is_some() {
             guard = self
                 .available
                 .wait_while(guard, |pool| {
-                    pool.as_ref()
-                        .is_some_and(|p| p.free.is_empty() || (p.key != key && p.free.len() != 2))
+                    pool.as_ref().is_some_and(|p| {
+                        p.free.is_empty()
+                            || ((p.key != key || capacity > p.layer_capacity) && p.free.len() != 2)
+                    })
                 })
                 .map_err(unavailable)?;
         }
-        if guard.as_ref().is_none_or(|p| p.key != key) {
+        if guard
+            .as_ref()
+            .is_none_or(|p| p.key != key || capacity > p.layer_capacity)
+        {
             ensure!(
                 guard.as_ref().is_none_or(|p| p.free.len() == 2),
                 "compositor busy"
             );
             *guard = None;
-            *guard = Some(self.allocate(plan)?);
+            *guard = Some(self.allocate(plan, capacity)?);
         }
         let pool = guard.as_mut().unwrap();
         let readback = pool.free.pop().context("compositor busy")?;
-        self.queue
-            .write_buffer(&pool.inputs[0], 0, bytemuck::cast_slice(f.a));
+        let owner = base.map(std::sync::Arc::downgrade);
+        if owner.as_ref().is_none_or(|a| !pool.base.ptr_eq(a)) {
+            self.queue
+                .write_buffer(&pool.inputs[0], 0, bytemuck::cast_slice(f.a));
+            pool.base = owner.unwrap_or_default();
+        }
         if !matches!(f.blend, Blend::Single) {
             self.queue
                 .write_buffer(&pool.inputs[1], 0, bytemuck::cast_slice(f.b));
@@ -315,6 +370,33 @@ impl Gpu {
             16,
             bytemuck::bytes_of(&f.blend.weights()),
         );
+        // One header, two vec4 descriptors per layer, then associated texels.
+        // The queue orders these writes with dispatch under the pool lock.
+        let mut header = Vec::with_capacity(1 + 2 * layers.len());
+        header.push([layers.len() as u32, 0, 0, 0]);
+        let mut offset = 1 + 2 * layers.len() as u64;
+        pool.resident.resize_with(layers.len(), Default::default);
+        for (l, slot) in layers.iter().zip(&mut pool.resident) {
+            header.push([
+                l.x as u32,
+                l.y as u32,
+                l.scale.to_bits(),
+                l.opacity.to_bits(),
+            ]);
+            header.push([l.size[0], l.size[1], offset as u32, 0]);
+            let pixels = std::sync::Arc::downgrade(&l.pixels);
+            if slot.0 != offset || !slot.1.ptr_eq(&pixels) {
+                self.queue.write_buffer(
+                    &pool.layers,
+                    offset * 16,
+                    bytemuck::cast_slice(l.pixels.as_slice()),
+                );
+                *slot = (offset, pixels);
+            }
+            offset += l.pixels.len() as u64;
+        }
+        self.queue
+            .write_buffer(&pool.layers, 0, bytemuck::cast_slice(&header));
         let mut encoder = self.device.create_command_encoder(&Default::default());
         for step in &pool.passes {
             let k = step.kernel;
@@ -403,8 +485,9 @@ mod tests {
             Plan::new([13, 7], [25, 9], Grade::default())?,
             Plan::new([13, 7], [7, 3], Grade::default())?,
         ];
+        let source: Pixels = vec![[0.18, 0.04, 0.01, 1.]; 91].into();
         let frame = Frame {
-            a: &[[0.18, 0.04, 0.01, 1.]; 91],
+            a: &source,
             b: &[],
             blend: Blend::Single,
         };
@@ -413,11 +496,17 @@ mod tests {
             let jobs: Vec<_> = (0..6)
                 .map(|i| {
                     let plan = &plans[i % 2];
-                    let (gpu, frame, gate) = (&gpu, &frame, &gate);
+                    let (gpu, frame, gate, source) = (&gpu, &frame, &gate, &source);
                     scope.spawn(move || -> Result<()> {
                         gate.wait();
-                        let first = gpu.enqueue(plan, frame, 1 << 20, true)?.finish()?.image;
-                        let second = gpu.enqueue(plan, frame, 1 << 20, true)?.finish()?.image;
+                        let first = gpu
+                            .enqueue_layers(plan, frame, 1 << 20, Some(source), &[])?
+                            .finish()?
+                            .image;
+                        let second = gpu
+                            .enqueue_layers(plan, frame, 1 << 20, Some(source), &[])?
+                            .finish()?
+                            .image;
                         assert_eq!(first, second);
                         assert_eq!([first.width(), first.height()], plan.dst);
                         Ok(())

@@ -18,7 +18,7 @@ const CATALOG_LIMIT: usize = 128 << 20;
 
 fn page_limit(kind: &str) -> usize {
     match kind {
-        "reels" => 256 << 20,
+        "reels" | "rasters" => 256 << 20,
         "media" => 1 << 20,
         _ => 32 << 20,
     }
@@ -224,6 +224,7 @@ impl Project {
             asset_hash.clone_from(id);
         }
         self.seal_reel(size, take)?;
+        self.seal_raster(take)?;
         if let Source::Reel { index } = &take.source {
             self.get_page::<reel::Reel>("reels", index)?
                 .validate([a, b], size)?;
@@ -574,7 +575,11 @@ impl Project {
         index.timelines.clear();
         for (name, t) in &mut cuts {
             t.revision = 0;
+            t.overlays.sort_by(|a, b| (a.z, &a.id).cmp(&(b.z, &b.id)));
             materialize(t.clone(), shots.clone(), revision)?;
+            for layer in &t.overlays {
+                layer.check_paths(self)?;
+            }
             index.timelines.insert(
                 name.clone(),
                 self.write_page("timelines", t, &mut remaining)?,

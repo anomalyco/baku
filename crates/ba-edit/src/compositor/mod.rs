@@ -1,7 +1,7 @@
 //! Scene-linear Rec.709, premultiplied RGBA. One shared resampling plan and
 //! display transform for the CPU and native wgpu implementations.
 use crate::Grade;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use glam::{Vec3, Vec4};
 use image::RgbImage;
 use serde::{Deserialize, Serialize};
@@ -156,6 +156,55 @@ pub struct Frame<'a> {
     pub blend: Blend,
 }
 
+/// A premultiplied scene-linear Rec.709 overlay layer. `x`/`y` and `scale`
+/// are in source-canvas pixels; the layer is sampled at destination centres
+/// with bilinear filtering and clipped to its raster bounds.
+#[derive(Clone, Debug)]
+pub struct Layer {
+    pub pixels: std::sync::Arc<Vec<[f32; 4]>>,
+    pub size: [u32; 2],
+    pub x: i32,
+    pub y: i32,
+    pub scale: f32,
+    pub opacity: f32,
+}
+
+const LAYER_MIN_SCALE: f32 = 1e-6;
+const LAYER_MAX_SCALE: f32 = 1e6;
+const MAX_LAYER_PIXELS: usize = 64 * 1024 * 1024;
+
+fn validate_layers(layers: &[Layer]) -> Result<usize> {
+    let mut words = 1usize;
+    for layer in layers {
+        ensure!(
+            layer.size.iter().all(|n| (1..=16384).contains(n)),
+            "invalid layer dimensions"
+        );
+        let area = layer.size[0] as usize * layer.size[1] as usize;
+        ensure!(
+            area <= MAX_LAYER_PIXELS && layer.pixels.len() == area,
+            "wrong layer raster"
+        );
+        ensure!(
+            layer.scale.is_finite() && (LAYER_MIN_SCALE..=LAYER_MAX_SCALE).contains(&layer.scale),
+            "invalid layer scale"
+        );
+        ensure!(
+            layer.opacity.is_finite() && (0.0..=1.0).contains(&layer.opacity),
+            "invalid layer opacity"
+        );
+        words = words
+            .checked_add(2)
+            .and_then(|n| n.checked_add(area))
+            .context("too many layer pixels")?;
+    }
+    ensure!(
+        layers.len() <= 256 && words <= MAX_LAYER_PIXELS,
+        "too many overlay layers"
+    );
+    Ok(words)
+}
+
 pub struct Plan {
     src: Size,
     dst: Size,
@@ -210,7 +259,12 @@ impl Plan {
     }
     pub fn cpu(&self, frame: &Frame<'_>) -> Result<RgbImage> {
         self.validate(frame)?;
-        Ok(cpu::render(self, frame))
+        Ok(cpu::render(self, frame, &[]))
+    }
+    pub fn cpu_layers(&self, frame: &Frame<'_>, layers: &[Layer]) -> Result<RgbImage> {
+        self.validate(frame)?;
+        validate_layers(layers)?;
+        Ok(cpu::render(self, frame, layers))
     }
     fn params(&self, blend: Blend) -> Params {
         let c = self.grade.correction.unwrap_or_default();
@@ -236,6 +290,7 @@ impl Plan {
                     b.strength
                 },
             ),
+            canvas: [self.src[0], self.src[1], 0, 0],
         }
     }
 }
@@ -253,6 +308,7 @@ struct Params {
     gain: [f32; 4],
     gamma: [f32; 4],
     glow: [f32; 4],
+    canvas: [u32; 4],
 }
 
 /// One table per axis. Headers point to variable-length normalized taps.
@@ -309,48 +365,65 @@ impl Axis {
 
 /// Keep source samples until mapping succeeds so device loss can replay the
 /// same frame on CPU without reopening media or changing the record clock.
+pub(crate) type Pixels = std::sync::Arc<Vec<[f32; 4]>>;
+
 pub(crate) struct Prepared {
     plan: std::sync::Arc<Plan>,
-    a: Vec<[f32; 4]>,
-    b: Vec<[f32; 4]>,
+    a: Pixels,
+    b: Pixels,
     blend: Blend,
+    layers: Vec<Layer>,
     pending: Option<Pending<'static>>,
 }
+fn global_gpu() -> Option<&'static Gpu> {
+    static GPU: std::sync::OnceLock<Option<Gpu>> = std::sync::OnceLock::new();
+    GPU.get_or_init(|| Gpu::new().ok()).as_ref()
+}
 impl Prepared {
-    pub(crate) fn new(
+    pub(crate) fn with_layers(
         plan: std::sync::Arc<Plan>,
-        a: Vec<[f32; 4]>,
-        b: Vec<[f32; 4]>,
+        a: Pixels,
+        b: Pixels,
         blend: Blend,
         enabled: bool,
-    ) -> Self {
-        static GPU: std::sync::OnceLock<Option<Gpu>> = std::sync::OnceLock::new();
+        layers: Vec<Layer>,
+    ) -> Result<Self> {
+        validate_layers(&layers)?;
         let pending = if enabled {
-            GPU.get_or_init(|| Gpu::new().ok())
-                .as_ref()
-                .and_then(|gpu| {
-                    gpu.enqueue(
-                        &plan,
-                        &Frame {
-                            a: &a,
-                            b: &b,
-                            blend,
-                        },
-                        1536 << 20,
-                        true,
-                    )
-                    .ok()
-                })
+            global_gpu().and_then(|gpu| {
+                gpu.enqueue_layers(
+                    &plan,
+                    &Frame {
+                        a: &a,
+                        b: &b,
+                        blend,
+                    },
+                    1536 << 20,
+                    Some(&a),
+                    &layers,
+                )
+                .ok()
+            })
         } else {
             None
         };
-        Self {
+        Ok(Self {
             plan,
             a,
             b,
             blend,
+            layers,
             pending,
-        }
+        })
+    }
+    pub(crate) fn new(
+        plan: std::sync::Arc<Plan>,
+        a: Pixels,
+        b: Pixels,
+        blend: Blend,
+        enabled: bool,
+    ) -> Self {
+        Self::with_layers(plan, a, b, blend, enabled, Vec::new()).expect("empty layers are valid")
     }
     pub(crate) fn finish(self) -> Result<RgbImage> {
         if let Some(job) = self.pending
@@ -358,10 +431,13 @@ impl Prepared {
         {
             return Ok(output.image);
         }
-        self.plan.cpu(&Frame {
-            a: &self.a,
-            b: &self.b,
-            blend: self.blend,
-        })
+        self.plan.cpu_layers(
+            &Frame {
+                a: &self.a,
+                b: &self.b,
+                blend: self.blend,
+            },
+            &self.layers,
+        )
     }
 }

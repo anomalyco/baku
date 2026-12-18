@@ -424,6 +424,11 @@ fn picture(t: &Timeline, dir: &Path, cut: &Cut<'_>) -> Result<(Vec<String>, Vec<
         shots.entry(&c.shot).or_insert_with(|| format!("shot-{i}"));
     }
     let workers = parallel::workers(u64::from(t.canvas[0]) * u64::from(t.canvas[1]));
+    let workers = if t.overlays.is_empty() {
+        workers
+    } else {
+        workers.min(2)
+    };
     let mut index = json!({});
     let mut plates = Vec::new();
     for (shot, key) in &shots {
@@ -462,7 +467,11 @@ fn picture(t: &Timeline, dir: &Path, cut: &Cut<'_>) -> Result<(Vec<String>, Vec<
         for frame in a..b {
             let source = c.source_at(frame)?;
             let span = spans[spans.partition_point(|s| s.at[1] <= frame)];
-            if span.join {
+            if span.join
+                || t.overlays
+                    .iter()
+                    .any(|o| o.at[0] <= frame && frame < o.at[1])
+            {
                 let name = format!("join-{frame}.exr");
                 joins.push((dir.join(&name), span, frame));
                 files.push(name);

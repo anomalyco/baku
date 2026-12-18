@@ -4,7 +4,7 @@
 use crate::{
     Blob, Project, cache,
     codec::{self, Packets, Video},
-    compositor::{Blend, Plan, Prepared},
+    compositor::{Blend, Pixels, Plan, Prepared},
     model::*,
     paint,
 };
@@ -17,7 +17,7 @@ use std::{
     fs,
     io::Read,
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 pub type Renderer<'a> = dyn FnMut(&Frozen, &[i32], &Path) -> Result<()> + 'a;
@@ -30,12 +30,20 @@ pub struct Segment {
     pub encoded: bool,
 }
 
+// Only held rasters enter the two-entry cache. Keep residency independent
+// of film length, and release the old shot as playback moves on.
+#[derive(Default)]
+struct Holds(Mutex<std::collections::VecDeque<(String, Pixels)>>);
+
 pub(crate) struct Cut<'a> {
     project: &'a Project,
     // Plate paths must stay readable after lookup, through the last GOP.
     _store_read: Option<fs::File>,
     timeline: &'a Timeline,
     linear: bool,
+    overlays: crate::overlay::Stack<'a>,
+    rasters: BTreeMap<String, Vec<Blob>>,
+    holds: Holds,
     spans: Vec<Span>,
     plates: BTreeMap<String, BTreeMap<i32, Receipt>>,
     images: BTreeMap<String, Blob>,
@@ -77,11 +85,28 @@ impl<'a> Cut<'a> {
             || t.clips
                 .iter()
                 .any(|c| c.transition.is_some_and(|t| matches!(t.kind, Effect::Over)));
+        let overlays = crate::overlay::Stack::resolve(project, t)?;
+        let mut rasters = BTreeMap::new();
         let mut images = BTreeMap::new();
         let mut needed: BTreeMap<&str, BTreeSet<i32>> = BTreeMap::new();
         for s in &spans {
             for i in s.clip - usize::from(s.join)..=s.clip {
                 let c = &t.clips[i];
+                let take = t.selected(&c.shot)?;
+                if matches!(take.source, Source::Raster { .. }) {
+                    if !rasters.contains_key(&c.shot) {
+                        let blobs = project.raster_blobs(take)?;
+                        for blob in &blobs {
+                            versions.verify(
+                                &project.root.join(&blob.path),
+                                &blob.blake3,
+                                || project.check_blob(blob).map(drop),
+                            )?;
+                        }
+                        rasters.insert(c.shot.clone(), blobs);
+                    }
+                    continue;
+                }
                 if let Source::Image { asset_hash, .. } = &t.selected(&c.shot)?.source
                     && !images.contains_key(asset_hash)
                 {
@@ -180,6 +205,9 @@ impl<'a> Cut<'a> {
             spans,
             plates,
             images,
+            overlays,
+            rasters,
+            holds: Holds::default(),
             sources,
         })
     }
@@ -191,7 +219,24 @@ impl<'a> Cut<'a> {
     }
 
     fn source_cell(&self, shot: &str, source: i32) -> Result<Cell<'_>> {
-        Ok(match &self.timeline.selected(shot)?.source {
+        let take = self.timeline.selected(shot)?;
+        Ok(match &take.source {
+            Source::Raster { .. } => {
+                let frames = &self.rasters[shot];
+                let i = if frames.len() == 1 {
+                    0
+                } else {
+                    usize::try_from(
+                        source
+                            .checked_sub(take.available[0])
+                            .context("invalid raster time")?,
+                    )?
+                };
+                Cell::Raster(
+                    frames.get(i).context("missing raster frame")?,
+                    (frames.len() == 1).then_some(&self.holds),
+                )
+            }
             Source::Solid { rgb } => Cell::Solid(*rgb),
             Source::Image { asset_hash, .. } => Cell::Image(&self.images[asset_hash]),
             Source::Card {
@@ -209,6 +254,12 @@ impl<'a> Cut<'a> {
         })
     }
 
+    fn linear_base(&self, s: Span) -> bool {
+        self.linear
+            || (s.clip - usize::from(s.join)..=s.clip)
+                .any(|i| self.rasters.contains_key(&self.timeline.clips[i].shot))
+    }
+
     fn recipe(&self, s: Span, v: Video) -> Result<(String, Vec<String>)> {
         let mut ordered = Vec::new();
         for f in s.at[0]..s.at[1] {
@@ -222,10 +273,10 @@ impl<'a> Cut<'a> {
                     &(self.cell(s.clip - 1, f)?.digest()?, hash, t, f - s.at[0]),
                 )?;
             }
-            ordered.push(hash);
+            ordered.push(self.overlays.frame_key(f, hash)?);
         }
         let id = key(
-            if self.linear {
+            if self.linear_base(s) {
                 "linear-gop:v1"
             } else {
                 "closed-gop:v2"
@@ -277,19 +328,26 @@ impl<'a> Cut<'a> {
                 blend,
             )
         } else {
-            (current, Vec::new(), Blend::Single)
+            (current, Pixels::default(), Blend::Single)
         };
-        Ok(Prepared::new(plan.clone(), a, b, blend, self.project.gpu))
+        Prepared::with_layers(
+            plan.clone(),
+            a,
+            b,
+            blend,
+            self.project.gpu,
+            self.overlays.layers(self.project, frame)?,
+        )
     }
 
     pub(crate) fn source_image(&self, shot: &str, source: i32) -> Result<RgbImage> {
-        if self.linear {
+        if self.linear || self.rasters.contains_key(shot) {
             let src = self.timeline.canvas;
             let a = self.source_cell(shot, source)?.linear(self.project, src)?;
             return Prepared::new(
                 self.plan(src)?,
                 a,
-                Vec::new(),
+                Pixels::default(),
                 Blend::Single,
                 self.project.gpu,
             )
@@ -303,7 +361,7 @@ impl<'a> Cut<'a> {
     }
 
     pub(crate) fn image(&self, s: Span, frame: u32, v: Video) -> Result<RgbImage> {
-        if self.linear {
+        if self.linear_base(s) {
             return self.prepare(s, frame, &self.plan(v.size)?)?.finish();
         }
         let draw = |idx| {
@@ -327,12 +385,42 @@ impl<'a> Cut<'a> {
         if v.size != self.timeline.canvas {
             img = imageops::resize(&img, v.size[0], v.size[1], imageops::FilterType::Triangle);
         }
+        // Preserve the legacy transition, exposure and resize tables even
+        // under transparent pixels. Composite only the affected frames.
+        if self.overlays.overlaps([frame, frame + 1]) {
+            let mut layers = self.overlays.layers(self.project, frame)?;
+            if v.size != self.timeline.canvas {
+                let [x, y] =
+                    std::array::from_fn(|i| v.size[i] as f32 / self.timeline.canvas[i] as f32);
+                for layer in &mut layers {
+                    layer.x = (layer.x as f32 * x).round() as i32;
+                    layer.y = (layer.y as f32 * y).round() as i32;
+                    layer.scale *= x;
+                }
+            }
+            return Prepared::with_layers(
+                Arc::new(Plan::new(v.size, v.size, Grade::default())?),
+                Arc::new(linear_pixels(image::DynamicImage::ImageRgb8(img))?),
+                Pixels::default(),
+                Blend::Single,
+                self.project.gpu,
+                layers,
+            )?
+            .finish();
+        }
         Ok(img)
+    }
+
+    pub fn overlay_hash(&self) -> Result<Option<String>> {
+        self.overlays.fingerprint()
     }
 
     // The catalog pins reel pages, but a host can regenerate a scene
     // under the same frozen dependency key. Bind the actual resolved pixels.
     pub fn fingerprint(&self) -> Result<String> {
+        if let Some(hash) = self.overlay_hash()? {
+            return key("resolved-overlays:v1", &(&self.plates, hash));
+        }
         key("resolved-plates:v1", &self.plates)
     }
 
@@ -373,9 +461,23 @@ impl<'a> Cut<'a> {
     pub fn playlist(&self, v: Video) -> Result<(Vec<Packets>, Vec<Segment>)> {
         let [w, h] = v.size;
         // Each encoder has its own workers and reference surfaces.
-        let plan = self.linear.then(|| self.plan(v.size)).transpose()?;
-        let limit = if self.linear {
-            1
+        let plan = (self.linear || !self.rasters.is_empty())
+            .then(|| self.plan(v.size))
+            .transpose()?;
+        let limit = if plan.is_some() || !self.timeline.overlays.is_empty() {
+            // Bound live linear surfaces as well as encoder workers. Two
+            // independent GOPs can overlap YUV packing and codec submission
+            // with the shared two-slot GPU queue on wide hosts.
+            let pixels = u64::from(self.timeline.canvas[0]) * u64::from(self.timeline.canvas[1]);
+            if self.project.gpu
+                && pixels <= 1920 * 1080
+                && crate::parallel::workers(pixels) >= 12
+                && !self.timeline.overlays.is_empty()
+            {
+                2
+            } else {
+                1
+            }
         } else {
             (crate::parallel::workers(u64::from(w) * u64::from(h)) / 2).max(1)
         };
@@ -394,7 +496,9 @@ impl<'a> Cut<'a> {
             let (s, recipe, pixels) = &jobs[i];
             let count = (s.at[1] - s.at[0]) as usize;
             let video = cache::cached(&self.project.state, recipe, || {
-                if let Some(plan) = &plan {
+                if let Some(plan) = &plan
+                    && self.linear_base(*s)
+                {
                     return self.linear_segment(*s, v, pixels, plan);
                 }
                 let draw = |i: usize| {
@@ -505,6 +609,7 @@ fn plate_bytes(p: &Project, r: &Receipt) -> Result<Vec<u8>> {
 
 enum Cell<'a> {
     Image(&'a Blob),
+    Raster(&'a Blob, Option<&'a Holds>),
     Solid([u8; 3]),
     Card(&'a str, [u8; 3], [u8; 3], Option<bool>),
     Plate(&'a Receipt),
@@ -525,15 +630,40 @@ impl Cell<'_> {
     fn digest(&self) -> Result<String> {
         match self {
             Self::Image(blob) => key("image:v1", &blob.blake3),
+            Self::Raster(blob, _) => key("raster:v1", &blob.blake3),
             Self::Solid(rgb) => key("solid:v1", rgb),
             Self::Card(text, ink, bg, closed) => key("font8x8:v1", &(text, ink, bg, closed)),
             Self::Plate(r) => Ok(r.pixels.clone()),
         }
     }
 
-    fn linear(self, p: &Project, size: [u32; 2]) -> Result<Vec<[f32; 4]>> {
+    fn linear(self, p: &Project, size: [u32; 2]) -> Result<Pixels> {
         use image::DynamicImage;
         let image = match self {
+            Self::Raster(blob, cache) => {
+                let mut cache = cache
+                    .filter(|_| u64::from(size[0]) * u64::from(size[1]) <= 8 << 20)
+                    .map(|holds| {
+                        holds
+                            .0
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("raster cache unavailable"))
+                    })
+                    .transpose()?;
+                if let Some((_, pixels)) = cache
+                    .as_ref()
+                    .and_then(|q| q.iter().find(|(hash, _)| hash == &blob.blake3))
+                {
+                    return Ok(pixels.clone());
+                }
+                let data = picture_bytes(p, blob)?;
+                let pixels = Arc::new(decode_raster(&data, size)?);
+                if let Some(q) = &mut cache {
+                    q.truncate(1);
+                    q.push_front((blob.blake3.clone(), pixels.clone()));
+                }
+                return Ok(pixels);
+            }
             Self::Image(blob) => {
                 let data = picture_bytes(p, blob)?;
                 decode_still(&data, size)?
@@ -548,51 +678,12 @@ impl Cell<'_> {
             [image.width(), image.height()] == size,
             "source raster differs from sequence"
         );
-        let exr = matches!(
-            image,
-            DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_)
-        );
-        if !exr && image.color().bits_per_pixel() <= u16::from(image.color().channel_count()) * 8 {
-            let dec = &paint::tables().0;
-            return Ok(image
-                .into_rgba8()
-                .pixels()
-                .map(|p| {
-                    let [r, g, b, a] = p.0;
-                    let a = f32::from(a) / 255.;
-                    [
-                        dec[r as usize] * a,
-                        dec[g as usize] * a,
-                        dec[b as usize] * a,
-                        a,
-                    ]
-                })
-                .collect());
-        }
-        let mut data = image.into_rgba32f().into_raw();
-        for pixel in data.as_chunks_mut::<4>().0 {
-            if exr {
-                // OpenEXR stores associated RGB (including possible emission at alpha zero).
-                ensure!(
-                    pixel.iter().all(|v| v.is_finite()) && (0.0..=1.).contains(&pixel[3]),
-                    "invalid EXR pixel"
-                );
-            } else {
-                let a = pixel[3];
-                for v in &mut pixel[..3] {
-                    *v = a * if *v <= 0.04045 {
-                        *v / 12.92
-                    } else {
-                        ((*v + 0.055) / 1.055).powf(2.4)
-                    };
-                }
-            }
-        }
-        Ok(bytemuck::allocation::cast_slice_box(data.into_boxed_slice()).into_vec())
+        linear_pixels(image).map(Arc::new)
     }
 
     fn draw(self, p: &Project, size: [u32; 2]) -> Result<RgbImage> {
         match self {
+            Self::Raster(..) => anyhow::bail!("raster needs linear compositor"),
             Self::Image(blob) => {
                 let data = picture_bytes(p, blob)?;
                 let image = decode_still(&data, size)?;
@@ -616,4 +707,90 @@ impl Cell<'_> {
             }
         }
     }
+}
+
+pub(crate) fn raster_size(data: &[u8]) -> Result<[u32; 2]> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
+    use image::ImageFormat::{Jpeg, OpenExr, Png, WebP};
+    ensure!(
+        matches!(reader.format(), Some(Png | Jpeg | WebP | OpenExr)),
+        "expected PNG, JPEG, WebP or EXR"
+    );
+    let (w, h) = reader.into_dimensions()?;
+    ensure!(
+        (1..=16384).contains(&w)
+            && (1..=16384).contains(&h)
+            && u64::from(w) * u64::from(h) <= 16 << 20,
+        "raster exceeds pixel limit"
+    );
+    Ok([w, h])
+}
+
+pub(crate) fn decode_raster(data: &[u8], dst: [u32; 2]) -> Result<Vec<[f32; 4]>> {
+    let size = raster_size(data)?;
+    let image = decode_still(data, size)?;
+    ensure!(
+        [image.width(), image.height()] == size,
+        "raster dimensions changed"
+    );
+    let mut pixels = linear_pixels(image)?;
+    // Coverage zero means no contribution, even for emissive EXR samples.
+    for pixel in &mut pixels {
+        if pixel[3] == 0. {
+            *pixel = [0.; 4];
+        }
+    }
+    if size == dst {
+        return Ok(pixels);
+    }
+    // Resize in associated linear light, never straight display code values.
+    let source = image::Rgba32FImage::from_raw(size[0], size[1], pixels.into_flattened())
+        .context("invalid raster")?;
+    let out = imageops::resize(&source, dst[0], dst[1], imageops::FilterType::Triangle);
+    Ok(bytemuck::allocation::cast_slice_box(out.into_raw().into_boxed_slice()).into_vec())
+}
+
+fn linear_pixels(image: image::DynamicImage) -> Result<Vec<[f32; 4]>> {
+    use image::DynamicImage;
+    let exr = matches!(
+        image,
+        DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_)
+    );
+    if !exr && image.color().bits_per_pixel() <= u16::from(image.color().channel_count()) * 8 {
+        let dec = &paint::tables().0;
+        return Ok(image
+            .into_rgba8()
+            .pixels()
+            .map(|p| {
+                let [r, g, b, a] = p.0;
+                let a = f32::from(a) / 255.;
+                [
+                    dec[r as usize] * a,
+                    dec[g as usize] * a,
+                    dec[b as usize] * a,
+                    a,
+                ]
+            })
+            .collect());
+    }
+    let mut data = image.into_rgba32f().into_raw();
+    for pixel in data.as_chunks_mut::<4>().0 {
+        if exr {
+            // OpenEXR stores associated RGB (including possible emission at alpha zero).
+            ensure!(
+                pixel.iter().all(|v| v.is_finite()) && (0.0..=1.).contains(&pixel[3]),
+                "invalid EXR pixel"
+            );
+        } else {
+            let a = pixel[3];
+            for v in &mut pixel[..3] {
+                *v = a * if *v <= 0.04045 {
+                    *v / 12.92
+                } else {
+                    ((*v + 0.055) / 1.055).powf(2.4)
+                };
+            }
+        }
+    }
+    Ok(bytemuck::allocation::cast_slice_box(data.into_boxed_slice()).into_vec())
 }
