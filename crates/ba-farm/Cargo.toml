@@ -14,6 +14,7 @@ test-hooks = []
 [dependencies]
 tempfile = "3"
 fs2 = "0.4"
+futures-lite = "2.7.0"
 memmap2 = "0.9"
 anyhow = "1"
 ba-protocol = { path = "../ba-protocol", features = ["farm"] }
@@ -39,8 +40,6 @@ log = { version = "0.4", features = ["release_max_level_warn"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
-
-futures-lite = "2.7.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
