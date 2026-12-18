@@ -110,15 +110,33 @@ impl Network {
         }
     }
 
-    pub(crate) async fn connect(self, ep: &Endpoint, mut addr: EndpointAddr) -> Result<Connection> {
+    pub(crate) async fn connect(
+        self,
+        ep: &Endpoint,
+        mut addr: EndpointAddr,
+        swarm: bool,
+    ) -> Result<Connection> {
         ensure!(addr.addrs.len() <= 16 && ep.id() != addr.id, "invalid home");
         addr.addrs.retain(|a| self.permitted(a));
         ensure!(!addr.is_empty() || self.mdns, "no permitted route");
         let expected = addr.id;
         // Only a completed handshake yields a Connection. No 0-RTT application data.
-        let conn = tokio::time::timeout(Duration::from_secs(15), ep.connect(addr, ALPN)).await??;
+        let conn = tokio::time::timeout(Duration::from_secs(15), async {
+            if swarm {
+                let opts = iroh::endpoint::ConnectOptions::new()
+                    .with_additional_alpns(vec![ALPN.to_vec()]);
+                Ok::<_, anyhow::Error>(
+                    ep.connect_with_opts(addr, crate::wire::SWARM_ALPN, opts)
+                        .await?
+                        .await?,
+                )
+            } else {
+                Ok(ep.connect(addr, ALPN).await?)
+            }
+        })
+        .await??;
         ensure!(
-            conn.remote_id() == expected && conn.alpn() == ALPN,
+            conn.remote_id() == expected && matches!(conn.alpn(), ALPN | crate::wire::SWARM_ALPN),
             "wrong home"
         );
         Ok(conn)

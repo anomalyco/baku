@@ -21,7 +21,11 @@ use crate::{Device, Hash, Id, Unit};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// The only ALPN for farm v1. A major version change means a new ALPN.
+/// Opt-in render v1 extension. Legacy endpoints negotiate ALPN instead.
+pub const SWARM_ALPN: &[u8] = b"baku/render+swarm/1";
+pub const MAX_GRANT: usize = 40 << 10;
+
+/// Base ALPN for farm v1. A major version change means a new ALPN.
 pub const ALPN: &[u8] = b"baku/render/1";
 
 /// Local scheduling policy. These discriminants are not peer-supplied tags.
@@ -340,6 +344,17 @@ pub enum Message {
     Routes {
         route_hints: Vec<u8>,
     },
+    // Only negotiated swarm links carry these messages.
+    Swarm {
+        grant: Vec<u8>,
+    },
+    PeerBytes {
+        offer: Id,
+        bytes: u64,
+    },
+    RevokeSwarm {
+        run: Id,
+    },
     // 10..=15: offers, staging and receipts.
     Ready {
         lane: u8,
@@ -494,6 +509,9 @@ impl Message {
             Self::Release { .. } => 27,
             Self::Error { .. } => 28,
             Self::Capacity { .. } => 29,
+            Self::Swarm { .. } => 30,
+            Self::PeerBytes { .. } => 31,
+            Self::RevokeSwarm { .. } => 32,
         }
     }
 
@@ -534,6 +552,9 @@ pub fn tag_name(tag: u8) -> Option<&'static str> {
         27 => "Release",
         28 => "Error",
         29 => "Capacity",
+        30 => "Swarm",
+        31 => "PeerBytes",
+        32 => "RevokeSwarm",
         _ => return None,
     })
 }
@@ -1036,6 +1057,15 @@ fn encode_body(msg: &Message) -> Result<Vec<u8>> {
             e.ids(active);
         }
         Message::Routes { route_hints } => e.bytes(route_hints),
+        Message::Swarm { grant } => {
+            ensure!(grant.len() <= MAX_GRANT, "oversize grant");
+            e.bytes(grant);
+        }
+        Message::PeerBytes { offer, bytes } => {
+            e.raw(offer);
+            e.u64v(*bytes);
+        }
+        Message::RevokeSwarm { run } => e.raw(run),
         Message::Ready {
             lane,
             caps_rev,
@@ -1273,6 +1303,14 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<Message> {
             logical_bytes: d.u64v()?,
             expires_ms: d.u32v()?,
         },
+        30 => Message::Swarm {
+            grant: d.bytes(MAX_GRANT)?,
+        },
+        31 => Message::PeerBytes {
+            offer: d.id()?,
+            bytes: d.u64v()?,
+        },
+        32 => Message::RevokeSwarm { run: d.id()? },
         29 => Message::Capacity {
             offer: d.id()?,
             quota: match d.u32v()? {
@@ -1724,6 +1762,14 @@ mod tests {
                 nonce: 9,
                 active: vec![],
             },
+            Message::Swarm {
+                grant: vec![1; 256],
+            },
+            Message::PeerBytes {
+                offer: [3; 16],
+                bytes: 7,
+            },
+            Message::RevokeSwarm { run: [2; 16] },
             Message::Routes {
                 route_hints: vec![9; 10],
             },
@@ -1910,10 +1956,10 @@ mod tests {
             seen.push(tag);
         }
         seen.sort_unstable();
-        assert_eq!(seen, (1..=29).filter(|tag| *tag != 9).collect::<Vec<u8>>());
+        assert_eq!(seen, (1..=32).filter(|tag| *tag != 9).collect::<Vec<u8>>());
         assert_eq!(tag_name(0), None);
         assert_eq!(tag_name(9), None);
-        assert_eq!(tag_name(30), None);
+        assert_eq!(tag_name(33), None);
     }
 
     #[test]

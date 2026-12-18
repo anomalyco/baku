@@ -624,6 +624,7 @@ impl Admin {
             "BAKU_GPU",
             "BAKU_GPU_SLOT_PREFIX",
             "BAKU_CYCLES_DEVICE",
+            "BAKU_FARM_CACHE_GB",
             "XDG_CONFIG_HOME",
             "XDG_STATE_HOME",
             "XDG_CACHE_HOME",

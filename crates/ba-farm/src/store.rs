@@ -42,8 +42,27 @@ use tokio::sync::Mutex;
 use crate::Hash;
 use crate::manifest::{CHUNK_SIZE, Chunk};
 
-/// Default logical cache budget (8 GiB).
-pub const DEFAULT_BUDGET: u64 = 8 * 1024 * 1024 * 1024;
+/// Default logical cache budget (32 GiB).
+pub const DEFAULT_BUDGET: u64 = 32 << 30;
+pub(crate) const HEADROOM: u64 = 4 << 30;
+
+fn disk_budget(limit: u64, free: u64, retained: u64) -> u64 {
+    let space = free.saturating_add(retained);
+    limit
+        .min(space / 10 * 7)
+        .min(space.saturating_sub(HEADROOM))
+}
+
+#[test]
+fn retention_reserves_space_for_the_spool() {
+    let limit = Config::default().budget;
+    assert_eq!(limit, 32 << 30);
+    assert_eq!(disk_budget(limit, 50 << 30, 0), limit);
+    assert_eq!(disk_budget(5 << 30, 50 << 30, 0), 5 << 30);
+    assert_eq!(disk_budget(limit, 14 << 30, 6 << 30), 14 << 30);
+    assert_eq!(disk_budget(limit, 8 << 30, 0), 4 << 30);
+    assert_eq!(disk_budget(limit, 3 << 30, 0), 0);
+}
 
 /// Journal file inside the store directory.
 const INDEX_FILE: &str = "chunks.idx";
@@ -172,7 +191,7 @@ impl Store {
     }
 
     /// Open or create the chunk store at `path` with explicit limits.
-    pub async fn open_with(path: &Path, config: Config) -> Result<Self> {
+    pub async fn open_with(path: &Path, mut config: Config) -> Result<Self> {
         config.validate()?;
         prepare_dir(path)?;
 
@@ -188,6 +207,7 @@ impl Store {
 
         let index_path = path.join(INDEX_FILE);
         let replay = replay(&index_path).await?;
+        config.budget = disk_budget(config.budget, fs2::available_space(path)?, replay.bytes);
         let mut index = Index {
             entries: replay.entries,
             bytes: replay.bytes,
@@ -205,6 +225,17 @@ impl Store {
             write: Mutex::new(()),
             closed: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn budget(&self) -> u64 {
+        self.config.budget
+    }
+
+    pub(crate) fn export(&self, chunk: Chunk) -> iroh_blobs::api::blobs::ExportBaoProgress {
+        self.inner.blobs().export_bao(
+            BlobHash::from(chunk.blake3),
+            iroh_blobs::protocol::ChunkRanges::all(),
+        )
     }
 
     /// Fetch one chunk, rehashing it before returning.
@@ -275,6 +306,10 @@ impl Store {
         }
 
         let need = u64::from(chunk.len);
+        // Evicted tags can lag actual GC, and another tenant can consume space.
+        if fs2::available_space(&self.dir)? < HEADROOM + need {
+            bail!("cache disk reserve reached");
+        }
         if need > self.config.budget {
             bail!(
                 "chunk of {need} bytes exceeds the {} byte cache budget",

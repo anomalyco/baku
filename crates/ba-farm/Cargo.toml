@@ -40,7 +40,6 @@ log = { version = "0.4", features = ["release_max_level_warn"] }
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
-[dev-dependencies]
 futures-lite = "2.7.0"
 
 [target.'cfg(windows)'.dependencies]

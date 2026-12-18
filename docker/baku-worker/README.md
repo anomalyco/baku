@@ -68,7 +68,9 @@ expiry and controller reconciliation in place.
 Use fresh, private, writable local `/tmp` (temporary identity) and
 `/home/baku/run` (runtime locks). Keep `/var/lib/baku` on disposable local
 disk, preferably NVMe, with space for the scene spool, frame scratch and
-the 8 GiB retention budget. The content-addressed cache in
+the cache (32 GiB default). Set `BAKU_FARM_CACHE_GB` (1–2048 GiB) to override
+`cache_budget_gb` in `farm-policy.json`. Retention is capped at 70% of free
+plus retained space and leaves 4 GiB headroom. The content-addressed cache in
 `/var/lib/baku/farm/cloud-*` can reuse verified leaves while this worker
 lives. Destroy that storage with the lease, including after a crash.
 

@@ -128,6 +128,7 @@ impl Driver {
             o,
             (scene.len() + descriptor.len()) as u64,
             scene.len() as u64,
+            0,
         )?;
         Ok(scene)
     }

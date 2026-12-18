@@ -134,7 +134,10 @@ configuration directory is read by the broker on activation. For example:
 To limit one worker to 8 GiB per scene, set `"max_scene_bytes":8589934592`
 in its policy. Omit it for the 64 GiB protocol envelope. Home maps private
 copies and workers stream verified leaves (up to 4 MiB) into a private spool.
-The 8 GiB `iroh-blobs` retention budget is independent: old leaves can be
+The independent `iroh-blobs` retention budget defaults to 32 GiB. Set
+`"cache_budget_gb":16` in `farm-policy.json` or override it with
+`BAKU_FARM_CACHE_GB` (integer 1–2048 GiB). It is capped at 70% of free
+plus retained space, reserving at least 4 GiB for other uses; old leaves can be
 evicted while a larger scene is staged. Workers check free disk for the spool,
 cold cache and, on macOS and Windows, a private sandbox copy. Windows also
 counts the private runtime copy. Allow additional space for outputs. Staging time scales with input size.

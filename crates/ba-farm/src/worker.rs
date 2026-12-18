@@ -60,6 +60,7 @@ pub(crate) fn capacity(
     quota: Option<u64>,
     free: u64,
     runtime: u64,
+    budget: u64,
 ) -> Option<(bool, u64, u64)> {
     if let Some(limit) = quota
         && logical > limit
@@ -73,8 +74,7 @@ pub(crate) fn capacity(
     } else {
         1
     };
-    let required =
-        (logical * copies + logical.min(crate::store::DEFAULT_BUDGET)).saturating_add(runtime);
+    let required = (logical * copies + logical.min(budget)).saturating_add(runtime);
     (required > free).then_some((false, required, free))
 }
 
@@ -89,6 +89,7 @@ struct Status {
     reason: Option<&'static str>,
     leased: Vec<i32>,
     input: u64,
+    peer_bytes: u64,
     hits: u64,
     refusal: Option<Value>,
 }
@@ -102,7 +103,8 @@ pub struct Worker<R> {
     // Take the trust lock first, just as for registration and revocation.
     cloud_home: Mutex<Option<EndpointAddr>>,
     cohort: Cohort,
-    cache: Store,
+    cache: Arc<Store>,
+    swarm: crate::swarm::Service,
     spool: PathBuf,
     quota: Option<u64>,
     renderer: R,
@@ -119,6 +121,7 @@ struct Work {
     scene: Arc<tempfile::TempPath>,
     recipe: Recipe,
     traffic: Traffic,
+    _seed: Option<crate::swarm::Session>,
 }
 
 impl<R: Renderer> Worker<R> {
@@ -129,10 +132,21 @@ impl<R: Renderer> Worker<R> {
         cohort: Cohort,
         renderer: R,
     ) -> Result<Self> {
+        Self::bind_with_cache(trust, net, cache, cohort, renderer, Default::default()).await
+    }
+
+    pub async fn bind_with_cache(
+        trust: Trust,
+        net: Network,
+        cache: PathBuf,
+        cohort: Cohort,
+        renderer: R,
+        config: crate::store::Config,
+    ) -> Result<Self> {
         ensure!(cohort.valid(), "unknown build");
         let endpoint = net.bind(trust.key()).await?;
         let spool = cache.clone();
-        let cache = Store::open(&cache).await?;
+        let cache = Store::open_with(&cache, config).await?;
         Ok(Self {
             hostname: String::new(),
             net,
@@ -144,7 +158,8 @@ impl<R: Renderer> Worker<R> {
             runtime_bytes: 0,
             probe_retry: false,
             upgrading: Box::new(|| false),
-            cache,
+            cache: Arc::new(cache),
+            swarm: Default::default(),
             spool,
             quota: None,
             status: Mutex::new(Status {
@@ -153,6 +168,7 @@ impl<R: Renderer> Worker<R> {
                 reason: None,
                 leased: vec![],
                 input: 0,
+                peer_bytes: 0,
                 hits: 0,
                 refusal: None,
             }),
@@ -238,12 +254,20 @@ impl<R: Renderer> Worker<R> {
             "id":self.id().to_string(),"cycles":self.cohort.device.backend(),
             "state":s.state,"reason":s.reason,"ineligibility":s.refusal,"leased":s.leased,"path":path,
             "rtt_ms":rtt.map(|d|d.as_millis()),"rtt_us":rtt.map(|d|d.as_micros()),
+            "home_bytes_sent":s.input,"peer_bytes_transferred":s.peer_bytes,"cache_budget_bytes":self.cache.budget(),
             "cache_hit_bytes":s.hits,"input_bytes_sent":s.input
         }],"jobs":[]})
     }
 
     pub fn session_peers(&self) -> crate::watch::Peers {
         crate::watch::Peers::worker(self.trust.clone(), self.net)
+    }
+    /// Compose the private seed protocol into the existing endpoint router.
+    pub fn seed_router(&self) -> iroh::protocol::RouterBuilder {
+        self.swarm.register(
+            iroh::protocol::Router::builder(self.endpoint.clone()),
+            self.cache.clone(),
+        )
     }
     pub fn endpoint(&self) -> Endpoint {
         self.endpoint.clone()
@@ -316,7 +340,10 @@ impl<R: Renderer> Worker<R> {
         };
         let pairing = ticket.is_some();
         let peer = addr.id;
-        let conn = self.net.connect(&self.endpoint, addr).await?;
+        let conn = self
+            .net
+            .connect(&self.endpoint, addr, self.swarm.enabled())
+            .await?;
         let control = {
             let trust = self.trust.lock().unwrap();
             let pinned = if ephemeral {
@@ -382,6 +409,16 @@ impl<R: Renderer> Worker<R> {
             credit: 0,
         })
         .await?;
+        if conn.alpn() == crate::wire::SWARM_ALPN {
+            let route_hints = self
+                .net
+                .address(&self.endpoint)
+                .ok()
+                .map(|addr| EndpointTicket::new(addr).encode_bytes())
+                .filter(|h| h.len() <= crate::wire::MAX_ROUTE_HINTS)
+                .unwrap_or_default();
+            link.send(Message::Routes { route_hints }).await?;
+        }
         if !ephemeral {
             link.multiplex(&self.trust.lock().unwrap(), false);
         }
@@ -510,6 +547,12 @@ impl<R: Renderer> Worker<R> {
                 self.status.lock().unwrap().reason = Some("abi_mismatch");
                 bail!("abi_mismatch");
             }
+            let (grant, msg) = match msg {
+                Message::Swarm { grant } if link.conn.alpn() == crate::wire::SWARM_ALPN => {
+                    (Some(grant), link.recv().await?.1)
+                }
+                msg => (None, msg),
+            };
             let Message::Offer {
                 run,
                 offer,
@@ -552,7 +595,7 @@ impl<R: Renderer> Worker<R> {
                         link,
                         scope,
                         manifest_sha256,
-                        manifest_len,
+                        (manifest_len, grant),
                         recipe_sha256,
                         logical_bytes,
                     ),
@@ -586,7 +629,7 @@ impl<R: Renderer> Worker<R> {
         link: &mut Link,
         scope: Scope,
         digest: Hash,
-        len: u64,
+        (len, grant): (u64, Option<Vec<u8>>),
         recipe: Hash,
         logical: u64,
     ) -> Result<Option<Work>> {
@@ -601,9 +644,13 @@ impl<R: Renderer> Worker<R> {
             .await?;
             return Ok(None);
         };
-        if let Some((quota, required, available)) =
-            capacity(logical, self.quota, free, self.runtime_bytes)
-        {
+        if let Some((quota, required, available)) = capacity(
+            logical,
+            self.quota,
+            free,
+            self.runtime_bytes.saturating_add(crate::store::HEADROOM),
+            self.cache.budget(),
+        ) {
             self.status.lock().unwrap().refusal = Some(capacity_detail(quota, required, available));
             link.send(Message::Capacity {
                 offer,
@@ -637,7 +684,10 @@ impl<R: Renderer> Worker<R> {
                 logical,
                 self.quota,
                 free,
-                self.runtime_bytes.saturating_add(logical),
+                self.runtime_bytes
+                    .saturating_add(logical)
+                    .saturating_add(crate::store::HEADROOM),
+                self.cache.budget(),
             )
         {
             self.status.lock().unwrap().refusal = Some(capacity_detail(quota, required, available));
@@ -668,9 +718,16 @@ impl<R: Renderer> Worker<R> {
             .into_parts();
         let mut scene = tokio::fs::File::from_std(file);
         let mut hash = Sha256::new();
+        // Expiry, skew or rejected grants mean home-only staging.
+        let mut swarm = grant.as_ref().and_then(|g| {
+            self.swarm
+                .install(link, self.id(), scope.run, g, &manifest.chunks)
+                .ok()
+        });
+        let mut peer_bytes = 0;
         // The ephemeral handshake requires a window-capable home. Persistent
         // LAN pairings may resume against an older single-credit v1 broker.
-        let window = if self.cloud_home.lock().unwrap().is_some() {
+        let window = if swarm.is_some() || self.cloud_home.lock().unwrap().is_some() {
             crate::transfer::INPUT_WINDOW
         } else {
             1
@@ -700,39 +757,77 @@ impl<R: Renderer> Worker<R> {
                     missing.push((base + offset) as u32);
                 }
             }
-            let cached = leaves.len();
-            if !missing.is_empty() {
-                let seq = link
-                    .send(Message::Need {
-                        offer,
-                        kind: Kind::Input,
-                        indices: missing.clone(),
-                    })
-                    .await?;
-                for index in missing {
-                    let chunk = manifest.chunks[index as usize];
-                    let bytes = traffic
-                        .receive(
-                            link,
-                            scope.at(Kind::Input, index, seq),
-                            Expected::Chunk(chunk),
-                        )
-                        .await?;
-                    hits -= u64::from(chunk.len);
-                    leaves.push((chunk, bytes));
+            // In each bounded window every lane publishes *all* its
+            // primaries before waiting for any peer. There is no barrier
+            // and no holding a credit while waiting for another seeder.
+            let mut remote = Vec::new();
+            if let Some(session) = &swarm {
+                for (chunk, _) in &leaves {
+                    session.publish(*chunk);
                 }
+                missing.retain(|&index| {
+                    if session.primary(&manifest.chunks[index as usize]) {
+                        true
+                    } else {
+                        remote.push(index);
+                        false
+                    }
+                });
             }
-            // Drain every credited stream before a cache error can decline
-            // the offer. No later offer may inherit an outstanding DataAck.
-            for (chunk, bytes) in &leaves[cached..] {
-                if self.cache.put(chunk, bytes).await.is_err() {
-                    self.status.lock().unwrap().reason = Some("cache_full");
-                    link.send(Message::Decline {
-                        offer,
-                        reason: Reason::CacheFull,
-                    })
-                    .await?;
-                    return Ok(None);
+            for pass in 0..=1 {
+                let cached = leaves.len();
+                if pass == 1 {
+                    if remote.is_empty() {
+                        break;
+                    }
+                    let session = swarm.as_mut().context("missing grant")?;
+                    for index in remote.drain(..) {
+                        let chunk = manifest.chunks[index as usize];
+                        if let Some(bytes) = session.fetch(&self.endpoint, self.net, chunk).await {
+                            hits -= u64::from(chunk.len);
+                            peer_bytes += u64::from(chunk.len);
+                            leaves.push((chunk, bytes));
+                        } else {
+                            missing.push(index);
+                        }
+                    }
+                }
+                if !missing.is_empty() {
+                    let seq = link
+                        .send(Message::Need {
+                            offer,
+                            kind: Kind::Input,
+                            indices: missing.clone(),
+                        })
+                        .await?;
+                    for index in missing.drain(..) {
+                        let chunk = manifest.chunks[index as usize];
+                        let bytes = traffic
+                            .receive(
+                                link,
+                                scope.at(Kind::Input, index, seq),
+                                Expected::Chunk(chunk),
+                            )
+                            .await?;
+                        hits -= u64::from(chunk.len);
+                        leaves.push((chunk, bytes));
+                    }
+                }
+                // Drain every credited stream before a cache error can decline
+                // the offer. No later offer may inherit an outstanding DataAck.
+                for (chunk, bytes) in &leaves[cached..] {
+                    if self.cache.put(chunk, bytes).await.is_err() {
+                        self.status.lock().unwrap().reason = Some("cache_full");
+                        link.send(Message::Decline {
+                            offer,
+                            reason: Reason::CacheFull,
+                        })
+                        .await?;
+                        return Ok(None);
+                    }
+                    if let Some(session) = &swarm {
+                        session.publish(*chunk);
+                    }
                 }
             }
             // Both Store::get and Traffic::receive verify the leaf's dual hashes.
@@ -761,14 +856,23 @@ impl<R: Renderer> Worker<R> {
         }
         manifest.verify_framing(&tail)?;
         drop(scene);
+        if grant.is_some() {
+            link.send(Message::PeerBytes {
+                offer,
+                bytes: peer_bytes,
+            })
+            .await?;
+        }
         let mut status = self.status.lock().unwrap();
         status.input += traffic.input;
+        status.peer_bytes += peer_bytes;
         status.hits += hits;
         Ok(Some(Work {
             scope,
             scene: Arc::new(path),
             recipe: manifest.recipe,
             traffic,
+            _seed: swarm,
         }))
     }
 
@@ -1015,15 +1119,17 @@ mod tests {
     #[test]
     fn cold_runtime_can_exhaust_disk_even_when_scene_fits() {
         let (scene, free, runtime) = (200 << 20, 1024 << 20, 900 << 20);
-        assert!(capacity(scene, None, free, 0).is_none());
-        let (quota, required, available) = capacity(scene, None, free, runtime).unwrap();
+        assert!(capacity(scene, None, free, 0, crate::store::DEFAULT_BUDGET).is_none());
+        let (quota, required, available) =
+            capacity(scene, None, free, runtime, crate::store::DEFAULT_BUDGET).unwrap();
         assert!(!quota && required >= 1300 << 20 && available == free);
     }
 
     #[test]
     fn quota_and_filesystem_are_distinct_byte_limits() {
         let size = 2_801_826_229;
-        let (quota, required, available) = capacity(size, None, 500, 0).unwrap();
+        let (quota, required, available) =
+            capacity(size, None, 500, 0, crate::store::DEFAULT_BUDGET).unwrap();
         assert!(!quota);
         let copies = if cfg!(any(windows, target_os = "macos")) {
             3
@@ -1037,9 +1143,15 @@ mod tests {
             })
         );
         assert_eq!(
-            capacity(size, Some(size - 1), u64::MAX, 0),
+            capacity(
+                size,
+                Some(size - 1),
+                u64::MAX,
+                0,
+                crate::store::DEFAULT_BUDGET
+            ),
             Some((true, size, size - 1))
         );
-        assert!(capacity(size, Some(size), required, 0).is_none());
+        assert!(capacity(size, Some(size), required, 0, crate::store::DEFAULT_BUDGET).is_none());
     }
 }

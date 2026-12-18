@@ -40,6 +40,9 @@ pub(crate) struct Link {
     tx: mpsc::Sender<Outbound>,
     rx: mpsc::Receiver<(u64, Message)>,
     _tasks: JoinSet<()>,
+    // The reader can fence an in-flight peer transfer even while the
+    // consumer is blocked on disk, a render or another QUIC stream.
+    swarm: std::sync::Arc<std::sync::Mutex<crate::CancellationToken>>,
 }
 
 impl Hello {
@@ -74,10 +77,27 @@ impl Hello {
         let (tx, mut queue) = mpsc::channel::<Outbound>(8);
         let (deliver, rx) = mpsc::channel(8);
         let mut tasks = JoinSet::new();
+        let swarm = std::sync::Arc::new(std::sync::Mutex::new(crate::CancellationToken::new()));
+        let fence = swarm.clone();
         let replies = tx.clone();
         let closing = conn.clone();
         tasks.spawn(async move {
             while let Ok(Ok((seq, msg))) = timeout(BEAT * 3, reader.recv(&mut recv)).await {
+                match &msg {
+                    Message::Swarm { .. } => {
+                        let mut token = fence.lock().unwrap();
+                        token.cancel();
+                        *token = crate::CancellationToken::new();
+                    }
+                    Message::RevokeSwarm { .. } => {
+                        fence.lock().unwrap().cancel();
+                        continue;
+                    }
+                    Message::Release { .. } | Message::Cancel { .. } => {
+                        fence.lock().unwrap().cancel()
+                    }
+                    _ => {}
+                }
                 let ok = match msg {
                     Message::Ping { nonce, .. } => replies
                         .try_send((
@@ -123,11 +143,39 @@ impl Hello {
             tx,
             rx,
             _tasks: tasks,
+            swarm,
+        }
+    }
+}
+
+/// Held only by the owning run. A full control queue fails closed.
+pub(crate) struct Revoker(mpsc::Sender<Outbound>, Connection, Id);
+
+impl Drop for Revoker {
+    fn drop(&mut self) {
+        if self
+            .0
+            .try_send((Message::RevokeSwarm { run: self.2 }, None))
+            .is_err()
+        {
+            self.1.close(1u32.into(), b"swarm ended");
         }
     }
 }
 
 impl Link {
+    pub fn grant(&self, run: Id, grant: Vec<u8>) -> Result<Revoker> {
+        ensure!(
+            self.tx.try_send((Message::Swarm { grant }, None)).is_ok(),
+            "control backpressure"
+        );
+        Ok(Revoker(self.tx.clone(), self.conn.clone(), run))
+    }
+
+    pub fn fence(&self) -> crate::CancellationToken {
+        self.swarm.lock().unwrap().clone()
+    }
+
     /// Optional, server-initiated capability exchange *after* Caps. The
     /// worker's first bidi is always postcard control. Old brokers never
     /// accept/open the reverse bidi; timeout leaves their render link intact.
@@ -198,6 +246,7 @@ async fn negotiate(conn: &Connection, home: bool) -> Result<()> {
 
 impl Drop for Link {
     fn drop(&mut self) {
+        self.swarm.lock().unwrap().cancel();
         if self.conn.close_reason().is_none() {
             self.conn.close(0u32.into(), b"end");
         }

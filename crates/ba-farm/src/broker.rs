@@ -71,6 +71,7 @@ use ba_protocol::farm::MAX_PEERS;
 const HISTORY: usize = 8;
 
 pub(crate) struct Bundle {
+    pub view: Option<Arc<crate::slices::View>>,
     pub scene: Arc<dyn AsRef<[u8]> + Send + Sync>,
     pub manifest: Manifest,
     pub descriptor: Vec<u8>,
@@ -87,6 +88,7 @@ impl Bundle {
         let descriptor = manifest.encode()?;
         Ok(Arc::new(Self {
             scene: self.scene.clone(),
+            view: self.view.clone(),
             manifest,
             digest: sha256(&descriptor),
             descriptor,
@@ -159,6 +161,10 @@ pub(crate) struct Run {
     /// Pin both the authenticated endpoint and this connection epoch.
     pub direct: Option<Owner>,
     pub bundle: Arc<Bundle>,
+    pub slices: Option<Arc<crate::slices::Index>>,
+    pub swarm: crate::swarm::Plan,
+    pub peer_bytes: u64,
+    pub sample_bytes: u64,
     pub scheduler: Scheduler,
     pub cancel: CancellationToken,
     pub declined: BTreeSet<Hash>,
@@ -281,6 +287,7 @@ impl Run {
             "stage":if self.scheduler.complete() {"complete"} else if self.cancel.is_cancelled() {"cancelled"} else {"render"},
             "verified":self.scheduler.verified(), "total":self.spec.frames.len(),
             "in_flight":self.scheduler.in_flight(), "retries":self.scheduler.retries(),
+            "home_bytes_sent":self.input,"peer_bytes_transferred":self.peer_bytes,"fluid_sample_bytes":self.sample_bytes,
             "input_bytes_sent":self.input, "cache_hit_bytes":self.hits,
             "output_bytes":self.output, "eta_s":self.scheduler.eta_s(),
             "relay_bytes":self.relay.load(std::sync::atomic::Ordering::Relaxed),
@@ -341,6 +348,8 @@ pub(crate) struct Peer {
     pub hits: u64,
     pub input: u64,
     pub last_scene: Option<Hash>,
+    pub route: Option<EndpointAddr>,
+    pub peer_bytes: u64,
 }
 
 pub(crate) struct State {
@@ -359,6 +368,7 @@ impl State {
     fn fence(&mut self, peer: EndpointId, code: u32, reason: &[u8]) {
         if let Some(p) = self.peers.remove(&peer) {
             for run in self.runs.values_mut() {
+                run.swarm.leave(p.owner);
                 run.release(p.owner);
             }
             p.conn.close(code, reason);
@@ -724,6 +734,7 @@ impl Home {
                 "id":id.to_string(), "hostname":p.hostname, "label":p.label, "state":p.state, "cycles":p.cohort.device.backend(),
                 "path":path,"rtt_ms":rtt.map(|d|d.as_millis()),"rtt_us":rtt.map(|d|d.as_micros()),
                 "reason":p.reason, "leased":p.leased,
+                "home_bytes_sent":p.input,"peer_bytes_transferred":p.peer_bytes,
                 "cache_hit_bytes":p.hits, "input_bytes_sent":p.input
             });
             if let Some(refusal) = &p.refusal {
@@ -892,6 +903,7 @@ impl Home {
         {
             return Ok(None);
         }
+        let slices = crate::slices::Index::parse(scene.as_ref())?;
         let manifest = Manifest::from_bytes(scene.as_ref(), spec.recipe)?;
         let descriptor = manifest.encode()?;
         let digest = sha256(&descriptor);
@@ -946,7 +958,12 @@ impl Home {
                 scheduler,
                 journal,
                 receipts: VecDeque::new(),
+                slices,
+                swarm: Default::default(),
+                peer_bytes: 0,
+                sample_bytes: 0,
                 bundle: Arc::new(Bundle {
+                    view: None,
                     scene: Arc::new(scene),
                     manifest,
                     descriptor,
@@ -995,6 +1012,7 @@ impl Home {
                         || json!({"reason":"worker_offline","worker":id.to_string()}),
                     );
                 }
+                run.swarm.leave(owner);
                 run.release(owner);
             }
         }
@@ -1352,6 +1370,7 @@ impl Home {
     pub fn cancel(&self, id: Id) {
         if let Some(r) = self.lock().runs.get_mut(&id) {
             r.cancel.cancel();
+            r.swarm.revoke();
             r.scheduler.cancel();
             for probe in r.probes.values_mut() {
                 probe.scheduler.cancel();

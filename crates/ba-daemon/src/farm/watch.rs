@@ -626,7 +626,9 @@ impl ProtocolHandler for Service {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let id = conn.remote_id();
         let channels = self.peers.incoming(&conn);
-        if channels.is_err() && conn.alpn() != ba_farm::wire::ALPN {
+        if channels.is_err()
+            && !matches!(conn.alpn(), ba_farm::wire::ALPN | ba_farm::wire::SWARM_ALPN)
+        {
             conn.close(2u32.into(), b"denied");
             return Ok(());
         }
