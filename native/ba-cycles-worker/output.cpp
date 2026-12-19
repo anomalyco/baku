@@ -1,0 +1,279 @@
+#include "output.h"
+
+#include <OpenColorIO/OpenColorIO.h>
+#include <OpenImageIO/imageio.h>
+
+namespace OCIO = OCIO_NAMESPACE;
+
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
+#include <cstddef>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace
+{
+
+std::string ocio_message(const OCIO::Exception &e) { return std::string("OCIO: ") + e.what(); }
+
+std::string look_view(const std::string &name)
+{
+  const size_t pos = name.find(" - ");
+  if (pos == std::string::npos) {
+    return {};
+  }
+  return name.substr(0, pos);
+}
+
+OCIO::ConstCPUProcessorRcPtr build_display_processor(const ba::Display &display)
+{
+  if (!std::isfinite(display.exposure) || !std::isfinite(display.gamma)) {
+    throw std::runtime_error("ba: non-finite display exposure or gamma");
+  }
+
+  try {
+    OCIO::ConstConfigRcPtr config = OCIO::Config::CreateFromEnv();
+    if (!config) {
+      throw std::runtime_error("ba: failed to load OCIO configuration");
+    }
+
+    const char *display_name = "sRGB";
+    const char *view_name = "AgX";
+
+    OCIO::ConstColorSpaceRcPtr scene_linear = config->getColorSpace(OCIO::ROLE_SCENE_LINEAR);
+    if (!scene_linear) {
+      throw std::runtime_error("ba: OCIO config has no scene_linear color space");
+    }
+    std::string from_colorspace = scene_linear->getName();
+
+    std::string look = display.look;
+    bool use_look = !look.empty() && look != "None";
+    if (use_look) {
+      OCIO::ConstLookRcPtr ocio_look = config->getLook(look.c_str());
+      if (!ocio_look) {
+        throw std::runtime_error("ba: unknown OCIO look '" + look + "'");
+      }
+
+      std::string view_filter;
+      for (int i = 0; i < config->getNumLooks(); ++i) {
+        const char *name = config->getLookNameByIndex(i);
+        if (name && look_view(name) == view_name) {
+          view_filter = view_name;
+          break;
+        }
+      }
+      const std::string this_view = look_view(look);
+      const bool compatible = view_filter.empty() ? this_view.empty() : this_view == view_filter;
+      if (!compatible) {
+        throw std::runtime_error("ba: OCIO look '" + look + "' is not compatible with view '" +
+                                 view_name + "'");
+      }
+    }
+
+    OCIO::GroupTransformRcPtr group = OCIO::GroupTransform::Create();
+
+    const float scale = (display.exposure == 0.0f) ? 1.0f : std::pow(2.0f, display.exposure);
+    if (scale != 1.0f) {
+      OCIO::ColorSpaceTransformRcPtr cs = OCIO::ColorSpaceTransform::Create();
+      cs->setSrc(from_colorspace.c_str());
+      cs->setDst(OCIO::ROLE_SCENE_LINEAR);
+      group->appendTransform(cs);
+      from_colorspace = OCIO::ROLE_SCENE_LINEAR;
+
+      OCIO::MatrixTransformRcPtr matrix = OCIO::MatrixTransform::Create();
+      const double m[16] = {scale, 0.0, 0.0,   0.0, 0.0, scale, 0.0, 0.0,
+                            0.0,   0.0, scale, 0.0, 0.0, 0.0,   0.0, 1.0};
+      matrix->setMatrix(m);
+      group->appendTransform(matrix);
+    }
+
+    if (use_look) {
+      const char *look_output = OCIO::LookTransform::GetLooksResultColorSpace(
+          config, config->getCurrentContext(), look.c_str());
+      if (look_output == nullptr || look_output[0] == '\0') {
+        throw std::runtime_error("ba: OCIO look '" + look + "' has no result color space");
+      }
+
+      OCIO::LookTransformRcPtr lt = OCIO::LookTransform::Create();
+      lt->setSrc(from_colorspace.c_str());
+
+      const char *view_colorspace_name =
+          config->getDisplayViewColorSpaceName(display_name, view_name);
+      OCIO::ConstColorSpaceRcPtr view_colorspace =
+          (view_colorspace_name != nullptr) ? config->getColorSpace(view_colorspace_name) : nullptr;
+      if (view_colorspace && view_colorspace->isData()) {
+        lt->setDst(from_colorspace.c_str());
+      } else {
+        lt->setDst(look_output);
+        from_colorspace = look_output;
+      }
+      lt->setLooks(look.c_str());
+      group->appendTransform(lt);
+    }
+
+    OCIO::DisplayViewTransformRcPtr dvt = OCIO::DisplayViewTransform::Create();
+    dvt->setSrc(from_colorspace.c_str());
+    dvt->setLooksBypass(use_look);
+    dvt->setView(view_name);
+    dvt->setDisplay(display_name);
+    group->appendTransform(dvt);
+
+    const float exponent =
+        (display.gamma == 1.0f) ? 1.0f : 1.0f / std::fmax(FLT_EPSILON, display.gamma);
+    if (exponent != 1.0f) {
+      OCIO::ExponentTransformRcPtr et = OCIO::ExponentTransform::Create();
+      const double value[4] = {exponent, exponent, exponent, 1.0};
+      et->setValue(value);
+      group->appendTransform(et);
+    }
+
+    OCIO::ConstProcessorRcPtr processor = config->getProcessor(group);
+    if (!processor) {
+      throw std::runtime_error("ba: failed to create OCIO display processor");
+    }
+    OCIO::ConstCPUProcessorRcPtr cpu = processor->getDefaultCPUProcessor();
+    if (!cpu) {
+      throw std::runtime_error("ba: failed to create OCIO CPU processor");
+    }
+    return cpu;
+  } catch (const OCIO::Exception &e) {
+    throw std::runtime_error(ocio_message(e));
+  }
+}
+
+unsigned char to_uchar(float val)
+{
+  if (!std::isfinite(val))
+    throw std::runtime_error("nonfinite display value");
+  return static_cast<unsigned char>(
+      (val <= 0.0f) ? 0 : ((val > (1.0f - 0.5f / 255.0f)) ? 255 : ((255.0f * val) + 0.5f)));
+}
+
+void write_exr(const std::vector<float> &rgba, int width, int height, const std::string &path)
+{
+  OIIO::ImageOutput::unique_ptr out = OIIO::ImageOutput::create(path);
+  if (!out) {
+    throw std::runtime_error("ba: cannot create EXR output for '" + path + "'");
+  }
+
+  OIIO::ImageSpec spec(width, height, 4, OIIO::TypeDesc::FLOAT);
+  spec.channelnames = {"R", "G", "B", "A"};
+  spec.attribute("colorInteropID", "lin_rec709_scene");
+  if (!out->open(path, spec)) {
+    throw std::runtime_error("ba: cannot open EXR output '" + path + "': " + out->geterror());
+  }
+
+  for (int y = 0; y < height; ++y) {
+    const float *row = rgba.data() + size_t(height - 1 - y) * size_t(width) * 4u;
+    if (!out->write_scanlines(y, y + 1, 0, OIIO::TypeDesc::FLOAT, row)) {
+      throw std::runtime_error("ba: cannot write EXR output '" + path + "': " + out->geterror());
+    }
+  }
+  if (!out->close()) {
+    throw std::runtime_error("ba: cannot close EXR output '" + path + "': " + out->geterror());
+  }
+}
+
+void write_png(const std::vector<float> &rgba, int width, int height, const ba::Display &display,
+               const std::string &path)
+{
+  OCIO::ConstCPUProcessorRcPtr cpu = build_display_processor(display);
+
+  OIIO::ImageOutput::unique_ptr out = OIIO::ImageOutput::create(path);
+  if (!out) {
+    throw std::runtime_error("ba: cannot create PNG output for '" + path + "'");
+  }
+
+  OIIO::ImageSpec spec(width, height, 4, OIIO::TypeDesc::UINT8);
+  spec.channelnames = {"R", "G", "B", "A"};
+  spec.attribute("oiio:UnassociatedAlpha", 1);
+  if (!out->open(path, spec)) {
+    throw std::runtime_error("ba: cannot open PNG output '" + path + "': " + out->geterror());
+  }
+
+  std::vector<float> row(static_cast<size_t>(width) * 4u);
+  std::vector<unsigned char> bytes(static_cast<size_t>(width) * 4u);
+
+  for (int y = 0; y < height; ++y) {
+    const float *src = rgba.data() + size_t(height - 1 - y) * size_t(width) * 4u;
+    for (size_t i = 0; i < row.size(); i += 4) {
+      const float alpha = src[i + 3];
+      if (alpha != 0.0f && alpha != 1.0f) {
+        const float inv = 1.0f / alpha;
+        row[i + 0] = src[i + 0] * inv;
+        row[i + 1] = src[i + 1] * inv;
+        row[i + 2] = src[i + 2] * inv;
+      } else {
+        row[i + 0] = src[i + 0];
+        row[i + 1] = src[i + 1];
+        row[i + 2] = src[i + 2];
+      }
+      row[i + 3] = alpha;
+    }
+
+    try {
+      cpu->apply(OCIO::PackedImageDesc(row.data(), width, 1, 4));
+    } catch (const OCIO::Exception &e) {
+      throw std::runtime_error(ocio_message(e));
+    }
+
+    for (size_t i = 0; i < row.size(); i += 4) {
+      const float alpha = row[i + 3];
+      if (alpha != 0.0f && alpha != 1.0f) {
+        row[i + 0] *= alpha;
+        row[i + 1] *= alpha;
+        row[i + 2] *= alpha;
+      }
+
+      if (alpha == 0.0f || alpha == 1.0f) {
+        bytes[i + 0] = to_uchar(row[i + 0]);
+        bytes[i + 1] = to_uchar(row[i + 1]);
+        bytes[i + 2] = to_uchar(row[i + 2]);
+      } else {
+        const float inv = 1.0f / alpha;
+        bytes[i + 0] = to_uchar(row[i + 0] * inv);
+        bytes[i + 1] = to_uchar(row[i + 1] * inv);
+        bytes[i + 2] = to_uchar(row[i + 2] * inv);
+      }
+      bytes[i + 3] = to_uchar(alpha);
+    }
+
+    if (!out->write_scanlines(y, y + 1, 0, OIIO::TypeDesc::UINT8, bytes.data())) {
+      throw std::runtime_error("ba: cannot write PNG output '" + path + "': " + out->geterror());
+    }
+  }
+  if (!out->close()) {
+    throw std::runtime_error("ba: cannot close PNG output '" + path + "': " + out->geterror());
+  }
+}
+
+} // namespace
+
+namespace ba
+{
+
+void validate_display(const Display &display) { build_display_processor(display); }
+
+void write_images(const std::vector<float> &rgba, int width, int height, const Display &display,
+                  const std::string &exr, const std::string &png)
+{
+  if (width <= 0 || height <= 0) {
+    throw std::runtime_error("ba: invalid image dimensions");
+  }
+  const size_t expected = size_t(width) * size_t(height) * 4u;
+  if (rgba.size() != expected) {
+    throw std::runtime_error("ba: RGBA buffer size does not match dimensions");
+  }
+  if (!std::all_of(rgba.begin(), rgba.end(), [](float v) { return std::isfinite(v); }))
+    throw std::runtime_error("nonfinite scene-linear pass");
+  if (!exr.empty()) {
+    write_exr(rgba, width, height, exr);
+  }
+  if (!png.empty()) {
+    write_png(rgba, width, height, display, png);
+  }
+}
+
+} // namespace ba

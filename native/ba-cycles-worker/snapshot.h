@@ -1,0 +1,292 @@
+#pragma once
+
+#include "bsg_reader.h"
+#include "output.h"
+
+#include <OpenImageIO/imageio.h>
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <set>
+
+namespace ba
+{
+namespace fs = std::filesystem;
+
+struct Settings {
+  int width, height, samples, seed;
+  bool denoise;
+  Display display;
+};
+
+using Directory = std::map<Id, Hash>;
+static Directory directory(Store &store, Hash h, size_t limit, bool assets = false)
+{
+  Directory dir;
+  if (h != Hash{}) {
+    auto r = assets ? store.get(h, 11) : store.get(h, 2, 1, 48);
+    require(r.bytes.size() <= limit * 48, "directory too large");
+    Id previous{};
+    while (!r.bytes.empty()) {
+      auto id = r.id();
+      require(id > previous, "noncanonical directory");
+      dir.emplace(id, r.hash());
+      previous = id;
+    }
+  }
+  return dir;
+}
+
+static void absent(Reader &r, int count)
+{
+  while (count--)
+    require(r.hash() == Hash{}, "unsupported BSG1 extension");
+}
+
+// Texture names are derived from verified content only. Fully decode up front:
+// Cycles otherwise silently replaces an unreadable texture with magenta.
+static void texture(Bytes png, const fs::path &path)
+{
+  constexpr uint8_t signature[]{137, 80, 78, 71, 13, 10, 26, 10};
+  require(png.size() >= 33 && png.size() <= (64 << 20) &&
+              std::equal(std::begin(signature), std::end(signature), png.begin()),
+          "expected PNG asset");
+  std::ofstream out(path, std::ios::binary);
+  out.write(reinterpret_cast<const char *>(png.data()), png.size());
+  out.close();
+  require(bool(out), "cannot stage PNG asset");
+  auto image = OIIO::ImageInput::open(path.string());
+  require(image && std::string_view(image->format_name()) == "png", "invalid PNG");
+  const auto &s = image->spec();
+  require(s.width > 0 && s.height > 0 && s.width <= 8192 && s.height <= 8192 && s.nchannels >= 3 &&
+              s.nchannels <= 4 && s.format == OIIO::TypeDesc::UINT8,
+          "unsupported texture format");
+  std::vector<uint8_t> pixels(s.image_bytes());
+  require(image->read_image(0, 0, 0, s.nchannels, s.format, pixels.data()),
+          "invalid texture pixels");
+}
+
+struct Entities {
+  std::map<Id, Instance> standalone;
+  std::map<Id, std::vector<Instance>> meshes;
+};
+
+static Entities entities(Store &store, Hash h)
+{
+  Entities result;
+  auto pages = store.get(h, 17);
+  size_t count = 0;
+  for (int page = 0; page < 256; ++page) {
+    auto hash = pages.hash();
+    if (hash == Hash{})
+      continue;
+    auto entries = directory(store, hash, 65536 - count);
+    require(!entries.empty(), "empty entity page");
+    count += entries.size();
+    for (const auto &[id, record] : entries) {
+      auto r = store.get(record, 3);
+      require(r.id() == id && id.front() == page, "invalid entity page");
+      require(r.id() == Id{}, "parenting unsupported");
+      const auto geometry = r.id();
+      absent(r, 1);
+      const auto visibility = r.u32();
+      require(visibility < 64 && !r.u32(), "unsupported entity flags");
+      Instance instance{r.matrix(), visibility};
+      absent(r, 2);
+      if (auto name = r.hash(); name != Hash{}) {
+        auto table = store.get(name, 14);
+        require(table.u32() == 1, "invalid entity name");
+        table.text();
+        table.end();
+      }
+      r.end();
+      if (geometry == Id{})
+        result.standalone.emplace(id, instance);
+      else
+        result.meshes[geometry].push_back(instance);
+    }
+  }
+  pages.end();
+  return result;
+}
+
+static void geometry(ccl::Scene &scene, Store &store, Hash hash,
+                     const std::map<Id, Material> &materials,
+                     const std::vector<Instance> &instances, uint64_t &budget)
+{
+  auto r = store.get(hash, 4);
+  require(r.u32() == 1, "expected triangle mesh");
+  const auto flags = r.u32(), v = r.u32(), t = r.u32();
+  require(flags <= 1 && v && t && uint64_t(v) + t <= budget, "unsupported mesh size or flags");
+  budget -= uint64_t(v) + t;
+  Mesh m{};
+  m.vertices = v;
+  m.triangles = t;
+  m.corner_normals = flags;
+  auto optional = [&](uint16_t format, size_t n) {
+    auto h = r.hash();
+    return h == Hash{} ? Bytes{} : store.stream(h, format, n).bytes;
+  };
+  m.p = store.stream(r.hash(), 7, v).bytes;
+  m.i = store.stream(r.hash(), 9, t).bytes;
+  m.n = optional(7, flags ? 3 * t : v);
+  m.uv = optional(6, 3 * t);
+  m.material = optional(3, t);
+  m.flags = optional(1, t);
+  absent(r, 1);
+  auto slots = store.get(r.hash(), 13);
+  require(!slots.bytes.empty() && slots.bytes.size() <= 4096 * 16, "invalid material slots");
+  while (!slots.bytes.empty()) {
+    auto mat = materials.at(slots.id());
+    m.shaders.push_back(mat.shader);
+    m.generated |= mat.generated;
+    require(!mat.uv || !m.uv.empty(), "texture requires UVs");
+  }
+  absent(r, 2);
+  r.end();
+  require(!flags || !m.n.empty(), "missing corner normals");
+  require(!m.material.empty() && !m.flags.empty(), "missing triangle material or flags");
+  for (auto bytes : {m.p, m.uv, m.n}) {
+    Reader values{bytes};
+    while (!values.bytes.empty())
+      require(std::abs(values.f32()) <= 1e10f, "mesh coordinate out of range");
+  }
+  Reader indices{m.i}, materials_by_face{m.material};
+  for (uint32_t j = 0; j < t; ++j) {
+    const auto a = indices.u32(), b = indices.u32(), c = indices.u32();
+    require(a < v && b < v && c < v && a != b && b != c && a != c, "invalid triangle");
+    if (!m.material.empty())
+      require(materials_by_face.u32() < m.shaders.size(), "invalid material index");
+    if (!m.flags.empty())
+      require(m.flags[j] < 16, "unsupported triangle flags");
+  }
+  add_mesh(scene, m, instances);
+}
+
+static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratch)
+{
+  auto root = store.get(store.root, 1);
+  require(root.id() != Id{} && root.id() != Id{}, "null document or scene");
+  root.u32(); // Frame: the snapshot is already evaluated.
+  const auto fraction = root.f32();
+  require(fraction >= 0 && fraction < 1 && root.u32() && root.u32() && root.u64() == store.required,
+          "invalid scene timing or features");
+  auto objects = entities(store, root.hash());
+  auto shapes = directory(store, root.hash(), 4096);
+  auto graphs = directory(store, root.hash(), 1024);
+  auto cameras = directory(store, root.hash(), 1);
+  auto lights = directory(store, root.hash(), 4096);
+  auto world = store.get(root.hash(), 9);
+  auto render = store.get(root.hash(), 10);
+  auto color = store.get(root.hash(), 16);
+  auto images = directory(store, root.hash(), 32, true);
+  auto provenance = store.get(root.hash(), 15);
+  provenance.text();
+  provenance.end();
+  root.end();
+
+  const auto width = render.u32(), height = render.u32();
+  for (float expected : {1.f, 1.f, 0.f, 0.f, 1.f, 1.f, 0.f, 0.f})
+    require(render.f32() == expected, "unsupported pixel aspect, crop or shutter");
+  const auto spp = render.u32(), seed = render.u32();
+  auto camera_id = render.id();
+  require(camera_id == Id{} || cameras.contains(camera_id), "missing active camera");
+  absent(render, 1);
+  require(width && height && uint64_t(width) * height <= (16u << 20) && width <= 16384 &&
+              height <= 16384 && spp && spp <= 65536 && seed <= INT32_MAX,
+          "unsupported render settings");
+  render.end();
+  Settings settings{int(width), int(height), int(spp), int(seed), false, {}};
+  auto name = [&](Hash h) {
+    auto table = store.get(h, 14);
+    require(table.u32() == 1, "expected one color name");
+    auto result = table.text();
+    table.end();
+    return result;
+  };
+  absent(color, 1); // Pinned build configuration, no per-job overrides.
+  require(name(color.hash()) == "scene_linear" && name(color.hash()) == "sRGB" &&
+              name(color.hash()) == "AgX",
+          "unsupported color management");
+  if (auto look = color.hash(); look != Hash{})
+    settings.display.look = name(look);
+  settings.display.exposure = color.f32();
+  settings.display.gamma = color.f32();
+  color.end();
+  require(std::abs(settings.display.exposure) <= 32 && settings.display.gamma > 0 &&
+              settings.display.gamma <= 5,
+          "unsupported display settings");
+
+  Assets assets;
+  for (auto &[id, h] : images) {
+    auto path = scratch / (hex(h) + ".png");
+    require(assets.emplace(h, path.string()).second, "duplicate asset");
+    texture(store.get(h, 13).bytes, path);
+  }
+  std::map<Id, Material> materials;
+  for (auto &[id, h] : graphs)
+    materials.emplace(id, shader(scene, store, h, assets, false));
+  require(shapes.size() == objects.meshes.size(), "unbound geometry");
+  uint64_t budget = 32000000;
+  for (auto &[id, h] : shapes)
+    geometry(scene, store, h, materials, objects.meshes.at(id), budget);
+
+  auto actor = [&](Id id) {
+    auto entry = objects.standalone.extract(id);
+    require(!entry.empty(), "missing light or camera entity");
+    return entry.mapped();
+  };
+  require(cameras.size() == 1, "expected one active camera");
+  auto camera = store.get(cameras.begin()->second, 7);
+  auto pose = actor(camera.id());
+  Camera c{camera.u32(), camera.u32(), camera.f32(), camera.f32(), camera.f32(),
+           camera.f32(), camera.f32(), camera.f32(), camera.f32(), camera.f32()};
+  require((c.projection == 1 || c.projection == 2) && c.fit <= 2 && c.lens > 0 && c.sensor_x > 0 &&
+              c.sensor_y > 0 && c.ortho > 0 && c.near_clip > 0 && c.far_clip > c.near_clip,
+          "invalid camera");
+  require(camera.f32() >= 0, "negative focus distance");
+  require(camera.f32() == 0, "depth of field unsupported");
+  require(camera.f32() > 0, "invalid aperture ratio");
+  camera.f32();
+  camera.u32();
+  absent(camera, 1);
+  camera.end();
+  add_camera(scene, c, pose.transform, width, height);
+
+  for (auto &[_, h] : lights) {
+    auto l = store.get(h, 8);
+    auto instance = actor(l.id());
+    Light light{
+        l.u32(), l.u32(), {l.f32(), l.f32(), l.f32()}, l.f32(), l.f32(), l.f32(), l.f32(), l.f32(),
+        l.f32(), l.f32()};
+    require(light.kind >= 1 && light.kind <= 4 && light.flags < 4 && light.radius >= 0 &&
+                light.energy >= 0 && light.sun_angle >= 0 && light.sun_angle <= 3.141593f &&
+                light.blend >= 0 && light.blend <= 1 &&
+                (light.kind != 3 || (light.spot_angle > 0 && light.spot_angle <= 3.141593f)) &&
+                (light.kind != 4 || (light.size_x > 0 && light.size_y > 0)),
+            "invalid light");
+    absent(l, 2);
+    l.end();
+    add_light(scene, light, instance);
+  }
+  require(objects.standalone.empty(), "unbound entity");
+  auto world_graph = world.hash();
+  auto *background =
+      world_graph == Hash{} ? nullptr : shader(scene, store, world_graph, assets, true).shader;
+  absent(world, 1);
+  world.matrix();
+  require(world.f32() == 1, "world strength must be lowered into background shader");
+  const auto visibility = world.u32();
+  require(visibility < 64, "invalid world visibility");
+  absent(world, 1);
+  world.end();
+  if (background)
+    add_world(scene, background, visibility);
+  else
+    require(visibility == 63, "unsupported visibility on empty world");
+  store.finish();
+  return settings;
+}
+} // namespace ba

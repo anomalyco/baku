@@ -1,0 +1,99 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <map>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace ccl
+{
+class Scene;
+class Shader;
+} // namespace ccl
+
+namespace ba
+{
+using Bytes = std::span<const uint8_t>;
+using Hash = std::array<uint8_t, 32>;
+using Id = std::array<uint8_t, 16>;
+using Matrix = std::array<float, 12>;
+
+inline void require(bool ok, const char *why)
+{
+  if (!ok)
+    throw std::runtime_error(why);
+}
+
+std::string hex(Bytes bytes);
+Hash digest(std::string_view data);
+
+struct Reader {
+  Bytes bytes;
+  Bytes take(size_t n);
+  uint8_t u8();
+  uint16_t u16();
+  uint32_t u32();
+  uint64_t u64();
+  float f32();
+  Id id();
+  Hash hash();
+  std::string text();
+  Matrix matrix();
+  void end() const;
+};
+
+struct Store {
+  struct Entry {
+    uint16_t kind, format;
+    uint32_t stride;
+    uint64_t count;
+    Bytes payload;
+    bool used = false;
+  };
+  std::map<Hash, Entry> entries;
+  Hash root;
+  bool compact_registry = false;
+  uint64_t revision, required;
+  Store(Bytes descriptor, Bytes arena);
+  Reader get(const Hash &h, uint16_t kind, uint16_t format = 1, uint32_t stride = 1);
+  Reader stream(const Hash &h, uint16_t format, size_t count);
+  void finish() const;
+};
+
+struct Mesh {
+  uint32_t vertices, triangles;
+  bool corner_normals;
+  Bytes p, i, n, uv, material, flags;
+  std::vector<ccl::Shader *> shaders;
+  bool generated = false;
+};
+struct Instance {
+  Matrix transform;
+  uint32_t visibility;
+};
+struct Camera {
+  uint32_t projection, fit;
+  float lens, sensor_x, sensor_y, shift_x, shift_y, ortho, near_clip, far_clip;
+};
+struct Light {
+  uint32_t kind, flags;
+  std::array<float, 3> rgb;
+  float energy, size_x, size_y, radius, spot_angle, blend, sun_angle;
+};
+void add_mesh(ccl::Scene &scene, const Mesh &mesh, const std::vector<Instance> &instances);
+void add_camera(ccl::Scene &scene, const Camera &camera, const Matrix &matrix, int width,
+                int height);
+void add_light(ccl::Scene &scene, const Light &light, const Instance &instance);
+void add_world(ccl::Scene &scene, ccl::Shader *shader, uint32_t visibility);
+std::string registry_json();
+Hash registry_hash();
+struct Material {
+  ccl::Shader *shader;
+  bool generated, uv;
+};
+using Assets = std::map<Hash, std::string>;
+Material shader(ccl::Scene &scene, Store &store, Hash graph, const Assets &assets, bool world);
+} // namespace ba

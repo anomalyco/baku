@@ -1,0 +1,273 @@
+#include "snapshot.h"
+
+#include "device/device.h"
+#include "scene/film.h"
+#include "scene/integrator.h"
+#include "scene/pass.h"
+#include "scene/scene.h"
+#include "session/output_driver.h"
+#include "session/session.h"
+#include "util/log.h"
+#include "util/path.h"
+
+#include <OpenImageIO/sysutil.h>
+
+#include <charconv>
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
+#include <random>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace ba
+{
+namespace
+{
+using namespace ccl;
+
+struct Scratch {
+  fs::path path;
+  Scratch()
+  {
+    std::random_device rng;
+    path = fs::temp_directory_path() /
+           ("ba-cycles-" + std::to_string(rng()) + "-" + std::to_string(rng()));
+#ifdef _WIN32
+    require(fs::create_directory(path), "creating scratch directory failed");
+#else
+    require(::mkdir(path.c_str(), 0700) == 0, "creating scratch directory failed");
+#endif
+  }
+  ~Scratch()
+  {
+    std::error_code ec;
+    fs::remove_all(path, ec);
+  }
+};
+
+// Snapshot both inputs before verifying the bytes. A read-only mapping alone
+// would not freeze the contents of a file still held by another process.
+std::vector<uint8_t> load(const std::string &path, size_t limit)
+{
+#ifndef _WIN32
+  int fd;
+  if (path.starts_with("fd:")) {
+    auto end = path.data() + path.size();
+    auto parsed = std::from_chars(path.data() + 3, end, fd);
+    require(parsed.ec == std::errc{} && parsed.ptr == end && fd >= 0, "invalid file descriptor");
+    fd = dup(fd);
+  } else {
+    fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  }
+  require(fd >= 0, "cannot open input");
+  struct Close {
+    int fd;
+    ~Close() { close(fd); }
+  } guard{fd};
+  struct stat st{};
+  require(!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 &&
+              uint64_t(st.st_size) <= limit,
+          "invalid input file size or type");
+  std::vector<uint8_t> data(st.st_size);
+  for (size_t i = 0; i < data.size();) {
+    auto n = pread(fd, data.data() + i, std::min(data.size() - i, size_t(1) << 26), i);
+    if (n < 0 && errno == EINTR)
+      continue;
+    require(n > 0, "short input read");
+    i += n;
+  }
+#else
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  auto len = in.tellg();
+  require(len >= 0 && size_t(len) <= limit, "invalid input size");
+  std::vector<uint8_t> data(static_cast<size_t>(len));
+  require(bool(in.seekg(0).read(reinterpret_cast<char *>(data.data()), len)), "short input read");
+#endif
+  return data;
+}
+
+struct Combined final : OutputDriver {
+  std::vector<float> pixels;
+  bool complete = false;
+  explicit Combined(size_t count) : pixels(count * 4) {}
+  void write_render_tile(const Tile &tile) override
+  {
+    complete = tile.size == tile.full_size &&
+               size_t(tile.size.x) * tile.size.y * 4 == pixels.size() &&
+               tile.get_pass_pixels("Combined", 4, pixels.data());
+  }
+};
+
+void checkpoint(const char *phase)
+{
+#ifdef __linux__
+  using namespace std::chrono;
+  auto now = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
+  long long start = 0;
+  if (auto *s = std::getenv("BA_START_NS"))
+    start = std::strtoll(s, nullptr, 10);
+  long pages = 0, rss = 0;
+  std::ifstream("/proc/self/statm") >> pages >> rss;
+  std::cerr << phase << " rss=" << rss * sysconf(_SC_PAGESIZE);
+  if (start)
+    std::cerr << " ms=" << (now - start) / 1e6;
+  std::cerr << '\n';
+#else
+  (void)phase;
+#endif
+}
+
+DeviceInfo select_device(const std::string &name)
+{
+  require(name == "CPU" || name == "OPTIX" || name == "METAL", "unsupported device");
+  auto type = Device::type_from_string(name.c_str());
+  for (auto info : Device::available_devices(DEVICE_MASK(type))) {
+    if (info.type == type && info.error_msg.empty()) {
+      if (type == DEVICE_METAL)
+        info.use_hardware_raytracing = true;
+      return info;
+    }
+  }
+  throw std::runtime_error("requested device unavailable: " + name);
+}
+
+void configure(Scene &scene, const Settings &job)
+{
+  auto *integrator = scene.integrator;
+  integrator->set_seed(job.seed);
+  integrator->set_aa_samples(job.samples);
+  integrator->set_sampling_pattern(SAMPLING_PATTERN_BLUE_NOISE_PURE);
+  integrator->set_use_adaptive_sampling(false);
+  integrator->set_max_bounce(12);
+  integrator->set_max_diffuse_bounce(4);
+  integrator->set_max_glossy_bounce(4);
+  integrator->set_max_transmission_bounce(12);
+  integrator->set_transparent_max_bounce(8);
+  integrator->set_max_volume_bounce(0);
+  integrator->set_light_sampling_threshold(0.01f);
+  integrator->set_use_denoise(job.denoise);
+  integrator->set_denoiser_type(DENOISER_OPENIMAGEDENOISE);
+  integrator->set_denoise_use_gpu(false);
+  integrator->set_denoiser_prefilter(DENOISER_PREFILTER_ACCURATE);
+  scene.film->set_filter_type(FILTER_BLACKMAN_HARRIS);
+  scene.film->set_filter_width(1.5f);
+  auto *pass = scene.create_node<Pass>();
+  pass->set_type(PASS_COMBINED);
+  pass->set_name(ustring("Combined"));
+}
+
+int run(int argc, char **argv)
+{
+  log_init(nullptr);
+  const auto base = fs::path(OIIO::Sysutil::this_program_path()).parent_path();
+  const auto config = (base / "colormanagement" / "config.ocio").string();
+  // Blender 5.3 sRGB/AgX uses this config and a tetrahedral display LUT.
+  auto pinned = [&](const fs::path &file, std::string_view expected) {
+    auto bytes = load(file.string(), 4u << 20);
+    require(hex(digest({reinterpret_cast<const char *>(bytes.data()), bytes.size()})) == expected,
+            "OCIO resource mismatch");
+  };
+  pinned(config, "1dfe785b6f59ac04860153646bcd1f39b7d90c2ccf27bf66df720fac452f9286");
+  pinned(base / "colormanagement/luts/AgX_Base_sRGB.cube",
+         "91f6d8a1db553d95621b93cc634e9086bfc66b8a31075257f0bc0e70ab1914d3");
+#ifdef _WIN32
+  require(!_putenv_s("OCIO", config.c_str()), "setting OCIO failed");
+#else
+  require(!setenv("OCIO", config.c_str(), 1), "setting OCIO failed");
+#endif
+  Scratch scratch;
+  path_init(base.string(), scratch.path.string());
+  if (argc == 2 && std::string_view(argv[1]) == "--dump-node-registry") {
+    std::cout << registry_json() << '\n';
+    return 0;
+  }
+  std::map<std::string, std::string> options;
+  bool validate = false, denoise = false;
+  for (int i = 1; i < argc; ++i) {
+    std::string arg = argv[i];
+    if (arg == "--oidn") {
+      denoise = true;
+      continue;
+    }
+    if (arg == "--validate") {
+      validate = true;
+      continue;
+    }
+    require(i + 1 < argc && (arg == "--scene" || arg == "--arena" || arg == "--out-exr" ||
+                             arg == "--out-png" || arg == "--device"),
+            "invalid worker arguments");
+    require(options.emplace(arg, argv[++i]).second, "duplicate option");
+  }
+  auto exr = options["--out-exr"], png = options["--out-png"];
+  require(!options["--scene"].empty() && !options["--arena"].empty() &&
+              (validate ? exr.empty() && png.empty() : exr != png),
+          "usage: ba-cycles-worker --scene FILE --arena FILE [--device CPU|OPTIX|METAL] [--oidn] "
+          "(--validate | --out-exr FILE | --out-png FILE | both outputs)");
+
+  require((exr.empty() || fs::path(exr).extension() == ".exr") &&
+              (png.empty() || fs::path(png).extension() == ".png"),
+          "output format mismatch");
+
+  SessionParams params;
+  params.device = select_device(options.contains("--device") ? options.at("--device") : "CPU");
+  params.denoise_device = select_device("CPU");
+  params.background = params.headless = true;
+  params.use_auto_tile = false;
+  SceneParams scene_params;
+  scene_params.bvh_type = BVH_TYPE_STATIC;
+  scene_params.use_texture_cache = false;
+  Session session(params, scene_params);
+  require(!session.device->have_error(), "Cycles device initialization failed");
+  checkpoint("session");
+  std::cerr << "device=" << params.device.description << " id=" << params.device.id << '\n';
+
+  Settings settings;
+  {
+    auto descriptor = load(options.at("--scene"), 128 + 64 * 262144);
+    auto arena = load(options.at("--arena"), 1ull << 30);
+    Store store(descriptor, arena);
+    settings = populate(*session.scene, store, scratch.path);
+    validate_display(settings.display);
+    std::cout << "{\"root\":\"" << hex(store.root) << "\",\"revision\":" << store.revision
+              << ",\"slabs\":" << store.entries.size() << "}\n";
+  }
+  if (validate)
+    return 0;
+
+  settings.denoise = denoise;
+  configure(*session.scene, settings);
+  params.samples = settings.samples;
+  BufferParams buffer;
+  buffer.width = buffer.full_width = settings.width;
+  buffer.height = buffer.full_height = settings.height;
+  auto driver = std::make_unique<Combined>(size_t(settings.width) * settings.height);
+  auto *result = driver.get();
+  session.set_output_driver(std::move(driver));
+  session.reset(params, buffer);
+  session.start();
+  session.wait();
+  if (session.progress.get_error())
+    throw std::runtime_error(session.progress.get_error_message());
+  require(!session.progress.get_cancel() && !session.device->have_error() && result->complete,
+          "incomplete Cycles render");
+  write_images(result->pixels, settings.width, settings.height, settings.display, exr, png);
+  checkpoint("rendered");
+  return 0;
+}
+} // namespace
+} // namespace ba
+
+int main(int argc, char **argv)
+{
+  try {
+    return ba::run(argc, argv);
+  } catch (const std::exception &e) {
+    std::cerr << "ba-cycles-worker: " << e.what() << '\n';
+    return 1;
+  }
+}

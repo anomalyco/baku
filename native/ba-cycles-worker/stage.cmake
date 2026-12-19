@@ -1,0 +1,45 @@
+set(cycles "${ROOT}/5.3/scripts/addons_core/cycles")
+set(lib "${DEST}/lib")
+file(MAKE_DIRECTORY "${lib}")
+file(COPY "${ROOT}/5.3/datafiles/colormanagement" "${cycles}/license" DESTINATION "${DEST}")
+if(APPLE)
+  file(COPY "${cycles}/source" DESTINATION "${DEST}")
+  # Resolve @rpath names beside the executable before tracing the Mach-O closure.
+  foreach(name OpenImageIO OpenImageIO_Util OpenColorIO OpenImageDenoise OpenImageDenoise_core
+      OpenEXR OpenEXRCore Iex IlmThread Imath openjph embree4 osdCPU openvdb tbb
+      oslexec oslcomp oslquery oslnoise)
+    file(COPY_FILE "${ROOT}/lib/lib${name}.dylib" "${lib}/lib${name}.dylib" ONLY_IF_DIFFERENT)
+  endforeach()
+else()
+  file(GLOB kernels "${cycles}/lib/kernel_sm_*" "${cycles}/lib/kernel_compute_*" "${cycles}/lib/kernel_optix*")
+  if(NOT EXISTS "${cycles}/lib/kernel_optix.ptx.zst")
+    message(FATAL_ERROR "Missing pinned OptiX kernels")
+  endif()
+  file(COPY ${kernels} DESTINATION "${lib}")
+endif()
+if(WIN32)
+  set(src "${ROOT}")
+  set(lib "${DEST}")
+else()
+  set(src "${ROOT}/lib")
+endif()
+file(GLOB plugins "${src}/*OpenImageDenoise_device_cpu*")
+if(NOT plugins)
+  message(FATAL_ERROR "Missing CPU OIDN plugin")
+endif()
+# Resolve against the matching install. Do not ship the authoring engine,
+# unrelated export libraries, system DLLs or vendor driver components.
+set(ENV{LD_LIBRARY_PATH} "${src}")
+file(GET_RUNTIME_DEPENDENCIES EXECUTABLES "${WORKER}"
+  DIRECTORIES "${src}" RESOLVED_DEPENDENCIES_VAR deps
+  PRE_EXCLUDE_REGEXES "^api-ms-" "^ext-ms-"
+  POST_EXCLUDE_REGEXES "^/System/" "^/usr/lib/" "^/lib/" ".*[Ww]indows[/\\\\][Ss]ystem32/.*")
+foreach(path IN LISTS deps plugins)
+  get_filename_component(name "${path}" NAME)
+  if(name MATCHES "(baku|python|bf_)")
+    message(FATAL_ERROR "Forbidden runtime dependency: ${name}")
+  endif()
+  if(EXISTS "${src}/${name}")
+    file(COPY_FILE "${src}/${name}" "${lib}/${name}" ONLY_IF_DIFFERENT)
+  endif()
+endforeach()
