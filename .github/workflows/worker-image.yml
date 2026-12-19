@@ -1,0 +1,198 @@
+name: Worker Image
+
+# Builds the signed Linux x86-64 baku-worker container from an already-published
+# release on https://anoma.ly/release/baku (Ed25519-verified against
+# .github/release/signing.pub inside docker/baku-worker/Dockerfile) and pushes
+# the exact same immutable linux/amd64 image digest to GHCR and Docker Hub.
+#
+# Triggers:
+# - Manual dispatch (`channel`: stable|dev, `version` optional — defaults to the
+#   channel's latest published version, `device`: OPTIX|CUDA).
+# - Automatic after `Release` succeeds on `dev`: resolves which channel just
+#   published (matching `github.event.workflow_run.head_sha` or channel manifest)
+#   and publishes its matching worker image without blocking `Release`.
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release channel (stable or dev)"
+        required: true
+        default: "dev"
+        type: choice
+        options:
+          - stable
+          - dev
+      version:
+        description: "Exact signed Baku version (leave blank for latest on channel)"
+        required: false
+        default: ""
+        type: string
+      device:
+        description: "Pinned GPU backend"
+        required: true
+        default: "OPTIX"
+        type: choice
+        options:
+          - OPTIX
+          - CUDA
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+    branches: [dev]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Resolve signed release version
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DEVICE: ${{ inputs.device }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
+        run: |
+          set -eu
+          device="${INPUT_DEVICE:-OPTIX}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            channel="$INPUT_CHANNEL"
+            version="$INPUT_VERSION"
+            if [ -z "$version" ]; then
+              version=$(curl -fsSL "https://anoma.ly/release/baku/cli/${channel}.json" | jq -er '.release.version')
+            fi
+          else
+            # Match the exact release produced by Release (stable tag on TARGET_SHA, or 0.0.0-dev-<run_number>).
+            channel=""
+            version=""
+            stable_ver=$(curl -fsSL "https://anoma.ly/release/baku/cli/stable.json" | jq -er '.release.version')
+            tag_sha=$(git rev-list -n 1 "v${stable_ver}" 2>/dev/null || true)
+            if [ -n "$tag_sha" ] && [ "$tag_sha" = "$TARGET_SHA" ]; then
+              channel="stable"
+              version="$stable_ver"
+            else
+              dev_ver=$(curl -fsSL "https://anoma.ly/release/baku/cli/dev.json" | jq -er '.release.version')
+              if [ "$dev_ver" = "0.0.0-dev-${RUN_NUMBER}" ]; then
+                channel="dev"
+                version="$dev_ver"
+              fi
+            fi
+            if [ -z "$channel" ]; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "Release run #${RUN_NUMBER} (${TARGET_SHA}) is neither latest stable nor dev (likely a check run); skipping."
+              exit 0
+            fi
+          fi
+
+          if [ "$device" = "OPTIX" ]; then
+            tag="$version"
+            alias_tag="$channel"
+          else
+            tag="${version}-cuda"
+            alias_tag="${channel}-cuda"
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "device=$device" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "alias_tag=$alias_tag" >> "$GITHUB_OUTPUT"
+          echo "Resolved ${channel} ${version} (${device}) -> :${tag}"
+
+      - name: Set up Docker Buildx
+        if: steps.resolve.outputs.skip != 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: steps.resolve.outputs.skip != 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        id: dockerhub
+        if: steps.resolve.outputs.skip != 'true' && secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != ''
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Compute target tags
+        id: tags
+        if: steps.resolve.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+          ALIAS_TAG: ${{ steps.resolve.outputs.alias_tag }}
+          CHANNEL: ${{ steps.resolve.outputs.channel }}
+          DEVICE: ${{ steps.resolve.outputs.device }}
+          HAS_DOCKERHUB: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+        run: |
+          set -eu
+          {
+            echo "list<<EOF"
+            echo "ghcr.io/anomalyco/baku-worker:${TAG}"
+            echo "ghcr.io/anomalyco/baku-worker:${ALIAS_TAG}"
+            if [ "$CHANNEL" = "stable" ] && [ "$DEVICE" = "OPTIX" ]; then
+              echo "ghcr.io/anomalyco/baku-worker:latest"
+            fi
+            if [ "$HAS_DOCKERHUB" = "true" ]; then
+              echo "docker.io/anomalyco/baku-worker:${TAG}"
+              echo "docker.io/anomalyco/baku-worker:${ALIAS_TAG}"
+              if [ "$CHANNEL" = "stable" ] && [ "$DEVICE" = "OPTIX" ]; then
+                echo "docker.io/anomalyco/baku-worker:latest"
+              fi
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push baku-worker image
+        id: push
+        if: steps.resolve.outputs.skip != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/baku-worker/Dockerfile
+          platforms: linux/amd64
+          pull: true
+          push: true
+          provenance: false
+          sbom: false
+          build-args: |
+            BAKU_CHANNEL=${{ steps.resolve.outputs.channel }}
+            BAKU_VERSION=${{ steps.resolve.outputs.version }}
+            BAKU_DEVICE=${{ steps.resolve.outputs.device }}
+          tags: ${{ steps.tags.outputs.list }}
+
+      - name: Write job summary
+        if: steps.resolve.outputs.skip != 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+          HAS_DOCKERHUB: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+        run: |
+          {
+            echo "### Published Baku Worker Image (\`${TAG}\`)"
+            echo "- **GHCR:** \`ghcr.io/anomalyco/baku-worker@${DIGEST}\`"
+            if [ "$HAS_DOCKERHUB" = "true" ]; then
+              echo "- **Docker Hub:** \`docker.io/anomalyco/baku-worker@${DIGEST}\`"
+            else
+              echo "- **Docker Hub:** skipped (set \`DOCKERHUB_USERNAME\` and \`DOCKERHUB_TOKEN\` secrets to enable)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
