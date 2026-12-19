@@ -25,6 +25,10 @@ use tokio::{
 struct SingleCard(Arc<Mutex<Launcher>>);
 
 impl Renderer for SingleCard {
+    // Worker::shutdown and offer completion reap the warm child through this.
+    async fn retire(&self) {
+        self.0.lock().await.retire().await
+    }
     fn busy(&self) -> bool {
         false
     }
@@ -62,6 +66,33 @@ fn serialized_optix_sequence() -> Result<()> {
 #[ignore = "requires one team GPU token; exercises the non-OptiX NVIDIA lane"]
 fn serialized_cuda_sequence() -> Result<()> {
     reserved_sequence(Device::Cuda)
+}
+
+#[test]
+#[ignore = "requires one AMD GPU and ROCm; also run with user namespaces disabled"]
+fn hip_home_discovery_is_independent_of_worker_containment() -> Result<()> {
+    let policy = super::Policy::default();
+    let cfg = BaConfig::default();
+    let home = policy.home_cohorts(&cfg, cohort)?;
+    ensure!(
+        home.iter().any(|c| c.device == Device::Hip),
+        "Home skipped HIP"
+    );
+    let worker = policy.devices(&cfg)?;
+    assert_eq!(
+        worker.contains(&Device::Hip),
+        ba_farm::sandbox::available(Device::Hip)
+    );
+    assert_eq!(worker.last(), Some(&Device::Cpu));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires one team GPU token; pins the AMD HIP lane to one worker offer"]
+fn serialized_hip_sequence() -> Result<()> {
+    let auto = super::Policy::default().devices(&BaConfig::default())?;
+    ensure!(auto.contains(&Device::Hip), "AUTO discovery skipped HIP");
+    reserved_sequence(Device::Hip)
 }
 
 fn reserved_sequence(device: Device) -> Result<()> {
@@ -121,8 +152,8 @@ fn sequence(device: Device) -> Result<()> {
             )
             .map_err(|e| anyhow::anyhow!(e.message))?;
         engine.rna_set_str("scene.render.engine", "CYCLES")?;
-        if device != Device::Cpu {
-            // Same NVIDIA-authored document for the native and translated lanes.
+        if matches!(device, Device::Optix | Device::Cuda) {
+            // Only NVIDIA hosts can author the OptiX denoiser setting.
             engine.rna_set_str("scene.cycles.denoiser", "OPTIX")?;
             engine.rna_set_bool("scene.cycles.use_denoising", true)?;
         }
@@ -160,7 +191,7 @@ fn sequence(device: Device) -> Result<()> {
         percentage: 100,
         samples: 4,
     };
-    let spec = RunSpec {
+    let mut spec = RunSpec {
         worker: None,
         calibration: Default::default(),
         session: "film".into(),
@@ -194,9 +225,17 @@ fn sequence(device: Device) -> Result<()> {
         }).await?;
         let staged = tempfile::NamedTempFile::new_in(path)?.into_temp_path();
         std::fs::write(&staged, &bytes)?;
+        // HIP pins the whole sequence to one exact worker, so the home renders
+        // nothing and a single sealed offer carries every frame.
+        if device == Device::Hip {
+            let id = worker.id().to_string();
+            ensure!(home.exact_worker(&id, device), "HIP worker cohort is not exact");
+            spec.worker = Some(id);
+        }
         let mut run=home.start(spec,generation,bytes)?.context("farm stayed local")?;
         let scene=Arc::new(staged);
         let mut frames=std::collections::BTreeSet::new();
+        let mut first = None;
         loop {
             match run.next().await? {
                 Event::Complete=>break,
@@ -215,14 +254,23 @@ fn sequence(device: Device) -> Result<()> {
                 Event::Verified{unit,done,png,..}=>{
                     ba_farm::png::validate(&png,[256,144])?;
                     ensure!(frames.insert(unit.frame) && done as usize==frames.len(),"duplicate receipt");
+                    if device == Device::Hip {
+                        let hash = ba_farm::sha256(&png);
+                        ensure!(*first.get_or_insert(hash) == hash, "static HIP frame changed");
+                    }
                 }
             }
         }
         let status=home.snapshot();
         let job=&status["jobs"][0];
         eprintln!("{}: {job}",device.backend());
-        ensure!(frames.len()==6 && job["home_frames"].as_u64().is_some_and(|n|(1..6).contains(&n))
-            && job["retries"]==0 && job["verified"]==6,"expected distributed commits");
+        ensure!(frames.len() == 6 && job["retries"] == 0 && job["verified"] == 6, "incomplete run");
+        if device == Device::Hip {
+            ensure!(job["home_frames"] == 0 && job["cycles"] == device.backend()
+                && job["lanes"][0]["verified"] == 6, "expected six remote HIP frames");
+        } else {
+            ensure!(job["home_frames"].as_u64().is_some_and(|n| (1..6).contains(&n)), "expected distributed commits");
+        }
         drop(run);
         serve.abort();
         let _=serve.await;

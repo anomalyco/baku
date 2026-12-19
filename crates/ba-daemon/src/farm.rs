@@ -192,7 +192,7 @@ impl Policy {
     }
 
     fn devices(&self, cfg: &BaConfig) -> Result<Vec<Device>> {
-        self.candidates(cfg, platform_gpus)
+        self.candidates(cfg, || platform_gpus(Role::Worker))
     }
 
     fn candidates(
@@ -230,7 +230,7 @@ impl Policy {
     ) -> Result<Vec<ba_farm::broker::Cohort>> {
         let mut cohorts = vec![certify(Device::Cpu, self.mixed(Device::Cpu))?];
         for device in self
-            .devices(cfg)
+            .candidates(cfg, || platform_gpus(Role::Home))
             .context(Permanent("invalid farm device policy"))?
             .into_iter()
             .rev()
@@ -259,24 +259,33 @@ impl Policy {
 }
 
 #[cfg(target_os = "linux")]
-fn assigned_gpu() -> bool {
-    !std::env::var(platform::ENV_GPU_DEVICE_PROBE).is_ok_and(|v| v.trim() == "none")
-        && !platform::nvidia_cards(Path::new("/dev")).is_empty()
+fn platform_gpus(role: Role) -> Vec<Device> {
+    if std::env::var(platform::ENV_GPU_DEVICE_PROBE).is_ok_and(|v| v.trim() == "none") {
+        return vec![];
+    }
+    let mut gpu = Vec::new();
+    if !platform::nvidia_cards(Path::new("/dev")).is_empty() {
+        gpu.extend([Device::Optix, Device::Cuda]);
+    }
+    // Only the worker launches bubblewrap. Without namespaces, a disposable
+    // AUTO worker must leave the CPU lane available instead.
+    let hip = match role {
+        Role::Home => ba_farm::sandbox::hip::detect().is_ok(),
+        Role::Worker => ba_farm::sandbox::available(Device::Hip),
+    };
+    if hip {
+        gpu.push(Device::Hip);
+    }
+    gpu
 }
 
-fn platform_gpus() -> Vec<Device> {
-    #[cfg(not(target_os = "linux"))]
+#[cfg(not(target_os = "linux"))]
+fn platform_gpus(_role: Role) -> Vec<Device> {
     if platform::usable_gpu_device().is_none() {
         return vec![];
     }
     // Try only platform candidates. A driver file or OS is never proof
     // of availability: each worker must pass its own exact-device probe.
-    #[cfg(target_os = "linux")]
-    let gpu = if assigned_gpu() {
-        &[Device::Optix, Device::Cuda][..]
-    } else {
-        &[]
-    };
     #[cfg(target_os = "macos")]
     let gpu = &[Device::Metal];
     #[cfg(windows)]
