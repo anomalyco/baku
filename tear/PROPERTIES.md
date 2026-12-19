@@ -620,3 +620,24 @@ length projection, swept segment checks and repeatable output on one device.
   before the slot is free; `elapsed_ms` is its four parts; a render cancelled
   while it queues leaves nothing behind; a call nested in `script.run` queued
   for nothing.
+
+## BSG1 evaluated snapshots (`tests/pbt_scene_graph.rs`)
+
+Run `cargo test --locked -p ba-scene-graph --test pbt_scene_graph` from the
+repository root. The isolated Tear target forwards to this same source so the
+standalone run needs neither Blender nor a GPU. Seeds are deterministic;
+the scheduling of the actor threads is deliberately left to the OS.
+
+| ID | Invariant and oracle |
+|---|---|
+| P-SG-1 | 1,000 shuffled builds (including negative zero) agree on the entire BSG1 descriptor and root. |
+| P-SG-2 | 1,000 edits: compare the actual CAS set difference to the receipt. A transform or position stream replacement changes at most four hashes. The 10k test checks physical sharing by pointer identity. |
+| P-SG-3 | 1,000 wire mutations, truncations and overlapping locators plus malformed, rehashed records, topology, floats, IDs, schema, depth, UTF-8 and count boundaries must fail before a view exists. |
+| P-SG-4 | 100 histories × 10 two-actor races: check both assignments or exactly one winner, exact conflict IDs and no partial stale multi-delete. |
+| P-SG-5 | 400 commits, three independent lagging cursors and 1,200 historical samples; check sequence, parent, root, immutable pins and actual backing drop after retirement. |
+| P-SG-6 | Exec a second process with only a read capability and ticket. Require distinct virtual addresses, byte parity of every slab and 1,000 generated instances, normal release and forced termination while pinned. |
+
+Run the measurement tests separately, with `cargo test --release -p
+ba-scene-graph --test bench -- --include-ignored --nocapture --test-threads=1`.
+Bytes written count new logical CAS payload, excluding allocator and persistent
+index overhead. Timings and RSS are observations, not fixed CI thresholds.

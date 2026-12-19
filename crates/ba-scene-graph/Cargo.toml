@@ -1,0 +1,38 @@
+[package]
+name = "ba-scene-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+arc-swap = "1.9"
+blake3.workspace = true
+im = "15.1"
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+memmap2 = "0.9"
+
+[target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
+tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_System_Memory", "Win32_System_Threading",
+] }
+
+# The Tear workspace has its own dependency graph (including native libraries).
+# Run the same property source directly in this pure-Rust graph.
+[features]
+default = ["standalone-pbt"]
+standalone-pbt = []
+
+[[test]]
+name = "pbt_scene_graph"
+path = "../../tear/tests/pbt_scene_graph.rs"
+required-features = ["standalone-pbt"]
