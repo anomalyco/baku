@@ -2,25 +2,29 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 
-use crate::{Engine, Mat4, Mesh, Topology, Vec3, Vec4};
+use crate::{Engine, Mat4, Mesh, Topology, Vec4};
 
 const MAX_TOPOLOGY_INDICES: usize = 32_000_000;
 
 const TRANSFORM_WGSL: &str = r#"
 struct BaGeoXfParams {
-    xform: mat4x4<f32>,
+    xform: mat4x4<f32>, normal_xform: mat4x4<f32>,
 };
 
 @group(0) @binding(0) var<storage, read> ba_geo_xf_src: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> ba_geo_xf_dst: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> ba_geo_xf_params: BaGeoXfParams;
 
+@group(0) @binding(3) var<storage, read> src_normal: array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> dst_normal: array<vec4f>;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if (idx >= arrayLength(&ba_geo_xf_src)) {
         return;
     }
+    let n=ba_geo_xf_params.normal_xform*src_normal[idx];
+    dst_normal[idx]=select(vec4f(0),normalize(n),dot(n,n)>0.);
     let p = ba_geo_xf_src[idx];
     let q = ba_geo_xf_params.xform * vec4<f32>(p.xyz, 1.0);
     ba_geo_xf_dst[idx] = vec4<f32>(q.xyz, 1.0);
@@ -39,56 +43,46 @@ fn reverse_topology(topology: &Topology) -> Topology {
 }
 
 pub fn transform(e: &Engine, m: &Mesh, transform: Mat4) -> Result<Mesh> {
-    if !transform.to_cols_array().iter().all(|v| v.is_finite()) {
-        bail!("transform matrix must be finite");
+    m.validate()?;
+    if !transform.is_finite() || transform.row(3) != Vec4::W {
+        bail!("transform matrix must be finite and affine");
     }
-    let topology = if transform.determinant() < 0.0 {
-        Arc::new(reverse_topology(&m.topology))
-    } else {
-        m.topology.clone()
-    };
-    let vertex_count = m.vertex_count();
-    if vertex_count == 0 {
-        return Mesh::from_parts(
-            e,
-            m.positions.clone(),
-            m.uvs.clone(),
-            topology,
-            m.materials.clone(),
-            m.smooth.clone(),
-        );
+    let mut result = m.clone();
+    if transform.determinant() < 0. {
+        result.topology = Arc::new(reverse_topology(&m.topology));
+        result.indices = e.upload(&result.topology.indices)?;
     }
-
-    let positions = if e.is_gpu() {
-        let out = e.alloc::<Vec4>(vertex_count)?;
-        let params = e.upload(&transform.to_cols_array())?;
+    let normal_matrix = super::instances::normal_matrix_for(&transform);
+    let n = m.vertex_count();
+    if e.is_gpu() {
+        result.positions = e.alloc(n)?;
+        result.normals = e.alloc(n)?;
+        let params = e.upload(&[transform, normal_matrix])?;
         e.dispatch(
             "geo_transform",
             TRANSFORM_WGSL,
-            vertex_count,
-            &[&m.positions, &out, &params],
+            n,
+            &[
+                &m.positions,
+                &result.positions,
+                &params,
+                &m.normals,
+                &result.normals,
+            ],
         )?;
-        out
     } else {
-        let src = m.positions.cpu()?;
-        let mut out = Vec::with_capacity(src.len());
-        for p in src {
-            let q = transform.transform_point3(Vec3::new(p.x, p.y, p.z));
-            out.push(Vec4::new(q.x, q.y, q.z, 1.0));
-        }
-        e.upload(&out)?
-    };
-
-    Mesh::from_parts(
-        e,
-        positions,
-        m.uvs.clone(),
-        topology,
-        m.materials.clone(),
-        m.smooth.clone(),
-    )
+        let positions: Vec<_> = m.positions.cpu()?.iter().map(|&p| transform * p).collect();
+        let normals: Vec<_> = m
+            .normals
+            .cpu()?
+            .iter()
+            .map(|&n| (normal_matrix * n).normalize_or_zero())
+            .collect();
+        result.positions = e.upload(&positions)?;
+        result.normals = e.upload(&normals)?;
+    }
+    Ok(result)
 }
-
 pub fn join(e: &Engine, meshes: &[Mesh]) -> Result<Mesh> {
     let mut total_vertices = 0usize;
     let mut total_faces = 0usize;

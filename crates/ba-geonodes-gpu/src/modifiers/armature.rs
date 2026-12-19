@@ -402,7 +402,7 @@ fn normal_matrix_precomp(m: &Mat4) -> NormalMat {
 
 fn normal_apply(nm: &NormalMat, n: Vec3) -> Vec3 {
     if nm.valid {
-        let r = Vec3::new(nm.c0.dot(n), nm.c1.dot(n), nm.c2.dot(n)) * nm.inv_det;
+        let r = (nm.c0 * n.x + nm.c1 * n.y + nm.c2 * n.z) * nm.inv_det;
         let unit = safe_normalize(r);
         if unit.length_squared() > 0.5 {
             return unit;
@@ -559,7 +559,7 @@ fn apply_normal_matrix(m: mat4x4<f32>, n: vec3<f32>) -> vec3<f32> {
     let c2 = cross(a0, a1);
     let det = dot(a0, c0);
     if (abs(det) > 1.0e-8) {
-        let r = vec3<f32>(dot(c0, n), dot(c1, n), dot(c2, n)) / det;
+        let r = (c0*n.x+c1*n.y+c2*n.z) / det;
         let l = length(r);
         if (l > 1.0e-8) { return r / l; }
     }

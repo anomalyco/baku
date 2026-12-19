@@ -221,3 +221,49 @@ fn poisson_saturates_without_rejection_loop() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn lbs_normals_follow_the_transformed_plane() -> Result<()> {
+    for e in [Engine::cpu(), Engine::auto()] {
+        let plane = MeshPrimitive::Grid {
+            vertices: [2, 2],
+            size: Vec2::ONE,
+        }
+        .build(&e)?;
+        let bone = Mat4::from_rotation_y(0.7) * Mat4::from_scale(Vec3::new(2., 3., 0.5));
+        let skin = Armature {
+            bones: vec![bone],
+            weights: vec![vec![(0, 1.)]; 4],
+            dual_quaternion: false,
+        };
+        let result = skin.apply(&e, &plane)?;
+        let expected = bone
+            .inverse()
+            .transpose()
+            .transform_vector3(Vec3::Z)
+            .normalize();
+        let normal = e.download(&result.normals)?[0].truncate();
+        assert!(normal.distance(expected) < 1e-5, "{normal} vs {expected}");
+    }
+    Ok(())
+}
+
+#[test]
+fn translation_preserves_scattered_normals() -> Result<()> {
+    for e in [Engine::cpu(), Engine::auto()] {
+        let grid = MeshPrimitive::Grid {
+            vertices: [2, 2],
+            size: Vec2::ONE,
+        }
+        .build(&e)?;
+        let points = DistributePoints {
+            count: 3,
+            seed: 1,
+            min_distance: 0.,
+        }
+        .apply(&e, &grid)?;
+        let moved = transform(&e, &points, Mat4::from_translation(Vec3::X * 4.))?;
+        assert_eq!(e.download(&moved.normals)?, e.download(&points.normals)?);
+    }
+    Ok(())
+}

@@ -158,7 +158,10 @@ fn validate(expr: &FieldExpr, depth: u32, count: &mut u32) -> Result<()> {
                 *detail <= MAX_NOISE_DETAIL,
                 "noise detail must be at most {MAX_NOISE_DETAIL}"
             );
-            ensure!(roughness.is_finite(), "noise roughness must be finite");
+            ensure!(
+                (0.0..=1.0).contains(roughness),
+                "roughness must be in 0..=1"
+            );
             Ok(())
         }
         FieldExpr::Select {

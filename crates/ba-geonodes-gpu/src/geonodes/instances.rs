@@ -127,7 +127,7 @@ pub struct Instances {
     normal_matrix: Mat4,
 }
 
-fn normal_matrix_for(transform: &Mat4) -> Mat4 {
+pub(super) fn normal_matrix_for(transform: &Mat4) -> Mat4 {
     let linear = Mat3::from_mat4(*transform);
     let determinant = linear.determinant();
     if determinant.is_finite() && determinant.abs() > 1e-12 {
