@@ -323,8 +323,6 @@ pub struct ActionGroup {
 pub struct FCurve {
     /// Address of the F-Curve block (all array elements share their block).
     pub old: u64,
-    /// Alias of [`Self::rna_path`] following the crate's `name` convention.
-    pub name: String,
     /// RNA data path (`rna_path`; also accepts 5.4+ `rna_path_ptr`).
     pub rna_path: String,
     /// Array index within the RNA property.
@@ -539,7 +537,6 @@ fn parse_fcurve(v: Value<'_>, state: &mut ParseState) -> Option<FCurve> {
 
     Some(FCurve {
         old: v.old(),
-        name: rna_path.clone(),
         rna_path,
         array_index: as_i32(v, "array_index"),
         group,

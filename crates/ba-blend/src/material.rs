@@ -771,7 +771,22 @@ impl NodeTree {
 
     /// Returns the Principled BSDF node, if any.
     pub fn principled(&self) -> Option<&Node> {
-        self.node_by_idname("ShaderNodeBsdfPrincipled")
+        let outputs: HashSet<_> = self
+            .nodes_of("ShaderNodeOutputMaterial")
+            .map(|n| n.old)
+            .collect();
+        let connected: HashSet<_> = self
+            .links
+            .iter()
+            .filter(|link| outputs.contains(&link.to_node))
+            .map(|link| link.from_node)
+            .collect();
+        let mut candidates = self
+            .nodes_of("ShaderNodeBsdfPrincipled")
+            .filter(|node| node.input("Base Color").is_some());
+        candidates
+            .find(|node| connected.contains(&node.old))
+            .or_else(|| self.node_by_idname("ShaderNodeBsdfPrincipled"))
     }
 
     /// Returns the typed Principled BSDF inputs, if any.

@@ -8,6 +8,7 @@ pub struct Blend<'a> {
     bytes: Cow<'a, [u8]>,
     blocks: Vec<Block>,
     index: HashMap<u64, usize>,
+    unique_data: HashMap<u64, usize>,
     // Duplicate DATA addresses are meaningful only within the owning ID.
     scoped: HashMap<(usize, u64), usize>,
     owners: Vec<usize>,
@@ -31,6 +32,7 @@ impl<'a> Blend<'a> {
         let mut dna = None;
         let mut index = HashMap::new();
         let mut owners = Vec::new();
+        let mut unique_data = HashMap::new();
         loop {
             let block = Block::parse(&bytes, offset, header)?;
             offset = block.start + block.len;
@@ -44,17 +46,26 @@ impl<'a> Blend<'a> {
                 }
                 dna = Some(Dna::parse(&bytes[block.start..offset], header)?);
             }
-            if block.code != *b"DATA" {
+            // Blender uses separate libmap and datamap namespaces. The
+            // stack address of REND can even be identical to GLOB.
+            if block.code == *b"DATA" {
+                if owners.is_empty() {
+                    return Err(Error::Invalid("orphan DATA block"));
+                }
+                if block.old != 0 {
+                    unique_data
+                        .entry(block.old)
+                        .and_modify(|i| *i = usize::MAX)
+                        .or_insert(blocks.len());
+                }
+            } else {
                 owners.push(block.start);
-            }
-            if block.old != 0 {
-                // Blender may reuse temporary DATA addresses in another ID
-                // (e.g. serialized AttributeArray wrappers). Administrative
-                // blocks such as REND and GLOB also share sentinels.
-                index
-                    .entry(block.old)
-                    .and_modify(|i| *i = usize::MAX)
-                    .or_insert(blocks.len());
+                if block.old != 0
+                    && !matches!(&block.code, b"REND" | b"TEST" | b"DNA1" | b"ENDB")
+                    && index.insert(block.old, blocks.len()).is_some()
+                {
+                    return Err(Error::Invalid("duplicate ID address"));
+                }
             }
             blocks.push(block);
             if last {
@@ -71,8 +82,11 @@ impl<'a> Blend<'a> {
             if b.code != *b"DATA" {
                 owner = b.start;
             }
-            if index.get(&b.old) == Some(&usize::MAX) {
-                scoped.insert((owner, b.old), i);
+            if b.code == *b"DATA"
+                && unique_data.get(&b.old) == Some(&usize::MAX)
+                && scoped.insert((owner, b.old), i).is_some()
+            {
+                return Err(Error::Invalid("duplicate DATA address within ID"));
             }
             if b.sdna != 0 {
                 let st = dna
@@ -88,6 +102,7 @@ impl<'a> Blend<'a> {
             bytes,
             blocks,
             index,
+            unique_data,
             scoped,
             owners,
             dna,
@@ -103,19 +118,40 @@ impl<'a> Blend<'a> {
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
     }
-    pub(crate) fn resolve(&self, from: usize, old: u64) -> Option<&Block> {
-        let i = *self.index.get(&old)?;
-        if i != usize::MAX {
-            return self.blocks.get(i);
-        }
-        let owner = self.owners.partition_point(|&start| start <= from);
-        let key = (*self.owners.get(owner.checked_sub(1)?)?, old);
-        self.blocks.get(*self.scoped.get(&key)?)
+    fn owner(&self, from: usize) -> Option<usize> {
+        let i = self.owners.partition_point(|&start| start <= from);
+        self.owners.get(i.checked_sub(1)?).copied()
     }
-    /// Look up a globally unique old pointer. For addresses reused across
-    /// IDs, use Value::follow, Value::array or Value::data on the owner.
-    pub fn block(&self, old: u64) -> Option<&Block> {
+    pub(crate) fn local_data(&self, from: usize, old: u64) -> Option<&Block> {
+        let i = *self.unique_data.get(&old)?;
+        let owner = self.owner(from)?;
+        if i == usize::MAX {
+            return self.blocks.get(*self.scoped.get(&(owner, old))?);
+        }
+        let b = self.blocks.get(i)?;
+        (self.owner(b.start) == Some(owner)).then_some(b)
+    }
+    pub(crate) fn global(&self, old: u64) -> Option<&Block> {
         self.blocks.get(*self.index.get(&old)?)
+    }
+    pub(crate) fn resolve(&self, from: usize, old: u64) -> Option<&Block> {
+        self.local_data(from, old)
+            .or_else(|| self.global(old))
+            .or_else(|| {
+                let b = self.blocks.get(*self.unique_data.get(&old)?)?;
+                // These DATA types are also published in Blender's globmap.
+                matches!(
+                    self.dna.structure(b.sdna)?.name.as_str(),
+                    "ViewLayer" | "WorkSpaceInstanceHook" | "WorkSpaceLayout"
+                )
+                .then_some(b)
+            })
+    }
+    /// Global IDs have priority. For DATA addresses reused across IDs,
+    /// use Value::follow, Value::array or Value::data on the owner.
+    pub fn block(&self, old: u64) -> Option<&Block> {
+        self.global(old)
+            .or_else(|| self.blocks.get(*self.unique_data.get(&old)?))
     }
     pub fn payload(&self, block: &Block) -> &[u8] {
         self.bytes
@@ -130,24 +166,25 @@ impl<'a> Blend<'a> {
     pub fn data_mut(&mut self, old: u64) -> Result<&mut [u8]> {
         self.data_mut_in(0, old)
     }
-    pub(crate) fn data_mut_in(&mut self, owner: u64, old: u64) -> Result<&mut [u8]> {
-        let start = self.block(owner).map_or(0, |b| b.start);
-        let b = self
-            .resolve(start, old)
-            .ok_or(Error::Invalid("missing block"))?;
+    /// Edit a DATA payload in the specified owning ID. Zero owner uses
+    /// unscoped lookup, as in data_mut.
+    pub fn data_mut_in(&mut self, owner: u64, old: u64) -> Result<&mut [u8]> {
+        let b = if owner == 0 {
+            self.block(old)
+        } else {
+            let id = self
+                .global(owner)
+                .ok_or(Error::Invalid("unknown DATA owner"))?;
+            self.local_data(id.start, old)
+        }
+        .ok_or(Error::Invalid("missing block"))?;
         let range = b.start..b.start + b.len;
         Ok(&mut self.bytes.to_mut()[range])
     }
     pub fn patch_f32(&mut self, old: u64, offset: usize, values: &[f32]) -> Result<()> {
         self.patch_in(0, old, offset, values)
     }
-    pub(crate) fn patch_in(
-        &mut self,
-        owner: u64,
-        old: u64,
-        offset: usize,
-        values: &[f32],
-    ) -> Result<()> {
+    pub fn patch_in(&mut self, owner: u64, old: u64, offset: usize, values: &[f32]) -> Result<()> {
         let endian = self.header.endian;
         let dest = self
             .data_mut_in(owner, old)?
@@ -164,13 +201,14 @@ impl<'a> Blend<'a> {
     }
     /// Iterate ID blocks, e.g. `ids("OB")`. Embedded IDs reside in DATA blocks.
     pub fn ids(&self, code: &str) -> impl Iterator<Item = Value<'_>> {
+        let valid = (1..=4).contains(&code.len());
         let mut key = [0; 4];
         if let Some(dst) = key.get_mut(..code.len()) {
             dst.copy_from_slice(code.as_bytes())
         }
         self.blocks
             .iter()
-            .filter(move |b| b.code == key)
+            .filter(move |b| valid && b.code == key)
             .filter_map(|b| Value::new(self, b, 0))
     }
     pub fn get(&self, old: u64) -> Option<Value<'_>> {

@@ -67,15 +67,24 @@ pub(crate) fn read(mut source: impl Read, limit: usize) -> Result<Vec<u8>> {
                 limit,
             )?;
         } else {
-            let mut decoder = FrameDecoder::new();
-            decoder.set_max_window_size((limit as u64).clamp(128 << 10, 128 << 20));
             loop {
                 match u32::from_le_bytes(prefix) {
                     0xfd2f_b528 => {
-                        let input = prefix.as_slice().chain(&mut source);
+                        let before = out.len();
+                        let remaining = limit - before;
+                        let (head, n, window) = frame_prefix(&mut source, remaining)?;
+                        let input = head[..n].chain(&mut source);
+                        // A fresh decoder grows its ring on demand. Resetting
+                        // a previous decoder reserves the full declared window.
+                        let mut decoder = FrameDecoder::new();
+                        decoder.set_max_window_size(window);
                         let stream = StreamingDecoder::new_with_decoder(input, &mut decoder)
                             .map_err(|_| Error::Invalid("bad zstd frame"))?;
+                        if stream.decoder.content_size() > remaining as u64 {
+                            return Err(Error::Invalid("zstd size exceeds limit"));
+                        }
                         append(stream, &mut out, limit)?;
+                        verify_frame(&decoder, head[4], out.len() - before)?;
                     }
                     // Blender appends a skippable seek table.
                     0x184d_2a50..=0x184d_2a5f => {
@@ -99,6 +108,40 @@ pub(crate) fn read(mut source: impl Read, limit: usize) -> Result<Vec<u8>> {
     .map_err(|_| Error::Invalid("invalid compressed stream"))?
 }
 
+// The advertised window for a streaming compressor may be much larger
+// than its entire output. No valid backreference can extend further than
+// the maximum number of bytes left to produce. Bound the history to the
+// next representable window above that budget (minimum 1 KiB).
+fn frame_prefix(source: &mut impl Read, remaining: usize) -> Result<([u8; 6], usize, u64)> {
+    let mut prefix = [0x28, 0xb5, 0x2f, 0xfd, 0, 0];
+    source.read_exact(&mut prefix[4..5])?;
+    if prefix[4] & 0x20 != 0 {
+        // For a single-segment frame window == decoded size. ruzstd
+        // checks this limit before allocating the history.
+        return Ok((prefix, 5, remaining as u64));
+    }
+    source.read_exact(&mut prefix[5..])?;
+    let window = |wd: u8| (8 + u64::from(wd & 7)) << (7 + (wd >> 3));
+    if window(prefix[5]) > 1 << 31 {
+        return Err(Error::Invalid("unsupported zstd window"));
+    }
+    if let Some(wd) = (0..prefix[5]).find(|&wd| window(wd) >= remaining as u64) {
+        prefix[5] = wd;
+    }
+    Ok((prefix, 6, window(prefix[5])))
+}
+
+fn verify_frame(decoder: &FrameDecoder, descriptor: u8, produced: usize) -> Result<()> {
+    if descriptor & 0xe0 != 0 && decoder.content_size() != produced as u64 {
+        return Err(Error::Invalid("zstd content size mismatch"));
+    }
+    if let Some(expected) = decoder.get_checksum_from_data()
+        && decoder.get_calculated_checksum() != Some(expected)
+    {
+        return Err(Error::Invalid("zstd checksum mismatch"));
+    }
+    Ok(())
+}
 /// Blender stores a seek table (zstd contrib/seekable_format) after its
 /// independent frames. For large inputs use it to partition one destination
 /// buffer among a bounded number of decoders. Other streams take the serial
@@ -170,12 +213,20 @@ fn seekable(input: &[u8], limit: usize) -> Option<Result<Vec<u8>>> {
                         src = tail;
                         let (target, tail) = dst.split_at_mut(word(&r[4..]));
                         dst = tail;
+                        let descriptor =
+                            *frame.get(4).ok_or(Error::Invalid("short seekable frame"))?;
+                        if descriptor & 0x20 != 0 {
+                            decoder.set_max_window_size(target.len() as u64)
+                        } else {
+                            decoder.set_max_window_size(8 << 20)
+                        }
                         let mut stream = StreamingDecoder::new_with_decoder(frame, &mut decoder)
                             .map_err(|_| Error::Invalid("invalid seekable frame"))?;
                         stream.read_exact(target)?;
                         if stream.read(&mut [0])? != 0 || !stream.get_ref().is_empty() {
                             return Err(Error::Invalid("inconsistent zstd seek table"));
                         }
+                        verify_frame(&decoder, descriptor, target.len())?;
                     }
                     Ok(())
                 },

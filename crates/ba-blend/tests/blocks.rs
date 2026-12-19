@@ -284,3 +284,164 @@ fn wrong_domain_attributes_and_empty_meshes() {
     file.set_positions(empty_old, &[]).unwrap();
     assert!(file.set_positions(empty_old, &[[0., 0., 0.]]).is_err());
 }
+
+#[test]
+fn zstd_stream_window_and_checksum() {
+    let raw = Scene::default().encode(Compression::Raw).unwrap();
+    // Standard stream with no pledged size and a two MiB window. Raw
+    // blocks keep this fixture independent of any encoder's heuristics.
+    let mut framed = vec![0x28, 0xb5, 0x2f, 0xfd, 0, 0x58];
+    let mut chunks = raw.chunks(65536).peekable();
+    while let Some(chunk) = chunks.next() {
+        let header = (chunk.len() as u32) << 3 | u32::from(chunks.peek().is_none());
+        framed.extend(&header.to_le_bytes()[..3]);
+        framed.extend(chunk);
+    }
+    assert_eq!(
+        Blend::from_reader(framed.as_slice(), raw.len())
+            .unwrap()
+            .as_bytes(),
+        raw
+    );
+    assert!(Blend::parse_with_limit(&framed, raw.len() - 1).is_err());
+    let mut z = Blend::parse(&raw)
+        .unwrap()
+        .to_bytes(Compression::Zstd)
+        .unwrap();
+    assert_ne!(z[4] & 4, 0);
+    *z.last_mut().unwrap() ^= 1;
+    assert!(Blend::parse(&z).is_err());
+}
+
+#[test]
+fn scoped_packed_payloads_and_global_ids() {
+    use ba_blend::Block;
+    let mut raw = Scene::default().encode(Compression::Raw).unwrap();
+    let f = Blend::parse(&raw).unwrap();
+    let header = f.header();
+    let dna = f.dna();
+    let end = f
+        .blocks()
+        .iter()
+        .find(|b| b.code == *b"DNA1")
+        .unwrap()
+        .start
+        - header.block_size();
+    let global = f.ids("GLOB").next().unwrap().old();
+    let object = f.ids("OB").next().unwrap().old();
+    let mut group = Vec::new();
+    let mut block = |code, old, sdna, data: &[u8]| {
+        group.extend(
+            Block {
+                code,
+                old,
+                sdna,
+                len: data.len(),
+                count: 1,
+                start: 0,
+            }
+            .encode(header)
+            .unwrap(),
+        );
+        group.extend(data);
+    };
+    // The REND sentinel collides with GLOB in factory-startup saves.
+    block(*b"REND", global, 0, &[0; 4]);
+    for i in 0..3u64 {
+        let image = dna.find("Image").unwrap();
+        let mut bytes = vec![0; dna.structure(image).unwrap().size];
+        let offset = dna.field(image, "packedfile").unwrap().offset;
+        bytes[offset..offset + 8].copy_from_slice(&42u64.to_le_bytes());
+        block(*b"IM\0\0", 100 + i, image, &bytes);
+        let packed = dna.find("PackedFile").unwrap();
+        let mut bytes = vec![0; dna.structure(packed).unwrap().size];
+        let offset = dna.field(packed, "data").unwrap().offset;
+        bytes[offset..offset + 8].copy_from_slice(&object.to_le_bytes());
+        bytes[..4].copy_from_slice(&(if i == 2 { -1i32 } else { 1 }).to_le_bytes());
+        block(*b"DATA", 42, packed, &bytes);
+        block(*b"DATA", object, 0, &[i as u8]);
+    }
+    raw.splice(end..end, group);
+    let mut f = Blend::parse(&raw).unwrap();
+    assert_eq!(f.get(global).unwrap().ty(), "FileGlobal");
+    assert_eq!(f.get(object).unwrap().ty(), "Object");
+    assert!(f.block(42).is_none());
+    assert!(f.data_mut_in(999, object).is_err());
+    assert!(f.data_mut_in(global, object).is_err());
+    f.data_mut_in(100, object).unwrap()[0] = 88;
+    let images = f.images().collect::<Vec<_>>();
+    assert_eq!(images[0].packed_bytes(&f), Some(&[88][..]));
+    assert_eq!(images[1].packed_bytes(&f), Some(&[1][..]));
+    assert!(images[2].packed.is_none());
+}
+
+#[test]
+fn emitted_shader_defaults_and_world() {
+    let scene = Scene {
+        materials: vec![Default::default()],
+        world_color: [0.5, 0.2, 0.7],
+        ..Default::default()
+    };
+    let raw = scene.encode(Compression::Raw).unwrap();
+    let file = Blend::parse(&raw).unwrap();
+    let m = file.materials().next().unwrap();
+    let bsdf = m.bsdf().unwrap();
+    assert_eq!(
+        (bsdf.alpha, bsdf.ior, bsdf.specular_ior_level),
+        (1., 1.5, 0.5)
+    );
+    let t = m.node_tree().unwrap();
+    let noise = t.node("Noise Texture").unwrap().noise().unwrap();
+    assert_eq!((noise.detail, noise.lacunarity), (2., 2.));
+    assert_eq!(t.node("Bump").unwrap().bump().unwrap().distance, 0.001);
+    let world = file.ids("WO").next().unwrap().follow("nodetree").unwrap();
+    let tree = ba_blend::material::NodeTree::from_value(world);
+    assert_eq!(
+        tree.input("Background", "Color").unwrap().color(),
+        [0.5, 0.2, 0.7, 1.]
+    );
+    assert_eq!(tree.links.len(), 1);
+}
+
+#[test]
+fn bounded_strings_unsigned_char_and_pointer_types() {
+    let raw = Scene {
+        materials: vec![Default::default()],
+        ..Default::default()
+    }
+    .encode(Compression::Raw)
+    .unwrap();
+    let mut file = Blend::parse(&raw).unwrap();
+    let object = file.ids("OB").next().unwrap();
+    assert_ne!(object.ptr("data"), 0);
+    assert_eq!(object.int("data"), 0);
+    assert_eq!(object.float("data"), 0.);
+    let id = object.old();
+    let offset = object.field("duplicator_visibility_flag").unwrap().offset();
+    file.data_mut(id).unwrap()[offset] = 0x81;
+    assert_eq!(file.get(id).unwrap().int("duplicator_visibility_flag"), 129);
+    let tree = file.ids("MA").next().unwrap().follow("nodetree").unwrap();
+    let offset = tree.field("description").unwrap().offset();
+    let tree_id = tree.old();
+    let old = 12345u64;
+    let dna = file.blocks().iter().find(|b| b.code == *b"DNA1").unwrap();
+    let at = dna.start - file.header().block_size();
+    let mut extra = ba_blend::Block {
+        code: *b"DATA",
+        old,
+        sdna: 0,
+        count: 1,
+        len: 8192,
+        start: 0,
+    }
+    .encode(file.header())
+    .unwrap();
+    extra.extend([b'A'; 8192]);
+    file.data_mut(tree_id).unwrap()[offset..offset + 8].copy_from_slice(&old.to_le_bytes());
+    let mut bytes = file.to_bytes(Compression::Raw).unwrap();
+    bytes.splice(at..at, extra);
+    let f = Blend::parse(&bytes).unwrap();
+    let tree = f.get(tree_id).unwrap();
+    assert_eq!(tree.data("description").unwrap().len(), 8192);
+    assert_eq!(tree.string("description"), "");
+}

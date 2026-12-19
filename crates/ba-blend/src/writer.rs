@@ -121,12 +121,7 @@ impl Scene {
         for (mesh, &id) in self.meshes.iter().zip(&data[2..]) {
             write_mesh::emit(&mut w, id, &mesh.name, &mesh.geometry, &materials)?;
         }
-        let mut wo = w.record("World")?;
-        wo.id("WO", "World")?;
-        for (field, c) in ["horr", "horg", "horb"].into_iter().zip(self.world_color) {
-            wo.floats(field, &[c])?
-        }
-        w.emit("WO", world, wo);
+        write_shader::world(&mut w, world, self.world_color)?;
         for (shader, id) in self.materials.iter().zip(materials) {
             write_shader::emit(&mut w, id, shader)?;
         }
@@ -256,7 +251,7 @@ impl Writer {
         self.next += 16;
         self.next
     }
-    fn ids(&mut self, n: usize) -> Vec<u64> {
+    pub(crate) fn ids(&mut self, n: usize) -> Vec<u64> {
         (0..n).map(|_| self.alloc()).collect()
     }
     pub(crate) fn record(&self, ty: &str) -> Result<Record> {

@@ -861,6 +861,9 @@ fn extract_face_offsets(
     corners_count: usize,
     endian: Endian,
 ) -> Result<Vec<i32>> {
+    if faces_n == Some(0) && corners_count != 0 {
+        return Err(Error::Invalid("corners without faces"));
+    }
     if faces_n == Some(0) && corners_count == 0 {
         return Ok(Vec::new());
     }

@@ -33,6 +33,9 @@ impl<'a> Value<'a> {
             pointer: false,
         })
     }
+    pub(crate) fn block_start(self) -> usize {
+        self.start
+    }
     pub fn old(self) -> u64 {
         self.old
     }
@@ -94,11 +97,15 @@ impl<'a> Value<'a> {
     }
     /// Scalar accessors default to zero for fields absent in this file version.
     pub fn int(self, name: &str) -> i64 {
-        let Some(v) = self.field(name).and_then(|v| v.at(0)) else {
+        let Some(v) = self
+            .field(name)
+            .filter(|v| !v.pointer)
+            .and_then(|v| v.at(0))
+        else {
             return 0;
         };
         let e = self.header().endian;
-        let unsigned = v.ty.starts_with('u') || v.ty == "bool";
+        let unsigned = v.ty.starts_with('u') || matches!(v.ty, "bool" | "char");
         match v.data.len() {
             1 if unsigned => v.data[0] as i64,
             1 => v.data[0] as i8 as i64,
@@ -119,13 +126,16 @@ impl<'a> Value<'a> {
     }
     pub fn floats<const N: usize>(self, name: &str) -> [f32; N] {
         let mut out = [0.; N];
-        if let Some(v) = self.field(name) {
+        if let Some(v) = self.field(name).filter(|v| !v.pointer) {
             for (x, chunk) in out.iter_mut().zip(v.data.as_chunks::<4>().0) {
                 *x = self.header().endian.f32(*chunk);
             }
         }
         out
     }
+    /// Bound C strings before scanning or copying them into typed snapshots.
+    /// A reference to a shared payload must not make each FCurve or socket
+    /// clone that entire payload. Longer strings remain available via data().
     pub fn string(self, name: &str) -> &'a str {
         let Some(v) = self.field(name) else { return "" };
         let data = if v.pointer {
@@ -133,7 +143,13 @@ impl<'a> Value<'a> {
         } else {
             v.data
         };
-        std::str::from_utf8(data.split(|&x| x == 0).next().unwrap_or_default()).unwrap_or_default()
+        const MAX_TEXT: usize = 1024;
+        let prefix = &data[..data.len().min(MAX_TEXT + 1)];
+        let len = prefix.iter().position(|&x| x == 0).unwrap_or(prefix.len());
+        if len > MAX_TEXT {
+            return "";
+        }
+        std::str::from_utf8(&prefix[..len]).unwrap_or_default()
     }
     pub fn id_name(self) -> &'a str {
         self.string(if self.ty == "ID" { "name" } else { "id.name" })
@@ -142,23 +158,31 @@ impl<'a> Value<'a> {
     }
     /// Resolve an address in this ID's DATA namespace.
     pub fn block(self, old: u64) -> Option<&'a Block> {
-        self.file.resolve(self.start, old)
+        self.file.local_data(self.start, old)
     }
     pub fn get(self, old: u64) -> Option<Self> {
         Self::new(self.file, self.file.resolve(self.start, old)?, 0)
     }
     pub fn follow(self, name: &str) -> Option<Self> {
-        self.get(self.ptr(name))
+        let field = self.field(name)?;
+        let old = field.ptr("");
+        if let Some(b) = self.file.global(old)
+            && let Some(target) = Self::new(self.file, b, 0)
+            && (target.ty() == field.ty || field.ty == "ID" || target.ty() == "ID")
+        {
+            return Some(target);
+        }
+        self.get(old)
     }
     pub fn data(self, name: &str) -> Option<&'a [u8]> {
         Some(
             self.file
-                .payload(self.file.resolve(self.start, self.ptr(name))?),
+                .payload(self.file.local_data(self.start, self.ptr(name))?),
         )
     }
     pub fn array(self, name: &str) -> impl Iterator<Item = Self> {
         self.file
-            .resolve(self.start, self.ptr(name))
+            .local_data(self.start, self.ptr(name))
             .into_iter()
             .filter(|b| b.sdna != 0)
             .flat_map(move |b| (0..b.count).filter_map(move |i| Self::new(self.file, b, i)))

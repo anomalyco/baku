@@ -375,13 +375,13 @@ pub(crate) fn emit(w: &mut Writer, id: u64, shader: &Shader) -> Result<()> {
     w.emit("DATA", tree, tree_record);
 
     let output_inputs = [w.alloc()];
-    let principled_inputs = [w.alloc(), w.alloc(), w.alloc(), w.alloc()];
+    let principled_inputs = w.ids(15);
     let principled_outputs = [w.alloc()];
-    let noise_inputs = [w.alloc()];
+    let noise_inputs = w.ids(5);
     let noise_outputs = [w.alloc()];
     let ramp_inputs = [w.alloc()];
     let ramp_outputs = [w.alloc()];
-    let bump_inputs = [w.alloc(), w.alloc()];
+    let bump_inputs = w.ids(4);
     let bump_outputs = [w.alloc()];
 
     let output = node_record(
@@ -408,6 +408,17 @@ pub(crate) fn emit(w: &mut Writer, id: u64, shader: &Shader) -> Result<()> {
         NODE_PRINCIPLED,
     )?;
     w.emit("DATA", nodes[NODE_PRINCIPLED], principled);
+    let scalar = |name, value| {
+        SocketSpec::input(name, name, 0, "NodeSocketFloat").value(SocketValue::float(
+            0,
+            value,
+            0.,
+            f32::MAX,
+        ))
+    };
+    let factor = |name, value| {
+        SocketSpec::input(name, name, 0, "NodeSocketFloatFactor").value(SocketValue::factor(value))
+    };
     let principled_input_specs = [
         SocketSpec::input("Base Color", "Base Color", 2, "NodeSocketColor")
             .value(SocketValue::color(&shader.base_color)),
@@ -419,6 +430,17 @@ pub(crate) fn emit(w: &mut Writer, id: u64, shader: &Shader) -> Result<()> {
             .hidden()
             .value(SocketValue::vector())
             .linked(Some(links[3])),
+        scalar("IOR", 1.5),
+        factor("Alpha", 1.),
+        factor("Specular IOR Level", 0.5),
+        scalar("Subsurface Scale", 0.005),
+        scalar("Subsurface IOR", 1.4),
+        scalar("Transmission Dispersion Abbe Number", 20.),
+        factor("Coat Roughness", 0.03),
+        scalar("Coat IOR", 1.5),
+        factor("Sheen Roughness", 0.5),
+        scalar("Thin Film IOR", 1.33),
+        factor("Weight", 0.),
     ];
     emit_sockets(w, &principled_input_specs, &principled_inputs)?;
     let principled_output_specs =
@@ -435,8 +457,18 @@ pub(crate) fn emit(w: &mut Writer, id: u64, shader: &Shader) -> Result<()> {
         NODE_NOISE,
     )?;
     w.emit("DATA", nodes[NODE_NOISE], noise);
-    let noise_input_specs = [SocketSpec::input("Scale", "Scale", 0, "NodeSocketFloat")
-        .value(SocketValue::float(0, shader.noise_scale, -1000.0, 1000.0))];
+    let noise_input_specs = [
+        SocketSpec::input("Scale", "Scale", 0, "NodeSocketFloat").value(SocketValue::float(
+            0,
+            shader.noise_scale,
+            -1000.0,
+            1000.0,
+        )),
+        scalar("Detail", 2.),
+        factor("Roughness", 0.5),
+        scalar("Lacunarity", 2.),
+        scalar("Gain", 1.),
+    ];
     emit_sockets(w, &noise_input_specs, &noise_inputs)?;
     let noise_output_specs = [SocketSpec::output("Fac", "Factor", 0, "NodeSocketFloat")
         .linked(None)
@@ -486,6 +518,8 @@ pub(crate) fn emit(w: &mut Writer, id: u64, shader: &Shader) -> Result<()> {
             .hidden()
             .value(SocketValue::float(0, 1.0, -1000.0, 1000.0))
             .linked(Some(links[2])),
+        scalar("Distance", 0.001),
+        scalar("Filter Width", 0.1),
     ];
     emit_sockets(w, &bump_input_specs, &bump_inputs)?;
     let bump_output_specs = [
@@ -533,5 +567,91 @@ pub(crate) fn emit(w: &mut Writer, id: u64, shader: &Shader) -> Result<()> {
     material.floats("roughness", &[shader.roughness])?;
     material.floats("metallic", &[shader.metallic])?;
     w.fill(slot, material);
+    Ok(())
+}
+
+/// 5.3 uses the node tree as the render background, independently of the
+/// legacy World.hor* viewport color.
+pub(crate) fn world(w: &mut Writer, id: u64, color: [f32; 3]) -> Result<()> {
+    let tree = w.alloc();
+    let mut wo = w.record("World")?;
+    wo.id("WO", "World")?;
+    for (field, c) in ["horr", "horg", "horb"].into_iter().zip(color) {
+        wo.floats(field, &[c])?;
+    }
+    wo.ptr("nodetree", tree)?;
+    wo.int("use_nodes", 1)?;
+    w.emit("WO", id, wo);
+    let nodes = [w.alloc(), w.alloc()];
+    let link = w.alloc();
+    let mut nt = w.record("bNodeTree")?;
+    nt.id("NT", "Shader Nodetree")?;
+    nt.ptr("owner_id", id)?;
+    nt.list("nodes", &nodes)?;
+    nt.list("links", &[link])?;
+    w.emit("DATA", tree, nt);
+    let surface = [w.alloc()];
+    let output = node_record(
+        w,
+        NodeSpec {
+            name: "World Output",
+            idname: "ShaderNodeOutputWorld",
+            ty: 125,
+            ..NODES[NODE_OUTPUT]
+        },
+        &surface,
+        &[],
+        0,
+        &nodes,
+        0,
+    )?;
+    w.emit("DATA", nodes[0], output);
+    emit_sockets(
+        w,
+        &[SocketSpec::input("Surface", "Surface", 3, "NodeSocketShader").linked(Some(link))],
+        &surface,
+    )?;
+    let inputs = [w.alloc(), w.alloc()];
+    let shader = [w.alloc()];
+    let background = node_record(
+        w,
+        NodeSpec {
+            name: "Background",
+            idname: "ShaderNodeBackground",
+            ty: 130,
+            custom1: 0,
+            custom2: 0,
+            ..NODES[NODE_PRINCIPLED]
+        },
+        &inputs,
+        &shader,
+        0,
+        &nodes,
+        1,
+    )?;
+    w.emit("DATA", nodes[1], background);
+    let rgba = [color[0], color[1], color[2], 1.];
+    emit_sockets(
+        w,
+        &[
+            SocketSpec::input("Color", "Color", 2, "NodeSocketColor")
+                .value(SocketValue::color(&rgba)),
+            SocketSpec::input("Strength", "Strength", 0, "NodeSocketFloat")
+                .value(SocketValue::float(0, 1., 0., f32::MAX)),
+        ],
+        &inputs,
+    )?;
+    emit_sockets(
+        w,
+        &[SocketSpec::output("Background", "Background", 3, "NodeSocketShader").linked(None)],
+        &shader,
+    )?;
+    let mut edge = w.record("bNodeLink")?;
+    edge.int("flag", 2)?;
+    edge.ptr("fromnode", nodes[1])?;
+    edge.ptr("tonode", nodes[0])?;
+    edge.ptr("fromsock", shader[0])?;
+    edge.ptr("tosock", surface[0])?;
+    w.emit("DATA", link, edge);
     Ok(())
 }

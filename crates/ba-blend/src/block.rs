@@ -43,7 +43,11 @@ impl Block {
         let endian = header.endian;
         let u32_at = |at: usize| -> Result<u32> { Ok(endian.u32(take_array::<4>(head, at)?)) };
         let u64_at = |at: usize| -> Result<u64> { Ok(endian.u64(take_array::<8>(head, at)?)) };
-        let code = take_array::<4>(head, 0)?;
+        let mut code = take_array::<4>(head, 0)?;
+        // Legacy two-letter IDs occupy the low half of a native int.
+        if endian == crate::Endian::Big && code[..2] == [0, 0] {
+            code.rotate_left(2)
+        }
 
         let (old, sdna, len, count) = if header.pointer_size == 4 {
             let len = nonneg_i32(u32_at(4)?)?;
@@ -92,6 +96,10 @@ impl Block {
             return Err(Error::Invalid("invalid blend pointer size"));
         }
         let endian = header.endian;
+        let mut code = self.code;
+        if endian == crate::Endian::Big && code[2..] == [0, 0] {
+            code.rotate_right(2)
+        }
         if header.pointer_size == 4 {
             let len = i32_bits(self.len, "block length too large for 32-bit header")?;
             let old = u32::try_from(self.old)
@@ -99,7 +107,7 @@ impl Block {
             let sdna = i32_bits(self.sdna, "struct index too large for block header")?;
             let count = i32_bits(self.count, "struct count too large for 32-bit header")?;
             let mut out = Vec::with_capacity(header.block_size());
-            out.extend_from_slice(&self.code);
+            out.extend_from_slice(&code);
             out.extend_from_slice(&endian.put_u32(len));
             out.extend_from_slice(&endian.put_u32(old));
             out.extend_from_slice(&endian.put_u32(sdna));
@@ -111,7 +119,7 @@ impl Block {
             let len = i64_bits(self.len, "block length too large for 64-bit field")?;
             let count = i64_bits(self.count, "struct count too large for 64-bit field")?;
             let mut out = Vec::with_capacity(header.block_size());
-            out.extend_from_slice(&self.code);
+            out.extend_from_slice(&code);
             out.extend_from_slice(&endian.put_u32(sdna));
             out.extend_from_slice(&endian.put_u64(self.old));
             out.extend_from_slice(&endian.put_u64(len));
@@ -125,7 +133,7 @@ impl Block {
             "struct count too large for 64-bit classic header",
         )?;
         let mut out = Vec::with_capacity(header.block_size());
-        out.extend_from_slice(&self.code);
+        out.extend_from_slice(&code);
         out.extend_from_slice(&endian.put_u32(len));
         out.extend_from_slice(&endian.put_u64(self.old));
         out.extend_from_slice(&endian.put_u32(sdna));
@@ -252,7 +260,7 @@ mod tests {
         assert_eq!(
             encoded,
             [
-                b'M', b'E', 0, 0, // code
+                0, 0, b'M', b'E', // code
                 0, 0, 0, 3, // len (int32 BE)
                 0xA1, 0xB2, 0xC3, 0xD4, // old (uint32 BE)
                 0, 0, 0, 7, // sdna (int32 BE)

@@ -38,6 +38,7 @@ fn as_u16(v: Value<'_>, name: &str) -> u16 {
 /// demand with [`PackedFile::bytes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackedFile {
+    owner_start: usize,
     /// Address of the PackedFile struct block.
     pub old: u64,
     /// Declared payload size in bytes.
@@ -55,7 +56,9 @@ impl PackedFile {
         if self.size == 0 {
             return Some(&[]);
         }
-        blend.data(self.data)?.get(..self.size)
+        blend
+            .payload(blend.local_data(self.owner_start, self.data)?)
+            .get(..self.size)
     }
 
     /// Whether the packed payload has zero declared length.
@@ -64,17 +67,18 @@ impl PackedFile {
     }
 }
 
-fn packed_at(blend: &Blend<'_>, old: u64) -> Option<PackedFile> {
+fn packed_at(owner: Value<'_>, old: u64) -> Option<PackedFile> {
     if old == 0 {
         return None;
     }
-    let v = blend.get(old)?;
+    let v = owner.get(old)?;
     if v.ty() != "PackedFile" {
         return None;
     }
     Some(PackedFile {
+        owner_start: owner.block_start(),
         old: v.old(),
-        size: usize::try_from(v.int("size")).unwrap_or(0),
+        size: usize::try_from(v.int("size")).ok()?,
         seek: as_i32(v, "seek"),
         data: v.ptr("data"),
     })
@@ -327,12 +331,12 @@ impl LinkedId {
     /// Resolve the owning library datablock.
     pub fn resolve_library(&self, blend: &Blend<'_>) -> Option<Library> {
         let v = blend.get(self.library)?;
-        Library::from_value(blend, v)
+        Library::from_value(v)
     }
 }
 
 impl Library {
-    fn from_value(blend: &Blend<'_>, v: Value<'_>) -> Option<Self> {
+    fn from_value(v: Value<'_>) -> Option<Self> {
         if v.ty() != "Library" {
             return None;
         }
@@ -342,13 +346,13 @@ impl Library {
             path: path_of(v),
             flag: as_u16(v, "flag"),
             archive_parent: v.ptr("archive_parent_library"),
-            packed: packed_at(blend, v.ptr("packedfile")),
+            packed: packed_at(v, v.ptr("packedfile")),
         })
     }
 }
 
 impl Image {
-    fn from_value(blend: &Blend<'_>, v: Value<'_>) -> Option<Self> {
+    fn from_value(v: Value<'_>) -> Option<Self> {
         if v.ty() != "Image" {
             return None;
         }
@@ -361,10 +365,10 @@ impl Image {
                 path: path_of(item),
                 view: as_i32(item, "view"),
                 tile_number: as_i32(item, "tile_number"),
-                packed: packed_at(blend, item.ptr("packedfile")),
+                packed: packed_at(item, item.ptr("packedfile")),
             })
             .collect();
-        let direct = packed_at(blend, v.ptr("packedfile"));
+        let direct = packed_at(v, v.ptr("packedfile"));
         let packed = direct.or_else(|| packed_files.iter().find_map(|f| f.packed.clone()));
         Some(Self {
             old: v.old(),
@@ -380,7 +384,7 @@ impl Image {
 }
 
 impl VFont {
-    fn from_value(blend: &Blend<'_>, v: Value<'_>) -> Option<Self> {
+    fn from_value(v: Value<'_>) -> Option<Self> {
         if v.ty() != "VFont" {
             return None;
         }
@@ -388,18 +392,18 @@ impl VFont {
             old: v.old(),
             name: v.id_name().to_owned(),
             path: path_of(v),
-            packed: packed_at(blend, v.ptr("packedfile")),
+            packed: packed_at(v, v.ptr("packedfile")),
         })
     }
 }
 
 impl Sound {
-    fn from_value(blend: &Blend<'_>, v: Value<'_>) -> Option<Self> {
+    fn from_value(v: Value<'_>) -> Option<Self> {
         if v.ty() != "bSound" {
             return None;
         }
-        let packed = packed_at(blend, v.ptr("packedfile"))
-            .or_else(|| packed_at(blend, v.ptr("newpackedfile")));
+        let packed =
+            packed_at(v, v.ptr("packedfile")).or_else(|| packed_at(v, v.ptr("newpackedfile")));
         Some(Self {
             old: v.old(),
             name: v.id_name().to_owned(),
@@ -422,17 +426,17 @@ impl Sound {
 impl Blend<'_> {
     /// Iterate `Library` (LI) datablocks.
     pub fn libraries(&self) -> impl Iterator<Item = Library> + '_ {
-        self.ids("LI").filter_map(|v| Library::from_value(self, v))
+        self.ids("LI").filter_map(Library::from_value)
     }
 
     /// Iterate `Image` (IM) datablocks.
     pub fn images(&self) -> impl Iterator<Item = Image> + '_ {
-        self.ids("IM").filter_map(|v| Image::from_value(self, v))
+        self.ids("IM").filter_map(Image::from_value)
     }
 
     /// Iterate `VFont` (VF) datablocks.
     pub fn vfonts(&self) -> impl Iterator<Item = VFont> + '_ {
-        self.ids("VF").filter_map(|v| VFont::from_value(self, v))
+        self.ids("VF").filter_map(VFont::from_value)
     }
 
     /// Alias for [`Blend::vfonts`].
@@ -442,7 +446,7 @@ impl Blend<'_> {
 
     /// Iterate `bSound` (SO) datablocks.
     pub fn sounds(&self) -> impl Iterator<Item = Sound> + '_ {
-        self.ids("SO").filter_map(|v| Sound::from_value(self, v))
+        self.ids("SO").filter_map(Sound::from_value)
     }
 
     /// Lazily borrow a packed file's payload bytes.
