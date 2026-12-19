@@ -441,6 +441,9 @@ fn child_env(device: Device, lib: &Path, jobs: &Path) -> Result<Vec<(&'static st
         ("LD_LIBRARY_PATH", std::env::join_paths(libraries)?),
         ("HIP_VISIBLE_DEVICES", OsString::new()),
         ("ROCR_VISIBLE_DEVICES", OsString::new()),
+        // Cap glibc per-thread 64 MiB arenas on high-core cloud hosts (e.g. 120 CPUs)
+        // where Linux 4.7+ charges private anonymous arenas against RLIMIT_DATA.
+        ("MALLOC_ARENA_MAX", "8".into()),
     ];
     env.extend(JOB_DIRS.map(|(key, dir)| (key, jobs.join(dir).into())));
     // The runtime has already applied NVIDIA_VISIBLE_DEVICES. CUDA enumerates
@@ -770,12 +773,27 @@ fn apply_limits() -> io::Result<()> {
     Ok(())
 }
 
+fn clamp_limit(soft: u64, hard: u64, current_max: libc::rlim_t) -> libc::rlimit {
+    // Never attempt to raise a hard limit above the outer container ceiling;
+    // only clamp downward so tighter host limits never cause EPERM in pre_exec.
+    let max_hard = (hard as libc::rlim_t).min(current_max);
+    libc::rlimit {
+        rlim_cur: (soft as libc::rlim_t).min(max_hard),
+        rlim_max: max_hard,
+    }
+}
+
 fn set_limit(resource: i32, soft: u64, hard: u64) -> io::Result<()> {
-    let limit = libc::rlimit {
-        rlim_cur: soft as libc::rlim_t,
-        rlim_max: hard as libc::rlim_t,
+    let mut current = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
     };
-    // SAFETY: a plain setrlimit call with a valid structure.
+    // SAFETY: getrlimit is async-signal-safe and writes into a valid struct.
+    if unsafe { libc::getrlimit(resource as _, &mut current) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let limit = clamp_limit(soft, hard, current.rlim_max);
+    // SAFETY: setrlimit is async-signal-safe with a valid structure.
     if unsafe { libc::setrlimit(resource as _, &limit) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -1617,6 +1635,7 @@ mod tests {
             "CUDA_VISIBLE_DEVICES",
             "HIP_VISIBLE_DEVICES",
             "ROCR_VISIBLE_DEVICES",
+            "MALLOC_ARENA_MAX",
         ];
         check!(
             "env_scrubbed",

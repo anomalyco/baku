@@ -458,10 +458,12 @@ async fn render(
         loop {
             if let Some(success) = job.try_wait()? {
                 if !success {
-                    return Err(child::exit_error(
-                        job.exit_code().and_then(|v| i32::try_from(v).ok()),
-                        task.probe,
-                    ));
+                    let code = job.exit_code().and_then(|v| i32::try_from(v).ok());
+                    eprintln!(
+                        "ba-daemon: {}",
+                        child::exit_diagnostic(code, None, task.probe)
+                    );
+                    return Err(child::exit_error(code, task.probe));
                 }
                 break;
             }
@@ -545,7 +547,12 @@ async fn render(
             result = process.wait() => {
                 let status = result?;
                 if !status.success() {
-                    return Err(child::exit_error(status.code(),task.probe));
+                    use std::os::unix::process::ExitStatusExt;
+                    eprintln!(
+                        "ba-daemon: {}",
+                        child::exit_diagnostic(status.code(), status.signal(), task.probe)
+                    );
+                    return Err(child::exit_error(status.code(), task.probe));
                 }
                 true
             },

@@ -131,7 +131,8 @@ fn direct_command(entry: &Entry, job: &Path, device: Device) -> Result<Command> 
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let filter = seccomp_program(true);
-    let memory = crate::sandbox::render_memory_limit(fs::metadata(job.join("scene.blend"))?.len());
+    let scene_bytes = fs::metadata(job.join("scene.blend"))?.len();
+    let memory = direct_data_limit(scene_bytes, device, visible_cpus());
     // SAFETY: no allocation, locks or Rust runtime work after fork. Install
     // the syscall filter before exec. CLOEXEC keeps Rust's exec error pipe
     // working until exec itself, without passing it or any other fd on.
@@ -160,6 +161,33 @@ fn direct_command(entry: &Entry, job: &Path, device: Device) -> Result<Command> 
         });
     }
     Ok(cmd)
+}
+
+/// Logical CPUs visible to the child. Cloud containers often expose the full
+/// host CPU topology (e.g. 120 CPUs) under a smaller cgroup CPU quota; TBB,
+/// OpenMP, glibc and CUDA size per-thread stacks and slabs from this count.
+fn visible_cpus() -> u64 {
+    // SAFETY: sysconf(_SC_NPROCESSORS_ONLN) takes a static constant and has no side effects.
+    let online = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    if online > 0 { online as u64 } else { 1 }
+}
+
+/// Linux 4.7+ charges all private writable anonymous mappings (`mm->data_vm`)
+/// against `RLIMIT_DATA`, including thread stacks, TBB slabs, glibc arenas and
+/// Cycles/OptiX host staging buffers. CPU renders stay on `render_memory_limit`
+/// (matching `RLIMIT_AS`); GPU renders receive bounded staging + per-CPU
+/// headroom capped at a strict finite ceiling.
+fn direct_data_limit(scene_bytes: u64, device: Device, cpus: u64) -> u64 {
+    let base = crate::sandbox::render_memory_limit(scene_bytes);
+    if device == Device::Cpu {
+        return base;
+    }
+    const GPU_STAGING_HEADROOM: u64 = 16 << 30;
+    const PER_CPU_DATA_HEADROOM: u64 = 256 << 20;
+    const MAX_GPU_DATA_LIMIT: u64 = 96 << 30;
+    base.saturating_add(GPU_STAGING_HEADROOM)
+        .saturating_add(cpus.clamp(1, 256).saturating_mul(PER_CPU_DATA_HEADROOM))
+        .min(MAX_GPU_DATA_LIMIT)
 }
 
 /// Called only during the single-threaded render bootstrap, before reading
@@ -348,6 +376,40 @@ mod tests {
             assert!(select(true, 10001, 10001, invalid).is_err());
         }
         assert!(select(true, 10001, 10001, ok).unwrap().direct());
+    }
+
+    #[test]
+    fn direct_data_limit_scales_for_high_core_gpu_hosts_and_stays_bounded() {
+        let s08a_bundle = 601_617_139u64;
+        // CPU renders stay pinned to render_memory_limit (matching RLIMIT_AS).
+        assert_eq!(
+            direct_data_limit(s08a_bundle, Device::Cpu, 120),
+            crate::sandbox::render_memory_limit(s08a_bundle)
+        );
+        // GPU renders on 120-CPU cloud hosts get bounded headroom above real
+        // multi-thread VmData (~24 GiB) while staying strictly finite (<= 96 GiB).
+        let gpu_8 = direct_data_limit(s08a_bundle, Device::Optix, 8);
+        let gpu_32 = direct_data_limit(s08a_bundle, Device::Optix, 32);
+        let gpu_120 = direct_data_limit(s08a_bundle, Device::Optix, 120);
+        let gpu_max = direct_data_limit(u64::MAX, Device::Cuda, 1024);
+        assert!(gpu_8 > crate::sandbox::render_memory_limit(s08a_bundle));
+        assert!(gpu_32 > gpu_8);
+        assert!(
+            gpu_120 >= 48 << 30,
+            "120-CPU GPU limit too tight: {gpu_120}"
+        );
+        assert!(gpu_120 <= 96 << 30);
+        assert_eq!(gpu_max, 96 << 30);
+        // Zero/huge CPU counts never underflow or overflow.
+        assert_eq!(
+            direct_data_limit(0, Device::Optix, 0),
+            direct_data_limit(0, Device::Optix, 1)
+        );
+        // Tighter outer hard limits are respected (clamped downward, never raised).
+        let clamped = clamp_limit(8_192, 8_192, 1_024);
+        assert_eq!((clamped.rlim_cur, clamped.rlim_max), (1_024, 1_024));
+        let unbounded = clamp_limit(3_600, 3_660, libc::RLIM_INFINITY);
+        assert_eq!((unbounded.rlim_cur, unbounded.rlim_max), (3_600, 3_660));
     }
 
     #[test]

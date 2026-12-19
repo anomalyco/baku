@@ -164,6 +164,70 @@ pub(super) fn exit_error(code: Option<i32>, probe: bool) -> anyhow::Error {
     anyhow!(Failure(reason))
 }
 
+#[cfg(unix)]
+fn signal_name(sig: i32) -> Option<&'static str> {
+    match sig {
+        libc::SIGILL => Some("SIGILL"),
+        libc::SIGABRT => Some("SIGABRT"),
+        libc::SIGBUS => Some("SIGBUS"),
+        libc::SIGFPE => Some("SIGFPE"),
+        libc::SIGKILL => Some("SIGKILL"),
+        libc::SIGSEGV => Some("SIGSEGV"),
+        libc::SIGPIPE => Some("SIGPIPE"),
+        libc::SIGTERM => Some("SIGTERM"),
+        libc::SIGXCPU => Some("SIGXCPU"),
+        libc::SIGXFSZ => Some("SIGXFSZ"),
+        libc::SIGSYS => Some("SIGSYS"),
+        _ => None,
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_name(_sig: i32) -> Option<&'static str> {
+    None
+}
+
+/// Purely numeric + static allowlisted worker-stderr diagnostic for a failed
+/// render child. Never includes host paths, scene data, or untrusted stderr.
+pub(super) fn exit_diagnostic(code: Option<i32>, signal: Option<i32>, probe: bool) -> String {
+    let tag = if probe { " [probe]" } else { "" };
+    let sig = signal.or({
+        #[cfg(target_os = "linux")]
+        {
+            match code {
+                Some(c @ 129..=192) => Some(c - 128),
+                _ => None,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    });
+    if let Some(sig) = sig {
+        return match signal_name(sig) {
+            Some(name) => format!("render child killed by signal {sig} ({name}){tag}"),
+            None => format!("render child killed by signal {sig}{tag}"),
+        };
+    }
+    if probe && code == Some(BACKEND_UNAVAILABLE) {
+        return format!(
+            "render child exited with status {BACKEND_UNAVAILABLE} (backend_unavailable){tag}"
+        );
+    }
+    match code {
+        Some(c) => {
+            let label = u8::try_from(c)
+                .ok()
+                .and_then(Reason::from_code)
+                .and_then(Reason::render_failure)
+                .map_or("failed", |(code_name, _)| code_name);
+            format!("render child exited with status {c} ({label}){tag}")
+        }
+        None => format!("render child terminated abnormally{tag}"),
+    }
+}
+
 fn render_failure(task: &Task, error: ba_protocol::CommandError, kernels: &str) -> anyhow::Error {
     let message = error.message.to_ascii_lowercase();
     let kernel = kernels == "failed"
@@ -215,6 +279,69 @@ fn render_child_statuses_preserve_failures_and_reject_policy_codes() {
             Reason::RenderCrash
         );
     }
+}
+
+#[test]
+fn exit_diagnostic_reports_redacted_signals_and_allowlisted_codes() {
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            exit_diagnostic(None, Some(libc::SIGSEGV), false),
+            format!("render child killed by signal {} (SIGSEGV)", libc::SIGSEGV)
+        );
+        assert_eq!(
+            exit_diagnostic(None, Some(libc::SIGABRT), false),
+            format!("render child killed by signal {} (SIGABRT)", libc::SIGABRT)
+        );
+        assert_eq!(
+            exit_diagnostic(None, Some(libc::SIGKILL), true),
+            format!(
+                "render child killed by signal {} (SIGKILL) [probe]",
+                libc::SIGKILL
+            )
+        );
+        assert_eq!(
+            exit_diagnostic(None, Some(libc::SIGXFSZ), false),
+            format!("render child killed by signal {} (SIGXFSZ)", libc::SIGXFSZ)
+        );
+        assert_eq!(
+            exit_diagnostic(None, Some(libc::SIGBUS), false),
+            format!("render child killed by signal {} (SIGBUS)", libc::SIGBUS)
+        );
+        assert_eq!(
+            exit_diagnostic(None, Some(libc::SIGSYS), false),
+            format!("render child killed by signal {} (SIGSYS)", libc::SIGSYS)
+        );
+    }
+    #[cfg(not(unix))]
+    assert_eq!(
+        exit_diagnostic(None, Some(11), false),
+        "render child killed by signal 11"
+    );
+    assert_eq!(
+        exit_diagnostic(Some(BACKEND_UNAVAILABLE), None, true),
+        "render child exited with status 78 (backend_unavailable) [probe]"
+    );
+    assert_eq!(
+        exit_diagnostic(Some(Reason::Kernels.code().into()), None, false),
+        format!(
+            "render child exited with status {} (cycles_kernel_failed)",
+            Reason::Kernels.code()
+        )
+    );
+    assert_eq!(
+        exit_diagnostic(Some(1), None, false),
+        "render child exited with status 1 (failed)"
+    );
+    assert_eq!(
+        exit_diagnostic(None, None, false),
+        "render child terminated abnormally"
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        exit_diagnostic(Some(128 + 11), None, false),
+        "render child killed by signal 11 (SIGSEGV)"
+    );
 }
 
 #[test]

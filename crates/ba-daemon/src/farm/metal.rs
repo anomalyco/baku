@@ -175,7 +175,13 @@ impl Lane {
                         )
                     }) =>
                 {
-                    let code = self.child.wait().await?.code();
+                    use std::os::unix::process::ExitStatusExt;
+                    let status = self.child.wait().await?;
+                    let code = status.code();
+                    eprintln!(
+                        "ba-daemon: {}",
+                        super::child::exit_diagnostic(code, status.signal(), task.probe)
+                    );
                     if !task.probe && code == Some(super::child::METAL_WATCHDOG) {
                         return Err(anyhow::anyhow!(super::child::MetalWatchdog));
                     }
