@@ -244,10 +244,14 @@ fn build_with_info(
     separate_info: bool,
 ) -> Result<WarmCommand> {
     let launcher = ready_launcher()?;
+    let hip_card = (device == Device::Hip).then(hip::detect).transpose()?;
     let mut roots = vec![Root::new(&entry.program, "/app/bin/ba-daemon")];
     if let Some(lib) = &entry.lib {
         let library = non_fhs::app_file(lib, Path::new("libbaku.so"))?;
         roots.push(Root::new(&library, "/app/lib/libbaku.so"));
+    }
+    if let Some(card) = &hip_card {
+        roots.push(Root::new(&card.runtime, "/app/hip/libamdhip64.so"));
     }
     let plan = RuntimePlan::resolve(&Host::system(), &roots, entry.lib.as_deref(), device)
         .context("resolving the render runtime")?;
@@ -270,8 +274,8 @@ fn build_with_info(
         arg(&mut args, "1");
     }
 
-    if device == Device::Hip {
-        args.extend(hip::detect()?.binds());
+    if let Some(card) = &hip_card {
+        args.extend(card.binds());
     } else {
         for node in device_binds(device)? {
             args.extend(["--dev-bind".into(), node.as_os_str().into(), node.into()]);
@@ -1261,6 +1265,11 @@ mod tests {
     fn syslib_follows_the_runtime_root_in_the_library_path() -> Result<()> {
         let env = child_env_for(Device::Cpu, Path::new("/app"), Path::new("/jobs"), true)?;
         assert!(env.contains(&("LD_LIBRARY_PATH", "/app:/app/lib:/app/syslib".into())));
+        let hip_env = child_env_for(Device::Hip, Path::new("/app/lib"), Path::new("/jobs"), true)?;
+        assert!(hip_env.contains(&(
+            "LD_LIBRARY_PATH",
+            "/app/hip:/app/lib:/app/lib/lib:/opt/rocm/lib:/app/syslib".into()
+        )));
         Ok(())
     }
 

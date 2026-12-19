@@ -86,6 +86,12 @@ const NIX_LD_LOADER: &str = "/run/current-system/sw/share/nix-ld/lib/ld.so";
 const OPENGL_DRIVER: &str = "/run/opengl-driver";
 const VULKAN_ICDS: &str = "/etc/vulkan/icd.d";
 const NVIDIA_ICDS: [&str; 2] = ["nvidia_icd.json", "nvidia_icd.x86_64.json"];
+const RADEON_ICDS: [&str; 3] = [
+    "radeon_icd.json",
+    "radeon_icd.x86_64.json",
+    "radeon_icd.aarch64.json",
+];
+const AMDGPU_IDS: &str = "/usr/share/libdrm/amdgpu.ids";
 const NVIDIA_LIBS: [&str; 3] = [
     "libcuda.so.1",
     "libnvidia-ptxjitcompiler.so.1",
@@ -916,7 +922,12 @@ impl<'a> Closure<'a> {
             self.enqueue(root.host.clone(), origin(root), None, info, chain.clone())?;
         }
         self.nvidia(device, &chain)?;
-        self.walk()
+        self.amd_hip(device, &chain)?;
+        self.walk()?;
+        if device == Device::Hip {
+            self.amd_hip_ids()?;
+        }
+        Ok(())
     }
 
     fn parse(&mut self, path: &Path) -> Result<ElfInfo> {
@@ -1405,23 +1416,19 @@ impl<'a> Closure<'a> {
         }))
     }
 
-    /// NVIDIA user-space driver files from a NixOS-style driver tree, one
-    /// verified file at a time. FHS hosts keep their `--ro-bind-try` paths.
-    fn nvidia(&mut self, device: Device, chain: &[(PathBuf, Place)]) -> Result<()> {
-        if !matches!(device, Device::Optix | Device::Cuda) {
-            return Ok(());
-        }
-        let driver = Path::new(OPENGL_DRIVER);
-        if !self.host.present(driver)? {
-            return Ok(());
-        }
-        self.host
-            .verify(driver, Want::Dir)
-            .context("NVIDIA driver tree is not verified root-owned")?;
-        for name in NVIDIA_ICDS {
+    /// Binds verified Vulkan ICD manifests from `driver/share/vulkan/icd.d` into
+    /// `/etc/vulkan/icd.d` (when not already present on the host) and enqueues
+    /// each manifest's verified `library_path` for ELF64 closure walking.
+    fn bind_vulkan_icds(
+        &mut self,
+        driver: &Path,
+        names: &[&str],
+        chain: &[(PathBuf, Place)],
+    ) -> Result<()> {
+        for name in names {
             let dest = Path::new(VULKAN_ICDS).join(name);
             let source = driver.join("share/vulkan/icd.d").join(name);
-            if self.host.present(&dest)? || !self.host.present(&source)? {
+            if self.host.present(&dest)? || !self.host.exists_nofollow(&source) {
                 continue;
             }
             let manifest = self.host.verify(&source, Want::File)?;
@@ -1429,7 +1436,7 @@ impl<'a> Closure<'a> {
             let Some(library) = icd_library(&manifest.path)? else {
                 continue;
             };
-            if !self.host.present(&library)? {
+            if !self.host.exists_nofollow(&library) {
                 continue;
             }
             let verified = self.host.verify(&library, Want::File)?;
@@ -1455,6 +1462,23 @@ impl<'a> Closure<'a> {
                 chain,
             )?;
         }
+        Ok(())
+    }
+
+    /// NVIDIA user-space driver files from a NixOS-style driver tree, one
+    /// verified file at a time. FHS hosts keep their `--ro-bind-try` paths.
+    fn nvidia(&mut self, device: Device, chain: &[(PathBuf, Place)]) -> Result<()> {
+        if !matches!(device, Device::Optix | Device::Cuda) {
+            return Ok(());
+        }
+        let driver = Path::new(OPENGL_DRIVER);
+        if !self.host.present(driver)? {
+            return Ok(());
+        }
+        self.host
+            .verify(driver, Want::Dir)
+            .context("NVIDIA driver tree is not verified root-owned")?;
+        self.bind_vulkan_icds(driver, &NVIDIA_ICDS, chain)?;
         let driver_lib = driver.join("lib");
         let mut optix_dir = None;
         for name in collect_nvidia_libs(&self.host.host(&driver_lib))? {
@@ -1527,6 +1551,85 @@ impl<'a> Closure<'a> {
                     self.insert_bind(models, &verified.path)?;
                 }
                 self.insert_bind(&syslib("nvoptix.bin"), &verified.path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// AMD HIP / Radeon Vulkan user-space driver files from a NixOS-style
+    /// driver tree, one verified file at a time.
+    fn amd_hip(&mut self, device: Device, chain: &[(PathBuf, Place)]) -> Result<()> {
+        if device != Device::Hip {
+            return Ok(());
+        }
+        let driver = Path::new(OPENGL_DRIVER);
+        if !self.host.exists_nofollow(driver) {
+            return Ok(());
+        }
+        self.host
+            .verify(driver, Want::Dir)
+            .context("AMD driver tree is not verified root-owned")?;
+        self.bind_vulkan_icds(driver, &RADEON_ICDS, chain)
+    }
+
+    /// Binds verified `libdrm`'s `amdgpu.ids` for HIP workers: checks
+    /// `/run/opengl-driver/share/libdrm/amdgpu.ids` and `../share/libdrm/amdgpu.ids`
+    /// relative to verified `libdrm_amdgpu.so*` / `libdrm.so*` objects in the
+    /// resolved closure. Never binds whole store directories.
+    fn amd_hip_ids(&mut self) -> Result<()> {
+        let dest = Path::new(AMDGPU_IDS);
+        let host_has_dest = self.host.present(dest)?;
+        let shared = Path::new(OPENGL_DRIVER).join("share/libdrm/amdgpu.ids");
+        if self.host.exists_nofollow(&shared) {
+            let verified = self
+                .host
+                .verify(&shared, Want::File)
+                .context("libdrm amdgpu.ids is not verified root-owned")?;
+            if !host_has_dest {
+                self.insert_bind(dest, &verified.path)?;
+            }
+        }
+        let mut candidates = Vec::new();
+        for prefer_amdgpu in [true, false] {
+            for (host, _) in &self.seen {
+                let Some(name) = host.file_name().and_then(OsStr::to_str) else {
+                    continue;
+                };
+                let matches = if prefer_amdgpu {
+                    name == "libdrm_amdgpu.so" || name.starts_with("libdrm_amdgpu.so.")
+                } else {
+                    name == "libdrm.so" || name.starts_with("libdrm.so.")
+                };
+                if !matches {
+                    continue;
+                }
+                let Some(prefix) = host.parent().and_then(Path::parent) else {
+                    continue;
+                };
+                let candidate = prefix.join("share/libdrm/amdgpu.ids");
+                if let Some(sys_path) = self.host.system_path(&candidate)
+                    && !candidates.contains(&sys_path)
+                {
+                    candidates.push(sys_path);
+                }
+            }
+        }
+        for candidate in candidates {
+            if !self.host.exists_nofollow(&candidate) {
+                continue;
+            }
+            if candidate == dest && host_has_dest {
+                continue;
+            }
+            let verified = self
+                .host
+                .verify(&candidate, Want::File)
+                .context("libdrm amdgpu.ids is not verified root-owned")?;
+            if !host_has_dest && !self.plan.file_binds.contains_key(dest) {
+                self.insert_bind(dest, &verified.path)?;
+            }
+            if candidate != dest && check_dest(&candidate).is_ok() && !self.blocked(&candidate) {
+                self.insert_bind(&candidate, &verified.path)?;
             }
         }
         Ok(())
@@ -2614,6 +2717,201 @@ mod tests {
                 .chain(cuda_plan.file_binds.keys())
                 .all(|dest| !dest.starts_with("/run") && !dest.to_string_lossy().contains("hip"))
         );
+    }
+
+    #[test]
+    fn amd_hip_files_are_bound_individually_for_hip_lane_only() {
+        let t = Tree::new();
+        let host = t.host();
+        t.dir("root/nix/store");
+        t.chmod("root/nix/store", 0o1775);
+
+        let amdgpu_ids = t.file(
+            "root/nix/store/lll-libdrm/share/libdrm/amdgpu.ids",
+            b"73BF, C1, AMD Radeon RX 6900 XT\n",
+            0o444,
+        );
+        let libdrm_amdgpu = t.elf(
+            "root/nix/store/lll-libdrm/lib/libdrm_amdgpu.so.1.134.0",
+            Synth::native().soname("libdrm_amdgpu.so.1"),
+        );
+        t.link(
+            "root/nix/store/lll-libdrm/lib/libdrm_amdgpu.so.1",
+            "libdrm_amdgpu.so.1.134.0",
+        );
+        let radv = t.elf(
+            "root/nix/store/mmm-mesa/lib/libvulkan_radeon.so",
+            Synth::native()
+                .soname("libvulkan_radeon.so")
+                .needs(&["libdrm_amdgpu.so.1"])
+                .runpath("/nix/store/lll-libdrm/lib"),
+        );
+        // Unrelated store binaries and other ICDs must never be exposed.
+        t.file("root/nix/store/mmm-mesa/bin/sh", b"x", 0o555);
+        t.file(
+            "root/nix/store/ddd-graphics-drivers/share/vulkan/icd.d/intel_icd.x86_64.json",
+            br#"{"ICD":{"library_path":"/nix/store/mmm-mesa/lib/libvulkan_intel.so"}}"#,
+            0o444,
+        );
+        let radeon_icd = t.file(
+            "root/nix/store/ddd-graphics-drivers/share/vulkan/icd.d/radeon_icd.x86_64.json",
+            br#"{"ICD":{"library_path":"/nix/store/mmm-mesa/lib/libvulkan_radeon.so"}}"#,
+            0o444,
+        );
+        t.link(
+            "root/run/opengl-driver",
+            t.path("root/nix/store/ddd-graphics-drivers"),
+        );
+
+        let hsa = t.elf(
+            "root/nix/store/hhh-rocm/lib/libhsa-runtime64.so.1",
+            Synth::native()
+                .soname("libhsa-runtime64.so.1")
+                .needs(&["libdrm_amdgpu.so.1"])
+                .runpath("/nix/store/lll-libdrm/lib"),
+        );
+        let hip = t.elf(
+            "root/nix/store/ccc-clr/lib/libamdhip64.so.7.2",
+            Synth::native()
+                .soname("libamdhip64.so.7")
+                .needs(&["libhsa-runtime64.so.1"])
+                .runpath("/nix/store/hhh-rocm/lib"),
+        );
+        let program = t.elf("app/bin/ba-daemon", Synth::native());
+        let cpu_roots = [Root::new(&program, "/app/bin/ba-daemon")];
+        let hip_roots = [
+            Root::new(&program, "/app/bin/ba-daemon"),
+            Root::new(&hip, "/app/hip/libamdhip64.so"),
+        ];
+
+        // CPU lane must NOT bind Radeon Vulkan ICDs or amdgpu.ids.
+        let cpu = RuntimePlan::resolve(&host, &cpu_roots, None, Device::Cpu).unwrap();
+        assert!(cpu.file_binds.is_empty());
+
+        // HIP lane binds the verified Radeon ICD, its ELF closure, HIP's ELF
+        // closure, and amdgpu.ids one file at a time with zero store-root exposure.
+        let plan = RuntimePlan::resolve(&host, &hip_roots, None, Device::Hip).unwrap();
+        assert_eq!(
+            plan.file_binds,
+            binds(&[
+                ("/etc/vulkan/icd.d/radeon_icd.x86_64.json", &radeon_icd),
+                ("/nix/store/hhh-rocm/lib/libhsa-runtime64.so.1", &hsa),
+                (
+                    "/nix/store/lll-libdrm/lib/libdrm_amdgpu.so.1",
+                    &libdrm_amdgpu
+                ),
+                ("/nix/store/lll-libdrm/share/libdrm/amdgpu.ids", &amdgpu_ids),
+                ("/nix/store/mmm-mesa/lib/libvulkan_radeon.so", &radv),
+                (AMDGPU_IDS, &amdgpu_ids),
+            ])
+        );
+        for (dest, source) in &plan.file_binds {
+            assert!(source.is_file(), "{}", source.display());
+            assert!(!dest.starts_with("/run"));
+            assert!(!dest.to_string_lossy().contains("intel"));
+            assert!(!dest.to_string_lossy().contains("/bin/"));
+        }
+
+        // `/run/opengl-driver/share/libdrm/amdgpu.ids` also works when present.
+        let driver_ids = t.file(
+            "root/nix/store/ddd-graphics-drivers/share/libdrm/amdgpu.ids",
+            b"73BF, C1, Driver IDS\n",
+            0o444,
+        );
+        let plan_with_driver_ids =
+            RuntimePlan::resolve(&host, &hip_roots, None, Device::Hip).unwrap();
+        assert_eq!(
+            plan_with_driver_ids.file_binds.get(Path::new(AMDGPU_IDS)),
+            Some(&driver_ids)
+        );
+        assert_eq!(
+            plan_with_driver_ids
+                .file_binds
+                .get(Path::new("/nix/store/lll-libdrm/share/libdrm/amdgpu.ids")),
+            Some(&amdgpu_ids)
+        );
+    }
+
+    #[test]
+    fn tampered_radeon_icd_or_amdgpu_ids_fail_closed() {
+        let t = Tree::new();
+        let host = t.host();
+        let amdgpu_ids = t.file(
+            "root/nix/store/lll-libdrm/share/libdrm/amdgpu.ids",
+            b"73BF, C1, AMD\n",
+            0o444,
+        );
+        t.elf(
+            "root/nix/store/lll-libdrm/lib/libdrm_amdgpu.so.1",
+            Synth::native().soname("libdrm_amdgpu.so.1"),
+        );
+        t.elf(
+            "root/nix/store/mmm-mesa/lib/libvulkan_radeon.so",
+            Synth::native()
+                .soname("libvulkan_radeon.so")
+                .needs(&["libdrm_amdgpu.so.1"])
+                .runpath("/nix/store/lll-libdrm/lib"),
+        );
+        let radeon_icd = t.file(
+            "root/nix/store/ddd-graphics-drivers/share/vulkan/icd.d/radeon_icd.x86_64.json",
+            br#"{"ICD":{"library_path":"/nix/store/mmm-mesa/lib/libvulkan_radeon.so"}}"#,
+            0o444,
+        );
+        t.link(
+            "root/run/opengl-driver",
+            t.path("root/nix/store/ddd-graphics-drivers"),
+        );
+        let program = t.elf("app/bin/ba-daemon", Synth::native());
+        let roots = [Root::new(&program, "/app/bin/ba-daemon")];
+
+        // Baseline succeeds.
+        assert!(RuntimePlan::resolve(&host, &roots, None, Device::Hip).is_ok());
+
+        // Writable Radeon ICD manifest fails closed.
+        t.chmod(
+            "root/nix/store/ddd-graphics-drivers/share/vulkan/icd.d/radeon_icd.x86_64.json",
+            0o664,
+        );
+        assert!(RuntimePlan::resolve(&host, &roots, None, Device::Hip).is_err());
+        t.chmod(
+            "root/nix/store/ddd-graphics-drivers/share/vulkan/icd.d/radeon_icd.x86_64.json",
+            0o444,
+        );
+
+        // Writable ICD library target fails closed.
+        t.chmod("root/nix/store/mmm-mesa/lib/libvulkan_radeon.so", 0o777);
+        assert!(RuntimePlan::resolve(&host, &roots, None, Device::Hip).is_err());
+        t.chmod("root/nix/store/mmm-mesa/lib/libvulkan_radeon.so", 0o755);
+
+        // Writable amdgpu.ids under libdrm prefix fails closed.
+        t.chmod("root/nix/store/lll-libdrm/share/libdrm/amdgpu.ids", 0o666);
+        assert!(RuntimePlan::resolve(&host, &roots, None, Device::Hip).is_err());
+        t.chmod("root/nix/store/lll-libdrm/share/libdrm/amdgpu.ids", 0o444);
+
+        // Writable amdgpu.ids under /run/opengl-driver fails closed.
+        let driver_ids = t.file(
+            "root/nix/store/ddd-graphics-drivers/share/libdrm/amdgpu.ids",
+            b"tampered",
+            0o666,
+        );
+        assert!(RuntimePlan::resolve(&host, &roots, None, Device::Hip).is_err());
+        std::fs::remove_file(&driver_ids).unwrap();
+
+        // Malformed Radeon ICD manifest fails closed.
+        t.chmod(
+            "root/nix/store/ddd-graphics-drivers/share/vulkan/icd.d/radeon_icd.x86_64.json",
+            0o644,
+        );
+        std::fs::write(&radeon_icd, b"not json").unwrap();
+        t.chmod(
+            "root/nix/store/ddd-graphics-drivers/share/vulkan/icd.d/radeon_icd.x86_64.json",
+            0o444,
+        );
+        assert!(RuntimePlan::resolve(&host, &roots, None, Device::Hip).is_err());
+
+        // CPU lane stays unaffected even when HIP driver files are broken.
+        assert!(RuntimePlan::resolve(&host, &roots, None, Device::Cpu).is_ok());
+        assert!(amdgpu_ids.is_file());
     }
 
     #[test]
