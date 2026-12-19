@@ -62,8 +62,8 @@ wbg.inputs.get('Strength').default_value = 1.0;
 // Cycles CPU, 64x64, 4 spp, AgX, settings matching ba-cycles-worker.
 sc.render.engine = 'CYCLES';
 sc.cycles.device = 'CPU';
-sc.render.resolution_x = 64;
-sc.render.resolution_y = 64;
+sc.render.resolution_x = 256;
+sc.render.resolution_y = 256;
 sc.render.resolution_percentage = 100;
 sc.render.dither_intensity = 0.0;
 sc.render.film_transparent = false;

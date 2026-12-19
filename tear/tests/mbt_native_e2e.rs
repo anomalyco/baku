@@ -141,6 +141,11 @@ mod native {
         Ok(())
     }
 
+    const SIZE: u32 = 256;
+    // At density 24 and seed 7 the closest pair is 0.04365 m apart in
+    // L-infinity. Avoid coplanar shadow hits between overlapping cubes.
+    const SIDE: f32 = 0.04;
+
     fn scatter(mesh: geo::Mesh) -> NodeGraph {
         NodeGraph {
             nodes: vec![
@@ -154,7 +159,7 @@ mod native {
                     },
                 },
                 Node::MeshPrimitive(geo::MeshPrimitive::Cube {
-                    size: geo::Vec3::splat(0.08),
+                    size: geo::Vec3::splat(SIDE),
                 }),
                 Node::InstanceOnPoints {
                     points: 1,
@@ -174,7 +179,7 @@ mod native {
     fn compare(rgba: &[u8], path: &Path) -> Result<()> {
         let oracle = image::open(path)?.to_rgba8();
         ensure!(
-            oracle.dimensions() == (64, 64) && rgba.len() == oracle.len(),
+            oracle.dimensions() == (SIZE, SIZE) && rgba.len() == oracle.len(),
             "wrong oracle dimensions"
         );
         let error = rgba
@@ -189,10 +194,18 @@ mod native {
             })
             .sum::<f64>();
         ensure!(
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .zip(oracle.pixels())
+                .all(|(a, b)| a[3] == b[3]),
+            "alpha mismatch"
+        );
+        ensure!(
             oracle.pixels().any(|p| p != oracle.get_pixel(0, 0)),
             "blank oracle"
         );
-        let psnr = 10. * (255_f64.powi(2) * 64. * 64. * 3. / error).log10();
+        let psnr = 10. * (255_f64.powi(2) * f64::from(SIZE).powi(2) * 3. / error).log10();
         eprintln!("AgX RGB PSNR: {psnr:.3} dB");
         ensure!(psnr >= 60., "render parity regression");
         Ok(())
@@ -217,7 +230,7 @@ mod native {
             let binary =
                 PathBuf::from(env::var_os("BA_CORE_CYCLES_WORKER").context("missing worker")?);
             let session = broker.session("native").unwrap();
-            Some(session.start_cycles(LiveConfig::new(binary, 64, 64, vec![1, 2, 4]))?)
+            Some(session.start_cycles(LiveConfig::new(binary, SIZE, SIZE, vec![1, 2, 4]))?)
         } else {
             None
         };
@@ -262,7 +275,7 @@ mod native {
                     nodes: vec![
                         Node::Input(batch.points),
                         Node::MeshPrimitive(geo::MeshPrimitive::Cube {
-                            size: geo::Vec3::splat(0.08),
+                            size: geo::Vec3::splat(SIDE),
                         }),
                         Node::InstanceOnPoints {
                             points: 0,
@@ -346,9 +359,9 @@ mod native {
                 }
                 assert_eq!(
                     (frame.revision, frame.width, frame.height),
-                    (result.revision, 64, 64)
+                    (result.revision, SIZE, SIZE)
                 );
-                assert_eq!(frame.rgba8.len(), 64 * 64 * 4);
+                assert_eq!(frame.rgba8.len(), (SIZE * SIZE * 4) as usize);
                 samples.push(frame.samples_done);
                 if frame.samples_done == 4 {
                     eprintln!(
@@ -393,8 +406,8 @@ mod native {
             image::save_buffer(
                 out.with_extension("png"),
                 &rgba,
-                64,
-                64,
+                SIZE,
+                SIZE,
                 image::ColorType::Rgba8,
             )?;
             if let Some(oracle) = env::var_os("BA_NATIVE_ORACLE") {

@@ -707,20 +707,23 @@ Run the full gate from the repository root on macOS or Linux:
 ```sh
 export BA_CORE_CYCLES_WORKER=/absolute/path/to/package/ba-cycles-worker
 cargo test --release --locked -p ba-core --test mbt_native_e2e --no-run
-# Use the executable path printed by the preceding command.
+# Set TEST_EXE to the executable path printed by the preceding command.
 python3 crates/ba-core/bench/prove.py "$TEST_EXE"
 ```
 
-The harness creates a temporary 64×64 scene in an isolated dev-76 session
+The harness creates a temporary 256×256 scene in an isolated dev-76 session
 and shuts it down. It times the prebuilt native executable, including GPU
 initialization, the CPU Cycles child, watch and save, then separately times
 dev-76 open, evaluate, render and save. Peak RSS is the largest sampled
 sum across the client and child processes (including the detached daemon);
-shared pages can be counted twice. The two scatter implementations have
-different random sequences. The render oracle therefore reopens the native
-output and checks exact float32 positions, triangle indices, object translation
-and material base color before rendering. It also checks the fresh export.
+shared pages can be counted twice. The harness reports median wall time and
+maximum sampled RSS over three cold process pairs. Use the same density (24), seed (7)
+and nonintersecting 4 cm cube instances for both workflows. Gate full-image
+RGB PSNR and exact alpha against **both** the independently evaluated dev-76
+scene and the native output reopened by dev-76. Check exact float32 positions,
+triangle indices, object translation and material base color on both exports.
 The fixture generator and oracle require `ba 0.0.0-dev-76` on `PATH`.
+
 ## Progressive Cycles (`tests/mbt_cycles_progressive.rs`)
 
 Set `BA_CYCLES_WORKER` to the packaged binary and run `cargo test --locked

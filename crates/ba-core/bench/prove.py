@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import struct
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -27,8 +28,8 @@ def ba(*args):
 
 
 def render(path):
-    return ba("render.frame", "--engine", "CYCLES", "--device", "CPU", "--width", "64",
-              "--height", "64", "--samples", "4", "--attach", "none", "--path", path)
+    return ba("render.frame", "--engine", "CYCLES", "--device", "CPU", "--width", "256",
+              "--height", "256", "--samples", "4", "--attach", "none", "--path", path)
 
 
 def sample(stop, peaks):
@@ -64,14 +65,15 @@ def measure(label, operation):
     assert peaks and max(peaks) > 0
     print(f"{label}: {elapsed * 1000:.1f} ms, sampled peak {max(peaks) / 1024:.1f} MiB "
           f"({len(peaks)} samples)", flush=True)
+    return elapsed * 1000, max(peaks) / 1024
 
 
-def baseline():
+def baseline(run):
     ba("session.open", "--path", ROOT / "input.blend")
     counts = ba("script", HERE / "baseline.js")["result"]
     assert counts["vertices"] == 240, counts
-    render(ROOT / "baseline.png")
-    ba("session.save", "--path", ROOT / "baseline.blend")
+    render(ROOT / f"baseline-{run}.png")
+    ba("session.save", "--path", ROOT / f"baseline-{run}.blend")
 
 
 def readback(path):
@@ -93,17 +95,24 @@ def native(name):
 if "dev-76" not in subprocess.check_output(["ba", "--version"], text=True):
     raise SystemExit("requires ba dev-76")
 try:
-    ba("session.reset", "--width", "64", "--height", "64")
+    ba("session.reset", "--width", "256", "--height", "256")
     ba("script", HERE / "fixture.js")
     ba("session.save", "--path", ROOT / "input.blend")
 finally:
     ba("session.shutdown")
-measure("native", lambda: native("metal_or_vulkan_live"))
 native("recover_after_kill")
-try:
-    measure("dev-76", baseline)
-finally:
-    ba("session.shutdown")
+runs = {"native": [], "dev-76": []}
+for run in range(3):
+    runs["native"].append(measure("native", lambda: native("metal_or_vulkan_live")))
+    try:
+        runs["dev-76"].append(measure("dev-76", lambda: baseline(run)))
+    finally:
+        ba("session.shutdown")
+for label, results in runs.items():
+    walls, peaks = zip(*results)
+    print(f"{label}: median {statistics.median(walls):.1f} ms; "
+          f"maximum sampled RSS {max(peaks):.1f} MiB", flush=True)
+
 try:
     readback(ROOT / "native.fresh.blend")
     readback(ROOT / "native.blend")
@@ -111,5 +120,7 @@ try:
     render(oracle)
 finally:
     ba("session.shutdown")
-os.environ["BA_NATIVE_ORACLE"] = str(oracle)
-native("oracle_psnr")
+for reference in [oracle, ROOT / "baseline-2.png"]:
+    print(f"Reference: {reference.name}", flush=True)
+    os.environ["BA_NATIVE_ORACLE"] = str(reference)
+    native("oracle_psnr")

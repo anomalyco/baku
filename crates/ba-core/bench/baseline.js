@@ -19,7 +19,7 @@ dist.distribute_method = 'RANDOM';
 dist.inputs.get('Density').default_value = 24.0;
 dist.inputs.get('Seed').default_value = 7;
 const cube = ng.nodes.new('GeometryNodeMeshCube');
-cube.inputs.get('Size').default_value = [0.08, 0.08, 0.08];
+cube.inputs.get('Size').default_value = [0.04, 0.04, 0.04];
 const inst = ng.nodes.new('GeometryNodeInstanceOnPoints');
 const realize = ng.nodes.new('GeometryNodeRealizeInstances');
 ng.links.new(gin.outputs.get('Geometry'), setpos.inputs.get('Geometry'));
@@ -30,7 +30,6 @@ ng.links.new(inst.outputs.get('Instances'), realize.inputs.get('Geometry'));
 ng.links.new(realize.outputs.get('Geometry'), gout.inputs.get('Geometry'));
 const gn = tri.modifiers.new('Scatter', 'NODES');
 gn.node_group = ng;
-
 
 const ev = await bulk.mesh_read({object: 'Tri', evaluated: true});
 tri.modifiers.clear();
