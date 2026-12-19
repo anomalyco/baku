@@ -1,3 +1,12 @@
+#[path = "prod_bake.rs"]
+pub mod bake;
+#[path = "prod_hair.rs"]
+pub mod hair;
+#[path = "prod_motion.rs"]
+pub mod motion;
+#[path = "prod_volume.rs"]
+pub mod volume;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -606,6 +615,11 @@ fn live_entity_id(index: usize) -> Id {
     id
 }
 
+#[allow(dead_code)]
+pub fn lease_frame(dir: &Path, kind: &str, registry: Hash, revision: u64) {
+    build(dir, kind, registry, false, revision, 1, Live::default());
+}
+
 pub fn write(dir: &Path, fixture: &str, registry: [u8; 32], bad_node: bool) -> [u8; 32] {
     build(dir, fixture, registry, bad_node, 1, 4, Live::default())
 }
@@ -722,7 +736,21 @@ fn build(
 ) -> Hash {
     assert!(matches!(
         fixture,
-        "cube" | "grid" | "moon" | "plane" | "live"
+        "cube"
+            | "grid"
+            | "moon"
+            | "plane"
+            | "live"
+            | "hair"
+            | "volume"
+            | "motion"
+            | "bake"
+            | "collapsed"
+            | "outside"
+            | "subpixel"
+            | "lease"
+            | "proxy"
+            | "triangle"
     ));
     let array_live = live.count > 0;
     let mut store = Store::new();
@@ -815,15 +843,18 @@ fn build(
         let radius = (half_w + 1.).hypot(half_h + 1.);
         orbit_pose(radius / (18. / 50.) * 1.15, live.orbit)
     } else {
-        let (xyz, triangles, uv) = super::mesh(fixture);
-        shapes.push((
-            geometry_id,
-            geometry_data(&mut store, &xyz, &triangles, &uv, material_id, false, false),
-        ));
-        records.push((
-            mesh_entity,
-            entity(mesh_entity, geometry_id, affine(live.shift, 0., 0.), 63),
-        ));
+        let mut actor = entity(mesh_entity, geometry_id, affine(live.shift, 0., 0.), 63);
+        let shape = match fixture {
+            "motion" => motion::geometry(&mut store, material_id, &mut actor, dir),
+            "hair" => hair::geometry(&mut store, material_id, &mut actor, dir),
+            "volume" => volume::geometry(&mut store, material_id, &mut actor, dir),
+            _ => {
+                let (xyz, triangles, uv) = super::mesh(fixture);
+                geometry_data(&mut store, &xyz, &triangles, &uv, material_id, false, false)
+            }
+        };
+        shapes.push((geometry_id, shape));
+        records.push((mesh_entity, actor));
         orbit_pose(6., live.orbit)
     };
     let geometries = directory(&mut store, shapes);
@@ -905,7 +936,8 @@ fn build(
         let mut out = Vec::new();
         push_u32(&mut out, 512);
         push_u32(&mut out, 512);
-        for v in [1., 1., 0., 0., 1., 1., 0., 0.] {
+        let shutter = if fixture == "motion" { 1. } else { 0. };
+        for v in [1., 1., 0., 0., 1., 1., -shutter, shutter] {
             push_f32(&mut out, v);
         }
         push_u32(&mut out, spp);

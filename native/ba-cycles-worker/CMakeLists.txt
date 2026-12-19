@@ -51,7 +51,8 @@ endif()
 list(GET candidates 0 b3)
 add_subdirectory("${b3}" blake3 EXCLUDE_FROM_ALL)
 
-add_executable(ba-cycles-worker main.cpp control.cpp live.cpp scene.cpp shader.cpp output.cpp bsg_reader.cpp)
+add_executable(ba-cycles-worker main.cpp control.cpp live.cpp scene.cpp
+  motion.cpp curves.cpp volume.cpp bake.cpp external.cpp shader.cpp output.cpp bsg_reader.cpp)
 set_target_properties(ba-cycles-worker PROPERTIES
   CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF
   BUILD_WITH_INSTALL_RPATH ON RUNTIME_OUTPUT_DIRECTORY "${pkg}")
@@ -134,9 +135,34 @@ target_link_libraries(ba-cycles-worker PRIVATE blake3 ${libs} ${platform})
 if(NOT APPLE)
   include(optix.cmake)
   include(ranges.cmake)
+  if(UNIX)
+    target_include_directories(ba-cycles-worker SYSTEM PRIVATE "${deps}/vulkan/include")
+    target_link_libraries(ba-cycles-worker PRIVATE "${deps}/vulkan/lib/libvulkan.so")
+  endif()
+else()
+  enable_language(OBJCXX)
+  set_target_properties(ba-cycles-worker PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON)
+  target_sources(ba-cycles-worker PRIVATE external_metal.mm)
 endif()
 
 add_custom_target(stage-runtime ALL
   COMMAND "${CMAKE_COMMAND}" "-DROOT=${BAKU_LIB_DIR}" "-DDEST=${pkg}"
           "-DWORKER=$<TARGET_FILE:ba-cycles-worker>" -P "${CMAKE_CURRENT_SOURCE_DIR}/stage.cmake"
   DEPENDS ba-cycles-worker VERBATIM)
+
+# Only the production oracle needs a writable VDB fixture. The generator uses
+# the same pinned OpenVDB ABI, but is not part of the worker executable.
+add_executable(smoke EXCLUDE_FROM_ALL tests/smoke.cpp)
+set_target_properties(smoke PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON
+  RUNTIME_OUTPUT_DIRECTORY "${pkg}" BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "${rpath}")
+target_include_directories(smoke SYSTEM PRIVATE "${deps}/openvdb/include"
+  "${deps}/imath/include" "${deps}/imath/include/Imath" "${deps}/tbb/include")
+foreach(name openvdb imath tbb)
+  find_library(fixture_dep NAMES ${name} Imath tbb12 PATHS "${deps}/${name}/lib"
+               NO_DEFAULT_PATH NO_CACHE REQUIRED)
+  target_link_libraries(smoke PRIVATE "${fixture_dep}")
+  unset(fixture_dep)
+endforeach()
+if(UNIX AND NOT APPLE)
+  target_link_options(smoke PRIVATE "-Wl,-rpath-link,${BAKU_LIB_DIR}/lib")
+endif()

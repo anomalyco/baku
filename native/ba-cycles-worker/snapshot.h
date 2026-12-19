@@ -2,6 +2,10 @@
 
 #include "bsg_reader.h"
 #include "output.h"
+#include "motion.h"
+#include "curves.h"
+#include "volume.h"
+#include "scene/mesh.h"
 
 #include <OpenImageIO/imageio.h>
 
@@ -95,8 +99,8 @@ static Entities entities(Store &store, Hash h)
       absent(r, 1);
       const auto visibility = r.u32();
       require(visibility < 64 && !r.u32(), "unsupported entity flags");
-      Instance instance{r.matrix(), visibility};
-      absent(r, 2);
+      Instance instance{r.matrix(), visibility, r.hash()};
+      absent(r, 1);
       if (auto name = r.hash(); name != Hash{}) {
         auto table = store.get(name, 14);
         require(table.u32() == 1, "invalid entity name");
@@ -124,9 +128,12 @@ struct Sync {
   };
   struct Shape {
     Hash hash{}, layout{};
-    ccl::Mesh *node = nullptr;
+    ccl::Geometry *node = nullptr;
     uint32_t vertices = 0;
     bool generated = false, corner_normals = false;
+    uint32_t subtype = 1;
+    uint64_t voxels = 0;
+    ccl::Shader *volume_shader = nullptr;
   };
   struct Actor {
     Instance pose{};
@@ -144,6 +151,17 @@ struct Sync {
   ccl::Object *background = nullptr;
   ccl::Shader *emission = nullptr;
   uint32_t visibility = 63;
+  Actor &target(const std::string &entity)
+  {
+    for (auto &[id, actor] : objects) {
+      if (hex(id) == entity) {
+        require(shapes.at(actor.mesh).subtype == 1, "expected triangle mesh target");
+        return actor;
+      }
+    }
+    throw std::runtime_error("unknown mesh entity id");
+  }
+  Shutter shutter{};
   Hash camera{};
   Matrix matrix{};
   int width = 0, height = 0;
@@ -176,12 +194,10 @@ struct Sync {
   }
 };
 
-static void geometry(ccl::Scene &scene, Store &store, Hash hash,
+static void geometry(ccl::Scene &scene, Store &store, Hash hash, Reader r, Shutter shutter,
                      const std::map<Id, Material> &materials, Sync::Shape &slot,
                      Sync::Changes &changes, uint64_t &budget)
 {
-  auto r = store.get(hash, 4);
-  require(r.u32() == 1, "expected triangle mesh");
   const auto flags = r.u32(), v = r.u32(), t = r.u32();
   require(flags <= 1 && v && t && uint64_t(v) + t <= budget, "unsupported mesh size or flags");
   budget -= uint64_t(v) + t;
@@ -208,12 +224,16 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash,
     m.generated |= mat.generated;
     require(!mat.uv || !m.uv.empty(), "texture requires UVs");
   }
-  absent(r, 2);
+  absent(r, 1);
+  const auto deform = r.hash();
   r.end();
   require(!flags || !m.n.empty(), "missing corner normals");
   require(!m.material.empty() && !m.flags.empty(), "missing triangle material or flags");
-  if (slot.hash == hash && slot.generated == m.generated)
+  auto *existing = static_cast<ccl::Mesh *>(slot.node);
+  if (slot.hash == hash && slot.generated == m.generated) {
+    sync_deform(scene, existing, store, deform, v, shutter, false, budget);
     return;
+  }
   for (auto bytes : {m.p, m.uv, m.n}) {
     Reader values{bytes};
     while (!values.bytes.empty())
@@ -234,7 +254,8 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash,
   const bool positions_only = slot.node && slot.vertices == v && slot.layout == layout &&
                               slot.generated == m.generated &&
                               slot.corner_normals == m.corner_normals;
-  auto *mesh = sync_mesh(scene, m, slot.node, positions_only);
+  auto *mesh = sync_mesh(scene, m, existing, positions_only);
+  sync_deform(scene, mesh, store, deform, v, shutter, true, budget);
   slot = {hash, layout, mesh, v, m.generated, m.corner_normals};
   ++changes.meshes;
 }
@@ -248,7 +269,8 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   require(root.id() != Id{} && root.id() != Id{}, "null document or scene");
   root.u32(); // Frame: the snapshot is already evaluated.
   const auto fraction = root.f32();
-  require(fraction >= 0 && fraction < 1 && root.u32() && root.u32() && root.u64() == store.required,
+  const auto fps_num = root.u32(), fps_den = root.u32();
+  require(fraction >= 0 && fraction < 1 && fps_num && fps_den && root.u64() == store.required,
           "invalid scene timing or features");
   auto objects = entities(store, root.hash());
   auto shapes = directory(store, root.hash(), 4096);
@@ -265,8 +287,12 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   root.end();
 
   const auto width = render.u32(), height = render.u32();
-  for (float expected : {1.f, 1.f, 0.f, 0.f, 1.f, 1.f, 0.f, 0.f})
-    require(render.f32() == expected, "unsupported pixel aspect, crop or shutter");
+  for (float expected : {1.f, 1.f, 0.f, 0.f, 1.f, 1.f})
+    require(render.f32() == expected, "unsupported pixel aspect or crop");
+  Shutter shutter{render.f32(), render.f32(), float(fps_den) / fps_num};
+  const bool retime = sync.shutter != shutter;
+  sync.shutter = shutter;
+  sync_shutter(scene, shutter);
   const auto spp = render.u32(), seed = render.u32();
   auto camera_id = render.id();
   require(camera_id == Id{} || cameras.contains(camera_id), "missing active camera");
@@ -324,17 +350,58 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   require(shapes.size() == objects.meshes.size(), "unbound geometry");
   uint64_t budget = 32000000;
   std::set<Id> active;
+  std::vector<ccl::Geometry *> retired;
+  uint32_t curve_shape = UINT32_MAX;
   for (auto &[id, h] : shapes) {
     auto &shape = sync.shapes[id];
-    geometry(scene, store, h, materials, shape, changes, budget);
+    auto r = store.get(h, 4);
+    const auto subtype = r.u32();
+    require(subtype >= 1 && subtype <= 3, "unknown geometry subtype");
+    auto *previous = shape.node;
+    if (previous && subtype != shape.subtype) {
+      if (shape.volume_shader)
+        sync.spare.push_back(shape.volume_shader);
+      retired.push_back(previous);
+      shape = {};
+      changes.structural = true;
+    }
+    if (subtype == 1) {
+      if (retime) {
+        shape.hash = {};
+        shape.layout = {};
+      }
+      geometry(scene, store, h, r, shutter, materials, shape, changes, budget);
+    } else {
+      const bool changed = shape.hash != h;
+      if (subtype == 2) {
+        auto peek = r;
+        auto kind = peek.u32();
+        require(curve_shape == UINT32_MAX || curve_shape == kind, "mixed curve shapes");
+        curve_shape = kind;
+        shape.node = sync_curves(scene, store, r, materials, budget, shape.node, changed);
+      } else {
+        if (!shape.volume_shader && !sync.spare.empty()) {
+          shape.volume_shader = sync.spare.back();
+          sync.spare.pop_back();
+        }
+        const float seconds = (shutter.close - shutter.open) * shutter.seconds_per_frame;
+        shape.node = sync_volume(scene, store, r, budget, shape.node, changed, shape.volume_shader,
+                                 shape.voxels, seconds);
+      }
+      r.end();
+      shape.subtype = subtype;
+      shape.hash = h;
+      changes.meshes += changed;
+    }
     for (const auto &[key, pose] : objects.meshes.at(id)) {
       active.insert(key);
       auto &obj = sync.objects[key];
-      if (!obj.node || obj.mesh != id || obj.pose != pose) {
+      if (!obj.node || obj.mesh != id || obj.pose != pose || previous != shape.node) {
         changes.structural |= !obj.node || obj.mesh != id || obj.pose.visibility != pose.visibility;
         obj = {pose, sync_instance(scene, shape.node, pose, obj.node), id};
         ++changes.objects;
       }
+      sync_motion(scene, obj.node, store, pose.motion, shutter);
     }
   }
   std::erase_if(sync.objects, [&](const auto &item) {
@@ -345,10 +412,14 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     ++changes.objects;
     return true;
   });
+  for (auto *node : retired)
+    remove_geometry(scene, node);
   std::erase_if(sync.shapes, [&](const auto &item) {
     if (shapes.contains(item.first))
       return false;
-    remove_mesh(scene, item.second.node);
+    if (item.second.volume_shader)
+      sync.spare.push_back(item.second.volume_shader);
+    remove_geometry(scene, item.second.node);
     changes.structural = true;
     return true;
   });
@@ -383,6 +454,8 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
     ++changes.camera;
   }
 
+  sync_camera_motion(scene, store, pose.motion, shutter);
+
   std::erase_if(sync.lights, [&](const auto &item) {
     if (lights.contains(item.first))
       return false;
@@ -393,6 +466,7 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   for (auto &[id, h] : lights) {
     auto l = store.get(h, 8);
     auto instance = actor(l.id());
+    require(instance.motion == Hash{}, "light motion unsupported");
     Light light{
         l.u32(), l.u32(), {l.f32(), l.f32(), l.f32()}, l.f32(), l.f32(), l.f32(), l.f32(), l.f32(),
         l.f32(), l.f32()};

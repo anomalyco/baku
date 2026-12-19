@@ -77,9 +77,9 @@ void light_shader(Scene &scene, ccl::Light *light, Shader *shader)
 }
 } // namespace
 
-Object *sync_instance(Scene &scene, ccl::Mesh *mesh, const Instance &i, Object *existing)
+Object *sync_instance(Scene &scene, Geometry *geometry, const Instance &i, Object *existing)
 {
-  return instance(scene, mesh, i, existing);
+  return instance(scene, geometry, i, existing);
 }
 
 void clear_shader(Scene &scene, Shader *shader)
@@ -88,8 +88,14 @@ void clear_shader(Scene &scene, Shader *shader)
   shader->tag_update(&scene);
 }
 
-void remove_object(Scene &scene, Object *object) { scene.delete_node(object); }
-void remove_mesh(Scene &scene, ccl::Mesh *mesh) { scene.delete_node(mesh); }
+void remove_object(Scene &scene, Object *object)
+{
+  scene.delete_node(object);
+}
+void remove_geometry(Scene &scene, Geometry *geometry)
+{
+  scene.delete_node(geometry);
+}
 void remove_light(Scene &scene, Object *object)
 {
   auto *light = static_cast<ccl::Light *>(object->get_geometry());

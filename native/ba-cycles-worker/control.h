@@ -16,6 +16,9 @@ struct Request {
   std::string scene, arena;
   int width, height, denoise_start;
   std::vector<int> milestones;
+  std::string bake_object, bake_type, exr, png;
+  int margin = 0;
+  std::string lease_object, lease;
 };
 
 bool receive(Request &request);

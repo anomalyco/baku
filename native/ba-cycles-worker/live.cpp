@@ -1,4 +1,7 @@
 #include "live.h"
+#include "bake.h"
+#include "external.h"
+#include <iostream>
 #include "control.h"
 #include "optix_sync.h"
 #include "ranges.h"
@@ -29,6 +32,7 @@ struct Mailbox {
   std::optional<Request> pending;
   uint64_t latest = 0;
   bool closed = false;
+  bool synchronous = false;
   bool running = false; // lifecycle lock
 
   bool current(uint64_t revision)
@@ -138,6 +142,30 @@ struct Stream final : OutputDriver {
   }
 };
 
+// A bake replaces the session's output driver, pass layout and integrator.
+// Keep it isolated from the progressive session and serialize file-producing
+// commands: a later input line must never silently drop a requested bake.
+void bake_request(const Request &job, SessionParams params, const fs::path &scratch)
+{
+  auto descriptor = load(job.scene, 128 + 64 * 262144);
+  auto arena = load(job.arena, 1ull << 30);
+  Store store(descriptor, arena);
+  require(job.revision == store.revision, "control/BSG1 revision mismatch");
+  SceneParams scene_params;
+  scene_params.use_texture_cache = false;
+  scene_params.bvh_type = BVH_TYPE_STATIC;
+  params.use_sample_subset = false;
+  Session session(params, scene_params);
+  require(!session.device->have_error(), "Cycles bake device initialization failed");
+  Sync sync;
+  auto settings = populate(*session.scene, store, scratch, sync, job.width, job.height);
+  configure(*session.scene, settings);
+  auto *target = sync.target(job.bake_object).node;
+  auto n = bake(session, params, target, settings, job.bake_type, job.margin, job.exr, job.png);
+  std::cout << "{\"revision\":" << job.revision << ",\"texels\":" << n << "}" << std::endl;
+  require(bool(std::cout), "bake notification failed");
+}
+
 void render(Session &session, SessionParams params, Stream &out, const fs::path &scratch)
 {
   auto &mail = out.mail;
@@ -150,7 +178,25 @@ void render(Session &session, SessionParams params, Stream &out, const fs::path 
       out.request = std::move(*mail.pending);
       mail.pending.reset();
     }
+    if (!out.request.bake_object.empty()) {
+      bake_request(out.request, params, scratch);
+      std::lock_guard lock(mail.publication);
+      mail.synchronous = false;
+      mail.ready.notify_all();
+      continue;
+    }
+    std::unique_ptr<ExternalLease> lease;
     out.prepare(scratch, params);
+    if (!out.request.lease.empty()) {
+      auto &actor = out.sync.target(out.request.lease_object);
+      auto &shape = out.sync.shapes.at(actor.mesh);
+      lease = std::make_unique<ExternalLease>();
+      lease->attach(session, static_cast<ccl::Mesh *>(shape.node), out.request.lease);
+      // The next frame must restore canonical positions, even if it reuses
+      // this exact snapshot without a lease.
+      shape.hash = {};
+      shape.layout = {};
+    }
     {
       std::lock_guard lock(mail.lifecycle);
       if (!mail.current(out.request.revision))
@@ -170,6 +216,16 @@ void render(Session &session, SessionParams params, Stream &out, const fs::path 
     require(!session.device->have_error(), "Cycles device error");
     require(!mail.current(out.request.revision) || out.index == out.request.milestones.size(),
             "incomplete progressive render");
+    if (lease) {
+      auto stats = lease->stats();
+      lease.reset();
+      std::lock_guard lock(mail.publication);
+      std::cout << "{\"released\":" << out.request.revision << ",\"stats\":" << stats << "}"
+                << std::endl;
+      require(bool(std::cout), "lease release notification failed");
+      mail.synchronous = false;
+      mail.ready.notify_all();
+    }
   }
 }
 } // namespace
@@ -193,6 +249,7 @@ int serve(Session &session, SessionParams params, const fs::path &scratch, bool 
       std::lock_guard lock(mail.publication);
       failed = std::current_exception();
       failure(e.what());
+      mail.ready.notify_all();
     }
   });
   std::exception_ptr input_error;
@@ -208,6 +265,7 @@ int serve(Session &session, SessionParams params, const fs::path &scratch, bool 
         require(first || revision > mail.latest, "expected increasing revision");
         first = false;
         mail.latest = revision;
+        mail.synchronous = !next.bake_object.empty() || !next.lease.empty();
         mail.pending = std::move(next);
       }
       {
@@ -216,6 +274,10 @@ int serve(Session &session, SessionParams params, const fs::path &scratch, bool 
           session.cancel(true);
       }
       mail.ready.notify_one();
+      std::unique_lock lock(mail.publication);
+      mail.ready.wait(lock, [&] { return !mail.synchronous || failed; });
+      if (failed)
+        break;
     }
   } catch (...) {
     input_error = std::current_exception();

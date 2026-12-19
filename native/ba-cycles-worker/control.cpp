@@ -34,6 +34,7 @@ bool receive(Request &job)
     require(std::cin.eof() && !std::cin.gcount(), "invalid or oversized control line");
     return false;
   }
+  job = {};
   job.received = Clock::now();
   const auto length = std::cin.gcount() - (std::cin.eof() ? 0 : 1);
   require(std::string_view(line, length).find('\0') == std::string_view::npos,
@@ -50,6 +51,31 @@ bool receive(Request &job)
   job.arena = msg.at("arena_path").get<std::string>();
   for (auto *path : {&job.scene, &job.arena})
     require(!path->empty() && path->find('\0') == std::string::npos, "bad input path");
+  const auto command = msg.value("command", "render");
+  if (command == "bake") {
+    job.bake_object = msg.at("bake_object").get<std::string>();
+    job.bake_type = msg.at("bake_type").get<std::string>();
+    job.margin = msg.contains("bake_margin") ? number(msg.at("bake_margin"), 32767) : 0;
+    job.exr = msg.value("out_exr", "");
+    job.png = msg.value("out_png", "");
+    require(!job.bake_object.empty() && job.exr != job.png &&
+                job.exr.find('\0') == std::string::npos &&
+                job.png.find('\0') == std::string::npos &&
+                (job.exr.empty() || std::filesystem::path(job.exr).extension() == ".exr") &&
+                (job.png.empty() || std::filesystem::path(job.png).extension() == ".png"),
+            "invalid bake request");
+    return true;
+  }
+  if (command == "lease") {
+    job.lease_object = msg.at("lease_object").get<std::string>();
+    require(!job.lease_object.empty() && msg.at("lease").is_object(), "invalid lease");
+    job.lease = msg.at("lease").dump();
+    job.milestones = {int(number(msg.at("samples"), 65536))};
+    require(job.milestones.front() > 0, "invalid sample count");
+    job.denoise_start = 0;
+    return true;
+  }
+  require(command == "render", "unknown command");
   require(msg.at("cancel_previous") == true, "latest-only service requires cancel_previous");
   job.denoise_start = number(msg.at("denoise_start_sample"), 65536);
   const auto &samples = msg.at("progressive_samples");

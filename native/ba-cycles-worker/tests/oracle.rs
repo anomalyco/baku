@@ -1,8 +1,8 @@
-//! Legacy dev-75 oracle for the Phase 3B Cycles worker parity tests.
+//! Legacy engine oracle for the Phase 3B Cycles worker parity tests.
 //!
 //! Runs in a fresh child process (one BlenderEngine per process), builds the same
 //! fixture through the RNA layer and writes `oracle.exr` (float32) and
-//! `oracle.png` (AgX/sRGB display) with the dev-75 render engine.
+//! `oracle.png` (AgX/sRGB display) with the installed render engine.
 
 use blender_sys::BlenderEngine;
 use serde_json::json;
@@ -15,7 +15,7 @@ fn script(fixture: &str, device: &str, denoise: bool, uv: &[f32], texture: &Path
         other => panic!("unsupported oracle device {other}"),
     };
     let fixture_material = match fixture {
-        "cube" | "grid" => {
+        "cube" | "grid" | "motion" | "volume" | "hair" | "bake" | "lease" => {
             r#"
 const bsdf = nt.nodes.new('ShaderNodeBsdfPrincipled');
 bsdf.inputs.get('Base Color').default_value = [0.8, 0.8, 0.8, 1.0];
@@ -235,8 +235,14 @@ pub fn render_samples(dir: &Path, fixture: &str, device: &str, denoise: bool, sa
         .expect("mesh_upload Cube");
 
     drop((xyz, triangles, sizes));
-    let script = script(fixture, device, denoise, &uv, &dir.join("texture.png"))
+    let mut script = script(fixture, device, denoise, &uv, &dir.join("texture.png"))
         .replace("__SAMPLES__", &samples.to_string());
+    match fixture {
+        "motion" => script.push_str(&super::fixture::motion::setup()),
+        "hair" => script.push_str(&super::fixture::hair::setup()),
+        "volume" => script.push_str(&super::fixture::volume::setup(dir)),
+        _ => {}
+    }
     let handlers = ba_commands::HandlerRegistry::new();
     let specs = ba_spec::SpecRegistry::load_all();
     let mut state = ba_commands::SessionState::new("ba-cycles-oracle");
@@ -256,6 +262,10 @@ pub fn render_samples(dir: &Path, fixture: &str, device: &str, denoise: bool, sa
         )
         .unwrap_or_else(|e| panic!("oracle scene setup failed: {e:?}"));
 
+    if fixture == "bake" {
+        super::fixture::bake::render(&eng, dir, device);
+        return;
+    }
     let exr = dir.join("oracle.exr");
     eng.rna_set_str("scene.render.image_settings.file_format", "OPEN_EXR")
         .unwrap();

@@ -1,4 +1,6 @@
 #include "live.h"
+#include "bake.h"
+#include "external.h"
 
 #include "device/device.h"
 #include "scene/film.h"
@@ -197,7 +199,9 @@ int run(int argc, char **argv)
       continue;
     }
     require(i + 1 < argc && (arg == "--scene" || arg == "--arena" || arg == "--out-exr" ||
-                             arg == "--out-png" || arg == "--device" || arg == "--serve"),
+                             arg == "--out-png" || arg == "--device" || arg == "--serve" ||
+                             arg == "--bake-object" || arg == "--bake-type" ||
+                             arg == "--bake-margin" || arg == "--lease" || arg == "--lease-object"),
             "invalid worker arguments");
     require(options.emplace(arg, argv[++i]).second, "duplicate option");
   }
@@ -206,6 +210,22 @@ int run(int argc, char **argv)
     require(options.at("--serve") == "stdio" && !validate &&
                 options.size() == 1 + options.count("--device"),
             "usage: ba-cycles-worker --serve stdio [--device CPU|OPTIX|METAL] [--oidn]");
+  const bool baking = options.contains("--bake-object");
+  const bool leased = options.contains("--lease");
+  require(baking == options.contains("--bake-type") &&
+              (baking || !options.contains("--bake-margin")) &&
+              (!baking || (!leased && !validate && !denoise)),
+          "expected --bake-object ID --bake-type TYPE [--bake-margin PX] without OIDN");
+  require(leased == options.contains("--lease-object") && (!leased || !validate),
+          "expected --lease-object ID --lease JSON");
+  int margin = 0;
+  if (options.contains("--bake-margin")) {
+    const auto &arg = options.at("--bake-margin");
+    auto end = arg.data() + arg.size();
+    auto value = std::from_chars(arg.data(), end, margin);
+    require(value.ec == std::errc{} && value.ptr == end && margin >= 0 && margin <= 32767,
+            "invalid bake margin");
+  }
   auto exr = options["--out-exr"], png = options["--out-png"];
   require(live || (!options["--scene"].empty() && !options["--arena"].empty() &&
                    (validate ? exr.empty() && png.empty() : exr != png)),
@@ -223,7 +243,8 @@ int run(int argc, char **argv)
   params.background = params.headless = true;
   params.use_auto_tile = false;
   SceneParams scene_params;
-  scene_params.bvh_type = live ? BVH_TYPE_DYNAMIC : BVH_TYPE_STATIC;
+  // A lease supplies local-space positions. Keep transforms on the TLAS.
+  scene_params.bvh_type = (live || leased) ? BVH_TYPE_DYNAMIC : BVH_TYPE_STATIC;
   scene_params.use_texture_cache = false;
   Session session(params, scene_params);
   require(!session.device->have_error(), "Cycles device initialization failed");
@@ -233,11 +254,11 @@ int run(int argc, char **argv)
   if (live)
     return serve(session, params, scratch.path, denoise);
   Settings settings;
+  Sync sync;
   {
     auto descriptor = load(options.at("--scene"), 128 + 64 * 262144);
     auto arena = load(options.at("--arena"), 1ull << 30);
     Store store(descriptor, arena);
-    Sync sync;
     settings = populate(*session.scene, store, scratch.path, sync);
     validate_display(settings.display);
     std::cout << "{\"root\":\"" << hex(store.root) << "\",\"revision\":" << store.revision
@@ -248,6 +269,19 @@ int run(int argc, char **argv)
 
   settings.denoise = denoise;
   configure(*session.scene, settings);
+  if (baking) {
+    auto *target = sync.target(options.at("--bake-object")).node;
+    auto texels =
+        bake(session, params, target, settings, options.at("--bake-type"), margin, exr, png);
+    std::cout << "{\"texels\":" << texels << "}\n";
+    return 0;
+  }
+  ExternalLease lease;
+  if (leased) {
+    auto &object = sync.target(options.at("--lease-object"));
+    lease.attach(session, static_cast<ccl::Mesh *>(sync.shapes.at(object.mesh).node),
+                 options.at("--lease"));
+  }
   params.samples = settings.samples;
   BufferParams buffer;
   buffer.width = buffer.full_width = settings.width;
@@ -262,6 +296,8 @@ int run(int argc, char **argv)
     throw std::runtime_error(session.progress.get_error_message());
   require(!session.progress.get_cancel() && !session.device->have_error() && result->complete,
           "incomplete Cycles render");
+  if (leased)
+    std::cout << lease.stats() << '\n';
   write_images(result->pixels, settings.width, settings.height, settings.display, exr, png);
   checkpoint("rendered");
   return 0;

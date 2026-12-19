@@ -13,6 +13,7 @@ namespace ccl
 class Scene;
 class Shader;
 class Mesh;
+class Geometry;
 class Object;
 } // namespace ccl
 
@@ -76,6 +77,7 @@ struct Mesh {
 struct Instance {
   Matrix transform;
   uint32_t visibility;
+  Hash motion{};
   bool operator==(const Instance &) const = default;
 };
 struct Camera {
@@ -88,11 +90,11 @@ struct Light {
   float energy, size_x, size_y, radius, spot_angle, blend, sun_angle;
 };
 ccl::Mesh *sync_mesh(ccl::Scene &scene, const Mesh &mesh, ccl::Mesh *existing, bool positions_only);
-ccl::Object *sync_instance(ccl::Scene &scene, ccl::Mesh *mesh, const Instance &i,
+ccl::Object *sync_instance(ccl::Scene &scene, ccl::Geometry *geometry, const Instance &i,
                            ccl::Object *existing);
 void clear_shader(ccl::Scene &scene, ccl::Shader *shader);
 void remove_object(ccl::Scene &scene, ccl::Object *object);
-void remove_mesh(ccl::Scene &scene, ccl::Mesh *mesh);
+void remove_geometry(ccl::Scene &scene, ccl::Geometry *geometry);
 void remove_light(ccl::Scene &scene, ccl::Object *object);
 void add_camera(ccl::Scene &scene, const Camera &camera, const Matrix &matrix, int width,
                 int height);
