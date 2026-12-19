@@ -106,7 +106,12 @@ impl Session {
         let mut slot = self.cycles.lock().unwrap();
         anyhow::ensure!(!self.stopped.load(Ordering::Acquire), "session stopped");
         if let Some(active) = slot.as_ref() {
-            return Ok(active.clone());
+            if active.config() == &config && !active.is_closed() {
+                return Ok(active.clone());
+            }
+            // Sampling length is fixed for a worker lifetime. A different
+            // configuration always gets a newly configured integrator.
+            active.stop();
         }
         let live = Arc::new(LiveRenderer::start(&self.store, config)?);
         *slot = Some(live.clone());
@@ -207,7 +212,9 @@ impl Session {
     pub(crate) fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
         self.store.notify();
-        self.cycles.lock().unwrap().take();
+        if let Some(live) = self.cycles.lock().unwrap().take() {
+            live.stop();
+        }
     }
     pub(crate) fn wait(&self, cursor: u64) -> bool {
         self.store.wait(cursor, &self.stopped)
@@ -247,5 +254,13 @@ impl Session {
         };
         self.projection
             .snapshot_at(out, id, scene, delta, previous, (frame, prelude))
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(live) = self.cycles.get_mut().unwrap().take() {
+            live.stop();
+        }
     }
 }

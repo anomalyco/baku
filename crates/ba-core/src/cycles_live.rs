@@ -44,7 +44,7 @@ const TICK: Duration = Duration::from_millis(2);
 const MAX_OUTPUT_EVENTS_PER_TICK: usize = 256;
 
 /// Configuration for one persistent progressive Cycles session.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveConfig {
     /// Worker executable. Empty selects discovery through `BA_CYCLES_WORKER`,
     /// `PATH` and build-package locations.
@@ -356,6 +356,35 @@ fn reader_loop(stdout: ChildStdout, tx: mpsc::SyncSender<Output>) {
     }
 }
 
+fn is_linux_slot(path: &Path) -> bool {
+    cfg!(target_os = "linux")
+        && path.parent() == Some(Path::new("/dev/shm"))
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("ba-frame-"))
+            .is_some_and(|suffix| {
+                suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+}
+
+// Linux workers use /dev/shm rather than TMPDIR. At forced shutdown the
+// second slot may already be mapped but not yet have a notification. Only
+// consider the live, unreaped child's own mappings, never a directory sweep.
+#[cfg(target_os = "linux")]
+fn reclaim_mapped_slots(child: &Child) {
+    if let Ok(maps) = fs::read_to_string(format!("/proc/{}/maps", child.id())) {
+        for path in maps
+            .lines()
+            .filter_map(|row| row.split_ascii_whitespace().nth(5))
+            .map(Path::new)
+            .filter(|p| is_linux_slot(p))
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 impl WorkerProc {
     fn spawn(config: &Config) -> Result<Self> {
         let scratch = tempfile::Builder::new()
@@ -434,7 +463,6 @@ impl WorkerProc {
     }
 
     fn stop(mut self, grace: Duration) {
-        drop(self.rx);
         drop(self.requests);
         let deadline = Instant::now() + grace;
         loop {
@@ -442,6 +470,8 @@ impl WorkerProc {
                 Ok(Some(_)) => break,
                 Ok(None) => {
                     if Instant::now() >= deadline {
+                        #[cfg(target_os = "linux")]
+                        reclaim_mapped_slots(&self.child);
                         let _ = self.child.kill();
                         let _ = self.child.wait();
                         break;
@@ -456,6 +486,16 @@ impl WorkerProc {
             }
         }
         let _ = self.writer.join();
+        // Closing stdin drains the last render. Its final notifications
+        // may still be buffered on stdout, including after a forced kill.
+        for event in self.rx {
+            if let Output::Line(line) = event
+                && let Ok(WorkerMessage::Frame(frame)) = parse_worker_line(&line)
+                && is_linux_slot(Path::new(&frame.shm_path))
+            {
+                let _ = fs::remove_file(frame.shm_path);
+            }
+        }
         let _ = self.reader.join();
     }
 }
@@ -846,6 +886,8 @@ struct Supervisor {
     last_delivered: Option<(u64, u32)>,
     seen_shm: Vec<PathBuf>,
     recent_failures: VecDeque<Instant>,
+    consecutive_failures: usize,
+    rejected: Option<u64>,
     next_spawn: Option<Instant>,
     fatal: bool,
 }
@@ -872,6 +914,8 @@ impl Supervisor {
             last_delivered: None,
             seen_shm: Vec::new(),
             recent_failures: VecDeque::new(),
+            consecutive_failures: 0,
+            rejected: None,
             next_spawn: None,
             fatal: false,
         }
@@ -968,7 +1012,8 @@ impl Supervisor {
                 break;
             }
         }
-        if self.recent_failures.len() >= MAX_RESTARTS {
+        self.consecutive_failures += 1;
+        if self.consecutive_failures >= MAX_RESTARTS || self.recent_failures.len() >= MAX_RESTARTS {
             let message = format!("Cycles worker failed repeatedly: {reason}");
             self.fatal_close(message);
             return;
@@ -979,33 +1024,28 @@ impl Supervisor {
     }
 
     fn report_and_restart(&mut self, message: String) {
-        self.shared
-            .push_error(self.latest_revision, message.clone());
+        self.shared.push_error(
+            self.sent_revision.unwrap_or(self.latest_revision),
+            message.clone(),
+        );
         self.worker_failed(message);
     }
 
     fn poll_output(&mut self) {
-        let mut events = Vec::new();
         let mut disconnected = false;
-        if let Some(worker) = &self.worker {
-            for _ in 0..MAX_OUTPUT_EVENTS_PER_TICK {
-                match worker.rx.try_recv() {
-                    Ok(event) => events.push(event),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
-                }
-            }
-        }
-        for event in events {
-            if self.worker.is_none() || self.fatal || self.shared.stopped.load(Ordering::Acquire) {
+        for _ in 0..MAX_OUTPUT_EVENTS_PER_TICK {
+            let Some(worker) = &self.worker else { return };
+            if self.fatal || self.shared.stopped.load(Ordering::Acquire) {
                 return;
             }
-            match event {
-                Output::Line(line) => self.handle_line(&line),
-                Output::Failure(message) => self.report_and_restart(message),
+            match worker.rx.try_recv() {
+                Ok(Output::Line(line)) => self.handle_line(&line),
+                Ok(Output::Failure(message)) => self.report_and_restart(message),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
             }
         }
         if (disconnected || self.worker.as_ref().is_some_and(|w| w.writer.is_finished()))
@@ -1021,9 +1061,16 @@ impl Supervisor {
         match parse_worker_line(line) {
             Err(message) => self.report_and_restart(message),
             Ok(WorkerMessage::Error(message)) => {
-                self.shared
-                    .push_error(self.latest_revision, message.clone());
-                self.worker_failed(format!("worker error: {message}"));
+                // Snapshot errors are deterministic. Do not spin on the same
+                // input or exhaust the process crash budget. An untagged
+                // error with multiple requests in flight may be stale: retry
+                // the newest revision alone to disambiguate it.
+                if self.staged.len() <= 1 {
+                    let failed = self.sent_revision.unwrap_or(self.latest_revision);
+                    self.shared.push_error(failed, message);
+                    self.rejected = Some(failed);
+                }
+                self.stop_and_cleanup(ERROR_GRACE);
             }
             Ok(WorkerMessage::Frame(notification)) => self.handle_notification(notification),
         }
@@ -1063,19 +1110,9 @@ impl Supervisor {
             ));
             return;
         }
-        let completed = self
-            .config
-            .samples
-            .last()
-            .is_some_and(|&last| last == notification.samples_done);
-        let released = if completed {
-            Some(notification.revision)
-        } else {
-            notification.revision.checked_sub(1)
-        };
-        if let Some(released) = released {
-            self.release_leases_upto(released);
-        }
+        // Stream::prepare fully reads the descriptor and arena before
+        // session.start(). The first frame acknowledges both input files.
+        self.release_leases_upto(notification.revision);
         let shm_path = PathBuf::from(&notification.shm_path);
         let private = self
             .worker
@@ -1083,15 +1120,7 @@ impl Supervisor {
             .is_some_and(|worker| shm_path.parent() == Some(worker.scratch.path()));
         // Linux uses /dev/shm regardless of TMPDIR. Only clean up paths
         // matching the worker's exact mkstemp template, never arbitrary paths.
-        let linux_slot = cfg!(target_os = "linux")
-            && shm_path.parent() == Some(Path::new("/dev/shm"))
-            && shm_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_prefix("ba-frame-"))
-                .is_some_and(|suffix| {
-                    suffix.len() == 6 && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
-                });
+        let linux_slot = is_linux_slot(&shm_path);
         if !private && !linux_slot {
             self.report_and_restart("unexpected worker framebuffer path".to_owned());
             return;
@@ -1115,6 +1144,7 @@ impl Supervisor {
             Ok(None) => {}
             Ok(Some(frame)) => {
                 self.last_delivered = Some((frame.revision, frame.samples_done));
+                self.consecutive_failures = 0;
                 self.shared.push_frame(frame);
             }
             Err(message) => self.report_and_restart(message),
@@ -1165,7 +1195,8 @@ impl Supervisor {
             self.shared
                 .latest_revision
                 .fetch_max(self.latest_revision, Ordering::AcqRel);
-            return;
+            // Still dispatch the completed lease under continuous edits.
+            // Keep the newer revision pending for the next supervisor tick.
         }
         self.staged.insert(revision, staged);
         if self
@@ -1179,7 +1210,9 @@ impl Supervisor {
             self.worker_failed("worker control channel closed".into());
         } else {
             self.sent_revision = Some(revision);
-            self.pending_revision = None;
+            if self.pending_revision == Some(revision) {
+                self.pending_revision = None;
+            }
         }
     }
 
@@ -1191,6 +1224,10 @@ impl Supervisor {
                 break;
             }
             if self.worker.is_none() {
+                if self.rejected == Some(self.latest_revision) {
+                    thread::sleep(TICK);
+                    continue;
+                }
                 if let Some(deadline) = self.next_spawn {
                     if Instant::now() < deadline {
                         thread::sleep(TICK);
@@ -1225,11 +1262,13 @@ impl Supervisor {
 pub struct LiveRenderer {
     store: SceneStore,
     shared: Arc<Shared>,
-    worker: Option<JoinHandle<()>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    config: LiveConfig,
 }
 
 impl LiveRenderer {
     pub fn start(store: &SceneStore, config: LiveConfig) -> Result<Self> {
+        let requested = config.clone();
         let config = prepare_config(config)?;
         let store_for_supervisor = store.clone();
         let store_for_reader = store.clone();
@@ -1267,7 +1306,8 @@ impl LiveRenderer {
             Ok(Ok(())) => Ok(Self {
                 store: store_for_reader,
                 shared,
-                worker: Some(handle),
+                worker: Mutex::new(Some(handle)),
+                config: requested,
             }),
             Ok(Err(message)) => {
                 let _ = handle.join();
@@ -1277,6 +1317,27 @@ impl LiveRenderer {
                 let _ = handle.join();
                 Err(anyhow!("live Cycles supervisor failed to start"))
             }
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.shared.stopped.load(Ordering::Acquire) || self.shared.lock().closed.is_some()
+    }
+
+    pub fn config(&self) -> &LiveConfig {
+        &self.config
+    }
+
+    /// Stop the underlying session even when other readers still hold an Arc.
+    pub fn stop(&self) {
+        let mut worker = self.worker.lock().unwrap();
+        {
+            let _guard = self.shared.lock();
+            self.shared.stopped.store(true, Ordering::Release);
+            self.shared.ready.notify_all();
+        }
+        if let Some(handle) = worker.take() {
+            let _ = handle.join();
         }
     }
 
@@ -1294,6 +1355,9 @@ impl LiveRenderer {
                 .fetch_max(head, Ordering::AcqRel);
             let latest = self.shared.latest_revision.load(Ordering::Acquire);
             let mut state = self.shared.lock();
+            if self.shared.stopped.load(Ordering::Acquire) {
+                bail!("live Cycles renderer stopped");
+            }
             let latest = latest.max(self.store.head().revision());
             while let Some(frame) = state.frames.front() {
                 if frame.revision < latest {
@@ -1318,9 +1382,6 @@ impl LiveRenderer {
             if let Some(reason) = &state.closed {
                 return Err(anyhow!("live Cycles renderer stopped: {reason}"));
             }
-            if self.shared.stopped.load(Ordering::Acquire) {
-                return Err(anyhow!("live Cycles renderer stopped"));
-            }
             let now = Instant::now();
             if now >= deadline {
                 return Err(anyhow!("timed out waiting for live frame"));
@@ -1338,11 +1399,7 @@ impl LiveRenderer {
 
 impl Drop for LiveRenderer {
     fn drop(&mut self) {
-        self.shared.stopped.store(true, Ordering::Release);
-        self.shared.ready.notify_all();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        self.stop();
     }
 }
 
@@ -1483,8 +1540,15 @@ def emit(rev, w, h, spp, seq, den):
         let renderer = LiveRenderer::start(&store, LiveConfig::new(worker, 4, 4, vec![1]))?;
         let error = renderer.recv_timeout(Duration::from_secs(10)).unwrap_err();
         assert!(error.to_string().contains("boom"), "{error:#}");
+        assert!(renderer.recv_timeout(Duration::from_millis(150)).is_err());
+        assert_eq!(fs::read_to_string(&counter)?.trim(), "1");
+        store.commit(CommitRequest {
+            base_revision: 0,
+            actor_id: "repair".into(),
+            ops: vec![],
+        })?;
         let frame = renderer.recv_timeout(Duration::from_secs(10))?;
-        assert_eq!(frame.revision, 0);
+        assert_eq!(frame.revision, 1);
         Ok(())
     }
 
@@ -1518,6 +1582,63 @@ for line in sys.stdin:
         drop(renderer);
         assert!(started.elapsed() < Duration::from_secs(3));
         assert!(!shm.exists(), "shm frame was not reclaimed");
+        Ok(())
+    }
+
+    #[test]
+    fn broker_shutdown_stops_external_renderer_handles() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let worker = script(temp.path(), "import sys\nfor line in sys.stdin: pass\n")?;
+        let broker = crate::CoreBroker::start_stores([("live".into(), store())])?;
+        let session = broker.session("live").unwrap();
+        let config = LiveConfig::new(worker, 8, 8, vec![1, 2]);
+        let first = session.start_cycles(config.clone())?;
+        assert!(Arc::ptr_eq(&first, &session.start_cycles(config.clone())?));
+        let second = session.start_cycles(LiveConfig {
+            samples: vec![1],
+            ..config
+        })?;
+        assert!(first.is_closed());
+        assert!(!second.is_closed());
+        drop(broker);
+        assert!(second.is_closed());
+        assert!(
+            second
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_err()
+                .to_string()
+                .contains("stopped")
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn forced_exit_reclaims_unannounced_linux_mapping() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let record = temp.path().join("slots");
+        let body = format!(
+            r#"{EMIT}
+import mmap, time
+from pathlib import Path
+req = json.loads(sys.stdin.readline())
+path = "/dev/shm/ba-frame-%06d" % (os.getpid() % 1000000)
+with open(path, "xb+") as slot:
+    slot.truncate(4096)
+    mapping = mmap.mmap(slot.fileno(), 4096)
+    Path({:?}).write_text(path)
+    emit(req["revision"],4,4,1,1,False)
+    time.sleep(60)
+"#,
+            record.to_string_lossy()
+        );
+        let worker = script(temp.path(), &body)?;
+        let renderer = LiveRenderer::start(&store(), LiveConfig::new(worker, 4, 4, vec![1]))?;
+        renderer.recv_timeout(Duration::from_secs(10))?;
+        let path = PathBuf::from(fs::read_to_string(record)?);
+        assert!(path.exists());
+        renderer.stop();
+        assert!(!path.exists());
         Ok(())
     }
 
