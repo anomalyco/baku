@@ -26,6 +26,7 @@ use std::{
 use tokio::sync::{Notify, Semaphore};
 
 mod cloud;
+pub mod telemetry;
 
 /// A release/build fence and a separately certified render cohort.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +159,7 @@ pub(crate) struct Run {
     pub id: Id,
     access: Access,
     pub spec: RunSpec,
+    scene_label: String,
     /// Pin both the authenticated endpoint and this connection epoch.
     pub direct: Option<Owner>,
     pub bundle: Arc<Bundle>,
@@ -288,7 +290,7 @@ impl Run {
             "stage":if self.scheduler.complete() {"complete"} else if self.cancel.is_cancelled() {"cancelled"} else {"render"},
             "verified":self.scheduler.verified(), "total":self.spec.frames.len(),
             "in_flight":self.scheduler.in_flight(), "retries":self.scheduler.retries(),
-            "home_bytes_sent":self.input,"peer_bytes_transferred":self.peer_bytes,"fluid_sample_bytes":self.sample_bytes,"max_fluid_slice_bytes":self.max_sample_bytes,
+            "p2p_saved_bytes":self.peer_bytes,"home_bytes_sent":self.input,"peer_bytes_transferred":self.peer_bytes,"fluid_sample_bytes":self.sample_bytes,"max_fluid_slice_bytes":self.max_sample_bytes,
             "input_bytes_sent":self.input, "cache_hit_bytes":self.hits,
             "output_bytes":self.output, "eta_s":self.scheduler.eta_s(),
             "relay_bytes":self.relay.load(std::sync::atomic::Ordering::Relaxed),
@@ -337,6 +339,7 @@ impl PeerLink {
 
 pub(crate) struct Peer {
     pub cloud: Option<Id>,
+    pub meter: telemetry::Meter,
     pub hostname: String,
     pub label: String,
     pub owner: Owner,
@@ -362,6 +365,7 @@ pub(crate) struct State {
     pub runs: BTreeMap<Id, Run>,
     pub order: VecDeque<Id>,
     pub history: VecDeque<Value>,
+    pub live: telemetry::Live,
     pub reason: Option<&'static str>,
 }
 
@@ -426,6 +430,7 @@ impl Home {
                 runs: BTreeMap::new(),
                 order: VecDeque::new(),
                 history: VecDeque::new(),
+                live: Default::default(),
                 reason: None,
             }),
             dir,
@@ -717,7 +722,9 @@ impl Home {
     }
 
     pub fn snapshot(&self) -> Value {
-        let s = self.lock();
+        let mut s = self.lock();
+        let rates = s.live.rates();
+        let home_rate = rates.get(&[0; 32]).copied().unwrap_or_default();
         let frames: Vec<_> = s.runs.values().filter_map(|r| r.local_frame).collect();
         let backend = s
             .runs
@@ -727,14 +734,22 @@ impl Home {
             .or_else(|| self.0.cohorts.last().map(|c| c.device));
         let mut workers = vec![
             json!({"id":"home","state":if frames.is_empty(){"idle"}else{"rendering"},
-            "leased":frames,"cycles":backend.map(Device::backend)}),
+            "leased":frames,"cycles":backend.map(Device::backend),"role":"home","tx_bps":home_rate[0],"rx_bps":home_rate[1]}),
         ];
-        for (id, p) in &s.peers {
+        for (id, p) in &mut s.peers {
             let (path, rtt) = p.conn.path();
+            let congestion = p
+                .meter
+                .observe(path, rtt.unwrap_or_default().as_micros() as u64);
+            let [tx, rx, peer_tx, peer_rx] = rates.get(id.as_bytes()).copied().unwrap_or_default();
             let mut worker = json!({
                 "id":id.to_string(), "hostname":p.hostname, "label":p.label, "state":p.state, "cycles":p.cohort.device.backend(),
                 "path":path,"rtt_ms":rtt.map(|d|d.as_millis()),"rtt_us":rtt.map(|d|d.as_micros()),
                 "reason":p.reason, "leased":p.leased,
+                "role":if p.cloud.is_some(){"cloud"}else{"lan"},
+                "rtt_baseline_us":p.meter.baseline,"congestion":congestion,
+                "tx_bps":tx,"rx_bps":rx,"peer_tx_bps":peer_tx,"peer_rx_bps":peer_rx,
+                "cache_used_bytes":p.meter.used,"cache_budget_bytes":p.meter.budget,
                 "home_bytes_sent":p.input,"peer_bytes_transferred":p.peer_bytes,
                 "cache_hit_bytes":p.hits, "input_bytes_sent":p.input
             });
@@ -765,7 +780,8 @@ impl Home {
                 job
             })
             .collect();
-        json!({"role":"home","epoch":s.trust.epoch(),"workers":workers,"jobs":jobs,"reason":s.reason})
+        let costs = s.live.cost_summary();
+        json!({"role":"home","epoch":s.trust.epoch(),"workers":workers,"jobs":jobs,"reason":s.reason,"cloud_summary":costs})
     }
 
     /// Recheck the exact session binding and live peer grant even on an
@@ -955,6 +971,7 @@ impl Home {
                 id,
                 access,
                 spec,
+                scene_label: String::new(),
                 direct,
                 scheduler,
                 journal,
@@ -1393,6 +1410,7 @@ impl Drop for RunHandle {
             if !r.scheduler.complete() {
                 r.cancel.cancel();
             }
+            s.live.finish(&r);
             s.history.push_front(r.summary());
             s.history.truncate(HISTORY);
             drop(s);

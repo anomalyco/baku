@@ -167,7 +167,7 @@ impl Traffic {
             credit.kind,
             credit.request,
             &[credit.index],
-            |_| Ok(data),
+            |_| Ok((data, None)),
         )
         .await
     }
@@ -182,7 +182,7 @@ impl Traffic {
         kind: Kind,
         request: u64,
         mut indices: &[u32],
-        mut payload: impl FnMut(u32) -> Result<&'a [u8]>,
+        mut payload: impl FnMut(u32) -> Result<(&'a [u8], Option<crate::broker::telemetry::Transfer>)>,
     ) -> Result<()> {
         ensure!(
             (1..=INPUT_WINDOW).contains(&indices.len()),
@@ -202,17 +202,17 @@ impl Traffic {
                     let mut stream = link.conn.open_uni().await?;
                     kind.class().apply(&stream)?;
                     // Recheck offer authority after any wait for capacity.
-                    let data = payload(index)?;
+                    let (data, transfer) = payload(index)?;
                     let chunk = Chunk::new(data);
                     self.charge(endpoint::path(&link.conn).0, kind, chunk.len, 0)?;
                     let header = scope.at(kind, index, request).header(link.epoch, chunk);
                     wire::write_bulk_header(&mut stream, &header).await?;
                     stream.write_all(data).await?;
                     stream.finish()?;
-                    pending.push((slot, header.transfer_id, chunk.sha256));
+                    pending.push((slot, header.transfer_id, chunk.sha256, transfer));
                 }
                 let sent = pending.len();
-                for (_slot, id, digest) in pending {
+                for (_slot, id, digest, transfer) in pending {
                     ensure!(
                         matches!(
                             link.recv().await?.1,
@@ -221,6 +221,9 @@ impl Traffic {
                         ),
                         "missing transfer acknowledgement"
                     );
+                    if let Some(mut meter) = transfer {
+                        meter.complete();
+                    }
                 }
                 Ok::<_, anyhow::Error>(sent)
             })
@@ -328,11 +331,16 @@ mod tests {
     use super::*;
 
     async fn links() -> Result<(iroh::Endpoint, iroh::Endpoint, Link, Link)> {
+        links_with(crate::wire::ALPN).await
+    }
+    async fn links_with(
+        alpn: &'static [u8],
+    ) -> Result<(iroh::Endpoint, iroh::Endpoint, Link, Link)> {
         use crate::{
-            channels::{ChannelLimiter, loopback},
+            channels::{ChannelLimiter, loopback_with},
             link::Hello,
         };
-        let (local, remote, client, server) = loopback().await?;
+        let (local, remote, client, server) = loopback_with(alpn).await?;
         let left = Arc::new(ChannelLimiter::default());
         let right = Arc::new(ChannelLimiter::default());
         let mut a = Hello::new(client.clone(), true, left.render(&client)?).await?;
@@ -347,6 +355,32 @@ mod tests {
         let mut b = Hello::new(server.clone(), false, right.render(&server)?).await?;
         b.reader.recv(&mut b.recv).await?;
         Ok((local, remote, a.finish(1), b.finish(1)))
+    }
+
+    #[tokio::test]
+    async fn metered_burst_survives_a_paused_consumer() -> Result<()> {
+        let (_a, _b, tx, mut rx) = links_with(crate::wire::METERED_ALPN).await?;
+        let receipt = |index| Message::Seeded {
+            offer: [1; 16],
+            source: [2; 32],
+            index,
+            rtt_us: 300,
+        };
+        // Fill more than the eight-entry receive queue before draining.
+        for i in 0..100 {
+            tx.send(receipt(i)).await?;
+        }
+        let end = Message::Cache {
+            offer: [1; 16],
+            used: 123,
+            budget: 4096,
+        };
+        tx.send(end.clone()).await?;
+        for i in 0..100 {
+            assert_eq!(rx.recv().await?.1, receipt(i));
+        }
+        assert_eq!(rx.recv().await?.1, end);
+        Ok(())
     }
 
     #[tokio::test]
@@ -439,8 +473,9 @@ mod tests {
         let indices = [2, 4, 5, 8];
         let data: &[u8] = b"same hash, different credits";
         for request in [1, 2] {
-            let send =
-                sender.send_window(&mut tx, scope, Kind::Input, request, &indices, |_| Ok(data));
+            let send = sender.send_window(&mut tx, scope, Kind::Input, request, &indices, |_| {
+                Ok((data, None))
+            });
             let receive = async {
                 // Withhold every ACK until the full window has arrived.
                 let mut pending = Vec::new();

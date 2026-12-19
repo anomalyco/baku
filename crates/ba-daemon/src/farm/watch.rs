@@ -3,6 +3,7 @@
 use super::ipc;
 use crate::observe::Reply;
 use anyhow::{Context, Result, ensure};
+use ba_farm::broker::telemetry::{Encoder, Sections};
 use ba_farm::{
     channels::ChannelLimiter,
     iroh::{
@@ -107,7 +108,10 @@ impl Routed {
         }
         let r = binary::Request::read(&mut input, LIMIT)?;
         ensure!(
-            input.is_empty() && r.peer.is_none() && r.token.is_none(),
+            input.is_empty()
+                && r.peer.is_none()
+                && r.token.is_none()
+                && !matches!(r.call, Call::FarmWatch {}),
             "invalid route"
         );
         Ok(Self::Binary(r.id, r.call))
@@ -168,8 +172,28 @@ fn edit_slots(session: &ClientSlots, call: &Call) -> Result<Arc<Slots>> {
     }
 }
 
+/// Only the sampling thread holds this mutex; the lock order is always
+/// sampler then broker. The writer receives an Arc and holds neither.
+#[derive(Default)]
+struct Sampler(std::sync::Mutex<Option<(std::time::Instant, Arc<Sections>)>>);
+impl Sampler {
+    fn sample(&self, home: &ba_farm::broker::Home) -> Arc<Sections> {
+        let mut latest = self.0.lock().unwrap();
+        if let Some((at, data)) = latest.as_ref()
+            && at.elapsed() < Duration::from_millis(95)
+        {
+            return data.clone();
+        }
+        let data = Arc::new(home.telemetry().sections());
+        *latest = Some((std::time::Instant::now(), data.clone()));
+        data
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Service {
+    telemetry: Arc<Sampler>,
+    subscribers: Arc<Semaphore>,
     root: PathBuf,
     peers: Peers,
     control: ba_farm::watch::ControlGrants,
@@ -193,6 +217,9 @@ impl Service {
             incoming: Arc::new(Semaphore::new(64)),
             edits: Edits::open(&[], true, String::new()).expect("empty registry"),
             local_slots: Arc::default(),
+            telemetry: Arc::default(),
+            // Leave at least five local slots for the chooser, scene and edit RPCs.
+            subscribers: Arc::new(Semaphore::new(3)),
         }
     }
     pub fn with_edits(mut self, roots: &[PathBuf], read_only: bool) -> Result<Self> {
@@ -303,6 +330,43 @@ impl Service {
         if q.requires_control() && !control {
             reply.fail("PERMISSION_DENIED");
             return Ok(());
+        }
+        if let Routed::Binary(id, Call::FarmWatch {}) = &q {
+            ensure!(peer.is_none() && !control, "local watch only");
+            let home = self.peers.broker().context("no home")?;
+            let _subscription = self.subscribers.try_acquire()?;
+            reply
+                .socket
+                .set_write_timeout(Some(Duration::from_secs(2)))?;
+            let mut encoder = Encoder::default();
+            loop {
+                if crate::server::peer_closed(reply.socket) {
+                    return Ok(());
+                }
+                let start = std::time::Instant::now();
+                let sample = self.telemetry.sample(home);
+                let body = encoder.delta(&sample).context("telemetry limit")?;
+                let header = binary::Response::FarmWatch {}.prefix(*id, body.len())?;
+                reply.send(|mut socket| {
+                    socket.write_all(&header)?;
+                    socket.write_all(&body)
+                })?;
+                let period = Duration::from_millis(100);
+                std::thread::sleep(period.saturating_sub(start.elapsed()));
+                if sample.idle {
+                    rt.block_on(async {
+                        let wake = home.telemetry_changed();
+                        tokio::pin!(wake);
+                        for _ in 0..9 {
+                            if crate::server::peer_closed(reply.socket)
+                                || timeout(period, &mut wake).await.is_ok()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
         }
         if let Routed::Binary(id, Call::EditPeerNames {}) = &q {
             ensure!(peer.is_none(), "local only");
@@ -627,7 +691,10 @@ impl ProtocolHandler for Service {
         let id = conn.remote_id();
         let channels = self.peers.incoming(&conn);
         if channels.is_err()
-            && !matches!(conn.alpn(), ba_farm::wire::ALPN | ba_farm::wire::SWARM_ALPN)
+            && !matches!(
+                conn.alpn(),
+                ba_farm::wire::ALPN | ba_farm::wire::SWARM_ALPN | ba_farm::wire::METERED_ALPN
+            )
         {
             conn.close(2u32.into(), b"denied");
             return Ok(());

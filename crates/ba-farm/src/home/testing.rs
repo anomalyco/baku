@@ -124,6 +124,13 @@ impl Driver {
             scene.extend_from_slice(bytes);
         }
         manifest.verify(&scene)?;
+        // Mirror the production credit path: charge each submitted descriptor and payload once.
+        self.home
+            .lock()
+            .runs
+            .get_mut(&o.scope.run)
+            .context("closed")?
+            .input += (scene.len() + descriptor.len()) as u64;
         self.home.prepared(
             o,
             (scene.len() + descriptor.len()) as u64,

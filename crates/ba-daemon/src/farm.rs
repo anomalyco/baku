@@ -11,6 +11,7 @@ mod metal;
 #[cfg(all(test, target_os = "linux", feature = "script"))]
 mod physical;
 mod scratch;
+mod telemetry;
 mod watch;
 #[cfg(any(windows, test))]
 mod windows_gpu;
@@ -585,6 +586,7 @@ impl Broker {
             let request = tokio::select! {
                 _ = clock.tick() => {
                     home.expire_invites();
+                    home.update_costs(telemetry::costs());
                     if !home.active() && Instant::now() >= grace { break; }
                     None
                 }

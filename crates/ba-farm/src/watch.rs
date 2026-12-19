@@ -33,6 +33,13 @@ impl Peers {
     pub fn home(home: Home) -> Self {
         Self(Source::Home(home))
     }
+    pub fn broker(&self) -> Option<&Home> {
+        if let Source::Home(home) = &self.0 {
+            Some(home)
+        } else {
+            None
+        }
+    }
     pub fn is_home(&self) -> bool {
         matches!(self.0, Source::Home(_))
     }
@@ -81,7 +88,9 @@ impl Peers {
             let channels = t.channels.peer(id);
             match conn.alpn() {
                 ALPN => channels.session(conn, true)?,
-                crate::wire::ALPN | crate::wire::SWARM_ALPN => channels.enable(conn)?,
+                crate::wire::ALPN | crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN => {
+                    channels.enable(conn)?
+                }
                 _ => anyhow::bail!("unsupported ALPN"),
             }
             Ok(channels)

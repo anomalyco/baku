@@ -124,9 +124,9 @@ impl Network {
         let conn = tokio::time::timeout(Duration::from_secs(15), async {
             if swarm {
                 let opts = iroh::endpoint::ConnectOptions::new()
-                    .with_additional_alpns(vec![ALPN.to_vec()]);
+                    .with_additional_alpns(vec![crate::wire::SWARM_ALPN.to_vec(), ALPN.to_vec()]);
                 Ok::<_, anyhow::Error>(
-                    ep.connect_with_opts(addr, crate::wire::SWARM_ALPN, opts)
+                    ep.connect_with_opts(addr, crate::wire::METERED_ALPN, opts)
                         .await?
                         .await?,
                 )
@@ -136,7 +136,11 @@ impl Network {
         })
         .await??;
         ensure!(
-            conn.remote_id() == expected && matches!(conn.alpn(), ALPN | crate::wire::SWARM_ALPN),
+            conn.remote_id() == expected
+                && matches!(
+                    conn.alpn(),
+                    ALPN | crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN
+                ),
             "wrong home"
         );
         Ok(conn)

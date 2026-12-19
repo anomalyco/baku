@@ -522,6 +522,80 @@ impl Store {
     }
 }
 
+/// Read only atomic, checksum-verified ledger images. Observation must not
+/// acquire the admission lock, create a store, or contact a provider.
+pub fn observations(state: &Path, config: &Path) -> io::Result<Vec<(String, Ledger, Option<u64>)>> {
+    let dir = state.join("farm/cloud");
+    let providers = config.join("farm/providers");
+    for parent in [
+        state,
+        &state.join("farm"),
+        &dir,
+        config,
+        &config.join("farm"),
+        &providers,
+    ] {
+        check_directory(parent)?;
+    }
+    let mut result = Vec::new();
+    for entry in fs::read_dir(&dir)?.take(256).flatten() {
+        let name = entry.file_name();
+        let Some(provider) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("ledger-"))
+            .and_then(|n| n.strip_suffix(".bin"))
+        else {
+            continue;
+        };
+        if provider.is_empty()
+            || provider.len() > 64
+            || !provider
+                .bytes()
+                .all(|b| matches!(b,b'a'..=b'z'|b'0'..=b'9'|b'-'))
+        {
+            continue;
+        }
+        let Some((ledger, _)) = load(&entry.path(), provider)? else {
+            continue;
+        };
+        let limit = hourly_limit(
+            &providers.join(format!("{provider}.json")),
+            &ledger.provider_id,
+        );
+        result.push((provider.to_owned(), ledger, limit));
+        if result.len() == 32 {
+            break;
+        }
+    }
+    Ok(result)
+}
+
+fn hourly_limit(path: &Path, id: &str) -> Option<u64> {
+    let mut bytes = Vec::new();
+    private_file(path)
+        .ok()??
+        .take(128 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > 128 * 1024 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    if value["ledger_id"].as_str()? != id {
+        return None;
+    }
+    let price = value["config"]["limits"]["max_usd_per_hour"].as_str()?;
+    let (whole, part) = price.split_once('.').unwrap_or((price, ""));
+    if part.len() > 6 || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    whole
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1_000_000)?
+        .checked_add(format!("{part:0<6}").parse().ok()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

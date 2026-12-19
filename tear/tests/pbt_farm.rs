@@ -115,6 +115,29 @@ fn message_gen() -> Gen<Message> {
     r#gen::frequency(vec![
         (
             1,
+            r#gen::tuple((
+                id_gen(),
+                hash_gen(),
+                r#gen::u32_range(0..=16383),
+                r#gen::u32_range(0..=u32::MAX),
+            ))
+            .map(|(offer, source, index, rtt_us)| Message::Seeded {
+                offer,
+                source,
+                index,
+                rtt_us,
+            }),
+        ),
+        (
+            1,
+            id_gen().map(|offer| Message::Cache {
+                offer,
+                used: 1 << 28,
+                budget: 32 << 30,
+            }),
+        ),
+        (
+            1,
             r#gen::tuple((id_gen(), hash_gen()))
                 .map(|(invite_id, token)| Message::Pair { invite_id, token }),
         ),

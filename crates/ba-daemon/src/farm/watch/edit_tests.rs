@@ -488,3 +488,48 @@ async fn paired_control_revoke_interrupts_frame_and_denies_further_edits() -> Re
     worker.shutdown().await?;
     server.shutdown().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn farm_watch_requires_owner_cap_and_never_routes_to_a_peer() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let (net, cohort) = loopback();
+    let home = Home::new(
+        Trust::open(&root.join("home"), Role::Home)?,
+        root.join("jobs"),
+        vec![cohort],
+    )?;
+    let server = home.listen(net).await?;
+    let service = Service::new(root.to_owned(), Peers::home(home));
+    let ep = server.endpoint();
+    farm::prepare_endpoints(root)?;
+    let path = farm::watch_path(root);
+    let listener = ipc::Listener::bind(path.clone(), [9; 32])?;
+    let rt = Handle::current();
+    let task = tokio::task::spawn_blocking(move || -> Result<()> {
+        ensure!(listener.accept().is_err(), "bad capability accepted");
+        let mut socket = listener.accept()?;
+        service.answer(&mut socket, ep, &rt, &BTreeMap::new(), false);
+        Ok(())
+    });
+    let call = Call::FarmWatch {};
+    let request = call.request(42, None, None)?;
+    assert!(Routed::remote(&request).is_err());
+    let mut wrong = transport::connect(&path)?;
+    wrong.write_all(&[1; 32])?;
+    drop(wrong);
+    let mut stream = ipc::connect(&path)?;
+    stream.write_all(&request)?;
+    for seq in 0..2u64 {
+        let frame = Frame::read(&mut stream, 42)?;
+        assert_eq!(frame.response, Response::FarmWatch {});
+        let b = &frame.buffers[0];
+        assert_eq!(b[..4], 1u32.to_le_bytes());
+        assert_eq!(b[4..12], seq.to_le_bytes());
+        assert_eq!(b[12], if seq == 0 { 7 } else { 0 });
+        assert!(!b.windows(5).any(|w| w == b"bkt1_"));
+    }
+    drop(stream);
+    timeout(OPEN, task).await???;
+    server.shutdown().await
+}

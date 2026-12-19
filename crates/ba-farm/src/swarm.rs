@@ -495,7 +495,12 @@ impl Session {
             .get(&chunk.blake3)
             .is_none_or(|&i| self.active.grant.peers[i].0.id == self.active.local)
     }
-    pub async fn fetch(&mut self, ep: &Endpoint, net: Network, chunk: Chunk) -> Option<Vec<u8>> {
+    pub async fn fetch(
+        &mut self,
+        ep: &Endpoint,
+        net: Network,
+        chunk: Chunk,
+    ) -> Option<(Vec<u8>, Hash, u32)> {
         let idx = *self.active.primary.get(&chunk.blake3)?;
         if let Some(bytes) = self.pull(ep, net, chunk, idx, true).await {
             return Some(bytes);
@@ -523,7 +528,7 @@ impl Session {
         chunk: Chunk,
         idx: usize,
         primary: bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<(Vec<u8>, Hash, u32)> {
         let mut addr = self.active.grant.peers[idx].0.clone();
         let peer = addr.id;
         if peer == self.active.local
@@ -566,7 +571,14 @@ impl Session {
         match result {
             Ok(Ok(bytes)) => {
                 self.failed.remove(&peer);
-                Some(bytes)
+                let rtt = crate::endpoint::path(&self.links[&peer])
+                    .1
+                    .unwrap_or_default();
+                Some((
+                    bytes,
+                    *peer.as_bytes(),
+                    rtt.as_micros().min(u32::MAX as u128) as u32,
+                ))
             }
             Ok(Err(e)) if !primary && e.is::<fsm::AtBlobHeaderNextError>() => None,
             failure => {

@@ -2,6 +2,7 @@ use super::*;
 use std::collections::BTreeMap;
 
 variants!(Call {
+    0x30 => FarmWatch {},
     0x20 => EditPeers {},
     0x21 => EditListProjects {},
     0x22 => EditSnapshot { project_id: String, since_rev: Option<u64> },
@@ -24,7 +25,8 @@ variants!(Call {
 impl Call {
     pub fn session(&self) -> Option<&str> {
         match self {
-            Self::List {}
+            Self::FarmWatch {}
+            | Self::List {}
             | Self::EditPeers {}
             | Self::EditPeerNames {}
             | Self::EditListProjects {}
@@ -144,6 +146,7 @@ impl Wire for Control {
     }
 }
 variants!(Response {
+    0xb0 => FarmWatch {},
     0xa0 => EditPeers { peers: Vec<String> },
     0xa1 => EditListProjects { projects: Vec<EditCard> },
     0xa2 => EditSnapshot { snapshot: Option<EditView> },

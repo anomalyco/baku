@@ -643,6 +643,7 @@ impl Trial {
     }
 
     fn audit(&self) {
+        let telemetry = self.driver.home.telemetry();
         let status = self.driver.home.snapshot();
         for (j, model) in self.model.jobs.iter().enumerate() {
             assert_eq!(
@@ -655,6 +656,38 @@ impl Trial {
             let row = job_status(&status, &job.label);
             job.check_status(row);
             assert_eq!(row["stage"], "render");
+            let live = telemetry
+                .jobs
+                .iter()
+                .find(|run| run.session == format!("shot-{j}") && run.stage == "render")
+                .unwrap();
+            assert_eq!(live.frames.len(), job.frames.len());
+            for (n, f) in live.frames.iter().enumerate() {
+                let model = &job.ledger[n];
+                assert_eq!(f.number, job.frames[n]);
+                let expected = if model.winner.is_some() {
+                    2
+                } else if model.holder.is_some() {
+                    1
+                } else if model.attempts > 0 {
+                    3
+                } else {
+                    0
+                };
+                assert_eq!(f.state, expected);
+                assert_eq!(
+                    f.owner,
+                    model
+                        .winner
+                        .map(|(w, _)| w)
+                        .or(model.holder)
+                        .map(|w| if w == HOME {
+                            [0; 32]
+                        } else {
+                            *self.clients[w].lane.id.as_bytes()
+                        })
+                );
+            }
             for lane in 0..=HOME {
                 let owner = if lane == HOME {
                     Owner::HOME

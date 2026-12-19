@@ -95,6 +95,8 @@ enum Open {
     Start {
         #[serde(default)]
         actor: Option<Actor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scene_label: Option<String>,
         spec: RunSpec,
         generation: Option<Id>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -293,7 +295,7 @@ impl Drop for Listener {
 }
 
 fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
-    let (actor, spec, generation, permit, size) = match read::<Open>(&mut s)? {
+    let (actor, spec, generation, permit, size, scene_label) = match read::<Open>(&mut s)? {
         Open::Workers { session, scope } => {
             let names = super::names(root)?;
             ensure!(names.scope() == scope, "foreign broker");
@@ -313,7 +315,8 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
             generation,
             permit,
             bytes,
-        } => (actor, spec, generation, permit, bytes),
+            scene_label,
+        } => (actor, spec, generation, permit, bytes, scene_label),
     };
     let names = super::names(root)?;
     ensure!(
@@ -368,6 +371,9 @@ fn session(mut s: Stream, root: &Path, home: &Home, rt: &Handle) -> Result<()> {
     let Some(mut run) = run else {
         return write(&mut s, &Reply::Local);
     };
+    if let Some(name) = scene_label {
+        run.set_scene_label(&name);
+    }
     drop(upload);
     configure_delivery(&s)?;
     let (send, rx) = mpsc::sync_channel(1);
@@ -589,6 +595,7 @@ impl FarmClient for Client {
         };
         let total = spec.frames.len() as i32;
         let open = Open::Start {
+            scene_label: lane.scene_label(),
             actor: Some(actor),
             spec,
             generation,

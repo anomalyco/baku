@@ -27,6 +27,11 @@
 //! 0a SceneLint         s include_static:bool top:u32 rig:bool
 //! 20..27 EditPeers, EditListProjects, EditSnapshot, EditFrame, EditApply,
 //! EditBuild, EditBuildStatus, EditPeerNames; a0..a7 replies. See REMOTE-EDIT.md.
+//! 30 FarmWatch empty, owner-local watch socket only, reply b0.
+//! FarmWatch v1 packed payload, <=4 MiB: version:u32 sequence:u64
+//! mask:u32 pods:u32 hourly,spent,headroom:u64 (micro USD, MAX unknown).
+//! First mask 7; bits 1 nodes, 2 links, 4 jobs replace entire vectors.
+//! See ba_farm::broker::telemetry::Encoder for packed field order.
 //! V = tag:u8 + 0 nothing, 1 bool, 2 i64, 3 f64, 4 str, 5 u32 byte count
 //! + raw bytes, 6 [V], 7 [(key:str,V)] (unique keys).
 //!
@@ -395,6 +400,10 @@ impl Response {
                 check(n == 0 && peers.iter().all(|peer| !peer.is_empty()))?;
                 0
             }
+            Self::FarmWatch {} => {
+                check((44..=HEADER).contains(&n))?;
+                0
+            }
             Self::EditPeerNames { names } => {
                 check(n == 0 && names.iter().all(|entry| !entry.peer.is_empty()))?;
                 0
@@ -526,7 +535,10 @@ impl Metadata {
             check(self.remaining == 0)?;
         } else if matches!(
             self.response,
-            Response::Preview { .. } | Response::PlaybackPack { .. } | Response::EditFrame { .. }
+            Response::Preview { .. }
+                | Response::PlaybackPack { .. }
+                | Response::EditFrame { .. }
+                | Response::FarmWatch {}
         ) {
             copy(r, None, self.remaining)?;
         }
@@ -611,6 +623,7 @@ impl Frame {
             }
             Response::PlaybackPack { .. }
             | Response::Preview { .. }
+            | Response::FarmWatch {}
             | Response::EditFrame { .. } => 1,
             _ => 0,
         };
@@ -686,7 +699,7 @@ pub fn connect(
 /// One request/response exchange via the local broker. The caller chooses
 /// the correlation id and owns the per-pane generation sequence.
 pub fn exchange(root: &std::path::Path, peer: Option<&str>, id: u32, call: &Call) -> Result<Frame> {
-    check(!matches!(call, Call::Watch { .. }))?;
+    check(!matches!(call, Call::Watch { .. } | Call::FarmWatch {}))?;
     let mut input = io::BufReader::new(connect(root, peer, id, call)?);
     loop {
         let frame = Frame::read(&mut input, id)?;

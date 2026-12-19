@@ -1292,3 +1292,124 @@ async fn cold_stripes_conserve_payload_and_single_lane_skips_swarm() -> Result<(
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_telemetry_tracks_verified_fanout_and_frame_ownership() -> Result<()> {
+    let rig = Rig::new().await?;
+    let mut clients = Vec::new();
+    let mut routers = Vec::new();
+    for i in 0..3 {
+        let (worker, lane, ticket) = rig.prepare(&format!("meter{i}"), CPU).await?;
+        #[cfg(feature = "test-hooks")]
+        if i == 0 {
+            worker.hold_next_input();
+        }
+        routers.push(worker.seed_router().spawn());
+        let session = worker.connect(Some(&ticket.encode())).await?;
+        let p = worker.clone();
+        let task = tokio::spawn(async move { p.serve(session).await });
+        clients.push(Client { worker, lane, task });
+    }
+    wait(|| {
+        rig.home
+            .telemetry()
+            .nodes
+            .iter()
+            .filter(|n| n.role == "lan" && n.state == "idle")
+            .count()
+            == 3
+    })
+    .await?;
+    let mut data = scene();
+    for i in 0..16u8 {
+        data.extend(std::iter::repeat_n(i, 32768));
+    }
+    let mut spec = spec();
+    spec.frames = (1..=100).collect();
+    let mut run = rig.home.start(spec, GENERATION, data)?.context("no run")?;
+    #[cfg(feature = "test-hooks")]
+    {
+        wait(|| {
+            rig.home
+                .telemetry()
+                .nodes
+                .iter()
+                .any(|n| n.congestion == "stalled")
+        })
+        .await?;
+        wait(|| {
+            rig.home
+                .telemetry()
+                .nodes
+                .iter()
+                .all(|n| n.congestion != "stalled")
+        })
+        .await?;
+    }
+    wait(|| clients.iter().all(|c| c.lane.calls.load(SeqCst) > 0)).await?;
+    let mut encoder = ba_farm::broker::telemetry::Encoder::default();
+    let mut samples = Vec::new();
+    let mut kinds = BTreeSet::new();
+    let mut owners = BTreeSet::new();
+    loop {
+        let start = std::time::Instant::now();
+        let snapshot = rig.home.telemetry();
+        let body = encoder.encode(&snapshot).unwrap();
+        samples.push(start.elapsed());
+        assert_eq!(snapshot.nodes.len(), 4);
+        assert!(body.len() < 65536);
+        for e in &snapshot.links {
+            if e.bytes_transferred > 0 {
+                kinds.insert(e.kind);
+            }
+            assert_ne!(e.from_id, e.to_id);
+            assert!(e.bytes_transferred <= e.bytes_total);
+        }
+        let job = &snapshot.jobs[0];
+        assert_eq!(job.frames.len(), 100);
+        assert_eq!(
+            job.frames.iter().filter(|f| f.state == 2).count(),
+            job.verified as usize
+        );
+        for f in &*job.frames {
+            if f.state == 2 {
+                owners.insert(f.owner.unwrap());
+            }
+        }
+        match run.next().await? {
+            Event::Render { unit, attempt } => {
+                sleep(Duration::from_millis(10)).await;
+                run.rendered(attempt, unit, pixels(unit.ordinal), 10)
+                    .await?;
+            }
+            Event::Verified { .. } => {}
+            Event::Complete => break,
+        }
+    }
+    drop(run);
+    let final_view = rig.home.telemetry();
+    assert_eq!(final_view.jobs[0].verified, 100);
+    assert!(final_view.jobs[0].p2p_saved_bytes() > 0);
+    assert_eq!(owners.len(), 4);
+    assert_eq!(
+        kinds,
+        BTreeSet::from(["scene_upload", "p2p_seed", "frame_download"])
+    );
+    assert!(final_view.nodes[1..].iter().all(|n| n.cache_used_bytes > 0));
+    samples.sort();
+    let mean = samples.iter().sum::<Duration>() / samples.len() as u32;
+    let p99 = samples[samples.len() * 99 / 100];
+    eprintln!(
+        "100 frame capture+encode: mean {mean:?} median {:?} p99 {p99:?} max {:?}",
+        samples[samples.len() / 2],
+        samples.last().unwrap()
+    );
+    assert!(p99 < Duration::from_millis(5));
+    for client in clients {
+        client.stop().await?;
+    }
+    for router in routers {
+        router.shutdown().await?;
+    }
+    rig.server.shutdown().await
+}

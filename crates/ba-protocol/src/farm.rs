@@ -119,6 +119,10 @@ pub struct RunSpec {
 
 /// Synchronous callbacks on the actor thread. `verified` may arrive out of order.
 pub trait RenderLane {
+    /// Display filename only, never an asset path. May be unavailable for unsaved scenes.
+    fn scene_label(&self) -> Option<String> {
+        None
+    }
     fn render(&mut self, unit: Unit) -> Result<Vec<u8>, CommandError>;
     fn verified(&mut self, unit: Unit, png: &[u8], elapsed_ms: u64) -> Result<(), CommandError>;
 }

@@ -23,6 +23,7 @@ pub const LEASE_MS: u32 = 15_000;
 pub const BEAT: Duration = Duration::from_millis(HEARTBEAT_MS as u64);
 
 pub(crate) struct Hello {
+    metered_home: bool,
     control: Control,
     pub conn: Connection,
     pub send: SendStream,
@@ -54,6 +55,7 @@ impl Hello {
         };
         StreamClass::Control.apply(&send)?;
         Ok(Self {
+            metered_home: !initiator && conn.alpn() == crate::wire::METERED_ALPN,
             control,
             conn,
             send,
@@ -65,6 +67,7 @@ impl Hello {
 
     pub fn finish(self, epoch: u64) -> Link {
         let Self {
+            metered_home,
             control,
             conn,
             mut send,
@@ -115,6 +118,13 @@ impl Hello {
                         ))
                         .is_ok(),
                     Message::Pong { .. } => true,
+                    // A warm seeder can finish many leaves before Home has
+                    // consumed any reports. Stop reading (QUIC flow control)
+                    // rather than dropping receipts or growing the queue.
+                    // Never delay the worker-side revoke/cancel reader.
+                    other if metered_home => {
+                        matches!(timeout(BEAT, deliver.send((seq, other))).await, Ok(Ok(())))
+                    }
                     other => deliver.try_send((seq, other)).is_ok(),
                 };
                 if !ok {

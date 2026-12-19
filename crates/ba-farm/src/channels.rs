@@ -213,15 +213,22 @@ impl Drop for Control {
 
 #[cfg(test)]
 pub(crate) async fn loopback() -> Result<(iroh::Endpoint, iroh::Endpoint, Connection, Connection)> {
-    use crate::{endpoint::Network, wire::ALPN};
+    loopback_with(crate::wire::ALPN).await
+}
+
+#[cfg(test)]
+pub(crate) async fn loopback_with(
+    alpn: &'static [u8],
+) -> Result<(iroh::Endpoint, iroh::Endpoint, Connection, Connection)> {
+    use crate::endpoint::Network;
     let net = Network {
         loopback: true,
         ..Default::default()
     };
     let a = net.bind(iroh::SecretKey::generate()).await?;
     let b = net.bind(iroh::SecretKey::generate()).await?;
-    b.set_alpns(vec![ALPN.to_vec()]);
-    let (client, server) = tokio::join!(a.connect(net.address(&b)?, ALPN), async {
+    b.set_alpns(vec![alpn.to_vec()]);
+    let (client, server) = tokio::join!(a.connect(net.address(&b)?, alpn), async {
         b.accept()
             .await
             .context("closed")?

@@ -95,6 +95,8 @@ struct Status {
 }
 
 pub struct Worker<R> {
+    #[cfg(feature = "test-hooks")]
+    hold_input: std::sync::atomic::AtomicBool,
     hostname: String,
     net: Network,
     endpoint: Endpoint,
@@ -148,6 +150,8 @@ impl<R: Renderer> Worker<R> {
         let spool = cache.clone();
         let cache = Store::open_with(&cache, config).await?;
         Ok(Self {
+            #[cfg(feature = "test-hooks")]
+            hold_input: Default::default(),
             hostname: String::new(),
             net,
             endpoint,
@@ -173,6 +177,14 @@ impl<R: Renderer> Worker<R> {
                 refusal: None,
             }),
         })
+    }
+
+    /// Pause an issued credit before its first receipt (loopback only).
+    #[cfg(feature = "test-hooks")]
+    pub fn hold_next_input(&self) {
+        assert!(self.net.loopback);
+        self.hold_input
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn with_hostname(mut self, name: String) -> Self {
@@ -410,7 +422,10 @@ impl<R: Renderer> Worker<R> {
             credit: 0,
         })
         .await?;
-        if conn.alpn() == crate::wire::SWARM_ALPN {
+        if matches!(
+            conn.alpn(),
+            crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN
+        ) {
             let route_hints = self
                 .net
                 .address(&self.endpoint)
@@ -549,7 +564,12 @@ impl<R: Renderer> Worker<R> {
                 bail!("abi_mismatch");
             }
             let (grant, msg) = match msg {
-                Message::Swarm { run, grant } if link.conn.alpn() == crate::wire::SWARM_ALPN => {
+                Message::Swarm { run, grant }
+                    if matches!(
+                        link.conn.alpn(),
+                        crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN
+                    ) =>
+                {
                     (Some((run, grant)), link.recv().await?.1)
                 }
                 msg => (None, msg),
@@ -795,7 +815,18 @@ impl<R: Renderer> Worker<R> {
                     let session = swarm.as_mut().context("missing grant")?;
                     for index in remote.drain(..) {
                         let chunk = manifest.chunks[index as usize];
-                        if let Some(bytes) = session.fetch(&self.endpoint, self.net, chunk).await {
+                        if let Some((bytes, source, rtt_us)) =
+                            session.fetch(&self.endpoint, self.net, chunk).await
+                        {
+                            if link.conn.alpn() == crate::wire::METERED_ALPN {
+                                link.send(Message::Seeded {
+                                    offer,
+                                    source,
+                                    index,
+                                    rtt_us,
+                                })
+                                .await?;
+                            }
                             hits -= u64::from(chunk.len);
                             peer_bytes += u64::from(chunk.len);
                             leaves.push((chunk, bytes));
@@ -812,6 +843,13 @@ impl<R: Renderer> Worker<R> {
                             indices: missing.clone(),
                         })
                         .await?;
+                    #[cfg(feature = "test-hooks")]
+                    if self
+                        .hold_input
+                        .swap(false, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        tokio::time::sleep(Duration::from_millis(2400)).await;
+                    }
                     for index in missing.drain(..) {
                         let chunk = manifest.chunks[index as usize];
                         let bytes = traffic
@@ -868,6 +906,15 @@ impl<R: Renderer> Worker<R> {
         }
         manifest.verify_framing(&tail)?;
         drop(scene);
+        if link.conn.alpn() == crate::wire::METERED_ALPN {
+            let stats = self.cache.stats().await;
+            link.send(Message::Cache {
+                offer,
+                used: stats.bytes,
+                budget: stats.budget,
+            })
+            .await?;
+        }
         if grant.is_some() {
             link.send(Message::PeerBytes {
                 offer,

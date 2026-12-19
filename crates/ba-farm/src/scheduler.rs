@@ -71,7 +71,7 @@ impl std::error::Error for Reject {}
 enum State {
     Pending,
     Leased { owner: Owner, attempt: Id },
-    Done { sha256: Hash },
+    Done { sha256: Hash, peer: Hash, ms: u32 },
     Dropped,
 }
 
@@ -128,6 +128,10 @@ impl LaneStats {
 #[derive(Debug)]
 pub struct Scheduler {
     slots: Vec<Slot>,
+    // Counts are updated only at the lease and durable acceptance fences;
+    // polling progress must not rescan a hundred thousand slots.
+    verified: usize,
+    retries: usize,
     /// Ordinals with `State::Pending`, in issue order. A retry re-enters at the
     /// back so the head of the run keeps moving.
     queue: VecDeque<u32>,
@@ -144,6 +148,22 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
+    pub(crate) fn strip(&self) -> impl Iterator<Item = crate::broker::telemetry::Frame> + '_ {
+        self.slots.iter().map(|s| {
+            let (state, owner, ms) = match s.state {
+                State::Done { peer, ms, .. } => (2, Some(peer), ms),
+                State::Leased { owner, .. } => (1, Some(owner.peer), 0),
+                State::Pending if s.attempts == 0 => (0, None, 0),
+                _ => (3, None, 0),
+            };
+            crate::broker::telemetry::Frame {
+                number: s.unit.frame,
+                state,
+                owner,
+                ms,
+            }
+        })
+    }
     /// A run of `frames` with one recipe (index 0) and the requested upper bound
     /// on a physical slice.
     pub fn new(frames: &[i32], chunk_size: u32) -> Result<Self> {
@@ -176,6 +196,8 @@ impl Scheduler {
             .collect();
         let queue = (0..frames.len() as u32).collect();
         Ok(Self {
+            verified: 0,
+            retries: 0,
             slots,
             queue,
             live: BTreeMap::new(),
@@ -261,6 +283,7 @@ impl Scheduler {
                 continue;
             };
             debug_assert!(matches!(slot.state, State::Pending));
+            self.retries += usize::from(slot.attempts > 0);
             slot.attempts = slot.attempts.saturating_add(1);
             slot.state = State::Leased { owner, attempt };
             units.push(slot.unit);
@@ -343,7 +366,9 @@ impl Scheduler {
             return Err(Reject::Stale.into());
         };
         match slot.state {
-            State::Done { sha256: accepted } => {
+            State::Done {
+                sha256: accepted, ..
+            } => {
                 return if accepted == sha256 {
                     Ok(false)
                 } else {
@@ -375,7 +400,12 @@ impl Scheduler {
             return Err(Reject::Stale.into());
         }
         if let Some(slot) = self.slots.get_mut(index) {
-            slot.state = State::Done { sha256 };
+            self.verified += 1;
+            slot.state = State::Done {
+                sha256,
+                peer: owner.peer,
+                ms: elapsed_ms.min(u32::MAX as u64) as u32,
+            };
         }
         let empty = if let Some(live) = self.live.get_mut(&attempt) {
             live.units.retain(|held| *held != ordinal);
@@ -448,9 +478,7 @@ impl Scheduler {
 
     /// Every unit is verified.
     pub fn complete(&self) -> bool {
-        self.slots
-            .iter()
-            .all(|slot| matches!(slot.state, State::Done { .. }))
+        self.verified == self.slots.len()
     }
 
     /// At least one unit used up `MAX_ATTEMPTS` without a verified result.
@@ -472,10 +500,7 @@ impl Scheduler {
 
     /// Units with an accepted result.
     pub fn verified(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|slot| matches!(slot.state, State::Done { .. }))
-            .count()
+        self.verified
     }
 
     /// Units currently leased to some lane.
@@ -485,10 +510,7 @@ impl Scheduler {
 
     /// Units re-issued after their first attempt.
     pub fn retries(&self) -> usize {
-        self.slots
-            .iter()
-            .map(|slot| usize::from(slot.attempts.saturating_sub(1)))
-            .sum()
+        self.retries
     }
 
     /// Units in the run.

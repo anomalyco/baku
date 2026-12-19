@@ -452,6 +452,11 @@ impl<'a> FarmLane<'a> {
 }
 
 impl RenderLane for FarmLane<'_> {
+    fn scene_label(&self) -> Option<String> {
+        let path = self.eng.file_path();
+        let leaf = path.rsplit(['/', '\\']).next()?;
+        (leaf.len() <= 64 && leaf.ends_with(".blend")).then(|| leaf.to_owned())
+    }
     /// Render one unit here. The unit's scratch directory is freshly created under the run's
     /// private staging directory, so a stale file can never count as this unit's output.
     fn render(&mut self, unit: Unit) -> Result<Vec<u8>, CommandError> {

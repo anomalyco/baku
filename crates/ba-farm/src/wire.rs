@@ -22,6 +22,9 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Opt-in render v1 extension. Legacy endpoints negotiate ALPN instead.
+/// Adds per-leaf verified peer receipts and cache gauges. Old peers
+/// negotiate the original swarm or single-source protocol unchanged.
+pub const METERED_ALPN: &[u8] = b"baku/render+swarm/2";
 pub const SWARM_ALPN: &[u8] = b"baku/render+swarm/1";
 pub const MAX_GRANT: usize = 40 << 10;
 
@@ -349,6 +352,17 @@ pub enum Message {
         run: Id,
         grant: Vec<u8>,
     },
+    Seeded {
+        offer: Id,
+        source: Hash,
+        index: u32,
+        rtt_us: u32,
+    },
+    Cache {
+        offer: Id,
+        used: u64,
+        budget: u64,
+    },
     PeerBytes {
         offer: Id,
         bytes: u64,
@@ -513,6 +527,8 @@ impl Message {
             Self::Swarm { .. } => 30,
             Self::PeerBytes { .. } => 31,
             Self::RevokeSwarm { .. } => 32,
+            Self::Seeded { .. } => 33,
+            Self::Cache { .. } => 34,
         }
     }
 
@@ -556,6 +572,8 @@ pub fn tag_name(tag: u8) -> Option<&'static str> {
         30 => "Swarm",
         31 => "PeerBytes",
         32 => "RevokeSwarm",
+        33 => "Seeded",
+        34 => "Cache",
         _ => return None,
     })
 }
@@ -1068,6 +1086,26 @@ fn encode_body(msg: &Message) -> Result<Vec<u8>> {
             e.u64v(*bytes);
         }
         Message::RevokeSwarm { run } => e.raw(run),
+        Message::Seeded {
+            offer,
+            source,
+            index,
+            rtt_us,
+        } => {
+            e.raw(offer);
+            e.raw(source);
+            e.u32v(*index);
+            e.u32v(*rtt_us);
+        }
+        Message::Cache {
+            offer,
+            used,
+            budget,
+        } => {
+            e.raw(offer);
+            e.u64v(*used);
+            e.u64v(*budget);
+        }
         Message::Ready {
             lane,
             caps_rev,
@@ -1314,6 +1352,17 @@ fn decode_body(tag: u8, body: &[u8]) -> Result<Message> {
             bytes: d.u64v()?,
         },
         32 => Message::RevokeSwarm { run: d.id()? },
+        33 => Message::Seeded {
+            offer: d.id()?,
+            source: d.hash()?,
+            index: d.u32v()?,
+            rtt_us: d.u32v()?,
+        },
+        34 => Message::Cache {
+            offer: d.id()?,
+            used: d.u64v()?,
+            budget: d.u64v()?,
+        },
         29 => Message::Capacity {
             offer: d.id()?,
             quota: match d.u32v()? {
@@ -1774,6 +1823,17 @@ mod tests {
                 bytes: 7,
             },
             Message::RevokeSwarm { run: [2; 16] },
+            Message::Seeded {
+                offer: id(2),
+                source: hash(7),
+                index: 28,
+                rtt_us: 7000,
+            },
+            Message::Cache {
+                offer: id(3),
+                used: 32,
+                budget: 1 << 35,
+            },
             Message::Routes {
                 route_hints: vec![9; 10],
             },
@@ -1960,10 +2020,10 @@ mod tests {
             seen.push(tag);
         }
         seen.sort_unstable();
-        assert_eq!(seen, (1..=32).filter(|tag| *tag != 9).collect::<Vec<u8>>());
+        assert_eq!(seen, (1..=34).filter(|tag| *tag != 9).collect::<Vec<u8>>());
         assert_eq!(tag_name(0), None);
         assert_eq!(tag_name(9), None);
-        assert_eq!(tag_name(33), None);
+        assert_eq!(tag_name(35), None);
     }
 
     #[test]

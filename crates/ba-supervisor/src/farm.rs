@@ -426,6 +426,20 @@ fn sanitize(value: &Value) -> Option<Value> {
     if let Some(reason) = source.get("reason").and_then(Value::as_str) {
         out.insert("reason".into(), Value::String(text(reason, MAX_TEXT_CHARS)));
     }
+    if let Some(cloud) = source.get("cloud_summary").and_then(Value::as_object) {
+        let mut summary = Map::new();
+        for key in [
+            "active_pods",
+            "usd_per_hour",
+            "spent_usd",
+            "headroom_micro_hr",
+        ] {
+            if let Some(Value::Number(n)) = cloud.get(key) {
+                summary.insert(key.to_string(), Value::Number(n.clone()));
+            }
+        }
+        out.insert("cloud_summary".into(), Value::Object(summary));
+    }
     if let Some(workers) = source.get("workers") {
         let workers = workers.as_array()?;
         let mut kept = Vec::new();

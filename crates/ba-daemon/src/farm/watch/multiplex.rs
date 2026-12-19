@@ -332,6 +332,10 @@ async fn saturated_render_connection() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn denied_watch_still_renders_on_the_same_link() -> Result<()> {
+    denied_render(false).await?;
+    denied_render(true).await
+}
+async fn denied_render(metered: bool) -> Result<()> {
     use ba_farm::iroh::endpoint::{ReadError, ReadToEndError};
     use ba_farm::{
         CancellationToken, Product, Recipe, Unit,
@@ -404,6 +408,7 @@ async fn denied_watch_still_renders_on_the_same_link() -> Result<()> {
         .await?,
     );
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let router = metered.then(|| worker.seed_router().spawn());
     let capture = Arc::new(Capture(tx));
     worker.session_peers().register(capture.clone());
     let generation = [7; 16];
@@ -415,6 +420,9 @@ async fn denied_watch_still_renders_on_the_same_link() -> Result<()> {
     let task = tokio::spawn(async move { peer.serve(session).await });
     timeout(OPEN, async {
         let conn = rx.recv().await.context("no multiplexed link")?;
+        if metered {
+            assert_eq!(conn.alpn(), ba_farm::wire::METERED_ALPN);
+        }
         let (mut send, mut recv) = conn.open_bi().await?;
         StreamClass::Interactive.apply(&send)?;
         send.write_all(&Call::List {}.request(1, None, None)?)
@@ -469,6 +477,9 @@ async fn denied_watch_still_renders_on_the_same_link() -> Result<()> {
     .await??;
     task.abort();
     let _ = task.await;
+    if let Some(router) = router {
+        router.shutdown().await?;
+    }
     worker.shutdown().await?;
     server.shutdown().await
 }

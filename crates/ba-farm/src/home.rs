@@ -143,6 +143,7 @@ impl Home {
         };
         let router = register(
             Router::builder(ep)
+                .accept(crate::wire::METERED_ALPN, handler.clone())
                 .accept(crate::wire::SWARM_ALPN, handler.clone())
                 .accept(ALPN, handler),
         )
@@ -183,7 +184,10 @@ impl Home {
         else {
             bail!("expected capabilities")
         };
-        let route = if conn.alpn() == crate::wire::SWARM_ALPN {
+        let route = if matches!(
+            conn.alpn(),
+            crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN
+        ) {
             let Message::Routes { route_hints } = link.recv().await?.1 else {
                 bail!("expected routes")
             };
@@ -295,6 +299,7 @@ impl Home {
         s.peers.insert(
             peer,
             Peer {
+                meter: Default::default(),
                 cloud,
                 hostname,
                 label,
@@ -406,6 +411,7 @@ impl Home {
                 p.leased = lease.units.iter().map(|u| u.frame).collect();
             }
             p.state = "staging";
+            p.meter.run = Some(id);
             p.reason = None;
             p.refusal = None;
             return Ok(Some(offer));
@@ -515,6 +521,7 @@ impl Home {
             .filter(|p| p.owner == owner)
             .context("fenced")?;
         p.leased.clear();
+        p.meter.run = None;
         p.state = if ready { "idle" } else { "yielded" };
         p.reason = (!ready).then_some("local_priority");
         self.0.changed.notify_waiters();
@@ -560,7 +567,10 @@ impl Home {
     }
 
     async fn grant(&self, link: &Link, o: &Offer) -> Result<bool> {
-        if link.conn.alpn() != crate::wire::SWARM_ALPN {
+        if !matches!(
+            link.conn.alpn(),
+            crate::wire::SWARM_ALPN | crate::wire::METERED_ALPN
+        ) {
             return Ok(false);
         }
         let wait = {
@@ -832,6 +842,9 @@ impl Home {
         swarm: bool,
     ) -> Result<bool> {
         let mut peer_bytes = None;
+        let metered = link.conn.alpn() == crate::wire::METERED_ALPN;
+        let mut cache = false;
+        let mut seeded = 0u64;
         let mut descriptor = false;
         let mut sent = BTreeSet::new();
         let mut misses = 0;
@@ -871,13 +884,79 @@ impl Home {
                             if kind == Kind::Input {
                                 misses += data.len() as u64;
                             }
-                            Ok(data)
+                            let meter = (kind == Kind::Input).then(|| {
+                                let slice = o
+                                    .bundle
+                                    .view
+                                    .as_ref()
+                                    .is_some_and(|v| index >= v.shared.0 && index < v.shared.1);
+                                self.track(
+                                    o.owner,
+                                    if slice { "fluid_slice" } else { "scene_upload" },
+                                    data.len() as u64,
+                                )
+                            });
+                            Ok((data, meter))
                         })
                         .await?;
+                }
+                Message::Cache {
+                    offer,
+                    used,
+                    budget,
+                } if metered
+                    && descriptor
+                    && !cache
+                    && offer == o.scope.offer
+                    && used <= budget =>
+                {
+                    let mut s = self.lock();
+                    self.authorize(&s, o)?;
+                    let meter = &mut s.peers.get_mut(&o.peer).context("peer gone")?.meter;
+                    meter.used = used;
+                    meter.budget = budget;
+                    cache = true;
+                }
+                Message::Seeded {
+                    offer,
+                    source,
+                    index,
+                    rtt_us,
+                } if metered
+                    && swarm
+                    && descriptor
+                    && offer == o.scope.offer
+                    && peer_bytes.is_none() =>
+                {
+                    let chunk = o
+                        .bundle
+                        .manifest
+                        .chunks
+                        .get(index as usize)
+                        .context("invalid leaf")?;
+                    ensure!(
+                        sent.insert(index) && source != o.owner.peer,
+                        "duplicate or self seed"
+                    );
+                    let len = u64::from(chunk.len);
+                    seeded += len;
+                    let mut s = self.lock();
+                    self.authorize(&s, o)?;
+                    // A seeder may already have left. Never add a new identity
+                    // on the strength of a worker-supplied observation.
+                    if s.runs[&o.scope.run]
+                        .swarm
+                        .participants
+                        .keys()
+                        .any(|p| p.peer == source)
+                    {
+                        s.live.seed(source, o.owner.peer, len, rtt_us);
+                    }
                 }
                 Message::PeerBytes { offer, bytes }
                     if swarm && descriptor && offer == o.scope.offer && peer_bytes.is_none() =>
                 {
+                    ensure!(!metered || bytes == seeded, "invalid seed count");
                     peer_bytes = Some(bytes);
                 }
                 Message::Prepared {
@@ -889,6 +968,10 @@ impl Home {
                     && manifest_sha256 == o.bundle.digest
                     && observed_profile == o.profile =>
                 {
+                    ensure!(
+                        !metered || seeded == peer_bytes.unwrap_or_default(),
+                        "missing seed count"
+                    );
                     self.prepared(o, traffic.input, misses, peer_bytes.unwrap_or_default())?;
                     return Ok(true);
                 }
@@ -1006,12 +1089,14 @@ impl Home {
                 manifest.sha256 == sha256 && manifest.len == len && manifest.recipe == recipe,
                 "wrong result table"
             );
+            let mut download = self.track(o.owner, "frame_download", len);
             let mut image = Vec::with_capacity(len as usize);
             for (i, chunk) in manifest.chunks.iter().enumerate() {
                 self.renew(o, attempt)?;
                 let data = traffic
                     .receive_result(link, scope, i as u32, Expected::Chunk(*chunk))
                     .await?;
+                download.advance(data.len() as u64);
                 image.extend_from_slice(&data);
             }
             tokio::task::spawn_blocking(move || {
