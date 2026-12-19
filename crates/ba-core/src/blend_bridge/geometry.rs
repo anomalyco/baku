@@ -24,13 +24,11 @@ fn checked_normal(normal: [f32; 3], what: &str) -> Result<[f32; 3]> {
     if normal.iter().any(|value| !value.is_finite()) {
         bail!("non-finite {what}");
     }
-    let length_squared = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
-    if length_squared > 0. && length_squared.is_finite() {
-        Ok(normal)
-    } else {
-        // Degenerate or unreferenced vertices still need a usable normal.
-        Ok([0., 0., 1.])
-    }
+    let v = glam::DVec3::from_array(normal.map(f64::from));
+    Ok(v.try_normalize()
+        .unwrap_or(glam::DVec3::Z)
+        .as_vec3()
+        .to_array())
 }
 
 fn polygon_normal(positions: &[[f32; 3]], verts: &[i32]) -> [f32; 3] {
@@ -125,9 +123,85 @@ fn compute_vertex_normals(
         .collect()
 }
 
+/// Accumulate angle-weighted normals in smooth, manifold corner fans.
+/// Adjacent corners sharing a point are connected only across a soft edge.
+fn split_normals(m: &BlendMesh, faces: &[[f32; 3]]) -> Result<Vec<[f32; 3]>> {
+    use glam::DVec3;
+    let n = m.corner_verts.len();
+    if m.corner_edges.len() != n {
+        bail!("missing corner-edge mapping");
+    }
+    let mut edges = vec![Vec::new(); m.edges.len()];
+    let mut weighted = vec![DVec3::ZERO; n];
+    let position =
+        |i: usize| DVec3::from_array(m.positions[m.corner_verts[i] as usize].map(f64::from));
+    for (face, pair) in m.face_offsets.windows(2).enumerate() {
+        let [start, end] = [pair[0] as usize, pair[1] as usize];
+        for (i, value) in weighted.iter_mut().enumerate().take(end).skip(start) {
+            let prev = if i == start { end - 1 } else { i - 1 };
+            let next = if i + 1 == end { start } else { i + 1 };
+            let p = position(i);
+            let angle = (position(prev) - p)
+                .normalize_or_zero()
+                .dot((position(next) - p).normalize_or_zero())
+                .clamp(-1., 1.)
+                .acos();
+            *value = DVec3::from_array(faces[face].map(f64::from)) * angle;
+            edges
+                .get_mut(m.corner_edges[i] as usize)
+                .ok_or_else(|| anyhow!("edge index out of range"))?
+                .push((i, next, is_smooth(m, face)));
+        }
+    }
+    let mut neighbors = vec![Vec::new(); n];
+    for (id, edge) in edges.iter().enumerate() {
+        if m.sharp_edge.get(id) == Some(&true) {
+            continue;
+        }
+        if let &[(a, b, true), (c, d, true)] = edge.as_slice()
+            && m.corner_verts[a] == m.corner_verts[d]
+            && m.corner_verts[b] == m.corner_verts[c]
+        {
+            for (i, j) in [(a, d), (b, c)] {
+                neighbors[i].push(j);
+                neighbors[j].push(i);
+            }
+        }
+    }
+    let mut seen = vec![false; n];
+    let mut normals = vec![[0.; 3]; n];
+    let mut fan = Vec::new();
+    for start in 0..n {
+        if seen[start] {
+            continue;
+        }
+        fan.clear();
+        fan.push(start);
+        seen[start] = true;
+        let mut sum = DVec3::ZERO;
+        let mut cursor = 0;
+        while cursor < fan.len() {
+            let i = fan[cursor];
+            cursor += 1;
+            sum += weighted[i];
+            for &j in &neighbors[i] {
+                if !seen[j] {
+                    seen[j] = true;
+                    fan.push(j);
+                }
+            }
+        }
+        let normal = sum.try_normalize().unwrap_or(DVec3::Z).as_vec3().to_array();
+        for &i in &fan {
+            normals[i] = normal;
+        }
+    }
+    Ok(normals)
+}
+
 /// Lower a Blender polygon mesh to a validated BSG1 triangle mesh.
 pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
-    if m.positions.len() > u32::MAX as usize {
+    if m.positions.len() > i32::MAX as usize {
         bail!("mesh too large");
     }
     if m.positions
@@ -224,20 +298,17 @@ pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
                 }
                 custom_point = Some(values.as_slice());
             }
-            CustomNormals::Float(MeshDomain::Edge | MeshDomain::Other, _)
-            | CustomNormals::Encoded(..) => {}
+            CustomNormals::Encoded(_, pairs) if pairs.iter().all(|p| *p == [0, 0]) => (),
+            _ => bail!("unsupported split-normal encoding"),
         }
     }
 
-    let vertex_normals = if !m.normals.is_empty() {
-        if m.normals.len() != m.positions.len() {
+    let vertex_normals = if let Some(values) =
+        custom_point.or_else(|| (!m.normals.is_empty()).then_some(m.normals.as_slice()))
+    {
+        if values.len() != m.positions.len() {
             bail!("normal count does not match vertices");
         }
-        m.normals
-            .iter()
-            .map(|&normal| checked_normal(normal, "vertex normal"))
-            .collect::<Result<Vec<_>>>()?
-    } else if let Some(values) = custom_point {
         values
             .iter()
             .map(|&normal| checked_normal(normal, "vertex normal"))
@@ -252,12 +323,21 @@ pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
     };
 
     let any_flat = (0..face_count).any(|face| !is_smooth(m, face));
-    let corner_normals =
-        face_count > 0 && (any_flat || custom_corner.is_some() || custom_face.is_some());
+    let fans =
+        if m.sharp_edge.iter().any(|&sharp| sharp) && (0..face_count).any(|i| is_smooth(m, i)) {
+            Some(split_normals(m, &face_normals)?)
+        } else {
+            None
+        };
+    let corner_normals = face_count > 0
+        && (any_flat || fans.is_some() || custom_corner.is_some() || custom_face.is_some());
 
     let triangle_capacity = m.face_offsets.windows(2).fold(0usize, |sum, pair| {
         sum.saturating_add((pair[1] - pair[0]) as usize - 2)
     });
+    if triangle_capacity > i32::MAX as usize / 3 {
+        bail!("too many triangles");
+    }
     let mut indices = Vec::with_capacity(triangle_capacity);
     let mut uvs = Vec::new();
     if has_uvs {
@@ -307,16 +387,18 @@ pub(super) fn lower(m: &BlendMesh, slots: Vec<Id>) -> Result<SceneMesh> {
             }
             if corner_normals {
                 for corner in corners {
-                    let normal = if smooth {
-                        if let Some(values) = custom_corner {
-                            checked_normal(values[corner], "corner normal")?
-                        } else if let Some(values) = custom_face {
-                            checked_normal(values[face], "face normal")?
-                        } else {
-                            vertex_normals[m.corner_verts[corner] as usize]
-                        }
-                    } else {
+                    let normal = if let Some(values) = custom_corner {
+                        checked_normal(values[corner], "corner normal")?
+                    } else if let Some(values) = custom_face {
+                        checked_normal(values[face], "face normal")?
+                    } else if custom_point.is_some() {
+                        vertex_normals[m.corner_verts[corner] as usize]
+                    } else if !smooth {
                         flat_normal
+                    } else if let Some(values) = &fans {
+                        values[corner]
+                    } else {
+                        vertex_normals[m.corner_verts[corner] as usize]
                     };
                     corner_normal_values.push(normal);
                 }
@@ -625,6 +707,29 @@ mod tests {
         assert_eq!(out.normals, vec![[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]);
     }
 
+    #[test]
+    fn sharp_edge_separates_smooth_fans_and_free_normals_override_flat_faces() {
+        let mut mesh = BlendMesh {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+            edges: vec![[0, 1], [1, 2], [2, 0], [0, 3], [3, 1]],
+            corner_verts: vec![0, 1, 2, 1, 0, 3],
+            corner_edges: vec![0, 1, 2, 0, 3, 4],
+            face_offsets: vec![0, 3, 6],
+            sharp_edge: vec![true, false, false, false, false],
+            normals: vec![[1., 0., 0.]; 4],
+            ..Default::default()
+        };
+        let split = lower(&mesh, vec![id(1)]).unwrap();
+        assert_eq!(split.normals[0], [0., 0., 1.]);
+        assert_eq!(split.normals[4], [0., 1., 0.]);
+        mesh.sharp_face = vec![true, true];
+        mesh.custom_normals = Some(CustomNormals::Float(
+            MeshDomain::Point,
+            vec![[-1., 0., 0.]; 4],
+        ));
+        let override_mesh = lower(&mesh, vec![id(1)]).unwrap();
+        assert_eq!(override_mesh.normals, vec![[-1., 0., 0.]; 6]);
+    }
     #[test]
     fn lower_rejects_malformed_meshes() {
         let mut m = quad_mesh();

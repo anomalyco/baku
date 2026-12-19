@@ -58,7 +58,9 @@ fn evaluate() -> anyhow::Result<()> {
   uncompressed bytes. Transform and supported socket edits patch only the
   affected blocks. Topology replacement uses compatible 64-bit little-endian
   5.3 `AttributeStorage`; it regenerates the evaluated streams, not arbitrary
-  authoring attributes. Saving with `None` uses the narrower 5.3
+  authoring attributes. The importer handles explicit float normals and
+  sharp-edge fans; nonzero encoded short-pair custom normals are rejected.
+  Saving with `None` uses the narrower 5.3
   `ba_blend::writer::Scene` profile (mesh instances, one camera, one point
   light and Principled/procedural materials). Keep the original when UI,
   other authoring data or arbitrary node arrangements matter.

@@ -60,6 +60,14 @@ fn triangle_list(topology: &Topology) -> Result<Vec<[u32; 3]>> {
     Ok(out)
 }
 
+fn unit(n: [f32; 3]) -> [f32; 3] {
+    glam::DVec3::from_array(n.map(f64::from))
+        .try_normalize()
+        .unwrap_or(glam::DVec3::Z)
+        .as_vec3()
+        .to_array()
+}
+
 fn as_bsg_vertices(positions: &[Vec4]) -> Vec<[f32; 3]> {
     positions.iter().map(|p| [p.x, p.y, p.z]).collect()
 }
@@ -70,6 +78,8 @@ fn as_bsg_vertices(positions: &[Vec4]) -> Vec<[f32; 3]> {
 fn upper_mesh(engine: &Engine, src: &BsgMesh) -> Result<(GeoMesh, Vec<usize>)> {
     let vertex_count = src.positions.len();
     let triangle_count = src.indices.len();
+    ba_geonodes_gpu::check_size(vertex_count)?;
+    ba_geonodes_gpu::check_size(triangle_count)?;
     for &[a, b, c] in &src.indices {
         ensure!(
             (a as usize) < vertex_count
@@ -204,7 +214,7 @@ fn upper_mesh(engine: &Engine, src: &BsgMesh) -> Result<(GeoMesh, Vec<usize>)> {
                         Some(src.normals[v])
                     }
                 })
-                .unwrap_or([0.0, 0.0, 0.0]);
+                .unwrap_or([0.0, 0.0, 1.0]);
             normals3.push(Vec3::from_array(normal));
             uvs2.push(vertex_uvs[v].map(Vec2::from_array).unwrap_or(Vec2::ZERO));
         }
@@ -229,6 +239,7 @@ fn upper_mesh(engine: &Engine, src: &BsgMesh) -> Result<(GeoMesh, Vec<usize>)> {
                 let index = if let Some(&index) = map.get(&key) {
                     index
                 } else {
+                    ba_geonodes_gpu::check_size(positions3.len() + 1)?;
                     let index = positions3.len() as u32;
                     positions3.push(Vec3::from_array(src.positions[v]));
                     normals3.push(Vec3::from_array(normal));
@@ -248,7 +259,7 @@ fn upper_mesh(engine: &Engine, src: &BsgMesh) -> Result<(GeoMesh, Vec<usize>)> {
             let normal = if src.normals.is_empty() {
                 fallback_normals[v]
             } else if src.corner_normals {
-                [0.0, 0.0, 0.0]
+                [0.0, 0.0, 1.0]
             } else {
                 src.normals[v]
             };
@@ -277,6 +288,7 @@ fn upper_mesh(engine: &Engine, src: &BsgMesh) -> Result<(GeoMesh, Vec<usize>)> {
             .map(|&flag| u32::from(flag & 1))
             .collect()
     };
+    ba_geonodes_gpu::check_size(positions3.len())?;
     let positions4: Vec<Vec4> = positions3
         .iter()
         .map(|p| Vec4::new(p.x, p.y, p.z, 1.0))
@@ -357,7 +369,9 @@ fn lower_parts(
             &mut triangles,
         )?;
         for tri in &triangles {
-            tri_indices.push(tri.map(|i| face[i]));
+            let [a, b, c] = tri.map(|i| face[i]);
+            ensure!(a != b && b != c && c != a, "duplicate vertex in triangle");
+            tri_indices.push([a, b, c]);
             tri_material.push(materials[face_index]);
             tri_flags.push(u8::from(smooth[face_index] != 0));
         }
@@ -390,7 +404,7 @@ fn lower_parts(
 
     let mut normals_out: Vec<[f32; 3]> = Vec::new();
     let mut corner_normals_out = false;
-    if tri_flags.iter().all(|&flag| flag & 1 == 0) {
+    if !tri_flags.is_empty() && tri_flags.iter().all(|&flag| flag & 1 == 0) {
         // Flat shading is defined by winding, not interpolated vertex normals.
     } else if corner_normals && !tri_indices.is_empty() {
         corner_normals_out = true;
@@ -407,6 +421,9 @@ fn lower_parts(
             .collect();
     }
 
+    for n in &mut normals_out {
+        *n = unit(*n);
+    }
     let mut uv_out = Vec::with_capacity(tri_indices.len() * 3);
     for triangle in &tri_indices {
         for &index in triangle {
@@ -467,6 +484,12 @@ pub fn lower_mesh(input: &GeoMesh, slots: Vec<Id>) -> Result<BsgMesh> {
 
 fn download(engine: &Engine, input: &GeoMesh) -> Result<Downloaded> {
     input.validate()?;
+    let cpu = Engine::cpu();
+    let engine = if input.positions.buffer().is_none() {
+        &cpu
+    } else {
+        engine
+    };
     Ok(Downloaded {
         positions: engine.download(&input.positions)?,
         normals: engine.download(&input.normals)?,
@@ -564,7 +587,6 @@ fn preserve_attributes(
     let mut attrs = Vec::new();
     for mut attr in orig.attrs.clone() {
         match attr.domain {
-            9 => attrs.push(attr),
             1 if topology_same && out_v == original_vertex.len() => {
                 if identity && out_v == orig_v {
                     attr.count = out_v as u64;
@@ -647,15 +669,13 @@ fn lower_evaluated(
         let orig = source.mesh;
         let topology_same =
             out.positions.len() == source.base_vertex_count && out.indices == source.base_triangles;
-        if topology_same {
-            if orig.tri_flags.len() == out.tri_flags.len() {
-                for (index, flag) in out.tri_flags.iter_mut().enumerate() {
-                    *flag = (orig.tri_flags[index] & !1) | (*flag & 1);
-                }
+        if topology_same && orig.tri_flags.len() == out.tri_flags.len() {
+            for (index, flag) in out.tri_flags.iter_mut().enumerate() {
+                *flag = (orig.tri_flags[index] & !1) | (*flag & 1);
             }
-            if orig.uv.is_empty() && downloaded.uvs.iter().all(|uv| uv.x == 0.0 && uv.y == 0.0) {
-                out.uv.clear();
-            }
+        }
+        if orig.uv.is_empty() && downloaded.uvs.iter().all(|uv| uv.x == 0.0 && uv.y == 0.0) {
+            out.uv.clear();
         }
         // Collapse only the artificial seam splits whose evaluated positions
         // still agree. A displacement along split normals can separate them.
@@ -671,19 +691,52 @@ fn lower_evaluated(
                     .into_iter()
                     .collect::<Option<_>>()
                     .context("missing original vertex")?;
-                if !out.corner_normals && !out.indices.is_empty() && !out.normals.is_empty() {
-                    out.normals = out
-                        .indices
-                        .iter()
-                        .flatten()
-                        .map(|&i| out.normals[i as usize])
-                        .collect();
-                    out.corner_normals = true;
-                }
                 out.indices.clone_from(&orig.indices);
-                out.attrs.clone_from(&orig.attrs);
-                return Ok(out);
+                if !orig.corner_normals && !out.normals.is_empty() {
+                    let mut welded = vec![None; orig.positions.len()];
+                    let agree =
+                        source
+                            .original_vertex
+                            .iter()
+                            .zip(&out.normals)
+                            .all(|(&i, &normal)| {
+                                welded[i].replace(normal).is_none_or(|old| old == normal)
+                            });
+                    out.normals = if agree {
+                        welded
+                            .into_iter()
+                            .collect::<Option<_>>()
+                            .context("missing seam normal")?
+                    } else {
+                        // UV islands are not hard edges. Recompute on the
+                        // welded connectivity, not on disconnected islands.
+                        let points = out
+                            .positions
+                            .iter()
+                            .copied()
+                            .map(Vec3::from_array)
+                            .collect::<Vec<_>>();
+                        let topology = Topology {
+                            indices: out.indices.as_flattened().to_vec(),
+                            face_offsets: (0..=out.indices.len() as u32).map(|i| 3 * i).collect(),
+                        };
+                        GeoMesh::new(&Engine::cpu(), &points, topology, &[])?
+                            .normals
+                            .cpu()?
+                            .iter()
+                            .map(|v| unit(v.truncate().to_array()))
+                            .collect()
+                    };
+                }
             }
+        }
+        if topology_same && out.positions == orig.positions && out.tri_flags == orig.tri_flags {
+            out.normals.clone_from(&orig.normals);
+            out.corner_normals = orig.corner_normals;
+        }
+        if topology_same && out.positions.len() == orig.positions.len() {
+            out.attrs.clone_from(&orig.attrs);
+            return Ok(out);
         }
         preserve_attributes(
             &mut out,
@@ -763,6 +816,10 @@ fn evaluate_with(
         base_vertex_count,
         base_triangles,
     };
+    let effective_slots = snapshot.bytes(overlay.override_slots).map_or_else(
+        || original.slots.clone(),
+        |raw| raw.as_chunks::<16>().0.to_vec(),
+    );
     let outcome = evaluate(base_mesh, &source)?;
     match outcome {
         Outcome::Mesh(evaluated) => {
@@ -777,6 +834,12 @@ fn evaluate_with(
                 entity,
                 &geometry_id,
             )?;
+            if overlay.override_slots != NULL && new_mesh.slots.len() > effective_slots.len() {
+                let mut extended = effective_slots;
+                extended.extend_from_slice(&new_mesh.slots[extended.len()..]);
+                scene.entities.get_mut(&entity).unwrap().override_slots =
+                    scene.resources.raw(1, extended.into_flattened())?;
+            }
             let shared = scene
                 .entities
                 .values()
@@ -803,7 +866,7 @@ fn evaluate_with(
                 engine,
                 &instances.prototype,
                 None,
-                original.slots.clone(),
+                effective_slots,
                 &mut scene,
                 &snapshot,
                 base,
@@ -831,6 +894,68 @@ fn evaluate_with(
     store.publish(base, "geonodes", next)
 }
 
+fn preserves_vertices(op: &Modifier) -> bool {
+    match op {
+        Modifier::Armature(_) | Modifier::Displace(_) => true,
+        Modifier::Subsurf(s) => s.levels == 0,
+        Modifier::Mirror(m) => !m.axes.iter().any(|&axis| axis),
+        Modifier::Array(a) => a.count == 1 && a.merge.is_none(),
+        _ => false,
+    }
+}
+
+fn remap_skin(op: &mut Modifier, source: &Source<'_>) {
+    if let Modifier::Armature(arm) = op
+        && arm.weights.len() == source.mesh.positions.len()
+    {
+        arm.weights = source
+            .original_vertex
+            .iter()
+            .map(|&i| arm.weights[i].clone())
+            .collect();
+    }
+}
+
+// Follow vertex-preserving input edges, including forward references.
+// NodeGraph::compile has already validated every index and ruled out cycles.
+fn base_domain(nodes: &[ba_geonodes_gpu::Node], mut id: usize, base: &GeoMesh) -> bool {
+    use ba_geonodes_gpu::Node;
+    loop {
+        id = match &nodes[id] {
+            Node::Input(m) => {
+                return Arc::ptr_eq(&m.topology, &base.topology)
+                    && m.vertex_count() == base.vertex_count();
+            }
+            Node::TransformGeometry { input, .. }
+            | Node::SetPosition { input, .. }
+            | Node::SetMaterial { input, .. }
+            | Node::SetShadeSmooth { input, .. }
+            | Node::SubdivideMesh { input, levels: 0 } => *input,
+            Node::Modifier { input, modifier } if preserves_vertices(modifier) => *input,
+            Node::MergeByDistance {
+                input,
+                distance: 0.,
+            } => *input,
+            _ => return false,
+        };
+    }
+}
+
+fn host_mesh(engine: &Engine, mesh: &GeoMesh) -> Result<GeoMesh> {
+    let data = download(engine, mesh)?;
+    let cpu = Engine::cpu();
+    Ok(GeoMesh {
+        positions: cpu.upload(&data.positions)?,
+        normals: cpu.upload(&data.normals)?,
+        uvs: cpu.upload(&data.uvs)?,
+        materials: cpu.upload(&data.materials)?,
+        smooth: cpu.upload(&data.smooth)?,
+        topology: mesh.topology.clone(),
+        indices: cpu.upload(&mesh.topology.indices)?,
+        face_offsets: cpu.upload(&mesh.topology.face_offsets)?,
+    })
+}
+
 /// Evaluate a GPU/CPU modifier stack on the mesh of the entity at base and
 /// publish the resulting scene revision.
 pub fn evaluate_stack(
@@ -846,22 +971,11 @@ pub fn evaluate_stack(
         let mut planned = std::borrow::Cow::Borrowed(stack);
         if source.original_vertex.len() != source.mesh.positions.len() {
             for (index, modifier) in stack.iter().enumerate() {
-                match modifier {
-                    Modifier::Armature(armature)
-                        if armature.weights.len() == source.mesh.positions.len() =>
-                    {
-                        planned.to_mut()[index] = Modifier::Armature(ba_geonodes_gpu::Armature {
-                            bones: armature.bones.clone(),
-                            dual_quaternion: armature.dual_quaternion,
-                            weights: source
-                                .original_vertex
-                                .iter()
-                                .map(|&i| armature.weights[i].clone())
-                                .collect(),
-                        });
-                    }
-                    Modifier::Displace(_) | Modifier::Armature(_) => (),
-                    _ => break, // Later modifiers address the new topology.
+                if !preserves_vertices(modifier) {
+                    break;
+                }
+                if matches!(modifier, Modifier::Armature(_)) {
+                    remap_skin(&mut planned.to_mut()[index], source);
                 }
             }
         }
@@ -892,10 +1006,31 @@ pub fn try_evaluate_graph(
     engine: &Engine,
     build: impl FnOnce(GeoMesh) -> Result<NodeGraph>,
 ) -> Result<ba_scene_graph::CommitReceipt> {
-    evaluate_with(store, base, entity, engine, |mesh, _| {
-        let graph = build(mesh)?;
-        let plan = graph.compile()?;
-        match plan.evaluate(engine)? {
+    use ba_geonodes_gpu::Node;
+    evaluate_with(store, base, entity, engine, |mesh, source| {
+        let mut graph = build(mesh.resident(engine)?)?;
+        let host = graph.compile()?.host_nodes().collect::<Vec<_>>();
+        for index in host {
+            if let Node::Input(m) = &mut graph.nodes[index]
+                && m.positions.buffer().is_some()
+            {
+                *m = host_mesh(engine, m)?;
+            }
+        }
+        if source.original_vertex.len() != source.mesh.positions.len() {
+            for index in 0..graph.nodes.len() {
+                if let Node::Modifier {
+                    input,
+                    modifier: Modifier::Armature(_),
+                } = &graph.nodes[index]
+                    && base_domain(&graph.nodes, *input, &mesh)
+                    && let Node::Modifier { modifier, .. } = &mut graph.nodes[index]
+                {
+                    remap_skin(modifier, source);
+                }
+            }
+        }
+        match graph.evaluate(engine)? {
             SocketValue::Mesh(mesh) => Ok(Outcome::Mesh(mesh)),
             SocketValue::Instances(instances) => Ok(Outcome::Instances(instances)),
         }
@@ -1034,12 +1169,73 @@ mod tests {
         for (tri, triangle) in lowered.indices.iter().enumerate() {
             for (j, &vertex) in triangle.iter().enumerate() {
                 let corner = tri * 3 + j;
-                assert_eq!(lowered.normals[vertex as usize], original.normals[corner]);
+                assert!(
+                    Vec3::from_array(lowered.normals[vertex as usize])
+                        .abs_diff_eq(Vec3::from_array(original.normals[corner]).normalize(), 1e-6)
+                );
                 assert_eq!(lowered.uv[corner], original.uv[corner]);
             }
         }
     }
 
+    #[test]
+    fn uv_seam_survives_identity_and_skinning_graph() -> Result<()> {
+        let mut input = square(id(1));
+        input.uv[3] = [0.5, 0.5];
+        for engine in [Some(Engine::cpu()), Engine::gpu().ok()]
+            .into_iter()
+            .flatten()
+        {
+            let (store, entity, geometry) = store_with_mesh(input.clone());
+            let before = store.head();
+            let identity = evaluate_stack(&store, 0, entity, &engine, &[])?;
+            assert_eq!(identity.root, before.root());
+            let armature = Modifier::Armature(ba_geonodes_gpu::Armature {
+                bones: vec![Mat4::from_translation(Vec3::Z)],
+                weights: vec![vec![(0, 1.)]; 4],
+                dual_quaternion: true,
+            });
+            evaluate_graph(&store, 1, entity, &engine, |mesh| NodeGraph {
+                nodes: vec![
+                    Node::Input(mesh),
+                    Node::Modifier {
+                        input: 0,
+                        modifier: Modifier::Subsurf(ba_geonodes_gpu::Subsurf {
+                            levels: 0,
+                            simple: true,
+                        }),
+                    },
+                    Node::Modifier {
+                        input: 1,
+                        modifier: armature,
+                    },
+                ],
+                output: 2,
+            })?;
+            let head = store.head();
+            let mesh = head.mesh_view(geometry).unwrap();
+            assert_eq!(mesh.positions.len(), 4);
+            assert_eq!(mesh.record.flags, 0);
+            assert_eq!(mesh.record.uv, before.mesh(geometry).unwrap().uv);
+            assert!((mesh.position(0).unwrap()[2] - 1.).abs() < 1e-5);
+            evaluate_graph(&store, 2, entity, &engine, |mesh| NodeGraph {
+                nodes: vec![
+                    Node::Input(mesh),
+                    Node::Modifier {
+                        input: 0,
+                        modifier: Modifier::Mirror(ba_geonodes_gpu::Mirror {
+                            axes: [true, false, false],
+                            bisect: false,
+                            merge: Some(0.0001),
+                        }),
+                    },
+                ],
+                output: 1,
+            })?;
+            assert_eq!(store.head().mesh(geometry).unwrap().triangles, 4);
+        }
+        Ok(())
+    }
     #[test]
     fn modifier_stack_preserves_attributes_and_shared_geometry() {
         let material = id(1);

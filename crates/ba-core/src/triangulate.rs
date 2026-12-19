@@ -35,12 +35,29 @@ pub(super) fn triangles(
             _ => DVec2::new(x, y),
         }
     };
+    ensure!(area[axis] != 0., "degenerate polygon");
     let orientation = area[axis].signum();
     let turn =
         |a, b, c| (projected(b) - projected(a)).perp_dot(projected(c) - projected(a)) * orientation;
-    if (1..count - 1).all(|i| turn(0, i, i + 1) >= 0.) {
+    if (0..count).all(|i| turn(i, (i + 1) % count, (i + 2) % count) > 0.)
+        && (2..count).all(|i| turn(0, 1, i) > 0.)
+        && (1..count - 1).all(|i| turn(0, i, i + 1) > 0.)
+    {
         output.extend((1..count - 1).map(|i| [0, i, i + 1]));
         return Ok(());
+    }
+    // A consistent local turn alone does not exclude double winding.
+    // Reject proper crossings before clipping non-convex rings.
+    ensure!(count <= 8192, "non-convex polygon exceeds clipping budget");
+    for a in 0..count {
+        let b = (a + 1) % count;
+        for c in a + 2..count {
+            let d = (c + 1) % count;
+            ensure!(
+                !(turn(a, b, c) * turn(a, b, d) < 0. && turn(c, d, a) * turn(c, d, b) < 0.),
+                "self-intersecting polygon"
+            );
+        }
     }
     let mut ring: Vec<_> = (0..count).collect();
     let mut budget = 32_000_000usize;
@@ -60,9 +77,9 @@ pub(super) fn triangles(
             );
             budget -= n;
             if ring.iter().any(|&p| {
-                p != a
-                    && p != b
-                    && p != c
+                projected(p) != projected(a)
+                    && projected(p) != projected(b)
+                    && projected(p) != projected(c)
                     && turn(a, b, p) >= 0.
                     && turn(b, c, p) >= 0.
                     && turn(c, a, p) >= 0.
@@ -76,6 +93,10 @@ pub(super) fn triangles(
         }
         ensure!(clipped, "self-intersecting polygon");
     }
+    ensure!(
+        turn(ring[0], ring[1], ring[2]) > 0.,
+        "degenerate polygon remainder"
+    );
     output.push([ring[0], ring[1], ring[2]]);
     Ok(())
 }
@@ -83,6 +104,27 @@ pub(super) fn triangles(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn crossing_rings_and_collinear_diagonals() {
+        let mut result = Vec::new();
+        let bow = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [1., 1., 0.]];
+        assert!(triangles(4, |i| bow[i], &mut result).is_err());
+        assert!(
+            triangles(
+                5,
+                |i| {
+                    let (s, c) = (i as f32 * std::f32::consts::TAU * 0.4).sin_cos();
+                    [c, s, 0.]
+                },
+                &mut result
+            )
+            .is_err()
+        );
+        let ring = [[0., 4., 0.], [0., 0., 0.], [4., 0., 0.], [2., 2., 0.]];
+        triangles(4, |i| ring[i], &mut result).unwrap();
+        assert!(result.iter().all(|t| t.contains(&1) && t.contains(&3)));
+    }
+
     #[test]
     fn reflex_corner_does_not_fill_the_notch() {
         let mut points = [
