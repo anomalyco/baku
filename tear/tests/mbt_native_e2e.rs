@@ -735,4 +735,52 @@ mod native {
         }
         Ok(())
     }
+    #[test]
+    fn parent_edit_preserves_zero_scale_child_and_dangling_settings_are_rejected() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("hierarchy.blend");
+        triangle(&path)?;
+        let bytes = fs::read(&path)?;
+        let mut file = Blend::parse(&bytes)?;
+        let child = file.objects().find(|o| o.name == "Tri").unwrap().old;
+        let parent = file.objects().find(|o| o.name == "Light").unwrap().old;
+        let offset = file.get(child).unwrap().field("parent").unwrap().offset();
+        file.data_mut(child)?[offset..offset + 8].copy_from_slice(&parent.to_le_bytes());
+        file.set_scale(child, [0., 1., 1.])?;
+        fs::write(&path, file.as_bytes())?;
+        let mut store = SceneStore::new(Scene::default().build()?);
+        let loaded = load_blend_to_store(&path, &mut store)?;
+        for name in ["Light", "Camera"] {
+            let binding = loaded.sidecar.object_id(name).unwrap();
+            assert!(
+                store
+                    .commit(graph::CommitRequest {
+                        base_revision: loaded.revision,
+                        actor_id: "remove bound actor".into(),
+                        ops: vec![graph::SceneOp::Delete(binding)],
+                    })
+                    .is_err()
+            );
+        }
+        let mut light = store
+            .head()
+            .entity(loaded.sidecar.object_id("Light").unwrap())
+            .unwrap();
+        light.transform[3] += 2.;
+        let moved = store.commit(graph::CommitRequest {
+            base_revision: loaded.revision,
+            actor_id: "move".into(),
+            ops: vec![light.into()],
+        })?;
+        let saved = tmp.path().join("saved.blend");
+        save_store_to_blend(&store, moved.revision, &loaded.sidecar, &saved)?;
+        let actual = fs::read(saved)?;
+        let edited = Blend::parse(&actual)?;
+        assert_eq!(
+            edited.objects().find(|o| o.name == "Tri").unwrap().scale,
+            [0., 1., 1.]
+        );
+        assert_eq!(edited.data(child), file.data(child));
+        Ok(())
+    }
 }

@@ -183,6 +183,10 @@ fn light(entity: Id, l: &Light) -> graph::Light {
         options: NULL,
     }
 }
+fn world_transform(o: &Object) -> graph::Affine {
+    std::array::from_fn(|i| o.matrix_world[i % 4][i / 4])
+}
+
 fn visibility(o: &Object) -> u32 {
     let v = o.visibility;
     if v.hide_render {
@@ -312,7 +316,7 @@ fn lower(blend: &Blend<'_>, document_id: Id, namespace: Id, dir: &Path) -> Resul
         entity.visibility = visibility(&o);
         // BSG1 transforms are evaluated world matrices. Keep parent links in
         // the authoring sidecar: Cycles consumes flattened instances.
-        entity.transform = std::array::from_fn(|i| o.matrix_world[i % 4][i / 4]);
+        entity.transform = world_transform(&o);
         if matrix(entity.transform).determinant() == 0. {
             // A zero-scale helper has no renderable volume. Preserve its
             // original authored transform in the sidecar.
@@ -476,7 +480,14 @@ fn patch(s: &Snapshot, sidecar: &BlendSidecar) -> Result<Vec<u8>> {
         );
         let parent = key(b"OB", o.parent_old);
         let parent_pose = |snapshot: &Snapshot| snapshot.entity(parent).map(|e| e.transform);
-        if old.transform != entity.transform || parent_pose(s) != parent_pose(original) {
+        // Never write the non-singular display proxy into an unedited
+        // zero-scale child just because its authored parent moved.
+        if matrix(world_transform(&o)).determinant() == 0. {
+            ensure!(
+                old.transform == entity.transform,
+                "cannot edit a singular transform proxy"
+            );
+        } else if old.transform != entity.transform || parent_pose(s) != parent_pose(original) {
             let mut local = matrix(entity.transform);
             if let Some(pose) = parent_pose(s) {
                 let inv = blend.get(o.old).unwrap().floats::<16>("parentinv");
@@ -517,7 +528,7 @@ fn patch(s: &Snapshot, sidecar: &BlendSidecar) -> Result<Vec<u8>> {
         let id = key(b"OB", o.old);
         let expected = s.entity(id).unwrap().transform;
         if expected == original.entity(id).unwrap().transform
-            && matrix(std::array::from_fn(|i| o.matrix_world[i % 4][i / 4])).determinant() == 0.
+            && matrix(world_transform(&o)).determinant() == 0.
         {
             continue;
         }
