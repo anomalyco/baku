@@ -255,37 +255,61 @@ fn processes(query: ProcessQuery, handle: Device) -> Option<Vec<ProcessInfo>> {
 
 /// VRAM in MiB per process (graphics and compute) on every GPU, or None when the [`backend`]
 /// cannot measure it. A process on several GPUs, or listed as both graphics and compute, is
-/// counted once per GPU at its larger reading.
+/// counted once per GPU at its larger reading. Incomplete totals are omitted.
 pub fn process_vram_mib() -> Option<HashMap<u32, u64>> {
+    Some(
+        process_readings()?
+            .into_iter()
+            .filter_map(|(pid, mib)| mib.map(|m| (pid, m)))
+            .collect(),
+    )
+}
+
+/// An unlisted PID uses zero MiB. A listed PID can have unknown usage on WDDM.
+pub fn pid_vram_mib(pid: u32) -> Option<u64> {
+    reading(&process_readings()?, pid)
+}
+
+fn process_readings() -> Option<HashMap<u32, Option<u64>>> {
     let nvml = nvml()?;
     let mut count: c_uint = 0;
     if unsafe { (nvml.device_count)(&mut count) } != NVML_SUCCESS {
         return None;
     }
+    let devices = (0..count)
+        .filter_map(|index| device(nvml, index))
+        .map(|handle| {
+            [nvml.graphics_processes, nvml.compute_processes]
+                .into_iter()
+                .flatten()
+                .flat_map(move |query| processes(query, handle).unwrap_or_default())
+        });
+    Some(process_totals(devices))
+}
+
+fn process_totals(
+    devices: impl IntoIterator<Item = impl IntoIterator<Item = ProcessInfo>>,
+) -> HashMap<u32, Option<u64>> {
     let mut out = HashMap::new();
-    for index in 0..count {
-        let Some(handle) = device(nvml, index) else {
-            continue;
-        };
-        let mut on_device: HashMap<u32, u64> = HashMap::new();
-        for query in [nvml.graphics_processes, nvml.compute_processes]
-            .into_iter()
-            .flatten()
-        {
-            for info in processes(query, handle).unwrap_or_default() {
-                if info.used_gpu_memory == NOT_AVAILABLE {
-                    continue;
-                }
-                let mib = info.used_gpu_memory / MIB;
-                let entry = on_device.entry(info.pid).or_insert(0);
-                *entry = (*entry).max(mib);
-            }
+    for device in devices {
+        let mut on_device = HashMap::new();
+        for info in device {
+            // A usable reading from either process list covers this GPU.
+            let mib = (info.used_gpu_memory != NOT_AVAILABLE).then_some(info.used_gpu_memory / MIB);
+            let entry = on_device.entry(info.pid).or_insert(None);
+            *entry = (*entry).max(mib);
         }
         for (pid, mib) in on_device {
-            *out.entry(pid).or_insert(0) += mib;
+            // A partial sum across GPUs is not a measurement of the total.
+            let total = out.entry(pid).or_insert(Some(0));
+            *total = total.zip(mib).map(|(a, b)| a + b);
         }
     }
-    Some(out)
+    out
+}
+
+fn reading(by_pid: &HashMap<u32, Option<u64>>, pid: u32) -> Option<u64> {
+    by_pid.get(&pid).copied().unwrap_or(Some(0))
 }
 
 /// The NVIDIA driver's version string and the CUDA driver API version it provides (for example
@@ -339,6 +363,33 @@ pub fn host_pressure_mib() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_process_memory_is_not_zero() {
+        let sample = |pid, used_gpu_memory| ProcessInfo {
+            pid,
+            used_gpu_memory,
+            ..Default::default()
+        };
+        let totals = process_totals([
+            vec![
+                sample(1, NOT_AVAILABLE),
+                sample(2, NOT_AVAILABLE),
+                sample(2, 4 * MIB),
+                sample(3, 5 * MIB),
+                sample(4, 0),
+                sample(5, 2 * MIB),
+                sample(5, MIB),
+            ],
+            vec![sample(3, NOT_AVAILABLE), sample(5, 3 * MIB)],
+        ]);
+        assert_eq!(reading(&totals, 1), None);
+        assert_eq!(reading(&totals, 2), Some(4));
+        assert_eq!(reading(&totals, 3), None);
+        assert_eq!(reading(&totals, 4), Some(0));
+        assert_eq!(reading(&totals, 5), Some(5));
+        assert_eq!(reading(&totals, 6), Some(0));
+    }
 
     #[test]
     fn fit_keeps_headroom() {

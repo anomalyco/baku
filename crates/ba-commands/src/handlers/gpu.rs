@@ -256,10 +256,9 @@ pub fn expected_peak_mib() -> u64 {
     }
 }
 
-/// This process's VRAM on every GPU (MiB): 0 when NVML lists it nowhere, None without NVML.
+/// This process's VRAM on every GPU (MiB): 0 when NVML lists it nowhere, None if unavailable.
 fn own_vram_mib() -> Option<u64> {
-    ba_supervisor::vram::process_vram_mib()
-        .map(|by_pid| by_pid.get(&std::process::id()).copied().unwrap_or(0))
+    ba_supervisor::vram::pid_vram_mib(std::process::id())
 }
 
 /// While the slot is held, read this process's VRAM every [`SAMPLE_EVERY`]: raise the stored
@@ -398,7 +397,7 @@ pub fn note_release(freed_mib: Option<u64>, elapsed_ms: f64, missing_mib: u64) {
     }));
 }
 
-/// This process's VRAM (MiB): 0 when NVML lists it nowhere, None without NVML.
+/// This process's VRAM (MiB): 0 when NVML lists it nowhere, None if unavailable.
 pub fn process_vram_mib() -> Option<u64> {
     own_vram_mib()
 }
