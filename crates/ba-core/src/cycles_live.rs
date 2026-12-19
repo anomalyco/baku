@@ -460,6 +460,54 @@ impl WorkerProc {
     }
 }
 
+/// The editor retains reusable meshes after their last instance is removed.
+/// The worker accepts only bound shapes, one active camera and light actors.
+/// Project that subset on a private pin; never delete reusable data from MVCC.
+fn render_view(snapshot: &Snapshot) -> Result<std::borrow::Cow<'_, Snapshot>> {
+    use crate::scene::{entities, ids, rebuild};
+    use std::collections::HashSet;
+    let root = snapshot.root_record();
+    let camera = snapshot.render_settings().camera;
+    let active = snapshot
+        .camera(camera)
+        .map(|_| camera)
+        .or_else(|| ids(snapshot, root.cameras).next());
+    let mut actors: HashSet<_> = ids(snapshot, root.lights)
+        .filter_map(|id| snapshot.light(id).map(|l| l.entity))
+        .collect();
+    if let Some(id) = active {
+        actors.insert(snapshot.camera(id).unwrap().entity);
+    }
+    let mut used = HashSet::new();
+    let mut project = ids(snapshot, root.cameras).count() > 1;
+    for entity in entities(snapshot) {
+        project |= entity.parent != [0; 16];
+        if entity.geometry == [0; 16] {
+            project |= !actors.contains(&entity.id);
+        } else if snapshot
+            .mesh(entity.geometry)
+            .is_some_and(|m| m.triangles != 0)
+        {
+            used.insert(entity.geometry);
+        } else {
+            project = true;
+        }
+    }
+    if !project && ids(snapshot, root.geometry).count() == used.len() {
+        return Ok(std::borrow::Cow::Borrowed(snapshot));
+    }
+    let mut scene = rebuild(snapshot)?;
+    scene.cameras.retain(|id, _| Some(*id) == active);
+    scene.render.camera = active.unwrap_or_default();
+    scene.meshes.retain(|id, _| used.contains(id));
+    scene.entities.retain(|id, e| {
+        // BSG1 transforms are already world space.
+        e.parent = [0; 16];
+        actors.contains(id) || used.contains(&e.geometry)
+    });
+    let view = crate::store::retag(scene.build()?, snapshot.revision())?;
+    Ok(std::borrow::Cow::Owned(view))
+}
 struct StagedInput {
     _dir: tempfile::TempDir,
     bsg: PathBuf,
@@ -468,6 +516,7 @@ struct StagedInput {
 
 impl StagedInput {
     fn create(snapshot: &Snapshot) -> Result<Self> {
+        let snapshot = render_view(snapshot)?;
         let descriptor = snapshot.descriptor();
         let max_descriptor = 128 + 64 * MAX_SLABS;
         if descriptor.len() < 128 || descriptor.len() > max_descriptor {

@@ -602,6 +602,21 @@ mod native {
         let next = renderer.recv_timeout(timeout)?;
         assert_eq!(next.revision, receipt.revision);
         assert_ne!(frame.rgba8, next.rgba8);
+        let id = loaded.sidecar.object_id("Tri").unwrap();
+        let geometry = store.head().entity(id).unwrap().geometry;
+        let deleted = store.commit(graph::CommitRequest {
+            base_revision: receipt.revision,
+            actor_id: "remove last instance".into(),
+            ops: vec![
+                graph::SceneOp::Delete(id),
+                graph::Entity::new([91; 16]).into(),
+            ],
+        })?;
+        let empty = renderer.recv_timeout(timeout)?;
+        assert_eq!(empty.revision, deleted.revision);
+        assert_ne!(empty.rgba8, next.rgba8);
+        assert!(store.head().mesh(geometry).is_some());
+        assert!(store.head().entity([91; 16]).is_some());
         drop(renderer);
         let pids = fs::read_to_string(log)?;
         let children = pids.lines().collect::<Vec<_>>();

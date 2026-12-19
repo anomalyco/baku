@@ -262,7 +262,7 @@ impl SceneStore {
 // Scene::build always starts at zero. A no-op graph commit is the only
 // public way to retag a validated snapshot, including its lease descriptor.
 // Bound transient history while advancing; do not replay any scene edits.
-fn retag(mut snapshot: Snapshot, revision: u64) -> Result<Snapshot> {
+pub(crate) fn retag(mut snapshot: Snapshot, revision: u64) -> Result<Snapshot> {
     ensure!(
         snapshot.revision() <= revision,
         "snapshot is ahead of target revision"
