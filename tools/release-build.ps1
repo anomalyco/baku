@@ -293,7 +293,7 @@ function Test-Package([string] $Package, [string] $Version) {
 
     $kernels = [IO.Path]::Combine($Package, 'lib', '5.3', 'scripts', 'addons_core', 'cycles', 'lib')
     $kernelCount = 0
-    foreach ($pattern in @('kernel_sm_*.cubin.zst', 'kernel_compute_*.ptx.zst', 'kernel_optix*.ptx.zst')) {
+    foreach ($pattern in @('kernel_sm_*.cubin.zst', 'kernel_compute_*.ptx.zst', 'kernel_optix*.ptx.zst', 'kernel_gfx*.fatbin.zst')) {
         $found = @(Get-ChildItem -LiteralPath $kernels -Filter $pattern -File -ErrorAction SilentlyContinue)
         if ($found.Count -eq 0) {
             $bad.Add("no Cycles kernels $pattern in lib/5.3/scripts/addons_core/cycles/lib")
@@ -316,9 +316,10 @@ function Test-Package([string] $Package, [string] $Version) {
             $import = $line.Trim()
             if ($import -match '^Dump of file ' -or $import -notmatch '\.dll$') { continue }
             # Only optional GPU plugins import a display driver's API, loaded dynamically on
-            # machines with that GPU, never on CPU: OIDN's NVIDIA denoiser (the CUDA driver API)
+            # machines with that GPU, never on CPU: OIDN's CUDA and HIP denoisers
             # and the Unified Runtime's Intel Level Zero adapter (the Level Zero loader).
             if ($file.Name -eq 'OpenImageDenoise_device_cuda.dll' -and $import -eq 'nvcuda.dll') { continue }
+            if ($file.Name -eq 'OpenImageDenoise_device_hip.dll' -and $import -eq 'amdhip64_7.dll') { continue }
             if ($file.Name -match '^ur_adapter_level_zero(_v2)?\.dll$' -and $import -eq 'ze_loader.dll') { continue }
             if ($import -match '[\\/:]') {
                 $bad.Add("$($file.Name) imports a path: $import")
@@ -343,7 +344,7 @@ function Test-Package([string] $Package, [string] $Version) {
         Stop-Build ("the package is not complete, relocatable or portable:`n  " + ($first -join "`n  "))
     }
 
-    Write-Output ("Checked {0} PE files in bin/: x64, imports resolve to bin/ or Windows (optional nvcuda.dll and ze_loader.dll from GPU drivers), none absolute." -f $checked)
+    Write-Output ("Checked {0} PE files in bin/: x64, imports resolve to bin/ or Windows (optional nvcuda.dll, amdhip64_7.dll and ze_loader.dll from GPU drivers), none absolute." -f $checked)
     Write-Output ("Cycles kernels: {0} files in lib/5.3/scripts/addons_core/cycles/lib." -f $kernelCount)
     Write-Output ("No CPython: {0} PE files inspected in the package; baku.dll, usd_ms.dll and bf_intern_ktx_bridge.dll are PE images beside each other with their ABI exports; no python3*.dll import, no CPython/boost::python export, no .py/.pyc/.pyo/5.3\python/__pycache__." -f $peChecked)
     Write-Output "Vendored licenses: lib/license/ufbx-write-LICENSE.txt."
