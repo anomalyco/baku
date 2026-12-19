@@ -379,11 +379,7 @@ fn islands<'a>(ids: &'a [u32], mesh: &'a Mesh, n: usize) -> impl Iterator<Item =
     })
 }
 fn decode_mask(bytes: &[u8], expected: (u32, u32)) -> Result<GrayImage> {
-    ensure!(
-        super::dimensions(bytes)? == expected,
-        "mask dimensions must match"
-    );
-    Ok(image::load_from_memory(bytes)?.into_luma8())
+    super::decode_luma(bytes, expected)
 }
 
 pub fn project(

@@ -2,7 +2,7 @@
 //! Capture the active script roots on the actor thread before doing any work.
 use super::command_files::Files;
 use crate::{CommandContext, HandlerRegistry, file_rollback};
-use ba_imaging::texture::{self, Lighting, Mesh};
+use ba_imaging::texture::{self, Lighting, Mesh, PeriodHint, Region};
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::{
@@ -17,8 +17,9 @@ pub fn register(reg: &mut HandlerRegistry) {
 }
 
 fn invalid(message: impl ToString) -> CommandError {
-    CommandError::new(ErrorCode::ValidationError,message.to_string())
-        .with_hint("Check ba describe texture.project, texture.extract or texture.delight. In a script, set root and keep output paths inside it.")
+    CommandError::new(ErrorCode::ValidationError, message.to_string()).with_hint(
+        "Check ba describe texture.project, texture.extract or texture.delight. In a script, set root and keep output paths inside it.",
+    )
 }
 
 impl Files {
@@ -48,6 +49,87 @@ impl Files {
             out.push(dest);
         }
         Ok(out)
+    }
+}
+
+fn parse_extract_size(p: &Value) -> Result<((u32, u32), bool), CommandError> {
+    let Some(value) = p.get("size") else {
+        return Ok(((1024, 1024), false));
+    };
+    if let Some(arr) = value.as_array() {
+        if arr.len() != 2 {
+            return Err(invalid("expected size as integer or [w, h]"));
+        }
+        let w = parse_u32(&arr[0], "size[0]")?;
+        let h = parse_u32(&arr[1], "size[1]")?;
+        return Ok(((w, h), true));
+    }
+    let n = parse_u32(value, "size")?;
+    Ok(((n, n), false))
+}
+
+fn parse_period(p: &Value, tileable: bool) -> Result<PeriodHint, CommandError> {
+    let Some(value) = p.get("period") else {
+        return Ok(PeriodHint::Auto);
+    };
+    if !tileable {
+        return Err(invalid("period requires tileable: true"));
+    }
+    if value.as_str() == Some("auto") {
+        return Ok(PeriodHint::Auto);
+    }
+    if let Some(n) = value.as_f64() {
+        if !n.is_finite() || !(2.0..=4096.0).contains(&n) {
+            return Err(invalid("expected period in 2..=4096"));
+        }
+        return Ok(PeriodHint::Fixed([n, n]));
+    }
+    let arr = value
+        .as_array()
+        .filter(|a| a.len() == 2)
+        .ok_or_else(|| invalid("expected period as \"auto\", N, or [px_x, px_y]"))?;
+    let px = arr[0]
+        .as_f64()
+        .filter(|v| v.is_finite() && (2.0..=4096.0).contains(v))
+        .ok_or_else(|| invalid("expected period[0] in 2..=4096"))?;
+    let py = arr[1]
+        .as_f64()
+        .filter(|v| v.is_finite() && (2.0..=4096.0).contains(v))
+        .ok_or_else(|| invalid("expected period[1] in 2..=4096"))?;
+    Ok(PeriodHint::Fixed([px, py]))
+}
+
+fn parse_meters_per_px(p: &Value) -> Result<Option<f64>, CommandError> {
+    match (p.get("meters_per_px"), p.get("scale_points")) {
+        (Some(_), Some(_)) => Err(invalid("supply at most one of meters_per_px or scale_points")),
+        (Some(v), None) => {
+            let m = v
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or_else(|| invalid("expected positive finite meters_per_px"))?;
+            Ok(Some(m))
+        }
+        (None, Some(v)) => {
+            let a: [f64; 2] = serde_json::from_value(v["a"].clone()).map_err(invalid)?;
+            let b: [f64; 2] = serde_json::from_value(v["b"].clone()).map_err(invalid)?;
+            let meters = v["meters"]
+                .as_f64()
+                .filter(|m| m.is_finite() && *m > 0.0)
+                .ok_or_else(|| invalid("expected positive finite scale_points.meters"))?;
+            if !a.iter().chain(&b).all(|c| c.is_finite()) {
+                return Err(invalid("scale_points coordinates must be finite"));
+            }
+            let dist = (b[0] - a[0]).hypot(b[1] - a[1]);
+            if !dist.is_finite() || dist <= 1e-6 {
+                return Err(invalid("scale_points a and b must be distinct finite points"));
+            }
+            let mpp = meters / dist;
+            if !mpp.is_finite() || mpp <= 0.0 {
+                return Err(invalid("scale_points physical scale out of finite range"));
+            }
+            Ok(Some(mpp))
+        }
+        (None, None) => Ok(None),
     }
 }
 
@@ -92,31 +174,63 @@ fn run(ctx: &mut CommandContext<'_>, p: &Value, op: &str) -> Result<Value, Comma
         coverage = Some(bake.coverage);
         bake.albedo
     } else {
-        let mut img = texture::decode(&read(&input).map_err(invalid)?).map_err(invalid)?;
+        let decoded = texture::decode_oriented(&read(&input).map_err(invalid)?).map_err(invalid)?;
+        let source_size = decoded.image.dimensions();
+        result["source_size"] = json!(source_size);
+        result["exif_orientation"] = json!(decoded.exif_orientation);
+        let mut img = decoded.image;
         if op == "extract" {
-            let quad = match (p.get("box"), p.get("quad")) {
+            let region = match (p.get("box"), p.get("quad")) {
                 (Some(coords), None) => {
-                    let [x, y, r, b]: [f64; 4] =
+                    let b: [f64; 4] =
                         serde_json::from_value(coords.clone()).map_err(invalid)?;
-                    if x >= r || y >= b {
-                        return Err(invalid("invalid box"));
-                    }
-                    [[x, y], [r, y], [r, b], [x, b]]
+                    Region::Box(b)
                 }
                 (None, Some(coords)) => {
                     let [a, b, c, d, e, f, g, h]: [f64; 8] =
                         serde_json::from_value(coords.clone()).map_err(invalid)?;
-                    [[a, b], [c, d], [e, f], [g, h]]
+                    Region::Quad([[a, b], [c, d], [e, f], [g, h]])
                 }
                 _ => return Err(invalid("supply exactly one box or quad")),
             };
-            img = texture::extract(&img, quad, integer(p, "size", 1024)?).map_err(invalid)?;
-        }
-        if let Some(settings) = lighting {
-            texture::delight(&mut img, settings)
-        }
-        if tile {
-            texture::tile(&mut img)
+            let (size, explicit_rect) = parse_extract_size(p)?;
+            let keep_aspect = p["keep_aspect"] == true;
+            if keep_aspect && explicit_rect {
+                return Err(invalid("keep_aspect cannot be combined with explicit [w, h] size"));
+            }
+            let period = parse_period(p, tile)?;
+            let meters_per_px = parse_meters_per_px(p)?;
+            let (extracted, metrics) =
+                texture::extract_region(&img, region, size, keep_aspect).map_err(invalid)?;
+            if tile {
+                texture::validate_period(period, extracted.dimensions()).map_err(invalid)?;
+            }
+            img = extracted;
+            if let Some(settings) = lighting {
+                texture::delight(&mut img, settings);
+            }
+            let span_scale = if tile {
+                let tm = texture::tile_with(&mut img, period);
+                result["seam_mae"] = json!(tm.seam_mae);
+                tm.span_scale
+            } else {
+                [1.0, 1.0]
+            };
+            result["mean_srgb"] = json!(texture::mean_srgb(&img));
+            result["source_px_per_texel"] = json!([
+                metrics.source_px_per_texel[0] * span_scale[0],
+                metrics.source_px_per_texel[1] * span_scale[1]
+            ]);
+            if let Some(mpp) = meters_per_px {
+                let w_m = metrics.source_span[0] * span_scale[0] * mpp;
+                let h_m = metrics.source_span[1] * span_scale[1] * mpp;
+                if !w_m.is_finite() || w_m <= 0.0 || !h_m.is_finite() || h_m <= 0.0 {
+                    return Err(invalid("tile_size_m out of finite positive range"));
+                }
+                result["tile_size_m"] = json!([w_m, h_m]);
+            }
+        } else if let Some(settings) = lighting {
+            texture::delight(&mut img, settings);
         }
         img
     };
@@ -138,16 +252,20 @@ fn run(ctx: &mut CommandContext<'_>, p: &Value, op: &str) -> Result<Value, Comma
     Ok(result)
 }
 
-// The validator accepts integral JSON floats as well as integer literals.
-fn integer(p: &Value, key: &str, default: u32) -> Result<u32, CommandError> {
-    let Some(value) = p.get(key) else {
-        return Ok(default);
-    };
+fn parse_u32(value: &Value, key: &str) -> Result<u32, CommandError> {
     let n = value
         .as_f64()
         .filter(|n| (0.0..=u32::MAX as f64).contains(n) && n.fract() == 0.)
         .ok_or_else(|| invalid(format!("expected an integer for {key}")))?;
     Ok(n as u32)
+}
+
+// The validator accepts integral JSON floats as well as integer literals.
+fn integer(p: &Value, key: &str, default: u32) -> Result<u32, CommandError> {
+    let Some(value) = p.get(key) else {
+        return Ok(default);
+    };
+    parse_u32(value, key)
 }
 
 // Even a caught exception or an atomic:false script must leave a coherent pack.

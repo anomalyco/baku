@@ -191,4 +191,39 @@ return [clean.maps.length,tile.size[0],bake.coverage_pct];"#;
     assert!(described["params_schema"]["properties"]["session"].is_null());
     assert!(root.join("via-script/albedo.png").is_file());
     assert!(root.join("via-exec/albedo.png").is_file());
-}
+    let desc_extract = success(session.send(&["describe", "texture.extract", "--full"], ""));
+    assert!(!desc_extract.contains("coverage.png"), "{desc_extract}");
+    let desc_delight = success(session.send(&["describe", "texture.delight", "--full"], ""));
+    assert!(!desc_delight.contains("coverage.png"), "{desc_delight}");
+    let desc_project = success(session.send(&["describe", "texture.project", "--full"], ""));
+    assert!(desc_project.contains("coverage.png"), "{desc_project}");
+
+    let rect_script = r#"
+const r = await ba.texture.extract({
+    image: "photo.png",
+    out: "rect-out",
+    box: [0, 0, 11, 5],
+    size: [16, 8],
+    tileable: true,
+    period: "auto",
+    meters_per_px: 0.05
+});
+const ka = await ba.texture.extract({
+    image: "photo.png",
+    out: "ka-out",
+    box: [0, 0, 10, 5],
+    size: 20,
+    keep_aspect: true,
+    scale_points: { a: [0, 0], b: [10, 0], meters: 1.0 }
+});
+return { r, ka };"#;
+    let ext_reply: Value = serde_json::from_str(&success(session.script(&root, rect_script))).unwrap();
+    assert_eq!(ext_reply["result"]["r"]["size"], json!([16, 8]));
+    assert_eq!(ext_reply["result"]["r"]["source_size"], json!([12, 12]));
+    assert_eq!(ext_reply["result"]["r"]["exif_orientation"], json!(1));
+    assert!(ext_reply["result"]["r"]["seam_mae"].as_f64().is_some());
+    assert_eq!(ext_reply["result"]["r"]["mean_srgb"].as_array().unwrap().len(), 3);
+    assert_eq!(ext_reply["result"]["r"]["source_px_per_texel"].as_array().unwrap().len(), 2);
+    assert_eq!(ext_reply["result"]["ka"]["size"], json!([20, 10]));
+    assert!((ext_reply["result"]["ka"]["tile_size_m"][0].as_f64().unwrap() - 1.0).abs() < 1e-6);
+    assert!((ext_reply["result"]["ka"]["tile_size_m"][1].as_f64().unwrap() - 0.5).abs() < 1e-6);}
