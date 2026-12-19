@@ -1472,6 +1472,7 @@ mod tests {
                 pool: Some(Pool {
                     center: [0.; 2],
                     radii: [1.; 2],
+                    depth_m: None,
                 }),
                 depth_m: 0.0015,
                 ..Default::default()
@@ -1521,6 +1522,7 @@ mod tests {
                         pool: Some(Pool {
                             center: [0.; 2],
                             radii: [1.; 2],
+                            depth_m: None,
                         }),
                         local_depth_m,
                         ..Default::default()

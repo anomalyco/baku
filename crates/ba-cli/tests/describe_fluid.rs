@@ -21,7 +21,13 @@ fn describe_fluid_solve_aliases() {
             "pool",
             "drops",
             "textures",
+            "flow_accum",
+            "sinks",
+            "warmup_steps",
+            "total_depth_mm",
             "bake_uv",
+            "wall_splat_rivulets",
+            "object:'Wall'",
         ] {
             assert!(usage.contains(key), "{key}");
         }

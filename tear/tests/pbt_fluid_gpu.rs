@@ -2922,6 +2922,7 @@ fn p_fluid_heightfield_mass_positivity_and_rest() {
             local_depth_m: Some(0.001),
             rain: Some(Rain {
                 rate_mm_hr: 50.,
+                total_depth_mm: None,
                 drop_radius_m: 0.001,
                 seed: seed.into(),
                 start_frame: start,
@@ -3037,6 +3038,7 @@ fn p_fluid_v4_capillary_wake_and_grout() {
                 pool: Some(Pool {
                     center: [0.; 2],
                     radii: [0.093; 2],
+                    depth_m: None,
                 }),
                 grout: Some(Grout {
                     spacing: [0.36; 2],

@@ -132,6 +132,7 @@ pub struct FluidSession {
     thin_film: Option<ThinFilmSolver>,
     shallow_water_cfg: Option<ShallowWaterConfig>,
     shallow_water: Option<ShallowWaterSolver>,
+    sw_impact_applied: bool,
     last_telemetry: Option<FrameTelemetry>,
 }
 
@@ -167,6 +168,7 @@ impl FluidSession {
             thin_film: None,
             shallow_water_cfg: None,
             shallow_water: None,
+            sw_impact_applied: false,
             last_telemetry: None,
         }
     }
@@ -190,6 +192,7 @@ impl FluidSession {
         self.mesher = None;
         self.thin_film = None;
         self.shallow_water = None;
+        self.sw_impact_applied = false;
         self.colliders_dirty = true;
         self.last_telemetry = None;
         Ok(())
@@ -272,6 +275,7 @@ impl FluidSession {
         config.validate()?;
         self.shallow_water_cfg = Some(config);
         self.shallow_water = None;
+        self.sw_impact_applied = false;
         Ok(())
     }
 
@@ -315,6 +319,38 @@ impl FluidSession {
                 FluidError::InvalidState("shallow_water requires a stepped wave layer".into())
             })?
             .read_state()
+    }
+
+    /// Cumulative per-cell discharge magnitude `sum(h * |u| * dt)` in m^2.
+    pub fn shallow_water_flow_accum(&self) -> FluidResult<Vec<f32>> {
+        self.shallow_water
+            .as_ref()
+            .ok_or_else(|| {
+                FluidError::InvalidState("shallow_water requires a stepped wave layer".into())
+            })?
+            .read_flow_accum()
+    }
+
+    /// Run one fast-forward GPU warmup step on the attached shallow-water solver,
+    /// returning `true` if a step ran and `false` once warmup is complete.
+    pub fn warmup_shallow_water_step(&mut self) -> FluidResult<bool> {
+        let Some(cfg) = self.shallow_water_cfg.as_ref() else {
+            return Ok(false);
+        };
+        if cfg.warmup_steps == 0 {
+            return Ok(false);
+        }
+        let domain = self.require_domain()?.clone();
+        if self.shallow_water.is_none() {
+            let cfg = cfg.clone();
+            let ctx = self.ensure_gpu()?;
+            self.shallow_water = Some(ShallowWaterSolver::new(ctx, cfg)?);
+        }
+        if let Some(sw) = self.shallow_water.as_mut() {
+            sw.step_warmup_one(domain.frame_dt(), &self.colliders)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Validate emitters against colliders & each other (CPU-only, zero GPU work).
@@ -565,10 +601,9 @@ impl FluidSession {
                 .thin_film_cfg
                 .as_ref()
                 .is_some_and(|cfg| cfg.capillary.is_some())
-                || self
-                    .shallow_water_cfg
-                    .as_ref()
-                    .is_some_and(|cfg| cfg.capillary.is_some() || !cfg.bed.is_empty()))
+                || self.shallow_water_cfg.as_ref().is_some_and(|cfg| {
+                    cfg.capillary.is_some() || !cfg.bed.is_empty() || !cfg.sinks.is_empty()
+                }))
     }
 
     /// Sample the current frame on its final welded mesh. This temporarily
@@ -844,21 +879,27 @@ impl FluidSession {
                 && let Some(cfg) = self.shallow_water_cfg.clone()
             {
                 let ctx = self.ensure_gpu()?;
-                let mut sw = ShallowWaterSolver::new(ctx, cfg)?;
-                // Legacy one-shot impulse: only a source active now may drive it.
-                if self
-                    .shallow_water_cfg
-                    .as_ref()
-                    .is_some_and(|c| c.capillary.is_none())
-                    && let Some(first) =
-                        self.liquid_emitters.iter().find(|e| e.is_active(frame_idx))
-                    && let Some((c, r)) = emitter_bounds(&first.shape)
-                {
-                    sw.apply_impact(c[0], c[1], r.max(0.25), 0.14, [0.0, 0.0], 1.6);
-                }
-                self.shallow_water = Some(sw);
+                self.shallow_water = Some(ShallowWaterSolver::new(ctx, cfg)?);
             }
             if let Some(sw) = self.shallow_water.as_mut() {
+                while sw.warmup_remaining() > 0 {
+                    sw.step_warmup_one(domain.frame_dt(), &self.colliders)?;
+                }
+                // Legacy one-shot impulse: fire once on the first shot frame
+                // after any warmup completes so warmup never dissipates or skips it.
+                if !self.sw_impact_applied {
+                    self.sw_impact_applied = true;
+                    if self
+                        .shallow_water_cfg
+                        .as_ref()
+                        .is_some_and(|c| c.capillary.is_none())
+                        && let Some(first) =
+                            self.liquid_emitters.iter().find(|e| e.is_active(frame_idx))
+                        && let Some((c, r)) = emitter_bounds(&first.shape)
+                    {
+                        sw.apply_impact(c[0], c[1], r.max(0.25), 0.14, [0.0, 0.0], 1.6);
+                    }
+                }
                 shallow_water_tel =
                     Some(sw.step_with_colliders(domain.frame_dt(), &self.colliders)?);
             }
@@ -1093,6 +1134,7 @@ impl FluidSession {
         self.last_telemetry = None;
         self.thin_film = None;
         self.shallow_water = None;
+        self.sw_impact_applied = false;
         self.band_summary = None;
         if let Some(liquid) = self.liquid.as_mut() {
             liquid.reset()?;

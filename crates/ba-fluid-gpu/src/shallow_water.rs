@@ -57,6 +57,22 @@ pub enum Transport {
     Pinned,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+/// Street gully / drain sink removing water inside a circular footprint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sink {
+    pub center: [f32; 2],
+    pub radius_m: f32,
+    /// Optional vertical drain rate in m/s. When omitted (`None`), water
+    /// reaching the sink drains completely on each step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_m_s: Option<f32>,
+}
+
 /// Configuration for a 2D GPU shallow-water wave/wake patch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -67,6 +83,12 @@ pub struct ShallowWaterConfig {
     /// Signed row-major offsets from surface_z - base_depth_m, metres.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub bed: Vec<f32>,
+    /// Optional street gullies / drains that remove water inside their radius.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sinks: Vec<Sink>,
+    /// Fast-forward GPU steps run before frame 1 without writing intermediate outputs.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub warmup_steps: u32,
     pub resolution: [u32; 2],
     pub origin_xy: [f32; 2],
     pub size_xy: [f32; 2],
@@ -96,6 +118,8 @@ impl ShallowWaterConfig {
         Self {
             capillary: None,
             bed: vec![],
+            sinks: vec![],
+            warmup_steps: 0,
             manning_n: None,
             transport: None,
             resolution: [512, 512],
@@ -115,6 +139,8 @@ impl ShallowWaterConfig {
         Self {
             capillary: None,
             bed: vec![],
+            sinks: vec![],
+            warmup_steps: 0,
             manning_n: None,
             transport: None,
             resolution: [512, 512],
@@ -192,6 +218,29 @@ impl ShallowWaterConfig {
                     && self.bed.iter().all(|h| h.is_finite())),
             "bed needs one finite height per cell",
         );
+        check(
+            self.warmup_steps <= 2048,
+            "warmup_steps must be in 0..=2048",
+        );
+        check(
+            self.sinks.len() <= 1024,
+            "sinks supports at most 1024 sinks",
+        );
+        for (i, sink) in self.sinks.iter().enumerate() {
+            check(
+                sink.center.into_iter().all(f32::is_finite),
+                &format!("sinks[{i}].center must be finite"),
+            );
+            check(
+                (0.0001..=1000.).contains(&sink.radius_m),
+                &format!("sinks[{i}].radius_m must be in 0.0001..=1000 m"),
+            );
+            check(
+                sink.rate_m_s
+                    .is_none_or(|r| r.is_finite() && r > 0. && r <= 1000.),
+                &format!("sinks[{i}].rate_m_s must be in (0, 1000] m/s"),
+            );
+        }
         check(
             self.capillary.is_some() || self.transport != Some(Transport::Contact),
             "contact transport requires capillary",
@@ -273,6 +322,8 @@ pub struct ShallowWaterStats {
     pub substeps: u32,
     #[serde(default)]
     pub peak_cfl: f32,
+    #[serde(default)]
+    pub drained_volume_m3: f64,
 }
 
 /// GPU 2D shallow-water wave & wake solver.
@@ -289,6 +340,7 @@ pub struct ShallowWaterSolver {
     total_cells: u32,
     state_a: wgpu::Buffer,
     state_b: wgpu::Buffer,
+    accum_sink: wgpu::Buffer,
     params_buf: wgpu::Buffer,
     bg_ab: wgpu::BindGroup,
     bg_ba: wgpu::BindGroup,
@@ -302,6 +354,7 @@ pub struct ShallowWaterSolver {
     clock: wgpu::Buffer,
     front_is_a: bool,
     signal_speed: f32,
+    warmup_remaining: u32,
     // Ordinary steps cache the statistics readback for mesh exporters.
     // Rain steps leave the latest state on the GPU until render time.
     snapshot: Vec<[f32; 4]>,
@@ -365,6 +418,7 @@ impl ShallowWaterSolver {
         )?;
         let flux = make("shared shallow-water faces", bytes * 2, storage);
         let drain_buffer = make("donor draining fractions", bytes / 4, storage);
+        let accum_sink = make("shallow-water flow_accum and sinks", bytes, storage);
         let mut init_state = Vec::with_capacity(total_cells as usize);
         let mut deepest = 0.0f32;
         for i in 0..total_cells as usize {
@@ -382,8 +436,59 @@ impl ShallowWaterSolver {
             let relative = (f64::from(z) - f64::from(config.base_depth_m)) as f32;
             init_state.push([h, 0., 0., relative]);
         }
+        let mut init_aux = vec![[0.0f32; 4]; total_cells as usize];
+        if !config.sinks.is_empty() {
+            let (dx, dy) = config.cell_size();
+            let nx_usize = nx as usize;
+            let ny_usize = ny as usize;
+            for sink in &config.sinks {
+                let r2 = sink.radius_m * sink.radius_m;
+                let mut hit = false;
+                let min_x = (((sink.center[0] - sink.radius_m - config.origin_xy[0]) / dx).floor()
+                    as isize)
+                    .clamp(0, nx_usize as isize) as usize;
+                let max_x = (((sink.center[0] + sink.radius_m - config.origin_xy[0]) / dx).ceil()
+                    as isize)
+                    .clamp(0, nx_usize as isize) as usize;
+                let min_y = (((sink.center[1] - sink.radius_m - config.origin_xy[1]) / dy).floor()
+                    as isize)
+                    .clamp(0, ny_usize as isize) as usize;
+                let max_y = (((sink.center[1] + sink.radius_m - config.origin_xy[1]) / dy).ceil()
+                    as isize)
+                    .clamp(0, ny_usize as isize) as usize;
+                let apply_sink = |slot: &mut f32| match sink.rate_m_s {
+                    None => *slot = -1.0,
+                    Some(rate) if *slot >= 0.0 => *slot += rate,
+                    Some(_) => {}
+                };
+                for y in min_y..max_y {
+                    let cy = config.origin_xy[1] + (y as f32 + 0.5) * dy - sink.center[1];
+                    for x in min_x..max_x {
+                        let cx = config.origin_xy[0] + (x as f32 + 0.5) * dx - sink.center[0];
+                        if cx * cx + cy * cy <= r2 {
+                            apply_sink(&mut init_aux[x + y * nx_usize][0]);
+                            hit = true;
+                        }
+                    }
+                }
+                if !hit {
+                    let fx = (sink.center[0] - config.origin_xy[0]) / dx;
+                    let fy = (sink.center[1] - config.origin_xy[1]) / dy;
+                    if fx >= 0.0
+                        && fy >= 0.0
+                        && fx < nx as f32
+                        && fy < ny as f32
+                    {
+                        let ix = (fx.floor() as usize).min(nx_usize - 1);
+                        let iy = (fy.floor() as usize).min(ny_usize - 1);
+                        apply_sink(&mut init_aux[ix + iy * nx_usize][0]);
+                    }
+                }
+            }
+        }
         ctx.queue.write_buffer(&state_a, 0, cast_slice(&init_state));
         ctx.queue.write_buffer(&state_b, 0, cast_slice(&init_state));
+        ctx.queue.write_buffer(&accum_sink, 0, cast_slice(&init_aux));
 
         let rw = wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Storage { read_only: false },
@@ -419,6 +524,7 @@ impl ShallowWaterSolver {
                 crate::capillary::storage(4, false),
                 crate::capillary::storage(5, false),
                 crate::capillary::storage(6, false),
+                crate::capillary::storage(7, false),
             ],
         });
 
@@ -500,14 +606,17 @@ impl ShallowWaterSolver {
                     crate::capillary::entry(4, &flux),
                     crate::capillary::entry(5, &drain_buffer),
                     crate::capillary::entry(6, &clock),
+                    crate::capillary::entry(7, &accum_sink),
                 ],
             })
         };
         let bg_ab = make_bg(&state_a, &state_b);
         let bg_ba = make_bg(&state_b, &state_a);
+        let warmup_remaining = config.warmup_steps;
 
         Ok(Self {
             signal_speed: (config.gravity * deepest).sqrt(),
+            warmup_remaining,
             snapshot: init_state,
             sheet,
             pinned_drive,
@@ -521,6 +630,7 @@ impl ShallowWaterSolver {
             total_cells,
             state_a,
             state_b,
+            accum_sink,
             params_buf,
             bg_ab,
             bg_ba,
@@ -550,6 +660,12 @@ impl ShallowWaterSolver {
         // The initial state and the last complete frame are already resident
         // on the host. Normalize the *discrete*, clipped rim by what we can
         // actually remove. In particular an empty domain stays empty.
+        if self.snapshot_dirty
+            && let Ok(live) = self.read_front()
+        {
+            self.snapshot = live;
+            self.snapshot_dirty = false;
+        }
         let (dx, dy) = self.config.cell_size();
         let state = &mut self.snapshot;
         let radius = radius_m.max(dx.max(dy));
@@ -637,7 +753,7 @@ impl ShallowWaterSolver {
         timing: Option<[wgpu::ComputePassDescriptor<'_>; 2]>,
     ) -> FluidResult<()> {
         let Some(drive) = &self.pinned_drive else {
-            self.advance(dt, Forcing::Rain, timing)?;
+            self.advance(dt, Forcing::Rain, timing, None)?;
             return Ok(());
         };
         // The basin is at hydrostatic rest and overflow drains immediately.
@@ -649,6 +765,7 @@ impl ShallowWaterSolver {
             dt,
             1,
             Forcing::Rain,
+            None,
         )?;
         let [impacts, waves] = timing.unwrap_or_default();
         let device = &self.ctx.device;
@@ -683,6 +800,7 @@ impl ShallowWaterSolver {
         frame_dt: f32,
         forcing: Forcing<'_>,
         timing: Option<[wgpu::ComputePassDescriptor<'_>; 2]>,
+        driver_frame: Option<u32>,
     ) -> FluidResult<StepClock> {
         let [bulk, waves] = timing.unwrap_or_default();
         let (dx, dy) = self.config.cell_size();
@@ -705,7 +823,7 @@ impl ShallowWaterSolver {
         let estimate = (frame_dt * self.signal_speed / (0.34 * dx.min(dy))).ceil() as u32;
         let batch = self.config.substeps_per_frame.max(estimate.min(256));
         self.sheet
-            .prepare(&self.ctx, cap, frame_dt, batch, forcing)?;
+            .prepare(&self.ctx, cap, frame_dt, batch, forcing, driver_frame)?;
         let params = GpuShallowWaterParams {
             dims: [
                 self.nx,
@@ -821,13 +939,47 @@ impl ShallowWaterSolver {
         self.ctx.read_buffer_typed(front, self.total_cells as usize)
     }
 
+    /// Remaining fast-forward GPU warmup steps before frame 1.
+    pub fn warmup_remaining(&self) -> u32 {
+        self.warmup_remaining
+    }
+
+    /// Run one fast-forward GPU warmup step without reading back the full state.
+    pub(crate) fn step_warmup_one(
+        &mut self,
+        frame_dt: f32,
+        colliders: &[crate::collider::Collider],
+    ) -> FluidResult<bool> {
+        if self.warmup_remaining == 0 {
+            return Ok(false);
+        }
+        let (dx, dy) = self.config.cell_size();
+        // Hold any keyed capillary.driver at its rest pose (frame 0) during warmup
+        // so its shot trajectory stays aligned with FluidSession's frame clock.
+        let clock = self.advance(frame_dt, Forcing::Scene(colliders), None, Some(0))?;
+        if clock.steps > 0 && frame_dt > 0.0 && clock.peak_cfl.is_finite() {
+            let inferred = clock.peak_cfl * dx.min(dy) * (clock.steps as f32) / frame_dt;
+            if inferred.is_finite() {
+                self.signal_speed = inferred;
+            }
+        }
+        self.warmup_remaining -= 1;
+        Ok(true)
+    }
+
     pub(crate) fn step_with_colliders(
         &mut self,
         frame_dt: f32,
         colliders: &[crate::collider::Collider],
     ) -> FluidResult<ShallowWaterStats> {
         let started = Instant::now();
-        let clock = self.advance(frame_dt, Forcing::Scene(colliders), None)?;
+        while self.warmup_remaining > 0 {
+            self.step_warmup_one(frame_dt, colliders)?;
+        }
+        let driver_frame = (self.config.warmup_steps > 0).then(|| {
+            self.sheet.frame().saturating_sub(self.config.warmup_steps) + 1
+        });
+        let clock = self.advance(frame_dt, Forcing::Scene(colliders), None, driver_frame)?;
         let state = self.read_front()?;
         let (dx, dy) = self.config.cell_size();
         let contact = self.config.staggered();
@@ -854,6 +1006,11 @@ impl ShallowWaterSolver {
                 max_amp = max_amp.max((s[0] + s[3]).abs());
             }
         }
+        let drained_volume_m3 = if self.config.sinks.is_empty() {
+            0.0
+        } else {
+            self.read_drained_volume_m3()?
+        };
 
         self.snapshot = state;
         self.snapshot_dirty = false;
@@ -863,6 +1020,7 @@ impl ShallowWaterSolver {
             total_volume_m3: total_vol,
             max_wave_amplitude_m: max_amp,
             step_ms: started.elapsed().as_secs_f64() * 1000.0,
+            drained_volume_m3,
         })
     }
 
@@ -876,6 +1034,24 @@ impl ShallowWaterSolver {
             cell[3] = (f64::from(cell[3]) + f64::from(self.config.surface_z)) as f32;
         }
         Ok(cells)
+    }
+
+    /// Cumulative per-cell discharge magnitude `sum(h * |u| * dt)` in m^2.
+    pub fn read_flow_accum(&self) -> FluidResult<Vec<f32>> {
+        let aux = self
+            .ctx
+            .read_buffer_typed::<[f32; 4]>(&self.accum_sink, self.total_cells as usize)?;
+        Ok(aux.into_iter().map(|a| a[1].max(0.0)).collect())
+    }
+
+    /// Cumulative volume removed by all configured sinks (m^3).
+    pub fn read_drained_volume_m3(&self) -> FluidResult<f64> {
+        let aux = self
+            .ctx
+            .read_buffer_typed::<[f32; 4]>(&self.accum_sink, self.total_cells as usize)?;
+        let (dx, dy) = self.config.cell_size();
+        let area = f64::from(dx) * f64::from(dy);
+        Ok(aux.iter().map(|a| f64::from(a[2].max(0.0)) * area).sum())
     }
 
     /// Independent displacement, vertical velocity, crest foam and bed offset.
@@ -1034,6 +1210,7 @@ mod tests {
             capillary: Some(crate::capillary::CapillaryConfig {
                 rain: Some(crate::capillary::Rain {
                     rate_mm_hr: 1.,
+                    total_depth_mm: None,
                     drop_radius_m: 1.,
                     seed: 8,
                     start_frame: 1,
@@ -1345,6 +1522,7 @@ mod tests {
             pool: Some(crate::capillary::Pool {
                 center: [1.28, 0.16],
                 radii: [200., 200.],
+                depth_m: None,
             }),
             ..Default::default()
         });
@@ -1391,6 +1569,7 @@ mod tests {
                     .to_vec(),
                 rain: Some(Rain {
                     rate_mm_hr: 90.,
+                    total_depth_mm: None,
                     drop_radius_m: 0.001,
                     seed,
                     start_frame: 2,
@@ -1468,5 +1647,387 @@ mod tests {
     fn default_shallow_water_presets_validate() {
         assert!(ShallowWaterConfig::lake_splash().validate().is_ok());
         assert!(ShallowWaterConfig::swamp_plunge().validate().is_ok());
+    }
+
+    #[test]
+    fn dry_slope_plus_localized_pool_flows_downhill_and_conserves_mass() {
+        use crate::capillary::{CapillaryConfig, Pool};
+        if !crate::gpu_context::gpu_available() {
+            return;
+        }
+        let ctx = GpuContext::acquire().unwrap();
+        let nx = 128usize;
+        let ny = 16usize;
+        let dx = 0.02f32;
+        let mut cfg = ShallowWaterConfig {
+            resolution: [nx as u32, ny as u32],
+            origin_xy: [0.0, 0.0],
+            size_xy: [nx as f32 * dx, ny as f32 * dx],
+            surface_z: 0.0,
+            base_depth_m: 0.0,
+            drag_rate: 0.0,
+            sponge_border: false,
+            // 3% downward slope in +X
+            bed: (0..nx * ny)
+                .map(|i| -0.03 * (i % nx) as f32 * dx)
+                .collect(),
+            capillary: Some(CapillaryConfig {
+                local_depth_m: Some(0.0),
+                pool: Some(Pool {
+                    center: [0.40, 0.16],
+                    radii: [0.22, 0.10],
+                    depth_m: Some(0.05),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        cfg.manning_n = Some(0.013);
+        let mut sw = ShallowWaterSolver::new(ctx, cfg).unwrap();
+        let init = sw.read_state().unwrap();
+        // Outside pool must start strictly dry; inside pool center must be ~0.05 m.
+        assert_eq!(init[8 * nx + 100][0], 0.0);
+        assert!((init[8 * nx + 20][0] - 0.05).abs() < 1e-4);
+        let area = f64::from(dx) * f64::from(dx);
+        let initial_vol: f64 = init.iter().map(|s| f64::from(s[0]) * area).sum();
+        assert!(initial_vol > 1e-4);
+
+        let centroid_x = |cells: &[[f32; 4]]| -> f64 {
+            let (mut num, mut den) = (0.0f64, 0.0f64);
+            for (i, s) in cells.iter().enumerate() {
+                let x = ((i % nx) as f64 + 0.5) * f64::from(dx);
+                let h = f64::from(s[0]);
+                num += x * h;
+                den += h;
+            }
+            num / den
+        };
+        let x0 = centroid_x(&init);
+        let mut prev_x = x0;
+        for _ in 0..36 {
+            let stats = sw.step_frame(1.0 / 24.0).unwrap();
+            assert!(
+                (stats.total_volume_m3 / initial_vol - 1.0).abs() < 2e-4,
+                "mass drift: {} vs {}",
+                stats.total_volume_m3,
+                initial_vol
+            );
+            let state = sw.read_state().unwrap();
+            assert!(state.iter().all(|s| s[0] >= 0.0 && s[0].is_finite()));
+            let cx = centroid_x(&state);
+            assert!(cx >= prev_x - 1e-5, "centroid moved uphill: {cx} < {prev_x}");
+            prev_x = cx;
+        }
+        assert!(
+            prev_x > x0 + 0.25,
+            "localized pool failed to flow downhill: x0={x0}, final={prev_x}"
+        );
+        let accum = sw.read_flow_accum().unwrap();
+        assert!(accum.iter().all(|&v| v >= 0.0 && v.is_finite()));
+        let downhill_accum: f32 = (30..80).map(|x| accum[8 * nx + x]).sum();
+        assert!(downhill_accum > 1e-3, "expected nonzero downhill flow_accum");
+    }
+
+    #[test]
+    fn pool_radii_large_sheets_and_range_consistency() {
+        use crate::capillary::{CapillaryConfig, Pool};
+        if !crate::gpu_context::gpu_available() {
+            return;
+        }
+        let ctx = GpuContext::acquire().unwrap();
+        // Bob's 153.6 x 22.2 m sheet with 119.99, 120.0, and 1000.0 m radii,
+        // plus a 320 x 320 m sheet with 150.0 m radius.
+        for (size_xy, res, center, radii) in [
+            ([153.6f32, 22.2], [128u32, 32], [76.8f32, 11.1], [119.99f32, 20.0]),
+            ([153.6, 22.2], [128, 32], [76.8, 11.1], [120.0, 20.0]),
+            ([153.6, 22.2], [128, 32], [76.8, 11.1], [120.0, 120.0]),
+            ([153.6, 22.2], [128, 32], [76.8, 11.1], [1000.0, 1000.0]),
+            ([320.0, 320.0], [64, 64], [160.0, 160.0], [150.0, 150.0]),
+        ] {
+            let cfg = ShallowWaterConfig {
+                resolution: res,
+                origin_xy: [0.0, 0.0],
+                size_xy,
+                surface_z: 0.0,
+                base_depth_m: 0.0,
+                sponge_border: false,
+                capillary: Some(CapillaryConfig {
+                    local_depth_m: Some(0.0),
+                    pool: Some(Pool {
+                        center,
+                        radii,
+                        depth_m: Some(0.005),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut sw = ShallowWaterSolver::new(ctx.clone(), cfg).unwrap();
+            let stats = sw.step_frame(1.0 / 24.0).unwrap();
+            assert!(stats.total_volume_m3 > 0.0 && stats.total_volume_m3.is_finite());
+        }
+        // Out-of-range radii report the exact documented range.
+        for bad in [[0.00005, 1.0], [1000.01, 1.0], [f32::NAN, 1.0]] {
+            let cfg = ShallowWaterConfig {
+                resolution: [16, 16],
+                capillary: Some(CapillaryConfig {
+                    pool: Some(Pool {
+                        center: [0.0, 0.0],
+                        radii: bad,
+                        depth_m: Some(0.005),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains("pool.radii must be in 0.0001..=1000 m"), "{err}");
+        }
+    }
+
+    #[test]
+    fn sinks_drain_monotonically_with_exact_mass_accounting() {
+        use crate::capillary::CapillaryConfig;
+        if !crate::gpu_context::gpu_available() {
+            return;
+        }
+        let ctx = GpuContext::acquire().unwrap();
+        for (rate_m_s, transport) in [
+            (None, None),
+            (Some(0.05), None),
+            (None, Some(Transport::Contact)),
+            (Some(0.05), Some(Transport::Contact)),
+        ] {
+            let nx = 32usize;
+            let ny = 16usize;
+            let dx = 0.05f32;
+            let cfg = ShallowWaterConfig {
+                resolution: [nx as u32, ny as u32],
+                origin_xy: [0.0, 0.0],
+                size_xy: [nx as f32 * dx, ny as f32 * dx],
+                surface_z: 0.0,
+                base_depth_m: 0.0,
+                drag_rate: 0.0,
+                sponge_border: false,
+                transport,
+                bed: (0..nx * ny)
+                    .map(|i| -0.02 * (i % nx) as f32 * dx)
+                    .collect(),
+                sinks: vec![Sink {
+                    center: [1.35, 0.40],
+                    radius_m: 0.12,
+                    rate_m_s,
+                }],
+                capillary: Some(CapillaryConfig {
+                    local_depth_m: Some(0.01),
+                    yield_pa: 0.0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let area = f64::from(dx) * f64::from(dx);
+            let initial_vol = (nx * ny) as f64 * area * 0.01;
+            let mut sw = ShallowWaterSolver::new(ctx.clone(), cfg).unwrap();
+            let mut prev_vol = initial_vol;
+            let mut prev_drained = 0.0f64;
+            for _ in 0..16 {
+                let stats = sw.step_frame(1.0 / 24.0).unwrap();
+                assert!(
+                    stats.total_volume_m3 <= prev_vol + 1e-7,
+                    "volume increased with sink: {} > {}",
+                    stats.total_volume_m3,
+                    prev_vol
+                );
+                assert!(
+                    stats.drained_volume_m3 >= prev_drained - 1e-9,
+                    "drained volume decreased"
+                );
+                let accounted = stats.total_volume_m3 + stats.drained_volume_m3;
+                assert!(
+                    (accounted / initial_vol - 1.0).abs() < 5e-4,
+                    "mass balance mismatch (rate={rate_m_s:?}, transport={transport:?}): rem={} + drained={} != init={}",
+                    stats.total_volume_m3,
+                    stats.drained_volume_m3,
+                    initial_vol
+                );
+                let cells = sw.read_state().unwrap();
+                assert!(cells.iter().all(|s| s[0] >= 0.0 && s[0].is_finite()));
+                if rate_m_s.is_none() {
+                    // Instant sink center cell must be empty after every step.
+                    let idx = 8 * nx + 27;
+                    assert_eq!(cells[idx][0], 0.0);
+                }
+                prev_vol = stats.total_volume_m3;
+                prev_drained = stats.drained_volume_m3;
+            }
+            assert!(
+                prev_drained > 0.05 * initial_vol,
+                "sink drained too little (rate={rate_m_s:?}, transport={transport:?}): {prev_drained}"
+            );
+        }
+    }
+
+    #[test]
+    fn flow_accum_peaks_along_downhill_gutter_channel() {
+        use crate::capillary::{CapillaryConfig, Rain};
+        if !crate::gpu_context::gpu_available() {
+            return;
+        }
+        let ctx = GpuContext::acquire().unwrap();
+        let nx = 64usize;
+        let ny = 32usize;
+        let dx = 0.05f32;
+        // Downhill slope in +X with a V-shaped crown dipping into a center gutter at y = 16.
+        let bed: Vec<f32> = (0..nx * ny)
+            .map(|i| {
+                let x = (i % nx) as f32 * dx;
+                let y = (i / nx) as f32 - 15.5;
+                -0.04 * x + 0.008 * y.abs()
+            })
+            .collect();
+        let cfg = ShallowWaterConfig {
+            resolution: [nx as u32, ny as u32],
+            origin_xy: [0.0, 0.0],
+            size_xy: [nx as f32 * dx, ny as f32 * dx],
+            surface_z: 0.0,
+            base_depth_m: 0.0,
+            drag_rate: 0.0,
+            sponge_border: false,
+            bed,
+            capillary: Some(CapillaryConfig {
+                local_depth_m: Some(0.0),
+                rain: Some(Rain {
+                    rate_mm_hr: 0.0,
+                    total_depth_mm: Some(4.0),
+                    drop_radius_m: 0.002,
+                    seed: 7,
+                    start_frame: 1,
+                    end_frame: 16,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut sw = ShallowWaterSolver::new(ctx, cfg).unwrap();
+        let mut prev_sum = 0.0f64;
+        for _ in 0..24 {
+            sw.step_frame(1.0 / 24.0).unwrap();
+            let accum = sw.read_flow_accum().unwrap();
+            assert!(accum.iter().all(|&v| v >= 0.0 && v.is_finite()));
+            let sum: f64 = accum.iter().map(|&v| f64::from(v)).sum();
+            assert!(sum >= prev_sum - 1e-6);
+            prev_sum = sum;
+        }
+        let accum = sw.read_flow_accum().unwrap();
+        let gutter_mean: f64 = (nx / 2..nx - 2)
+            .map(|x| f64::from(accum[15 * nx + x] + accum[16 * nx + x]) * 0.5)
+            .sum::<f64>()
+            / (nx / 2 - 2) as f64;
+        let margin_mean: f64 = (nx / 2..nx - 2)
+            .map(|x| f64::from(accum[2 * nx + x] + accum[(ny - 3) * nx + x]) * 0.5)
+            .sum::<f64>()
+            / (nx / 2 - 2) as f64;
+        assert!(
+            gutter_mean > margin_mean * 2.0,
+            "expected flow_accum to peak along gutter channel: gutter={gutter_mean}, margin={margin_mean}"
+        );
+    }
+
+    #[test]
+    fn warmup_steps_and_total_depth_mm_settle_rainstorm() {
+        use crate::capillary::{CapillaryConfig, Rain};
+        if !crate::gpu_context::gpu_available() {
+            return;
+        }
+        let ctx = GpuContext::acquire().unwrap();
+        let nx = 64usize;
+        let ny = 16usize;
+        let dx = 0.05f32;
+        let cfg = ShallowWaterConfig {
+            resolution: [nx as u32, ny as u32],
+            origin_xy: [0.0, 0.0],
+            size_xy: [nx as f32 * dx, ny as f32 * dx],
+            surface_z: 0.0,
+            base_depth_m: 0.0,
+            drag_rate: 0.0,
+            sponge_border: false,
+            warmup_steps: 36,
+            bed: (0..nx * ny)
+                .map(|i| -0.03 * (i % nx) as f32 * dx)
+                .collect(),
+            capillary: Some(CapillaryConfig {
+                local_depth_m: Some(0.0),
+                rain: Some(Rain {
+                    rate_mm_hr: 0.0,
+                    total_depth_mm: Some(5.0),
+                    drop_radius_m: 0.002,
+                    seed: 42,
+                    start_frame: 1,
+                    end_frame: 24,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let area = f64::from(nx as f32 * dx) * f64::from(ny as f32 * dx);
+        let expected_vol = 0.005 * area;
+        let mut sw = ShallowWaterSolver::new(ctx.clone(), cfg).unwrap();
+        assert_eq!(sw.warmup_remaining(), 36);
+        let stats = sw.step_frame(1.0 / 24.0).unwrap();
+        assert_eq!(sw.warmup_remaining(), 0);
+        assert!(
+            (stats.total_volume_m3 / expected_vol - 1.0).abs() < 1e-3,
+            "total_depth_mm volume mismatch: {} vs {}",
+            stats.total_volume_m3,
+            expected_vol
+        );
+        let cells = sw.read_state().unwrap();
+        let uphill_mean: f64 = (0..ny)
+            .map(|y| (0..8).map(|x| f64::from(cells[y * nx + x][0])).sum::<f64>())
+            .sum::<f64>()
+            / (8 * ny) as f64;
+        let downhill_mean: f64 = (0..ny)
+            .map(|y| (nx - 8..nx).map(|x| f64::from(cells[y * nx + x][0])).sum::<f64>())
+            .sum::<f64>()
+            / (8 * ny) as f64;
+        assert!(
+            downhill_mean > uphill_mean * 1.5,
+            "warmup did not settle storm downhill: uphill={uphill_mean}, downhill={downhill_mean}"
+        );
+        let accum = sw.read_flow_accum().unwrap();
+        assert!(accum.iter().copied().fold(0.0f32, f32::max) > 1e-4);
+
+        // Also test heavy storm uniform-deposit path (volume/sphere > 16384).
+        let big_cfg = ShallowWaterConfig {
+            resolution: [32, 32],
+            origin_xy: [0.0, 0.0],
+            size_xy: [50.0, 50.0],
+            surface_z: 0.0,
+            base_depth_m: 0.0,
+            sponge_border: false,
+            warmup_steps: 4,
+            capillary: Some(CapillaryConfig {
+                local_depth_m: Some(0.0),
+                rain: Some(Rain {
+                    rate_mm_hr: 0.0,
+                    total_depth_mm: Some(20.0),
+                    drop_radius_m: 0.002,
+                    seed: 1,
+                    start_frame: 1,
+                    end_frame: 4,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut big = ShallowWaterSolver::new(ctx, big_cfg).unwrap();
+        let big_stats = big.step_frame(1.0 / 24.0).unwrap();
+        let big_expected = 0.020 * 50.0 * 50.0;
+        assert!(
+            (big_stats.total_volume_m3 / big_expected - 1.0).abs() < 1e-3,
+            "heavy storm volume mismatch: {} vs {}",
+            big_stats.total_volume_m3,
+            big_expected
+        );
     }
 }

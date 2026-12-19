@@ -512,6 +512,7 @@ impl ThinFilmSolver {
             frame_dt,
             substeps,
             forcing,
+            None,
         )?;
         if !frame_dt.is_finite() || frame_dt <= 0.0 {
             return Err(FluidError::InvalidConfig(

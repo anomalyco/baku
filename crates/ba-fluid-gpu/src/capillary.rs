@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 pub struct Pool {
     pub center: [f32; 2],
     pub radii: [f32; 2],
+    /// Optional local depth (m) added inside the pool ellipse on top of
+    /// `local_depth_m` (0 starts dry outside the pool).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_m: Option<f32>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,27 +40,49 @@ pub struct Drop {
     #[serde(default)]
     pub volume_ml: f32,
 }
+fn default_drop_radius_m() -> f32 {
+    0.002
+}
+fn default_rain_frame() -> u32 {
+    1
+}
+
 /// Inclusive solver frames including preroll; SI drop radius.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rain {
+    #[serde(default)]
     pub rate_mm_hr: f32,
+    /// Optional total rainfall depth (mm) distributed evenly across
+    /// `start_frame..=end_frame`. Mutually exclusive with a nonzero `rate_mm_hr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_depth_mm: Option<f32>,
+    #[serde(default = "default_drop_radius_m")]
     pub drop_radius_m: f32,
+    #[serde(default)]
     pub seed: u64,
+    #[serde(default = "default_rain_frame")]
     pub start_frame: u32,
+    #[serde(default = "default_rain_frame")]
     pub end_frame: u32,
 }
 impl Rain {
     fn deposit(&self, grid: Grid, frame: u32, dt: f32, target: &mut [[f32; 4]]) -> FluidResult<()> {
         let (dx, dy) = grid.pitch;
         let extent = Vec2::new(dx * grid.dims[0] as f32, dy * grid.dims[1] as f32);
-        let volume = self.rate_mm_hr * dt / 3_600_000. * extent.x * extent.y;
+        let (volume, uniform_depth) = if let Some(total_mm) = self.total_depth_mm {
+            let span = f64::from(self.end_frame - self.start_frame + 1);
+            let depth_m = (f64::from(total_mm) / 1000.0) / span;
+            let vol = (depth_m * f64::from(extent.x) * f64::from(extent.y)) as f32;
+            (vol, Some(depth_m as f32))
+        } else {
+            (self.rate_mm_hr * dt / 3_600_000. * extent.x * extent.y, None)
+        };
         // Super-drops bound the work for mist. Preserve the integrated
         // frame volume even for clipped impacts and very light rain.
         let r = self.drop_radius_m;
         let sphere = 4. * std::f32::consts::PI / 3. * r.powi(3);
         let samples = (extent.x * extent.y / r.max(dx.max(dy)).powi(2)).ceil() as usize;
-        let n = ((volume / sphere).ceil() as usize).clamp(2, samples.clamp(2, 16384));
         let mut seed = self.seed ^ (u64::from(frame) << 32);
         let mut uniform = || {
             seed = seed.wrapping_add(0x9e3779b97f4a7c15);
@@ -65,6 +91,24 @@ impl Rain {
             z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
             ((z ^ (z >> 31)) >> 40) as f32 / 16777216.
         };
+        // Heavy fast-forward storm steps (`total_depth_mm`) can represent tens of
+        // thousands of physical drops per step. Deposit the exact uniform depth
+        // directly so large grids stay smooth and conserve volume to machine
+        // precision, then add zero-mass ripple kicks.
+        if let Some(depth_m) = uniform_depth
+            && volume / sphere > 16384.0
+        {
+            for cell in target.iter_mut() {
+                cell[0] += depth_m;
+            }
+            let kicks = samples.clamp(2, 512);
+            for _ in 0..kicks {
+                let center = Vec2::from(grid.origin) + extent * Vec2::new(uniform(), uniform());
+                grid.splat(target, center, r, 0.0, -0.05)?;
+            }
+            return Ok(());
+        }
+        let n = ((volume / sphere).ceil() as usize).clamp(2, samples.clamp(2, 16384));
         for _ in 0..n {
             let center = Vec2::from(grid.origin) + extent * Vec2::new(uniform(), uniform());
             let represented = volume / n as f32;
@@ -152,6 +196,10 @@ impl CapillaryConfig {
                 p.radii.into_iter().all(|r| (0.0001..=1000.).contains(&r)),
                 "pool.radii must be in 0.0001..=1000 m",
             );
+            check(
+                p.depth_m.is_none_or(|h| h.is_finite() && h >= 0.),
+                "pool.depth_m must be finite and nonnegative",
+            );
         }
         if let Some(g) = &self.grout {
             check(
@@ -198,10 +246,21 @@ impl CapillaryConfig {
             last = drop.frame;
         }
         if let Some(r) = &self.rain {
-            check(
-                r.rate_mm_hr.is_finite() && r.rate_mm_hr > 0.,
-                "rain.rate_mm_hr must be finite and positive",
-            );
+            if let Some(total_mm) = r.total_depth_mm {
+                check(
+                    r.rate_mm_hr == 0.,
+                    "rain.total_depth_mm conflicts with rate_mm_hr",
+                );
+                check(
+                    total_mm.is_finite() && total_mm > 0. && total_mm <= 5000.,
+                    "rain.total_depth_mm must be in (0, 5000] mm",
+                );
+            } else {
+                check(
+                    r.rate_mm_hr.is_finite() && r.rate_mm_hr > 0.,
+                    "rain.rate_mm_hr must be finite and positive",
+                );
+            }
             check(
                 (0.00001..=10.).contains(&r.drop_radius_m),
                 "rain.drop_radius_m must be in 0.00001..=10",
@@ -254,7 +313,8 @@ impl CapillaryConfig {
 
     pub(crate) fn head_filled_pool(&self, layer_bed: &[f32]) -> bool {
         let has_bed = !self.bed.is_empty() || !layer_bed.is_empty();
-        self.pool.is_some() && has_bed && self.local_fill(has_bed).is_none()
+        let has_pool_depth = self.pool.as_ref().is_some_and(|p| p.depth_m.is_some());
+        self.pool.is_some() && has_bed && !has_pool_depth && self.local_fill(has_bed).is_none()
     }
 
     pub(crate) fn fill(&self, p: Vec2, head: f32, bed: f32) -> f32 {
@@ -265,6 +325,9 @@ impl CapillaryConfig {
         } else {
             1.0
         };
+        if let Some(pool_depth) = self.pool.as_ref().and_then(|pool| pool.depth_m) {
+            return self.local_depth_m.unwrap_or(0.) + wet * pool_depth;
+        }
         wet * self
             .local_fill(!self.bed.is_empty())
             .unwrap_or_else(|| (head - bed).max(0.))
@@ -566,6 +629,7 @@ impl Sheet {
         dt: f32,
         substeps: u32,
         forcing: Forcing<'_>,
+        driver_frame: Option<u32>,
     ) -> FluidResult<()> {
         // Only pose zero consumes a deposit. A rain receiver must not
         // overwrite the GPU payload with scene drops or a moving driver.
@@ -647,7 +711,8 @@ impl Sheet {
                     "capillary.driver must be a Box".into(),
                 ));
             };
-            let pose = c.pose(frame.into(), dt);
+            let pose_time = f64::from(driver_frame.unwrap_or(frame));
+            let pose = c.pose(pose_time, dt);
             let u0 = Vec3::from(w.chart.u).normalize();
             let v0 = Vec3::from(w.chart.v).normalize();
             let local = glam::Mat3::from_cols(u0, v0, u0.cross(v0)).transpose();
@@ -724,6 +789,11 @@ impl Sheet {
             }
         }
     }
+    /// Completed solver steps recorded on the capillary sheet (including warmup).
+    pub(crate) fn frame(&self) -> u32 {
+        self.waves.as_ref().map_or(0, |w| w.frame)
+    }
+
     /// A pinned receiver samples the live time level without a host round trip.
     pub(crate) fn wave_front(&self) -> FluidResult<&wgpu::Buffer> {
         self.waves
@@ -891,6 +961,7 @@ fn pool_masks_head_unless_filled_locally() {
         pool: Some(Pool {
             center: [0.; 2],
             radii: [1.; 2],
+            depth_m: None,
         }),
         bed: vec![-0.003, 0.04],
         ..Default::default()

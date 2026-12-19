@@ -275,6 +275,7 @@ struct BakeUv {
     format: DataFormat,
     collider: Option<String>,
     object: Option<String>,
+    receiver: Option<String>,
     /// Optional loop UVs for headless callers, in collider triangle order.
     corner_uvs: Option<Vec<[[f32; 2]; 3]>>,
 }
@@ -290,7 +291,7 @@ fn map_settings(value: &Value, path: &str, uv: bool, errors: &mut Vec<String>) -
             && !(uv
                 && matches!(
                     key.as_str(),
-                    "collider" | "object" | "resolution" | "corner_uvs"
+                    "collider" | "object" | "receiver" | "resolution" | "corner_uvs"
                 ))
         {
             errors.push(format!("{path}.{key}: unknown field"));
@@ -332,12 +333,19 @@ fn wetting_settings(map: &Map<String, Value>, errors: &mut Vec<String>) -> Optio
     let obj = value.as_object()?;
     let resolution = setting(obj, "resolution", errors).unwrap_or(0);
     let collider = setting(obj, "collider", errors);
-    let object = setting(obj, "object", errors);
+    let object: Option<String> = setting(obj, "object", errors);
+    let receiver: Option<String> = setting(obj, "receiver", errors);
+    if let (Some(o), Some(r)) = (&object, &receiver)
+        && o != r
+    {
+        errors.push("wetting.bake_uv.receiver conflicts with object".into());
+    }
     let corner_uvs = setting(obj, "corner_uvs", errors);
     Some(BakeUv {
         resolution,
         collider,
         object,
+        receiver,
         corner_uvs,
         out_dir: maps.out_dir,
         format: maps.format,
@@ -352,26 +360,481 @@ fn setting<T: DeserializeOwned>(
     collect(option(map, key), errors).flatten()
 }
 
+/// Candidate UV-mapped mesh in the live Blender scene.
+struct SceneUvCandidate {
+    name: String,
+    overlaps_domain: bool,
+}
+
+fn format_uv_candidates(candidates: &[SceneUvCandidate]) -> String {
+    if candidates.is_empty() {
+        " No UV-mapped mesh objects were found in the scene.".into()
+    } else {
+        let names: Vec<_> = candidates
+            .iter()
+            .map(|c| {
+                if c.overlaps_domain {
+                    format!("'{}'", c.name)
+                } else {
+                    format!("'{}' (outside domain)", c.name)
+                }
+            })
+            .collect();
+        format!(" Candidate UV-mapped scene meshes: {}.", names.join(", "))
+    }
+}
+
+fn scene_uv_candidates(domain: &DomainConfig, output_object: &str) -> Vec<SceneUvCandidate> {
+    use super::asset::{Handles, rna::R};
+    let Ok(_handles) = Handles::acquire() else {
+        return Vec::new();
+    };
+    let view_layer = R::context().and_then(|c| c.ptr("view_layer")).ok();
+    if let Some(vl) = view_layer {
+        let _ = vl.invoke("update");
+    }
+    let objects = view_layer
+        .and_then(|vl| vl.ptr("objects").and_then(R::items).ok())
+        .or_else(|| R::data().and_then(|d| d.ptr("objects")).and_then(R::items).ok());
+    let Some(objects) = objects else {
+        return Vec::new();
+    };
+    let lo = glam::Vec3::from(domain.domain_min);
+    let hi = glam::Vec3::from(domain.domain_max);
+    let out_prefix = format!("{output_object}.");
+    let mut out = Vec::new();
+    for obj in objects {
+        let Ok(kind) = obj.string("type") else {
+            continue;
+        };
+        if kind != "MESH" {
+            continue;
+        }
+        let Ok(name) = obj.string("name") else {
+            continue;
+        };
+        if name == output_object || name.starts_with(&out_prefix) {
+            continue;
+        }
+        if obj.string("mode").is_ok_and(|m| m == "EDIT") {
+            continue;
+        }
+        let Ok(Some(data)) = obj.opt("data") else {
+            continue;
+        };
+        let has_uv = data
+            .ptr("uv_layers")
+            .and_then(|u| u.opt("active"))
+            .ok()
+            .flatten()
+            .is_some();
+        if !has_uv {
+            continue;
+        }
+        if data.invoke("calc_loop_triangles").is_err() {
+            continue;
+        }
+        let tri_count = data
+            .ptr("loop_triangles")
+            .and_then(R::len)
+            .unwrap_or(0);
+        if tri_count == 0 {
+            continue;
+        }
+        let overlaps_domain = (|| -> Option<bool> {
+            let world = obj.matrix("matrix_world").ok()?;
+            let pts = data.ptr("vertices").ok()?.floats("co", 3).ok()?;
+            if pts.len() < 3 {
+                return Some(false);
+            }
+            let mut bmin = glam::Vec3::splat(f32::INFINITY);
+            let mut bmax = glam::Vec3::splat(f32::NEG_INFINITY);
+            for &[x, y, z] in pts.as_chunks::<3>().0 {
+                let p = world.transform_point3(glam::Vec3::new(x, y, z));
+                bmin = bmin.min(p);
+                bmax = bmax.max(p);
+            }
+            Some(bmax.cmpge(lo).all() && bmin.cmple(hi).all())
+        })()
+        .unwrap_or(false);
+        out.push(SceneUvCandidate {
+            name,
+            overlaps_domain,
+        });
+    }
+    out
+}
+
+type CornerUvs = Vec<[[f32; 2]; 3]>;
+
+fn extract_scene_uv_mesh(
+    name: &str,
+) -> Result<(ba_fluid_gpu::collider::TriangleMeshData, CornerUvs), String> {
+    use super::asset::{Handles, rna::R};
+    let _handles = Handles::acquire()?;
+    let view_layer = R::context().and_then(|c| c.ptr("view_layer")).ok();
+    if let Some(vl) = view_layer {
+        let _ = vl.invoke("update");
+    }
+    let obj = view_layer
+        .and_then(|vl| vl.ptr("objects").and_then(|o| o.named(name)).ok().flatten())
+        .or_else(|| R::data().and_then(|d| d.ptr("objects")).and_then(|o| o.named(name)).ok().flatten())
+        .ok_or_else(|| format!("scene object '{name}' not found"))?;
+    let kind = obj.string("type")?;
+    if kind != "MESH" {
+        return Err(format!("scene object '{name}' is {kind}, expected MESH"));
+    }
+    if obj.string("mode").is_ok_and(|m| m == "EDIT") {
+        return Err(format!(
+            "scene object '{name}' is in Edit Mode; exit Edit Mode before baking UV wetting"
+        ));
+    }
+    let data = obj.ptr("data")?;
+    let Some(active_uv) = data.ptr("uv_layers")?.opt("active")? else {
+        return Err(format!(
+            "scene object '{name}' has no active UV layer; unwrap UVs or pass corner_uvs"
+        ));
+    };
+    data.invoke("calc_loop_triangles")?;
+    let world = obj.matrix("matrix_world")?;
+    let points = data.ptr("vertices")?.floats("co", 3)?;
+    let vertices: Vec<[f32; 3]> = points
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|&co| world.transform_point3(glam::Vec3::from(co)).to_array())
+        .collect();
+    let tris = data.ptr("loop_triangles")?;
+    let raw_indices = tris.ints("vertices", 3)?;
+    let raw_loops = tris.ints("loops", 3)?;
+    if raw_indices.is_empty() || raw_indices.len() != raw_loops.len() {
+        return Err(format!("scene object '{name}' has no triangles"));
+    }
+    let uv = active_uv.ptr("uv")?.floats("vector", 2)?;
+    let uv_pairs = uv.as_chunks::<2>().0;
+    let flip = world.determinant() < 0.0;
+    let mut triangles = Vec::with_capacity(raw_indices.len() / 3);
+    let mut corners = Vec::with_capacity(raw_loops.len() / 3);
+    for (tri_v, tri_l) in raw_indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(raw_loops.as_chunks::<3>().0)
+    {
+        let mut verts = [tri_v[0] as u32, tri_v[1] as u32, tri_v[2] as u32];
+        let mut face = [[0.; 2]; 3];
+        for (dest, &index) in face.iter_mut().zip(tri_l) {
+            *dest = *uv_pairs
+                .get(index as usize)
+                .ok_or("UV layer is missing a corner")?;
+        }
+        if flip {
+            verts.swap(1, 2);
+            face.swap(1, 2);
+        }
+        triangles.push(verts);
+        corners.push(face);
+    }
+    Ok((
+        ba_fluid_gpu::collider::TriangleMeshData {
+            vertices,
+            triangles,
+        },
+        corners,
+    ))
+}
+
 impl BakeUv {
-    fn bind(&self, session: &FluidSession) -> Result<ba_fluid_gpu::wetting::UvBake, CommandError> {
+    fn target_name(&self) -> Option<&str> {
+        self.object
+            .as_deref()
+            .or(self.receiver.as_deref())
+            .or(self.collider.as_deref())
+    }
+
+    /// Resolve or auto-bind a sticky UV-mapped scene mesh when no matching
+    /// `TriangleMesh` collider was supplied explicitly.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_scene_receiver(
+        &mut self,
+        domain: &DomainConfig,
+        output_object: &str,
+        scene: Option<Scene>,
+        explicit_colliders: bool,
+        explicit_thin_film: bool,
+        liquid: &[LiquidEmitter],
+        colliders: &mut Vec<Collider>,
+        thin_film: &mut Option<ba_fluid_gpu::thin_film::ThinFilmConfig>,
+    ) -> Result<(), CommandError> {
+        use ba_fluid_gpu::collider::ColliderShape;
+        use ba_fluid_gpu::emitter::LiquidEmitterShape;
+        if self.corner_uvs.is_some() {
+            return Ok(());
+        }
+        let target = self.target_name().map(str::to_owned);
+        let match_id = self.collider.as_deref().or(target.as_deref());
+        // First check enabled TriangleMesh colliders without bypassing ambiguity
+        // or letting an unrelated non-sticky obstacle mask a sticky receiver.
+        match match_id {
+            Some(id) => {
+                if let Some(existing) = colliders
+                    .iter()
+                    .find(|c| c.enabled && matches!(c.shape, ColliderShape::TriangleMesh(_)) && c.id == id)
+                {
+                    if !existing.sticky {
+                        return Err(validation(
+                            format!("wetting.bake_uv: collider '{id}' is not sticky"),
+                            "Set sticky: true on the receiver mesh collider.",
+                        ));
+                    }
+                    if self.collider.is_none() {
+                        self.collider = Some(existing.id.clone());
+                    }
+                    return Ok(());
+                }
+            }
+            None => {
+                let mut sticky_meshes = colliders
+                    .iter()
+                    .filter(|c| c.enabled && c.sticky && matches!(c.shape, ColliderShape::TriangleMesh(_)));
+                if let Some(_first) = sticky_meshes.next() {
+                    if sticky_meshes.next().is_some() {
+                        return Err(validation(
+                            "wetting.bake_uv: ambiguous receiver; multiple sticky mesh colliders exist. Pass wetting.bake_uv.collider or wetting.bake_uv.object to select one.",
+                            "Pass wetting.bake_uv.collider or wetting.bake_uv.object naming one sticky mesh collider.",
+                        ));
+                    }
+                    return Ok(());
+                }
+                if explicit_colliders
+                    && let Some(non_sticky) = colliders
+                        .iter()
+                        .find(|c| c.enabled && matches!(c.shape, ColliderShape::TriangleMesh(_)))
+                {
+                    return Err(validation(
+                        format!(
+                            "wetting.bake_uv: collider '{}' is not sticky",
+                            non_sticky.id
+                        ),
+                        "Set sticky: true on the receiver mesh collider.",
+                    ));
+                }
+            }
+        }
+        // No matching TriangleMesh collider exists yet. Inspect the live scene.
+        let candidates = scene_uv_candidates(domain, output_object);
+        let chosen = match target {
+            Some(name) => Some(name),
+            None => {
+                let in_domain: Vec<_> = candidates
+                    .iter()
+                    .filter(|c| c.overlaps_domain)
+                    .map(|c| c.name.clone())
+                    .collect();
+                match in_domain.len() {
+                    1 => Some(in_domain[0].clone()),
+                    0 => {
+                        return Err(validation(
+                            format!(
+                                "wetting.bake_uv: missing receiver; pass wetting.bake_uv.object (or wetting.bake_uv.receiver) naming a UV-mapped scene mesh, or add a sticky mesh collider.{}",
+                                format_uv_candidates(&candidates)
+                            ),
+                            "Name a UV-mapped scene mesh via wetting.bake_uv.object (e.g. object: \"Wall\") or add a sticky TriangleMesh collider.",
+                        ));
+                    }
+                    _ => {
+                        return Err(validation(
+                            format!(
+                                "wetting.bake_uv: ambiguous receiver; multiple UV-mapped scene meshes overlap the domain: {}. Pass wetting.bake_uv.object (or wetting.bake_uv.receiver) to select one.",
+                                in_domain
+                                    .iter()
+                                    .map(|n| format!("'{n}'"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                            "Pass wetting.bake_uv.object naming the receiver mesh.",
+                        ));
+                    }
+                }
+            }
+        };
+        let Some(name) = chosen else {
+            return Ok(());
+        };
+        let (mut mesh, mut corners) = extract_scene_uv_mesh(&name).map_err(|why| {
+            validation(
+                format!(
+                    "wetting.bake_uv: {why}.{}",
+                    format_uv_candidates(&candidates)
+                ),
+                "Pass wetting.bake_uv.object (or wetting.bake_uv.receiver) naming a UV-mapped scene mesh, or supply a sticky TriangleMesh collider with corner_uvs.",
+            )
+        })?;
+        // For built-in wall-splat scenarios with no user-supplied colliders,
+        // replace the synthetic placeholder Box wall ONLY when the scene mesh
+        // actually intercepts the scenario's wall impact corridor.
+        if !explicit_colliders
+            && matches!(
+                scene,
+                Some(
+                    Scene::Scenario(bench_scene::ScenarioPreset::WallSplatRivulets)
+                        | Scene::BloodWallSplat
+                        | Scene::AdhesionProbe
+                )
+            )
+        {
+            let mut bmin = glam::Vec3::splat(f32::INFINITY);
+            let mut bmax = glam::Vec3::splat(f32::NEG_INFINITY);
+            for &v in &mesh.vertices {
+                let p = glam::Vec3::from(v);
+                bmin = bmin.min(p);
+                bmax = bmax.max(p);
+            }
+            let emitter_pos = liquid
+                .first()
+                .map(|e| match &e.shape {
+                    LiquidEmitterShape::Sphere { center, .. }
+                    | LiquidEmitterShape::Cylinder { center, .. }
+                    | LiquidEmitterShape::CrownRing { center, .. } => glam::Vec3::from(*center),
+                    LiquidEmitterShape::Box { min, max } => {
+                        0.5 * (glam::Vec3::from(*min) + glam::Vec3::from(*max))
+                    }
+                    LiquidEmitterShape::Jet { origin, .. } => glam::Vec3::from(*origin),
+                    LiquidEmitterShape::WallSplat { .. }
+                    | LiquidEmitterShape::MeshSurface { .. } => glam::Vec3::new(0.10, 0.0, 1.38),
+                })
+                .unwrap_or(glam::Vec3::new(0.10, 0.0, 1.38));
+            let box_bounds = colliders.iter().find_map(|c| match c.shape {
+                ColliderShape::Box {
+                    center,
+                    half_extents,
+                } => Some((
+                    glam::Vec3::from(center) - glam::Vec3::from(half_extents),
+                    glam::Vec3::from(center) + glam::Vec3::from(half_extents),
+                )),
+                _ => None,
+            });
+            let intercepts_wall = box_bounds.is_some_and(|(wmin, wmax)| {
+                let wall_mid_z = wmin.z + 0.25 * (wmax.z - wmin.z);
+                bmax.x > emitter_pos.x
+                    && bmin.x <= domain.domain_max[0]
+                    && bmax.y >= wmin.y
+                    && bmin.y <= wmax.y
+                    && bmax.z > wall_mid_z
+                    && bmin.z <= wmax.z
+            });
+            if intercepts_wall {
+                colliders.retain(|c| !matches!(c.shape, ColliderShape::Box { .. }));
+                // If the user placed a single-sided planar sheet facing away from
+                // the incoming slug (e.g. plane rotated +pi/2 instead of -pi/2),
+                // flip triangle winding and corner UVs together so collision and
+                // wetting face the impact while preserving the exact UV mapping.
+                let mut ref_n: Option<(glam::Vec3, f32)> = None;
+                let mut planar = !mesh.triangles.is_empty();
+                let mut centroid = glam::Vec3::ZERO;
+                let mut valid_tris = 0u32;
+                for &[a, b, c] in &mesh.triangles {
+                    let (Some(&pa), Some(&pb), Some(&pc)) = (
+                        mesh.vertices.get(a as usize),
+                        mesh.vertices.get(b as usize),
+                        mesh.vertices.get(c as usize),
+                    ) else {
+                        planar = false;
+                        break;
+                    };
+                    let va = glam::Vec3::from(pa);
+                    let vb = glam::Vec3::from(pb);
+                    let vc = glam::Vec3::from(pc);
+                    let Some(n) = (vb - va).cross(vc - va).try_normalize() else {
+                        continue;
+                    };
+                    let d = n.dot(va);
+                    if let Some((rn, rd)) = ref_n {
+                        if n.dot(rn) < 0.999 || (d - rd).abs() > 1e-3 {
+                            planar = false;
+                            break;
+                        }
+                    } else {
+                        ref_n = Some((n, d));
+                    }
+                    centroid += (va + vb + vc) / 3.0;
+                    valid_tris += 1;
+                }
+                if planar
+                    && valid_tris > 0
+                    && let Some((n, _)) = ref_n
+                {
+                    centroid /= valid_tris as f32;
+                    if n.dot(emitter_pos - centroid) < 0.0 {
+                        for (tri, face) in mesh.triangles.iter_mut().zip(&mut corners) {
+                            tri.swap(1, 2);
+                            face.swap(1, 2);
+                        }
+                    }
+                }
+                // Drop the preset's hardcoded x=0.55 thin_film sheet if the user's
+                // receiver mesh is displaced or non-planar so it never floats mid-air.
+                if !explicit_thin_film
+                    && let Some(tf) = thin_film.as_ref()
+                    && (!planar
+                        || (bmin.x - tf.origin[0]).abs() > 0.02
+                        || (bmax.x - tf.origin[0]).abs() > 0.02)
+                {
+                    *thin_film = None;
+                }
+            }
+        }
+        colliders.push(Collider {
+            id: name.clone(),
+            shape: ColliderShape::TriangleMesh(mesh),
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            keyframes: Vec::new(),
+            pivot: None,
+            sticky: true,
+            friction_override: None,
+            adhesion_override: None,
+            enabled: true,
+        });
+        self.collider = Some(name.clone());
+        self.object = Some(name);
+        self.corner_uvs = Some(corners);
+        Ok(())
+    }
+
+    fn bind(
+        &self,
+        session: &FluidSession,
+    ) -> Result<(ba_fluid_gpu::wetting::UvBake, String), CommandError> {
         use ba_fluid_gpu::collider::ColliderShape;
         let fail = |message: String| {
             validation(
                 format!("wetting.bake_uv: {message}"),
-                "Name one sticky mesh collider and its matching UV-mapped object or pass corner_uvs.",
+                "Pass wetting.bake_uv.object (or wetting.bake_uv.receiver) naming a UV-mapped scene mesh, or a sticky TriangleMesh collider with matching object/corner_uvs.",
             )
         };
+        let filter_id = self.collider.as_deref().or_else(|| {
+            if self.corner_uvs.is_none() {
+                self.object.as_deref().or(self.receiver.as_deref())
+            } else {
+                None
+            }
+        });
         let mut selected = session.obstacles().iter().filter(|c| {
             c.sticky
                 && c.enabled
                 && matches!(c.shape, ColliderShape::TriangleMesh(_))
-                && self.collider.as_ref().is_none_or(|id| *id == c.id)
+                && filter_id.is_none_or(|id| id == c.id)
         });
         let Some(c) = selected.next() else {
-            return Err(fail("missing receiver".into()));
+            return Err(fail(
+                "missing receiver; pass wetting.bake_uv.object (or wetting.bake_uv.receiver) naming a UV-mapped scene mesh, or add a sticky TriangleMesh collider".into(),
+            ));
         };
         if selected.next().is_some() {
-            return Err(fail("ambiguous receiver".into()));
+            return Err(fail(
+                "ambiguous receiver; pass wetting.bake_uv.collider or wetting.bake_uv.object to select one".into(),
+            ));
         }
         let ColliderShape::TriangleMesh(mesh) = &c.shape else {
             unreachable!()
@@ -379,17 +842,23 @@ impl BakeUv {
         let read_uvs = || -> Result<Vec<[[f32; 2]; 3]>, String> {
             use super::asset::{Handles, rna::R};
             let _handles = Handles::acquire()?;
-            let name = self.object.as_ref().unwrap_or(&c.id);
+            let name = self
+                .object
+                .as_deref()
+                .or(self.receiver.as_deref())
+                .unwrap_or(&c.id);
             let obj = R::data()?
                 .ptr("objects")?
                 .named(name)?
                 .ok_or_else(|| format!("missing object '{name}'"))?;
             let data = obj.ptr("data")?;
-            let uv = data
-                .ptr("uv_layers")?
-                .ptr("active")?
-                .ptr("uv")?
-                .floats("vector", 2)?;
+            let Some(active_uv) = data.ptr("uv_layers")?.opt("active")? else {
+                return Err(format!(
+                    "scene object '{name}' has no active UV layer; unwrap UVs or pass corner_uvs"
+                ));
+            };
+            data.invoke("calc_loop_triangles")?;
+            let uv = active_uv.ptr("uv")?.floats("vector", 2)?;
             let tris = data.ptr("loop_triangles")?;
             let indices = tris.ints("vertices", 3)?;
             let loops = tris.ints("loops", 3)?;
@@ -423,8 +892,9 @@ impl BakeUv {
                 &owned
             }
         };
-        ba_fluid_gpu::wetting::UvBake::new(session, &c.id, corners, self.resolution)
-            .map_err(fluid_error)
+        let bake = ba_fluid_gpu::wetting::UvBake::new(session, &c.id, corners, self.resolution)
+            .map_err(fluid_error)?;
+        Ok((bake, c.id.clone()))
     }
 }
 
@@ -463,6 +933,8 @@ struct MapBatch {
     dirs: crate::file_rollback::CreatedDirs,
     staged: Vec<(tempfile::TempPath, PathBuf)>,
     installed: Vec<Installed>,
+    textures_files: Vec<String>,
+    bake_uv_files: Vec<String>,
 }
 struct Installed {
     path: PathBuf,
@@ -486,7 +958,7 @@ impl MapBatch {
                 (
                     &m.out_dir,
                     m.format,
-                    &["depth", "wetness", "flow", "maps"][..],
+                    &["depth", "wetness", "flow", "flow_accum", "maps"][..],
                 )
             }),
             skin.map(|m| (&m.out_dir, m.format, &["wetting", "wetting"][..])),
@@ -525,11 +997,13 @@ impl MapBatch {
         dir: &'a Path,
         format: DataFormat,
         frame: Option<u32>,
+        group: MapGroup,
     ) -> MapWriter<'a> {
         MapWriter {
             dir,
             format,
             frame,
+            group,
             batch: self,
         }
     }
@@ -667,10 +1141,17 @@ impl Drop for MapBatch {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MapGroup {
+    Textures,
+    BakeUv,
+}
+
 struct MapWriter<'a> {
     dir: &'a Path,
     format: DataFormat,
     frame: Option<u32>,
+    group: MapGroup,
     batch: &'a mut MapBatch,
 }
 impl MapWriter<'_> {
@@ -680,9 +1161,17 @@ impl MapWriter<'_> {
         write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         let path = map_path(self.dir, self.frame, name);
+        let rel = match self.frame {
+            Some(f) => format!("{f:06}.{name}"),
+            None => name.to_owned(),
+        };
         let mut file = tempfile::NamedTempFile::new_in(staging_parent(self.dir)?)?;
         write(file.as_file_mut())?;
         self.batch.staged.push((file.into_temp_path(), path));
+        match self.group {
+            MapGroup::Textures => self.batch.textures_files.push(rel),
+            MapGroup::BakeUv => self.batch.bake_uv_files.push(rel),
+        }
         Ok(())
     }
 
@@ -783,11 +1272,14 @@ impl MapWriter<'_> {
         &mut self,
         cfg: &ba_fluid_gpu::shallow_water::ShallowWaterConfig,
         state: &[[f32; 4]],
+        flow_accum: &[f32],
     ) -> std::io::Result<()> {
         let size = cfg.resolution;
         if state
             .iter()
             .any(|s| s[0] < 0. || !s.iter().all(|v| v.is_finite()))
+            || flow_accum.len() != state.len()
+            || flow_accum.iter().any(|&v| v < 0. || !v.is_finite())
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -806,11 +1298,20 @@ impl MapWriter<'_> {
             *p = [u, v, 0.];
         }
         let flow = self.map::<2>("flow", size, &pixels, true)?;
+        for (p, &acc) in pixels.iter_mut().zip(flow_accum) {
+            *p = [acc, 0., 0.];
+        }
+        let flow_accum_meta = self.map::<1>("flow_accum", size, &pixels, false)?;
         self.stage(&format!("maps.{}.json",self.format.ext()),|f|Ok(serde_json::to_writer(f,&json!({
             "resolution":size,"origin_xy":cfg.origin_xy,"size_xy":cfg.size_xy,"row_zero":"min_y",
             "color_space":"raw","decode":"(code - bias) * scale",
-            "depth":depth,"wetness":wetness,"flow":flow,
-            "channels":{"depth":"R m","wetness":"R coverage","flow":"RG xy m/s"}
+            "depth":depth,"wetness":wetness,"flow":flow,"flow_accum":flow_accum_meta,
+            "channels":{
+                "depth":"R m",
+                "wetness":"R coverage",
+                "flow":"RG xy m/s",
+                "flow_accum":"R m^2"
+            }
         }))?))
     }
 
@@ -886,24 +1387,72 @@ fn repair_record(value: &mut Value, example: &Value, path: &str, errors: &mut Ve
 }
 
 fn repair_capillary(fields: &mut Map<String, Value>, errors: &mut Vec<String>) {
-    for (name, example) in [
-        ("pool", json!({"center":[0.,0.],"radii":[1.,1.]})),
-        (
-            "grout",
-            json!({"spacing":[1.,1.],"offset":[0.,0.],"width_m":0.005,"depth_m":0.001}),
-        ),
-        (
-            "rain",
-            json!({"start_frame":1,"end_frame":1,"rate_mm_hr":1.,"drop_radius_m":0.001,"seed":0}),
-        ),
-    ] {
-        if let Some(v) = fields.get_mut(name).filter(|v| !v.is_null()) {
-            if name == "grout"
-                && let Some(obj) = v.as_object_mut()
-            {
-                obj.entry("offset").or_insert(json!([0., 0.]));
+    if let Some(v) = fields.get_mut("pool").filter(|v| !v.is_null()) {
+        if let Some(obj) = v.as_object_mut()
+            && obj.get("depth_m").is_some_and(Value::is_null)
+        {
+            obj.remove("depth_m");
+        }
+        let has_depth = v
+            .as_object()
+            .is_some_and(|obj| obj.contains_key("depth_m"));
+        let example = if has_depth {
+            json!({"center":[0.,0.],"radii":[1.,1.],"depth_m":0.001})
+        } else {
+            json!({"center":[0.,0.],"radii":[1.,1.]})
+        };
+        repair_record(v, &example, "capillary.pool", errors);
+    }
+    if let Some(v) = fields.get_mut("grout").filter(|v| !v.is_null()) {
+        if let Some(obj) = v.as_object_mut() {
+            obj.entry("offset").or_insert(json!([0., 0.]));
+        }
+        let example = json!({"spacing":[1.,1.],"offset":[0.,0.],"width_m":0.005,"depth_m":0.001});
+        repair_record(v, &example, "capillary.grout", errors);
+    }
+    if let Some(v) = fields.get_mut("rain").filter(|v| !v.is_null()) {
+        if let Some(obj) = v.as_object_mut()
+            && obj.get("total_depth_mm").is_some_and(Value::is_null)
+        {
+            obj.remove("total_depth_mm");
+        }
+        let has_total = v
+            .as_object()
+            .is_some_and(|obj| obj.contains_key("total_depth_mm"));
+        if has_total {
+            if let Some(obj) = v.as_object_mut() {
+                for key in [
+                    "rate_mm_hr",
+                    "drop_radius_m",
+                    "seed",
+                    "start_frame",
+                    "end_frame",
+                ] {
+                    if obj.get(key).is_some_and(Value::is_null) {
+                        obj.remove(key);
+                    }
+                }
+                let start = obj
+                    .get("start_frame")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    .max(1);
+                obj.entry("rate_mm_hr").or_insert(json!(0.));
+                obj.entry("drop_radius_m").or_insert(json!(0.002));
+                obj.entry("seed").or_insert(json!(0u64));
+                obj.entry("start_frame").or_insert(json!(start));
+                obj.entry("end_frame").or_insert(json!(start));
             }
-            repair_record(v, &example, &format!("capillary.{name}"), errors);
+            let example = json!({
+                "start_frame":1,"end_frame":1,"rate_mm_hr":0.,"total_depth_mm":1.,
+                "drop_radius_m":0.002,"seed":0
+            });
+            repair_record(v, &example, "capillary.rain", errors);
+        } else {
+            let example = json!({
+                "start_frame":1,"end_frame":1,"rate_mm_hr":1.,"drop_radius_m":0.001,"seed":0
+            });
+            repair_record(v, &example, "capillary.rain", errors);
         }
     }
     if let Some(Value::Array(drops)) = fields.get_mut("drops") {
@@ -999,7 +1548,29 @@ fn water_patch(
     if let Some(maps) = fields.remove("textures") {
         *textures = Some(maps);
     }
+    if let Some(settle) = fields.remove("settle_steps") {
+        if fields.contains_key("warmup_steps") {
+            errors.push("shallow_water.settle_steps conflicts with warmup_steps".into());
+        } else {
+            fields.insert("warmup_steps".into(), settle);
+        }
+    }
+    let explicit_pos_base_depth = fields
+        .get("base_depth_m")
+        .and_then(Value::as_f64)
+        .is_some_and(|v| v > 0.0);
     let mut cap = fields.remove("capillary");
+    let explicit_local_depth = fields.get("local_depth_m").is_some_and(|v| !v.is_null())
+        || cap
+            .as_ref()
+            .and_then(|c| c.get("local_depth_m"))
+            .is_some_and(|v| !v.is_null());
+    if explicit_pos_base_depth && explicit_local_depth {
+        errors.push(
+            "shallow_water.base_depth_m conflicts with local_depth_m; set base_depth_m: 0 or omit it when using local_depth_m"
+                .into(),
+        );
+    }
     for name in ["rain", "local_depth_m"] {
         if let Some(item) = fields.remove(name) {
             let entry = cap.get_or_insert_with(|| json!({}));
@@ -1010,6 +1581,24 @@ fn water_patch(
             }
         }
     }
+    if let Some(Value::Array(sinks)) = fields.get_mut("sinks") {
+        for (index, sink) in sinks.iter_mut().enumerate() {
+            if let Some(obj) = sink.as_object_mut()
+                && obj.get("rate_m_s").is_some_and(Value::is_null)
+            {
+                obj.remove("rate_m_s");
+            }
+            let has_rate = sink
+                .as_object()
+                .is_some_and(|obj| obj.contains_key("rate_m_s"));
+            let example = if has_rate {
+                json!({"center":[0.,0.],"radius_m":0.1,"rate_m_s":0.01})
+            } else {
+                json!({"center":[0.,0.],"radius_m":0.1})
+            };
+            repair_record(sink, &example, &format!("shallow_water.sinks[{index}]"), errors);
+        }
+    }
     cfg = checked_patch(cfg, &fields, "shallow_water", errors);
     if let Some(mut cap) = cap {
         if let Some(fields) = cap.as_object_mut() {
@@ -1018,13 +1607,17 @@ fn water_patch(
             {
                 errors.push("specify textures once".into());
             }
-            if let Some(depth) = fields
-                .get_mut("pool")
-                .and_then(Value::as_object_mut)
-                .and_then(|p| p.remove("depth_m"))
-                && fields.insert("local_depth_m".into(), depth).is_some()
+            // Allow `local_depth_m` (including 0 for a dry sloped bed) to combine
+            // with `pool.depth_m`, adding the localized pool on top of the film.
+            // When `local_depth_m` is absent, keep legacy normalization into
+            // `local_depth_m` so single-pool configs stay backwards-compatible.
+            if !fields.get("local_depth_m").is_some_and(|v| !v.is_null())
+                && let Some(depth) = fields
+                    .get_mut("pool")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|p| p.remove("depth_m"))
             {
-                errors.push("pool.depth_m conflicts with local_depth_m".into());
+                fields.insert("local_depth_m".into(), depth);
             }
             if (fields.get("pool").is_some_and(Value::is_object)
                 || fields.contains_key("bed")
@@ -1032,6 +1625,32 @@ fn water_patch(
                 && let Some(depth) = fields.get("depth_m").cloned()
             {
                 fields.entry("local_depth_m").or_insert(depth);
+            }
+            // When `rain.total_depth_mm` omits `end_frame` alongside `warmup_steps`,
+            // distribute the storm across warmup steps if `start_frame <= warmup_steps`;
+            // otherwise default `end_frame` to `start_frame` so valid later starts work.
+            if let Some(rain) = fields.get_mut("rain").and_then(Value::as_object_mut)
+                && rain.get("total_depth_mm").is_some_and(|v| !v.is_null())
+            {
+                for key in ["start_frame", "end_frame"] {
+                    if rain.get(key).is_some_and(Value::is_null) {
+                        rain.remove(key);
+                    }
+                }
+                if !rain.contains_key("end_frame") {
+                    let start = rain
+                        .get("start_frame")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1)
+                        .max(1);
+                    rain.entry("start_frame").or_insert(json!(start));
+                    let end = if cfg.warmup_steps > 0 && start <= u64::from(cfg.warmup_steps) {
+                        u64::from(cfg.warmup_steps)
+                    } else {
+                        start
+                    };
+                    rain.insert("end_frame".into(), json!(end));
+                }
             }
             repair_capillary(fields, errors);
             cfg.capillary = Some(checked_patch(inherited, fields, "capillary", errors));
@@ -1052,6 +1671,9 @@ fn config_errors(errors: Vec<String>) -> CommandError {
 
 /// One fully configured GPU fluid bake, ready for a lazy `FluidSession`.
 struct GpuFluidPlan {
+    scene: Option<Scene>,
+    explicit_colliders: bool,
+    explicit_thin_film: bool,
     textures: Option<DataMaps>,
     bake_uv: Option<BakeUv>,
     domain: DomainConfig,
@@ -1111,13 +1733,16 @@ pub fn run_gpu_fluid_bake(
     let blend_file = engine.file_path();
     let plan = gpu_fluid_plan(&blend_file, gpu_fluid, dirs)?;
     let GpuFluidPlan {
+        scene,
+        explicit_colliders,
+        explicit_thin_film,
         textures,
-        bake_uv,
+        mut bake_uv,
         mut domain,
         mut liquid,
         mut gas,
         mut colliders,
-        thin_film,
+        mut thin_film,
         shallow_water,
         allow_overlap,
         allow_coarse,
@@ -1211,6 +1836,18 @@ pub fn run_gpu_fluid_bake(
     for emitter in gas {
         session.add_gas_emitter(emitter).map_err(fluid_error)?;
     }
+    if let Some(bake) = &mut bake_uv {
+        bake.resolve_scene_receiver(
+            &domain,
+            &output_object,
+            scene,
+            explicit_colliders,
+            explicit_thin_film,
+            session.liquid_emitters(),
+            &mut colliders,
+            &mut thin_film,
+        )?;
+    }
     for collider in colliders {
         session.add_obstacle(collider).map_err(fluid_error)?;
     }
@@ -1246,7 +1883,9 @@ pub fn run_gpu_fluid_bake(
     let gas_emitters = session.gas_emitters().len();
     let collider_count = session.obstacles().len();
 
-    let uv = bake_uv.as_ref().map(|b| b.bind(&session)).transpose()?;
+    let bound_uv = bake_uv.as_ref().map(|b| b.bind(&session)).transpose()?;
+    let bound_receiver = bound_uv.as_ref().map(|(_, id)| id.clone());
+    let uv = bound_uv.map(|(u, _)| u);
     let maps_only = (textures.is_some() || bake_uv.is_some())
         && bfluid_dir.is_none()
         && vdb_dir.is_none()
@@ -1415,6 +2054,11 @@ pub fn run_gpu_fluid_bake(
     let mut vertices = 0usize;
     let mut triangles = 0usize;
     let mut overflow = false;
+    while session.warmup_shallow_water_step().map_err(fluid_error)? {
+        if super::jobs::is_cancelled() {
+            return Err(fluid_error(FluidError::Cancelled));
+        }
+    }
     let steps = sequence.steps().map_err(fluid_error)?;
     for step in 0..steps {
         if super::jobs::is_cancelled() {
@@ -1464,15 +2108,16 @@ pub fn run_gpu_fluid_bake(
         let sample = (frame_count > 1).then_some(frame);
         if let (Some(maps), Some(cfg)) = (&textures, &map_config) {
             let state = session.shallow_water_state().map_err(fluid_error)?;
+            let flow_accum = session.shallow_water_flow_accum().map_err(fluid_error)?;
             map_batch
-                .writer(&maps.out_dir, maps.format, sample)
-                .water(cfg, &state)
+                .writer(&maps.out_dir, maps.format, sample, MapGroup::Textures)
+                .water(cfg, &state, &flow_accum)
                 .map_err(|e| fluid_error(e.into()))?;
         }
         if let (Some(bake), Some(uv), Some(cells)) = (&bake_uv, &uv, &wet_cells) {
             let pixels = uv.sample(cells).map_err(fluid_error)?;
             map_batch
-                .writer(&bake.out_dir, bake.format, sample)
+                .writer(&bake.out_dir, bake.format, sample, MapGroup::BakeUv)
                 .skin(bake.resolution, &pixels)
                 .map_err(|e| fluid_error(e.into()))?;
         }
@@ -1611,6 +2256,8 @@ pub fn run_gpu_fluid_bake(
                 .map_err(|e| fluid_error(e.into()))?;
         }
     }
+    let textures_files = std::mem::take(&mut map_batch.textures_files);
+    let bake_uv_files = std::mem::take(&mut map_batch.bake_uv_files);
     let (published, volume_object, publish_start) =
         map_batch.publish(ctx, dirs, overwrite, |ctx| {
             let publish_start = Instant::now();
@@ -1734,13 +2381,32 @@ pub fn run_gpu_fluid_bake(
         "spray_samples": spray_samples,
         "oldest_spray_s": oldest_drop,
     });
-    if let Some(maps) = textures {
-        details["textures"] =
-            json!({"out_dir":maps.out_dir,"frames":frame_count.div_ceil(sequence.output.stride)});
+    let map_frames = frame_count.div_ceil(sequence.output.stride);
+    let textures_summary = textures.map(|maps| {
+        json!({
+            "out_dir": maps.out_dir,
+            "format": maps.format.ext(),
+            "frames": map_frames,
+            "maps": ["depth", "wetness", "flow", "flow_accum"],
+            "files": textures_files,
+        })
+    });
+    if let Some(summary) = &textures_summary {
+        details["textures"] = summary.clone();
     }
-    if let Some(bake) = bake_uv {
-        details["bake_uv"] =
-            json!({"out_dir":bake.out_dir,"frames":frame_count.div_ceil(sequence.output.stride)});
+    let bake_uv_summary = bake_uv.map(|bake| {
+        json!({
+            "out_dir": bake.out_dir,
+            "format": bake.format.ext(),
+            "resolution": bake.resolution,
+            "receiver": bound_receiver,
+            "frames": map_frames,
+            "maps": ["wetting"],
+            "files": bake_uv_files,
+        })
+    });
+    if let Some(summary) = &bake_uv_summary {
+        details["bake_uv"] = summary.clone();
     }
     details["optics"] = json!(sequence.optics);
     details["surface_scale"] = json!(surface_scale);
@@ -1756,7 +2422,7 @@ pub fn run_gpu_fluid_bake(
         }));
     }
 
-    Ok(json!({
+    let mut out = json!({
         "count": 1,
         "baked": [json!({
             "object": output_object,
@@ -1778,7 +2444,14 @@ pub fn run_gpu_fluid_bake(
         "solver": "GPU",
         "gpu_fluid": details,
         "elapsed_ms": elapsed_ms,
-    }))
+    });
+    if let Some(summary) = textures_summary {
+        out["textures"] = summary;
+    }
+    if let Some(summary) = bake_uv_summary {
+        out["bake_uv"] = summary;
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -2194,7 +2867,12 @@ fn gpu_fluid_plan(
     // meshes: without `output_object` the surface goes to its own dedicated object.
     let output_object = collect(output_name(map, "output_object"), &mut errors).unwrap_or_default();
     let dirs = collect(cache_dirs(blend_file, map, dirs, mode), &mut errors).unwrap_or_default();
+    let explicit_colliders = get(map, "colliders").is_some();
+    let explicit_thin_film = get(map, "thin_film").is_some();
     finish_plan(
+        scene,
+        explicit_colliders,
+        explicit_thin_film,
         textures,
         bake_uv,
         domain,
@@ -2316,6 +2994,9 @@ fn cache_dirs(
 // The parsed parts of one bake plan, assembled at its single call site.
 #[allow(clippy::too_many_arguments)]
 fn finish_plan(
+    scene: Option<Scene>,
+    explicit_colliders: bool,
+    explicit_thin_film: bool,
     textures: Option<DataMaps>,
     bake_uv: Option<BakeUv>,
     domain: DomainConfig,
@@ -2402,6 +3083,9 @@ fn finish_plan(
         return Err(config_errors(errors));
     }
     Ok(GpuFluidPlan {
+        scene,
+        explicit_colliders,
+        explicit_thin_film,
         textures,
         bake_uv,
         domain,
@@ -2984,9 +3668,28 @@ mod tests {
         });
         let result = run_gpu_fluid_script(&mut context, &params, &CacheDirs::default()).unwrap();
         assert_eq!(result["gpu_fluid"]["textures"]["frames"], 8);
+        assert_eq!(result["textures"]["frames"], 8);
+        assert_eq!(result["textures"]["format"], "png");
+        assert_eq!(
+            result["textures"]["maps"],
+            json!(["depth", "wetness", "flow", "flow_accum"])
+        );
+        let tex_files = result["textures"]["files"].as_array().unwrap();
+        assert_eq!(tex_files.len(), 8 * 5);
+        assert!(tex_files.iter().any(|f| f == "000008.flow_accum.png"));
+        assert!(tex_files.iter().any(|f| f == "000008.maps.png.json"));
+        assert_eq!(result["bake_uv"]["frames"], 8);
+        assert_eq!(result["bake_uv"]["format"], "exr");
+        assert_eq!(result["bake_uv"]["resolution"], 128);
+        assert_eq!(result["bake_uv"]["receiver"], "Cube");
+        assert_eq!(result["bake_uv"]["maps"], json!(["wetting"]));
+        let uv_files = result["bake_uv"]["files"].as_array().unwrap();
+        assert_eq!(uv_files.len(), 8 * 2);
+        assert!(uv_files.iter().any(|f| f == "000008.wetting.exr"));
         let pixels = read_exr(&dir.path().join("000008.wetting.exr"));
         assert!(pixels.iter().any(|[mask, h, _]| *mask > 0. && *h > 0.));
         assert!(dir.path().join("000008.depth.png").exists());
+        assert!(dir.path().join("000008.flow_accum.png").exists());
         // A named object explicitly requests mesh publication even without
         // a sequence. A UV bake also needs contacts without a 3-D source.
         let mut rain = params.clone();
@@ -3111,12 +3814,13 @@ mod tests {
         std::fs::write(&previous, b"previous").unwrap();
         assert!(MapBatch::preflight(&seq, Some(&maps), None, false).is_err());
         let cells = [[0.001, 0.001, 0., 0.]; 64];
+        let accum = [0.0f32; 64];
         for overwrite in [false, true] {
             let mut batch = MapBatch::default();
             for frame in 1..=3 {
                 batch
-                    .writer(dir.path(), maps.format, Some(frame))
-                    .water(&cfg, &cells)
+                    .writer(dir.path(), maps.format, Some(frame), MapGroup::Textures)
+                    .water(&cfg, &cells, &accum)
                     .unwrap();
             }
             assert_eq!(batch.install(overwrite).is_ok(), overwrite);
@@ -3131,8 +3835,8 @@ mod tests {
         invalid[7][1] = f32::MAX;
         assert!(
             batch
-                .writer(dir.path(), maps.format, None)
-                .water(&cfg, &invalid)
+                .writer(dir.path(), maps.format, None, MapGroup::Textures)
+                .water(&cfg, &invalid, &accum)
                 .is_err()
         );
         drop(batch);
@@ -3252,11 +3956,12 @@ mod tests {
             ..Default::default()
         };
         let state = [[0.000125, 0.00025, -0.0000625, 0.], [0.001, 0., -0.002, 0.]];
+        let flow_accum = [0.0005f32, 0.002f32];
         for format in [DataFormat::Png, DataFormat::Exr] {
             let mut batch = MapBatch::default();
             batch
-                .writer(dir.path(), format, None)
-                .water(&cfg, &state)
+                .writer(dir.path(), format, None, MapGroup::Textures)
+                .water(&cfg, &state, &flow_accum)
                 .unwrap();
             batch.install(false).unwrap();
             batch.commit();
@@ -3276,6 +3981,9 @@ mod tests {
                     &[65535, 24576, 0, 32768, 1, 0]
                 );
                 assert_eq!(meta["flow"]["scale"][0], json!(2.0f32 / 32767.));
+                let accum = image::open(dir.path().join("flow_accum.png")).unwrap();
+                assert_eq!(accum.as_luma16().unwrap().as_raw(), &[16384, 65535]);
+                assert_eq!(meta["flow_accum"]["scale"][0], json!(0.002f32 / 65535.));
             } else {
                 assert_eq!(
                     read_exr(&dir.path().join("depth.exr")),
@@ -3288,6 +3996,10 @@ mod tests {
                 assert_eq!(
                     read_exr(&dir.path().join("flow.exr")),
                     [[2., -0.5, 0.], [0., -2., 0.]]
+                );
+                assert_eq!(
+                    read_exr(&dir.path().join("flow_accum.exr")),
+                    [[0.0005, 0., 0.], [0.002, 0., 0.]]
                 );
             }
         }
@@ -3310,7 +4022,8 @@ mod tests {
         session
             .add_obstacle(plan.colliders.into_iter().next().unwrap())
             .unwrap();
-        let bake = plan.bake_uv.unwrap().bind(&session).unwrap();
+        let (bake, receiver) = plan.bake_uv.unwrap().bind(&session).unwrap();
+        assert_eq!(receiver, "road");
         let texels = bake.sample(&[[0.001, 0.003, 0., 0.5]; 512]).unwrap();
         assert_eq!(texels[32 * 64 + 7], [0.; 3]);
         for x in 8..56 {
@@ -3318,7 +4031,7 @@ mod tests {
         }
         let mut batch = MapBatch::default();
         batch
-            .writer(dir.path(), DataFormat::Exr, None)
+            .writer(dir.path(), DataFormat::Exr, None, MapGroup::BakeUv)
             .skin(64, &texels)
             .unwrap();
         batch.install(false).unwrap();
@@ -3361,9 +4074,10 @@ mod tests {
             assert!(worst_drift < 1e-4, "{tel:?} expected {expected}");
             let t = Instant::now();
             let state = s.shallow_water_state().unwrap();
+            let flow_accum = s.shallow_water_flow_accum().unwrap();
             batch
-                .writer(&maps.out_dir, maps.format, seq.frame_at(step))
-                .water(&cfg, &state)
+                .writer(&maps.out_dir, maps.format, seq.frame_at(step), MapGroup::Textures)
+                .water(&cfg, &state, &flow_accum)
                 .unwrap();
             export += t.elapsed();
         }
@@ -3388,7 +4102,7 @@ mod tests {
             s.adapter_summary(),
             export.as_secs_f64() * 1000. / 48.
         );
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 48 * 4);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 48 * 5);
         assert!(elapsed.as_secs_f64() < 1.);
     }
 
@@ -3835,6 +4549,421 @@ mod tests {
             validation_error(json!({"receivers":"all"}))
                 .message
                 .contains("receivers")
+        );
+    }
+
+    #[test]
+    fn bob_feedback_plan_parsing_and_validation() {
+        // 1. Dry sloped bed (local_depth_m: 0) + localized pool (pool.depth_m: 0.05).
+        let bed: Vec<f32> = (0..64).map(|i| -0.03 * (i % 8) as f32).collect();
+        let p = plan(json!({
+            "shallow_water": {
+                "resolution": [8, 8],
+                "origin_xy": [0, 0],
+                "size_xy": [8, 8],
+                "surface_z": 0,
+                "base_depth_m": 0,
+                "bed": bed,
+                "local_depth_m": 0,
+                "capillary": {
+                    "pool": { "center": [2, 4], "radii": [1.5, 1.5], "depth_m": 0.05 }
+                }
+            }
+        }))
+        .unwrap();
+        let cap = p.shallow_water.unwrap().capillary.unwrap();
+        assert_eq!(cap.local_depth_m, Some(0.0));
+        assert_eq!(cap.pool.unwrap().depth_m, Some(0.05));
+
+        // Ambiguous nonzero base_depth_m + local_depth_m must be rejected cleanly.
+        let err = validation_error(json!({
+            "shallow_water": {
+                "resolution": [8, 8],
+                "base_depth_m": 0.1,
+                "local_depth_m": 0.0
+            }
+        }));
+        assert!(
+            err.message.contains("base_depth_m conflicts with local_depth_m"),
+            "{err}"
+        );
+
+        // 2. Pool radii on 153.6 x 22.2 m and 320 x 320 m sheets accept 120 m / 150 m / 1000 m.
+        for (size_xy, radii) in [
+            ([153.6, 22.2], [119.99, 20.0]),
+            ([153.6, 22.2], [120.0, 20.0]),
+            ([320.0, 320.0], [150.0, 150.0]),
+            ([320.0, 320.0], [1000.0, 1000.0]),
+        ] {
+            assert!(
+                plan(json!({
+                    "shallow_water": {
+                        "resolution": [16, 16],
+                        "size_xy": size_xy,
+                        "capillary": {
+                            "pool": { "center": [0, 0], "radii": radii, "depth_m": 0.01 }
+                        }
+                    }
+                }))
+                .is_ok(),
+                "expected size_xy={size_xy:?} radii={radii:?} to validate"
+            );
+        }
+
+        // 3. Sinks, warmup_steps / settle_steps alias, and rain.total_depth_mm.
+        let p = plan(json!({
+            "shallow_water": {
+                "resolution": [16, 16],
+                "settle_steps": 32,
+                "sinks": [
+                    { "center": [1.0, 2.0], "radius_m": 0.25 },
+                    { "center": [3.0, 2.0], "radius_m": 0.3, "rate_m_s": 0.02 }
+                ],
+                "rain": { "total_depth_mm": 10.0, "seed": 5 }
+            }
+        }))
+        .unwrap();
+        let sw = p.shallow_water.unwrap();
+        assert_eq!(sw.warmup_steps, 32);
+        assert_eq!(sw.sinks.len(), 2);
+        assert_eq!(sw.sinks[0].rate_m_s, None);
+        assert_eq!(sw.sinks[1].rate_m_s, Some(0.02));
+        let rain = sw.capillary.unwrap().rain.unwrap();
+        assert_eq!(rain.total_depth_mm, Some(10.0));
+        assert_eq!((rain.start_frame, rain.end_frame), (1, 32));
+
+        // Conflict checks for settle_steps+warmup_steps, total_depth_mm+rate_mm_hr, and bad sinks.
+        assert!(
+            validation_error(json!({
+                "shallow_water": { "warmup_steps": 4, "settle_steps": 4 }
+            }))
+            .message
+            .contains("settle_steps conflicts with warmup_steps")
+        );
+        assert!(
+            validation_error(json!({
+                "shallow_water": {
+                    "rain": { "rate_mm_hr": 10, "total_depth_mm": 5 }
+                }
+            }))
+            .message
+            .contains("total_depth_mm conflicts with rate_mm_hr")
+        );
+        let sink_err = validation_error(json!({
+            "shallow_water": {
+                "sinks": [{ "center": [0, 0], "radius_m": -1, "rate_m_s": 0 }]
+            }
+        }));
+        assert!(sink_err.message.contains("sinks[0].radius_m"), "{sink_err}");
+        assert!(sink_err.message.contains("sinks[0].rate_m_s"), "{sink_err}");
+
+        // 4. wetting.bake_uv accepts receiver alias and rejects mismatch with object.
+        let p = plan(json!({
+            "scenario": "wall_splat_rivulets",
+            "wetting": {
+                "bake_uv": {
+                    "out_dir": "/tmp/wet",
+                    "format": "png",
+                    "resolution": 128,
+                    "receiver": "Wall"
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(p.bake_uv.unwrap().receiver.as_deref(), Some("Wall"));
+        assert!(
+            validation_error(json!({
+                "wetting": {
+                    "bake_uv": {
+                        "out_dir": "/tmp/wet",
+                        "resolution": 64,
+                        "object": "Wall",
+                        "receiver": "Other"
+                    }
+                }
+            }))
+            .message
+            .contains("receiver conflicts with object")
+        );
+
+        // 5. P1-1 & P2-1 regressions: start_frame > warmup_steps, start_frame > 1 without warmup,
+        // and explicit JSON nulls on optional fields must not produce bogus errors.
+        let p_later = plan(json!({
+            "shallow_water": {
+                "resolution": [8, 8],
+                "warmup_steps": 10,
+                "rain": { "total_depth_mm": 5.0, "start_frame": 15, "end_frame": null },
+                "sinks": [{ "center": [0, 0], "radius_m": 0.2, "rate_m_s": null }],
+                "capillary": { "pool": { "center": [0, 0], "radii": [1, 1], "depth_m": null } }
+            }
+        }))
+        .unwrap();
+        let rain_later = p_later.shallow_water.unwrap().capillary.unwrap().rain.unwrap();
+        assert_eq!((rain_later.start_frame, rain_later.end_frame), (15, 15));
+
+        let p_no_warmup = plan(json!({
+            "shallow_water": {
+                "resolution": [8, 8],
+                "rain": { "total_depth_mm": 3.0, "start_frame": 5 }
+            }
+        }))
+        .unwrap();
+        let rain_nw = p_no_warmup.shallow_water.unwrap().capillary.unwrap().rain.unwrap();
+        assert_eq!((rain_nw.start_frame, rain_nw.end_frame), (5, 5));
+
+        // 6. P1-2 regressions: two sticky mesh colliders stay ambiguous; non-sticky mesh does not mask sticky mesh.
+        let tri_mesh = |id: &str, sticky: bool| json!({
+            "id": id,
+            "sticky": sticky,
+            "shape": {
+                "type": "mesh",
+                "vertices": [[0,0,1],[0.2,0,1],[0,0.2,1]],
+                "triangles": [[0,1,2]]
+            }
+        });
+        let mut p_ambig = plan(json!({
+            "colliders": [tri_mesh("A", true), tri_mesh("B", true)],
+            "wetting": { "bake_uv": { "out_dir": "/tmp/wet", "resolution": 32 } }
+        }))
+        .unwrap();
+        let err = p_ambig
+            .bake_uv
+            .as_mut()
+            .unwrap()
+            .resolve_scene_receiver(
+                &p_ambig.domain,
+                &p_ambig.output_object,
+                p_ambig.scene,
+                p_ambig.explicit_colliders,
+                p_ambig.explicit_thin_film,
+                &p_ambig.liquid,
+                &mut p_ambig.colliders,
+                &mut p_ambig.thin_film,
+            )
+            .unwrap_err();
+        assert!(err.message.contains("ambiguous receiver"), "{err:?}");
+
+        let mut p_mixed = plan(json!({
+            "colliders": [tri_mesh("Funnel", false), tri_mesh("Receiver", true)],
+            "wetting": { "bake_uv": { "out_dir": "/tmp/wet", "resolution": 32 } }
+        }))
+        .unwrap();
+        p_mixed
+            .bake_uv
+            .as_mut()
+            .unwrap()
+            .resolve_scene_receiver(
+                &p_mixed.domain,
+                &p_mixed.output_object,
+                p_mixed.scene,
+                p_mixed.explicit_colliders,
+                p_mixed.explicit_thin_film,
+                &p_mixed.liquid,
+                &mut p_mixed.colliders,
+                &mut p_mixed.thin_film,
+            )
+            .unwrap();
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    #[ignore = "native Blender RNA + GPU: run in an isolated process"]
+    fn wall_splat_rivulets_auto_binds_scene_wall_and_writes_uv_wetting() {
+        use crate::handlers::asset::{Handles, rna::R};
+        if !ba_fluid_gpu::gpu_context::gpu_available() {
+            return;
+        }
+        let engine = blender_sys::BlenderEngine::init_default(false).unwrap();
+        let mut state = crate::SessionState::new("wall-uv-bake");
+        let mut config = ba_protocol::BaConfig::default();
+        let registry = ba_spec::SpecRegistry::load_all();
+        let handlers = crate::HandlerRegistry::new();
+        // Replace default Cube with a single UV-mapped vertical Plane named "Wall" at x=0.55 facing -X.
+        handlers
+            .dispatch(
+                "script.run",
+                &json!({
+                    "code": "const cube = D.objects.get('Cube'); if (cube) D.objects.remove(cube); \
+                             bpy.ops.mesh.primitive_plane_add({size: 1.9, location: [0.55, 0.0, 1.0], rotation: [0.0, -Math.PI / 2, 0.0]}); \
+                             C.active_object.name = 'Wall'; \
+                             return C.active_object.name;"
+                }),
+                &engine,
+                &mut state,
+                &mut config,
+                &registry,
+            )
+            .unwrap();
+        // Sanity check that Wall exists with an active UV layer.
+        {
+            let _h = Handles::acquire().unwrap();
+            let wall = R::data().unwrap().ptr("objects").unwrap().named("Wall").unwrap().unwrap();
+            assert!(wall.ptr("data").unwrap().ptr("uv_layers").unwrap().opt("active").unwrap().is_some());
+        }
+        let mut context = CommandContext {
+            engine: &engine,
+            state: &mut state,
+            config: &mut config,
+            registry: &registry,
+            registered_commands: &[],
+        };
+
+        // 1. Explicit object: "Wall" with wall_splat_rivulets writes non-blank PNG UV maps.
+        let dir_obj = tempfile::tempdir().unwrap();
+        let res_obj = run_gpu_fluid_script(
+            &mut context,
+            &json!({
+                "scenario": "wall_splat_rivulets",
+                "allow_coarse": true,
+                "resolution": [48, 48, 48],
+                "max_particles": 25000,
+                "frames": 10,
+                "playback": "none",
+                "wetting": {
+                    "bake_uv": {
+                        "out_dir": dir_obj.path(),
+                        "format": "png",
+                        "resolution": 128,
+                        "object": "Wall"
+                    }
+                }
+            }),
+            &CacheDirs::default(),
+        )
+        .unwrap();
+        assert_eq!(res_obj["bake_uv"]["receiver"], "Wall");
+        assert_eq!(res_obj["bake_uv"]["format"], "png");
+        assert_eq!(res_obj["bake_uv"]["resolution"], 128);
+        assert_eq!(res_obj["bake_uv"]["frames"], 10);
+        assert_eq!(res_obj["gpu_fluid"]["bake_uv"], res_obj["bake_uv"]);
+        let png = image::open(dir_obj.path().join("000010.wetting.png")).unwrap();
+        let rgb = png.as_rgb16().unwrap().as_raw();
+        let wet_pixels = rgb.as_chunks::<3>().0.iter().filter(|p| p[0] > 0 && p[1] > 0).count();
+        assert!(
+            wet_pixels > 20,
+            "expected non-blank UV wetting on Wall, got {wet_pixels} wet texels"
+        );
+
+        // 2. Auto-discovery with NO object/receiver/collider when Wall is the sole UV scene mesh.
+        let dir_auto = tempfile::tempdir().unwrap();
+        let res_auto = run_gpu_fluid_script(
+            &mut context,
+            &json!({
+                "scenario": "wall_splat_rivulets",
+                "allow_coarse": true,
+                "resolution": [48, 48, 48],
+                "max_particles": 25000,
+                "frames": 10,
+                "playback": "none",
+                "wetting": {
+                    "bake_uv": {
+                        "out_dir": dir_auto.path(),
+                        "format": "exr",
+                        "resolution": 64
+                    }
+                }
+            }),
+            &CacheDirs::default(),
+        )
+        .unwrap();
+        assert_eq!(res_auto["bake_uv"]["receiver"], "Wall");
+        let exr_pixels = read_exr(&dir_auto.path().join("000010.wetting.exr"));
+        assert!(
+            exr_pixels.iter().any(|[mask, h, _]| *mask > 0. && *h > 0.),
+            "expected non-blank auto-bound EXR wetting on Wall"
+        );
+
+        // 3. Explicit receiver: "Wall" alias works identically.
+        let dir_recv = tempfile::tempdir().unwrap();
+        let res_recv = run_gpu_fluid_script(
+            &mut context,
+            &json!({
+                "scenario": "wall_splat_rivulets",
+                "allow_coarse": true,
+                "resolution": [48, 48, 48],
+                "max_particles": 25000,
+                "frames": 6,
+                "playback": "none",
+                "wetting": {
+                    "bake_uv": {
+                        "out_dir": dir_recv.path(),
+                        "format": "png",
+                        "resolution": 64,
+                        "receiver": "Wall"
+                    }
+                }
+            }),
+            &CacheDirs::default(),
+        )
+        .unwrap();
+        assert_eq!(res_recv["bake_uv"]["receiver"], "Wall");
+        assert!(dir_recv.path().join("000006.wetting.png").is_file());
+
+        // 4. Missing receiver lists candidate UV-mapped scene meshes and names the field.
+        let dir_miss = tempfile::tempdir().unwrap();
+        let err = run_gpu_fluid_script(
+            &mut context,
+            &json!({
+                "scenario": "wall_splat_rivulets",
+                "allow_coarse": true,
+                "resolution": [48, 48, 48],
+                "frames": 2,
+                "playback": "none",
+                "wetting": {
+                    "bake_uv": {
+                        "out_dir": dir_miss.path(),
+                        "format": "png",
+                        "resolution": 64,
+                        "object": "MissingWall"
+                    }
+                }
+            }),
+            &CacheDirs::default(),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("MissingWall"), "{err:?}");
+        assert!(err.message.contains("'Wall'"), "{err:?}");
+
+        // 5. P1-5 regression: back-facing planar Wall (+pi/2 rotation) still stops and wets cleanly.
+        handlers
+            .dispatch(
+                "script.run",
+                &json!({
+                    "code": "const w = D.objects.get('Wall'); w.rotation_euler = [0.0, Math.PI / 2, 0.0]; return true;"
+                }),
+                context.engine,
+                context.state,
+                context.config,
+                context.registry,
+            )
+            .unwrap();
+        let dir_back = tempfile::tempdir().unwrap();
+        let res_back = run_gpu_fluid_script(
+            &mut context,
+            &json!({
+                "scenario": "wall_splat_rivulets",
+                "allow_coarse": true,
+                "resolution": [48, 48, 48],
+                "max_particles": 25000,
+                "frames": 10,
+                "playback": "none",
+                "wetting": {
+                    "bake_uv": {
+                        "out_dir": dir_back.path(),
+                        "format": "exr",
+                        "resolution": 64,
+                        "object": "Wall"
+                    }
+                }
+            }),
+            &CacheDirs::default(),
+        )
+        .unwrap();
+        assert_eq!(res_back["bake_uv"]["receiver"], "Wall");
+        let back_pixels = read_exr(&dir_back.path().join("000010.wetting.exr"));
+        assert!(
+            back_pixels.iter().any(|[mask, h, _]| *mask > 0. && *h > 0.),
+            "expected back-facing Wall plane to auto-orient and capture UV wetting"
         );
     }
 }

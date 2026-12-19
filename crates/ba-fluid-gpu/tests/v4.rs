@@ -274,6 +274,7 @@ fn capillary_front_and_film_are_separate_from_mass() {
             pool: Some(Pool {
                 center: [0.256; 2],
                 radii: [0.1; 2],
+                depth_m: None,
             }),
             drops: vec![Drop {
                 frame: 2,
@@ -319,6 +320,7 @@ fn capillary_grout_leads_pinned_plateau() {
     cap.pool = Some(Pool {
         center: [0., 0.],
         radii: [0.093, 0.093],
+        depth_m: None,
     });
     cap.grout = Some(Grout {
         spacing: [0.36, 0.36],

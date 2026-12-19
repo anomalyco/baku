@@ -21,6 +21,10 @@ struct Faces { x: vec4<f32>, y: vec4<f32> };
 @group(0) @binding(4) var<storage,read_write> faces: array<Faces>;
 @group(0) @binding(5) var<storage,read_write> drain: array<f32>;
 @group(0) @binding(6) var<storage,read_write> clock: Clock;
+// Per-cell auxiliary fields: x = sink rate (<0 instant, 0 none, >0 m/s),
+// y = cumulative discharge magnitude sum(h * |u| * dt) [m^2],
+// z = cumulative drained depth [m], w = reserved.
+@group(0) @binding(7) var<storage,read_write> accum_sink: array<vec4<f32>>;
 const H_DRY: f32 = 1e-7;
 
 fn velocity(s:vec4<f32>)->vec2<f32>{
@@ -166,7 +170,7 @@ fn sw_step_flux(@builtin(global_invocation_id) gid:vec3<u32>){
   if(x>0u){l=limited(faces[i-1u].x,i-1u,1u);}
   if(y>0u){b=limited(faces[i-nx].y,i-nx,nx);}
   let delta=dt*((r.xyz-l.xyz)/pitch.x+(u.xyz-b.xyz)/pitch.y);
-  let h=max(c.x-delta.x,0.);
+  var h=max(c.x-delta.x,0.);
   var q=c.yz-delta.yz-dt*vec2<f32>(l.w+r.w,b.w+u.w)/pitch;
   var damp=params.phys.z;
   if(params.dims.z!=0u){
@@ -179,6 +183,23 @@ fn sw_step_flux(@builtin(global_invocation_id) gid:vec3<u32>){
   else if(params.film.w>0.){
     q/=1.+dt*params.film.w*length(q/h)/pow(h,4./3.);
   }
+  var acc=accum_sink[i];
+  if(h>H_DRY){
+    acc.y+=length(q)*dt;
+  }
+  if(acc.x<0.){
+    acc.z+=h;
+    h=0.;
+    q=vec2<f32>(0.);
+  } else if(acc.x>0. && h>0.){
+    let drained=min(h,acc.x*dt);
+    let h_next=max(h-drained,0.);
+    acc.z+=h-h_next;
+    let keep=select(0.,h_next/max(h,H_DRY),h>H_DRY);
+    h=h_next;
+    q=select(vec2<f32>(0.),q*keep,h>H_DRY);
+  }
+  accum_sink[i]=acc;
   state_b[i]=vec4<f32>(h,q,c.w);
 }
 
@@ -291,7 +312,26 @@ fn sw_integrate_film(@builtin(global_invocation_id) gid:vec3<u32>){
   if(i>=nx){inward.y=limited(faces[i-nx].y,i-nx,nx).x;}
   let f=vec2<f32>(limited(faces[i].x,i,1u).x,limited(faces[i].y,i,nx).x);
   let dh=dot(inward-f,vec2<f32>(clock.dt)/params.origin_dx_dy.zw);
-  state_b[i]=vec4<f32>(max(old.x+dh,0.),f,old.w);
+  var h=max(old.x+dh,0.);
+  var out_f=f;
+  var acc=accum_sink[i];
+  if(h>H_DRY){
+    acc.y+=length(0.5*(inward+f))*clock.dt;
+  }
+  if(acc.x<0.){
+    acc.z+=h;
+    h=0.;
+    out_f=vec2<f32>(0.);
+  } else if(acc.x>0. && h>0.){
+    let drained=min(h,acc.x*clock.dt);
+    let h_next=max(h-drained,0.);
+    acc.z+=h-h_next;
+    let keep=select(0.,h_next/max(h,H_DRY),h>H_DRY);
+    h=h_next;
+    out_f=select(vec2<f32>(0.),out_f*keep,h>H_DRY);
+  }
+  accum_sink[i]=acc;
+  state_b[i]=vec4<f32>(h,out_f,old.w);
 }
 
 // Host normalization uses the actual clipped cavity volume in f64. The
