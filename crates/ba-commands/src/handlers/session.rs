@@ -334,6 +334,7 @@ fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
         .file_reset(reset.width, reset.height, reset.samples, reset.fps)
         .map_err(map_shim_err)?;
     crate::render_executor::reset();
+    ctx.state.metal_tile_cap = None;
     ctx.state.loaded_source = None;
     ctx.state.access = Default::default();
     init_scene_device(ctx.engine, ctx.config)?;
@@ -477,6 +478,7 @@ fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
     super::source::attach(&mut result, report);
     let old_access = std::mem::replace(&mut ctx.state.access, access);
     let old_source = ctx.state.loaded_source.take();
+    let old_metal_tile_cap = ctx.state.metal_tile_cap.take();
     super::source::loaded(ctx, &result);
     let Some(prior) = prior else {
         // A plain open: the file is loaded, nothing ran, and the session is clean.
@@ -509,6 +511,7 @@ fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
             {
                 ctx.state.access = old_access;
                 ctx.state.loaded_source = old_source;
+                ctx.state.metal_tile_cap = old_metal_tile_cap;
             }
             Err(error)
         }

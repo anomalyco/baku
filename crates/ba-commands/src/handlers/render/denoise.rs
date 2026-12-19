@@ -98,9 +98,15 @@ pub(super) fn render<T>(
     engine: Option<&str>,
     mut draw: impl FnMut() -> Result<T, CommandError>,
 ) -> Result<T, CommandError> {
+    let _tile_cap = super::metal_watchdog::TileCapGuard::apply(eng, engine)?;
     let metal = super::local_metal(eng, engine);
     let mut draw = || super::retry_cold_metal(metal, &mut draw);
     let Some(mut guard) = Override::install(eng, engine) else {
+        if metal {
+            let (result, log) = render_console::attempt(&mut draw);
+            render_console::copy_to_console(&log);
+            return super::metal_watchdog::annotate_from_log(result, &log);
+        }
         return draw();
     };
     // A failed attempt's console diagnostics must not contaminate the CPU retry.
@@ -136,10 +142,14 @@ pub(super) fn render<T>(
             });
         }
         render_console::copy_to_console(&retry_log);
-        return second;
+        return if metal {
+            super::metal_watchdog::annotate_from_log(second, &retry_log)
+        } else {
+            second
+        };
     }
     render_console::copy_to_console(&log);
-    result
+    super::metal_watchdog::annotate_from_log(result, &log)
 }
 
 fn retry<T>(result: &Result<T, CommandError>, log: &[u8], cancelled: bool) -> bool {

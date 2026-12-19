@@ -246,6 +246,8 @@ impl Renderer for Launcher {
                 probe: false,
                 #[cfg(target_os = "macos")]
                 retain: self.device == Device::Metal,
+                #[cfg(target_os = "macos")]
+                tile_cap: None,
             },
             stop,
         )

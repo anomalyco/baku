@@ -105,6 +105,10 @@ pub struct SessionState {
     pub file_run: Option<u64>,
     /// Optional bound project directory for verified Baku extensions (from BAKU_EXTENSIONS_PROJECT).
     pub extensions_project: Option<PathBuf>,
+    /// Reactive macOS Metal Cycles tile-size cap learned after an actual
+    /// `ImpactingInteractivity` / `InnocentVictim` reset on this scene.
+    /// `None` for normal scenes (zero overhead); cleared on scene open/reset.
+    pub(crate) metal_tile_cap: Option<i32>,
 }
 
 /// This process's own dir for `session_id` in `scratch`: `<scratch>/<session>-<pid>`. It holds
@@ -194,6 +198,7 @@ impl SessionState {
             files: Default::default(),
             file_run: None,
             extensions_project: None,
+            metal_tile_cap: None,
         }
     }
 

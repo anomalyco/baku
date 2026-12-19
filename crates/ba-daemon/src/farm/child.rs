@@ -13,7 +13,8 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use ba_commands::handlers::render::{
-    activate_cycles_device, enabled_cycles_devices, render_farm_unit, retry_cold_metal,
+    activate_cycles_device, enabled_cycles_devices, metal_watchdog, render_farm_unit,
+    retry_cold_metal,
 };
 use ba_commands::render_export::fluids::Bundle;
 use ba_commands::shots::MAX_FRAME;
@@ -35,6 +36,11 @@ pub(super) struct Task {
     #[cfg(target_os = "macos")]
     #[serde(default)]
     pub retain: bool,
+    /// Reactive Cycles tile-size cap set by the local Metal pool only after an
+    /// actual `ImpactingInteractivity` / `InnocentVictim` watchdog reset.
+    #[cfg(target_os = "macos")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_cap: Option<i32>,
 }
 
 impl Task {
@@ -44,7 +50,13 @@ impl Task {
         &self,
         run: impl FnMut() -> Result<T, ba_protocol::CommandError>,
     ) -> Result<T, ba_protocol::CommandError> {
-        retry_cold_metal(self.recipe.device == Device::Metal, run)
+        #[cfg(target_os = "macos")]
+        let cap = self.tile_cap;
+        #[cfg(not(target_os = "macos"))]
+        let cap = None;
+        metal_watchdog::with_tile_cap(cap, || {
+            retry_cold_metal(self.recipe.device == Device::Metal, run)
+        })
     }
 
     pub fn probe(device: Device) -> Self {
@@ -65,6 +77,8 @@ impl Task {
             probe: true,
             #[cfg(target_os = "macos")]
             retain: device == Device::Metal,
+            #[cfg(target_os = "macos")]
+            tile_cap: None,
         }
     }
 }
@@ -93,6 +107,20 @@ const MAX_RECIPE_INDEX: u32 = 0;
 /// Private process status, never supplied by a peer. A failed containment
 /// proof, slot denial, timeout or lost pipe must not select a different GPU.
 pub(super) const BACKEND_UNAVAILABLE: i32 = 78;
+
+/// Private process status for a transient macOS Metal interactivity watchdog
+/// reset (`ImpactingInteractivity` / `InnocentVictim`). Never exposed on the
+/// network wire; handled only by the local Metal child pool.
+pub(super) const METAL_WATCHDOG: i32 = 77;
+
+#[derive(Debug)]
+pub(super) struct MetalWatchdog;
+
+impl std::fmt::Display for MetalWatchdog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("macOS Metal command buffer reset (ImpactingInteractivity / InnocentVictim)")
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct BackendUnavailable;
@@ -154,9 +182,14 @@ fn render_failure(task: &Task, error: ba_protocol::CommandError, kernels: &str) 
     } else {
         Reason::CyclesRender
     };
+    let watchdog = !task.probe
+        && task.recipe.device == Device::Metal
+        && metal_watchdog::is_metal_watchdog_error(&error);
     let error = anyhow!("farm render failed: {error}");
     if failed {
         error.context(BackendUnavailable)
+    } else if watchdog {
+        error.context(Failure(reason)).context(MetalWatchdog)
     } else {
         error.context(Failure(reason))
     }
@@ -268,6 +301,34 @@ fn only_gpu_factory_kernel_errors_advance_candidates() {
     assert!(
         !render_failure(&Task::probe(Device::Cpu), kernel(), "failed").is::<BackendUnavailable>()
     );
+}
+
+#[test]
+fn metal_watchdog_errors_mark_only_non_probe_metal_units() {
+    use ba_protocol::{CommandError, ErrorCode};
+    let impacting = CommandError::new(
+        ErrorCode::BlenderError,
+        r#"Command buffer not completed. status = 5. Error Domain=MTLCommandBufferErrorDomain Code=1 "Impacting Interactivity (0000000e:kIOGPUCommandBufferCallbackErrorImpactingInteractivity)""#,
+    );
+    let victim = CommandError::new(
+        ErrorCode::BlenderError,
+        r#"Command buffer not completed. status = 5. Error Domain=MTLCommandBufferErrorDomain Code=1 "Discarded (victim of GPU error/recovery) (00000005:kIOGPUCommandBufferCallbackErrorInnocentVictim)""#,
+    );
+    let mut metal_unit = Task::probe(Device::Metal);
+    metal_unit.probe = false;
+    assert!(render_failure(&metal_unit, impacting.clone(), "ready").is::<MetalWatchdog>());
+    assert!(render_failure(&metal_unit, victim, "ready").is::<MetalWatchdog>());
+
+    // Probes, non-Metal backends and OOM errors must NOT classify as MetalWatchdog.
+    assert!(!render_failure(&Task::probe(Device::Metal), impacting.clone(), "ready").is::<MetalWatchdog>());
+    let mut optix_unit = Task::probe(Device::Optix);
+    optix_unit.probe = false;
+    assert!(!render_failure(&optix_unit, impacting, "ready").is::<MetalWatchdog>());
+    let oom = CommandError::new(
+        ErrorCode::BlenderError,
+        r#"Error Domain=MTLCommandBufferErrorDomain Code=8 "Out of memory""#,
+    );
+    assert!(!render_failure(&metal_unit, oom, "ready").is::<MetalWatchdog>());
 }
 
 /// Read the initial task and render it. A retained Metal probe can then

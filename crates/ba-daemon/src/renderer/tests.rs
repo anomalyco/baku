@@ -505,6 +505,7 @@ fn render(
         },
         frames,
         freestyle_scripts_trusted: false,
+        metal_tile_cap: None,
     })
 }
 
@@ -787,6 +788,7 @@ fn cancelled_publisher_rolls_back_before_returning_to_author() {
                     },
                     frames: Some((1, 1)),
                     freestyle_scripts_trusted: false,
+                    metal_tile_cap: None,
                 })
             });
             assert!(matches!(result,Err(e) if e.code==ErrorCode::JobCancelled));
@@ -804,6 +806,75 @@ fn cancelled_publisher_rolls_back_before_returning_to_author() {
                 .status()
                 .unwrap();
             assert!(status.success());
+        }
+    }
+}
+#[test]
+fn metal_watchdog_failure_retires_wedged_renderer_immediately() {
+    const ROLE: &str = "RENDER_WATCHDOG_RETIRE_ROLE";
+    const NAME: &str = "renderer::tests::metal_watchdog_failure_retires_wedged_renderer_immediately";
+    match std::env::var(ROLE).as_deref() {
+        Ok("peer") => {
+            let mut s = inherited().unwrap();
+            // 1. Generic BlenderError: lane stays alive for the next request.
+            let _ = next(&mut s);
+            write_frame(
+                &mut s,
+                &Message::Failed(
+                    CommandError::new(ErrorCode::BlenderError, "generic shader warning").to_body(),
+                ),
+            )
+            .unwrap();
+            // 2. macOS Metal ImpactingInteractivity watchdog error: parent must retire & kill us.
+            let _ = next(&mut s);
+            write_frame(
+                &mut s,
+                &Message::Failed(
+                    CommandError::new(
+                        ErrorCode::BlenderError,
+                        "Command buffer not completed. status = 5. Error Domain=MTLCommandBufferErrorDomain Code=1 \"Impacting Interactivity (0000000e:kIOGPUCommandBufferCallbackErrorImpactingInteractivity)\"",
+                    )
+                    .to_body(),
+                ),
+            )
+            .unwrap();
+            // Block until terminated by parent.
+            let _ = read_frame::<_, Request>(&mut s);
+        }
+        Ok("author") => {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.env(ROLE, "peer")
+                .args([NAME, "--exact", "--nocapture"])
+                .stdout(Stdio::null());
+            let lane = Lane::spawn(cmd, None).unwrap();
+            let mut local = Local::new(&Default::default());
+            local.lane = Some(lane);
+
+            let err1 = local.send(Request::Reserve, None).err().unwrap();
+            assert_eq!(err1.code, ErrorCode::BlenderError);
+            assert!(
+                local.lane.is_some(),
+                "non-watchdog error must keep warm lane alive"
+            );
+
+            let err2 = local.send(Request::Reserve, None).err().unwrap();
+            assert_eq!(err2.code, ErrorCode::BlenderError);
+            assert!(
+                render::metal_watchdog::is_metal_watchdog_error(&err2),
+                "expected Metal watchdog error: {err2:?}"
+            );
+            assert!(
+                local.lane.is_none(),
+                "Metal watchdog error must immediately retire wedged renderer lane"
+            );
+        }
+        _ => {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--nocapture"])
+                .env(ROLE, "author")
+                .status()
+                .unwrap();
+            assert!(status.success(), "metal watchdog retire test failed: {status}");
         }
     }
 }

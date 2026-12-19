@@ -1097,6 +1097,10 @@ pub fn entry() -> Result<()> {
                 eprintln!("ba-daemon: {error:#}");
                 std::process::exit(child::BACKEND_UNAVAILABLE)
             }
+            Err(error) if error.is::<child::MetalWatchdog>() => {
+                eprintln!("ba-daemon: {error:#}");
+                std::process::exit(child::METAL_WATCHDOG)
+            }
             Err(error) => {
                 if let Some(failure) = error.downcast_ref::<child::Failure>() {
                     eprintln!("ba-daemon: {failure}");

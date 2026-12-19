@@ -16,6 +16,7 @@
 mod bloom;
 mod denoise;
 mod isolate;
+pub mod metal_watchdog;
 mod pipeline;
 pub(super) mod views;
 pub mod window;
@@ -365,6 +366,8 @@ fn ms_since(start: Instant) -> f64 {
 thread_local! {
     /// Write timestamps of the frames of the multi-frame render running on this thread.
     static FRAME_MARKS: RefCell<Vec<Instant>> = const { RefCell::new(Vec::new()) };
+    /// Frame numbers whose native write callback completed during the running sequence chunk.
+    static COMPLETED_FRAMES: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Cycles device last activated by config.set or render.frame (a preference, not saved in the .blend;
@@ -674,6 +677,7 @@ unsafe extern "C" fn on_timed_frame(
     user_data: *mut c_void,
 ) {
     FRAME_MARKS.with(|m| m.borrow_mut().push(Instant::now()));
+    COMPLETED_FRAMES.with(|f| f.borrow_mut().push(frame));
     if denoise::replayed(frames_done) {
         if super::jobs::is_cancelled() {
             BlenderEngine::render_cancel();
@@ -1464,6 +1468,7 @@ fn render_sequence_run(
     };
     let mut res = BaAnimResult::default();
     FRAME_MARKS.with(|m| m.borrow_mut().clear());
+    COMPLETED_FRAMES.with(|f| f.borrow_mut().clear());
     let start = Instant::now();
     // SAFETY: the pattern and bounded (MAX_SEQUENCE_FRAMES) frame slice
     // outlive this synchronous call. The callback uses thread-local marks.
@@ -2211,6 +2216,7 @@ fn render_tiles_cb(
     let total = frames.len() as i32;
     let mut images: Vec<RgbaImage> = Vec::with_capacity(frames.len());
     FRAME_MARKS.with(|m| m.borrow_mut().clear());
+    COMPLETED_FRAMES.with(|f| f.borrow_mut().clear());
     let start = Instant::now();
     let rendered = eng.render_frames_rgba(
         engine,
@@ -3386,6 +3392,7 @@ pub fn handle_contact_sheet(
         Ok(())
     })();
     FRAME_MARKS.with(|m| m.borrow_mut().clear());
+    COMPLETED_FRAMES.with(|f| f.borrow_mut().clear());
     drop(_wireframe);
     drop(view_camera);
     render_result?;
@@ -5332,6 +5339,10 @@ fn render_sequence(
     // A Frozen proof can be repaired in singleton runs. Keep exactly the
     // same native writer for every run in that proof and for farm units.
     let uncached = cache.is_none();
+    let scratch_dir = ctx.state.scratch_dir.clone();
+    let is_replica = ctx.state.render_replica;
+    let resume_active = is_replica && metal_watchdog::active_tile_cap().is_some();
+    let mut completed_in_stage = BTreeSet::new();
     let mut render = |run: &[i32], stage: &Path| -> anyhow::Result<ba_frames::Provenance> {
         if super::jobs::is_cancelled() {
             return Err(cancelled_render().into());
@@ -5353,59 +5364,155 @@ fn render_sequence(
                 return Ok(farm.provenance);
             }
         }
-        #[cfg(feature = "farm")]
-        let bound = match (&farm, &local_fluids) {
-            (Some(f), _) => Some(f.scene.bind(eng, run[0], stage)?),
-            _ => None,
-        };
-        let t0 = Instant::now();
-        let before = denoise::fallbacks();
-        let (res, intervals) = console
-            .chunk(run, step, || {
-                let draw = || {
-                    denoise::render(eng, None, || {
-                        render_sequence_run(
-                            eng,
-                            run,
-                            step,
-                            [width, height, percentage, samples],
-                            stage,
-                            on_timed_frame,
-                            uncached,
-                        )
-                    })
-                };
-                #[cfg(feature = "farm")]
-                if let Some(local) = &local_fluids {
-                    debug_assert_eq!(run.len(), 1);
-                    return local.render(eng, run[0], draw);
+        let mut resumed_count = 0i32;
+        let mut remaining_owned: Option<Vec<i32>> = None;
+        if resume_active {
+            let mut pending_frames = Vec::new();
+            for &f in run {
+                if metal_watchdog::take_resumed_frame(&scratch_dir, stage, f) {
+                    completed_in_stage.insert(f);
+                    resumed_count += 1;
+                } else {
+                    pending_frames.push(f);
                 }
-                draw()
-            })
-            .map_err(|mut error| {
-                // Native write failures should identify the public frame, not a
-                // transient staging file which has already been cleaned up.
-                error.message = error.message.replace(
-                    stage.to_string_lossy().as_ref(),
-                    out_dir.to_string_lossy().as_ref(),
-                );
-                error
-            })?;
-        #[cfg(feature = "farm")]
-        if let Some(bound) = bound {
-            bound.finish()?;
+            }
+            if resumed_count > 0 {
+                span.advance(resumed_count);
+                total_frames += resumed_count;
+            }
+            if pending_frames.is_empty() {
+                chunks.push(json!({
+                    "frame_start": run[0],
+                    "frame_end": run[run.len() - 1],
+                    "frame_count": run.len(),
+                    "elapsed_ms": 0.0,
+                    "first_frame_ms": Value::Null,
+                }));
+                return Ok(ba_frames::Provenance::Exact);
+            }
+            if pending_frames.len() < run.len() {
+                remaining_owned = Some(pending_frames);
+            }
         }
-        check_freestyle_script_error()?;
-        chunks.push(json!({
-            "frame_start": res.frame_start,
-            "frame_end": res.frame_end,
-            "frame_count": res.frames_rendered,
-            "elapsed_ms": ms_since(t0),
-            "first_frame_ms": intervals.first().map(|v| round2(*v)),
-        }));
-        chunk_intervals.push(intervals);
-        span.advance(res.frames_rendered);
-        total_frames += res.frames_rendered;
+        let target_run: &[i32] = remaining_owned.as_deref().unwrap_or(run);
+        let sub_runs: Vec<&[i32]> = if remaining_owned.is_some() {
+            ba_frames::runs(target_run, step, target_run.len()).collect()
+        } else {
+            vec![target_run]
+        };
+        let before = denoise::fallbacks();
+        for sub_run in sub_runs {
+            #[cfg(feature = "farm")]
+            let bound = match (&farm, &local_fluids) {
+                (Some(f), _) => Some(f.scene.bind(eng, sub_run[0], stage)?),
+                _ => None,
+            };
+            let t0 = Instant::now();
+            COMPLETED_FRAMES.with(|f| f.borrow_mut().clear());
+            let mut native_ok = false;
+            let rendered = console
+                .chunk(sub_run, step, || {
+                    let mut draw = || {
+                        denoise::render(eng, None, || {
+                            let res = render_sequence_run(
+                                eng,
+                                sub_run,
+                                step,
+                                [width, height, percentage, samples],
+                                stage,
+                                on_timed_frame,
+                                uncached,
+                            );
+                            if res.is_ok() {
+                                native_ok = true;
+                            }
+                            res
+                        })
+                    };
+                    #[cfg(feature = "farm")]
+                    if let Some(local) = &local_fluids {
+                        debug_assert_eq!(sub_run.len(), 1);
+                        return local.render(eng, sub_run[0], draw);
+                    }
+                    draw()
+                })
+                .map_err(|mut error| {
+                    // Native write failures should identify the public frame, not a
+                    // transient staging file which has already been cleaned up.
+                    error.message = error.message.replace(
+                        stage.to_string_lossy().as_ref(),
+                        out_dir.to_string_lossy().as_ref(),
+                    );
+                    error
+                });
+            let finished = COMPLETED_FRAMES.with(|f| std::mem::take(&mut *f.borrow_mut()));
+            let (res, intervals) = match rendered {
+                Ok(ok) => {
+                    // Fail immediately before ba_frames commits to BAKU_FRAME_STORE or
+                    // out_dir if stderr recorded a Metal watchdog reset despite BA_OK.
+                    if !super::jobs::is_cancelled() && console.last_chunk_has_metal_watchdog() {
+                        if is_replica {
+                            // Do not preserve any frame from this tainted sub_run; only
+                            // earlier verified chunks remain in completed_in_stage.
+                            metal_watchdog::save_completed_frames(
+                                &scratch_dir,
+                                stage,
+                                &completed_in_stage,
+                            );
+                        }
+                        return Err(metal_watchdog::tag_error(
+                            CommandError::new(
+                                ErrorCode::BlenderError,
+                                "macOS Metal GPU command buffer error during sequence chunk",
+                            ),
+                            &[],
+                        )
+                        .into());
+                    }
+                    ok
+                }
+                Err(error) => {
+                    if is_replica
+                        && !super::jobs::is_cancelled()
+                        && (metal_watchdog::is_metal_watchdog_error(&error)
+                            || console.last_chunk_has_metal_watchdog())
+                    {
+                        // Only preserve frames strictly written before an aborted native
+                        // frame and never CPU-denoised (Provenance::Mixed) frames.
+                        if !native_ok
+                            && finished.len() < sub_run.len()
+                            && before == denoise::fallbacks()
+                        {
+                            completed_in_stage.extend(finished);
+                        }
+                        metal_watchdog::save_completed_frames(
+                            &scratch_dir,
+                            stage,
+                            &completed_in_stage,
+                        );
+                    }
+                    return Err(error.into());
+                }
+            };
+            #[cfg(feature = "farm")]
+            if let Some(bound) = bound {
+                bound.finish()?;
+            }
+            check_freestyle_script_error()?;
+            if is_replica && before == denoise::fallbacks() {
+                completed_in_stage.extend(sub_run.iter().copied());
+            }
+            chunks.push(json!({
+                "frame_start": res.frame_start,
+                "frame_end": res.frame_end,
+                "frame_count": res.frames_rendered,
+                "elapsed_ms": ms_since(t0),
+                "first_frame_ms": intervals.first().map(|v| round2(*v)),
+            }));
+            chunk_intervals.push(intervals);
+            span.advance(res.frames_rendered);
+            total_frames += res.frames_rendered;
+        }
         // Blender's sign padding for negative frame numbers differs by build.
         for &f in run {
             let dst = frame_png_path(stage, f);
@@ -5901,6 +6008,7 @@ pub fn watch_preview_options(
                 CommandError::new(ErrorCode::InvalidState, "unsupported preview engine")
             })?;
         ensure_render_device(eng, Some(&engine))?;
+        let _tile_cap = metal_watchdog::TileCapGuard::apply(eng, Some(&engine))?;
         let _camera = CameraOverride::apply(eng, params)?;
         let (data, res) = preserve_subframe(eng, || {
             // The shim scopes Cycles and EEVEE samples. Workbench instead
@@ -5937,13 +6045,26 @@ pub fn watch_preview_options(
             };
             // Capture errors before restoring Workbench AA. Local::render
             // binds a normal datablock when this is not a Cycles preview.
-            #[cfg(feature = "farm")]
-            let pixels = super::source::local(eng, params).and_then(|fluid| match fluid {
-                Some(local) => local.render(eng, current_frame(eng), draw),
-                None => draw(),
-            });
-            #[cfg(not(feature = "farm"))]
-            let pixels = draw();
+            let run_draw = || {
+                #[cfg(feature = "farm")]
+                {
+                    super::source::local(eng, params).and_then(|fluid| match fluid {
+                        Some(local) => local.render(eng, current_frame(eng), draw),
+                        None => draw(),
+                    })
+                }
+                #[cfg(not(feature = "farm"))]
+                {
+                    draw()
+                }
+            };
+            let pixels = if local_metal(eng, Some(&engine)) {
+                let (res, log) = render_console::attempt(run_draw);
+                render_console::copy_to_console(&log);
+                metal_watchdog::annotate_from_log(res, &log)
+            } else {
+                run_draw()
+            };
             if let Some(old) = previous {
                 eng.rna_set_str(aa, &old).map_err(map_err)?;
             }

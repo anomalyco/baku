@@ -386,6 +386,7 @@ fn restore_to(
     state.restore_access(state.snapshots[name].access.clone());
     engine.freestyle_set_allow_scripts(trusted);
 
+    state.metal_tile_cap = None;
     state.current_snapshot = Some(name.to_string());
     state.dirty = false;
     let files = state.apply_files(plan);

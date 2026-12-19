@@ -791,6 +791,8 @@ impl RenderState {
             "scene.render.simplify_subdivision_render",
             "scene.render.compositor_device",
             "scene.cycles.denoising_use_gpu",
+            "scene.cycles.use_auto_tile",
+            "scene.cycles.tile_size",
             "scene.render.use_persistent_data",
             "scene.render.image_settings.file_format",
             "scene.render.image_settings.color_mode",

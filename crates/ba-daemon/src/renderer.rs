@@ -429,8 +429,18 @@ impl Local {
             return Err(failure("lane not reserved"));
         };
         match lane.call(request, watch) {
-            // An answered error is not a broken connection.
-            Ok(Message::Failed(e)) => Err(remote(e)),
+            // An answered error is not a broken connection, unless macOS Metal
+            // reset the GPU command buffer (ImpactingInteractivity / InnocentVictim)
+            // and left this worker's Cycles Metal device wedged.
+            Ok(Message::Failed(e)) => {
+                if render::metal_watchdog::is_metal_watchdog_body(&e) {
+                    if let Some(lane) = self.lane.as_mut() {
+                        lane.terminate();
+                    }
+                    self.retire();
+                }
+                Err(remote(e))
+            }
             Ok(msg) => Ok(msg),
             Err(e) => {
                 self.retire();
@@ -829,55 +839,56 @@ impl Replica {
         // Only this closed operation set can reach the engine. The worker
         // itself takes the fair render slot and measures its actual VRAM.
         let guard = ba_commands::mirror::RenderState::capture(&self.engine);
-        let result = if let Some(cmd) = cmd {
-            let mut dispatch = || {
-                self.commands.dispatch(
-                    cmd,
-                    &task.params,
-                    &self.engine,
-                    &mut self.state,
-                    &mut self.config,
-                    &self.specs,
-                )
-            };
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if let Some(mut transfer) = self.external.take() {
-                let export = transfer
-                    .export
-                    .take()
-                    .ok_or_else(|| failure("missing GPU export"))?;
-                // SAFETY: the author prepares only one immutable, exact proxy
-                // frame via execute_external. The private socket owns the FDs
-                // through the synchronous render; no command data names them.
-                unsafe {
-                    ba_commands::external::with_surface(
+        let result = render::metal_watchdog::with_tile_cap(task.metal_tile_cap, || {
+            if let Some(cmd) = cmd {
+                let mut dispatch = || {
+                    self.commands.dispatch(
+                        cmd,
+                        &task.params,
                         &self.engine,
-                        transfer.surface(),
-                        export,
-                        || Ok(dispatch()),
+                        &mut self.state,
+                        &mut self.config,
+                        &self.specs,
                     )
+                };
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if let Some(mut transfer) = self.external.take() {
+                    let export = transfer
+                        .export
+                        .take()
+                        .ok_or_else(|| failure("missing GPU export"))?;
+                    // SAFETY: the author prepares only one immutable, exact proxy
+                    // frame via execute_external. The private socket owns the FDs
+                    // through the synchronous render; no command data names them.
+                    unsafe {
+                        ba_commands::external::with_surface(
+                            &self.engine,
+                            transfer.surface(),
+                            export,
+                            || Ok(dispatch()),
+                        )
+                    }
+                    .map_err(failure)?
+                    .ok_or_else(|| failure("external surface unsupported"))?
+                } else {
+                    dispatch()
                 }
-                .map_err(failure)?
-                .ok_or_else(|| failure("external surface unsupported"))?
-            } else {
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 dispatch()
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            dispatch()
-        } else {
-            // Keep previews inside the same revision fence, even on error.
-            let samples = task.params["samples"]
-                .as_u64()
-                .and_then(|n| u8::try_from(n).ok())
-                .unwrap_or_default();
-            render::watch_preview_options(&self.engine, &self.config, samples, &task.params).map(
-                |png| {
-                    json!({
-                        "png":base64::Engine::encode(&base64::engine::general_purpose::STANDARD,png)
+            } else {
+                // Keep previews inside the same revision fence, even on error.
+                let samples = task.params["samples"]
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .unwrap_or_default();
+                render::watch_preview_options(&self.engine, &self.config, samples, &task.params)
+                    .map(|png| {
+                        json!({
+                            "png":base64::Engine::encode(&base64::engine::general_purpose::STANDARD,png)
+                        })
                     })
-                },
-            )
-        };
+            }
+        });
         if guard != ba_commands::mirror::RenderState::capture(&self.engine) {
             // A handler failed to put back a render override. The pixels
             // already produced cannot be retried; fence the next revision.
@@ -1199,6 +1210,7 @@ fn private_execution_carries_the_permit_only_for_its_sequence() {
             },
             frames: None,
             freestyle_scripts_trusted: false,
+            metal_tile_cap: None,
         });
         let mut wire = Vec::new();
         write_frame(&mut wire, &request).unwrap();

@@ -75,6 +75,10 @@ pub struct Task {
     /// trust belongs to the scene: the lane applies it for this task alone and drops it straight
     /// after, so a warm worker never keeps one document's grant for the next.
     pub freestyle_scripts_trusted: bool,
+    /// Reactive macOS Metal Cycles tile-size cap applied only after an actual
+    /// `ImpactingInteractivity` / `InnocentVictim` reset. `None` on normal renders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metal_tile_cap: Option<i32>,
 }
 
 pub enum Outcome {
@@ -239,13 +243,17 @@ fn dispatch_timed(
         return Err(error);
     }
     let renderer = identity().flatten();
+    let initial_tile_cap = ctx.state.metal_tile_cap;
+    let mut active_tile_cap = initial_tile_cap;
+    let scratch_for_cleanup = ctx.state.scratch_dir.clone();
+    crate::handlers::render::metal_watchdog::cleanup_resume(&scratch_for_cleanup);
     let result = using(|executor| {
         let started = Instant::now();
         let same = executor.reserve(ctx.config)?;
         phases.reserve = since(started);
         let scratch = ctx.state.scratch_dir.clone();
         let frames = crate::handlers::render::frame_range(ctx.engine, op, params);
-        let task = |scene| Task {
+        let task = |scene, metal_tile_cap| Task {
             #[cfg(feature = "farm")]
             farm_job: if ctx.config.farm {
                 crate::handlers::jobs::current_job_id()
@@ -259,16 +267,43 @@ fn dispatch_timed(
             config: ctx.config.clone(),
             frames,
             freestyle_scripts_trusted: ctx.state.freestyle_scripts_trusted,
+            metal_tile_cap,
         };
+        let next_retry_cap = |err: &CommandError, retry_index: usize| -> Option<i32> {
+            if bake
+                || crate::handlers::jobs::is_cancelled()
+                || !crate::handlers::render::metal_watchdog::is_metal_watchdog_error(err)
+            {
+                return None;
+            }
+            crate::handlers::render::metal_watchdog::retry_tile_cap(initial_tile_cap, retry_index)
+        };
+        let mut retry_index = 0usize;
         if same
             && !bake
             && let Some(delta) = ctx.state.mirror.delta()
         {
             let started = Instant::now();
-            let outcome = executor.execute(task(Scene::Patch(delta)));
+            let outcome = executor.execute(task(Scene::Patch(delta), active_tile_cap));
             phases.patch = Some(since(started));
-            if let Some(reply) = outcome?.reply() {
-                return Ok(reply);
+            match outcome {
+                Ok(outcome) => {
+                    if let Some(reply) = outcome.reply() {
+                        return Ok(reply);
+                    }
+                }
+                Err(err) => {
+                    if let Some(cap) = next_retry_cap(&err, retry_index) {
+                        eprintln!(
+                            "[baku] macOS Metal watchdog reset detected; respawning fresh worker with tile_size={cap} (retry {})",
+                            retry_index + 1
+                        );
+                        active_tile_cap = Some(cap);
+                        retry_index += 1;
+                    } else {
+                        return Err(err);
+                    }
+                }
             }
         }
         ctx.state.mirror.invalidate();
@@ -292,21 +327,52 @@ fn dispatch_timed(
             }
             verify(&ctx.state.inputs)?;
             phases.stage = Some(since(started));
-            let started = Instant::now();
-            let outcome = executor.execute(task(Scene::Exact {
-                revision: ctx.state.mirror.revision(),
-                digest,
-                routing: routing(ctx.engine),
-            }));
-            phases.worker = Some(since(started));
-            outcome?.reply().ok_or_else(|| {
-                CommandError::new(ErrorCode::InternalError, "Renderer refused exact scene")
-            })
+            let routing = routing(ctx.engine);
+            let revision = ctx.state.mirror.revision();
+            loop {
+                if retry_index > 0 {
+                    // The wedged worker was retired by the executor; spawn a fresh one.
+                    executor.reserve(ctx.config)?;
+                }
+                let started = Instant::now();
+                let outcome = executor.execute(task(
+                    Scene::Exact {
+                        revision,
+                        digest,
+                        routing: routing.clone(),
+                    },
+                    active_tile_cap,
+                ));
+                phases.worker = Some(phases.worker.unwrap_or(0.0) + since(started));
+                match outcome {
+                    Ok(outcome) => {
+                        return outcome.reply().ok_or_else(|| {
+                            CommandError::new(
+                                ErrorCode::InternalError,
+                                "Renderer refused exact scene",
+                            )
+                        });
+                    }
+                    Err(err) => {
+                        if let Some(cap) = next_retry_cap(&err, retry_index) {
+                            eprintln!(
+                                "[baku] macOS Metal watchdog reset detected; respawning fresh worker with tile_size={cap} (retry {})",
+                                retry_index + 1
+                            );
+                            active_tile_cap = Some(cap);
+                            retry_index += 1;
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
         })();
         cleanup(std::fs::remove_file(&path));
         cleanup(std::fs::remove_dir_all(&pixels));
         staged
     });
+    crate::handlers::render::metal_watchdog::cleanup_resume(&scratch_for_cleanup);
     // A different renderer took over (another GPU, driver or runtime): a recipe probed before
     // this render may not record what the new one produced.
     if renderer.is_some() && identity().flatten() != renderer {
@@ -314,6 +380,9 @@ fn dispatch_timed(
     }
     match result {
         Ok(reply) => {
+            if reply.is_ok() {
+                ctx.state.metal_tile_cap = active_tile_cap;
+            }
             ctx.state.mirror.acknowledge();
             reply
         }
@@ -373,4 +442,189 @@ pub fn bake(
         cleanup(std::fs::remove_dir_all(&dir));
     }
     result
+}
+#[cfg(test)]
+mod metal_watchdog_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct ClearExecutor;
+    impl Drop for ClearExecutor {
+        fn drop(&mut self) {
+            install(None);
+        }
+    }
+
+    struct ScriptedExecutor {
+        events: Arc<Mutex<Vec<String>>>,
+        outcomes: std::collections::VecDeque<Result<Outcome, CommandError>>,
+        same_on_first_reserve: bool,
+        reserves: usize,
+    }
+
+    impl RenderExecutor for ScriptedExecutor {
+        fn reserve(&mut self, _config: &BaConfig) -> Result<bool, CommandError> {
+            self.reserves += 1;
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("reserve#{}", self.reserves));
+            Ok(self.reserves == 1 && self.same_on_first_reserve)
+        }
+        fn configure(&mut self, _device: &str) -> Result<(), CommandError> {
+            Ok(())
+        }
+        fn execute(&mut self, task: Task) -> Result<Outcome, CommandError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("exec:{:?}", task.metal_tile_cap));
+            self.outcomes
+                .pop_front()
+                .unwrap_or_else(|| Ok(Outcome::Rendered(serde_json::json!({"ok": true}))))
+        }
+        fn tick(&mut self) {}
+        fn identity(&self) -> Option<Value> {
+            None
+        }
+    }
+
+    const IMPACTING: &str = "Command buffer not completed. status = 5. \
+        (PSO_GENERIC.integrator_queued_shadow_paths_array): Error Domain=MTLCommandBufferErrorDomain \
+        Code=1 \"Impacting Interactivity (0000000e:kIOGPUCommandBufferCallbackErrorImpactingInteractivity)\"";
+    const VICTIM: &str = "Command buffer not completed. status = 5. \
+        (PSO_GENERIC.integrator_intersect_shadow): Error Domain=MTLCommandBufferErrorDomain \
+        Code=1 \"Discarded (victim of GPU error/recovery) (00000005:kIOGPUCommandBufferCallbackErrorInnocentVictim)\"";
+
+    #[test]
+    fn metal_watchdog_retries_with_fresh_worker_ladder_and_remembers_tile_cap() {
+        blender_sys::shared_engine(|eng| {
+            eng.file_reset(64, 64, 1, 24).unwrap();
+            let mut state = crate::SessionState::new("metal-watchdog-ladder");
+            let mut config = BaConfig::default();
+            let specs = ba_spec::SpecRegistry::load_all();
+            let registered: Vec<String> = Vec::new();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let _clear = ClearExecutor;
+            install(Some(Box::new(ScriptedExecutor {
+                events: events.clone(),
+                outcomes: [
+                    Err(CommandError::new(ErrorCode::BlenderError, IMPACTING)),
+                    Err(CommandError::new(ErrorCode::BlenderError, VICTIM)),
+                    Ok(Outcome::Rendered(serde_json::json!({"ok": true}))),
+                    Ok(Outcome::Rendered(serde_json::json!({"ok": true}))),
+                ]
+                .into_iter()
+                .collect(),
+                same_on_first_reserve: false,
+                reserves: 0,
+            })));
+            let mut ctx = CommandContext {
+                engine: eng,
+                state: &mut state,
+                config: &mut config,
+                registry: &specs,
+                registered_commands: &registered,
+            };
+            let first = dispatch(&mut ctx, Operation::Frame, &serde_json::json!({})).unwrap();
+            assert_eq!(first["ok"], true);
+            assert_eq!(ctx.state.metal_tile_cap, Some(256));
+            // Subsequent render in the same heavy session inherits the learned 256 cap.
+            let second = dispatch(&mut ctx, Operation::Frame, &serde_json::json!({})).unwrap();
+            assert_eq!(second["ok"], true);
+            install(None);
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec![
+                    "reserve#1",
+                    "exec:None",
+                    "reserve#2",
+                    "exec:Some(512)",
+                    "reserve#3",
+                    "exec:Some(256)",
+                    "reserve#4",
+                    "exec:Some(256)",
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn metal_watchdog_retries_are_strictly_bounded_and_ignore_non_watchdog_errors() {
+        blender_sys::shared_engine(|eng| {
+            eng.file_reset(64, 64, 1, 24).unwrap();
+            let mut state = crate::SessionState::new("metal-watchdog-bound");
+            let mut config = BaConfig::default();
+            let specs = ba_spec::SpecRegistry::load_all();
+            let registered: Vec<String> = Vec::new();
+
+            // 1. Exhausted ladder stops after exactly 2 retries (3 total attempts).
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let _clear = ClearExecutor;
+            install(Some(Box::new(ScriptedExecutor {
+                events: events.clone(),
+                outcomes: [
+                    Err(CommandError::new(ErrorCode::BlenderError, IMPACTING)),
+                    Err(CommandError::new(ErrorCode::BlenderError, IMPACTING)),
+                    Err(CommandError::new(ErrorCode::BlenderError, IMPACTING)),
+                    Ok(Outcome::Rendered(serde_json::json!({"unreachable": true}))),
+                ]
+                .into_iter()
+                .collect(),
+                same_on_first_reserve: false,
+                reserves: 0,
+            })));
+            {
+                let mut ctx = CommandContext {
+                    engine: eng,
+                    state: &mut state,
+                    config: &mut config,
+                    registry: &specs,
+                registered_commands: &registered,
+                };
+                let err = dispatch(&mut ctx, Operation::Frame, &serde_json::json!({})).unwrap_err();
+                assert_eq!(err.code, ErrorCode::BlenderError);
+                assert_eq!(ctx.state.metal_tile_cap, None);
+            }
+            install(None);
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec![
+                    "reserve#1",
+                    "exec:None",
+                    "reserve#2",
+                    "exec:Some(512)",
+                    "reserve#3",
+                    "exec:Some(256)",
+                ]
+            );
+
+            // 2. Non-watchdog OOM error must NOT retry.
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let _clear = ClearExecutor;
+            install(Some(Box::new(ScriptedExecutor {
+                events: events.clone(),
+                outcomes: [Err(CommandError::new(
+                    ErrorCode::BlenderError,
+                    "Error Domain=MTLCommandBufferErrorDomain Code=8 \"Out of memory\"",
+                ))]
+                .into_iter()
+                .collect(),
+                same_on_first_reserve: false,
+                reserves: 0,
+            })));
+            {
+                let mut ctx = CommandContext {
+                    engine: eng,
+                    state: &mut state,
+                    config: &mut config,
+                    registry: &specs,
+                registered_commands: &registered,
+                };
+                assert!(dispatch(&mut ctx, Operation::Frame, &serde_json::json!({})).is_err());
+            }
+            install(None);
+            assert_eq!(*events.lock().unwrap(), vec!["reserve#1", "exec:None"]);
+        });
+    }
 }

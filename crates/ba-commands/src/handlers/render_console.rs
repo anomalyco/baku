@@ -115,6 +115,8 @@ fn failed_out_of_memory(error: CommandError, report: &ConsoleReport) -> CommandE
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct ConsoleReport {
     pub out_of_memory: Vec<String>,
+    pub metal_watchdog: Vec<String>,
+    pub permanent_gpu_fault: bool,
     pub degraded: Vec<String>,
     degraded_warnings: Vec<Value>,
     truncated: bool,
@@ -122,7 +124,9 @@ pub(crate) struct ConsoleReport {
 
 impl ConsoleReport {
     fn is_empty(&self) -> bool {
-        self.out_of_memory.is_empty() && self.degraded.is_empty()
+        self.out_of_memory.is_empty()
+            && self.metal_watchdog.is_empty()
+            && self.degraded.is_empty()
     }
 
     /// Deduplicate plain warnings across the command, but keep the same diagnostic
@@ -131,7 +135,17 @@ impl ConsoleReport {
         let first = self.degraded_warnings.len();
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
             let bucket = if OUT_OF_MEMORY_MARKERS.iter().any(|m| line.contains(m)) {
+                self.permanent_gpu_fault = true;
                 &mut self.out_of_memory
+            } else if super::render::metal_watchdog::is_permanent_gpu_fault(line) {
+                self.permanent_gpu_fault = true;
+                if line.contains("OutOfMemory") || line.contains("Insufficient Memory") {
+                    &mut self.out_of_memory
+                } else {
+                    continue;
+                }
+            } else if super::render::metal_watchdog::is_metal_watchdog_text(line) {
+                &mut self.metal_watchdog
             } else if let Some(hint) = degradation_hint(line) {
                 if let Some(scope) = affected
                     && !self.degraded_warnings[first..]
@@ -173,17 +187,59 @@ impl Affected {
     }
 }
 
+/// Tag a failed render with `details.metal_watchdog = true` when macOS Metal
+/// reported an interactivity watchdog or collateral GPU recovery error (never
+/// overriding an OOM or permanent GPU page fault).
+fn failed_metal_watchdog(error: CommandError, report: &ConsoleReport) -> CommandError {
+    let oom_tagged = error
+        .details
+        .as_ref()
+        .and_then(|d| d.get("gpu_out_of_memory"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if error.code != ErrorCode::BlenderError
+        || oom_tagged
+        || report.permanent_gpu_fault
+        || !report.out_of_memory.is_empty()
+        || super::render::metal_watchdog::is_permanent_gpu_fault(&error.message)
+        || !(super::render::metal_watchdog::is_metal_watchdog_error(&error)
+            || !report.metal_watchdog.is_empty())
+    {
+        return error;
+    }
+    super::render::metal_watchdog::tag_error(error, &report.metal_watchdog)
+}
+
 /// Merge a console report into a render result: degraded lines become warnings, allocation
 /// failures turn a success into a BLENDER_ERROR that still carries the result in details.
 pub(crate) fn apply(
     result: Result<Value, CommandError>,
     report: ConsoleReport,
 ) -> Result<Value, CommandError> {
-    let result = result.map_err(|error| failed_out_of_memory(error, &report));
+    let result = result.map_err(|error| {
+        let error = failed_out_of_memory(error, &report);
+        failed_metal_watchdog(error, &report)
+    });
     if report.is_empty() {
         return result;
     }
     let mut out = result?;
+    if !report.metal_watchdog.is_empty()
+        && !report.permanent_gpu_fault
+        && report.out_of_memory.is_empty()
+        && !super::jobs::is_cancelled()
+    {
+        return Err(super::render::metal_watchdog::tag_error(
+            CommandError::new(
+                ErrorCode::BlenderError,
+                format!(
+                    "macOS Metal GPU command buffer error during the render: {}",
+                    report.metal_watchdog[0]
+                ),
+            ),
+            &report.metal_watchdog,
+        ));
+    }
     let mut lines: Vec<String> = report
         .out_of_memory
         .iter()
@@ -279,6 +335,24 @@ impl Console {
             ));
         }
         result
+    }
+
+    /// Inspect only the latest chunk's captured bytes on an error path so
+    /// `render.sequence` can preserve already-completed frames before staging
+    /// drops when Metal watchdog text appeared on stderr.
+    pub(super) fn last_chunk_has_metal_watchdog(&self) -> bool {
+        let Some((range, _)) = self.chunks.last() else {
+            return false;
+        };
+        let Some(capture) = &self.capture else {
+            return false;
+        };
+        let Some(bytes) = capture.slice(range.clone()) else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        !super::render::metal_watchdog::is_permanent_gpu_fault(&text)
+            && super::render::metal_watchdog::is_metal_watchdog_text(&text)
     }
 }
 
@@ -475,6 +549,57 @@ impl Capture {
         let offset = unsafe { libc::lseek64(self.fd, 0, libc::SEEK_CUR) };
         usize::try_from(offset).ok()
     }
+
+    fn slice(&self, range: std::ops::Range<usize>) -> Option<Vec<u8>> {
+        if range.end <= range.start {
+            return Some(Vec::new());
+        }
+        // Cap read to 1 MiB on error paths to keep memory strictly bounded.
+        let len = (range.end - range.start).min(1024 * 1024);
+        let start = range.end - len;
+        flush_all();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            let mut buf = vec![0u8; len];
+            let mut filled = 0;
+            while filled < len {
+                match self.file.read_at(&mut buf[filled..], (start + filled) as u64) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return None,
+                }
+            }
+            buf.truncate(filled);
+            Some(buf)
+        }
+        #[cfg(windows)]
+        {
+            let cur = unsafe { libc::lseek64(self.fd, 0, libc::SEEK_CUR) };
+            if cur < 0 || unsafe { libc::lseek64(self.fd, start as i64, libc::SEEK_SET) } < 0 {
+                return None;
+            }
+            let mut buf = vec![0u8; len];
+            let mut filled = 0;
+            while filled < len {
+                let n = unsafe {
+                    libc::read(
+                        self.fd,
+                        buf[filled..].as_mut_ptr().cast(),
+                        (len - filled) as libc::c_uint,
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+                filled += n as usize;
+            }
+            let _ = unsafe { libc::lseek64(self.fd, cur, libc::SEEK_SET) };
+            buf.truncate(filled);
+            Some(buf)
+        }
+    }
 }
 
 /// Put fds 1 and 2 back and close the descriptors saved for them.
@@ -570,6 +695,47 @@ mod tests {
         assert_eq!(details["result"]["warnings"].as_array().unwrap().len(), 2);
     }
 
+    #[test]
+    fn metal_watchdog_console_lines_tag_errors_and_fail_corrupt_success() {
+        let log = r#"04:44.862 cycles | ERROR Command buffer not completed. status = 5. (PSO_GENERIC.integrator_queued_shadow_paths_array): Error Domain=MTLCommandBufferErrorDomain Code=1 "Impacting Interactivity (0000000e:kIOGPUCommandBufferCallbackErrorImpactingInteractivity)""#;
+        let report = scan(log);
+        assert_eq!(report.metal_watchdog.len(), 1);
+        assert!(report.out_of_memory.is_empty());
+
+        let tagged = apply(
+            Err(CommandError::new(
+                ErrorCode::BlenderError,
+                "Error preprocessing guiding passes.",
+            )),
+            scan(log),
+        )
+        .unwrap_err();
+        assert!(super::super::render::metal_watchdog::is_metal_watchdog_error(
+            &tagged
+        ));
+        assert_eq!(tagged.details.as_ref().unwrap()["metal_watchdog"], true);
+
+        let failed_ok = apply(Ok(json!({"path": "/tmp/f.png"})), scan(log)).unwrap_err();
+        assert_eq!(failed_ok.code, ErrorCode::BlenderError);
+        assert!(super::super::render::metal_watchdog::is_metal_watchdog_error(
+            &failed_ok
+        ));
+
+        // OOM + collateral InnocentVictim must stay OOM and NEVER get metal_watchdog.
+        let oom_and_victim = format!(
+            "Command buffer not completed. status = 5. Error Domain=MTLCommandBufferErrorDomain Code=8 \"Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)\"\n{log}"
+        );
+        let oom_err = apply(
+            Err(CommandError::new(
+                ErrorCode::BlenderError,
+                "Command buffer failed",
+            )),
+            scan(&oom_and_victim),
+        )
+        .unwrap_err();
+        assert_eq!(oom_err.details.as_ref().unwrap()["gpu_out_of_memory"], true);
+        assert!(!super::super::render::metal_watchdog::is_metal_watchdog_error(&oom_err));
+    }
     #[test]
     fn failed_gpu_out_of_memory_gets_a_specific_hint() {
         let failed = Err(CommandError::new(

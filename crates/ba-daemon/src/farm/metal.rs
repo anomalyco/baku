@@ -29,10 +29,19 @@ pub(super) struct Done {
 }
 
 #[derive(Default)]
+struct PoolSlot {
+    lane: Option<Lane>,
+    offer_scene: Option<Arc<tempfile::TempPath>>,
+    /// Reactive tile-size cap remembered only for the current sealed offer
+    /// after an actual Metal watchdog reset.
+    tile_cap: Option<i32>,
+}
+
+#[derive(Default)]
 pub(super) struct Pool {
     // Retain the process across cancellation of an in-flight command.
     // Retirement always sees it and reaps it before the permit drops.
-    lane: tokio::sync::Mutex<Option<Lane>>,
+    lane: tokio::sync::Mutex<PoolSlot>,
     pub history: Arc<Mutex<VecDeque<Done>>>,
 }
 
@@ -166,10 +175,11 @@ impl Lane {
                         )
                     }) =>
                 {
-                    return Err(super::child::exit_error(
-                        self.child.wait().await?.code(),
-                        task.probe,
-                    ));
+                    let code = self.child.wait().await?.code();
+                    if !task.probe && code == Some(super::child::METAL_WATCHDOG) {
+                        return Err(anyhow::anyhow!(super::child::MetalWatchdog));
+                    }
+                    return Err(super::child::exit_error(code, task.probe));
                 }
                 Err(error) => return Err(error),
             };
@@ -204,22 +214,24 @@ impl Pool {
     pub fn pressure(&self) -> bool {
         self.lane
             .try_lock()
-            .is_ok_and(|slot| slot.as_ref().is_some_and(Lane::pressure))
+            .is_ok_and(|slot| slot.lane.as_ref().is_some_and(Lane::pressure))
     }
 
     pub async fn retire(&self) {
         let mut slot = self.lane.lock().await;
-        if let Some(lane) = slot.as_mut() {
+        if let Some(lane) = slot.lane.as_mut() {
             lane.stop().await;
-            *slot = None;
+            slot.lane = None;
         }
+        slot.offer_scene = None;
+        slot.tile_cap = None;
     }
 
     pub async fn run(
         &self,
         launcher: &Launcher,
         scene: Option<Arc<tempfile::TempPath>>,
-        task: Task,
+        mut task: Task,
         stop: CancellationToken,
     ) -> Result<Vec<u8>, Reason> {
         if task.probe {
@@ -227,38 +239,105 @@ impl Pool {
         }
         let mut slot = self.lane.lock().await;
         if task.probe {
-            *slot = Lane::start(launcher).map_err(|_| Reason::NoSandbox)?;
-            if slot.is_none() {
+            slot.lane = Lane::start(launcher).map_err(|_| Reason::NoSandbox)?;
+            if slot.lane.is_none() {
                 return Err(Reason::LocalPriority);
             }
+        } else if let Some(current_scene) = &scene {
+            let same_offer = slot
+                .offer_scene
+                .as_ref()
+                .is_some_and(|prev| Arc::ptr_eq(prev, current_scene));
+            if !same_offer {
+                slot.offer_scene = Some(Arc::clone(current_scene));
+                slot.tile_cap = None;
+            }
+            task.tile_cap = slot.tile_cap;
         }
-        let lane = slot.as_mut().ok_or(Reason::Warming)?;
+        let initial_tile_cap = task.tile_cap;
+        let mut retry_index = 0usize;
         launcher.running.store(true, Ordering::Release);
         let _running = Running(&launcher.running);
-        let result = lane.run(launcher, scene, &task, stop).await;
-        match result {
-            Ok(Some((bytes, done))) => {
-                if !task.probe {
-                    let mut history = self.history.lock().unwrap();
-                    history.push_back(done);
-                    if history.len() > 48 {
-                        history.pop_front();
+        loop {
+            let lane = slot.lane.as_mut().ok_or(Reason::Warming)?;
+            let result = lane
+                .run(launcher, scene.clone(), &task, stop.clone())
+                .await;
+            match result {
+                Ok(Some((bytes, done))) => {
+                    if !task.probe {
+                        slot.tile_cap = task.tile_cap;
+                        let mut history = self.history.lock().unwrap();
+                        history.push_back(done);
+                        if history.len() > 48 {
+                            history.pop_front();
+                        }
+                    }
+                    return Ok(bytes);
+                }
+                Err(error)
+                    if !task.probe
+                        && !stop.is_cancelled()
+                        && error.is::<super::child::MetalWatchdog>() =>
+                {
+                    lane.stop().await;
+                    slot.lane = None;
+                    let Some(next_cap) = ba_commands::handlers::render::metal_watchdog::retry_tile_cap(
+                        initial_tile_cap,
+                        retry_index,
+                    ) else {
+                        return Err(Reason::CyclesRender);
+                    };
+                    eprintln!(
+                        "[baku] farm Metal watchdog reset on frame {}; respawning child with tile_size={next_cap} (retry {})",
+                        task.unit.frame,
+                        retry_index + 1
+                    );
+                    retry_index += 1;
+                    task.tile_cap = Some(next_cap);
+                    let mut fresh = match Lane::start(launcher) {
+                        Ok(Some(lane)) => lane,
+                        Ok(None) => return Err(Reason::LocalPriority),
+                        Err(_) => return Err(Reason::NoSandbox),
+                    };
+                    let probe = Task::probe(Device::Metal);
+                    match fresh.run(launcher, None, &probe, stop.clone()).await {
+                        Ok(Some(_)) => {
+                            slot.lane = Some(fresh);
+                            continue;
+                        }
+                        other => {
+                            fresh.stop().await;
+                            return Err(match other {
+                                Err(err) if !err.is::<super::child::BackendUnavailable>() => {
+                                    Reason::NoSandbox
+                                }
+                                Err(err) => err
+                                    .downcast_ref::<super::child::Failure>()
+                                    .map_or(Reason::Failed, |f| f.0),
+                                Ok(_) => Reason::LocalPriority,
+                            });
+                        }
                     }
                 }
-                Ok(bytes)
-            }
-            other => {
-                lane.stop().await;
-                *slot = None;
-                Err(match other {
-                    Err(error) if task.probe && !error.is::<super::child::BackendUnavailable>() => {
-                        Reason::NoSandbox
-                    }
-                    Err(error) => error
-                        .downcast_ref::<super::child::Failure>()
-                        .map_or(Reason::Failed, |f| f.0),
-                    Ok(_) => Reason::LocalPriority,
-                })
+                other => {
+                    lane.stop().await;
+                    slot.lane = None;
+                    return Err(match other {
+                        Err(error)
+                            if task.probe && !error.is::<super::child::BackendUnavailable>() =>
+                        {
+                            Reason::NoSandbox
+                        }
+                        Err(error) if error.is::<super::child::MetalWatchdog>() => {
+                            Reason::CyclesRender
+                        }
+                        Err(error) => error
+                            .downcast_ref::<super::child::Failure>()
+                            .map_or(Reason::Failed, |f| f.0),
+                        Ok(_) => Reason::LocalPriority,
+                    });
+                }
             }
         }
     }
