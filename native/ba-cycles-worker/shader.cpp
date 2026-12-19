@@ -168,7 +168,7 @@ struct Vertex {
 };
 } // namespace
 
-Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bool world)
+Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bool world, Shader *existing)
 {
   auto r = store.get(graph, 6);
   const auto fingerprint = r.hash();
@@ -257,7 +257,7 @@ Material shader(Scene &scene, Store &store, Hash graph, const Assets &assets, bo
     if (store.compact_registry && id)
       check_compact(v.node->type->name.c_str(), v.assigned);
   }
-  auto *result = scene.create_node<Shader>();
+  auto *result = existing ? existing : scene.create_node<Shader>();
   result->set_graph(std::move(g));
   result->tag_update(&scene);
   return {result, generated, uv};

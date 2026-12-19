@@ -165,6 +165,7 @@ Reader Store::get(const Hash &h, uint16_t kind, uint16_t format, uint32_t stride
   require(it != entries.end(), "missing slab");
   auto &e = it->second;
   require(e.kind == kind && e.format == format && e.stride == stride, "incompatible slab layout");
+  visited.push_back(h);
   e.used = true;
   return {e.payload};
 }

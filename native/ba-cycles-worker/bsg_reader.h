@@ -12,6 +12,8 @@ namespace ccl
 {
 class Scene;
 class Shader;
+class Mesh;
+class Object;
 } // namespace ccl
 
 namespace ba
@@ -54,6 +56,7 @@ struct Store {
     bool used = false;
   };
   std::map<Hash, Entry> entries;
+  std::vector<Hash> visited;
   Hash root;
   bool compact_registry = false;
   uint64_t revision, required;
@@ -73,6 +76,7 @@ struct Mesh {
 struct Instance {
   Matrix transform;
   uint32_t visibility;
+  bool operator==(const Instance &) const = default;
 };
 struct Camera {
   uint32_t projection, fit;
@@ -83,11 +87,18 @@ struct Light {
   std::array<float, 3> rgb;
   float energy, size_x, size_y, radius, spot_angle, blend, sun_angle;
 };
-void add_mesh(ccl::Scene &scene, const Mesh &mesh, const std::vector<Instance> &instances);
+ccl::Mesh *sync_mesh(ccl::Scene &scene, const Mesh &mesh, ccl::Mesh *existing, bool rebuild,
+                     bool positions_only);
+ccl::Object *sync_instance(ccl::Scene &scene, ccl::Mesh *mesh, const Instance &i,
+                           ccl::Object *existing);
+void remove_object(ccl::Scene &scene, ccl::Object *object);
+void remove_mesh(ccl::Scene &scene, ccl::Mesh *mesh);
+void remove_light(ccl::Scene &scene, ccl::Object *object);
 void add_camera(ccl::Scene &scene, const Camera &camera, const Matrix &matrix, int width,
                 int height);
-void add_light(ccl::Scene &scene, const Light &light, const Instance &instance);
-void add_world(ccl::Scene &scene, ccl::Shader *shader, uint32_t visibility);
+ccl::Object *add_light(ccl::Scene &scene, const Light &light, const Instance &instance,
+                       ccl::Shader *&emission);
+ccl::Object *add_world(ccl::Scene &scene, ccl::Shader *shader, uint32_t visibility);
 std::string registry_json();
 Hash registry_hash();
 struct Material {
@@ -95,5 +106,6 @@ struct Material {
   bool generated, uv;
 };
 using Assets = std::map<Hash, std::string>;
-Material shader(ccl::Scene &scene, Store &store, Hash graph, const Assets &assets, bool world);
+Material shader(ccl::Scene &scene, Store &store, Hash graph, const Assets &assets, bool world,
+                ccl::Shader *existing);
 } // namespace ba

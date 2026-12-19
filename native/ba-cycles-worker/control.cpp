@@ -1,0 +1,166 @@
+#include "control.h"
+#include "bsg_reader.h"
+#include "optix_sync.h"
+#include "ranges.h"
+
+#include <json.hpp>
+
+#include <atomic>
+#include <iostream>
+#include <memory>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace ba
+{
+using Json = nlohmann::json;
+
+static uint64_t number(const Json &value, uint64_t limit)
+{
+  require(value.is_number_unsigned() && value.get<uint64_t>() <= limit, "invalid unsigned field");
+  return value.get<uint64_t>();
+}
+
+bool receive(Request &job)
+{
+  char line[16384];
+  if (!std::cin.getline(line, sizeof(line))) {
+    require(std::cin.eof() && !std::cin.gcount(), "invalid or oversized control line");
+    return false;
+  }
+  job.received = Clock::now();
+  const auto length = std::cin.gcount() - (std::cin.eof() ? 0 : 1);
+  require(std::string_view(line, length).find('\0') == std::string_view::npos,
+          "NUL in control frame");
+  const auto msg = Json::parse(line, line + length, [](int depth, Json::parse_event_t, Json &) {
+    require(depth <= 3, "nested control object");
+    return true;
+  });
+  job.revision = number(msg.at("revision"), UINT64_MAX);
+  job.width = number(msg.at("width"), 16384);
+  job.height = number(msg.at("height"), 16384);
+  require(job.width && job.height && job.width * job.height <= (16 << 20), "bad frame dimensions");
+  job.scene = msg.at("bsg_path").get<std::string>();
+  job.arena = msg.at("arena_path").get<std::string>();
+  for (auto *path : {&job.scene, &job.arena})
+    require(!path->empty() && path->find('\0') == std::string::npos, "bad input path");
+  require(msg.at("cancel_previous") == true, "latest-only service requires cancel_previous");
+  job.denoise_start = number(msg.at("denoise_start_sample"), 65536);
+  const auto &samples = msg.at("progressive_samples");
+  require(samples.is_array() && !samples.empty() && samples.size() <= 64, "bad milestones");
+  job.milestones.clear();
+  for (const auto &value : samples) {
+    const int spp = number(value, 65536);
+    require(spp > (job.milestones.empty() ? 0 : job.milestones.back()), "unordered milestones");
+    job.milestones.push_back(spp);
+  }
+  return true;
+}
+
+void failure(const std::string &message)
+{
+  std::cout << Json{{"error", message}}.dump(-1, ' ', false, Json::error_handler_t::replace)
+            << std::endl;
+}
+
+void notify(const Header &h, const std::filesystem::path &path, unsigned meshes, unsigned shaders,
+            unsigned objects, unsigned camera)
+{
+  Json msg = {{"frame_seq", h.frame_seq},
+              {"revision", h.revision},
+              {"samples_done", h.samples_done},
+              {"width", h.width},
+              {"height", h.height},
+              {"denoised", bool(h.denoised)},
+              {"elapsed_ms", h.elapsed_ms},
+              {"shm_path", path.string()},
+              {"meshes", meshes},
+              {"shaders", shaders},
+              {"objects", objects},
+              {"camera", camera},
+              {"vertex_bytes", vertex_bytes.load()},
+              {"blas_builds", blas_builds.load()},
+              {"tlas_builds", tlas_builds.load()},
+              {"tlas_refits", tlas_refits.load()}};
+  std::cout << msg.dump() << std::endl;
+  require(bool(std::cout), "frame notification failed");
+}
+
+void Slot::close()
+{
+  if (data_) {
+#ifdef _WIN32
+    UnmapViewOfFile(data_);
+#else
+    munmap(data_, size_);
+#endif
+    data_ = nullptr;
+  }
+  if (!path_.empty()) {
+    std::error_code ec;
+    std::filesystem::remove(path_, ec);
+    path_.clear();
+  }
+}
+
+Header *Slot::prepare(size_t pixels)
+{
+  const size_t bytes = sizeof(Header) + pixels * 20;
+  if (size_ != bytes) {
+    // Replace the file instead of truncating it under a mapped reader.
+    close();
+#ifdef _WIN32
+    wchar_t file[MAX_PATH];
+    require(GetTempFileNameW(std::filesystem::temp_directory_path().c_str(), L"baf", 0, file),
+            "frame file creation failed");
+    path_ = file;
+    auto fd = CreateFileW(file, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    require(fd != INVALID_HANDLE_VALUE, "opening frame file failed");
+    auto map = CreateFileMappingW(fd, nullptr, PAGE_READWRITE, 0, DWORD(bytes), nullptr);
+    CloseHandle(fd);
+    require(map, "creating frame mapping failed");
+    data_ = static_cast<Header *>(MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, bytes));
+    CloseHandle(map);
+    require(data_, "mapping frame failed");
+#else
+#ifdef __linux__
+    std::string name = "/dev/shm/ba-frame-XXXXXX";
+#else
+    std::string name = (std::filesystem::temp_directory_path() / "ba-frame-XXXXXX").string();
+#endif
+    int fd = mkstemp(name.data());
+    require(fd >= 0, "frame file creation failed");
+    struct Close {
+      int fd;
+      ~Close() { ::close(fd); }
+    } guard{fd};
+    path_ = name;
+    require(!fchmod(fd, 0400) && !ftruncate(fd, bytes), "sizing frame failed");
+#ifdef __linux__
+    require(!posix_fallocate(fd, 0, bytes), "insufficient shared memory");
+#endif
+    auto *map = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    require(map != MAP_FAILED, "mapping frame failed");
+    data_ = static_cast<Header *>(map);
+#endif
+    size_ = bytes;
+    std::construct_at(data_);
+  }
+  // Readers copy only when both acquire loads equal the announced sequence.
+  static_assert(std::atomic_ref<uint64_t>::is_always_lock_free);
+  std::atomic_ref(data_->frame_seq).exchange(0, std::memory_order_acq_rel);
+  return data_;
+}
+
+void Slot::commit(uint64_t seq)
+{
+  std::atomic_ref(data_->frame_seq).store(seq, std::memory_order_release);
+}
+} // namespace ba

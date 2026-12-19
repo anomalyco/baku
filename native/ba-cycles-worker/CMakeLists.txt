@@ -51,12 +51,12 @@ endif()
 list(GET candidates 0 b3)
 add_subdirectory("${b3}" blake3 EXCLUDE_FROM_ALL)
 
-add_executable(ba-cycles-worker main.cpp scene.cpp shader.cpp output.cpp bsg_reader.cpp)
+add_executable(ba-cycles-worker main.cpp control.cpp live.cpp scene.cpp shader.cpp output.cpp bsg_reader.cpp)
 set_target_properties(ba-cycles-worker PROPERTIES
   CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF
   BUILD_WITH_INSTALL_RPATH ON RUNTIME_OUTPUT_DIRECTORY "${pkg}")
 target_include_directories(ba-cycles-worker PRIVATE
-  "${cycles}" "${BLENDER_DIR}/intern/atomic" "${BLENDER_DIR}/intern/sky/include"
+  "${BLENDER_DIR}/extern/json/include" "${cycles}" "${BLENDER_DIR}/intern/atomic" "${BLENDER_DIR}/intern/sky/include"
   "${BLENDER_DIR}/extern/cuew/include" "${BLENDER_DIR}/extern/hipew/include")
 target_compile_definitions(ba-cycles-worker PRIVATE
   "CCL_NAMESPACE_BEGIN=namespace ccl {" "CCL_NAMESPACE_END=}"
@@ -130,6 +130,11 @@ if(UNIX AND NOT APPLE)
   set(libs "-Wl,--start-group" ${libs} "-Wl,--end-group")
 endif()
 target_link_libraries(ba-cycles-worker PRIVATE blake3 ${libs} ${platform})
+
+if(NOT APPLE)
+  include(optix.cmake)
+  include(ranges.cmake)
+endif()
 
 add_custom_target(stage-runtime ALL
   COMMAND "${CMAKE_COMMAND}" "-DROOT=${BAKU_LIB_DIR}" "-DDEST=${pkg}"

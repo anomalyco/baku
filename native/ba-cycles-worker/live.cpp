@@ -1,0 +1,236 @@
+#include "live.h"
+#include "control.h"
+#include "optix_sync.h"
+#include "ranges.h"
+
+#include "scene/integrator.h"
+#include "scene/pass.h"
+#include "scene/scene.h"
+#include "session/output_driver.h"
+#include "session/session.h"
+
+#include <condition_variable>
+#include <csignal>
+#include <mutex>
+#include <optional>
+#include <thread>
+
+namespace ba
+{
+namespace
+{
+using namespace ccl;
+
+// One pending descriptor; the input thread also owns cancellation. Never
+// hold the publication lock across cancel(): it joins the output callback.
+struct Mailbox {
+  std::mutex publication, lifecycle;
+  std::condition_variable ready;
+  std::optional<Request> pending;
+  uint64_t latest = 0;
+  bool closed = false;
+  bool running = false; // lifecycle lock
+
+  bool current(uint64_t revision)
+  {
+    std::lock_guard lock(publication);
+    return revision == latest;
+  }
+};
+
+struct Stream final : OutputDriver {
+  Session &session;
+  Mailbox &mail;
+  const bool oidn;
+  Sync sync;
+  Request request{};
+  Settings settings{};
+  Slot slots[2];
+  std::vector<float> pixels;
+  uint64_t seq = 0;
+  size_t index = 0;
+  std::exception_ptr error;
+
+  Stream(Session &session, Mailbox &mail, bool oidn) : session(session), mail(mail), oidn(oidn) {}
+
+  void prepare(const fs::path &scratch, SessionParams &params)
+  {
+    auto descriptor = load(request.scene, 128 + 64 * 262144);
+    auto arena = load(request.arena, 1ull << 30);
+    Store store(descriptor, arena);
+    require(request.revision == store.revision, "control/BSG1 revision mismatch");
+    const bool first = !sync.width;
+    auto &scene = *session.scene;
+    settings = populate(scene, store, scratch, sync, request.width, request.height);
+    settings.samples = request.milestones.back();
+    settings.denoise = true;
+    if (first) {
+      configure(scene, settings);
+      if (params.device.type == DEVICE_OPTIX && !oidn) {
+        scene.integrator->set_denoiser_type(DENOISER_OPTIX);
+        scene.integrator->set_denoise_use_gpu(true);
+      }
+      // Keep both passes alive: denoising is for previews, the default
+      // production output is the same noisy Combined pass as one-shot.
+      auto *raw = scene.create_node<Pass>();
+      raw->set_type(PASS_COMBINED);
+      raw->set_mode(PassMode::NOISY);
+      raw->set_name(ustring("Raw"));
+    }
+    scene.integrator->set_seed(settings.seed);
+    scene.integrator->set_denoise_start_sample(request.denoise_start);
+    params.samples = settings.samples;
+    params.use_sample_subset = true;
+    params.sample_subset_length = request.milestones.front();
+    BufferParams buffer;
+    buffer.width = buffer.full_width = settings.width;
+    buffer.height = buffer.full_height = settings.height;
+    pixels.resize(size_t(settings.width) * settings.height * 4);
+    index = 0;
+    const auto &d = sync.changes;
+    transform_only = d.objects && !d.structural && !d.meshes && !d.shaders && !d.camera;
+    blas_builds = 0;
+    vertex_bytes = 0;
+    tlas_builds = 0;
+    tlas_refits = 0;
+    session.progress.reset();
+    session.reset(params, buffer);
+  }
+
+  void write_render_tile(const Tile &tile) override
+  {
+    try {
+      if (!mail.current(request.revision) || session.progress.get_cancel())
+        return;
+      const auto spp = request.milestones.at(index);
+      const bool denoised = request.denoise_start && spp >= request.denoise_start &&
+                            (oidn || spp != settings.samples);
+      require(tile.size == tile.full_size && tile.size.x == settings.width &&
+                  tile.size.y == settings.height &&
+                  tile.get_pass_pixels(denoised ? "Combined" : "Raw", 4, pixels.data()),
+              "incomplete progressive tile");
+      auto &slot = slots[seq % 2];
+      auto *h = slot.prepare(pixels.size() / 4);
+      auto *rgba = reinterpret_cast<unsigned char *>(h + 1);
+      convert_frame(pixels, settings.width, settings.height, settings.display,
+                    reinterpret_cast<float *>(rgba + pixels.size()), rgba);
+      std::lock_guard lock(mail.publication);
+      if (request.revision != mail.latest)
+        return;
+      h->revision = request.revision;
+      h->samples_done = spp;
+      h->width = settings.width;
+      h->height = settings.height;
+      h->denoised = denoised;
+      h->elapsed_ms =
+          std::chrono::duration<double, std::milli>(Clock::now() - request.received).count();
+      slot.commit(++seq);
+      const auto &d = sync.changes;
+      notify(*h, slot.path(), d.meshes, d.shaders, d.objects, d.camera);
+      // Cycles 5.3 reads the subset again before scheduling its next work.
+      // Grow only the prefix on the render thread: no reset, replay, or
+      // change to the integrator's blue-noise sequence length.
+      if (++index < request.milestones.size())
+        session.params.sample_subset_length = request.milestones[index];
+    } catch (...) {
+      error = std::current_exception();
+    }
+  }
+};
+
+void render(Session &session, SessionParams params, Stream &out, const fs::path &scratch)
+{
+  auto &mail = out.mail;
+  for (;;) {
+    {
+      std::unique_lock lock(mail.publication);
+      mail.ready.wait(lock, [&] { return mail.closed || mail.pending; });
+      if (!mail.pending)
+        return;
+      out.request = std::move(*mail.pending);
+      mail.pending.reset();
+    }
+    out.prepare(scratch, params);
+    {
+      std::lock_guard lock(mail.lifecycle);
+      if (!mail.current(out.request.revision))
+        continue;
+      session.start();
+      mail.running = true;
+    }
+    session.wait();
+    {
+      std::lock_guard lock(mail.lifecycle);
+      mail.running = false;
+    }
+    if (out.error)
+      std::rethrow_exception(out.error);
+    if (session.progress.get_error())
+      throw std::runtime_error(session.progress.get_error_message());
+    require(!session.device->have_error(), "Cycles device error");
+    require(!mail.current(out.request.revision) || out.index == out.request.milestones.size(),
+            "incomplete progressive render");
+  }
+}
+} // namespace
+
+int serve(Session &session, SessionParams params, const fs::path &scratch, bool oidn)
+{
+#ifndef _WIN32
+  // A closed viewer must unwind the mapping owners, not strand files in
+  // /dev/shm via the default SIGPIPE termination.
+  require(std::signal(SIGPIPE, SIG_IGN) != SIG_ERR, "setting SIGPIPE handler failed");
+#endif
+  Mailbox mail;
+  auto driver = std::make_unique<Stream>(session, mail, oidn);
+  auto &out = *driver;
+  session.set_output_driver(std::move(driver));
+  std::exception_ptr failed;
+  std::thread controller([&] {
+    try {
+      render(session, params, out, scratch);
+    } catch (const std::exception &e) {
+      std::lock_guard lock(mail.publication);
+      failed = std::current_exception();
+      failure(e.what());
+    }
+  });
+  std::exception_ptr input_error;
+  try {
+    bool first = true;
+    Request next{};
+    while (receive(next)) {
+      const auto revision = next.revision;
+      {
+        std::lock_guard lock(mail.publication);
+        if (failed)
+          break;
+        require(first || revision > mail.latest, "expected increasing revision");
+        first = false;
+        mail.latest = revision;
+        mail.pending = std::move(next);
+      }
+      {
+        std::lock_guard lock(mail.lifecycle);
+        if (mail.running && out.request.revision != revision)
+          session.cancel(true);
+      }
+      mail.ready.notify_one();
+    }
+  } catch (...) {
+    input_error = std::current_exception();
+  }
+  {
+    std::lock_guard lock(mail.publication);
+    mail.closed = true;
+  }
+  mail.ready.notify_one();
+  controller.join();
+  session.set_output_driver(nullptr);
+  if (failed)
+    std::rethrow_exception(failed);
+  if (input_error)
+    std::rethrow_exception(input_error);
+  return 0;
+}
+} // namespace ba

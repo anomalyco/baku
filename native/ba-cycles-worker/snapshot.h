@@ -32,7 +32,9 @@ static Directory directory(Store &store, Hash h, size_t limit, bool assets = fal
     while (!r.bytes.empty()) {
       auto id = r.id();
       require(id > previous, "noncanonical directory");
-      dir.emplace(id, r.hash());
+      auto target = r.hash();
+      require(target != Hash{}, "null directory target");
+      dir.emplace(id, target);
       previous = id;
     }
   }
@@ -70,7 +72,7 @@ static void texture(Bytes png, const fs::path &path)
 
 struct Entities {
   std::map<Id, Instance> standalone;
-  std::map<Id, std::vector<Instance>> meshes;
+  std::map<Id, std::map<Id, Instance>> meshes;
 };
 
 static Entities entities(Store &store, Hash h)
@@ -105,16 +107,78 @@ static Entities entities(Store &store, Hash h)
       if (geometry == Id{})
         result.standalone.emplace(id, instance);
       else
-        result.meshes[geometry].push_back(instance);
+        result.meshes[geometry].emplace(id, instance);
     }
   }
   pages.end();
   return result;
 }
 
+// Only own values and scene-owned node handles here. Snapshot bytes are
+// released as soon as sync finishes. No cache hit bypasses BSG1 verification.
+struct Sync {
+  struct Graph {
+    Hash hash{};
+    Material material{};
+    std::vector<Hash> dependencies;
+  };
+  struct Shape {
+    Hash hash{}, indices{}, layout{};
+    ccl::Mesh *node = nullptr;
+    uint32_t vertices = 0;
+    bool generated = false, corner_normals = false;
+  };
+  struct Actor {
+    Instance pose{};
+    ccl::Object *node = nullptr;
+    Id mesh{};
+    Hash light{};
+  };
+  std::map<Id, Graph> graphs;
+  std::map<Id, Shape> shapes;
+  std::map<Id, Actor> objects, lights;
+  // Cycles doesn't support shader deletion. Reuse vacated slots.
+  std::vector<ccl::Shader *> spare;
+  Assets images;
+  Graph world;
+  ccl::Object *background = nullptr;
+  ccl::Shader *emission = nullptr;
+  uint32_t visibility = 63;
+  Hash camera{};
+  Matrix matrix{};
+  int width = 0, height = 0;
+  struct Changes {
+    unsigned meshes = 0, shaders = 0, objects = 0, camera = 0;
+    bool structural = false;
+  } changes;
+
+  Material graph(ccl::Scene &scene, Store &store, Hash hash, Graph &slot, const Assets &assets,
+                 bool is_world)
+  {
+    if (slot.material.shader && slot.hash == hash && (!slot.material.uv || images == assets)) {
+      // Each dependency was type checked on first use. A slab's digest
+      // includes its kind, stride, count, format, schema and payload.
+      for (auto &dep : slot.dependencies)
+        store.entries.at(dep).used = true;
+    } else {
+      auto *node = slot.material.shader;
+      if (!node && !spare.empty()) {
+        node = spare.back();
+        spare.pop_back();
+      }
+      const auto begin = store.visited.size();
+      slot.material = shader(scene, store, hash, assets, is_world, node);
+      slot.dependencies.assign(store.visited.begin() + begin, store.visited.end());
+      slot.hash = hash;
+      ++changes.shaders;
+    }
+    return slot.material;
+  }
+};
+
 static void geometry(ccl::Scene &scene, Store &store, Hash hash,
-                     const std::map<Id, Material> &materials,
-                     const std::vector<Instance> &instances, uint64_t &budget)
+                     const std::map<Id, Material> &materials, Sync::Shape &slot,
+                     Sync::Changes &changes, uint64_t &budget)
 {
   auto r = store.get(hash, 4);
   require(r.u32() == 1, "expected triangle mesh");
@@ -130,7 +194,8 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash,
     return h == Hash{} ? Bytes{} : store.stream(h, format, n).bytes;
   };
   m.p = store.stream(r.hash(), 7, v).bytes;
-  m.i = store.stream(r.hash(), 9, t).bytes;
+  auto indices_hash = r.hash();
+  m.i = store.stream(indices_hash, 9, t).bytes;
   m.n = optional(7, flags ? 3 * t : v);
   m.uv = optional(6, 3 * t);
   m.material = optional(3, t);
@@ -148,6 +213,8 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash,
   r.end();
   require(!flags || !m.n.empty(), "missing corner normals");
   require(!m.material.empty() && !m.flags.empty(), "missing triangle material or flags");
+  if (slot.hash == hash && slot.generated == m.generated)
+    return;
   for (auto bytes : {m.p, m.uv, m.n}) {
     Reader values{bytes};
     while (!values.bytes.empty())
@@ -162,11 +229,23 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash,
     if (!m.flags.empty())
       require(m.flags[j] < 16, "unsupported triangle flags");
   }
-  add_mesh(scene, m, instances);
+  // Exclude the position stream from the mesh's fixed slab references.
+  const auto refs = store.entries.at(hash).payload.subspan(16 + 32);
+  auto layout = digest({reinterpret_cast<const char *>(refs.data()), refs.size()});
+  const bool positions_only = slot.node && slot.vertices == v && slot.layout == layout &&
+                              slot.generated == m.generated &&
+                              slot.corner_normals == m.corner_normals;
+  auto *mesh = sync_mesh(scene, m, slot.node, slot.indices != indices_hash || slot.vertices != v,
+                         positions_only);
+  slot = {hash, indices_hash, layout, mesh, v, m.generated, m.corner_normals};
+  ++changes.meshes;
 }
 
-static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratch)
+static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratch, Sync &sync,
+                         int target_width = 0, int target_height = 0)
 {
+  sync.changes = {};
+  auto &changes = sync.changes;
   auto root = store.get(store.root, 1);
   require(root.id() != Id{} && root.id() != Id{}, "null document or scene");
   root.u32(); // Frame: the snapshot is already evaluated.
@@ -219,19 +298,59 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
               settings.display.gamma <= 5,
           "unsupported display settings");
 
+  if (target_width) {
+    settings.width = target_width;
+    settings.height = target_height;
+  }
   Assets assets;
   for (auto &[id, h] : images) {
     auto path = scratch / (hex(h) + ".png");
     require(assets.emplace(h, path.string()).second, "duplicate asset");
-    texture(store.get(h, 13).bytes, path);
+    auto data = store.get(h, 13).bytes;
+    if (!sync.images.contains(h))
+      texture(data, path);
   }
+  std::erase_if(sync.graphs, [&](const auto &item) {
+    if (graphs.contains(item.first))
+      return false;
+    sync.spare.push_back(item.second.material.shader);
+    changes.structural = true;
+    return true;
+  });
   std::map<Id, Material> materials;
   for (auto &[id, h] : graphs)
-    materials.emplace(id, shader(scene, store, h, assets, false));
+    materials.emplace(id, sync.graph(scene, store, h, sync.graphs[id], assets, false));
   require(shapes.size() == objects.meshes.size(), "unbound geometry");
   uint64_t budget = 32000000;
-  for (auto &[id, h] : shapes)
-    geometry(scene, store, h, materials, objects.meshes.at(id), budget);
+  std::set<Id> active;
+  for (auto &[id, h] : shapes) {
+    auto &shape = sync.shapes[id];
+    geometry(scene, store, h, materials, shape, changes, budget);
+    for (const auto &[key, pose] : objects.meshes.at(id)) {
+      active.insert(key);
+      auto &obj = sync.objects[key];
+      if (!obj.node || obj.mesh != id || obj.pose != pose) {
+        changes.structural |= !obj.node || obj.mesh != id || obj.pose.visibility != pose.visibility;
+        obj = {pose, sync_instance(scene, shape.node, pose, obj.node), id};
+        ++changes.objects;
+      }
+    }
+  }
+  std::erase_if(sync.objects, [&](const auto &item) {
+    if (active.contains(item.first))
+      return false;
+    remove_object(scene, item.second.node);
+    changes.structural = true;
+    ++changes.objects;
+    return true;
+  });
+  std::erase_if(sync.shapes, [&](const auto &item) {
+    if (shapes.contains(item.first))
+      return false;
+    remove_mesh(scene, item.second.node);
+    changes.structural = true;
+    return true;
+  });
 
   auto actor = [&](Id id) {
     auto entry = objects.standalone.extract(id);
@@ -253,9 +372,24 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   camera.u32();
   absent(camera, 1);
   camera.end();
-  add_camera(scene, c, pose.transform, width, height);
+  if (sync.camera != cameras.begin()->second || sync.matrix != pose.transform ||
+      sync.width != settings.width || sync.height != settings.height) {
+    sync.camera = cameras.begin()->second;
+    sync.matrix = pose.transform;
+    sync.width = settings.width;
+    sync.height = settings.height;
+    add_camera(scene, c, sync.matrix, sync.width, sync.height);
+    ++changes.camera;
+  }
 
-  for (auto &[_, h] : lights) {
+  std::erase_if(sync.lights, [&](const auto &item) {
+    if (lights.contains(item.first))
+      return false;
+    remove_light(scene, item.second.node);
+    changes.structural = true;
+    return true;
+  });
+  for (auto &[id, h] : lights) {
     auto l = store.get(h, 8);
     auto instance = actor(l.id());
     Light light{
@@ -269,12 +403,17 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
             "invalid light");
     absent(l, 2);
     l.end();
-    add_light(scene, light, instance);
+    auto &slot = sync.lights[id];
+    if (slot.light != h || slot.pose != instance) {
+      if (slot.node)
+        remove_light(scene, slot.node);
+      slot = {instance, add_light(scene, light, instance, sync.emission), {}, h};
+      changes.structural = true;
+    }
   }
   require(objects.standalone.empty(), "unbound entity");
   auto world_graph = world.hash();
-  auto *background =
-      world_graph == Hash{} ? nullptr : shader(scene, store, world_graph, assets, true).shader;
+
   absent(world, 1);
   world.matrix();
   require(world.f32() == 1, "world strength must be lowered into background shader");
@@ -282,11 +421,24 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   require(visibility < 64, "invalid world visibility");
   absent(world, 1);
   world.end();
-  if (background)
-    add_world(scene, background, visibility);
-  else
-    require(visibility == 63, "unsupported visibility on empty world");
+  require(world_graph != Hash{} || visibility == 63, "unsupported visibility on empty world");
+  bool replace = world_graph != sync.world.hash || visibility != sync.visibility;
+  auto *background = world_graph == Hash{}
+                         ? nullptr
+                         : sync.graph(scene, store, world_graph, sync.world, assets, true).shader;
+  if (replace) {
+    if (sync.background)
+      remove_light(scene, sync.background);
+    sync.background = add_world(scene, background, visibility);
+    sync.visibility = visibility;
+    sync.world.hash = world_graph;
+    changes.structural = true;
+  }
   store.finish();
+  for (const auto &[hash, path] : sync.images)
+    if (!assets.contains(hash))
+      fs::remove(path);
+  sync.images = std::move(assets);
   return settings;
 }
 } // namespace ba

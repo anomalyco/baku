@@ -135,18 +135,25 @@ fn entity(id: Id, geometry: Id, transform: [f32; 12], visibility: u32) -> Vec<u8
 }
 
 fn entity_pages(store: &mut Store, records: Vec<(Id, Vec<u8>)>) -> Hash {
-    let mut pages = [[0u8; 32]; 256];
+    let mut grouped: BTreeMap<u8, Vec<(Id, Hash)>> = BTreeMap::new();
     for (id, record) in records {
         let hash = store.record(3, record);
-        let page = &mut pages[id[0] as usize];
-        assert_eq!(*page, [0; 32]);
-        *page = directory(store, vec![(id, hash)]);
+        grouped.entry(id[0]).or_default().push((id, hash));
+    }
+    let mut pages = [[0u8; 32]; 256];
+    for (page, entries) in grouped {
+        pages[page as usize] = directory(store, entries);
     }
     store.record(17, pages.concat())
 }
 
-fn geometry_record(store: &mut Store, fixture: &str, material: Id) -> Hash {
-    let (xyz, triangles, uv) = super::mesh(fixture);
+fn geometry_data(
+    store: &mut Store,
+    xyz: &[f32],
+    triangles: &[i32],
+    uv: &[f32],
+    material: Id,
+) -> Hash {
     assert_eq!(xyz.len() % 3, 0);
     assert_eq!(triangles.len() % 3, 0);
     let vertices = (xyz.len() / 3) as u32;
@@ -155,13 +162,13 @@ fn geometry_record(store: &mut Store, fixture: &str, material: Id) -> Hash {
 
     let mut p = Vec::with_capacity(xyz.len() * 4);
     for value in xyz {
-        push_f32(&mut p, value);
+        push_f32(&mut p, *value);
     }
     let p = store.stream(7, 12, p);
 
     let mut indices = Vec::with_capacity(triangles.len() * 4);
     for index in triangles {
-        push_u32(&mut indices, index as u32);
+        push_u32(&mut indices, *index as u32);
     }
     let i = store.stream(9, 12, indices);
 
@@ -171,7 +178,7 @@ fn geometry_record(store: &mut Store, fixture: &str, material: Id) -> Hash {
         assert_eq!(uv.len(), tris as usize * 6);
         let mut data = Vec::with_capacity(uv.len() * 4);
         for value in uv {
-            push_f32(&mut data, value);
+            push_f32(&mut data, *value);
         }
         store.stream(6, 8, data)
     };
@@ -340,6 +347,7 @@ fn main_material(
     fixture: &str,
     asset: Option<Hash>,
     bad_node: bool,
+    base_color: [f32; 3],
 ) -> Hash {
     let nodes = if fixture == "moon" {
         let mut data = Vec::with_capacity(257 * 16);
@@ -401,7 +409,7 @@ fn main_material(
             id: 1,
             ty: "principled_bsdf",
             params: vec![
-                ("base_color", Value::Float3([0.8, 0.8, 0.8])),
+                ("base_color", Value::Float3(base_color)),
                 ("roughness", Value::Float(0.5)),
             ],
         }]
@@ -504,8 +512,169 @@ fn world_graph(store: &mut Store, registry: Hash) -> Hash {
     )
 }
 
+const SPACING: f32 = 2.5;
+
+#[derive(Default)]
+struct Live {
+    orbit: f32,
+    shift: f32,
+    deformation: f32,
+    tint: f32,
+    count: usize,
+    distinct: bool,
+    null_material: bool,
+}
+
+fn array_cols(count: usize) -> usize {
+    (count as f64).sqrt().ceil().max(1.) as usize
+}
+
+fn orbit_pose(distance: f32, angle: f32) -> [f32; 12] {
+    let (s, c) = angle.sin_cos();
+    [
+        c,
+        0.,
+        s,
+        distance * s,
+        0.,
+        1.,
+        0.,
+        0.,
+        -s,
+        0.,
+        c,
+        distance * c,
+    ]
+}
+
+fn tint_color(tint: f32) -> [f32; 3] {
+    let tint = tint.clamp(0., 1.);
+    [0.8, 0.8 * (1. - tint), 0.8 * (1. - tint)]
+}
+
+fn wavy_grid(phase: f32, deformation: f32) -> (Vec<f32>, Vec<i32>, Vec<f32>) {
+    const COLS: usize = 25;
+    const ROWS: usize = 10;
+    let mut xyz = Vec::with_capacity((COLS + 1) * (ROWS + 1) * 3);
+    let mut triangles = Vec::with_capacity(COLS * ROWS * 6);
+    for y in 0..=ROWS {
+        for x in 0..=COLS {
+            let a = y * (COLS + 1) + x;
+            if x < COLS && y < ROWS {
+                let b = a + COLS + 1;
+                triangles.extend([
+                    a as i32,
+                    (a + 1) as i32,
+                    (b + 1) as i32,
+                    a as i32,
+                    (b + 1) as i32,
+                    b as i32,
+                ]);
+            }
+            let fx = 2. * x as f32 / COLS as f32 - 1.;
+            let fy = 2. * y as f32 / ROWS as f32 - 1.;
+            let wave = 0.18 * (7. * fx + phase).cos() * (5. * fy - phase).sin();
+            let warp = deformation * (0.5 * (fx * fx - fy * fy) + 0.3 * (3. * fx).sin());
+            xyz.extend([fx, fy, wave + warp]);
+        }
+    }
+    assert_eq!(triangles.len() / 3, 500);
+    (xyz, triangles, Vec::new())
+}
+
+fn live_entity_id(index: usize) -> Id {
+    let mut id = make_id(0x80 + (index % 128) as u8);
+    id[6..10].copy_from_slice(&(index as u32 + 1).to_le_bytes());
+    id
+}
+
 pub fn write(dir: &Path, fixture: &str, registry: [u8; 32], bad_node: bool) -> [u8; 32] {
-    assert!(matches!(fixture, "cube" | "grid" | "moon" | "plane"));
+    build(dir, fixture, registry, bad_node, 1, 4, Live::default())
+}
+
+#[allow(dead_code)]
+pub fn live(
+    dir: &Path,
+    revision: u64,
+    orbit: f32,
+    shift: f32,
+    deformation: f32,
+    tint: f32,
+    count: usize,
+) -> [u8; 32] {
+    live_scene(
+        dir,
+        revision,
+        Live {
+            orbit,
+            shift,
+            deformation,
+            tint,
+            count,
+            ..Live::default()
+        },
+    )
+}
+
+#[allow(dead_code)]
+pub fn stress(dir: &Path, revision: u64, orbit: f32, shift: f32, deformation: f32) {
+    live_scene(
+        dir,
+        revision,
+        Live {
+            orbit,
+            shift,
+            deformation,
+            tint: 0.5,
+            count: 1000,
+            distinct: true,
+            ..Live::default()
+        },
+    );
+}
+
+#[allow(dead_code)]
+pub fn null_material(dir: &Path) {
+    live_scene(
+        dir,
+        1,
+        Live {
+            null_material: true,
+            ..Live::default()
+        },
+    );
+}
+
+fn live_scene(dir: &Path, revision: u64, live: Live) -> Hash {
+    let registry =
+        *blake3::Hash::from_hex("d51791ef8508e3a4a45f4014baea6a4d97f95c0067e5331d6b3ac9853d3ad5b8")
+            .unwrap()
+            .as_bytes();
+    build(
+        dir,
+        if live.count == 0 { "cube" } else { "live" },
+        registry,
+        false,
+        revision,
+        64,
+        live,
+    )
+}
+
+fn build(
+    dir: &Path,
+    fixture: &str,
+    registry: Hash,
+    bad_node: bool,
+    revision: u64,
+    spp: u32,
+    live: Live,
+) -> Hash {
+    assert!(matches!(
+        fixture,
+        "cube" | "grid" | "moon" | "plane" | "live"
+    ));
+    let array_live = live.count > 0;
     let mut store = Store::new();
 
     let document_id = make_id(0xd0);
@@ -529,12 +698,64 @@ pub fn write(dir: &Path, fixture: &str, registry: [u8; 32], bad_node: bool) -> [
     };
 
     let assets = store.record(11, asset_bytes);
-    let material = main_material(&mut store, registry, fixture, asset, bad_node);
+    let material = if live.null_material {
+        [0; 32]
+    } else {
+        main_material(
+            &mut store,
+            registry,
+            fixture,
+            asset,
+            bad_node,
+            tint_color(live.tint),
+        )
+    };
     let materials = directory(&mut store, vec![(material_id, material)]);
-    let geometry = geometry_record(&mut store, fixture, material_id);
-    let geometries = directory(&mut store, vec![(geometry_id, geometry)]);
-
-    let camera_pose = affine(0., 0., 6.);
+    let mut records = Vec::new();
+    let mut shapes = Vec::new();
+    let camera_pose = if array_live {
+        let cols = array_cols(live.count);
+        let rows = live.count.div_ceil(cols);
+        let half_w = (cols - 1) as f32 * 0.5 * SPACING;
+        let half_h = (rows - 1) as f32 * 0.5 * SPACING;
+        // Keep a stable central edit target, even across insertion/removal.
+        let special = (rows / 2 * cols + cols / 2).min(live.count - 1);
+        for i in 0..live.count {
+            let selected = i == special;
+            let mut geometry = geometry_id;
+            if selected || live.distinct {
+                geometry[6..10].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+            }
+            if live.distinct || selected || i == usize::from(special == 0) {
+                let (xyz, triangles, uv) = wavy_grid(
+                    i as f32 * 0.013,
+                    if selected { live.deformation } else { 0. },
+                );
+                shapes.push((
+                    geometry,
+                    geometry_data(&mut store, &xyz, &triangles, &uv, material_id),
+                ));
+            }
+            let x = (i % cols) as f32 * SPACING - half_w + if selected { live.shift } else { 0. };
+            let y = (i / cols) as f32 * SPACING - half_h;
+            let id = live_entity_id(i);
+            records.push((id, entity(id, geometry, affine(x, y, 0.), 63)));
+        }
+        let radius = (half_w + 1.).hypot(half_h + 1.);
+        orbit_pose(radius / (18. / 50.) * 1.15, live.orbit)
+    } else {
+        let (xyz, triangles, uv) = super::mesh(fixture);
+        shapes.push((
+            geometry_id,
+            geometry_data(&mut store, &xyz, &triangles, &uv, material_id),
+        ));
+        records.push((
+            mesh_entity,
+            entity(mesh_entity, geometry_id, affine(live.shift, 0., 0.), 63),
+        ));
+        orbit_pose(6., live.orbit)
+    };
+    let geometries = directory(&mut store, shapes);
     let camera_entity_record = entity(camera_entity, Id::default(), camera_pose, 63);
     let camera = {
         let mut out = Vec::with_capacity(108);
@@ -551,7 +772,7 @@ pub fn write(dir: &Path, fixture: &str, registry: [u8; 32], bad_node: bool) -> [
     };
     let cameras = directory(&mut store, vec![(camera_entity, camera)]);
 
-    let light_pose = if fixture == "moon" {
+    let light_pose = if fixture == "moon" || array_live {
         affine(0., 0., 0.)
     } else {
         affine(4., 1., 6.)
@@ -560,12 +781,26 @@ pub fn write(dir: &Path, fixture: &str, registry: [u8; 32], bad_node: bool) -> [
     let light = {
         let mut out = Vec::with_capacity(128);
         push_id(&mut out, &light_entity);
-        push_u32(&mut out, if fixture == "moon" { 2 } else { 1 });
+        push_u32(
+            &mut out,
+            if fixture == "moon" || array_live {
+                2
+            } else {
+                1
+            },
+        );
         push_u32(&mut out, 0);
         for value in [1., 1., 1.] {
             push_f32(&mut out, value);
         }
-        push_f32(&mut out, if fixture == "moon" { 3. } else { 1000. });
+        push_f32(
+            &mut out,
+            if fixture == "moon" || array_live {
+                3.
+            } else {
+                1000.
+            },
+        );
         for value in [0., 0., 0., 0., 0., 0.] {
             push_f32(&mut out, value);
         }
@@ -575,15 +810,9 @@ pub fn write(dir: &Path, fixture: &str, registry: [u8; 32], bad_node: bool) -> [
     };
     let lights = directory(&mut store, vec![(light_entity, light)]);
 
-    let mesh_entity_record = entity(mesh_entity, geometry_id, affine(0., 0., 0.), 63);
-    let entities = entity_pages(
-        &mut store,
-        vec![
-            (mesh_entity, mesh_entity_record),
-            (camera_entity, camera_entity_record),
-            (light_entity, light_entity_record),
-        ],
-    );
+    records.push((camera_entity, camera_entity_record));
+    records.push((light_entity, light_entity_record));
+    let entities = entity_pages(&mut store, records);
 
     let world_shader = world_graph(&mut store, registry);
     let world = {
@@ -607,7 +836,7 @@ pub fn write(dir: &Path, fixture: &str, registry: [u8; 32], bad_node: bool) -> [
         for v in [1., 1., 0., 0., 1., 1., 0., 0.] {
             push_f32(&mut out, v);
         }
-        push_u32(&mut out, 4);
+        push_u32(&mut out, spp);
         push_u32(&mut out, 0);
         out.extend(camera_entity);
         out.extend([0; 32]);
@@ -649,7 +878,7 @@ pub fn write(dir: &Path, fixture: &str, registry: [u8; 32], bad_node: bool) -> [
     header.extend_from_slice(&1u16.to_le_bytes());
     header.extend_from_slice(&0u16.to_le_bytes());
     header.extend_from_slice(&0u64.to_le_bytes());
-    header.extend_from_slice(&1u64.to_le_bytes());
+    header.extend_from_slice(&revision.to_le_bytes());
     header.extend_from_slice(&(store.slabs.len() as u32).to_le_bytes());
     header.extend_from_slice(&64u32.to_le_bytes());
     header.extend_from_slice(&root);

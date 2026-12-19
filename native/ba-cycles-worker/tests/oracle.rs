@@ -145,7 +145,7 @@ sc.render.resolution_percentage = 100;
 sc.render.dither_intensity = 0.0;
 sc.render.film_transparent = false;
 sc.render.use_file_extension = false;
-sc.cycles.samples = 4;
+sc.cycles.samples = __SAMPLES__;
 sc.cycles.seed = 0;
 sc.cycles.use_adaptive_sampling = false;
 sc.cycles.use_denoising = __DENOISE__;
@@ -168,7 +168,7 @@ sc.render.image_settings.file_format = 'PNG';
     .replace("__DEVICE__", device)
 }
 
-fn render_still(path: &Path, png_compression: i32) -> blender_sys::BaRenderResult {
+fn render_still(path: &Path, png_compression: i32, samples: i32) -> blender_sys::BaRenderResult {
     use std::ffi::CString;
     let c_path = CString::new(path.to_string_lossy().as_bytes()).unwrap();
 
@@ -180,7 +180,7 @@ fn render_still(path: &Path, png_compression: i32) -> blender_sys::BaRenderResul
         width: 512,
         height: 512,
         percentage: 100,
-        samples: 4,
+        samples,
         simplify_subdiv: -1,
         png_compression,
         write_still: 1,
@@ -202,7 +202,12 @@ fn render_still(path: &Path, png_compression: i32) -> blender_sys::BaRenderResul
 }
 
 /// Render one fixture into `dir/oracle.exr` and `dir/oracle.png`.
+#[allow(dead_code)]
 pub fn render(dir: &Path, fixture: &str, device: &str, denoise: bool) {
+    render_samples(dir, fixture, device, denoise, 4);
+}
+
+pub fn render_samples(dir: &Path, fixture: &str, device: &str, denoise: bool, samples: i32) {
     std::fs::create_dir_all(dir).unwrap();
     if fixture == "plane" {
         assert!(
@@ -230,7 +235,8 @@ pub fn render(dir: &Path, fixture: &str, device: &str, denoise: bool) {
         .expect("mesh_upload Cube");
 
     drop((xyz, triangles, sizes));
-    let script = script(fixture, device, denoise, &uv, &dir.join("texture.png"));
+    let script = script(fixture, device, denoise, &uv, &dir.join("texture.png"))
+        .replace("__SAMPLES__", &samples.to_string());
     let handlers = ba_commands::HandlerRegistry::new();
     let specs = ba_spec::SpecRegistry::load_all();
     let mut state = ba_commands::SessionState::new("ba-cycles-oracle");
@@ -257,7 +263,7 @@ pub fn render(dir: &Path, fixture: &str, device: &str, denoise: bool) {
         .unwrap();
     eng.rna_set_str("scene.render.image_settings.color_mode", "RGBA")
         .unwrap();
-    render_still(&exr, -1);
+    render_still(&exr, -1, samples);
 
     let png = dir.join("oracle.png");
     eng.rna_set_str("scene.render.image_settings.file_format", "PNG")
@@ -266,6 +272,6 @@ pub fn render(dir: &Path, fixture: &str, device: &str, denoise: bool) {
         .unwrap();
     eng.rna_set_str("scene.render.image_settings.color_mode", "RGBA")
         .unwrap();
-    render_still(&png, 15);
+    render_still(&png, 15, samples);
     drop(eng);
 }

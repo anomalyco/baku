@@ -2,6 +2,8 @@
 
 #include <OpenColorIO/OpenColorIO.h>
 #include <OpenImageIO/imageio.h>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 
 namespace OCIO = OCIO_NAMESPACE;
 
@@ -11,6 +13,7 @@ namespace OCIO = OCIO_NAMESPACE;
 #include <cstddef>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -143,12 +146,71 @@ OCIO::ConstCPUProcessorRcPtr build_display_processor(const ba::Display &display)
   }
 }
 
+OCIO::ConstCPUProcessorRcPtr cached_display_processor(const ba::Display &display)
+{
+  thread_local ba::Display current;
+  thread_local OCIO::ConstCPUProcessorRcPtr cpu;
+  if (!cpu || current.exposure != display.exposure || current.gamma != display.gamma ||
+      current.look != display.look) {
+    cpu = build_display_processor(display);
+    current = display;
+  }
+  return cpu;
+}
+
 unsigned char to_uchar(float val)
 {
   if (!std::isfinite(val))
     throw std::runtime_error("nonfinite display value");
   return static_cast<unsigned char>(
       (val <= 0.0f) ? 0 : ((val > (1.0f - 0.5f / 255.0f)) ? 255 : ((255.0f * val) + 0.5f)));
+}
+
+void transform_row(const float *src, float *row, unsigned char *bytes, int width,
+                   const OCIO::ConstCPUProcessorRcPtr &cpu)
+{
+  const size_t count = static_cast<size_t>(width) * 4u;
+  for (size_t i = 0; i < count; i += 4) {
+    const float alpha = src[i + 3];
+    if (alpha != 0.0f && alpha != 1.0f) {
+      const float inv = 1.0f / alpha;
+      row[i + 0] = src[i + 0] * inv;
+      row[i + 1] = src[i + 1] * inv;
+      row[i + 2] = src[i + 2] * inv;
+    } else {
+      row[i + 0] = src[i + 0];
+      row[i + 1] = src[i + 1];
+      row[i + 2] = src[i + 2];
+    }
+    row[i + 3] = alpha;
+  }
+
+  try {
+    cpu->apply(OCIO::PackedImageDesc(row, width, 1, 4));
+  } catch (const OCIO::Exception &e) {
+    throw std::runtime_error(ocio_message(e));
+  }
+
+  for (size_t i = 0; i < count; i += 4) {
+    const float alpha = row[i + 3];
+    if (alpha != 0.0f && alpha != 1.0f) {
+      row[i + 0] *= alpha;
+      row[i + 1] *= alpha;
+      row[i + 2] *= alpha;
+    }
+
+    if (alpha == 0.0f || alpha == 1.0f) {
+      bytes[i + 0] = to_uchar(row[i + 0]);
+      bytes[i + 1] = to_uchar(row[i + 1]);
+      bytes[i + 2] = to_uchar(row[i + 2]);
+    } else {
+      const float inv = 1.0f / alpha;
+      bytes[i + 0] = to_uchar(row[i + 0] * inv);
+      bytes[i + 1] = to_uchar(row[i + 1] * inv);
+      bytes[i + 2] = to_uchar(row[i + 2] * inv);
+    }
+    bytes[i + 3] = to_uchar(alpha);
+  }
 }
 
 void write_exr(const std::vector<float> &rgba, int width, int height, const std::string &path)
@@ -179,7 +241,7 @@ void write_exr(const std::vector<float> &rgba, int width, int height, const std:
 void write_png(const std::vector<float> &rgba, int width, int height, const ba::Display &display,
                const std::string &path)
 {
-  OCIO::ConstCPUProcessorRcPtr cpu = build_display_processor(display);
+  OCIO::ConstCPUProcessorRcPtr cpu = cached_display_processor(display);
 
   OIIO::ImageOutput::unique_ptr out = OIIO::ImageOutput::create(path);
   if (!out) {
@@ -198,47 +260,7 @@ void write_png(const std::vector<float> &rgba, int width, int height, const ba::
 
   for (int y = 0; y < height; ++y) {
     const float *src = rgba.data() + size_t(height - 1 - y) * size_t(width) * 4u;
-    for (size_t i = 0; i < row.size(); i += 4) {
-      const float alpha = src[i + 3];
-      if (alpha != 0.0f && alpha != 1.0f) {
-        const float inv = 1.0f / alpha;
-        row[i + 0] = src[i + 0] * inv;
-        row[i + 1] = src[i + 1] * inv;
-        row[i + 2] = src[i + 2] * inv;
-      } else {
-        row[i + 0] = src[i + 0];
-        row[i + 1] = src[i + 1];
-        row[i + 2] = src[i + 2];
-      }
-      row[i + 3] = alpha;
-    }
-
-    try {
-      cpu->apply(OCIO::PackedImageDesc(row.data(), width, 1, 4));
-    } catch (const OCIO::Exception &e) {
-      throw std::runtime_error(ocio_message(e));
-    }
-
-    for (size_t i = 0; i < row.size(); i += 4) {
-      const float alpha = row[i + 3];
-      if (alpha != 0.0f && alpha != 1.0f) {
-        row[i + 0] *= alpha;
-        row[i + 1] *= alpha;
-        row[i + 2] *= alpha;
-      }
-
-      if (alpha == 0.0f || alpha == 1.0f) {
-        bytes[i + 0] = to_uchar(row[i + 0]);
-        bytes[i + 1] = to_uchar(row[i + 1]);
-        bytes[i + 2] = to_uchar(row[i + 2]);
-      } else {
-        const float inv = 1.0f / alpha;
-        bytes[i + 0] = to_uchar(row[i + 0] * inv);
-        bytes[i + 1] = to_uchar(row[i + 1] * inv);
-        bytes[i + 2] = to_uchar(row[i + 2] * inv);
-      }
-      bytes[i + 3] = to_uchar(alpha);
-    }
+    transform_row(src, row.data(), bytes.data(), width, cpu);
 
     if (!out->write_scanlines(y, y + 1, 0, OIIO::TypeDesc::UINT8, bytes.data())) {
       throw std::runtime_error("ba: cannot write PNG output '" + path + "': " + out->geterror());
@@ -254,7 +276,41 @@ void write_png(const std::vector<float> &rgba, int width, int height, const ba::
 namespace ba
 {
 
-void validate_display(const Display &display) { build_display_processor(display); }
+void validate_display(const Display &display) { cached_display_processor(display); }
+
+void convert_frame(const std::vector<float> &rgba, int width, int height, const Display &display,
+                   float *linear, unsigned char *pixels)
+{
+  if (width <= 0 || height <= 0) {
+    throw std::runtime_error("ba: invalid image dimensions");
+  }
+  const size_t expected = size_t(width) * size_t(height) * 4u;
+  if (rgba.size() != expected) {
+    throw std::runtime_error("ba: RGBA buffer size does not match dimensions");
+  }
+  if (!linear || !pixels) {
+    throw std::runtime_error("ba: null output buffer");
+  }
+
+  OCIO::ConstCPUProcessorRcPtr cpu = cached_display_processor(display);
+  const int row_values = width * 4;
+  const size_t row_bytes = static_cast<size_t>(row_values);
+
+  tbb::parallel_for(
+      tbb::blocked_range<int>(0, height, 16), [&](const tbb::blocked_range<int> &range) {
+        std::vector<float> row(row_bytes);
+        for (int y = range.begin(); y != range.end(); ++y) {
+          const float *src = rgba.data() + size_t(height - 1 - y) * static_cast<size_t>(width) * 4u;
+          if (!std::all_of(src, src + row_values, [](float v) { return std::isfinite(v); })) {
+            throw std::runtime_error("nonfinite scene-linear pass");
+          }
+          float *dst_linear = linear + size_t(y) * static_cast<size_t>(width) * 4u;
+          std::copy(src, src + row_values, dst_linear);
+          transform_row(src, row.data(), pixels + size_t(y) * static_cast<size_t>(width) * 4u,
+                        width, cpu);
+        }
+      });
+}
 
 void write_images(const std::vector<float> &rgba, int width, int height, const Display &display,
                   const std::string &exr, const std::string &png)

@@ -1,4 +1,4 @@
-#include "snapshot.h"
+#include "live.h"
 
 #include "device/device.h"
 #include "scene/film.h"
@@ -25,8 +25,6 @@
 #endif
 
 namespace ba
-{
-namespace
 {
 using namespace ccl;
 
@@ -199,13 +197,18 @@ int run(int argc, char **argv)
       continue;
     }
     require(i + 1 < argc && (arg == "--scene" || arg == "--arena" || arg == "--out-exr" ||
-                             arg == "--out-png" || arg == "--device"),
+                             arg == "--out-png" || arg == "--device" || arg == "--serve"),
             "invalid worker arguments");
     require(options.emplace(arg, argv[++i]).second, "duplicate option");
   }
+  const bool live = options.contains("--serve");
+  if (live)
+    require(options.at("--serve") == "stdio" && !validate &&
+                options.size() == 1 + options.count("--device"),
+            "usage: ba-cycles-worker --serve stdio [--device CPU|OPTIX|METAL] [--oidn]");
   auto exr = options["--out-exr"], png = options["--out-png"];
-  require(!options["--scene"].empty() && !options["--arena"].empty() &&
-              (validate ? exr.empty() && png.empty() : exr != png),
+  require(live || (!options["--scene"].empty() && !options["--arena"].empty() &&
+                   (validate ? exr.empty() && png.empty() : exr != png)),
           "usage: ba-cycles-worker --scene FILE --arena FILE [--device CPU|OPTIX|METAL] [--oidn] "
           "(--validate | --out-exr FILE | --out-png FILE | both outputs)");
 
@@ -215,23 +218,27 @@ int run(int argc, char **argv)
 
   SessionParams params;
   params.device = select_device(options.contains("--device") ? options.at("--device") : "CPU");
-  params.denoise_device = select_device("CPU");
+  params.denoise_device =
+      live && !denoise && params.device.type == DEVICE_OPTIX ? params.device : select_device("CPU");
   params.background = params.headless = true;
   params.use_auto_tile = false;
   SceneParams scene_params;
-  scene_params.bvh_type = BVH_TYPE_STATIC;
+  scene_params.bvh_type = live ? BVH_TYPE_DYNAMIC : BVH_TYPE_STATIC;
   scene_params.use_texture_cache = false;
   Session session(params, scene_params);
   require(!session.device->have_error(), "Cycles device initialization failed");
   checkpoint("session");
   std::cerr << "device=" << params.device.description << " id=" << params.device.id << '\n';
 
+  if (live)
+    return serve(session, params, scratch.path, denoise);
   Settings settings;
   {
     auto descriptor = load(options.at("--scene"), 128 + 64 * 262144);
     auto arena = load(options.at("--arena"), 1ull << 30);
     Store store(descriptor, arena);
-    settings = populate(*session.scene, store, scratch.path);
+    Sync sync;
+    settings = populate(*session.scene, store, scratch.path, sync);
     validate_display(settings.display);
     std::cout << "{\"root\":\"" << hex(store.root) << "\",\"revision\":" << store.revision
               << ",\"slabs\":" << store.entries.size() << "}\n";
@@ -259,7 +266,6 @@ int run(int argc, char **argv)
   checkpoint("rendered");
   return 0;
 }
-} // namespace
 } // namespace ba
 
 int main(int argc, char **argv)

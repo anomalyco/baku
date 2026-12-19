@@ -35,13 +35,17 @@ uint32_t ray_mask(uint32_t bits)
   return result;
 }
 
-void instance(Scene &scene, Geometry *geometry, const Instance &i)
+Object *instance(Scene &scene, Geometry *geometry, const Instance &i, Object *existing = nullptr)
 {
-  auto *object = scene.create_node<Object>();
+  auto *object = existing ? existing : scene.create_node<Object>();
+  // Rebinding an instance can change its BLAS without changing its pose.
+  if (existing && object->get_geometry() != geometry)
+    object->tag_tfm_modified();
   object->set_geometry(geometry);
   object->set_tfm(transform(i.transform));
   object->set_visibility(ray_mask(i.visibility) | PATH_RAY_VISIBILITY_RAYCAST);
   object->tag_update(&scene);
+  return object;
 }
 
 // Blender's automatic texture space: center and half-extent in local space.
@@ -72,9 +76,38 @@ void light_shader(Scene &scene, ccl::Light *light, Shader *shader)
 }
 } // namespace
 
-void add_mesh(Scene &scene, const Mesh &m, const std::vector<Instance> &instances)
+Object *sync_instance(Scene &scene, ccl::Mesh *mesh, const Instance &i, Object *existing)
 {
-  auto *mesh = scene.create_node<ccl::Mesh>();
+  return instance(scene, mesh, i, existing);
+}
+
+void remove_object(Scene &scene, Object *object) { scene.delete_node(object); }
+void remove_mesh(Scene &scene, ccl::Mesh *mesh) { scene.delete_node(mesh); }
+void remove_light(Scene &scene, Object *object)
+{
+  auto *light = static_cast<ccl::Light *>(object->get_geometry());
+  scene.delete_node(object);
+  scene.delete_node(light);
+}
+
+ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing, bool rebuild,
+                     bool positions_only)
+{
+  auto *mesh = existing ? existing : scene.create_node<ccl::Mesh>();
+  if (positions_only) {
+    auto *verts = mesh->get_position_for_write();
+    std::memcpy(verts, m.p.data(), m.p.size());
+    if (m.n.empty())
+      mesh->attributes.remove(ATTR_STD_VERTEX_NORMAL);
+    if (m.generated) {
+      generated(*mesh, verts, m.vertices);
+      mesh->attributes.find(ATTR_STD_GENERATED)->modified = true;
+    }
+    mesh->tag_update(&scene, false);
+    return mesh;
+  }
+  if (existing)
+    mesh->clear(true);
   ccl::array<Node *> shaders;
   for (auto *shader : m.shaders)
     shaders.push_back_slow(shader);
@@ -109,8 +142,9 @@ void add_mesh(Scene &scene, const Mesh &m, const std::vector<Instance> &instance
   }
   if (m.generated)
     generated(*mesh, verts, m.vertices);
-  for (auto &i : instances)
-    instance(scene, mesh, i);
+  if (existing)
+    mesh->tag_update(&scene, rebuild);
+  return mesh;
 }
 
 void add_camera(Scene &scene, const Camera &c, const Matrix &m, int w, int h)
@@ -122,6 +156,7 @@ void add_camera(Scene &scene, const Camera &c, const Matrix &m, int w, int h)
   const float sensor = c.fit == 2 ? c.sensor_y : c.sensor_x;
   float ratio = horizontal ? float(w) / h : float(h) / w;
   float2 extent = horizontal ? make_float2(ratio, 1) : make_float2(1, ratio);
+  cam->set_camera_type(CAMERA_PERSPECTIVE);
   if (c.projection == 2) {
     extent *= c.ortho / (ratio * 2);
     ratio = c.ortho / 2;
@@ -136,9 +171,10 @@ void add_camera(Scene &scene, const Camera &c, const Matrix &m, int w, int h)
   cam->set_matrix(transform_clear_scale(transform(m) * transform_scale(1, 1, -1)));
   cam->set_nearclip(c.near_clip);
   cam->set_farclip(c.far_clip);
+  cam->tag_modified();
 }
 
-void add_light(Scene &scene, const Light &l, const Instance &i)
+Object *add_light(Scene &scene, const Light &l, const Instance &i, Shader *&shader)
 {
   ccl::Light *light;
   if (l.kind == 2) {
@@ -168,25 +204,29 @@ void add_light(Scene &scene, const Light &l, const Instance &i)
   // light shader is dark, so install BlenderSync's unit white emission.
   light->set_strength(make_float3(l.rgb[0], l.rgb[1], l.rgb[2]) * l.energy);
   light->set_normalize(!(l.flags & 2));
-  auto g = std::make_unique<ShaderGraph>();
-  auto *e = g->create_node<EmissionNode>();
-  e->set_strength(1);
-  e->set_color(one_float3());
-  g->connect(e->output("Emission"), g->output()->input("Surface"));
-  auto *shader = scene.create_node<Shader>();
-  shader->set_graph(std::move(g));
-  shader->tag_update(&scene);
+  if (!shader) {
+    auto g = std::make_unique<ShaderGraph>();
+    auto *e = g->create_node<EmissionNode>();
+    e->set_strength(1);
+    e->set_color(one_float3());
+    g->connect(e->output("Emission"), g->output()->input("Surface"));
+    shader = scene.create_node<Shader>();
+    shader->set_graph(std::move(g));
+    shader->tag_update(&scene);
+  }
   light_shader(scene, light, shader);
-  instance(scene, light, i);
+  return instance(scene, light, i);
 }
 
-void add_world(Scene &scene, Shader *sh, uint32_t visibility)
+Object *add_world(Scene &scene, Shader *sh, uint32_t visibility)
 {
   scene.background->set_shader(sh);
   scene.background->set_visibility(ray_mask(visibility));
+  if (!sh)
+    return nullptr;
   auto *light = scene.create_light_node<BackgroundLight>();
   light->set_map_resolution(0);
   light_shader(scene, light, sh);
-  instance(scene, light, Instance{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}, 63});
+  return instance(scene, light, Instance{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}, 63});
 }
 } // namespace ba

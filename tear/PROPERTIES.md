@@ -688,3 +688,19 @@ also render a 128×128 CPU still from the live pin in P-CORE-3. Require the
 worker's reported revision and root to match the lease and verify PNG output.
 Unix passes the arena as an inherited read-only fd. The current Windows
 worker takes a staged file; the broker-to-consumer mapping remains read-only.
+
+## Progressive Cycles (`tests/mbt_cycles_progressive.rs`)
+
+Set `BA_CYCLES_WORKER` to the packaged binary and run `cargo test --locked
+--manifest-path tear/Cargo.toml --test mbt_cycles_progressive -- --nocapture
+--test-threads=1` with the dev-75 oracle libraries. `BA_CCL_DEVICE=OPTIX`
+selects the NVIDIA backend. `BA_CCL_ONESHOT` can point at a separate
+one-shot build of #389. `BA_CCL_RESULTS` retains the parity images.
+See `native/ba-cycles-worker/LIVE.md` for the stream layout.
+
+| ID | Invariant and oracle |
+|---|---|
+| P-LIVE-1 | Revision mismatch fails closed. Sequence, revision, dimensions, samples, denoise state and both payloads agree with notifications. Two alternating slots disappear on clean shutdown. |
+| P-LIVE-2 | After 1/4/16/64 spp, both linear and AgX RGB PSNR ≥60 dB and alpha equal against independent one-shot and dev-75 renders. |
+| P-LIVE-3 | Replay camera, transform, mesh, shader, removal and insertion against fresh renders; camera and transform have zero OptiX BLAS work or packed vertex uploads. |
+| P-LIVE-4 | On Linux, set `BA_CCL_STRESS` to a result directory for 30-revision warm timings and 20 edits at 30 Hz at both sizes. Check cancellation, latest convergence and resource bounds. Latencies are measurements. |
