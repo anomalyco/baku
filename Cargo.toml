@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/ba-blend",
     "crates/ba-farm",
     "crates/ba-bl-ops",
     "crates/ba-fluid",

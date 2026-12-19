@@ -1,0 +1,206 @@
+//! A byte-preserving block index. Payloads stay in file order; SDNA is
+//! consulted only for typed access, never to reserialize unknown data.
+use crate::{Block, Compression, Dna, Endian, Error, Header, Result, Value, compression};
+use std::{borrow::Cow, collections::HashMap, io::Write};
+
+pub struct Blend<'a> {
+    header: Header,
+    bytes: Cow<'a, [u8]>,
+    blocks: Vec<Block>,
+    index: HashMap<u64, usize>,
+    // Duplicate DATA addresses are meaningful only within the owning ID.
+    scoped: HashMap<(usize, u64), usize>,
+    owners: Vec<usize>,
+    dna: Dna,
+}
+
+impl<'a> Blend<'a> {
+    /// Default expansion budget for compressed input: 512 MiB. Raw input is borrowed.
+    pub fn parse(input: &'a [u8]) -> Result<Self> {
+        Self::parse_with_limit(input, 512 << 20)
+    }
+
+    pub fn parse_with_limit(input: &'a [u8], max_inflated: usize) -> Result<Self> {
+        Self::index(compression::decode(input, max_inflated)?)
+    }
+
+    fn index(bytes: Cow<'a, [u8]>) -> Result<Self> {
+        let header = Header::parse(&bytes)?;
+        let mut offset = header.len_bytes();
+        let mut blocks = Vec::new();
+        let mut dna = None;
+        let mut index = HashMap::new();
+        let mut owners = Vec::new();
+        loop {
+            let block = Block::parse(&bytes, offset, header)?;
+            offset = block.start + block.len;
+            let last = block.code == *b"ENDB";
+            if last && (block.len != 0 || offset != bytes.len()) {
+                return Err(Error::Invalid("bad end block"));
+            }
+            if block.code == *b"DNA1" {
+                if dna.is_some() {
+                    return Err(Error::Invalid("duplicate DNA1"));
+                }
+                dna = Some(Dna::parse(&bytes[block.start..offset], header)?);
+            }
+            if block.code != *b"DATA" {
+                owners.push(block.start);
+            }
+            if block.old != 0 {
+                // Blender may reuse temporary DATA addresses in another ID
+                // (e.g. serialized AttributeArray wrappers). Administrative
+                // blocks such as REND and GLOB also share sentinels.
+                index
+                    .entry(block.old)
+                    .and_modify(|i| *i = usize::MAX)
+                    .or_insert(blocks.len());
+            }
+            blocks.push(block);
+            if last {
+                break;
+            }
+            if blocks.len() >= 4_000_000 {
+                return Err(Error::Invalid("too many blocks"));
+            }
+        }
+        let dna = dna.ok_or(Error::Invalid("missing DNA1"))?;
+        let mut scoped = HashMap::new();
+        let mut owner = 0;
+        for (i, b) in blocks.iter().enumerate() {
+            if b.code != *b"DATA" {
+                owner = b.start;
+            }
+            if index.get(&b.old) == Some(&usize::MAX) {
+                scoped.insert((owner, b.old), i);
+            }
+            if b.sdna != 0 {
+                let st = dna
+                    .structure(b.sdna)
+                    .ok_or(Error::Invalid("bad SDNA index"))?;
+                if st.size == 0 || b.count == 0 || st.size.checked_mul(b.count) != Some(b.len) {
+                    return Err(Error::Invalid("inconsistent typed block size"));
+                }
+            }
+        }
+        Ok(Self {
+            header,
+            bytes,
+            blocks,
+            index,
+            scoped,
+            owners,
+            dna,
+        })
+    }
+
+    pub fn header(&self) -> Header {
+        self.header
+    }
+    pub fn dna(&self) -> &Dna {
+        &self.dna
+    }
+    pub fn blocks(&self) -> &[Block] {
+        &self.blocks
+    }
+    pub(crate) fn resolve(&self, from: usize, old: u64) -> Option<&Block> {
+        let i = *self.index.get(&old)?;
+        if i != usize::MAX {
+            return self.blocks.get(i);
+        }
+        let owner = self.owners.partition_point(|&start| start <= from);
+        let key = (*self.owners.get(owner.checked_sub(1)?)?, old);
+        self.blocks.get(*self.scoped.get(&key)?)
+    }
+    /// Look up a globally unique old pointer. For addresses reused across
+    /// IDs, use Value::follow, Value::array or Value::data on the owner.
+    pub fn block(&self, old: u64) -> Option<&Block> {
+        self.blocks.get(*self.index.get(&old)?)
+    }
+    pub fn payload(&self, block: &Block) -> &[u8] {
+        self.bytes
+            .get(block.start..block.start.saturating_add(block.len))
+            .unwrap_or_default()
+    }
+    pub fn data(&self, old: u64) -> Option<&[u8]> {
+        Some(self.payload(self.block(old)?))
+    }
+    /// Fixed-length edits keep BHeads, relocation addresses and file offsets stable.
+    /// The first mutation of a borrowed file makes a private copy.
+    pub fn data_mut(&mut self, old: u64) -> Result<&mut [u8]> {
+        self.data_mut_in(0, old)
+    }
+    pub(crate) fn data_mut_in(&mut self, owner: u64, old: u64) -> Result<&mut [u8]> {
+        let start = self.block(owner).map_or(0, |b| b.start);
+        let b = self
+            .resolve(start, old)
+            .ok_or(Error::Invalid("missing block"))?;
+        let range = b.start..b.start + b.len;
+        Ok(&mut self.bytes.to_mut()[range])
+    }
+    pub fn patch_f32(&mut self, old: u64, offset: usize, values: &[f32]) -> Result<()> {
+        self.patch_in(0, old, offset, values)
+    }
+    pub(crate) fn patch_in(
+        &mut self,
+        owner: u64,
+        old: u64,
+        offset: usize,
+        values: &[f32],
+    ) -> Result<()> {
+        let endian = self.header.endian;
+        let dest = self
+            .data_mut_in(owner, old)?
+            .get_mut(offset..)
+            .and_then(|s| s.get_mut(..values.len().checked_mul(4)?))
+            .ok_or(Error::Invalid("edit outside block"))?;
+        for (chunk, &v) in dest.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+            chunk.copy_from_slice(&match endian {
+                Endian::Little => v.to_le_bytes(),
+                Endian::Big => v.to_be_bytes(),
+            });
+        }
+        Ok(())
+    }
+    /// Iterate ID blocks, e.g. `ids("OB")`. Embedded IDs reside in DATA blocks.
+    pub fn ids(&self, code: &str) -> impl Iterator<Item = Value<'_>> {
+        let mut key = [0; 4];
+        if let Some(dst) = key.get_mut(..code.len()) {
+            dst.copy_from_slice(code.as_bytes())
+        }
+        self.blocks
+            .iter()
+            .filter(move |b| b.code == key)
+            .filter_map(|b| Value::new(self, b, 0))
+    }
+    pub fn get(&self, old: u64) -> Option<Value<'_>> {
+        Value::new(self, self.block(old)?, 0)
+    }
+    pub fn array(&self, old: u64) -> impl Iterator<Item = Value<'_>> {
+        self.block(old)
+            .into_iter()
+            .filter(|b| b.sdna != 0)
+            .flat_map(move |b| (0..b.count).filter_map(move |i| Value::new(self, b, i)))
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub fn to_bytes(&self, mode: Compression) -> Result<Vec<u8>> {
+        compression::encode(&self.bytes, mode)
+    }
+    pub fn write(&self, mut out: impl Write, mode: Compression) -> Result<()> {
+        match mode {
+            Compression::Raw => out.write_all(&self.bytes)?,
+            Compression::Zstd => out.write_all(&self.to_bytes(mode)?)?,
+        }
+        Ok(())
+    }
+}
+
+impl Blend<'static> {
+    /// Stream from a file or buffered source, retaining only the decoded
+    /// backing store. The byte budget here applies to raw streams too.
+    pub fn from_reader(source: impl std::io::Read, limit: usize) -> Result<Self> {
+        Self::index(Cow::Owned(compression::read(source, limit)?))
+    }
+}

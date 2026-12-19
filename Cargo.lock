@@ -178,6 +178,17 @@ name = "ba-bl-ops"
 version = "0.7.5"
 
 [[package]]
+name = "ba-blend"
+version = "0.7.5"
+dependencies = [
+ "flate2",
+ "ruzstd 0.9.1",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ba-cli"
 version = "0.7.5"
 dependencies = [
@@ -203,7 +214,7 @@ dependencies = [
  "lzma-rust2",
  "regex-lite",
  "rpassword",
- "ruzstd",
+ "ruzstd 0.8.1",
  "semver",
  "serde",
  "serde_json",
@@ -4599,6 +4610,15 @@ name = "ruzstd"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3640bec8aad418d7d03c72ea2de10d5c646a598f9883c7babc160d91e3c1b26c"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 dependencies = [
  "twox-hash",
 ]
