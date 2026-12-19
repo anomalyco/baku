@@ -1,0 +1,24 @@
+[package]
+name = "ba-native-script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+ba-blend = { path = "../ba-blend" }
+ba-core = { path = "../ba-core", default-features = false }
+ba-scene-graph = { path = "../ba-scene-graph" }
+glam = "0.30"
+manifold-rust = { version = "=0.19.9", features = ["parallel"] }
+# Psychoscript's own parser; use its module record before executing imports.
+oxc_allocator = "0.159"
+oxc_parser = { version = "0.159", default-features = false }
+oxc_span = "0.159"
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+psychoscript = { version = "=0.10.1", default-features = false, features = ["compiler"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tempfile.workspace = true

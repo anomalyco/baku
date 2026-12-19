@@ -16,6 +16,7 @@ mod extension_cmd;
 mod fluid_cmd;
 mod gpu_cmd;
 mod image;
+mod native;
 mod observe;
 mod output;
 mod registry_cmds;
@@ -83,6 +84,29 @@ fn dispatch(argv: &[String]) -> i32 {
         out::print_error(&error, globals.pretty);
         return error.exit;
     }
+    // Daemon administration, farm and task aliases bypass run_command.
+    // Strict mode must not start a service through any of those shortcuts.
+    if globals.native_strict {
+        let service = match &parsed.invocation {
+            Invocation::Daemon(_) | Invocation::Mcp(_) | Invocation::Observe(_) => true,
+            #[cfg(feature = "farm")]
+            Invocation::Worker(_) => true,
+            Invocation::Run { cmd, args } => {
+                cmd == "farm"
+                    || (tasks_cmd::is_tasks_word(cmd) && !(cmd == "status" && args.is_empty()))
+            }
+            _ => false,
+        };
+        if service {
+            let error = CliError::new(
+                "FallbackRequired",
+                "FallbackRequired: service command requires ba-daemon",
+            )
+            .with_details(serde_json::json!({"reason":"service command requires ba-daemon"}));
+            out::print_error(&error, globals.pretty);
+            return error.exit;
+        }
+    }
     match parsed.invocation {
         Invocation::Help => registry_cmds::help(&globals),
         Invocation::SubHelp(text) => {
@@ -120,7 +144,9 @@ fn dispatch(argv: &[String]) -> i32 {
         #[cfg(feature = "farm")]
         Invocation::Run { cmd, args } if cmd == "farm" => cloud::run(&globals, &args),
         #[cfg(feature = "farm")]
-        Invocation::Run { cmd, args } if cmd == "render.sequence" && cloud::selected(&args) => {
+        Invocation::Run { cmd, args }
+            if !globals.native_strict && cmd == "render.sequence" && cloud::selected(&args) =>
+        {
             cloud::sequence(&globals, &args)
         }
         Invocation::Mcp(args) => run_mcp(&globals, args),
@@ -128,6 +154,9 @@ fn dispatch(argv: &[String]) -> i32 {
         Invocation::Run { cmd, args } if cmd == "edit" => edit::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "image" => image::run(&globals, &args),
         Invocation::Run { cmd, args } if cmd == "texture" => texture::run(&globals, &args),
+        Invocation::Run { cmd, args } if globals.native && cmd == "status" && args.is_empty() => {
+            run_command(&globals, "session.info", &[])
+        }
         // The task system's words exist only while config `tasks` is on (plus the farm view of
         // `status` when config `farm` is); the config is read for them alone.
         Invocation::Run { cmd, args } if tasks_cmd::is_tasks_word(&cmd) => {
@@ -210,6 +239,11 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         }
     }
 
+    if globals.native
+        && let Some(exit) = native::dispatch(globals, command, &params)
+    {
+        return exit;
+    }
     let image_paths = image::CallerPaths::resolve(command, &mut params);
     ba_ext::Policy::forward(command, &mut params);
     // One keyed creation, or a command on a session still pending its reset, goes through the

@@ -704,3 +704,42 @@ See `native/ba-cycles-worker/LIVE.md` for the stream layout.
 | P-LIVE-2 | After 1/4/16/64 spp, both linear and AgX RGB PSNR ≥60 dB and alpha equal against independent one-shot and dev-75 renders. |
 | P-LIVE-3 | Replay camera, transform, mesh, shader, removal and insertion against fresh renders; camera and transform have zero OptiX BLAS work or packed vertex uploads. |
 | P-LIVE-4 | On Linux, set `BA_CCL_STRESS` to a result directory for 30-revision warm timings and 20 edits at 30 Hz at both sizes. Check cancellation, latest convergence and resource bounds. Latencies are measurements. |
+
+## Native CLI routing (`tests/mbt_cli_native_route.rs`)
+
+This test is also a `ba-cli` test target so its standalone build needs no
+Blender SDK. Run `cargo test --locked --release -p ba-cli --test mbt_cli_native_route`.
+For the complete gate, set `BAKU_DAEMON_BIN` to the installed dev-76 executable
+and add `-- --include-ignored --nocapture`. Only `live_daemon_fallback` enables
+a real daemon. When running from the Tear workspace, set `BA_NATIVE_CLI` to
+the absolute path of the branch's release `ba`.
+
+| ID | Invariant and oracle |
+|---|---|
+| P-NATIVE-1 | `BA_NATIVE=1` status starts at revision 0. A successful script publishes exactly one revision and new root. A subsequent CLI process sees the same object. |
+| P-NATIVE-2 | Unsupported modifier, computed property, data write, or dynamic import poisons the draft even across JS `catch`. Strict mode reports `FallbackRequired`. Ordinary native mode attempts the daemon. Prior root, revision and sentinel GLB are unchanged. An uncaught JS error also rolls back. |
+| P-NATIVE-3 | A legacy `.blend` open routes through core's compiler requirement; default CLI use never creates a native document. A live dev-76 fallback returns the actual `bpy.app.version`. |
+| P-NATIVE-4 | Cross-check typed buffers, transform writes, primitive closure, camera/light data and a known 1 mm gap. Replay the cold agent's mug script: one connected closed solid, genus 1, both exports. |
+| P-NATIVE-5 | Moon: the Stage 1 DATA JSON (SHA-256 `54b4a101e090a6742329013f8d1ad4be7063ddd91eb6d1937c9c61e2770b480d`), 30 maria, 48 named + 220 random cutters and 88 rim tori. Every output mesh must be watertight. Record `build_ms` before shading/export and peak RSS for the entire invocation. |
+
+For loader and interchange checks, run a fresh release process with an
+unavailable daemon and capture its actual mappings during CSG:
+
+```sh
+d=$(mktemp -d)
+BAKU_DAEMON_BIN="$d/no-daemon" target/release/ba --runtime-dir "$d" \
+  --native --native-strict script crates/ba-native-script/examples/moon.js \
+  --root "$d" --params '{"blend":"moon.blend","glb":"moon.glb"}' >"$d/result.json" &
+pid=$!
+# macOS: also check the load commands; Linux: cat /proc/$pid/maps instead.
+otool -L target/release/ba >"$d/linked"
+vmmap "$pid" >"$d/map"
+wait "$pid"
+test -s "$d/map" && ! grep -i libbaku "$d/map" "$d/linked"
+```
+
+Record RSS with `/usr/bin/time -l` on macOS (bytes) or `/usr/bin/time -v` on
+Linux (KiB). In a separate empty dev-76 session run `session.open --path
+"$d/moon.blend"`, then `session.reset` and `asset.import --path "$d/moon.glb"`.
+After each load compare `D.objects` mesh names and polygon counts with
+`result.topology` in `result.json`. Timings and RSS are measurements.

@@ -75,6 +75,10 @@ pub fn help(globals: &Globals) -> i32 {
     );
     text.push_str("  --runtime-dir PATH  runtime folder (default: $BAKU_RUNTIME_DIR or ~/.baku)\n");
     text.push_str("  --pretty            pretty-print JSON output\n");
+    text.push_str("  --native            use a local ba-core document when supported (BA_NATIVE=1); ba --native status\n");
+    text.push_str(
+        "  --native-strict     report FallbackRequired instead of sending a command to ba-daemon\n",
+    );
     text.push_str("  --no-start          never auto-start a daemon\n");
     text.push_str("  --request-key KEY   stable retry key for session.open/session.reset (one logical call, replayed)\n");
     text.push_str("  -h, --help          show this help; --version prints the version\n\n");

@@ -18,6 +18,8 @@ name = "ba"
 path = "src/main.rs"
 
 [dependencies]
+ba-native-script = { path = "../ba-native-script" }
+ba-core = { path = "../ba-core", default-features = false }
 log = { version = "0.4", features = ["max_level_info"], optional = true }
 time = { version = "0.3", features = ["formatting"], optional = true }
 url = { version = "2", optional = true }
@@ -66,3 +68,7 @@ ba-test-support = { path = "../ba-test-support" }
 libc = { workspace = true }
 image.workspace = true
 hound = "3.5"
+
+[[test]]
+name = "mbt_cli_native_route"
+path = "../../tear/tests/mbt_cli_native_route.rs"

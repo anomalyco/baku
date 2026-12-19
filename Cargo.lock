@@ -194,11 +194,13 @@ version = "0.7.5"
 dependencies = [
  "anyhow",
  "ba-cloth-gpu",
+ "ba-core",
  "ba-edit",
  "ba-ext",
  "ba-fluid-gpu",
  "ba-imaging",
  "ba-mcp",
+ "ba-native-script",
  "ba-protocol",
  "ba-spec",
  "ba-supervisor",
@@ -574,6 +576,27 @@ dependencies = [
  "base64 0.22.1",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ba-native-script"
+version = "0.7.5"
+dependencies = [
+ "anyhow",
+ "ba-blend",
+ "ba-core",
+ "ba-scene-graph",
+ "glam",
+ "manifold-rust",
+ "oxc_allocator",
+ "oxc_parser",
+ "oxc_span",
+ "postcard",
+ "psychoscript",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

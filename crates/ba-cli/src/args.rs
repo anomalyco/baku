@@ -35,6 +35,8 @@ pub struct Globals {
     pub request_key: Option<String>,
     pub pretty: bool,
     pub no_start: bool,
+    pub native: bool,
+    pub native_strict: bool,
     pub extensions: ba_ext::Policy,
 }
 
@@ -229,7 +231,10 @@ fn is_global_name(name: &str) -> bool {
 }
 
 pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
-    let mut globals = Globals::default();
+    let mut globals = Globals {
+        native: std::env::var("BA_NATIVE").as_deref() == Ok("1"),
+        ..Globals::default()
+    };
     let mut command: Option<String> = None;
     let mut rest: Vec<String> = Vec::new();
     let mut i = 0;
@@ -299,6 +304,12 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
             }
             "--no-default-extensions" => {
                 globals.extensions.defaults_enabled = false;
+                i += 1;
+                continue;
+            }
+            "--native" | "--native-strict" => {
+                globals.native = true;
+                globals.native_strict |= arg == "--native-strict";
                 i += 1;
                 continue;
             }
