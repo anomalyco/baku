@@ -87,10 +87,10 @@ struct Light {
   std::array<float, 3> rgb;
   float energy, size_x, size_y, radius, spot_angle, blend, sun_angle;
 };
-ccl::Mesh *sync_mesh(ccl::Scene &scene, const Mesh &mesh, ccl::Mesh *existing, bool rebuild,
-                     bool positions_only);
+ccl::Mesh *sync_mesh(ccl::Scene &scene, const Mesh &mesh, ccl::Mesh *existing, bool positions_only);
 ccl::Object *sync_instance(ccl::Scene &scene, ccl::Mesh *mesh, const Instance &i,
                            ccl::Object *existing);
+void clear_shader(ccl::Scene &scene, ccl::Shader *shader);
 void remove_object(ccl::Scene &scene, ccl::Object *object);
 void remove_mesh(ccl::Scene &scene, ccl::Mesh *mesh);
 void remove_light(ccl::Scene &scene, ccl::Object *object);

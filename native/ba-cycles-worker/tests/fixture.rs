@@ -153,6 +153,8 @@ fn geometry_data(
     triangles: &[i32],
     uv: &[f32],
     material: Id,
+    corner_normals: bool,
+    smooth: bool,
 ) -> Hash {
     assert_eq!(xyz.len() % 3, 0);
     assert_eq!(triangles.len() % 3, 0);
@@ -183,19 +185,30 @@ fn geometry_data(
         store.stream(6, 8, data)
     };
 
+    let normals = if corner_normals {
+        let mut data = Vec::with_capacity(triangles.len() * 12);
+        for _ in 0..triangles.len() {
+            for component in [0.0, 0.0, 1.0] {
+                push_f32(&mut data, component);
+            }
+        }
+        store.stream(7, 12, data)
+    } else {
+        [0u8; 32]
+    };
     let tri_material = store.stream(3, 4, vec![0u8; tris as usize * 4]);
-    let tri_flags = store.stream(1, 1, vec![0u8; tris as usize]);
+    let tri_flags = store.stream(1, 1, vec![u8::from(smooth); tris as usize]);
     let slots = store.add(13, 1, 1, material.to_vec());
 
     let mut out = Vec::with_capacity(336);
     push_u32(&mut out, 1);
-    push_u32(&mut out, 0);
+    push_u32(&mut out, u32::from(corner_normals));
     push_u32(&mut out, vertices);
     push_u32(&mut out, tris);
     for hash in [
         p,
         i,
-        [0u8; 32],
+        normals,
         uv,
         tri_material,
         tri_flags,
@@ -491,7 +504,7 @@ fn main_material(
     shader_graph(store, registry, nodes, links)
 }
 
-fn world_graph(store: &mut Store, registry: Hash) -> Hash {
+fn world_graph(store: &mut Store, registry: Hash, rgb: [f32; 3], strength: f32) -> Hash {
     shader_graph(
         store,
         registry,
@@ -499,8 +512,8 @@ fn world_graph(store: &mut Store, registry: Hash) -> Hash {
             id: 1,
             ty: "background_shader",
             params: vec![
-                ("color", Value::Float3([0.05, 0.05, 0.05])),
-                ("strength", Value::Float(1.)),
+                ("color", Value::Float3(rgb)),
+                ("strength", Value::Float(strength)),
             ],
         }],
         vec![Link {
@@ -523,6 +536,11 @@ struct Live {
     count: usize,
     distinct: bool,
     null_material: bool,
+    corner_normals: bool,
+    smooth: bool,
+    extra_material: bool,
+    use_extra_material: bool,
+    world: Option<([f32; 3], f32)>,
 }
 
 fn array_cols(count: usize) -> usize {
@@ -645,6 +663,38 @@ pub fn null_material(dir: &Path) {
     );
 }
 
+#[allow(dead_code)]
+pub fn transition(
+    dir: &Path,
+    revision: u64,
+    corner_normals: bool,
+    world_strength: f32,
+    extra_material: bool,
+    use_extra_material: bool,
+) {
+    live_scene(
+        dir,
+        revision,
+        Live {
+            count: 2,
+            distinct: true,
+            corner_normals,
+            smooth: true,
+            extra_material,
+            use_extra_material,
+            world: Some((
+                if world_strength == 0. {
+                    [0.; 3]
+                } else {
+                    [0.6, 0.7, 0.85]
+                },
+                world_strength,
+            )),
+            ..Live::default()
+        },
+    );
+}
+
 fn live_scene(dir: &Path, revision: u64, live: Live) -> Hash {
     let registry =
         *blake3::Hash::from_hex("d51791ef8508e3a4a45f4014baea6a4d97f95c0067e5331d6b3ac9853d3ad5b8")
@@ -710,7 +760,15 @@ fn build(
             tint_color(live.tint),
         )
     };
-    let materials = directory(&mut store, vec![(material_id, material)]);
+    let extra_id = make_id(0x56);
+    let mut material_entries = vec![(material_id, material)];
+    if live.extra_material {
+        material_entries.push((
+            extra_id,
+            main_material(&mut store, registry, "cube", None, false, [0.1, 0.9, 0.2]),
+        ));
+    }
+    let materials = directory(&mut store, material_entries);
     let mut records = Vec::new();
     let mut shapes = Vec::new();
     let camera_pose = if array_live {
@@ -731,9 +789,22 @@ fn build(
                     i as f32 * 0.013,
                     if selected { live.deformation } else { 0. },
                 );
+                let chosen = if selected && live.use_extra_material {
+                    extra_id
+                } else {
+                    material_id
+                };
                 shapes.push((
                     geometry,
-                    geometry_data(&mut store, &xyz, &triangles, &uv, material_id),
+                    geometry_data(
+                        &mut store,
+                        &xyz,
+                        &triangles,
+                        &uv,
+                        chosen,
+                        selected && live.corner_normals,
+                        live.smooth,
+                    ),
                 ));
             }
             let x = (i % cols) as f32 * SPACING - half_w + if selected { live.shift } else { 0. };
@@ -747,7 +818,7 @@ fn build(
         let (xyz, triangles, uv) = super::mesh(fixture);
         shapes.push((
             geometry_id,
-            geometry_data(&mut store, &xyz, &triangles, &uv, material_id),
+            geometry_data(&mut store, &xyz, &triangles, &uv, material_id, false, false),
         ));
         records.push((
             mesh_entity,
@@ -814,7 +885,8 @@ fn build(
     records.push((light_entity, light_entity_record));
     let entities = entity_pages(&mut store, records);
 
-    let world_shader = world_graph(&mut store, registry);
+    let (world_rgb, world_strength) = live.world.unwrap_or(([0.05, 0.05, 0.05], 1.));
+    let world_shader = world_graph(&mut store, registry, world_rgb, world_strength);
     let world = {
         let mut out = Vec::with_capacity(152);
         push_hash(&mut out, &world_shader);

@@ -123,7 +123,7 @@ struct Sync {
     std::vector<Hash> dependencies;
   };
   struct Shape {
-    Hash hash{}, indices{}, layout{};
+    Hash hash{}, layout{};
     ccl::Mesh *node = nullptr;
     uint32_t vertices = 0;
     bool generated = false, corner_normals = false;
@@ -194,8 +194,7 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash,
     return h == Hash{} ? Bytes{} : store.stream(h, format, n).bytes;
   };
   m.p = store.stream(r.hash(), 7, v).bytes;
-  auto indices_hash = r.hash();
-  m.i = store.stream(indices_hash, 9, t).bytes;
+  m.i = store.stream(r.hash(), 9, t).bytes;
   m.n = optional(7, flags ? 3 * t : v);
   m.uv = optional(6, 3 * t);
   m.material = optional(3, t);
@@ -235,9 +234,8 @@ static void geometry(ccl::Scene &scene, Store &store, Hash hash,
   const bool positions_only = slot.node && slot.vertices == v && slot.layout == layout &&
                               slot.generated == m.generated &&
                               slot.corner_normals == m.corner_normals;
-  auto *mesh = sync_mesh(scene, m, slot.node, slot.indices != indices_hash || slot.vertices != v,
-                         positions_only);
-  slot = {hash, indices_hash, layout, mesh, v, m.generated, m.corner_normals};
+  auto *mesh = sync_mesh(scene, m, slot.node, positions_only);
+  slot = {hash, layout, mesh, v, m.generated, m.corner_normals};
   ++changes.meshes;
 }
 
@@ -313,7 +311,10 @@ static Settings populate(ccl::Scene &scene, Store &store, const fs::path &scratc
   std::erase_if(sync.graphs, [&](const auto &item) {
     if (graphs.contains(item.first))
       return false;
-    sync.spare.push_back(item.second.material.shader);
+    if (auto *sh = item.second.material.shader) {
+      clear_shader(scene, sh);
+      sync.spare.push_back(sh);
+    }
     changes.structural = true;
     return true;
   });

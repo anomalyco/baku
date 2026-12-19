@@ -323,6 +323,63 @@ fn edit_history_matches_fresh_process() {
 }
 
 #[test]
+fn attribute_and_shader_transitions_match_fresh_process() {
+    let Some(bin) = env::var_os("BA_CYCLES_WORKER") else {
+        return;
+    };
+    let device = env::var("BA_CCL_DEVICE").unwrap_or_else(|_| "CPU".into());
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut server = Live::new(&device);
+    for (i, (corner_normals, world_strength, extra, use_extra)) in [
+        (true, 0., true, false),
+        (false, 0., true, false),
+        (false, 1., true, false),
+        (false, 1., true, true),
+        (false, 1., false, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let revision = i as u64 + 1;
+        fixture::transition(
+            dir,
+            revision,
+            corner_normals,
+            world_strength,
+            extra,
+            use_extra,
+        );
+        server.send(dir, revision, 512, 512, &[64]);
+        let frame = server.next();
+        assert_eq!(frame["revision"], revision);
+        assert_eq!(frame["samples_done"], 64);
+        assert!(
+            Command::new(&bin)
+                .env_remove("LD_LIBRARY_PATH")
+                .env_remove("DYLD_LIBRARY_PATH")
+                .current_dir(dir)
+                .args([
+                    "--scene",
+                    "scene.bsg",
+                    "--arena",
+                    "scene.bin",
+                    "--device",
+                    &device,
+                    "--out-png",
+                    "fresh.png",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let reference = image::open(dir.join("fresh.png")).unwrap().to_rgba32f();
+        let actual = image::DynamicImage::ImageRgba8(server.read(&frame).0).to_rgba32f();
+        psnr(&actual, &reference, &format!("transition {revision}"));
+    }
+}
+
+#[test]
 fn revision_mismatch_fails_closed() {
     let Some(bin) = env::var_os("BA_CYCLES_WORKER") else {
         return;

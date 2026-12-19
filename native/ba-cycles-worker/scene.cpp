@@ -68,6 +68,7 @@ void generated(ccl::Mesh &mesh, const packed_float3 *positions, size_t count)
 
 void light_shader(Scene &scene, ccl::Light *light, Shader *shader)
 {
+  shader->tag_used(&scene);
   ccl::array<Node *> shaders;
   shaders.push_back_slow(shader);
   light->set_used_shaders(shaders);
@@ -81,6 +82,12 @@ Object *sync_instance(Scene &scene, ccl::Mesh *mesh, const Instance &i, Object *
   return instance(scene, mesh, i, existing);
 }
 
+void clear_shader(Scene &scene, Shader *shader)
+{
+  shader->set_graph(std::make_unique<ShaderGraph>());
+  shader->tag_update(&scene);
+}
+
 void remove_object(Scene &scene, Object *object) { scene.delete_node(object); }
 void remove_mesh(Scene &scene, ccl::Mesh *mesh) { scene.delete_node(mesh); }
 void remove_light(Scene &scene, Object *object)
@@ -90,8 +97,7 @@ void remove_light(Scene &scene, Object *object)
   scene.delete_node(light);
 }
 
-ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing, bool rebuild,
-                     bool positions_only)
+ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing, bool positions_only)
 {
   auto *mesh = existing ? existing : scene.create_node<ccl::Mesh>();
   if (positions_only) {
@@ -109,8 +115,10 @@ ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing, bool rebu
   if (existing)
     mesh->clear(true);
   ccl::array<Node *> shaders;
-  for (auto *shader : m.shaders)
+  for (auto *shader : m.shaders) {
+    shader->tag_used(&scene);
     shaders.push_back_slow(shader);
+  }
   mesh->set_used_shaders(shaders);
   mesh->resize_mesh(m.vertices, m.triangles);
   auto *verts = mesh->attributes.find(ATTR_STD_POSITION)->data_for_write<packed_float3>();
@@ -143,7 +151,7 @@ ccl::Mesh *sync_mesh(Scene &scene, const Mesh &m, ccl::Mesh *existing, bool rebu
   if (m.generated)
     generated(*mesh, verts, m.vertices);
   if (existing)
-    mesh->tag_update(&scene, rebuild);
+    mesh->tag_update(&scene, true);
   return mesh;
 }
 
@@ -220,8 +228,11 @@ Object *add_light(Scene &scene, const Light &l, const Instance &i, Shader *&shad
 
 Object *add_world(Scene &scene, Shader *sh, uint32_t visibility)
 {
+  if (sh)
+    sh->tag_used(&scene);
   scene.background->set_shader(sh);
   scene.background->set_visibility(ray_mask(visibility));
+  scene.background->tag_update(&scene);
   if (!sh)
     return nullptr;
   auto *light = scene.create_light_node<BackgroundLight>();
