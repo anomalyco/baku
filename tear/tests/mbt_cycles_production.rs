@@ -413,26 +413,49 @@ fn lease(bin: &Path, dir: &Path) {
     let mut read = || -> Value {
         serde_json::from_str(&lines.next().expect("missing lease response").unwrap()).unwrap()
     };
+    let registry = *blake3::Hash::from_hex(REGISTRY).unwrap().as_bytes();
+    let send =
+        |input: &mut std::process::ChildStdin, revision: u64, kind: &str, lease: Option<&Value>| {
+            fixture::lease_frame(dir, kind, registry, revision);
+            let mut job = json!({"revision":revision,"width":64,"height":64,
+           "bsg_path":"scene.bsg","arena_path":"scene.bin"});
+            if let Some(payload) = lease {
+                job["command"] = json!("lease");
+                job["samples"] = json!(1);
+                job["lease_object"] = json!(ENTITY);
+                job["lease"] = payload.clone();
+            } else {
+                job["cancel_previous"] = json!(true);
+                job["denoise_start_sample"] = json!(0);
+                job["progressive_samples"] = json!([1]);
+            }
+            writeln!(input, "{job}").unwrap();
+        };
+    let preview = |frame: &Value| {
+        let bytes = fs::read(frame["shm_path"].as_str().unwrap()).unwrap();
+        bytes[64..64 + 64 * 64 * 4].to_vec()
+    };
+    // An unchanged BSG digest must not suppress a new external BLAS, and
+    // the first ordinary revision after release must restore the CPU proxy.
+    send(&mut input, 1, "proxy", None);
+    let proxy = preview(&read());
     let mut start = None;
     for (i, (_, payload)) in exports.iter().enumerate() {
-        let revision = i as u64 + 1;
+        let revision = if i == 0 { 2 } else { i as u64 + 3 };
         let kind = if i % 2 == 0 { "proxy" } else { "triangle" };
-        fixture::lease_frame(
-            dir,
-            kind,
-            *blake3::Hash::from_hex(REGISTRY).unwrap().as_bytes(),
-            revision,
-        );
-        let job = json!({"command":"lease","revision":revision,"width":64,"height":64,
-           "bsg_path":"scene.bsg","arena_path":"scene.bin","samples":1,"lease_object":ENTITY,"lease":payload});
-        writeln!(input, "{job}").unwrap();
+        send(&mut input, revision, kind, Some(payload));
         let frame = read();
         assert_eq!(frame["revision"], revision, "{frame}");
         assert_eq!(frame["blas_builds"], 1, "{frame}");
         let release = read();
         assert_eq!(release["released"], revision, "{release}");
         assert_eq!(release["stats"]["host_readback_bytes"], 0);
-        if revision == 8 {
+        if i == 0 {
+            assert_ne!(preview(&frame), proxy, "leased frame still shows the proxy");
+            send(&mut input, 3, "proxy", None);
+            assert_eq!(preview(&read()), proxy, "lease leaked into ordinary render");
+        }
+        if i == 7 {
             start = Some(resources(child.id()));
         }
     }

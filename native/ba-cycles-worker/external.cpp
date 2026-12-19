@@ -166,16 +166,25 @@ void ExternalLease::attach(Session &session, ccl::Mesh *mesh, const std::string 
 #  endif
   ba_frame.input = input;
   ba_frame.geom = mesh;
+  // A warm BSG cache hit leaves all mesh sockets clean. tag_update alone
+  // sets the rebuild flag but Cycles schedules compute_bvh only for dirty
+  // geometry (or a changed primitive offset).
+  mesh->tag_modified();
   mesh->tag_update(session.scene.get(), true);
 #else
   throw std::runtime_error("external leases unsupported on this platform");
 #endif
 }
 
+void ExternalLease::verify_upload()
+{
+  require(ba_frame.built && ba_frame.complete, "incomplete external mesh upload");
+}
+
 std::string ExternalLease::stats() const
 {
 #if defined(__linux__) || defined(__APPLE__)
-  require(impl && ba_frame.built && ba_frame.complete, "incomplete external mesh upload");
+  verify_upload();
   return nlohmann::json{{"host_readback_bytes", impl->readback()},
                         {"vertices", ba_frame.input.count},
                         {"triangles", ba_frame.input.triangles}}

@@ -18,6 +18,7 @@ public:
   ExternalLease();
   ~ExternalLease();
   void attach(ccl::Session &, ccl::Mesh *, const std::string &);
+  static void verify_upload();
   std::string stats() const;
 };
 } // namespace ba

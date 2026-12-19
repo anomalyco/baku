@@ -92,7 +92,8 @@ struct Stream final : OutputDriver {
     pixels.resize(size_t(settings.width) * settings.height * 4);
     index = 0;
     const auto &d = sync.changes;
-    transform_only = d.objects && !d.structural && !d.meshes && !d.shaders && !d.camera;
+    transform_only = request.lease.empty() && d.objects && !d.structural && !d.meshes &&
+                     !d.shaders && !d.camera;
     blas_builds = 0;
     vertex_bytes = 0;
     tlas_builds = 0;
@@ -106,6 +107,10 @@ struct Stream final : OutputDriver {
     try {
       if (!mail.current(request.revision) || session.progress.get_cancel())
         return;
+      // Do not publish a proxy frame if the external BLAS or table splice
+      // failed. The release line follows the joined render, not this tile.
+      if (!request.lease.empty())
+        ExternalLease::verify_upload();
       const auto spp = request.milestones.at(index);
       const bool denoised = request.denoise_start && spp >= request.denoise_start &&
                             (oidn || spp != settings.samples);
