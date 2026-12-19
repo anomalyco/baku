@@ -197,6 +197,20 @@ The glass test shares its fixture with the legacy P-FLUID-GPU-15.
 - **P-EVAL-GPU-4–5** Nearest surface projection with signed offset and Catmull-Clark level 1–3 refinement.
 - **P-EVAL-GPU-6–7** Bit-identical frame batches and fail-closed device buffer budgets.
 
+### Geometry nodes and modifier evaluation
+
+`tests/pbt_geonodes_gpu.rs` supplies Tear-generated seed batches to the
+`ba-geonodes-gpu` `properties` example. This keeps the two Cargo workspaces
+independent. Replay with `cargo run -p ba-geonodes-gpu --example properties -- parity 42`
+(substitute `manifold` or `dag`). The runner prints the selected adapter;
+on a headless host it exercises the CPU fallback only.
+
+| ID | Invariant |
+| --- | --- |
+| P-GN-1 | A subdivide, normal displacement and multi-axis mirror stack has identical indices and face offsets across backends, finite positions and normals, and maximum component error below 1e-4. |
+| P-GN-2 | Closed meshes retain paired, oppositely oriented edges under subdivision, mirror and solidify. A rim closes an open grid; welding near-coincident copies reduces the vertex count without invalid indices. |
+| P-GN-3 | Equal seeds reproduce point coordinates exactly. Cycles, missing links and incompatible sockets produce errors. |
+
 ### P-BAKE GPU mesh-map baking (`tests/pbt_bake_gpu.rs`)
 - **P-BAKE-1** A closed box unwrapped into six UV cells covers every texel, with flat tangent normals and outward axis-aligned object normals at each face centre.
 - **P-BAKE-2** Margin padding includes every pixel within the requested px distance of the covered island, never extends past that band, and leaves distant corners uncovered.

@@ -1,0 +1,223 @@
+use ba_geonodes_gpu::*;
+use std::collections::BTreeMap;
+
+fn closed(m: &Mesh) -> Result<()> {
+    m.validate()?;
+    let mut edges = BTreeMap::new();
+    for face in m.topology.faces() {
+        for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
+            assert_ne!(a, b);
+            *edges.entry((a, b)).or_insert(0) += 1;
+        }
+    }
+    for (&(a, b), &count) in &edges {
+        assert_eq!(count, 1);
+        assert_eq!(edges.get(&(b, a)), Some(&1));
+    }
+    Ok(())
+}
+
+fn parity(e: &Engine, a: &Mesh, b: &Mesh) -> Result<()> {
+    assert_eq!(a.topology, b.topology);
+    for (src, dst) in [(&a.positions, &b.positions), (&a.normals, &b.normals)] {
+        let values = e.download(dst)?;
+        assert_eq!(values.len(), src.len());
+        for (i, (x, y)) in src.cpu()?.iter().zip(values).enumerate() {
+            assert!((*x - y).abs().max_element() < 1e-4, "{i}: {x:?} vs {y:?}");
+        }
+    }
+    assert_eq!(a.materials.cpu()?, e.download(&b.materials)?);
+    assert_eq!(a.smooth.cpu()?, e.download(&b.smooth)?);
+    for (x, y) in a.uvs.cpu()?.iter().zip(e.download(&b.uvs)?) {
+        assert!((*x - y).abs().max_element() < 1e-4);
+    }
+    Ok(())
+}
+
+#[test]
+fn closed_primitives_and_segmented_bevels() -> Result<()> {
+    let cpu = Engine::cpu();
+    for shape in [
+        MeshPrimitive::Cylinder {
+            vertices: 9,
+            radius: 1.,
+            depth: 1.,
+        },
+        MeshPrimitive::Cone {
+            vertices: 9,
+            radius_bottom: 1.,
+            radius_top: 0.,
+            depth: 2.,
+        },
+        MeshPrimitive::Torus {
+            major_segments: 10,
+            minor_segments: 7,
+            major_radius: 1.,
+            minor_radius: 0.25,
+        },
+        MeshPrimitive::IcoSphere {
+            subdivisions: 3,
+            radius: 1.,
+        },
+        MeshPrimitive::UVSphere {
+            segments: 9,
+            rings: 7,
+            radius: 1.,
+        },
+    ] {
+        closed(&shape.build(&cpu)?)?;
+    }
+    let cube = MeshPrimitive::Cube {
+        size: Vec3::splat(2.),
+    }
+    .build(&cpu)?;
+    let gpu = Engine::auto();
+    let input = cube.resident(&gpu)?;
+    for mode in [BevelMode::Edges, BevelMode::Vertices] {
+        for segments in [1, 3, 5] {
+            let bevel = Bevel {
+                width: 0.1,
+                mode,
+                segments,
+            };
+            let a = bevel.apply(&cpu, &cube)?;
+            let b = bevel.apply(&gpu, &input)?;
+            closed(&a)?;
+            parity(&gpu, &a, &b)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn modifier_parity_and_animated_weights() -> Result<()> {
+    let cpu = Engine::cpu();
+    let gpu = Engine::auto();
+    let cube = MeshPrimitive::Cube {
+        size: Vec3::splat(2.),
+    }
+    .build(&cpu)?;
+    let input = cube.resident(&gpu)?;
+    let bones = vec![
+        Mat4::from_translation(Vec3::new(0., 1., 2.)),
+        Mat4::from_rotation_x(0.73),
+    ];
+    for modifier in [
+        Modifier::Armature(Armature {
+            bones: bones.clone(),
+            weights: vec![vec![(0, 0.4), (1, 0.6)]; 8],
+            dual_quaternion: true,
+        }),
+        Modifier::Armature(Armature {
+            bones,
+            weights: vec![vec![(0, 0.2), (1, 0.8)]; 8],
+            dual_quaternion: false,
+        }),
+        Modifier::Array(Array {
+            count: 4,
+            constant: Vec3::Y,
+            relative: Vec3::X,
+            object: Mat4::from_rotation_z(0.15),
+            merge: None,
+        }),
+        Modifier::Solidify(Solidify {
+            thickness: 0.1,
+            offset: 0.2,
+            rim: true,
+        }),
+        Modifier::Mirror(Mirror {
+            axes: [true, true, true],
+            bisect: false,
+            merge: None,
+        }),
+        Modifier::Subsurf(Subsurf {
+            levels: 3,
+            simple: false,
+        }),
+    ] {
+        let a = modifier.apply(&cpu, &cube)?;
+        let b = modifier.apply(&gpu, &input)?;
+        closed(&a)?;
+        parity(&gpu, &a, &b)?;
+    }
+    let m = join(&cpu, &[cube.clone(), cube])?;
+    let welded = merge_by_distance(&gpu, &m.resident(&gpu)?, 0.001)?;
+    assert_eq!(welded.vertex_count(), 8);
+    parity(&gpu, &merge_by_distance(&cpu, &m, 0.001)?, &welded)
+}
+
+#[test]
+fn cpu_gpu_fused_fields() -> Result<()> {
+    use FieldExpr::*;
+    let cpu = Engine::cpu();
+    let gpu = Engine::auto();
+    let grid = MeshPrimitive::Grid {
+        vertices: [17, 13],
+        size: Vec2::splat(2.),
+    }
+    .build(&cpu)?;
+    let expr = ColorRamp {
+        fac: Box::new(MapRange {
+            value: Box::new(Noise3D {
+                position: Box::new(Position),
+                detail: 3,
+                roughness: 0.55,
+            }),
+            from_min: Box::new(Float(0.)),
+            from_max: Box::new(Float(1.)),
+            to_min: Box::new(Float(0.1)),
+            to_max: Box::new(Float(0.9)),
+            clamp: true,
+        }),
+        stops: vec![(0., Vec3::ZERO), (0.5, Vec3::Z * 0.1), (1., Vec3::X * 0.2)],
+    };
+    let selection = Compare {
+        a: Box::new(Index),
+        b: Box::new(Float(15.)),
+        op: CompareOp::Gt,
+    };
+    for offset in [
+        expr,
+        Multiply(
+            Box::new(Voronoi3D {
+                position: Box::new(Position),
+            }),
+            Box::new(Vector(Vec3::Z * 0.1)),
+        ),
+    ] {
+        let a = set_position(&cpu, &grid, &Position, &offset, &selection)?;
+        let b = set_position(&gpu, &grid.resident(&gpu)?, &Position, &offset, &selection)?;
+        parity(&gpu, &a, &b)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn poisson_saturates_without_rejection_loop() -> Result<()> {
+    let cpu = Engine::cpu();
+    let gpu = Engine::auto();
+    let grid = MeshPrimitive::Grid {
+        vertices: [5, 5],
+        size: Vec2::splat(2.),
+    }
+    .build(&cpu)?;
+    for min_distance in [0.17, 4.] {
+        let op = DistributePoints {
+            count: 200,
+            seed: 18,
+            min_distance,
+        };
+        let a = op.apply(&cpu, &grid)?;
+        let b = op.apply(&gpu, &grid.resident(&gpu)?)?;
+        parity(&gpu, &a, &b)?;
+        let p = a.positions.cpu()?;
+        assert!(!p.is_empty());
+        if min_distance > 3. {
+            assert_eq!(p.len(), 1);
+        }
+        for (i, point) in p.iter().enumerate() {
+            assert!(p[..i].iter().all(|q| point.distance(*q) >= min_distance));
+        }
+    }
+    Ok(())
+}
