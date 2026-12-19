@@ -19,11 +19,11 @@
 mod container;
 pub use container::{Isolation, prove_container};
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -32,10 +32,11 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result, bail, ensure};
 use ba_protocol::platform::{nvidia_cards, usable_device_node};
 
+use super::non_fhs::{
+    self, Host, ProbeCache, ProbeOutcome, Root, RuntimePlan, VerifiedLauncher, check_lib,
+    check_program,
+};
 use super::{CPU_TIME_LIMIT_SECS, Device, SCRATCH_BYTES, hip};
-
-/// Installed bubblewrap launcher.
-const BWRAP: &str = "/usr/bin/bwrap";
 
 /// Descriptor number the seccomp program is duplicated to in the child.
 const SECCOMP_CHILD_FD: RawFd = 900;
@@ -72,14 +73,14 @@ const NVIDIA_MAJOR: u32 = 195;
 const NVIDIA_MODESET: u32 = 254;
 const NVIDIA_CTL: u32 = 255;
 
-/// Probe result, computed once per process.
+/// Probe result, revalidated against the probed launcher before every use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Probe {
     Bubblewrap,
     NamespaceDenied,
 }
 
-static PROBE: OnceLock<Result<Probe, String>> = OnceLock::new();
+static PROBE: ProbeCache = ProbeCache::new();
 
 /// The loaded seccomp program, created once and kept for the process lifetime
 /// so `pre_exec` can duplicate it into every child.
@@ -89,10 +90,25 @@ pub(super) fn available(device: Device) -> bool {
     Isolation::default().available(device)
 }
 
+/// Verified root-owned bubblewrap path, shared with integration tests that
+/// independently probe kernel user-namespace denials.
+#[doc(hidden)]
+pub fn verified_bwrap() -> Option<PathBuf> {
+    non_fhs::discover_bwrap().ok().map(|launcher| launcher.path)
+}
+
 fn probed() -> Result<Probe> {
-    match PROBE.get_or_init(|| probe().map_err(|error| format!("{error:#}"))) {
-        Ok(result) => Ok(*result),
-        Err(message) => bail!("{message}"),
+    Ok(match PROBE.get(non_fhs::revalidate, probe)? {
+        ProbeOutcome::Bubblewrap(_) => Probe::Bubblewrap,
+        ProbeOutcome::NamespaceDenied => Probe::NamespaceDenied,
+    })
+}
+
+/// The launcher that passed the containment probe, still unchanged.
+fn ready_launcher() -> Result<VerifiedLauncher> {
+    match PROBE.get(non_fhs::revalidate, probe)? {
+        ProbeOutcome::Bubblewrap(launcher) => Ok(launcher),
+        ProbeOutcome::NamespaceDenied => bail!("bubblewrap namespaces unavailable"),
     }
 }
 
@@ -110,38 +126,28 @@ pub(super) fn command(
 /// Containment probe: same namespaces, mounts, limits, seccomp filter and
 /// environment as a real render child, then assert the resulting properties
 /// from inside.
-fn probe() -> Result<Probe> {
+fn probe() -> Result<ProbeOutcome> {
     if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         bail!("unsupported architecture: no seccomp arch value");
     }
-    let meta = std::fs::symlink_metadata(BWRAP)
-        .with_context(|| format!("bubblewrap is not installed at {BWRAP}"))?;
-    if !meta.file_type().is_file() {
-        bail!("{BWRAP} is not a regular file");
-    }
-    let mode = meta.permissions().mode();
-    if mode & 0o111 == 0 {
-        bail!("{BWRAP} is not executable");
-    }
-    if mode & 0o022 != 0 || std::os::unix::fs::MetadataExt::uid(&meta) != 0 {
-        bail!("{BWRAP} must be root-owned and not writable by group or other");
-    }
-    if !Path::new("/bin/sh").is_file() {
-        bail!("no /bin/sh to verify the sandbox with");
-    }
+    let launcher = non_fhs::discover_bwrap()?;
+    let shell = non_fhs::verify_shell()?;
+    let roots = [Root::new(&shell.path, "/bin/sh")];
+    let plan = RuntimePlan::resolve(&Host::system(), &roots, None, Device::Cpu)
+        .context("resolving the /bin/sh runtime for the containment probe")?;
 
     let filter_fd = seccomp_fd()?;
-    let mut args = base_args()?;
+    let mut args = base_args(&plan)?;
     // The one self-test uses a shell with builtins only. A rendering
     // namespace gets no shell, interpreter or general /usr/bin mount.
-    for value in ["--ro-bind", "/bin/sh", "/bin/sh"] {
+    for value in ["--ro-bind", path_str(&shell.path)?, "/bin/sh"] {
         arg(&mut args, value);
     }
     for value in ["--dir", "/out", "--chdir", "/out", "--remount-ro", "/"] {
         arg(&mut args, value);
     }
     arg(&mut args, "--clearenv");
-    push_env(&mut args, Device::Cpu)?;
+    push_env(&mut args, Device::Cpu, plan.use_syslib)?;
     arg(&mut args, "--seccomp");
     args.push(OsString::from(SECCOMP_CHILD_FD.to_string()));
     arg(&mut args, "--");
@@ -149,7 +155,7 @@ fn probe() -> Result<Probe> {
     arg(&mut args, "-c");
     arg(&mut args, PROBE_SCRIPT);
 
-    let mut command = Command::new(BWRAP);
+    let mut command = Command::new(&launcher.path);
     command
         .args(&args)
         .env_clear()
@@ -163,11 +169,11 @@ fn probe() -> Result<Probe> {
     }
     let output = command
         .output()
-        .with_context(|| format!("running the {BWRAP} containment probe"))?;
+        .with_context(|| format!("running the {} containment probe", launcher.path.display()))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if output.status.code() == Some(1) && namespace_denied(stderr.trim()) {
-            return Ok(Probe::NamespaceDenied);
+            return Ok(ProbeOutcome::NamespaceDenied);
         }
         bail!(
             "containment probe failed ({}): {}",
@@ -178,7 +184,7 @@ fn probe() -> Result<Probe> {
     if output.stdout != b"ok\n" {
         bail!("containment probe did not confirm isolation");
     }
-    Ok(Probe::Bubblewrap)
+    Ok(ProbeOutcome::Bubblewrap(launcher))
 }
 
 // Only bubblewrap's namespace creation errors qualify. Never downgrade a
@@ -237,8 +243,16 @@ fn build_with_info(
     linked: bool,
     separate_info: bool,
 ) -> Result<WarmCommand> {
+    let launcher = ready_launcher()?;
+    let mut roots = vec![Root::new(&entry.program, "/app/bin/ba-daemon")];
+    if let Some(lib) = &entry.lib {
+        let library = non_fhs::app_file(lib, Path::new("libbaku.so"))?;
+        roots.push(Root::new(&library, "/app/lib/libbaku.so"));
+    }
+    let plan = RuntimePlan::resolve(&Host::system(), &roots, entry.lib.as_deref(), device)
+        .context("resolving the render runtime")?;
     let filter_fd = seccomp_fd()?;
-    let mut args = base_args()?;
+    let mut args = base_args(&plan)?;
     let (info_read, info_write) = if separate_info {
         let (r, w) = std::io::pipe()?;
         (Some(r), Some(w))
@@ -254,12 +268,6 @@ fn build_with_info(
         args.push(OsString::from(INFO_CHILD_FD.to_string()));
     } else {
         arg(&mut args, "1");
-    }
-    #[cfg(test)]
-    if entry.lib.is_none() {
-        for value in ["--ro-bind", "/bin/sleep", "/bin/sleep"] {
-            arg(&mut args, value);
-        }
     }
 
     if device == Device::Hip {
@@ -331,14 +339,14 @@ fn build_with_info(
     arg(&mut args, "/");
 
     arg(&mut args, "--clearenv");
-    push_env(&mut args, device)?;
+    push_env(&mut args, device, plan.use_syslib)?;
     arg(&mut args, "--seccomp");
     args.push(OsString::from(SECCOMP_CHILD_FD.to_string()));
     arg(&mut args, "--");
     arg(&mut args, "/app/bin/ba-daemon");
     args.extend(entry.args.iter().cloned());
 
-    let mut command = Command::new(BWRAP);
+    let mut command = Command::new(&launcher.path);
     command
         .args(&args)
         .env_clear()
@@ -359,7 +367,7 @@ fn build_with_info(
 
 /// Fixed arguments shared by every sandbox: namespaces, runtime root, private
 /// scratch, minimal `/dev` and `/proc`.
-fn base_args() -> Result<Vec<OsString>> {
+fn base_args(plan: &RuntimePlan) -> Result<Vec<OsString>> {
     let mut args = Vec::with_capacity(64);
     for value in [
         "--unshare-all",
@@ -374,17 +382,7 @@ fn base_args() -> Result<Vec<OsString>> {
     ] {
         arg(&mut args, value);
     }
-    add_runtime_root(&mut args)?;
-    for source in [
-        "/etc/ld.so.cache",
-        "/etc/localtime",
-        "/etc/fonts",
-        "/etc/mime.types",
-    ] {
-        arg(&mut args, "--ro-bind-try");
-        arg(&mut args, source);
-        arg(&mut args, source);
-    }
+    non_fhs::push_runtime_args(&mut args, plan)?;
     arg(&mut args, "--size");
     args.push(OsString::from(SCRATCH_BYTES.to_string()));
     arg(&mut args, "--tmpfs");
@@ -404,49 +402,11 @@ fn base_args() -> Result<Vec<OsString>> {
     Ok(args)
 }
 
-/// Read-only system libraries and the loader, mirroring the host's usr-merge
-/// layout without exposing `/etc` as a whole.
-fn add_runtime_root(args: &mut Vec<OsString>) -> Result<()> {
-    if !Path::new("/usr").is_dir() {
-        bail!("no /usr to bind as the read-only runtime root");
-    }
-    for path in [
-        "/usr/lib",
-        "/usr/lib64",
-        "/usr/share/locale",
-        "/usr/share/vulkan",
-        "/usr/share/fonts",
-        "/usr/share/zoneinfo",
-        "/usr/share/glvnd",
-    ] {
-        arg(args, "--ro-bind-try");
-        arg(args, path);
-        arg(args, path);
-    }
-    for name in ["lib", "lib64"] {
-        let path = Path::new("/").join(name);
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            let target = std::fs::read_link(&path)
-                .with_context(|| format!("reading top-level link {}", path.display()))?;
-            arg(args, "--symlink");
-            arg(args, path_str(&target)?);
-            arg(args, path_str(&path)?);
-        } else if meta.is_dir() {
-            arg(args, "--ro-bind");
-            arg(args, path_str(&path)?);
-            arg(args, path_str(&path)?);
-        }
-    }
-    Ok(())
-}
-
 /// The fixed child environment. Everything else is cleared by both the parent
 /// and `--clearenv`.
-fn push_env(args: &mut Vec<OsString>, device: Device) -> Result<()> {
-    for (key, value) in child_env(device, Path::new("/app/lib"), Path::new("/jobs"))? {
+fn push_env(args: &mut Vec<OsString>, device: Device, use_syslib: bool) -> Result<()> {
+    let (lib, jobs) = (Path::new("/app/lib"), Path::new("/jobs"));
+    for (key, value) in child_env_for(device, lib, jobs, use_syslib)? {
         arg(args, "--setenv");
         arg(args, key);
         args.push(value);
@@ -464,12 +424,26 @@ const JOB_DIRS: [(&str, &str); 6] = [
 ];
 
 fn child_env(device: Device, lib: &Path, jobs: &Path) -> Result<Vec<(&'static str, OsString)>> {
+    child_env_for(device, lib, jobs, false)
+}
+
+/// `use_syslib` adds the closure files bound under `/app/syslib`.
+fn child_env_for(
+    device: Device,
+    lib: &Path,
+    jobs: &Path,
+    use_syslib: bool,
+) -> Result<Vec<(&'static str, OsString)>> {
     let mut libraries = vec![lib.to_owned(), lib.join("lib")];
     let hip = device == Device::Hip;
     if hip {
         libraries.insert(0, "/app/hip".into());
         libraries.push("/opt/rocm/lib".into());
-    } else if device != Device::Cpu {
+    }
+    if use_syslib {
+        libraries.push(non_fhs::SYSLIB.into());
+    }
+    if !hip && device != Device::Cpu {
         libraries.extend([
             "/usr/local/nvidia/lib64".into(),
             "/usr/local/nvidia/lib".into(),
@@ -605,50 +579,7 @@ fn device_node(path: PathBuf, major: u32, minor: u32) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn check_program(exe: &Path) -> Result<PathBuf> {
-    require_absolute(exe, "render executable")?;
-    let meta = std::fs::symlink_metadata(exe)
-        .with_context(|| format!("render executable {}", exe.display()))?;
-    if meta.file_type().is_symlink() {
-        bail!("render executable must not be a symlink");
-    }
-    if !meta.file_type().is_file() {
-        bail!("render executable is not a regular file");
-    }
-    if meta.permissions().mode() & 0o111 == 0 {
-        bail!("render executable is not executable");
-    }
-    if meta.len() == 0 {
-        bail!("render executable is empty");
-    }
-    if exe.file_name() != Some(OsStr::new("ba-daemon")) {
-        bail!("render executable must be the installed ba-daemon");
-    }
-    Ok(exe.to_path_buf())
-}
-
-fn check_lib(lib: &Path) -> Result<PathBuf> {
-    require_absolute(lib, "runtime root")?;
-    let meta = std::fs::symlink_metadata(lib)
-        .with_context(|| format!("runtime root {}", lib.display()))?;
-    if meta.file_type().is_symlink() {
-        bail!("runtime root must not be a symlink");
-    }
-    if !meta.is_dir() {
-        bail!("runtime root is not a directory");
-    }
-    let library = lib.join("libbaku.so");
-    match std::fs::metadata(&library) {
-        Ok(meta) if meta.is_file() => {}
-        _ => bail!("runtime root has no libbaku.so"),
-    }
-    if !lib.join("5.3").is_dir() {
-        bail!("runtime root has no 5.3 resources");
-    }
-    Ok(lib.to_path_buf())
-}
-
-fn check_scene(scene: &Path) -> Result<PathBuf> {
+pub(super) fn check_scene(scene: &Path) -> Result<PathBuf> {
     require_absolute(scene, "scene")?;
     let meta =
         std::fs::symlink_metadata(scene).with_context(|| format!("scene {}", scene.display()))?;
@@ -695,19 +626,19 @@ fn check_output(output: &Path) -> Result<PathBuf> {
     Ok(output.to_path_buf())
 }
 
-fn require_absolute(path: &Path, what: &str) -> Result<()> {
+pub(super) fn require_absolute(path: &Path, what: &str) -> Result<()> {
     if !path.is_absolute() {
         bail!("{what} path must be absolute: {}", path.display());
     }
     Ok(())
 }
 
-fn path_str(path: &Path) -> Result<&str> {
+pub(super) fn path_str(path: &Path) -> Result<&str> {
     path.to_str()
         .with_context(|| format!("path is not valid UTF-8: {}", path.display()))
 }
 
-fn arg(args: &mut Vec<OsString>, value: &str) {
+pub(super) fn arg(args: &mut Vec<OsString>, value: &str) {
     args.push(OsString::from(value));
 }
 
@@ -1163,6 +1094,7 @@ mod tests {
     use super::*;
     use std::io::Read as _;
     use std::net::TcpStream;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
 
@@ -1181,11 +1113,11 @@ mod tests {
         let out = dir.path().join("out");
         std::fs::create_dir(&out).expect("out");
         let exe = dir.path().join("ba-daemon");
-        std::fs::write(&exe, b"daemon").expect("exe");
+        std::fs::write(&exe, super::super::elf::minimal_elf64()).expect("exe");
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).expect("mode");
         let lib = dir.path().join("lib");
         std::fs::create_dir(&lib).expect("lib");
-        std::fs::write(lib.join("libbaku.so"), b"lib").expect("libbaku");
+        std::fs::write(lib.join("libbaku.so"), super::super::elf::minimal_elf64()).expect("lib");
         std::fs::create_dir(lib.join("5.3")).expect("resources");
         Fixture {
             dir,
@@ -1315,13 +1247,20 @@ mod tests {
         }
         for device in [Device::Optix, Device::Cuda] {
             let mut args = Vec::new();
-            push_env(&mut args, device)?;
+            push_env(&mut args, device, false)?;
             assert!(
                 !args
                     .iter()
                     .any(|s| s == "CUDA_VISIBLE_DEVICES" || s == "NVIDIA_VISIBLE_DEVICES")
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn syslib_follows_the_runtime_root_in_the_library_path() -> Result<()> {
+        let env = child_env_for(Device::Cpu, Path::new("/app"), Path::new("/jobs"), true)?;
+        assert!(env.contains(&("LD_LIBRARY_PATH", "/app:/app/lib:/app/syslib".into())));
         Ok(())
     }
 
@@ -1375,9 +1314,10 @@ mod tests {
             );
         }
         let frame = f.out.join("frame.png");
+        let (exe, lib) = (f.exe.canonicalize().unwrap(), f.lib.canonicalize().unwrap());
         let pairs = [
-            (f.exe.to_str().unwrap(), "/app/bin/ba-daemon"),
-            (f.lib.to_str().unwrap(), "/app/lib"),
+            (exe.to_str().unwrap(), "/app/bin/ba-daemon"),
+            (lib.to_str().unwrap(), "/app/lib"),
             (f.scene.to_str().unwrap(), "/in/scene.blend"),
             (frame.to_str().unwrap(), "/out/frame.png"),
         ];
@@ -1525,17 +1465,24 @@ mod tests {
             .expect("sentinel plan");
         if plan.starts_with("tree") {
             tree_sentinel();
+        } else if plan.starts_with("sleep") {
+            std::thread::sleep(Duration::from_secs(30));
         } else {
             escapes_sentinel(&plan);
         }
     }
 
+    // The namespace has no shell or system tools: fork the program itself.
     fn tree_sentinel() {
-        let mut child = std::process::Command::new("/bin/sleep")
+        let mut child = std::process::Command::new("/app/bin/ba-daemon")
             .arg0("baku-farm-tree-sentinel")
-            .arg("30")
+            .args(["--ignored", "escape_sentinel", "--test-threads=1"])
+            .stdin(Stdio::piped())
             .spawn()
             .expect("tree child");
+        let mut stdin = child.stdin.take().expect("tree stdin");
+        stdin.write_all(b"sleep\n").expect("tree plan");
+        drop(stdin);
         std::fs::write("/out/frame.png", child.id().to_string()).expect("tree pid");
         println!("tree-ready");
         let _ = child.wait();
@@ -1562,6 +1509,11 @@ mod tests {
             !Path::new("/run").exists() && !Path::new("/var/run").exists()
         );
         check!("no_sys", !Path::new("/sys").exists());
+        check!("no_shell", !Path::new("/bin/sh").exists());
+        check!(
+            "no_store_root_exposure",
+            non_fhs::store_minimal("/nix/store") && non_fhs::store_minimal("/gnu/store")
+        );
         check!(
             "no_gpu_devices",
             std::fs::read_dir("/dev").is_ok_and(|mut nodes| {
@@ -1862,6 +1814,8 @@ mod tests {
         for expected in [
             "no_home:ok",
             "no_sys:ok",
+            "no_shell:ok",
+            "no_store_root_exposure:ok",
             "env_scrubbed:ok",
             "ptrace_denied:ok",
             "clone_newuser_eperm:ok",

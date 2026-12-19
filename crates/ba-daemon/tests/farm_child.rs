@@ -52,24 +52,24 @@ fn prepare<'a>(engine: &'a BlenderEngine, device: &str) -> impl FnMut(&str, Valu
 // an unsupported host.
 #[cfg(target_os = "linux")]
 fn namespaces_denied() -> bool {
-    let probe = std::process::Command::new("/usr/bin/bwrap")
+    let Some(bwrap) = sandbox::linux::verified_bwrap() else {
+        return false;
+    };
+    let Ok(probe) = std::process::Command::new(bwrap)
         .args([
             "--unshare-user",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--symlink",
-            "usr/lib",
-            "/lib",
-            "--symlink",
-            "usr/lib64",
-            "/lib64",
+            "--info-fd",
+            "1",
+            "--chdir",
+            "/",
             "--",
-            "/usr/bin/true",
+            "/__no_program",
         ])
         .env_clear()
         .output()
-        .unwrap();
+    else {
+        return false;
+    };
     !probe.status.success()
         && String::from_utf8_lossy(&probe.stderr)
             .contains("No permissions to create a new namespace")

@@ -62,15 +62,20 @@ publishes the PNGs and registers project takes as usual.
 GPU sequences on clean builds can use different native profiles after a
 shared-frame comparison. Strict profiles require the same executable, Blender
 library, shim patch, platform, colour profile and Cycles device class. CPU profiling includes the
-model and instruction flags on Linux. Persistent Linux workers require a working
-`/usr/bin/bwrap`, user namespaces and seccomp. OptiX and CUDA use the
-assigned NVIDIA cards. AMD HIP requires bubblewrap even on a disposable
+model and instruction flags on Linux. Persistent Linux workers require a working,
+verified root-owned bubblewrap (such as `/usr/bin/bwrap` on FHS distributions or
+the system profile's `bwrap` on NixOS and Guix), user namespaces and seccomp.
+Hosts without FHS library directories get only the individual root-owned files
+the renderer's ELF dependency closure needs, never a whole store. OptiX and CUDA
+use the assigned NVIDIA cards. AMD HIP requires bubblewrap even on a disposable
 worker, a working Vulkan driver and a ROCm runtime in `/opt/rocm`, the system
-library directories or `/run/opengl-driver/lib`. The worker needs read and write
-access to `/dev/kfd` and the matching DRM render node. KFD must report exactly
-one GPU, including integrated GPUs. Only HIP exposes the read-only KFD
-topology and the selected GPU's PCI attributes to the child. Every GPU
-must pass a contained Cycles reference render. No device substitution occurs on retry.
+library directories or `/run/opengl-driver/lib` (with its verified ELF closure,
+Radeon Vulkan ICD and `amdgpu.ids` bound file by file on non-FHS hosts). The
+worker needs read and write access to `/dev/kfd` and the matching DRM render
+node. KFD must report exactly one GPU, including integrated GPUs. Only HIP
+exposes the read-only KFD topology and the selected GPU's PCI attributes to the
+child. Every GPU must pass a contained Cycles reference render. No device
+substitution occurs on retry.
 
 On Apple silicon, Seatbelt limits the process to the read-only install, system
 libraries, a sealed input and the current job's private output. Metal uses
